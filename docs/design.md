@@ -1235,7 +1235,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Reader` | a pure module beside `Store`: the loop every reader runs (read on an interval or a call, diff against what it wrote, write with a reads row, cue), and a `Tracker` source made from the reader's table metadata | no table; each reader its own |
 | `Cues` | one per instance: each part declares the topics it reads and the ones it writes, and `Cues` hands each cue to the `Tracker`, to every part that declared its topic, and to each of the app's processes that subscribed to it (`subscribe/2`, by a plain send, monitored); the order in which the system settles is the library's, not the app's | no table |
 | `Accounts` | the Claude accounts, each with its own config directory `<home>/accounts/<account>/claude` | — |
-| `Usage` | each account's allowance, its weekly and five-hour windows, from what Claude Code hands its status line and a headless session's `rate_limit_event`, the newer of the two, never stale (a window past its reset is whole again); the account limited until its reset, from any agent's limit record ("Usage limits"); `Usage.Room`, the one rule of an account's room (the tighter window, none while limited), which `Usage.pick/4` (the usable account with the most room, F-181) and `Usage.Allowance` (the `Scheduler`'s gate) share; a `Reader` | its readings, with the limit's `limited_until`, window, `can_spend` and evidence |
+| `Usage` | each account's allowance, its weekly and five-hour windows, from what Claude Code hands its status line and a headless session's `rate_limit_event`, each window from the newest source that has it (F-309), never stale (a window past its reset is whole again); the account limited until its reset, from any agent's limit record ("Usage limits"); `Usage.Room`, the one rule of an account's room (the tighter window, none while limited), which `Usage.pick/4` (the usable account with the most room, F-181) and `Usage.Allowance` (the `Scheduler`'s gate) share; a `Reader` | its readings, with the limit's `limited_until`, window, `can_spend` and evidence |
 | `Logins` | each account's login, read with `claude auth status` under the launch's own environment and kept 10 minutes (F-181): `Logins.usable/3` (prepared and logged in) is what `Mains`, `Delegates` and the `Mover` give `Usage.pick/4`, with the app's own check after it when the config has a `usable` (`Usable`, F-207; a refusal reads `{:app, reason}`), and what the `Mover` reads of a named `to:` before its claim, refusing `{:account, to, reason}` with nothing begun (F-190); a refused login is a `login` prompt until a check finds it logged in | `logins` |
 | `Tmux` | sessions, panes, tags, keys and viewers on one server, and the one-command check of every write to a pane; a contract with a CLI (its fake is a test aid) | — |
 | `TmuxSampler` | samples each server's panes and each host's held sockets, reports a held agent with no viewer, and cues when a held socket goes away; a `Reader` | `tmux_samples` |
@@ -4032,14 +4032,16 @@ without it.
 `Usage` reads each account's two windows from the JSON Claude Code hands the status line
 command the framework writes into each account's settings (`rate_limits.seven_day` and
 `.five_hour`: the share used and when it resets), and from a headless session's
-`rate_limit_event`, the newer of the two. It reads no credential and calls no API.
+`rate_limit_event`. Each window comes from the newest source that has it (F-309): a reading
+that lacks a window keeps the account's, and each window keeps its own time and source. It
+reads no credential and calls no API.
 
 - A reading never goes stale (decided by the operator, F-181): an idle account's share does not
   grow, so its old reading is still right, and a view shows its age. Until F-181 a reading
   older than 6 hours counted as unknown, and an idle account dropped out of every pick.
 - A window past its `resets_at` has its whole room again, with no session needed to say so; a
   view shows the weekly one as assumed until a session's first answer on that account gives a
-  real reading.
+  real reading, and the five-hour one as unread, as the status line drops it then (F-309).
 - An account with no reading counts as 0 % used, assumed, as a reset week does (F-146's new-1,
   built in F-147): nothing on it has run, and an account has no reading until a session on it
   draws its status line, so a new home could otherwise start no session. The first status line

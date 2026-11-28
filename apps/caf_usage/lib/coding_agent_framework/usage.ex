@@ -22,9 +22,13 @@ defmodule CodingAgentFramework.Usage do
     account's `limited_until` (the reset), `limit_window`, `can_spend` and `evidence` (where it
     came from); a later reset replaces it, and one read late never shortens it.
 
-  Of the two windows' sources the newer wins (`source` names it). A window past its reset has
-  the whole room again with no session needed (`CodingAgentFramework.Usage.Room`), so no
-  reading goes stale: an idle account's reading is old and still right.
+  Each window comes from the newest source that has it (F-309): a reading that lacks a window
+  keeps the row's, and one that has it replaces it unless the row's is newer. The weekly
+  window's time and source are `seen_at` and `source`, the five-hour one's `five_seen_at` and
+  `five_source`. A window past its reset has the whole room again with no session needed
+  (`CodingAgentFramework.Usage.Room`), so no reading goes stale: an idle account's reading is
+  old and still right. A five-hour window past its reset reads as unread
+  (`CodingAgentFramework.Usage.Reading.current/2`).
 
   `Usage` writes what it reads to `CodingAgentFramework.Usage.Table`, which it alone writes.
   The caller's supervision tree starts one `Usage` per instance, with no name. Each read writes
@@ -50,7 +54,12 @@ defmodule CodingAgentFramework.Usage do
   alias CodingAgentFramework.{Accounts, Reader, Store, Transcripts}
   alias CodingAgentFramework.Usage.{Limit, Reading, Room, Table}
 
-  @windows ~w(used resets_at five_used five_resets_at)a
+  @windows ~w(used resets_at seen_at source five_used five_resets_at five_seen_at five_source)a
+  # Each window's share, reset, time (ms) and source, the weekly one first.
+  @window_keys [
+    {:used, :resets_at, :seen_at, :source},
+    {:five_used, :five_resets_at, :five_seen_at, :five_source}
+  ]
   @limit ~w(limited_until limit_window can_spend evidence)a
 
   @doc """
@@ -167,8 +176,8 @@ defmodule CodingAgentFramework.Usage do
   written, ms), `evidence:` (where it came from: a map of strings, such as `%{"source" =>
   "transcript", "session" => id}`), and either or both of `limit:` (a limit record, a decoded
   `quotaLimits` or `rate_limit_info` map) and `windows:` (a `rate_limit_event`'s
-  `unifiedWindows`). A record that is not a rejection, or windows older than the account's, add
-  nothing. Answers `{:ok, %{ids: ids}}` (the rows written, none when nothing changed), or
+  `unifiedWindows`). A record that is not a rejection adds nothing, and so does a window older
+  than the account's own of it. Answers `{:ok, %{ids: ids}}` (the rows written, none when nothing changed), or
   `{:refused, reason}` for an unknown account or a malformed fact.
 
       Usage.take(usage, "work", %{at: 1_795_243_405_000, evidence: %{"source" => "transcript"},
@@ -181,8 +190,9 @@ defmodule CodingAgentFramework.Usage do
 
   @doc """
   `:unread` before the first read; then when it last read and each account's reading by name:
-  `used`, `resets_at`, `five_used`, `five_resets_at`, `seen_at`, `source` (`"status_line"` or
-  `"stream"`), `problem`, and its limit, `limited_until`, `limit_window`, `can_spend` (a
+  the weekly window's `used`, `resets_at`, `seen_at` (ms) and `source` (`"status_line"` or
+  `"stream"`), the five-hour one's `five_used`, `five_resets_at`, `five_seen_at` and
+  `five_source` (all nil once its reset has passed, `Reading.current/2`), `problem`, and its limit, `limited_until`, `limit_window`, `can_spend` (a
   boolean) and `evidence` (a map, or nil). An account with no fact has no entry.
   """
   @spec readings(GenServer.server(), keyword) ::
@@ -239,9 +249,11 @@ defmodule CodingAgentFramework.Usage do
   end
 
   def handle_call(:readings, _from, state) do
+    now = state.clock.()
+
     reply =
       with {:ok, %{read_at: at, rows: rows}} <- Table.rows(state.db),
-           do: {:ok, %{read_at: at, readings: Map.new(rows, &{&1.account, shown(&1)})}}
+           do: {:ok, %{read_at: at, readings: Map.new(rows, &{&1.account, shown(&1, now)})}}
 
     {:reply, reply, state}
   end
@@ -305,8 +317,9 @@ defmodule CodingAgentFramework.Usage do
   end
 
   # The file's change time first, then its bytes, so the age shown is never younger than them.
-  # Both calls bypass the VM's file server. The windows a newer stream reading gave are kept, and
-  # so is the limit; an account whose file is gone keeps a row while it has either.
+  # Both calls bypass the VM's file server. A window a newer stream reading gave is kept, so is
+  # one the file lacks, and so is the limit; an account whose file is gone keeps a row while it
+  # has a window from the stream or a limit.
   defp row(path, cached) do
     with {:ok, info} <- :prim_file.read_file_info(path, [{:time, :posix}]),
          {:ok, bytes} <- :prim_file.read_file(path) do
@@ -314,13 +327,7 @@ defmodule CodingAgentFramework.Usage do
 
       case Reading.parse(bytes) do
         {:ok, reading} ->
-          if newer_stream?(cached, mtime),
-            do: %{cached | problem: nil},
-            else:
-              Map.merge(
-                base(cached),
-                Map.merge(reading, %{seen_at: mtime, source: "status_line", problem: nil})
-              )
+          %{take_newer(base(cached), reading, mtime, "status_line") | problem: nil}
 
         {:malformed, reason} ->
           %{base(cached) | problem: Store.text(reason)}
@@ -331,10 +338,27 @@ defmodule CodingAgentFramework.Usage do
     end
   end
 
-  defp newer_stream?(%{source: "stream", seen_at: at}, mtime) when is_integer(at), do: at > mtime
-  defp newer_stream?(_cached, _mtime), do: false
+  # Each window `reading` has (its share not nil) replaces the row's unless the row's is newer;
+  # each window it lacks stays as the row has it. A row written before each window kept its own
+  # time takes `seen_at` as its five-hour window's.
+  defp take_newer(row, reading, at, source) do
+    Enum.reduce(@window_keys, row, fn {used, resets, seen, from}, row ->
+      held = row[seen] || (row[used] && row[:seen_at])
+
+      if is_number(reading[used]) and not (is_integer(held) and held > at),
+        do:
+          Map.merge(row, %{
+            used => reading[used],
+            resets => reading[resets],
+            seen => at,
+            from => source
+          }),
+        else: row
+    end)
+  end
 
   defp kept(%{source: "stream"} = cached), do: %{cached | problem: nil}
+  defp kept(%{five_source: "stream"} = cached), do: %{cached | problem: nil}
   defp kept(%{limited_until: at} = cached) when is_integer(at), do: %{cached | problem: nil}
   defp kept(_cached), do: :none
 
@@ -359,9 +383,7 @@ defmodule CodingAgentFramework.Usage do
 
   defp take_windows(row, unified, at) do
     case Reading.windows(unified) do
-      {:ok, w} when w == %{} -> {:ok, row}
-      {:ok, _w} when is_integer(row.seen_at) and row.seen_at >= at -> {:ok, row}
-      {:ok, w} -> {:ok, Map.merge(row, Map.merge(w, %{seen_at: at, source: "stream"}))}
+      {:ok, w} -> {:ok, take_newer(row, w, at, "stream")}
       {:malformed, reason} -> {:refused, {:malformed, reason}}
     end
   end
@@ -454,7 +476,7 @@ defmodule CodingAgentFramework.Usage do
 
   defp account_of(_accounts, _path), do: {:refused, :no_account}
 
-  defp shown(row) do
+  defp shown(row, now) do
     evidence =
       case row.evidence && JSON.decode(row.evidence) do
         {:ok, map} -> map
@@ -462,7 +484,8 @@ defmodule CodingAgentFramework.Usage do
       end
 
     row
-    |> Map.take(@windows ++ @limit ++ ~w(seen_at source problem)a)
+    |> Map.take(@windows ++ @limit ++ [:problem])
     |> Map.merge(%{can_spend: row.can_spend in [1, true], evidence: evidence})
+    |> Reading.current(now)
   end
 end

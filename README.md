@@ -609,6 +609,9 @@ Built, each from a checked model in `model/tla/`:
   its host, the row reads `canceled` once it is read dead, and its slot is freed then; a rerun
   into the same copy while a job there is not yet read ended is refused `copy_busy`, never run
   beside it.
+- each usage window comes from the newest source that has it (F-309): a status line without the
+  five-hour window keeps the one a stream gave, an older reading never replaces a newer one's
+  window, and a five-hour window past its reset reads as unread.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

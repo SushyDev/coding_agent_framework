@@ -109,6 +109,30 @@ defmodule CodingAgentFramework.Usage.Reading do
 
   def status(_, _), do: :unknown
 
+  @doc """
+  `reading` as it stands at `now` (Unix seconds): a five-hour window whose reset has passed is
+  unread, its share, reset, time and source nil, as the status line itself drops it then. Its
+  room is whole all the same (`CodingAgentFramework.Usage.Room`). Anything else is kept as it is.
+  Pure and total.
+
+      iex> alias CodingAgentFramework.Usage.Reading
+      iex> reading = %{used: 41.0, resets_at: 9000, five_used: 80.0, five_resets_at: 2000}
+      iex> Reading.current(reading, 1500).five_used
+      80.0
+      iex> Reading.current(reading, 2000)
+      %{used: 41.0, resets_at: 9000, five_used: nil, five_resets_at: nil}
+  """
+  @spec current(term, integer) :: term
+  def current(%{five_resets_at: resets_at} = reading, now)
+      when is_integer(resets_at) and is_integer(now) and resets_at <= now do
+    for key <- ~w(five_used five_resets_at five_seen_at five_source)a,
+        Map.has_key?(reading, key),
+        into: reading,
+        do: {key, nil}
+  end
+
+  def current(reading, _now), do: reading
+
   # The five-hour window is absent once its reset passed; one that is there must be whole.
   defp five_hour(nil), do: {:ok, %{five_used: nil, five_resets_at: nil}}
 
