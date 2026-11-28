@@ -629,6 +629,11 @@ Built, each from a checked model in `model/tla/`:
   the weekly window's.
 - the inbox reads once for every cue queued before it (F-316): a burst of owners' cues costs
   `Prompts` one read of its tables, not one per cue, as `Interventions`' checks do (F-261).
+- a heavy run with no agent is placed by the worktree it is really in (F-307): from a git
+  worktree nested in a checkout or in a worktree under the home (a folder below the copy's
+  root that holds `.git`) it is refused `no_worktree`, and a root reached through a symlink
+  also matches the physical folder, while a symlink in the folder that leads outside its root
+  is refused.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

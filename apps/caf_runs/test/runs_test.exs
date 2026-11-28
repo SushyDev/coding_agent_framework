@@ -402,6 +402,86 @@ defmodule CodingAgentFramework.RunsTest do
     end
   end
 
+  describe "the folder a run no agent asks for is placed by (F-307)" do
+    # A checkout and a worktrees directory on the real filesystem, each a git work tree root.
+    setup do
+      dir = test_dir()
+      checkout = Path.join(dir, "checkout")
+      worktrees = Path.join(dir, "worktrees")
+      tree = Path.join([worktrees, "app", "fix-2"])
+      for d <- [checkout, tree], do: File.mkdir_p!(Path.join(d, ".git"))
+      known = Runs.known(%{checkout => "app"}, worktrees, ["app"])
+      {:ok, dir: dir, checkout: checkout, tree: tree, known: known}
+    end
+
+    test "a plain subfolder of the checkout is still +checkout", c do
+      lib = Path.join(c.checkout, "lib/deep")
+      File.mkdir_p!(lib)
+
+      assert {:ok, %{project: "app", name: "+checkout", worktree: c.checkout}} ==
+               Runs.folder(c.known, lib)
+
+      assert {:ok, %{name: "fix-2", worktree: tree}} =
+               Runs.folder(c.known, Path.join(c.tree, "."))
+
+      assert tree == c.tree
+    end
+
+    test "a worktree nested in the checkout or in a worktree is refused no_worktree", c do
+      nested = Path.join(c.checkout, ".claude/worktrees/agent-1")
+      inner = Path.join(c.tree, "vendor/lib")
+      File.mkdir_p!(Path.join(nested, "lib"))
+      File.mkdir_p!(Path.join(inner, ".git"))
+      File.write!(Path.join(nested, ".git"), "gitdir: #{c.checkout}/.git/worktrees/agent-1\n")
+
+      for cwd <- [nested, Path.join(nested, "lib"), inner] do
+        assert {:refused, :no_worktree} == Runs.folder(c.known, cwd)
+      end
+
+      # The folders above the nested ones are still the copies they are in.
+      assert {:ok, %{name: "+checkout"}} = Runs.folder(c.known, Path.join(c.checkout, ".claude"))
+      assert {:ok, %{name: "fix-2"}} = Runs.folder(c.known, Path.join(c.tree, "vendor"))
+    end
+
+    test "a root reached through a symlink accepts the physical cwd", c do
+      link = Path.join(c.dir, "link")
+      File.ln_s!(c.dir, link)
+      checkouts = %{Path.join(link, "checkout") => "app"}
+      known = Runs.known(checkouts, Path.join(link, "worktrees"), ["app"])
+      File.mkdir_p!(Path.join(c.checkout, "lib"))
+
+      # The physical cwd is placed in the root's resolved form, the one it is under.
+      assert {:ok, %{project: "app", name: "+checkout", worktree: c.checkout}} ==
+               Runs.folder(known, Path.join(c.checkout, "lib"))
+
+      # As written it matches too, in the form written.
+      written = Path.join([link, "worktrees", "app", "fix-2"])
+      assert {:ok, %{worktree: ^written}} = Runs.folder(known, written)
+      assert {:ok, %{worktree: tree}} = Runs.folder(known, c.tree)
+      assert tree == c.tree
+    end
+
+    test "a symlink inside the cwd that points outside its root is refused", c do
+      outside = Path.join(c.dir, "outside")
+      File.mkdir_p!(Path.join(outside, "deep"))
+      File.ln_s!(outside, Path.join(c.checkout, "out"))
+      File.ln_s!(outside, Path.join(c.tree, "out"))
+      File.ln_s!(Path.join(c.checkout, "lib"), Path.join(c.checkout, "in"))
+      File.mkdir_p!(Path.join(c.checkout, "lib"))
+
+      for cwd <-
+            [Path.join(c.checkout, "out"), Path.join(c.checkout, "out/deep")] ++
+              [Path.join(c.tree, "out")] do
+        assert {:refused, :no_worktree} == Runs.folder(c.known, cwd)
+      end
+
+      # One that stays inside is followed, and a folder outside that leads in is not matched.
+      assert {:ok, %{name: "+checkout"}} = Runs.folder(c.known, Path.join(c.checkout, "in"))
+      File.ln_s!(c.checkout, Path.join(outside, "back"))
+      assert {:refused, :no_worktree} == Runs.folder(c.known, Path.join(outside, "back"))
+    end
+  end
+
   # A stand-in intake that accepts each connection, tells the test when, and never answers or
   # closes it: the sockets stay open with this process.
   defp stall(listener, test, held) do

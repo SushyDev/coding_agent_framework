@@ -409,7 +409,12 @@ framework's hooks deciding:
     (`Runs.folder/2`): at or under a configured project's checkout, the copy `+checkout` of that
     project, a name no agent can have; at or under `<home>/worktrees/<project>/<name>`, that
     worktree's copy, the one an agent working there has. Any other folder is refused
-    `no_worktree`. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
+    `no_worktree`, and so is one under a copy's root where a folder below the root, the
+    directory included, is itself a git work tree root (a `.git` file or directory): a worktree
+    the framework did not make and has no copy for (F-307). The directory is matched as written,
+    `..` taken out, against each root as written and as resolved once by the tree
+    (`Runs.known/3`), and is refused if, resolved, it is not under the copy's root resolved, so
+    a symlink in it cannot lead outside. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
     but only a process that reads the secret asks, and the plug syncs the known folder, never
     the one named, so a caller cannot make it copy any other. The command runs
     as `sh -c` at the wrapper's directory relative to the worktree, with the host's

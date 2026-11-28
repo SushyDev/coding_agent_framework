@@ -419,7 +419,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       {:ok, runs} = Runs.new(Path.join(c.dir, "runs"), programs(), heavy)
       root = Path.join(c.dir, "worktrees")
-      known = %{checkouts: %{c.repo => "app"}, worktrees: root, projects: ["app"]}
+      known = Runs.known(%{c.repo => "app"}, root, ["app"])
 
       opts = [
         scheduler: fn -> c.scheduler end,
@@ -492,6 +492,19 @@ defmodule CodingAgentFramework.RemoteHostTest do
         assert err =~ "caf-run: not run: the lease was refused (no_worktree)"
       end
 
+      assert Jobs.rows(c.jobs) == []
+      assert Scheduler.leases(c.scheduler) == []
+    end
+
+    test "from a worktree nested in the checkout it is refused no_worktree, with no job", c do
+      # A worktree as Claude Code makes its own: a `.git` file, inside the checkout's tree.
+      nested = Path.join(c.repo, ".claude/worktrees/agent-1")
+      File.mkdir_p!(nested)
+      File.write!(Path.join(nested, ".git"), "gitdir: #{c.repo}/.git/worktrees/agent-1\n")
+      File.write!(Path.join(nested, "a.txt"), "nested\n")
+
+      assert {75, "", err} = own(c, "o9", "make; #{program!(:cat)} a.txt", nested)
+      assert err =~ "caf-run: not run: the lease was refused (no_worktree)"
       assert Jobs.rows(c.jobs) == []
       assert Scheduler.leases(c.scheduler) == []
     end
