@@ -1382,7 +1382,11 @@ any reply does (new-4).
   class), `allowance`, `caller_gone` (its caller died, or its `wait` passed). A queued request
   is never granted once its caller is gone: the grant reads the deadline the request carries
   against the clock and whether the caller's process lives, before its timer or its monitor is
-  read (`Schedule.tla`'s `NoGrantToGone`, F-276). A refusal is final for its request
+  read (`Schedule.tla`'s `NoGrantToGone`, F-276). The call itself carries the time its caller
+  stops waiting (its send time plus its timeout, on the VM's monotonic clock both read), so a
+  call that waited in the mailbox past it, or whose caller died, answers `{:refused,
+  :caller_gone}` when read, writes no row and is not queued: nobody reads that answer
+  (`LateHoldsNothing`, F-306). A refusal is final for its request
   id, holds nothing, is a row the `Tracker` shows, and is never a failed run. Requests are
   idempotent by request id: the lease is looked up before any refusal is decided, so a second
   request answers the lease already granted.

@@ -601,6 +601,10 @@ Built, each from a checked model in `model/tla/`:
   share of the last span and its threshold, from the sample the `Scheduler` already took, with
   another host's entry `unread: :not_sampled`; and each resource's queue length beside what is
   held and its capacity.
+- a lease request read after its caller gave up is refused, not granted (F-306,
+  `Schedule.tla`'s `LateHoldsNothing`): the call carries the time its caller stops waiting,
+  and one that waited in the `Scheduler`'s mailbox past it answers `{:refused, :caller_gone}`,
+  writes no row and holds no seat.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

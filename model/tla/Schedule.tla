@@ -57,6 +57,14 @@
 (* place. Only shape "Barred" lets a caller go, so the other shapes keep   *)
 (* their state spaces; there `NoGrantToGone` holds as no caller goes.      *)
 (*                                                                         *)
+(* The mailbox (F-306, shape "Barred"). A call waits in the scheduler's   *)
+(* mailbox between its send and its receipt, and its caller may go        *)
+(* between them: its call's bound passes while the scheduler is busy. The  *)
+(* call carries the time its caller stops waiting, so the receipt reads    *)
+(* the caller as the grant does, and a call read once its caller went is   *)
+(* refused `caller_gone`, holds nothing and writes no row                  *)
+(* (`LateHoldsNothing`). The other shapes decide a call at its send.       *)
+(*                                                                         *)
 (* A lease names the row of the work it admits, which the requester's      *)
 (* owner writes `starting` before it asks. The owner starts the work only  *)
 (* once its requester was told `granted` (the row is then `live`), or      *)
@@ -110,8 +118,8 @@
 (* resource here is one host's, and HostSlots.tla checks each host's      *)
 (* slots apart (F-292).                                                    *)
 (*                                                                         *)
-(* Fairness: the scheduler's steps (Insert, Tell, Expire, Tick, Release,   *)
-(* Reclaim) and a waiting requester's asking again after a restart. First  *)
+(* Fairness: the scheduler's steps (Receive, Insert, Tell, Expire, Tick,   *)
+(* Release, Reclaim) and a waiting requester's asking again after a restart. First  *)
 (* requests, the owner's settling of its row, a caller's going, pressure   *)
 (* and budgets get none. A restart is never fair, and MaxCrashes bounds    *)
 (* it.                                                                     *)
@@ -135,7 +143,9 @@
 (* Dialog.tla for a start on a dialog, in Boxes.tla for its statuses, and  *)
 (* in Delegate.tla for every status Delegates.Work answers ended           *)
 (* (WorkEndedIsFree, F-163's new-1, F-164). F-276 adds a barred request's  *)
-(* place (KeepsPlace) and no grant to a caller gone (NoGrantToGone).       *)
+(* place (KeepsPlace) and no grant to a caller gone (NoGrantToGone), and   *)
+(* F-306 nothing held by a call read after its caller went                 *)
+(* (LateHoldsNothing).                                                     *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -168,6 +178,7 @@ Breaks == {
     "NoFence",            \* a wrapper runs without taking the fence; an owner settles without it
     "EndByPost",          \* the native wrapper's end is read from its post, not its process
     "GrantAfterCaller",   \* a grant does not look at whether the caller is gone
+    "NoCallerDeadline",   \* a call carries no deadline: one read after its caller went is taken as waiting
     "BarredSkipsQueue"    \* pressure that bars a request refuses it at once, and its requester asks again
 }
 
@@ -222,6 +233,9 @@ Hosted == Shape = "Fence"
 Native == Shape = "Native"
 \* Whether a caller may go while it waits (shape "Barred").
 CallersGo == Shape = "Barred"
+\* Whether a call waits in the scheduler's mailbox before it is read (F-306):
+\* only where its caller may go meanwhile.
+Split == CallersGo
 Accounts == {Table[r].account : r \in Reqs}
 NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \in ms : k <= m
 
@@ -244,10 +258,12 @@ VARIABLES
     budgetOk,   \* environment: account -> its budget has room
     crashes,    \* the restarts so far
     caller,     \* the requester's: r -> "waits", or "gone" (its deadline passed, or it died)
-    before      \* ghost: r -> the requests whose requesters waited when r first asked
+    before,     \* ghost: r -> the requests whose requesters waited when r was first taken
+    inbox,      \* in memory: r -> its call in the scheduler's mailbox: "none" or "sent"
+    late        \* ghost: r -> its call was read after its caller had gone
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
-          crashes, caller, before>>
+          crashes, caller, before, inbox, late>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -344,6 +360,8 @@ Init ==
     /\ crashes = 0
     /\ caller = [r \in Reqs |-> "waits"]
     /\ before = [r \in Reqs |-> {}]
+    /\ inbox = [r \in Reqs |-> "none"]
+    /\ late = [r \in Reqs |-> FALSE]
 
 \* r's requester still waits for a lease: it asked, holds none, was not
 \* refused, and has not gone.
@@ -351,14 +369,14 @@ Waits(r) ==
     /\ ans[r] \in {"asking", "queued"} /\ pending[r] # "refused"
     /\ caller[r] = "waits" /\ ~HasLease(r)
 
-\* The scheduler takes r's request and decides its first answer at once: the
-\* lease r already has; refused for a spent budget or a full queue; or
-\* queued, with its deadline started, barred by pressure or not. Under
-\* NotIdempotent the lease is not looked for; under RefuseBeforeLookup it is
-\* looked for last. Under BarredSkipsQueue a request pressure bars is
-\* refused for it and holds no place: its requester asks again later, as an
-\* app's poll does (modeled as no answer owed, so it may Reask).
-Receive(r) ==
+\* The scheduler decides r's first answer at once: the lease r already has;
+\* refused for a spent budget or a full queue; or queued, with its deadline
+\* started, barred by pressure or not. Under NotIdempotent the lease is not
+\* looked for; under RefuseBeforeLookup it is looked for last. Under
+\* BarredSkipsQueue a request pressure bars is refused for it and holds no
+\* place: its requester asks again later, as an app's poll does (modeled as
+\* no answer owed, so it may Reask).
+Decide(r) ==
     LET c == Table[r].class
         refused == ~budgetOk[Table[r].account] \/ Len(queue[c]) >= QueueBound
         barred == Break = "BarredSkipsQueue" /\ (SevereBars(r) \/ HighBars(r))
@@ -372,13 +390,20 @@ Receive(r) ==
              /\ wait' = [wait EXCEPT ![r] = MaxWait]
              /\ pending' = [pending EXCEPT ![r] = "queued"]
 
+\* The requester's call is sent. Where callers go (shape "Barred") it waits
+\* in the scheduler's mailbox until Receive, and its caller may go first
+\* (F-306); elsewhere the scheduler decides it in the same step, so those
+\* shapes keep their state spaces.
+Send(r) ==
+    IF Split
+    THEN inbox' = [inbox EXCEPT ![r] = "sent"] /\ UNCHANGED <<queue, wait, pending, late, before>>
+    ELSE Decide(r) /\ UNCHANGED <<inbox, late, before>>
+
 \* A requester asks for the first time, its owner's row written `starting`.
-\* The ghost `before` keeps who waited then, for KeepsPlace (shape "Barred").
 Ask(r) ==
     /\ ans[r] = "idle" /\ work[r] = "starting" /\ run[r] = "none"
     /\ ans' = [ans EXCEPT ![r] = "asking"]
-    /\ Receive(r)
-    /\ before' = IF CallersGo THEN [before EXCEPT ![r] = {q \in Reqs : Waits(q)}] ELSE before
+    /\ Send(r)
     /\ UNCHANGED <<leases, rot, monitored, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* A requester still waiting after a restart asks again under the same id.
@@ -387,20 +412,41 @@ Ask(r) ==
 Reask(r) ==
     /\ Break # "NoReask"
     /\ ans[r] \in {"asking", "queued"} /\ work[r] = "starting" /\ run[r] = "none"
-    /\ ~InQueue(r) /\ pending[r] = "none" /\ caller[r] = "waits"
-    /\ Receive(r)
-    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ ~InQueue(r) /\ pending[r] = "none" /\ caller[r] = "waits" /\ inbox[r] = "none"
+    /\ Send(r)
+    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
+
+\* The scheduler reads a call from its mailbox (shape "Barred", F-306). The
+\* call carries the time its caller stops waiting, on the clock the scheduler
+\* reads, and the caller's process. A call read once its caller has gone is
+\* refused `caller_gone`: it writes no row, is not queued and owes no
+\* answer, since none would be read. A call read in time is decided as
+\* above. The ghost `late` keeps that a call was read after its caller
+\* went, and `before` who the scheduler held as waiting then, for
+\* KeepsPlace. Under NoCallerDeadline the call carries no deadline: it is
+\* decided as if its caller waits, and the scheduler takes it as waiting
+\* until its grant, as the receipt did before F-306.
+Receive(r) ==
+    LET gone == caller[r] = "gone"
+    IN
+    /\ inbox[r] = "sent"
+    /\ inbox' = [inbox EXCEPT ![r] = "none"]
+    /\ late' = [late EXCEPT ![r] = @ \/ gone]
+    /\ before' = [before EXCEPT ![r] = {q \in Reqs \ {r} : Waits(q) /\ inbox[q] = "none"}]
+    /\ IF gone /\ Break # "NoCallerDeadline" THEN UNCHANGED <<queue, wait, pending>> ELSE Decide(r)
+    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* The grant: one transaction that checks capacity and inserts the row,
 \* with all of a landing's resources. Its id is the next, and its holder is
 \* monitored from now. It reads whether r's caller is gone (its deadline,
 \* carried in the request, against the clock; its process alive), and
-\* grants none to a caller gone. Under GrantAfterCaller it does not read it.
+\* grants none to a caller gone. Under GrantAfterCaller it does not read it;
+\* under NoCallerDeadline it takes a call read after its caller went as waiting.
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
     IN  /\ InQueue(r)
-        /\ caller[r] = "waits" \/ Break = "GrantAfterCaller"
+        /\ caller[r] = "waits" \/ Break = "GrantAfterCaller" \/ (Break = "NoCallerDeadline" /\ late[r])
         /\ CanInsert(r)
         /\ ~HigherWaits(r) \/ Break = "NoClassOrder"
         /\ NextInClass(r)
@@ -410,14 +456,14 @@ Insert(r) ==
         /\ pending' = [pending EXCEPT ![r] = "granted"]
         /\ monitored' = monitored \cup {id}
         /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
-        /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+        /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The answer owed reaches the requester: one message.
 Tell(r) ==
     /\ pending[r] # "none"
     /\ ans' = [ans EXCEPT ![r] = pending[r]]
     /\ pending' = [pending EXCEPT ![r] = "none"]
-    /\ UNCHANGED <<leases, queue, rot, wait, monitored, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, monitored, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* Time passes for every queued request. It cannot pass a deadline: a timer
 \* at 1 is answered first (Expire). Under NoDeadline it can.
@@ -425,7 +471,7 @@ Tick ==
     /\ Queued # {}
     /\ \A q \in Queued : wait[q] > (IF Break = "NoDeadline" THEN 0 ELSE 1)
     /\ wait' = [q \in Reqs |-> IF q \in Queued THEN wait[q] - 1 ELSE wait[q]]
-    /\ UNCHANGED <<leases, queue, rot, pending, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, pending, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* A queued request is refused at its deadline, once its budget is spent, or
 \* once its caller is gone (`caller_gone`, by its timer or its monitor), and
@@ -434,11 +480,11 @@ Expire(r) ==
     /\ InQueue(r)
     /\ \/ wait[r] = 1 /\ Break # "NoDeadline"
        \/ ~budgetOk[Table[r].account]
-       \/ caller[r] = "gone"
+       \/ caller[r] = "gone" /\ ~(Break = "NoCallerDeadline" /\ late[r])
     /\ queue' = [queue EXCEPT ![Table[r].class] = Remove(@, r)]
     /\ wait' = [wait EXCEPT ![r] = 0]
     /\ pending' = [pending EXCEPT ![r] = "refused"]
-    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The compare-and-set on the lease id: it writes only an unreleased row.
 \* Under NoCompareAndSet it writes any.
@@ -451,7 +497,7 @@ Release(i) ==
     /\ work[leases[i].req] = "ended"
     /\ ReleaseRow(i)
     /\ monitored' = monitored \ {i}
-    /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* After a restart, the reclaimer asks the owner about a row no monitor
 \* watches: released if its work ended, else monitored again; a row still
@@ -465,10 +511,10 @@ Reclaim(i) ==
     /\ IF w = "ended" \/ Break = "ReclaimByTime" \/ (w = "starting" /\ Break = "StartingIsEnded")
        THEN ReleaseRow(i) /\ UNCHANGED monitored
        ELSE monitored' = monitored \cup {i} /\ UNCHANGED leases
-    /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
-\* A restart: the queue, the timers, the answers owed and the monitors go;
-\* the leases, the requesters and the owners' rows stay.
+\* A restart: the queue, the timers, the answers owed, the monitors and the
+\* mailbox go; the leases, the requesters and the owners' rows stay.
 Crash ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
@@ -477,7 +523,8 @@ Crash ==
     /\ wait' = [r \in Reqs |-> 0]
     /\ pending' = [r \in Reqs |-> "none"]
     /\ monitored' = {}
-    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before>>
+    /\ inbox' = [r \in Reqs |-> "none"]
+    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late>>
 
 -----------------------------------------------------------------------------
 (* The environment *)
@@ -493,7 +540,7 @@ WorkStarts(r) ==
               run' = [run EXCEPT ![r] = "sent"] /\ fence' = [fence EXCEPT ![r] = "set"]
          [] Native -> run' = [run EXCEPT ![r] = "running"] /\ UNCHANGED fence
          [] OTHER -> UNCHANGED <<run, fence>>
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The owner settles its row ended: live work's process ended, or a start that
 \* never ran (refused, failed, or cut), at any step after it asked. On a host,
@@ -512,7 +559,7 @@ WorkEnds(r) ==
                /\ fence' = [fence EXCEPT ![r] = "revoked"] /\ UNCHANGED run
             \/ Break = "NoFence" /\ run[r] = "sent" /\ UNCHANGED <<run, fence>>
        ELSE UNCHANGED <<run, fence>>
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* A sent start lands on the host, at any step, however late: its wrapper
 \* takes the fence and runs, or finds it taken and exits without running.
@@ -524,13 +571,13 @@ WrapperRuns(r) ==
        ELSE IF fence[r] = "set"
        THEN run' = [run EXCEPT ![r] = "running"] /\ fence' = [fence EXCEPT ![r] = "taken"]
        ELSE run' = [run EXCEPT ![r] = "fenced"] /\ UNCHANGED fence
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The job exits, and its end is on the host for the owner to read.
 WrapperExits(r) ==
     /\ run[r] = "running"
     /\ run' = [run EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* A native wrapper's process ends at any step once it asked: the command
 \* exits or crashes, the wrapper exits after a refusal, or a kill ends it
@@ -538,7 +585,7 @@ WrapperExits(r) ==
 WrapperEnds(r) ==
     /\ Native /\ ans[r] # "idle" /\ run[r] \in {"none", "running"}
     /\ \E how \in {"done", "killed"} : run' = [run EXCEPT ![r] = how]
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, fence, pressure, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* A caller waiting for its answer goes, at any step (shape "Barred"): the
 \* deadline its request carries passes, or its process dies.
@@ -546,19 +593,19 @@ CallerGone(r) ==
     /\ CallersGo /\ caller[r] = "waits" /\ ans[r] \in {"asking", "queued"}
     /\ caller' = [caller EXCEPT ![r] = "gone"]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
-                   budgetOk, crashes, before>>
+                   budgetOk, crashes, before, inbox, late>>
 
 Pressure(p) ==
     /\ p # pressure
     /\ pressure' = p
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, budgetOk, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, budgetOk, crashes, caller, before, inbox, late>>
 
 Budget(a) ==
     /\ budgetOk' = [budgetOk EXCEPT ![a] = ~@]
-    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, crashes, caller, before>>
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, crashes, caller, before, inbox, late>>
 
 Next ==
-    \/ \E r \in Reqs : Ask(r) \/ Reask(r) \/ Insert(r) \/ Tell(r) \/ Expire(r)
+    \/ \E r \in Reqs : Ask(r) \/ Reask(r) \/ Receive(r) \/ Insert(r) \/ Tell(r) \/ Expire(r)
           \/ WorkStarts(r) \/ WorkEnds(r) \/ WrapperRuns(r) \/ WrapperExits(r)
           \/ WrapperEnds(r) \/ CallerGone(r)
     \/ Tick
@@ -568,7 +615,7 @@ Next ==
     \/ \E a \in Accounts : Budget(a)
 
 Fairness ==
-    /\ \A r \in Reqs : /\ WF_vars(Reask(r)) /\ WF_vars(Insert(r))
+    /\ \A r \in Reqs : /\ WF_vars(Reask(r)) /\ WF_vars(Receive(r)) /\ WF_vars(Insert(r))
                        /\ WF_vars(Tell(r)) /\ WF_vars(Expire(r))
     /\ WF_vars(Tick)
     /\ WF_vars(\E i \in Ids : Release(i))
@@ -600,6 +647,8 @@ TypeOK ==
     /\ crashes \in 0..MaxCrashes
     /\ caller \in [Reqs -> {"waits", "gone"}]
     /\ before \in [Reqs -> SUBSET Reqs]
+    /\ inbox \in [Reqs -> {"none", "sent"}]
+    /\ late \in [Reqs -> BOOLEAN]
 
 \* For every resource, the units the unreleased rows hold never pass its capacity.
 CapacityHolds == \A x \in Resources : Held(x) <= Capacity[x]
@@ -648,6 +697,11 @@ NoStartWithoutBudget == [][NewLease => budgetOk[Table[NewReq].account]]_vars
 
 \* No new lease to a request whose caller is gone (F-276).
 NoGrantToGone == [][NewLease => caller[NewReq] = "waits"]_vars
+
+\* A call read after its caller had gone holds nothing (F-306): it is not
+\* queued and no lease is granted to it, then or later, nor an answer owed.
+LateHoldsNothing ==
+    \A r \in Reqs : late[r] => ~InQueue(r) /\ ~HasLease(r) /\ pending[r] = "none"
 
 \* A request pressure bars keeps its place (F-276): no grant goes to a
 \* request of the same class and module while one whose requester waited
