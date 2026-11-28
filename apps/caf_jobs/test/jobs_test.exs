@@ -535,8 +535,12 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{job: "jc2", end: {:refused, :interrupted}}} = late(c.jobs)
     File.write!(Path.join(c.dir, "fifo"), "0\n")
     assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
-    # Its request was refused once its caller died, and never granted (F-276).
-    assert %{outcome: "refused", reason: "caller_gone"} = lease_of(c, "jc2")
+    # Its request was refused once its caller died, and never granted (F-276): a row when it
+    # was queued first, none when the Scheduler read the call after the kill (F-306).
+    case lease_of(c, "jc2") do
+      nil -> :ok
+      row -> assert %{outcome: "refused", reason: "caller_gone"} = row
+    end
   end
 
   defp write_whole_in(root, file) do

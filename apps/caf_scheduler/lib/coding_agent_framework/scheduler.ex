@@ -29,7 +29,10 @@ defmodule CodingAgentFramework.Scheduler do
       row's `reason` is the atom's name, or the pressure refusal as JSON,
       `["pressure","severe",{"at":…}]`.
 
-  A refused request is a row too, so a view shows it. A queued request is never granted once
+  A refused request is a row too, so a view shows it, but for one: a call read after its
+  caller stopped waiting (its call's `timeout:` passed while the call waited in the mailbox,
+  or its process died) answers `{:refused, :caller_gone}`, writes no row and is not queued,
+  since nobody reads that answer (F-306, `Schedule.tla`'s `LateHoldsNothing`). A queued request is never granted once
   its caller is gone: the grant reads the deadline the request carries against the clock and
   whether the caller's process lives, before its timer or monitor is read (`Schedule.tla`'s
   `NoGrantToGone`). The queue is in memory, so after a restart a requester still waiting asks
@@ -121,8 +124,12 @@ defmodule CodingAgentFramework.Scheduler do
           | {:queued, %{id: String.t(), position: pos_integer, barred: nil | tuple}}
           | {:refused, term}
           | {:unknown, term}
-  def request(scheduler, request, opts \\ []),
-    do: call(scheduler, {:request, request, self()}, opts)
+  def request(scheduler, request, opts \\ []) do
+    # The time this caller stops waiting rides with the call, so a call read after it is
+    # refused rather than granted to nobody (F-306).
+    by = mono() + Keyword.get(opts, :timeout, @call)
+    call(scheduler, {:request, request, self(), by}, opts)
+  end
 
   @doc "Every row, granted and refused, oldest first: for a view or a test."
   @spec leases(GenServer.server(), keyword) :: [map] | {:refused, term} | {:unknown, term}
@@ -248,10 +255,15 @@ defmodule CodingAgentFramework.Scheduler do
   def handle_continue(:check, s), do: {:noreply, check(s)}
 
   @impl true
-  def handle_call({:request, req, pid}, _from, s) do
+  def handle_call({:request, req, pid, by}, _from, s) do
     case checked(req, s) do
-      {:ok, req} -> receive_request(s, Map.put(req, :asked_at, now(s)), pid)
-      refused -> {:reply, refused, s}
+      {:ok, req} ->
+        if caller_gone?(pid, by),
+          do: {:reply, gone(req), s},
+          else: receive_request(s, Map.put(req, :asked_at, now(s)), pid)
+
+      refused ->
+        {:reply, refused, s}
     end
   end
 
@@ -335,6 +347,23 @@ defmodule CodingAgentFramework.Scheduler do
       nil -> {:noreply, s}
       e -> {:noreply, serve(refuse_queued(s, e, :caller_gone, now(s)))}
     end
+  end
+
+  # `Schedule.tla`'s Receive (F-306): a call read once its caller stopped waiting, its bound
+  # passed while the call sat in the mailbox or its process died, was already answered
+  # `unknown` or by nothing. Granting it would hold a seat nobody uses until the next check,
+  # so it is refused here and writes no row: no one reads this reply, and a row would say a
+  # refusal that no caller was told. The bound is on this VM's monotonic clock, which the
+  # caller read too; a caller on another node has its own, so its bound is not read here.
+  defp caller_gone?(pid, by) when node(pid) == node(),
+    do: mono() >= by or not Process.alive?(pid)
+
+  defp caller_gone?(_pid, _by), do: false
+
+  defp gone(req) do
+    meta = %{class: req.class, module: req.module, account: req.account, reason: :caller_gone}
+    :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
+    {:refused, :caller_gone}
   end
 
   # Receive: the lease this id already has; else a refusal decided now; else queued, and the
@@ -443,8 +472,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   # `Schedule.tla`'s Insert reads the caller before it grants: the deadline the request
   # carries against the clock, and whether its process lives. The request being received has
-  # no requester yet: its caller is in this call, so neither has passed, though a slow step
-  # (a loaded host's SQLite) may have taken longer than its wait.
+  # no requester yet: its caller was read at the receipt (`caller_gone?/2`), though a slow
+  # step (a loaded host's SQLite) may have taken longer than its wait since.
   defp expire_gone(%{pid: nil}, s), do: s
 
   defp expire_gone(e, s) do

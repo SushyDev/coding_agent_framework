@@ -630,34 +630,65 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert :counters.get(asks, 1) - before == 2 * 3
   end
 
-  test "a request read after its caller timed out is granted, and released at the next check",
-       ctx do
-    # F-289's hazard (F-299): a call waits in the mailbox past its caller's bound. Its caller
-    # was answered unknown and settles its row ended; the grant is still written, so the lease
-    # holds its seat until the next check asks the owner, never longer.
+  # A scheduler with one lease granted and its check held by a stand-in owner, so calls wait in
+  # its mailbox until the test sends `:go` to the returned pid.
+  defp held(ctx) do
     {owner, _asks, block} = counting_owner(self())
-    holders = %{"work" => owner, "late" => &owner(ctx.work, &1)}
-    s = start(ctx.opts, holders: holders, resources: %{"seat" => 2})
+    s = start(ctx.opts, holders: %{"work" => owner}, resources: %{"seat" => 2})
     {:ok, %{id: a}} = Scheduler.request(s, req("a", :builder, %{"seat" => 1}))
     assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
 
     block.()
     Scheduler.cue(s, %{topic: "sessions:ws"})
     assert_receive {:held, scheduler}
-    late = req("late", :builder, %{"seat" => 1}, holder: {"late", "late"})
-    assert {:unknown, {:timeout, 50}} = Scheduler.request(s, late, timeout: 50)
-    Agent.update(ctx.work, &Map.put(&1, "late", :ended))
-    send(scheduler, :go)
-
-    assert_receive {:cue, %{topic: "scheduler:ws", ids: [id]}}
-    assert %{request_id: "late", outcome: "granted", released_at: nil} = row(s, id)
-
-    Scheduler.cue(s, %{topic: "delegates:ws"})
-    assert_receive {:cue, %{topic: "scheduler:ws", ids: [^id]}}
-    assert %{released_by: "monitor"} = row(s, id)
+    {s, scheduler}
   end
 
-  defp row(s, id), do: Enum.find(Scheduler.leases(s), &(&1.id == id))
+  test "a request read after its caller's bound is refused caller_gone, with no row (F-306)",
+       ctx do
+    # F-299's new-1: a call waits in the mailbox past its caller's bound. Its caller was
+    # answered unknown; the call carries that bound, so it is refused when read, not granted.
+    {s, scheduler} = held(ctx)
+    late = req("late", :builder, %{"seat" => 1})
+    assert {:unknown, {:timeout, 50}} = Scheduler.request(s, late, timeout: 50)
+    send(scheduler, :go)
+
+    # `leases/1` is read after the late call, so the late call has been read by then.
+    assert [%{request_id: "a", outcome: "granted"}] = Scheduler.leases(s)
+    refute_received {:lease, "late", _}
+    refute_received {:cue, %{topic: "scheduler:ws", ids: [_]}}
+
+    # The seat stayed free: the next request takes it at once.
+    assert {:ok, %{request_id: "next"}} =
+             Scheduler.request(s, req("next", :builder, %{"seat" => 1}))
+  end
+
+  test "a request read within its caller's bound is granted, or queued, as before (F-306)",
+       ctx do
+    {s, scheduler} = held(ctx)
+    test = self()
+
+    ask = fn id, class, seats ->
+      Task.async(fn ->
+        send(test, {:asking, id})
+        Scheduler.request(s, req(id, class, %{"seat" => seats}), timeout: 30_000)
+      end)
+    end
+
+    # The heavy run needs both seats, so it queues whichever call is read first.
+    granted = ask.("in-time", :builder, 1)
+    queued = ask.("queued", :heavy, 2)
+    assert_receive {:asking, "in-time"}
+    assert_receive {:asking, "queued"}
+    send(scheduler, :go)
+
+    assert {:ok, %{request_id: "in-time"}} = Task.await(granted, 30_000)
+    assert {:queued, %{id: "queued"}} = Task.await(queued, 30_000)
+    # The queued request's task has ended, so its caller is gone and it is refused later; only
+    # the two read in time hold leases.
+    granted = Enum.filter(Scheduler.leases(s), &(&1.outcome == "granted"))
+    assert ~w(a in-time) == Enum.map(granted, & &1.request_id)
+  end
 
   @doc false
   def handle_event(event, measurements, meta, test),
