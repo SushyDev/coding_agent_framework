@@ -168,6 +168,65 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   def removal({:branch, b}, _status, b, _held?), do: {:keep, "dirty"}
   def removal(_listed, _status, _branch, _held?), do: {:keep, "not on the branch"}
 
+  @doc """
+  The commit `git worktree list --porcelain -z` says `path` is at, or nil when it is not listed.
+
+      iex> out = "worktree /w/a\\0HEAD 9f3c\\0branch refs/heads/b\\0\\0"
+      iex> CodingAgentFramework.Sessions.Worktree.head(out, "/w/a")
+      "9f3c"
+  """
+  @spec head(String.t(), String.t()) :: String.t() | nil
+  def head(output, path) do
+    output
+    |> String.split("\0\0", trim: true)
+    |> Enum.find_value(fn tree ->
+      case String.split(tree, "\0", trim: true) do
+        ["worktree " <> ^path | fields] -> Enum.find_value(fields, &head_field/1)
+        _ -> nil
+      end
+    end)
+  end
+
+  defp head_field("HEAD " <> commit), do: commit
+  defp head_field(_), do: nil
+
+  @doc """
+  Whether `cwd` is the worktree the framework made for session `name` of project `project`
+  under `root`: the sweep reads no other path (F-311).
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.made?("/srv/caf/worktrees", "app", "app-fix", "/srv/caf/worktrees/app/app-fix")
+      true
+      iex> Worktree.made?("/srv/caf/worktrees", "app", "app-fix", "/src/app/.claude/worktrees/x")
+      false
+  """
+  @spec made?(String.t(), term, term, term) :: boolean
+  def made?(root, project, name, cwd) do
+    is_binary(project) and project =~ @component and name?(name) and is_binary(cwd) and
+      cwd == Path.join([root, project, name])
+  end
+
+  @doc """
+  `SweepRemoves`' check (F-311, `Start.tla`): an ended row's tree is removed only when it is
+  listed on the row's branch, so its head is the branch's and the branch keeps the work, it is
+  clean, and no job, service or copy uses it (`uses`, what does). Anything else is kept, and the
+  answer says why.
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.sweep({:branch, "b"}, "", "b", [])
+      :remove
+      iex> Worktree.sweep(:detached, "", "b", [])
+      {:keep, {:worktree, :detached}}
+      iex> Worktree.sweep({:branch, "b"}, "", "b", ["job j1"])
+      {:keep, {:used, ["job j1"]}}
+  """
+  @spec sweep(listed, String.t() | nil, String.t(), [String.t()]) :: :remove | {:keep, term}
+  def sweep({:branch, b}, "", b, []), do: :remove
+  def sweep({:branch, b}, "", b, uses), do: {:keep, {:used, uses}}
+  def sweep({:branch, b}, _status, b, _uses), do: {:keep, {:worktree, :dirty}}
+  def sweep({:branch, other}, _status, _b, _uses), do: {:keep, {:worktree, {:on, other}}}
+  def sweep(listed, _status, _b, _uses), do: {:keep, {:worktree, listed}}
+
   defp command?([program | args]), do: absolute?(program) and Enum.all?(args, &is_binary/1)
   defp command?(_), do: false
 

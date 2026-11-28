@@ -414,6 +414,10 @@ defmodule CodingAgentFramework.Sessions.Table do
     ])
   end
 
+  @doc "The host's rows whose `cwd` is `cwd`, whatever their status (F-311's sweep)."
+  @spec at(db, String.t(), String.t()) :: [row]
+  def at(db, host, cwd), do: select(db, "host = ?1 AND cwd = ?2", [host, cwd])
+
   @doc "The host's rows, oldest first."
   @spec rows(db, String.t()) :: [row]
   def rows(db, host), do: select(db, "host = ?1", [host])

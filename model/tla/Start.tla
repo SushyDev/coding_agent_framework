@@ -17,7 +17,8 @@
 (*             a start's worktree and setup (F-55), and the settling of a  *)
 (*             running row whose process is gone as stopped, with reason   *)
 (*             exited (F-61); the settles of running and stopping rows     *)
-(*             with no call under way run only at a cue (F-64);            *)
+(*             with no call under way run only at a cue (F-64); the sweep  *)
+(*             of an ended row's worktree (F-311), which Ends cues;        *)
 (*   Sessions.Worktree the checks of a worktree at a start's path: absent, *)
 (*             a worktree on the start's branch, clean or not, or taken;   *)
 (*   git       `worktree list` and `status` (the checks), `worktree add`,  *)
@@ -88,6 +89,23 @@
 (* existence; `dirty` is `git status --porcelain --untracked-files=all`    *)
 (* listing a file, so ignored build state does not count; a path is held   *)
 (* by a row that has not ended whose cwd it is.                            *)
+(*                                                                         *)
+(* The sweep (F-311, `Sweep`): a row its owner ended for good is `ended`   *)
+(* (Sessions.ended/3, which Delegates asks once no process of it may live *)
+(* and it will not be resumed; a free row that is merely stopped may be    *)
+(* resumed into its tree as it is). Sessions sweeps an ended row's tree at *)
+(* a cue: the tree's start (Ends' start) and the row's end (Ends' cue).    *)
+(* Its turn checks, in its own process, that no row at the path may use    *)
+(* it (each row there ended or none) and that no sweep of the path is      *)
+(* under way, and takes the path (`sweeping`, in memory), so no start or   *)
+(* resume writes a row at it until the sweep ends. The removal then reads  *)
+(* the tree: removed only when it is on its branch and clean, else kept.   *)
+(* The read and `git worktree remove` without --force are one step here:   *)
+(* git refuses a tree with changed or untracked files itself. The branch   *)
+(* stays. Jobs, services and copies (which also keep a tree) are left      *)
+(* abstract: their rows are one more read before the removal. A restart    *)
+(* loses the cue and the sweep under way; the tree's next start cues       *)
+(* every ended row again.                                                  *)
 (*                                                                         *)
 (* Left abstract: the viewer's own failures (Agent.tla), which accounts    *)
 (* the sessions are on, the text of the command line, the worktree's path  *)
@@ -178,6 +196,7 @@ CONSTANTS
     MaxHardKills, \* dtach masters killed hard, each leaving a stale socket
     MaxClears,    \* a person's clears of each name's ends; a KILL fails only while fewer
     SplitEnds,    \* Recoveries' claim and its end are two steps, so a restart may cut between
+    Sweep,        \* rows end for good, and their trees are swept (F-311)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -210,13 +229,19 @@ Breaks == {
     "OrphanKept",         \* Recoveries ends a late stop's process but not an orphan's
     \* F-128: a failed end waits for a person
     "EndAgain",           \* a state whose end failed is claimed and ended again, with no clear
-    "NoTryAfterClear"     \* Recoveries does not end a row again once a person cleared it
+    "NoTryAfterClear",    \* Recoveries does not end a row again once a person cleared it
+    \* F-311: the sweep of a tree no row can use
+    "SweepFinished",      \* the sweep takes a free row (stopped, resumable) as ended for good
+    "SweepDirty",         \* the sweep does not check that the tree is clean
+    "SweepOffBranch",     \* the sweep removes a path that is not a tree on its branch
+    "NoSweepHold",        \* a start writes its row at a path a sweep is under way at
+    "ResumeAbsent"        \* a resume at a removed tree goes on to the setup
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
-ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN
+ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -229,7 +254,7 @@ VARIABLES
     up,          \* the framework runs
     restarts,    \* restarts so far, the whole framework's and an agent process's
     row,         \* table: s -> "none", "starting", "running", "stopping", "stopped",
-                 \*          "refused", "unknown", "orphan"
+                 \*          "refused", "unknown", "orphan", "ended" (for good, F-311)
     rowProc,     \* table: s -> the pid and start time the row took from the session file
     starts,      \* table: s -> starts so far
     resume,      \* table: s -> the current start is a resume
@@ -268,16 +293,22 @@ VARIABLES
     done,        \* table (Acts): the claims acted on, let go, or settled interrupted
     acted,       \* ghost: the states an end ran on
     twice,       \* ghost: an end ran on a state an end ran on before
-    cutOff       \* ghost: the states whose claim a restart cut off before any end
+    cutOff,      \* ghost: the states whose claim a restart cut off before any end
+    \* F-311: the sweep
+    sweepCue,    \* in memory: the rows a cue asks Sessions to sweep
+    sweeping,    \* in memory: the rows whose path a sweep has taken and not ended
+    removedOff,  \* ghost: a sweep removed a path that was not a tree on its branch
+    sweptUsable  \* ghost: a sweep removed a tree a row that may run again was at
 
 trees == <<wt, dirty, ready, branch, setupRuns, outside>>
+sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable>>
 socks == <<sock, cued, hardKills>>
 treeGhosts == <<touched, offTree, removedDirty, reusedDirty>>
 records == <<busy, pidFile, cutTurns>>
 claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
 vars == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
-          late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
+          late, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars, sweepVars>>
 
 LiveProcs == ({proc[t] : t \in S} \ {NoProc}) \cup foreign
 FreePids == Pids \ {q.pid : q \in LiveProcs}
@@ -289,11 +320,18 @@ Confirms(s) == sock[s] /\ Named(s)
 \* Liveness by pid and start time (Registry.Liveness), or by pid alone.
 Alive(q) == q \in LiveProcs
 AliveByPid(q) == \E r \in LiveProcs : r.pid = q.pid
-Ended == {"none", "stopped", "refused"}
+Ended == {"none", "stopped", "refused", "ended"}
 \* Another session's row that has not ended holds the same path.
 HeldByOther(s) == \E t \in S \ {s} : PathOf(t) = PathOf(s) /\ row[t] \notin Ended
 \* A process or a setup runs in path p.
 Busy(p) == (\E t \in S : PathOf(t) = p /\ Live(t)) \/ setupRuns[p]
+\* F-311: a row ended for good, which no start resumes; under SweepFinished
+\* also a row that is merely free.
+ForGood(s) == row[s] = "ended" \/ (Break = "SweepFinished" /\ row[s] \in Ended)
+\* A row at path p may use its tree again: it has not ended for good.
+UsableAt(p) == \E t \in S : PathOf(t) = p /\ row[t] \notin {"none", "ended"}
+\* A sweep is under way at path p.
+SweptAt(p) == \E t \in sweeping : PathOf(t) = p
 
 \* Recoveries' claim of an end, in Acts (Claim.tla). The state of s's end is
 \* the row's record and the person's clears of s, as the code's key is the
@@ -346,6 +384,7 @@ Init ==
     /\ busy = [s \in S |-> FALSE] /\ pidFile = [s \in S |-> NoProc] /\ cutTurns = FALSE
     /\ clears = [s \in S |-> 0]
     /\ claims = {} /\ acting = {} /\ done = {} /\ acted = {} /\ twice = FALSE /\ cutOff = {}
+    /\ sweepCue = {} /\ sweeping = {} /\ removedOff = FALSE /\ sweptUsable = FALSE
 
 \* Writes row s's status; entering an ended status counts as its end.
 SetRow(s, st) ==
@@ -401,14 +440,18 @@ FrameworkDies ==
     /\ setupRuns' = IF Break = "SetupOutlives" THEN setupRuns ELSE [p \in Paths |-> FALSE]
     /\ cued' = [s \in S |-> FALSE]
     /\ RC!Restart
+    /\ sweepCue' = {} /\ sweeping' = {} /\ UNCHANGED <<removedOff, sweptUsable>>
     /\ UNCHANGED <<late, row, rowProc, starts, resume, past, proc, file, foreign, clock, onTime,
                    ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, clears>>
 
-\* Sessions settles every row when it starts: a cue for each.
+\* Sessions settles every row when it starts: a cue for each. Ends' start
+\* asks for a sweep of every row ended for good (F-311).
 FrameworkStarts ==
     /\ ~up /\ up' = TRUE
     /\ cued' = [s \in S |-> Cueable(s)]
+    /\ sweepCue' = IF Sweep THEN {s \in S : ForGood(s) /\ row[s] # "none"} ELSE {}
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable>>
     /\ UNCHANGED <<late, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
                    records, endVars>>
@@ -427,6 +470,9 @@ RestartAgent(s) ==
     /\ setupRuns' = IF call[s] = "setting" /\ Break # "SetupOutlives"
                       THEN [setupRuns EXCEPT ![PathOf(s)] = FALSE] ELSE setupRuns
     /\ cued' = [cued EXCEPT ![s] = row[s] \in {"running", "stopping", "orphan"}]
+    \* Its sweep's cue and a sweep under way go too, until the tree's next start.
+    /\ sweepCue' = sweepCue \ {s} /\ sweeping' = sweeping \ {s}
+    /\ UNCHANGED <<removedOff, sweptUsable>>
     /\ UNCHANGED <<late, up, row, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, endVars>>
@@ -533,6 +579,8 @@ LeftSetupEnds(p) ==
 RowWritten(s) ==
     /\ up /\ call[s] = "none" /\ row[s] \in Ended /\ starts[s] < MaxStarts
     /\ Worktrees => (~HeldByOther(s) \/ Break = "NoHeldCheck")
+    \* F-311: no row is written at a path a sweep has taken.
+    /\ Worktrees => (~SweptAt(PathOf(s)) \/ Break = "NoSweepHold")
     /\ row' = IF Break = "HoldFirst" THEN row ELSE [row EXCEPT ![s] = "starting"]
     /\ rowProc' = [rowProc EXCEPT ![s] = NoProc]
     /\ starts' = [starts EXCEPT ![s] = @ + 1]
@@ -551,9 +599,10 @@ RowWritten(s) ==
 Checked(s) ==
     /\ up /\ call[s] = "check"
     /\ LET p == PathOf(s)
-           reuse == /\ \/ wt[p] = "tree"
-                       \/ wt[p] = "other" /\ Break = "ReuseOther"
-                    /\ ~dirty[p] \/ resume[s] \/ Break = "ReuseDirty"
+           reuse == \/ /\ \/ wt[p] = "tree"
+                          \/ wt[p] = "other" /\ Break = "ReuseOther"
+                       /\ ~dirty[p] \/ resume[s] \/ Break = "ReuseDirty"
+                    \/ wt[p] = "none" /\ resume[s] /\ Break = "ResumeAbsent"
        IN \/ /\ wt[p] = "none" /\ ~resume[s]
              /\ call' = [call EXCEPT ![s] = "add"]
              /\ UNCHANGED <<row, ends, treeGhosts>>
@@ -838,11 +887,63 @@ CueIdle(s) ==
                    records, endVars>>
 
 -----------------------------------------------------------------------------
-Next ==
-    \/ FrameworkDies \/ FrameworkStarts \/ ForeignStarts
+(* F-311: a row ended for good, and the sweep of its tree *)
+
+\* Its owner ends a free row for good (Sessions.ended/3): no process of it
+\* will run again and it is not resumed. Ends' cue asks for its sweep.
+EndForGood(s) ==
+    /\ Sweep /\ up /\ call[s] = "none" /\ row[s] \in {"stopped", "refused"}
+    /\ row' = [row EXCEPT ![s] = "ended"]
+    /\ sweepCue' = sweepCue \cup {s}
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable>>
+    /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, call, past, proc, file, foreign,
+                   clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
+
+\* Sessions takes a sweep's cue in its own process: the path is taken when
+\* the row ended for good, no row at the path may use it and no sweep of it
+\* is under way, and the cue is dropped otherwise. The tree is read later.
+SweepBegins(s) ==
+    /\ up /\ s \in sweepCue
+    /\ sweepCue' = sweepCue \ {s}
+    /\ LET p == PathOf(s)
+           takes == /\ ForGood(s) /\ ~SweptAt(p)
+                    /\ ~UsableAt(p) \/ Break = "SweepFinished"
+       IN sweeping' = IF takes THEN sweeping \cup {s} ELSE sweeping
+    /\ UNCHANGED <<removedOff, sweptUsable>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
+                   endVars>>
+
+\* The sweep reads the tree and removes it when it is a tree on its branch
+\* and clean (git worktree remove, no --force); otherwise it is kept and
+\* the refusal is the act's outcome. The branch stays. Either way the path
+\* is given back.
+SweepRemoves(s) ==
+    /\ up /\ s \in sweeping
+    /\ sweeping' = sweeping \ {s}
+    /\ LET p == PathOf(s) IN
+       IF \/ wt[p] = "tree" /\ (~dirty[p] \/ Break = "SweepDirty")
+          \/ wt[p] = "other" /\ Break = "SweepOffBranch"
+         THEN /\ wt' = [wt EXCEPT ![p] = "none"]
+              /\ dirty' = [dirty EXCEPT ![p] = FALSE] /\ ready' = [ready EXCEPT ![p] = FALSE]
+              /\ removedDirty' = (removedDirty \/ dirty[p])
+              /\ removedOff' = (removedOff \/ wt[p] # "tree")
+              /\ touched' = (touched \/ Busy(p))
+              /\ sweptUsable' = (sweptUsable \/ UsableAt(p))
+              /\ UNCHANGED <<branch, setupRuns, outside, offTree, reusedDirty>>
+         ELSE UNCHANGED <<trees, treeGhosts, removedOff, sweptUsable>>
+    /\ UNCHANGED sweepCue
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, socks, records, endVars>>
+
+Sweeps == \E s \in S : EndForGood(s) \/ SweepBegins(s) \/ SweepRemoves(s)
+
+-----------------------------------------------------------------------------
+\* The steps before F-311 leave the sweep's state as it is; the restarts set it.
+Before311 ==
+    \/ ForeignStarts
     \/ \E p \in Paths : PathTaken(p) \/ TreeChanged(p) \/ LeftSetupEnds(p)
     \/ \E s \in S :
-         \/ RestartAgent(s)
          \/ ProcExits(s)\/ DtachExits(s) \/ DtachKilled(s) \/ FileWritten(s) \/ Tick(s)
          \/ TurnStarts(s) \/ TurnEnds(s)
          \/ RowWritten(s) \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
@@ -854,18 +955,28 @@ Next ==
     \/ \E c \in acting : Kill(c)
     \/ \E c \in claims : EndSettled(c)
 
+\* A step of before F-311, with the sweep's state as it is.
+K(A) == A /\ UNCHANGED sweepVars
+
+Next ==
+    \/ FrameworkDies \/ FrameworkStarts \/ \E s \in S : RestartAgent(s)
+    \/ K(Before311)
+    \/ Sweeps
+
 Fairness ==
     /\ WF_vars(FrameworkStarts)
     /\ \A s \in S :
-         /\ WF_vars(Tick(s)) /\ WF_vars(DtachExits(s))
-         /\ WF_vars(Checked(s)) /\ WF_vars(Added(s))
-         /\ WF_vars(SetupStarts(s)) /\ WF_vars(SetupEnds(s))
-         /\ WF_vars(Held(s)) /\ WF_vars(ViewerOpened(s))
-         /\ WF_vars(StartDecided(s)) /\ WF_vars(Adopt(s)) /\ WF_vars(ReRead(s))
-         /\ WF_vars(StopSettled(s)) /\ WF_vars(RunningSettled(s)) /\ WF_vars(CueIdle(s))
-         /\ WF_vars(EndClaimed(s))
-    /\ WF_vars(\E c \in acting : Kill(c))
-    /\ WF_vars(\E c \in claims : EndSettled(c))
+         /\ WF_vars(K(Tick(s))) /\ WF_vars(K(DtachExits(s)))
+         /\ WF_vars(K(Checked(s))) /\ WF_vars(K(Added(s)))
+         /\ WF_vars(K(SetupStarts(s))) /\ WF_vars(K(SetupEnds(s)))
+         /\ WF_vars(K(Held(s))) /\ WF_vars(K(ViewerOpened(s)))
+         /\ WF_vars(K(StartDecided(s))) /\ WF_vars(K(Adopt(s))) /\ WF_vars(K(ReRead(s)))
+         /\ WF_vars(K(StopSettled(s))) /\ WF_vars(K(RunningSettled(s))) /\ WF_vars(K(CueIdle(s)))
+         /\ WF_vars(K(EndClaimed(s)))
+    /\ WF_vars(K(\E c \in acting : Kill(c)))
+    /\ WF_vars(K(\E c \in claims : EndSettled(c)))
+    \* F-311: Sessions takes each cue, and a sweep it took ends.
+    /\ \A s \in S : WF_vars(SweepBegins(s)) /\ WF_vars(SweepRemoves(s))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -875,7 +986,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ up \in BOOLEAN
     /\ row \in [S -> {"none", "starting", "running", "stopping", "stopped", "refused",
-                      "unknown", "orphan"}]
+                      "unknown", "orphan", "ended"}]
+    /\ sweepCue \subseteq S /\ sweeping \subseteq S
     /\ call \in [S -> {"none", "check", "add", "setup", "setting", "hold", "viewer", "wait",
                        "stop"}]
     /\ late \in [S -> BOOLEAN] /\ resume \in [S -> BOOLEAN]
@@ -932,6 +1044,23 @@ BusyTreeUntouched == ~touched
 
 \* A removed worktree was clean.
 RemovedWasClean == ~removedDirty
+
+\* F-311: a sweep removes only a tree on its branch, whose head the branch
+\* holds, so the branch keeps its work.
+RemovedWasOnBranch == ~removedOff
+
+\* F-311: a sweep removes a tree only when no row at its path may use it:
+\* every row there ended for good, none merely stopped and resumable.
+SweepsOnlyUnusable == ~sweptUsable
+
+\* F-311: a clean tree of a row ended for good is removed, once restarts
+\* are over (a restart loses the cue until the tree's next start), unless
+\* a start of its name took it first or it changed.
+EndedTreeSwept ==
+    \A s \in S :
+      (row[s] = "ended" /\ s \in sweepCue /\ wt[PathOf(s)] = "tree" /\ ~dirty[PathOf(s)]
+         /\ restarts = MaxRestarts)
+        ~> (wt[PathOf(s)] # "tree" \/ row[s] # "ended" \/ dirty[PathOf(s)])
 
 \* A new start reuses only a clean worktree; a resume takes its own as it is.
 ReusedWasClean == ~reusedDirty

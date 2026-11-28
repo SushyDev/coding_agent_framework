@@ -1333,6 +1333,7 @@ defmodule CodingAgentFramework do
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
+             uses: &worktree_uses(c, &1),
              size: c.viewer
            }
          end},
@@ -1662,9 +1663,30 @@ defmodule CodingAgentFramework do
         {:ends,
          fn pid ->
            ended = &Sessions.Agents.ended_names(w.agents, &1)
-           {Ends, ended: ended, act: &owner_ended(pid.(:services), &1)}
+           sweep = &Sessions.sweep(pid.(:sessions), &1)
+           {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
          end}
       ]
+  end
+
+  # F-311: what keeps agent `name`'s worktree besides its agent, each part's own rows read
+  # read-only: its live jobs and services, and its copies whose turn is held. A read that
+  # fails keeps the tree.
+  defp worktree_uses(c, %{project: project, name: name, path: path}) do
+    reads = [
+      {"parts/jobs/jobs.db", "jobs", &Jobs.Table.live(&1, path), &"job #{&1.id}"},
+      {"parts/services/services.db", "services", &Services.Table.live(&1, path),
+       &"service #{&1.name}"},
+      {"parts/copies/copies.db", "copies", &Copies.Table.live(&1, project, name),
+       &"copy on #{&1.host}"}
+    ]
+
+    Enum.reduce_while(reads, {:ok, []}, fn {file, table, read, label}, {:ok, used} ->
+      case Store.read_only(Config.path(c, file), table, [], read) do
+        {:ok, rows} -> {:cont, {:ok, used ++ Enum.map(rows, label)}}
+        refused -> {:halt, refused}
+      end
+    end)
   end
 
   # The tables the `Tracker` reads: the lease parts' always, the agents' parts' when they run.

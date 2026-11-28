@@ -57,6 +57,24 @@ defmodule CodingAgentFramework.Services.Table do
   @spec all(db) :: [map]
   def all(db), do: select(db, "1 = 1", [])
 
+  @doc """
+  The services that run, or may, in a copy of `worktree`: every one not `ended` or `refused`.
+  While one is, the worktree is not swept (F-311).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "live.db")
+      iex> alias CodingAgentFramework.Services.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{name: "web", host: "h", project: "p", copy: "w", worktree: "/w", argv: [],
+      ...>   env: %{}, keep: false, restarts: 0, opens: 0, state: "running"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | name: "old", state: "ended"})
+      iex> Enum.map(Table.live(db, "/w"), & &1.name)
+      ["web"]
+  """
+  @spec live(db, String.t()) :: [map]
+  def live(db, worktree),
+    do: select(db, "worktree = ?1 AND state NOT IN ('ended', 'refused')", [worktree])
+
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row) do

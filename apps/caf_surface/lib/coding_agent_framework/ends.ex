@@ -2,20 +2,25 @@ defmodule CodingAgentFramework.Ends do
   @moduledoc """
   The owner's end of each agent that ended, in a process of its own: `act` (the app's call of
   `Services.owner_ended/3`) ends the services it owns, which waits on hosts, and a cue runs in
-  the part that sends it, so the cue only hands the ids on.
+  the part that sends it, so the cue only hands the ids on. Then `sweep` (the app's call of
+  `Sessions.sweep/3`) is handed the names, so each one's worktree is removed once no one needs
+  it (F-311): after its services ended, so a service it owned no longer keeps the tree.
 
   `ended` is a function of `:all` or a list of agent row ids (`Sessions`' cue) that answers the
   names of the agents among them that have ended (`Sessions.Agents.ended_names/2`). At its start it acts on every agent that has ended,
   since a cue sent while it was down is lost; `owner_ended/3` takes nothing from an owner with
-  no running service, so acting twice on one end does nothing more.
+  no running service, so acting twice on one end does nothing more, and a sweep of a tree
+  already removed finds it unlisted and writes nothing. That start is the tree's, so the sweep
+  at the tree's start is this one.
 
-      {:ok, ends} = Ends.start_link(ended: &ended/1, act: &Services.owner_ended(services, &1))
+      {:ok, ends} = Ends.start_link(ended: &ended/1, act: &Services.owner_ended(services, &1),
+        sweep: &Sessions.sweep(sessions, &1))
       Ends.cue(ends, %{topic: "sessions:ws", ids: [4]})
   """
 
   use GenServer
 
-  @doc "Starts it. Options: `ended:` and `act:`, as the module's doc says."
+  @doc "Starts it. Options: `ended:`, `act:` and `sweep:`, as the module's doc says."
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, Map.new(opts))
 
@@ -29,14 +34,16 @@ defmodule CodingAgentFramework.Ends do
   def reads, do: %{topics: ~w(sessions), cue: &cue/2}
 
   @impl true
-  def init(%{ended: _, act: _} = s), do: {:ok, s, {:continue, {:ended, :all}}}
+  def init(%{ended: _, act: _, sweep: _} = s), do: {:ok, s, {:continue, {:ended, :all}}}
 
   @impl true
   def handle_continue(ids, s), do: handle_cast(ids, s)
 
   @impl true
   def handle_cast({:ended, ids}, s) do
-    for name <- s.ended.(ids), do: s.act.(name)
+    names = s.ended.(ids)
+    for name <- names, do: s.act.(name)
+    if names != [], do: s.sweep.(names)
     {:noreply, s}
   end
 end
