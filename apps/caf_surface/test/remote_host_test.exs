@@ -293,16 +293,105 @@ defmodule CodingAgentFramework.RemoteHostTest do
       # The job may still run there: its slot is held until its end is read (NoRunUnleased).
       assert %{released_at: nil} = job_lease(c, "run-toolu_r3")
 
+      # Nobody reads it any more: once the host is back, it is ended there (F-308), and its
+      # gate is never written.
       File.rm!(Path.join(c.dir, "down"))
-      File.write!(gate, "go\n")
+      assert {:ok, _} = await(fn -> settled(c, "run-toolu_r3") end, 15_000)
+      assert {:ok, %{state: "canceled", cancel: "asked"}} = Jobs.row(c.jobs, "run-toolu_r3")
+    end
 
-      settled = fn ->
-        Jobs.cue(c.jobs, %{topic: "test"})
-        released(c, "run-toolu_r3")
+    # F-308: the wrapper as Claude Code runs it, in a process group of its own, so the test can
+    # end it whole (as Ctrl-C or Claude Code's timeout does): the shell, curl and its reader.
+    defp grouped(c, w, cwd) do
+      pid = Path.join(c.dir, Path.basename(w.out) <> ".pid")
+
+      sh =
+        "cd '#{cwd}' || exit 1; set -m; #{w.line} > '#{w.out}' 2> '#{w.err}' & echo $! > '#{pid}'; wait $!"
+
+      task =
+        Task.async(fn ->
+          {:ok, %{status: status}} =
+            Shell.run(host(), program!(:bash), ["-c", sh], timeout: 40_000)
+
+          status
+        end)
+
+      {task, pid}
+    end
+
+    defp whole_line(path) do
+      case File.read(path) do
+        {:ok, text} ->
+          if String.ends_with?(text, "\n"), do: {:ok, String.trim(text)}, else: :short
+
+        other ->
+          other
       end
+    end
 
-      assert {:ok, _} = await(settled, 15_000)
-      assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_r3")
+    test "the wrapper gone after its job started ends the job on the host and frees its slot",
+         c do
+      gate = Path.join(c.dir, "gate")
+      after_gate = Path.join(c.dir, "after")
+      {_, 0} = System.cmd(program!(:mkfifo), [gate])
+      cat = program!(:cat)
+      command = "echo begun; mix test 2>/dev/null; #{cat} '#{gate}'; echo after > '#{after_gate}'"
+      w = wrapped(c, "toolu_g1", command, c.repo)
+      {task, pid} = grouped(c, w, c.repo)
+      assert {:ok, _} = read_when(w.out, "begun")
+      assert {:ok, group} = await(fn -> whole_line(pid) end)
+
+      {:ok, %{status: 0}} =
+        Shell.run(host(), program!(:kill), ["-KILL", "--", "-" <> group], timeout: 5_000)
+
+      assert Task.await(task, 20_000) == 128 + 9
+
+      # Ended on the host, not run to its end: its row reads canceled, its slot is freed, and
+      # nothing after its gate ran.
+      assert {:ok, _} = await(fn -> settled(c, "run-toolu_g1") end, 15_000)
+      assert {:ok, %{state: "canceled", code: nil}} = Jobs.row(c.jobs, "run-toolu_g1")
+      refute File.exists?(after_gate)
+      assert [%{id: "run-toolu_g1"}] = Jobs.rows(c.jobs)
+      assert File.read!(w.err) == "caf-run: started on mac (job run-toolu_g1)\n"
+    end
+
+    test "a rerun into the copy while its job runs is refused copy_busy, and never runs beside it",
+         c do
+      gate = Path.join(c.dir, "gate")
+      second = Path.join(c.dir, "second")
+      {_, 0} = System.cmd(program!(:mkfifo), [gate])
+
+      first =
+        wrapped(
+          c,
+          "toolu_b1",
+          "echo begun; mix test 2>/dev/null; #{program!(:cat)} '#{gate}'",
+          c.repo
+        )
+
+      task = Task.async(first.run)
+      assert {:ok, _} = read_when(first.out, "begun")
+
+      rerun = wrapped(c, "toolu_b2", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo)
+      assert {75, "", err} = rerun.run.()
+      assert err == "caf-run: not run: the lease was refused (copy_busy); try again after -\n"
+
+      # Refused before its row and its lease: one row, one lease, and the rerun ran nothing.
+      assert [%{id: "run-toolu_b1", state: "running"}] = Jobs.rows(c.jobs)
+      assert job_lease(c, "run-toolu_b2") == nil
+      refute File.exists?(second)
+
+      File.write!(gate, "go\n")
+      assert {0, "begun\ngo\n", _} = Task.await(task, 20_000)
+
+      # Its end read, the copy takes the next run.
+      assert {0, "", _} = rerun_after(c, second)
+      assert File.read!(second) == "ran\n"
+      assert [%{state: "exited"}, %{state: "exited"}] = Enum.sort_by(Jobs.rows(c.jobs), & &1.id)
+    end
+
+    defp rerun_after(c, second) do
+      wrapped(c, "toolu_b3", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo).run.()
     end
 
     test "a command with no host runs on the workstation as before", c do
@@ -463,6 +552,16 @@ defmodule CodingAgentFramework.RemoteHostTest do
       assert err =~ "(host_away)"
       assert Jobs.rows(c.jobs) == []
       assert Scheduler.leases(c.scheduler) == []
+    end
+  end
+
+  # The job's row holds its end and its lease is released; each try cues `Jobs`.
+  defp settled(c, id) do
+    Jobs.cue(c.jobs, %{topic: "test"})
+
+    case Jobs.row(c.jobs, id) do
+      {:ok, %{state: state}} when state in ~w(exited timedout canceled lost) -> released(c, id)
+      other -> {:running, other}
     end
   end
 

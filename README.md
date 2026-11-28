@@ -605,6 +605,10 @@ Built, each from a checked model in `model/tla/`:
   `Schedule.tla`'s `LateHoldsNothing`): the call carries the time its caller stops waiting,
   and one that waited in the `Scheduler`'s mailbox past it answers `{:refused, :caller_gone}`,
   writes no row and holds no seat.
+- a remote run whose wrapper is gone is ended (F-308): `Jobs.cancel/2` kills the job's group on
+  its host, the row reads `canceled` once it is read dead, and its slot is freed then; a rerun
+  into the same copy while a job there is not yet read ended is refused `copy_busy`, never run
+  beside it.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

@@ -28,13 +28,20 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   **The host away.** Once the job started, a log read that fails is not yet an end: the reads
   go on, and only once they have failed for `away:` ms in a row (30 s by default) does the run
-  end `ended unknown host_away`. Its process is ended then, which leaves the job's row owed
-  (`Jobs`): the job may still run on the host, so its lease is released once `Jobs` reads its
-  end there, never before (`NoRunUnleased`); a host away takes no new work meanwhile.
+  end `ended unknown host_away`. Its process is ended then, and the job canceled (below): the
+  job may still run on the host, so its lease is released once `Jobs` reads its end there,
+  never before (`NoRunUnleased`); a host away takes no new work meanwhile.
 
-  **The wrapper gone** (the agent's Ctrl-C, or Claude Code's own timeout): the next write fails,
-  and the run's process is ended the same way. A job not started yet never starts; one started
-  runs on to its own end or its timeout, holding its slot, and its end is the row's.
+  **The wrapper gone** (the agent's Ctrl-C, or Claude Code's own timeout; F-308): the next
+  write fails, and the run's process is ended the same way. Nobody reads the job's end any
+  more, so the job is canceled (`Jobs.cancel/2`): a job not started yet never starts; one
+  started is ended on its host, its group killed there, and its row reads `canceled` once it is
+  read dead, which frees its slot. Its end is the row's once, whether the run's call or `Jobs`
+  read it first.
+
+  **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
+  copy while a job there is not yet read ended (an earlier run, or one being canceled) is
+  refused `refused copy_busy -` at once, and nothing ran: never run beside it in one `_build`.
   """
 
   import Plug.Conn
@@ -45,7 +52,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   @poll 1_000
   @read 5_000
   @max 16_384
-  @started ~w(running exited timedout lost)
+  @started ~w(running exited timedout canceled lost)
   # The agent's command, in its directory of the copy.
   @in_dir ~S(cd -- "$1" && eval "$2")
 
@@ -75,7 +82,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
       lease = %{class: ask.class, module: ask.agent, units: units}
       run_opts = [timeout: opts.remote_timeout, lease: lease, lease_wait: ask.wait]
-      run_opts = run_opts ++ [fetch: Map.get(ask, :fetch) || []]
+      run_opts = run_opts ++ [fetch: Map.get(ask, :fetch) || [], alone: true]
       me = self()
 
       # Linked, so a crash of either ends both; every other end of this request ends it too.
@@ -244,7 +251,11 @@ defmodule CodingAgentFramework.Runs.Remote do
     end
   end
 
-  # The run's process is ended: `Jobs` leaves its row interrupted (nothing sent) or owed.
+  # The run's process is ended, then its job canceled: nobody reads its end any more. `Jobs`
+  # leaves the row interrupted (nothing sent), or ends the job on its host and reads its end
+  # there. The process goes first, so `Jobs` alone settles the row. Nobody is left to tell of a
+  # cancel `Jobs` did not take: the row is still owed, and its end frees the slot at the job's
+  # own end or its timeout.
   defp stop(st) do
     Process.unlink(st.pid)
     Process.exit(st.pid, :kill)
@@ -254,6 +265,8 @@ defmodule CodingAgentFramework.Runs.Remote do
     after
       0 -> :ok
     end
+
+    Jobs.cancel(st.jobs, st.id)
   end
 
   defp last(conn, line) do

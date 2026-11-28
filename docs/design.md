@@ -429,10 +429,22 @@ framework's hooks deciding:
     the run ends `unknown` and the wrapper exits 69 at once. The job may still run on the
     host, so its slot is held until `Jobs` reads its end there (its row owed), never freed
     before (`NoRunUnleased`); a host away takes no new work meanwhile, so the hold costs
-    nothing until it answers again (decided, F-296);
-  - **the agent's Ctrl-C** ends the wrapper; the plug's next write fails and it ends the run's
-    process. A job not started never starts; one started runs on to its own end or its
-    timeout, holding its slot, and its end is its row's (decided, F-296: `Jobs` has no stop).
+    nothing until it answers again (decided, F-296). Nobody reads that job any more, so it is
+    canceled as below once the host answers (F-308);
+  - **the agent's Ctrl-C** (or Claude Code's own timeout) ends the wrapper; the plug's next
+    write fails and it ends the run's process, then cancels the job (`Jobs.cancel/2`, F-308).
+    A job not started never starts; one started is ended on its host: `Jobs` takes its exit
+    file's turn as the timeout's timer does, writes `canceled` and kills its group, the
+    wrapper's pid and start time checked in the same shell. Its row reads `canceled` once the
+    job reads dead, and only then is its slot freed (`NoRunUnleased`). The run's call and
+    `Jobs` may both read the end, the call's write still on its way when its process ended; a
+    row that holds an end keeps it, so the end is the row's once (`EndOnce`). A restart of the
+    framework asks no cancel: its row is owed, and the job runs to its own end;
+  - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
+    rerun into a copy whose job is not yet read ended (still running, or being canceled) is
+    refused `copy_busy` before its row and its lease, and the wrapper exits 75. Refused, not
+    queued: the answer is explicit and at once, the check is one step in `Jobs`' process, and
+    the cancel ends the earlier job within a settle, so asking again soon finds the copy free.
   The `run` tool, its late end and `MCP.caller/3` were removed in F-176 (F-171's new-3); the
   operator keeps no
   `run`, since a landing is the app's own `Jobs.run/6`;
