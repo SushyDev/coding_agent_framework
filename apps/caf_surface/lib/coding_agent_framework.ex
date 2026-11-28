@@ -443,7 +443,7 @@ defmodule CodingAgentFramework do
       host, argv, worktree, dir, log, state, code, reason}`. `argv` is the command (nil for a
       row written before it was kept), `dir` the copy it runs in and `log` its log, both paths
       on `host`, which `Jobs.log/4` reads. `state` and `code` are `Jobs.Table`'s: its end is
-      `exited` with `code`, `timedout` or `lost`.
+      `exited` with `code`, `timedout`, `canceled` or `lost`.
     * `copies`: the first 200 copies by host, project and name, `%{host, project, name, path,
       state, holder}`; `holder` is the run that holds its turn.
     * `resources`: each resource's `%{capacity: n, held: n, waiting: n}`, keyed as the config

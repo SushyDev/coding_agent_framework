@@ -11,11 +11,32 @@ defmodule CodingAgentFramework.Jobs do
 
     * `{:ok, %{exit: code, log: tail, fetch: fetch}}`: the command exited with `code`;
     * `{:unknown, {:timeout, %{fetch: fetch}}}`: the host ended the job at its timeout;
+    * `{:unknown, :canceled}`: `cancel/2` ended the job on its host; nothing is fetched;
+    * `{:unknown, {:settled, state}}`: the row already held an end, `state`, when this call
+      read the job's (`Jobs` settled it first); the row keeps that one;
     * `{:unknown, :no_exit}`: the socket is dead and there is no exit file; nothing is fetched;
     * `{:unknown, :dropped}`: the call's deadline (the job's timeout) passed with the host
       unread; its end comes later, as a late end;
     * `{:refused, {:sync, reason}}`: the sync was cut, and nothing ran;
-    * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below).
+    * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below);
+    * `{:refused, {:copy_busy, other}}`: with `alone: true`, the copy has job `other` not yet
+      read ended, and nothing ran (below).
+
+  **One job per copy** (F-308, `model/tla/RemoteRun.tla`'s `OneJobPerCopy`). A run with
+  `alone: true` is refused `{:copy_busy, other}` before its row and its lease while its copy
+  (`where`'s host, project and name) has a row `asked`, `starting` or `running`: a job that may
+  still start, or runs, or ran and is not yet read ended. The check and the row's write are one
+  step in `Jobs`' process, so two such runs never share a copy. It is refused, not queued: the
+  answer is explicit and at once, and the caller asks again.
+
+  **A cancel** (`cancel/2`, F-308): a caller that will not read a job's end any more asks
+  `Jobs` to end it on its host. The row is owed, and `Jobs` itself, once it reads the job live
+  there, takes the exit file's turn as the timeout's timer does (`mkdir <exit>.won`), writes
+  `canceled` to it and kills the job's group, the wrapper's own pid and start time checked in
+  the same shell. The row reads `canceled` only once the job reads dead, so its lease is
+  released only then (`NoRunUnleased`). A job that ended by itself first keeps its own end. An
+  end is written to a row only while the row holds none: a call's write still on its way when
+  `Jobs` has settled the row is refused, so the end is the row's once (`EndOnce`).
 
   **The lease** (`docs/design.md`, "A lease"; `model/tla/Schedule.tla`). With a `scheduler:`,
   a run asks it for a lease before the copy's turn, in the class its caller names (`lease:`,
@@ -47,7 +68,8 @@ defmodule CodingAgentFramework.Jobs do
   cut (a row `starting` or `running` when `Jobs` starts), is owed its end. `Jobs` settles such
   rows from the host when it starts, on its `interval:` and at `cue/2`, and hands each end, once, to the
   embedding app's `:on_late_end` function, in `Jobs`' process:
-  `%{job: id, end: {:exit, code} | {:unknown, :timeout} | {:unknown, :no_exit} | {:refused,
+  `%{job: id, end: {:exit, code} | {:unknown, :timeout} | {:unknown, :canceled} | {:unknown,
+  :no_exit} | {:refused,
   {:start, :not_held} | {:refused, :interrupted}}, fetch: :not_fetched}`. Nothing is fetched for a late end, and a later
   run fetches nothing for it. `Jobs` sends no message itself: the embedding app routes the end
   to the job's caller. The function answers `:ok` once the end is stored, and the row
@@ -112,7 +134,24 @@ defmodule CodingAgentFramework.Jobs do
   """
   # How long a read made in `Jobs`' own process (its start, a cue) waits on the host.
   @settle_read 2_000
-  @ended ~w(exited timedout lost refused interrupted)
+  @ended ~w(exited timedout canceled lost refused interrupted)
+  # A row in one of these may still start, or runs, or ran with its end not yet read.
+  @open ~w(asked starting running)
+  # $1 ps, $2 kill, $3 mkdir, $4 the exit file, $5 the wrapper's pid, $6 its start time. Only
+  # while that process runs: it takes the exit file's turn and writes `canceled`, as the
+  # timeout's timer writes `timeout`, then kills the group the wrapper leads. A turn the job's
+  # own end took first is left to it (`ended`); one this cancel took earlier is killed again.
+  @cancel ~S"""
+  t=$(LC_ALL=C TZ=UTC "$1" -o lstart= -p "$5") || { echo gone; exit 0; }
+  [ "$(echo $t)" = "$6" ] || { echo gone; exit 0; }
+  if "$3" "$4.won" 2>/dev/null; then
+    echo canceled > "$4" || exit 1
+  else
+    x=; read -r x < "$4" 2>/dev/null
+    [ "$x" = canceled ] || { echo ended; exit 0; }
+  fi
+  "$2" -KILL -- "-$5" && echo sent
+  """
   # $1 the exit file, read once the job is dead (`Holder.Process`): its process gone and its
   # socket dead, so nothing of the job writes it after.
   @exit ~S"""
@@ -162,6 +201,8 @@ defmodule CodingAgentFramework.Jobs do
   `scheduler:`, `:lease` (`%{class: class, module: module, units: units}`, the class one of
   `:landing`, `:builder`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
+  `:alone` (default false): refused `{:copy_busy, other}` while the copy has another job not
+  yet read ended (one job per copy, above).
   """
   @spec run(GenServer.server(), String.t(), where, String.t(), [String.t()], keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -174,7 +215,8 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, config} <- call(jobs, :config),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
-         :ok <- call(jobs, {:ask, row(id, where, worktree, argv), self()}),
+         alone = Keyword.get(opts, :alone, false),
+         :ok <- call(jobs, {:ask, row(id, where, worktree, argv), self(), alone}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
@@ -204,7 +246,7 @@ defmodule CodingAgentFramework.Jobs do
            held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, [])),
            {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
            {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
-           :ok <- put.(ended(value)) do
+           :ok <- put_end(put, value) do
         fetch = fn -> fetch(ctx, worktree, record, opts) end
         answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
       end
@@ -230,6 +272,21 @@ defmodule CodingAgentFramework.Jobs do
       end
     end
   end
+
+  @doc """
+  Asks `Jobs` to end job `id` on its host, for a caller that will not read its end (F-308, "A
+  cancel" above). A row `asked` sent nothing and is interrupted, as at its caller's end; one
+  `starting` or `running` is owed its end, and `Jobs` ends the job on its host as it settles the
+  row, at once and at each later settle until the job reads dead. Answers `{:ok, :asked}`, `{:ok,
+  :ended}` when the row already holds an end (nothing to do), `{:refused, {:no_job, id}}`, or
+  `{:unknown, reason}` when `Jobs` does not answer.
+
+      Jobs.cancel(jobs, "run-toolu_7")
+      #=> {:ok, :asked}
+  """
+  @spec cancel(GenServer.server(), String.t()) ::
+          {:ok, :asked | :ended} | {:refused, term} | {:unknown, term}
+  def cancel(jobs, id), do: call(jobs, {:cancel, id})
 
   @doc """
   Settles every row owed a late end from the host now, as each tick of its interval does. No
@@ -438,6 +495,14 @@ defmodule CodingAgentFramework.Jobs do
   defp fetch(ctx, worktree, record, opts),
     do: Copies.fetch(ctx.copies, ctx.copy, worktree, record, Held.copy_opts(opts))
 
+  # The end this call read is the row's only while the row holds none (`EndOnce`).
+  defp put_end(put, value) do
+    case put.(ended(value)) do
+      {:refused, {:ended, state}} -> {:unknown, {:settled, state}}
+      other -> other
+    end
+  end
+
   # A call that gave up owes its caller the job's end, once the host is read.
   defp owe({:unknown, :dropped} = dropped, jobs, id) do
     call(jobs, {:owe, id})
@@ -545,11 +610,14 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp ended("timeout"), do: %{state: "timedout"}
+  defp ended("canceled"), do: %{state: "canceled"}
   defp ended("none"), do: %{state: "lost"}
   defp ended(code), do: %{state: "exited", code: String.to_integer(code)}
 
   defp answer(_ctx, %{state: "timedout"}, fetch, _),
     do: {:unknown, {:timeout, %{fetch: fetch.()}}}
+
+  defp answer(_ctx, %{state: "canceled"}, _fetch, _), do: {:unknown, :canceled}
 
   defp answer(_ctx, %{state: "lost"}, _fetch, _), do: {:unknown, :no_exit}
 
@@ -706,19 +774,55 @@ defmodule CodingAgentFramework.Jobs do
   def handle_call(:rows, _from, s), do: {:reply, Table.all(s.db), s}
   def handle_call({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
 
-  def handle_call({:ask, %{id: id} = row, caller}, _from, s) do
-    if Table.get(s.db, id) do
-      {:reply, {:refused, {:job_exists, id}}, s}
-    else
-      s = put_in(s.callers[Process.monitor(caller)], id)
-      {:reply, put_row(s, row), s}
+  # The copy's check and the row's write are one step here, so two runs `alone` never share it.
+  def handle_call({:ask, %{id: id} = row, caller, alone}, _from, s) do
+    other = if alone, do: busy(s.db, row)
+
+    cond do
+      Table.get(s.db, id) ->
+        {:reply, {:refused, {:job_exists, id}}, s}
+
+      other ->
+        {:reply, {:refused, {:copy_busy, other}}, s}
+
+      true ->
+        s = put_in(s.callers[Process.monitor(caller)], id)
+        {:reply, put_row(s, row), s}
     end
   end
 
+  # A row that holds an end keeps it: a write of a state still on its way from a call whose row
+  # `Jobs` has settled is refused (`EndOnce`).
   def handle_call({:put, id, fields}, _from, s) do
     case Table.get(s.db, id) do
-      nil -> {:reply, {:refused, {:no_job, id}}, s}
-      row -> {:reply, write(s, Map.merge(row, fields)), forget(s, id, fields)}
+      nil ->
+        {:reply, {:refused, {:no_job, id}}, s}
+
+      %{state: state} when is_map_key(fields, :state) and state in @ended ->
+        {:reply, {:refused, {:ended, state}}, s}
+
+      row ->
+        {:reply, write(s, Map.merge(row, fields)), forget(s, id, fields)}
+    end
+  end
+
+  # Nothing of an `asked` row reached the host: it is interrupted, as at its caller's end. A row
+  # under way is owed, its cancel asked, and settled at once.
+  def handle_call({:cancel, id}, _from, s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_job, id}}, s}
+
+      %{state: "asked"} = row ->
+        {:reply,
+         with(:ok <- write(s, %{row | state: "interrupted", late: "owed"}), do: {:ok, :asked}), s}
+
+      %{state: state} = row when state in @open ->
+        reply = with :ok <- write(s, %{row | cancel: "asked", late: "owed"}), do: {:ok, :asked}
+        {:reply, reply, s, {:continue, :settle}}
+
+      _ended ->
+        {:reply, {:ok, :ended}, s}
     end
   end
 
@@ -751,20 +855,61 @@ defmodule CodingAgentFramework.Jobs do
 
   defp forget(s, _id, _fields), do: s
 
+  # Another row of the same copy that may still start, runs, or ran with its end not yet read.
+  defp busy(db, row) do
+    Enum.find_value(Table.all(db), fn r ->
+      same = {r.host, r.project, r.name} == {row.host, row.project, row.name}
+      if same and r.state in @open, do: r.id
+    end)
+  end
+
   # Reads each owed row's job on the host once, in this process, so its end is written by the
   # one writer that hands it on. A row still live, or unread, waits for the next cue.
   defp settle_owed(s) do
     for %{late: "owed"} = row <- Table.all(s.db) do
       put = fn fields -> write(s, Map.merge(Table.get(s.db, row.id), fields)) end
 
-      with {:ok, ctx} <- context_of(s.config, row.id, row, @settle_read, :reach),
-           do: settle_row(ctx, row, @settle_read, put)
+      with {:ok, ctx} <- context_of(s.config, row.id, row, @settle_read, :reach) do
+        settle_row(ctx, row, @settle_read, put)
+        end_canceled(ctx, Table.get(s.db, row.id), put)
+      end
 
       # An end already written, whose hand-on a crash cut.
       with %{late: "owed"} = now <- Table.get(s.db, row.id), do: write(s, now)
     end
 
     s
+  end
+
+  # A running row whose cancel is asked: its job is ended on its host, then waited for there, and
+  # its end is the row's once it reads dead. A cancel that could not reach the host, or a job not
+  # dead within the wait, is tried again at the next settle.
+  defp end_canceled(ctx, %{state: "running", cancel: "asked"}, put) do
+    with {:ok, _sent_gone_or_ended} <- cancel_on_host(ctx, @settle_read),
+         {:ok, {:end, value}} <- read(ctx, :wait, @settle_read),
+         do: put.(ended(value))
+  end
+
+  defp end_canceled(_ctx, _row, _put), do: :ok
+
+  # One read for the wrapper's record, then the cancel, checked against it in one shell.
+  defp cancel_on_host(ctx, timeout) do
+    name = ctx.name
+    %{sh: sh, ps: ps, kill: kill, mkdir: mkdir} = ctx.programs.paths
+
+    with {:ok, %{^name => %{record: %{pid: pid, start: start}}}} <-
+           Holder.Process.read(ctx.procs, [name], timeout: timeout) do
+      args = ["-c", @cancel, "caf-cancel", ps, kill, mkdir, ctx.exit, "#{pid}", start]
+
+      case Shell.run(ctx.programs.host, sh, args, timeout: timeout) do
+        {:ok, %{status: 0, output: "sent\n"}} -> {:ok, :sent}
+        {:ok, %{status: 0, output: "gone\n"}} -> {:ok, :gone}
+        {:ok, %{status: 0, output: "ended\n"}} -> {:ok, :ended}
+        other -> {:unknown, {:cancel, other}}
+      end
+    else
+      other -> {:unknown, {:cancel, other}}
+    end
   end
 
   # Every write of a row goes here: an owed row that has ended is handed on, then marked told.
@@ -787,6 +932,7 @@ defmodule CodingAgentFramework.Jobs do
 
   defp late_end(%{state: "exited", code: code}), do: {:exit, code}
   defp late_end(%{state: "timedout"}), do: {:unknown, :timeout}
+  defp late_end(%{state: "canceled"}), do: {:unknown, :canceled}
   defp late_end(%{state: "lost"}), do: {:unknown, :no_exit}
   defp late_end(%{state: "refused"}), do: {:refused, {:start, :not_held}}
   defp late_end(%{state: "interrupted"}), do: {:refused, :interrupted}

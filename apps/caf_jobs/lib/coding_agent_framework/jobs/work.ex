@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Jobs.Work do
 
   The work is `:live` while its row is `asked`, `starting` or `running`: it may still start, or
   runs on its host. It has `:ended` once the row holds the end `Jobs` read from the host
-  (`exited`, `timedout`, `lost`, by `Holder.Process`'s record), or says nothing ran (`refused`,
+  (`exited`, `timedout`, `canceled`, `lost`, by `Holder.Process`'s record), or says nothing ran (`refused`,
   `interrupted`). After a restart a row `starting` or `running` stays live until `Jobs` settles
   it from its host. A row that does not exist never runs anything: ended.
 
