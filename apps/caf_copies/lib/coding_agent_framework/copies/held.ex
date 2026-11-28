@@ -168,15 +168,16 @@ defmodule CodingAgentFramework.Copies.Held do
   writes the record of its pid and start time first, in the host's environment and then `env`
   (a name in both takes `env`'s value), and
   answers dtach's reply as `CodingAgentFramework.Holder.hold/4` does. `args` begins with the
-  script's `$0`.
+  script's `$0`. `nice` is the CPU niceness it starts at, or nil (`Holder.Process.hold/4`'s
+  `nice:`, F-312).
   """
-  @spec hold(ctx, String.t(), [String.t()], [String.t()], [{String.t(), String.t()}]) ::
+  @spec hold(ctx, String.t(), [String.t()], [String.t()], [{String.t(), String.t()}], 0..19 | nil) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
-  def hold(ctx, script, args, argv, env) do
+  def hold(ctx, script, args, argv, env, nice \\ nil) do
     wrapper = [ctx.programs.paths.sh, "-c", script | args]
     names = MapSet.new(env, &elem(&1, 0))
     host = Enum.reject(Map.get(ctx, :env, []), &MapSet.member?(names, elem(&1, 0)))
-    Holder.Process.hold(ctx.procs, ctx.name, wrapper ++ argv, env: host ++ env)
+    Holder.Process.hold(ctx.procs, ctx.name, wrapper ++ argv, env: host ++ env, nice: nice)
   end
 
   @doc """

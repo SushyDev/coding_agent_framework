@@ -178,8 +178,11 @@ defmodule CodingAgentFramework.Jobs do
   of one argument that is handed each late end and answers `:ok` or `{:unknown, reason}`; and
   optionally `:interval` (ms between settles of the owed rows; without it, they settle only at
   its start and at `cue/2`), `:notify`, a function of one cue: after each write of a row it
-  gets `%{topic: "jobs", ids: [id]}`, and `:scheduler`, the instance's `Scheduler`, which every
-  run then asks for a lease first.
+  gets `%{topic: "jobs", ids: [id]}`, `:scheduler`, the instance's `Scheduler`, which every
+  run then asks for a lease first, and `:nice`, the CPU niceness by lease class and `:default`
+  (`%{heavy: 15, default: 10}`): each job starts at its lease's class's, or the default, under
+  `Holder.Process.hold/4`'s `nice:`, on its own host (F-312). The host's programs then name
+  nice. None by default: a job runs at what its host's launcher runs at.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -242,8 +245,10 @@ defmodule CodingAgentFramework.Jobs do
       # process, that made it `interrupted` ended its lease, so nothing is sent.
       starting = %{state: "starting", start_until: now + start, deadline: deadline}
 
+      nice = nice(config.nice, Keyword.get(opts, :lease))
+
       with :ok <- advance(jobs, ctx, id, starting),
-           held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, [])),
+           held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, []), nice),
            {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
            {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
            :ok <- put_end(put, value) do
@@ -334,6 +339,10 @@ defmodule CodingAgentFramework.Jobs do
            Held.context(config, Map.merge(where, %{kind: "jobs", name: id, run: id}), start, mode),
          do: {:ok, Map.merge(ctx, %{socket: b <> ".sock", log: b <> ".log", exit: b <> ".exit"})}
   end
+
+  # A job's niceness (F-312): its lease's class's, else the default, else none.
+  defp nice(nice, %{class: class}) when is_map_key(nice, class), do: nice[class]
+  defp nice(nice, _lease), do: nice[:default]
 
   # The lease a run asks for, when `Jobs` has a `Scheduler`: the caller names its class.
   defp lease_request(%{scheduler: nil}, _id, _where, _opts), do: {:ok, nil}
@@ -711,7 +720,8 @@ defmodule CodingAgentFramework.Jobs do
       config = %{
         hosts: Keyword.fetch!(opts, :hosts),
         copies: Keyword.fetch!(opts, :copies),
-        scheduler: Keyword.get(opts, :scheduler)
+        scheduler: Keyword.get(opts, :scheduler),
+        nice: Keyword.get(opts, :nice, %{})
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.

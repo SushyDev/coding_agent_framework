@@ -26,6 +26,19 @@ defmodule CodingAgentFramework.ConfigTest do
     end
   end
 
+  # F-312: a niceness per class and a default, each 0 to 19; 10 when the app names none.
+  test "each class's niceness is 0 to 19, and a class left out takes the default" do
+    fields = [user: "me"] ++ @fields
+    assert {:ok, c} = Config.new(fields)
+    assert Config.nices(c) == %{default: 10, main: 10, landing: 10, builder: 10, heavy: 10}
+
+    assert {:ok, c} = Config.new([nice: %{default: 0, heavy: 19}] ++ fields)
+    assert {Config.nice(c, :heavy), Config.nice(c, :builder), Config.nice(c, nil)} == {19, 0, 0}
+
+    for bad <- [%{default: 20}, %{heavy: -1}, %{web: 5}, %{main: 1.5}, 10],
+        do: assert(Config.new([nice: bad] ++ fields) == {:refused, {:bad, :nice}})
+  end
+
   # F-156: a checkout's directory is its repository's name, or the project's `dir:`, and two
   # projects never share one.
   test "each project's checkout has a directory of its own" do

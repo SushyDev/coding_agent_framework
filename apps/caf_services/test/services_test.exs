@@ -144,6 +144,28 @@ defmodule CodingAgentFramework.ServicesTest do
     end
   end
 
+  # F-312: a service starts at the niceness `Services` is given, here and through the ssh
+  # host; the VM keeps its own.
+  test "a service runs at its niceness, under the pid its row records", c do
+    vm = niceness(System.pid())
+    stop_supervised!(Services)
+    c = %{c | services: start_supervised!({Services, c.opts ++ [nice: 9]})}
+
+    for {name, host} <- [{"db", "test"}, {"cache", "box"}] do
+      assert {:ok, %{pid: pid}} = start(c, "web-a", name, host)
+      assert niceness(pid) == launched_nice(9)
+
+      {:ok, [own]} =
+        await(fn -> with [_] = p <- File.ls!(Path.join(c.dir, "pids")), do: {:ok, p} end)
+
+      assert niceness(own) == launched_nice(9)
+      File.rm!(Path.join([c.dir, "pids", own]))
+      assert {:ok, %{state: "ended"}} = Services.stop(c.services, "web-a", name)
+    end
+
+    assert niceness(System.pid()) == vm
+  end
+
   test "OneOwner: only an agent the tree holds starts a service, and owns it alone", c do
     assert {:refused, {:unknown_agent, "nobody"}} = start(c, "nobody", "db", "test")
     assert {:ok, %{owner: "web-main"}} = start(c, "web-main", "db", "test")

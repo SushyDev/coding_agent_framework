@@ -619,6 +619,11 @@ Built, each from a checked model in `model/tla/`:
   (F-315): the app's lander takes its project and its landing lock from its folder, and a
   `caf-run landing` whose command the app's list does not map to `:landing` is refused
   `landing_unlisted`, exits 75, and runs nothing.
+- agents and the work they place run at a lower CPU priority than the app (F-312): the
+  config's `nice` gives each lease class a niceness, 0 to 19, and a default (10 unless the app
+  says otherwise, the recommended value). A main session, a delegate, a job, a service and a
+  heavy run each start at theirs, so all they run inherits it; the app's own node is never
+  changed, and nothing is ever raised or reniced.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

@@ -244,6 +244,10 @@ defmodule CodingAgentFramework.Sessions do
   waits on a person, and of each running interactive row's for a menu, default 5 000),
   `permission_modes:` (each role's `--permission-mode`, `%{main:, interactive:, headless:}`,
   over the default `auto`, `auto`, `manual`, F-227),
+  `nice:` (each kind's CPU niceness, `%{main: n, delegate: n}`, 0 to 19: an agent's program
+  starts at it, under `Holder.Process.hold/4`'s `nice:`, so its pid is the one recorded and
+  everything it runs inherits it; a kind left out runs at what the host's launcher runs at,
+  F-312; `programs:` then names nice),
   `notify:`, `size:`
   (the viewer's `{columns, rows}`, default `{200, 50}`), `poll:` (ms between reads while a call
   waits, default 200), `clock:` (a function answering wall-clock ms, for the deadlines), and,
@@ -767,6 +771,7 @@ defmodule CodingAgentFramework.Sessions do
         size: Keyword.get(opts, :size, {200, 50}),
         poll: Keyword.get(opts, :poll, 200),
         permission_modes: Map.merge(@permission_modes, Keyword.get(opts, :permission_modes, %{})),
+        nice: Keyword.get(opts, :nice, %{}),
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         reaper: Keyword.get(opts, :reaper),
         open_to: Keyword.get(opts, :open_to),
@@ -2752,7 +2757,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, transcript} <- Transcripts.path(account.config_dir, cwd, id),
          {:ok, first} <- first(launch[:first]) do
       way = %{stream: stream, session_id: id, cli: cli, transcript: transcript, options: options}
-      {:ok, Map.put(way, :first, first)}
+      {:ok, Map.merge(way, %{first: first, kind: :delegate})}
     else
       :error -> {:refused, :no_stream}
       refused -> refused
@@ -2773,7 +2778,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, options, own} <- own(state, role, account, name, resume, launch, hooks),
          {:ok, own} <- due(state, name, own),
          {:ok, cli} <- cli(role, account, name, resume, Keyword.delete(launch, :prompt), own),
-         do: {:ok, %{cli: cli, options: options, prompt: prompt}}
+         do: {:ok, %{cli: cli, options: options, prompt: prompt, kind: kind}}
   end
 
   # A delegate's first line (F-152): the row `Mailbox` marked for this start, by its uuid.
@@ -3019,12 +3024,14 @@ defmodule CodingAgentFramework.Sessions do
   defp viewer_command(_state, %{role: "delegate"}), do: {:refused, {:missing, :session_id}}
   defp viewer_command(state, %{socket: socket}), do: Holder.viewer_argv(state.holder, socket)
 
-  # A delegate's directory and FIFO come before its hold: a follow that fails holds nothing.
+  # A delegate's directory and FIFO come before its hold: a follow that fails holds nothing. The
+  # program starts at its kind's niceness, so all it runs inherits it (F-312).
   defp hold(state, way, name, cwd) do
     with {:ok, argv} <- prepare(state, way, name) do
       argv = [state.holder.sh, "-c", @cd, cwd | argv]
+      opts = [env: way.cli.env, nice: Map.get(state.nice, way.kind)]
 
-      case Holder.Process.hold(state.procs, name, argv, env: way.cli.env) do
+      case Holder.Process.hold(state.procs, name, argv, opts) do
         {:refused, _} = refused ->
           refused
 

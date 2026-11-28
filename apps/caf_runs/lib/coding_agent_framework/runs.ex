@@ -179,7 +179,19 @@ defmodule CodingAgentFramework.Runs do
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
   again=0 d=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
-  run() { ! timer || kill "$d" 2>/dev/null; exec "$sh" -c "$cmd" 3>&-; }
+  # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
+  # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
+  run() {
+    ! timer || kill "$d" 2>/dev/null
+    case $class in
+      heavy) n=$nice_heavy ;; builder) n=$nice_builder ;; landing) n=$nice_landing ;; *) n= ;;
+    esac
+    if [ -n "$n" ]; then
+      o=$("$ps" -o nice= -p $$) || { echo 'caf-run: not run: its niceness is unknown' >&2; exit 75; }
+      [ $((n - o)) -le 0 ] || exec "$nice" -n $((n - o)) "$sh" -c "$cmd" 3>&-
+    fi
+    exec "$sh" -c "$cmd" 3>&-
+  }
   # F-302: past the no-answer bound, nothing runs unless the caller asked for it.
   closed() {
     if [ "$unleased" = 1 ]; then
@@ -468,10 +480,14 @@ defmodule CodingAgentFramework.Runs do
   default): the `:wait` of the app's `Runs.Plug`, which one ask may run 5 s past (curl's
   `--max-time`); an ask cut there is no answer. An app that sets the plug's `:wait` sets it here
   too. Option `:remote_timeout` (ms, `remote_timeout/0` by default): the plug's, which bounds a
-  run on another host's ask with its wait and 300 s. Answers `:ok`, `{:refused, reason}` for a
-  program missing, a secret out of shape, or a bound that is not a positive integer
-  (`:bad_unanswered`, `:bad_wait`, `:bad_remote_timeout`), or `{:unknown, reason}` when a write
-  fails.
+  run on another host's ask with its wait and 300 s. Option `:nice` (F-312): the CPU niceness,
+  0 to 19, by class (`%{heavy: 15, builder: 10}`; other keys are not read): a granted command
+  runs at its class's, under `nice -n` with the difference from the wrapper's own, which is the
+  agent's; a wrapper already at or past it keeps its own. `programs` then names nice. A class
+  left out runs at the agent's niceness. Answers `:ok`, `{:refused, reason}` for a program
+  missing, a secret out of shape, a niceness out of range (`:bad_nice`), or a bound that is not
+  a positive integer (`:bad_unanswered`, `:bad_wait`, `:bad_remote_timeout`), or `{:unknown,
+  reason}` when a write fails.
   """
   @spec prepare(t, Programs.t(), :inet.port_number(), String.t(), keyword) ::
           :ok | {:refused, term} | {:unknown, term}
@@ -480,12 +496,16 @@ defmodule CodingAgentFramework.Runs do
     unanswered = Keyword.get(opts, :unanswered, 30_000)
     wait = Keyword.get(opts, :wait, @wait)
     remote = Keyword.get(opts, :remote_timeout, @remote_timeout)
+    nice = Map.take(Keyword.get(opts, :nice, %{}), @classes)
+    lowers? = Enum.any?(nice, fn {_, n} -> n > 0 end)
+    needs = if lowers?, do: [:sh, :curl, :ps, :sleep, :nice], else: [:sh, :curl, :ps, :sleep]
 
     with true <- secret =~ ~r/\A[A-Za-z0-9._~+\/=-]{1,256}\z/ or {:refused, :bad_secret},
          true <- (is_integer(unanswered) and unanswered > 0) or {:refused, :bad_unanswered},
          true <- (is_integer(wait) and wait > 0) or {:refused, :bad_wait},
          true <- (is_integer(remote) and remote > 0) or {:refused, :bad_remote_timeout},
-         {:ok, p} <- Programs.take(programs, [:sh, :curl, :ps, :sleep]),
+         true <- Enum.all?(nice, fn {_, n} -> n in 0..19 end) or {:refused, :bad_nice},
+         {:ok, p} <- Programs.take(programs, needs),
          :ok <- write(cfg, ~s(header = "x-caf-secret: #{secret}"\n), 0o600) do
       secs = &:erlang.float_to_binary(&1 / 1000, decimals: 3)
 
@@ -500,8 +520,10 @@ defmodule CodingAgentFramework.Runs do
           asked: secs.(wait + @ask_slack),
           # Whole seconds, for the shell's arithmetic: a run on another host (F-296).
           waits: "#{div(wait + 999, 1000)}",
-          remote: "#{div(remote + @remote_slack + 999, 1000)}"
+          remote: "#{div(remote + @remote_slack + 999, 1000)}",
+          nice: Map.get(p, :nice, "")
         ]
+        |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))
         |> Enum.map_join("", fn {k, v} -> "#{k}=#{sh_quote(v)}\n" end)
 
       script =

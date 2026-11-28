@@ -229,6 +229,26 @@ defmodule CodingAgentFramework.JobsTest do
     assert leftovers(c) == []
   end
 
+  # F-312: a job starts at its lease's class's niceness, here and through the ssh host, else at
+  # the default; the VM keeps its own.
+  test "a job runs at its class's niceness, or the default with none", c do
+    vm = niceness(System.pid())
+    stop_supervised!(Jobs)
+    c = %{c | jobs: start_supervised!({Jobs, c.opts ++ [nice: %{heavy: 12, default: 6}]})}
+
+    # Each job's pid file is removed once it is read, so the next job's is the only one.
+    for {id, host, opts, n} <- [{"n1", "test", heavy(), 12}, {"n2", "box", [], 6}] do
+      task = Task.async(fn -> run(c, id, host, ["wait"], opts) end)
+      {:ok, [pid]} = pid(c, 1)
+      assert niceness(pid) == launched_nice(n)
+      File.rm!(Path.join([c.dir, "pids", pid]))
+      File.write!(Path.join(c.dir, "fifo"), "0\n")
+      assert {:ok, %{exit: 0}} = Task.await(task, 15_000)
+    end
+
+    assert niceness(System.pid()) == vm
+  end
+
   test "JobEndsAtTimeout: the host ends a job at its timeout", c do
     assert {:unknown, {:timeout, %{fetch: :none}}} = run(c, "jt", "box", ["wait"], timeout: 500)
     {:ok, [pid]} = pid(c, 1)
