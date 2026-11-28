@@ -634,6 +634,10 @@ Built, each from a checked model in `model/tla/`:
   root that holds `.git`) it is refused `no_worktree`, and a root reached through a symlink
   also matches the physical folder, while a symlink in the folder that leads outside its root
   is refused.
+- a main sees the startup dialog its delegate waits on (F-310): `agents` gives an agent in
+  state `dialog` its prompt from the inbox (id, kind, text, options), and `look` answers that
+  dialog while the delegate has no session, so the main can tell the person what to answer.
+  Only the operator still answers it.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,
