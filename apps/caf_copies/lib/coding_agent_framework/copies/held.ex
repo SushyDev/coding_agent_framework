@@ -164,6 +164,22 @@ defmodule CodingAgentFramework.Copies.Held do
   end
 
   @doc """
+  The niceness a hold on `ctx`'s host takes for the declared `nice` (F-312): `{:ok, nice}`, or
+  `{:unlowered, nice}` when the host's programs name no `nice`. Such a host still runs the
+  work, at its launcher's own niceness, and the caller records that it did: a host that lacks
+  the program never refuses every job.
+
+      iex> CodingAgentFramework.Copies.Held.nice(%{procs: %{nice: nil}}, 10)
+      {:unlowered, 10}
+      iex> CodingAgentFramework.Copies.Held.nice(%{procs: %{nice: "/bin/nice"}}, 10)
+      {:ok, 10}
+  """
+  @spec nice(ctx, 0..19 | nil) :: {:ok, 0..19 | nil} | {:unlowered, 0..19}
+  def nice(_ctx, nil), do: {:ok, nil}
+  def nice(%{procs: %{nice: nil}}, n), do: {:unlowered, n}
+  def nice(_ctx, n), do: {:ok, n}
+
+  @doc """
   Holds `sh -c script args… argv…` on the context's socket under `Holder.Process.hold/4`, which
   writes the record of its pid and start time first, in the host's environment and then `env`
   (a name in both takes `env`'s value), and

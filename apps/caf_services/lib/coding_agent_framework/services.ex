@@ -128,8 +128,9 @@ defmodule CodingAgentFramework.Services do
   where each `stop/4` of a running service and each `restart/4` is a row, act `service_stop`
   or `service_restart`, target `service:<name>`, and so is an end `owner_ended/3` makes;
   `:nice`, the CPU niceness, 0 to 19, every service starts at on its host (a service has no
-  lease class, so the tree gives its `default`; F-312), the host's programs then with `nice`,
-  none by default; `:interval` (ms between settles, as `cue/2`
+  lease class, so the tree gives its `default`; F-312), none by default; a host whose programs
+  name no `nice` runs the service at its launcher's niceness, and that start is an act,
+  `unlowered`, `not_verified`, reason `{:no_program, :nice}`; `:interval` (ms between settles, as `cue/2`
   settles; without it, rows settle only at its start and at `cue/2`); and `:notify`, a function
   of one cue: after each write of a row it gets `%{topic: "services", ids: [name]}`.
   """
@@ -613,7 +614,7 @@ defmodule CodingAgentFramework.Services do
          fields = %{state: "starting", start_until: until, fwd: nil, opens: 0},
          {:ok, _} <- put(services, row.name, fields) do
       args = ["caf-service", ctx.log, ctx.path, ctx.programs.paths.wc, ctx.from]
-      held = Held.hold(ctx, @wrapper, args, row.argv, row.env, ctx.nice)
+      held = Held.hold(ctx, @wrapper, args, row.argv, row.env, lowered(ctx, row))
 
       # Held or cut, the pid file says whether the wrapper ran.
       with {:ok, row} <-
@@ -629,6 +630,24 @@ defmodule CodingAgentFramework.Services do
   end
 
   # A host that cannot take the work refuses the start: its row says so, and nothing ran.
+  # A host whose programs name no `nice` runs the service at its launcher's niceness, and an act
+  # says so (F-312): a missing program never refuses every service on that host.
+  defp lowered(ctx, row) do
+    case Held.nice(ctx, ctx.nice) do
+      {:ok, n} ->
+        n
+
+      {:unlowered, n} ->
+        fields = [reason: {:no_program, :nice}, detail: %{host: row.host, nice: n}]
+        target = "service:" <> row.name
+
+        if ctx.acts,
+          do: Acts.record(ctx.acts, "services", target, :unlowered, :not_verified, fields)
+
+        nil
+    end
+  end
+
   defp placed({:refused, _} = refusal, refused) do
     refused.(refusal)
     refusal
@@ -899,7 +918,8 @@ defmodule CodingAgentFramework.Services do
               log: Path.join(dir, row.name <> ".log"),
               from: Path.join(dir, row.name <> ".from"),
               ws: ws,
-              nice: Map.get(config, :nice)
+              nice: Map.get(config, :nice),
+              acts: Map.get(config, :acts)
             })}
   end
 

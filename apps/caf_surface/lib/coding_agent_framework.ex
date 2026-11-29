@@ -1608,7 +1608,8 @@ defmodule CodingAgentFramework do
               # caller of the run reads it there, on the `jobs` cue.
               on_late_end: fn _late -> :ok end,
               scheduler: pid.(:scheduler),
-              nice: Config.nices(c)
+              nice: Config.nices(c),
+              acts: pid.(:acts)
             ] ++ notify_every}
          end},
         {:services,
