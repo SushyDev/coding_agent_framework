@@ -1274,6 +1274,7 @@ defmodule CodingAgentFramework do
          # Its wrappers run on the workstation, so their slot is its (F-292); a command the
          # app's list places on another host runs there as a job, in the agent's copy (F-296).
          units = &run_units(c, w, &1, &2, &3)
+         known = run_known(c)
 
          runs = [
            scheduler: fn -> pid.(:scheduler) end,
@@ -1281,7 +1282,7 @@ defmodule CodingAgentFramework do
            host: host,
            policy: w.runs,
            jobs: fn -> pid.(:jobs) end,
-           where: &run_place(c, w, &1, &2),
+           where: &run_place(w, known, &1, &2),
            held: &Hosts.held(pid.(:hosts), &1)
          ]
 
@@ -1796,26 +1797,22 @@ defmodule CodingAgentFramework do
   # Where a heavy run on another host works: an agent's place, or, for a run no agent asks for
   # (the app's own, F-304), the wrapper's folder when it is one the framework knows, the ones
   # the trust rule names (F-286): a configured project's checkout or a worktree under the home.
-  defp run_place(c, w, agent, cwd) do
+  defp run_place(w, known, agent, cwd) do
     case Sessions.Agents.get(w.agents, agent) do
-      nil ->
-        checkouts =
-          for {name, data} <- c.projects,
-              repo = Mains.project(c.home, name, data).repo,
-              into: %{},
-              do: {repo, name}
-
-        known = %{
-          checkouts: checkouts,
-          worktrees: Path.join(c.home, "worktrees"),
-          projects: Map.keys(c.projects)
-        }
-
-        Runs.folder(known, cwd)
-
-      _agent ->
-        Sessions.Agents.place(w.agents, agent)
+      nil -> Runs.folder(known, cwd)
+      _agent -> Sessions.Agents.place(w.agents, agent)
     end
+  end
+
+  # The folders a run no agent asks for may be placed by, each root resolved once (F-307).
+  defp run_known(c) do
+    checkouts =
+      for {name, data} <- c.projects,
+          repo = Mains.project(c.home, name, data).repo,
+          into: %{},
+          do: {repo, name}
+
+    Runs.known(checkouts, Path.join(c.home, "worktrees"), Map.keys(c.projects))
   end
 
   # Stall times where the host has them, the kernel's memory-pressure level on macOS; elsewhere
