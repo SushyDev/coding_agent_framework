@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{HeadlessStandIn, Shell, Tmux}
+  alias CodingAgentFramework.{HeadlessStandIn, Host, Shell, Tmux, ToolHome}
   alias CodingAgentFramework.Config
   alias CodingAgentFramework.Example.{ConfigFile, Console, Run}
 
@@ -89,7 +89,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert Regex.match?(c.projects["app"].branches, "unit/one")
     assert c.resources == %{"seat" => 4, "slot" => 2} and c.lease == %{"seat" => 1}
     assert c.job_lease.landing == %{"slot" => 1}
-    assert c.heavy == []
+    assert c.heavy == [] and c.hosts == %{} and c.workstation == "ws"
     heavy = [%{"match" => "^mix test", "class" => "builder"}]
     data = put_in(ctx.data, ["scheduler"], %{"heavy" => heavy})
 
@@ -111,6 +111,94 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     key = Path.join([home, "git", "signing_key"])
     assert git.author == %{name: "App Bot", email: "bot@example.com", signing_key: key}
     assert git.projects == %{"app" => %{signing_key: Path.join([home, "git", "app_key"])}}
+  end
+
+  # F-337: the other hosts, and a heavy entry sent to one with a forward of the workstation's.
+  test "hosts read into the config's hosts, and a heavy entry's host and forwards into Runs'",
+       ctx do
+    mac = %{"ssh" => "me@mac.local", "dir" => "/Users/me/caf", "locale" => "en_US.UTF-8"}
+    socket = "/run/user/1000/db/.s.PGSQL.5432"
+
+    heavy = [
+      %{
+        "match" => "mix test",
+        "class" => "heavy",
+        "host" => "mac",
+        "forwards" => [
+          %{"unix" => socket, "env" => %{"PGHOST" => "dir", "PGPORT" => "5432"}},
+          %{"tcp" => %{"host" => "127.0.0.1", "port" => 6379}, "env" => %{"R" => "port"}}
+        ]
+      },
+      %{"match" => "mix dialyzer", "class" => "builder", "host" => ["mac", "box"]}
+    ]
+
+    data =
+      Map.merge(ctx.data, %{
+        "workstation" => "box",
+        "hosts" => %{"mac" => mac, "pi" => %{"ssh" => "pi", "dir" => "/caf", "slots" => 3}},
+        "scheduler" => %{"heavy" => heavy}
+      })
+
+    assert {:ok, %Config{} = c} = ConfigFile.read(write!(ctx, data), ctx.env)
+    options = ToolHome.ssh_options(ctx.data["home"])
+    ssh = &Host.ssh(&1, c.programs.ssh, &2, c.programs.kill, [options: options] ++ &3)
+    assert c.workstation == "box"
+
+    assert c.hosts == %{
+             "mac" => %{
+               host: ssh.("mac", "me@mac.local", locale: "en_US.UTF-8"),
+               dir: "/Users/me/caf"
+             },
+             "pi" => %{host: ssh.("pi", "pi", []), dir: "/caf"}
+           }
+
+    assert c.resources == %{"seat" => 4, "slot" => 2, {"slot", "mac"} => 1, {"slot", "pi"} => 3}
+
+    assert c.heavy == [
+             %{
+               match: "mix test",
+               class: :heavy,
+               host: "mac",
+               forwards: [
+                 %{unix: socket, env: [{"PGHOST", :dir}, {"PGPORT", "5432"}]},
+                 %{tcp: {"127.0.0.1", 6379}, env: [{"R", :port}]}
+               ]
+             },
+             %{match: "mix dialyzer", class: :builder, host: ["mac", "box"]}
+           ]
+
+    # Each refusal names its key; then `Runs`' own check reads the forward.
+    entry = hd(heavy)
+    with = fn changes -> put_in(data, ["scheduler", "heavy"], [Map.merge(entry, changes)]) end
+    host = fn changes -> put_in(data, ["hosts", "mac"], Map.merge(mac, changes)) end
+    forward = fn f -> with.(%{"forwards" => [f]}) end
+    at = "scheduler.heavy.0"
+
+    cases = [
+      {put_in(data, ["hosts", "mac"], Map.delete(mac, "ssh")), {"hosts.mac.ssh", :missing}},
+      {host.(%{"dir" => "caf"}), {"hosts.mac.dir", :not_absolute}},
+      {host.(%{"user" => "me"}), {"hosts.mac.user", :unknown_key}},
+      {host.(%{"locale" => "en US"}), {"hosts.mac.locale", :not_a_locale}},
+      {host.(%{"slots" => 0}), {"hosts.mac.slots", :not_positive}},
+      {put_in(data, ["hosts", "box"], mac), {"hosts.box", :workstation}},
+      {Map.put(data, "hosts", []), {"hosts", :not_an_object}},
+      {with.(%{"host" => "mini"}), {at <> ".host", :no_such_host}},
+      {with.(%{"host" => ["mac", "mini"]}), {at <> ".host", :no_such_host}},
+      {with.(%{"nice" => 1}), {at <> ".nice", :unknown_key}},
+      {with.(%{"forwards" => %{}}), {at <> ".forwards", :not_a_list}},
+      {forward.("/run/db.sock"), {at <> ".forwards.0", :not_an_object}},
+      {forward.(%{"unix" => socket, "env" => %{"PGPORT" => 5432}}),
+       {at <> ".forwards.0.env.PGPORT", :not_a_string}},
+      {forward.(%{"unix" => socket, "env" => []}), {at <> ".forwards.0.env", :not_an_object}},
+      {forward.(%{"socket" => socket}), {at <> ".forwards.0.socket", :unknown_key}},
+      {forward.(%{"env" => %{}}), {at <> ".forwards.0", :no_socket}},
+      {forward.(%{"unix" => socket, "tcp" => %{}}), {at <> ".forwards.0", :two_sockets}},
+      {forward.(%{"tcp" => %{"host" => "h"}}), {at <> ".forwards.0.tcp", :missing}},
+      {forward.(%{"unix" => "db.sock"}), {:bad, :heavy}}
+    ]
+
+    for {data, refusal} <- cases,
+        do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
   end
 
   test "each refusal names its key", ctx do
