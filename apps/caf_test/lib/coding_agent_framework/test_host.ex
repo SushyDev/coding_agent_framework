@@ -375,16 +375,23 @@ defmodule CodingAgentFramework.TestHost do
     value
   end
 
-  @doc "Reads a file a stand-in writes, once it has `expected`'s length."
-  def read_when(path, expected) do
-    await(fn ->
-      case File.read(path) do
-        {:ok, text} when byte_size(text) >= byte_size(expected) -> {:ok, text}
-        # A short read is not done yet: with no `wanted`, `await/1` ends on any `{:ok, _}`.
-        {:ok, text} -> {:short, text}
-        other -> other
-      end
-    end)
+  @doc """
+  Reads a file a stand-in writes, once it has `expected`'s length, within `timeout` ms.
+
+      read_when(out, "begun", scaled(2_000))
+  """
+  def read_when(path, expected, timeout \\ 5_000) do
+    await(
+      fn ->
+        case File.read(path) do
+          {:ok, text} when byte_size(text) >= byte_size(expected) -> {:ok, text}
+          # A short read is not done yet: with no `wanted`, `await/1` ends on any `{:ok, _}`.
+          {:ok, text} -> {:short, text}
+          other -> other
+        end
+      end,
+      timeout
+    )
   end
 
   @doc "Ends a process this test started, by its pid; one already gone is fine."

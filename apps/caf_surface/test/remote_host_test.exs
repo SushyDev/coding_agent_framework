@@ -283,6 +283,16 @@ defmodule CodingAgentFramework.RemoteHostTest do
       %{line: line, out: out, err: err, run: run}
     end
 
+    # F-338: a wrapper's first line on its output waits on the copy's sync, the lease, the job's
+    # start and a log poll over the stand-in's ssh, which load lengthens. The wrapper says
+    # `started` once the job's row reads it running: that wait has the setup's bound, as
+    # HostSlots' has, and the line after it the command's alone.
+    defp begun(w, id) do
+      started = "caf-run: started on mac (job run-#{id})\n"
+      assert {:ok, ^started} = read_when(w.err, started, scaled(10_000))
+      assert {:ok, "begun\n"} = read_when(w.out, "begun\n", scaled(2_000))
+    end
+
     defp job_lease(c, id) do
       Enum.find(Scheduler.leases(c.scheduler), &(&1.holder == {"job", id}))
     end
@@ -337,7 +347,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         )
 
       task = Task.async(w.run)
-      assert {:ok, _} = read_when(w.out, "begun")
+      begun(w, "toolu_r3")
 
       File.write!(Path.join(c.dir, "down"), "")
       assert {69, "begun\n", err} = Task.await(task, 20_000)
@@ -391,7 +401,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       command = "echo begun; mix test 2>/dev/null; #{cat} '#{gate}'; echo after > '#{after_gate}'"
       w = wrapped(c, "toolu_g1", command, c.repo)
       {task, pid} = grouped(c, w, c.repo)
-      assert {:ok, _} = read_when(w.out, "begun")
+      begun(w, "toolu_g1")
       assert {:ok, group} = await(fn -> whole_line(pid) end)
 
       {:ok, %{status: 0}} =
@@ -423,7 +433,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         )
 
       task = Task.async(first.run)
-      assert {:ok, _} = read_when(first.out, "begun")
+      begun(first, "toolu_b1")
 
       rerun = wrapped(c, "toolu_b2", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo)
       assert {75, "", err} = rerun.run.()
