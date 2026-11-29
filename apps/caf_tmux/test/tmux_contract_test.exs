@@ -218,6 +218,59 @@ defmodule CodingAgentFramework.TmuxContractTest do
     end
   end
 
+  # F-328: a command run over a non-interactive ssh has an empty `LANG`, so its `LC_CTYPE` is
+  # `C`, and a tmux client then prints each tab and each non-ASCII byte of a format as `_`. The
+  # locale is set on the client's command alone, through a wrapper, not on this VM.
+  describe "a client whose locale is not UTF-8" do
+    setup do
+      {:ok, ctx} = start(:cli)
+      ctx = Map.new(ctx)
+      wrapper = Path.join(ctx.dir, "tmux-c-locale")
+      File.write!(wrapper, ~s(#!#{program!(:sh)}\nLC_ALL=C LANG= exec #{program!(:tmux)} "$@"\n))
+      File.chmod!(wrapper, 0o755)
+      {:ok, server} = CLI.new(programs(host(), %{tmux: wrapper}), {:socket, ctx.socket})
+      {:ok, Map.put(ctx, :server, server)}
+    end
+
+    test "reads its panes, writes, refusals and captures with names and fields intact", ctx do
+      script = ~s(printf 'héllo\\n'; exec #{program!(:cat)} > "$0")
+      argv = [program!(:sh), "-c", script, Path.join(ctx.dir, "alpha.out")]
+      {:ok, pane} = Tmux.new_session(ctx.server, "alpha", argv, size: {50, 5})
+      {:ok, _} = Tmux.new_session(ctx.server, "beta", stand_in(ctx, "beta"))
+
+      # tmux lists sessions by name.
+      assert {:ok,
+              [%{pane: ^pane, session: "alpha", tag: "alpha"}, %{session: "beta", tag: "beta"}]} =
+               Tmux.list_panes(ctx.server)
+
+      assert {:ok, []} = Tmux.list_clients(ctx.server)
+
+      assert {:refused, {:tagged_for, "alpha"}} =
+               Tmux.write(ctx.server, pane, "beta", {:text, "x"})
+
+      assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:line, "ünï"})
+      assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:paste, "caf-c1", "dö\nx"})
+      assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Enter"]})
+      expected = "ünï\n\e[200~dö\nx\e[201~\n"
+      assert {:ok, expected} == received(ctx, pane, "alpha", expected)
+
+      assert {:ok, %{width: 50, text: "héllo\n" <> _}} =
+               await(
+                 fn ->
+                   case Tmux.capture(ctx.server, pane, "alpha") do
+                     {:ok, %{text: "héllo\n" <> _}} = ok -> ok
+                     other -> {:not_yet, other}
+                   end
+                 end,
+                 15_000
+               )
+
+      assert {:ok, :killed} = Tmux.kill_session(ctx.server, "alpha")
+      assert {:ok, :killed} = Tmux.kill_server(ctx.server)
+      refute File.exists?(ctx.socket)
+    end
+  end
+
   defp tmux(%{server: server, socket: socket}, args) do
     {:ok, %{status: 0, output: out}} =
       Shell.run(server.host, server.tmux, ["-S", socket | args], timeout: 5_000)
