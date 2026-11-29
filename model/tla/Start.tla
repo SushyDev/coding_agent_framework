@@ -18,7 +18,10 @@
 (*             running row whose process is gone as stopped, with reason   *)
 (*             exited (F-61); the settles of running and stopping rows     *)
 (*             with no call under way run only at a cue (F-64); the sweep  *)
-(*             of an ended row's worktree (F-311), which Ends cues;        *)
+(*             of an ended row's worktree (F-311), which Ends cues, and    *)
+(*             then of its copies on the hosts (F-323);                    *)
+(*   Copies    remove/3, a copy's removal from its host, which the host    *)
+(*             refuses or does not answer (F-323);                         *)
 (*   Sessions.Worktree the checks of a worktree at a start's path: absent, *)
 (*             a worktree on the start's branch, clean or not, or taken;   *)
 (*   git       `worktree list` and `status` (the checks), `worktree add`,  *)
@@ -106,6 +109,15 @@
 (* abstract: their rows are one more read before the removal. A restart    *)
 (* loses the cue and the sweep under way; the tree's next start cues       *)
 (* every ended row again.                                                  *)
+(*                                                                         *)
+(* A swept tree's copies (F-323, with `Sweep`): a job of a running row     *)
+(* makes a copy of its tree on a host (`copy`, one per path: each host's   *)
+(* copy is its own act by the same rule). Once the sweep found the tree    *)
+(* gone, removed now or absent already, it removes the copy, still holding *)
+(* the path (`copying`). The host may refuse or not answer (`stuck`, a     *)
+(* cause a person clears): the copy stays and the act says why. A later    *)
+(* sweep, at the tree's next start, finds the tree absent and tries the    *)
+(* copy again. No timer and no retry loop.                                 *)
 (*                                                                         *)
 (* Left abstract: the viewer's own failures (Agent.tla), which accounts    *)
 (* the sessions are on, the text of the command line, the worktree's path  *)
@@ -235,7 +247,10 @@ Breaks == {
     "SweepDirty",         \* the sweep does not check that the tree is clean
     "SweepOffBranch",     \* the sweep removes a path that is not a tree on its branch
     "NoSweepHold",        \* a start writes its row at a path a sweep is under way at
-    "ResumeAbsent"        \* a resume at a removed tree goes on to the setup
+    "ResumeAbsent",       \* a resume at a removed tree goes on to the setup
+    \* F-323: a swept tree's copies
+    "CopyWhileKept",      \* the sweep removes the copy of a tree it kept
+    "NoCopyRetry"         \* a sweep that finds the tree absent leaves its copy
 }
 
 ASSUME Break \in Breaks
@@ -298,10 +313,16 @@ VARIABLES
     sweepCue,    \* in memory: the rows a cue asks Sessions to sweep
     sweeping,    \* in memory: the rows whose path a sweep has taken and not ended
     removedOff,  \* ghost: a sweep removed a path that was not a tree on its branch
-    sweptUsable  \* ghost: a sweep removed a tree a row that may run again was at
+    sweptUsable, \* ghost: a sweep removed a tree a row that may run again was at
+    \* F-323: a swept tree's copies
+    copy,        \* host: p -> a copy of p's tree is on a host (Copies' row and folder)
+    stuck,       \* host: p -> the host refuses the copy's removal or does not answer
+    copying,     \* in memory: the rows whose sweep removes the copies, the path still taken
+    copyEarly    \* ghost: a copy was removed while its tree was there
 
 trees == <<wt, dirty, ready, branch, setupRuns, outside>>
-sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable>>
+copyVars == <<copy, stuck, copying, copyEarly>>
+sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable, copyVars>>
 socks == <<sock, cued, hardKills>>
 treeGhosts == <<touched, offTree, removedDirty, reusedDirty>>
 records == <<busy, pidFile, cutTurns>>
@@ -330,8 +351,8 @@ Busy(p) == (\E t \in S : PathOf(t) = p /\ Live(t)) \/ setupRuns[p]
 ForGood(s) == row[s] = "ended" \/ (Break = "SweepFinished" /\ row[s] \in Ended)
 \* A row at path p may use its tree again: it has not ended for good.
 UsableAt(p) == \E t \in S : PathOf(t) = p /\ row[t] \notin {"none", "ended"}
-\* A sweep is under way at path p.
-SweptAt(p) == \E t \in sweeping : PathOf(t) = p
+\* A sweep is under way at path p: at its tree, or at its copies (F-323).
+SweptAt(p) == \E t \in sweeping \cup copying : PathOf(t) = p
 
 \* Recoveries' claim of an end, in Acts (Claim.tla). The state of s's end is
 \* the row's record and the person's clears of s, as the code's key is the
@@ -385,6 +406,8 @@ Init ==
     /\ clears = [s \in S |-> 0]
     /\ claims = {} /\ acting = {} /\ done = {} /\ acted = {} /\ twice = FALSE /\ cutOff = {}
     /\ sweepCue = {} /\ sweeping = {} /\ removedOff = FALSE /\ sweptUsable = FALSE
+    /\ copy = [p \in Paths |-> FALSE] /\ stuck = [p \in Paths |-> FALSE]
+    /\ copying = {} /\ copyEarly = FALSE
 
 \* Writes row s's status; entering an ended status counts as its end.
 SetRow(s, st) ==
@@ -440,7 +463,8 @@ FrameworkDies ==
     /\ setupRuns' = IF Break = "SetupOutlives" THEN setupRuns ELSE [p \in Paths |-> FALSE]
     /\ cued' = [s \in S |-> FALSE]
     /\ RC!Restart
-    /\ sweepCue' = {} /\ sweeping' = {} /\ UNCHANGED <<removedOff, sweptUsable>>
+    /\ sweepCue' = {} /\ sweeping' = {} /\ copying' = {}
+    /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, row, rowProc, starts, resume, past, proc, file, foreign, clock, onTime,
                    ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, clears>>
@@ -451,7 +475,7 @@ FrameworkStarts ==
     /\ ~up /\ up' = TRUE
     /\ cued' = [s \in S |-> Cueable(s)]
     /\ sweepCue' = IF Sweep THEN {s \in S : ForGood(s) /\ row[s] # "none"} ELSE {}
-    /\ UNCHANGED <<sweeping, removedOff, sweptUsable>>
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable, copyVars>>
     /\ UNCHANGED <<late, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
                    records, endVars>>
@@ -471,8 +495,8 @@ RestartAgent(s) ==
                       THEN [setupRuns EXCEPT ![PathOf(s)] = FALSE] ELSE setupRuns
     /\ cued' = [cued EXCEPT ![s] = row[s] \in {"running", "stopping", "orphan"}]
     \* Its sweep's cue and a sweep under way go too, until the tree's next start.
-    /\ sweepCue' = sweepCue \ {s} /\ sweeping' = sweeping \ {s}
-    /\ UNCHANGED <<removedOff, sweptUsable>>
+    /\ sweepCue' = sweepCue \ {s} /\ sweeping' = sweeping \ {s} /\ copying' = copying \ {s}
+    /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, row, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, endVars>>
@@ -895,7 +919,7 @@ EndForGood(s) ==
     /\ Sweep /\ up /\ call[s] = "none" /\ row[s] \in {"stopped", "refused"}
     /\ row' = [row EXCEPT ![s] = "ended"]
     /\ sweepCue' = sweepCue \cup {s}
-    /\ UNCHANGED <<sweeping, removedOff, sweptUsable>>
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable, copyVars>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
@@ -909,7 +933,7 @@ SweepBegins(s) ==
            takes == /\ ForGood(s) /\ ~SweptAt(p)
                     /\ ~UsableAt(p) \/ Break = "SweepFinished"
        IN sweeping' = IF takes THEN sweeping \cup {s} ELSE sweeping
-    /\ UNCHANGED <<removedOff, sweptUsable>>
+    /\ UNCHANGED <<removedOff, sweptUsable, copyVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
@@ -917,13 +941,22 @@ SweepBegins(s) ==
 \* The sweep reads the tree and removes it when it is a tree on its branch
 \* and clean (git worktree remove, no --force); otherwise it is kept and
 \* the refusal is the act's outcome. The branch stays. Either way the path
-\* is given back.
+\* is given back, unless the tree is gone, removed now or absent already,
+\* and a copy of it is on a host: the sweep goes on to the copy (F-323),
+\* still holding the path. Under CopyWhileKept it goes on for a tree kept
+\* too, and under NoCopyRetry only for a tree removed now.
 SweepRemoves(s) ==
     /\ up /\ s \in sweeping
     /\ sweeping' = sweeping \ {s}
-    /\ LET p == PathOf(s) IN
-       IF \/ wt[p] = "tree" /\ (~dirty[p] \/ Break = "SweepDirty")
-          \/ wt[p] = "other" /\ Break = "SweepOffBranch"
+    /\ LET p == PathOf(s)
+           removes == \/ wt[p] = "tree" /\ (~dirty[p] \/ Break = "SweepDirty")
+                      \/ wt[p] = "other" /\ Break = "SweepOffBranch"
+           gone == \/ removes
+                   \/ wt[p] = "none" /\ Break # "NoCopyRetry"
+                   \/ Break = "CopyWhileKept"
+       IN
+       /\ copying' = IF gone /\ copy[p] THEN copying \cup {s} ELSE copying
+       /\ IF removes
          THEN /\ wt' = [wt EXCEPT ![p] = "none"]
               /\ dirty' = [dirty EXCEPT ![p] = FALSE] /\ ready' = [ready EXCEPT ![p] = FALSE]
               /\ removedDirty' = (removedDirty \/ dirty[p])
@@ -932,11 +965,54 @@ SweepRemoves(s) ==
               /\ sweptUsable' = (sweptUsable \/ UsableAt(p))
               /\ UNCHANGED <<branch, setupRuns, outside, offTree, reusedDirty>>
          ELSE UNCHANGED <<trees, treeGhosts, removedOff, sweptUsable>>
-    /\ UNCHANGED sweepCue
+    /\ UNCHANGED <<sweepCue, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, socks, records, endVars>>
 
-Sweeps == \E s \in S : EndForGood(s) \/ SweepBegins(s) \/ SweepRemoves(s)
+\* F-323: the copy's removal (Copies.remove/3), its own act: gone, or kept
+\* while its host refuses or does not answer, and the path is given back.
+CopyRemoved(s) ==
+    /\ up /\ s \in copying
+    /\ copying' = copying \ {s}
+    /\ LET p == PathOf(s) IN
+       IF stuck[p] THEN UNCHANGED <<copy, copyEarly>>
+       ELSE /\ copy' = [copy EXCEPT ![p] = FALSE]
+            /\ copyEarly' = (copyEarly \/ wt[p] = "tree")
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, stuck>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
+                   endVars>>
+
+\* A job of a running row syncs a copy of its tree to a host.
+CopySynced(p) ==
+    /\ Sweep /\ up /\ wt[p] = "tree" /\ ~copy[p]
+    /\ \E t \in S : PathOf(t) = p /\ row[t] = "running"
+    /\ copy' = [copy EXCEPT ![p] = TRUE]
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, stuck, copying, copyEarly>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
+                   endVars>>
+
+\* The copy's host stops answering, or its folder becomes unremovable; a
+\* person clears the cause when they will.
+CopyStuck(p) ==
+    /\ Sweep /\ outside < MaxOutside /\ copy[p] /\ ~stuck[p]
+    /\ stuck' = [stuck EXCEPT ![p] = TRUE] /\ outside' = outside + 1
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, copy, copying, copyEarly>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, wt, dirty, ready, branch, setupRuns,
+                   treeGhosts, socks, records, endVars>>
+
+CopyCleared(p) ==
+    /\ stuck[p] /\ stuck' = [stuck EXCEPT ![p] = FALSE]
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, copy, copying, copyEarly>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
+                   endVars>>
+
+Sweeps ==
+    \/ \E s \in S : EndForGood(s) \/ SweepBegins(s) \/ SweepRemoves(s) \/ CopyRemoved(s)
+    \/ \E p \in Paths : CopySynced(p) \/ CopyStuck(p) \/ CopyCleared(p)
 
 -----------------------------------------------------------------------------
 \* The steps before F-311 leave the sweep's state as it is; the restarts set it.
@@ -977,6 +1053,8 @@ Fairness ==
     /\ WF_vars(K(\E c \in claims : EndSettled(c)))
     \* F-311: Sessions takes each cue, and a sweep it took ends.
     /\ \A s \in S : WF_vars(SweepBegins(s)) /\ WF_vars(SweepRemoves(s))
+    \* F-323: a sweep that went on to the copy removes it or answers why not.
+    /\ \A s \in S : WF_vars(CopyRemoved(s))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -987,7 +1065,8 @@ TypeOK ==
     /\ up \in BOOLEAN
     /\ row \in [S -> {"none", "starting", "running", "stopping", "stopped", "refused",
                       "unknown", "orphan", "ended"}]
-    /\ sweepCue \subseteq S /\ sweeping \subseteq S
+    /\ sweepCue \subseteq S /\ sweeping \subseteq S /\ copying \subseteq S
+    /\ copy \in [Paths -> BOOLEAN] /\ stuck \in [Paths -> BOOLEAN] /\ copyEarly \in BOOLEAN
     /\ call \in [S -> {"none", "check", "add", "setup", "setting", "hold", "viewer", "wait",
                        "stop"}]
     /\ late \in [S -> BOOLEAN] /\ resume \in [S -> BOOLEAN]
@@ -1061,6 +1140,20 @@ EndedTreeSwept ==
       (row[s] = "ended" /\ s \in sweepCue /\ wt[PathOf(s)] = "tree" /\ ~dirty[PathOf(s)]
          /\ restarts = MaxRestarts)
         ~> (wt[PathOf(s)] # "tree" \/ row[s] # "ended" \/ dirty[PathOf(s)])
+
+\* F-323: a copy is removed only after its worktree is: never while the
+\* tree is there.
+CopyAfterTree == ~copyEarly
+
+\* F-323: the copy of a swept tree is removed by a later sweep, though an
+\* earlier one failed at it or a restart cut it, once the host answers and
+\* restarts are over, unless a start of its name took the path again.
+SweptCopyRemoved ==
+    \A s \in S :
+      LET p == PathOf(s) IN
+      (row[s] = "ended" /\ s \in sweepCue /\ wt[p] = "none" /\ copy[p] /\ ~stuck[p]
+         /\ restarts = MaxRestarts)
+        ~> (~copy[p] \/ stuck[p] \/ wt[p] # "none" \/ row[s] # "ended")
 
 \* A new start reuses only a clean worktree; a resume takes its own as it is.
 ReusedWasClean == ~reusedDirty

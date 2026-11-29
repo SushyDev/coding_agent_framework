@@ -105,6 +105,55 @@ defmodule CodingAgentFramework.Copies.Held do
   end
 
   @doc """
+  The copies of agent `name`'s worktree of `project` that `Copies` knows, on every host, for a
+  sweep that removed the tree (F-323, `Start.tla`'s CopyRemoved). Each is `%{host: host, path:
+  path, remove: remove}`: `path` is the copy's folder on the host, from the entry's `dir` with
+  no ssh (nil when `config` names no `dir` for the host), and `remove` a function of no
+  arguments that reaches the host (`host/4`, `:reach`) and removes the copy
+  (`CodingAgentFramework.Copies.remove/3`), each within `timeout` ms. Nothing is reached or
+  removed until `remove` is called. Answers `{:unknown, reason}` when `Copies` does not answer.
+
+      {:ok, [%{host: "mac", path: "/srv/caf/copies/app/app-fix", remove: remove}]} =
+        Held.of_worktree(%{hosts: hosts, copies: copies}, "app", "app-fix", 30_000)
+      {:ok, :removed} = remove.()
+  """
+  @spec of_worktree(map, String.t(), String.t(), pos_integer) ::
+          {:ok, [%{host: String.t(), path: String.t() | nil, remove: (-> term)}]}
+          | {:unknown, term}
+  def of_worktree(%{hosts: hosts, copies: copies}, project, name, timeout) do
+    case Copies.turns(copies) do
+      rows when is_list(rows) ->
+        {:ok,
+         for %{project: ^project, name: ^name, host: host} <- rows do
+           %{
+             host: host,
+             path: copy_path(hosts, host, project, name),
+             remove: fn -> remove(hosts, copies, host, project, name, timeout) end
+           }
+         end}
+
+      unknown ->
+        unknown
+    end
+  end
+
+  defp copy_path(hosts, host, project, name) do
+    with %{dir: dir} when is_binary(dir) <- Map.get(hosts, host),
+         {:ok, {path, _lock}} <- Copies.place(%{dir: dir, project: project, name: name}) do
+      path
+    else
+      _ -> nil
+    end
+  end
+
+  defp remove(hosts, copies, host, project, name, timeout) do
+    with {:ok, %{programs: programs, dir: dir}} <- host(hosts, host, :reach, timeout) do
+      copy = %{programs: programs, dir: dir, project: project, name: name}
+      Copies.remove(copies, copy, timeout: timeout)
+    end
+  end
+
+  @doc """
   Takes the copy's turn, syncs it from `worktree`, makes the program's directory on the host
   and removes the files named in `:clear`, then marks the start as being sent. Answers the
   sync's `{:ok, %{record: record, files: n}}`. Each refusal of the take, the sync or the

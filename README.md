@@ -645,6 +645,9 @@ Built, each from a checked model in `model/tla/`:
   at each agent's end for good, a clean worktree on its branch whose agent will not be resumed,
   with no live job, service or copy, is removed after an act row; the branch stays, and a
   stopped, resumable delegate's tree is kept.
+- a swept worktree's copies on the hosts go after it (F-323, `Start.tla`'s `CopyRemoved`): each
+  an act of its own once the tree is gone; a host that refuses or does not answer keeps its
+  copy, and the next sweep tries it again.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

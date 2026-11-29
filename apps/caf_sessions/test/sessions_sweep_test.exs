@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Acts, Copies, Host, Programs, Sessions, SessionsSetup}
 
   setup {SessionsSetup, :sessions}
 
@@ -170,6 +170,94 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     refute File.exists?(c)
   end
 
+  describe "a swept tree's copies on another host (F-323, Start.tla's CopyRemoved)" do
+    # No remote machine: the host's ssh is a stand-in that drops ssh's own arguments and runs
+    # the command here, as the surface's and Copies' host tests do. The copy is made as a
+    # remote job makes it, by a sync of the worktree on the job's turn.
+    setup ctx do
+      ssh = Path.join(ctx.dir, "ssh")
+
+      File.write!(ssh, """
+      #!#{program!(:bash)}
+      while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+      shift
+      exec #{program!(:sh)} -c "$*"
+      """)
+
+      File.chmod!(ssh, 0o755)
+      {:ok, mac} = Programs.new(Host.ssh("mac", ssh, "mac", program!(:kill)), programs().paths)
+      dir = Path.join(ctx.dir, "copies")
+      copies = start_supervised!({Copies, dir: dir, programs: programs()})
+
+      config = %{
+        hosts: %{"mac" => %{programs: mac, dir: Path.join(ctx.dir, "mac")}},
+        copies: copies
+      }
+
+      of = &Copies.Held.of_worktree(config, &1.project, &1.name, 10_000)
+
+      spec =
+        {Sessions,
+         Keyword.merge(ctx.opts, acts: ctx.acts, uses: fn _ -> {:ok, []} end, copies: of)}
+
+      copier = start_supervised!(Supervisor.child_spec(spec, id: :copier, restart: :temporary))
+      {:ok, copier: copier, copies: copies, mac: mac}
+    end
+
+    test "the sweep removes the tree, then its copy on the other host, each an act", ctx do
+      {path, copy} = copied!(ctx, "c1", "unit/c1")
+      {:ok, {folder, _lock}} = Copies.place(copy)
+      assert File.exists?(Path.join(folder, ".gitignore"))
+
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c1"])
+      assert {:ok, [tree]} = settled(ctx, 1)
+      assert %{target: "c1", outcome: "verified"} = tree
+      assert {:ok, [act]} = settled(ctx, 1, "remove_copy")
+      assert %{actor: "framework", target: "c1", outcome: "verified"} = act
+      assert JSON.decode!(act.detail) == %{"host" => "mac", "path" => folder, "worktree" => path}
+      refute File.exists?(path) or File.exists?(folder)
+      assert Copies.turns(ctx.copies) == []
+    end
+
+    test "a host that refuses keeps the copy, failed; the next sweep removes it", ctx do
+      {path, copy} = copied!(ctx, "c2", "unit/c2")
+      {:ok, {folder, _lock}} = Copies.place(copy)
+      # A folder its files cannot leave: rm runs and refuses.
+      File.chmod!(folder, 0o555)
+      on_exit(fn -> File.chmod(folder, 0o755) end)
+
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
+      assert {:ok, [%{outcome: "verified"}]} = settled(ctx, 1)
+      assert {:ok, [act]} = settled(ctx, 1, "remove_copy")
+      assert %{outcome: "failed", reason: reason} = act
+      assert ["rm", 1 | _] = JSON.decode!(reason)
+      refute File.exists?(path)
+      assert File.exists?(Path.join(folder, ".gitignore"))
+
+      # The cause cleared, the next sweep finds the tree absent and tries the copy again.
+      File.chmod!(folder, 0o755)
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
+      assert {:ok, [_, %{outcome: "verified"}]} = settled(ctx, 2, "remove_copy")
+      assert {:ok, [_]} = settled(ctx, 1)
+      refute File.exists?(folder)
+    end
+
+    # A delegate's tree with a copy on the other host, synced while it ran, then ended for good.
+    defp copied!(ctx, name, branch) do
+      launch = tree_launch(ctx, branch)
+      assert {:ok, _} = Sessions.start(ctx.copier, name, ctx.account, launch)
+      path = Path.join(ctx.root, name)
+      copy = %{programs: ctx.mac, dir: Path.join(ctx.dir, "mac"), project: "app", name: name}
+      assert {:ok, :taken} = Copies.take(ctx.copies, copy, "job-" <> name)
+      sync = [timeout: 10_000, lock_wait: 5_000]
+      assert {:ok, _} = Copies.sync(ctx.copies, copy, "job-" <> name, path, sync)
+      assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job-" <> name)
+      assert {:ok, :stopped} = Sessions.stop(ctx.copier, name)
+      assert {:ok, :ended} = Sessions.ended(ctx.copier, name)
+      {path, copy}
+    end
+  end
+
   # A delegate's tree, started, stopped and ended for good. Answers its path.
   defp ended!(ctx, name, branch) do
     path = stopped!(ctx, name, branch)
@@ -187,12 +275,12 @@ defmodule CodingAgentFramework.SessionsSweepTest do
 
   defp delegate, do: [kind: :delegate, parent: "main"]
 
-  # The act rows once `n` of them settled.
-  defp settled(ctx, n) do
+  # The rows of `act` once `n` of them settled.
+  defp settled(ctx, n, act \\ "remove_worktree") do
     await(
       fn ->
         {:ok, rows} = Acts.rows(ctx.acts)
-        rows = Enum.filter(rows, &(&1.act == "remove_worktree"))
+        rows = Enum.filter(rows, &(&1.act == act))
         if length(rows) == n and Enum.all?(rows, &(&1.status == "settled")), do: {:ok, rows}
       end,
       15_000
