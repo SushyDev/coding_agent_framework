@@ -44,6 +44,7 @@ defmodule CodingAgentFramework.Transcripts.Table do
       schema: @schema,
       table: "transcripts_sessions",
       reads: "transcripts_reads",
+      quiet: true,
       scope: [:host, :account],
       key: :session_id,
       data: [:path, :fold, :rewrites, :problem],
@@ -60,7 +61,10 @@ defmodule CodingAgentFramework.Transcripts.Table do
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Reader.open(meta(), path)
 
-  @doc "A `{host, account}`'s rows and when it was last read; `:unread` before its first read."
+  @doc """
+  A `{host, account}`'s rows and when it was first read, or last read a change (a quiet table,
+  F-325); `:unread` before its first read.
+  """
   @spec rows(db, String.t(), String.t()) :: :unread | {:ok, %{read_at: integer, rows: [map]}}
   def rows(db, host, account), do: Reader.rows(meta(), db, host: host, account: account)
 

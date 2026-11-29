@@ -224,4 +224,15 @@ defmodule CodingAgentFramework.TmuxSamplerTest do
 
     {child, master}
   end
+
+  # F-325: not a quiet table. `Recoveries` needs each sample's own time, so a sample that
+  # changes nothing still writes it.
+  test "a sample that changes nothing still writes its time" do
+    alias CodingAgentFramework.TmuxSampler.Table
+    {:ok, db} = Table.open(Path.join(test_dir(), "idle.db"))
+    read = %{read_at: 1, up: true, generation: 1, start: "s", ids: []}
+    assert {:ok, %{first: true}} = Table.write(db, "h", "x", [], read)
+    assert {:ok, %{ids: [], first: false}} = Table.write(db, "h", "x", [], %{read | read_at: 2})
+    assert %{read_at: 2} = Table.last_read(db, "h", "x")
+  end
 end

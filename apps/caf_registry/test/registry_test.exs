@@ -311,4 +311,44 @@ defmodule CodingAgentFramework.RegistryTest do
       end
     end
   end
+
+  # F-325: each read wrote its reads row, so an idle Registry took its file's write lock every
+  # interval. `data_version` moves on another connection only when one commits.
+  describe "a quiet read" do
+    test "that changes nothing writes nothing after the first; a new file still writes" do
+      dir = TestHost.test_dir()
+      reg = start(dir)
+      me = String.to_integer(System.pid())
+      put(dir, "1.json", JSON.encode!(%{pid: me, sessionId: "one", procStart: lstart(me)}))
+      assert {:ok, %{files: 1}} = Registry.read(reg)
+      {:ok, db} = Table.open(Path.join(dir, "registry.db"))
+      {:ok, %{read_at: at, rows: [row]}} = Registry.rows(reg, "a")
+
+      version = version(db)
+      for _ <- 1..20, do: assert({:ok, %{files: 1, ids: []}} = Registry.read(reg))
+      assert version(db) == version
+      assert {:ok, %{read_at: ^at, rows: [^row]}} = Registry.rows(reg, "a")
+
+      put(dir, "2.json", JSON.encode!(%{pid: me, sessionId: "two", procStart: lstart(me)}))
+      assert {:ok, %{files: 2, ids: [id]}} = Registry.read(reg)
+      assert version(db) != version
+      assert_receive {:cue, %{ids: [^id]}}
+      assert [%{file: "2.json", session_id: "two"}] = Table.rows_by_id(db, [id])
+      assert {:ok, %{files: 2}} = Table.last_read(db, row.host, "a")
+    end
+
+    test "whose counts changed writes them, with no row changed" do
+      {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "counts.db"))
+      read = %{read_at: 1, files: 0, problems: 0}
+      assert {:ok, %{first: true}} = Table.write(db, "h", "a", [], read)
+      assert {:ok, %{ids: [], first: false}} = Table.write(db, "h", "a", [], %{read | read_at: 2})
+      assert {:ok, %{read_at: 1}} = Table.last_read(db, "h", "a")
+      assert {:ok, _} = Table.write(db, "h", "a", [], %{read | read_at: 3, problems: 1})
+      assert {:ok, %{read_at: 3, problems: 1}} = Table.last_read(db, "h", "a")
+      assert {:ok, _} = Table.write(db, "h", "a", [], %{read | read_at: 4, files: 1})
+      assert {:ok, %{read_at: 4, files: 1, problems: 0}} = Table.last_read(db, "h", "a")
+    end
+  end
+
+  defp version(db), do: CodingAgentFramework.Store.query(db, "PRAGMA data_version", [])
 end

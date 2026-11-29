@@ -560,4 +560,32 @@ defmodule CodingAgentFramework.TranscriptsTest do
       assert_receive {:cue, %{topic: "transcripts:test:c", ids: []}}
     end
   end
+
+  # F-325: an idle read wrote its reads row, so it took the file's write lock every interval.
+  test "a read that changes nothing writes nothing after the first; new bytes still write" do
+    dir = TestHost.test_dir()
+    path = Path.join(dir, "s1.jsonl")
+    me = self()
+    db_path = Path.join(dir, "t.db")
+    opts = [programs: TestHost.programs(), accounts: ["a"], db: db_path, notify: &send(me, &1)]
+    {:ok, t} = Transcripts.start_link(opts)
+    File.write!(path, prompt("p1", "go") <> "\n")
+    assert {:ok, %{ids: [id], failed: []}} = Transcripts.read(t, [{"a", "s1", path}])
+    {:ok, db} = Table.open(db_path)
+    {:ok, %{read_at: at, rows: [row]}} = Transcripts.rows(t, "a")
+
+    version = version(db)
+    for _ <- 1..20, do: assert({:ok, %{ids: [], failed: []}} = Transcripts.read(t))
+    assert version(db) == version
+    assert {:ok, %{read_at: ^at, rows: [^row]}} = Transcripts.rows(t, "a")
+
+    File.write!(path, assistant("m1", [text("done")], "end_turn", 2) <> "\n", [:append])
+    assert {:ok, %{ids: [^id]}} = Transcripts.read(t)
+    assert version(db) != version
+    assert_receive %{topic: "transcripts:test:a", ids: [^id]}
+    assert {:ok, %{rows: [new]}} = Table.rows(db, row.host, "a")
+    assert new != row
+  end
+
+  defp version(db), do: CodingAgentFramework.Store.query(db, "PRAGMA data_version", [])
 end

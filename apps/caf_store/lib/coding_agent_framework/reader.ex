@@ -32,6 +32,9 @@ defmodule CodingAgentFramework.Reader do
       options to the rows it answers), `:failed` (the word of a read whose reads row has a
       newer `failed_at`) and `:all` (a function of the db and the filter that answers a
       source's read of `:all` in place of every row: the rows its views take, F-318).
+    * optional `:quiet` (F-325): `true` when no one reads the time of a read that changed
+      nothing, so such a read writes nothing (`write/3`). `TmuxSampler`'s table does not give
+      it: `Recoveries` needs each sample's own `read_at`.
     * a writer's table (F-120's new-2) gives `reads: nil`, `columns:` (its own, in order) and
       `scope: []`: it has no reads table, so its source reads it now, and `read_at` is the
       time of that read.
@@ -190,18 +193,45 @@ defmodule CodingAgentFramework.Reader do
   Writes, in one transaction, each `{scope, changes, read}`: its changes, then its reads row
   (`scope ++ read`, in place of the last one). Answers per scope, in order, the ids put or
   deleted, the same as `{key, id}` in `keyed`, and whether it was the scope's first read.
+
+  A table whose meta gives `quiet: true` writes nothing for a scope that was read before, has
+  no changes, and whose reads row's columns besides `read_at` equal the stored ones (F-325).
+  When no scope writes, no transaction is begun, so an idle read takes no write lock. Such a
+  table's `read_at` is the time of its first read or of the last one that changed something.
   """
   @spec write(meta, Store.db(), [{scope, [change], keyword}]) :: [map]
   def write(meta, db, writes) do
-    Store.transaction(db, fn ->
-      for {scope, changes, read} <- writes do
-        first = last_read(meta, db, scope) == :unread
-        keyed = Enum.flat_map(changes, &change(meta, db, scope, read[:read_at], &1))
-        :ok = Store.upsert(db, meta.reads, scope ++ read)
-        %{scope: scope, ids: Enum.map(keyed, &elem(&1, 1)), keyed: keyed, first: first}
-      end
-    end)
+    if Enum.all?(writes, &idle?(meta, db, &1)) do
+      for {scope, _, _} <- writes, do: %{scope: scope, ids: [], keyed: [], first: false}
+    else
+      Store.transaction(db, fn -> Enum.map(writes, &write_scope(meta, db, &1)) end)
+    end
   end
+
+  defp write_scope(meta, db, {scope, changes, read} = write) do
+    if idle?(meta, db, write) do
+      %{scope: scope, ids: [], keyed: [], first: false}
+    else
+      first = last_read(meta, db, scope) == :unread
+      keyed = Enum.flat_map(changes, &change(meta, db, scope, read[:read_at], &1))
+      :ok = Store.upsert(db, meta.reads, scope ++ read)
+      %{scope: scope, ids: Enum.map(keyed, &elem(&1, 1)), keyed: keyed, first: first}
+    end
+  end
+
+  # A quiet table's read that changes nothing it stores: no row, and no reads column but its
+  # time. The reader is its table's one writer, so what it reads here is what it wrote last.
+  defp idle?(%{quiet: true} = meta, db, {scope, [], read}) do
+    case read_row(meta, db, scope) do
+      %{read_at: at} = stored when is_integer(at) ->
+        Enum.all?(meta.read -- [:read_at], &(stored[&1] == read[&1]))
+
+      _ ->
+        false
+    end
+  end
+
+  defp idle?(_meta, _db, _write), do: false
 
   defp change(meta, db, scope, at, {:put, key, row}) do
     dump = Map.get(meta, :dump, fn _, value -> value end)

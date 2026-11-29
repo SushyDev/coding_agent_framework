@@ -478,4 +478,27 @@ defmodule CodingAgentFramework.UsageTest do
              five_source: "stream"
            }
   end
+
+  # F-325: an idle read wrote its reads row, so it took the file's write lock every interval.
+  test "a read that changes nothing writes nothing after the first; a newer status line writes" do
+    %{accounts: accounts, usage: usage, db: path} = start(["a"])
+    now = System.os_time(:second)
+    {:ok, file} = Accounts.usage_file(accounts, "a")
+    File.mkdir_p!(Path.dirname(file))
+    File.write!(file, JSON.encode!(week(5, now + 86_400)))
+    assert {:ok, _} = Usage.read(usage)
+    {:ok, db} = Table.open(path)
+    {:ok, %{read_at: at, rows: [row]}} = Table.rows(db)
+
+    version = Store.query(db, "PRAGMA data_version", [])
+    for _ <- 1..20, do: assert({:ok, _} = Usage.read(usage))
+    assert Store.query(db, "PRAGMA data_version", []) == version
+    assert {:ok, %{read_at: ^at, rows: [^row]}} = Table.rows(db)
+
+    File.write!(file, JSON.encode!(week(7, now + 86_400)))
+    File.touch!(file, now + 60)
+    assert {:ok, _} = Usage.read(usage)
+    assert Store.query(db, "PRAGMA data_version", []) != version
+    assert {:ok, %{rows: [%{used: 7.0}]}} = Table.rows(db)
+  end
 end
