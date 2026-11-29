@@ -1362,13 +1362,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} =
       await(fn -> with %{status: "ended"} = row <- session_row(ctx, name), do: {:ok, row} end)
 
-    # One settle walks only the rows that may still move: the 10 running ones.
+    # Each settle walks only the rows that may still move: the 10 running ones. The stop's own
+    # cue, cast once its answer is sent, may bring one more settle; a cue first ends any under
+    # way.
+    cue(ctx, delegates)
+    :erlang.trace_pattern({Delegates, :settle, 1}, true, [:local])
     :erlang.trace_pattern({Delegates, :settle_row, 3}, true, [:local])
     :erlang.trace(delegates, true, [:call])
     on_exit(fn -> :erlang.trace_pattern({:_, :_, :_}, false, [:local]) end)
     cue(ctx, delegates)
     :erlang.trace(delegates, false, [:call])
-    assert walked(delegates, 0) == length(running)
+    assert {settles, rows} = walked(delegates, {0, 0})
+    assert settles >= 1 and rows == settles * length(running)
 
     # The list and the cap are as before: every row finished with its report taken, and only
     # the running ones hold their parent's cap.
@@ -1510,11 +1515,13 @@ defmodule CodingAgentFramework.DelegatesTest do
     id
   end
 
-  defp walked(pid, n) do
+  # The settles traced, and the rows they walked.
+  defp walked(pid, {settles, rows}) do
     receive do
-      {:trace, ^pid, :call, {_, :settle_row, _}} -> walked(pid, n + 1)
+      {:trace, ^pid, :call, {_, :settle, _}} -> walked(pid, {settles + 1, rows})
+      {:trace, ^pid, :call, {_, :settle_row, _}} -> walked(pid, {settles, rows + 1})
     after
-      0 -> n
+      0 -> {settles, rows}
     end
   end
 
