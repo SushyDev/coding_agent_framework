@@ -1,0 +1,135 @@
+defmodule CodingAgentFramework.IntakeTableIndexTest do
+  @moduledoc """
+  `Intake.Table`'s reads use an index (F-314): each statement the table runs on
+  `intake_events` searches by an index or the primary key and never scans the table, and a file
+  made before the indexes gains them at its next open, with its rows read the same.
+  """
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.Intake.Table
+  alias CodingAgentFramework.{Store, TestHost}
+
+  @columns "id, host, account, key, event, session_id, data, problem, hold, decision, " <>
+             "written_at, actor, prompt, deadline, held_at"
+
+  # The statements `Intake.Table` runs on `intake_events`, as its functions build them. A
+  # function that changes its statement changes it here too.
+  @statements %{
+    start:
+      "UPDATE intake_events SET hold = 'lost', written_at = ?2 " <>
+        "WHERE host = ?1 AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
+    insert_seen:
+      "SELECT id, hold, decision FROM intake_events WHERE host = ?1 AND account = ?2 AND key = ?3",
+    sweep_tool_rows:
+      "DELETE FROM intake_events WHERE host = ?1 AND written_at < ?2 " <>
+        "AND event IN ('PostToolUse', 'PostToolUseFailure') RETURNING id",
+    move: "UPDATE intake_events SET hold = ?3 WHERE id = ?1 AND hold = ?2 RETURNING id",
+    rows: "SELECT #{@columns} FROM intake_events WHERE host = ?1 AND account = ?2 ORDER BY id",
+    last_read:
+      "SELECT max(started_at, coalesce((SELECT max(written_at) FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2), 0)) FROM intake_starts WHERE host = ?1",
+    session:
+      "SELECT #{@columns} FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND session_id = ?3 ORDER BY id",
+    newest:
+      "SELECT max(written_at) FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND session_id = ?3",
+    waiting:
+      "SELECT #{@columns} FROM intake_events WHERE host = ?1 AND hold IN ('held', 'deciding') " <>
+        "AND (event = 'PermissionRequest' OR prompt = 'stop_cap') ORDER BY id",
+    holds:
+      "SELECT #{@columns} FROM intake_events WHERE host = ?1 AND hold IS NOT NULL " <>
+        "AND (event = 'PermissionRequest' OR prompt = 'stop_cap') ORDER BY id",
+    events:
+      "SELECT #{@columns} FROM intake_events WHERE host = ?1 AND event = ?2 AND id > ?3 " <>
+        "ORDER BY id",
+    rows_by_id: "SELECT #{@columns} FROM intake_events WHERE id IN (?1, ?2) ORDER BY id",
+    tracker_ids:
+      "SELECT #{@columns} FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND id IN (?3, ?4) ORDER BY id"
+  }
+
+  # The schema before F-314: the table and its unique key, without the indexes or the columns
+  # a later build added.
+  @old_schema """
+  CREATE TABLE intake_events (
+    id INTEGER PRIMARY KEY, host TEXT NOT NULL, account TEXT NOT NULL, key TEXT NOT NULL,
+    event TEXT, session_id TEXT, data TEXT, problem TEXT, hold TEXT, decision TEXT,
+    written_at INTEGER NOT NULL, actor TEXT, UNIQUE (host, account, key));
+  CREATE TABLE intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
+  """
+
+  @indexes ~w(intake_events_event intake_events_hold intake_events_session intake_events_written)
+
+  test "each statement on intake_events searches by an index, and none scans it" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plan.db"))
+
+    for {name, sql} <- @statements do
+      # A plan does not depend on the values bound, only on how many there are.
+      marks = Regex.scan(~r/\?(\d+)/, sql) |> Enum.map(fn [_, n] -> String.to_integer(n) end)
+      args = List.duplicate(1, Enum.max(marks, fn -> 0 end))
+      plan = Enum.map(Store.query(db, "EXPLAIN QUERY PLAN " <> sql, args), &List.last/1)
+      on_table = Enum.filter(plan, &(&1 =~ "intake_events"))
+
+      assert on_table != [], "#{name}: #{inspect(plan)}"
+
+      for step <- on_table do
+        refute step =~ ~r/^SCAN( TABLE)? intake_events/, "#{name} scans: #{inspect(plan)}"
+        assert step =~ "USING", "#{name}: #{inspect(plan)}"
+      end
+    end
+  end
+
+  test "a file made before the indexes gains them at open, and its rows read the same" do
+    path = Path.join(TestHost.test_dir(), "old.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+    Store.query(old, "INSERT INTO intake_starts VALUES ('h', 1)", [])
+
+    rows = [
+      ["h", "work", "k1", "PermissionRequest", "s1", "held", 10],
+      ["h", "work", "k2", "UserPromptSubmit", "s1", nil, 11],
+      ["h", "work", "k3", "Stop", "s2", "answered", 12],
+      ["h", "home", "k1", "PermissionRequest", "s3", "held", 13]
+    ]
+
+    for row <- rows do
+      Store.query(
+        old,
+        "INSERT INTO intake_events (host, account, key, event, session_id, hold, written_at) " <>
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        row
+      )
+    end
+
+    assert index_names(old) == []
+    before = Store.query(old, "SELECT * FROM intake_events ORDER BY id", [])
+
+    {:ok, db} = Table.open(path)
+
+    assert index_names(db) == @indexes
+
+    assert Store.query(db, "SELECT #{old_columns()} FROM intake_events ORDER BY id", []) ==
+             before
+
+    assert Enum.map(Table.waiting(db, "h"), & &1.key) == ~w(k1 k1)
+    assert Enum.map(Table.holds(db, "h"), & &1.id) == [1, 4]
+    assert Table.session(db, "h", "work", "s1") == {:ok, %{last: 2, held: [1]}}
+    assert Table.newest(db, "h", "work", "s1") == {:ok, 11}
+    assert Enum.map(Table.events(db, "h", "UserPromptSubmit", 0), & &1.id) == [2]
+    assert Table.last_read(db, "h", "work") == {:ok, %{read_at: 12}}
+  end
+
+  defp old_columns,
+    do:
+      "id, host, account, key, event, session_id, data, problem, hold, decision, written_at, actor"
+
+  defp index_names(db) do
+    db
+    |> Store.query(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'intake_events' " <>
+        "AND sql IS NOT NULL ORDER BY name",
+      []
+    )
+    |> List.flatten()
+  end
+end

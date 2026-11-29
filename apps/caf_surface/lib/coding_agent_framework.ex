@@ -108,6 +108,11 @@ defmodule CodingAgentFramework do
   require Logger
 
   @local {127, 0, 0, 1}
+  # The two HTTP listeners, their default bound to end open connections at a stop, and how far
+  # the child's own bound sits above it (F-314).
+  @listeners [:intake_http, :mcp_http]
+  @listener_timeout 5_000
+  @listener_margin 1_000
   @names "Elixir.CodingAgentFramework.Instance."
 
   @doc """
@@ -1065,7 +1070,11 @@ defmodule CodingAgentFramework do
     children =
       for {key, build} <- children(w, notify),
           started.(key),
-          do: %{id: key, start: {__MODULE__, :start_part, [tab, key, build, w.c]}}
+          do: %{
+            id: key,
+            start: {__MODULE__, :start_part, [tab, key, build, w.c]},
+            shutdown: shutdown(w.c, key)
+          }
 
     # The home's holder, which took the home before this tree started: first, so it stops last,
     # and the tree ends when it does, since the home is no longer held (F-215).
@@ -1096,7 +1105,7 @@ defmodule CodingAgentFramework do
         {:error, refused}
 
       {module, opts} ->
-        with {:ok, pid} <- module.start_link(Config.options(c, key, opts)) do
+        with {:ok, pid} <- module.start_link(part_options(c, key, opts)) do
           :ets.insert(tab, {key, pid})
           Cues.started(lookup(tab, :cues), key, pid)
           watch(tab, key, pid)
@@ -1104,6 +1113,25 @@ defmodule CodingAgentFramework do
         end
     end
   end
+
+  # A listener's `parts` options are the tree's to read, not Bandit's (`listener/3`); every
+  # other part takes its own over its wiring.
+  defp part_options(_c, key, opts) when key in @listeners, do: opts
+  defp part_options(c, key, opts), do: Config.options(c, key, opts)
+
+  # A listener on 127.0.0.1 (F-314): at a stop it ends its open connections, a held hook's
+  # among them, within its `shutdown_timeout`, and the child's own bound sits above it, so the
+  # server ends them itself before its supervisor would kill it.
+  defp listener(c, key, opts) do
+    tcp = [shutdown_timeout: listener_timeout(c, key)]
+    {Bandit, opts ++ [ip: @local, startup_log: false, thousand_island_options: tcp]}
+  end
+
+  defp listener_timeout(c, key),
+    do: Config.options(c, key, shutdown_timeout: @listener_timeout)[:shutdown_timeout]
+
+  defp shutdown(c, key) when key in @listeners, do: listener_timeout(c, key) + @listener_margin
+  defp shutdown(_c, _key), do: 5_000
 
   # A raised error, as the app records it (F-126's new-1): a part's process that ends by a
   # crash, not a `{:unknown, reason}` answer, which its caller already holds and an act's row
@@ -1258,7 +1286,7 @@ defmodule CodingAgentFramework do
          ]
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
-         {Bandit, plug: {Endpoint, opts}, ip: @local, port: c.ports.intake, startup_log: false}
+         listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)
        end},
       # A viewer attached is a person's intervention in `Acts`, under the name `Interventions`
       # writes a person's others by (F-199).
@@ -1623,7 +1651,7 @@ defmodule CodingAgentFramework do
         {:mcp_http,
          fn pid ->
            plug = {MCP.Plug, mcp: pid.(:mcp)}
-           {Bandit, plug: plug, ip: @local, port: c.ports.mcp, startup_log: false}
+           listener(c, :mcp_http, plug: plug, port: c.ports.mcp)
          end},
         {:ends,
          fn pid ->

@@ -227,7 +227,10 @@ defmodule CodingAgentFramework.Config do
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits` and `bound`;
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
     person's interventions, `"person"` by default), `settle` and `slack`; `registry`,
-    `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`. Each is ms but for a count and a name. An option not named is the part's own
+    `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `intake_http` and `mcp_http`
+    `shutdown_timeout`, how long a listener waits on its open connections at a stop before it
+    ends them (5 s by default; about 500 ms is enough, since a stop ends a held hook either
+    way, F-314). Each is ms but for a count and a name. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
 
@@ -682,7 +685,9 @@ defmodule CodingAgentFramework.Config do
     registry: [timeout: :ms],
     transcripts: [timeout: :ms],
     stream: [timeout: :ms, wake: :ms],
-    mcp: [cap: :ms]
+    mcp: [cap: :ms],
+    intake_http: [shutdown_timeout: :ms],
+    mcp_http: [shutdown_timeout: :ms]
   }
 
   @doc """

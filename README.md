@@ -612,6 +612,9 @@ Built, each from a checked model in `model/tla/`:
 - each usage window comes from the newest source that has it (F-309): a status line without the
   five-hour window keeps the one a stream gave, an older reading never replaces a newer one's
   window, and a five-hour window past its reset reads as unread.
+- the hook events' table is read by index (F-314): by hold, by session, by event and by time,
+  so no read scans it; and the two HTTP listeners take `parts` `shutdown_timeout` (5 s by
+  default), so a stop with a held hook open waits that long, not a fixed 5 s.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,
