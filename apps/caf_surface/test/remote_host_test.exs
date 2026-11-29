@@ -126,6 +126,30 @@ defmodule CodingAgentFramework.RemoteHostTest do
     assert log == head <> status
   end
 
+  test "StartsOnCheckout: a job runs in a copy with the worktree's index, staged apart (F-343)",
+       c do
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    git = program!(:git)
+    in_repo = fn args -> {_, 0} = System.cmd(git, ["-C", c.repo | args], env: env) end
+    File.write!(Path.join(c.repo, "b.txt"), "b\n")
+    in_repo.(["add", "a.txt", "b.txt"])
+    in_repo.(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"])
+    File.write!(Path.join(c.repo, "a.txt"), "staged\n")
+    in_repo.(["add", "a.txt"])
+    File.write!(Path.join(c.repo, "b.txt"), "unstaged\n")
+    {status, 0} = System.cmd(git, ["-C", c.repo, "status", "--porcelain"], env: env)
+    assert status == "M  a.txt\n M b.txt\n"
+    {cached, 0} = System.cmd(git, ["-C", c.repo, "diff", "--cached"], env: env)
+
+    # The job's git reads the test's config too, so the diffs compare as written.
+    command =
+      "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; " <>
+        "#{git} status --porcelain && #{git} diff --cached"
+
+    assert {:ok, %{exit: 0, log: log}} = run(c, "j1", "mac", [program!(:sh), "-c", command])
+    assert log == status <> cached
+  end
+
   @tag :app_shape
   test "a job on a host declared as an app declares it runs with the programs found there", c do
     # The stand-in's ssh PATH has no program: each is found on the entry's `env` PATH.

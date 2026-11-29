@@ -151,8 +151,16 @@
 (* (GitRefuses), and exits. A cut push or reset is left for the next sync, *)
 (* which does both again. A run starts only on a copy whose head is its    *)
 (* sync's commit (StartsOnCheckout). Left abstract: the files of the       *)
-(* commit, a worktree with no commit (the copy's head is then unborn too), *)
-(* and the index's staged changes, which the copy does not keep.           *)
+(* commit, and a worktree with no commit (the copy's head is then unborn   *)
+(* too).                                                                   *)
+(*                                                                         *)
+(* The index (F-343) goes with the head as one value, <<c, s>>: the agent  *)
+(* stages (Stage) or commits (Commit, which makes the index the new head's *)
+(* tree); a sync reads both at its start, its one push carries the index's *)
+(* commit beside the head's, and its one reset sets both. The reset is one *)
+(* step: on the host its commands run under the lock and the sync checks   *)
+(* the head and the tree it printed, so a cut one leaves the copy refused  *)
+(* or stale for the next sync, never started on (IndexFromHead).           *)
 (*                                                                         *)
 (* The Hosts box's contract (F-163): a run only on a synced copy           *)
 (* (StartsOnSyncedCopy), one sync writing at a time, an answer only what   *)
@@ -182,6 +190,7 @@ CONSTANTS
     MaxTaken,       \* another program taking a forward's local port
     JFwds,          \* the jobs whose run names forwards (F-330)
     MaxCommits,     \* the agent's commits in the worktree, which move its head (F-329)
+    MaxStages,      \* the agent's staged changes over the head, which move its index (F-343)
     GitOld,         \* the host's git fails every step of the checkout (missing or too old)
     Break           \* "none", or the guard removed (see Breaks)
 
@@ -220,6 +229,7 @@ Breaks == {
     "GitWithoutLock",       \* the push and the reset run on the host without the copy's lock
     "GitFallback",          \* a push or reset the host's git refused goes on to the files
     "TrustHead",            \* a sync skips push and reset when the row says the copy has the head
+    "IndexFromHead",        \* the reset sets the copy's index to the head's tree, not the worktree's index
     "StartBeforeForward",   \* a job's start is sent before its forward connection is up
     "FailRunsAnyway",       \* a job whose forward failed runs without it
     "ForwardUntilCall"      \* a job's forward ends only when its call reads the job's end
@@ -230,7 +240,7 @@ ASSUME Jobs \cap Svcs = {} /\ Fetched \subseteq Paths /\ Fwds \subseteq Svcs /\ 
 ASSUME "none" \notin Codes /\ "timeout" \notin Codes
 ASSUME /\ MaxDrops \in Nat /\ MaxRestarts \in Nat /\ MaxEdits \in Nat /\ MaxLost \in Nat
        /\ MaxSvcRestarts \in Nat /\ MaxFwdDrops \in Nat /\ MaxFwdFails \in Nat /\ MaxTaken \in Nat
-       /\ MaxCommits \in Nat /\ GitOld \in BOOLEAN
+       /\ MaxCommits \in Nat /\ MaxStages \in Nat /\ GitOld \in BOOLEAN
 
 None == "none"
 Runs == Jobs \cup Svcs
@@ -256,8 +266,11 @@ FwdRows == {None, "starting", "open", "reopening", "failed"}
 \* No forward command under way: a service's first start is gen 1.
 NoCmd == 0
 \* A copy with no .git, or no head read yet.
-NoHead == -1
-Heads == {NoHead} \cup (0..MaxCommits)
+NoHead == <<-1, -1>>
+\* What a sync reads of the worktree and sets in the copy, as one value: the
+\* head commit and the index, <<c, s>>, s = 0 the head's tree, s > 0 an index
+\* with s staged changes over it (F-343).
+Heads == {NoHead} \cup ((0..MaxCommits) \X (0..MaxStages))
 \* A sync's three commands, each on the host under the copy's lock: the push
 \* of the head's objects (with the copy's git init), the reset of HEAD and the
 \* index to that commit, and the rsync of the files.
@@ -326,15 +339,15 @@ VARIABLES
     fcut,       \* the states whose claim a restart cut off before a reopen
     badReport,  \* services whose row reported a forward open while its ssh did not hold the port
     \* The copy as a git checkout (F-329). The worktree:
-    whead,      \* its head commit, 0..MaxCommits
+    whead,      \* its head commit and index, <<c, s>> in Heads
     \* The framework's memory:
-    scommit,    \* [Runs -> Heads]: the head commit the run's sync read before it pushed
+    scommit,    \* [Runs -> Heads]: the head and index the run's sync read before it pushed
     ph,         \* [Runs -> Steps]: the step of the run's sync whose command is under way
     \* The workstation, durable, only under TrustHead:
     known,      \* the head the copies table says the copy has
     \* The host:
-    cobjs,      \* the commits whose objects the copy's own .git holds
-    chead,      \* the copy's HEAD and index, or NoHead: the copy is no checkout
+    cobjs,      \* the heads and indexes whose commits the copy's own .git holds
+    chead,      \* the copy's HEAD and index, one value, or NoHead: the copy is no checkout
     \* Ghost:
     badHead,    \* runs that started on a copy whose head is not their sync's commit
     \* A job's forwards (F-330): the job's own ssh with its -R forwards, on the
@@ -392,8 +405,8 @@ TypeOK ==
     /\ port \in [Svcs -> {"free", "fwd", "other"}]
     /\ fto \in [Svcs -> Nat] /\ reopened \subseteq Svcs \X (Nat \X Nat)
     /\ twice \in BOOLEAN /\ fcut \subseteq Svcs \X (Nat \X Nat) /\ badReport \subseteq Svcs
-    /\ whead \in 0..MaxCommits /\ scommit \in [Runs -> Heads] /\ ph \in [Runs -> Steps]
-    /\ known \in Heads /\ cobjs \subseteq 0..MaxCommits /\ chead \in Heads
+    /\ whead \in Heads \ {NoHead} /\ scommit \in [Runs -> Heads] /\ ph \in [Runs -> Steps]
+    /\ known \in Heads /\ cobjs \subseteq Heads /\ chead \in Heads
     /\ badHead \subseteq Runs
     /\ jf \in [Jobs -> {"none", "opening", "up", "failed", "ended"}] /\ bare \subseteq Jobs
 
@@ -433,7 +446,7 @@ Init ==
     /\ fdrops = 0 /\ ffails = 0 /\ taken = 0
     /\ fto = [s \in Svcs |-> 0] /\ reopened = {}
     /\ twice = FALSE /\ badReport = {}
-    /\ whead = 0 /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
+    /\ whead = <<0, 0>> /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
     /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
     /\ jf = [j \in Jobs |-> "none"] /\ bare = {}
 
@@ -614,8 +627,11 @@ HostLocks(r) ==
 
 \* The host's git does the step, and its host side still holds the lock: the
 \* push brings the commit's objects into the copy's .git (made by git init on
-\* the copy's first push); the reset sets the copy's HEAD and index to the
-\* commit, and leaves its files alone. A reset of a commit the copy lacks fails.
+\* the copy's first push), and in the same push the index's commit when the
+\* index is not the head's tree (F-343); the reset sets the copy's HEAD to the
+\* commit and its index to the index's tree, and leaves its files alone. A
+\* reset of a commit the copy lacks fails. Under IndexFromHead the reset leaves
+\* the index at the head's tree, as before F-343.
 GitDoes(r) ==
     /\ ~GitOld /\ hs[r] = "writing"
     /\ ph[r] = "push" \/ (ph[r] = "reset" /\ scommit[r] \in cobjs)
@@ -623,7 +639,7 @@ GitDoes(r) ==
     /\ IF ph[r] = "push"
        THEN /\ cobjs' = cobjs \cup {scommit[r]}
             /\ UNCHANGED chead
-       ELSE /\ chead' = scommit[r]
+       ELSE /\ chead' = IF Break = "IndexFromHead" THEN <<scommit[r][1], 0>> ELSE scommit[r]
             /\ UNCHANGED cobjs
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits,
@@ -667,10 +683,22 @@ StepDone(r) ==
     /\ UNCHANGED fvars
     /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead>>
 
-\* The agent commits in the worktree: its head moves, its files stay.
+\* The agent commits in the worktree: its head moves, and the index is the new
+\* head's tree; its files stay.
 Commit ==
-    /\ whead < MaxCommits
-    /\ whead' = whead + 1
+    /\ whead[1] < MaxCommits
+    /\ whead' = <<whead[1] + 1, 0>>
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts,
+                   edits, lost, svcRestarts, answer, fresh, cover, badStart, fetched, since,
+                   clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead>>
+
+\* The agent stages a change (F-343): the index moves, the head and files stay.
+Stage ==
+    /\ whead[2] < MaxStages
+    /\ whead' = <<whead[1], whead[2] + 1>>
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts,
                    edits, lost, svcRestarts, answer, fresh, cover, badStart, fetched, since,
@@ -1462,6 +1490,7 @@ Next ==
     \/ \E s \in Svcs : AskService(s) \/ AskRestart(s)
     \/ \E p \in Paths : Edit(p)
     \/ Commit
+    \/ Stage
     \/ \E r \in Runs :
         \/ SyncBegins(r) \/ SyncSkipped(r) \/ SyncCompletes(r) \/ SyncCut(r)
         \/ HostLocks(r) \/ HostGivesUp(r) \/ HostSideEnds(r)
@@ -1520,8 +1549,9 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 StartsOnSyncedCopy == badStart = {}
 
 \* A job or service starts only on a copy that is a git checkout of the head
-\* its sync read: HEAD and the index at that commit (F-329). A push or a reset
-\* that a drop or a restart cut leaves the copy for the next sync to repair.
+\* and index its sync read: HEAD at that commit (F-329), the index the
+\* worktree's (F-343). A push or a reset that a drop or a restart cut leaves
+\* the copy for the next sync to repair, never a start on a mixed index.
 StartsOnCheckout == badHead = {}
 
 \* The copy is written by one sync at a time, counting the host's side of a
