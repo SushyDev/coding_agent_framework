@@ -20,9 +20,6 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
         "WHERE host = ?1 AND hold IN ('held', 'deciding', 'answering') RETURNING id, account",
     insert_seen:
       "SELECT id, hold, decision FROM intake_events WHERE host = ?1 AND account = ?2 AND key = ?3",
-    sweep_tool_rows:
-      "DELETE FROM intake_events WHERE host = ?1 AND written_at < ?2 " <>
-        "AND event IN ('PostToolUse', 'PostToolUseFailure') RETURNING id",
     move: "UPDATE intake_events SET hold = ?3 WHERE id = ?1 AND hold = ?2 RETURNING id",
     rows: "SELECT #{@columns} FROM intake_events WHERE host = ?1 AND account = ?2 ORDER BY id",
     last_read:

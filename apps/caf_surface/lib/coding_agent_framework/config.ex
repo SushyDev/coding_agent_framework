@@ -246,7 +246,8 @@ defmodule CodingAgentFramework.Config do
     `holder` `timeout`; `sampler` `interval` (the config's `interval` by default); `intake`
     `deadline`, `tool_deadline`, `waiter_deadline` and `stop_deadline` (each under its hook's
     timeout less the margin `Intake.Plug` waits past it), `beat`, `stop_cap`, and the prune's
-    `prune_keep`, `prune_every` and `prune_batch` (a week, a minute and 200 rows, F-341); `sessions`
+    `prune_keep`, `prune_every` and `prune_batch` (a week, a minute and 200 rows, F-341),
+    `tool_rows_keep` (a week) and `place_stale` (twice the longer kept span, F-351); `sessions`
     `look` and `poll`; `recoveries` `max_age`, `window` and `end_grace`; `scheduler`
     `queue_bound` and `max_wait` (a count, or a map with every class; `max_wait` is 240 000
     for every class by default, the `landing` class's included, and an app whose landing gates
@@ -739,7 +740,9 @@ defmodule CodingAgentFramework.Config do
       stop_cap: :count,
       prune_keep: :ms,
       prune_every: :ms,
-      prune_batch: :count
+      prune_batch: :count,
+      tool_rows_keep: :ms,
+      place_stale: :ms
     ],
     sessions: [look: :ms, poll: :ms],
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],

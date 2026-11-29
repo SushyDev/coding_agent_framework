@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.Intake.Table do
   event by `{host, account, key}`; `intake_starts`, when each host's `Intake` last started;
   `intake_stops`, each session's count of `Stop` blocks in a row; `intake_pauses`, the
   pauses the `Stop` hold reads, per agent and per project; and `intake_places`, the place each
-  reader that keeps one has read up to, which the prune (`prune/4`, F-341) never passes.
+  reader that keeps one has read up to, which the prune (`prune/4`, F-341) never passes while
+  the place is written within its bound (F-351).
 
   `CodingAgentFramework.Intake` is the one writer. A host whose `Intake` never started is
   `:unread`, never an empty list. A row's `hold` is nil for an event that is not held, and
@@ -19,7 +20,7 @@ defmodule CodingAgentFramework.Intake.Table do
   F-202 has none.
 
   Every read is by an index (F-314): by hold for `waiting/2`, `holds/2` and `start/3`; by
-  session for `session/4` and `newest/4`; by event for `events/4` and `sweep_tool_rows/3`; by
+  session for `session/4` and `newest/4`; by event for `events/4`; by
   `written_at` for `last_read/3`'s newest time; by session and time for `shown/3`'s newest
   rows (F-318); by key or id for the rest. A file made before gains the indexes at its next
   open, since the schema makes them `IF NOT EXISTS`.
@@ -277,34 +278,23 @@ defmodule CodingAgentFramework.Intake.Table do
     end
   end
 
-  @doc """
-  Deletes the rows of `PostToolUse` and `PostToolUseFailure` written before `before` (ms), for
-  `host`. Other events stay.
-  """
-  @spec sweep_tool_rows(db, String.t(), integer) :: :ok
-  def sweep_tool_rows(db, host, before) do
-    Store.query(
-      db,
-      "DELETE FROM intake_events WHERE host = ?1 AND written_at < ?2 " <>
-        "AND event IN ('PostToolUse', 'PostToolUseFailure') RETURNING id",
-      [host, before]
-    )
-
-    :ok
-  end
-
-  # `model/tla/Prune.tla`'s Prune, each guard a clause: written before the kept span; never
-  # held, or settled, and not a hold a metric reads (`holds/2`: the design prunes no metric's
-  # fact); at or before the place of every reader of its event; and not its session's newest
-  # row, by id or by time (`session/4`'s `last`, `newest/4` and `shown/3` read those). The rows
-  # are walked in id order, oldest first, and the walk stops at the batch: `+e.host` keeps the
-  # planner off the hold index, by which it read every row of the host and sorted them.
+  # `model/tla/Prune.tla`'s Prune, each guard a clause: written before the kept span (`?4` for
+  # a post-tool row, `?2` for the rest: F-351 folded the post-tool sweep in); never held, or
+  # settled, and not a hold a metric reads (`holds/2`: the design prunes no metric's fact); at
+  # or before the place of every reader of its event whose place was written at or after `?5`
+  # (a place older is stale, the spec's Stale); and not its session's newest row, by id or by
+  # time (`session/4`'s `last`, `newest/4` and `shown/3` read those). The rows are walked in id
+  # order, oldest first, and the walk stops at the batch: `+e.host` keeps the planner off the
+  # hold index, by which it read every row of the host and sorted them.
   @prune "DELETE FROM intake_events WHERE id IN (SELECT e.id FROM intake_events e " <>
-           "WHERE +e.host = ?1 AND e.written_at < ?2 AND (e.hold IS NULL OR " <>
+           "WHERE +e.host = ?1 AND e.written_at < CASE WHEN e.event IN " <>
+           "('PostToolUse', 'PostToolUseFailure') THEN ?4 ELSE ?2 END " <>
+           "AND (e.hold IS NULL OR " <>
            "(e.hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') " <>
            "AND e.event IS NOT 'PermissionRequest' AND e.prompt IS NOT 'stop_cap')) " <>
            "AND NOT EXISTS (SELECT 1 FROM intake_places p WHERE p.host = ?1 " <>
-           "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id) " <>
+           "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id " <>
+           "AND p.written_at >= ?5) " <>
            "AND (e.session_id IS NULL OR (EXISTS (SELECT 1 FROM intake_events n " <>
            "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
            "AND n.id > e.id) AND EXISTS (SELECT 1 FROM intake_events n " <>
@@ -319,14 +309,46 @@ defmodule CodingAgentFramework.Intake.Table do
   every reader of its event (`put_place/6`), and a later row of its session is there by id
   and by time, so a session's newest row stays.
 
+  `before` is one time for every row, or a map: `rows:` for every row, `tool_rows:` for a
+  `PostToolUse` or `PostToolUseFailure` row (F-351: the post-tool rows have a kept span of
+  their own), and `places:`, the time a place must have been written at or after to hold the
+  prune (an older one is stale, `stale/3`); with an integer, or without `places:`, every place
+  holds.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "prune.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
       iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", 1_000, 500)
       []
+      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", %{rows: 1_000, tool_rows: 500}, 500)
+      []
   """
-  @spec prune(db, String.t(), integer, pos_integer) :: [{integer, String.t()}]
-  def prune(db, host, before, batch) do
-    for [id, account] <- Store.query(db, @prune, [host, before, batch]), do: {id, account}
+  @spec prune(db, String.t(), integer | map, pos_integer) :: [{integer, String.t()}]
+  def prune(db, host, before, batch) when is_integer(before),
+    do: prune(db, host, %{rows: before}, batch)
+
+  def prune(db, host, %{rows: rows} = before, batch) do
+    # No `places:` is the lowest integer, which every place's time is at or after.
+    places = Map.get(before, :places) || -9_223_372_036_854_775_808
+    values = [host, rows, batch, Map.get(before, :tool_rows, rows), places]
+    for [id, account] <- Store.query(db, @prune, values), do: {id, account}
+  end
+
+  @doc """
+  The readers of `host` whose place was last written before `since` (ms): stale places, which
+  no longer hold the prune (F-351). Their rows stay; a place written again holds once more.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "stale.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> alias CodingAgentFramework.Intake.Table
+      iex> Table.put_place(db, "laptop", "gone", nil, 3, 10)
+      iex> Table.put_place(db, "laptop", "interventions", "UserPromptSubmit", 7, 50)
+      iex> Table.stale(db, "laptop", 20)
+      ["gone"]
+  """
+  @spec stale(db, String.t(), integer) :: [String.t()]
+  def stale(db, host, since) do
+    sql = "SELECT reader FROM intake_places WHERE host = ?1 AND written_at < ?2 ORDER BY reader"
+    for [reader] <- Store.query(db, sql, [host, since]), do: reader
   end
 
   @doc "The statement `prune/4` runs: what a test reads the plan of."
