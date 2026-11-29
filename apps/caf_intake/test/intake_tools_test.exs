@@ -137,6 +137,9 @@ defmodule CodingAgentFramework.IntakeToolsTest do
 
     assert %{"additionalContext" => _} = decision(post(intake, tool("PreToolUse", "t5")))
 
+    # t5's row is marked answered by the plug's cast after the response (F-319's new-3).
+    :sys.get_state(intake)
+
     assert Enum.map(rows(db), &{&1.hold, &1.problem}) == [
              {"passed", ~s(["context_too_long",10001])},
              {"passed", ~s(["bad_answer","updated_input"])},
