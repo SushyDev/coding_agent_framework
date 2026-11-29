@@ -350,6 +350,29 @@ defmodule CodingAgentFramework.TestHost do
     end
   end
 
+  @doc """
+  The per-test timeout a `test_helper.exs` passes to `ExUnit.start/1` (`timeout:`): ExUnit's own
+  60 s, times the factor `read_load!/0` read, so a test whose waits grow with the load is not
+  killed while each wait is still within its bound (F-326 new-5). `ExUnit.start/1` takes one
+  timeout for the whole suite, so the factor is the one read at the suite's start, as every
+  `scaled/1` bound's is. With a `scale` it answers for that factor; at no load (1) it is 60 s.
+  It is never less than 60 s and never `:infinity`.
+
+      iex> CodingAgentFramework.TestHost.test_timeout(1)
+      60_000
+
+      iex> CodingAgentFramework.TestHost.test_timeout(3)
+      180_000
+
+  A helper reads the load first:
+
+      CodingAgentFramework.TestHost.read_load!()
+      ExUnit.start(timeout: CodingAgentFramework.TestHost.test_timeout())
+  """
+  def test_timeout, do: scaled(60_000)
+
+  def test_timeout(scale) when is_integer(scale) and scale >= 1, do: 60_000 * scale
+
   # Linux keeps them in /proc/loadavg; macOS answers `sysctl -n vm.loadavg`, as `{ 1.2 3.4 5.6 }`.
   defp load_averages! do
     text =

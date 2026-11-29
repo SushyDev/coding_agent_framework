@@ -148,7 +148,12 @@ defmodule CodingAgentFramework.MailboxLoadTest do
 
     # The resume's launch read its offset from the reader's memory, before its answer.
     size = File.stat!(ctx.files["back"]).size
-    {:ok, _} = await(fn -> if Table.get(ctx.mtable, back).from_byte == size, do: {:ok, true} end)
+    # The pass's slow reads grow with the load, so its bound does too (F-326 new-3).
+    {:ok, _} =
+      await(
+        fn -> if Table.get(ctx.mtable, back).from_byte == size, do: {:ok, true} end,
+        scaled(5_000)
+      )
 
     # Each row's line comes: the next passes settle every row delivered.
     for id <- ids do
