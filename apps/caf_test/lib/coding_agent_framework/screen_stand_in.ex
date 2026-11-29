@@ -65,6 +65,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
     a result line above the box, as `Screen.result/3` reads 2.1.322's (modeled, not captured:
     F-233's new-1), one pair per reload; written with `reloaded: false`, the echo alone, a
     reload that never draws its result;
+  - written with `status_line: :draw`, it draws its status line (F-356): it pipes an input to
+    `$CLAUDE_CONFIG_DIR/framework/statusline.sh`, the command `Accounts.prepare/3` writes with
+    `programs:`, once its idle or running screen is first shown, and again at each Enter of
+    `/model <m>` or `/effort <l>`, with the new value. Such an Enter runs no turn: the two are
+    local commands (F-353's new-5, an assumption). The input has the shape the 2.1.322 bundle
+    builds, in the fields the framework reads: `session_id` first, then `model:{id:Je,
+    display_name:bs(Je)}`, `cost:{…,total_duration_ms:lIe(),…}` (the time since the start,
+    so no two draws have the same bytes) and `...Lw(Je)&&{effort:{level:HI(Je,Ce)}}`. A word
+    `m` is drawn as id `claude-<m>-0`, as an alias resolves to a full id, and one that starts
+    `claude-` as itself. It starts at `--model` and `--effort`, else `opus` and `medium`.
+    Written with `status_line: :still`, it draws at its start only, never after a switch;
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture).
 
@@ -198,12 +209,21 @@ defmodule CodingAgentFramework.ScreenStandIn do
     suffix = suffix <> if(marks != "", do: "-marks", else: "")
     once = if opts[:paste_mode] == :once, do: "1", else: ""
     suffix = suffix <> if(once != "", do: "-once", else: "")
+
+    status =
+      case Keyword.get(opts, :status_line) do
+        nil -> ""
+        :draw -> "draw"
+        :still -> "still"
+      end
+
+    suffix = suffix <> if(status != "", do: "-line#{status}", else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once}}
+       {redraw, every, proc_start, stat_dir, marks, once, status}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -320,7 +340,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once}} = flags
+     {redraw, every, proc_start, stat_dir, marks, once, status}} = flags
 
     ~s"""
     #!#{program!(:bash)}
@@ -329,7 +349,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
       printf '{"loggedIn": true, "authMethod": "stand_in", "loginExpiresAt": null}\\n'; exit 0
     fi
     name='' resume='' screen=#{first} sel=1 prompt='' dialogs='#{dialogs}' choice=no transcript='#{transcript}'
-    reloaded='#{reloaded}' shown='' ignore=0
+    reloaded='#{reloaded}' shown='' ignore=0 status='#{status}' model=opus effort=medium
     # `choice` is the option the dialog holds, `drawn` the one its marker is drawn on. Until a
     # pending second draw (`redraw`, once; `every`, always), only `drawn` moves.
     drawn=no redraw='#{redraw}' every='#{every}' pending='' first_at=0
@@ -340,6 +360,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
         --name) name=$2; shift 2 ;;
         --resume) resume=$2; shift 2 ;;
         --screen) screen=$2; shift 2 ;;
+        --model) model=$2; shift 2 ;;
+        --effort) effort=$2; shift 2 ;;
         --ignore-escapes) ignore=$2; shift 2 ;;
         --) prompt=$2; break ;;
         *) shift ;;
@@ -396,6 +418,19 @@ defmodule CodingAgentFramework.ScreenStandIn do
       local s=$1
       s=${s//\\\\/\\\\\\\\}; s=${s//\\"/\\\\\\"}; s=${s//$'\\n'/\\\\n}; s=${s//$'\\t'/\\\\t}
       printf '%s' "$s"
+    }
+    # The status line drawn (F-356): its input, in 2.1.322's shape where the framework reads it,
+    # piped to the account's own `statusline.sh`, which `Accounts.prepare/3` writes. Its
+    # `total_duration_ms` is the time since the start, so no two draws have the same bytes. A
+    # model's word resolves to an id that holds it, as an alias resolves to a full id.
+    statusline() {
+      [ -n "$status" ] && [ -n "$CLAUDE_CONFIG_DIR" ] || return 0
+      local s="$CLAUDE_CONFIG_DIR/framework/statusline.sh" id=$model
+      [ -f "$s" ] || return 0
+      [[ $id == claude-* ]] || id="claude-$id-0"
+      printf '{"session_id":"%s","transcript_path":"","cwd":"%s","model":{"id":"%s","display_name":"%s"},"cost":{"total_cost_usd":0,"total_duration_ms":%d},"effort":{"level":"%s"}}' \\
+        "${resume:-stand-in-$$}" "$(json "$PWD")" "$(json "$id")" "$(json "$model")" $(($(ms) - started)) "$(json "$effort")" |
+        #{program!(:sh)} "$s"
     }
     # The first turn's lines in the transcript, as 2.1.322 writes a start's prompt.
     tx() {
@@ -463,6 +498,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # next `idle` is the turn's end, not the one before it.
     first() {
       announce idle
+      statusline
       [ -n "$prompt" ] || return 0
       announce busy
       printf '%s' "$prompt" > "#{dir}/prompts/$$"
@@ -472,7 +508,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # `box` is the text the box holds, `view` how it is drawn, `pastes` the pastes in it.
     box='' view='' pastes=0
     [ $screen = idle ] && first
-    [ $screen = running ] && announce busy
+    [ $screen = running ] && announce busy && statusline
     [ $screen = limit_wait ] && announce busy
     # A menu among the startup dialogs is shown before the session file; a running one after it,
     # which says `waiting` while it is drawn, as Claude Code's own question does.
@@ -564,6 +600,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
       elif [ "$key" = $'\\n' ] || [ "$key" = $'\\r' ]; then
         [ $screen = running ] && continue
         printf '%s\\n' "${box//$'\\n'/\\\\n}" >> "#{dir}/submitted"
+        # `/model <m>` and `/effort <l>`: local commands that run no turn (F-353's assumption);
+        # the value moves, and the status line is drawn again unless the stand-in is `:still`.
+        if [[ $box == '/model '* ]] || [[ $box == '/effort '* ]]; then
+          if [[ $box == '/model '* ]]; then model=${box#/model }; else effort=${box#/effort }; fi
+          box='' view='' pastes=0
+          [ "$status" = draw ] && statusline
+          read -t 0 || draw
+          continue
+        fi
         if [ "$box" = /reload-plugins ]; then
           shown="$shown❯ /reload-plugins"$'\\n'
           [ -n "$reloaded" ] && shown="$shown  ⎿  Reloaded: 1 plugin · 0 skills · 0 agents · 0 hooks"$'\\n'

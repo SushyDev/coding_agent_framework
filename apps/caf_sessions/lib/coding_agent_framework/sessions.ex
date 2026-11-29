@@ -585,6 +585,24 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:put_meta, name, meta}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  Writes an operator's switch of running agent `name`'s model or effort on its row, once
+  `Mailbox` read it back from the session's status line (F-356, `Reload.tla`'s `Confirm`):
+  `{:model, word}` writes the operator's word to `model`, so a resume launches at it;
+  `{:effort, level}` writes `effort` with `effort_source` `"status_line"`, as the status line's
+  own fold does (`cue/2`). Written in one step of this process, the row's one writer, and only
+  while the row is `running` with process `pid`, the one the switch typed into. Answers
+  `{:ok, row}`; refused `:no_session`, `{:not_running, status}`, `:replaced` (another process
+  runs now) or `{:bad, :model | :effort}`. Option: `:timeout` (ms, default 5 000).
+
+      Sessions.switched(sessions, "app-main", 4242, {:effort, "high"})
+      #=> {:ok, %{name: "app-main", effort: "high", effort_source: "status_line", ...}}
+  """
+  @spec switched(GenServer.server(), String.t(), integer, {:model | :effort, String.t()}, keyword) ::
+          outcome(map)
+  def switched(sessions, name, pid, change, opts \\ []),
+    do: call(sessions, {:switched, name, pid, change}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
   Writes the usage limit agent `name`'s last turn ended at, or its remedy's phase, on its row
   (`Sessions.Table`'s `usage_limit`, F-185): `limit` a map with `"until"` (the reset, Unix
   seconds) and the remedy's own keys (`Sessions.Limit`), a map without `"until"` (the counts a
@@ -1142,6 +1160,20 @@ defmodule CodingAgentFramework.Sessions do
            %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session} do
         Table.update(state.db, row.id, meta: text)
         announce(state, row)
+        {:ok, Table.get(state.db, state.host.name, name)}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:switched, name, pid, change}, _from, state) do
+    reply =
+      with {:ok, fields} <- switch_fields(change),
+           %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
+           :ok <-
+             if(row.status == "running", do: :ok, else: {:refused, {:not_running, row.status}}),
+           :ok <- if(row.pid == pid, do: :ok, else: {:refused, :replaced}) do
+        write(state, row, fields)
         {:ok, Table.get(state.db, state.host.name, name)}
       end
 
@@ -2446,6 +2478,20 @@ defmodule CodingAgentFramework.Sessions do
 
     :ok
   end
+
+  # A confirmed switch's fields (F-356): the operator's word for the model; the level, from the
+  # status line, for the effort.
+  defp switch_fields({:model, model}) do
+    if ClaudeCLI.model?(model), do: {:ok, model: model}, else: {:refused, {:bad, :model}}
+  end
+
+  defp switch_fields({:effort, level}) do
+    if level in ClaudeCLI.efforts(),
+      do: {:ok, effort: level, effort_source: "status_line"},
+      else: {:refused, {:bad, :effort}}
+  end
+
+  defp switch_fields(_change), do: {:refused, {:bad, :model}}
 
   defp undecided(row, why),
     do: Logger.debug("sessions: settle of running #{row.name} decided nothing: #{why}")

@@ -1,0 +1,206 @@
+defmodule CodingAgentFramework.MailboxSwitchTest do
+  @moduledoc """
+  F-356: the operator's switch of an interactive session's model or effort (`Reload.tla`'s
+  switch). A real `Sessions` (one with the waiter hook in a main session's overlay), `Intake`
+  behind Bandit, `Registry`, `Transcripts` and `Inlet`, real dtach and tmux in this test's own
+  directory, `ScreenStandIn` in place of Claude Code's screen, drawing its status line through
+  the account's real `statusline.sh`, and `WaiterStandIn` for its side of the waiter. Each test
+  names the `Reload.tla` property it checks.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Accounts, Grants, Inlet, Intake, Mailbox, ScreenStandIn}
+  alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.Sessions.Table
+
+  setup {SessionsSetup, :sessions}
+
+  setup ctx do
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "d1", project: "app", parent: "main"}
+    ]
+
+    db = Path.join(ctx.dir, "caf.db")
+    # The account's status line command, which the stand-in draws through (F-347).
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+    {:ok, _} = Accounts.prepare(accounts, "work", %{programs: programs()})
+    secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    intake = start_supervised!({Intake, db: db, host: "test"})
+    plug = {Intake.Plug, intake: intake, secret: secret}
+
+    server =
+      start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    opts = ctx.opts ++ [waiter: %{port: port, secret: secret}]
+    waiting = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :waiting))
+
+    transcripts =
+      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+
+    inlet = start_supervised!({Inlet, tmux: ctx.server})
+
+    mopts = [
+      db: db,
+      grants: Grants.new(fn -> tree end),
+      stream: ctx.stream,
+      sessions_db: db,
+      host: "test",
+      intake: intake,
+      inlet: inlet,
+      registry: ctx.registry,
+      transcripts: transcripts,
+      accounts: accounts,
+      home: ctx.dir
+    ]
+
+    {:ok, mopts: mopts, intake: intake, waiting: waiting, inlet: inlet}
+  end
+
+  # IntoIdleTurn, RowReadBack, SwitchAnsweredOnce: into an idle session whose waiter holds its
+  # turn, the waiter is passed, the command typed once, and the row moves once a draw since the
+  # Enter names the value. No turn ran, so no waiter holds after: the next switch types at once.
+  test "an idle session switches its effort, then its model, and the row moves", ctx do
+    main = main(ctx, ctx.waiting, status_line: :draw)
+    m = mailbox(ctx, ctx.waiting)
+    hook = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {:ok, true} = await_waiter(ctx, main)
+
+    assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high")
+    assert {0, ""} = Task.await(hook, 10_000)
+    assert %{effort: "high", effort_source: "status_line", model: "opus"} = row(ctx)
+
+    assert {:ok, %{model: "sonnet"}} = Mailbox.set_model(m, "main", "sonnet")
+    assert %{effort: "high", model: "sonnet"} = row(ctx)
+
+    assert ScreenStandIn.submitted(ctx.dir) ==
+             ["/effort high", "/model sonnet"]
+  end
+
+  # SwitchPass waits for a turn under way: nothing is typed until it ends, then the switch goes.
+  # BusyTypedNothing: past the wait's bound with the turn still running, busy, nothing typed.
+  test "a turn under way is waited for; past the bound the switch is busy", ctx do
+    main(ctx, ctx.sessions, status_line: :draw, screen: "running")
+    m = mailbox(ctx, ctx.sessions)
+
+    assert {:refused, :busy} = Mailbox.set_effort(m, "main", "low", wait: 500)
+    assert ScreenStandIn.submitted(ctx.dir) == []
+
+    switch = Task.async(fn -> Mailbox.set_effort(m, "main", "low") end)
+    assert {:ok, :sent} = Inlet.interrupt(ctx.inlet, "main", release: "2.1.322")
+    assert {:ok, %{effort: "low"}} = Task.await(switch, 30_000)
+    assert ScreenStandIn.submitted(ctx.dir) == ["/effort low"]
+    assert %{effort: "low", effort_source: "status_line"} = row(ctx)
+  end
+
+  # RowReadBack (and `Break_Reload_OldDraw`): with no draw since the Enter the switch is unknown
+  # and the row unchanged, though the last draw, from before the Enter, names the value asked.
+  test "with no draw since the Enter the switch is unknown and the row unchanged", ctx do
+    main(ctx, ctx.sessions, status_line: :still, effort: "high")
+    m = mailbox(ctx, ctx.sessions)
+    assert {:ok, "high"} = drawn(ctx, "high")
+
+    assert {:unknown, :no_read_back} =
+             Mailbox.set_effort(m, "main", "high", fresh: 0, read_back: 1_000)
+
+    assert ScreenStandIn.submitted(ctx.dir) == ["/effort high"]
+    assert %{effort: "high", effort_source: "launch"} = row(ctx)
+
+    assert {:unknown, :no_read_back} =
+             Mailbox.set_model(m, "main", "sonnet", read_back: 1_000)
+
+    assert %{model: "opus"} = row(ctx)
+  end
+
+  # F-353's new-3: a switch to the value a fresh reading names types nothing, and the row is
+  # written as a confirmed switch writes it.
+  test "a switch to the value in force answers ok with nothing typed", ctx do
+    main(ctx, ctx.sessions, status_line: :draw, effort: "high")
+    m = mailbox(ctx, ctx.sessions)
+    assert {:ok, "high"} = drawn(ctx, "high")
+
+    assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high")
+    assert {:ok, %{model: "opus"}} = Mailbox.set_model(m, "main", "opus")
+    assert ScreenStandIn.submitted(ctx.dir) == []
+    assert %{effort: "high", effort_source: "status_line", model: "opus"} = row(ctx)
+  end
+
+  test "the checks refuse before anything is typed", ctx do
+    m = mailbox(ctx, ctx.sessions)
+    assert {:refused, :bad_effort} = Mailbox.set_effort(m, "main", "extreme")
+    assert {:refused, :unknown_model} = Mailbox.set_model(m, "main", "opus now")
+    assert {:refused, :unknown_model} = Mailbox.set_model(m, "main", "--help")
+    assert {:refused, {:no_agent, "main"}} = Mailbox.set_effort(m, "main", "high")
+
+    # A session that draws no status line has nothing to read the switch back by.
+    main(ctx, ctx.sessions, [])
+    assert {:refused, :no_status_line} = Mailbox.set_effort(m, "main", "high")
+
+    # A headless delegate has no screen.
+    assert {:ok, _} =
+             Sessions.start(
+               ctx.sessions,
+               "d1",
+               ctx.account,
+               SessionsSetup.headless(ctx, :at_start)
+             )
+
+    assert {:refused, :headless} = Mailbox.set_model(m, "d1", "sonnet")
+
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "main")
+    assert {:refused, :ended} = Mailbox.set_effort(m, "main", "high")
+    assert ScreenStandIn.submitted(ctx.dir) == []
+  end
+
+  defp main(ctx, sessions, opts) do
+    claude =
+      ScreenStandIn.write!(
+        ctx.dir,
+        "2.1.322",
+        stand_in_idle(),
+        Keyword.take(opts, [:status_line])
+      )
+
+    claude =
+      case opts[:screen] do
+        nil ->
+          claude
+
+        screen ->
+          wrapper = Path.join(ctx.dir, "claude-#{screen}")
+          File.write!(wrapper, "#!#{program!(:bash)}\nexec #{claude} --screen #{screen} \"$@\"\n")
+          File.chmod!(wrapper, 0o755)
+          wrapper
+      end
+
+    launch = Keyword.put(SessionsSetup.launch(ctx, :at_start), :claude, claude)
+    launch = if opts[:effort], do: Keyword.put(launch, :effort, opts[:effort]), else: launch
+    {:ok, %{pid: pid, session_id: sid}} = Sessions.start(sessions, "main", ctx.account, launch)
+    settings = Path.join(ctx.account.config_dir, "framework/agents/main.settings.json")
+    {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
+    %{pid: pid, sid: sid, settings: settings, transcript: transcript}
+  end
+
+  defp mailbox(ctx, sessions),
+    do: start_supervised!({Mailbox, Keyword.put(ctx.mopts, :sessions, sessions)})
+
+  defp row(ctx), do: Table.get(ctx.table, "test", "main")
+
+  # The session's reading, once the Registry reads one that names `effort`.
+  defp drawn(ctx, effort) do
+    await(fn ->
+      {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
+      {:ok, %{rows: rows}} = CodingAgentFramework.Registry.rows(ctx.registry, "work")
+      if Enum.any?(rows, &(&1.line_effort == effort)), do: {:ok, effort}
+    end)
+  end
+
+  defp await_waiter(ctx, main) do
+    await(fn ->
+      if Intake.waiter?(ctx.intake, "work", main.sid) == {:ok, true}, do: {:ok, true}
+    end)
+  end
+end

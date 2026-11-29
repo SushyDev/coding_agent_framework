@@ -49,6 +49,28 @@ defmodule CodingAgentFramework.RegistryLineTest do
            } = by_file(reg)
   end
 
+  # F-356: a draw is told from another by its bytes' digest, and from when a read first found it.
+  test "a reading's digest and time stay while its bytes do, and move with a new draw", ctx do
+    session(ctx.dir, 31, "s-d")
+    line(ctx.dir, "s-d", ~s({"session_id":"s-d","cost":{"total_duration_ms":1}}))
+    assert {:ok, _} = Registry.read(ctx.reg)
+    assert %{"31.json" => %{line_digest: d1, line_at: at1}} = by_file(ctx.reg)
+    assert is_binary(d1) and is_integer(at1)
+
+    assert {:ok, _} = Registry.read(ctx.reg)
+    assert %{"31.json" => %{line_digest: ^d1, line_at: ^at1}} = by_file(ctx.reg)
+
+    line(ctx.dir, "s-d", ~s({"session_id":"s-d","cost":{"total_duration_ms":2}}))
+    assert {:ok, _} = Registry.read(ctx.reg)
+    assert %{"31.json" => %{line_digest: d2, line_at: at2}} = by_file(ctx.reg)
+    assert d2 != d1 and at2 >= at1
+
+    # A session with no reading has neither.
+    session(ctx.dir, 32, "s-n")
+    assert {:ok, _} = Registry.read(ctx.reg)
+    assert %{"32.json" => %{line_digest: nil, line_at: nil}} = by_file(ctx.reg)
+  end
+
   test "a session id that is not a plain id names no file", %{dir: dir, reg: reg} do
     File.write!(Path.join(dir, "sessions/21.json"), ~s({"pid": 21, "sessionId": "../x"}))
     File.write!(Path.join([dir, "framework", "x.json"]), ~s({"effort":{"level":"high"}}))
@@ -88,7 +110,7 @@ defmodule CodingAgentFramework.RegistryLineTest do
 
     {:ok, db} = Table.open(path)
 
-    assert {:ok, %{rows: [%{pid: 7, line_effort: nil, line_model: nil}]}} =
+    assert {:ok, %{rows: [%{pid: 7, line_effort: nil, line_model: nil, line_digest: nil}]}} =
              Table.rows(db, "h", "a")
   end
 

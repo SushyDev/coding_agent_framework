@@ -44,7 +44,11 @@ defmodule CodingAgentFramework.Registry do
   command that `CodingAgentFramework.Accounts.prepare/3` writes keeps
   (`CodingAgentFramework.Registry.SessionFile.line/1`).
   A session that drew none, a headless one say, reads nil for both; a reading half written keeps
-  the last good one. A changed reading is a changed row, so it is cued as any change is.
+  the last good one. A changed reading is a changed row, so it is cued as any change is. The row
+  also keeps a digest of the reading's bytes (`line_digest`) and when a read first found them
+  (`line_at`, ms), so a caller tells a draw made since a moment from one made before it
+  (F-356): each draw's input names the session's running time, so no two draws have the same
+  bytes.
 
   **A turn is followed** (F-281). With an `interval:`, a read that leaves a live file reading a
   turn in flight (`busy`, `shell` or `waiting`) reads again `follow:` ms after it (1 s by
@@ -72,7 +76,7 @@ defmodule CodingAgentFramework.Registry do
   @account "\0caf-account\0"
   @mark "\0caf-file\0"
   @line "\0caf-line\0"
-  @line_keys [:line_effort, :line_model]
+  @line_keys [:line_effort, :line_model, :line_digest, :line_at]
   # Per account, a marker, then one listing and every file's bytes, each after a marker no JSON
   # text holds (a raw NUL). `$1` is the host's cat, by its path from `Programs`, so nothing is
   # looked up through PATH; the rest are the accounts' config directories, in order. After a
@@ -338,6 +342,8 @@ defmodule CodingAgentFramework.Registry do
   end
 
   defp write(state, by_account) do
+    at = System.os_time(:millisecond)
+
     parsed =
       Map.new(by_account, fn {account, files} ->
         cached = Map.get(state.cache, account, %{})
@@ -345,7 +351,7 @@ defmodule CodingAgentFramework.Registry do
         {account,
          Map.new(files, fn {file, {bytes, line}} ->
            {row, problem} = parse(bytes, cached[file])
-           {file, {Map.merge(row, line(line, cached[file])), problem}}
+           {file, {Map.merge(row, line(line, cached[file], at)), problem}}
          end)}
       end)
 
@@ -366,8 +372,6 @@ defmodule CodingAgentFramework.Registry do
            {file, Map.merge(row, %{problem: problem, alive: live, proc_start: start})}
          end)}
       end)
-
-    at = System.os_time(:millisecond)
 
     writes =
       for {account, files} <- rows do
@@ -403,13 +407,20 @@ defmodule CodingAgentFramework.Registry do
   end
 
   # The session's status line reading: none without its file, and the last good one while the
-  # file is half written (the command writes it in place).
-  defp line(nil, _cached), do: Map.new(@line_keys, &{&1, nil})
+  # file is half written (the command writes it in place). Its digest tells one draw from
+  # another (F-356): each draw's input has the session's running time, so two never have the
+  # same bytes. `line_at` is when this read first found those bytes, kept while they stay.
+  defp line(nil, _cached, _at), do: Map.new(@line_keys, &{&1, nil})
 
-  defp line(bytes, cached) do
+  defp line(bytes, cached, at) do
     case SessionFile.line(bytes) do
-      {:ok, line} -> line
-      {:malformed, _} -> Map.merge(line(nil, nil), Map.take(cached || %{}, @line_keys))
+      {:ok, line} ->
+        digest = :crypto.hash(:sha256, bytes) |> binary_part(0, 16) |> Base.encode16(case: :lower)
+        same = cached != nil and cached[:line_digest] == digest
+        Map.merge(line, %{line_digest: digest, line_at: if(same, do: cached[:line_at], else: at)})
+
+      {:malformed, _} ->
+        Map.merge(line(nil, nil, at), Map.take(cached || %{}, @line_keys))
     end
   end
 

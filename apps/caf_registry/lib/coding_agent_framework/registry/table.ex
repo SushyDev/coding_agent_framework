@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.Registry.Table do
   `line_effort` and `line_model` are the session's newest status line reading (F-347): the
   `effort.level` and `model.id` of the last input Claude Code handed its `statusLine` command,
   as `CodingAgentFramework.Accounts`' command keeps it per session, or NULL when it drew none
-  or its input had none.
+  or its input had none. `line_digest` is a digest of that reading's bytes, and `line_at` the
+  time in ms a read first found them (F-356): a new draw is a new digest.
 
   `CodingAgentFramework.Registry` is the one writer. Anyone may open the file and read: a
   `{host, account}` with no read row is `:unread`, never an empty list.
@@ -22,7 +23,8 @@ defmodule CodingAgentFramework.Registry.Table do
   alias CodingAgentFramework.Reader
 
   @data ~w(pid session_id cwd name name_source status version kind entrypoint proc_start
-           started_at status_updated_at updated_at extra problem alive line_effort line_model)a
+           started_at status_updated_at updated_at extra problem alive line_effort line_model
+           line_digest line_at)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS registry_sessions (
@@ -32,7 +34,7 @@ defmodule CodingAgentFramework.Registry.Table do
     version TEXT, kind TEXT, entrypoint TEXT, proc_start TEXT,
     started_at INTEGER, status_updated_at INTEGER, updated_at INTEGER,
     extra TEXT, problem TEXT, alive TEXT NOT NULL, written_at INTEGER NOT NULL,
-    line_effort TEXT, line_model TEXT,
+    line_effort TEXT, line_model TEXT, line_digest TEXT, line_at INTEGER,
     UNIQUE (host, account, file));
   CREATE TABLE IF NOT EXISTS registry_reads (
     host TEXT NOT NULL, account TEXT NOT NULL, read_at INTEGER NOT NULL,
@@ -40,7 +42,7 @@ defmodule CodingAgentFramework.Registry.Table do
   """
 
   # The columns a later build added, so added to a file an earlier one made (F-347).
-  @added ["line_effort TEXT", "line_model TEXT"]
+  @added ["line_effort TEXT", "line_model TEXT", "line_digest TEXT", "line_at INTEGER"]
 
   @type db :: CodingAgentFramework.Store.db()
   @type row :: %{atom => term}
