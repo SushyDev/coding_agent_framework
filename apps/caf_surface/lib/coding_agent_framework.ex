@@ -1173,9 +1173,11 @@ defmodule CodingAgentFramework do
     # A job or service on the workstation runs with the home's tool state and devenv's PATH.
     held_env = c.env.tools ++ [{"PATH", c.env.path}]
     ws = %{programs: p, dir: Config.path(c, "ws"), env: held_env}
-    # Every other host is read from `Hosts`, which finds its programs when work goes there.
+    # Every other host is read from `Hosts`, which finds its programs when work goes there. Its
+    # declared `dir` names a copy's path with no ssh (F-323).
     hosts = fn pid ->
-      Map.new(c.hosts, fn {name, _} -> {name, %{hosts: pid.(:hosts)}} end) |> Map.put(host, ws)
+      Map.new(c.hosts, fn {name, decl} -> {name, %{hosts: pid.(:hosts), dir: decl.dir}} end)
+      |> Map.put(host, ws)
     end
 
     notify_every = [notify: notify, interval: every]
@@ -1334,6 +1336,7 @@ defmodule CodingAgentFramework do
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
              uses: &worktree_uses(c, &1),
+             copies: &worktree_copies(%{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
              size: c.viewer
            }
          end},
@@ -1688,6 +1691,12 @@ defmodule CodingAgentFramework do
       end
     end)
   end
+
+  # F-323: a swept tree's copies on every host, each removed by the sweep as an act of its own.
+  # `pid.(:copies)` is read at the sweep, since `Copies` starts after `Sessions`.
+  @copy_removal 30_000
+  defp worktree_copies(config, %{project: project, name: name}),
+    do: Copies.Held.of_worktree(config, project, name, @copy_removal)
 
   # The tables the `Tracker` reads: the lease parts' always, the agents' parts' when they run.
   defp sources(%{c: c, db: db} = w) do

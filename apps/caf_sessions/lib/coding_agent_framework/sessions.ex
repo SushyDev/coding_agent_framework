@@ -255,7 +255,8 @@ defmodule CodingAgentFramework.Sessions do
   resume is a row there, actor `sessions:<host>`, written before the agent row and settled by
   the call's answer, `Acts.answered/4`; a start whose row cannot be written is refused
   `{:acts, answer}`), `uses:` (what uses a worktree besides its agent, for the sweep:
-  `sweep/3`), and, where the app runs `Mailbox` and `Intake`:
+  `sweep/3`), `copies:` (a swept tree's copies on the hosts, `sweep/3`), and, where the app
+  runs `Mailbox` and `Intake`:
 
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
     `name` that are open, or only `sending`, as `Mailbox.open_to/3` answers them; a stop reads
@@ -664,6 +665,15 @@ defmodule CodingAgentFramework.Sessions do
   no prune: removed when the path is gone from it. The branch stays. A tree kept settles its
   act `failed` with the refusal, its state freed, so the tree's next start tries it again.
 
+  Once the tree is gone, removed now or absent already (not listed, nothing at the path), each
+  copy of it that the app's `copies:` lists is removed, as an act of its own (F-323, actor
+  `framework`, act `remove_copy`, detail: the host, the copy's path there and the worktree).
+  `copies:` is `fn %{project, name, path} -> {:ok, [%{host, path, remove}]} end`, `remove` a
+  function of no arguments that answers the removal (`Copies.Held.of_worktree/4`). The act
+  settles by that answer: `verified`, `failed` when the host refused (the copy stays), or
+  `unknown` when it did not answer. Each sweep is a new attempt, so the next one tries a copy
+  left. Without `copies:` the copies are not touched.
+
   Answers `{:ok, count}`, the names it queued; `{:refused, :no_uses}` without `uses:`,
   `{:refused, :no_acts}` without `acts:`, or the worktrees' or git's refusal. Option:
   `:timeout`.
@@ -823,6 +833,8 @@ defmodule CodingAgentFramework.Sessions do
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
         # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
         uses: Keyword.get(opts, :uses),
+        # F-323: the copies of a swept tree on the hosts.
+        copies: Keyword.get(opts, :copies),
         sweeps: %{queue: [], at: nil},
         pending: %{}
       }
@@ -3042,8 +3054,8 @@ defmodule CodingAgentFramework.Sessions do
 
     case sweepable(state, name) do
       %{} = row ->
-        {run, acts, uses} = {runner(state), state.acts, state.uses}
-        task = Task.async(fn -> {:swept, sweep_tree(run, acts, uses, row)} end)
+        {run, acts, uses, copies} = {runner(state), state.acts, state.uses, state.copies}
+        task = Task.async(fn -> {:swept, sweep_tree(run, acts, {uses, copies}, row)} end)
         put_in(state.sweeps.at, %{ref: task.ref, name: name, path: row.cwd})
 
       nil ->
@@ -3067,15 +3079,32 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # SweepRemoves, in the sweep's task: a path git does not list is left with no act; any other
-  # is an act first, then the checks and the removal, then the act's outcome.
-  defp sweep_tree(run, acts, uses, %{cwd: path, branch: branch} = row) do
+  # is an act first, then the checks and the removal, then the act's outcome. A tree gone,
+  # removed now or absent already (not listed and no file at the path), goes on to its copies
+  # (F-323, CopyRemoved), so a copy an earlier sweep left is tried again.
+  defp sweep_tree(run, acts, {uses, copies}, %{cwd: path} = row) do
     project = %{repo: row.repo}
 
-    with {:ok, list} <- git(run, project, :list),
-         listed when listed != :absent <- Worktree.listed(list, path),
-         head = Worktree.head(list, path),
-         detail = %{path: path, branch: branch, head: head, why: "agent ended"},
-         {:ok, id} <-
+    answer =
+      with {:ok, list} <- git(run, project, :list) do
+        case Worktree.listed(list, path) do
+          :absent -> absent(run, path)
+          listed -> remove_tree(run, acts, uses, row, list, listed)
+        end
+      end
+
+    if copies && answer in [{:ok, :removed}, {:ok, :absent}],
+      do: remove_copies(acts, copies, row)
+
+    answer
+  end
+
+  defp remove_tree(run, acts, uses, %{cwd: path, branch: branch} = row, list, listed) do
+    project = %{repo: row.repo}
+    head = Worktree.head(list, path)
+    detail = %{path: path, branch: branch, head: head, why: "agent ended"}
+
+    with {:ok, id} <-
            Acts.claim(acts, @framework, row.name, "#{path}@#{head}", :remove_worktree,
              detail: detail
            ) do
@@ -3088,10 +3117,43 @@ defmodule CodingAgentFramework.Sessions do
           Acts.answered(acts, id, answer)
           answer
       end
-    else
-      :absent -> {:ok, :absent}
+    end
+  end
+
+  # A path git does not list is gone only when nothing is there: a folder someone made at it
+  # is no tree of the framework's, and its copies are left (Start.tla's `other`).
+  defp absent(run, path) do
+    case shell(run, ["-i", run.sh, "-c", ~S([ ! -e "$1" ] && [ ! -L "$1" ]), "sh", path], @git) do
+      {:ok, %{status: 0}} -> {:ok, :absent}
+      {:ok, %{status: 1}} -> {:ok, :unlisted}
       other -> other
     end
+  end
+
+  # Each copy the app's `copies:` lists is its own act, claimed before its removal and settled
+  # by its answer. A sweep's attempt is its state, so each later sweep tries a copy left
+  # (`unknown` keeps its state claimed). A list that fails leaves them for the next sweep.
+  defp remove_copies(acts, copies, row) do
+    at = System.os_time(:millisecond)
+
+    case call_fun(fn -> copies.(%{project: row.project, name: row.name, path: row.cwd}) end) do
+      {:ok, found} when is_list(found) -> Enum.each(found, &remove_copy(acts, row, &1, at))
+      _ -> :ok
+    end
+  end
+
+  defp remove_copy(acts, row, %{host: host, path: path, remove: remove}, at) do
+    state = "#{host}:#{row.project}/#{row.name}@#{at}"
+    detail = %{host: host, path: path, worktree: row.cwd}
+
+    with {:ok, id} <- Acts.claim(acts, @framework, row.name, state, :remove_copy, detail: detail),
+         do: Acts.answered(acts, id, call_fun(remove))
+  end
+
+  defp call_fun(fun) do
+    fun.()
+  rescue
+    e -> {:unknown, {:raised, Exception.message(e)}}
   end
 
   defp swept(run, project, uses, %{cwd: path, branch: branch} = row, listed) do

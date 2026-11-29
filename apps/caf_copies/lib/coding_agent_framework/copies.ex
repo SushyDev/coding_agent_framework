@@ -234,7 +234,9 @@ defmodule CodingAgentFramework.Copies do
 
   @doc """
   Removes the copy from its host, with its lock. It takes the copy's turn first, so it is
-  refused while a run holds it. Options: `:timeout` (ms).
+  refused while a run holds it. An `rm` that ran and failed, as on a folder it may not change,
+  is refused `{:rm, status, output}` and the copy stays (F-323); a host that did not answer
+  (ssh's 255, or no exit) is `{:unknown, {:rm, answer}}`. Options: `:timeout` (ms).
   """
   @spec remove(GenServer.server(), copy, keyword) ::
           {:ok, :removed} | {:refused, term} | {:unknown, term}
@@ -245,6 +247,10 @@ defmodule CodingAgentFramework.Copies do
       case Shell.run(copy.programs.host, rm, ["-rf", "--", path, lock], opts) do
         {:ok, %{status: 0}} ->
           call(copies, {:delete, key(copy)})
+
+        {:ok, %{status: status, output: out}} when status != 255 ->
+          give_back(copies, copy, @removal)
+          {:refused, {:rm, status, String.slice(out, -400, 400)}}
 
         other ->
           give_back(copies, copy, @removal)

@@ -1602,7 +1602,8 @@ its host, as it has since the first part built, so the workstation is one host a
   copy has the lock too. A sync deletes only what an earlier sync sent and the worktree no
   longer has, never what was made in the copy, since git's ignore rules cannot tell a build
   output from a file the worktree removed (F-74).
-  A copy is removed with its worktree;
+  A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
+  worktree");
 - a host that restarts ends every held job, sync and lock on it; a job it ended has no exit
   file, so its end is unknown (`{:unknown, :no_exit}`), never an exit code;
 - a job is held by dtach on its host, so a dropped ssh connection does not end it; its output
@@ -2406,6 +2407,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   never deleted. A tree kept settles its act `failed` with the refusal and its state freed, so
   the next sweep tries it again; a restart loses the sweeps asked, and the tree's next start
   asks again.
+- **A swept tree's copies go after it** (F-323, `Start.tla`'s `CopyRemoved`). Once the sweep
+  finds the tree gone, removed now or absent already (not listed, and nothing at the path; a
+  folder someone made there keeps them), it removes each copy `Copies` knows of that agent's
+  worktree, on every host, still holding the path: each an act of its own (actor `framework`,
+  `remove_copy`, detail: the host, the copy's path there, the worktree), then
+  `Copies.remove/3`, which takes the copy's turn first. Never while the tree is there. The act
+  settles by the answer: `verified`; `failed` when the host refused (its turn held, or `rm` ran
+  and could not remove the folder); `unknown` when it did not answer. The copy then stays, and
+  the next sweep (the tree's start, or the next end-for-good cue) finds the tree absent and
+  tries again: each sweep is a new attempt, its time in the act's state. No timer and no retry
+  loop.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
@@ -3264,7 +3276,8 @@ whose process is gone, at the cues of the readers and the sampler; a busy
 worktree is never reused or removed, a removed one was clean, and a process runs only in a
 worktree on its branch whose setup finished; with `Sweep`, F-311, a sweep removes a tree only
 when no row at it may run again, only clean and on its branch, and no start writes a row at a
-path a sweep has taken, so a resume never runs in a removed tree).
+path a sweep has taken, so a resume never runs in a removed tree; F-323, a copy is removed
+only after its tree is, and a copy a sweep left is removed by a later one).
 
 1. **`Agent.tla`**: one host's tmux server, sessions, panes, dtach sockets, Claude Code processes
    and viewers. Events: the server dies and restarts, so pane ids restart at `%0`; a viewer dies
