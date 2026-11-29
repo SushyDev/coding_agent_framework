@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.Prompts do
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
-  opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
+  tool_name, tool_input, tool_input_cut, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
   (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`,
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
@@ -49,6 +49,17 @@ defmodule CodingAgentFramework.Prompts do
   healer set, whose default is the stop, the healer's (`CodingAgentFramework.Limits`); an
   agent's `limit` prompt has none, and a start's has its row's: the reset plus the margin, at
   which its owner takes the default, the wait, and picks its account again.
+
+  **A permission's tool** (F-345). A permission prompt's `text` is `<tool> <input>`, its input
+  cut at 300 characters (a `command` or `file_path` alone, else the input as JSON), for a
+  person to read. Its `tool_name` is the held request's own and `tool_input` the request's
+  input as JSON (`nil` for none), cut at `tool_input_bound:` bytes (16 KiB by default, on a
+  character's boundary), `tool_input_cut` `true` when it was cut. So an app reads the tool and
+  its input as fields, not out of the cut text. Every other kind has the three `nil`, and so
+  does a closed prompt whose `opened` fact was written before F-345.
+
+      %{kind: "permission", text: "Bash ls -la", tool_name: "Bash",
+        tool_input: ~s({"command":"ls -la"}), tool_input_cut: false}
 
   **A remedy answered `act`** (F-196, from F-193's new-2): the person's act is the healer's to
   take at its next check, under a claim in `Acts` whose actor is the person and whose detail's
@@ -157,6 +168,10 @@ defmodule CodingAgentFramework.Prompts do
   @timeout 5_000
   # The most characters of a tool call's input a permission prompt's text carries.
   @input 300
+  # The most bytes of a tool call's input, as JSON, a permission prompt's `tool_input` carries
+  # (F-345), so a prompt and its `opened` fact stay small.
+  @tool_input_bound 16_384
+  @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil}
 
   @kinds ~w(permission stop_cap dialog ask remedy login limit usage_credits)
 
@@ -171,6 +186,9 @@ defmodule CodingAgentFramework.Prompts do
           subagent: String.t() | nil,
           text: String.t(),
           options: list,
+          tool_name: String.t() | nil,
+          tool_input: String.t() | nil,
+          tool_input_cut: boolean | nil,
           opened_at: integer | nil,
           deadline: integer | nil,
           hidden: %{by: String.t(), at: integer} | nil
@@ -187,6 +205,9 @@ defmodule CodingAgentFramework.Prompts do
           subagent: String.t() | nil,
           text: String.t() | nil,
           options: list | nil,
+          tool_name: String.t() | nil,
+          tool_input: String.t() | nil,
+          tool_input_cut: boolean | nil,
           opened_at: integer | nil,
           choice: term,
           by: String.t() | {:framework, atom},
@@ -206,8 +227,9 @@ defmodule CodingAgentFramework.Prompts do
   `Logins`) with `logins_db:` (its file), `stream:` (the host's `Stream`) with `stream_db:` (its
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
   usage limit, F-196), `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
-  `notify:` (a function of one cue) and `name:` (for the embedding app's tree; the library
-  looks up no name).
+  `notify:` (a function of one cue), `tool_input_bound:` (the most bytes of a permission's input
+  its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
+  embedding app's tree; the library looks up no name).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -262,8 +284,9 @@ defmodule CodingAgentFramework.Prompts do
   row: it is read from the ledger, its `opened` fact, its `answer` row and its `closed` fact in
   `Acts`.
 
-  Each is `%{id, kind, status, agent, parent, project, subagent, text, options, opened_at,
-  choice, by, at, reason}`: `status` is
+  Each is `%{id, kind, status, agent, parent, project, subagent, text, options, tool_name,
+  tool_input, tool_input_cut, opened_at, choice, by, at, reason}` (the three `tool_` fields as
+  its `opened` fact holds them, each `nil` for a fact written before F-345): `status` is
 
   - `answered`: its answer through `answer/5` was taken; `choice` as given (JSON's terms: an
     ask's answers one per question, a deny with its message `["deny", message]`), `by` who
@@ -510,6 +533,7 @@ defmodule CodingAgentFramework.Prompts do
         # A dialog's press waits `Sessions`' own bound, which it asks of `Sessions` (F-245).
         owners: Map.merge(owners, %{logins: opts[:logins], stream: opts[:stream]}),
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+        tool_input_bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
         # id -> status, as the last read found them: what the next cue says moved.
         shown: %{},
         # The prompts whose parent was told since this start; Mailbox's key keeps it once
@@ -670,6 +694,10 @@ defmodule CodingAgentFramework.Prompts do
       subagent: d["subagent"],
       text: d["text"],
       options: d["options"],
+      # A fact written before F-345 has none of the three: each reads `nil`.
+      tool_name: d["tool_name"],
+      tool_input: d["tool_input"],
+      tool_input_cut: d["tool_input_cut"],
       opened_at: d["opened_at"],
       deadline: d["deadline"]
     }
@@ -827,6 +855,7 @@ defmodule CodingAgentFramework.Prompts do
         # deadline, by which a close found late is named (F-270).
         asked =
           Map.take(p, [:kind, :agent, :parent, :project, :subagent, :text, :options, :deadline])
+          |> Map.merge(Map.take(p, Map.keys(@no_tool)))
 
         detail = [detail: Map.merge(asked, %{prompt: p.id, opened_at: at})]
         key = [state: "opened:#{s.host}:#{p.id}"]
@@ -1064,6 +1093,8 @@ defmodule CodingAgentFramework.Prompts do
           logins(s) ++
           limits(rows) ++ starts(s)
 
+      # Only a permission names a tool (F-345); every other kind has the fields, `nil`.
+      prompts = Enum.map(prompts, &Map.merge(@no_tool, &1))
       prompts = prompts ++ answering(s, prompts)
       marks = marks(s, Enum.map(prompts, & &1.id))
       prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
@@ -1129,6 +1160,7 @@ defmodule CodingAgentFramework.Prompts do
         deadline: row.deadline
       }
 
+      fields = Map.merge(fields, tool(kind, data, s.tool_input_bound))
       Map.merge(of(agent), Map.merge(fields, hold_text(kind, data)))
     end
   end
@@ -1153,6 +1185,28 @@ defmodule CodingAgentFramework.Prompts do
     %{text: text, options: ~w(go_on end)}
   end
 
+  # The held request's tool and its input as JSON, cut at `bound` bytes on a character's
+  # boundary (F-345): the fields an app reads, where the text is for a person.
+  defp tool("permission", data, bound) do
+    {input, cut} =
+      case data["tool_input"] do
+        nil -> {nil, false}
+        input -> cut_input(JSON.encode!(input), bound)
+      end
+
+    %{tool_name: data["tool_name"], tool_input: input, tool_input_cut: cut}
+  end
+
+  defp tool(_kind, _data, _bound), do: @no_tool
+
+  defp cut_input(json, bound) when byte_size(json) <= bound, do: {json, false}
+  defp cut_input(json, bound), do: {whole(binary_part(json, 0, bound)), true}
+
+  # The longest valid UTF-8 prefix: a cut inside a character drops that character's bytes.
+  defp whole(bin) do
+    if String.valid?(bin), do: bin, else: whole(binary_part(bin, 0, byte_size(bin) - 1))
+  end
+
   # A headless delegate's `can_use_tool` requests, held in its fold (F-189's new-2): answered
   # through `Stream`, whose fold moves a request only from `held`.
   defp requests(%{sdb: nil}, _rows), do: []
@@ -1174,6 +1228,7 @@ defmodule CodingAgentFramework.Prompts do
         }
 
         data = %{"tool_name" => r[:tool_name], "tool_input" => r[:input]}
+        fields = Map.merge(fields, tool("permission", data, s.tool_input_bound))
         Map.merge(of(by_session[session]), Map.merge(fields, hold_text("permission", data)))
       end
     else

@@ -1010,7 +1010,13 @@ its owner whose last answer row is interrupted is closed `unknown` by that row's
 `answered/3` and in its `closed` fact, never a guessed closer. The inbox's first read after a
 start knows again, by one query on `Acts`, each prompt of its host whose answer row is open, or
 taken or interrupted with no `closed` fact: an open one is listed `answering` again, and the
-others' facts are written then, `late`. So every prompt closed by an answer gets its fact. An ask's
+others' facts are written then, `late`. So every prompt closed by an answer gets its fact.
+F-345: a permission prompt's text stays `<tool> <input>`, its input cut at 300 characters, for
+a person; the prompt also carries `tool_name`, the held request's own, and `tool_input`, the
+input as JSON cut at the config's `parts.prompts.tool_input_bound` bytes (16 KiB by default, on
+a character's boundary), with `tool_input_cut` saying whether it was cut, so an app never
+parses the text. Its `opened` fact keeps the three, so `answered/3` reads them; every other
+kind, and a fact written before F-345, has them `nil`. An ask's
 option needs its description, as `ask` says; the app checks an ask first with
 `CodingAgentFramework.check_ask/1`, the same function `Mailbox` refuses one by. Not yet: the parent's answer through `steer` (still `answer` under `Grants`' claim), the
 `expired` prompts kept shown, and the kinds that need a reading first.

@@ -697,6 +697,97 @@ defmodule CodingAgentFramework.PromptsTest do
 
   @rebase [%{"labels" => ["Rebase"], "text" => ""}]
 
+  # F-345: the held request's tool and its input are fields, the input cut at 16 KiB, and its
+  # `opened` fact keeps them, so the closed prompt reads them too.
+  test "a permission's tool and input are fields, a large input cut at the bound", ctx do
+    sid = started(ctx, "d1")
+    command = String.duplicate("a", 40 * 1024)
+
+    large = %{
+      "tool_use_id" => "t1",
+      "tool_name" => "Bash",
+      "tool_input" => %{"command" => command}
+    }
+
+    holder = held(ctx, "PermissionRequest", sid, large)
+    [id] = cued(ctx)
+
+    assert {:ok, [p]} = Prompts.read(ctx.prompts)
+    # The text is cut as before: the command's first 300 characters.
+    assert p.text == "Bash " <> String.duplicate("a", 300)
+    assert %{tool_name: "Bash", tool_input_cut: true} = p
+    whole = JSON.encode!(%{"command" => command})
+    assert p.tool_input == binary_part(whole, 0, 16 * 1024)
+
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "deny", "sam")
+    assert {:decision, _} = Task.await(holder)
+    Prompts.cue(ctx.prompts, %{topic: "intake"})
+
+    assert {:ok, %{prompts: [closed]}} = Prompts.answered(ctx.prompts)
+    assert %{id: ^id, tool_name: "Bash", tool_input_cut: true} = closed
+    assert closed.tool_input == p.tool_input
+  end
+
+  test "a permission's small input is its whole JSON, and other kinds have no tool", ctx do
+    sid = started(ctx, "d1")
+
+    small = %{
+      "tool_use_id" => "t2",
+      "tool_name" => "Read",
+      "tool_input" => %{"file_path" => "/a"}
+    }
+
+    # Every other kind has the three fields, nil.
+    {:ok, {:asked, ask}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
+    assert cued(ctx) == ["ask:#{ask}"]
+    assert {:ok, [a]} = Prompts.read(ctx.prompts, kind: "ask")
+    assert %{tool_name: nil, tool_input: nil, tool_input_cut: nil} = a
+
+    holder = held(ctx, "PermissionRequest", sid, small)
+    [id] = cued(ctx)
+    assert {:ok, [p]} = Prompts.read(ctx.prompts, kind: "permission")
+    assert %{id: ^id, text: "Read /a", tool_name: "Read", tool_input_cut: false} = p
+    assert p.tool_input == ~s({"file_path":"/a"})
+    assert {:ok, :sent} = Prompts.answer(ctx.prompts, id, "allow", "sam")
+    assert {:decision, _} = Task.await(holder)
+  end
+
+  test "a permission's input is cut on a character's boundary at the configured bound", ctx do
+    :ok = stop_supervised(Prompts)
+    prompts = start_supervised!({Prompts, Keyword.put(ctx.popts, :tool_input_bound, 13)})
+    ctx = %{ctx | prompts: prompts}
+    sid = started(ctx, "d1")
+    # `{"command":"` is 12 bytes; the bound falls inside the two bytes of "é".
+    fields = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => %{"command" => "éé"}}
+    _holder = held(ctx, "PermissionRequest", sid, fields)
+    [_id] = cued(ctx)
+
+    assert {:ok, [p]} = Prompts.read(prompts)
+    assert %{tool_input: ~s({"command":"), tool_input_cut: true} = p
+  end
+
+  # F-345: an `opened` fact written before the fields reads them nil, not an error.
+  test "a closed prompt whose opened fact has no tool fields reads them nil", ctx do
+    detail = %{prompt: "permission:900", kind: "permission", agent: "d1", text: "Bash ls"}
+    detail = Map.merge(detail, %{options: ["allow", "deny"], opened_at: 1_000})
+    key = [state: "opened:test:permission:900"]
+
+    assert {:ok, _} =
+             Acts.record(
+               ctx.acts,
+               "prompts:test",
+               "d1",
+               :opened,
+               :verified,
+               [detail: detail],
+               key
+             )
+
+    assert {:ok, %{prompts: [closed]}} = Prompts.answered(ctx.prompts)
+    assert %{id: "permission:900", text: "Bash ls", tool_name: nil, tool_input: nil} = closed
+    assert closed.tool_input_cut == nil
+  end
+
   # F-254: a closed prompt reads from the ledger alone, its `opened` fact and its answer's row.
   test "an answered dialog, an answered ask and a withdrawn ask read closed", ctx do
     claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust])
