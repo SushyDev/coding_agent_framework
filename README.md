@@ -624,6 +624,9 @@ Built, each from a checked model in `model/tla/`:
   says otherwise, the recommended value). A main session, a delegate, a job, a service and a
   heavy run each start at theirs, so all they run inherits it; the app's own node is never
   changed, and nothing is ever raised or reniced.
+- a usage row from before F-309 keeps its five-hour window's own time and source (F-317): the
+  open that adds their columns gives them the row's, so a later weekly-only reading moves only
+  the weekly window's.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

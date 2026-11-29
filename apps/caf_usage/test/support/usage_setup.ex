@@ -22,12 +22,15 @@ defmodule CodingAgentFramework.UsageSetup do
       "rate_limits" => %{"seven_day" => %{"used_percentage" => used, "resets_at" => resets_at}}
     }
 
-  @doc "`Accounts` of `names` and a `Usage` over them on host `h`; its cues come to the caller."
+  @doc """
+  `Accounts` of `names` and a `Usage` over them on host `h`; its cues come to the caller. Its
+  file is option `db:`, by default a new one.
+  """
   def start(names, opts \\ []) do
     # A quote in the home's path shows the status line command quotes its words.
     {:ok, accounts} = Accounts.new(Path.join(test_dir(), "caf o'home"), names)
     me = self()
-    db = Path.join(test_dir(), "usage.db")
+    {db, opts} = Keyword.pop_lazy(opts, :db, fn -> Path.join(test_dir(), "usage.db") end)
 
     {:ok, usage} =
       Usage.start_link([accounts: accounts, host: "h", db: db, notify: &send(me, &1)] ++ opts)
