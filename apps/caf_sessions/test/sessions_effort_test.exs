@@ -49,7 +49,9 @@ defmodule CodingAgentFramework.SessionsEffortTest do
   test "a delegate's effort is on its row; a resume keeps it or writes the one it names", ctx do
     launch = headless(ctx, :on_message)
     assert {:ok, %{session_id: id}} = start(ctx, launch ++ [effort: "high"])
-    assert %{kind: "delegate", effort: "high"} = Table.get(ctx.table, "test", "e1")
+
+    assert %{kind: "delegate", effort: "high", effort_source: "launch"} =
+             Table.get(ctx.table, "test", "e1")
 
     assert Enum.chunk_every(HeadlessStandIn.argv(ctx.dir, id), 2, 1)
            |> Enum.member?(effort("high"))
@@ -108,7 +110,7 @@ defmodule CodingAgentFramework.SessionsEffortTest do
     )
 
     {:ok, db} = Table.open(path)
-    assert %{name: "old-main", model: "opus", effort: nil} = Table.get(db, "h", "old-main")
+    assert %{name: "old-main", effort: nil, effort_source: nil} = Table.get(db, "h", "old-main")
     {:ok, agents} = Agents.open(path, "h")
     assert [%{effort: nil}] = Agents.rows(agents)
   end

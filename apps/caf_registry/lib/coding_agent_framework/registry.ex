@@ -38,6 +38,14 @@ defmodule CodingAgentFramework.Registry do
   its row keeps the last good data, if any, and names the problem in `problem`. A read whose
   shell fails writes nothing and answers `{:unknown, reason}`.
 
+  **The status line's reading** (F-347). Each session's row also has the effort and model its
+  newest status line input named (`line_effort`, `line_model`): the same read takes
+  `<config>/framework/status/<session id>.json` for each file's session, which the status line
+  command that `CodingAgentFramework.Accounts.prepare/3` writes keeps
+  (`CodingAgentFramework.Registry.SessionFile.line/1`).
+  A session that drew none, a headless one say, reads nil for both; a reading half written keeps
+  the last good one. A changed reading is a changed row, so it is cued as any change is.
+
   **A turn is followed** (F-281). With an `interval:`, a read that leaves a live file reading a
   turn in flight (`busy`, `shell` or `waiting`) reads again `follow:` ms after it (1 s by
   default, never later than the interval), at a tick or a call alike. So a turn's end shows in
@@ -63,9 +71,14 @@ defmodule CodingAgentFramework.Registry do
   @in_flight ~w(busy shell waiting)
   @account "\0caf-account\0"
   @mark "\0caf-file\0"
+  @line "\0caf-line\0"
+  @line_keys [:line_effort, :line_model]
   # Per account, a marker, then one listing and every file's bytes, each after a marker no JSON
   # text holds (a raw NUL). `$1` is the host's cat, by its path from `Programs`, so nothing is
-  # looked up through PATH; the rest are the accounts' config directories, in order.
+  # looked up through PATH; the rest are the accounts' config directories, in order. After a
+  # file's bytes, the status line reading of the session it names (F-347), when there is one:
+  # its id is cut out of the bytes by sh alone, as the status line's command cuts it, and only
+  # an id of letters, digits and dashes names a file, so no text in a file names a path.
   @read ~S"""
   c="$1"; shift
   for a in "$@"; do
@@ -76,7 +89,15 @@ defmodule CodingAgentFramework.Registry do
     for f in "$d"/*.json; do
       [ -f "$f" ] || continue
       printf '\0caf-file\0%s\0' "${f##*/}"
-      "$c" -- "$f" 2>/dev/null || printf '\0caf-unreadable'
+      if ! t=$("$c" -- "$f" 2>/dev/null); then printf '\0caf-unreadable'; continue; fi
+      printf '%s' "$t"
+      case "$t" in *'"sessionId"'*) ;; *) continue ;; esac
+      i=${t#*'"sessionId"'}; i=${i#*'"'}; i=${i%%'"'*}
+      case "$i" in ''|*[!A-Za-z0-9-]*) continue ;; esac
+      s="$a/framework/status/$i.json"
+      [ -f "$s" ] || continue
+      printf '\0caf-line\0'
+      "$c" -- "$s" 2>/dev/null
     done
   done
   """
@@ -132,7 +153,9 @@ defmodule CodingAgentFramework.Registry do
 
     with {:ok, paths} <- Programs.take(programs, [:sh, :env, :ps, :cat]),
          {:ok, by_dir} <- read_files(host, paths, dirs, timeout) do
-      procs = for files <- by_dir, {file, bytes} <- files, uniq: true, do: proc(file, bytes)
+      procs =
+        for files <- by_dir, {file, {bytes, _line}} <- files, uniq: true, do: proc(file, bytes)
+
       procs = Enum.reject(procs, &is_nil(elem(&1, 0)))
       reader = %{host: host, programs: paths, timeout: timeout, proc: proc_dir(opts)}
       alive = Map.new(judged(reader, procs), fn {proc, {alive, _start}} -> {proc, alive} end)
@@ -298,11 +321,18 @@ defmodule CodingAgentFramework.Registry do
 
   defp files("nodir"), do: %{}
 
+  # Each file's name to its bytes and its session's status line reading, nil for none.
   defp files("dir" <> rest) do
     for chunk <- :binary.split(rest, @mark, [:global]), chunk != "", into: %{} do
       case :binary.split(chunk, "\0") do
-        [name, bytes] -> {name, bytes}
-        [name] -> {name, ""}
+        [name, bytes] ->
+          case :binary.split(bytes, @line) do
+            [bytes, line] -> {name, {bytes, line}}
+            [bytes] -> {name, {bytes, nil}}
+          end
+
+        [name] ->
+          {name, {"", nil}}
       end
     end
   end
@@ -311,7 +341,12 @@ defmodule CodingAgentFramework.Registry do
     parsed =
       Map.new(by_account, fn {account, files} ->
         cached = Map.get(state.cache, account, %{})
-        {account, Map.new(files, fn {file, bytes} -> {file, parse(bytes, cached[file])} end)}
+
+        {account,
+         Map.new(files, fn {file, {bytes, line}} ->
+           {row, problem} = parse(bytes, cached[file])
+           {file, {Map.merge(row, line(line, cached[file])), problem}}
+         end)}
       end)
 
     procs =
@@ -364,6 +399,17 @@ defmodule CodingAgentFramework.Registry do
       {true, _} -> {last_good(cached), Store.text(:unreadable)}
       {false, {:ok, row}} -> {Map.drop(row, [:problems]), problems(row.problems)}
       {false, {:malformed, reason}} -> {last_good(cached), Store.text(reason)}
+    end
+  end
+
+  # The session's status line reading: none without its file, and the last good one while the
+  # file is half written (the command writes it in place).
+  defp line(nil, _cached), do: Map.new(@line_keys, &{&1, nil})
+
+  defp line(bytes, cached) do
+    case SessionFile.line(bytes) do
+      {:ok, line} -> line
+      {:malformed, _} -> Map.merge(line(nil, nil), Map.take(cached || %{}, @line_keys))
     end
   end
 
