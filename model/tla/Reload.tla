@@ -28,15 +28,40 @@
 (* Delivery.tla it keeps only what the reload meets: rows in order, one in *)
 (* flight, by the waiter while one holds, else typed into an idle turn.    *)
 (*                                                                         *)
+(* The switch (F-353): the operator's `/model <m>` or `/effort <l>` into   *)
+(* the same session, typed only into an idle turn as the reload is. It     *)
+(* differs in two ways. It waits for a turn under way to end, and for a    *)
+(* row open to the session to go first by the waiter, within a bound;      *)
+(* past it, `busy` with nothing typed. Once the turn reads idle with no    *)
+(* row open it passes the waiter as the reload does, and types in one      *)
+(* step of the Inlet. Then it reads back: Claude Code may not take the     *)
+(* command (a model it does not know, a level the model lowers), so the    *)
+(* row moves to the operator's word only once a Registry read of a status  *)
+(* line drawn since the Enter shows it. A read since the Enter is not      *)
+(* enough: the status line is drawn some time after a change, so the       *)
+(* reading a read finds may be a draw from before (OldDraw). Past the      *)
+(* read-back's bound it is `unknown` and the row is unchanged. A person's  *)
+(* own `/model` or `/effort` in the session moves it too, when idle.       *)
+(* One value stands for either setting: a model and an effort are read     *)
+(* back alike, each from its own field of the status line.                 *)
+(*                                                                         *)
+(* The switch models Mailbox's switch for `set_model` and `set_effort`     *)
+(* (its wait, its pass and its read-back), Inlet's typed command, the      *)
+(* Registry's read of a session's status line (`line_model`,               *)
+(* `line_effort`, F-347), and Sessions' write of the row.                  *)
+(*                                                                         *)
 (* Left abstract: time (the reload's bound is a step it may take while it  *)
 (* waits); the screen, but for what the keys put in the box; the result    *)
 (* line (F-233); restarts (Delivery.tla); rows too long to type (F-240).   *)
-(* Assumed, to check on the real program: `/reload-plugins` runs no turn,  *)
-(* so its Enter starts no Stop hook and no waiter.                         *)
+(* Assumed, to check on the real program: `/reload-plugins`, `/model` and  *)
+(* `/effort` run no turn, so their Enter starts no Stop hook and no        *)
+(* waiter; the status line is drawn again after a change of its model or   *)
+(* its effort (F-347).                                                     *)
 (*                                                                         *)
-(* Fairness: Mailbox's, Intake's, the Inlet's and Claude Code's own steps  *)
-(* happen while they stay possible. Rows, a person's prompts, the          *)
-(* operator's reloads and a waiter's own deadline happen or not.           *)
+(* Fairness: Mailbox's, Intake's, the Inlet's, the Registry's and Claude   *)
+(* Code's own steps happen while they stay possible. Rows, a person's      *)
+(* prompts and own switches, the operator's reloads and switches, and a    *)
+(* waiter's own deadline happen or not.                                    *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Reload_<value>.cfg that TLC must fail.                      *)
@@ -47,6 +72,9 @@ CONSTANTS
     Msgs,        \* the rows to the session, by id, in the order they are due
     MaxPrompts,  \* a person's prompts
     MaxReloads,  \* the operator's reloads
+    MaxSwitches, \* the operator's switches
+    MaxOwn,      \* a person's own switches, typed in the session
+    Values,      \* the models (or levels) a session may run at
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -54,30 +82,52 @@ Breaks == {
     "TypeWhileHeld",  \* the reload is typed while the waiter holds: no pass
     "PassWithDue",    \* the waiter is passed with a row to the session open
     "NoBound",        \* the reload waits for the hold's end with no bound
-    "NoInletStep"     \* a typed row's keys go while the reload's are in the box
+    "NoInletStep",    \* a typed row's keys go while the reload's are in the box
+    "TypeInTurn",     \* the switch is typed without waiting for the turn's end
+    "RowBeforeReadBack", \* the row moves at the switch's Enter, with no read-back
+    "OldDraw"         \* the read-back takes a read after the Enter of a draw before it
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxPrompts \in Nat /\ MaxReloads \in Nat
+ASSUME MaxSwitches \in Nat /\ MaxOwn \in Nat /\ Values # {}
 
 Rows == {"none", "queued", "sending", "delivered"}
 Reloads == {"none", "waiting", "typing", "ok", "refused", "unknown"}
 Answered == {"ok", "refused", "unknown"}
+Switches == {"none", "waiting", "typing", "confirming", "ok", "busy", "unknown"}
+SwitchAnswered == {"ok", "busy", "unknown"}
 
 VARIABLES
     turn,     \* Claude Code: the session's turn, "idle" or "running"
     waiter,   \* Intake: the session's waiter, "none", "held" or "deciding" (text in flight)
     row,      \* Mailbox's table: m -> its status
     via,      \* Mailbox's table: m -> "waiter", "typed" or "" while unsent
-    box,      \* the screen: whose keys are in the box, "row", "reload" or "" for none
-    inlet,    \* the Inlet: the writes ("row", "reload") whose keys went and whose Enter has not
+    box,      \* the screen: whose keys are in the box, "row", "reload", "switch" or ""
+    inlet,    \* the Inlet: the writes whose keys went and whose Enter has not
     reload,   \* the operator's reload in hand: its state
     reloads,  \* how many reloads were asked
     prompts,  \* how many prompts a person typed
     passedDue,\* ghost: the rows open when a pass ended the waiter's hold
-    wrong     \* ghost: what went wrong
+    wrong,    \* ghost: what went wrong
+    live,     \* Claude Code: the value the session runs at
+    line,     \* the status line: the value its last draw names
+    seen,     \* the Registry: the value its last read of the status line found
+    drawn,    \* the status line was drawn since the switch's Enter
+    fresh,    \* the Registry has read such a draw since the Enter
+    afterRead,\* the Registry has read the status line at all since the Enter
+    switch,   \* the operator's switch in hand: its state
+    target,   \* the value it asks for
+    switches, \* how many switches were asked
+    owns,     \* how many own switches a person typed
+    rowVal,   \* Sessions: the value on the agent row
+    ranAt,    \* ghost: the values the session has run at since the switch's Enter
+    badRow    \* ghost: the row was moved to a value the session has not run at since
 
-vars == <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+switchVars == <<live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
+                rowVal, ranAt, badRow>>
+vars == <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+          switchVars>>
 
 Open == {m \in Msgs : row[m] \in {"queued", "sending"}}
 
@@ -108,7 +158,8 @@ Enter(w, starts) ==
 Due(m) ==
     /\ row[m] = "none"
     /\ row' = [row EXCEPT ![m] = "queued"]
-    /\ UNCHANGED <<turn, waiter, via, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<turn, waiter, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars>>
 
 \* Mailbox hands the first row to the waiter that holds (Intake.deliver).
 Hand(m) ==
@@ -116,7 +167,7 @@ Hand(m) ==
     /\ waiter' = "deciding"
     /\ row' = [row EXCEPT ![m] = "sending"]
     /\ via' = [via EXCEPT ![m] = "waiter"]
-    /\ UNCHANGED <<turn, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<turn, box, inlet, reload, reloads, prompts, passedDue, wrong, switchVars>>
 
 \* The waiter's program exits 2 with the text: Claude Code wakes the session
 \* with it, a turn of its own, or queues it into the one running. The box's
@@ -126,7 +177,7 @@ Wakes(m) ==
     /\ waiter' = "none"
     /\ turn' = "running"
     /\ row' = [row EXCEPT ![m] = "delivered"]
-    /\ UNCHANGED <<via, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<via, box, inlet, reload, reloads, prompts, passedDue, wrong, switchVars>>
 
 \* With no waiter, Mailbox types the first row (Inlet.type/4): in the
 \* Inlet's one step, into an idle turn with an empty box, no other write in
@@ -137,7 +188,7 @@ TypedKeys(m) ==
     /\ Keys("row")
     /\ row' = [row EXCEPT ![m] = "sending"]
     /\ via' = [via EXCEPT ![m] = "typed"]
-    /\ UNCHANGED <<turn, waiter, reload, reloads, prompts, passedDue>>
+    /\ UNCHANGED <<turn, waiter, reload, reloads, prompts, passedDue, switchVars>>
 
 \* Its Enter, in the same step of the Inlet; the transcript's user line
 \* settles the row (abstract: at once).
@@ -145,7 +196,7 @@ TypedEnter(m) ==
     /\ row[m] = "sending" /\ via[m] = "typed"
     /\ Enter("row", TRUE)
     /\ row' = [row EXCEPT ![m] = "delivered"]
-    /\ UNCHANGED <<waiter, via, reload, reloads, prompts, passedDue>>
+    /\ UNCHANGED <<waiter, via, reload, reloads, prompts, passedDue, switchVars>>
 
 -----------------------------------------------------------------------------
 (* Claude Code and a person *)
@@ -155,20 +206,52 @@ TurnEnds ==
     /\ turn = "running" /\ inlet = {}
     /\ turn' = "idle"
     /\ waiter' = IF waiter = "none" THEN "held" ELSE waiter
-    /\ UNCHANGED <<row, via, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<row, via, box, inlet, reload, reloads, prompts, passedDue, wrong, switchVars>>
 
 \* A person's prompt starts a turn.
 Prompt ==
     /\ prompts < MaxPrompts /\ turn = "idle" /\ box = ""
     /\ turn' = "running"
     /\ prompts' = prompts + 1
-    /\ UNCHANGED <<waiter, row, via, box, inlet, reload, reloads, passedDue, wrong>>
+    /\ UNCHANGED <<waiter, row, via, box, inlet, reload, reloads, passedDue, wrong, switchVars>>
 
 \* The waiter's own deadline: its response ends empty.
 WaiterExpires ==
     /\ waiter = "held"
     /\ waiter' = "none"
-    /\ UNCHANGED <<turn, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<turn, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars>>
+
+\* A person's own `/model` or `/effort`, typed through a viewer into an idle
+\* session with an empty box: a local command, keys and Enter abstracted to
+\* one step. It moves the value; the status line follows later (Draw).
+Own(v) ==
+    /\ owns < MaxOwn /\ turn = "idle" /\ box = "" /\ inlet = {}
+    /\ owns' = owns + 1
+    /\ live' = v
+    /\ ranAt' = IF switch = "confirming" THEN ranAt \cup {v} ELSE ranAt
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   line, seen, drawn, fresh, afterRead, switch, target, switches, rowVal, badRow>>
+
+\* Claude Code draws its status line again once a value it shows changed
+\* (F-347: `mainLoopModel` and `effortValue` are among the inputs it
+\* watches), some time after the change.
+Draw ==
+    /\ line # live
+    /\ line' = live
+    /\ drawn' = (drawn \/ switch = "confirming")
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, seen, fresh, afterRead, switch, target, switches, owns, rowVal, ranAt,
+                   badRow>>
+
+\* The Registry reads the status line's reading (`Registry.read/2`): the
+\* last draw. A read of a draw made since the switch's Enter is fresh.
+Read ==
+    /\ seen' = line
+    /\ afterRead' = (afterRead \/ switch = "confirming")
+    /\ fresh' = (fresh \/ (switch = "confirming" /\ drawn))
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, drawn, switch, target, switches, owns, rowVal, ranAt, badRow>>
 
 -----------------------------------------------------------------------------
 (* The reload *)
@@ -190,7 +273,7 @@ Asks ==
                /\ passedDue' = passedDue \cup Open
                /\ reload' = "waiting"
        ELSE reload' = "waiting" /\ UNCHANGED <<waiter, passedDue>>
-    /\ UNCHANGED <<turn, row, via, box, inlet, prompts, wrong>>
+    /\ UNCHANGED <<turn, row, via, box, inlet, prompts, wrong, switchVars>>
 
 \* The reload's keys: in the Inlet's one step, into an idle turn with no
 \* waiter and an empty box (Inlet.reload_plugins/3's turn and screen).
@@ -199,20 +282,100 @@ ReloadKeys ==
     /\ waiter = "none" \/ Break = "TypeWhileHeld"
     /\ Keys("reload")
     /\ reload' = "typing"
-    /\ UNCHANGED <<turn, waiter, row, via, reloads, prompts, passedDue>>
+    /\ UNCHANGED <<turn, waiter, row, via, reloads, prompts, passedDue, switchVars>>
 
 \* Its Enter: a local command, which starts no turn and no waiter.
 ReloadEnter ==
     /\ reload = "typing"
     /\ Enter("reload", FALSE)
     /\ reload' = "ok"
-    /\ UNCHANGED <<waiter, row, via, reloads, prompts, passedDue>>
+    /\ UNCHANGED <<waiter, row, via, reloads, prompts, passedDue, switchVars>>
 
 \* The bound passed while it waited: unknown, nothing typed.
 ReloadBound ==
     /\ reload = "waiting" /\ Break # "NoBound"
     /\ reload' = "unknown"
-    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reloads, prompts, passedDue, wrong>>
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reloads, prompts, passedDue, wrong,
+                   switchVars>>
+
+-----------------------------------------------------------------------------
+(* The switch *)
+
+\* The operator asks for value v. Mailbox's checks (a word, a level of
+\* ClaudeCLI.efforts/0, an interactive session that has drawn a status
+\* line) answer at once and are left out; the switch then waits.
+SwitchAsks(v) ==
+    /\ switch \in {"none"} \cup SwitchAnswered /\ switches < MaxSwitches
+    /\ switches' = switches + 1
+    /\ switch' = "waiting"
+    /\ target' = v
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, owns, rowVal, ranAt, badRow>>
+
+\* While it waits, in Mailbox's step: with the turn idle and no row open,
+\* the waiter that holds is passed, as the reload's is. With a row open it
+\* waits on: the row goes first by the waiter, and the turn it starts ends.
+SwitchPass ==
+    /\ switch = "waiting" /\ turn = "idle" /\ waiter = "held" /\ Open = {}
+    /\ waiter' = "none"
+    /\ UNCHANGED <<turn, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   switchVars>>
+
+\* Its keys, in the Inlet's one step, into an idle turn with no waiter and
+\* an empty box. Under TypeInTurn neither the turn nor the waiter is waited for.
+SwitchKeys ==
+    /\ switch = "waiting" /\ inlet = {} /\ box = ""
+    /\ (turn = "idle" /\ waiter = "none") \/ Break = "TypeInTurn"
+    /\ Keys("switch")
+    /\ switch' = "typing"
+    /\ UNCHANGED <<turn, waiter, row, via, reload, reloads, prompts, passedDue,
+                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
+                   ranAt, badRow>>
+
+\* Its Enter: a local command, which starts no turn. Claude Code takes it,
+\* or not (a model it does not know, a level the model lowers). Under
+\* RowBeforeReadBack the row moves here, with no read-back.
+SwitchEnter ==
+    /\ switch = "typing"
+    /\ Enter("switch", FALSE)
+    /\ \E v \in {live, target} :
+          /\ live' = v
+          /\ ranAt' = {v}
+          /\ IF Break = "RowBeforeReadBack"
+                THEN /\ switch' = "ok" /\ rowVal' = target
+                     /\ badRow' = (badRow \/ v # target)
+                ELSE /\ switch' = "confirming"
+                     /\ UNCHANGED <<rowVal, badRow>>
+    /\ drawn' = FALSE /\ fresh' = FALSE /\ afterRead' = FALSE
+    /\ UNCHANGED <<waiter, row, via, reload, reloads, prompts, passedDue,
+                   line, seen, target, switches, owns>>
+
+\* The read-back: the row takes the operator's word once a Registry read of
+\* a draw made since the Enter shows it. Under OldDraw any read since the
+\* Enter counts, though the draw it read came before.
+Confirm ==
+    /\ switch = "confirming" /\ seen = target
+    /\ fresh \/ (Break = "OldDraw" /\ afterRead)
+    /\ switch' = "ok" /\ rowVal' = target
+    /\ badRow' = (badRow \/ target \notin ranAt)
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, ranAt>>
+
+\* Past the wait's bound with nothing typed: busy.
+SwitchBusy ==
+    /\ switch = "waiting"
+    /\ switch' = "busy"
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
+                   ranAt, badRow>>
+
+\* Past the read-back's bound: unknown, and the row as it was.
+ReadBound ==
+    /\ switch = "confirming"
+    /\ switch' = "unknown"
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
+                   ranAt, badRow>>
 
 -----------------------------------------------------------------------------
 
@@ -228,17 +391,26 @@ Init ==
     /\ prompts = 0
     /\ passedDue = {}
     /\ wrong = {}
+    /\ live \in Values
+    /\ line = live /\ seen = live /\ rowVal = live
+    /\ drawn = FALSE /\ fresh = FALSE /\ afterRead = FALSE
+    /\ switch = "none" /\ target = live /\ switches = 0 /\ owns = 0
+    /\ ranAt = {} /\ badRow = FALSE
 
 Next ==
     \/ \E m \in Msgs : Due(m) \/ Hand(m) \/ Wakes(m) \/ TypedKeys(m) \/ TypedEnter(m)
-    \/ TurnEnds \/ Prompt \/ WaiterExpires
+    \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read \/ \E v \in Values : Own(v)
     \/ Asks \/ ReloadKeys \/ ReloadEnter \/ ReloadBound
+    \/ \E v \in Values : SwitchAsks(v)
+    \/ SwitchPass \/ SwitchKeys \/ SwitchEnter \/ Confirm \/ SwitchBusy \/ ReadBound
 
 Fairness ==
     /\ \A m \in Msgs : /\ WF_vars(Hand(m)) /\ WF_vars(Wakes(m))
                        /\ WF_vars(TypedKeys(m)) /\ WF_vars(TypedEnter(m))
-    /\ WF_vars(TurnEnds)
+    /\ WF_vars(TurnEnds) /\ WF_vars(Draw) /\ WF_vars(Read)
     /\ WF_vars(ReloadKeys) /\ WF_vars(ReloadEnter) /\ WF_vars(ReloadBound)
+    /\ WF_vars(SwitchPass) /\ WF_vars(SwitchKeys) /\ WF_vars(SwitchEnter)
+    /\ WF_vars(Confirm) /\ WF_vars(SwitchBusy) /\ WF_vars(ReadBound)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -250,26 +422,41 @@ TypeOK ==
     /\ waiter \in {"none", "held", "deciding"}
     /\ row \in [Msgs -> Rows]
     /\ via \in [Msgs -> {"", "waiter", "typed"}]
-    /\ box \in {"", "row", "reload"}
-    /\ inlet \subseteq {"row", "reload"}
+    /\ box \in {"", "row", "reload", "switch"}
+    /\ inlet \subseteq {"row", "reload", "switch"}
     /\ reload \in Reloads
     /\ reloads \in 0..MaxReloads /\ prompts \in 0..MaxPrompts
     /\ passedDue \subseteq Msgs
+    /\ {live, line, seen, target, rowVal} \subseteq Values /\ ranAt \subseteq Values
+    /\ switch \in Switches
+    /\ switches \in 0..MaxSwitches /\ owns \in 0..MaxOwn
+    /\ {drawn, fresh, afterRead, badRow} \subseteq BOOLEAN
 
-\* The reload's Enter, and a typed row's, go into an idle turn only: no
-\* woken turn starts between a write's keys and its Enter.
+\* Every write's Enter, a typed row's, the reload's and the switch's, goes
+\* into an idle turn only: no woken turn starts between its keys and its
+\* Enter, and the switch is typed into no turn under way.
 IntoIdleTurn == "enter into a running turn" \notin wrong
 
-\* A typed row is never typed into the reload, nor the reload into a row.
+\* No write is typed into another's keys.
 OneWriteInBox == "keys into another write" \notin wrong
 
 \* The waiter is passed only with no row open: a row due goes first by it.
 DueFirst == passedDue = {}
+
+\* The row takes the operator's word only once the session ran at it after
+\* the switch's Enter, as a draw since then shows.
+RowReadBack == ~badRow
+
+\* A switch answered busy typed nothing.
+BusyTypedNothing == switch = "busy" => "switch" \notin inlet /\ box # "switch"
 
 \* Every row due is delivered, by the waiter or typed: none is lost.
 Arrives == \A m \in Msgs : row[m] = "queued" ~> row[m] = "delivered"
 
 \* Every reload is answered.
 ReloadAnswered == reload \in {"waiting", "typing"} ~> reload \in Answered
+
+\* Every switch is answered: ok, busy or unknown.
+SwitchAnsweredOnce == switch \in {"waiting", "typing", "confirming"} ~> switch \in SwitchAnswered
 
 =============================================================================
