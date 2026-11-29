@@ -335,9 +335,12 @@ defmodule CodingAgentFramework do
 
   `queued` is what waits for the agent, each entry marked by its `source`: first the rows to it
   still `queued` or `sending`, oldest first, each `%{source: :framework, id, uuid, from, kind,
-  text, status, at}`; then Claude Code's own queue, what its transcript enqueued and did not yet
-  take, each `%{source: :claude_code, text, at, offset, message}`. A row handed to the session
-  is in both until Claude Code takes it, its uuid as the second's `message`. The rows are read
+  text, status, at, key}`; then Claude Code's own queue, what its transcript enqueued and did
+  not yet take, each `%{source: :claude_code, text, at, offset, message}`. A row's `key` is the
+  `key:` its send was given (`Mailbox.message/5`, `Mailbox.notify/4`), read by `Mailbox.key/1`,
+  or nil for a row sent under none, so an app matches its pending send to the row by that key,
+  never by the text. A row handed to the session is in both until Claude Code takes it, its
+  uuid as the second's `message`. The rows are read
   before the transcript, so a row delivered between the two reads is in both, never in neither.
   A `before:` read answers `queued: nil`: it reads the past, and `next` the present.
 
@@ -438,7 +441,8 @@ defmodule CodingAgentFramework do
         kind: m.kind,
         text: m.text,
         status: m.status,
-        at: m.created_at
+        at: m.created_at,
+        key: Mailbox.key(m.reply_to)
       }
     end
   end

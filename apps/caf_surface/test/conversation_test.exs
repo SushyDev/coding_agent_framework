@@ -111,4 +111,48 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
     assert {:refused, {:bad, :limit}} =
              CodingAgentFramework.conversation(instance, "app-main", limit: -1)
   end
+
+  # An app shows its pending send beside the queued rows and matches the two by the send's key,
+  # since a transcript shows an image send or a slash command in other words than its text.
+  test "each queued row carries the key its send was given, or nil", ctx do
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, ctx.config}))
+    instance = ctx.config.instance
+    cwd = Path.join(ctx.dir, "work")
+    db_path = Path.join(ctx.home, "caf.db")
+
+    {:ok, sessions} = Table.open(db_path)
+    fields = %{account: "work", session_id: "s-1", cwd: cwd, project: nil, meta: nil}
+    Table.imported(sessions, "ws", "app-main", fields)
+
+    config_dir = Path.join([ctx.home, "accounts", "work", "claude"])
+    {:ok, path} = Transcripts.path(config_dir, cwd, "s-1")
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, line(%{type: "user", uuid: "u1", message: %{content: "Look."}}))
+
+    sends = [
+      {"Fix the parser.", "send-text"},
+      {"[Image #1] What is wrong here?", "send-image"},
+      {"/compact", "send-slash"}
+    ]
+
+    for {text, key} <- sends,
+        do:
+          {:ok, {:queued, _}} =
+            Mailbox.message(parts.mailbox, "operator", "app-main", text, key: key)
+
+    {:ok, {:queued, _}} = Mailbox.message(parts.mailbox, "operator", "app-main", "No key.")
+    {:ok, {:queued, _}} = Mailbox.notify(parts.mailbox, "app-main", "Job ended.", key: "job:7")
+
+    assert {:ok, %{queued: queued}} = CodingAgentFramework.conversation(instance, "app-main")
+
+    assert [
+             %{source: :framework, text: "Fix the parser.", key: "send-text"},
+             %{text: "[Image #1] What is wrong here?", key: "send-image"},
+             %{text: "/compact", key: "send-slash"},
+             %{text: "No key.", key: nil},
+             %{text: "Job ended.", key: "job:7"}
+           ] = queued
+
+    refute Enum.any?(queued, &Map.has_key?(&1, :reply_to))
+  end
 end
