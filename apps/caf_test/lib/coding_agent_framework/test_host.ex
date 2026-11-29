@@ -125,6 +125,7 @@ defmodule CodingAgentFramework.TestHost do
           :sh,
           :sleep,
           :rm,
+          :mv,
           :kill,
           :env,
           :ps,

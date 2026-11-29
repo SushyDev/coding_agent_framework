@@ -1672,6 +1672,23 @@ job's forwards (F-330), never through a service run on the host for it.
   the project's own environment) has none to begin with, and one that keeps the VM's
   environment (a copy's sync, here and on the host) runs under `env` with `Shell.git_env/1`
   first, which removes each one the call does not set itself. The list is in that one function;
+- a git on another host reads the workstation's git config, never the host user's own (F-358),
+  so a job there sees what it would see here: a suite once failed on a host because its user's
+  own config set `diff.external`. Each sync to another host writes the framework's file
+  `<dir>/git/config` there, under a temporary name and renamed into place, from the config the
+  workstation's jobs read (the home's, `ToolHome`), flattened: `git config --global --list
+  --includes` read here, so an include is resolved here and the host needs none of its files.
+  Left out are every `credential.*` key, every `include.*` and `includeIf.*` key (resolved
+  already, and their paths and conditions are this machine's), and every key whose value names
+  a path under this machine's home or the framework home, or starts with `~`: a path here means
+  nothing there. When a signing key is left out (`user.signingkey`, `gpg.ssh.allowedSignersFile`,
+  a `gpg.*program`), signing goes off there: `commit.gpgsign` and `tag.gpgsign`, and
+  `push.gpgSign` when set, are written `false`, so a test that commits in a repository of its
+  own succeeds there as it does here. A key that names a program (`diff.external`,
+  `core.pager`) is copied as it is; the host is not checked for it, and a tool that runs it fails there as it would here without
+  it. Every job and service held there, and every git of the copy's sync there, runs with
+  `GIT_CONFIG_GLOBAL` set to that file and `GIT_CONFIG_NOSYSTEM=1` (`Copies.git_env/1`), after
+  the host entry's `env` and before the job's own. A workstation's job is unchanged;
 - a job or service runs in a copy of the worktree it names. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification

@@ -60,6 +60,7 @@ defmodule CodingAgentFramework.Programs do
           | :sh
           | :sleep
           | :rm
+          | :mv
           | :kill
           | :env
           | :ps
@@ -97,6 +98,7 @@ defmodule CodingAgentFramework.Programs do
     :sh,
     :sleep,
     :rm,
+    :mv,
     :kill,
     :env,
     :ps,
