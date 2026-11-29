@@ -77,6 +77,14 @@ defmodule CodingAgentFramework.Runs do
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 
+  **Its forwards** (F-334). An entry with a host may name the forwards its job's ssh carries,
+  `forwards: [%{unix: path, env: [...]}]`, the shape `Jobs.run/6`'s `forwards:` takes
+  (`CodingAgentFramework.Jobs.Forwards`): sockets of the workstation, such as a database's,
+  that the command on the host reaches through its variables. Only the app's list names them;
+  nothing a wrapper sends adds or changes one. A forward that does not come up ends the run
+  `refused forward_<reason> -`, and nothing ran. A run on the workstation ignores them: the
+  socket is already there.
+
   **Results back** (F-304). `caf-run --fetch <path>`, repeated, names paths relative to the
   worktree that come back from the copy once the job's end is read (`Jobs.run/6`'s `fetch:`);
   an absolute path or one with `.` or `..` is refused `bad_fetch` before anything runs. The
@@ -105,6 +113,7 @@ defmodule CodingAgentFramework.Runs do
   """
 
   alias CodingAgentFramework.{Holder, Programs}
+  alias CodingAgentFramework.Jobs.Forwards
 
   @enforce_keys [:home, :heavy, :host, :env, :ps]
   defstruct [:home, :heavy, :host, :env, :ps]
@@ -260,15 +269,28 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   The policy's data: the home (where `prepare/5` writes the wrapper), the app's heavy
   commands, and the workstation's `ps` and `env` (`programs`) for `state/2`. Answers
-  `{:ok, runs}`, or `{:refused, {:bad, :heavy}}` for a list out of shape.
+  `{:ok, runs}`, or `{:refused, {:bad, :heavy}}` for a list out of shape, or `{:refused, {:bad,
+  :forwards}}` for an entry whose `forwards:` `Jobs.run/6` could not read (`heavy/1`).
+
+  An entry placed on a host may name its job's forwards (F-334): here the suite on `mac`
+  reaches the workstation's database, which listens only on a Unix socket, through `PGHOST`
+  and `PGPORT`, as it does on the workstation.
 
       iex> programs = CodingAgentFramework.TestHost.programs()
       iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf", programs,
-      ...>   [%{match: "mix test", class: :heavy}])
+      ...>   [%{match: "mix test", class: :heavy, host: "mac",
+      ...>      forwards: [%{unix: "/run/user/1000/db/.s.PGSQL.5432",
+      ...>                   env: [{"PGHOST", :dir}, {"PGPORT", "5432"}]}]}])
       iex> CodingAgentFramework.Runs.class(runs, "cd apps/web && mix test --seed 0")
       {:ok, :heavy}
+      iex> [%{unix: "/run/user/1000/db/.s.PGSQL.5432"}] =
+      ...>   CodingAgentFramework.Runs.forwards(runs, "mix test")
       iex> CodingAgentFramework.Runs.new("/srv/caf", programs, [%{match: "(", class: :heavy}])
       {:refused, {:bad, :heavy}}
+      iex> CodingAgentFramework.Runs.new("/srv/caf", programs,
+      ...>   [%{match: "mix test", class: :heavy, host: "mac",
+      ...>      forwards: [%{unix: "relative.sock", env: []}]}])
+      {:refused, {:bad, :forwards}}
   """
   @spec new(String.t(), Programs.t(), [%{match: Regex.t() | String.t(), class: class}]) ::
           {:ok, t} | {:refused, term}
@@ -282,12 +304,14 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   Checks the app's list of heavy commands, each `%{match: regex_or_string, class: class}` and
   optionally `host: name`, the host a match runs on (F-296), or `host: [name, …]`, hosts in
-  order of preference, each named once (F-304): `{:ok, [{regex, class, hosts}]}`, `hosts` a
-  list, or nil for none, or `{:refused, {:bad, :heavy}}` for an entry out of shape or a string
-  that is not a regular expression. `new/3` runs it; a config checks it, and each host's name,
-  before start.
+  order of preference, each named once (F-304), and optionally `forwards: [...]`, its job's
+  forwards (F-334), checked by `Jobs.Forwards.check/1`, the check `Jobs.run/6` makes: `{:ok,
+  [{regex, class, hosts, forwards}]}`, `hosts` a list, or nil for none, `forwards` a list,
+  empty for none; or `{:refused, {:bad, :heavy}}` for an entry out of shape or a string that
+  is not a regular expression, or `{:refused, {:bad, :forwards}}` for forwards out of shape.
+  `new/3` runs it; a config checks it, and each host's name, before start.
 
-      iex> {:ok, [{r, :landing, nil}, {_, :heavy, ["mac"]}, {_, :heavy, ["mac", "ws"]}]} =
+      iex> {:ok, [{r, :landing, nil, []}, {_, :heavy, ["mac"], []}, {_, :heavy, ["mac", "ws"], []}]} =
       ...>   CodingAgentFramework.Runs.heavy([%{match: "^make", class: :landing},
       ...>     %{match: "mix test", class: :heavy, host: "mac"},
       ...>     %{match: "mix dialyzer", class: :heavy, host: ["mac", "ws"]}])
@@ -297,12 +321,13 @@ defmodule CodingAgentFramework.Runs do
       {:refused, {:bad, :heavy}}
   """
   @spec heavy(term) ::
-          {:ok, [{Regex.t(), class, [String.t()] | nil}]} | {:refused, {:bad, :heavy}}
+          {:ok, [{Regex.t(), class, [String.t()] | nil, [map]}]}
+          | {:refused, {:bad, :heavy | :forwards}}
   def heavy(list) when is_list(list) do
     Enum.reduce_while(list, {:ok, []}, fn entry, {:ok, acc} ->
       case entry(entry) do
         {:ok, e} -> {:cont, {:ok, acc ++ [e]}}
-        :bad -> {:halt, {:refused, {:bad, :heavy}}}
+        {:refused, _} = refused -> {:halt, refused}
       end
     end)
   end
@@ -310,14 +335,17 @@ defmodule CodingAgentFramework.Runs do
   def heavy(_), do: {:refused, {:bad, :heavy}}
 
   defp entry(%{match: match, class: class} = e) when class in @classes do
-    case {regex(match), hosts(Map.get(e, :host))} do
-      {:bad, _} -> :bad
-      {_, :bad} -> :bad
-      {r, hosts} -> {:ok, {r, class, hosts}}
+    forwards = Map.get(e, :forwards, [])
+
+    case {regex(match), hosts(Map.get(e, :host)), Forwards.check(forwards)} do
+      {:bad, _, _} -> {:refused, {:bad, :heavy}}
+      {_, :bad, _} -> {:refused, {:bad, :heavy}}
+      {_, _, {:refused, _} = refused} -> refused
+      {r, hosts, :ok} -> {:ok, {r, class, hosts, forwards}}
     end
   end
 
-  defp entry(_), do: :bad
+  defp entry(_), do: {:refused, {:bad, :heavy}}
 
   # One host, or several in order of preference, each named once (F-304).
   defp hosts(nil), do: nil
@@ -403,12 +431,37 @@ defmodule CodingAgentFramework.Runs do
       {:ok, :heavy, ["mac", "ws"]}
   """
   @spec hosts(t, String.t()) :: {:ok, class, [String.t()] | nil} | :none
-  def hosts(%__MODULE__{heavy: heavy}, command) do
-    case Enum.find(heavy, fn {r, _, _} -> Regex.match?(r, command) end) do
-      {_, class, hosts} -> {:ok, class, hosts}
+  def hosts(%__MODULE__{} = runs, command) do
+    case first(runs, command) do
+      {_, class, hosts, _forwards} -> {:ok, class, hosts}
       nil -> :none
     end
   end
+
+  @doc """
+  The forwards of the first heavy command `command` matches (F-334), as the app's list names
+  them: `[]` when it names none or nothing matches. `Runs.Plug` reads it for a run on another
+  host and `Runs.Remote` passes it to `Jobs.run/6`; nothing a wrapper sends reaches it.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(),
+      ...>   [%{match: "mix test", class: :heavy, host: "mac",
+      ...>      forwards: [%{unix: "/run/db.sock", env: [{"DB_SOCKET", :path}]}]}])
+      iex> CodingAgentFramework.Runs.forwards(runs, "mix test")
+      [%{unix: "/run/db.sock", env: [{"DB_SOCKET", :path}]}]
+      iex> CodingAgentFramework.Runs.forwards(runs, "ls")
+      []
+  """
+  @spec forwards(t, String.t()) :: [map]
+  def forwards(%__MODULE__{} = runs, command) do
+    case first(runs, command) do
+      {_, _class, _hosts, forwards} -> forwards
+      nil -> []
+    end
+  end
+
+  defp first(%__MODULE__{heavy: heavy}, command),
+    do: Enum.find(heavy, fn {r, _, _, _} -> Regex.match?(r, command) end)
 
   @doc """
   The folders the framework knows, as `folder/2` reads them: `checkouts`, each configured

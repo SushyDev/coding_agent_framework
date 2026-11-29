@@ -47,7 +47,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   `where:` (a function of the wrapper's agent and its directory answering `{:ok, %{project,
   name, worktree}}`, as `Sessions.Agents.place/2` does for an agent and `Runs.folder/2` for a
   run no agent asks for, F-304), `held:` (a function of a host answering what `Hosts` keeps of
-  it, `Hosts.held/2`), `remote_timeout:` (ms, the job's), `away:` and `poll:` (ms).
+  it, `Hosts.held/2`), `remote_timeout:` (ms, the job's), `away:` and `poll:` (ms). The job's
+  forwards are the command's entry's in `policy:` (`Runs.forwards/2`, F-334), never a field.
 
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). The wrapper's host must be one the
   command's entry names; the run goes to the first host from it on that `held:` does not
@@ -176,6 +177,8 @@ defmodule CodingAgentFramework.Runs.Plug do
       own = opts.host || policy.host.name
 
       {:ok, host, skipped, rest} = choose(opts, own, order)
+      # The job's forwards are the entry's, the app's word alone (F-334).
+      ask = Map.put(ask, :forwards, Runs.forwards(policy, ask.command))
       conn |> chunked() |> note(skipped, host) |> go(opts, own, ask, units, host, rest)
     else
       _ -> answer(conn, "refused bad_host -")

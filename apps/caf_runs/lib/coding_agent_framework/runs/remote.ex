@@ -39,6 +39,14 @@ defmodule CodingAgentFramework.Runs.Remote do
   read dead, which frees its slot. Its end is the row's once, whether the run's call or `Jobs`
   read it first.
 
+  **Its forwards** (F-334). The job's `forwards:` are the matched entry's of the app's list
+  (`Runs.forwards/2`, which the plug reads), never a field of the wrapper's: sockets of this
+  machine the command on the host reaches through its variables, carried by the job's own ssh
+  (`Jobs.Forwards`, `Copy.tla`'s forward). One that does not come up ends the run `refused
+  forward_<reason> -` (`forward_no_listener` for a local socket nothing listens on), and a
+  shape `Jobs` cannot read `refused bad_forwards -`; either way nothing ran. A run the plug
+  takes on the workstation instead has no forwards: the socket is already there.
+
   **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
   copy while a job there is not yet read ended (an earlier run, or one being canceled) is
   refused `refused copy_busy -` at once, and nothing ran: never run beside it in one `_build`.
@@ -83,6 +91,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       lease = %{class: ask.class, module: ask.agent, units: units}
       run_opts = [timeout: opts.remote_timeout, lease: lease, lease_wait: ask.wait]
       run_opts = run_opts ++ [fetch: Map.get(ask, :fetch) || [], alone: true]
+      run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, [])]
       me = self()
 
       # Linked, so a crash of either ends both; every other end of this request ends it too.
@@ -205,6 +214,9 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, {:lease, {reason, at}}} -> last(st.conn, Runs.Plug.refused(reason, at))
       {:refused, {:job_exists, _}} -> last(st.conn, "ended unknown job_exists")
       {:refused, {:host_away, _} = why} -> away(st, why)
+      # F-334: a forward that did not come up, or forwards out of shape; nothing ran.
+      {:refused, {:forward, why}} -> last(st.conn, "refused forward_#{Runs.Plug.word(why)} -")
+      {:refused, {:bad, :forwards}} -> last(st.conn, "refused bad_forwards -")
       {:refused, why} -> last(st.conn, "refused #{Runs.Plug.word(why)} -")
     end
   end

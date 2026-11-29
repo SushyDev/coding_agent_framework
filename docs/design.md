@@ -403,6 +403,13 @@ framework's hooks deciding:
     prints `caf-run: mac away; running on ws`; on the workstation it then runs as any local
     heavy command, under that slot. A job that was sent is never moved, and a run holds one
     host's slot at a time, since a placement comes before its lease;
+  - **its forwards** (F-334) are the entry's too, `forwards: [%{unix: path, env: [...]}]` in
+    the shape `Jobs.run/6` takes (F-330, "Hosts"), checked by `Runs.new/3` with `Jobs`' own
+    check: the plug passes the matched entry's to the job, so a suite on `mac` reaches the
+    workstation's database through `PGHOST`. Only the app's list names them, never the
+    wrapper's line. A forward that does not come up ends the run `refused forward_<reason> -`
+    and the wrapper exits 75 with nothing run; a run on the workstation ignores them, since
+    the socket is already there;
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. A run no agent
     asks for (the app's own lander or script, F-304) is placed by the wrapper's directory
