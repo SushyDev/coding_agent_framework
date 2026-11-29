@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.InterventionsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Interventions, Sessions, Transcripts}
+  alias CodingAgentFramework.{Acts, Intake, Interventions, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
 
@@ -39,6 +39,8 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     {:ok, intake} = IntakeTable.open(db)
     {:ok, mailbox} = MailboxTable.open(db)
+    # The host's `Intake`, which stores the reader's place; its prune waits an hour.
+    owner = start_supervised!({Intake, db: db, host: "test", prune_every: 3_600_000})
 
     transcripts =
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
@@ -50,6 +52,7 @@ defmodule CodingAgentFramework.InterventionsTest do
     opts = [
       agents: agents,
       transcripts: transcripts,
+      intake: owner,
       intake_db: db,
       mailbox_db: db,
       acts: acts,
@@ -63,6 +66,8 @@ defmodule CodingAgentFramework.InterventionsTest do
     # start's read once ran after a test's rows and before its check).
     reader = start_supervised!({Interventions, opts})
     {:ok, %{recorded: []}} = Interventions.check(reader)
+    # A first start stores its place at once, so no prune passes a row it has not read.
+    0 = IntakeTable.place(intake, "test", "interventions")
 
     %{
       acts: acts,
@@ -116,7 +121,7 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     typed = prompt(ctx, "s1", "p2", "also look at the tests")
     # A headless delegate has no box a person types in.
-    _headless = prompt(ctx, "s2", "p3", "never read")
+    headless = prompt(ctx, "s2", "p3", "never read")
 
     state = "typed:test:#{typed}"
     assert {:ok, %{recorded: [^state]}} = Interventions.check(ctx.reader)
@@ -125,9 +130,12 @@ defmodule CodingAgentFramework.InterventionsTest do
     assert %{actor: "sam", target: "app-epic", status: "settled", outcome: "verified"} = row
     assert %{"intake" => ^typed, "session_id" => "s1", "chars" => 22} = JSON.decode!(row.detail)
 
-    # A restart reads every row again and writes none twice.
+    # Its place is stored once every fact before it is recorded (F-341), and a restart starts
+    # there, not at the first row, and writes none twice.
+    assert IntakeTable.place(ctx.intake, "test", "interventions") == headless
     :ok = stop_supervised(Interventions)
     reader = start_supervised!({Interventions, ctx.opts})
+    assert :sys.get_state(reader).past == headless
     assert {:ok, %{recorded: []}} = Interventions.check(reader)
     assert {:ok, [_one]} = Acts.rows(ctx.acts, act: "typed")
   end
@@ -137,10 +145,13 @@ defmodule CodingAgentFramework.InterventionsTest do
     later = prompt(ctx, "s1", "p2", "mine")
     assert {:ok, %{recorded: [_]}} = Interventions.check(ctx.reader)
     assert :sys.get_state(ctx.reader).past == early - 1
+    # The place stored is the one before the row it has not decided, so no prune takes it.
+    assert IntakeTable.place(ctx.intake, "test", "interventions") == early - 1
 
     at(ctx, @t0 + 60_000)
     assert {:ok, %{recorded: []}} = Interventions.check(ctx.reader)
     assert :sys.get_state(ctx.reader).past == later
+    assert IntakeTable.place(ctx.intake, "test", "interventions") == later
   end
 
   test "an interrupt line on a turn the framework did not interrupt is a person's", ctx do

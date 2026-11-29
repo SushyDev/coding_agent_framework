@@ -120,6 +120,13 @@ defmodule CodingAgentFramework.Intake do
   # an older call keeps its transcript's `ms` while its `duration_ms` is nil.
   @tool_rows_keep 7 * 24 * 60 * 60 * 1000
   @sweep_every 60_000
+  # The prune (F-341): a row is kept a week, as a post-tool row is, since the tree reads a
+  # week of calls' times and a shell's oldest `Stop`; a batch of 200 each minute takes three
+  # times the rows the busiest hour measured writes, and holds a post back about 0.1 s (F-341's
+  # build note measures both).
+  @prune_keep 7 * 24 * 60 * 60 * 1000
+  @prune_every 60_000
+  @prune_batch 200
   @stop_deadline 570_000
   # Claude Code 2.1.322 honors this many Stop blocks in a row and overrides the next (F-157).
   @stop_cap 8
@@ -213,8 +220,15 @@ defmodule CodingAgentFramework.Intake do
   for the events' `agent`), `stop:` (`fun(stop_event) -> :pass | {:block, reason}`, which
   makes each `Stop` a hold), `stop_deadline:` (ms a `Stop` is held, under the `Stop` hook's
   600 s), `stop_cap:` (Claude Code's blocks in a row, 8), `tool_rows_keep:` (ms a `PostToolUse` or `PostToolUseFailure` row is kept before a sweep deletes it, 7 days), `project:` (`fun(agent) -> project |
-  nil`, which a pause per project reads) and `name:` (for the embedding app's tree; the
-  library looks up no name).
+  nil`, which a pause per project reads), `prune_keep:`, `prune_every:` and `prune_batch:`
+  (the prune's kept span, 7 days; its interval, 60,000 ms; and the most rows one prune
+  deletes, 200) and `name:` (for the embedding app's tree; the library looks up no name).
+
+  The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
+  `prune_every:` ms: one `Intake.Table.prune/4` of at most `prune_batch:` rows written before
+  `prune_keep:`, then a cue of the pruned ids on each account's topic, so the `Tracker` reads
+  them absent and drops them. A reader that keeps a place stores it with `place/5`, and no
+  prune passes it.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -605,6 +619,28 @@ defmodule CodingAgentFramework.Intake do
   @spec reopen(GenServer.server(), keyword) :: {:ok, :open} | {:refused, term} | {:unknown, term}
   def reopen(intake, opts \\ []), do: call(intake, :reopen, opts)
 
+  @doc """
+  Stores the place `reader` has read this host's rows of `event` up to (nil: every event), in
+  `intake_places` (F-341): no prune passes it, and the reader starts from it after a restart
+  (`Intake.Table.place/3`). A reader gives only a place whose rows' facts it has recorded
+  (`model/tla/Prune.tla`'s `StoreBeforeRecord`). A place never moves back. Returns `{:ok,
+  place}`, the place stored.
+
+      Intake.place(intake, "interventions", "UserPromptSubmit", 1_204)
+      #=> {:ok, 1204}
+  """
+  @spec place(GenServer.server(), String.t(), String.t() | nil, non_neg_integer, keyword) ::
+          {:ok, non_neg_integer} | {:refused, term} | {:unknown, term}
+  def place(intake, reader, event, place, opts \\ [])
+
+  def place(intake, reader, event, place, opts)
+      when is_binary(reader) and (is_binary(event) or is_nil(event)) and is_integer(place) and
+             place >= 0,
+      do: call(intake, {:place, reader, event, place}, opts)
+
+  def place(_intake, reader, event, place, _opts),
+    do: {:refused, {:bad_place, reader, event, place}}
+
   @doc "Tells the `Intake` that the drain's pass for hold `id` went out as the response."
   @spec drained(GenServer.server(), term, reference) :: :ok
   def drained(intake, id, ref) do
@@ -664,6 +700,11 @@ defmodule CodingAgentFramework.Intake do
           stop_cap: Keyword.get(opts, :stop_cap, @stop_cap),
           tool_rows_keep: Keyword.get(opts, :tool_rows_keep, @tool_rows_keep),
           swept_at: nil,
+          prune: %{
+            keep: Keyword.get(opts, :prune_keep, @prune_keep),
+            every: Keyword.get(opts, :prune_every, @prune_every),
+            batch: Keyword.get(opts, :prune_batch, @prune_batch)
+          },
           agent: Keyword.get(opts, :agent, fn _, _ -> nil end),
           project: Keyword.get(opts, :project, fn _ -> nil end),
           # {:agent | :project, name} -> :hold | :pass | {:block, reason}, as the table keeps them
@@ -682,6 +723,7 @@ defmodule CodingAgentFramework.Intake do
         for {account, ids} <- Enum.group_by(settled, &elem(&1, 1), &elem(&1, 0)),
             do: cue(state, account, ids)
 
+        Process.send_after(self(), :prune, state.prune.every)
         {:ok, state}
 
       {:refused, reason} ->
@@ -865,6 +907,11 @@ defmodule CodingAgentFramework.Intake do
   end
 
   def handle_call(:reopen, _from, state), do: {:reply, {:ok, :open}, %{state | draining: false}}
+
+  def handle_call({:place, reader, event, place}, _from, state) do
+    Table.put_place(state.db, state.host, reader, event, place, now())
+    {:reply, {:ok, Table.place(state.db, state.host, reader)}, state}
+  end
 
   # Built in the callback's own process, unlinked, so neither a slow `agent` lookup nor a crash
   # reaches this process. The answer comes back as a message, and a crash or exit as `:DOWN`.
@@ -1185,6 +1232,18 @@ defmodule CodingAgentFramework.Intake do
   end
 
   @impl true
+  # One bounded batch per tick, in this process, which owns the table: a batch is one statement,
+  # so a post waits at most that long (F-341's build note times it).
+  def handle_info(:prune, state) do
+    pruned = Table.prune(state.db, state.host, now() - state.prune.keep, state.prune.batch)
+
+    for {account, ids} <- Enum.group_by(pruned, &elem(&1, 1), &elem(&1, 0)),
+        do: cue(state, account, ids)
+
+    Process.send_after(self(), :prune, state.prune.every)
+    {:noreply, state}
+  end
+
   def handle_info({:expire, id}, state) do
     case state.holds[id] do
       # Spec actions HoldExpires, ToolDeadline and WaiterExpires: no decision. A deciding hold

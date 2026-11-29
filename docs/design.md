@@ -3347,6 +3347,16 @@ section.
   drain waits at most its `timeout` (the config's `intake_drain`, 2 s); a pass not written by
   then is "lost". The listener then has no held request open and stops at once. A crash has no
   drain: its rows settle at the next start, as above.
+- **Pruned** (F-341, `Prune.tla`). On a timer of its own process, every `prune_every` (a
+  minute), `Intake` deletes at most `prune_batch` (200) rows, oldest first, and cues their ids,
+  so the `Tracker` reads them absent and drops them. A row goes only when it is older than
+  `prune_keep` (a week, as the post-tool rows are kept), its hold is settled or it was never
+  held, it is no hold a metric reads (`holds/2`: no fact is pruned, "Metrics and healing"),
+  its id is at or before the place of every reader of its event, and a later row of its
+  session is there by id and by time, so each session's newest row stays for the fixes'
+  offsets, `HooksSilent` and the tree. A reader that keeps a place stores it with
+  `Intake.place/5` (`intake_places`) once the facts before it are recorded, and starts from it
+  after a restart: `Interventions` is the one (`UserPromptSubmit`).
 - **A person first.** Claude Code shows the dialog while the hook runs, the first answer closes
   it, and a person's answer does not end the hook. An answer the hook carries after that is
   dropped. So `answer` returns `{:ok, :sent}`, and whether the dialog took it is read later: the

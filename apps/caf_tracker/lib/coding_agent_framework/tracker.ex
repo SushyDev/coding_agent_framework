@@ -11,7 +11,8 @@ defmodule CodingAgentFramework.Tracker do
 
   A reader's cue (`cue/2`, which `Cues` hands it for every topic) names a topic and
   row ids; the `Tracker` re-reads those rows from the table by id. A cue is never the data, so
-  cues may come late, twice, out of order or before their rows. A cue for a source still
+  cues may come late, twice, out of order or before their rows. An id read and absent is
+  dropped: `Intake`'s prune cues the ids it deleted, and so they leave the view (F-341). A cue for a source still
   `:unread`, or one with no list of ids, re-reads the whole topic; a cue for an unknown topic,
   or of no known shape, is dropped.
 

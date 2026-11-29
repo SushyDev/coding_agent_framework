@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.Intake.Table do
   @moduledoc """
   `Intake`'s tables, in one SQLite file the caller names: `intake_events`, one row per hook
   event by `{host, account, key}`; `intake_starts`, when each host's `Intake` last started;
-  `intake_stops`, each session's count of `Stop` blocks in a row; and `intake_pauses`, the
-  pauses the `Stop` hold reads, per agent and per project.
+  `intake_stops`, each session's count of `Stop` blocks in a row; `intake_pauses`, the
+  pauses the `Stop` hold reads, per agent and per project; and `intake_places`, the place each
+  reader that keeps one has read up to, which the prune (`prune/4`, F-341) never passes.
 
   `CodingAgentFramework.Intake` is the one writer. A host whose `Intake` never started is
   `:unread`, never an empty list. A row's `hold` is nil for an event that is not held, and
@@ -59,6 +60,9 @@ defmodule CodingAgentFramework.Intake.Table do
   CREATE TABLE IF NOT EXISTS intake_pauses (
     host TEXT NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL, how TEXT NOT NULL,
     reason TEXT, set_by TEXT, set_at INTEGER NOT NULL, PRIMARY KEY (host, scope, name));
+  CREATE TABLE IF NOT EXISTS intake_places (
+    host TEXT NOT NULL, reader TEXT NOT NULL, event TEXT, place INTEGER NOT NULL,
+    written_at INTEGER NOT NULL, PRIMARY KEY (host, reader));
   """
 
   # A post-tool row that reports a call's own time (`Tracker.Tree`'s durations), and a `Stop`
@@ -287,6 +291,82 @@ defmodule CodingAgentFramework.Intake.Table do
     )
 
     :ok
+  end
+
+  # `model/tla/Prune.tla`'s Prune, each guard a clause: written before the kept span; never
+  # held, or settled, and not a hold a metric reads (`holds/2`: the design prunes no metric's
+  # fact); at or before the place of every reader of its event; and not its session's newest
+  # row, by id or by time (`session/4`'s `last`, `newest/4` and `shown/3` read those). The rows
+  # are walked in id order, oldest first, and the walk stops at the batch: `+e.host` keeps the
+  # planner off the hold index, by which it read every row of the host and sorted them.
+  @prune "DELETE FROM intake_events WHERE id IN (SELECT e.id FROM intake_events e " <>
+           "WHERE +e.host = ?1 AND e.written_at < ?2 AND (e.hold IS NULL OR " <>
+           "(e.hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') " <>
+           "AND e.event IS NOT 'PermissionRequest' AND e.prompt IS NOT 'stop_cap')) " <>
+           "AND NOT EXISTS (SELECT 1 FROM intake_places p WHERE p.host = ?1 " <>
+           "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id) " <>
+           "AND (e.session_id IS NULL OR (EXISTS (SELECT 1 FROM intake_events n " <>
+           "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
+           "AND n.id > e.id) AND EXISTS (SELECT 1 FROM intake_events n " <>
+           "WHERE n.host = ?1 AND n.account = e.account AND n.session_id = e.session_id " <>
+           "AND n.written_at > e.written_at))) ORDER BY e.id LIMIT ?3) RETURNING id, account"
+
+  @doc """
+  Deletes at most `batch` of `host`'s rows that may go, oldest first, and answers their ids
+  and accounts (F-341, `model/tla/Prune.tla`). A row may go when it was written before
+  `before` (ms), its hold is settled or it was never held, it is not a hold a metric reads
+  (`holds/2`'s, kept as the design keeps every fact), its id is at or before the place of
+  every reader of its event (`put_place/6`), and a later row of its session is there by id
+  and by time, so a session's newest row stays.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "prune.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.prune(db, "laptop", 1_000, 500)
+      []
+  """
+  @spec prune(db, String.t(), integer, pos_integer) :: [{integer, String.t()}]
+  def prune(db, host, before, batch) do
+    for [id, account] <- Store.query(db, @prune, [host, before, batch]), do: {id, account}
+  end
+
+  @doc "The statement `prune/4` runs: what a test reads the plan of."
+  @spec prune_statement() :: String.t()
+  def prune_statement, do: @prune
+
+  @doc """
+  Stores the place `reader` has read `host`'s rows of `event` up to (nil: every event), which
+  the prune never passes. A place never moves back: a lower one keeps the stored one.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "places.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> alias CodingAgentFramework.Intake.Table
+      iex> Table.put_place(db, "laptop", "interventions", "UserPromptSubmit", 7, 1)
+      iex> Table.put_place(db, "laptop", "interventions", "UserPromptSubmit", 3, 2)
+      iex> Table.place(db, "laptop", "interventions")
+      7
+  """
+  @spec put_place(db, String.t(), String.t(), String.t() | nil, non_neg_integer, integer) :: :ok
+  def put_place(db, host, reader, event, place, at) do
+    Store.query(
+      db,
+      "INSERT INTO intake_places VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (host, reader) " <>
+        "DO UPDATE SET event = excluded.event, place = max(place, excluded.place), " <>
+        "written_at = excluded.written_at",
+      [host, reader, event, place, at]
+    )
+
+    :ok
+  end
+
+  @doc "The place `reader` stored for `host`, or nil when it stored none."
+  @spec place(db, String.t(), String.t()) :: non_neg_integer | nil
+  def place(db, host, reader) do
+    sql = "SELECT place FROM intake_places WHERE host = ?1 AND reader = ?2"
+
+    case Store.query(db, sql, [host, reader]) do
+      [[place]] -> place
+      [] -> nil
+    end
   end
 
   @doc """

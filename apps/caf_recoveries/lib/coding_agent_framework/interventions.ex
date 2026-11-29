@@ -29,6 +29,12 @@ defmodule CodingAgentFramework.Interventions do
   `typed:<host>:<intake id>` or `interrupt:<agent>:<line uuid>`, so a read after a restart writes
   none twice. Each row's `detail` says what it was read from.
 
+  Its place in `Intake`'s prompts, the row it has decided up to, is stored through
+  `Intake.place/5` under the reader name `interventions` once each fact before it is recorded,
+  so `Intake`'s prune never removes a prompt it has not read, and a restart starts from it,
+  not from the first row (F-341, `model/tla/Prune.tla`). A place `Intake` did not take is given
+  again at the next read.
+
   The embedding app's tree starts one per host, after `Acts`, `Transcripts` and `Mailbox`. It
   reads at start, at each cue of `intake` or `transcripts` (`reads/0`), and by `check/2`.
 
@@ -43,18 +49,21 @@ defmodule CodingAgentFramework.Interventions do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, Sessions, Transcripts}
+  alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
 
   @acts ~w(typed interrupt)
+  # Its name among the readers whose places `Intake` keeps.
+  @reader "interventions"
   @settle 60_000
   @slack 5_000
   @timeout 30_000
 
   @doc """
   Starts the reader. Options: `agents:` (a `Sessions.Agents` reader), `transcripts:`,
-  `intake_db:` (the file of `Intake`'s table), `mailbox_db:` (the file of `Mailbox`'s), `acts:`,
+  `intake:` (the host's `Intake`, which stores its place), `intake_db:` (the file of
+  `Intake`'s table), `mailbox_db:` (the file of `Mailbox`'s), `acts:`,
   `host:`, and optionally `person:` (the actor of its rows, default `"person"`), `settle:` and
   `slack:` (ms), and `clock:` (wall-clock ms).
   """
@@ -113,23 +122,31 @@ defmodule CodingAgentFramework.Interventions do
     with {:ok, idb} <- IntakeTable.open(Keyword.fetch!(opts, :intake_db)),
          {:ok, mdb} <- MailboxTable.open(Keyword.fetch!(opts, :mailbox_db)),
          {:ok, rows} <- Acts.rows(acts, act: @acts) do
+      host = Keyword.fetch!(opts, :host)
+      past = IntakeTable.place(idb, host, @reader) || 0
+
       s = %{
         agents: Keyword.fetch!(opts, :agents),
         transcripts: Keyword.fetch!(opts, :transcripts),
         intake: idb,
+        owner: Keyword.fetch!(opts, :intake),
         mailbox: mdb,
         acts: acts,
-        host: Keyword.fetch!(opts, :host),
+        host: host,
         person: Keyword.get(opts, :person, "person"),
         settle: Keyword.get(opts, :settle, @settle),
         slack: Keyword.get(opts, :slack, @slack),
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-        # The states already recorded, and the `Intake` row read up to: a restart reads every
-        # row again, and the states keep each fact to one row.
+        # The states already recorded, and the `Intake` row read up to: a restart reads from
+        # the stored place, and the states keep each fact to one row.
         seen: MapSet.new(rows, & &1.state),
-        past: 0
+        past: past,
+        # The place `Intake` last stored, or nil before it took one.
+        stored: nil
       }
 
+      # Given at once, so a prune before the first read keeps every prompt past it.
+      s = store(s)
       send(self(), :check)
       {:ok, s}
     else
@@ -176,8 +193,19 @@ defmodule CodingAgentFramework.Interventions do
       end
     end)
     |> case do
-      {:ok, s, done} -> {{:ok, %{recorded: done}}, %{s | past: past}}
+      {:ok, s, done} -> {{:ok, %{recorded: done}}, store(%{s | past: past})}
       {other, s} -> {other, s}
+    end
+  end
+
+  # The place goes to `Intake` only after every fact before it is recorded (above). One it did
+  # not take stays unstored and is given at the next read: until then the prune keeps more.
+  defp store(%{past: past, stored: past} = s), do: s
+
+  defp store(s) do
+    case Intake.place(s.owner, @reader, "UserPromptSubmit", s.past) do
+      {:ok, stored} -> %{s | stored: stored}
+      _ -> s
     end
   end
 

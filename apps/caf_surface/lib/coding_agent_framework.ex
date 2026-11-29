@@ -1623,6 +1623,7 @@ defmodule CodingAgentFramework do
            {Interventions,
             agents: w.agents,
             transcripts: pid.(:transcripts),
+            intake: pid.(:intake),
             intake_db: db,
             mailbox_db: db,
             acts: pid.(:acts),
