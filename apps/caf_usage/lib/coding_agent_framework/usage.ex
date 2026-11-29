@@ -339,11 +339,11 @@ defmodule CodingAgentFramework.Usage do
   end
 
   # Each window `reading` has (its share not nil) replaces the row's unless the row's is newer;
-  # each window it lacks stays as the row has it. A row written before each window kept its own
-  # time takes `seen_at` as its five-hour window's.
+  # each window it lacks stays as the row has it. A row with a window has its time: one written
+  # before each window kept its own gained it at `Table.open/1` (F-317).
   defp take_newer(row, reading, at, source) do
     Enum.reduce(@window_keys, row, fn {used, resets, seen, from}, row ->
-      held = row[seen] || (row[used] && row[:seen_at])
+      held = row[seen]
 
       if is_number(reading[used]) and not (is_integer(held) and held > at),
         do:

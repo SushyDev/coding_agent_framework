@@ -31,6 +31,28 @@ defmodule CodingAgentFramework.StoreTest do
     assert [] = Store.insert(db, "t", [host: "h", r: "u"], "ON CONFLICT DO NOTHING RETURNING id")
   end
 
+  test "a statement for an added column runs on the open that adds it, and no other takes a lock" do
+    path = path()
+    {:ok, db} = Store.open(path, @schema)
+    [[1]] = Store.insert(db, "t", [host: "h", a: "x"], "RETURNING id")
+    opts = [added: [t: ["b TEXT"]], when_added: "UPDATE t SET b = a WHERE b IS NULL;"]
+
+    assert {:ok, db} = Store.open(path, @schema, opts)
+    assert Store.select(db, "t", [:b], "id = 1", []) == [%{b: "x"}]
+
+    # The file is up to date: an open while another connection holds the write lock is not
+    # held up by it, and a row the statement would change stays as it is.
+    [[2]] = Store.insert(db, "t", [host: "h", a: "y"], "RETURNING id")
+    {:ok, held} = Store.hold(path)
+
+    try do
+      assert {:ok, again} = Store.open(path, @schema, opts)
+      assert Store.select(again, "t", [:b], "id = 2", []) == [%{b: nil}]
+    after
+      Store.let_go(held)
+    end
+  end
+
   test "a schema SQLite refuses is refused, with SQLite's reason" do
     assert {:refused, {:sqlite, _}} = Store.open(path(), "CREATE TABLE (")
   end

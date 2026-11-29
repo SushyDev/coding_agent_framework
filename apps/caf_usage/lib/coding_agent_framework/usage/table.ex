@@ -33,6 +33,13 @@ defmodule CodingAgentFramework.Usage.Table do
       "five_source TEXT"
     ]
   ]
+  # A row written before F-309 has a five-hour window with no time or source of its own: they
+  # were the row's. The open that adds the columns gives it them, so a later reading with only
+  # the weekly window does not move them (F-317). Any other open does not run it.
+  @backfill """
+  UPDATE usage_readings SET five_seen_at = seen_at, five_source = source
+  WHERE five_used IS NOT NULL AND five_seen_at IS NULL;
+  """
 
   @schema """
   CREATE TABLE IF NOT EXISTS usage_readings (
@@ -59,7 +66,7 @@ defmodule CodingAgentFramework.Usage.Table do
   def meta do
     %{
       schema: @schema,
-      open: [added: @added],
+      open: [added: @added, when_added: @backfill],
       table: "usage_readings",
       reads: "usage_reads",
       scope: [],

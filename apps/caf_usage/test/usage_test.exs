@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.UsageTest do
 
   import CodingAgentFramework.UsageSetup
 
-  alias CodingAgentFramework.{Accounts, Usage, UsageSetup}
+  alias CodingAgentFramework.{Accounts, Store, TestHost, Usage, UsageSetup}
   alias CodingAgentFramework.Usage.{Allowance, Limit, Reading, Room, Table}
 
   doctest Usage
@@ -55,8 +55,10 @@ defmodule CodingAgentFramework.UsageTest do
   defp expected(_), do: 100.0
 
   property "pick answers the most room, the tighter of the two windows, never a spent one" do
-    check all readings <- map(list_of({member_of(~w(a b c d)), reading_gen()}), &Map.new/1),
-              among <- list_of(member_of(~w(a b c d e)), max_length: 6) do
+    check all(
+            readings <- map(list_of({member_of(~w(a b c d)), reading_gen()}), &Map.new/1),
+            among <- list_of(member_of(~w(a b c d e)), max_length: 6)
+          ) do
       rooms = for a <- Enum.uniq(among), do: {a, expected(readings[a])}
       open = for {a, r} <- rooms, r != :spent, do: {a, r}
 
@@ -137,7 +139,7 @@ defmodule CodingAgentFramework.UsageTest do
   test "a transcript's limit line is the account's record, once, on its account's cue" do
     alias CodingAgentFramework.Transcripts
 
-    tdb = Path.join(CodingAgentFramework.TestHost.test_dir(), "transcripts.db")
+    tdb = Path.join(TestHost.test_dir(), "transcripts.db")
     {:ok, conn} = Transcripts.Table.open(tdb)
     %{usage: usage} = start(~w(a b), transcripts_db: tdb, clock: fn -> @now end)
 
@@ -262,12 +264,14 @@ defmodule CodingAgentFramework.UsageTest do
   end
 
   property "each read is total over what the files hold, and keeps the last good reading" do
-    check all rounds <-
-                list_of(fixed_map(%{"a" => file_gen(), "b" => file_gen()}),
-                  min_length: 1,
-                  max_length: 4
-                ),
-              max_runs: 25 do
+    check all(
+            rounds <-
+              list_of(fixed_map(%{"a" => file_gen(), "b" => file_gen()}),
+                min_length: 1,
+                max_length: 4
+              ),
+            max_runs: 25
+          ) do
       %{accounts: accounts, usage: usage} = start(~w(a b))
       File.mkdir_p!(Path.join(accounts.home, "usage"))
 
@@ -408,5 +412,70 @@ defmodule CodingAgentFramework.UsageTest do
     view = Table.meta().view
     assert [%{five_used: nil, assumed: false}] = view.(rows, clock: fn -> @now + 3600 end)
     assert [%{five_used: 70.0}] = view.(rows, clock: fn -> @now end)
+  end
+
+  # The table before F-309: one time and source for the row, not one per window.
+  @old_schema """
+  CREATE TABLE usage_readings (
+    id INTEGER PRIMARY KEY, account TEXT NOT NULL UNIQUE,
+    used REAL, resets_at INTEGER, five_used REAL, five_resets_at INTEGER, seen_at INTEGER,
+    problem TEXT, source TEXT, limited_until INTEGER, limit_window TEXT, can_spend INTEGER,
+    evidence TEXT, written_at INTEGER NOT NULL);
+  CREATE TABLE usage_reads (one INTEGER PRIMARY KEY CHECK (one = 1), read_at INTEGER NOT NULL);
+  """
+
+  test "a row from before each window kept its own time keeps its five-hour window's" do
+    path = Path.join(TestHost.test_dir(), "usage.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+    old_at = (@now - 600) * 1000
+
+    Store.query(
+      old,
+      "INSERT INTO usage_readings (account, used, resets_at, five_used, five_resets_at, " <>
+        "seen_at, source, written_at) VALUES ('a', 10.0, ?1, 30.0, ?2, ?3, 'stream', ?3)",
+      [@now + 86_400, @now + 3600, old_at]
+    )
+
+    Store.query(old, "INSERT INTO usage_reads VALUES (1, ?1)", [old_at])
+
+    # The open that adds the columns gives the five-hour window the row's time and source; an
+    # open of the file once it is up to date runs no backfill, so it takes no write lock.
+    both = &Map.take(&1, ~w(seen_at source five_seen_at five_source)a)
+    {:ok, db} = Table.open(path)
+    {:ok, %{rows: [row]}} = Table.rows(db)
+
+    assert both.(row) == %{
+             seen_at: old_at,
+             source: "stream",
+             five_seen_at: old_at,
+             five_source: "stream"
+           }
+
+    unfilled = "INSERT INTO usage_readings (account, five_used, seen_at, written_at) "
+    Store.query(db, unfilled <> "VALUES ('b', 1.0, 1, 1)", [])
+    {:ok, again} = Table.open(path)
+
+    assert [[nil]] =
+             Store.query(again, "SELECT five_seen_at FROM usage_readings WHERE id = 2", [])
+
+    Store.query(again, "DELETE FROM usage_readings WHERE account = 'b'", [])
+
+    # A newer reading with only the weekly window moves the weekly's time, not the five-hour's.
+    %{accounts: accounts, usage: usage} = start(~w(a), db: path, clock: fn -> @now end)
+    {:ok, file} = Accounts.usage_file(accounts, "a")
+    File.mkdir_p!(Path.dirname(file))
+    File.write!(file, JSON.encode!(week(19, @now + 86_400)))
+    File.touch!(file, @now + 60)
+    assert {:ok, _} = Usage.read(usage)
+    {:ok, %{readings: %{"a" => a}}} = Usage.readings(usage)
+
+    assert %{used: 19.0, five_used: 30.0} = a
+
+    assert both.(a) == %{
+             seen_at: (@now + 60) * 1000,
+             source: "status_line",
+             five_seen_at: old_at,
+             five_source: "stream"
+           }
   end
 end
