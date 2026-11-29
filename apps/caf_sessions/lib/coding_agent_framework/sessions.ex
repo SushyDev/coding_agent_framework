@@ -314,9 +314,12 @@ defmodule CodingAgentFramework.Sessions do
   `kind:`, `parent:` and `project:` (the module doc's "The agent row"; a delegate with no parent
   is refused `{:missing, :parent}`, a main session with one `{:bad, :parent}`); and
   `ClaudeCLI.session/3`'s `claude:`, `model:`, `effort:`, `env:`, `tool_timeout:`, `prompt:` and
-  `mcp:` (the agent's own MCP config), and `options:`, kept on the row with the model, each of
-  which a resume that names none takes again (`effort:` is not kept here: `Delegates` keeps a
-  delegate's and names it at each resume); a delegate's settings overlay, written at every
+  `mcp:` (the agent's own MCP config), and `options:`, kept on the row with the model and the
+  effort (`--effort`, a main session's and a delegate's alike, nil for none, F-346), each of
+  which a resume that names none takes again and one that names another writes anew
+  (`Delegates` also keeps a delegate's effort and names it at each resume); the row's effort is
+  the launch's word, never what Claude Code's settings or an `/effort` in the session set; a
+  delegate's settings overlay, written at every
   start, has `includeGitInstructions: false` under its own settings, which a main session's does
   not (F-200); and `meta:`, a map of the app's own keys kept on the row (refused `{:bad, :meta}`
   otherwise, `Table.meta_text/1`), which any start that names none keeps from the row (F-154);
@@ -2759,13 +2762,17 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The model a start launches: the launch's, or on a resume that names none, its row's (F-133's
-  # new-3), so a resume another part makes needs not know it.
+  # new-3), so a resume another part makes needs not know it. The effort is kept the same way
+  # (F-346): a main session's resume by `Mains` or a move names none, and runs at its start's.
   defp model(state, name, resume, launch) do
-    with true <- resume != nil and launch[:model] == nil,
-         %{model: model} when is_binary(model) <- Table.get(state.db, state.host.name, name) do
-      Keyword.put(launch, :model, model)
-    else
-      _ -> launch
+    row = if resume != nil, do: Table.get(state.db, state.host.name, name)
+
+    for key <- [:model, :effort], reduce: launch do
+      launch ->
+        case {launch[key], row} do
+          {nil, %{^key => kept}} when is_binary(kept) -> Keyword.put(launch, key, kept)
+          _ -> launch
+        end
     end
   end
 
@@ -2940,6 +2947,7 @@ defmodule CodingAgentFramework.Sessions do
       session_id: way[:session_id],
       options: Options.encode(way.options),
       model: launch[:model],
+      effort: launch[:effort],
       title: launch[:title],
       repo: place.tree && place.tree.project.repo,
       branch: place.tree && place.tree.branch
