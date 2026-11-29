@@ -201,6 +201,81 @@ defmodule CodingAgentFramework.CopiesTest do
     end
   end
 
+  for reach <- [:local, :remote] do
+    test "StartsOnCheckout: the #{reach} copy has the worktree's index, staged apart from unstaged",
+         c do
+      copy = c[unquote(reach)]
+      File.write!(Path.join(c.wt, "a.txt"), "staged\n")
+      File.write!(Path.join(c.wt, "n.txt"), "new\n")
+      c.git.(["add", "a.txt", "n.txt"])
+      File.write!(Path.join(c.wt, "lib/b.txt"), "unstaged\n")
+      File.write!(Path.join(c.wt, "u.txt"), "untracked\n")
+      index = Path.join(c.wt, ".git/index")
+      before = File.read!(index)
+
+      synced(c, copy, "r1")
+      # The worktree's own index is read, never written.
+      assert File.read!(index) == before
+      assert assert_checkout(c, copy) == "M  a.txt\n M lib/b.txt\nA  n.txt\n?? u.txt\n"
+      {:ok, {path, _}} = Copies.place(copy)
+      assert git_in(c, path, ["diff", "--cached"]) == git_in(c, c.wt, ["diff", "--cached"])
+      assert git_in(c, path, ["diff"]) == git_in(c, c.wt, ["diff"])
+    end
+  end
+
+  # The commits the copy's own .git holds, referenced or not.
+  defp commits(c, path) do
+    args = ["cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"]
+    c |> git_in(path, args) |> String.split() |> Enum.count(&(&1 == "commit"))
+  end
+
+  defp index_ref?(c, path) do
+    args = ["-C", path, "rev-parse", "-q", "--verify", "refs/heads/caf-sync-index"]
+    match?({_, 0}, System.cmd(program!(:git), args, env: c.git_env))
+  end
+
+  test "StartsOnCheckout: an index equal to the head pushes no index commit", c do
+    synced(c, c.remote, "r1")
+    {:ok, {path, _}} = Copies.place(c.remote)
+    assert commits(c, path) == 1
+    refute index_ref?(c, path)
+
+    File.write!(Path.join(c.wt, "a.txt"), "staged\n")
+    c.git.(["add", "a.txt"])
+    synced(c, c.remote, "r2")
+    assert assert_checkout(c, c.remote) == "M  a.txt\n"
+    assert commits(c, path) == 2
+    assert index_ref?(c, path)
+
+    # The same index and head make the same commit, so a sync of it again sends none.
+    synced(c, c.remote, "r3")
+    assert commits(c, path) == 2
+
+    # Once the index is the head's tree again, the ref an earlier sync pushed goes.
+    commit(c, "second")
+    synced(c, c.remote, "r4")
+    assert assert_checkout(c, c.remote) == ""
+    refute index_ref?(c, path)
+  end
+
+  test "StartsOnCheckout: an index with conflicts refuses the sync before anything is sent", c do
+    a = Path.join(c.wt, "a.txt")
+    c.git.(["checkout", "-q", "-b", "other"])
+    File.write!(a, "other\n")
+    commit(c, "other")
+    c.git.(["checkout", "-q", "-"])
+    File.write!(a, "this\n")
+    commit(c, "this")
+    args = ["-C", c.wt, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "other"]
+    assert {_, 1} = System.cmd(program!(:git), args, env: c.git_env, stderr_to_stdout: true)
+
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
+    assert {:refused, {:index, 128, out}} = sync(c, c.remote, "r1")
+    assert out =~ "a.txt"
+    {:ok, {path, _}} = Copies.place(c.remote)
+    refute File.exists?(path)
+  end
+
   test "StartsOnCheckout: a worktree with no commit leaves the copy's head unborn", c do
     wt = Path.join(c.dir, "fresh")
     File.mkdir_p!(wt)
@@ -213,6 +288,14 @@ defmodule CodingAgentFramework.CopiesTest do
 
     assert {_, 1} =
              System.cmd(program!(:git), ["-C", path, "rev-parse", "-q", "--verify", "HEAD"])
+
+    # A file staged with no commit yet: its index's commit has no parent.
+    File.write!(Path.join(wt, "y.txt"), "y\n")
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "add", "y.txt"], env: c.git_env)
+    assert {:ok, :given} = Copies.give_back(c.copies, c.remote, "r1")
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+    assert {:ok, _} = Copies.sync(c.copies, c.remote, "r2", wt, timeout: 10_000, lock_wait: 5_000)
+    assert git_in(c, path, ["status", "--porcelain"]) == "A  y.txt\n?? x.txt\n"
   end
 
   for {step, at} <- [reset: "update-ref", rsync: "--server"] do

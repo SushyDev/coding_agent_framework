@@ -76,7 +76,8 @@ Each word below names one thing, and the design, the code and the views use it o
 - **Service**: a program an agent starts on a host and keeps running, such as a dev server or a
   database, held by dtach, owned by one agent at a time, with a log.
 - **Copy**: a host's copy of one worktree, kept in step by rsync before each job or service
-  starts: every file git does not ignore, edits not yet committed included. Build outputs stay
+  starts: every file git does not ignore, edits not yet committed included, as a git checkout
+  of the worktree's head with the worktree's index. Build outputs stay
   in the copy between runs. Nothing comes back from a copy but the paths a job names to fetch.
 
 **Accounts**
@@ -1661,16 +1662,22 @@ job's forwards (F-330), never through a service run on the host for it.
   copy has the lock too. A sync deletes only what an earlier sync sent and the worktree no
   longer has, never what was made in the copy, since git's ignore rules cannot tell a build
   output from a file the worktree removed (F-74).
-  The copy is a git checkout, so a test that runs git there answers as in the worktree (F-329):
-  before the rsync, under the same lock, the sync pushes the worktree's head commit into the
-  copy's own `.git` (made by `git init` on its first sync; a push sends only the objects the
-  copy lacks), then resets the copy's HEAD, detached, and its index to that commit, leaving its
+  The copy is a git checkout with the worktree's head, index and files, so a test or a tool that
+  runs git there, or reads what is staged, answers as in the worktree (F-329, F-343): before
+  the rsync, under the same lock, the sync pushes the worktree's head commit into the copy's
+  own `.git` (made by `git init` on its first sync; a push sends only the objects the copy
+  lacks), then resets the copy's HEAD, detached, and its index to that commit, leaving its
   files alone; the rsync then lays the worktree's files over them, and its list never names
-  `.git`. The three commands share the sync's timeout and the turn. Every sync does all three,
-  so a cut push or reset is repaired by the next. A host whose git is missing is refused at the
-  placement (`no_program`), and one whose git fails a step refuses the sync: no run starts in
-  a copy that is not a checkout of its sync's commit (`Copy.tla`, StartsOnCheckout). The
-  worktree's staged changes are not kept: in the copy they read as unstaged.
+  `.git`. When the worktree's index differs from its head's tree, the sync writes the index as
+  a tree from a copy of the index file (so the worktree's own is never written), makes a commit
+  of it with the head as parent and a fixed author and date (the same index, the same commit),
+  pushes it in the same push to `caf-sync-index`, and the reset reads its tree into the copy's
+  index; an index equal to the head's tree sends nothing more. The three commands share the
+  sync's timeout and the turn. Every sync does all three, so a cut push or reset is repaired by
+  the next. A host whose git is missing is refused at the placement (`no_program`), and one
+  whose git fails a step refuses the sync: no run starts in a copy whose head and index are not
+  its sync's (`Copy.tla`, StartsOnCheckout). An index git cannot write as a tree, as in a merge
+  with conflicts, refuses the sync (`{:index, status, output}`).
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree");
 - a host that restarts ends every held job, sync and lock on it; a job it ended has no exit

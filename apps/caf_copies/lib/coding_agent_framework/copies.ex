@@ -27,6 +27,13 @@ defmodule CodingAgentFramework.Copies do
   does all three, so one a drop or a restart cut is repaired by the next. A host whose git
   fails a step refuses the sync, and the run never starts in a copy that is not a checkout.
 
+  The copy's index is the worktree's (F-343), so what is staged reads the same there. When the
+  worktree's index is not its head's tree, the sync writes it as a tree (from a copy of the
+  index file, so the worktree's is never written), commits that tree with the head as parent
+  and a fixed author and date, pushes the commit in the same push to `caf-sync-index`, and the
+  reset reads its tree into the copy's index. An index equal to the head's tree pushes nothing
+  more, and the reset removes the ref an earlier sync left.
+
   The rsync sends every file git does not ignore: `git ls-files --cached --others
   --exclude-standard`, so edits not yet committed and untracked files are in it. The list
   never names `.git`, so the copy's own is neither sent over nor deleted. A path an
@@ -71,16 +78,34 @@ defmodule CodingAgentFramework.Copies do
   # stdout is the push's protocol, so init writes to stderr.
   @receive "\"$1\" init -q \"$2\" >&2 && exec \"$1\" receive-pack \"$2\""
   # The reset: HEAD detached at the commit and the index at its tree, the files left alone;
-  # with no commit (a worktree's unborn head), HEAD unborn and the index empty. It prints the
-  # head it set, which the sync checks.
-  @reset "g=$1 d=$2 c=$3; \"$g\" init -q \"$d\" >&2 || exit 1; if [ -n \"$c\" ]; then " <>
+  # with no commit (a worktree's unborn head), HEAD unborn and the index empty. Then, given the
+  # index's commit (F-343), the index at that commit's tree; without one, the index ref an
+  # earlier sync pushed goes. It prints the head it set and the index's tree, which the sync
+  # checks, so a reset cut between its commands is never taken as done.
+  @reset "g=$1 d=$2 c=$3 i=$4; \"$g\" init -q \"$d\" >&2 || exit 1; if [ -n \"$c\" ]; then " <>
            "\"$g\" -C \"$d\" update-ref --no-deref HEAD \"$c\" >&2 && " <>
-           "\"$g\" -C \"$d\" reset -q --mixed >&2 && \"$g\" -C \"$d\" rev-parse HEAD; else " <>
-           "\"$g\" -C \"$d\" symbolic-ref HEAD refs/heads/caf-none >&2 && " <>
-           "\"$g\" -C \"$d\" read-tree --empty >&2 && echo none; fi"
+           "\"$g\" -C \"$d\" reset -q --mixed >&2 && h=$(\"$g\" -C \"$d\" rev-parse HEAD) " <>
+           "|| exit 1; else \"$g\" -C \"$d\" symbolic-ref HEAD refs/heads/caf-none >&2 && " <>
+           "\"$g\" -C \"$d\" read-tree --empty >&2 || exit 1; h=none; fi; " <>
+           "if [ -n \"$i\" ]; then \"$g\" -C \"$d\" read-tree \"$i\" >&2 || exit 1; " <>
+           "else \"$g\" -C \"$d\" update-ref -d refs/heads/caf-sync-index >&2 || exit 1; fi; " <>
+           "echo \"$h\"; exec \"$g\" -C \"$d\" write-tree"
   # The branch of the copy's own .git the push writes. HEAD is detached, so no push to it is
   # refused as a push to the branch checked out.
   @ref "refs/heads/caf-sync"
+  # The branch the push writes the commit of the worktree's index to, when it is not the head's
+  # tree (F-343).
+  @index_ref "refs/heads/caf-sync-index"
+  # The index's commit is the same for the same index and head: its author, committer and date
+  # are fixed, and it is never signed.
+  @index_commit [
+    {"GIT_AUTHOR_NAME", "caf-copies"},
+    {"GIT_AUTHOR_EMAIL", "caf-copies@invalid"},
+    {"GIT_AUTHOR_DATE", "@0 +0000"},
+    {"GIT_COMMITTER_NAME", "caf-copies"},
+    {"GIT_COMMITTER_EMAIL", "caf-copies@invalid"},
+    {"GIT_COMMITTER_DATE", "@0 +0000"}
+  ]
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
 
   @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
@@ -141,7 +166,9 @@ defmodule CodingAgentFramework.Copies do
   {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
   in time; `{:git, :push | :reset, status, output}` when the host's git failed a step, as a
   git missing a command or too old does; `{:status, status, output}` for the rsync. A host
-  whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent.
+  whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent. A
+  worktree whose index git cannot write as a tree, as during a merge with conflicts, is refused
+  `{:index, status, output}` before anything is sent.
   """
   @spec sync(GenServer.server(), copy, run, String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -157,6 +184,7 @@ defmodule CodingAgentFramework.Copies do
          {:ok, _} <- Programs.take(copy.programs, @host_needs),
          {:ok, %{local: local, dir: dir, shim: shim}} <- call(copies, :config),
          {:ok, head} <- head(local, worktree),
+         {:ok, index} <- index(local, worktree, head, dir),
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          {:ok, previous} <- call(copies, {:begin, key(copy), run, until, current}) do
@@ -165,8 +193,8 @@ defmodule CodingAgentFramework.Copies do
       step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
 
       outcome =
-        with :ok <- push(local, copy.programs, worktree, head, at, step.()),
-             :ok <- reset(copy.programs, head, at, step.()) do
+        with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
+             :ok <- reset(copy.programs, head, index, at, step.()) do
           files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
           File.write!(files, Enum.join(current ++ gone, <<0>>))
           answer = rsync(local, copy.programs, worktree, files, at, step.())
@@ -184,20 +212,23 @@ defmodule CodingAgentFramework.Copies do
   # git init on the copy's first sync. Only the objects the copy lacks go. The worktree's hooks
   # and signing settings are not the copy's business, so neither runs. The ssh is the rsync's,
   # set in git's environment, in place of an ssh this VM's environment names for git
-  # (`GIT_SSH_COMMAND`); "simple" makes git pass it only the host and the command.
-  defp push(_local, _programs, _worktree, :none, _at, _opts), do: :ok
+  # (`GIT_SSH_COMMAND`); "simple" makes git pass it only the host and the command. The index's
+  # commit, when there is one, goes in the same push.
+  defp push(_local, _programs, _worktree, :none, %{commit: nil}, _at, _opts), do: :ok
 
-  defp push(local, programs, worktree, sha, at, opts) do
+  defp push(local, programs, worktree, head, index, at, opts) do
     {rsh, dest} = at.reach
     side = git_side(programs, at, @receive, [])
     ssh = [{"GIT_SSH_COMMAND", rsh}, {"GIT_SSH_VARIANT", "simple"}]
+    refs = if head == :none, do: [], else: [head <> ":" <> @ref]
+    refs = if index.commit, do: refs ++ [index.commit <> ":" <> @index_ref], else: refs
 
     args =
       Shell.git_env(ssh) ++
         [local.paths.git] ++
         ["-c", "push.gpgSign=false", "-C", worktree, "push", "--quiet", "--force"] ++
         ["--no-verify", "--recurse-submodules=no", "--receive-pack=" <> side] ++
-        [dest <> ":" <> at.path, sha <> ":" <> @ref]
+        [dest <> ":" <> at.path | refs]
 
     case local.host |> Shell.run(local.paths.env, args, opts) |> step(:push, at.wait) do
       {:ok, _} -> :ok
@@ -205,15 +236,17 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  # HEAD and the index at the pushed commit, under the lock; the files stay as they are, for the
-  # rsync to lay the worktree's over them. It answers the head it set, which must be the sync's.
-  defp reset(programs, head, at, opts) do
+  # HEAD at the pushed commit and the index at the worktree's index tree, under the lock; the
+  # files stay as they are, for the rsync to lay the worktree's over them. It answers the head
+  # and the tree it set, which must be the sync's.
+  defp reset(programs, head, index, at, opts) do
     sha = if head == :none, do: "", else: head
-    [env | args] = git_side_words(programs, at, @reset, [sha])
+    [env | args] = git_side_words(programs, at, @reset, [sha, index.commit || ""])
+    want = [if(head == :none, do: "none", else: sha), index.tree]
 
     case programs.host |> Shell.run(env, args, opts) |> step(:reset, at.wait) do
       {:ok, out} ->
-        if last_line(out) == if(head == :none, do: "none", else: sha),
+        if last_lines(out, 2) == want,
           do: :ok,
           else: {:cut, {:git, :reset, :head, String.slice(out, -400, 400)}}
 
@@ -255,7 +288,7 @@ defmodule CodingAgentFramework.Copies do
   defp step({:unknown, reason}, _step, _wait), do: {:cut, reason}
   defp step({:refused, reason}, _step, _wait), do: {:free, reason}
 
-  defp last_line(out), do: out |> String.split("\n", trim: true) |> List.last() |> to_string()
+  defp last_lines(out, n), do: out |> String.split("\n", trim: true) |> Enum.take(-n)
 
   @doc """
   Brings each path of `record` (a sync's record) back from the copy into `worktree`, after a
@@ -396,6 +429,63 @@ defmodule CodingAgentFramework.Copies do
       {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
       {:ok, %{status: 1, output: ""}} -> {:ok, :none}
       other -> {:refused, {:git, other}}
+    end
+  end
+
+  # The worktree's index as a tree, and a commit of it when it is not the head's tree (F-343).
+  # `write-tree` writes its cache into the index file it reads, so it reads a copy of the
+  # worktree's, named by the call's own `GIT_INDEX_FILE`: the worktree's index is never written,
+  # nor locked under the agent's own git. git renames a new index into place whole, so the copy
+  # is one version or the other. A worktree with no index file yet has an empty one.
+  defp index(local, worktree, head, dir) do
+    temp = Path.join(dir, "index-#{System.unique_integer([:positive])}")
+
+    try do
+      with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"]),
+           :ok <- copy_index(Path.expand(file, worktree), temp),
+           {:ok, tree} <- git_line(local, worktree, ["write-tree"], [{"GIT_INDEX_FILE", temp}]),
+           {:ok, base} <- base_tree(local, worktree, head) do
+        if tree == base,
+          do: {:ok, %{tree: tree, commit: nil}},
+          else: index_commit(local, worktree, head, tree)
+      end
+    after
+      File.rm(temp)
+    end
+  end
+
+  defp copy_index(file, temp) do
+    case File.cp(file, temp) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> {:refused, {:index, {:copy, file, reason}}}
+    end
+  end
+
+  # The head's tree, or for a head with no commit the empty tree, as this repository hashes it.
+  defp base_tree(local, worktree, :none),
+    do: git_line(local, worktree, ["hash-object", "-t", "tree", "/dev/null"])
+
+  defp base_tree(local, worktree, head),
+    do: git_line(local, worktree, ["rev-parse", "--verify", "-q", head <> "^{tree}"])
+
+  defp index_commit(local, worktree, head, tree) do
+    parent = if head == :none, do: [], else: ["-p", head]
+    args = ["commit-tree", "--no-gpg-sign", "-m", "caf-sync-index" | parent] ++ [tree]
+
+    with {:ok, commit} <- git_line(local, worktree, args, @index_commit),
+         do: {:ok, %{tree: tree, commit: commit}}
+  end
+
+  # One git command in the worktree whose answer is one line. One that fails, as `write-tree`
+  # does on an index with conflicts, refuses the sync.
+  defp git_line(local, worktree, args, set \\ []) do
+    words = Shell.git_env(set) ++ [local.paths.git, "-C", worktree | args]
+
+    case Shell.run(local.host, local.paths.env, words, timeout: 30_000) do
+      {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
+      {:ok, %{status: status, output: out}} -> {:refused, {:index, status, out}}
+      other -> {:refused, {:index, other}}
     end
   end
 
