@@ -47,6 +47,29 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     slot each), and `heavy`, the heavy commands an agent's `Bash` runs under a lease (F-171):
     each `{"match": <regular expression>, "class": "heavy" | "builder" | "landing"}`, none by
     default. A landing's lock `land:<project>` is the app's, so no resource may take that name.
+    An entry may name `host`, the host its match runs on (the workstation or one of `hosts`), or
+    a list of them in order of preference, and `forwards`, the sockets of the workstation its
+    job on that host reaches (F-337, `CodingAgentFramework.Runs`): each `{"unix": <path>,
+    "env": {...}}` or `{"tcp": {"host": <host>, "port": <port>}, "env": {...}}`, `env` naming
+    each variable the job gets. A value `"dir"`, `"path"`, `"host"` or `"port"` is the remote
+    socket's directory, path, host or port; any other string is the value itself. Here the
+    suite runs on `mac` and reaches the workstation's PostgreSQL, which listens only on a Unix
+    socket, as `PGHOST` and `PGPORT`:
+
+        "hosts": {"mac": {"ssh": "me@mac.local", "dir": "/Users/me/caf"}},
+        "scheduler": {
+          "heavy": [
+            {"match": "mix test", "class": "heavy", "host": "mac",
+             "forwards": [{"unix": "/run/user/1000/db/.s.PGSQL.5432",
+                           "env": {"PGHOST": "dir", "PGPORT": "5432"}}]}
+          ]
+        }
+
+  - `workstation`: this machine's host name (`ws`), and `hosts`, the other hosts, which take
+    jobs (F-337): name to `ssh`, the destination ssh reaches it by with the home's ssh config,
+    `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
+    its commands run in when it lacks `C.UTF-8`, and `slots`, the capacity of its `{"slot",
+    name}` resource (1). A host may not take the workstation's name.
   - `launch`: what every agent's launch shares: `claude` (by default devenv's, `CAF_CLAUDE`),
     `model` (a main session's, `opus`), and its environment, `home` (`HOME`), `path` (devenv's
     programs' directories, then `/usr/bin:/bin:/usr/sbin:/sbin`, so a session's tools are
@@ -73,18 +96,28 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       {:refused, {"accounts", :empty}}
       iex> ConfigFile.parse(~s({"home": "/caf", "accounts": ["one"], "ports": {"intake": 1, "mcp": 1}}), env)
       {:refused, {"ports", :same}}
+      iex> ConfigFile.parse(~s({"home": "/caf", "accounts": ["one"], "ports": {"intake": 1, "mcp": 2},
+      ...>   "hosts": {"ws": {"ssh": "ws", "dir": "/caf"}}}), env)
+      {:refused, {"hosts.ws", :workstation}}
       iex> ConfigFile.parse("{", env)
       {:refused, {:json, {:unexpected_end, 1}}}
   """
 
   alias CodingAgentFramework.Config
-  alias CodingAgentFramework.{Programs, ToolHome}
+  alias CodingAgentFramework.{Host, Programs, ToolHome}
 
-  @top ~w(home instance accounts ports projects scheduler launch operator interval git)
+  @top ~w(home instance accounts ports projects scheduler launch operator interval git
+           workstation hosts)
   @project ~w(origin trunk mains branches cap setup setup_timeout env git dir)
   @git ~w(name email signing_key)
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
+  @host ~w(ssh dir locale slots)
+  @heavy ~w(match class host forwards)
+  @forward ~w(unix tcp env)
+  # A forward's `env` value: one of these words is its atom, any other string is itself.
+  @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
+  @locale ~r/\A[A-Za-z0-9_.@-]+\z/
   @classes %{"heavy" => :heavy, "builder" => :builder, "landing" => :landing}
   @short ~r/\A[a-z0-9][a-z0-9_-]{0,31}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
@@ -116,7 +149,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, accounts} <- accounts(data["accounts"]),
          {:ok, ports} <- ports(data["ports"]),
          {:ok, launch} <- launch(Map.get(data, "launch", %{}), env),
-         {:ok, scheduler} <- scheduler(Map.get(data, "scheduler", %{})),
+         {:ok, workstation} <- name(data, "workstation", "ws", @agent),
+         {:ok, hosts} <- hosts(Map.get(data, "hosts", %{}), workstation),
+         known = [workstation | Map.keys(hosts)],
+         {:ok, scheduler} <- scheduler(Map.get(data, "scheduler", %{}), known),
          {:ok, instance} <- name(data, "instance", "example", @short),
          {:ok, operator} <- name(data, "operator", "operator", @agent),
          {:ok, interval} <- positive(data, "interval", 2_000),
@@ -143,7 +179,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         git: git,
         operator: operator,
         interval: interval,
-        resources: scheduler.resources,
+        workstation: workstation,
+        hosts: Map.new(hosts, fn {n, h} -> {n, host(n, h, home, programs)} end),
+        resources: Map.merge(scheduler.resources, slots(hosts)),
         lease: scheduler.lease,
         job_lease: scheduler.job_lease,
         heavy: scheduler.heavy
@@ -237,7 +275,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     end
   end
 
-  defp scheduler(s) do
+  defp scheduler(s, known) do
     default = %{"seat" => 4, "slot" => 2}
     jobs = %{"heavy" => %{"slot" => 1}, "builder" => %{"slot" => 1}, "landing" => %{"slot" => 1}}
 
@@ -246,26 +284,144 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, lease} <- units(Map.get(s, "lease", %{"seat" => 1}), "scheduler.lease"),
          :ok <- within(lease, resources, "scheduler.lease"),
          {:ok, job_lease} <- job_lease(Map.get(s, "job_lease", jobs), resources),
-         {:ok, heavy} <- heavy(Map.get(s, "heavy", [])) do
+         {:ok, heavy} <- heavy(Map.get(s, "heavy", []), known) do
       {:ok, %{resources: resources, lease: lease, job_lease: job_lease, heavy: heavy}}
     end
   end
 
-  # Each entry as `CodingAgentFramework.Runs` takes it; `Config.new/1` checks its expression.
-  defp heavy(list) when is_list(list) do
-    list
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, []}, fn
-      {%{"match" => m, "class" => c} = e, _i}, {:ok, acc}
-      when map_size(e) == 2 and is_binary(m) and is_map_key(@classes, c) ->
-        {:cont, {:ok, acc ++ [%{match: m, class: @classes[c]}]}}
-
-      {_, i}, _ ->
-        {:halt, {:refused, {"scheduler.heavy.#{i}", :not_a_command}}}
+  # The other hosts (F-337), each checked for its shape here; `Config.new/1` checks the rest.
+  defp hosts(hosts, workstation) when is_map(hosts) do
+    Enum.reduce_while(Enum.sort(hosts), {:ok, %{}}, fn {name, h}, {:ok, acc} ->
+      case host_entry(name, h, workstation) do
+        {:ok, h} -> {:cont, {:ok, Map.put(acc, name, h)}}
+        refused -> {:halt, refused}
+      end
     end)
   end
 
-  defp heavy(_), do: {:refused, {"scheduler.heavy", :not_a_list}}
+  defp hosts(_, _), do: {:refused, {"hosts", :not_an_object}}
+
+  defp host_entry(name, h, workstation) do
+    at = "hosts.#{name}."
+
+    with true <- name =~ @agent or {:refused, {"hosts." <> name, :not_a_name}},
+         true <- name != workstation or {:refused, {"hosts." <> name, :workstation}},
+         :ok <- known(h, @host, at),
+         {:ok, ssh} <- text(h, "ssh", at),
+         {:ok, dir} <- absolute(h, "dir", at),
+         {:ok, slots} <- positive(h, "slots", 1, at) do
+      case Map.get(h, "locale") do
+        nil -> {:ok, %{ssh: ssh, dir: dir, slots: slots, opts: []}}
+        l when is_binary(l) -> locale(l, %{ssh: ssh, dir: dir, slots: slots}, at)
+        _ -> {:refused, {at <> "locale", :not_a_string}}
+      end
+    end
+  end
+
+  defp locale(l, h, at) do
+    if l =~ @locale,
+      do: {:ok, Map.put(h, :opts, locale: l)},
+      else: {:refused, {at <> "locale", :not_a_locale}}
+  end
+
+  # A host as `Config.new/1`'s `hosts` takes it: reached by ssh under its own name, with the
+  # home's ssh options.
+  defp host(name, h, home, programs) do
+    opts = [options: ToolHome.ssh_options(home)] ++ h.opts
+    %{host: Host.ssh(name, programs.ssh, h.ssh, programs.kill, opts), dir: h.dir}
+  end
+
+  # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292).
+  defp slots(hosts), do: Map.new(hosts, fn {name, h} -> {{"slot", name}, h.slots} end)
+
+  # Each entry as `CodingAgentFramework.Runs` takes it; `Config.new/1` checks its expression,
+  # and `Runs.heavy/1` its forwards.
+  defp heavy(list, known) when is_list(list) do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {e, i}, {:ok, acc} ->
+      case heavy_entry(e, "scheduler.heavy.#{i}", known) do
+        {:ok, e} -> {:cont, {:ok, acc ++ [e]}}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  defp heavy(_, _), do: {:refused, {"scheduler.heavy", :not_a_list}}
+
+  defp heavy_entry(%{"match" => m, "class" => c} = e, at, known)
+       when is_binary(m) and is_map_key(@classes, c) do
+    with :ok <- known(e, @heavy, at <> "."),
+         :ok <- heavy_host(Map.get(e, "host"), at, known),
+         {:ok, forwards} <- forwards(Map.get(e, "forwards"), at <> ".forwards") do
+      entry = %{match: m, class: @classes[c]}
+      entry = if Map.has_key?(e, "host"), do: Map.put(entry, :host, e["host"]), else: entry
+      {:ok, if(forwards, do: Map.put(entry, :forwards, forwards), else: entry)}
+    end
+  end
+
+  defp heavy_entry(_, at, _), do: {:refused, {at, :not_a_command}}
+
+  # One host or several, each the workstation or one of `hosts`.
+  defp heavy_host(nil, _at, _known), do: :ok
+  defp heavy_host(host, at, known) when is_binary(host), do: heavy_host([host], at, known)
+
+  defp heavy_host(hosts, at, known) when is_list(hosts) do
+    if Enum.all?(hosts, &(&1 in known)), do: :ok, else: {:refused, {at <> ".host", :no_such_host}}
+  end
+
+  defp heavy_host(_, at, _), do: {:refused, {at <> ".host", :no_such_host}}
+
+  defp forwards(nil, _at), do: {:ok, nil}
+
+  defp forwards(list, at) when is_list(list) do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {f, j}, {:ok, acc} ->
+      case forward(f, "#{at}.#{j}") do
+        {:ok, f} -> {:cont, {:ok, acc ++ [f]}}
+        refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  defp forwards(_, at), do: {:refused, {at, :not_a_list}}
+
+  # A forward in `Jobs.Forwards`' shape; whether its path or address is good is its own check.
+  defp forward(f, at) when is_map(f) do
+    with :ok <- known(f, @forward, at <> "."),
+         {:ok, env} <- forward_env(Map.get(f, "env", %{}), at <> ".env"),
+         {:ok, socket} <- socket(f, at) do
+      {:ok, Map.put(socket, :env, env)}
+    end
+  end
+
+  defp forward(_, at), do: {:refused, {at, :not_an_object}}
+
+  # Exactly one socket: a Unix path, or a TCP listener's host and port.
+  defp socket(%{"unix" => _, "tcp" => _}, at), do: {:refused, {at, :two_sockets}}
+  defp socket(%{"unix" => path}, _at), do: {:ok, %{unix: path}}
+
+  defp socket(%{"tcp" => tcp}, at) do
+    with :ok <- known(tcp, ~w(host port), at <> ".tcp.") do
+      case tcp do
+        %{"host" => h, "port" => p} -> {:ok, %{tcp: {h, p}}}
+        _ -> {:refused, {at <> ".tcp", :missing}}
+      end
+    end
+  end
+
+  defp socket(_, at), do: {:refused, {at, :no_socket}}
+
+  # Names in order, so the job's environment is the same on every read.
+  defp forward_env(env, at) when is_map(env) do
+    case Enum.find(env, fn {_, v} -> not is_binary(v) end) do
+      nil -> {:ok, for({k, v} <- Enum.sort(env), do: {k, Map.get(@words, v, v)})}
+      {k, _} -> {:refused, {at <> "." <> k, :not_a_string}}
+    end
+  end
+
+  defp forward_env(_, at), do: {:refused, {at, :not_an_object}}
 
   defp job_lease(classes, resources) do
     with :ok <- known(classes, Map.keys(@classes), "scheduler.job_lease.") do
