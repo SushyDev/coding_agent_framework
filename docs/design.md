@@ -2386,6 +2386,26 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - After a restart, the worktree of a row refused as interrupted is removed when it is on the
   branch, clean and held by no other row, with `git worktree remove` without `--force`, which
   refuses a dirty one itself. The branch stays. An orphan's worktree stays with its process.
+- **A worktree no one needs is removed** (F-311, `Start.tla`'s `Sweep`). An agent that ended for
+  good (`Sessions.Agents.ended?/1`: a delegate `ended` once its report went in and no process
+  of it may live, or whose start was refused; a main session its operator ended) is never
+  resumed, so its worktree is swept: at the tree's start and at each such end, the cue `Ends`
+  takes, after the agent's services ended (`Sessions.sweep/3`). No timer. A row merely
+  `stopped`, as a finished delegate's whose report is not delivered yet, or one killed before
+  its last reply, may still be resumed into its tree as it is, and is never swept. One sweep runs
+  at a time. Its turn is taken in `Sessions`' process: only a path that is the worktree the
+  framework made for that name, with every row at it ended and no call of the name under way;
+  the path is then taken, so a start or resume there is refused `{:worktree, :removing}` until
+  the sweep ends. A path outside `<home>/worktrees`, such as a tool's `.claude/worktrees/*`, is
+  never read. A path git does not list is left with no act. Any other is an act in `Acts` first
+  (actor `framework`, `remove_worktree`, detail: the path, the branch, the head, why), then the
+  checks: listed on the row's branch, so its head is the branch's and the branch keeps the work
+  (never a detached head); `git status` clean; and no live job, service or copy of it (the
+  app's `uses:`, which reads those parts' rows). Then `git worktree remove` without `--force`
+  and the list read again, with no prune: removed once the path is gone from it. The branch is
+  never deleted. A tree kept settles its act `failed` with the refusal and its state freed, so
+  the next sweep tries it again; a restart loses the sweeps asked, and the tree's next start
+  asks again.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
@@ -3242,7 +3262,9 @@ process and no live socket without a row; a row ends at most once; a process is 
 its own pid and start time; every starting row settles, and so do a running or stopping row
 whose process is gone, at the cues of the readers and the sampler; a busy
 worktree is never reused or removed, a removed one was clean, and a process runs only in a
-worktree on its branch whose setup finished).
+worktree on its branch whose setup finished; with `Sweep`, F-311, a sweep removes a tree only
+when no row at it may run again, only clean and on its branch, and no start writes a row at a
+path a sweep has taken, so a resume never runs in a removed tree).
 
 1. **`Agent.tla`**: one host's tmux server, sessions, panes, dtach sockets, Claude Code processes
    and viewers. Events: the server dies and restarts, so pane ids restart at `%0`; a viewer dies

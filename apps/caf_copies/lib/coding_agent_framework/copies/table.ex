@@ -65,6 +65,23 @@ defmodule CodingAgentFramework.Copies.Table do
   @spec all(db) :: [map]
   def all(db), do: select(db, "1 = 1", [])
 
+  @doc """
+  The copies of agent `name`'s worktree of `project`, on any host, whose turn is held (any
+  state but `free`): a sync, a start or a cut sync's wait. While one is, the worktree is not
+  swept (F-311).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "live.db")
+      iex> alias CodingAgentFramework.Copies.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> Table.put(db, {"h1", "p", "w"}, %{state: "syncing", holder: "j1"})
+      iex> Table.put(db, {"h2", "p", "w"}, %{state: "free"})
+      iex> Enum.map(Table.live(db, "p", "w"), & &1.host)
+      ["h1"]
+  """
+  @spec live(db, String.t(), String.t()) :: [map]
+  def live(db, project, name),
+    do: select(db, "project = ?1 AND name = ?2 AND state != 'free'", [project, name])
+
   @doc "The first `n` rows by host, project and name, without `sent`: a view's bounded read."
   @spec first(db, pos_integer) :: [map]
   def first(db, n) do

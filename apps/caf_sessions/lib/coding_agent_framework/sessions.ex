@@ -254,7 +254,8 @@ defmodule CodingAgentFramework.Sessions do
   `acts:` (the instance's `Acts`: each start and
   resume is a row there, actor `sessions:<host>`, written before the agent row and settled by
   the call's answer, `Acts.answered/4`; a start whose row cannot be written is refused
-  `{:acts, answer}`), and, where the app runs `Mailbox` and `Intake`:
+  `{:acts, answer}`), `uses:` (what uses a worktree besides its agent, for the sweep:
+  `sweep/3`), and, where the app runs `Mailbox` and `Intake`:
 
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
     `name` that are open, or only `sending`, as `Mailbox.open_to/3` answers them; a stop reads
@@ -646,6 +647,35 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:ended, name}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  Asks for the sweep of the worktrees of `names`, or of every row (`:all`), whose agent ended
+  for good (F-311, `Start.tla`'s SweepBegins and SweepRemoves). `Ends` asks it at the tree's
+  start and at each agent's end, after that agent's services ended. The sweeps run one at a
+  time, in a task. A name's turn is taken in this process: its row ended
+  (`Sessions.Agents.ended?/1`), its `cwd` is the worktree the framework made for it, every row
+  at that path ended, and no call of the name is under way. The path is then taken, so a start
+  or resume there is refused `{:worktree, :removing}` until the sweep ends. Any other name is
+  dropped, and a path outside the worktrees is never read.
+
+  The sweep reads `git worktree list`; a path not listed is left with no act. Otherwise it is
+  an act in `Acts` first (actor `framework`, act `remove_worktree`, detail: the path, the branch,
+  the head, why), then the checks: listed on the row's branch, `git status` clean, and nothing
+  in use by the app's `uses:` (`fn %{project, name, path} -> {:ok, [what]} end`: live jobs,
+  services and copies). Then `git worktree remove` without `--force`, and the list read again,
+  no prune: removed when the path is gone from it. The branch stays. A tree kept settles its
+  act `failed` with the refusal, its state freed, so the tree's next start tries it again.
+
+  Answers `{:ok, count}`, the names it queued; `{:refused, :no_uses}` without `uses:`,
+  `{:refused, :no_acts}` without `acts:`, or the worktrees' or git's refusal. Option:
+  `:timeout`.
+
+      Sessions.sweep(sessions, ["app-fix"])
+      #=> {:ok, 1}
+  """
+  @spec sweep(GenServer.server(), :all | [String.t()], keyword) :: outcome(non_neg_integer)
+  def sweep(sessions, names, opts \\ []) when names == :all or is_list(names),
+    do: call(sessions, {:sweep, names}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
   A migration step (F-129): the parent and project of each delegate that an earlier build kept
   only in `Delegates`' table, which `Delegates` hands over once, before it drops them. Each
   entry is `%{name, parent, project, ended}`; a delegate row of that name with no parent takes
@@ -791,6 +821,9 @@ defmodule CodingAgentFramework.Sessions do
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
         menus: %{},
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
+        # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
+        uses: Keyword.get(opts, :uses),
+        sweeps: %{queue: [], at: nil},
         pending: %{}
       }
 
@@ -930,6 +963,24 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   def handle_call(:press_call, _from, state), do: {:reply, {:ok, press_allowance(state)}, state}
+
+  def handle_call({:sweep, names}, _from, state) do
+    with true <- state.uses != nil or {:refused, :no_uses},
+         true <- state.acts != nil or {:refused, :no_acts},
+         {:ok, _root} <- state.worktrees,
+         {:ok, _git} <- state.git do
+      names =
+        if names == :all,
+          do: for(row <- Table.rows(state.db, state.host.name), Agents.ended?(row), do: row.name),
+          else: Enum.uniq(names)
+
+      new = names -- [state.sweeps.at[:name] | state.sweeps.queue]
+      state = put_in(state.sweeps.queue, state.sweeps.queue ++ new)
+      {:reply, {:ok, length(new)}, next_sweep(state)}
+    else
+      refused -> {:reply, refused, state}
+    end
+  end
 
   # The press goes in a task: its answer replies to the caller once it comes back.
   def handle_call({:answer_dialog, name, kind, label, by, at}, from, state) do
@@ -1692,6 +1743,13 @@ defmodule CodingAgentFramework.Sessions do
     end
 
     {:noreply, look_later(state)}
+  end
+
+  # A sweep ended (F-311): its path is given back, and the next name's turn is taken. Its
+  # outcome is its act's.
+  def handle_info({ref, {:swept, _answer}}, %{sweeps: %{at: %{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, next_sweep(put_in(state.sweeps.at, nil))}
   end
 
   # A worktree's task answered: the start goes on to the hold, or is refused with nothing held.
@@ -2629,6 +2687,7 @@ defmodule CodingAgentFramework.Sessions do
              {:ok, _} <- state.git,
              true <- state.reaper != nil or {:refused, :no_reaper},
              path = Worktree.path(root, project, name),
+             true <- state.sweeps.at[:path] != path or {:refused, {:worktree, :removing}},
              [] <- Table.holding(state.db, state.host.name, path, name) do
           {:ok, %{cwd: path, tree: %{project: project, branch: branch, root: root}}}
         else
@@ -2975,6 +3034,92 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp remove(_state, _row), do: nil
+
+  # SweepBegins (F-311): one sweep at a time. A name's turn is taken here, in this process, so
+  # no row is written at its path between the check and the take.
+  defp next_sweep(%{sweeps: %{at: nil, queue: [name | rest]}} = state) do
+    state = put_in(state.sweeps.queue, rest)
+
+    case sweepable(state, name) do
+      %{} = row ->
+        {run, acts, uses} = {runner(state), state.acts, state.uses}
+        task = Task.async(fn -> {:swept, sweep_tree(run, acts, uses, row)} end)
+        put_in(state.sweeps.at, %{ref: task.ref, name: name, path: row.cwd})
+
+      nil ->
+        next_sweep(state)
+    end
+  end
+
+  defp next_sweep(state), do: state
+
+  # The row, when its agent ended for good, its cwd is the tree the framework made for it, every
+  # row at that path ended too (none stopped and resumable), and no call of it is under way.
+  defp sweepable(state, name) do
+    {:ok, root} = state.worktrees
+    row = Table.get(state.db, state.host.name, name)
+
+    if Agents.ended?(row) and Worktree.made?(root, row.project, row.name, row.cwd) and
+         is_binary(row.branch) and is_binary(row.repo) and
+         not Map.has_key?(state.pending, name) and
+         Enum.all?(Table.at(state.db, state.host.name, row.cwd), &Agents.ended?/1),
+       do: row
+  end
+
+  # SweepRemoves, in the sweep's task: a path git does not list is left with no act; any other
+  # is an act first, then the checks and the removal, then the act's outcome.
+  defp sweep_tree(run, acts, uses, %{cwd: path, branch: branch} = row) do
+    project = %{repo: row.repo}
+
+    with {:ok, list} <- git(run, project, :list),
+         listed when listed != :absent <- Worktree.listed(list, path),
+         head = Worktree.head(list, path),
+         detail = %{path: path, branch: branch, head: head, why: "agent ended"},
+         {:ok, id} <-
+           Acts.claim(acts, @framework, row.name, "#{path}@#{head}", :remove_worktree,
+             detail: detail
+           ) do
+      case swept(run, project, uses, row, listed) do
+        {:refused, why} = refused ->
+          Acts.settle(acts, id, :failed, reason: why, answer: refused, free: true)
+          refused
+
+        answer ->
+          Acts.answered(acts, id, answer)
+          answer
+      end
+    else
+      :absent -> {:ok, :absent}
+      other -> other
+    end
+  end
+
+  defp swept(run, project, uses, %{cwd: path, branch: branch} = row, listed) do
+    with {:ok, status} <- status(run, project, listed, branch, path),
+         {:ok, used} <- in_use(uses, row),
+         :remove <- Worktree.sweep(listed, status, branch, used),
+         {:ok, _} <- git(run, project, {:remove, path}),
+         {:ok, list} <- git(run, project, :list) do
+      if Worktree.listed(list, path) == :absent,
+        do: {:ok, :removed},
+        else: {:unknown, :still_listed}
+    else
+      {:keep, why} -> {:refused, why}
+      other -> other
+    end
+  end
+
+  # The app's read of the jobs, services and copies that use the tree. A read that fails, or
+  # raises, keeps the tree.
+  defp in_use(uses, row) do
+    case uses.(%{project: row.project, name: row.name, path: row.cwd}) do
+      {:ok, used} when is_list(used) -> {:ok, used}
+      {:refused, why} -> {:refused, {:uses, why}}
+      other -> {:refused, {:uses, other}}
+    end
+  rescue
+    e -> {:refused, {:uses, Exception.message(e)}}
+  end
 
   defp git(run, project, command) do
     case shell(run, ["-i", run.git | Worktree.git(project, command)], @git) do

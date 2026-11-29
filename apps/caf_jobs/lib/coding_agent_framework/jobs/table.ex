@@ -78,6 +78,30 @@ defmodule CodingAgentFramework.Jobs.Table do
   @spec all(db) :: [map]
   def all(db), do: Store.select(db, "jobs", @columns, "1 = 1", [])
 
+  @doc """
+  The jobs that may still run in a copy of `worktree`, or fetch into it: `asked`, `starting`
+  or `running`. While one is, the worktree is not swept (F-311).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "live.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", worktree: "/w", state: "running"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | id: "j2", state: "exited"})
+      iex> Enum.map(Table.live(db, "/w"), & &1.id)
+      ["j1"]
+  """
+  @spec live(db, String.t()) :: [map]
+  def live(db, worktree),
+    do:
+      Store.select(
+        db,
+        "jobs",
+        @columns,
+        "worktree = ?1 AND state IN ('asked', 'starting', 'running')",
+        [worktree]
+      )
+
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row), do: Store.upsert(db, "jobs", Enum.map(@columns, &{&1, Map.get(row, &1)}))

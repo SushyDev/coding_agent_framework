@@ -641,6 +641,10 @@ Built, each from a checked model in `model/tla/`:
 - the `Tracker`'s intake source reads in full only what the tree shows (F-318): each session's
   newest row, the `Stop` rows a background count reads, and the post-tool rows' times, each by
   an index; on an 85,000-row table, 23,242 rows and 7.5 MB in place of 85,000 and 70 MB.
+- a worktree no one needs is removed (F-311, `Start.tla`'s `Sweep`): at the tree's start and
+  at each agent's end for good, a clean worktree on its branch whose agent will not be resumed,
+  with no live job, service or copy, is removed after an act row; the branch stays, and a
+  stopped, resumable delegate's tree is kept.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,
