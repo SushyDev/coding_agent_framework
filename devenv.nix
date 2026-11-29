@@ -26,6 +26,7 @@ let
   #     true: the POSIX tools the tests and scripts call (stty: the screen stand-in reads keys
   #     raw; mktemp and rm: bin/caf-login's scratch folder for Claude Code's first run).
   #   - id: the OS user's name, which bin/caf-login sets as USER (F-173's new-2).
+  #   - nice: what starts each held program and heavy run at its class's CPU niceness (F-312).
   #   - tlc and java: TLA+ checks of model/tla (bin/check-model). Development only.
   programs = {
     TMUX = lib.getExe pkgs.tmux;
@@ -60,6 +61,7 @@ let
     STTY = lib.getExe' pkgs.coreutils "stty";
     ECHO = lib.getExe' pkgs.coreutils "echo";
     SLEEP = lib.getExe' pkgs.coreutils "sleep";
+    NICE = lib.getExe' pkgs.coreutils "nice";
     TRUE = lib.getExe' pkgs.coreutils "true";
     TLC = lib.getExe' tlaplus "tlc";
     JAVA = lib.getExe' jdk "java";

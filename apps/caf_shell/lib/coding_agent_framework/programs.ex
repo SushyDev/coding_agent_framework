@@ -6,9 +6,10 @@ defmodule CodingAgentFramework.Programs do
   offset at its start), nc (a service's port wait), lsof (whether a forward's own ssh holds
   its local port), curl (a main session's waiter hook, `Intake.waiter_hook/5`) and ssh_keygen
   (`ssh-keygen`, which git signs and checks a commit with, `CodingAgentFramework.ToolHome`),
-  sysctl (macOS's memory-pressure level, the `Scheduler`'s pressure there), and systemd_run
+  sysctl (macOS's memory-pressure level, the `Scheduler`'s pressure there), systemd_run
   (`systemd-run`, which starts a held process in its own scope on a host whose `scope` is
-  `:systemd_user`, `CodingAgentFramework.Host`).
+  `:systemd_user`, `CodingAgentFramework.Host`), and nice, which starts each held program and
+  heavy run at its class's CPU niceness (F-312, `CodingAgentFramework.Holder.Process`).
 
   The paths are found once, by the host's own shell (`command -v`), so no later call looks a
   program up through a `PATH`: a long `PATH` searched on the VM's file server slowed every file
@@ -67,6 +68,7 @@ defmodule CodingAgentFramework.Programs do
           | :ssh_keygen
           | :sysctl
           | :systemd_run
+          | :nice
   @type os :: :darwin | :linux | :unknown
   @type t :: %__MODULE__{host: Host.t(), paths: %{name => String.t()}, os: os}
 
@@ -96,7 +98,8 @@ defmodule CodingAgentFramework.Programs do
     :curl,
     :ssh_keygen,
     :sysctl,
-    :systemd_run
+    :systemd_run,
+    :nice
   ]
   # The one fixed path in the library: `find/3` needs a shell to find the rest, sh included.
   @sh "/bin/sh"

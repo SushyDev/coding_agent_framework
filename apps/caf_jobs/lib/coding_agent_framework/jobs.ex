@@ -104,7 +104,7 @@ defmodule CodingAgentFramework.Jobs do
 
   use GenServer
 
-  alias CodingAgentFramework.{Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
+  alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Jobs.Table
 
@@ -178,8 +178,13 @@ defmodule CodingAgentFramework.Jobs do
   of one argument that is handed each late end and answers `:ok` or `{:unknown, reason}`; and
   optionally `:interval` (ms between settles of the owed rows; without it, they settle only at
   its start and at `cue/2`), `:notify`, a function of one cue: after each write of a row it
-  gets `%{topic: "jobs", ids: [id]}`, and `:scheduler`, the instance's `Scheduler`, which every
-  run then asks for a lease first.
+  gets `%{topic: "jobs", ids: [id]}`, `:scheduler`, the instance's `Scheduler`, which every
+  run then asks for a lease first, and `:nice`, the CPU niceness by lease class and `:default`
+  (`%{heavy: 15, default: 10}`): each job starts at its lease's class's, or the default, under
+  `Holder.Process.hold/4`'s `nice:`, on its own host (F-312). None by default: a job runs at
+  what its host's launcher runs at. A host whose programs name no `nice` runs the job so too,
+  and with `:acts`, the instance's `Acts`, that start is a row, actor `jobs`, target
+  `job:<id>`, act `unlowered`, outcome `not_verified`, reason `{:no_program, :nice}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -242,8 +247,10 @@ defmodule CodingAgentFramework.Jobs do
       # process, that made it `interrupted` ended its lease, so nothing is sent.
       starting = %{state: "starting", start_until: now + start, deadline: deadline}
 
+      nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
+
       with :ok <- advance(jobs, ctx, id, starting),
-           held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, [])),
+           held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, []), nice),
            {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
            {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
            :ok <- put_end(put, value) do
@@ -333,6 +340,27 @@ defmodule CodingAgentFramework.Jobs do
     with {:ok, %{base: b} = ctx} <-
            Held.context(config, Map.merge(where, %{kind: "jobs", name: id, run: id}), start, mode),
          do: {:ok, Map.merge(ctx, %{socket: b <> ".sock", log: b <> ".log", exit: b <> ".exit"})}
+  end
+
+  # A job's niceness (F-312): its lease's class's, else the default, else none.
+  defp nice(nice, %{class: class}) when is_map_key(nice, class), do: nice[class]
+  defp nice(nice, _lease), do: nice[:default]
+
+  # A host whose programs name no `nice` runs the job at its launcher's own niceness, and an act
+  # says so (F-312): a missing program never refuses every job on that host.
+  defp lowered(config, ctx, id, host, nice) do
+    case Held.nice(ctx, nice) do
+      {:ok, n} ->
+        n
+
+      {:unlowered, n} ->
+        fields = [reason: {:no_program, :nice}, detail: %{host: host, nice: n}]
+
+        if config.acts,
+          do: Acts.record(config.acts, "jobs", "job:" <> id, :unlowered, :not_verified, fields)
+
+        nil
+    end
   end
 
   # The lease a run asks for, when `Jobs` has a `Scheduler`: the caller names its class.
@@ -711,7 +739,9 @@ defmodule CodingAgentFramework.Jobs do
       config = %{
         hosts: Keyword.fetch!(opts, :hosts),
         copies: Keyword.fetch!(opts, :copies),
-        scheduler: Keyword.get(opts, :scheduler)
+        scheduler: Keyword.get(opts, :scheduler),
+        nice: Keyword.get(opts, :nice, %{}),
+        acts: Keyword.get(opts, :acts)
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.

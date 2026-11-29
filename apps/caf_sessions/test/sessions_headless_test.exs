@@ -38,6 +38,23 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
              await(fn -> if viewer(ctx, "d1") =~ ~s("subtype":"init"), do: {:ok, :shown} end)
   end
 
+  # F-312: the stand-in runs at the delegate's niceness under the pid the row records; the VM
+  # keeps its own.
+  test "a delegate starts at its kind's niceness, and its row's pid is that process", ctx do
+    vm = niceness(System.pid())
+    Process.exit(ctx.sessions, :kill)
+    opts = Keyword.put(ctx.opts, :nice, %{main: 3, delegate: 13})
+    sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :niced))
+
+    assert {:ok, %{pid: pid}} =
+             Sessions.start(sessions, "d1", ctx.account, headless(ctx, :on_message))
+
+    assert %{pid: ^pid} = Table.get(ctx.table, "test", "d1")
+    assert File.ls!(Path.join(ctx.dir, "pids")) == [Integer.to_string(pid)]
+    assert niceness(pid) == launched_nice(13)
+    assert niceness(System.pid()) == vm
+  end
+
   test "a start taken past its caller's deadline makes nothing: no row, no stream, no process",
        ctx do
     # Delegate.tla's CallerLate, CallGivesUp and Called past the deadline (F-166), the race

@@ -88,6 +88,27 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     refute Holder.Process.dead?(r)
   end
 
+  # F-312: the program starts at the niceness asked for, and the record is still its pid.
+  test "a hold with nice: runs the program at that niceness under the recorded pid",
+       %{p: p} = ctx do
+    vm = niceness(System.pid())
+    pid = hold!(ctx, "alpha", echo_tail!(ctx.dir), nice: 7)
+    assert niceness(pid) == launched_nice(7)
+
+    assert {:ok, %{"alpha" => %{record: %{pid: ^pid, start: start}}}} =
+             Holder.Process.read(p, ["alpha"])
+
+    assert start == own_start(pid)
+    assert niceness(System.pid()) == vm
+
+    assert Holder.Process.hold(p, "beta", [program!(:sh)], nice: 20) == {:refused, {:bad, :nice}}
+    assert Holder.Process.hold(p, "beta", [program!(:sh)], nice: -1) == {:refused, {:bad, :nice}}
+    p = %{p | nice: nil}
+
+    assert Holder.Process.hold(p, "beta", [program!(:sh)], nice: 7) ==
+             {:refused, {:no_program, :nice}}
+  end
+
   test "one reading of several names: absent with no record, and a held one",
        %{p: p} = ctx do
     hold!(ctx, "alpha", echo_tail!(ctx.dir))
@@ -261,9 +282,9 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
   end
 
   # Holds `sh -c script` as `name` and answers the pid its record names.
-  defp hold!(%{p: p, dir: dir}, name, script) do
-    assert {:ok, _} =
-             Holder.Process.hold(p, name, [program!(:sh), "-c", script, Path.join(dir, name)])
+  defp hold!(%{p: p, dir: dir}, name, script, opts \\ []) do
+    argv = [program!(:sh), "-c", script, Path.join(dir, name)]
+    assert {:ok, _} = Holder.Process.hold(p, name, argv, opts)
 
     assert {:ok, %{record: %{pid: pid}}} =
              await(fn ->

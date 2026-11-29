@@ -1410,6 +1410,18 @@ any reply does (new-4).
     rotation), and aging reorders only inside a class: a request that waited past the age goes
     first in its class, so it never passes the next. A landing takes all its resources as one
     gang lease, in one step, never one at a time.
+  - **CPU priority** (F-312). A lease decides when work starts; once started, everything the
+    framework launched shared the CPU with the app's own node at nice 0, so a busy host
+    starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for
+    what has no class (a service): `%{default: 10}` unless the app says otherwise, the
+    recommended value. A main session runs at `main`'s, a delegate at `builder`'s, a job and a
+    heavy run at their lease's class's. Each starts at it from its first instruction, so all it
+    starts inherits it: the held program's wrapper (`Holder.Process.hold/4`), and `caf-run`
+    for a heavy command, read their own niceness and exec the program under `nice -n` with the
+    difference, so the value is the declared one on any host, over ssh too, and the recorded
+    pid stays the program's. Lowering needs no privilege; nothing is raised and nothing
+    running is reniced, so a launcher already past the value keeps its own. The app's node is
+    never changed.
   - **Gates.** Pressure has three states, read from the host (pressure stall time where the
     host has it, a memory-pressure level where it does not): `ok`; `high`, which admits no new
     heavy run; `severe`, which admits nothing new but a person's main session, which is always

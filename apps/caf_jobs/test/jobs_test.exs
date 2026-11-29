@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.JobsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Host, Jobs, Programs, Scheduler, Shell}
+  alias CodingAgentFramework.{Acts, Copies, Host, Jobs, Programs, Scheduler, Shell}
 
   setup do
     dir = test_dir()
@@ -227,6 +227,40 @@ defmodule CodingAgentFramework.JobsTest do
     assert File.exists?(Path.join(c.dir, "down"))
     refute File.exists?(Path.join(c.wt, "big.bin"))
     assert leftovers(c) == []
+  end
+
+  # F-312: a job starts at its lease's class's niceness, here and through the ssh host, else at
+  # the default; the VM keeps its own.
+  test "a job runs at its class's niceness, or the default with none", c do
+    vm = niceness(System.pid())
+    stop_supervised!(Jobs)
+    # A host whose programs name no nice still runs its jobs, at its launcher's niceness, and an
+    # act says so.
+    {:ok, bare} = Programs.new(host(), Map.delete(programs().paths, :nice))
+    hosts = Map.put(c.opts[:hosts], "bare", %{programs: bare, dir: Path.join(c.dir, "bare")})
+    acts_db = Path.join(c.dir, "acts.db")
+    acts = start_supervised!({Acts, db: acts_db, start_id: "s1", host: "test", instance: "t"})
+    opts = Keyword.put(c.opts, :hosts, hosts) ++ [nice: %{heavy: 12, default: 6}, acts: acts]
+    c = %{c | jobs: start_supervised!({Jobs, opts})}
+
+    # Each job's pid file is removed once it is read, so the next job's is the only one.
+    for {id, host, opts, n} <- [
+          {"n1", "test", heavy(), launched_nice(12)},
+          {"n2", "box", [], launched_nice(6)},
+          {"n3", "bare", heavy(), vm}
+        ] do
+      task = Task.async(fn -> run(c, id, host, ["wait"], opts) end)
+      {:ok, [pid]} = pid(c, 1)
+      assert niceness(pid) == n
+      File.rm!(Path.join([c.dir, "pids", pid]))
+      File.write!(Path.join(c.dir, "fifo"), "0\n")
+      assert {:ok, %{exit: 0}} = Task.await(task, 15_000)
+    end
+
+    assert {:ok, [%{target: "job:n3", act: "unlowered", outcome: "not_verified"}]} =
+             Acts.rows(acts, actor: "jobs")
+
+    assert niceness(System.pid()) == vm
   end
 
   test "JobEndsAtTimeout: the host ends a job at its timeout", c do

@@ -66,6 +66,26 @@ defmodule CodingAgentFramework.TestHost do
     @ports.first + rem(start + System.unique_integer([:positive, :monotonic]), size)
   end
 
+  @doc """
+  The CPU niceness of process `pid` (an integer or a string), field 19 of its
+  `/proc/<pid>/stat`, counted from after the line's last `)`, since the program's name in
+  field 2 may hold spaces. Linux only.
+
+      niceness(System.pid()) #=> 0
+  """
+  def niceness(pid) do
+    stat = File.read!("/proc/#{pid}/stat")
+    [_, rest] = Regex.run(~r/\A.*\)\s(.*)\z/s, stat)
+    # Field 3 is the first after the name, so field 19 is the 17th of the rest.
+    rest |> String.split(" ") |> Enum.at(16) |> String.to_integer()
+  end
+
+  @doc """
+  The niceness a program launched at niceness `n` runs at here (F-312): `n`, or this VM's own
+  when it is higher, since a launch only lowers. A test VM run under `nice -n 19` reads 19.
+  """
+  def launched_nice(n), do: max(n, niceness(System.pid()))
+
   @doc "The local host tests run on, with devenv's kill."
   def host, do: Host.local("test", program!(:kill))
 
@@ -97,7 +117,8 @@ defmodule CodingAgentFramework.TestHost do
           :head,
           :mkdir,
           :mkfifo,
-          :sysctl
+          :sysctl,
+          :nice
         ],
         &{&1, program!(&1)}
       )
@@ -137,6 +158,7 @@ defmodule CodingAgentFramework.TestHost do
     :stty,
     :echo,
     :sleep,
+    :nice,
     true
   ]
 

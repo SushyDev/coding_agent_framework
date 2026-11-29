@@ -164,19 +164,36 @@ defmodule CodingAgentFramework.Copies.Held do
   end
 
   @doc """
+  The niceness a hold on `ctx`'s host takes for the declared `nice` (F-312): `{:ok, nice}`, or
+  `{:unlowered, nice}` when the host's programs name no `nice`. Such a host still runs the
+  work, at its launcher's own niceness, and the caller records that it did: a host that lacks
+  the program never refuses every job.
+
+      iex> CodingAgentFramework.Copies.Held.nice(%{procs: %{nice: nil}}, 10)
+      {:unlowered, 10}
+      iex> CodingAgentFramework.Copies.Held.nice(%{procs: %{nice: "/bin/nice"}}, 10)
+      {:ok, 10}
+  """
+  @spec nice(ctx, 0..19 | nil) :: {:ok, 0..19 | nil} | {:unlowered, 0..19}
+  def nice(_ctx, nil), do: {:ok, nil}
+  def nice(%{procs: %{nice: nil}}, n), do: {:unlowered, n}
+  def nice(_ctx, n), do: {:ok, n}
+
+  @doc """
   Holds `sh -c script args… argv…` on the context's socket under `Holder.Process.hold/4`, which
   writes the record of its pid and start time first, in the host's environment and then `env`
   (a name in both takes `env`'s value), and
   answers dtach's reply as `CodingAgentFramework.Holder.hold/4` does. `args` begins with the
-  script's `$0`.
+  script's `$0`. `nice` is the CPU niceness it starts at, or nil (`Holder.Process.hold/4`'s
+  `nice:`, F-312).
   """
-  @spec hold(ctx, String.t(), [String.t()], [String.t()], [{String.t(), String.t()}]) ::
+  @spec hold(ctx, String.t(), [String.t()], [String.t()], [{String.t(), String.t()}], 0..19 | nil) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
-  def hold(ctx, script, args, argv, env) do
+  def hold(ctx, script, args, argv, env, nice \\ nil) do
     wrapper = [ctx.programs.paths.sh, "-c", script | args]
     names = MapSet.new(env, &elem(&1, 0))
     host = Enum.reject(Map.get(ctx, :env, []), &MapSet.member?(names, elem(&1, 0)))
-    Holder.Process.hold(ctx.procs, ctx.name, wrapper ++ argv, env: host ++ env)
+    Holder.Process.hold(ctx.procs, ctx.name, wrapper ++ argv, env: host ++ env, nice: nice)
   end
 
   @doc """

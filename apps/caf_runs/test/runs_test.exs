@@ -90,6 +90,7 @@ defmodule CodingAgentFramework.RunsTest do
     # A Scheduler on one slot, its owner of a run's lease the process itself, read every 50 ms.
     defp serve(%{dir: dir, runs: runs}, opts \\ []) do
       {plug_opts, opts} = Keyword.pop(opts, :plug, [])
+      {prepare_opts, opts} = Keyword.pop(opts, :prepare, [])
 
       {:ok, s} =
         Scheduler.start_link(
@@ -114,7 +115,7 @@ defmodule CodingAgentFramework.RunsTest do
         start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
-      :ok = Runs.prepare(runs, programs(), port, @secret)
+      :ok = Runs.prepare(runs, programs(), port, @secret, prepare_opts)
       s
     end
 
@@ -146,6 +147,21 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{status: 75, output: out}} = wrapped(ctx.runs, "toolu_1", "echo again")
       assert out =~ "caf-run: not run: the lease was refused (used)"
       refute out =~ "again\n"
+    end
+
+    # F-312: a granted command runs at its class's niceness, and the VM keeps its own.
+    test "a granted command runs at its class's niceness", ctx do
+      vm = niceness(System.pid())
+      serve(ctx, prepare: [nice: %{heavy: 14, builder: 3}])
+
+      assert {:ok, %{status: 0, output: out}} =
+               wrapped(ctx.runs, "toolu_n", ~s[read -r s < /proc/$$/stat; echo "${s##*) }"])
+
+      assert out |> String.split(" ") |> Enum.at(16) |> String.to_integer() == launched_nice(14)
+      assert niceness(System.pid()) == vm
+
+      assert {:refused, :bad_nice} =
+               Runs.prepare(ctx.runs, programs(), 4790, @secret, nice: %{heavy: 20})
     end
 
     test "queued: one line while it waits, then it runs once the slot is free", ctx do

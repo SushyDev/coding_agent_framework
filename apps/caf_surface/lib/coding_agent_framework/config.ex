@@ -99,6 +99,24 @@ defmodule CodingAgentFramework.Config do
     `landing`); a heavy slot each by default. A landing also takes its project's landing lock,
     `land:<project>`, which the app declares with capacity one for each project, in the same
     gang lease;
+  - `nice`: the CPU niceness, 0 to 19, of what the framework launches, by lease class (`main`,
+    `landing`, `builder`, `heavy`), and `default` for what has no class (a service); a class
+    left out takes `default` (F-312). A main session runs at `main`'s, a delegate at
+    `builder`'s, a job and a heavy run at their lease's class's, each from its first
+    instruction, so all they start inherit it. The app's own node is never changed, so it keeps
+    its share of the CPU however busy the agents are. `%{default: 10}` by default, the
+    recommended value; `%{default: 0}` launches at the app's own niceness. A tree that lowers
+    anything needs `programs` to name `nice` (`{:refused, {:no_program, :nice}}` at its start).
+    A value outside 0 to 19, or a key that is not a class, is refused;
+
+        iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
+        ...>   programs: %{}, env: %{path: "/bin"}, agents: false, nice: %{heavy: 19})
+        iex> {CodingAgentFramework.Config.nice(c, :heavy), CodingAgentFramework.Config.nice(c, :main)}
+        {19, 10}
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false, nice: %{default: 20})
+        {:refused, {:bad, :nice}}
+
   - `pressure`: how the `Scheduler` reads the host's pressure (`Scheduler.Pressure`), as its
     `pressure:` option; nil by default, which reads stall times where the host has them
     (`/proc/pressure`) and nothing elsewhere;
@@ -377,6 +395,7 @@ defmodule CodingAgentFramework.Config do
     resources: %{"seat" => 4, "slot" => 2},
     lease: %{"seat" => 1},
     job_lease: %{heavy: %{"slot" => 1}, builder: %{"slot" => 1}, landing: %{"slot" => 1}},
+    nice: %{default: 10},
     pressure: nil,
     tool_hooks: nil,
     usable: nil,
@@ -534,6 +553,9 @@ defmodule CodingAgentFramework.Config do
       not match?(n when is_integer(n) and n > 0, Map.get(fields, :press_see, 1)) ->
         {:refused, {:bad, :press_see}}
 
+      not nice?(Map.get(fields, :nice, %{})) ->
+        {:refused, {:bad, :nice}}
+
       not dialogs?(Map.get(fields, :dialogs, %{})) ->
         {:refused, {:bad, :dialogs}}
 
@@ -550,6 +572,7 @@ defmodule CodingAgentFramework.Config do
         {:refused, {:bad, :parts, bad}}
 
       true ->
+        fields = Map.update(fields, :nice, %{default: 10}, &Map.merge(%{default: 10}, &1))
         c = struct!(__MODULE__, fields)
         c = if c.user && is_map(c.env), do: %{c | env: Map.put(c.env, :user, c.user)}, else: c
         c = %{c | secret_file: c.secret_file || path(c, "intake.secret")}
@@ -645,6 +668,35 @@ defmodule CodingAgentFramework.Config do
           not (label =~ ~r/[[:cntrl:]]/)
       end)
   end
+
+  @doc """
+  The CPU niceness the config's `nice` gives what is launched for lease class `class`, or for
+  what has no class (`nil`): the class's own, else `default` (F-312).
+  """
+  @spec nice(t, atom | nil) :: 0..19
+  def nice(%__MODULE__{nice: nice}, class), do: Map.get(nice, class, nice.default)
+
+  @doc """
+  Every class's niceness and the default, as `Jobs` and `Runs` take them (`nice:`).
+
+      iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
+      ...>   programs: %{}, env: %{path: "/bin"}, agents: false, nice: %{heavy: 15})
+      iex> CodingAgentFramework.Config.nices(c)
+      %{builder: 10, default: 10, heavy: 15, landing: 10, main: 10}
+  """
+  @spec nices(t) :: %{atom => 0..19}
+  def nices(%__MODULE__{} = c),
+    do: Map.new([:default | Queue.classes()], &{&1, nice(c, &1)})
+
+  # Each class's niceness and the default's, each 0 to 19: lowering needs no privilege, and
+  # raising would.
+  defp nice?(nice) when is_map(nice),
+    do:
+      Enum.all?(nice, fn {k, n} ->
+        k in [:default | Queue.classes()] and is_integer(n) and n in 0..19
+      end)
+
+  defp nice?(_nice), do: false
 
   defp secret_file?(nil), do: true
   defp secret_file?(path), do: path?(path)

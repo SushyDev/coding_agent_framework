@@ -36,9 +36,15 @@ defmodule CodingAgentFramework.Holder.Process do
   alias CodingAgentFramework.{Holder, Host, Programs, Shell}
 
   @enforce_keys [:holder, :ps, :kill, :sleep]
-  defstruct [:holder, :ps, :kill, :sleep]
+  defstruct [:holder, :ps, :kill, :sleep, :nice]
 
-  @type t :: %__MODULE__{holder: Holder.t(), ps: String.t(), kill: String.t(), sleep: String.t()}
+  @type t :: %__MODULE__{
+          holder: Holder.t(),
+          ps: String.t(),
+          kill: String.t(),
+          sleep: String.t(),
+          nice: String.t() | nil
+        }
   @type held :: %{pid: pos_integer, start: String.t()}
   @type process :: :live | :replaced | :gone | :none | :unknown
   @type reading :: %{
@@ -48,13 +54,20 @@ defmodule CodingAgentFramework.Holder.Process do
           process: process
         }
 
-  # The wrapper: $1 the record's file, $2 ps; then the program. The start time is read with the
-  # wrapper's own pid, which exec keeps; the assignments reach ps alone, not the program.
+  # The wrapper: $1 the record's file, $2 ps, $3 the niceness the program runs at (or empty),
+  # $4 nice; then the program. The start time is read with the wrapper's own pid, which exec
+  # keeps (nice execs too); the assignments reach ps alone, not the program. `nice -n` adds to
+  # the wrapper's own niceness, so it is given the difference (F-312); a wrapper already at or
+  # past the value keeps its own, since raising a priority needs a privilege.
   @wrapper ~S"""
-  f=$1 p=$2; shift 2
+  f=$1 p=$2 n=$3 c=$4; shift 4
   t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p $$) || exit 1
   echo $$ $t > "$f"
-  exec "$@"
+  [ -n "$n" ] || exec "$@"
+  o=$("$p" -o nice= -p $$) || exit 1
+  o=$((n - o))
+  [ "$o" -gt 0 ] || exec "$@"
+  exec "$c" -n "$o" "$@"
   """
   # $0 dtach; $1 the socket, $2 the record, $3 rm. An earlier hold's record goes only while its
   # socket does not answer.
@@ -142,13 +155,15 @@ defmodule CodingAgentFramework.Holder.Process do
   @kill_wait 2_000
 
   @doc """
-  The records of `holder`'s programs, with the host's `ps`, `kill` and `sleep` from `programs`.
-  Nothing runs.
+  The records of `holder`'s programs, with the host's `ps`, `kill` and `sleep` from `programs`,
+  and its `nice` when `programs` names it (a hold with `nice:` needs it). Nothing runs.
   """
   @spec new(Programs.t(), Holder.t()) :: {:ok, t} | {:refused, {:no_program, list}}
   def new(%Programs{} = programs, %Holder{} = holder) do
+    nice = Map.get(programs.paths, :nice)
+
     with {:ok, paths} <- Programs.take(programs, [:ps, :kill, :sleep]),
-         do: {:ok, struct!(__MODULE__, [holder: holder] ++ Map.to_list(paths))}
+         do: {:ok, struct!(__MODULE__, [holder: holder, nice: nice] ++ Map.to_list(paths))}
   end
 
   @doc "The file of `name`'s record: `<dir>/<name>.pid`."
@@ -159,21 +174,41 @@ defmodule CodingAgentFramework.Holder.Process do
   Holds `argv` as `CodingAgentFramework.Holder.hold/4` does, under the wrapper that writes its
   record first. An earlier hold's record is removed first, only while its socket is not live
   (a live one is refused, as `Holder.hold/4` refuses it). Answers what `Holder.hold/4` answers.
+
+  Option `nice:` (0 to 19, or nil, the default) is the CPU niceness the program runs at from
+  its first instruction, so every process it starts inherits it (F-312). The wrapper reads its
+  own niceness with `ps` and runs the program under `nice -n` with the difference, so the
+  value is the same whatever the host's launcher runs at, on this host or over ssh. A wrapper
+  already at that niceness or above keeps its own: nothing is raised, and nothing running is
+  reniced. The pid stays the wrapper's, since nice execs the program. A `nice:` with no `nice`
+  program is refused `{:no_program, :nice}`, and one out of range `{:bad, :nice}`, before
+  anything runs.
   """
   @spec hold(t, String.t(), [String.t()], keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def hold(%__MODULE__{holder: h} = p, name, argv, opts \\ []) do
-    with {:ok, _} <- Holder.hold_argv(h, name, argv, []),
+    {nice, opts} = Keyword.pop(opts, :nice)
+
+    with {:ok, n} <- niceness(p, nice),
+         {:ok, _} <- Holder.hold_argv(h, name, argv, []),
          socket = Path.join(h.dir, name <> ".sock"),
          :ok <- clear(p, name, socket) do
       Holder.hold(
         h,
         name,
-        [h.sh, "-c", @wrapper, "caf-held", record_path(p, name), p.ps | argv],
+        [h.sh, "-c", @wrapper, "caf-held", record_path(p, name), p.ps, n, nice_path(p) | argv],
         opts
       )
     end
   end
+
+  defp nice_path(%{nice: nil}), do: ""
+  defp nice_path(%{nice: nice}), do: nice
+
+  defp niceness(_p, nil), do: {:ok, ""}
+  defp niceness(%{nice: nil}, _n), do: {:refused, {:no_program, :nice}}
+  defp niceness(_p, n) when is_integer(n) and n in 0..19, do: {:ok, Integer.to_string(n)}
+  defp niceness(_p, _n), do: {:refused, {:bad, :nice}}
 
   defp clear(%{holder: h} = p, name, socket) do
     case Shell.run(h.host, h.sh, ["-c", @clear, h.dtach, socket, record_path(p, name), h.rm],

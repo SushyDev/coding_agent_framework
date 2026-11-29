@@ -228,7 +228,7 @@ defmodule CodingAgentFramework do
          {:ok, secret} <- Intake.secret(c.secret_file),
          :ok <- prepare(c, accounts, programs, secret),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret) do
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)) do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret: secret}
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance})
       w = Map.put(w, :mains_allowance, mains_allowance)
@@ -1315,6 +1315,7 @@ defmodule CodingAgentFramework do
              # A startup dialog the config's `dialogs` does not answer waits on a person
              # (F-140), who answers it through the inbox (`answer/4`).
              # One viewer size for the first open and the healer's reopen (F-188's new-2).
+             # A main session's class is `main`, a delegate's `builder`, as their leases' are.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -1327,6 +1328,7 @@ defmodule CodingAgentFramework do
              inlet: pid.(:inlet),
              dialog: &Config.dialog(c, &1, &2),
              permission_modes: c.permission_modes,
+             nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :builder)},
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
@@ -1605,7 +1607,9 @@ defmodule CodingAgentFramework do
               # A late end is stored in its job's row, which `Jobs` marks told: the app's own
               # caller of the run reads it there, on the `jobs` cue.
               on_late_end: fn _late -> :ok end,
-              scheduler: pid.(:scheduler)
+              scheduler: pid.(:scheduler),
+              nice: Config.nices(c),
+              acts: pid.(:acts)
             ] ++ notify_every}
          end},
         {:services,
@@ -1618,7 +1622,8 @@ defmodule CodingAgentFramework do
               ended: &Sessions.Agents.ended?(Sessions.Agents.get(w.agents, &1)),
               hosts: hosts.(pid),
               workstation: host,
-              acts: pid.(:acts)
+              acts: pid.(:acts),
+              nice: Config.nice(c, nil)
             ] ++ notify_every}
          end},
         # The app's extensions are made here, from the config's modules, each given the live
@@ -1927,8 +1932,13 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # A tree that lowers what it launches (F-312) needs `nice`, refused here rather than at each
+  # launch.
   defp programs(c) do
+    lowers? = Enum.any?(Config.nices(c), fn {_, n} -> n > 0 end)
+
     case Map.fetch(c.programs, :kill) do
+      _ when lowers? and not is_map_key(c.programs, :nice) -> {:refused, {:no_program, :nice}}
       {:ok, kill} -> Programs.new(Host.local(c.workstation, kill, scope: c.scope), c.programs)
       :error -> {:refused, {:no_program, :kill}}
     end
