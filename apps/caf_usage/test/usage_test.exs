@@ -438,8 +438,8 @@ defmodule CodingAgentFramework.UsageTest do
 
     Store.query(old, "INSERT INTO usage_reads VALUES (1, ?1)", [old_at])
 
-    # The open that adds the columns gives the five-hour window the row's time and source, and
-    # a second open changes nothing.
+    # The open that adds the columns gives the five-hour window the row's time and source; an
+    # open of the file once it is up to date runs no backfill, so it takes no write lock.
     both = &Map.take(&1, ~w(seen_at source five_seen_at five_source)a)
     {:ok, db} = Table.open(path)
     {:ok, %{rows: [row]}} = Table.rows(db)
@@ -451,8 +451,14 @@ defmodule CodingAgentFramework.UsageTest do
              five_source: "stream"
            }
 
+    unfilled = "INSERT INTO usage_readings (account, five_used, seen_at, written_at) "
+    Store.query(db, unfilled <> "VALUES ('b', 1.0, 1, 1)", [])
     {:ok, again} = Table.open(path)
-    assert {:ok, %{rows: [^row]}} = Table.rows(again)
+
+    assert [[nil]] =
+             Store.query(again, "SELECT five_seen_at FROM usage_readings WHERE id = 2", [])
+
+    Store.query(again, "DELETE FROM usage_readings WHERE account = 'b'", [])
 
     # A newer reading with only the weekly window moves the weekly's time, not the five-hour's.
     %{accounts: accounts, usage: usage} = start(~w(a), db: path, clock: fn -> @now end)

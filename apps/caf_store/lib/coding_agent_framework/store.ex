@@ -79,6 +79,9 @@ defmodule CodingAgentFramework.Store do
     * `:added`: the columns a later version added, by table, such as
       `[jobs: ["worktree TEXT"]]`. A file made before a column gains it; a newer file already
       has it.
+    * `:when_added`: a statement run only on an open that added a column, before `:then`, such
+      as one that fills a new column from the old ones. An up-to-date file's open does not run
+      it, so it takes no write lock there.
     * `:then`: a statement run after the columns are added, such as an index on one of them.
   """
   @spec open(String.t(), String.t(), keyword) :: {:ok, db} | {:refused, {:sqlite, term}}
@@ -89,7 +92,8 @@ defmodule CodingAgentFramework.Store do
       with :ok <- Sqlite3.set_busy_timeout(db, 0),
            :ok <- execute(db, "PRAGMA journal_mode = WAL;", deadline),
            :ok <- execute(db, schema, deadline),
-           :ok <- add_columns(db, Keyword.get(opts, :added, []), deadline),
+           {:ok, added} <- add_columns(db, Keyword.get(opts, :added, []), deadline),
+           :ok <- after_added(db, added > 0 && opts[:when_added], deadline),
            :ok <- after_added(db, opts[:then], deadline) do
         {:ok, db}
       else
@@ -269,16 +273,16 @@ defmodule CodingAgentFramework.Store do
     |> Enum.flat_map(fn {table, columns} ->
       Enum.map(columns, &"ALTER TABLE #{table} ADD COLUMN #{&1}")
     end)
-    |> Enum.reduce_while(:ok, fn sql, :ok ->
+    |> Enum.reduce_while({:ok, 0}, fn sql, {:ok, n} ->
       case execute(db, sql, deadline) do
-        :ok -> {:cont, :ok}
-        {:error, "duplicate column name" <> _} -> {:cont, :ok}
+        :ok -> {:cont, {:ok, n + 1}}
+        {:error, "duplicate column name" <> _} -> {:cont, {:ok, n}}
         error -> {:halt, error}
       end
     end)
   end
 
-  defp after_added(_db, nil, _deadline), do: :ok
+  defp after_added(_db, sql, _deadline) when sql in [nil, false], do: :ok
   defp after_added(db, sql, deadline), do: execute(db, sql, deadline)
 
   defp deadline, do: now() + @busy_bound
