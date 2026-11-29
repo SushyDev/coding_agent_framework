@@ -1345,18 +1345,11 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
     assert_receive {:holding, ^standin}, @hold
-    read = Task.async(fn -> Delegates.fix_state(delegates, "main", name) end)
-    {:ok, _} = await(fn -> queued(delegates) end)
-    :ok = __MODULE__.HeldTranscripts.release(standin, true)
-    assert_receive {:holding, ^standin}, @hold
-    assert {:ok, %{report: "taken"} = state} = Task.await(read, 5_000)
+    between = &between(delegates, standin, &1, 4)
+    assert {:ok, %{report: "taken"} = state} = between.(&Delegates.fix_state(&1, "main", name))
 
-    # The stop's act, the same way: answered while the settle holds at the next row.
-    stop = Task.async(fn -> Delegates.fix(delegates, "main", name, :stop, state) end)
-    {:ok, _} = await(fn -> queued(delegates) end)
-    :ok = __MODULE__.HeldTranscripts.release(standin, true)
-    assert_receive {:holding, ^standin}, @hold
-    assert {:ok, :stopped} = Task.await(stop, 40_000)
+    # The stop's act, the same way: answered while the settle holds at a later row.
+    assert {:ok, :stopped} = between.(&Delegates.fix(&1, "main", name, :stop, state))
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
 
     {:ok, _} =
@@ -1513,6 +1506,23 @@ defmodule CodingAgentFramework.DelegatesTest do
     id = Table.starting(ctx.dtable, Map.put(row, :deadline, 0))
     :ok = Table.update(ctx.dtable, id, status: "finished", report: "taken", text: "Done.")
     id
+  end
+
+  # Calls `call` while the settle holds at a row, then lets that row go: the call is answered
+  # before the settle holds at its next row. A call `Stream`'s own bound answered unknown (its
+  # read of the delegate's log on a loaded host, F-344's new-2) was still answered between the
+  # rows, and is made again at the next one, up to `tries` times. A call that waited behind the
+  # whole settle would not answer at all while the settle holds.
+  defp between(delegates, standin, call, tries) do
+    task = Task.async(fn -> call.(delegates) end)
+    {:ok, _} = await(fn -> queued(delegates) end)
+    :ok = __MODULE__.HeldTranscripts.release(standin, true)
+    assert_receive {:holding, ^standin}, @hold
+
+    case Task.await(task, 40_000) do
+      {:unknown, {:timeout, 5_000}} when tries > 1 -> between(delegates, standin, call, tries - 1)
+      answer -> answer
+    end
   end
 
   # The settles traced, and the rows they walked.
