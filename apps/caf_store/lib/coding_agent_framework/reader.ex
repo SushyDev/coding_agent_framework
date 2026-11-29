@@ -122,13 +122,21 @@ defmodule CodingAgentFramework.Reader do
 
   @doc """
   Opens (and creates) the reader's file at `path`, with its tables, and converts the columns
-  `meta.convert` names.
+  `meta.convert` names. An up-to-date file's open takes no write lock (F-319). A conversion
+  that finds the write lock held for all of `Store.busy_bound/0` answers `{:refused, {:sqlite,
+  :busy}}`, as `Store.open/3` does, and closes the file.
   """
   @spec open(meta, String.t()) :: {:ok, Store.db()} | {:refused, term}
   def open(meta, path) do
     with {:ok, db} <- Store.open(path, meta.schema, Map.get(meta, :open, [])) do
-      for {table, columns} <- Map.get(meta, :convert, []), do: Store.convert(db, table, columns)
-      {:ok, db}
+      try do
+        for {table, columns} <- Map.get(meta, :convert, []), do: Store.convert(db, table, columns)
+        {:ok, db}
+      rescue
+        Store.Busy ->
+          Exqlite.Sqlite3.close(db)
+          {:refused, {:sqlite, :busy}}
+      end
     end
   end
 

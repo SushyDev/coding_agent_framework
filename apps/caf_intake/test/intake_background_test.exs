@@ -107,7 +107,9 @@ defmodule CodingAgentFramework.IntakeBackgroundTest do
     assert output["updatedInput"] == %{input | "command" => "exec </dev/null; ls"}
     assert output["additionalContext"] =~ "stdin that never closes"
 
-    # A correction is a decision as any other: its row keeps what went out.
+    # A correction is a decision as any other: its row keeps what went out. The plug marks it
+    # answered by a cast after the response; a call after it waits for that (F-319's new-3).
+    :sys.get_state(intake)
     assert [row] = rows(db)
     assert {row.actor, row.hold} == {"app", "answered"}
   end

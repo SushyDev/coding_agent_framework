@@ -80,8 +80,10 @@ defmodule CodingAgentFramework.Store do
       `[jobs: ["worktree TEXT"]]`. A file made before a column gains it; a newer file already
       has it.
     * `:when_added`: a statement run only on an open that added a column, before `:then`, such
-      as one that fills a new column from the old ones. An up-to-date file's open does not run
-      it, so it takes no write lock there.
+      as one that fills a new column from the old ones. The columns an open adds and this
+      statement are one immediate transaction (F-319): an error in either leaves the file as it
+      was, and the next open adds them and runs it. An up-to-date file's open finds every column
+      by a read and begins no transaction, so it takes no write lock there.
     * `:then`: a statement run after the columns are added, such as an index on one of them.
   """
   @spec open(String.t(), String.t(), keyword) :: {:ok, db} | {:refused, {:sqlite, term}}
@@ -92,8 +94,7 @@ defmodule CodingAgentFramework.Store do
       with :ok <- Sqlite3.set_busy_timeout(db, 0),
            :ok <- execute(db, "PRAGMA journal_mode = WAL;", deadline),
            :ok <- execute(db, schema, deadline),
-           {:ok, added} <- add_columns(db, Keyword.get(opts, :added, []), deadline),
-           :ok <- after_added(db, added > 0 && opts[:when_added], deadline),
+           :ok <- add_columns(db, Keyword.get(opts, :added, []), opts[:when_added], deadline),
            :ok <- after_added(db, opts[:then], deadline) do
         {:ok, db}
       else
@@ -268,18 +269,80 @@ defmodule CodingAgentFramework.Store do
     :ok
   end
 
-  defp add_columns(db, added, deadline) do
-    added
-    |> Enum.flat_map(fn {table, columns} ->
-      Enum.map(columns, &"ALTER TABLE #{table} ADD COLUMN #{&1}")
-    end)
-    |> Enum.reduce_while({:ok, 0}, fn sql, {:ok, n} ->
-      case execute(db, sql, deadline) do
-        :ok -> {:cont, {:ok, n + 1}}
-        {:error, "duplicate column name" <> _} -> {:cont, {:ok, n}}
-        error -> {:halt, error}
+  # The missing columns are found by a read first, so an up-to-date file takes no write lock.
+  # Another opener may add one between that read and the lock, so a duplicate is skipped.
+  defp add_columns(db, added, when_added, deadline) do
+    case missing_columns(db, added, deadline) do
+      {:ok, []} -> :ok
+      {:ok, sqls} -> add_in_transaction(db, sqls, when_added, deadline)
+      error -> error
+    end
+  end
+
+  defp missing_columns(db, added, deadline) do
+    Enum.reduce_while(added, {:ok, []}, fn {table, columns}, {:ok, acc} ->
+      case column_names(db, table, deadline) do
+        {:ok, names} ->
+          sqls =
+            for column <- columns,
+                column_name(column) not in names,
+                do: "ALTER TABLE #{table} ADD COLUMN #{column}"
+
+          {:cont, {:ok, acc ++ sqls}}
+
+        error ->
+          {:halt, error}
       end
     end)
+  end
+
+  defp column_names(db, table, deadline) do
+    {:ok, stmt} = Sqlite3.prepare(db, "SELECT lower(name) FROM pragma_table_info(?1)")
+
+    try do
+      :ok = Sqlite3.bind(stmt, [to_string(table)])
+
+      case until_free(fn -> Sqlite3.fetch_all(db, stmt) end, deadline) do
+        {:ok, rows} -> {:ok, Enum.map(rows, &hd/1)}
+        :busy -> {:error, :busy}
+        error -> error
+      end
+    after
+      Sqlite3.release(db, stmt)
+    end
+  end
+
+  defp column_name(column),
+    do: column |> String.split(" ", parts: 2) |> hd() |> String.trim(~s("`)) |> String.downcase()
+
+  # Every added column and `when_added` are saved together or not at all (F-319).
+  defp add_in_transaction(db, sqls, when_added, deadline) do
+    with :ok <- execute(db, "BEGIN IMMEDIATE", deadline) do
+      added =
+        Enum.reduce_while(sqls, {:ok, 0}, fn sql, {:ok, n} ->
+          case execute(db, sql, deadline) do
+            :ok -> {:cont, {:ok, n + 1}}
+            {:error, "duplicate column name" <> _} -> {:cont, {:ok, n}}
+            error -> {:halt, error}
+          end
+        end)
+
+      result =
+        case added do
+          {:ok, 0} -> :ok
+          {:ok, _} -> after_added(db, when_added, deadline)
+          error -> error
+        end
+
+      case result do
+        :ok ->
+          execute(db, "COMMIT", deadline)
+
+        error ->
+          Sqlite3.execute(db, "ROLLBACK")
+          error
+      end
+    end
   end
 
   defp after_added(_db, sql, _deadline) when sql in [nil, false], do: :ok
@@ -527,25 +590,39 @@ defmodule CodingAgentFramework.Store do
   Converts what an earlier build stored as `inspect` text in `columns` of `table` to `text/1`'s
   rule (`from_inspect/1`), in one transaction, and answers how many values changed. A writer
   runs it when it opens its file; a second run changes nothing (F-117's new-2). Rows are found
-  by `rowid`, so a table keyed by other columns (a reader's reads table) converts too.
+  by `rowid`, so a table keyed by other columns (a reader's reads table) converts too. It reads
+  first, outside a transaction, whether any value needs converting, and takes the write lock
+  only when one does (F-319): on an up-to-date file it writes nothing and never waits for a
+  lock another connection holds.
   """
   @spec convert(db, String.t(), [atom]) :: non_neg_integer
   def convert(db, table, columns) do
-    transaction(db, fn ->
-      for column <- columns, reduce: 0 do
-        n ->
-          sql =
-            "SELECT rowid, #{column} FROM #{table} WHERE substr(#{column}, 1, 1) IN " <>
-              ~s{(':', '{', '[', '%', '"')}
+    # A read first, with no write lock (F-319): an up-to-date file's open, a reader's included,
+    # is not held up by another connection's write and takes no lock of its own.
+    if Enum.any?(columns, &(stale(db, table, &1) != [])) do
+      transaction(db, fn ->
+        for column <- columns, reduce: 0 do
+          n ->
+            changed =
+              for {id, new} <- stale(db, table, column) do
+                query(db, "UPDATE #{table} SET #{column} = ?2 WHERE rowid = ?1", [id, new])
+              end
 
-          changed =
-            for [id, old] <- query(db, sql, []), (new = from_inspect(old)) != old do
-              query(db, "UPDATE #{table} SET #{column} = ?2 WHERE rowid = ?1", [id, new])
-            end
+            n + length(changed)
+        end
+      end)
+    else
+      0
+    end
+  end
 
-          n + length(changed)
-      end
-    end)
+  # Each row whose value in `column` `from_inspect/1` changes, with its new value.
+  defp stale(db, table, column) do
+    sql =
+      "SELECT rowid, #{column} FROM #{table} WHERE substr(#{column}, 1, 1) IN " <>
+        ~s{(':', '{', '[', '%', '"')}
+
+    for [id, old] <- query(db, sql, []), (new = from_inspect(old)) != old, do: {id, new}
   end
 
   @doc """

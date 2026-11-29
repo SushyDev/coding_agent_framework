@@ -37,6 +37,44 @@ defmodule CodingAgentFramework.ReaderTest do
 
   defp opts(account), do: [host: "h", account: account]
 
+  # F-319: a reader's open converts only when a value needs it, so an up-to-date file's open
+  # takes no write lock, and one that needs the lock and cannot get it is refused, not raised.
+  describe "an open while another connection holds the write lock" do
+    setup do
+      path = Path.join(TestHost.test_dir(), "#{System.unique_integer([:positive])}.db")
+      {:ok, db} = Reader.open(@meta, path)
+      Store.upsert(db, "r_reads", host: "h", account: "a", problem: ~s(["unreadable","eacces"]))
+      %{db: db, path: path, meta: Map.put(@meta, :convert, [{"r_reads", [:problem]}])}
+    end
+
+    test "of an up-to-date file answers ok", %{path: path, meta: meta} do
+      {:ok, held} = Store.hold(path)
+
+      try do
+        assert {:ok, _} = Reader.open(meta, path)
+      after
+        Store.let_go(held)
+      end
+    end
+
+    test "of a file with a value to convert is refused busy", %{db: db, path: path, meta: meta} do
+      Store.upsert(db, "r_reads", host: "h", account: "b", problem: "{:unreadable, :eacces}")
+      {:ok, held} = Store.hold(path)
+
+      try do
+        assert Reader.open(meta, path) == {:refused, {:sqlite, :busy}}
+      after
+        Store.let_go(held)
+      end
+
+      assert {:ok, again} = Reader.open(meta, path)
+
+      assert Store.select(again, "r_reads", [:problem], "account = 'b'", []) == [
+               %{problem: ~s(["unreadable","eacces"])}
+             ]
+    end
+  end
+
   test "one write of two scopes: each its own ids and first read, in one transaction" do
     db = open()
     a = [{:put, "1", %{v: "x"}}, {:put, "2", %{v: "y"}}]
