@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.Programs do
   sysctl (macOS's memory-pressure level, the `Scheduler`'s pressure there), systemd_run
   (`systemd-run`, which starts a held process in its own scope on a host whose `scope` is
   `:systemd_user`, `CodingAgentFramework.Host`), and nice, which starts each held program and
-  heavy run at its class's CPU niceness (F-312, `CodingAgentFramework.Holder.Process`).
+  heavy run at its class's CPU niceness (F-312, `CodingAgentFramework.Holder.Process`), and
+  locale, which tells whether a host has the locale its commands run in (F-332).
 
   The paths are found once, by the host's own shell (`command -v`), so no later call looks a
   program up through a `PATH`: a long `PATH` searched on the VM's file server slowed every file
@@ -26,6 +27,12 @@ defmodule CodingAgentFramework.Programs do
   beside the paths, and `new/3` takes it as `os:`, a local host's being this VM's own
   (`local_os/0`).
 
+  It also names the character map the host's commands run in (`charmap/1`): `find/3` reads it
+  with `locale charmap` beside the paths, in the locale `CodingAgentFramework.Shell` sets
+  there. POSIX's `locale` prints `UTF-8` for a UTF-8 locale on Linux and macOS alike, and the
+  `C` locale's own map for one the host lacks (`ANSI_X3.4-1968` on glibc, `US-ASCII` on
+  macOS), so the host's lack shows in what it prints, not in a guess by its kind.
+
       iex> host = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, %{tmux: "/run/bin/tmux"})
       iex> CodingAgentFramework.Programs.fetch(programs, :tmux)
@@ -39,7 +46,7 @@ defmodule CodingAgentFramework.Programs do
   alias CodingAgentFramework.{Host, Shell}
 
   @enforce_keys [:host, :paths]
-  defstruct [:host, :paths, os: :unknown]
+  defstruct [:host, :paths, os: :unknown, charmap: :unknown]
 
   @type name ::
           :tmux
@@ -69,8 +76,14 @@ defmodule CodingAgentFramework.Programs do
           | :sysctl
           | :systemd_run
           | :nice
+          | :locale
   @type os :: :darwin | :linux | :unknown
-  @type t :: %__MODULE__{host: Host.t(), paths: %{name => String.t()}, os: os}
+  @type t :: %__MODULE__{
+          host: Host.t(),
+          paths: %{name => String.t()},
+          os: os,
+          charmap: String.t() | :unknown
+        }
 
   @names [
     :tmux,
@@ -99,7 +112,8 @@ defmodule CodingAgentFramework.Programs do
     :ssh_keygen,
     :sysctl,
     :systemd_run,
-    :nice
+    :nice,
+    :locale
   ]
   # The one fixed path in the library: `find/3` needs a shell to find the rest, sh included.
   @sh "/bin/sh"
@@ -122,6 +136,7 @@ defmodule CodingAgentFramework.Programs do
     esac
     printf '%s\t%s\n' "$n" "$p"
   done
+  if p=$(command -v locale); then printf 'charmap\t%s\n' "$("$p" charmap 2>/dev/null)"; fi
   """
 
   @doc "The names a host's programs are known by."
@@ -152,6 +167,14 @@ defmodule CodingAgentFramework.Programs do
   """
   @spec os(t) :: os
   def os(%__MODULE__{os: os}), do: os
+
+  @doc """
+  What `locale charmap` printed on the host, in the locale its commands run in: `"UTF-8"` when
+  the host has that locale; `:unknown` when the paths were given outright, or the host has no
+  `locale`.
+  """
+  @spec charmap(t) :: String.t() | :unknown
+  def charmap(%__MODULE__{charmap: charmap}), do: charmap
 
   @doc """
   This VM's operating system, as `os/1` names it. Every agent runs on the workstation, which is
@@ -205,15 +228,18 @@ defmodule CodingAgentFramework.Programs do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, "\t", parts: 2)
       os = Enum.find_value(lines, :unknown, fn l -> with ["os", os] <- l, do: os_named(os) end)
 
+      charmap =
+        Enum.find_value(lines, :unknown, &with(["charmap", c] <- &1, do: c, else: (_ -> nil)))
+
       found =
         for [name, path] <- lines,
-            name != "os",
+            name not in ["os", "charmap"],
             absolute?(path),
             into: %{},
             do: {String.to_existing_atom(String.replace(name, "-", "_")), path}
 
       case Enum.reject(names, &Map.has_key?(found, &1)) do
-        [] -> {:ok, %__MODULE__{host: host, paths: found, os: os}}
+        [] -> {:ok, %__MODULE__{host: host, paths: found, os: os, charmap: charmap}}
         missing -> {:refused, {:not_found, missing}}
       end
     else

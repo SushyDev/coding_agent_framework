@@ -175,6 +175,7 @@ defmodule CodingAgentFramework.TestHost do
     :echo,
     :sleep,
     :nice,
+    :locale,
     true
   ]
 

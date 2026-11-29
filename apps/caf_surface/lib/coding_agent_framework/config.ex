@@ -41,9 +41,10 @@ defmodule CodingAgentFramework.Config do
 
   - `hosts`: the other hosts, which take jobs and services, name to `%{host: host, dir: dir}`:
     `host` is reached by `Host.ssh/5` under the same name, with the home's
-    `ToolHome.ssh_options/1`, and `dir` is the framework's absolute directory there. An entry
-    may name `env`, the environment every program held there runs in, and `ssh_env`, a
-    forward's ssh's. Its programs are found when work is placed there
+    `ToolHome.ssh_options/1` and, when the host lacks `C.UTF-8`, the `locale:` it has (every
+    command there runs in it, F-332), and `dir` is the framework's absolute directory there.
+    An entry may name `env`, the environment every program held there runs in, and `ssh_env`,
+    a forward's ssh's. Its programs are found when work is placed there
     (`CodingAgentFramework.Hosts`). None by default; a host that is not one is refused
     `{:bad, :hosts, {:not_a_host, name}}`;
 

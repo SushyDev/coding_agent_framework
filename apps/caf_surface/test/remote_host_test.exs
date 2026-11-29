@@ -3,7 +3,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
   # goes there (Host.tla, F-280). No remote machine: the host's ssh is a stand-in that drops
   # ssh's own arguments and runs the command here with the host's own PATH, a directory of
   # links the test adds to and removes from; while the test's `down` file exists, it exits 255
-  # as ssh does for a host it cannot reach.
+  # as ssh does for a host it cannot reach. As a non-interactive ssh does, it starts the command
+  # with an empty `LANG` and no `LC_*`, in the `C` locale (F-332).
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
@@ -41,7 +42,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
     [ -e "#{dir}/down" ] && exit 255
     while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
     shift
-    PATH="#{ssh_path}" exec #{program!(:sh)} -c "$*"
+    unset LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE
+    LANG= PATH="#{ssh_path}" exec #{program!(:sh)} -c "$*"
     """)
 
     File.chmod!(Path.join(dir, "ssh"), 0o755)
@@ -76,7 +78,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     lease = %{class: :heavy, module: "app", units: units}
 
     %{dir: dir, bin: bin, repo: repo, jobs: parts.jobs, scheduler: parts.scheduler, lease: lease}
-    |> Map.put(:hosts, parts.hosts)
+    |> Map.merge(%{hosts: parts.hosts, mac: mac})
   end
 
   defp link(bin, name, target), do: File.ln_s!(target, Path.join(bin, name))
@@ -92,6 +94,19 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
   test "a job runs on a host whose programs are found when it is placed", c do
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "j1")
+  end
+
+  # F-332: `wc -m` counts characters in the locale it runs in: one for `ü` in UTF-8, two (its
+  # bytes) in `C`.
+  @probe ~S(printf '[%s] [%s] ' "$LC_ALL" "$LANG"; printf 'ü' | "$0" -m)
+
+  test "UTF-8 locale: a job on a host runs in its locale though ssh gives an empty LANG", c do
+    # The stand-in is a non-interactive ssh: a command sent with no locale runs in `C`.
+    bare = %{c.mac | locale: nil}
+    [sh | args] = [program!(:sh), "-c", @probe, program!(:wc)]
+    assert {:ok, %{status: 0, output: "[] [] 2\n"}} = Shell.run(bare, sh, args, timeout: 5_000)
+
+    assert {:ok, %{exit: 0, log: "[C.UTF-8] [C.UTF-8] 1\n"}} = run(c, "j1", "mac", [sh | args])
   end
 
   test "StartsOnCheckout: a job runs in a git checkout of the worktree, its edits on top", c do

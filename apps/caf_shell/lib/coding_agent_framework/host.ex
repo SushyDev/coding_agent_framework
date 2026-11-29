@@ -20,16 +20,27 @@ defmodule CodingAgentFramework.Host do
   `systemd-run --user --scope`, so a stop of the app's own systemd unit does not end them. The
   host's config says it; nothing detects it.
 
+  A host reached over ssh names its `locale` (F-332), a UTF-8 locale it has: `"C.UTF-8"`
+  unless given, which Linux (glibc 2.35 and later) and macOS both have. A command over a
+  non-interactive ssh starts with an empty `LANG`, so its locale would be `C`, and every
+  program it starts, a tmux server and its panes included, would mangle text past ASCII.
+  `CodingAgentFramework.Shell` sets `LC_ALL` and `LANG` to the host's locale on every command it
+  sends there. A host on this machine has none (`nil`): its programs run in this VM's locale.
+
       iex> CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       %CodingAgentFramework.Host{name: "laptop", reach: :local, kill: "/run/bin/kill", options: [],
-        scope: :none}
+        scope: :none, locale: nil}
 
       iex> CodingAgentFramework.Host.local("box", "/run/bin/kill", scope: :systemd_user).scope
       :systemd_user
 
       iex> CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "agent@box", "/run/bin/kill")
       %CodingAgentFramework.Host{name: "box", reach: {:ssh, "/run/bin/ssh", "agent@box"},
-        kill: "/run/bin/kill", options: [], scope: :none}
+        kill: "/run/bin/kill", options: [], scope: :none, locale: "C.UTF-8"}
+
+      iex> CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill",
+      ...>   locale: "en_US.UTF-8").locale
+      "en_US.UTF-8"
 
       iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "agent@box", "/run/bin/kill",
       ...>   options: ["-F", "/caf/ssh/config"])
@@ -38,7 +49,7 @@ defmodule CodingAgentFramework.Host do
   """
 
   @enforce_keys [:name, :reach, :kill]
-  defstruct [:name, :reach, :kill, options: [], scope: :none]
+  defstruct [:name, :reach, :kill, options: [], scope: :none, locale: nil]
 
   @type reach :: :local | {:ssh, ssh_path :: String.t(), destination :: String.t()}
   @type scope :: :none | :systemd_user
@@ -47,10 +58,12 @@ defmodule CodingAgentFramework.Host do
           reach: reach,
           kill: String.t(),
           options: [String.t()],
-          scope: scope
+          scope: scope,
+          locale: String.t() | nil
         }
 
   @scopes [:none, :systemd_user]
+  @locale "C.UTF-8"
 
   @doc "The scopes a host may name: `:none` and `:systemd_user`."
   @spec scopes() :: [scope]
@@ -66,8 +79,10 @@ defmodule CodingAgentFramework.Host do
 
   @doc """
   A host reached over ssh, with the absolute paths of this machine's ssh and kill. Options:
-  `options:`, words every ssh to it takes before its destination (none by default), and
-  `scope:`, the launcher of its held processes (`:none` by default).
+  `options:`, words every ssh to it takes before its destination (none by default);
+  `scope:`, the launcher of its held processes (`:none` by default); and `locale:`, the UTF-8
+  locale every command there runs in (`"C.UTF-8"` by default), a name of letters, digits and
+  `_.@-` only.
   """
   @spec ssh(String.t(), String.t(), String.t(), String.t(), keyword) :: t
   def ssh(name, ssh_path, destination, kill, opts \\ [])
@@ -80,7 +95,8 @@ defmodule CodingAgentFramework.Host do
       reach: {:ssh, ssh_path, destination},
       kill: kill,
       options: options,
-      scope: scope!(opts)
+      scope: scope!(opts),
+      locale: locale!(opts)
     }
   end
 
@@ -114,9 +130,31 @@ defmodule CodingAgentFramework.Host do
         "--unit=" <> unit
       ]
 
+  @doc """
+  The variables that set `host`'s locale (F-332): `LC_ALL` and `LANG`, or none on a host with
+  no `locale`. `CodingAgentFramework.Shell` sets them on every command it sends to the host, and
+  `CodingAgentFramework.Holder` on every program it holds there, whose environment it builds
+  from nothing.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> CodingAgentFramework.Host.locale_env(host)
+      [{"LC_ALL", "C.UTF-8"}, {"LANG", "C.UTF-8"}]
+      iex> CodingAgentFramework.Host.locale_env(CodingAgentFramework.Host.local("x", "/k"))
+      []
+  """
+  @spec locale_env(t) :: [{String.t(), String.t()}]
+  def locale_env(%__MODULE__{locale: nil}), do: []
+  def locale_env(%__MODULE__{locale: locale}), do: [{"LC_ALL", locale}, {"LANG", locale}]
+
   @doc "The words every ssh to `host` takes before its destination."
   @spec ssh_options(t) :: [String.t()]
   def ssh_options(%__MODULE__{options: options}), do: options
+
+  defp locale!(opts) do
+    locale = Keyword.get(opts, :locale, @locale)
+    true = is_binary(locale) and locale =~ ~r/\A[A-Za-z0-9_.@-]+\z/
+    locale
+  end
 
   defp scope!(opts) do
     scope = Keyword.get(opts, :scope, :none)

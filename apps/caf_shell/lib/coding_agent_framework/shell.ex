@@ -20,8 +20,13 @@ defmodule CodingAgentFramework.Shell do
   dies first, or when the VM dies. Without one, the caller's death or the VM's leaves the
   program running, as a plain port does.
 
-  `Shell` sets no environment. A caller that needs one runs the host's `env` program, so the
-  command is the same on this machine and over ssh (see `CodingAgentFramework.Holder.hold/4`).
+  `Shell` sets one environment only: the locale of a host reached over ssh (F-332). A command
+  over a non-interactive ssh starts with an empty `LANG`, in the `C` locale, so every command
+  sent there starts with `LC_ALL` and `LANG` set to the host's `locale`
+  (`CodingAgentFramework.Host`), and every program it starts, a tmux server, a held program, a
+  job, inherits them. On this machine nothing is set. A caller that needs more runs the host's
+  `env` program, so the command is the same on this machine and over ssh (see
+  `CodingAgentFramework.Holder.hold/4`).
 
       host = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       CodingAgentFramework.Shell.run(host, "/run/bin/echo", ["hi"], timeout: 5_000)
@@ -198,12 +203,13 @@ defmodule CodingAgentFramework.Shell do
   end
 
   @doc """
-  The executable and its arguments that `run/4` would use. Pure. Over ssh, every word is quoted
-  for the remote shell.
+  The executable and its arguments that `run/4` would use. Pure. Over ssh, the command is one
+  line for the remote shell (`remote_line/2`).
 
       iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
       iex> CodingAgentFramework.Shell.command(host, "/run/bin/echo", ["it's"])
-      {:ok, {"/run/bin/ssh", ["-o", "BatchMode=yes", "--", "box", "'/run/bin/echo' 'it'\\\\''s'"]}}
+      {:ok, {"/run/bin/ssh", ["-o", "BatchMode=yes", "--", "box",
+        "LC_ALL='C.UTF-8' LANG='C.UTF-8' '/run/bin/echo' 'it'\\\\''s'"]}}
   """
   @spec command(Host.t(), String.t(), [String.t()]) ::
           {:ok, {String.t(), [String.t()]}} | {:refused, term}
@@ -217,9 +223,29 @@ defmodule CodingAgentFramework.Shell do
 
       true ->
         {:ssh, ssh, destination} = reach
-        remote = Enum.map_join([path | args], " ", &shell_quote/1)
+        remote = remote_line(host, [path | args])
         {:ok, {ssh, Host.ssh_options(host) ++ ["-o", "BatchMode=yes", "--", destination, remote]}}
     end
+  end
+
+  @doc """
+  `words` as one line for `host`'s shell, every word quoted. On a host with a `locale` (one
+  reached over ssh) the line sets `LC_ALL` and `LANG` to it first. It is the one place a
+  command's environment on another host is built: `command/3` sends it, and
+  `CodingAgentFramework.Copies` hands it to rsync (`--rsync-path`) and git (`--receive-pack`),
+  whose own ssh runs it there.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> CodingAgentFramework.Shell.remote_line(host, ["/run/bin/sh", "-c", "echo ü"])
+      "LC_ALL='C.UTF-8' LANG='C.UTF-8' '/run/bin/sh' '-c' 'echo ü'"
+      iex> local = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
+      iex> CodingAgentFramework.Shell.remote_line(local, ["/run/bin/sh"])
+      "'/run/bin/sh'"
+  """
+  @spec remote_line(Host.t(), [String.t()]) :: String.t()
+  def remote_line(%Host{} = host, words) do
+    set = for {name, value} <- Host.locale_env(host), do: name <> "=" <> shell_quote(value)
+    Enum.join(set ++ Enum.map(words, &shell_quote/1), " ")
   end
 
   @doc """

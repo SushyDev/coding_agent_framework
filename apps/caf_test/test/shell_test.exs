@@ -72,20 +72,35 @@ defmodule CodingAgentFramework.ShellTest do
     assert {:refused, {:not_ssh, "test"}} = Shell.start(host(), sh, ["-c", "true"], ssh: ["-N"])
   end
 
-  test "on this machine a program runs as given; over ssh every word is quoted" do
+  test "on this machine a program runs as given; over ssh every word is quoted, in a UTF-8 locale" do
     assert {:ok, {"/run/x", ["a;b"]}} = Shell.command(host(), "/run/x", ["a;b"])
     box = Host.ssh("box", "/run/bin/ssh", "agent@box", program!(:kill))
 
     assert {:ok, {"/run/bin/ssh", ["-o", "BatchMode=yes", "--", "agent@box", remote]}} =
              Shell.command(box, "/run/x", ["a;b", "$HOME", "K=v w"])
 
-    assert remote == "'/run/x' 'a;b' '$HOME' 'K=v w'"
+    # F-332: a command over ssh starts in the host's locale, C.UTF-8 unless the host names one.
+    assert remote == "LC_ALL='C.UTF-8' LANG='C.UTF-8' '/run/x' 'a;b' '$HOME' 'K=v w'"
+
+    mac = Host.ssh("mac", "/run/bin/ssh", "mac", program!(:kill), locale: "en_US.UTF-8")
+    assert {:ok, {_, [_, _, _, _, line]}} = Shell.command(mac, "/run/x", [])
+    assert line == "LC_ALL='en_US.UTF-8' LANG='en_US.UTF-8' '/run/x'"
+    assert_raise MatchError, fn -> Host.ssh("mac", "/run/bin/ssh", "mac", "/k", locale: "a b") end
 
     # F-155: the home's ssh config and known hosts go before the destination.
     home = ["-F", "/caf/ssh/config", "-o", "UserKnownHostsFile=/caf/ssh/known_hosts"]
     box = Host.ssh("box", "/run/bin/ssh", "agent@box", program!(:kill), options: home)
     assert {:ok, {"/run/bin/ssh", args}} = Shell.command(box, "/run/x", [])
-    assert args == home ++ ["-o", "BatchMode=yes", "--", "agent@box", "'/run/x'"]
+
+    assert args ==
+             home ++
+               [
+                 "-o",
+                 "BatchMode=yes",
+                 "--",
+                 "agent@box",
+                 "LC_ALL='C.UTF-8' LANG='C.UTF-8' '/run/x'"
+               ]
   end
 
   test "programs are found as absolute paths by the host's shell" do
