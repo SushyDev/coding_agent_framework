@@ -83,7 +83,7 @@ defmodule CodingAgentFramework.RunsTest do
   # F-348: a pattern matched anywhere took a heredoc's body or a `grep`'s argument for the
   # command it names.
   describe "a heavy entry's pattern is anchored at the command's start" do
-    test "an unanchored string or Regex is refused, and so is a multiline one" do
+    test "an unanchored string or Regex is refused with its index" do
       refused = &{:refused, {:bad, :heavy, {:unanchored, &1}}}
       new = &Runs.new("/srv/caf", programs(), &1)
 
@@ -93,11 +93,54 @@ defmodule CodingAgentFramework.RunsTest do
       assert new.([%{match: "^make", class: :heavy}, %{match: ~r/mix/, class: :heavy}]) ==
                refused.(1)
 
-      assert new.([%{match: ~r/^mix test/m, class: :heavy}]) == refused.(0)
-      assert new.([%{match: "^(?m)mix test", class: :heavy}]) == refused.(0)
-      assert new.([%{match: ~r/\A(?im:mix) test/, class: :heavy}]) == refused.(0)
       assert Runs.heavy([%{match: "\\Amix test", class: :heavy}]) |> elem(0) == :ok
-      assert Runs.heavy([%{match: ~r/^(?i-m)mix test/, class: :heavy}]) |> elem(0) == :ok
+    end
+
+    # F-349: `anchored` holds the start whatever `m` says, so a multiline pattern passes and
+    # still never matches a later line.
+    test "a multiline pattern is compiled anchored and matches only the first line" do
+      for match <- [~r/^mix test/m, "^(?m)mix test", ~r/\A(?im:mix) test/, ~r/^(?i-m)mix test/] do
+        runs = runs("/srv/caf", [%{match: match, class: :heavy}])
+        assert Runs.class(runs, "mix test") == {:ok, :heavy}
+        assert Runs.class(runs, "echo done\nmix test") == :none
+      end
+
+      {:ok, [{r, :heavy, nil, []}]} = Runs.heavy([%{match: ~r/^mix/im, class: :heavy}])
+      assert Enum.sort(Regex.opts(r)) == [:anchored, :caseless, :multiline]
+      assert Regex.match?(r, "MIX test")
+    end
+
+    # F-349: `^` binds to one branch of an alternation; `anchored` binds every branch.
+    test "every branch of an alternation is anchored at the command's start" do
+      alt = runs("/srv/caf", [%{match: "^make|mix test", class: :heavy}])
+      assert Runs.class(alt, "grep 'mix test' f") == :none
+      assert Runs.class(alt, "mix test") == {:ok, :heavy}
+      assert Runs.class(alt, "make all") == {:ok, :heavy}
+      assert Runs.class(alt, "cd /w && mix test") == :none
+
+      group = runs("/srv/caf", [%{match: ~r/^(a|b)|mix test/, class: :heavy}])
+      assert Runs.class(group, "grep 'mix test' f") == :none
+      assert Runs.class(group, "mix test --seed 0") == {:ok, :heavy}
+      assert Runs.class(group, "b x") == {:ok, :heavy}
+      assert Runs.class(group, "echo b; mix test") == :none
+    end
+
+    test "each refusal names its entry's index" do
+      ok = %{match: "^x", class: :heavy}
+      at = &Runs.heavy([ok, &1])
+
+      assert at.(:entry) == {:refused, {:bad, :heavy, {:entry, 1}}}
+      assert at.(%{match: "^x"}) == {:refused, {:bad, :heavy, {:entry, 1}}}
+      assert at.(%{match: "^x", class: :slow}) == {:refused, {:bad, :heavy, {:entry, 1}}}
+      assert at.(%{match: "^(", class: :heavy}) == {:refused, {:bad, :heavy, {:regex, 1}}}
+      assert at.(%{match: "(", class: :heavy}) == {:refused, {:bad, :heavy, {:regex, 1}}}
+      assert at.(%{match: 1, class: :heavy}) == {:refused, {:bad, :heavy, {:regex, 1}}}
+      assert at.(%{match: "y", class: :heavy}) == {:refused, {:bad, :heavy, {:unanchored, 1}}}
+      assert at.(Map.put(ok, :host, "")) == {:refused, {:bad, :heavy, {:host, 1}}}
+      assert at.(Map.put(ok, :host, ["a", "a"])) == {:refused, {:bad, :heavy, {:host, 1}}}
+      bad = [%{unix: "rel.sock", env: []}]
+      assert at.(Map.put(ok, :forwards, bad)) == {:refused, {:bad, :heavy, {:forwards, 1}}}
+      assert Runs.heavy(:none) == {:refused, {:bad, :heavy}}
     end
 
     test "`^` is the command's own start: a heredoc or a grep holding the words is not heavy" do

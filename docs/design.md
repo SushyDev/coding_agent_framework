@@ -365,7 +365,9 @@ framework's hooks deciding:
   `run` tool goes once that is built. Built in F-171 on the workstation (`Runs`): the app's
   list of heavy commands (a pattern and a class each) rewrites a matching call, after the app's
   own callback lets it run, the pattern anchored at the command's start (it begins with `^` or
-  `\A` and is not multiline, else `{:bad, :heavy, {:unanchored, i}}`, F-348) so a heredoc's
+  `\A`, F-348, and is compiled with PCRE's `anchored` option, so every branch matches only
+  there, F-349; an entry out of shape is `{:bad, :heavy, {reason, i}}`, `reason` one of
+  `:entry`, `:regex`, `:unanchored`, `:host`, `:forwards` and `i` its index) so a heredoc's
   body or a `grep`'s argument that holds its words never matches, into
   `'<home>/bin/caf-run' <class> <tool_use_id> <agent> -- '<command>'`; the wrapper asks for the lease over the intake's port under the tool call's id,
   prints one `queued` line while it waits, then `exec`s the command, so its output and exit

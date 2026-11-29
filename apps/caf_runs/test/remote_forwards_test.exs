@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
       %{match: "^mix test", class: :heavy, host: "box", forwards: [%{unix: "rel.sock", env: []}]}
     ]
 
-    assert {:refused, {:bad, :forwards}} = Runs.new("/srv/caf", programs(), bad)
+    assert {:refused, {:bad, :heavy, {:forwards, 0}}} = Runs.new("/srv/caf", programs(), bad)
 
     for forwards <- [
           :none,
@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
           [%{unix: "/x", env: [{"A", :port}]}]
         ] do
       entry = %{match: "^mix test", class: :heavy, host: "box", forwards: forwards}
-      assert {:refused, {:bad, :forwards}} = Runs.heavy([entry])
+      assert {:refused, {:bad, :heavy, {:forwards, 0}}} = Runs.heavy([entry])
     end
   end
 end

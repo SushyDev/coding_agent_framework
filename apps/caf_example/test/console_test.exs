@@ -194,7 +194,9 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {forward.(%{"env" => %{}}), {at <> ".forwards.0", :no_socket}},
       {forward.(%{"unix" => socket, "tcp" => %{}}), {at <> ".forwards.0", :two_sockets}},
       {forward.(%{"tcp" => %{"host" => "h"}}), {at <> ".forwards.0.tcp", :missing}},
-      {forward.(%{"unix" => "db.sock"}), {:bad, :heavy}},
+      {forward.(%{"unix" => "db.sock"}), {:bad, :heavy, {:forwards, 0}}},
+      {with.(%{"match" => "^("}), {:bad, :heavy, {:regex, 0}}},
+      {with.(%{"host" => ["mac", "mac"]}), {:bad, :heavy, {:host, 0}}},
       {with.(%{"match" => "mix test"}), {:bad, :heavy, {:unanchored, 0}}}
     ]
 

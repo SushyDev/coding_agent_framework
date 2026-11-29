@@ -164,8 +164,11 @@ defmodule CodingAgentFramework.Config do
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
     `builder` or `landing`, its units the `job_lease` of the class) before it runs. Its
-    pattern is anchored at the command's start, beginning with `^` or `\\A` and not multiline
-    (F-348), else `{:bad, :heavy, {:unanchored, i}}`, `i` the entry's index from 0. An entry
+    pattern begins with `^` or `\\A` and is compiled anchored, so every branch matches only at
+    the command's start (F-348, F-349). An entry `Runs.heavy/1` refuses is `{:bad, :heavy,
+    {reason, i}}`, `i` its index from 0 and `reason` `:entry`, `:regex`, `:unanchored`,
+    `:host` or `:forwards`, as that function says; a list that is not a list is `{:bad,
+    :heavy}`. An entry
     with `host: name`, a host of `hosts`, runs its match there as a job in the agent's copy,
     under that host's slot (`{"slot", name}` in `resources`), its output streamed back and its
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,
@@ -173,7 +176,7 @@ defmodule CodingAgentFramework.Config do
     `workstation` name: the run goes to the first that `Hosts` does not hold away or lacking,
     and to the next once when its placement finds the host away (F-304). Such an entry may
     name `forwards:`, its job's forwards, as `Jobs.run/6` takes them (F-334); a shape it cannot
-    read is `{:bad, :heavy}` too. None by default;
+    read is `{:bad, :heavy, {:forwards, i}}`. None by default;
   - `extensions`: the app's bundles as data, each `{module, opts}` (F-188): the tree calls the
     module's `bundle(opts, part)` (`CodingAgentFramework.Extension`'s callback) and serves the
     bundle, `%{name, scope, tools}`, on the agents' MCP endpoint beside the framework's tools.
@@ -528,12 +531,9 @@ defmodule CodingAgentFramework.Config do
       not user?(fields, agents?) ->
         {:refused, {:bad, :user}}
 
-      # F-348: an unanchored pattern's refusal names its entry.
+      # F-348, F-349: each heavy refusal names its entry, so it passes through as it is.
       not match?({:ok, _}, heavy = Runs.heavy(Map.get(fields, :heavy, []))) ->
-        case heavy do
-          {:refused, {:bad, :heavy, {:unanchored, _}}} -> heavy
-          _ -> {:refused, {:bad, :heavy}}
-        end
+        heavy
 
       Map.get(fields, :undeclared_cues, :route) not in [:route, :raise] ->
         {:refused, {:bad, :undeclared_cues}}
