@@ -93,6 +93,110 @@ defmodule CodingAgentFramework.Shell do
   @spec bound(pos_integer) :: pos_integer
   def bound(timeout) when is_integer(timeout) and timeout > 0, do: timeout + @grace + @close
 
+  @typedoc "A program `start/4` started and the caller has not finished."
+  @type started :: %{port: port, pgid: pos_integer | nil, host: Host.t(), reaper: term}
+
+  @doc """
+  Starts `path` with `args` on `host` and answers at once, for a program that lives beside its
+  caller (a job's forward connection, F-330), not one `run/4` waits on. The caller owns the
+  port: its output comes to the caller as `{port, {:data, bytes}}` (stderr merged), and its end
+  as `{port, {:exit_status, status}}`. The caller ends it with `finish/3`, never by its pid.
+  Options: `:ssh`, words an ssh to the host takes before its destination, after the host's own
+  (`-R` forwards, for example; refused `{:not_ssh, name}` on a local host); `:reaper`, as for
+  `run/4`, which ends the group if the caller or the VM dies first.
+
+      {:ok, started} = Shell.start(host, "/run/bin/sh", ["-c", "echo up; sleep 9"], ssh: ["-R", spec])
+  """
+  @spec start(Host.t(), String.t(), [String.t()], keyword) :: {:ok, started} | {:refused, term}
+  def start(%Host{} = host, path, args, opts) do
+    extra = Keyword.get(opts, :ssh, [])
+
+    with :ok <- extra_ok(host, extra),
+         {:ok, {exe, argv}} <- command(host, path, args) do
+      port =
+        Port.open({:spawn_executable, exe}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          :hide,
+          args: with_ssh(argv, extra)
+        ])
+
+      pgid =
+        case Port.info(port, :os_pid) do
+          {:os_pid, os_pid} -> os_pid
+          nil -> nil
+        end
+
+      reaper = opts[:reaper]
+      if reaper && pgid, do: Reaper.hold(reaper, pgid)
+      {:ok, %{port: port, pgid: pgid, host: host, reaper: reaper}}
+    end
+  rescue
+    e in ErlangError -> {:refused, {:cannot_start, path, e.original}}
+  end
+
+  @doc """
+  Ends what `start/4` started. It waits up to `wait` ms for the program's own exit, and
+  answers `{:ok, %{status: status, output: output}}` with what it printed since the caller last
+  read. Past the wait, `how` says what follows: `:kill` ends its group as a timeout of `run/4`
+  does (`{:ok, :killed}`); `:detach` lets it run on, out of the reaper's hold and with its port
+  closed, so nothing more of it reaches the caller (`{:ok, :detached}`). A program detached keeps
+  the end it has of its own (a forward connection's remote side waits for its job).
+  """
+  @spec finish(started, non_neg_integer, :kill | :detach) ::
+          {:ok, map | :killed | :detached}
+  def finish(%{port: port, pgid: pgid, host: host, reaper: reaper}, wait, how) do
+    outcome =
+      case collect_exit(port, System.monotonic_time(:millisecond) + wait, []) do
+        {:ok, _} = exited ->
+          exited
+
+        :waiting when how == :kill and pgid != nil ->
+          end_group(host.kill, port, pgid)
+          {:ok, :killed}
+
+        :waiting ->
+          detach(port)
+          {:ok, if(how == :kill, do: :killed, else: :detached)}
+      end
+
+    if reaper && pgid, do: Reaper.drop(reaper, pgid)
+    outcome
+  end
+
+  defp collect_exit(port, deadline, acc) do
+    receive do
+      {^port, {:data, data}} ->
+        collect_exit(port, deadline, [acc | data])
+
+      {^port, {:exit_status, status}} ->
+        {:ok, %{status: status, output: IO.iodata_to_binary(acc)}}
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> :waiting
+    end
+  end
+
+  # Closing the port closes the program's pipes only; the program runs on.
+  defp detach(port) do
+    Port.close(port)
+    drain(port)
+  catch
+    :error, :badarg -> drain(port)
+  end
+
+  defp extra_ok(_host, []), do: :ok
+  defp extra_ok(%Host{reach: {:ssh, _, _}}, extra) when is_list(extra), do: :ok
+  defp extra_ok(%Host{name: name}, _extra), do: {:refused, {:not_ssh, name}}
+
+  # The extra words go before the `--` that ends ssh's own options.
+  defp with_ssh(argv, []), do: argv
+
+  defp with_ssh(argv, extra) do
+    {options, ["--" | rest]} = Enum.split_while(argv, &(&1 != "--"))
+    options ++ extra ++ ["--" | rest]
+  end
+
   @doc """
   The executable and its arguments that `run/4` would use. Pure. Over ssh, every word is quoted
   for the remote shell.

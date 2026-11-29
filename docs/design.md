@@ -1552,7 +1552,13 @@ any reply does (new-4).
 
 Agents run only on the workstation; other hosts run jobs and services, the way an editor that
 edits files over ssh keeps the editor local and runs commands remotely. Every key still carries
-its host, as it has since the first part built, so the workstation is one host among them:
+its host, as it has since the first part built, so the workstation is one host among them.
+
+A second host needs nothing but the framework's ssh connection to it: nothing is installed or
+set up on it by hand, on any OS. What a job there reaches on the workstation (a database that
+listens only on a Unix socket here, a TCP port) comes to it through that connection, as the
+job's forwards (F-330), never through a service run on the host for it.
+
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
   one `Registry` and one `Transcripts` over every account, and its `Inlet`; every agent's row,
@@ -1685,6 +1691,24 @@ its host, as it has since the first part built, so the workstation is one host a
   start and the forward's open count) is still the row's, never on "the service runs"; a reopen
   that fails or that a restart cut off leaves the forward `failed` for a person, and nothing
   opens it again until the service's next start;
+- a job's forwards (F-330, `Jobs.run/6`'s `forwards:`) carry what it reaches on the
+  workstation the other way: each is a Unix socket or a TCP listener of the workstation and
+  the variables the job reads it from (`%{unix: path, env: [{"PGHOST", :dir}, {"PGPORT",
+  "5432"}]}`, or `%{tcp: {host, port}, env: …}` with `:host` and `:port`). Once the copy is
+  synced, the run connects to each local socket (one that does not listen refuses the job),
+  then opens the job's own ssh with an `-R` per forward and `ExitOnForwardFailure`: a Unix
+  socket at `<dir>/jobs/<job>.f<n>/<its name>` on the host, a path short enough for macOS's
+  104 bytes or refused, and a TCP forward on `127.0.0.1` at the port the host's sshd allocates.
+  The start is sent only once that ssh says every forward is up, and only while it still runs;
+  one that fails, or ends first, refuses the job `{:refused, {:forward, reason}}` with nothing
+  run, and no run goes without it. The ssh's remote command waits on the host for the job's
+  wrapper to be gone (or for a start that never came, past the start's deadline), removes the
+  remote sockets (sshd does not) and exits, so the forward ends with the job whether the
+  framework, the call or `Shell`'s connection still live: nothing of it outlives the job. A
+  call that read the job's end ends it at once; a forward that drops while the job runs is not
+  reopened. On a host reached on this machine nothing is opened: the variables name the
+  local sockets. `Copy.tla` models it (`StartsWithForwards`, `FailedForwardRefuses`,
+  `ForwardEndsWithJob`);
 - a reader of a whole host (held sockets, the `TmuxSampler`) has the `Tracker` scope
   `{host, :host}`, beside the `{host, account}` of a reader of one account;
 - the `TmuxSampler` reads a host's panes and then its sockets, not in one instant, so a viewer
