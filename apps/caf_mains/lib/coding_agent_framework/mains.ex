@@ -1513,7 +1513,7 @@ defmodule CodingAgentFramework.Mains do
     with :ok <- brief(s, row, start),
          {:ok, launched} <- launch_first(s, row, start) do
       # The project's checkout is the one the app configured: the operator's rule trusts it,
-      # so its trust dialog is the framework's to press (F-286).
+      # so its trust and imports dialogs are the framework's to press (F-286, F-313).
       launch = [role: :parent, kind: :main, cwd: start.p.repo, project: row.project]
       launch = launch ++ [trusted: :checkout]
       launch = launch ++ launch_model(s.launch, start)

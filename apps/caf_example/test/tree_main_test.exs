@@ -95,11 +95,12 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
   # F-246's second item: a main whose start meets a startup dialog, answered from the inbox
   # after the start's own call answered unknown, as the real suite answers it. The row must
   # leave `dialog` once the stand-in writes its session file: `agents` reads it idle. The trust
-  # dialog before it is the operator's rule's, in the app's checkout (F-286): no prompt asks it.
+  # and imports dialogs before it are the operator's rule's, in the app's checkout (F-286,
+  # F-313): no prompt asks them. The one a person answers is a start's menu (F-203).
   test "a main session answered past its startup dialogs reaches idle in agents", ctx do
     claude =
       ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(),
-        dialogs: [:trust, :imports],
+        dialogs: [:trust, :imports, :menu],
         transcript: true
       )
 
@@ -121,10 +122,11 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
     see.(fn -> Console.checkout(caf) end, "app: ready, on main", 30_000)
     mains = Run.parts(caf).mains
 
-    assert {:unknown, {:dialog, :imports}} =
+    assert {:unknown, {:dialog, :start_menu}} =
              Mains.start_main(mains, "app", "app-epic", "Plan the epic.")
 
     assert File.exists?(Path.join(ctx.dir, "trusted"))
+    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
     instance = ctx.config.instance
 
     assert {:ok, [%{id: id, options: options}]} =
@@ -135,10 +137,10 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
                end
              end)
 
-    assert id =~ "imports"
-    allow = Enum.find(options, &(&1 =~ ~r/\AYes/))
-    assert {:ok, _} = CodingAgentFramework.answer(instance, id, allow, ctx.config.operator)
-    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
+    assert id =~ "start_menu"
+    assert "Yes" in options
+    assert {:ok, _} = CodingAgentFramework.answer(instance, id, "Yes", ctx.config.operator)
+    assert ScreenStandIn.menu_answers(ctx.dir) == ["Yes"]
     see.(fn -> Console.agents(caf) end, "app-epic: main of app, on one, idle", 30_000)
     # The brief goes once its turn shows in the transcript; the end waits for its delivery.
     assert {:ok, [_]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)

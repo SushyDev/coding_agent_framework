@@ -138,6 +138,70 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     assert row(ctx, "t6") == nil and row(ctx, "t7") == nil
   end
 
+  # The rule covers the imports dialog in the same folders (F-313, `Dialog.tla`'s Rule): a start
+  # in a worktree the framework made, marked trusted so no trust dialog shows, meets the imports
+  # dialog, and the framework allows the imports with no person: one act, its state the kind.
+  test "a start in a worktree the framework made passes the imports dialog by the rule", ctx do
+    acts = acts(ctx)
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:imports])
+    sessions = sessions(ctx, acts: acts)
+    path = Path.join([ctx.root, "app", "t8"])
+    launch = Keyword.put(tree_launch(ctx, "unit/t8"), :claude, claude)
+
+    assert {:ok, _} = Sessions.start(sessions, "t8", ctx.account, launch)
+    assert %{status: "running", trust: "worktree", worktree: "added; trusted"} = row(ctx, "t8")
+    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
+    assert ScreenStandIn.dialog_keys(ctx.dir) == ["down", "enter"]
+    assert [act] = assert_rule_acts(acts, "t8", "worktree", path, 1)
+    assert act.state =~ "imports"
+    answers = Dialog.answers(row(ctx, "t8"))
+    assert %{imports: %{label: "Yes, allow external imports", mark: "sent"}} = answers
+    refute Map.has_key?(answers, :trust)
+  end
+
+  # Anywhere else the imports dialog waits on a person, as before (`Break_Dialog_ImportsAny`).
+  test "an imports dialog in a folder the rule does not name waits on a person", ctx do
+    acts = acts(ctx)
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:imports])
+    sessions = sessions(ctx, acts: acts)
+    launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+
+    assert {:unknown, {:dialog, :imports}} = Sessions.start(sessions, "t9", ctx.account, launch)
+    assert %{status: "dialog", trust: nil} = row = Agents.get(ctx.agents, "t9")
+    assert %{kind: :imports, answers: answers} = Agents.dialog(row)
+    assert answers == %{}
+    assert ScreenStandIn.dialog_keys(ctx.dir) == []
+    assert {:ok, []} = Acts.rows(acts, act: "answer_startup")
+  end
+
+  # Both dialogs in one start, in a main session's configured checkout: the rule presses the
+  # trust dialog, then the imports dialog, each once, each its own act.
+  test "a trust dialog then an imports dialog in one start are each answered once", ctx do
+    acts = acts(ctx)
+
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :imports])
+
+    sessions = sessions(ctx, acts: acts)
+
+    launch =
+      SessionsSetup.launch(ctx, :at_start)
+      |> Keyword.merge(claude: claude, cwd: ctx.repo, trusted: :checkout)
+
+    assert {:ok, _} = Sessions.start(sessions, "t10", ctx.account, launch)
+    assert %{status: "running", trust: "checkout", cwd: cwd} = row(ctx, "t10")
+    assert ScreenStandIn.dialog_keys(ctx.dir) == ["down", "enter", "down", "enter"]
+    assert File.exists?(Path.join(ctx.dir, "trusted"))
+    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
+    assert [one, two] = assert_rule_acts(acts, "t10", "checkout", cwd, 2)
+    assert Enum.sort([kind(one), kind(two)]) == ["imports", "trust"]
+
+    assert %{trust: %{mark: "sent"}, imports: %{mark: "sent"}} =
+             Dialog.answers(row(ctx, "t10"))
+  end
+
+  defp kind(act), do: JSON.decode!(act.state)["dialog"]
+
   # A move resumes its session on the other account with the row's worktree, as
   # `Mover` does (`Sessions.resume/6`): the mark is written there before that start.
   test "a resume on another account marks the tree on that account first", ctx do
@@ -187,17 +251,28 @@ defmodule CodingAgentFramework.SessionsTrustTest do
 
   # The rule's press is one act, by the framework, the rule and the folder in its detail,
   # settled verified once the press's answer comes back, which may be after the start's.
-  defp assert_rule_act(acts, name, rule, folder) do
-    assert {:ok, [act]} =
+  defp assert_rule_act(acts, name, rule, folder),
+    do: assert_rule_acts(acts, name, rule, folder, 1)
+
+  # `count` such acts, each settled, by the framework, its detail naming the rule and folder.
+  defp assert_rule_acts(acts, name, rule, folder, count) do
+    assert {:ok, rows} =
              await(fn ->
-               case Acts.rows(acts, act: "answer_startup", target: name) do
-                 {:ok, [%{status: "settled"}]} = settled -> settled
+               with {:ok, rows} <- Acts.rows(acts, act: "answer_startup", target: name),
+                    true <- length(rows) == count,
+                    true <- Enum.all?(rows, &(&1.status == "settled")) do
+                 {:ok, rows}
+               else
                  _ -> nil
                end
              end)
 
-    assert %{actor: "framework", outcome: "verified", detail: detail} = act
-    assert detail =~ "operator_rule" and detail =~ rule and detail =~ folder
+    for act <- rows do
+      assert %{actor: "framework", outcome: "verified", detail: detail} = act
+      assert detail =~ "operator_rule" and detail =~ rule and detail =~ folder
+    end
+
+    rows
   end
 
   defp tree_launch(ctx, branch) do

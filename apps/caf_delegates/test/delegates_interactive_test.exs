@@ -635,15 +635,16 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # `Prompts`', F-179.)
   test "an interactive delegate on a dialog is `dialog`, never idle with no report", ctx do
     Process.exit(ctx.delegates, :kill)
-    # A Sessions whose app answers no dialog, so a person must: the imports dialog after the
-    # trust dialog, which the operator's rule presses in the worktree (F-286).
+    # A Sessions whose app answers no dialog, so a person must: a start's menu (F-203) after
+    # the trust dialog, which the operator's rule presses in the worktree (F-286; the imports
+    # dialog too, F-313).
     asking =
       Supervisor.child_spec({Sessions, ctx.opts ++ [inlet: ctx.dopts[:inlet]]}, id: :asking)
 
     sessions = start_supervised!(asking)
 
     claude =
-      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :imports])
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :menu])
 
     launch = Keyword.put(ctx.dopts[:launch], :claude, claude)
     opts = Keyword.merge(ctx.dopts, sessions: sessions, idle_bound: 60_000, launch: launch)
@@ -657,7 +658,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # The start answers unknown while the dialog waits, and the delegate row stays starting: its
     # turn has not begun, so nothing reads it idle.
-    assert started == {:unknown, {:dialog, :imports}}
+    assert started == {:unknown, {:dialog, :start_menu}}
 
     {:ok, %{name: name} = row} =
       await(fn ->

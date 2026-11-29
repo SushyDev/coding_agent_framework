@@ -1321,12 +1321,14 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-310: a main whose delegate waits on a startup dialog sees it, to tell the person what to
   # answer: `agents` gives the inbox's prompt for it, and `look` answers the dialog while there
   # is no session. Who answers is unchanged: an agent's answer of it is refused, and the
-  # operator's, by the id the main read, settles it. The trust dialog before it is the
-  # operator's rule's, in the delegate's worktree (F-286).
+  # operator's, by the id the main read, settles it. The trust and imports dialogs before it are
+  # the operator's rule's, in the delegate's worktree (F-286, F-313); it waits on a start's menu.
   test "a main sees the startup dialog its delegate waits on; only the operator answers it",
        ctx do
     claude =
-      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :imports])
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(),
+        dialogs: [:trust, :imports, :menu]
+      )
 
     {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude, claude))
     parts = start(config)
@@ -1346,14 +1348,14 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     name = p.agent
     assert String.starts_with?(p.id, "dialog:#{name}:")
-    assert String.ends_with?(p.id, ":imports")
+    assert String.ends_with?(p.id, ":start_menu")
 
     {:ok, tree} = MCP.call(parts.mcp, "app-main", "agents", %{})
     assert %{state: "dialog", dialog: dialog} = Enum.find(tree.agents, &(&1.name == name))
 
     assert dialog == %{
              id: p.id,
-             kind: "imports",
+             kind: "start_menu",
              status: "open",
              text: p.text,
              options: p.options
@@ -1373,15 +1375,17 @@ defmodule CodingAgentFramework.SurfaceTest do
     answer = %{"agent" => name, "dialog" => dialog.id, "label" => "allow"}
     id = dialog.id
     assert {:refused, {:not_held, ^id}} = MCP.call(parts.mcp, "app-main", "answer", answer)
-    startup = %{"agent" => name, "kind" => "imports", "label" => allow}
+    startup = %{"agent" => name, "kind" => "start_menu", "label" => allow}
 
     assert {:refused, :operator_only} =
              MCP.call(parts.mcp, "app-main", "answer_startup", startup)
 
     assert {:ok, _} = CodingAgentFramework.answer(ctx.i, dialog.id, allow, config.operator)
 
+    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
+
     {:ok, _} =
-      await(fn -> with {:ok, "yes"} = ok <- File.read(Path.join(ctx.dir, "imports")), do: ok end)
+      await(fn -> if ScreenStandIn.menu_answers(ctx.dir) == [allow], do: {:ok, allow} end)
 
     assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, dialog.id, allow, "sam")
   end

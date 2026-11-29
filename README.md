@@ -648,6 +648,10 @@ Built, each from a checked model in `model/tla/`:
 - a swept worktree's copies on the hosts go after it (F-323, `Start.tla`'s `CopyRemoved`): each
   an act of its own once the tree is gone; a host that refuses or does not answer keeps its
   copy, and the next sweep tries it again.
+- the framework answers the imports dialog in the folders it trusts (F-313, `Dialog.tla`'s
+  Rule): in a worktree it made or a main session's configured checkout, "Yes, allow external
+  imports" is pressed as the trust dialog is, one act by `framework` each; anywhere else the
+  imports dialog waits on a person.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,
