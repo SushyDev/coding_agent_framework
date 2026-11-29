@@ -97,6 +97,35 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
+  @moduledoc false
+  # Plays `Mailbox` for a settle's idle pass (F-360; F-355's new-1): while armed, the next
+  # `open_to` read is held and announced to the test, which releases it. Of a running row only
+  # the idle pass reads it. Every other call goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  # Answers the held read with no row open, and holds the next `open_to` read when `again`.
+  def release(standin, again), do: GenServer.call(standin, {:release, again})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, hold: true, held: nil}}
+
+  @impl true
+  def handle_call({:release, again}, _from, s) do
+    if s.held, do: GenServer.reply(s.held, {:ok, []})
+    {:reply, :ok, %{s | hold: again, held: nil}}
+  end
+
+  def handle_call({:open_to, to, _status}, from, %{hold: true} = s) do
+    send(s.test, {:holding_open, to, self()})
+    {:noreply, %{s | hold: false, held: from}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest do
   @moduledoc """
   `Delegates` with its brief and report in `Mailbox`, over a real `Sessions`, `Stream`,
@@ -1396,8 +1425,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   # stand-in holds one row at a time. The stop's state read and its act are each answered
   # between two rows, while the settle is still held; and a row that can no longer move is not
   # walked, though the delegate list and the cap show it as before. Each hold is announced; its
-  # bound covers what comes before it: a starting settle's `Stream.read`, and a served call's
-  # own reads of `Stream` (5 s each), which a loaded host makes slow.
+  # bound covers what comes before it: a served call's own reads of `Stream`, which a loaded
+  # host makes slow.
   @hold 30_000
   test "a stop is answered between two rows of a settle, and an ended row is not walked", ctx do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
@@ -1463,9 +1492,9 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     standin = start_supervised!({__MODULE__.SlowStream, {ctx.stream, self()}})
     delegates = restart(ctx, stream: standin)
-    # Its starting settle reads Stream once, and waits out that read's 5 s first.
-    assert_receive {:stream_read, ^standin}, @hold
+    # Its starting settle reads no log either (F-360).
     :sys.get_state(delegates, @hold)
+    refute_received {:stream_read, ^standin}
 
     assert {:ok, %{report: "taken", gone: false} = state} =
              Delegates.fix_state(delegates, "main", name)
@@ -1530,6 +1559,62 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert Enum.sort([held, next]) == names
     assert [_] = Regex.scan(~r/\(#{held}\) took \d+ ms of its 1000 ms budget/, log)
     refute log =~ "(#{next})"
+  end
+
+  # F-360 (F-355's new-1): after the walk, the idle pass read each running row's state and the
+  # rows open to it in `Mailbox` (5 s each), with no call served until it was done. Its rows are
+  # now steps of the settle as the walk's are. Here three quiet delegates idle with no report,
+  # and a `Mailbox` stand-in holds the idle pass's read of the rows open to one of them, then the
+  # next. A state read sent at the first hold is answered before the pass reaches the second.
+  test "a fix's state read is answered between two rows of the idle pass", ctx do
+    projects = ctx.dopts[:projects]
+    projects = %{projects | "app" => %{projects["app"] | cap: 3}}
+    restart(ctx, idle_bound: 60_000, projects: projects)
+
+    names =
+      for i <- 1..3 do
+        assert {:ok, %{id: id, name: name, brief_uuid: u}} =
+                 Delegates.start_delegate(
+                   current(ctx),
+                   "main",
+                   "app",
+                   "unit/q#{i}",
+                   "opus",
+                   "quiet"
+                 )
+
+        stream_row(ctx, id, &(&1.idle and &1.messages[u].state == :delivered))
+        name
+      end
+
+    standin = start_supervised!({__MODULE__.HeldMailbox, {mailbox(ctx), self()}})
+    # A budget past every hold, so only the test's word ends a held row.
+    opts = [idle_bound: 60_000, projects: projects, mailbox: standin, row_budget: 120_000]
+    delegates = restart(ctx, opts)
+    assert_receive {:holding_open, held, ^standin}, @hold
+    name = Enum.find(names, &(&1 != held))
+    assert {:ok, %{status: "running"}} = idle_between(delegates, standin, name, held, 2)
+    :ok = __MODULE__.HeldMailbox.release(standin, false)
+  end
+
+  # F-360 (F-355's new-4): a restarted `Delegates` began with a `Stream.read` (5 s) before its
+  # first settle, and every call to it, a fix's among them, waited behind that read. Here
+  # `Stream` holds every read, never answered. A state read sent as soon as it has restarted
+  # answers, and no read was asked, before it or after its first settle.
+  test "a restarted Delegates answers a fix's state read while Stream's read is held", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    stream_row(ctx, id, & &1.idle)
+
+    standin = start_supervised!({__MODULE__.SlowStream, {ctx.stream, self()}})
+    delegates = restart(ctx, stream: standin)
+    assert {:ok, %{report: "taken"}} = Delegates.fix_state(delegates, "main", name)
+    refute_received {:stream_read, ^standin}
+    :sys.get_state(delegates, @hold)
+    refute_received {:stream_read, ^standin}
   end
 
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,
@@ -1660,6 +1745,31 @@ defmodule CodingAgentFramework.DelegatesTest do
     id = Table.starting(ctx.dtable, Map.put(row, :deadline, 0))
     :ok = Table.update(ctx.dtable, id, status: "finished", report: "taken", text: "Done.")
     id
+  end
+
+  # Sends a state read of `name` while the idle pass holds at the row of `held`, then lets that
+  # row go. The read is answered before the pass holds at its next row, so it has come once that
+  # hold is announced; one that waited behind the whole pass would not come while the pass
+  # holds, and the test's few seconds only cover the caller's wake. A read whose own read of
+  # `Stream` ran out on a loaded host (F-344's new-2) was still answered between the rows, and is
+  # made again at the next, up to `tries` times.
+  defp idle_between(delegates, standin, name, held, tries) do
+    task = Task.async(fn -> Delegates.fix_state(delegates, "main", name) end)
+    {:ok, _} = await(fn -> queued(delegates) end)
+    :ok = __MODULE__.HeldMailbox.release(standin, true)
+    assert_receive {:holding_open, next, ^standin}, @hold
+    assert next != held
+
+    case Task.yield(task, 4_000) do
+      {:ok, {:unknown, {:timeout, _}}} when tries > 1 ->
+        idle_between(delegates, standin, name, next, tries - 1)
+
+      {:ok, answer} ->
+        answer
+
+      nil ->
+        {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
+    end
   end
 
   # Calls `call` while the settle holds at a row, then lets that row go: the call is answered

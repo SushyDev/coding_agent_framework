@@ -201,9 +201,14 @@ defmodule CodingAgentFramework.Delegates do
   longer is refused `{:bad, :name, {:longer_than, n}}` before any row (F-172). With
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
   long after its reset (F-196). With `row_budget:` (ms, default 7 500), the bound of one row's
-  step in a settle, all its reads together (F-355): each read takes what is left of it, a read
-  with none left is not made, and the step ends as a read that failed ends it, deciding nothing
-  more. It is logged once, and the settle goes on to the next row.
+  step in a settle, all its reads together (F-355), in the walk of the rows and in the idle
+  pass after it alike (F-360): each read takes what is left of it, a read with none left is not
+  made, and the step ends as a read that failed ends it, deciding nothing more. It is logged
+  once, and the settle goes on to the next row.
+
+  It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
+  (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
+  on its own `interval:`, and its cues reach `cue/2`. Only a stop reads its one session's log.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -523,7 +528,10 @@ defmodule CodingAgentFramework.Delegates do
   def handle_continue(:settle, s) do
     # A resume this process's last life claimed and never saw answered ended with its call.
     if s.acts, do: Acts.interrupt(s.acts, actor(s))
-    Stream.read(s.stream, timeout: @step)
+    # F-360 (F-355's new-4): no `Stream.read` first. It made every call to a restarted process,
+    # a fix's among them, wait up to 5 s for it. The first settle reads `Stream`'s rows as last
+    # folded, as every settle does; `Stream` reads each log on its own interval and cues what
+    # it writes, and that cue settles again.
     for row <- Table.with_status(s.db, s.host, ["waiting" | Table.calling()]), do: wake(s, row)
 
     {:noreply, settle(s)}
@@ -1045,9 +1053,9 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # Each name's latest row that may still move, with no call under way, read again; then the
-  # running ones idle with no report. A fix's call that came meanwhile is served after each row
-  # (`serve_fixes/1`), so it waits for one row, not the whole settle; and a row's step is
-  # bounded in all by `row_budget:` (`walk_row/2`).
+  # running ones idle with no report, one row a step too. A fix's call that came meanwhile is
+  # served after each row of either pass (`serve_fixes/1`), so it waits for one row, not the
+  # whole settle; and a row's step is bounded in all by `row_budget:` (`budgeted/4`).
   defp settle(s) do
     s = waits(s)
     {rows, done} = movable(s)
@@ -1098,18 +1106,25 @@ defmodule CodingAgentFramework.Delegates do
   # decides nothing more and the row keeps what this process last folded of it (`own`,
   # `marks`, `turns`). The next cue walks it again.
   defp walk_row(s, row) do
+    {_, s} = budgeted(s, row, "", &{:walked, settle_row(&1, row, agent(&1, row))})
+    s
+  end
+
+  # One row's step within `row_budget:`: `step` gets the state with the budget's end and answers
+  # what it found and the state after. Past the budget it is logged once.
+  defp budgeted(s, row, pass, step) do
     began = now()
-    s = settle_row(%{s | ends: began + s.row_budget}, row, agent(s, row))
+    {found, s} = step.(%{s | ends: began + s.row_budget})
     took = now() - began
 
     if took > s.row_budget do
       Logger.warning(
-        "Delegates: row #{row.id} (#{row.name}) took #{took} ms of its #{s.row_budget} ms " <>
-          "budget; its step ended with what was folded before"
+        "Delegates: row #{row.id} (#{row.name})#{pass} took #{took} ms of its " <>
+          "#{s.row_budget} ms budget; its step ended with what was folded before"
       )
     end
 
-    %{s | ends: nil}
+    {found, %{s | ends: nil}}
   end
 
   # A read of another process within the step's bound: what is left of it, or, with none left,
@@ -1285,22 +1300,30 @@ defmodule CodingAgentFramework.Delegates do
   # process first read the state (a restart starts it again), the parent is told by a notice
   # stored under the state's key, which `Mailbox` takes once, so no restart tells it twice.
   # Nothing is done to the delegate. A read that fails decides nothing.
+  #
+  # F-360 (F-355's new-1): the pass is rows of the settle, as the walk's are. Each row is one step
+  # within `row_budget:`, and a fix's call that came meanwhile is served after it, so the pass
+  # holds a call one row at most. Not read from the walk's steps: a running row's step reads
+  # neither `Mailbox`'s rows open to it nor, for an interactive one, its session files, and the
+  # pass must read the rows as the walk left them, a row it finished being no longer running.
   defp idle(%{idle_bound: nil} = s, _rows), do: s
 
   defp idle(s, rows) do
     now = s.clock.()
 
-    seen =
-      Enum.reduce(rows, %{}, fn row, seen ->
-        agent = agent(s, row)
-
-        case idle_entry(s, row, agent, idle_state(s, row, agent), now) do
-          nil -> seen
-          entry -> Map.put(seen, row.id, entry)
-        end
+    {seen, s} =
+      Enum.reduce(rows, {%{}, s}, fn row, {seen, s} ->
+        {entry, s} = budgeted(s, row, " in the idle pass", &{idle_row(&1, row, now), &1})
+        seen = if entry, do: Map.put(seen, row.id, entry), else: seen
+        {seen, serve_fixes(s)}
       end)
 
     %{s | idle: seen}
+  end
+
+  defp idle_row(s, row, now) do
+    agent = agent(s, row)
+    idle_entry(s, row, agent, idle_state(s, row, agent), now)
   end
 
   defp idle_entry(s, row, agent, {:idle, key}, now) do
@@ -1322,26 +1345,28 @@ defmodule CodingAgentFramework.Delegates do
   defp idle_entry(s, row, _agent, :unread, _now), do: s.idle[row.id]
   defp idle_entry(_s, _row, _agent, :busy, _now), do: nil
 
-  # `{:idle, key}`, `:busy`, or `:unread` when a read failed.
+  # `{:idle, key}`, `:busy`, or `:unread` when a read failed or ran out of the row's budget.
   defp idle_state(s, row, agent) do
     with false <- Agents.moving?(agent) and :busy,
          {:ok, fold} <- followed(s, agent),
-         true <- ended_turn?(s, agent, fold) or :busy,
-         {:ok, []} <- Mailbox.open_to(s.mailbox, row.name) do
+         {:ok, true} <- ended_turn(s, agent, fold),
+         {:ok, []} <- open_to(s, row) do
       {:idle, fold.offset}
     else
       :busy -> :busy
+      {:ok, false} -> :busy
       {:ok, [_ | _]} -> :busy
       _unread -> :unread
     end
   end
 
-  # The turn has ended, by `Sessions.Turn`'s rule for its kind: a headless delegate's `Stream`
-  # fold, an interactive one's session file (`turn_ended?/2`).
-  defp ended_turn?(s, agent, fold) do
+  # Whether the turn has ended, by `Sessions.Turn`'s rule for its kind: a headless delegate's
+  # `Stream` fold, an interactive one's session file (`interactive_turn/2`). A session file not
+  # read is `:unread`, not a turn that runs, so it keeps the idle state's time.
+  defp ended_turn(s, agent, fold) do
     if Agents.headless?(agent),
-      do: SessionsTurn.headless(agent, fold) == :ended,
-      else: turn_ended?(s, agent)
+      do: {:ok, SessionsTurn.headless(agent, fold) == :ended},
+      else: interactive_turn(s, agent)
   end
 
   defp tell_idle(s, row, agent, key, ms) do
@@ -1707,13 +1732,15 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # The session file of its process reads its turn ended (`Sessions.Turn.interactive/3`).
-  defp turn_ended?(s, agent) do
+  defp turn_ended?(s, agent), do: interactive_turn(s, agent) == {:ok, true}
+
+  defp interactive_turn(s, agent) do
     with {:ok, _} <- bounded(s, :registry_read, &Registry.read(s.registry, timeout: &1)),
          {:ok, %{rows: files}} <-
            bounded(s, :registry_rows, &Registry.rows(s.registry, agent.account, timeout: &1)) do
-      SessionsTurn.interactive(agent, files, false) in [:idle, :ended]
+      {:ok, SessionsTurn.interactive(agent, files, false) in [:idle, :ended]}
     else
-      _ -> false
+      _ -> :unread
     end
   end
 
@@ -1826,7 +1853,7 @@ defmodule CodingAgentFramework.Delegates do
     with true <- delivered?(s, row),
          false <- Agents.moving?(agent),
          {:ok, fold} <- followed(s, agent),
-         true <- ended_turn?(s, agent, fold),
+         {:ok, true} <- ended_turn(s, agent, fold),
          false <- Enum.any?(fold.requests, fn {_, r} -> r.state == :held end),
          {:ok, []} <- open_to(s, row) do
       true
