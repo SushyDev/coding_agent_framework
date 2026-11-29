@@ -1373,6 +1373,56 @@ defmodule CodingAgentFramework.SurfaceTest do
   defp pids(ctx),
     do: {:ok, for(n <- ~w(app-unit-one app-unit-two), do: Table.get(ctx.sessions, "ws", n).pid)}
 
+  # F-314: a listener's `shutdown_timeout` bounds its stop. A hook held open on the intake's
+  # port ends with the stop: its row is `lost`, and the port takes no new connection.
+  test "a tree with a short listener bound stops with a held hook open, and the hold is lost",
+       ctx do
+    parts = %{intake_http: %{shutdown_timeout: 500}, mcp_http: %{shutdown_timeout: 500}}
+    config = %{ctx.config | parts: parts}
+    start_supervised!({CodingAgentFramework, config})
+    {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["intake"])
+
+    hook = %{"hook_event_name" => "PermissionRequest", "session_id" => "f314"}
+    tool = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => %{"command" => "ls"}}
+    body = JSON.encode!(Map.merge(hook, tool))
+    port = config.ports.intake
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+    request =
+      "POST /hooks/work HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n" <>
+        "x-caf-secret: #{hook_secret(ctx.home)}\r\ncontent-length: #{byte_size(body)}\r\n\r\n" <>
+        body
+
+    :ok = :gen_tcp.send(socket, request)
+    {:ok, intake} = CodingAgentFramework.Intake.Table.open(Path.join(ctx.home, "caf.db"))
+    [%{id: id, hold: "held"}] = held(intake)
+
+    :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+
+    assert {:error, _} = :gen_tcp.recv(socket, 0, 1_000)
+    assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", port, [])
+
+    # The stop may leave the row `held`: `Intake` can stop after the listener and before it
+    # reads the request's end. Its next start settles it `lost` (`Intake.Table.start/3`).
+    assert [%{hold: hold}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+    assert hold in ~w(held lost)
+    start_supervised!({CodingAgentFramework, config})
+    assert [%{hold: "lost"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+  end
+
+  # The test's held row, once a cue of `intake` names it.
+  defp held(intake) do
+    assert_receive {:caf_cue, %{topic: "intake:ws:work"}}, 20_000
+
+    case for(
+           %{session_id: "f314"} = r <- CodingAgentFramework.Intake.Table.waiting(intake, "ws"),
+           do: r
+         ) do
+      [] -> held(intake)
+      rows -> rows
+    end
+  end
+
   # The secret the account's hooks post with, as the start wrote them.
   defp hook_secret(home) do
     {:ok, accounts} = Accounts.new(home, ["work"])

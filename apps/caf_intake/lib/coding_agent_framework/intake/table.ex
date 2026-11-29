@@ -17,6 +17,11 @@ defmodule CodingAgentFramework.Intake.Table do
   with each step of the hold and is its settle's time once it settles. A row written before
   F-202 has none.
 
+  Every read is by an index (F-314): by hold for `waiting/2`, `holds/2` and `start/3`; by
+  session for `session/4` and `newest/4`; by event for `events/4` and `sweep_tool_rows/3`; by
+  `written_at` for `last_read/3`'s newest time; by key or id for the rest. A file made before
+  gains the indexes at its next open, since the schema makes them `IF NOT EXISTS`.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
       iex> CodingAgentFramework.Intake.Table.rows(db, "laptop", "work")
@@ -33,6 +38,11 @@ defmodule CodingAgentFramework.Intake.Table do
     id INTEGER PRIMARY KEY, host TEXT NOT NULL, account TEXT NOT NULL, key TEXT NOT NULL,
     event TEXT, session_id TEXT, data TEXT, problem TEXT, hold TEXT, decision TEXT,
     written_at INTEGER NOT NULL, actor TEXT, UNIQUE (host, account, key));
+  CREATE INDEX IF NOT EXISTS intake_events_hold ON intake_events (host, hold);
+  CREATE INDEX IF NOT EXISTS intake_events_session
+    ON intake_events (host, account, session_id, id);
+  CREATE INDEX IF NOT EXISTS intake_events_event ON intake_events (host, event, id);
+  CREATE INDEX IF NOT EXISTS intake_events_written ON intake_events (host, account, written_at);
   CREATE TABLE IF NOT EXISTS intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS intake_stops (
     host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL,
