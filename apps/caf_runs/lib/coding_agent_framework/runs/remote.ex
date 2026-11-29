@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.Runs.Remote do
           Plug.Conn.t()
   def run(conn, opts, ask, units, fallback \\ nil) do
     with {:jobs, jobs} when jobs != nil <- {:jobs, opts.jobs.()},
-         {:ok, place} <- opts.where.(ask.agent, ask.cwd),
+         {:ok, place} <- ask.place,
          {:ok, dir} <- inside(place.worktree, ask.cwd) do
       id = "run-" <> ask.id
       where = %{host: ask.host, project: place.project, name: place.name}

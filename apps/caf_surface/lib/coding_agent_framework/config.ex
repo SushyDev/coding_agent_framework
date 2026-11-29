@@ -221,7 +221,9 @@ defmodule CodingAgentFramework.Config do
     `deadline`, `tool_deadline`, `waiter_deadline` and `stop_deadline` (each under its hook's
     timeout less the margin `Intake.Plug` waits past it), `beat` and `stop_cap`; `sessions`
     `look` and `poll`; `recoveries` `max_age`, `window` and `end_grace`; `scheduler`
-    `queue_bound` and `max_wait` (a count, or a map with every class), and `age` (or nil);
+    `queue_bound` and `max_wait` (a count, or a map with every class; `max_wait` is 240 000
+    for every class by default, the `landing` class's included, and an app whose landing gates
+    queue behind long runs raises the landing's), and `age` (or nil);
     `logins` `max_age`; `mailbox` `take_bound`; `mains` `clone_timeout`; `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent); `mover`
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits` and `bound`;

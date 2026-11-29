@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Endpoint do
   and `secret:`, as `Intake.Plug` takes them, and `runs:`, `Runs.Plug`'s own but the secret.
 
       iex> opts = CodingAgentFramework.Endpoint.init(intake: self(), secret: "s3",
-      ...>   runs: [scheduler: fn -> nil end, units: fn _, _ -> {:ok, %{}} end])
+      ...>   runs: [scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end])
       iex> Plug.Test.conn(:get, "/runs") |> CodingAgentFramework.Endpoint.call(opts) |> Map.get(:status)
       405
   """

@@ -187,7 +187,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       opts = [
         scheduler: fn -> c.scheduler end,
-        units: fn class, _agent -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
+        units: fn class, _agent, _place -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
         secret: @secret,
         host: "ws",
         policy: runs,
@@ -423,7 +423,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       opts = [
         scheduler: fn -> c.scheduler end,
-        units: fn class, _agent -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
+        units: fn class, _agent, _place -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
         secret: @secret,
         host: "ws",
         policy: runs,

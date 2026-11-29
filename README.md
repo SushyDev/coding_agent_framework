@@ -615,6 +615,10 @@ Built, each from a checked model in `model/tla/`:
 - the hook events' table is read by index (F-314): by hold, by session, by event and by time,
   so no read scans it; and the two HTTP listeners take `parts` `shutdown_timeout` (5 s by
   default), so a stop with a held hook open waits that long, not a fixed 5 s.
+- a run with no agent can take the landing class, and only a listed landing command gets it
+  (F-315): the app's lander takes its project and its landing lock from its folder, and a
+  `caf-run landing` whose command the app's list does not map to `:landing` is refused
+  `landing_unlisted`, exits 75, and runs nothing.
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,

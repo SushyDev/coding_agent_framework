@@ -818,6 +818,58 @@ defmodule CodingAgentFramework.SurfaceTest do
              )
   end
 
+  # F-315: the landing class comes from the app's list, never from the asker alone, and a run no
+  # agent asks for takes its project from its folder. `app-main` is the declared main's row.
+  test "a landing wrapper is granted only for a listed command, its project from its row or folder",
+       ctx do
+    heavy = [%{match: "^make", class: :heavy}, %{match: "^: land-gate;", class: :landing}]
+    parts = start(%{ctx.config | heavy: heavy})
+    tree = Path.join([ctx.home, "worktrees", "app", "lander"])
+    File.mkdir_p!(tree)
+    marker = &Path.join(ctx.dir, &1)
+    listed = &": land-gate; touch '#{marker.(&1)}'"
+
+    # The app's lander, from a framework worktree of project `app`, with no agent row.
+    assert {:ok, %{status: 0}} = land(ctx, "toolu_l1", "run-lander", listed.("l1"), tree)
+    assert File.exists?(marker.("l1"))
+
+    assert %{class: "landing", units: %{"slot" => 1, "land:app" => 1}, module: "run-lander"} =
+             lease(parts, "run:toolu_l1")
+
+    # The same from a folder the framework does not know: the folder's reason, nothing ran.
+    assert {:ok, %{status: 75, output: out}} =
+             land(ctx, "toolu_l2", "run-lander", listed.("l2"), ctx.dir)
+
+    assert out =~ "the lease was refused (no_worktree)"
+    refute File.exists?(marker.("l2"))
+
+    # An agent's own `caf-run landing` for a command the list does not map to a landing.
+    assert {:ok, %{status: 75, output: out}} =
+             land(ctx, "toolu_l3", "app-main", "touch '#{marker.("l3")}'", tree)
+
+    assert out ==
+             "caf-run: not run: the lease was refused (landing_unlisted); try again after -\n"
+
+    refute File.exists?(marker.("l3"))
+
+    # An agent's command the list maps to a landing keeps its class, the project its row's.
+    assert {:ok, %{status: 0}} = land(ctx, "toolu_l4", "app-main", listed.("l4"), ctx.dir)
+    assert File.exists?(marker.("l4"))
+    assert %{class: "landing", units: %{"land:app" => 1}} = lease(parts, "run:toolu_l4")
+    # The two refused before any request: no row of theirs in the `Scheduler`.
+    refute lease(parts, "run:toolu_l2") || lease(parts, "run:toolu_l3")
+  end
+
+  defp land(ctx, id, agent, command, cwd) do
+    q = &("'" <> String.replace(&1, "'", ~S('\'')) <> "'")
+    wrapper = q.(Path.join(ctx.home, "bin/caf-run"))
+    sh = "cd #{q.(cwd)} && exec #{wrapper} landing #{q.(id)} #{q.(agent)} -- #{q.(command)}"
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 20_000)
+  end
+
+  defp lease(parts, request_id),
+    do: Enum.find(Scheduler.leases(parts.scheduler), &(&1.request_id == request_id))
+
   # An app's extension, named in the config as a module and its options (F-188).
   defmodule Board do
     @behaviour CodingAgentFramework.Extension

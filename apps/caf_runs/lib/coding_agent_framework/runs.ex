@@ -29,6 +29,13 @@ defmodule CodingAgentFramework.Runs do
   (for pressure its level and the reading that set it, F-276) and the retry time and exits 75,
   and nothing ran. A request pressure bars waits in the queue, its queued line saying so.
 
+  **A landing's class is the app's** (F-315). The class is the wrapper's first argument, so any
+  agent could type `caf-run landing …` and be served ahead of builders and past `high`
+  pressure. A landing's wrapper sends its command and its directory, and the plug grants the
+  class only when the command matches an entry of class `:landing` in this list (the first
+  match deciding, as the rewrite reads it); otherwise it is refused `landing_unlisted`, the
+  wrapper exits 75 with that line, and nothing ran.
+
   **Its wait** (F-292): `caf-run --wait <seconds> <class> …`, or `CAF_RUN_WAIT=<seconds>` in its
   environment (the flag wins), whole seconds from 1 to 99 999 999; anything else exits 64. It
   is the request's caller deadline: the lease is waited for until the class's `max_wait` or
@@ -160,6 +167,10 @@ defmodule CodingAgentFramework.Runs do
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD" \
       --data-urlencode "fetch=$fetch"
+  elif [ "$class" = landing ]; then
+    # F-315: the app's list grants a landing by its command, and a run with no agent takes its
+    # project from its folder.
+    set -- --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD"
   else
     set --
   fi
@@ -606,8 +617,9 @@ defmodule CodingAgentFramework.Runs do
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `host` is the one
   its `--host` names (F-296), with the command (`cmd`), the wrapper's absolute directory
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
-  worktree: an absolute one or one with `..` is `{:bad, :fetch}`. Each is nil for a run on the
-  plug's own host, which fetches nothing, since its files are already there.
+  worktree: an absolute one or one with `..` is `{:bad, :fetch}`. A run on the plug's own host
+  fetches nothing, since its files are already there; it sends its command and its directory
+  only for class `landing` (F-315), and each is nil when not sent.
 
       iex> CodingAgentFramework.Runs.ask(%{"class" => "heavy", "id" => "toolu_1",
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
@@ -640,7 +652,7 @@ defmodule CodingAgentFramework.Runs do
         {:refused, {:bad, :wait}}
 
       fields["host"] in [nil, ""] ->
-        {:ok, Map.merge(asked(fields, start), %{host: nil, command: nil, cwd: nil, fetch: nil})}
+        local(fields, start)
 
       not (is_binary(fields["cmd"]) and fields["cmd"] != "") ->
         {:refused, {:bad, :cmd}}
@@ -654,6 +666,23 @@ defmodule CodingAgentFramework.Runs do
       true ->
         remote = %{host: fields["host"], command: fields["cmd"], cwd: fields["cwd"]}
         {:ok, Map.merge(asked(fields, start), Map.put(remote, :fetch, fetch(fields["fetch"])))}
+    end
+  end
+
+  # A run on the plug's own host sends its command and its directory only for a landing
+  # (F-315); each is nil when not sent, and out of shape when sent wrong.
+  defp local(fields, start) do
+    {cmd, cwd} = {fields["cmd"], fields["cwd"]}
+
+    cond do
+      not (cmd == nil or (is_binary(cmd) and cmd != "")) ->
+        {:refused, {:bad, :cmd}}
+
+      not (cwd == nil or (is_binary(cwd) and Path.type(cwd) == :absolute)) ->
+        {:refused, {:bad, :cwd}}
+
+      true ->
+        {:ok, Map.merge(asked(fields, start), %{host: nil, command: cmd, cwd: cwd, fetch: nil})}
     end
   end
 
