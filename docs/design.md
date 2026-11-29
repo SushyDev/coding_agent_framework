@@ -3376,9 +3376,10 @@ section.
   from it after a restart: `Interventions` is the one (`UserPromptSubmit`). A place not
   written for `place_stale` (twice the longer kept span) is stale: it no longer holds the
   prune, its row stays, and `Intake` logs one warning naming the reader each time it goes
-  stale (F-351, `Prune.tla`'s `Stop`). A reader that is behind by less than the kept span
-  misses nothing whether its place is stale or not, since every row it has not read is younger
-  than the span; one further behind is held while it writes its place within the bound.
+  stale (F-351, `Prune.tla`'s `Stop`). A reader that keeps a place gives it again on its own
+  timer, moved or not, at least each half bound (`Interventions`' `place_every`, a day), so a
+  live reader's place never goes stale (`Prune.tla`'s `Refresh` and `Tick`), and a place goes
+  stale only once its reader has been gone for the bound less that interval.
 - **A person first.** Claude Code shows the dialog while the hook runs, the first answer closes
   it, and a person's answer does not end the hook. An answer the hook carries after that is
   dropped. So `answer` returns `{:ok, :sent}`, and whether the dialog took it is read later: the

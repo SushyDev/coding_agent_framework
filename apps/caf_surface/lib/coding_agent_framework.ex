@@ -1621,13 +1621,15 @@ defmodule CodingAgentFramework do
         {:interventions,
          fn pid ->
            {Interventions,
-            agents: w.agents,
-            transcripts: pid.(:transcripts),
-            intake: pid.(:intake),
-            intake_db: db,
-            mailbox_db: db,
-            acts: pid.(:acts),
-            host: host}
+            [
+              agents: w.agents,
+              transcripts: pid.(:transcripts),
+              intake: pid.(:intake),
+              intake_db: db,
+              mailbox_db: db,
+              acts: pid.(:acts),
+              host: host
+            ] ++ place_every(c)}
          end},
         {:hosts, fn _ -> {Hosts, hosts: c.hosts} end},
         {:copies,
@@ -2009,6 +2011,16 @@ defmodule CodingAgentFramework do
         {:error, reason} -> {:halt, {:unknown, {Config.path(c, dir), reason}}}
       end
     end)
+  end
+
+  # F-351: a reader gives its place at least each half of `Intake`'s `place_stale`, and at
+  # most a day apart, so a place goes stale only once the reader has been gone the bound less
+  # that. Without a configured bound, the reader's own default (a day) is under half Intake's.
+  defp place_every(c) do
+    case c.parts[:intake][:place_stale] do
+      nil -> []
+      bound -> [place_every: max(min(div(bound, 2), 24 * 60 * 60 * 1000), 1)]
+    end
   end
 
   defp token, do: Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)

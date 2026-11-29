@@ -143,6 +143,31 @@ defmodule CodingAgentFramework.IntakePruneTest do
     refute ExUnit.CaptureLog.capture_log(fn -> tick(intake) end) =~ ~s(reader "gone")
   end
 
+  # F-351's new-2: a reader idle for 10 days and then gone for 8. It gave its place on its
+  # timer while it ran, so the place was written when it stopped, 8 days ago: fresh, and its
+  # unread prompts, older than the kept span, stay. Only 14 days after it stopped does the
+  # place go stale and the prompts go.
+  @tag capture_log: true
+  test "a reader idle and then gone keeps its unread prompts until 14 days after it stopped", %{
+    start: start,
+    table: db
+  } do
+    intake = start.(prune_every: 3_600_000)
+    now = System.os_time(:millisecond)
+    read = add(db, "UserPromptSubmit", nil, now - 18 * @day)
+    unread = for _ <- 1..2, do: add(db, "UserPromptSubmit", nil, now - div(15 * @day, 2))
+    Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 8 * @day)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == [read] end)
+    refute log =~ "interventions"
+    assert Enum.map(Table.rows_by_id(db, unread), & &1.id) == unread
+
+    # 14 days after it stopped, with no write since: stale, and the prompts go.
+    Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 15 * @day)
+    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == unread end)
+    assert log =~ ~s(reader "interventions")
+  end
+
   test "the prune runs on its own timer", %{start: start, table: db, old: old} do
     note = add(db, "Notification", nil, old)
     start.(prune_every: 10)
