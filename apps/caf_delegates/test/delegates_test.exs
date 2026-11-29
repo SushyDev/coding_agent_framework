@@ -1043,6 +1043,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     hold(ctx)
     assert {:ok, %{id: id, name: name, session_id: sid, brief_uuid: u}} = start.(effort: "xhigh")
     assert %{effort: "xhigh", model: "opus"} = Table.get(ctx.dtable, id)
+    # F-346: the agent row keeps it too, so a reader of `Sessions` sees it beside the model.
+    assert %{effort: "xhigh", model: "opus"} = session_row(ctx, name)
 
     {:ok, first} = await(fn -> if a = HeadlessStandIn.argv(ctx.dir, sid), do: {:ok, a} end)
     assert ["--model", "opus", "--effort", "xhigh"] == Enum.slice(first, 2, 4)
@@ -1057,6 +1059,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, again} = await(fn -> if a = HeadlessStandIn.argv(ctx.dir, sid), do: {:ok, a} end)
     assert ["--effort", "xhigh", "--resume", sid] -- again == []
     assert Enum.slice(again, 2, 4) == ["--model", "opus", "--effort", "xhigh"]
+    assert %{effort: "xhigh"} = session_row(ctx, name)
     assert %{effort: "xhigh"} = Table.get(ctx.dtable, id)
   end
 
@@ -1065,6 +1068,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     hold(ctx)
     assert {:ok, %{id: id, session_id: sid, brief_uuid: u}} = start(ctx, "app", "unit/one")
     assert %{effort: nil} = Table.get(ctx.dtable, id)
+    assert %{effort: nil} = session_row(ctx, Table.get(ctx.dtable, id).name)
     {:ok, first} = await(fn -> if a = HeadlessStandIn.argv(ctx.dir, sid), do: {:ok, a} end)
     refute "--effort" in first
 

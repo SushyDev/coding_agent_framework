@@ -25,7 +25,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   `options` is the agent's own launch options as JSON (`ClaudeCLI.Options.encode/1`), or NULL
   for none. `model` is the model the start launched (`--model`), or NULL when its launch named
   none; a resume whose launch names none takes it again, as it takes `options`, so a move or a
-  recovery gives the same launch (F-133's new-3). `release` is the Claude Code release an
+  recovery gives the same launch (F-133's new-3). `effort` is the `--effort` level the start
+  launched (`ClaudeCLI.efforts/0`), a main session's and a delegate's alike, or NULL when its
+  launch named none; a resume whose launch names none takes it again, as it takes the model, and
+  one that names another writes that one (F-346). It is the launch's word only: what Claude Code
+  runs at when none was passed, or after an `/effort` in the session, is not read. `release` is the Claude Code release an
   interactive start launched, as its `--version` reads, or NULL when it was not read. `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
@@ -88,7 +92,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   @columns ~w(id host name kind parent project socket account role cwd resume status reason
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
-              dialog answers end_asked ended_at meta usage_limit menu title trust)a
+              dialog answers end_asked ended_at meta usage_limit menu title trust effort)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -99,7 +103,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     repo TEXT, branch TEXT, worktree TEXT, options TEXT, model TEXT, release TEXT, move TEXT,
     move_from TEXT, move_to TEXT, move_act INTEGER, move_deadline INTEGER, dialog TEXT,
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
-    menu TEXT, title TEXT, trust TEXT, UNIQUE (host, name));
+    menu TEXT, title TEXT, trust TEXT, effort TEXT, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -111,7 +115,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   # runs (R8), a move's phase on the row (F-133), the model (F-136), and a startup dialog and
   # its answers (F-140), an end asked (F-144), the end's own time (F-165), and the app's own
   # metadata (F-154), a usage limit (F-185), a menu on a running screen (F-198), and a main
-  # session's title (F-275), and the folder rule a start is trusted by (F-286).
+  # session's title (F-275), and the folder rule a start is trusted by (F-286), and the effort a start launched (F-346).
   @added [
     agents: [
       "release TEXT",
@@ -129,7 +133,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "usage_limit TEXT",
       "menu TEXT",
       "title TEXT",
-      "trust TEXT"
+      "trust TEXT",
+      "effort TEXT"
     ]
   ]
 
@@ -239,7 +244,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :usage_limit,
                :menu,
                :title,
-               :trust
+               :trust,
+               :effort
              ])
 
       Store.transaction(db, fn ->
@@ -280,7 +286,7 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
-         branch options model release meta title trust)a
+         branch options model effort release meta title trust)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
