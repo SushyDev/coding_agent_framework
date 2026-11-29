@@ -1576,7 +1576,8 @@ job's forwards (F-330), never through a service run on the host for it.
   one (F-291), bounded by the placement's start timeout, and answers at once: placed;
   `{:refused, {:no_program, host, names}}`, naming every program missing;
   `{:refused, {:old_rsync, host, line}}`, an rsync older than 3.1.3 (`line` its `--version`'s
-  first); or `{:refused, {:host_away, host}}`, no answer within the bound. A
+  first); `{:refused, {:no_locale, host, locale, charmap}}`, a host that lacks its locale (the
+  next bullet); or `{:refused, {:host_away, host}}`, no answer within the bound. A
   refused placement writes no job row and marks a service's row `refused`. The next placement
   finds the host again, so it joins without a restart. A placement finds a ready host again
   too, since only a find shows that it still answers: one ssh per placement, and one more
@@ -1588,6 +1589,21 @@ job's forwards (F-330), never through a service run on the host for it.
   tree hands each part `Hosts` for it, never the entry, so a `programs` beside it is not read
   (F-303). Only a part an app starts outside the tree with an entry of its own programs runs
   those programs as they are, and an empty set there is refused `{:no_program, names}`;
+- every program the framework starts on another host runs in a UTF-8 locale the framework sets
+  itself, since nothing is set up on a host by hand (F-332). A command over a non-interactive
+  ssh starts with an empty `LANG`, in the `C` locale, and a tmux server started there copies
+  that into every pane, so a file name, a test's output or a program's terminal past ASCII came
+  out mangled. A host declares its `locale` (`Host.ssh/5`), `C.UTF-8` unless it names another,
+  which Linux (glibc 2.35 and later) and macOS both have. Every command `Shell` sends there
+  starts with `LC_ALL` and `LANG` set to it, and so does every line rsync and git start there
+  through their own ssh (a sync's host side), since both are built by one function
+  (`Shell.remote_line/2`); `Holder`, which builds a held program's environment from nothing,
+  sets the two first, before the caller's own. A tmux server, a held program, a job, a service
+  and its input all start from one of these. Each placement reads the host's `locale charmap`
+  in that locale beside its programs, in the same ssh: POSIX's `locale` prints `UTF-8` for a
+  UTF-8 locale on every system, and the `C` locale's own map for one the host lacks, so a host
+  without it is refused at the placement, never run in `C`. The workstation is not changed: its
+  programs run in the VM's own locale, and an agent's in the `LANG` its launch sets;
 - a job or service runs in a copy of the worktree it names. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification

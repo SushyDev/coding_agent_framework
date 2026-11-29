@@ -424,20 +424,18 @@ defmodule CodingAgentFramework.Copies do
 
   defp exists?(path), do: match?({:ok, _}, File.lstat(path))
 
+  # rsync's and git's own ssh starts these lines on the host, not `Shell`, so each is built by
+  # `Shell.remote_line/2`, which sets the host's locale as every command `Shell` sends does.
   defp host_side(programs, path, lock, wait) do
     %{sh: sh, mkdir: mkdir, flock: flock, rsync: rsync} = programs.paths
     secs = :erlang.float_to_binary(wait / 1000, decimals: 3)
-
-    Enum.map_join(
-      [sh, "-c", @host_side, "caf-copies", mkdir, flock, rsync, path, lock, secs],
-      " ",
-      &Shell.shell_quote/1
-    )
+    words = [sh, "-c", @host_side, "caf-copies", mkdir, flock, rsync, path, lock, secs]
+    Shell.remote_line(programs.host, words)
   end
 
   # A git step's host side as one line for a remote shell (git push's `--receive-pack`).
   defp git_side(programs, at, script, args),
-    do: Enum.map_join(git_side_words(programs, at, script, args), " ", &Shell.shell_quote/1)
+    do: Shell.remote_line(programs.host, git_side_words(programs, at, script, args))
 
   defp git_side_words(programs, at, script, args) do
     %{sh: sh, mkdir: mkdir, flock: flock, git: git} = programs.paths

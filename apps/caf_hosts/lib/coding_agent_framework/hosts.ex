@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.Hosts do
     * a program missing: `{:refused, {:no_program, host, names}}`, naming every one;
     * an rsync too old: `{:refused, {:old_rsync, host, version}}`, `version` the first line of
       its `--version`;
+    * the host lacks its `locale` (`CodingAgentFramework.Host`): `{:refused, {:no_locale, host,
+      locale, charmap}}`, `charmap` what its `locale charmap` printed in that locale (F-332),
+      never a run in the `C` locale;
     * no answer within the bound: `{:refused, {:host_away, host}}`.
 
   A host that was away or lacking is found again on its next placement, so it joins once it
@@ -41,9 +44,10 @@ defmodule CodingAgentFramework.Hosts do
   @retry 30_000
   # What a job, a service and a copy run on a host: the copy's sync (`rsync` and `git` under
   # `flock`, `mkdir`, `sh`), the hold (`dtach`, `env`, `rm`), the records (`ps`, `kill`, `sleep`),
-  # the logs (`tail`, `head`, `wc`) and a service's port wait (`nc`).
+  # the logs (`tail`, `head`, `wc`), a service's port wait (`nc`), and the check of the host's
+  # locale (`locale`).
   @needs [:sh, :mkdir, :rm, :flock, :rsync, :git, :dtach, :env, :ps, :kill, :sleep, :tail, :head] ++
-           [:wc, :nc]
+           [:wc, :nc, :locale]
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.
   @rsync {3, 1, 3}
@@ -137,7 +141,8 @@ defmodule CodingAgentFramework.Hosts do
 
     answer =
       case Programs.find(decl.host, needs(decl.host), find_opts(decl, timeout)) do
-        {:ok, programs} -> rsync(name, programs, decl, kept, timeout)
+        {:ok, %{charmap: "UTF-8"} = programs} -> rsync(name, programs, decl, kept, timeout)
+        {:ok, %{charmap: charmap}} -> {:refused, {:no_locale, name, decl.host.locale, charmap}}
         {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
         _no_answer -> {:refused, {:host_away, name}}
       end

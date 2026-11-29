@@ -117,6 +117,26 @@ defmodule CodingAgentFramework.HostsTest do
              Hosts.reach(c.hosts, "mac", :place, 5_000)
   end
 
+  # F-332: the locale a host declares is the one every command there runs in; a host that lacks
+  # it is refused at the placement with what its `locale charmap` printed, never run in `C`.
+  test "a host that lacks the locale it declares is refused with the reason", c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill), locale: "xx_XX.UTF-8")
+    decl = %{host: mac, dir: "/caf"}
+    lacking = start_supervised!({Hosts, hosts: %{"mac" => decl}, retry: 60_000}, id: :lacking)
+
+    assert {:refused, {:no_locale, "mac", "xx_XX.UTF-8", charmap}} =
+             Hosts.reach(lacking, "mac", :place, 5_000)
+
+    # The `C` locale's own map: glibc's name for ASCII, or macOS's.
+    assert charmap in ["ANSI_X3.4-1968", "US-ASCII"]
+
+    assert %{"mac" => %{state: :lacking}} = Hosts.states(lacking)
+
+    # The default, C.UTF-8, which glibc 2.35 and later has built in.
+    assert {:ok, %{programs: programs}} = Hosts.reach(c.hosts, "mac", :place, 5_000)
+    assert CodingAgentFramework.Programs.charmap(programs) == "UTF-8"
+  end
+
   test "a host the app did not declare is refused by name", c do
     assert {:refused, {:no_host, "pi"}} = Hosts.reach(c.hosts, "pi", :place, 5_000)
   end

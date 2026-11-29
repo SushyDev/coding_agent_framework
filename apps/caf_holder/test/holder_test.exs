@@ -34,8 +34,19 @@ defmodule CodingAgentFramework.HolderTest do
     assert {:ok, {"/run/bin/ssh", [_, _, "--", "agent@box", remote]}} =
              Shell.command(box, env, args)
 
-    assert remote == Enum.map_join(argv, " ", &Shell.shell_quote/1)
+    # F-332: the line sets the host's locale first.
+    assert remote ==
+             "LC_ALL='C.UTF-8' LANG='C.UTF-8' " <> Enum.map_join(argv, " ", &Shell.shell_quote/1)
+
     assert [_env, "-i", "HOME=/h", _dtach, "-n" | _] = argv
+
+    # A holder there sets it too, before the caller's variables: `env -i` starts empty.
+    {:ok, programs} =
+      Programs.new(box, Map.take(h |> Map.from_struct(), [:dtach, :sh, :env, :rm]))
+
+    {:ok, held} = Holder.new(programs, h.dir)
+    {:ok, argv} = Holder.hold_argv(held, "alpha", ["/run/claude"], [{"LANG", "en_US.UTF-8"}])
+    assert [_env, "-i", "LC_ALL=C.UTF-8", "LANG=C.UTF-8", "LANG=en_US.UTF-8", _dtach | _] = argv
   end
 
   test "holds a process, lists it, and says it lives", %{holder: h} = ctx do

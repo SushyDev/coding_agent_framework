@@ -9,7 +9,10 @@ defmodule CodingAgentFramework.Holder do
   The held process's environment is built from nothing: `env -i` and the variables the caller
   lists, the same command on this machine and over ssh. Nothing of this VM's environment or the
   remote login's leaks in: an inherited `CLAUDECODE`, `CLAUDE_CODE_*` or `TMUX` made an agent
-  act as if it ran inside another session.
+  act as if it ran inside another session. On a host with a `locale` (one reached over ssh,
+  `CodingAgentFramework.Host.locale_env/1`), `LC_ALL` and `LANG` come first, set to it, so a held
+  program there runs in a UTF-8 locale though the env starts empty (F-332); a variable the
+  caller lists comes after them and wins.
 
   A socket is `:live` while dtach answers on it (its process runs), `:stale` when its file is
   left but nothing answers (dtach was killed hard), and `:absent` with no file. A live socket is
@@ -147,7 +150,7 @@ defmodule CodingAgentFramework.Holder do
           {:ok, [String.t()]} | {:refused, term}
   def hold_argv(%__MODULE__{} = h, name, argv, env) do
     with {:ok, path} <- socket(h, name),
-         {:ok, assignments} <- assignments(env),
+         {:ok, assignments} <- assignments(Host.locale_env(h.host) ++ env),
          do:
            {:ok,
             scope(h, name) ++
