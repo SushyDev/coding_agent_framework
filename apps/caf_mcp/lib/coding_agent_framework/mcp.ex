@@ -117,6 +117,15 @@ defmodule CodingAgentFramework.MCP do
     :reloaded, act: id}`, or refused `:headless` (a headless delegate has no screen, and loads
     its plugins at its next start), a session not idle, a dialog shown or a box not empty, and
     unknown with no result line within its bound. The row is settled by that answer.
+  - `set_model(agent, model)` and `set_effort(agent, effort)`: the operator's alone (F-357);
+    any other caller is refused `:operator_only`. A row in `Acts` with no state, as a reload's
+    (a switch may be made again; the detail names the value), then the mailbox's
+    `set_model/4` or `set_effort/4` (F-356): `/model <m>` or `/effort <l>` typed into an
+    interactive agent's idle turn and read back from its status line, the agent row moved once
+    a draw since names it. The mailbox's answer is the tool's as it is: `%{model: m}` or
+    `%{effort: l}`, refused `:unknown_model`, `:bad_effort`, `:headless`, `:ended`,
+    `:no_status_line`, `:busy` and the rest `Mailbox` names, or unknown `:no_read_back`. The
+    row is settled by that answer.
   - `end_main(name)`: the operator's alone (F-143); any other caller is refused
     `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
     (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
@@ -133,7 +142,8 @@ defmodule CodingAgentFramework.MCP do
 
   **The operator** calls the same tools through `operate/3`, which writes its row under the
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
-  token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`) are refused
+  token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`,
+  `set_model`, `set_effort`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
@@ -198,7 +208,7 @@ defmodule CodingAgentFramework.MCP do
   }
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup end_main withdraw reload_plugins)
+  @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort)
 
   @tools [
     %{
@@ -501,6 +511,30 @@ defmodule CodingAgentFramework.MCP do
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
+      name: "set_model",
+      description:
+        "The operator's: types /model <model> into an interactive agent's idle session, " <>
+          "waiting for a turn under way to end, and moves its row once the status line " <>
+          "names the model.",
+      inputSchema: %{
+        type: "object",
+        properties: %{agent: @str, model: %{type: "string", description: "a word claude takes"}},
+        required: ["agent", "model"]
+      }
+    },
+    %{
+      name: "set_effort",
+      description:
+        "The operator's: types /effort <level> into an interactive agent's idle session, " <>
+          "waiting for a turn under way to end, and moves its row once the status line " <>
+          "names the level.",
+      inputSchema: %{
+        type: "object",
+        properties: %{agent: @str, effort: %{@effort | description: "how hard the model thinks"}},
+        required: ["agent", "effort"]
+      }
+    },
+    %{
       name: "reload",
       description: "Reloads your own tools.",
       inputSchema: %{type: "object", properties: %{}}
@@ -562,7 +596,8 @@ defmodule CodingAgentFramework.MCP do
 
   @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
-  own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, which only the operator sees), then the app's
+  own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
+  which only the operator sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
 
@@ -821,6 +856,25 @@ defmodule CodingAgentFramework.MCP do
       outcome = mod.reload_plugins(server, agent, [])
       Acts.answered(ctx.acts, act, outcome)
       with {:ok, done} <- outcome, do: {:ok, %{done: done, act: act}}
+    end
+  end
+
+  # F-357: the operator's switch of an interactive session's model or effort, through
+  # `Mailbox` (F-356). Like a reload it moves no state of the agent's that a claim could hold,
+  # and may be made again: each call is an act of its own, written before it acts and settled
+  # by the mailbox's answer, which the caller gets as it is.
+  defp act(ctx, caller, _id, tool, %{"agent" => agent} = args)
+       when tool in ["set_model", "set_effort"] and is_binary(agent) do
+    {key, call} = if tool == "set_model", do: {"model", :set_model}, else: {"effort", :set_effort}
+
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         value = Map.get(args, key),
+         true <- is_binary(value) or {:refused, {:bad, :args}},
+         {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, tool, detail: %{key => value}) do
+      {mod, server} = ctx.mailbox
+      outcome = apply(mod, call, [server, agent, value, []])
+      Acts.answered(ctx.acts, act, outcome)
+      outcome
     end
   end
 

@@ -74,7 +74,8 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert %{effort: "high", effort_source: "status_line", model: "opus"} = row(ctx)
 
     assert {:ok, %{model: "sonnet"}} = Mailbox.set_model(m, "main", "sonnet")
-    assert %{effort: "high", model: "sonnet"} = row(ctx)
+    # F-357: the row keeps the reading's id beside the word.
+    assert %{effort: "high", model: "sonnet", model_id: "claude-sonnet-0"} = row(ctx)
 
     assert ScreenStandIn.submitted(ctx.dir) ==
              ["/effort high", "/model sonnet"]
@@ -125,7 +126,41 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high")
     assert {:ok, %{model: "opus"}} = Mailbox.set_model(m, "main", "opus")
     assert ScreenStandIn.submitted(ctx.dir) == []
-    assert %{effort: "high", effort_source: "status_line", model: "opus"} = row(ctx)
+
+    assert %{
+             effort: "high",
+             effort_source: "status_line",
+             model: "opus",
+             model_id: "claude-opus-0"
+           } =
+             row(ctx)
+  end
+
+  # F-357 (F-356's new-3, `Reload.tla`'s `SwitchInForce`): the account's status line setting
+  # redraws every `refreshInterval`, so an idle session keeps a fresh reading with no key and no
+  # change, and a switch to its value in force answers ok with nothing typed, though the start's
+  # draw is older than the fresh bound. The account writes 10 s; the test's copy says 1 s.
+  test "an idle session redraws at the refresh interval, and its value in force types nothing",
+       ctx do
+    settings = Path.join(ctx.account.config_dir, "framework/parent.settings.json")
+    json = JSON.decode!(File.read!(settings))
+    assert %{"statusLine" => %{"refreshInterval" => 10}} = json
+    File.write!(settings, JSON.encode!(put_in(json, ["statusLine", "refreshInterval"], 1)))
+
+    main(ctx, ctx.sessions, status_line: :draw, effort: "high")
+    m = mailbox(ctx, ctx.sessions)
+    assert {:ok, first} = digest(ctx, nil)
+    started = System.monotonic_time(:millisecond)
+
+    # Two draws more with nothing typed: the session redraws while idle.
+    assert {:ok, second} = digest(ctx, first)
+    assert {:ok, third} = digest(ctx, second)
+    assert System.monotonic_time(:millisecond) - started >= 1_500
+
+    assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high", fresh: 1_500)
+    assert ScreenStandIn.submitted(ctx.dir) == []
+    assert %{effort: "high", effort_source: "status_line"} = row(ctx)
+    assert {:ok, _} = digest(ctx, third)
   end
 
   test "the checks refuse before anything is typed", ctx do
@@ -195,6 +230,19 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
       {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
       {:ok, %{rows: rows}} = CodingAgentFramework.Registry.rows(ctx.registry, "work")
       if Enum.any?(rows, &(&1.line_effort == effort)), do: {:ok, effort}
+    end)
+  end
+
+  # The session's reading's digest, once the Registry reads one other than `before`.
+  defp digest(ctx, before) do
+    await(fn ->
+      {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
+      {:ok, %{rows: rows}} = CodingAgentFramework.Registry.rows(ctx.registry, "work")
+
+      case Enum.find(rows, &(&1.line_digest not in [nil, before])) do
+        nil -> nil
+        row -> {:ok, row.line_digest}
+      end
     end)
   end
 

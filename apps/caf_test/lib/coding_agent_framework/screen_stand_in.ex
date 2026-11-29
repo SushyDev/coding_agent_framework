@@ -75,7 +75,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
     so no two draws have the same bytes) and `...Lw(Je)&&{effort:{level:HI(Je,Ce)}}`. A word
     `m` is drawn as id `claude-<m>-0`, as an alias resolves to a full id, and one that starts
     `claude-` as itself. It starts at `--model` and `--effort`, else `opus` and `medium`.
-    Written with `status_line: :still`, it draws at its start only, never after a switch;
+    When its `--settings` file's `statusLine` has `refreshInterval` (seconds, at least 1, as
+    2.1.322 reads it; `Accounts.prepare/3` writes one, F-357), it also draws every interval
+    while idle or running, keys or none, as the bundle's refresh timer does. Written with
+    `status_line: :still`, it draws at its start only, never after a switch;
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture).
 
@@ -352,7 +355,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     reloaded='#{reloaded}' shown='' ignore=0 status='#{status}' model=opus effort=medium
     # `choice` is the option the dialog holds, `drawn` the one its marker is drawn on. Until a
     # pending second draw (`redraw`, once; `every`, always), only `drawn` moves.
-    drawn=no redraw='#{redraw}' every='#{every}' pending='' first_at=0
+    drawn=no redraw='#{redraw}' every='#{every}' pending='' first_at=0 settings=''
     given=$(printf '%s\\n' "$@")
     while [ $# -gt 0 ]; do
       case $1 in
@@ -362,6 +365,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         --screen) screen=$2; shift 2 ;;
         --model) model=$2; shift 2 ;;
         --effort) effort=$2; shift 2 ;;
+        --settings) settings=$2; shift 2 ;;
         --ignore-escapes) ignore=$2; shift 2 ;;
         --) prompt=$2; break ;;
         *) shift ;;
@@ -375,6 +379,16 @@ defmodule CodingAgentFramework.ScreenStandIn do
       mark="\\"$(pwd -P)\\":{\\"hasTrustDialogAccepted\\":true"
       [[ $json == *"$mark"* ]] && dialogs=${dialogs#trust}
     fi
+    # The status line's `refreshInterval` from the `--settings` file (F-357), in seconds, at
+    # least 1 as 2.1.322 takes it (`Math.max(1,n)*1000`): with `draw`, it draws again every
+    # interval past its startup dialogs, a key or none.
+    refresh=''
+    if [ "$status" = draw ] && [ -n "$settings" ]; then
+      s=$(#{program!(:cat)} "$settings" 2>/dev/null)
+      [[ $s =~ \\"refreshInterval\\":[[:space:]]*([0-9]+) ]] && refresh=${BASH_REMATCH[1]}
+      [ -n "$refresh" ] && [ "$refresh" -lt 1 ] && refresh=1
+    fi
+    next_at=0 idle_at=0
     # The startup dialogs left to answer; the first is shown.
     set -- $dialogs
     [ $# -gt 0 ] && screen=$1
@@ -530,17 +544,35 @@ defmodule CodingAgentFramework.ScreenStandIn do
       fi
       draw
     }
+    # The refresh's clock: a draw every interval while idle or running, and the stand-in's own
+    # exit still `idle` seconds after its last key.
+    ticking() { [ -n "$refresh" ] && { [ $screen = idle ] || [ $screen = running ]; }; }
+    idle_at=$(($(ms) + #{idle} * 1000))
     while :; do
       wait=#{idle}
       if [ -n "$pending" ]; then
         left=$((first_at + ${redraw:-$every} - $(ms)))
         if [ $left -le 0 ]; then again; continue; fi
         wait=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
+      elif ticking; then
+        now=$(ms)
+        [ $next_at -eq 0 ] && next_at=$((now + refresh * 1000))
+        if [ $now -ge $idle_at ]; then break; fi
+        if [ $now -ge $next_at ]; then
+          statusline; next_at=$((now + refresh * 1000)); continue
+        fi
+        left=$((next_at - now)); [ $((idle_at - now)) -lt $left ] && left=$((idle_at - now))
+        wait=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
       fi
       IFS= read -r -N1 -t $wait key
       got=$?
-      # A read that timed out on a pending draw draws it; any other end of input ends.
-      if [ $got -ne 0 ]; then [ -n "$pending" ] && [ $got -gt 128 ] && continue; break; fi
+      # A read that timed out on a pending draw, or the refresh's, draws it; any other end of
+      # input ends.
+      if [ $got -ne 0 ]; then
+        { [ -n "$pending" ] || ticking; } && [ $got -gt 128 ] && continue
+        break
+      fi
+      idle_at=$(($(ms) + #{idle} * 1000))
       if [ $screen = limit_wait ]; then
         continue
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then

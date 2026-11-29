@@ -2393,8 +2393,16 @@ is told at most once per idle state across restarts.
   the one read before the keys, and that names the value, confirms it, within
   `switch_read_back:`, else `{:unknown, :no_read_back}` with the row unchanged. `Sessions`
   (`switched/5`) then writes the operator's word to `model`, or the level to `effort` with
-  `effort_source` `status_line`. A switch to the value a reading first read within
-  `switch_fresh:` names types nothing. The
+  `effort_source` `status_line`; a model also keeps the confirming reading's `model.id` as
+  `model_id` (F-357), nil until a switch confirms one. A switch to the value a reading first
+  read within `switch_fresh:` names types nothing, and writes the row from that reading
+  (`Reload.tla`'s `SwitchInForce`: the session ran at the value within the bound, not
+  necessarily since a person's own switch whose draw has not come). The account's
+  `statusLine` setting has `refreshInterval` 10 (seconds; Claude Code takes at least 1), so an
+  idle session draws every 10 s and keeps a reading newer than `switch_fresh:` (30 s), at one
+  run of `statusline.sh` per session per 10 s. The operator reaches the switch as the
+  `set_model` and `set_effort` tools and `Operator.set_model/3` and `set_effort/3`, and a main
+  session's start and resume take `effort:` beside `model:` (`Mains`, F-357). The
   tools' schema offers the levels as an `enum`, so a client picks and checks one before the call
   (F-219): `caf_mcp` does not use `caf_cli`, so `MCP.start_link/1` takes `efforts:` (a required
   list of strings, refused `{:bad, :efforts}` when missing, empty or not all strings) and the
@@ -3010,6 +3018,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `ask(questions)` | any agent | asks a person one to four questions, each with a header, its text and two to four options (a label and a description each, and whether several may be chosen), so an app can show it as a dialog; answers the ask's id at once and never waits. The person's answer comes later as a message from the operator, one line per question (F-138) |
 | `reload()` | any agent | reloads the caller's own tools |
 | `reload_plugins(agent)` | the operator | types `/reload-plugins` into an interactive agent's idle session with an empty box, checked as a typed message is, and reads its result line (F-233); each call is an act in `Acts` with no state claimed, since a reload moves none and may be made again. A headless delegate is refused `headless`: it has no screen, and loads its plugins at its next start. An idle session the framework delivers to by the waiter has one holding its turn (F-241, `Reload.tla`): with a row to it open the row goes first by that waiter and the reload is refused `message_due`, else the waiter is passed (it exits 0 and wakes nothing) and the reload is typed once the turn reads idle with no waiter, within 5 s, else it is `unknown` with nothing typed. No waiter holds after it until a turn ends, so the next row is typed |
+| `set_model(agent, model)` / `set_effort(agent, effort)` | the operator | switches an interactive agent's running session (F-357, through `Mailbox.set_model/4` and `set_effort/4`, F-356, `Reload.tla`'s switch): `/model <m>` or `/effort <l>` typed into its idle turn once a row open to it went first and a turn under way ended, the waiter passed as the reload's is, and read back from its status line; the agent row moves only once a draw since the Enter names the value, and a fresh reading that already names it types nothing. Each call is an act in `Acts` with no state claimed, the value in its detail, settled by the answer, which is the mailbox's as it is: `%{model: m}` or `%{effort: l}`; refused `unknown_model`, `bad_effort`, `headless`, `ended`, `no_status_line`, `busy` (past the wait with nothing typed) and the rest `Mailbox` names; `unknown` `no_read_back` when no draw since named it |
 
 **Who calls.** The tools are served over MCP's HTTP transport from the framework's node, at
 `http://127.0.0.1:<port>/mcp`, with no program between. `MCP` makes each agent a token and

@@ -48,9 +48,24 @@
 (* The switch models Mailbox.set_model/4 and set_effort/4 (their wait,     *)
 (* pass and read-back, F-356), Inlet.command/4, the Registry's read of a   *)
 (* session's status line (`line_model`, `line_effort`, F-347; a draw is    *)
-(* told by `line_digest`), and Sessions.switched/5's write of the row. A   *)
-(* switch to the value a fresh reading already names types nothing and is  *)
-(* left out (F-356's new-1).                                               *)
+(* told by `line_digest`), and Sessions.switched/5's write of the row.     *)
+(*                                                                         *)
+(* The switch to the value in force (F-357, F-356's new-1), with InForce:  *)
+(* a reading first read within `switch_fresh:` that names the value        *)
+(* answers ok with nothing typed, and the row is written from it           *)
+(* (SwitchInForce). A reading names what the session ran at when it was    *)
+(* drawn, so a person's own switch not drawn yet leaves it naming the old  *)
+(* value: the shortcut cannot promise RowReadBack's "since the Enter",     *)
+(* only that the session ran at the value within the bound (InForceRecent) *)
+(* . The bound is abstract: Age is the step where it passes, and the       *)
+(* session's values since then are `recent`. A read is fresh when the draw *)
+(* it finds came since the last Age. That rests on the status line's       *)
+(* `refreshInterval` (Accounts.prepare/3): `line_at` is the first read of  *)
+(* a reading's bytes, not its draw, and with a draw every interval R the    *)
+(* bytes a read finds are at most R old, so the model's bound is           *)
+(* `switch_fresh:` plus R. Without it a reading first read now may have    *)
+(* been drawn long before. With InForce, Claude Code also draws at that     *)
+(* interval when nothing changed (Draw with `line = live`).                *)
 (*                                                                         *)
 (* Left abstract: time (the reload's bound is a step it may take while it  *)
 (* waits); the screen, but for what the keys put in the box; the result    *)
@@ -77,6 +92,7 @@ CONSTANTS
     MaxSwitches, \* the operator's switches
     MaxOwn,      \* a person's own switches, typed in the session
     Values,      \* the models (or levels) a session may run at
+    InForce,     \* TRUE: the refresh interval, and the switch to the value in force
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -87,12 +103,14 @@ Breaks == {
     "NoInletStep",    \* a typed row's keys go while the reload's are in the box
     "TypeInTurn",     \* the switch is typed without waiting for the turn's end
     "RowBeforeReadBack", \* the row moves at the switch's Enter, with no read-back
-    "OldDraw"         \* the read-back takes a read after the Enter of a draw before it
+    "OldDraw",        \* the read-back takes a read after the Enter of a draw before it
+    "StaleInForce"    \* the value in force answers from a reading older than the bound
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxPrompts \in Nat /\ MaxReloads \in Nat
 ASSUME MaxSwitches \in Nat /\ MaxOwn \in Nat /\ Values # {}
+ASSUME InForce \in BOOLEAN
 
 Rows == {"none", "queued", "sending", "delivered"}
 Reloads == {"none", "waiting", "typing", "ok", "refused", "unknown"}
@@ -124,10 +142,15 @@ VARIABLES
     owns,     \* how many own switches a person typed
     rowVal,   \* Sessions: the value on the agent row
     ranAt,    \* ghost: the values the session has run at since the switch's Enter
-    badRow    \* ghost: the row was moved to a value the session has not run at since
+    badRow,   \* ghost: the row was moved to a value the session has not run at since
+    lineFresh,\* the status line's last draw came within the bound
+    seenFresh,\* the Registry's last read found such a draw
+    recent,   \* ghost: the values the session ran at within the bound
+    badForce  \* ghost: the value in force answered a value not in `recent`
 
+forceVars == <<lineFresh, seenFresh, recent, badForce>>
 switchVars == <<live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
-                rowVal, ranAt, badRow>>
+                rowVal, ranAt, badRow, forceVars>>
 vars == <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
           switchVars>>
 
@@ -232,19 +255,23 @@ Own(v) ==
     /\ owns' = owns + 1
     /\ live' = v
     /\ ranAt' = IF switch = "confirming" THEN ranAt \cup {v} ELSE ranAt
+    /\ recent' = IF InForce THEN recent \cup {v} ELSE recent
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   line, seen, drawn, fresh, afterRead, switch, target, switches, rowVal, badRow>>
+                   line, seen, drawn, fresh, afterRead, switch, target, switches, rowVal, badRow,
+                   lineFresh, seenFresh, badForce>>
 
 \* Claude Code draws its status line again once a value it shows changed
 \* (F-347: `mainLoopModel` and `effortValue` are among the inputs it
-\* watches), some time after the change.
+\* watches), some time after the change; with InForce also every refresh
+\* interval, with nothing changed. A draw is within the bound until Age.
 Draw ==
-    /\ line # live
+    /\ line # live \/ InForce
     /\ line' = live
     /\ drawn' = (drawn \/ switch = "confirming")
+    /\ lineFresh' = InForce
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, seen, fresh, afterRead, switch, target, switches, owns, rowVal, ranAt,
-                   badRow>>
+                   badRow, seenFresh, recent, badForce>>
 
 \* The Registry reads the status line's reading (`Registry.read/2`): the
 \* last draw. A read of a draw made since the switch's Enter is fresh.
@@ -252,8 +279,20 @@ Read ==
     /\ seen' = line
     /\ afterRead' = (afterRead \/ switch = "confirming")
     /\ fresh' = (fresh \/ (switch = "confirming" /\ drawn))
+    /\ seenFresh' = lineFresh
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   live, line, drawn, switch, target, switches, owns, rowVal, ranAt, badRow>>
+                   live, line, drawn, switch, target, switches, owns, rowVal, ranAt, badRow,
+                   lineFresh, recent, badForce>>
+
+\* The fresh bound passes (InForce): the draws so far, and the reading the
+\* Registry holds, are older than it, and the session's values within the
+\* bound are the one it runs at now.
+Age ==
+    /\ InForce
+    /\ lineFresh' = FALSE /\ seenFresh' = FALSE /\ recent' = {live}
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, switch, target, switches, owns,
+                   rowVal, ranAt, badRow, badForce>>
 
 -----------------------------------------------------------------------------
 (* The reload *)
@@ -312,7 +351,22 @@ SwitchAsks(v) ==
     /\ switch' = "waiting"
     /\ target' = v
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   live, line, seen, drawn, fresh, afterRead, owns, rowVal, ranAt, badRow>>
+                   live, line, seen, drawn, fresh, afterRead, owns, rowVal, ranAt, badRow,
+                   forceVars>>
+
+\* The value in force (InForce): a fresh reading that names v answers ok at
+\* once, nothing typed, and the row is written from that reading. Under
+\* StaleInForce a reading older than the bound answers too.
+SwitchInForce(v) ==
+    /\ InForce
+    /\ switch \in {"none"} \cup SwitchAnswered /\ switches < MaxSwitches
+    /\ seen = v /\ (seenFresh \/ Break = "StaleInForce")
+    /\ switches' = switches + 1
+    /\ switch' = "ok" /\ target' = v /\ rowVal' = seen
+    /\ badForce' = (badForce \/ v \notin recent)
+    /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
+                   live, line, seen, drawn, fresh, afterRead, owns, ranAt, badRow,
+                   lineFresh, seenFresh, recent>>
 
 \* While it waits, in Mailbox's step: with the turn idle and no row open,
 \* the waiter that holds is passed, as the reload's is. With a row open it
@@ -332,7 +386,7 @@ SwitchKeys ==
     /\ switch' = "typing"
     /\ UNCHANGED <<turn, waiter, row, via, reload, reloads, prompts, passedDue,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow>>
+                   ranAt, badRow, forceVars>>
 
 \* Its Enter: a local command, which starts no turn. Claude Code takes it,
 \* or not (a model it does not know, a level the model lowers). Under
@@ -343,6 +397,7 @@ SwitchEnter ==
     /\ \E v \in {live, target} :
           /\ live' = v
           /\ ranAt' = {v}
+          /\ recent' = IF InForce THEN recent \cup {v} ELSE recent
           /\ IF Break = "RowBeforeReadBack"
                 THEN /\ switch' = "ok" /\ rowVal' = target
                      /\ badRow' = (badRow \/ v # target)
@@ -350,7 +405,7 @@ SwitchEnter ==
                      /\ UNCHANGED <<rowVal, badRow>>
     /\ drawn' = FALSE /\ fresh' = FALSE /\ afterRead' = FALSE
     /\ UNCHANGED <<waiter, row, via, reload, reloads, prompts, passedDue,
-                   line, seen, target, switches, owns>>
+                   line, seen, target, switches, owns, lineFresh, seenFresh, badForce>>
 
 \* The read-back: the row takes the operator's word once a Registry read of
 \* a draw made since the Enter shows it. Under OldDraw any read since the
@@ -361,7 +416,8 @@ Confirm ==
     /\ switch' = "ok" /\ rowVal' = target
     /\ badRow' = (badRow \/ target \notin ranAt)
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
-                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, ranAt>>
+                   live, line, seen, drawn, fresh, afterRead, target, switches, owns, ranAt,
+                   forceVars>>
 
 \* Past the wait's bound with nothing typed: busy.
 SwitchBusy ==
@@ -369,7 +425,7 @@ SwitchBusy ==
     /\ switch' = "busy"
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow>>
+                   ranAt, badRow, forceVars>>
 
 \* Past the read-back's bound: unknown, and the row as it was.
 ReadBound ==
@@ -377,7 +433,7 @@ ReadBound ==
     /\ switch' = "unknown"
     /\ UNCHANGED <<turn, waiter, row, via, box, inlet, reload, reloads, prompts, passedDue, wrong,
                    live, line, seen, drawn, fresh, afterRead, target, switches, owns, rowVal,
-                   ranAt, badRow>>
+                   ranAt, badRow, forceVars>>
 
 -----------------------------------------------------------------------------
 
@@ -398,12 +454,16 @@ Init ==
     /\ drawn = FALSE /\ fresh = FALSE /\ afterRead = FALSE
     /\ switch = "none" /\ target = live /\ switches = 0 /\ owns = 0
     /\ ranAt = {} /\ badRow = FALSE
+    /\ lineFresh = InForce /\ seenFresh = InForce /\ badForce = FALSE
+    \* Without InForce the ghost stays empty, so it splits no state.
+    /\ recent = IF InForce THEN {live} ELSE {}
 
 Next ==
     \/ \E m \in Msgs : Due(m) \/ Hand(m) \/ Wakes(m) \/ TypedKeys(m) \/ TypedEnter(m)
     \/ TurnEnds \/ Prompt \/ WaiterExpires \/ Draw \/ Read \/ \E v \in Values : Own(v)
     \/ Asks \/ ReloadKeys \/ ReloadEnter \/ ReloadBound
-    \/ \E v \in Values : SwitchAsks(v)
+    \/ \E v \in Values : SwitchAsks(v) \/ SwitchInForce(v)
+    \/ Age
     \/ SwitchPass \/ SwitchKeys \/ SwitchEnter \/ Confirm \/ SwitchBusy \/ ReadBound
 
 Fairness ==
@@ -433,6 +493,7 @@ TypeOK ==
     /\ switch \in Switches
     /\ switches \in 0..MaxSwitches /\ owns \in 0..MaxOwn
     /\ {drawn, fresh, afterRead, badRow} \subseteq BOOLEAN
+    /\ {lineFresh, seenFresh, badForce} \subseteq BOOLEAN /\ recent \subseteq Values
 
 \* Every write's Enter, a typed row's, the reload's and the switch's, goes
 \* into an idle turn only: no woken turn starts between its keys and its
@@ -448,6 +509,11 @@ DueFirst == passedDue = {}
 \* The row takes the operator's word only once the session ran at it after
 \* the switch's Enter, as a draw since then shows.
 RowReadBack == ~badRow
+
+\* The value in force is answered, and written to the row, only when the
+\* session ran at it within the fresh bound: a reading older than the bound
+\* may name a value a person's own switch has left since.
+InForceRecent == ~badForce
 
 \* A switch answered busy typed nothing.
 BusyTypedNothing == switch = "busy" => "switch" \notin inlet /\ box # "switch"

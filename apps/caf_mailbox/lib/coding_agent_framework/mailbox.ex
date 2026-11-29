@@ -621,7 +621,10 @@ defmodule CodingAgentFramework.Mailbox do
   reason}` (its reading could not be read; nothing was typed). Then:
 
   1. **Already in force.** A reading first read within `fresh:` ms (30 000) that names `model`
-     answers ok with nothing typed, and the row is written as a confirmed switch writes it.
+     answers ok with nothing typed, and the row is written from that reading as a confirmed
+     switch writes it (`Reload.tla`'s `SwitchInForce`). The account's status line redraws
+     every 10 s (`Accounts.prepare/3`'s `refreshInterval`, F-357), so an idle session has such
+     a reading.
   2. **The wait.** In `Mailbox`'s own step, as the reload's pass is: with a row open to the
      agent it waits for that row to go first by the waiter; with a turn under way, for its end;
      with the turn ended and a waiter holding, the waiter is passed (it exits 0 and wakes
@@ -632,7 +635,8 @@ defmodule CodingAgentFramework.Mailbox do
   4. **The read-back.** The `Registry` is read until a reading whose digest differs from the
      one kept names `model` (`model.id` is the word, or holds it between dashes: `opus` in
      `claude-opus-4-5`), within `read_back:` ms (10 000): then `Sessions.switched/5` writes the
-     row and the answer is `{:ok, %{model: model}}`. Past it, `{:unknown, :no_read_back}`, the
+     row, the word to `model` and that reading's `model.id` to `model_id` (F-357), and the
+     answer is `{:ok, %{model: model}}`. Past it, `{:unknown, :no_read_back}`, the
      row unchanged: the command went in, and no draw since named it.
 
   The bounds are the instance's (`switch_wait:`, `switch_read_back:`, `switch_fresh:`); options
@@ -2125,7 +2129,7 @@ defmodule CodingAgentFramework.Mailbox do
 
       {:ok, line} ->
         if now() - line.line_at <= bounds.fresh and names?(line, change),
-          do: confirmed(reads, row, change),
+          do: confirmed(reads, row, change, line),
           else: switch_wait(mailbox, reads, row, change, bounds, now() + bounds.wait)
 
       other ->
@@ -2229,7 +2233,7 @@ defmodule CodingAgentFramework.Mailbox do
     case line_now(reads, row) do
       {:ok, %{line_digest: digest} = line} when digest != before ->
         if names?(line, change),
-          do: confirmed(reads, row, change),
+          do: confirmed(reads, row, change, line),
           else: later(reads, row, change, before, deadline)
 
       {:ok, _same} ->
@@ -2254,9 +2258,12 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # The row's write, by its one writer: the answer is the value now on the row.
-  defp confirmed(reads, row, {field, value} = change) do
-    case Sessions.switched(reads.sessions, row.name, row.pid, change, timeout: @step) do
+  # The row's write, by its one writer: the answer is the value now on the row. A model keeps
+  # the reading's `model.id` beside the operator's word (F-357), the id that confirmed it.
+  defp confirmed(reads, row, {field, value} = change, line) do
+    written = if field == :model, do: {:model, value, line.line_model}, else: change
+
+    case Sessions.switched(reads.sessions, row.name, row.pid, written, timeout: @step) do
       {:ok, _row} -> {:ok, %{field => value}}
       {:refused, why} when why in [:no_session, :replaced] -> {:refused, :ended}
       {:refused, {:not_running, _}} -> {:refused, :ended}
