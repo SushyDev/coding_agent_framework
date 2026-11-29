@@ -8,9 +8,15 @@
 #   devenv shell -- bin/check-model Agent_Viewers               one configuration, by its name
 #   devenv shell -- bin/check-model slow/Agent_RestartsWrites   one slow configuration
 #
-# TLC runs on every core while the load is under half the cores, and on 2 workers at or over it,
-# so a busy shared host keeps its cores for others; TLC_WORKERS names a number (or `auto`) instead:
-# TLC_WORKERS=4 bin/check-model. The 30 s rule below is judged only on a run on every core.
+# TLC runs on every core while the host is quiet, and on 1 worker while it is busy, so a busy
+# shared host keeps its cores for others. The host is busy when the 1-minute load is at or over
+# half the cores, or, where /proc/pressure/cpu exists (Linux), when its `some` avg60 is at or over
+# 40 (CAF_TLC_PSI names another bound). Niceness alone does not keep a run out of that pressure.
+# TLC_WORKERS names a number (or `auto`) instead: TLC_WORKERS=4 bin/check-model. A run on a number
+# of workers also starts the JVM with -XX:ActiveProcessorCount= that number, through
+# JAVA_TOOL_OPTIONS after any the caller set, because the JVM sizes its GC and JIT threads by the
+# cores it sees whatever TLC's workers are. A run on every core sets no processor count. The 30 s
+# rule below is judged only on a run on every core.
 #
 # The fast configurations finish in under 30 s each and run in the test gate. The slow ones are
 # run by hand, and their times go in the build note. Each time is printed with the host's load,
@@ -62,15 +68,55 @@ load() {
   echo "$one"
 }
 
-# TLC's workers for one configuration: TLC_WORKERS when it is set; else every core while the load
-# is under half the cores, and 2 at or over it, so a busy shared host keeps its cores for others.
+psi_bound="${CAF_TLC_PSI:-40}"
+
+# The CPU pressure's `some` avg60, a percent, from /proc/pressure/cpu; empty where the kernel has
+# none (macOS, or Linux without PSI). Bash builtins alone, as the PATH holds only devenv's tools.
+pressure() {
+  local kind avg10 avg60 rest
+  if [[ -r /proc/pressure/cpu ]]; then
+    while read -r kind avg10 avg60 rest; do
+      if [[ "$kind" == some ]]; then
+        echo "${avg60#avg60=}"
+        return
+      fi
+    done </proc/pressure/cpu
+  fi
+}
+
+# Why the host reads busy, given the load and the pressure: `load …`, `pressure …`, both, or
+# empty when it is quiet. An unknown load counts as busy.
+busy_because() {
+  local why=""
+  if [[ "$1" == "?" ]] || ((${1%.*} * 2 >= cores)); then
+    why="load $1 at or over half of $cores cores"
+  fi
+  if [[ -n "$2" ]] && ((${2%.*} >= psi_bound)); then
+    why="${why:+$why; }pressure $2 at or over $psi_bound"
+  fi
+  echo "$why"
+}
+
+# TLC's workers for one configuration: TLC_WORKERS when it is set; else every core while the host
+# is quiet, and 1 while it is busy.
 workers_for() {
   if [[ -n "${TLC_WORKERS:-}" ]]; then
     echo "$TLC_WORKERS"
-  elif [[ "$1" != "?" ]] && ((${1%.*} * 2 < cores)); then
+  elif [[ -z "$1" ]]; then
     echo auto
   else
-    echo 2
+    echo 1
+  fi
+}
+
+# The JAVA_TOOL_OPTIONS for a run on the given workers: the caller's, plus the processor count
+# when the workers are a number. The tlc wrapper takes no JVM flags of its own.
+java_options_for() {
+  local given="${JAVA_TOOL_OPTIONS:-}"
+  if [[ "$1" == auto ]]; then
+    echo "$given"
+  else
+    echo "${given:+$given }-XX:ActiveProcessorCount=$1"
   fi
 }
 
@@ -109,9 +155,13 @@ for cfg in "${configs[@]}"; do
 
   status=0
   under=$(load)
-  workers=$(workers_for "$under")
+  psi=$(pressure)
+  busy=$(busy_because "$under" "$psi")
+  workers=$(workers_for "$busy")
+  options=$(java_options_for "$workers")
+  if [[ "$workers" == auto ]]; then processors="every"; else processors="$workers"; fi
   started=$(date +%s)
-  (cd "$specs" &&
+  (cd "$specs" && export JAVA_TOOL_OPTIONS="$options" &&
     "$tlc" -workers "$workers" -cleanup -noGenerateSpecTE -metadir "$out/states-$name" \
       -config "$relative" "$spec.tla") >"$out/$name.out" 2>&1 || status=$?
   seconds=$(($(date +%s) - started))
@@ -122,6 +172,11 @@ for cfg in "${configs[@]}"; do
   depth=$(grep -Eo 'depth of the complete state graph search is [0-9]+' "$out/$name.out" |
     grep -Eo '[0-9]+$' || true)
   echo "   ${states:-no state count}; depth ${depth:-?}; ${seconds} s at load $under on $cores cores, $workers workers"
+  if [[ -n "$busy" ]]; then
+    echo "   $processors processors; host busy: $busy"
+  else
+    echo "   $processors processors; host quiet: load $under, pressure ${psi:-not read} under $psi_bound"
+  fi
 
   # The 30 s rule, for a fast configuration, judged only under a load below the core count.
   if [[ "$relative" != slow/* && $seconds -gt 30 ]]; then
@@ -168,7 +223,13 @@ for cfg in "${parsed[@]}"; do
   relative="${cfg#"$specs"/}"
   echo "== parse $relative ($spec.tla)"
   status=0
-  (cd "$specs" &&
+  # A parse runs on 1 worker on any host; on a busy one its JVM also sees 1 processor.
+  if [[ -n "$(busy_because "$(load)" "$(pressure)")" ]]; then
+    options=$(java_options_for 1)
+  else
+    options=$(java_options_for auto)
+  fi
+  (cd "$specs" && export JAVA_TOOL_OPTIONS="$options" &&
     "$tlc" -workers 1 -cleanup -noGenerateSpecTE -metadir "$out/states-parse-$name" \
       -simulate num=1 -depth 1 -config "$relative" "$spec.tla") >"$out/parse-$name.out" 2>&1 ||
     status=$?
