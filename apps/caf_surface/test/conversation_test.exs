@@ -25,7 +25,8 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
         env: %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"},
         user: "tester",
         interval: 200,
-        undeclared_cues: :raise
+        undeclared_cues: :raise,
+        pressure: calm_pressure(dir)
       )
 
     File.mkdir_p!(home)

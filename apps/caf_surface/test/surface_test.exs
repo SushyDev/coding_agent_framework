@@ -46,7 +46,9 @@ defmodule CodingAgentFramework.SurfaceTest do
       env: %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"},
       user: "tester",
       interval: 200,
-      undeclared_cues: :raise
+      undeclared_cues: :raise,
+      # The host's own stall times would bar leases on a loaded host (F-331).
+      pressure: calm_pressure(dir)
     ]
 
     {:ok, config} = Config.new(fields)
@@ -223,7 +225,7 @@ defmodule CodingAgentFramework.SurfaceTest do
        ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
     fields = [home: ctx.home, instance: ctx.i, programs: programs, env: %{path: "/nonexistent"}]
-    {:ok, config} = Config.new(fields ++ [agents: false])
+    {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     assert Enum.sort(Map.keys(parts)) == Enum.sort([:home | Config.agentless()])
 
@@ -302,7 +304,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "holds reads two leases with their jobs, the copies and the pressure", ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
     fields = [home: ctx.home, instance: ctx.i, programs: programs, env: %{path: "/nonexistent"}]
-    {:ok, config} = Config.new(fields ++ [agents: false])
+    {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     {:ok, units} = CodingAgentFramework.job_units(config, :heavy, "app")
     lease = %{class: :heavy, module: "app", units: units}
@@ -438,7 +440,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # The brief's turn waits on a permission, so the delegate runs until it is killed twice.
     File.write!(Path.join(ctx.dir, "hold"), "")
     parts = start(ctx.config)
-    {:ok, _} = MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    "app-unit-one" = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
     svc = Path.join(ctx.dir, "svc")
     argv = [program!(:sh), "-c", echo_tail!(svc), Path.join(svc, "it")]
@@ -547,8 +549,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "a delegate stopped after its report is `ended`, and its services end", ctx do
     parts = start(ctx.config)
 
-    {:ok, %{delegate: "app-unit-one"}} =
-      MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    "app-unit-one" = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
 
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
     {:ok, %{id: id}} = row(ddb, &(&1.name == "app-unit-one"))
@@ -632,8 +633,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "a delegate asks a person; the app answers once, and the delegate takes it", ctx do
     parts = start(ctx.config)
 
-    {:ok, %{delegate: "app-unit-one"}} =
-      MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    "app-unit-one" = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
 
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
     {:ok, _} = row(ddb, &(&1.status == "finished"))
@@ -968,7 +968,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # With `work` flagged, a start picks `side` though `work` is first at equal room: a
     # delegate's start by its parent, which takes its lease from the `Scheduler` for the account
     # it picked, and the operator's.
-    assert {:ok, %{delegate: "app-unit-one"}} = by_parent.("unit/one")
+    assert started!(by_parent.("unit/one")) == "app-unit-one"
     assert account.("app-unit-one") == "side"
 
     assert %{outcome: "granted", account: "side"} =
@@ -979,7 +979,7 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     # The flag lifted, each goes to `work`.
     flag.([])
-    assert {:ok, %{delegate: "app-unit-three"}} = by_parent.("unit/three")
+    assert started!(by_parent.("unit/three")) == "app-unit-three"
     assert account.("app-unit-three") == "work"
     assert {:ok, %{delegate: "app-unit-four"}} = by_operator.("unit/four")
     assert account.("app-unit-four") == "work"
@@ -1030,8 +1030,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert checkout =~ "Application Support/app/framework/checkouts/"
     assert {:ok, %{path: ^checkout, clean: "true"}} = Mains.checkout(parts.mains, "app")
 
-    assert {:ok, %{delegate: "app-unit-one"}} =
-             MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    assert started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))) ==
+             "app-unit-one"
 
     # The stand-in answers its brief at once: the delegate's report is taken, and its session
     # row exists, never refused.
@@ -1261,8 +1261,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     parts = start(ctx.config)
     {:ok, %{ref: _}} = CodingAgentFramework.subscribe(ctx.i, ["prompts"])
 
-    assert {:ok, %{delegate: name}} =
-             MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
 
     {:ok, sid} = await(fn -> ok(Table.get(ctx.sessions, "ws", name).session_id) end, 20_000)
     tool = %{"tool_use_id" => "t1", "tool_name" => "Bash", "tool_input" => %{"command" => "ls"}}
@@ -1415,13 +1414,12 @@ defmodule CodingAgentFramework.SurfaceTest do
     parts = start(ctx.config)
     {_, 0} = System.cmd(program!(:mkfifo), [Path.join(ctx.dir, "bg.fifo")])
 
-    assert {:ok, %{delegate: "app-unit-one"}} =
-             MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))
+    assert started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))) ==
+             "app-unit-one"
 
     bg = Map.put(args("unit/two"), "brief", "bg go")
 
-    assert {:ok, %{delegate: "app-unit-two"}} =
-             MCP.call(parts.mcp, "app-main", "start_delegate", bg)
+    assert started!(MCP.call(parts.mcp, "app-main", "start_delegate", bg)) == "app-unit-two"
 
     for name <- ~w(app-unit-one app-unit-two),
         do:
@@ -1481,6 +1479,18 @@ defmodule CodingAgentFramework.SurfaceTest do
 
   defp args(branch),
     do: %{"project" => "app", "branch" => branch, "model" => "opus", "brief" => "Go."}
+
+  # The delegate's name from a start the next lines rely on (F-331). A start whose lease queued,
+  # or that waits at a usage limit, answers `{:ok, _}` before its Sessions row exists, so it
+  # fails here, at the start, rather than at a later read of the row.
+  defp started!(answer) do
+    assert {:ok, %{delegate: name} = started} = answer
+
+    assert Map.take(started, [:queued, :waiting]) == %{},
+           "the start answered before its session row: #{inspect(answer)}"
+
+    name
+  end
 
   defp pids(ctx),
     do: {:ok, for(n <- ~w(app-unit-one app-unit-two), do: Table.get(ctx.sessions, "ws", n).pid)}

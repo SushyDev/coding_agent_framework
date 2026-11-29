@@ -249,6 +249,13 @@ defmodule CodingAgentFramework.Delegates do
   `limit_margin:` it picks its account again and asks for its lease under its own request id
   (StartAtReset); a newer limit makes it wait for that reset. Once it leaves `waiting` its
   parent is told as above. A second start of its name is refused `{:waiting, name}`.
+
+  **Before the row** (F-331): an answer with `queued:` or `waiting:` comes before `Sessions`
+  has the delegate's agent row, which is written only once the lease is granted, so
+  `Sessions.put_meta/3` on its name is refused `:no_session` until then. Every other `{:ok, _}`
+  comes after the row is written. To tag a delegate that may queue, pass `:meta` here, which
+  the row takes when it is written (a waiting start keeps it in its request), or wait for the
+  start's notice.
   """
   def start_delegate(delegates, parent, project, branch, model, brief, opts \\ []) do
     how = if Keyword.get(opts, :interactive, false), do: :interactive, else: :headless

@@ -27,7 +27,10 @@ defmodule CodingAgentFramework.MCP do
     notice from `framework`, once (F-170); the operator's start waits for the lease unless it
     says `wait: false`. A start that finds every usable account at a usage limit answers
     `%{delegate: name, waiting: until}` at once, whatever `wait`, and its outcome comes as that
-    notice too (F-196);
+    notice too (F-196). An answer with `queued:` or `waiting:` comes before the delegate has
+    a row in `Sessions` (F-331): `Sessions.put_meta/3` on it is refused `:no_session` until
+    the lease is granted. To tag such a delegate, the operator's start passes its own `meta`,
+    which the row takes when it is written, or the app waits for the start's notice;
   - `run_delegate(project, branch, model, brief, timeout)`: as `start_delegate`, then the
     mailbox's `await/4` on the report, the answer to the brief's uuid, all within `timeout`
     (ms, at most the `:cap`, a day unless the app says, and under the client's tool timeout less the margin:
@@ -215,7 +218,8 @@ defmodule CodingAgentFramework.MCP do
       name: "start_delegate",
       description:
         "Starts a delegate on a branch; answers its name, and its place in the queue while " <>
-          "no seat is free. Its report comes as a message.",
+          "no seat is free. A queued or waiting start has no session yet; its outcome comes " <>
+          "as a notice. Its report comes as a message.",
       inputSchema: %{
         type: "object",
         properties: Map.put(@start, :wait, @wait),

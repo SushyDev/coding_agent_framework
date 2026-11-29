@@ -25,6 +25,22 @@ defmodule CodingAgentFramework.TestHost do
   """
   def instance_name(label), do: "#{label}-#{System.unique_integer([:positive])}"
 
+  @doc """
+  A tree's `pressure:` option that reads stall times from files under `dir` that never grow,
+  so its `Scheduler` stays at `:ok`. Without it a tree reads the host's own `/proc/pressure`,
+  and a loaded host bars delegates' leases, so their starts queue in tests that do not
+  expect it (F-331).
+
+      Config.new(fields ++ [pressure: calm_pressure(dir)])
+      #=> the Scheduler reads `dir/calm-psi/{cpu,memory,io}`, all at zero
+  """
+  def calm_pressure(dir) do
+    psi = Path.join(dir, "calm-psi")
+    File.mkdir_p!(psi)
+    for f <- ~w(cpu memory io), do: File.write!(Path.join(psi, f), "some total=0\nfull total=0\n")
+    [source: :psi, dir: psi]
+  end
+
   # Below every kernel's ephemeral range (Linux 32768-60999, macOS 49152-65535), where the host
   # picks the local port of each outgoing connection and of each listen on port 0.
   @ports 20_000..32_767

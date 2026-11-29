@@ -66,7 +66,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
         agents: false,
         hosts: %{"mac" => entry},
         # The workstation's one heavy slot, and two on the other host (F-292).
-        resources: %{"seat" => 4, "slot" => 1, {"slot", "mac"} => 2}
+        resources: %{"seat" => 4, "slot" => 1, {"slot", "mac"} => 2},
+        pressure: calm_pressure(dir)
       )
 
     File.mkdir_p!(config.home)
