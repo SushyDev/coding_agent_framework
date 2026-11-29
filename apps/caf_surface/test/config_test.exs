@@ -265,19 +265,23 @@ defmodule CodingAgentFramework.ConfigTest do
   test "heavy: an entry's host is the workstation or a declared host (F-296)" do
     mac = Host.ssh("mac", "/usr/bin/ssh", "me@mac.local", "/bin/kill")
     hosts = %{"mac" => %{host: mac, dir: "/Users/me/caf"}}
-    heavy = [%{match: "mix test", class: :heavy, host: "mac"}]
+    heavy = [%{match: "^mix test", class: :heavy, host: "mac"}]
 
     assert {:ok, %Config{}} = new(hosts: hosts, heavy: heavy)
-    assert {:ok, %Config{}} = new(heavy: [%{match: "make", class: :heavy, host: "ws"}])
+    assert {:ok, %Config{}} = new(heavy: [%{match: "^make", class: :heavy, host: "ws"}])
     assert new(heavy: heavy) == {:refused, {:bad, :heavy, {:no_host, "mac"}}}
-    assert new(heavy: [%{match: "make", class: :heavy, host: ""}]) == {:refused, {:bad, :heavy}}
+    assert new(heavy: [%{match: "^make", class: :heavy, host: ""}]) == {:refused, {:bad, :heavy}}
 
     # Hosts in order (F-304): each declared, each named once.
-    listed = [%{match: "mix test", class: :heavy, host: ["mac", "ws"]}]
+    listed = [%{match: "^mix test", class: :heavy, host: ["mac", "ws"]}]
     assert {:ok, %Config{}} = new(hosts: hosts, heavy: listed)
     assert new(heavy: listed) == {:refused, {:bad, :heavy, {:no_host, "mac"}}}
-    twice = [%{match: "make", class: :heavy, host: ["ws", "ws"]}]
+    twice = [%{match: "^make", class: :heavy, host: ["ws", "ws"]}]
     assert new(heavy: twice) == {:refused, {:bad, :heavy}}
+
+    # F-348: a pattern not anchored at the command's start names its entry.
+    unanchored = [%{match: "^make", class: :heavy}, %{match: "mix test", class: :heavy}]
+    assert new(heavy: unanchored) == {:refused, {:bad, :heavy, {:unanchored, 1}}}
   end
 
   test "agents and restart_wait: an agentless tree on request; a bounded wait" do
