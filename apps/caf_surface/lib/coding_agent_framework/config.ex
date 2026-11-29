@@ -169,7 +169,9 @@ defmodule CodingAgentFramework.Config do
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,
     name}}`. `host: ["mac", "ws"]` names hosts in order of preference, the workstation by its
     `workstation` name: the run goes to the first that `Hosts` does not hold away or lacking,
-    and to the next once when its placement finds the host away (F-304). None by default;
+    and to the next once when its placement finds the host away (F-304). Such an entry may
+    name `forwards:`, its job's forwards, as `Jobs.run/6` takes them (F-334); a shape it cannot
+    read is `{:bad, :heavy}` too. None by default;
   - `extensions`: the app's bundles as data, each `{module, opts}` (F-188): the tree calls the
     module's `bundle(opts, part)` (`CodingAgentFramework.Extension`'s callback) and serves the
     bundle, `%{name, scope, tools}`, on the agents' MCP endpoint beside the framework's tools.
@@ -876,7 +878,7 @@ defmodule CodingAgentFramework.Config do
   defp heavy_host(fields) do
     known = [Map.get(fields, :workstation, "ws") | Map.keys(Map.get(fields, :hosts, %{}))]
     {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
-    Enum.find_value(heavy, fn {_, _, hosts} -> Enum.find(hosts || [], &(&1 not in known)) end)
+    Enum.find_value(heavy, fn {_, _, hosts, _} -> Enum.find(hosts || [], &(&1 not in known)) end)
   end
 
   # A name with no control character; on macOS a tree that runs agents must have it (see `user`
