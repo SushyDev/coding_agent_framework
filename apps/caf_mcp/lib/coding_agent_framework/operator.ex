@@ -150,8 +150,11 @@ defmodule CodingAgentFramework.Operator do
 
   @doc """
   Answers the startup dialog `agent`'s start waits on (F-140): `kind` `"trust"` or
-  `"imports"`, as the agent row shows it, by its option's `label`. Nothing answers one unless
-  the operator does, or the app's callback chose to.
+  `"imports"`, as the agent row shows it, by its option's `label`. In a folder the operator's
+  rule names (a worktree the framework made for the start, or a main session's configured
+  checkout), the framework presses both itself before the app's callback is asked (F-286,
+  F-313), so no row there waits on them. Anywhere else nothing answers one unless the operator
+  does, or the app's callback chose to.
 
       Operator.answer_startup(mcp, "app-main", "trust", "Yes, I trust this folder")
       #=> {:ok, :sent}
