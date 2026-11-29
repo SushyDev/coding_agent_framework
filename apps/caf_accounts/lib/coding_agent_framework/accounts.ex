@@ -38,6 +38,8 @@ defmodule CodingAgentFramework.Accounts do
   - `statusline.sh`, when `prepare/3` is given the host's `Programs`: the settings' `statusLine`
     command. Claude Code hands it a JSON text with the account's rate limits; it copies a text
     that has the weekly window to `usage_file/2`, which `CodingAgentFramework.Usage` reads, and
+    every text to `<status_dir/1>/<session id>.json`, one file per session, the newest reading
+    of each (F-347), which `CodingAgentFramework.Registry` reads beside the session's file. It
     prints nothing.
 
   This module works on this machine's file system; see `docs/build-notes/F-15.md`.
@@ -103,6 +105,17 @@ defmodule CodingAgentFramework.Accounts do
     with {:ok, _} <- config_dir(accounts, name),
          do: {:ok, Path.join([accounts.home, "usage", name <> ".json"])}
   end
+
+  @doc """
+  Where the status line command keeps each session's newest reading (F-347), one
+  `<session id>.json` per session: `<config dir>/framework/status`, beside the account's other
+  framework files. `CodingAgentFramework.Registry`'s read names the same folder.
+
+      iex> CodingAgentFramework.Accounts.status_dir("/srv/caf/accounts/work/claude")
+      "/srv/caf/accounts/work/claude/framework/status"
+  """
+  @spec status_dir(String.t()) :: String.t()
+  def status_dir(config_dir), do: Path.join([config_dir, "framework", "status"])
 
   @doc """
   Creates the account's config directory and writes its framework files from `data`:
@@ -462,15 +475,23 @@ defmodule CodingAgentFramework.Accounts do
     with {:ok, %{sh: sh, cat: cat}} <- Programs.take(programs, [:sh, :cat]),
          {:ok, file} <- usage_file(accounts, name) do
       script = Path.join([dir, "framework", "statusline.sh"])
+      status = status_dir(dir)
 
-      # Kept only when it has the weekly window: a session's text before its first answer from
-      # the API has none, and must not replace a reading. `"seven_day"` with its closing quote
-      # matches no longer key.
+      # Kept for Usage only when it has the weekly window: a session's text before its first
+      # answer from the API has none, and must not replace a reading. `"seven_day"` with its
+      # closing quote matches no longer key. Every text is also kept per session (F-347), under
+      # its `session_id`, the input's first key (2.1.322), cut out by sh alone; an id of
+      # anything but letters, digits and dashes names no file.
       text = """
       #!#{sh}
-      # Written by coding_agent_framework for Usage; see CodingAgentFramework.Accounts.
+      # Written by coding_agent_framework for Usage and Sessions; see CodingAgentFramework.Accounts.
       t=$(#{sh_word(cat)}) || exit 0
       case "$t" in *'"seven_day"'*) printf '%s' "$t" > #{sh_word(file)} ;; esac
+      case "$t" in *'"session_id"'*) ;; *) exit 0 ;; esac
+      i=${t#*'"session_id"'}; i=${i#*'"'}; i=${i%%'"'*}
+      case "$i" in ''|*[!A-Za-z0-9-]*) exit 0 ;; esac
+      printf '%s' "$t" > #{sh_word(status)}/"$i".json
+      exit 0
       """
 
       command = %{"type" => "command", "command" => "#{sh_word(sh)} #{sh_word(script)}"}
@@ -478,7 +499,7 @@ defmodule CodingAgentFramework.Accounts do
       {:ok,
        %{
          settings: %{"statusLine" => command},
-         dirs: [Path.dirname(file)],
+         dirs: [Path.dirname(file), status],
          files: [{script, text}]
        }}
     end

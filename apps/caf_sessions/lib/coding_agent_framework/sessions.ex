@@ -318,7 +318,8 @@ defmodule CodingAgentFramework.Sessions do
   effort (`--effort`, a main session's and a delegate's alike, nil for none, F-346), each of
   which a resume that names none takes again and one that names another writes anew
   (`Delegates` also keeps a delegate's effort and names it at each resume); the row's effort is
-  the launch's word, never what Claude Code's settings or an `/effort` in the session set; a
+  the launch's (`effort_source` `launch`) until the session's status line reads one, which it
+  then follows (`status_line`, F-347; see `cue/2`); a
   delegate's settings overlay, written at every
   start, has `includeGitInstructions: false` under its own settings, which a main session's does
   not (F-200); and `meta:`, a map of the app's own keys kept on the row (refused `{:bad, :meta}`
@@ -708,8 +709,10 @@ defmodule CodingAgentFramework.Sessions do
 
   @doc """
   Hands `Sessions` a `Registry`'s cue (`%{topic: "registry:<host>:<account>", ids: ids}`): the
-  rows of that account with no call under way are read again from the `Registry`'s rows.
-  `Cues` hands it the topics `reads/0` declares. A `Stream`'s cue
+  rows of that account with no call under way are read again from the `Registry`'s rows. Each
+  of them that runs interactive also takes its session's newest status line effort there
+  (`line_effort`, F-347), when it names a level of `ClaudeCLI.efforts/0` other than the row's:
+  the row's `effort`, with `effort_source` `status_line`. `Cues` hands it the topics `reads/0` declares. A `Stream`'s cue
   (`stream:<host>`) does the same for the host's delegates, and a `TmuxSampler`'s
   (`tmux:<host>:<server>`, sent when its rows change, as when a held socket goes away) for every
   row of the host, so a settle that met a socket dtach had not removed yet is taken again. Answers
@@ -904,8 +907,12 @@ defmodule CodingAgentFramework.Sessions do
   @impl true
   def handle_cast({:cue, "registry:" <> rest}, state) do
     case String.split(rest, ":", parts: 2) do
-      [host, account] when host == state.host.name -> settle(state, {:account, account}, false)
-      _ -> :ok
+      [host, account] when host == state.host.name ->
+        settle(state, {:account, account}, false)
+        take_lines(state, account)
+
+      _ ->
+        :ok
     end
 
     # A row the settle made running has its pane read for a menu on the interval.
@@ -2418,6 +2425,28 @@ defmodule CodingAgentFramework.Sessions do
     :ok
   end
 
+  # The status line's effort (F-347): each running interactive row of `account` with no call
+  # under way takes the newest reading of its own session, the `Registry` row of its live
+  # process with its session id, when that names a level the framework knows. Only a change is
+  # written. A row with no reading keeps what its launch wrote.
+  defp take_lines(%{registry: nil}, _account), do: :ok
+
+  defp take_lines(state, account) do
+    rows = Enum.filter(settling(state, {:account, account}, "running"), &(&1.role == "parent"))
+
+    with [_ | _] <- rows,
+         {:ok, %{rows: files}} <- Registry.rows(state.registry, account) do
+      for row <- rows,
+          file = Enum.find(files, &(&1.session_id == row.session_id and &1.pid == row.pid)),
+          file && file.alive == :live,
+          (effort = file.line_effort) in ClaudeCLI.efforts(),
+          {row.effort, row.effort_source} != {effort, "status_line"},
+          do: write(state, row, effort: effort, effort_source: "status_line")
+    end
+
+    :ok
+  end
+
   defp undecided(row, why),
     do: Logger.debug("sessions: settle of running #{row.name} decided nothing: #{why}")
 
@@ -2948,6 +2977,7 @@ defmodule CodingAgentFramework.Sessions do
       options: Options.encode(way.options),
       model: launch[:model],
       effort: launch[:effort],
+      effort_source: if(launch[:effort], do: "launch"),
       title: launch[:title],
       repo: place.tree && place.tree.project.repo,
       branch: place.tree && place.tree.branch

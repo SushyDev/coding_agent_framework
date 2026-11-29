@@ -50,6 +50,42 @@ defmodule CodingAgentFramework.Registry.SessionFile do
     end
   end
 
+  @doc """
+  Reads a session's status line reading (F-347): the JSON Claude Code handed its `statusLine`
+  command, as `CodingAgentFramework.Accounts`' command keeps it per session. Answers its
+  `effort.level` and `model.id`, each nil when the input has none or one of another type
+  (2.1.322 leaves `effort` out for a model that takes none), or `{:malformed, reason}` for bytes
+  that are not a JSON object, such as a file read while it was written.
+
+      iex> alias CodingAgentFramework.Registry.SessionFile
+      iex> SessionFile.line(~s({"session_id":"s","model":{"id":"m"},"effort":{"level":"high"}}))
+      {:ok, %{line_effort: "high", line_model: "m"}}
+      iex> SessionFile.line(~s({"session_id":"s"}))
+      {:ok, %{line_effort: nil, line_model: nil}}
+      iex> SessionFile.line(~s({"session_id))
+      {:malformed, :not_json}
+  """
+  @spec line(binary) :: {:ok, %{line_effort: term, line_model: term}} | {:malformed, reason}
+  def line(bytes) when is_binary(bytes) do
+    case decode(bytes) do
+      {:ok, %{} = map} ->
+        {:ok, %{line_effort: text(map, "effort", "level"), line_model: text(map, "model", "id")}}
+
+      {:ok, _} ->
+        {:malformed, :not_an_object}
+
+      :error ->
+        {:malformed, :not_json}
+    end
+  end
+
+  defp text(map, outer, inner) do
+    case map do
+      %{^outer => %{^inner => value}} when is_binary(value) -> value
+      _ -> nil
+    end
+  end
+
   # A half-written file is invalid JSON; bytes that are not UTF-8 are too.
   defp decode(bytes) do
     {:ok, JSON.decode!(bytes)}
