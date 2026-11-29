@@ -53,6 +53,18 @@
 (*             count), then reopened once if the claim is still current;   *)
 (*             a reopen that fails, or a claim a restart cut off, waits    *)
 (*             for a person (the row says failed).                         *)
+(*   Jobs      a job's forwards (F-330): a job that names forwards opens   *)
+(*             its own ssh once its copy is synced, with an -R per forward *)
+(*             and ExitOnForwardFailure, after a check that each local     *)
+(*             socket listens; its start is sent only once that ssh says   *)
+(*             every forward is up, and one that fails, or drops before    *)
+(*             the start, refuses the job. Its remote side waits on the    *)
+(*             host for the job's wrapper to be gone, or for a start that  *)
+(*             never came past the start's deadline, then removes the      *)
+(*             remote sockets and exits, so the ssh ends with the job with *)
+(*             no part of the framework alive. It drops on its own         *)
+(*             (JfDrops), counted with MaxFwdDrops; a job it dropped under *)
+(*             runs on without it.                                         *)
 (*                                                                         *)
 (* The forward is open when its own ssh listens on the local port (the     *)
 (* listener's pid is the forward's), not when the port listens: another    *)
@@ -168,6 +180,7 @@ CONSTANTS
     MaxFwdDrops,    \* drops of a forward's own ssh
     MaxFwdFails,    \* a forward's ssh that fails to connect while the connection is up
     MaxTaken,       \* another program taking a forward's local port
+    JFwds,          \* the jobs whose run names forwards (F-330)
     MaxCommits,     \* the agent's commits in the worktree, which move its head (F-329)
     GitOld,         \* the host's git fails every step of the checkout (missing or too old)
     Break           \* "none", or the guard removed (see Breaks)
@@ -206,11 +219,14 @@ Breaks == {
     "NoCheckout",           \* the sync sends the files only, so the copy is no git checkout
     "GitWithoutLock",       \* the push and the reset run on the host without the copy's lock
     "GitFallback",          \* a push or reset the host's git refused goes on to the files
-    "TrustHead"             \* a sync skips push and reset when the row says the copy has the head
+    "TrustHead",            \* a sync skips push and reset when the row says the copy has the head
+    "StartBeforeForward",   \* a job's start is sent before its forward connection is up
+    "FailRunsAnyway",       \* a job whose forward failed runs without it
+    "ForwardUntilCall"      \* a job's forward ends only when its call reads the job's end
 }
 
 ASSUME Break \in Breaks
-ASSUME Jobs \cap Svcs = {} /\ Fetched \subseteq Paths /\ Fwds \subseteq Svcs
+ASSUME Jobs \cap Svcs = {} /\ Fetched \subseteq Paths /\ Fwds \subseteq Svcs /\ JFwds \subseteq Jobs
 ASSUME "none" \notin Codes /\ "timeout" \notin Codes
 ASSUME /\ MaxDrops \in Nat /\ MaxRestarts \in Nat /\ MaxEdits \in Nat /\ MaxLost \in Nat
        /\ MaxSvcRestarts \in Nat /\ MaxFwdDrops \in Nat /\ MaxFwdFails \in Nat /\ MaxTaken \in Nat
@@ -320,12 +336,19 @@ VARIABLES
     cobjs,      \* the commits whose objects the copy's own .git holds
     chead,      \* the copy's HEAD and index, or NoHead: the copy is no checkout
     \* Ghost:
-    badHead     \* runs that started on a copy whose head is not their sync's commit
+    badHead,    \* runs that started on a copy whose head is not their sync's commit
+    \* A job's forwards (F-330): the job's own ssh with its -R forwards, on the
+    \* workstation, whose remote side ends once the job is gone from the host.
+    jf,         \* [Jobs -> {"none", "opening", "up", "failed", "ended"}]
+    \* Ghost:
+    bare        \* jobs whose start was sent while their forward connection was not up
+
+jfvars == <<jf, bare>>
 
 fclaimVars == <<fclaims, facting, fdone, reopened, twice, fcut>>
 
 fvars == <<gen, frow, opens, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
-           badReport>>
+           badReport, jfvars>>
 
 gvars == <<whead, scommit, ph, known, cobjs, chead, badHead>>
 
@@ -372,6 +395,7 @@ TypeOK ==
     /\ whead \in 0..MaxCommits /\ scommit \in [Runs -> Heads] /\ ph \in [Runs -> Steps]
     /\ known \in Heads /\ cobjs \subseteq 0..MaxCommits /\ chead \in Heads
     /\ badHead \subseteq Runs
+    /\ jf \in [Jobs -> {"none", "opening", "up", "failed", "ended"}] /\ bare \subseteq Jobs
 
 Init ==
     /\ row = [r \in Runs |-> "idle"]
@@ -411,8 +435,27 @@ Init ==
     /\ twice = FALSE /\ badReport = {}
     /\ whead = 0 /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
     /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
+    /\ jf = [j \in Jobs |-> "none"] /\ bare = {}
 
 Link == up /\ fw = "up"
+
+\* A job's start may be sent: it names no forward, or its forward connection
+\* is up. Under StartBeforeForward the start does not wait for it; under
+\* FailRunsAnyway a forward that failed is run without. (An IF, not a
+\* disjunction: TLC tries every disjunct of an action, and a service has no jf.)
+ForwardsReady(r) ==
+    IF r \notin JFwds THEN TRUE
+    ELSE \/ jf[r] = "up"
+         \/ Break = "StartBeforeForward"
+         \/ Break = "FailRunsAnyway" /\ jf[r] = "failed"
+
+\* The job is gone from the host, or will never come: nothing of it is held
+\* or in flight, and its start is not about to be sent. The forward's remote
+\* side waits for the job's record longer than the start's deadline, so it
+\* never ends before a start that may still land.
+JobGone(j) ==
+    /\ held[j] = 0 /\ inflight[j] = None
+    /\ ~(row[j] = "synced" /\ call[j] = "waiting")
 
 \* The turn goes back once the run's start is settled.
 Release(r) == turn' = IF turn = r THEN None ELSE turn
@@ -694,9 +737,13 @@ SyncCut(r) ==
     /\ UNCHANGED fvars
     /\ UNCHANGED gvars
 
-\* The start's row is written, then `ssh host dtach -n …` is sent.
+\* The start's row is written, then `ssh host dtach -n …` is sent. A job
+\* that names forwards sends it only while its forward connection is up.
 StartSent(r) ==
     /\ Link /\ row[r] = "synced" /\ call[r] = "waiting" /\ cmd[r] = None
+    /\ ForwardsReady(r)
+    /\ bare' = IF r \in JFwds /\ jf[r] # "up" THEN bare \cup {r} ELSE bare
+    /\ UNCHANGED jf
     /\ row' = [row EXCEPT ![r] = "starting"]
     /\ cmd' = [cmd EXCEPT ![r] = "busy"]
     /\ inflight' = [inflight EXCEPT ![r] = "start"]
@@ -1127,7 +1174,7 @@ FwdStartSent(s) ==
     /\ frow' = [frow EXCEPT ![s] = "starting"]
     /\ fcmd' = [fcmd EXCEPT ![s] = gen[s]]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, opens, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, opens, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1139,7 +1186,7 @@ FwdLands(s) ==
     /\ fproc' = [fproc EXCEPT ![s] = "pending"]
     /\ fto' = [fto EXCEPT ![s] = fcmd[s]]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fclaimVars, port, fdrops, ffails, taken,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fclaimVars, port, fdrops, ffails, taken,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1149,7 +1196,7 @@ SshBinds(s) ==
     /\ fproc' = [fproc EXCEPT ![s] = "bound"]
     /\ port' = [port EXCEPT ![s] = "fwd"]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1161,7 +1208,7 @@ SshFails(s) ==
     /\ fproc' = [fproc EXCEPT ![s] = None]
     /\ ffails' = IF port[s] = "free" /\ up THEN ffails + 1 ELSE ffails
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, port, fdrops, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, port, fdrops, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1172,7 +1219,7 @@ FwdDrops(s) ==
     /\ port' = [port EXCEPT ![s] = "free"]
     /\ fdrops' = fdrops + 1
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, ffails, taken, fto, badReport>>
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, ffails, taken, fto, badReport>>
     /\ UNCHANGED gvars
 
 \* Another program on the workstation takes the local port while it is free.
@@ -1181,7 +1228,7 @@ OtherTakes(s) ==
     /\ port' = [port EXCEPT ![s] = "other"]
     /\ taken' = taken + 1
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fproc, fdrops, ffails, fto,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fproc, fdrops, ffails, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1222,7 +1269,7 @@ FwdSettles(s) ==
     /\ UNCHANGED <<rcode, turn, owner, keep, alive, cmd, rd, fetchLeft, skipped, stale, up, fw,
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
-    /\ UNCHANGED <<gen, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto>>
+    /\ UNCHANGED <<jfvars, gen, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto>>
     /\ UNCHANGED gvars
 
 \* A forward whose socket reads dead while its service runs and its row says
@@ -1236,7 +1283,7 @@ FwdLossClaimed(s) ==
     /\ RF!Take("recoveries", s, "reopen")
     /\ frow' = IF Break = "ReopenInMemory" THEN frow ELSE [frow EXCEPT ![s] = "reopening"]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, opens, fcmd, fproc, port, fdrops, ffails, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, opens, fcmd, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1253,7 +1300,7 @@ FwdReopens(s) ==
     /\ \E c \in Acting(s) : /\ ClaimCurrent(c) /\ RF!Act(c)
                             /\ fcmd' = [fcmd EXCEPT ![s] = c.s[1]]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fproc, port, fdrops, ffails, taken, fto, badReport>>
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fproc, port, fdrops, ffails, taken, fto, badReport>>
     /\ UNCHANGED gvars
 
 \* The act reads the claim no longer current (the service ended or
@@ -1263,7 +1310,7 @@ FwdReopenMoot(s) ==
     /\ fw = "up"
     /\ \E c \in Acting(s) : ~ClaimCurrent(c) /\ RF!LetGo(c)
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fproc, port, fdrops, ffails, taken, fto, badReport>>
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fproc, port, fdrops, ffails, taken, fto, badReport>>
     /\ UNCHANGED gvars
 
 \* The service's end, or its restart, ends its forward first: by the
@@ -1274,8 +1321,79 @@ FwdEnd(s) ==
     /\ fproc' = [fproc EXCEPT ![s] = None]
     /\ port' = [port EXCEPT ![s] = IF port[s] = "fwd" THEN "free" ELSE port[s]]
     /\ UNCHANGED FwdOthers
-    /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
+
+----------------------------------------------------------------------------
+\* A job's forwards (F-330): the job's own ssh, with an -R per forward
+
+JfRest == <<gen, frow, opens, fcmd, fclaimVars, fproc, port, ffails, taken, fto, badReport>>
+
+\* Once the copy is synced (its push, reset and files), the run checks that
+\* each local socket listens and opens the job's own ssh, with
+\* ExitOnForwardFailure.
+JfOpens(j) ==
+    /\ Link /\ j \in JFwds /\ row[j] = "synced" /\ call[j] = "waiting" /\ cmd[j] = None
+    /\ jf[j] = "none"
+    /\ jf' = [jf EXCEPT ![j] = "opening"]
+    /\ UNCHANGED FwdOthers
+    /\ UNCHANGED <<JfRest, fdrops, bare>>
+    /\ UNCHANGED gvars
+
+\* Every remote listener is bound, and the remote side sees each socket.
+JfUp(j) ==
+    /\ jf[j] = "opening" /\ up
+    /\ jf' = [jf EXCEPT ![j] = "up"]
+    /\ UNCHANGED FwdOthers
+    /\ UNCHANGED <<JfRest, fdrops, bare>>
+    /\ UNCHANGED gvars
+
+\* A local socket that does not listen, a remote bind that fails, or no
+\* connection: the forward connection exits before it is up.
+JfFails(j) ==
+    /\ jf[j] = "opening"
+    /\ jf' = [jf EXCEPT ![j] = "failed"]
+    /\ UNCHANGED FwdOthers
+    /\ UNCHANGED <<JfRest, fdrops, bare>>
+    /\ UNCHANGED gvars
+
+\* A forward that failed, or one that dropped before the start was sent,
+\* refuses the job: nothing ran, and the turn goes back. No retry, and no run
+\* without it.
+JfRefuses(j) ==
+    /\ fw = "up" /\ j \in JFwds /\ row[j] = "synced" /\ call[j] = "waiting" /\ cmd[j] = None
+    /\ jf[j] = "ended" \/ (jf[j] = "failed" /\ Break # "FailRunsAnyway")
+    /\ row' = [row EXCEPT ![j] = "refused"]
+    /\ Release(j)
+    /\ Answer(j, Say("refused"))
+    /\ UNCHANGED <<rcode, owner, keep, alive, cmd, rd, fetchLeft, skipped, stale, up, fw, inflight,
+                   held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
+                   svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
+
+\* The forward connection drops, at any time: the job, if it runs, runs on
+\* without what it reached through it.
+JfDrops(j) ==
+    /\ jf[j] = "up" /\ fdrops < MaxFwdDrops
+    /\ jf' = [jf EXCEPT ![j] = "ended"]
+    /\ fdrops' = fdrops + 1
+    /\ UNCHANGED FwdOthers
+    /\ UNCHANGED <<JfRest, bare>>
+    /\ UNCHANGED gvars
+
+\* The forward connection's remote side waits on the host for the job's
+\* wrapper to be gone, then removes the remote sockets and exits, and the
+\* connection ends with it: with the framework down or its call ended, the
+\* same. Under ForwardUntilCall it is ended only by the call, once the call
+\* has read the job's end.
+JfEnds(j) ==
+    /\ jf[j] = "up" /\ JobGone(j)
+    /\ Break = "ForwardUntilCall" => call[j] # None /\ row[j] \in Final
+    /\ jf' = [jf EXCEPT ![j] = "ended"]
+    /\ UNCHANGED FwdOthers
+    /\ UNCHANGED <<JfRest, fdrops, bare>>
     /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
@@ -1324,7 +1442,7 @@ FrameworkDies ==
     /\ UNCHANGED <<rcode, owner, keep, alive, stale, inflight, held, grp, hs, lock, file, past,
                    whole, drops, edits, lost, svcRestarts, fresh, cover, badStart, fetched, since,
                    clobbered>>
-    /\ UNCHANGED <<gen, frow, opens, fproc, port, fdrops, ffails, taken, fto,
+    /\ UNCHANGED <<jfvars, gen, frow, opens, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
 
@@ -1357,6 +1475,7 @@ Next ==
         \/ DeadlineTaken(j)
         \/ AnswerJob(j) \/ FetchBegins(j) \/ FetchDone(j) \/ FetchCut(j)
         \/ \E p \in Paths : FetchPath(j, p)
+        \/ JfOpens(j) \/ JfUp(j) \/ JfFails(j) \/ JfRefuses(j) \/ JfDrops(j) \/ JfEnds(j)
     \/ OwnerEnds
     \/ \E s \in Svcs : OwnerSeen(s) \/ EndSent(s) \/ EndReplies(s) \/ EndConfirmed(s)
                      \/ EndedCallAnswered(s)
@@ -1382,6 +1501,8 @@ Fairness ==
          /\ WF_vars(ReadFileEarly(j)) /\ WF_vars(ReadSocketLate(j)) /\ WF_vars(DeadlineTaken(j))
          /\ WF_vars(AnswerJob(j)) /\ WF_vars(FetchBegins(j)) /\ WF_vars(FetchDone(j))
          /\ WF_vars(FetchCut(j)) /\ \A p \in Paths : WF_vars(FetchPath(j, p))
+         /\ WF_vars(JfOpens(j)) /\ WF_vars(JfUp(j)) /\ WF_vars(JfFails(j))
+         /\ WF_vars(JfRefuses(j)) /\ WF_vars(JfEnds(j))
     /\ \A s \in Svcs :
          /\ WF_vars(OwnerSeen(s)) /\ WF_vars(EndSent(s)) /\ WF_vars(EndReplies(s))
          /\ WF_vars(EndConfirmed(s)) /\ WF_vars(EndedCallAnswered(s))
@@ -1459,7 +1580,26 @@ PortIsTheForwards == badReport = {}
 \* person, and is not acted on again.
 OneReopenPerState == RF!OneActPerState
 
+\* A job that names forwards starts only once its forward connection is up
+\* (F-330): its start is never sent while the connection is opening, failed
+\* or gone.
+StartsWithForwards == bare = {}
+
+\* A forward that did not come up refuses its job: nothing of the job is
+\* held or sent, and its call answers refused (or unknown, or the restart's
+\* error), never an end.
+FailedForwardRefuses ==
+    \A j \in JFwds :
+        jf[j] = "failed" =>
+            /\ row[j] \in {"synced", "refused"} /\ held[j] = 0 /\ inflight[j] = None
+            /\ answer[j].k \in {None, "refused", "dropped", "restart"}
+
 \* Liveness
+
+\* A forward never outlives its job: once the job is gone from the host, or
+\* will never start, its forward connection ends, whatever the framework, its
+\* call or Shell's connection do.
+ForwardEndsWithJob == \A j \in JFwds : (jf[j] = "up" /\ JobGone(j)) ~> jf[j] # "up"
 
 \* A running service whose forward dropped gets one reopen: its forward is
 \* held again, or the reopen failed and waits for a person, unless the
