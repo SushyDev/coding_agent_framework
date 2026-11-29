@@ -227,6 +227,12 @@ defmodule CodingAgentFramework.Store do
   `{:refused, {:sqlite, reason}}` for a file it cannot open or lock. It writes nothing to the
   file, which stays empty, and runs no statement that would.
 
+  A connection that closes holds the lock too, for a moment (F-327): the close of a WAL file's
+  last connection copies the log into the file under its exclusive lock, and a hold then is
+  `{:refused, :held}`. A connection no process refers to is closed when it is collected, at a
+  moment no one chooses, so a caller that holds a file it also opened keeps that connection
+  referred to, or closes it first.
+
   `let_go/1` gives the lock back. A connection no process refers to is closed when it is
   collected, so the lock outlives its holder's process only until then: a holder keeps the
   answer in one process only, and lets go of it before it ends.

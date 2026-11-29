@@ -44,6 +44,10 @@ defmodule CodingAgentFramework.ReaderTest do
       path = Path.join(TestHost.test_dir(), "#{System.unique_integer([:positive])}.db")
       {:ok, db} = Reader.open(@meta, path)
       Store.upsert(db, "r_reads", host: "h", account: "a", problem: ~s(["unreadable","eacces"]))
+      # F-327: the connection stays open until the test has ended. One no process refers to is
+      # closed when it is collected, and the close of a file's last connection checkpoints
+      # under the file's exclusive lock, so a hold at that moment is refused.
+      on_exit(fn -> Exqlite.Sqlite3.close(db) end)
       %{db: db, path: path, meta: Map.put(@meta, :convert, [{"r_reads", [:problem]}])}
     end
 

@@ -10,6 +10,11 @@ defmodule CodingAgentFramework.StoreTest do
 
   defp path, do: Path.join(TestHost.test_dir(), "#{System.unique_integer([:positive])}.db")
 
+  # F-327: a test closes its own connections to a file before it holds the file. One no process
+  # refers to is closed when it is collected, and the close of a WAL file's last connection
+  # takes the file's exclusive lock, so a hold at that moment would be refused.
+  defp close(dbs), do: Enum.each(dbs, &Exqlite.Sqlite3.close/1)
+
   test "an older file gains the added columns, and opening again adds none twice" do
     path = path()
     {:ok, db} = Store.open(path, @schema)
@@ -37,12 +42,13 @@ defmodule CodingAgentFramework.StoreTest do
     [[1]] = Store.insert(db, "t", [host: "h", a: "x"], "RETURNING id")
     opts = [added: [t: ["b TEXT"]], when_added: "UPDATE t SET b = a WHERE b IS NULL;"]
 
-    assert {:ok, db} = Store.open(path, @schema, opts)
-    assert Store.select(db, "t", [:b], "id = 1", []) == [%{b: "x"}]
+    assert {:ok, db2} = Store.open(path, @schema, opts)
+    assert Store.select(db2, "t", [:b], "id = 1", []) == [%{b: "x"}]
 
     # The file is up to date: an open while another connection holds the write lock is not
     # held up by it, and a row the statement would change stays as it is.
-    [[2]] = Store.insert(db, "t", [host: "h", a: "y"], "RETURNING id")
+    [[2]] = Store.insert(db2, "t", [host: "h", a: "y"], "RETURNING id")
+    close([db, db2])
     {:ok, held} = Store.hold(path)
 
     try do
@@ -207,7 +213,8 @@ defmodule CodingAgentFramework.StoreTest do
 
   test "write and open against a held lock are refused busy within the bound, under one deadline" do
     path = path()
-    {:ok, _} = Store.open(path, @schema)
+    {:ok, db} = Store.open(path, @schema)
+    close([db])
     write = fn -> Store.write(path, @schema, &Store.insert(&1, "t", host: "h")) end
     assert {{:refused, {:sqlite, :busy}}, ms} = against_held(path, write)
     assert_bounded(ms)
@@ -227,6 +234,7 @@ defmodule CodingAgentFramework.StoreTest do
     path = path()
     {:ok, db} = Store.open(path, @schema)
     Store.insert(db, "t", host: "h")
+    close([db])
     read = &Store.query(&1, "SELECT host FROM t", [])
 
     assert {{:ok, [["h"]]}, ms} =
@@ -277,6 +285,35 @@ defmodule CodingAgentFramework.StoreTest do
     ms = System.monotonic_time(:millisecond) - began
     assert_receive :let_go
     assert ms >= 200 and ms < Store.busy_bound()
+  end
+
+  # F-327: a hold refused on a file no other test touches was the test's own connection, closed
+  # when it was collected; with its connections kept, a first hold always gets the lock.
+  # An empty file, as a home's lock is, 200 times; then a WAL file with a row and its writer's
+  # connection open, as the reader's test has. Each WAL file's open and write wait on the disk.
+  test "a first hold on a fresh file gets the lock every time, and a second is refused at once" do
+    for _ <- 1..200, do: assert_first_hold(path(), [])
+
+    for _ <- 1..10 do
+      path = path()
+      {:ok, db} = Store.open(path, @schema)
+      Store.insert(db, "t", host: "h")
+      assert_first_hold(path, [db])
+    end
+  end
+
+  defp assert_first_hold(path, dbs) do
+    assert {:ok, held} = Store.hold(path)
+
+    try do
+      began = System.monotonic_time(:millisecond)
+      assert Store.hold(path) == {:refused, :held}
+      assert System.monotonic_time(:millisecond) - began < Store.busy_bound()
+    after
+      Store.let_go(held)
+    end
+
+    close(dbs)
   end
 
   test "load fills a newer field and names a field it does not know; bad bytes load fresh" do
