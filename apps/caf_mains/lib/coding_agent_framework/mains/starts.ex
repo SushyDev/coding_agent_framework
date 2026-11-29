@@ -45,7 +45,7 @@ defmodule CodingAgentFramework.Mains.Starts do
   @added ["resume TEXT", "until INTEGER", "waited TEXT", "start BLOB", "tell TEXT"]
 
   @request %{project: nil, brief: nil, from: nil, model: nil, meta: nil, resume: nil, kept: nil}
-           |> Map.merge(%{effort: nil, kept_effort: nil})
+           |> Map.merge(%{effort: nil, kept_effort: nil, title: nil})
 
   @type db :: Store.db()
 
@@ -92,7 +92,9 @@ defmodule CodingAgentFramework.Mains.Starts do
 
   @doc """
   The start's request a `waiting` row keeps (`waiting/2`), read back as a term: `%{project,
-  brief, from, model, meta, resume, kept, effort, kept_effort}`, each nil for a row with none.
+  brief, from, model, meta, resume, kept, effort, kept_effort, title}`, each nil for a row with
+  none. `Store.load/2` drops a key not listed here, so every key a start or resume keeps is
+  listed (F-357's new-1: a waited start's `title` was lost).
   """
   @spec request(map) :: map
   def request(row), do: elem(Store.load(row[:start], @request), 0)

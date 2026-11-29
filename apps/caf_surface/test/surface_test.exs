@@ -117,7 +117,7 @@ defmodule CodingAgentFramework.SurfaceTest do
             MCP.tools(parts.mcp, "app-main"),
           do: {name, effort}
 
-    assert Enum.map(efforts, &elem(&1, 0)) == ~w(start_delegate run_delegate)
+    assert Enum.map(efforts, &elem(&1, 0)) == ~w(start_delegate run_delegate start_main)
 
     for {_name, effort} <- efforts do
       assert %{type: "string", enum: enum} = effort
@@ -1080,6 +1080,14 @@ defmodule CodingAgentFramework.SurfaceTest do
                "start_delegate",
                args("unit/" <> String.duplicate("b", room))
              )
+
+    # A main's effort goes through the tool and the operator's start to `Mains`, which checks
+    # its level before any row (F-361).
+    bad = Map.merge(args, %{"name" => "app-two", "effort" => "extreme"})
+    assert {:refused, {:bad, :effort}} = MCP.call(parts.mcp, "app-main", "start_main", bad)
+
+    assert {:refused, {:bad, :effort}} =
+             Operator.start_main(parts.mcp, "app", "app-two", "Go.", nil, effort: "extreme")
 
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
     assert Delegates.Table.rows(ddb, "ws") == []
