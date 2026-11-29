@@ -2858,7 +2858,7 @@ turn with no reply text tells nothing. An interactive delegate's turns, its own 
 answer messages, are read again only once its transcript's reader (`Transcripts.offset/4`) has
 moved since the last read; between, that read stands. Cues queued while `Delegates` settles
 are answered by one settle, as `Interventions`' and `HooksSilent`'s queued checks are by one
-check (F-261): each reads afresh, so a fix's call never waits behind a backlog of reads.
+check (F-261) and `Prompts`' queued cues by one read (F-316): each reads afresh, so a fix's call never waits behind a backlog of reads.
 
 **The operator** acts through these same tools and checks, as the parent of every main session
 (F-109). No agent messages the operator: it is no agent's addressee, and an agent reaches a

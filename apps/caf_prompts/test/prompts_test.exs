@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.PromptsTest do
   alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Logins, Mailbox, Prompts}
   alias CodingAgentFramework.{Delegates, ScreenStandIn, Sessions, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
-  alias CodingAgentFramework.PromptsTest.SlowSettle
+  alias CodingAgentFramework.PromptsTest.{HeldAsks, SlowSettle}
 
   @trust "Yes, I trust this folder"
 
@@ -1067,6 +1067,81 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert {:ok, %{prompts: [%{id: ^id, status: "answered", by: "sam"}]}} =
              Prompts.answered(prompts)
+  end
+
+  # F-316: a burst of hook events cues the inbox once per event; one read answers them all.
+  test "the cues queued behind a read are answered by one read, which is current", ctx do
+    :ok = stop_supervised(Prompts)
+    front = start_supervised!({HeldAsks, {ctx.mailbox, self()}})
+    prompts = start_supervised!({Prompts, Keyword.put(ctx.popts, :mailbox, front)})
+
+    # Its first read waits on the asks; twenty cues queue behind it.
+    assert_receive {:asks, ^front}, 5_000
+    for _ <- 1..20, do: Prompts.cue(prompts, %{topic: "mailbox"})
+    assert {:message_queue_len, 20} = Process.info(prompts, :message_queue_len)
+
+    # The first read goes on; the next read took every queued cue before it asked.
+    HeldAsks.go(front, true)
+    assert_receive {:asks, ^front}, 5_000
+    assert {:message_queue_len, 0} = Process.info(prompts, :message_queue_len)
+
+    # An ask written before that read answers is in it.
+    options = [
+      %{"label" => "Rebase", "description" => "a straight history"},
+      %{"label" => "Merge", "description" => "keeps the merge"}
+    ]
+
+    q = %{
+      "header" => "Base",
+      "question" => "Rebase or merge?",
+      "multiSelect" => false,
+      "options" => options
+    }
+
+    {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [q])
+    HeldAsks.go(front, false)
+    assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 5_000
+    assert ids == ["ask:#{id}"]
+
+    # No third read: two reads in all for the twenty cues.
+    :sys.get_state(prompts)
+    refute_received {:asks, ^front}
+  end
+end
+
+defmodule CodingAgentFramework.PromptsTest.HeldAsks do
+  @moduledoc """
+  A `Mailbox` in front of the real one that tells the test of each read of its open asks
+  (`Mailbox.open_asks/2`) and holds it until the test says `go/2`, while it holds; every other
+  call goes straight on. It counts the inbox's reads, and holds the inbox in one.
+  """
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  @doc "Lets the held read go on to the real `Mailbox`; `hold` says whether the next is held."
+  def go(front, hold), do: GenServer.cast(front, {:go, hold})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, hold: true, held: nil}}
+
+  @impl true
+  def handle_call(:open_asks, from, %{hold: true} = s) do
+    send(s.test, {:asks, self()})
+    {:noreply, %{s | held: from}}
+  end
+
+  def handle_call(:open_asks, _from, s) do
+    send(s.test, {:asks, self()})
+    {:reply, GenServer.call(s.mailbox, :open_asks), s}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request), s}
+
+  @impl true
+  def handle_cast({:go, hold}, %{held: from} = s) do
+    GenServer.reply(from, GenServer.call(s.mailbox, :open_asks))
+    {:noreply, %{s | hold: hold, held: nil}}
   end
 end
 
