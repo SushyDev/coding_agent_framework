@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.Runs.Remote do
     * a newline every `beat:` ms with nothing else to send, whose failed write is how a wrapper
       gone is found;
     * the end, only once the log was read to its end (`WholeStream`): `ended exit <code>`,
-      `ended timeout` (the host ended the job at its timeout), `ended unknown <reason>`, or a
+      `ended timeout` (the host ended the job at its timeout), `ended unknown <reason>`
+      (`stopping` at a stop, below), or a
       refusal, `refused <reason> <time | ->`, when nothing ran.
 
   **The host away.** Once the job started, a log read that fails is not yet an end: the reads
@@ -47,6 +48,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   shape `Jobs` cannot read `refused bad_forwards -`; either way nothing ran. A run the plug
   takes on the workstation instead has no forwards: the socket is already there.
 
+  **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With the plug's `drain:`, the run is
+  followed by `Runs.Drain` while it streams. A stop's drain ends the stream `ended unknown
+  stopping` and ends the run's process with no cancel: the job runs on, its row owed and its
+  slot held, as a restart leaves them, and the next start's `Jobs` settles the row from the
+  host. A drain gone or not yet started refuses the run `refused stopping -` before anything is
+  asked.
+
   **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
   copy while a job there is not yet read ended (an earlier run, or one being canceled) is
   refused `refused copy_busy -` at once, and nothing ran: never run beside it in one `_build`.
@@ -55,6 +63,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   import Plug.Conn
 
   alias CodingAgentFramework.{Jobs, Runs}
+  alias CodingAgentFramework.Runs.Drain
 
   @away 30_000
   @poll 1_000
@@ -84,7 +93,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   def run(conn, opts, ask, units, fallback \\ nil) do
     with {:jobs, jobs} when jobs != nil <- {:jobs, opts.jobs.()},
          {:ok, place} <- ask.place,
-         {:ok, dir} <- inside(place.worktree, ask.cwd) do
+         {:ok, dir} <- inside(place.worktree, ask.cwd),
+         {:ok, drain, ref} <- follow(Map.get(opts, :drain)) do
       id = "run-" <> ask.id
       where = %{host: ask.host, project: place.project, name: place.name}
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
@@ -102,8 +112,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       st = %{conn: conn, jobs: jobs, id: id, pid: pid, host: ask.host, offset: 0, rest: ""}
       st = Map.merge(st, %{started: false, failing: nil, beat: now() + opts.beat})
-      st = Map.put(st, :fallback, fallback)
-      loop(st, opts)
+      st = Map.merge(st, %{fallback: fallback, drain: drain, ref: ref})
+      conn = loop(st, opts)
+      leave(st)
+      conn
     else
       {:jobs, nil} -> last(conn, "unknown no_jobs")
       {:refused, why} -> last(conn, "refused #{Runs.Plug.word(why)} -")
@@ -120,9 +132,45 @@ defmodule CodingAgentFramework.Runs.Remote do
     end
   end
 
+  # The stop's drain follows the run while it streams (F-354): an app with no drain follows
+  # none, and one whose drain is gone or not yet started runs nothing.
+  defp follow(nil), do: {:ok, nil, nil}
+
+  defp follow(drain) do
+    drain = drain.()
+
+    case Drain.follow(drain) do
+      {:ok, ref} -> {:ok, drain, ref}
+      {:refused, :stopping} -> {:refused, :stopping}
+    end
+  end
+
+  # The stream ended by itself: the drain stops following it, and a stop it sent meanwhile is
+  # dropped, since the drain takes the leave as that answer.
+  defp leave(%{ref: nil}), do: :ok
+
+  defp leave(%{drain: drain, ref: ref}) do
+    Drain.leave(drain, ref)
+
+    receive do
+      {:caf_runs_stop, ^ref, _from} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
   defp loop(st, opts) do
     receive do
-      {:remote, id, answer} when id == st.id -> finish(st, opts, answer)
+      {:remote, id, answer} when id == st.id ->
+        finish(st, opts, answer)
+
+      # A stop (F-354): the run's process ends with no cancel, so the job runs on, its row owed
+      # and its slot held, as a restart leaves them; the wrapper reads its end unknown.
+      {:caf_runs_stop, ref, from} when ref == st.ref ->
+        abandon(st)
+        conn = last(st.conn, "ended unknown stopping")
+        send(from, {:caf_runs_stopped, ref})
+        conn
     after
       opts.poll ->
         case tick(st, opts) do
@@ -233,8 +281,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   # that cannot say, keeps it here: refused, never moved.
   defp away(st, why) do
     case {st.fallback, st.started, Jobs.row(st.jobs, st.id)} do
-      {next, false, {:refused, {:no_job, _}}} when next != nil -> next.(st.conn)
-      _ -> last(st.conn, "refused #{Runs.Plug.word(why)} -")
+      # The next host's run is followed on its own.
+      {next, false, {:refused, {:no_job, _}}} when next != nil ->
+        leave(st)
+        next.(st.conn)
+
+      _ ->
+        last(st.conn, "refused #{Runs.Plug.word(why)} -")
     end
   end
 
@@ -269,6 +322,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   # cancel `Jobs` did not take: the row is still owed, and its end frees the slot at the job's
   # own end or its timeout.
   defp stop(st) do
+    abandon(st)
+    Jobs.cancel(st.jobs, st.id)
+  end
+
+  # The run's process is ended; an answer it sent first is dropped. `Jobs` reads the end of the
+  # call's process: a row still `asked` is interrupted, one running owed its end.
+  defp abandon(st) do
     Process.unlink(st.pid)
     Process.exit(st.pid, :kill)
 
@@ -277,8 +337,6 @@ defmodule CodingAgentFramework.Runs.Remote do
     after
       0 -> :ok
     end
-
-    Jobs.cancel(st.jobs, st.id)
   end
 
   defp last(conn, line) do

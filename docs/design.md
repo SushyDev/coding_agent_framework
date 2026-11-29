@@ -457,6 +457,17 @@ framework's hooks deciding:
     `Jobs` may both read the end, the call's write still on its way when its process ended; a
     row that holds an end keeps it, so the end is the row's once (`EndOnce`). A restart of the
     framework asks no cancel: its row is owed, and the job runs to its own end;
+  - **a stop of the framework** (F-354, `RemoteRun.tla`'s `Drain` and `StopDrained`) answers
+    the wrapper before the hooks' listener goes, never a cut. The plug's process that streams
+    a run registers with `Runs.Drain` (the plug's `drain:`), a child right after `Jobs`, so
+    `rest_for_one` stops it before `Jobs` and before the listener. Its `terminate` tells each
+    stream it follows to end: the plug ends the run's process with no cancel and writes `ended
+    unknown stopping`, and the wrapper prints `caf-run: run on mac not followed to its end
+    (stopping); job run-<id> may still be running` and exits 69. The job runs on, its row owed
+    and its slot held, as a restart leaves them, and the next start's `Jobs` settles the row
+    from the host, which frees the slot. The wait is bound by the config's `intake_drain`
+    `timeout`. A run asked once the drain is gone, or before it starts, is refused `stopping`
+    (75) with nothing run. A local run is not followed: its wrapper `exec`'d its command;
   - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
     rerun into a copy whose job is not yet read ended (still running, or being canceled) is
     refused `copy_busy` before its row and its lease, and the wrapper exits 75. Refused, not
@@ -1191,7 +1202,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
-| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) | each part's |
+| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354) | each part's |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
@@ -1439,7 +1450,8 @@ any reply does (new-4).
     open. A lease granted before is untouched: a wrapper that became its command has no
     stream, and its row is read by the reclaimer after the next start. The drain's call is
     bound by the config's `intake_drain` `timeout`, one bound for both drains. A crash has no
-    drain.
+    drain. A run on another host keeps a stream open instead, and `Runs.Drain`, which stops
+    earlier still, ends it `ended unknown stopping` (F-354, "a stop of the framework" above).
   - **A queued wrapper asks again through a restart** (F-350, `Schedule.tla`'s `Reask` and
     `GiveUp`, `Schedule_Rejoin`). The queue is the `Scheduler`'s memory, so while a wrapper
     waits `Runs.Plug` monitors the `Scheduler` that holds its request. At its end the plug
@@ -3639,7 +3651,12 @@ lease), `TrueCode` (a wrapper exits with a code only when the job exited with it
 `WholeStream` (only after every line reached it); liveness `WrapperEnds` and `SlotFreed` (every
 slot is freed once the job's end is read). Breaks: `FreeOnAway` (the give-up frees the slot
 while the job may run), `KeepSlot` (the give-up leaves the row to nobody), `ReportSuccess` (the
-give-up exits 0) and `CodeBeforeLog`.
+give-up exits 0) and `CodeBeforeLog`. `RemoteRun_Stop` (F-354) adds one stop of the tree: the
+drain ends each followed stream `unknown` and ends the run's process with no cancel, a run asked
+after it is refused, then the listener stops and the tree starts again. Invariants `StopDrained`
+(no wrapper is cut by the listener across a stop that drained) and `StopKeepsJob` (the job the
+stop left is never canceled, and its row ends only once the job did); `OrphanEnded` leaves out
+the jobs a stop left, as a restart does. Break `SkipStream` (the drain ends no stream).
 
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a

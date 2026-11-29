@@ -13,6 +13,9 @@ defmodule CafRuns.MixProject do
     ]
   end
 
+  # `Runs.Drain` logs a follower it did not hear from at a stop.
+  def application, do: [extra_applications: [:logger]]
+
   defp deps do
     [
       {:caf_shell, in_umbrella: true},

@@ -26,7 +26,12 @@ defmodule CodingAgentFramework do
   settles its row `passed` before the listener goes (F-335). `Scheduler.Drain` starts right
   after the `Scheduler`, which starts after that listener, so a stop ends it before both: it
   refuses each queued lease request `stopping`, and a heavy command's wrapper queued on the
-  listener reads `refused stopping -` before the listener goes (F-340).
+  listener reads `refused stopping -` before the listener goes (F-340). `Runs.Drain` starts
+  right after `Jobs`, so a stop ends it before `Jobs` and the listener: it ends each run on
+  another host's stream `ended unknown stopping`, the job left running as a restart leaves it,
+  and the wrapper exits 69 before the listener goes (F-354). A stop so ends, in order, `ends`,
+  `mcp_http`, `mcp`, `services`, `runs_drain`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
+  `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -1142,13 +1147,13 @@ defmodule CodingAgentFramework do
 
   # The drain's call waits its `timeout` and `Intake`'s call margin past it, so the child's
   # bound sits above both.
-  defp shutdown(c, key) when key in [:intake_drain, :scheduler_drain],
+  defp shutdown(c, key) when key in [:intake_drain, :scheduler_drain, :runs_drain],
     do: drain_timeout(c) + 5_000 + @listener_margin
 
   defp shutdown(_c, _key), do: 5_000
 
-  # One bound for a stop's drains, the hooks' and the queue's (F-340): the config's
-  # `intake_drain` `timeout`.
+  # One bound for a stop's drains, the hooks', the queue's (F-340) and the remote runs' (F-354):
+  # the config's `intake_drain` `timeout`.
   defp drain_timeout(c), do: Config.options(c, :intake_drain, timeout: @drain_timeout)[:timeout]
 
   # A raised error, as the app records it (F-126's new-1): a part's process that ends by a
@@ -1303,7 +1308,9 @@ defmodule CodingAgentFramework do
            policy: w.runs,
            jobs: fn -> pid.(:jobs) end,
            where: &run_place(w, known, &1, &2),
-           held: &Hosts.held(pid.(:hosts), &1)
+           held: &Hosts.held(pid.(:hosts), &1),
+           # Started after it, so looked up at each run (F-354).
+           drain: fn -> pid.(:runs_drain) end
          ]
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
@@ -1649,6 +1656,10 @@ defmodule CodingAgentFramework do
               acts: pid.(:acts)
             ] ++ notify_every}
          end},
+        # Right after `Jobs`, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
+        # its stop ends each run on another host's stream `ended unknown stopping`, the job left
+        # running as a restart leaves it, before the listener would cut it (F-354).
+        {:runs_drain, fn _ -> {Runs.Drain, timeout: drain_timeout(c)} end},
         {:services,
          fn pid ->
            {Services,
