@@ -17,9 +17,9 @@ defmodule CodingAgentFramework.Usage.Table do
   alias CodingAgentFramework.Usage.Reading
 
   @data ~w(used resets_at five_used five_resets_at seen_at problem source limited_until limit_window
-           can_spend evidence)a
-  # A file made before the five-hour window, or before the limit (F-181), gains its columns; a
-  # newer file already has them.
+           can_spend evidence five_seen_at five_source)a
+  # A file made before the five-hour window, before the limit (F-181), or before each window kept
+  # its own time (F-309), gains its columns; a newer file already has them.
   @added [
     usage_readings: [
       "five_used REAL",
@@ -28,7 +28,9 @@ defmodule CodingAgentFramework.Usage.Table do
       "limited_until INTEGER",
       "limit_window TEXT",
       "can_spend INTEGER",
-      "evidence TEXT"
+      "evidence TEXT",
+      "five_seen_at INTEGER",
+      "five_source TEXT"
     ]
   ]
 
@@ -37,7 +39,7 @@ defmodule CodingAgentFramework.Usage.Table do
     id INTEGER PRIMARY KEY, account TEXT NOT NULL UNIQUE,
     used REAL, resets_at INTEGER, five_used REAL, five_resets_at INTEGER, seen_at INTEGER,
     problem TEXT, source TEXT, limited_until INTEGER, limit_window TEXT, can_spend INTEGER,
-    evidence TEXT, written_at INTEGER NOT NULL);
+    evidence TEXT, five_seen_at INTEGER, five_source TEXT, written_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS usage_reads (
     one INTEGER PRIMARY KEY CHECK (one = 1), read_at INTEGER NOT NULL);
   """
@@ -49,7 +51,8 @@ defmodule CodingAgentFramework.Usage.Table do
   The table as `Reader` reads and writes it. As a `Tracker` source, for one account (options
   `db:`, `host:`, the name `Usage` was started with, and `account:`), each row has `assumed`:
   true when its weekly window has reset since it was written (`Usage.Reading.status/2`), so a view
-  shows it as 0 % used and assumed. The clock is option `clock:`, a function of no arguments
+  shows it as 0 % used and assumed; and its five-hour window is unread once its reset has passed
+  (`Usage.Reading.current/2`). The clock is option `clock:`, a function of no arguments
   that answers Unix seconds; without it, the system's.
   """
   @spec meta() :: Reader.meta()
@@ -106,6 +109,11 @@ defmodule CodingAgentFramework.Usage.Table do
 
   defp assumed(rows, opts) do
     now = Keyword.get(opts, :clock, fn -> System.os_time(:second) end).()
-    for row <- rows, do: Map.put(row, :assumed, match?({:assumed, _}, Reading.status(row, now)))
+
+    for row <- rows,
+        do:
+          row
+          |> Reading.current(now)
+          |> Map.put(:assumed, match?({:assumed, _}, Reading.status(row, now)))
   end
 end

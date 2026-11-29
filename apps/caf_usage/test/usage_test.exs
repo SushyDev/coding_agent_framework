@@ -182,7 +182,10 @@ defmodule CodingAgentFramework.UsageTest do
 
   test "a headless session's stream gives the windows and the limit, on its cue" do
     {:ok, rows} = Agent.start_link(fn -> [] end)
-    %{accounts: accounts, usage: usage} = start(~w(a b), stream: {FakeStream, rows})
+    # The readings' clock is the test's, so the five-hour window's reset is still ahead.
+    %{accounts: accounts, usage: usage} =
+      start(~w(a b), stream: {FakeStream, rows}, clock: fn -> @now end)
+
     {:ok, dir} = Accounts.config_dir(accounts, "b")
     transcript = Path.join([dir, "projects", "-work", "s1.jsonl"])
 
@@ -311,7 +314,7 @@ defmodule CodingAgentFramework.UsageTest do
   end
 
   test "the five-hour window is stored beside the weekly one, and gates a start" do
-    %{accounts: accounts, usage: usage, db: db} = start(~w(a b))
+    %{accounts: accounts, usage: usage, db: db} = start(~w(a b), clock: fn -> @now end)
     File.mkdir_p!(Path.join(accounts.home, "usage"))
     week = ~s("seven_day": {"used_percentage": 10, "resets_at": #{@now + 900}})
     five = ~s("five_hour": {"used_percentage": 100, "resets_at": #{@now + 60}})
@@ -328,5 +331,82 @@ defmodule CodingAgentFramework.UsageTest do
     assert Allowance.check(conn, "a", now: @now) == {:spent, reset * 1000}
     assert Allowance.check(conn, "b", now: @now) == :room
     assert Allowance.check(conn, "none", now: @now) == :room
+  end
+
+  test "each window comes from the newest source that has it, and a reset five-hour one is unread" do
+    {:ok, clock} = Agent.start_link(fn -> @now end)
+
+    %{accounts: accounts, usage: usage, db: db} =
+      start(~w(a), clock: fn -> Agent.get(clock, & &1) end)
+
+    {:ok, path} = Accounts.usage_file(accounts, "a")
+    File.mkdir_p!(Path.dirname(path))
+    ev = %{"source" => "transcript", "session" => "s1"}
+
+    unified = fn five, at ->
+      %{"five_hour" => %{"utilization" => five, "resetsAt" => @now + 3600}}
+      |> Map.merge(
+        if at, do: %{"seven_day" => %{"utilization" => 0.3, "resetsAt" => at}}, else: %{}
+      )
+    end
+
+    windows_of = fn ->
+      {:ok, %{readings: %{"a" => a}}} = Usage.readings(usage)
+      Map.take(a, ~w(used source seen_at five_used five_source five_seen_at five_resets_at)a)
+    end
+
+    # A reading with both windows.
+    fact = %{at: @now * 1000, evidence: ev, windows: unified.(0.4, @now + 86_400)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", fact)
+
+    # A newer status line with only the weekly window: the weekly is its, the five-hour stays.
+    File.write!(path, JSON.encode!(week(19, @now + 86_400)))
+    File.touch!(path, @now + 60)
+    assert {:ok, _} = Usage.read(usage)
+
+    assert %{used: 19.0, source: "status_line", five_used: 40.0, five_source: "stream"} =
+             windows_of.()
+
+    assert %{seen_at: 1_800_000_060_000, five_seen_at: 1_800_000_000_000} = windows_of.()
+
+    # A newer one with the five-hour window replaces it.
+    five = %{"used_percentage" => 55, "resets_at" => @now + 3600}
+
+    File.write!(
+      path,
+      JSON.encode!(put_in(week(20, @now + 86_400), ["rate_limits", "five_hour"], five))
+    )
+
+    File.touch!(path, @now + 120)
+    assert {:ok, _} = Usage.read(usage)
+    assert %{used: 20.0, five_used: 55.0, five_source: "status_line"} = windows_of.()
+
+    # An older reading of it does not, and neither does an older weekly one.
+    old = %{at: (@now + 90) * 1000, evidence: ev, windows: unified.(0.9, @now + 86_400)}
+    assert {:ok, %{ids: []}} = Usage.take(usage, "a", old)
+    assert %{used: 20.0, five_used: 55.0, five_seen_at: 1_800_000_120_000} = windows_of.()
+
+    # A newer reading of the five-hour window alone replaces only it.
+    new = %{at: (@now + 180) * 1000, evidence: ev, windows: unified.(0.7, nil)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", new)
+
+    assert %{used: 20.0, source: "status_line", five_used: 70.0, five_source: "stream"} =
+             windows_of.()
+
+    # Past its reset the five-hour window is unread, in the readings and the Tracker's view, and
+    # its room is whole; the stored row keeps it until a newer reading has it.
+    Agent.update(clock, fn _ -> @now + 3600 end)
+
+    assert %{used: 20.0, five_used: nil, five_resets_at: nil, five_source: nil, five_seen_at: nil} =
+             windows_of.()
+
+    {:ok, %{readings: readings}} = Usage.readings(usage)
+    assert Room.room(readings["a"], @now + 3600) == {:room, 80.0}
+    {:ok, conn} = Table.open(db)
+    {:ok, %{rows: rows}} = Table.rows(conn)
+    assert [%{five_used: 70.0}] = rows
+    view = Table.meta().view
+    assert [%{five_used: nil, assumed: false}] = view.(rows, clock: fn -> @now + 3600 end)
+    assert [%{five_used: 70.0}] = view.(rows, clock: fn -> @now end)
   end
 end
