@@ -2481,4 +2481,32 @@ defmodule CodingAgentFramework.Mailbox do
   # a notice's `key:` and from a uuid.
   defp message_key(from, to, key),
     do: "msg:#{byte_size(from)}:#{from}#{byte_size(to)}:#{to}#{key}"
+
+  @doc """
+  The key a row was stored under, read from its `reply_to` (F-364): the `key:` given to
+  `message/5` or `notify/4`, or nil for a row stored under none, whose `reply_to` is nil or the
+  uuid of the row it answers. It reads the two forms this module writes and nothing else.
+
+      iex> CodingAgentFramework.Mailbox.key("msg:8:operator8:app-mainsend-1")
+      "send-1"
+      iex> CodingAgentFramework.Mailbox.key("key:job:mcp-a-7")
+      "job:mcp-a-7"
+      iex> CodingAgentFramework.Mailbox.key(nil)
+      nil
+  """
+  @spec key(String.t() | nil) :: String.t() | nil
+  def key("key:" <> key), do: key
+
+  def key("msg:" <> rest) do
+    with {_from, rest} <- named(rest), {_to, key} <- named(rest), do: key
+  end
+
+  def key(_reply_to), do: nil
+
+  # One length-led name of `message_key/3`, and what follows it.
+  defp named(bytes) do
+    with {n, ":" <> rest} when n >= 0 and byte_size(rest) >= n <- Integer.parse(bytes),
+         do: {binary_part(rest, 0, n), binary_part(rest, n, byte_size(rest) - n)},
+         else: (_ -> nil)
+  end
 end
