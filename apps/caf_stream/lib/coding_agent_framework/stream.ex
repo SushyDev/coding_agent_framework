@@ -163,6 +163,18 @@ defmodule CodingAgentFramework.Stream do
   """
   def read(stream, opts \\ []), do: call(stream, :read, opts)
 
+  @doc """
+  Reads `session`'s log alone, now, as `read/2` reads each log, and answers `{:ok, row}`, its
+  row as `rows/2` gives it, the fold saved first when the read moved it; a gone session's row is
+  answered with no read. A stop's act reads it this way just before it acts (F-355), so a turn
+  the delegate began since `Stream`'s last read is seen without a read of every log.
+  `{:refused, :not_followed}` for a session it does not follow; a failed read changes nothing.
+
+      Stream.read_session(stream, "6f1c…", timeout: 4_000)
+      #=> {:ok, %{session: "6f1c…", offset: 9100, gone: false, …}}
+  """
+  def read_session(stream, session, opts \\ []), do: call(stream, {:read_session, session}, opts)
+
   @doc "The rows, as `Table.rows/2` gives them."
   def rows(stream, opts \\ []), do: call(stream, :rows, opts)
 
@@ -259,6 +271,29 @@ defmodule CodingAgentFramework.Stream do
   end
 
   def handle_call(:rows, _from, s), do: {:reply, Table.rows(s.db, s.host.name), s}
+
+  def handle_call({:read_session, session}, _from, s) do
+    case s.delegates[session] do
+      nil ->
+        {:reply, {:refused, :not_followed}, s}
+
+      %{fold: %{gone: true}} ->
+        {:reply, session_row(s, session), s}
+
+      d ->
+        case read_one(s, session, d) do
+          {:ok, ^d} ->
+            {:reply, session_row(s, session), s}
+
+          {:ok, read} ->
+            s = save(s, session, read)
+            {:reply, session_row(s, session), s}
+
+          failed ->
+            {:reply, failed, s}
+        end
+    end
+  end
 
   def handle_call({:log, session, from}, _from, s) do
     with %{fold: fold} <- s.delegates[session] || {:refused, :not_followed},
@@ -441,6 +476,15 @@ defmodule CodingAgentFramework.Stream do
   defp failed(other), do: other
 
   defp topic(s), do: "stream:#{s.host.name}"
+
+  defp session_row(s, session) do
+    with {:ok, %{rows: rows}} <- Table.rows(s.db, s.host.name) do
+      case Enum.find(rows, &(&1.session == session)) do
+        nil -> {:refused, :not_followed}
+        row -> {:ok, row}
+      end
+    end
+  end
 
   @doc "A random (version 4) uuid, as a line's or a session's id."
   @spec uuid() :: String.t()
