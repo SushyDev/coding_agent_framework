@@ -53,6 +53,24 @@ defmodule CodingAgentFramework.StoreTest do
     end
   end
 
+  # F-319: the columns an open adds and its `:when_added` are one transaction.
+  test "an open whose statement for an added column fails adds no column, and the next one does" do
+    path = path()
+    {:ok, db} = Store.open(path, @schema)
+    [[1]] = Store.insert(db, "t", [host: "h", a: "x"], "RETURNING id")
+    added = [added: [t: ["b TEXT", "c TEXT"]]]
+
+    assert {:refused, {:sqlite, _}} =
+             Store.open(path, @schema, added ++ [when_added: "UPDATE nowhere SET b = a;"])
+
+    assert Store.query(db, "SELECT name FROM pragma_table_info('t') ORDER BY cid", []) ==
+             [["id"], ["host"], ["a"]]
+
+    opts = added ++ [when_added: "UPDATE t SET b = a WHERE b IS NULL;"]
+    assert {:ok, again} = Store.open(path, @schema, opts)
+    assert Store.select(again, "t", [:b, :c], "id = 1", []) == [%{b: "x", c: nil}]
+  end
+
   test "a schema SQLite refuses is refused, with SQLite's reason" do
     assert {:refused, {:sqlite, _}} = Store.open(path(), "CREATE TABLE (")
   end
