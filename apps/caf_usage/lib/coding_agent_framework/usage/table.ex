@@ -69,6 +69,7 @@ defmodule CodingAgentFramework.Usage.Table do
       open: [added: @added, when_added: @backfill],
       table: "usage_readings",
       reads: "usage_reads",
+      quiet: true,
       scope: [],
       filter: [:account],
       key: :account,
@@ -90,11 +91,13 @@ defmodule CodingAgentFramework.Usage.Table do
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Reader.open(meta(), path)
 
-  @doc "When `Usage` last read, or `:unread`."
+  @doc """
+  When `Usage` first read, or last read a change (a quiet table, F-325); `:unread` before.
+  """
   @spec last_read(db) :: :unread | {:ok, %{read_at: integer}}
   def last_read(db), do: Reader.last_read(meta(), db, [])
 
-  @doc "Every row, with when `Usage` last read; `:unread` before its first read."
+  @doc "Every row, with `last_read/1`'s time; `:unread` before the first read."
   @spec rows(db) :: :unread | {:ok, %{read_at: integer, rows: [map]}}
   def rows(db), do: Reader.rows(meta(), db, [])
 

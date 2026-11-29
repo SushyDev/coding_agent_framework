@@ -43,6 +43,10 @@ defmodule CodingAgentFramework.TmuxSampler.Table do
   (options `db:`, `host:` and `server:`), its rows are of kind `:viewers` under the scope
   `{host, "tmux:<server>"}`, since a server belongs to no account; when the newest sample failed
   it answers `{:unknown, {:sample_failed, at, problem}}`.
+
+  Not `quiet:` (F-325): every sample writes its `read_at`, changed or not, because
+  `Recoveries` reads each sample's own time: two samples agree only with two times, a sample
+  older than its `max_age` is not acted on, and an act is judged by the first sample after it.
   """
   @spec meta() :: Reader.meta()
   def meta do

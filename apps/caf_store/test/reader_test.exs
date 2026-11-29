@@ -133,4 +133,48 @@ defmodule CodingAgentFramework.ReaderTest do
     assert_receive {:DOWN, ^ref, _, _, _}
     assert Reader.call(pid, :read, 100, :no_reader) == {:refused, :no_reader}
   end
+
+  # F-325: a quiet table's read that changes nothing writes nothing, and takes no write lock.
+  test "a quiet table skips a scope read before with no change, and writes the others" do
+    meta = Map.put(@meta, :quiet, true)
+    path = Path.join(TestHost.test_dir(), "quiet.db")
+    {:ok, db} = Reader.open(meta, path)
+    {:ok, other} = Reader.open(meta, path)
+
+    [%{first: true}, %{first: true}] =
+      Reader.write(meta, db, [{opts("a"), [], [read_at: 1]}, {opts("b"), [], [read_at: 1]}])
+
+    version = Store.query(other, "PRAGMA data_version", [])
+    idle = %{scope: opts("a"), ids: [], keyed: [], first: false}
+    assert Reader.write(meta, db, [{opts("a"), [], [read_at: 2]}]) == [idle]
+    assert Store.query(other, "PRAGMA data_version", []) == version
+
+    # Holding the write lock shows an idle write begins no transaction at all.
+    {:ok, held} = Store.hold(path)
+
+    try do
+      assert Reader.write(meta, db, [{opts("a"), [], [read_at: 3]}]) == [idle]
+    after
+      Store.let_go(held)
+    end
+
+    assert [^idle, %{ids: [id], first: false}] =
+             Reader.write(meta, db, [
+               {opts("a"), [], [read_at: 4]},
+               {opts("b"), [{:put, "1", %{v: "x"}}], [read_at: 4]}
+             ])
+
+    assert {:ok, %{read_at: 1}} = Reader.last_read(meta, db, opts("a"))
+    assert {:ok, %{read_at: 4, rows: [%{id: ^id}]}} = Reader.rows(meta, other, opts("b"))
+
+    # A reads column besides the time that changed is written, with no row changed.
+    assert [%{first: false}] =
+             Reader.write(meta, db, [{opts("a"), [], [read_at: 5, problem: "x"]}])
+
+    assert {:ok, %{read_at: 5, problem: "x"}} = Reader.last_read(meta, other, opts("a"))
+
+    # Without `quiet:`, every read writes its time.
+    assert [%{first: false}] = Reader.write(@meta, db, [{opts("b"), [], [read_at: 6]}])
+    assert {:ok, %{read_at: 6}} = Reader.last_read(@meta, db, opts("b"))
+  end
 end

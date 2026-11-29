@@ -44,6 +44,7 @@ defmodule CodingAgentFramework.Registry.Table do
       schema: @schema,
       table: "registry_sessions",
       reads: "registry_reads",
+      quiet: true,
       scope: [:host, :account],
       key: :file,
       data: @data,
@@ -66,13 +67,16 @@ defmodule CodingAgentFramework.Registry.Table do
   def open(path), do: Reader.open(meta(), path)
 
   @doc """
-  A `{host, account}`'s rows, with when it was last read and what that read counted; `:unread`
+  A `{host, account}`'s rows, with `last_read/3`'s time and counts; `:unread`
   before its first read.
   """
   @spec rows(db, String.t(), String.t()) :: :unread | {:ok, map}
   def rows(db, host, account), do: Reader.rows(meta(), db, host: host, account: account)
 
-  @doc "When a `{host, account}` was last read and what that read counted; `:unread` before."
+  @doc """
+  When a `{host, account}` was first read, or last read a change to its rows or counts (a quiet
+  table, F-325), and what that read counted; `:unread` before.
+  """
   @spec last_read(db, String.t(), String.t()) :: :unread | {:ok, map}
   def last_read(db, host, account), do: Reader.last_read(meta(), db, host: host, account: account)
 
