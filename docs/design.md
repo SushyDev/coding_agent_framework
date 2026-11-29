@@ -2407,6 +2407,17 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   never deleted. A tree kept settles its act `failed` with the refusal and its state freed, so
   the next sweep tries it again; a restart loses the sweeps asked, and the tree's next start
   asks again.
+- **A cut removal is swept again** (F-324, `Start.tla`'s `SweepClaims` and `CutTreeSwept`). The
+  act's state is `<path>@<head>`. Acts never reopens an ended row and keeps its state claimed:
+  one a restart cut (`interrupted`; a restart of `Sessions` alone closes the sweep's claims,
+  which name it as `healer:`), one git did not answer (`unknown`, the tree perhaps still
+  there), and one that removed a tree since made again at that head. So before its claim the
+  sweep reads that state's newest act: none, the state itself; one ended, the attempt after
+  it, `<path>@<head>~<id>`, so two sweeps after the same act meet in its claim; one open, its
+  own state, refused `{:claimed, by}`. A tree the sweep reads gone after a cut act did go:
+  the cut act is recorded `verified` (`Acts.record/7`, once, keyed as the attempt after it),
+  and the sweep goes on to the copies. The cut row stays `interrupted` or `unknown`, as Acts
+  keeps every ended row.
 - **A swept tree's copies go after it** (F-323, `Start.tla`'s `CopyRemoved`). Once the sweep
   finds the tree gone, removed now or absent already (not listed, and nothing at the path; a
   folder someone made there keeps them), it removes each copy `Copies` knows of that agent's
@@ -3277,7 +3288,8 @@ worktree is never reused or removed, a removed one was clean, and a process runs
 worktree on its branch whose setup finished; with `Sweep`, F-311, a sweep removes a tree only
 when no row at it may run again, only clean and on its branch, and no start writes a row at a
 path a sweep has taken, so a resume never runs in a removed tree; F-323, a copy is removed
-only after its tree is, and a copy a sweep left is removed by a later one).
+only after its tree is, and a copy a sweep left is removed by a later one; F-324, a tree whose
+removal act a restart cut or git did not answer is removed by a later sweep).
 
 1. **`Agent.tla`**: one host's tmux server, sessions, panes, dtach sockets, Claude Code processes
    and viewers. Events: the server dies and restarts, so pane ids restart at `%0`; a viewer dies
