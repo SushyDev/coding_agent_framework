@@ -54,6 +54,24 @@ defmodule CodingAgentFramework.ShellTest do
              await(fn -> if alive?(String.trim(pid)), do: :alive, else: {:ok, :gone} end)
   end
 
+  # F-330: a program that lives beside its caller, ended by its own exit or by the caller.
+  test "a started program's exit and output come to finish; one past the wait is killed" do
+    sh = program!(:sh)
+    {:ok, started} = Shell.start(host(), sh, ["-c", "echo up"], [])
+    assert {:ok, %{status: 0, output: "up\n"}} = Shell.finish(started, 5_000, :kill)
+
+    pidfile = Path.join(test_dir(), "pid")
+    script = ~s(echo $$ > "$0"; exec #{program!(:cat)})
+    {:ok, started} = Shell.start(host(), sh, ["-c", script, pidfile], [])
+    assert {:ok, :killed} = Shell.finish(started, 300, :kill)
+    {:ok, pid} = File.read(pidfile)
+
+    assert {:ok, :gone} =
+             await(fn -> if alive?(String.trim(pid)), do: :alive, else: {:ok, :gone} end)
+
+    assert {:refused, {:not_ssh, "test"}} = Shell.start(host(), sh, ["-c", "true"], ssh: ["-N"])
+  end
+
   test "on this machine a program runs as given; over ssh every word is quoted" do
     assert {:ok, {"/run/x", ["a;b"]}} = Shell.command(host(), "/run/x", ["a;b"])
     box = Host.ssh("box", "/run/bin/ssh", "agent@box", program!(:kill))

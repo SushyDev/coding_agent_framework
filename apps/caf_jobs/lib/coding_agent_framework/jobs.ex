@@ -106,7 +106,7 @@ defmodule CodingAgentFramework.Jobs do
 
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
-  alias CodingAgentFramework.Jobs.Table
+  alias CodingAgentFramework.Jobs.{Forwards, Table}
 
   @call 5_000
   @log_max 16_384
@@ -208,6 +208,18 @@ defmodule CodingAgentFramework.Jobs do
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
   `:alone` (default false): refused `{:copy_busy, other}` while the copy has another job not
   yet read ended (one job per copy, above).
+
+  `:forwards` (F-330, `CodingAgentFramework.Jobs.Forwards`): sockets of this machine the job
+  reaches on its host, each `%{unix: path, env: env}` or `%{tcp: {host, port}, env: env}`,
+  `env` the `{name, value}` pairs the job reads it from (`:path`, `:dir`, `:host`, `:port`, or
+  a string as it is). They come up, over the job's own ssh, before the start is sent, and end
+  with the job. One that does not is `{:refused, {:forward, reason}}`, and nothing ran; a shape
+  it cannot read is `{:refused, {:bad, :forwards}}` before any row. A database the job finds
+  by a directory and a port, whose socket is `/run/user/1000/x/.s.PGSQL.55434`:
+
+      Jobs.run(jobs, "j8", where, worktree, ["/usr/bin/mix", "test"], timeout: 600_000,
+        forwards: [%{unix: "/run/user/1000/x/.s.PGSQL.55434",
+                     env: [{"PGHOST", :dir}, {"PGPORT", "55434"}]}])
   """
   @spec run(GenServer.server(), String.t(), where, String.t(), [String.t()], keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -216,7 +228,10 @@ defmodule CodingAgentFramework.Jobs do
     start = Keyword.get(opts, :start_timeout, 5_000)
     paths = Keyword.get(opts, :fetch, [])
 
+    forwards = Keyword.get(opts, :forwards, [])
+
     with :ok <- named(paths),
+         :ok <- Forwards.check(forwards),
          {:ok, config} <- call(jobs, :config),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
@@ -225,7 +240,8 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
-         :ok <- fence(jobs, ctx, id, lease) do
+         :ok <- fence(jobs, ctx, id, lease),
+         {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
       now = now()
       deadline = now + start + timeout
       # The call's own reads wait on the monotonic clock; the row keeps `deadline` on OS time,
@@ -249,15 +265,23 @@ defmodule CodingAgentFramework.Jobs do
 
       nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
 
-      with :ok <- advance(jobs, ctx, id, starting),
-           held = Held.hold(ctx, @wrapper, args, argv, Keyword.get(opts, :env, []), nice),
-           {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
-           {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
-           :ok <- put_end(put, value) do
-        fetch = fn -> fetch(ctx, worktree, record, opts) end
-        answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
-      end
-      |> owe(jobs, id)
+      env = Keyword.get(opts, :env, []) ++ fwd.env
+
+      answer =
+        with :ok <- still_up(jobs, ctx, id, fwd),
+             :ok <- advance(jobs, ctx, id, starting),
+             held = Held.hold(ctx, @wrapper, args, argv, env, nice),
+             {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
+             {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
+             :ok <- put_end(put, value) do
+          fetch = fn -> fetch(ctx, worktree, record, opts) end
+          answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
+        end
+
+      # The call's hold of the forward ends before it answers (F-330): a job whose end it read
+      # has its forward ended now; one that may still run keeps it, ended on the host with it.
+      Forwards.close(fwd.conn, ctx, settled?(answer))
+      owe(answer, jobs, id)
     end
   end
 
@@ -466,6 +490,45 @@ defmodule CodingAgentFramework.Jobs do
         {:refused, {:fence, other}}
     end
   end
+
+  # The job's forwards (F-330), opened once its copy is synced and before its start is sent. One
+  # that does not come up refuses the job: the row says refused and the turn goes back.
+  defp forward(_jobs, _ctx, _id, [], _start, _opts), do: {:ok, %{conn: nil, env: []}}
+
+  defp forward(jobs, ctx, id, forwards, start, opts) do
+    # The remote side waits for the job's record past the start's deadline: a start that may
+    # still land never finds its forward gone (Copy.tla's JobGone).
+    until = div(start, 1000) + 10
+
+    case Forwards.open(ctx, forwards, until, start, reaper: Keyword.get(opts, :reaper)) do
+      {:ok, fwd} -> {:ok, fwd}
+      {:refused, _} = refused -> refuse_start(jobs, ctx, id, refused)
+    end
+  end
+
+  # A forward that dropped before the start was sent refuses the job, as one that failed.
+  defp still_up(jobs, ctx, id, fwd) do
+    if Forwards.up?(fwd.conn) do
+      :ok
+    else
+      refuse_start(jobs, ctx, id, {:refused, {:forward, :dropped}})
+    end
+  end
+
+  defp refuse_start(jobs, ctx, id, refused) do
+    put(jobs, id, %{state: "refused"})
+    Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+    refused
+  end
+
+  # Whether a run's answer says the job is gone from its host, or never ran: its forward then
+  # ends now. Any other answer leaves the job maybe running, and its forward to its host.
+  defp settled?({:ok, _}), do: true
+  defp settled?({:refused, _}), do: true
+  defp settled?({:unknown, reason}) when reason in [:canceled, :no_exit], do: true
+  defp settled?({:unknown, {:timeout, _}}), do: true
+  defp settled?({:unknown, {:settled, _}}), do: true
+  defp settled?(_), do: false
 
   # A start whose reply was cut, read once its deadline passed. Under a lease it is settled as
   # never run only once `Jobs` took the fence; when the wrapper took it, the job ran, and a
