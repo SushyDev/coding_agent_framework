@@ -27,7 +27,8 @@ defmodule CodingAgentFramework.HomeTest do
         env: %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"},
         user: "tester",
         interval: 200,
-        undeclared_cues: :raise
+        undeclared_cues: :raise,
+        pressure: calm_pressure(dir)
       )
 
     c
@@ -53,7 +54,8 @@ defmodule CodingAgentFramework.HomeTest do
         programs: programs,
         env: %{path: "/nonexistent"},
         agents: false,
-        interval: 200
+        interval: 200,
+        pressure: calm_pressure(Path.dirname(home))
       )
 
     c

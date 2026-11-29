@@ -1471,7 +1471,11 @@ any reply does (new-4).
   - **A queued start that does not wait** (F-170; `Delegate.tla`'s `Queued`, `StartTold`,
     `StartToldOnce`, `StartNoticed`). `start_delegate` with `wait: false`, an agent's default
     on the tool (an agent that waits for a seat does no other work meanwhile), answers a queued
-    lease at once with `{:ok, %{delegate: name, queued: position}}` and goes on. The operator's
+    lease at once with `{:ok, %{delegate: name, queued: position}}` and goes on. That answer,
+    and a start's `waiting: until` at a usage limit, comes before the delegate has a row in
+    `Sessions`, which is written only once the lease is granted (F-331): a `put_meta` on it is
+    refused `no_session` until then. An app that tags a delegate passes the start's own
+    `meta`, which the row takes when it is written, or waits for the start's notice. The operator's
     start waits by default (`Operator.start_delegate/7`'s `wait:`). The parent is owed the
     start's outcome, a mark on the delegate's row (`tell`) written before the answer, so a
     restart keeps it. Once the start has an outcome, started or refused with its reason and the

@@ -17,7 +17,12 @@ defmodule CodingAgentFramework.HomeLockTest do
     programs = Map.drop(programs().paths, [:gh, :ssh, :ssh_keygen])
     name = "lock-#{System.unique_integer([:positive])}"
     fields = [home: home, instance: name, programs: programs, env: %{path: "/nonexistent"}]
-    {:ok, c} = Config.new(fields ++ [agents: false, interval: 200])
+
+    {:ok, c} =
+      Config.new(
+        fields ++ [agents: false, interval: 200, pressure: calm_pressure(Path.dirname(home))]
+      )
+
     c
   end
 
