@@ -598,24 +598,16 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     {:ok, _} =
       await(
-        fn ->
-          case Delegates.fix_state(parts.delegates, "app-main", "app-unit-one") do
-            {:ok, %{held: [_]}} = held -> held
-            other -> other
-          end
-        end,
+        fn -> Delegates.fix_state(parts.delegates, "app-main", "app-unit-one") end,
+        &match?(%{held: [_]}, &1),
         20_000
       )
 
     # The row is marked from `Stream`'s replay, which may come after the request is read.
     {:ok, _} =
       await(
-        fn ->
-          case Mailbox.status(parts.mailbox, id) do
-            {:ok, %{from: "operator", to: "app-unit-one", status: "delivered"}} = ok -> ok
-            other -> other
-          end
-        end,
+        fn -> Mailbox.status(parts.mailbox, id) end,
+        &match?(%{from: "operator", to: "app-unit-one", status: "delivered"}, &1),
         20_000
       )
 
@@ -666,12 +658,8 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     {:ok, %{answer: %{id: ^a, text: "Ask " <> _}}} =
       await(
-        fn ->
-          case Mailbox.asked(parts.mailbox, id) do
-            {:ok, %{answer: %{status: "delivered"}}} = ok -> ok
-            other -> other
-          end
-        end,
+        fn -> Mailbox.asked(parts.mailbox, id) end,
+        &match?(%{answer: %{status: "delivered"}}, &1),
         20_000
       )
 

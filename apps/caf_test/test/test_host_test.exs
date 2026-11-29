@@ -1,0 +1,65 @@
+defmodule CodingAgentFramework.TestHostTest do
+  # F-326: a wait ends only on the state it waits for. A part's read answers `{:ok, state}` for
+  # every state, so a check that passes it through answers `{:ok, :wrong}` before the wanted one.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  # A check that answers each of `answers` in turn, then the last one again.
+  defp answering(answers) do
+    {:ok, agent} = Agent.start_link(fn -> answers end)
+
+    check = fn ->
+      Agent.get_and_update(agent, fn
+        [last] -> {last, [last]}
+        [next | rest] -> {next, rest}
+      end)
+    end
+
+    {check, agent}
+  end
+
+  defp left(agent), do: Agent.get(agent, & &1)
+
+  test "a check that answers {:ok, :wrong} then {:ok, :wanted} ends on :wanted only" do
+    {check, agent} = answering([{:ok, :wrong}, {:ok, :wrong}, {:ok, :wanted}])
+    assert {:ok, :wanted} = await(check, &(&1 == :wanted))
+    assert left(agent) == [{:ok, :wanted}]
+
+    {check, _} = answering([{:ok, :wrong}, {:ok, :wanted}])
+    assert {:ok, :wanted} = await(check, &(&1 == :wanted), 5_000)
+  end
+
+  test "a wanted state never answered times out with the last answer" do
+    {check, _} = answering([{:ok, :wrong}])
+    assert {:timeout, {:ok, :wrong}} = await(check, &(&1 == :wanted), 50)
+
+    {check, _} = answering([{:ok, :wrong}, nil])
+    assert {:timeout, {:ok, :wrong}} = await(check, &(&1 == :wanted), 50)
+  end
+
+  test "with no wanted, the first {:ok, _} ends the wait, as the check's own contract" do
+    {check, _} = answering([:not_yet, {:ok, :first}, {:ok, :second}])
+    assert {:ok, :first} = await(check)
+    {check, _} = answering([{:ok, :first}, {:ok, :second}])
+    assert {:ok, :first} = await(check, 5_000)
+  end
+
+  test "a cued wait ends on the wanted state only, read after each cue was handled" do
+    {:ok, server} = Agent.start_link(fn -> 0 end)
+    cue = fn -> Agent.cast(server, &(&1 + 1)) end
+
+    check = fn ->
+      case Agent.get(server, & &1) do
+        cues when cues < 3 -> {:ok, {:wrong, cues}}
+        cues -> {:ok, {:wanted, cues}}
+      end
+    end
+
+    assert {:ok, {:wanted, 3}} = await_cued(server, cue, check, &match?({:wanted, _}, &1))
+    assert {:ok, {:wrong, 4}} = await_cued(server, cue, fn -> {:ok, {:wrong, 4}} end, 1_000)
+
+    assert {:timeout, {:ok, :wrong}} =
+             await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), 50)
+  end
+end

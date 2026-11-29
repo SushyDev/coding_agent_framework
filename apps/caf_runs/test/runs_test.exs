@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.RunsTest do
   """
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, except: [await: 1, await: 2]
+  import CodingAgentFramework.TestHost, except: [await: 1, await: 2, await: 3]
 
   alias CodingAgentFramework.{Runs, Scheduler, Shell}
 
