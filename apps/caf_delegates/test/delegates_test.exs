@@ -1,3 +1,32 @@
+defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
+  @moduledoc false
+  # Plays `Transcripts` for a settle's walk (F-344): every read answers unknown at once, but
+  # while armed the next `offset` read, the first read of an interactive row's step, is held
+  # and announced to the test, which releases it.
+  use GenServer
+
+  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+  # Answers the held read, and holds the next `offset` read when `again`.
+  def release(standin, again), do: GenServer.call(standin, {:release, again})
+
+  @impl true
+  def init(test), do: {:ok, %{test: test, hold: true, held: nil}}
+
+  @impl true
+  def handle_call({:release, again}, _from, s) do
+    if s.held, do: GenServer.reply(s.held, {:unknown, :stand_in})
+    {:reply, :ok, %{s | hold: again, held: nil}}
+  end
+
+  def handle_call({:offset, _session}, from, %{hold: true} = s) do
+    send(s.test, {:holding, self()})
+    {:noreply, %{s | hold: false, held: from}}
+  end
+
+  def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest do
   @moduledoc """
   `Delegates` with its brief and report in `Mailbox`, over a real `Sessions`, `Stream`,
@@ -1290,6 +1319,64 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:refused, _} = Delegates.fix(current(ctx), "main", name, :stop, state)
   end
 
+  # F-344, `Team.tla`'s RowWalked, ReadInBound and Walked: on a live tree a parent's stop of its
+  # finished, idle delegate answered unknown on every try, its state read waiting behind a
+  # settle of every finished row. Here 150 finished rows are written to the test's own tables:
+  # 140 whose agent ended, and 10 interactive ones still running, whose transcript reads a
+  # stand-in holds one row at a time. The stop's state read and its act are each answered
+  # between two rows, while the settle is still held; and a row that can no longer move is not
+  # walked, though the delegate list and the cap show it as before.
+  test "a stop is answered between two rows of a settle, and an ended row is not walked", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    stream_row(ctx, id, & &1.idle)
+
+    ended = for i <- 1..140, do: finished_row(ctx, "app-old-#{i}", "ended")
+    running = for i <- 1..10, do: finished_row(ctx, "app-live-#{i}", "running")
+
+    standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
+    delegates = restart(ctx, transcripts: standin)
+
+    # Its first settle holds at the first running row; the state read comes meanwhile.
+    assert_receive {:holding, ^standin}
+    read = Task.async(fn -> Delegates.fix_state(delegates, "main", name) end)
+    {:ok, _} = await(fn -> queued(delegates) end)
+    :ok = __MODULE__.HeldTranscripts.release(standin, true)
+    assert_receive {:holding, ^standin}
+    assert {:ok, %{report: "taken"} = state} = Task.await(read, 5_000)
+
+    # The stop's act, the same way: answered while the settle holds at the next row.
+    stop = Task.async(fn -> Delegates.fix(delegates, "main", name, :stop, state) end)
+    {:ok, _} = await(fn -> queued(delegates) end)
+    :ok = __MODULE__.HeldTranscripts.release(standin, true)
+    assert_receive {:holding, ^standin}
+    assert {:ok, :stopped} = Task.await(stop, 40_000)
+    :ok = __MODULE__.HeldTranscripts.release(standin, false)
+
+    {:ok, _} =
+      await(fn -> with %{status: "ended"} = row <- session_row(ctx, name), do: {:ok, row} end)
+
+    # One settle walks only the rows that may still move: the 10 running ones.
+    :erlang.trace_pattern({Delegates, :settle_row, 3}, true, [:local])
+    :erlang.trace(delegates, true, [:call])
+    on_exit(fn -> :erlang.trace_pattern({:_, :_, :_}, false, [:local]) end)
+    cue(ctx, delegates)
+    :erlang.trace(delegates, false, [:call])
+    assert walked(delegates, 0) == length(running)
+
+    # The list and the cap are as before: every row finished with its report taken, and only
+    # the running ones hold their parent's cap.
+    latest = Map.new(Table.latest(ctx.dtable, "test"), &{&1.id, &1})
+
+    for row_id <- [id | ended ++ running],
+        do: assert(%{status: "finished", report: "taken"} = latest[row_id])
+
+    assert Agents.children(ctx.agents, "main") == length(running)
+  end
+
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,
   # its process gone with no report, as the first end-to-end run left one whose init never
   # came. No process of it runs again, so its agent row is ended, and it holds its parent's end
@@ -1403,6 +1490,29 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp queued(sessions) do
     {:messages, messages} = Process.info(sessions, :messages)
     if Enum.any?(messages, &match?({:"$gen_call", _, _}, &1)), do: {:ok, :queued}
+  end
+
+  # A finished interactive delegate of `main` with its report taken, written to the test's own
+  # tables as a finished delegate leaves them, its agent row `status`. Answers its row's id.
+  defp finished_row(ctx, name, status) do
+    agent = %{host: "test", name: name, kind: "delegate", parent: "main", project: "app"}
+    agent = Map.merge(agent, %{role: "parent", account: "work", cwd: ctx.dir})
+    agent = Map.merge(agent, %{session_id: "sid-" <> name, deadline: 0, socket: name})
+    agent_id = Sessions.Table.starting(ctx.table, agent)
+    :ok = Sessions.Table.update(ctx.table, agent_id, status: status)
+
+    row = %{host: "test", name: name, branch: "unit/x", model: "opus", brief_uuid: Stream.uuid()}
+    id = Table.starting(ctx.dtable, Map.put(row, :deadline, 0))
+    :ok = Table.update(ctx.dtable, id, status: "finished", report: "taken", text: "Done.")
+    id
+  end
+
+  defp walked(pid, n) do
+    receive do
+      {:trace, ^pid, :call, {_, :settle_row, _}} -> walked(pid, n + 1)
+    after
+      0 -> n
+    end
   end
 
   defp ok(nil), do: nil
