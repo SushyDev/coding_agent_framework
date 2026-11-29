@@ -120,10 +120,26 @@
 (* request is final for its id (`RefusedIsNotFailed`): its wrapper exits   *)
 (* 75 and asks no more, so no lease goes to it after the start. No         *)
 (* restart comes while a stop drains (a supervisor that is stopping its    *)
-(* children restarts none). A wrapper the Scheduler no longer holds (one   *)
-(* waiting after a restart, before it asks again) is not reached by the    *)
-(* drain and is cut at the stop; `cut` counts only the queued ones         *)
-(* (F-340's new-2).                                                        *)
+(* children restarts none).                                                *)
+(*                                                                         *)
+(* The plug through a restart (F-350, shape "Drain" with MaxCrashes 1,     *)
+(* Schedule_Rejoin, slow/Schedule_RejoinLiveness). While its wrapper       *)
+(* waits, Runs.Plug monitors the                                           *)
+(* Scheduler. At its end the plug finds the new one, the way it found the  *)
+(* first, within a bound, and asks again under the same id with the time   *)
+(* it has left (Reask). The new Scheduler looks the id's lease up first,   *)
+(* so a grant written before the restart is handed back, never a second    *)
+(* (NoDoubleGrant); else the request is decided as any other. A plug that  *)
+(* finds no Scheduler within its bound answers `refused scheduler_gone -`  *)
+(* (GiveUp, `ans` "gone"): its wrapper exits 75 with nothing run, and a    *)
+(* lease written for it before the restart is read by the reclaimer once   *)
+(* its process ends (GoneIsReleased). At a stop the Scheduler stays gone   *)
+(* through the listener's stop, so a wrapper it no longer holds is         *)
+(* answered so within the plug's bound, which is under the listener's, and *)
+(* none is cut (DrainedStop). Under NoWatch the plug does not watch: such  *)
+(* a wrapper waits on the Scheduler that is gone, and the stop cuts it.    *)
+(* The re-ask's deadline is the class's (MaxWait) here: the time the       *)
+(* wrapper has left is at most that, so every bound still holds.           *)
 (*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
@@ -202,7 +218,8 @@ Breaks == {
     "GrantAfterCaller",   \* a grant does not look at whether the caller is gone
     "NoCallerDeadline",   \* a call carries no deadline: one read after its caller went is taken as waiting
     "BarredSkipsQueue",   \* pressure that bars a request refuses it at once, and its requester asks again
-    "NoDrain"             \* a stop's drain refuses nothing: the listener stops with wrappers queued
+    "NoDrain",            \* a stop's drain refuses nothing: the listener stops with wrappers queued
+    "NoWatch"             \* the plug does not watch the Scheduler: after a restart it neither asks again nor answers
 }
 
 ASSUME Break \in Breaks
@@ -264,7 +281,8 @@ Split == CallersGo
 Accounts == {Table[r].account : r \in Reqs}
 NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \in ms : k <= m
 
-Answers == {"idle", "asking", "queued", "granted", "refused"}
+\* "gone": the plug found no Scheduler within its bound after one ended (F-350).
+Answers == {"idle", "asking", "queued", "granted", "refused", "gone"}
 
 VARIABLES
     leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases)]
@@ -447,12 +465,29 @@ Ask(r) ==
 \* A requester still waiting after a restart asks again under the same id.
 \* Only a restart leaves a waiting requester that the scheduler does not hold
 \* (and, under BarredSkipsQueue, a bar of pressure). A caller gone asks no more.
-Reask(r) ==
-    /\ Break # "NoReask"
+\* A native wrapper's plug asks again only when it watches the Scheduler
+\* (F-350): under NoWatch it waits on the one gone.
+Unheld(r) ==
     /\ ans[r] \in {"asking", "queued"} /\ work[r] = "starting" /\ run[r] = "none"
     /\ ~InQueue(r) /\ pending[r] = "none" /\ caller[r] = "waits" /\ inbox[r] = "none"
+
+Watches == ~(Native /\ Break = "NoWatch")
+
+Reask(r) ==
+    /\ Break # "NoReask" /\ Watches
+    /\ Unheld(r)
     /\ Send(r)
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
+
+\* The plug finds no Scheduler within its bound after the one it watched
+\* ended (F-350): it answers `refused scheduler_gone -`, and its wrapper runs
+\* nothing. The bound may pass however soon the restart comes, so this is
+\* not fair. A lease granted before the restart stays the reclaimer's.
+GiveUp(r) ==
+    /\ Native /\ Watches /\ Unheld(r)
+    /\ ans' = [ans EXCEPT ![r] = "gone"]
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late>>
 
 \* The scheduler reads a call from its mailbox (shape "Barred", F-306). The
 \* call carries the time its caller stops waiting, on the clock the scheduler
@@ -664,12 +699,17 @@ DrainStarts ==
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
 \* so each answer owed is read; a wrapper the Scheduler still held queued
-\* is cut (`cut`). The Scheduler's memory goes, as at a restart, and the
-\* drain with it; the rows, the owners' rows and the wrappers stay.
+\* is cut (`cut`). A wrapper it no longer holds (after a restart, before
+\* its plug asked again) is answered `scheduler_gone` by its plug, whose
+\* bound is under the listener's, and is cut only under NoWatch (F-350).
+\* The Scheduler's memory goes, as at a restart, and the drain with it;
+\* the rows, the owners' rows and the wrappers stay.
 Stops ==
     /\ draining
-    /\ cut' = [r \in Reqs |-> cut[r] \/ InQueue(r)]
-    /\ ans' = [r \in Reqs |-> IF pending[r] # "none" THEN pending[r] ELSE ans[r]]
+    /\ cut' = [r \in Reqs |-> cut[r] \/ InQueue(r) \/ (~Watches /\ Unheld(r))]
+    /\ ans' = [r \in Reqs |-> IF pending[r] # "none" THEN pending[r]
+                              ELSE IF Watches /\ Unheld(r) THEN "gone"
+                              ELSE ans[r]]
     /\ pending' = [r \in Reqs |-> "none"]
     /\ queue' = [c \in Classes |-> <<>>]
     /\ rot' = [c \in Classes |-> 1]
@@ -683,7 +723,7 @@ Stops ==
 Next ==
     \/ Kept(\/ \E r \in Reqs : Ask(r) \/ Reask(r) \/ Receive(r) \/ Insert(r) \/ Tell(r)
                 \/ Expire(r) \/ WorkStarts(r) \/ WorkEnds(r) \/ WrapperRuns(r)
-                \/ WrapperExits(r) \/ WrapperEnds(r) \/ CallerGone(r)
+                \/ WrapperExits(r) \/ WrapperEnds(r) \/ CallerGone(r) \/ GiveUp(r)
             \/ Tick
             \/ \E i \in Ids : Release(i) \/ Reclaim(i)
             \/ Crash
@@ -797,11 +837,13 @@ KeepsPlace ==
               /\ Table[r].module = Table[NewReq].module
               /\ Waits(r))]_vars
 
-\* Every waiting requester is answered, granted or refused, unless its
-\* owner settles its row ended first, or it has gone.
+\* Every waiting requester is answered, granted or refused (or, a native
+\* wrapper's plug that found no Scheduler, `scheduler_gone`), unless its
+\* owner settles its row ended first, or it has gone. Never left waiting
+\* on a Scheduler that is gone (F-350).
 QueuedIsAnswered ==
     \A r \in Reqs : ans[r] \in {"asking", "queued"}
-                      ~> (ans[r] \in {"granted", "refused"} \/ work[r] = "ended"
+                      ~> (ans[r] \in {"granted", "refused", "gone"} \/ work[r] = "ended"
                           \/ caller[r] = "gone")
 
 \* Every lease whose work ended is released, by the monitor or the reclaimer.
@@ -820,8 +862,10 @@ GoneIsReleased ==
 NoRunUnleased ==
     \A r \in Reqs : run[r] = "running" => \E i \in Ids : leases[i].req = r /\ ~Released(i)
 
-\* A stop that drained leaves no queued wrapper open to be cut (F-340): each
-\* was refused `stopping` and read it before the listener went.
+\* A stop that drained leaves no waiting wrapper open to be cut (F-340): each
+\* queued one was refused `stopping` and read it before the listener went,
+\* and each its plug watched through a restart was held again or read
+\* `scheduler_gone` (F-350).
 DrainedStop == \A r \in Reqs : ~cut[r]
 
 \* The units the running jobs use never pass a resource's capacity.

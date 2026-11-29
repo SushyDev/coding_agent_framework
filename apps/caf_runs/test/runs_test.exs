@@ -182,10 +182,15 @@ defmodule CodingAgentFramework.RunsTest do
           ] ++ opts
         )
 
+      listen(runs, fn -> s end, plug_opts, prepare_opts)
+      s
+    end
+
+    defp listen(runs, scheduler, plug_opts, prepare_opts \\ []) do
       plug =
         {Runs.Plug,
          [
-           scheduler: fn -> s end,
+           scheduler: scheduler,
            units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
            secret: @secret
          ] ++ plug_opts}
@@ -195,7 +200,56 @@ defmodule CodingAgentFramework.RunsTest do
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
       :ok = Runs.prepare(runs, programs(), port, @secret, prepare_opts)
-      s
+    end
+
+    # F-350: the `Scheduler` under the test's own supervisor, found by the plug the way the
+    # app's tree finds it, by asking the supervisor, so a restart hands it a new pid.
+    defp tree(%{dir: dir, runs: runs}, restart, plug_opts) do
+      opts = [
+        db: Path.join(dir, "leases.db"),
+        host: "ws",
+        resources: %{"slot" => 1},
+        holders: %{"run" => &Runs.state(runs, &1)},
+        interval: 50
+      ]
+
+      child = Supervisor.child_spec({Scheduler, opts}, restart: restart)
+      start = {Supervisor, :start_link, [[child], [strategy: :one_for_one]]}
+      sup = start_supervised!(%{id: :tree, type: :supervisor, start: start})
+
+      find = fn ->
+        case Supervisor.which_children(sup) do
+          [{_, pid, _, _}] when is_pid(pid) -> pid
+          _ -> nil
+        end
+      end
+
+      :ok = listen(runs, find, plug_opts)
+      find
+    end
+
+    # The first wrapper holds the one slot until the gate opens; the second queues behind it.
+    defp held_and_queued(ctx) do
+      gate = Path.join(ctx.dir, "gate")
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
+      first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
+      {:ok, _} = read_when(gate <> ".ran", "held")
+
+      err = Path.join(ctx.dir, "second.err")
+      cmd = ~s('#{Runs.wrapper(ctx.runs)}' heavy toolu_b fix-1 -- 'echo second' 2> '#{err}')
+
+      second =
+        Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
+
+      assert {:ok, _} = read_when(err, "caf-run: queued")
+      %{gate: gate, first: first, second: second, err: err}
+    end
+
+    defp kill!(pid) do
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
     end
 
     defp wrapped(runs, id, command, timeout \\ 20_000) do
@@ -301,6 +355,118 @@ defmodule CodingAgentFramework.RunsTest do
                Scheduler.leases(s),
                &(&1.request_id == "run:toolu_b" and &1.outcome == "granted")
              )
+    end
+
+    # F-350: the plug watches the `Scheduler` while its wrapper waits. After a restart it asks
+    # the new one again under the same id; the slot freed, the wrapper is granted once and runs.
+    test "queued through a restart of the Scheduler: asked again, granted once, and run", ctx do
+      find = tree(ctx, :permanent, [])
+      q = held_and_queued(ctx)
+      old = find.()
+      kill!(old)
+
+      {:ok, new} =
+        await(fn ->
+          case find.() do
+            pid when is_pid(pid) and pid != old -> {:ok, pid}
+            other -> {:none, other}
+          end
+        end)
+
+      # The plug asked again: the new `Scheduler` holds the request.
+      {:ok, _} =
+        await(fn ->
+          case Scheduler.waiting(new) do
+            %{"slot" => 1} -> {:ok, :held}
+            other -> {:none, other}
+          end
+        end)
+
+      File.write!(q.gate, "go\n")
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(q.first, 20_000)
+      assert {:ok, %{status: 0, output: "second\n"}} = Task.await(q.second, 20_000)
+      assert File.read!(q.err) == "caf-run: queued (position 1)\n"
+
+      assert [%{outcome: "granted"}] =
+               Enum.filter(Scheduler.leases(new), &(&1.request_id == "run:toolu_b"))
+    end
+
+    # F-350: with no `Scheduler` back within the plug's bound, the wrapper is refused
+    # `scheduler_gone`, exits 75, and runs nothing.
+    test "queued when the Scheduler ends and none comes back: scheduler_gone, exit 75", ctx do
+      find = tree(ctx, :temporary, rejoin: 300)
+      q = held_and_queued(ctx)
+      kill!(find.())
+
+      assert {:ok, %{status: 75, output: ""}} = Task.await(q.second, 20_000)
+
+      assert File.read!(q.err) ==
+               "caf-run: queued (position 1)\ncaf-run: not run (scheduler_gone)\n"
+
+      File.write!(q.gate, "go\n")
+      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(q.first, 20_000)
+    end
+
+    # F-350: the ledger is the truth. A grant written for the id before the `Scheduler` ended,
+    # its message never sent, is what the new one answers the plug's second ask with: that
+    # lease, no second one, and the request queued nowhere.
+    test "asked again, a request whose row already reads granted takes that lease", ctx do
+      db = Path.join(ctx.dir, "leases.db")
+      opts = [db: db, host: "ws", resources: %{"slot" => 1}]
+
+      s1 =
+        start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: :s1, restart: :temporary))
+
+      current = start_supervised!({Agent, fn -> s1 end})
+
+      plug =
+        Runs.Plug.init(
+          scheduler: fn -> Agent.get(current, & &1) end,
+          units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
+          secret: @secret,
+          beat: 60_000,
+          rejoin: 10_000
+        )
+
+      post = fn id, pid ->
+        body = "class=heavy&id=#{id}&agent=fix-1&pid=#{pid}&start=x&again=0"
+
+        Plug.Test.conn(:post, "/runs", body)
+        |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+        |> Runs.Plug.call(plug)
+      end
+
+      assert %{resp_body: "granted 1\n"} = post.("toolu_a", "41")
+      second = Task.async(fn -> post.("toolu_b", "42") end)
+
+      {:ok, _} =
+        await(fn ->
+          case Scheduler.waiting(s1) do
+            %{"slot" => 1} -> {:ok, :queued}
+            other -> {:none, other}
+          end
+        end)
+
+      :ok = Agent.update(current, fn _ -> nil end)
+      kill!(s1)
+
+      # The grant the ended `Scheduler` wrote and never told.
+      {:ok, table} = Scheduler.Table.open(db)
+      req = %{id: "run:toolu_b", class: :heavy, module: "fix-1", account: nil}
+      req = Map.merge(req, %{units: %{"slot" => 1}, holder: {"run", "42 x"}, asked_at: 0})
+      {:ok, lease} = Scheduler.Table.grant(table, req, %{"slot" => 2}, %{}, 1)
+
+      s2 = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: :s2))
+      :ok = Agent.update(current, fn _ -> s2 end)
+
+      assert %{resp_body: body} = Task.await(second, 20_000)
+      assert body == "queued (position 1)\ngranted #{lease.id}\n"
+      assert Scheduler.waiting(s2) == %{"slot" => 0}
+
+      assert [%{id: id, outcome: "granted"}] =
+               Enum.filter(Scheduler.leases(s2), &(&1.request_id == "run:toolu_b"))
+
+      assert id == lease.id
     end
 
     # F-292: the wrapper's own wait is its request's deadline. The class waits a minute, the
