@@ -828,7 +828,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{status: 75, output: out}} =
              land(ctx, "toolu_l2", "run-lander", listed.("l2"), ctx.dir)
 
-    assert out =~ "the lease was refused (no_worktree)"
+    assert out =~ "caf-run: not run (no_worktree)"
     refute File.exists?(marker.("l2"))
 
     # An agent's own `caf-run landing` for a command the list does not map to a landing.
@@ -836,7 +836,7 @@ defmodule CodingAgentFramework.SurfaceTest do
              land(ctx, "toolu_l3", "app-main", "touch '#{marker.("l3")}'", tree)
 
     assert out ==
-             "caf-run: not run: the lease was refused (landing_unlisted); try again after -\n"
+             "caf-run: not run (landing_unlisted)\n"
 
     refute File.exists?(marker.("l3"))
 

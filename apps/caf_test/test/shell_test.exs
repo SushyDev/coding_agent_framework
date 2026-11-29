@@ -118,4 +118,26 @@ defmodule CodingAgentFramework.ShellTest do
     assert {:ok, linux} = Programs.new(host(), %{}, os: :linux)
     assert Programs.os(linux) == :linux
   end
+
+  # F-336: the os is read from its own line, wherever it comes. This host's ssh prints a banner
+  # line before the command's output, as a login message can.
+  test "the os is read from its own line when another line comes first" do
+    dir = test_dir()
+    ssh = Path.join(dir, "ssh")
+
+    File.write!(ssh, """
+    #!#{program!(:sh)}
+    while :; do case $1 in -o) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+    shift
+    echo 'welcome to the host'
+    exec #{program!(:sh)} -c "$*"
+    """)
+
+    File.chmod!(ssh, 0o755)
+    box = Host.ssh("box", ssh, "box", program!(:kill))
+
+    assert {:ok, programs} = Programs.find(box, [:tmux])
+    assert Programs.os(programs) == Programs.local_os()
+    assert {:ok, "/" <> _} = Programs.fetch(programs, :tmux)
+  end
 end

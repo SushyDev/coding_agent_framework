@@ -427,7 +427,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
       rerun = wrapped(c, "toolu_b2", "mix test 2>/dev/null; echo ran > '#{second}'", c.repo)
       assert {75, "", err} = rerun.run.()
-      assert err == "caf-run: not run: the lease was refused (copy_busy); try again after -\n"
+      assert err == "caf-run: not run (copy_busy)\n"
 
       # Refused before its row and its lease: one row, one lease, and the rerun ran nothing.
       assert [%{id: "run-toolu_b1", state: "running"}] = Jobs.rows(c.jobs)
@@ -542,7 +542,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       for {id, cwd} <- [{"o3", c.dir}, {"o4", Path.join(c.root, "other")}] do
         File.mkdir_p!(cwd)
         assert {75, "", err} = own(c, id, "make; echo ran", cwd)
-        assert err =~ "caf-run: not run: the lease was refused (no_worktree)"
+        assert err =~ "caf-run: not run (no_worktree)"
       end
 
       assert Jobs.rows(c.jobs) == []
@@ -557,7 +557,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       File.write!(Path.join(nested, "a.txt"), "nested\n")
 
       assert {75, "", err} = own(c, "o9", "make; #{program!(:cat)} a.txt", nested)
-      assert err =~ "caf-run: not run: the lease was refused (no_worktree)"
+      assert err =~ "caf-run: not run (no_worktree)"
       assert Jobs.rows(c.jobs) == []
       assert Scheduler.leases(c.scheduler) == []
     end

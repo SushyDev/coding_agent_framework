@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     assert {:ok, %{status: 75, output: out}} =
              wrapped(c, "toolu_f2", ~s(: > "#{marker}"; : mix check))
 
-    assert out =~ "caf-run: not run: the lease was refused (forward_no_listener)"
+    assert out =~ "caf-run: not run (forward_no_listener)\n"
     refute out =~ "started on"
     refute File.exists?(marker)
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_f2")
