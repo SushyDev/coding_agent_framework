@@ -29,13 +29,20 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
     \tname = host-user
     """)
 
-    # This machine's config: an include, a credential helper and a path under its home.
+    # This machine's config: an include, a credential helper, a path under its home, and
+    # signing with a key under its home.
     work_home = Path.join(dir, "work-home")
     File.write!(Path.join(dir, "inc.gitconfig"), "[alias]\n\tst = status\n")
 
     File.write!(Path.join(dir, "work.gitconfig"), """
     [user]
     \tname = work-user
+    \temail = work@example.invalid
+    \tsigningKey = #{work_home}/signing_key
+    [gpg]
+    \tformat = ssh
+    [commit]
+    \tgpgsign = true
     [include]
     \tpath = #{dir}/inc.gitconfig
     [credential]
@@ -85,6 +92,10 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
     echo "global: ${GIT_CONFIG_GLOBAL-unset}"
     """
 
+    run(c, id, host, script)
+  end
+
+  defp run(c, id, host, script) do
     where = %{host: host, project: "p", name: "w"}
     Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: 30_000)
   end
@@ -100,6 +111,23 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
              "file:#{file}\twork-user",
              "global: #{file}"
            ]
+  end
+
+  # This machine signs every commit with a key under its home, which the host cannot have: the
+  # copied file turns signing off, so a test's commit in a repository of its own succeeds.
+  test "a job's commit in a fresh repository on another host succeeds with signing off", c do
+    git = program!(:git)
+    fresh = Path.join(c.dir, "fresh")
+
+    script = """
+    #{git} init -q "#{fresh}" &&
+    #{git} -C "#{fresh}" commit -q --allow-empty -m first; echo "commit: $?"
+    #{git} -C "#{fresh}" config commit.gpgsign
+    #{git} -C "#{fresh}" log -1 --format=%an
+    """
+
+    assert {:ok, %{exit: 0, log: log}} = run(c, "g4", "box", script)
+    assert String.split(log, "\n", trim: true) == ["commit: 0", "false", "work-user"]
   end
 
   test "a credential helper and a path under this machine's home are not copied", c do
