@@ -134,6 +134,7 @@ defmodule CodingAgentFramework.Delegates do
   """
 
   use GenServer
+  require Logger
 
   alias CodingAgentFramework.{Accounts, Acts, Inlet, Intake, Mailbox, Registry}
   alias CodingAgentFramework.Scheduler
@@ -151,6 +152,11 @@ defmodule CodingAgentFramework.Delegates do
   @call 30_000
   @slack 120_000
   @step 5_000
+  # F-355: what a settle's row step may take in all, its reads together, by default: half a
+  # fix's state read, so a read that waited out one row still has half its bound left.
+  @row_budget 7_500
+  # What a fix's read leaves of the caller's bound, for the answer to reach it in time.
+  @room 500
   # After a usage limit's reset, before a waiting start picks again (F-196), as the healer's.
   @margin 120_000
   @twice "The delegate was killed twice before its last reply; it is not resumed again."
@@ -194,7 +200,10 @@ defmodule CodingAgentFramework.Delegates do
   home leaves for an agent's socket, `Config.name_room/1`), a start whose delegate's name is
   longer is refused `{:bad, :name, {:longer_than, n}}` before any row (F-172). With
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
-  long after its reset (F-196).
+  long after its reset (F-196). With `row_budget:` (ms, default 7 500), the bound of one row's
+  step in a settle, all its reads together (F-355): each read takes what is left of it, a read
+  with none left is not made, and the step ends as a read that failed ends it, deciding nothing
+  more. It is logged once, and the settle goes on to the next row.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -269,10 +278,11 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   @doc """
-  The state of `parent`'s delegate `name` that a fix claims (`Team.tla`'s `epoch`), read after
-  a read of `Stream`: the row's `id`, `status`, `resumes` and `report`, and from `Stream`'s row
-  of its process the log's `offset` (each event read moves it), `gone`, `ending`, and the ids
-  of the requests `held`; and whether its agent row is free of a process (`ended`). For an
+  The state of `parent`'s delegate `name` that a fix claims (`Team.tla`'s `epoch`): the row's
+  `id`, `status`, `resumes` and `report`, and from `Stream`'s row of its process, as `Stream`
+  last folded its log (no read of the log is asked, F-355), the log's `offset` (each event read
+  moves it), `gone`, `ending`, and the ids of the requests `held`; and whether its agent row is
+  free of a process (`ended`). For an
   interactive delegate, which has no `Stream` row, `offset` is the id of the newest hook event
   `Intake` stored for its session, `held` the ids of the `PermissionRequest` rows it holds, and
   `gone` whether its agent row is not running. A fix of one state acts once; any event, exit,
@@ -281,6 +291,10 @@ defmodule CodingAgentFramework.Delegates do
   takes only `:stop` (F-152). Answers `{:ok, state}`, or `{:refused, {:no_delegate, name}}`,
   `{:refused, {:not_started, "refused"}}`, `{:unknown, :no_intake}` for an interactive one with
   no `intake:`, or `Stream`'s. A settle under way answers it after the row it is on (F-344).
+  Its reads of other processes (`Stream`'s rows, and `Acts` for an interrupt) take what is left
+  of its own 15 s bound, not 5 s each, and one that runs out answers `{:unknown, {:timeout,
+  step}}`, `step` `:stream_rows` or `:acts` (F-355). An interactive delegate's state reads only
+  tables, and no process.
 
   With `fix: :interrupt`, the state of a started delegate also names `interrupted`: the id of
   the newest row in `Acts` of an interrupt of it, by its parent or the operator, whose act ran
@@ -297,8 +311,11 @@ defmodule CodingAgentFramework.Delegates do
       Delegates.fix_state(delegates, "app-main", "app-unit-review", fix: :interrupt)
       #=> {:ok, %{id: 1, …, ended: false, interrupted: 31}}
   """
-  def fix_state(delegates, parent, name, opts \\ []),
-    do: call(delegates, {:fix_state, parent, name, Keyword.get(opts, :fix)}, [], 3 * @step)
+  def fix_state(delegates, parent, name, opts \\ []) do
+    bound = 3 * @step
+    ends = now() + bound - @room
+    call(delegates, {:fix_state, parent, name, Keyword.get(opts, :fix), ends}, [], bound)
+  end
 
   @doc """
   Fixes `parent`'s delegate `name`, only while `state` (`fix_state/3`'s, which the caller
@@ -321,9 +338,16 @@ defmodule CodingAgentFramework.Delegates do
     Of a row still `starting` (F-152): `Sessions.stop/3` ends its held program by SIGTERM to
     its record, `{:ok, :stopped}` once it is gone, and the start settles refused. Any other fix
     of such a row is `{:refused, {:not_started, "starting"}}`.
+
+  The state read again here has the bound `fix_state/4`'s has, 15 s from the call, so a stop
+  served between two rows of a settle holds the settle no longer than a state read does; one
+  that runs out answers as `fix_state/4`'s does, with nothing acted (F-355). The act then has
+  its own bounds, within the call's 60 s.
   """
-  def fix(delegates, parent, name, fix, state),
-    do: call(delegates, {:fix, parent, name, fix, state}, [], 2 * @call)
+  def fix(delegates, parent, name, fix, state) do
+    ends = now() + 3 * @step - @room
+    call(delegates, {:fix, parent, name, fix, state, ends}, [], 2 * @call)
+  end
 
   @doc """
   What `fix` needs of `state` (`fix_state/3`'s), read from that state alone, so a caller checks
@@ -418,6 +442,10 @@ defmodule CodingAgentFramework.Delegates do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads, do: %{topics: ~w(stream transcripts sessions mailbox), cue: &cue/2}
 
+  # A bound's end, on the clock of this node, where Delegates and every caller of a fix run
+  # (the MCP is served from the framework's node). Not `clock:`, which a test moves.
+  defp now, do: System.monotonic_time(:millisecond)
+
   defp call(delegates, request, opts, default) do
     timeout = Keyword.get(opts, :timeout, default)
     GenServer.call(delegates, request, timeout)
@@ -461,6 +489,10 @@ defmodule CodingAgentFramework.Delegates do
           # process first read it, and whether its parent was told.
           idle_bound: Keyword.get(opts, :idle_bound),
           name_room: Keyword.get(opts, :name_room),
+          row_budget: Keyword.get(opts, :row_budget, @row_budget),
+          # The end of the bound the step under way reads within (`bounded/3`): a row's in a
+          # settle, or a fix's call's; nil between them, when each read takes a step's 5 s.
+          ends: nil,
           idle: %{},
           # The turns of a delegate's own told to its parent: row id to their keys. Mailbox
           # holds the keys; this only spares it a repeat at each cue.
@@ -638,10 +670,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  def handle_call({:fix_state, parent, name, fix}, _from, s) do
+  def handle_call({:fix_state, parent, name, fix, ends}, _from, s) do
     reply =
-      case child(s, parent, name) do
-        {:ok, row, agent, fold} -> claimed(s, row, agent, fold, fix)
+      case child(%{s | ends: ends}, parent, name) do
+        {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold, fix)
         {:starting, row} -> {:ok, starting(row)}
         refused -> refused
       end
@@ -651,11 +683,13 @@ defmodule CodingAgentFramework.Delegates do
 
   # The act only while the claimed state is the delegate's, read again in this step, and needs
   # the fix, for a caller that did not check it before its claim (F-149). A row still starting
-  # takes only a stop (F-152).
-  def handle_call({:fix, parent, name, fix, state}, from, s) do
-    case child(s, parent, name) do
+  # takes only a stop (F-152). The read takes what is left of `ends`; the act its own bounds.
+  def handle_call({:fix, parent, name, fix, state, ends}, from, s) do
+    read = %{s | ends: ends}
+
+    case child(read, parent, name) do
       {:ok, row, agent, fold} ->
-        case claimed(s, row, agent, fold, fix) do
+        case claimed(read, row, agent, fold, fix) do
           {:ok, ^state} ->
             checked = fix_check(fix, state)
             if checked == :ok, do: act(s, row, agent, fold, fix, from), else: {:reply, checked, s}
@@ -1006,12 +1040,13 @@ defmodule CodingAgentFramework.Delegates do
 
   # Each name's latest row that may still move, with no call under way, read again; then the
   # running ones idle with no report. A fix's call that came meanwhile is served after each row
-  # (`serve_fixes/1`), so it waits for one row, not the whole settle.
+  # (`serve_fixes/1`), so it waits for one row, not the whole settle; and a row's step is
+  # bounded in all by `row_budget:` (`walk_row/2`).
   defp settle(s) do
     s = waits(s)
     {rows, done} = movable(s)
     s = forget(s, done)
-    s = Enum.reduce(rows, s, &serve_fixes(settle_row(&2, &1, agent(&2, &1))))
+    s = Enum.reduce(rows, s, &serve_fixes(walk_row(&2, &1)))
     # The rows read for the own turns are this settle's alone.
     s = Map.delete(s, :rows)
     s = idle(s, Enum.filter(open_rows(s), &(&1.status == "running")))
@@ -1028,10 +1063,10 @@ defmodule CodingAgentFramework.Delegates do
   # rows. `Team.tla`'s RowWalked and ReadInBound.
   defp serve_fixes(s) do
     receive do
-      {:"$gen_call", from, {:fix_state, _parent, _name, _fix} = request} ->
+      {:"$gen_call", from, {:fix_state, _parent, _name, _fix, _ends} = request} ->
         serve_fixes(serve(request, from, s))
 
-      {:"$gen_call", from, {:fix, _parent, _name, stop, _state} = request}
+      {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
       when stop in [:stop, {:stop, :force}] ->
         serve_fixes(serve(request, from, s))
     after
@@ -1047,6 +1082,45 @@ defmodule CodingAgentFramework.Delegates do
 
       {:noreply, s} ->
         s
+    end
+  end
+
+  # F-355 (F-344's new-1): one interactive row's step made several reads, each bounded at 5 s,
+  # so on a busy host it could pass the 15 s a fix's call waits, though the call waits one row
+  # at most. Its reads now take what is left of one budget. A read with none left is not made
+  # and answers as one that timed out, which every read here may already answer, so the step
+  # decides nothing more and the row keeps what this process last folded of it (`own`,
+  # `marks`, `turns`). The next cue walks it again.
+  defp walk_row(s, row) do
+    began = now()
+    s = settle_row(%{s | ends: began + s.row_budget}, row, agent(s, row))
+    took = now() - began
+
+    if took > s.row_budget do
+      Logger.warning(
+        "Delegates: row #{row.id} (#{row.name}) took #{took} ms of its #{s.row_budget} ms " <>
+          "budget; its step ended with what was folded before"
+      )
+    end
+
+    %{s | ends: nil}
+  end
+
+  # A read of another process within the step's bound: what is left of it, or, with none left,
+  # no read and `{:unknown, {:timeout, step}}`, which a read that ran out answers too. Outside
+  # a bounded step (`ends` nil) the read takes a step's 5 s and answers as it always has.
+  defp bounded(%{ends: nil}, _step, read), do: read.(@step)
+
+  defp bounded(%{ends: ends}, step, read) do
+    case ends - now() do
+      left when left > 0 ->
+        case read.(left) do
+          {:unknown, {:timeout, ms}} when is_integer(ms) -> {:unknown, {:timeout, step}}
+          answer -> answer
+        end
+
+      _none ->
+        {:unknown, {:timeout, step}}
     end
   end
 
@@ -1372,7 +1446,7 @@ defmodule CodingAgentFramework.Delegates do
     s =
       if Map.has_key?(s, :rows),
         do: s,
-        else: Map.put(s, :rows, Stream.rows(s.stream, timeout: @step))
+        else: Map.put(s, :rows, bounded(s, :stream_rows, &Stream.rows(s.stream, timeout: &1)))
 
     with true <- Agents.headless?(agent),
          {:ok, %{rows: rows}} <- s.rows,
@@ -1409,7 +1483,11 @@ defmodule CodingAgentFramework.Delegates do
   # read once the reader takes it, at its next read of the file.
   defp turns_read(s, row, agent, uuid) do
     at =
-      case Transcripts.offset(s.transcripts, agent.account, agent.session_id, timeout: @step) do
+      case bounded(
+             s,
+             :transcript_offset,
+             &Transcripts.offset(s.transcripts, agent.account, agent.session_id, timeout: &1)
+           ) do
         {:ok, offset} -> offset
         _unread -> nil
       end
@@ -1490,7 +1568,11 @@ defmodule CodingAgentFramework.Delegates do
   defp report_turn(s, agent, uuid) do
     with at when is_integer(at) <- Map.get(s.marks, {agent.session_id, uuid}),
          {:ok, %{bytes: bytes}} <-
-           Transcripts.text(s.transcripts, agent.account, agent.session_id, at, timeout: @step),
+           bounded(
+             s,
+             :transcript_text,
+             &Transcripts.text(s.transcripts, agent.account, agent.session_id, at, timeout: &1)
+           ),
          do: {:ok, bytes}
   end
 
@@ -1591,9 +1673,18 @@ defmodule CodingAgentFramework.Delegates do
 
     with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
          {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
-         {:ok, %{failed: []}} <- Transcripts.read(t, [{agent.account, sid, path}], timeout: @step),
+         {:ok, %{failed: []}} <-
+           bounded(
+             s,
+             :transcript_read,
+             &Transcripts.read(t, [{agent.account, sid, path}], timeout: &1)
+           ),
          {:ok, %{bytes: bytes, from: start}} <-
-           Transcripts.text(t, agent.account, sid, from, timeout: @step) do
+           bounded(
+             s,
+             :transcript_text,
+             &Transcripts.text(t, agent.account, sid, from, timeout: &1)
+           ) do
       mark = Waiter.mark(uuid)
 
       case Fold.marked_at(bytes, mark) do
@@ -1611,8 +1702,9 @@ defmodule CodingAgentFramework.Delegates do
 
   # The session file of its process reads its turn ended (`Sessions.Turn.interactive/3`).
   defp turn_ended?(s, agent) do
-    with {:ok, _} <- Registry.read(s.registry, timeout: @step),
-         {:ok, %{rows: files}} <- Registry.rows(s.registry, agent.account, timeout: @step) do
+    with {:ok, _} <- bounded(s, :registry_read, &Registry.read(s.registry, timeout: &1)),
+         {:ok, %{rows: files}} <-
+           bounded(s, :registry_rows, &Registry.rows(s.registry, agent.account, timeout: &1)) do
       SessionsTurn.interactive(agent, files, false) in [:idle, :ended]
     else
       _ -> false
@@ -1655,7 +1747,7 @@ defmodule CodingAgentFramework.Delegates do
   # SeatAsked: a row stored after the last ask waits. The row says asking first, so the
   # Scheduler's owner reads it live from its grant on; then it asks under this ask's id.
   defp seat_step(s, row, agent, "free") do
-    with {:ok, [_ | _] = ids} <- Mailbox.open_to(s.mailbox, row.name),
+    with {:ok, [_ | _] = ids} <- open_to(s, row),
          newest = Enum.max(ids),
          true <- newest > (row.asked_for || 0) do
       n = (row.seats || 0) + 1
@@ -1730,15 +1822,22 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, fold} <- followed(s, agent),
          true <- ended_turn?(s, agent, fold),
          false <- Enum.any?(fold.requests, fn {_, r} -> r.state == :held end),
-         {:ok, []} <- Mailbox.open_to(s.mailbox, row.name) do
+         {:ok, []} <- open_to(s, row) do
       true
     else
       _ -> false
     end
   end
 
+  defp open_to(s, row),
+    do: bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, row.name, timeout: &1))
+
   defp delivered?(s, row),
-    do: match?({:ok, %{status: "delivered"}}, Mailbox.answer_to(s.mailbox, row.brief_uuid))
+    do:
+      match?(
+        {:ok, %{status: "delivered"}},
+        bounded(s, :mailbox, &Mailbox.answer_to(s.mailbox, row.brief_uuid, timeout: &1))
+      )
 
   # Its process is gone with no result of its turn. TranscriptRead: a last reply is a finish.
   # KillSeen: a second kill is the report; a first is resumed once the agent row is free, which
@@ -1749,8 +1848,14 @@ defmodule CodingAgentFramework.Delegates do
     session = {agent.account, agent.session_id, fold.transcript}
     decides? = row.resumes > 0 or Agents.free?(agent)
 
-    with {:ok, %{failed: []}} <- Transcripts.read(t, [session], timeout: @step),
-         {:ok, tr} <- Transcripts.session(t, agent.account, agent.session_id, timeout: @step) do
+    with {:ok, %{failed: []}} <-
+           bounded(s, :transcript_read, &Transcripts.read(t, [session], timeout: &1)),
+         {:ok, tr} <-
+           bounded(
+             s,
+             :transcript_session,
+             &Transcripts.session(t, agent.account, agent.session_id, timeout: &1)
+           ) do
       cond do
         tr.ends_with_reply ->
           finish(s, row, "finished", {:reply, tr.last_reply.text, %{}}, "transcript")
@@ -1835,8 +1940,18 @@ defmodule CodingAgentFramework.Delegates do
 
     with {:ok, dir} <- Accounts.config_dir(s.accounts, agent.account),
          {:ok, path} <- Transcripts.path(dir, agent.cwd, sid),
-         {:ok, %{failed: []}} <- Transcripts.read(t, [{agent.account, sid, path}], timeout: @step),
-         {:ok, tr} <- Transcripts.session(t, agent.account, sid, timeout: @step) do
+         {:ok, %{failed: []}} <-
+           bounded(
+             s,
+             :transcript_read,
+             &Transcripts.read(t, [{agent.account, sid, path}], timeout: &1)
+           ),
+         {:ok, tr} <-
+           bounded(
+             s,
+             :transcript_session,
+             &Transcripts.session(t, agent.account, sid, timeout: &1)
+           ) do
       if match?(%{followed: false}, tr[:limit]), do: :limited, else: :none
     else
       _ -> :unread
@@ -1993,7 +2108,12 @@ defmodule CodingAgentFramework.Delegates do
   defp reply({reply, s}), do: {:reply, reply, s}
 
   # The latest row of `name`, when its agent row of this start is `parent`'s, with Stream's
-  # row of its process, just read. A start not yet in `Sessions` is not started.
+  # row of its process as Stream last folded it. A start not yet in `Sessions` is not started.
+  # F-355 (F-344's new-2): no `Stream.read` first. On a busy host a lone one took past its 5 s
+  # and the stop answered unknown with no settle in its way; and nothing a fix decides needs
+  # the log folded at this instant. The claim keys the state Stream holds, `fix/5` reads it
+  # again where it acts, and each act's own part checks the process at its write: Stream's
+  # `end_session`, `interrupt` and `answer` against its fold, Sessions' stop against Mailbox.
   defp child(s, parent, name) do
     row = Enum.find(Table.latest(s.db, s.host), &(&1.name == name))
     agent = row && agent(s, row)
@@ -2016,9 +2136,7 @@ defmodule CodingAgentFramework.Delegates do
         {:refused, {:not_started, row.status}}
 
       own? ->
-        with {:ok, _} <- Stream.read(s.stream, timeout: @step),
-             {:ok, fold} <- followed(s, agent),
-             do: {:ok, row, agent, fold}
+        with {:ok, fold} <- followed(s, agent), do: {:ok, row, agent, fold}
 
       true ->
         {:refused, {:no_delegate, name}}
@@ -2043,13 +2161,16 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # Any caller's: the parent's and the operator's claims of one state are one claim (`Acts`
-  # keys a claim by its target and state). Half the step, so the read ends within the call.
+  # keys a claim by its target and state). It takes what is left of the call's bound (F-355).
   # With no `Acts` there is no claim to name, and the state is as it was before F-294.
   defp interrupted(%{acts: nil}, state, _name), do: {:ok, state}
 
   defp interrupted(s, state, name) do
-    case Acts.newest_acted(s.acts, [target: name, act: "interrupt"], timeout: div(@step, 2)) do
+    filter = [target: name, act: "interrupt"]
+
+    case bounded(s, :acts, &Acts.newest_acted(s.acts, filter, timeout: &1)) do
       {:ok, last} -> {:ok, Map.put(state, :interrupted, last)}
+      {:unknown, {:timeout, :acts}} = ran_out -> ran_out
       {_, reason} -> {:unknown, {:acts, reason}}
     end
   end
@@ -2189,7 +2310,7 @@ defmodule CodingAgentFramework.Delegates do
   defp hooked(_s, _agent), do: {:unknown, :no_session}
 
   defp streamed(s, %{session_id: sid}) when is_binary(sid) do
-    case Stream.rows(s.stream, timeout: @step) do
+    case bounded(s, :stream_rows, &Stream.rows(s.stream, timeout: &1)) do
       {:ok, %{rows: rows}} ->
         found = Enum.find(rows, &(&1.session == sid))
         if found, do: {:ok, found}, else: {:unknown, :not_followed}
@@ -2202,7 +2323,7 @@ defmodule CodingAgentFramework.Delegates do
   defp streamed(_s, _agent), do: {:unknown, :no_session}
 
   defp pick(s, among \\ nil) do
-    with {:ok, %{readings: readings}} <- Usage.readings(s.usage, timeout: @step),
+    with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)),
          # F-181: among the usable accounts (prepared, logged in), the one with the most room.
          {:ok, name} <-
            Usage.pick(readings, among || s.accounts.names, div(s.clock.(), 1000),

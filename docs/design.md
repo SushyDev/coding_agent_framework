@@ -3082,7 +3082,18 @@ two rows the settle serves a fix's state read (`fix_state/4`) and a stop's act a
 which write no row, so such a call waits one row at most, however many rows there are. Every
 other call and cue waits for the settle's end. A settle walks no row that can no longer move: a
 finished or failed one whose report is taken, or a refused one, once its agent row has ended
-(`Walked`). Its status stays, so the delegate list and the cap read it as before.
+(`Walked`). Its status stays, so the delegate list and the cap read it as before. One row is
+also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
+7.5 s by default, half a state read's bound), each read taking what is left of it; past it the
+step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
+goes on to the next row. A fix's state read asks no fresh read of `Stream`'s logs: a headless
+delegate's state is `Stream`'s row as `Stream` last folded it, and an interactive one's is read
+from tables alone. Its reads of other processes take what is left of its own bound, not a
+step each, and one that runs out answers `{:unknown, {:timeout, step}}` with the step named.
+Acting on that fold is safe because `fix/5` reads the state again in the same way and acts
+only on the state that was claimed, and each act's own part checks the process when it writes
+(`Stream`'s `end_session`, `interrupt` and `answer` against its current fold; `Mailbox` for
+the report and the rows open to it).
 
 **The operator** acts through these same tools and checks, as the parent of every main session
 (F-109). No agent messages the operator: it is no agent's addressee, and an agent reaches a

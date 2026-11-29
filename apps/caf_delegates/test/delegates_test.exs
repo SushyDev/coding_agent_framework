@@ -27,6 +27,54 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.SlowStream do
+  @moduledoc false
+  # Plays `Stream` on a loaded host (F-355; F-344's new-2, where a lone read took 6.6 s): a
+  # `read` is announced to the test and held past every caller's 5 s, never answered. The rows
+  # come from the real `Stream`, or are held as well once the test says so.
+  use GenServer
+
+  def start_link({stream, test}), do: GenServer.start_link(__MODULE__, {stream, test})
+
+  def hold_rows(standin), do: GenServer.call(standin, :hold_rows)
+
+  @impl true
+  def init({stream, test}), do: {:ok, %{stream: stream, test: test, rows: true}}
+
+  @impl true
+  def handle_call(:hold_rows, _from, s), do: {:reply, :ok, %{s | rows: false}}
+
+  def handle_call(:read, _from, s) do
+    send(s.test, {:stream_read, self()})
+    {:noreply, s}
+  end
+
+  def handle_call(:rows, _from, %{rows: false} = s), do: {:noreply, s}
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
+end
+
+defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
+  @moduledoc false
+  # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each `offset` read,
+  # the first read of an interactive row's step, is announced with its session; the first is
+  # held and never answered, so its row's step can only end by its budget. Every other read
+  # answers unknown at once.
+  use GenServer
+
+  def start_link(test), do: GenServer.start_link(__MODULE__, test)
+
+  @impl true
+  def init(test), do: {:ok, %{test: test, held: false}}
+
+  @impl true
+  def handle_call({:offset, {_account, session}}, _from, s) do
+    send(s.test, {:offset, session, self()})
+    if s.held, do: {:reply, {:unknown, :stand_in}, s}, else: {:noreply, %{s | held: true}}
+  end
+
+  def handle_call(_read, _from, s), do: {:reply, {:unknown, :stand_in}, s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest do
   @moduledoc """
   `Delegates` with its brief and report in `Mailbox`, over a real `Sessions`, `Stream`,
@@ -1340,8 +1388,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended = for i <- 1..140, do: finished_row(ctx, "app-old-#{i}", "ended")
     running = for i <- 1..10, do: finished_row(ctx, "app-live-#{i}", "running")
 
+    # A held row is let go by the test alone: its step's budget (F-355) is past every hold.
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    delegates = restart(ctx, transcripts: standin)
+    delegates = restart(ctx, transcripts: standin, row_budget: 10 * @hold)
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
     assert_receive {:holding, ^standin}, @hold
@@ -1376,6 +1425,59 @@ defmodule CodingAgentFramework.DelegatesTest do
         do: assert(%{status: "finished", report: "taken"} = latest[row_id])
 
     assert Agents.children(ctx.agents, "main") == length(running)
+  end
+
+  # F-355 (F-344's new-2): a stop's state read began with a read of `Stream`, bounded at 5 s, and
+  # on a loaded host a lone one took 6.6 s, so the stop answered unknown with no settle in its
+  # way. The state needs only `Stream`'s rows as it last folded them. Here `Stream` holds every
+  # read past 5 s, never answered: the state read and the stop answer without one. With the rows
+  # held too, the state read answers before its caller's bound, naming the step that ran out.
+  test "a stop's state read answers within its bound while Stream's read is held", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    stream_row(ctx, id, & &1.idle)
+
+    standin = start_supervised!({__MODULE__.SlowStream, {ctx.stream, self()}})
+    delegates = restart(ctx, stream: standin)
+    # Its starting settle reads Stream once, and waits out that read's 5 s first.
+    assert_receive {:stream_read, ^standin}, @hold
+    :sys.get_state(delegates, @hold)
+
+    assert {:ok, %{report: "taken", gone: false} = state} =
+             Delegates.fix_state(delegates, "main", name)
+
+    refute_received {:stream_read, ^standin}
+    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :stop, state)
+    refute_received {:stream_read, ^standin}
+
+    :ok = __MODULE__.SlowStream.hold_rows(standin)
+    assert {:unknown, {:timeout, :stream_rows}} = Delegates.fix_state(delegates, "main", name)
+  end
+
+  # F-355 (F-344's new-1): one interactive row's step made several reads, 5 s each, which
+  # together could pass the 15 s a fix's call waits for one row. Its reads now share one budget.
+  # Here the first row's first read is held and never answered: its step ends at its budget,
+  # logged once, and the next row is walked.
+  test "a row's step past its budget ends, and the next row is walked", ctx do
+    names = for i <- 1..2, do: "app-live-#{i}"
+    for name <- names, do: finished_row(ctx, name, "running")
+    standin = start_supervised!({__MODULE__.BudgetTranscripts, self()})
+
+    {{first, second}, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        restart(ctx, transcripts: standin, row_budget: 1_000)
+        assert_receive {:offset, first, ^standin}, @hold
+        assert_receive {:offset, second, ^standin}, @hold
+        {first, second}
+      end)
+
+    assert ["sid-" <> held, "sid-" <> next] = [first, second]
+    assert Enum.sort([held, next]) == names
+    assert [_] = Regex.scan(~r/\(#{held}\) took \d+ ms of its 1000 ms budget/, log)
+    refute log =~ "(#{next})"
   end
 
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,
@@ -1512,15 +1614,17 @@ defmodule CodingAgentFramework.DelegatesTest do
   # before the settle holds at its next row. A call `Stream`'s own bound answered unknown (its
   # read of the delegate's log on a loaded host, F-344's new-2) was still answered between the
   # rows, and is made again at the next one, up to `tries` times. A call that waited behind the
-  # whole settle would not answer at all while the settle holds.
+  # whole settle would not answer at all while the settle holds. The call is awaited past its own
+  # bound (a stop's 60 s): its reads now take what is left of their 15 s rather than 5 s each
+  # (F-355), and a stop's act has 30 s more, so on a loaded host a stop may answer after 40 s.
   defp between(delegates, standin, call, tries) do
     task = Task.async(fn -> call.(delegates) end)
     {:ok, _} = await(fn -> queued(delegates) end)
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
     assert_receive {:holding, ^standin}, @hold
 
-    case Task.await(task, 40_000) do
-      {:unknown, {:timeout, 5_000}} when tries > 1 -> between(delegates, standin, call, tries - 1)
+    case Task.await(task, 70_000) do
+      {:unknown, {:timeout, _}} when tries > 1 -> between(delegates, standin, call, tries - 1)
       answer -> answer
     end
   end
