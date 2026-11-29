@@ -1759,10 +1759,11 @@ picks the account with the most allowance left, declares the agent row, writes i
 row as its holder (`Mains.Work`: live while the start is under way and while its agent row may
 hold a process or a move of it is under way), stores the brief from the caller, marks it by
 `launch` and starts the session interactively in the checkout with the app's MCP config. A new
-checkout is a folder Claude Code has not seen, so it shows the trust dialog; the checkout is
-the one the app configured, so the operator's rule has the framework press it (`trusted:
-:checkout`, "Startup dialogs", F-286). A startup dialog that still waits on a person (the
-imports dialog, or a trust press that was unknown) makes the start answer `{:unknown, {:dialog,
+checkout is a folder Claude Code has not seen, so it shows the trust dialog, and the imports
+dialog when its `CLAUDE.md` imports a file outside it; the checkout is the one the app
+configured, so the operator's rule has the framework press both (`trusted: :checkout`,
+"Startup dialogs", F-286, F-313). A startup dialog that still waits on a person (a start's
+menu, or a rule's press that was unknown) makes the start answer `{:unknown, {:dialog,
 kind}}`, and its row runs once the agent row does. A row a restart left `starting` is settled by the agent row of its call, or refused
 `interrupted` at its deadline. A start refused once its brief was stored settles that one row
 `ended` (`Mailbox.settle_row/3`, by its uuid), so it never goes in with a later start, while
@@ -2099,12 +2100,17 @@ the start (a `worktree:` launch), and a main session's checkout the app configur
 names it by `trusted: :checkout`, which `Sessions` refuses on a delegate or a worktree's start).
 The row keeps which (`trust`: `worktree`, `checkout`), and a resume in the same folder keeps
 it, a move's among them. The trust dialog of such a folder is pressed by the framework itself,
-"Yes, I trust this folder", before the app's callback is asked: one act in `Acts`, actor
-`framework`, its detail the rule and the folder (`why: operator_rule`), marked on the row in the
+"Yes, I trust this folder", and so is its imports dialog, "Yes, allow external imports"
+(F-313: asked whether the framework should answer the imports dialog itself in the folders it
+already trusts, the operator answered "Yes, same scope as trust"). Each goes before the app's
+callback is asked: one act in `Acts` per dialog, actor `framework`, its state the dialog's
+kind and its detail the rule and the folder (`why: operator_rule`), marked on the row in the
 same write as the dialog, so no view shows it waiting, and checked as any press. The start then
-goes on to its confirm. A press unknown or cut is a person's, as any, and is never made again
-by the rule. Any other folder's trust dialog, and every other startup dialog, waits on the app
-or a person as before (`Break_Dialog_TrustAny`). The press itself trusts the whole repository:
+goes on to its confirm. A dialog with no such option, or a press refused before its mark, is
+left to the app or a person; a press unknown or cut is a person's, as any, and is never made
+again by the rule. Any other folder's trust and imports dialogs, and a start's menu, wait on
+the app or a person as before (`Break_Dialog_TrustAny`, `Break_Dialog_ImportsAny`). The press
+itself trusts the whole repository:
 2.1.322 writes the dialog's answer under the git root's real path, the project's checkout for a
 worktree (F-255's measure), which the rule names too. The mark above stays first in a
 worktree, since a dialog that never shows needs no press; the rule is the press it was the
@@ -2448,9 +2454,9 @@ carries goes as a pointer to its file (F-155, "The launch").
 - Its brief is stored first, as any delegate's, then marked by `launch`, and the start carries
   it as its prompt. Its worktree is marked trusted on its account before the start, so no
   trust dialog shows ("Startup dialogs", F-255); when the mark was refused, the operator's rule
-  presses the trust dialog (F-286). Another startup dialog its start meets (the imports
-  dialog) waits on a person, as any interactive start's does, unless the app's callback chose
-  to answer that kind. Its settings carry the waiter
+  presses the trust dialog (F-286), and it presses the imports dialog too (F-313). Another
+  startup dialog its start meets (a start's menu) waits on a person, as any interactive
+  start's does. Its settings carry the waiter
   hook in its launch overlay.
 - Its report is the reply to the brief's uuid, read from its transcript: the last reply that
   ended a message of the turn whose user line holds the brief's mark (or, after a resume, the
@@ -3407,9 +3413,10 @@ trust dialog, a restart), `Dialog_EndsTerm` (both dialogs, none) and `slow/Dialo
 then the row ended, with the
 invariant `NoTurnAfterEnd` and the liveness `EndEnds`, which `Break_Dialog_EndRefused` (the end
 refused, as before) breaks. F-286's `Dialog_Trusted` (the rule's folder: both dialogs, a
-restart; with an end too in `slow/Dialog_TrustedEnds`) adds the framework's press of the trust dialog (`Rule`, `Trusted`) and the
-liveness `RulePasses`; under `Break_Dialog_TrustAny` the rule presses another folder's, and
-`OnlyAsked` breaks. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
+restart; with an end too in `slow/Dialog_TrustedEnds`) adds the framework's press of the trust
+and imports dialogs (`Rule`, `Trusted`, `RuleKinds`; the imports dialog by F-313) and the
+liveness `RulePasses`; under `Break_Dialog_TrustAny` the rule presses another folder's trust
+dialog, and under `Break_Dialog_ImportsAny` its imports dialog, and `OnlyAsked` breaks. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
@@ -4080,8 +4087,8 @@ without it.
   exists while one is shown, so a start that nothing answers sat on one for hours, holding its
   slot, with nothing to see it. `Sessions` reads the pane, the row says `dialog`, and a person
   answers it by label ("Startup dialogs"); nothing answers one on its own unless the app chose
-  to, but the trust dialog of a folder the operator's rule names, which the framework presses
-  (F-286). The settings never set `disableAllHooks`. A headless delegate skips both.
+  to, but the trust and imports dialogs of a folder the operator's rule names, which the
+  framework presses (F-286, F-313). The settings never set `disableAllHooks`. A headless delegate skips both.
 - A headless session draws no status line; its event log's `rate_limit_event` stands in
   ("Headless delegates").
 - Every launch sets `DISABLE_AUTOUPDATER=1`, because devenv pins Claude Code and a session that

@@ -388,9 +388,34 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   end
 
   @doc """
+  The option the operator's rule presses on the row's imports dialog (F-313): the one that
+  allows the external imports, `Yes, allow external imports` on 2.1.322, while it may still be
+  answered (`check/4`). Refused `{:no_allow, kind}` for another dialog or one with no such
+  option.
+
+      iex> alias CodingAgentFramework.Sessions.Dialog
+      iex> options = ["No, disable external imports", "Yes, allow external imports"]
+      iex> row = %{dialog: %{kind: :imports, options: options}, answers: nil}
+      iex> Dialog.imports_option(row)
+      {:ok, "Yes, allow external imports"}
+      iex> Dialog.imports_option(%{row | dialog: %{kind: :imports, options: ["No"]}})
+      {:refused, {:no_allow, :imports}}
+  """
+  @spec imports_option(map) :: {:ok, String.t()} | {:refused, term}
+  def imports_option(row) do
+    with %{kind: :imports, options: options} <- shown(row),
+         label when is_binary(label) <- Enum.find(options, &(&1 =~ ~r/\AYes\b.*\ballow\b/)) do
+      with :ok <- check(row, :imports, label), do: {:ok, label}
+    else
+      _ -> {:refused, {:no_allow, shown(row) && shown(row).kind}}
+    end
+  end
+
+  @doc """
   The default of the app's `dialog:` callback: ask a person. Nothing answers a startup dialog
-  on its own unless the app gives a callback that does, but for the trust dialog of a folder
-  the operator's rule names (`trust_option/1`), which the framework presses first.
+  on its own unless the app gives a callback that does, but for the trust and imports dialogs
+  of a folder the operator's rule names (`trust_option/1`, `imports_option/1`), which the
+  framework presses first.
 
       iex> CodingAgentFramework.Sessions.Dialog.ask(:trust, ["No, exit", "Yes, I trust this folder"])
       :ask

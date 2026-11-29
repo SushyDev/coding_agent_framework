@@ -58,12 +58,13 @@ defmodule CodingAgentFramework.Sessions do
   session file exists while one is shown. With `inlet:`, an interactive
   start reads its pane (`Inlet.look/4`) at each check while it has no session file. A startup
   dialog makes the row `dialog`, with the dialog (`Sessions.Dialog`), and a cue. The trust
-  dialog of a folder the operator's rule names (F-286), a worktree the start made or a main
-  session's checkout the app configured (`trusted: :checkout`, the row's `trust`), is pressed
-  by the framework itself, "Yes, I trust this folder", before any callback: an act in `Acts`
-  by actor `framework`, with the rule and the folder in its detail, checked as any press, and
-  the start goes on to its confirm. Any other folder's trust dialog, and every other dialog,
-  is the app's or a person's. The app's `dialog:` callback is asked once per kind: `{:answer, label}` presses that option, and
+  and imports dialogs of a folder the operator's rule names (F-286, F-313), a worktree the
+  start made or a main session's checkout the app configured (`trusted: :checkout`, the row's
+  `trust`), are pressed by the framework itself, "Yes, I trust this folder" and "Yes, allow
+  external imports", before any callback: each an act in `Acts` by actor `framework`, with the
+  rule and the folder in its detail, checked as any press, and the start goes on to its
+  confirm. Any other folder's trust and imports dialogs, and a start's menu, are the app's or
+  a person's. The app's `dialog:` callback is asked once per kind: `{:answer, label}` presses that option, and
   `:ask`, the default, leaves it to a person: the start answers `{:unknown, {:dialog, kind}}`
   at once, and the row waits, through the start's deadline and a restart, until
   `answer_dialog/5` presses an option. Each press is an act in `Acts` (F-144), marked on the
@@ -1987,21 +1988,24 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # The operator's rule (F-286): a trust dialog no answer has been marked for, on a row whose
-  # folder the rule names.
-  defp ruled?(row, %{kind: :trust}),
-    do: row.trust in @rules and Dialog.answers(row)[:trust] == nil
+  # The operator's rule (F-286, and the imports dialog by F-313): a trust or imports dialog no
+  # answer has been marked for, on a row whose folder the rule names.
+  defp ruled?(row, %{kind: kind}) when kind in [:trust, :imports],
+    do: row.trust in @rules and Dialog.answers(row)[kind] == nil
 
   defp ruled?(_row, _shown), do: false
 
-  # The framework presses it, the act's detail the rule and the folder, marked with the
-  # dialog's own `fields`. A dialog with no trusting option, or a press refused before its
-  # mark, leaves it to a person: the dialog is written then, as any.
+  # The framework presses it, the act's detail the rule and the folder (its state names the
+  # kind), marked with the dialog's own `fields`. A dialog with no trusting or allowing option,
+  # or a press refused before its mark, leaves it to a person: the dialog is written then, as
+  # any.
   defp decide_by_rule(state, row, fields) do
     rule = %{detail: %{why: "operator_rule", rule: row.trust, folder: row.cwd}, fields: fields}
+    kind = Dialog.shown(row).kind
+    option = if kind == :trust, do: &Dialog.trust_option/1, else: &Dialog.imports_option/1
 
-    with {:ok, label} <- Dialog.trust_option(row),
-         :ok <- press(state, row, :trust, label, @framework, nil, false, rule) do
+    with {:ok, label} <- option.(row),
+         :ok <- press(state, row, kind, label, @framework, nil, false, rule) do
       :pressed
     else
       _ ->

@@ -104,14 +104,14 @@
 (* `Sessions.end_main/3` and `stop/3` of a row on a dialog, and            *)
 (* `Mains.end_main/3`, which asks it of a start that waits on a dialog.    *)
 (*                                                                         *)
-(* The operator's rule (F-286; with Trusted): the folder trust dialog of a *)
-(* folder the rule names, a worktree the framework made or a main          *)
-(* session's checkout the app configured, is the framework's to answer,    *)
-(* "yes", with no person: its prompt's answer, claimed and checked as any  *)
-(* press (Rule). Any other folder's, and every other dialog, waits on a    *)
-(* person or the app's callback as before. In Prompt's terms the rule      *)
-(* answers as the app does, for the one kind it names; its row in Acts     *)
-(* names the framework. The code marks the rule's answer in the same write *)
+(* The operator's rule (F-286; with Trusted): the folder trust dialog and  *)
+(* the imports dialog (F-313) of a folder the rule names, a worktree the   *)
+(* framework made or a main session's checkout the app configured, are    *)
+(* the framework's to answer, "yes", with no person: each its prompt's     *)
+(* answer, claimed and checked as any press (Rule). Any other folder's,    *)
+(* and a start's menu, wait on a person or the app's callback as before.   *)
+(* In Prompt's terms the rule answers as the app does, for the two kinds   *)
+(* it names; its row in Acts names the framework. The code marks the rule's answer in the same write *)
 (* as the read's dialog, so no view sees it open; here they are two steps. *)
 (* Models `Sessions`' rule (`ruled?/2`, `decide_by_rule/3`), the row's     *)
 (* `trust`, and `Mains`' `trusted: :checkout`.                             *)
@@ -139,14 +139,16 @@ Breaks == {
     "PromptInMemory", \* an open prompt is kept in memory, so a whole restart loses it
     "ByKind",        \* answers are kept by kind (F-203): a read whose kind has a prompt opens none
     "EndRefused",    \* an end asked while the start waits on a dialog is refused, as before F-231
-    "TrustAny"       \* the rule presses the trust dialog of a folder it does not name
+    "TrustAny",      \* the rule presses the trust dialog of a folder it does not name
+    "ImportsAny"     \* the rule presses the imports dialog of a folder it does not name
 }
 
 ASSUME Break \in Breaks
 ASSUME Trusted \in BOOLEAN
 
-\* The kinds the operator's rule answers: the trust dialog, of a folder it names.
-RuleKinds == IF Trusted THEN {"trust"} ELSE {}
+\* The kinds the operator's rule answers, of a folder it names: the trust dialog (F-286) and the
+\* imports dialog (F-313).
+RuleKinds == IF Trusted THEN {"trust", "imports"} ELSE {}
 
 \* The order 2.1.322 shows them in (F-140's captures), for the configurations.
 TrustThenImports == <<"trust", "imports">>
@@ -215,6 +217,7 @@ P == INSTANCE Prompt WITH
        MaxTools <- 0,
        Break <- CASE Break = "AutoAnswer" -> "AnyAnswerer"
                   [] Break = "TrustAny" -> "AnyAnswerer"
+                  [] Break = "ImportsAny" -> "AnyAnswerer"
                   [] Break = "RetryUnknown" -> "RetryUnknown"
                   [] Break = "PromptInMemory" -> "InMemory"
                   [] OTHER -> "none",
@@ -288,14 +291,16 @@ Callback ==
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
                    wrong, unasked, killedOn>>
 
-\* The operator's rule, at a trust dialog it reads of a folder the rule names: "yes", claimed
-\* and marked first, as the app's callback is. Under TrustAny the rule presses the trust dialog
-\* of any folder.
+\* The operator's rule, at a trust or imports dialog it reads of a folder the rule names: "yes",
+\* claimed and marked first, as the app's callback is. Under TrustAny the rule presses the trust
+\* dialog of any folder, and under ImportsAny the imports dialog.
 Rule ==
     /\ up /\ status = "dialog" /\ shown # 0 /\ pst[shown] = "open" /\ shown \notin cleared
-    /\ Dialogs[shown] = "trust" /\ (Trusted \/ Break = "TrustAny")
+    /\ \/ Dialogs[shown] \in RuleKinds
+       \/ Break = "TrustAny" /\ Dialogs[shown] = "trust"
+       \/ Break = "ImportsAny" /\ Dialogs[shown] = "imports"
     /\ P!Answer(shown, "app", "yes")
-    /\ asked' = IF Trusted THEN asked \cup {shown} ELSE asked
+    /\ asked' = IF Dialogs[shown] \in RuleKinds THEN asked \cup {shown} ELSE asked
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
                    wrong, unasked, killedOn>>
 
@@ -627,12 +632,12 @@ DialogShown ==
 \* Past the dialogs, the start goes on: the row runs.
 GoesOn == (at = N + 1 /\ live) ~> (status = "running" \/ ~live)
 
-\* In a folder the rule names, the trust dialog passes with no person (F-286): it leaves the
-\* pane, the process ends, or its press is unknown or cut, for a person as any such press; a
-\* person who clears a cut press answers it then.
+\* In a folder the rule names, the trust and imports dialogs pass with no person (F-286, F-313):
+\* each leaves the pane, the process ends, or its press is unknown or cut, for a person as any
+\* such press; a person who clears a cut press answers it then.
 RulePasses ==
     \A i \in Reads :
-        (Trusted /\ Dialogs[i] = "trust" /\ Shows(i) /\ live)
+        (Dialogs[i] \in RuleKinds /\ Shows(i) /\ live)
             ~> (~Shows(i) \/ ~live \/ pst[i] \in {"unknown", "cut"} \/ i \in cleared)
 
 \* A session asked to end runs no later turn: from the ask until it is answered, the row is

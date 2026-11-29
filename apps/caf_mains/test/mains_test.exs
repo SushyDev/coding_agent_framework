@@ -17,9 +17,9 @@ defmodule CodingAgentFramework.MainsTest do
   `Mains` over a real `Sessions`, `Inlet`, `Registry`, `Mailbox` and `Scheduler`, real dtach,
   tmux and git, a project's repository in this test's own directory, and the screen stand-in
   for Claude Code, which draws 2.1.322's trust dialog first: a new checkout is a folder Claude
-  Code has not seen. The checkout is the one the app configured, so the operator's rule has the
-  framework press that dialog (F-286); the stand-in then draws the imports dialog, which waits
-  on a person. Each test names the `Checkout.tla` steps or properties it checks.
+  Code has not seen, then the imports dialog. The checkout is the one the app configured, so
+  the operator's rule has the framework press both (F-286, F-313), and a start goes on with no
+  person. Each test names the `Checkout.tla` steps or properties it checks.
   """
   use ExUnit.Case, async: true
 
@@ -35,7 +35,7 @@ defmodule CodingAgentFramework.MainsTest do
   alias CodingAgentFramework.Scheduler
   alias CodingAgentFramework.{ScreenStandIn, Sessions, SessionsSetup, Transcripts, Usage}
   alias CodingAgentFramework.Mains.{Checkout, Import, Starts, Work}
-  alias CodingAgentFramework.Sessions.{Agents, Memory}
+  alias CodingAgentFramework.Sessions.{Agents, Dialog, Memory}
 
   @imports "Yes, allow external imports"
 
@@ -193,10 +193,10 @@ defmodule CodingAgentFramework.MainsTest do
   end
 
   # The start: its name checked, its agent row declared, its own row the lease's holder, the
-  # brief from its sender carried by launch, the trust dialog of the new checkout pressed by the
-  # operator's rule, an act by the framework (F-286), and the imports dialog after it waiting
-  # on a person (F-140); the row runs once the agent row does.
-  test "start_main leases and starts a main session in the checkout, through its dialog", ctx do
+  # brief from its sender carried by launch, and the trust and imports dialogs of the new
+  # checkout pressed by the operator's rule with no person (F-286, F-313); the row runs once
+  # the agent row does.
+  test "start_main leases and starts a main session in the checkout, through its dialogs", ctx do
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
 
@@ -211,24 +211,35 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert {:refused, {:unknown_project, "web"}} = Mains.start_main(mains, "web", "web-a", "Go.")
 
-    assert {:unknown, {:dialog, :imports}} =
+    assert {:ok, _} =
              Mains.start_main(mains, "app", "app-epic", "Plan the epic.", from: "app-main")
 
-    # A name whose start is under way is in use.
+    # A name whose start went on is in use.
     assert {:refused, {:running, "app-epic"}} =
              Mains.start_main(mains, "app", "app-epic", "Again.")
 
-    assert %{kind: "main", parent: nil, project: "app", status: "dialog", cwd: cwd} =
+    assert %{kind: "main", parent: nil, project: "app", cwd: cwd} =
              row = Agents.get(ctx.agents, "app-epic")
 
     assert cwd == ctx.checkout
-    # The trust dialog went by the rule, with no person: the checkout is the app's.
+    # Both dialogs went by the rule, with no person: the checkout is the app's.
     assert %{trust: "checkout"} = row
-    assert %{kind: :imports, answers: %{trust: %{mark: "sent"}}} = Agents.dialog(row)
-    assert File.exists?(Path.join(ctx.dir, "trusted"))
-    assert [%{status: "starting", id: id, brief_uuid: uuid}] = Starts.rows(ctx.starts, "test")
 
-    # The lease of a person's main session, held by the start's row while its dialog waits.
+    # The last press's answer may come back after the start's confirm: its mark is then written.
+    sent = fn ->
+      case Dialog.answers(Agents.get(ctx.agents, "app-epic")) do
+        %{trust: %{mark: "sent"}, imports: %{label: @imports, mark: "sent"}} = a -> {:ok, a}
+        _ -> nil
+      end
+    end
+
+    assert {:ok, _} = await(sent)
+
+    assert File.exists?(Path.join(ctx.dir, "trusted"))
+    assert File.read!(Path.join(ctx.dir, "imports")) == "yes"
+    assert [%{id: id, brief_uuid: uuid}] = Starts.rows(ctx.starts, "test")
+
+    # The lease of a person's main session, held by the start's row while its session lives.
     key = Work.key("test", id)
 
     assert [%{class: class, holder: {"main", ^key}, released_at: nil}] =
@@ -236,8 +247,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert to_string(class) == "main"
 
-    # A person answers the dialog; past it the session runs, and the brief was its prompt.
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
+    # Past the dialogs the session runs, and the brief was its prompt.
     assert {:ok, _} = await(fn -> running(ctx, "app-epic") end)
     Mains.cue(mains, %{topic: "sessions:test", ids: []})
     assert {:ok, %{status: "running"}} = await(fn -> start_row(ctx, id, "running") end)
@@ -386,10 +396,9 @@ defmodule CodingAgentFramework.MainsTest do
     mains = mains(%{ctx | mains_opts: opts})
     assert {:ok, _} = level(ctx, mains)
 
-    assert {:unknown, {:dialog, :imports}} =
+    assert {:ok, _} =
              Mains.start_main(mains, "app", "app-epic", "Plan it.", from: "app-main")
 
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
     assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
     post = &Intake.post(intake, "work", JSON.encode!(Map.put(&1, "session_id", sid)))
     me = self()
@@ -454,12 +463,18 @@ defmodule CodingAgentFramework.MainsTest do
     mains = mains(ctx)
     Agent.update(ctx.clock, fn _ -> until + 120_000 end)
     Mains.cue(mains, %{topic: "sessions:test", ids: []})
-    assert {:ok, %{account: "work"}} = await(fn -> start_row(ctx, id, "starting") end)
+    # Its dialogs go by the rule (F-313), so the row may be past `starting` when it is read.
+    gone_on = fn ->
+      case Starts.get(ctx.starts, id) do
+        %{status: status} = row when status in ["starting", "running"] -> {:ok, row}
+        row -> row
+      end
+    end
+
+    assert {:ok, %{account: "work"}} = await(gone_on)
 
     # The row says `starting` before the start asks `Scheduler` for its lease: wait for the lease.
     assert {:ok, [%{holder: {"main", _}}]} = await(fn -> leases(ctx, fn _ -> true end) end)
-    assert {:ok, _} = await(fn -> imports(ctx, "app-epic") end)
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
     assert {:ok, _} = await(fn -> running(ctx, "app-epic") end)
 
     told = fn ->
@@ -522,10 +537,9 @@ defmodule CodingAgentFramework.MainsTest do
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
 
-    assert {:unknown, {:dialog, :imports}} =
+    assert {:ok, _} =
              Mains.start_main(mains, "app", "app-epic", "Plan.", model: "sonnet")
 
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
     assert {:ok, %{model: "sonnet"}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
 
@@ -558,14 +572,23 @@ defmodule CodingAgentFramework.MainsTest do
 
   # Dialog.tla's AskEnd, EndTerm and EndDone (F-231's new-3): a main session whose start waits
   # on a startup dialog is ended by the operator, forced or not, with no answer first. Past the
-  # trust dialog the rule pressed (F-286), the imports dialog has no exit option, so its held
-  # program gets SIGTERM; its agent row is ended, and the start that waited is refused, `ended`.
-  # It ran no turn. The exit option's press is `Sessions`' own test of `end_main/3`.
+  # trust and imports dialogs the rule pressed (F-286, F-313), a start's menu (F-203) waits on a
+  # person and has no exit option, so its held program gets SIGTERM; its agent row is ended,
+  # and the start that waited is refused, `ended`. It ran no turn. The exit option's press is
+  # `Sessions`' own test of `end_main/3`.
   test "end_main ends a main session whose start waits on a startup dialog", ctx do
-    mains = mains(ctx)
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(),
+        dialogs: [:trust, :imports, :menu]
+      )
+
+    launch = Keyword.put(ctx.mains_opts[:launch], :claude, claude)
+    mains = mains(%{ctx | mains_opts: Keyword.put(ctx.mains_opts, :launch, launch)})
     assert {:ok, _} = level(ctx, mains)
 
-    assert {:unknown, {:dialog, :imports}} = Mains.start_main(mains, "app", "app-epic", "Plan.")
+    assert {:unknown, {:dialog, :start_menu}} =
+             Mains.start_main(mains, "app", "app-epic", "Plan.")
+
     assert [%{status: "starting", id: id}] = Starts.rows(ctx.starts, "test")
 
     assert {:ok, :ended} = Mains.end_main(mains, "app-epic", force: true)
@@ -586,8 +609,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = level(ctx, mains)
 
     assert {:refused, {:not_stopped, "declared"}} = Mains.resume_main(mains, "app-main")
-    assert {:unknown, {:dialog, :imports}} = Mains.start_main(mains, "app", "app-main", nil)
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-main", :imports, @imports)
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-main", nil)
     assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-main") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
 
@@ -601,10 +623,10 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:refused, {:moved, ^dead}} =
              Mains.resume_main(mains, "app-main", state: %{dead | pid: -1})
 
-    assert {:unknown, {:dialog, :imports}} = Mains.resume_main(mains, "app-main", state: dead)
+    assert {:ok, _} = Mains.resume_main(mains, "app-main", state: dead)
 
     # The start's row says which session it resumed (F-143's new-5).
-    assert [%{resume: nil}, %{status: "starting", id: id, resume: ^sid}] =
+    assert [%{resume: nil}, %{id: id, resume: ^sid}] =
              Starts.rows(ctx.starts, "test")
 
     key = Work.key("test", id)
@@ -612,7 +634,6 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, [%{holder: {"main", ^key}}]} =
              await(fn -> leases(ctx, &is_nil(&1.released_at)) end)
 
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-main", :imports, @imports)
     assert {:ok, %{session_id: ^sid}} = await(fn -> running(ctx, "app-main") end)
   end
 
@@ -631,10 +652,9 @@ defmodule CodingAgentFramework.MainsTest do
 
     title = "Acme - app"
 
-    assert {:unknown, {:dialog, :imports}} =
+    assert {:ok, _} =
              Mains.start_main(mains, "app", "app-epic", "Plan.", title: title)
 
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
     assert {:ok, %{title: ^title, session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
     assert {title, title, title} == flags.(argv, title)
@@ -648,8 +668,7 @@ defmodule CodingAgentFramework.MainsTest do
       File.rm_rf!(Path.join(ctx.dir, "argv"))
       File.mkdir_p!(Path.join(ctx.dir, "argv"))
       assert {:refused, {:bad, :title}} = Mains.resume_main(mains, "app-epic", title: "-x")
-      assert {:unknown, {:dialog, :imports}} = Mains.resume_main(mains, "app-epic", given)
-      assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
+      assert {:ok, _} = Mains.resume_main(mains, "app-epic", given)
       assert {:ok, %{title: ^shown, session_id: ^sid}} = await(fn -> running(ctx, "app-epic") end)
       assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
       assert {shown, shown, shown} == flags.(argv, shown)
@@ -657,8 +676,7 @@ defmodule CodingAgentFramework.MainsTest do
     end
 
     # The agent name is still the address: a main without a title launches under it.
-    assert {:unknown, {:dialog, :imports}} = Mains.start_main(mains, "app", "app-main", nil)
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-main", :imports, @imports)
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-main", nil)
     assert {:ok, %{title: nil}} = await(fn -> running(ctx, "app-main") end)
 
     assert {:ok, argvs} =
@@ -682,8 +700,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert {:ok, %{held: []}} = Mains.fix_state(mains, "app-main")
     assert {:refused, {:not_held, "1"}} = Mains.answer(mains, "app-main", "1", "allow")
-    assert {:unknown, {:dialog, :imports}} = Mains.start_main(mains, "app", "app-main", nil)
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-main", :imports, @imports)
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-main", nil)
     assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-main") end)
 
     me = self()
@@ -871,8 +888,7 @@ defmodule CodingAgentFramework.MainsTest do
     # The app's start-or-resume: a start is refused, as for any session to resume; the resume
     # takes it up in the app's checkout, with the memory it had.
     assert {:refused, {:running, "app-epic"}} = Mains.start_main(mains, "app", "app-epic", "Go.")
-    assert {:unknown, {:dialog, :imports}} = Mains.resume_main(mains, "app-epic")
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
+    assert {:ok, _} = Mains.resume_main(mains, "app-epic")
     assert {:ok, %{session_id: "s-app", cwd: cwd}} = await(fn -> running(ctx, "app-epic") end)
     assert cwd == ctx.checkout
     {:ok, account_dir} = Transcripts.project_dir(config, ctx.checkout)
@@ -922,9 +938,8 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = Sessions.import_main(ctx.sessions, "app-epic", entry)
 
     # `spare` has more allowance left; the resume runs where the conversation is (ResumeHere).
-    assert {:unknown, {:dialog, :imports}} = Mains.resume_main(mains, "app-epic")
+    assert {:ok, _} = Mains.resume_main(mains, "app-epic")
     assert [%{account: "work", resume: "s-epic"}] = Starts.rows(ctx.starts, "test")
-    assert {:ok, :sent} = Sessions.answer_dialog(ctx.sessions, "app-epic", :imports, @imports)
     assert {:ok, %{account: "work"}} = await(fn -> running(ctx, "app-epic") end)
     assert {:ok, _} = await(fn -> settled(ctx, mains) end)
     assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
@@ -951,17 +966,30 @@ defmodule CodingAgentFramework.MainsTest do
     File.rename!(transcript <> ".away", transcript)
     assert {:ok, :none} = await(fn -> held(ctx) end)
 
-    # The copy, then the resume on `spare` under the same session id (ResumeCopied).
-    assert {:unknown, {:dialog, :imports}} = Mains.resume_main(mains, "app-epic")
+    # The copy, then the resume on `spare` under the same session id (ResumeCopied). This
+    # Registry reads only `work`'s sessions, so a start on `spare` is never confirmed, and with
+    # its dialogs pressed by the rule (F-313) its call waits to its deadline: it runs aside.
+    resume = Task.async(fn -> Mains.resume_main(mains, "app-epic") end)
     {:ok, copy} = Transcripts.path(spare.config_dir, ctx.checkout, "s-epic")
+
+    starting = fn ->
+      case List.last(Starts.rows(ctx.starts, "test")) do
+        %{status: "starting", account: "spare", resume: "s-epic"} = row ->
+          if File.read(copy) == File.read(transcript), do: {:ok, row}
+
+        _ ->
+          nil
+      end
+    end
+
+    assert {:ok, _} = await(starting)
     assert File.read!(copy) == File.read!(transcript)
     assert File.exists?(Path.join([Path.rootname(copy), "subagents", "a.jsonl"]))
 
-    assert %{status: "starting", account: "spare", resume: "s-epic"} =
-             List.last(Starts.rows(ctx.starts, "test"))
-
     assert [%{outcome: "failed"}, %{outcome: "verified"}] =
              for(%{act: "copy"} = row <- elem(Acts.rows(acts), 1), do: row)
+
+    Task.shutdown(resume, :brutal_kill)
   end
 
   # F-156: a checkout an earlier build made under the project's name goes to its directory
@@ -1213,16 +1241,6 @@ defmodule CodingAgentFramework.MainsTest do
     fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
     {:ok, _} = Usage.take(ctx.mains_opts[:usage], "work", fact)
     resets * 1000
-  end
-
-  # The row waits on the imports dialog, past the trust dialog the rule pressed (F-286).
-  defp imports(ctx, name) do
-    row = Agents.get(ctx.agents, name)
-
-    case row && Agents.dialog(row) do
-      %{kind: :imports} -> {:ok, row}
-      _ -> row
-    end
   end
 
   defp running(ctx, name) do
