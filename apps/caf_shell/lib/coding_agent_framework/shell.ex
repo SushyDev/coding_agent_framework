@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.Shell do
   # than the one `-C` names, or an ssh other than the one the call chose (F-329's new-3).
   @git_env ~w(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
               GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SSH
-              GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_CONFIG_PARAMETERS)
+              GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT)
 
   @type result :: %{status: non_neg_integer, output: binary}
   @type outcome :: {:ok, result} | {:refused, term} | {:unknown, term}
@@ -260,8 +260,9 @@ defmodule CodingAgentFramework.Shell do
   @doc """
   The words the `env` program takes before a git the framework starts (F-339): `-u` of each
   variable git reads before its flags and config (the repository ones, such as `GIT_DIR` and
-  `GIT_INDEX_FILE`, the ssh ones, and `GIT_CONFIG_PARAMETERS`), then the call's own `set`. A
-  variable the call sets is not removed, so its value is the call's. An embedding app that runs
+  `GIT_INDEX_FILE`, the ssh ones, `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`), then the
+  call's own `set`. A variable the call sets is not removed, so its value is the call's. An
+  embedding app that runs
   inside a git hook, where git sets `GIT_DIR`, still has each `git -C <dir>` act on `<dir>`.
   Pure; the same words on this machine and, inside `remote_line/2`, on another host.
 

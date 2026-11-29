@@ -1617,8 +1617,8 @@ job's forwards (F-330), never through a service run on the host for it.
   some of it before its own flags and config (F-339): `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
   `GIT_COMMON_DIR` and `GIT_NAMESPACE` make a `git -C <dir>` act on another repository, and
-  `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT` and `GIT_CONFIG_PARAMETERS` pick its ssh and
-  settings (a sync's first push went to the real ssh this way, F-329). An embedding app that
+  `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_CONFIG_PARAMETERS` and
+  `GIT_CONFIG_COUNT` pick its ssh and settings (a sync's first push went to the real ssh this way, F-329). An embedding app that
   runs inside a git hook has `GIT_DIR` and `GIT_INDEX_FILE` set. So every git the framework
   starts runs without them: one under `env -i` (a worktree's and a checkout's git, built from
   the project's own environment) has none to begin with, and one that keeps the VM's
