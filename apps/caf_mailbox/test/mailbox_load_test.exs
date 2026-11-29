@@ -23,6 +23,10 @@ defmodule CodingAgentFramework.MailboxLoadTest do
   is sent by the waiter and stays `sending` until its transcript shows its line, so each
   settle reads every one of them. A call answers within its bound meanwhile, and the rows still
   settle by their lines.
+
+  Every wait's bound, and every bound the test hands `Mailbox` or `Transcripts`, is `scaled/1`
+  by the factor read at the suite's start, so they all grow with the load together (F-342
+  new-1). `@bound` alone is fixed: it is the library's own call bound, which is the claim.
   """
   use ExUnit.Case, async: true
 
@@ -37,7 +41,9 @@ defmodule CodingAgentFramework.MailboxLoadTest do
   # How long the stand-in holds each read: a pass reads two per row, so 20 rows hold a pass
   # for about 16 s, far past a call's 5 s bound.
   @hold "0.4"
-  # A Mailbox call's bound: the 5 s every call but `await/4` and `reload_plugins/3` takes.
+  # A Mailbox call's bound: the 5 s every call but `await/4` and `reload_plugins/3` takes. Not
+  # scaled: the calls run on that default, and the pass's held reads (`sleep`) do not grow with
+  # the load, so a scaled bound of 20 s or more would pass a call the pass kept waiting.
   @bound 5_000
 
   setup do
@@ -90,7 +96,9 @@ defmodule CodingAgentFramework.MailboxLoadTest do
 
     # The reader has read `back`'s transcript: its offset is in memory.
     {:ok, %{failed: []}} =
-      Transcripts.read(transcripts, [{"work", "sid-back", files["back"]}], timeout: 30_000)
+      Transcripts.read(transcripts, [{"work", "sid-back", files["back"]}],
+        timeout: scaled(30_000)
+      )
 
     parts = start_supervised!({Parts, nil})
     me = self()
@@ -106,7 +114,7 @@ defmodule CodingAgentFramework.MailboxLoadTest do
          intake: parts,
          transcripts: transcripts,
          accounts: accounts,
-         take_bound: 600_000,
+         take_bound: scaled(600_000),
          notify: &send(me, {:cue, &1})}
       )
 
@@ -124,14 +132,17 @@ defmodule CodingAgentFramework.MailboxLoadTest do
       end
 
     # Each row is marked and handed on, and stays sending: no line of it yet.
-    {:ok, _} = await(fn -> if Enum.all?(ids, &sending?(ctx, &1)), do: {:ok, true} end, 60_000)
+    {:ok, _} =
+      await(fn -> if Enum.all?(ids, &sending?(ctx, &1)), do: {:ok, true} end, scaled(60_000))
 
     {:ok, {:queued, back}} = Mailbox.message(m, "lead", "back", "welcome back")
 
     # A transcripts cue starts a pass that reads all of them, a slow read each. A message with
     # no bound of its own shows how long the pass keeps a call waiting.
     Mailbox.cue(m, %{topic: "transcripts:test:work"})
-    {_, waited} = timed(fn -> Mailbox.message(m, "lead", "fresh", "first", timeout: 120_000) end)
+
+    {_, waited} =
+      timed(fn -> Mailbox.message(m, "lead", "fresh", "first", timeout: scaled(120_000)) end)
 
     # Another pass, and the calls with their bound meanwhile.
     Mailbox.cue(m, %{topic: "transcripts:test:work"})
@@ -172,13 +183,13 @@ defmodule CodingAgentFramework.MailboxLoadTest do
     Mailbox.cue(m, %{topic: "transcripts:test:work"})
 
     {:ok, _} =
-      await(fn -> if Enum.all?(ids, &delivered?(ctx, &1)), do: {:ok, true} end, 120_000)
+      await(fn -> if Enum.all?(ids, &delivered?(ctx, &1)), do: {:ok, true} end, scaled(120_000))
   end
 
   # The calls the brief names, each made while the pass reads.
   defp calls(ctx) do
     m = ctx.mailbox
-    deadline = System.os_time(:millisecond) + 60_000
+    deadline = System.os_time(:millisecond) + scaled(60_000)
 
     [
       fn -> Mailbox.message(m, "lead", "fresh", "a new one") end,
