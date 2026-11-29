@@ -46,7 +46,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     delegate's start, `{"seat": 1}`), `job_lease` (by class `heavy`, `builder`, `landing`, a
     slot each), and `heavy`, the heavy commands an agent's `Bash` runs under a lease (F-171):
     each `{"match": <regular expression>, "class": "heavy" | "builder" | "landing"}`, none by
-    default. A landing's lock `land:<project>` is the app's, so no resource may take that name.
+    default. The expression is anchored at the command's start (F-348): it begins with `^` or
+    `\\A` and is not multiline, so a heredoc or a `grep` that holds its words is not taken, and
+    `"^(cd \\\\S+ && )?mix test"` also takes the suite run from another directory; an
+    unanchored one is `{:bad, :heavy, {:unanchored, i}}`, `i` the index in `heavy`. A
+    landing's lock `land:<project>` is the app's, so no resource may take that name.
     An entry may name `host`, the host its match runs on (the workstation or one of `hosts`), or
     a list of them in order of preference, and `forwards`, the sockets of the workstation its
     job on that host reaches (F-337, `CodingAgentFramework.Runs`): each `{"unix": <path>,
@@ -59,7 +63,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         "hosts": {"mac": {"ssh": "me@mac.local", "dir": "/Users/me/caf"}},
         "scheduler": {
           "heavy": [
-            {"match": "mix test", "class": "heavy", "host": "mac",
+            {"match": "^mix test", "class": "heavy", "host": "mac",
              "forwards": [{"unix": "/run/user/1000/db/.s.PGSQL.5432",
                            "env": {"PGHOST": "dir", "PGPORT": "5432"}}]}
           ]

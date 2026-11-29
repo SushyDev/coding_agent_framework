@@ -163,7 +163,9 @@ defmodule CodingAgentFramework.Config do
   - `heavy`: the app's heavy commands (F-171), each `%{match: regex_or_string, class: class}`
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
-    `builder` or `landing`, its units the `job_lease` of the class) before it runs. An entry
+    `builder` or `landing`, its units the `job_lease` of the class) before it runs. Its
+    pattern is anchored at the command's start, beginning with `^` or `\\A` and not multiline
+    (F-348), else `{:bad, :heavy, {:unanchored, i}}`, `i` the entry's index from 0. An entry
     with `host: name`, a host of `hosts`, runs its match there as a job in the agent's copy,
     under that host's slot (`{"slot", name}` in `resources`), its output streamed back and its
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,
@@ -526,8 +528,12 @@ defmodule CodingAgentFramework.Config do
       not user?(fields, agents?) ->
         {:refused, {:bad, :user}}
 
-      not match?({:ok, _}, Runs.heavy(Map.get(fields, :heavy, []))) ->
-        {:refused, {:bad, :heavy}}
+      # F-348: an unanchored pattern's refusal names its entry.
+      not match?({:ok, _}, heavy = Runs.heavy(Map.get(fields, :heavy, []))) ->
+        case heavy do
+          {:refused, {:bad, :heavy, {:unanchored, _}}} -> heavy
+          _ -> {:refused, {:bad, :heavy}}
+        end
 
       Map.get(fields, :undeclared_cues, :route) not in [:route, :raise] ->
         {:refused, {:bad, :undeclared_cues}}

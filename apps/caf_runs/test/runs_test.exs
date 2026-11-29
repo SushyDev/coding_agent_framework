@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.RunsTest do
 
   @secret "s3cret"
 
-  defp runs(dir, heavy \\ [%{match: ~r/\bmake\b/, class: :heavy}]) do
+  defp runs(dir, heavy \\ [%{match: ~r/^make\b/, class: :heavy}]) do
     {:ok, runs} = Runs.new(dir, programs(), heavy)
     runs
   end
@@ -77,6 +77,42 @@ defmodule CodingAgentFramework.RunsTest do
       assert Runs.pre_tool_use(runs, nil).(bash("ls")) == :pass
       assert Runs.pre_tool_use(runs, nil).(%{bash("make") | tool_name: "Read"}) == :pass
       assert Runs.pre_tool_use(runs, nil).(%{bash("make") | agent: nil}) == :pass
+    end
+  end
+
+  # F-348: a pattern matched anywhere took a heredoc's body or a `grep`'s argument for the
+  # command it names.
+  describe "a heavy entry's pattern is anchored at the command's start" do
+    test "an unanchored string or Regex is refused, and so is a multiline one" do
+      refused = &{:refused, {:bad, :heavy, {:unanchored, &1}}}
+      new = &Runs.new("/srv/caf", programs(), &1)
+
+      assert new.([%{match: "mix test", class: :heavy}]) == refused.(0)
+      assert new.([%{match: ~r/\bmix test\b/, class: :heavy}]) == refused.(0)
+
+      assert new.([%{match: "^make", class: :heavy}, %{match: ~r/mix/, class: :heavy}]) ==
+               refused.(1)
+
+      assert new.([%{match: ~r/^mix test/m, class: :heavy}]) == refused.(0)
+      assert new.([%{match: "^(?m)mix test", class: :heavy}]) == refused.(0)
+      assert new.([%{match: ~r/\A(?im:mix) test/, class: :heavy}]) == refused.(0)
+      assert Runs.heavy([%{match: "\\Amix test", class: :heavy}]) |> elem(0) == :ok
+      assert Runs.heavy([%{match: ~r/^(?i-m)mix test/, class: :heavy}]) |> elem(0) == :ok
+    end
+
+    test "`^` is the command's own start: a heredoc or a grep holding the words is not heavy" do
+      runs = runs("/srv/caf", [%{match: "^mix test", class: :heavy}])
+      assert Runs.class(runs, "mix test --seed 0") == {:ok, :heavy}
+      assert Runs.class(runs, "cd /w && mix test") == :none
+      assert Runs.class(runs, "cat <<EOF\nmix test\nEOF") == :none
+      assert Runs.class(runs, "grep 'mix test' f") == :none
+      assert Runs.class(runs, "echo done\nmix test") == :none
+
+      # A command run from another directory is taken when the pattern says so.
+      cd = runs("/srv/caf", [%{match: ~S"^(cd \S+ && )?mix test", class: :heavy}])
+      assert Runs.class(cd, "cd /w && mix test") == {:ok, :heavy}
+      assert Runs.class(cd, "mix test") == {:ok, :heavy}
+      assert Runs.class(cd, "cd /w && cat <<EOF\nmix test\nEOF") == :none
     end
   end
 

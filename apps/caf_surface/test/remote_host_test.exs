@@ -256,8 +256,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # in the test's repository.
     setup c do
       heavy = [
-        %{match: ~r/\bmix test\b/, class: :heavy, host: "mac"},
-        %{match: ~r/\bmake\b/, class: :heavy}
+        %{match: ~r/^mix test\b/, class: :heavy, host: "mac"},
+        %{match: ~r/^make\b/, class: :heavy}
       ]
 
       {:ok, runs} = Runs.new(Path.join(c.dir, "runs"), programs(), heavy)
@@ -328,7 +328,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       cat = program!(:cat)
 
       command =
-        "#{cat} b.txt; echo err >&2; #{cat} ../a.txt; printf tail; mix test >/dev/null; exit 3"
+        "mix test 2>/dev/null; #{cat} b.txt; echo err >&2; #{cat} ../a.txt; printf tail; mix test >/dev/null; exit 3"
 
       # The stand-in host has no `mix`: its complaint is the command's own.
       w = wrapped(c, "toolu_r1", command, sub)
@@ -345,7 +345,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
     @tag :app_shape
     test "on a host declared as an app declares it, it runs with the programs found there", c do
-      w = wrapped(c, "toolu_a1", "cat a.txt; mix test >/dev/null 2>&1; exit 5", c.repo)
+      w = wrapped(c, "toolu_a1", "mix test >/dev/null 2>&1; cat a.txt; exit 5", c.repo)
       assert w.line =~ "--host 'mac'"
       assert {5, "one\n", "caf-run: started on mac (job run-toolu_a1)\n"} = w.run.()
       assert {:ok, %{state: "exited", code: 5}} = Jobs.row(c.jobs, "run-toolu_a1")
@@ -366,7 +366,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         wrapped(
           c,
           "toolu_r3",
-          "echo begun; mix test 2>/dev/null; #{program!(:cat)} '#{gate}'",
+          "mix test 2>/dev/null; echo begun; #{program!(:cat)} '#{gate}'",
           c.repo
         )
 
@@ -422,7 +422,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       after_gate = Path.join(c.dir, "after")
       {_, 0} = System.cmd(program!(:mkfifo), [gate])
       cat = program!(:cat)
-      command = "echo begun; mix test 2>/dev/null; #{cat} '#{gate}'; echo after > '#{after_gate}'"
+      command = "mix test 2>/dev/null; echo begun; #{cat} '#{gate}'; echo after > '#{after_gate}'"
       w = wrapped(c, "toolu_g1", command, c.repo)
       {task, pid} = grouped(c, w, c.repo)
       begun(w, "toolu_g1")
@@ -452,7 +452,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         wrapped(
           c,
           "toolu_b1",
-          "echo begun; mix test 2>/dev/null; #{program!(:cat)} '#{gate}'",
+          "mix test 2>/dev/null; echo begun; #{program!(:cat)} '#{gate}'",
           c.repo
         )
 
@@ -500,8 +500,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # host alone; `mix test` there, else on the workstation.
     setup c do
       heavy = [
-        %{match: ~r/\bmix test\b/, class: :heavy, host: ["mac", "ws"]},
-        %{match: ~r/\bmake\b/, class: :heavy, host: "mac"}
+        %{match: ~r/^mix test\b/, class: :heavy, host: ["mac", "ws"]},
+        %{match: ~r/^make\b/, class: :heavy, host: "mac"}
       ]
 
       {:ok, runs} = Runs.new(Path.join(c.dir, "runs"), programs(), heavy)

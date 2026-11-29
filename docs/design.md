@@ -364,8 +364,10 @@ framework's hooks deciding:
   where the `Scheduler` places it, streams its output and exits with its code (F-157), so the
   `run` tool goes once that is built. Built in F-171 on the workstation (`Runs`): the app's
   list of heavy commands (a pattern and a class each) rewrites a matching call, after the app's
-  own callback lets it run, into `'<home>/bin/caf-run' <class> <tool_use_id> <agent> --
-  '<command>'`; the wrapper asks for the lease over the intake's port under the tool call's id,
+  own callback lets it run, the pattern anchored at the command's start (it begins with `^` or
+  `\A` and is not multiline, else `{:bad, :heavy, {:unanchored, i}}`, F-348) so a heredoc's
+  body or a `grep`'s argument that holds its words never matches, into
+  `'<home>/bin/caf-run' <class> <tool_use_id> <agent> -- '<command>'`; the wrapper asks for the lease over the intake's port under the tool call's id,
   prints one `queued` line while it waits, then `exec`s the command, so its output and exit
   code are the command's and the lease's holder is that process (`{"run", "<pid> <start>"}`),
   released once on any end, a kill included, read by `ps` (`Schedule.tla`'s shape `Native`);
@@ -391,7 +393,7 @@ framework's hooks deciding:
   answers 127.0.0.1 alone, so every wrapper runs on the plug's own host, the workstation, and
   its lease is that host's slot (`Runs.Plug`'s `host:`, the config's `workstation`; F-292).
   A heavy command the app's list places on another host runs there (F-296, `RemoteRun.tla`):
-  - **the host** is the entry's, `%{match: ~r/\bmix test\b/, class: :heavy, host: "mac"}`, a
+  - **the host** is the entry's, `%{match: ~r/^mix test\b/, class: :heavy, host: "mac"}`, a
     host of the config's `hosts` (else `{:bad, :heavy, {:no_host, name}}`); the rewrite adds
     `--host 'mac'`, and the plug runs it there only when its own match of the command names
     that host, else refuses it `bad_host`, so a wrapper never names a host the app did not;

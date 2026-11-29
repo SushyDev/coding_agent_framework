@@ -35,13 +35,13 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
 
     heavy = [
       %{
-        match: ~r/\bmix test\b/,
+        match: ~r/^: mix test\b/,
         class: :heavy,
         host: "box",
         forwards: [%{unix: db, env: [{"PGHOST", :dir}, {"PGPORT", "5432"}]}]
       },
       %{
-        match: ~r/\bmix check\b/,
+        match: ~r/^: mix check\b/,
         class: :heavy,
         host: "box",
         forwards: [%{unix: absent, env: [{"SOCK", :path}]}]
@@ -118,7 +118,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
        c do
     listen(c.db)
     nc = program!(:nc)
-    command = ~s(printf hello | #{nc} -N -U "$PGHOST/.s.PGSQL.$PGPORT" && echo sent; : mix test)
+    command = ~s(: mix test; printf hello | #{nc} -N -U "$PGHOST/.s.PGSQL.$PGPORT" && echo sent)
 
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f1", command)
     assert out =~ "caf-run: started on box (job run-toolu_f1)\n"
@@ -132,7 +132,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     marker = Path.join(c.dir, "ran")
 
     assert {:ok, %{status: 75, output: out}} =
-             wrapped(c, "toolu_f2", ~s(: > "#{marker}"; : mix check))
+             wrapped(c, "toolu_f2", ~s(: mix check; : > "#{marker}"))
 
     assert out =~ "caf-run: not run (forward_no_listener)\n"
     refute out =~ "started on"
@@ -142,7 +142,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
 
   test "a heavy entry's forwards out of shape refuse the list at once" do
     bad = [
-      %{match: "mix test", class: :heavy, host: "box", forwards: [%{unix: "rel.sock", env: []}]}
+      %{match: "^mix test", class: :heavy, host: "box", forwards: [%{unix: "rel.sock", env: []}]}
     ]
 
     assert {:refused, {:bad, :forwards}} = Runs.new("/srv/caf", programs(), bad)
@@ -152,7 +152,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
           [%{tcp: {"127.0.0.1", 0}, env: []}],
           [%{unix: "/x", env: [{"A", :port}]}]
         ] do
-      entry = %{match: "mix test", class: :heavy, host: "box", forwards: forwards}
+      entry = %{match: "^mix test", class: :heavy, host: "box", forwards: forwards}
       assert {:refused, {:bad, :forwards}} = Runs.heavy([entry])
     end
   end
