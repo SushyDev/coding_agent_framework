@@ -3093,7 +3093,11 @@ step each, and one that runs out answers `{:unknown, {:timeout, step}}` with the
 Acting on that fold is safe because `fix/5` reads the state again in the same way and acts
 only on the state that was claimed, and each act's own part checks the process when it writes
 (`Stream`'s `end_session`, `interrupt` and `answer` against its current fold; `Mailbox` for
-the report and the rows open to it).
+the report and the rows open to it). A stop, which ends a turn that runs, reads one thing more:
+just before it acts, `Stream` reads that delegate's log alone (`Stream.read_session/3`) within
+what is left of the fix's bound. A line written since the fold, such as a turn the delegate
+began by itself, moves the state, and the stop is refused `{:moved, now}` with nothing ended;
+a read that runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended.
 
 **The operator** acts through these same tools and checks, as the parent of every main session
 (F-109). No agent messages the operator: it is no agent's addressee, and an agent reaches a

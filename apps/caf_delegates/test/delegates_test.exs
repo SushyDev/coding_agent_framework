@@ -53,6 +53,28 @@ defmodule CodingAgentFramework.DelegatesTest.SlowStream do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.FrozenStream do
+  @moduledoc false
+  # Plays a `Stream` whose rows lag its log (F-355's new-2): once frozen, `rows` answers the
+  # real `Stream`'s rows as they were then, as a fold one interval old would. Every other call,
+  # a stop's read of its session's log among them, goes to the real `Stream`.
+  use GenServer
+
+  def start_link(stream), do: GenServer.start_link(__MODULE__, stream)
+
+  def freeze(standin), do: GenServer.call(standin, :freeze)
+
+  @impl true
+  def init(stream), do: {:ok, %{stream: stream, rows: nil}}
+
+  @impl true
+  def handle_call(:freeze, _from, s),
+    do: {:reply, :ok, %{s | rows: GenServer.call(s.stream, :rows)}}
+
+  def handle_call(:rows, _from, %{rows: {:ok, _} = rows} = s), do: {:reply, rows, s}
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.stream, request), s}
+end
+
 defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   @moduledoc false
   # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each `offset` read,
@@ -1388,9 +1410,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended = for i <- 1..140, do: finished_row(ctx, "app-old-#{i}", "ended")
     running = for i <- 1..10, do: finished_row(ctx, "app-live-#{i}", "running")
 
-    # A held row is let go by the test alone: its step's budget (F-355) is past every hold.
     standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
-    delegates = restart(ctx, transcripts: standin, row_budget: 10 * @hold)
+    delegates = restart(ctx, transcripts: standin)
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
     assert_receive {:holding, ^standin}, @hold
@@ -1455,6 +1476,37 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     :ok = __MODULE__.SlowStream.hold_rows(standin)
     assert {:unknown, {:timeout, :stream_rows}} = Delegates.fix_state(delegates, "main", name)
+  end
+
+  # F-355's new-2: a stop's state is `Stream`'s row as last folded, up to one interval old, and
+  # `end_session` would cut a turn that runs. Here the rows `Delegates` reads are frozen at the
+  # state read, and the delegate then begins a turn by itself (a later `init` while idle, as a
+  # background command's end wakes it). `fix/5`'s read again of the rows still finds the claimed
+  # state; its read of the session's log, just before it acts, finds the turn: the stop is
+  # refused `moved`, and the delegate still runs.
+  test "a stop is refused moved by a turn the delegate began since the fold", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    %{session: sid} = stream_row(ctx, id, & &1.idle)
+
+    standin = start_supervised!({__MODULE__.FrozenStream, ctx.stream})
+    delegates = restart(ctx, stream: standin)
+    :sys.get_state(delegates, @hold)
+    assert {:ok, %{report: "taken"} = state} = Delegates.fix_state(delegates, "main", name)
+    :ok = __MODULE__.FrozenStream.freeze(standin)
+
+    init = JSON.encode!(%{type: "system", subtype: "init", session_id: sid})
+    File.write!(Path.join(Stream.dir(ctx.dir, sid), "events.jsonl"), init <> "\n", [:append])
+
+    assert {:refused, {:moved, %{offset: offset}}} =
+             Delegates.fix(delegates, "main", name, :stop, state)
+
+    assert offset > state.offset
+    assert %{status: "running"} = session_row(ctx, name)
+    assert %{gone: false, idle: false} = stream_row(ctx, id, &(not &1.idle))
   end
 
   # F-355 (F-344's new-1): one interactive row's step made several reads, 5 s each, which

@@ -278,6 +278,29 @@ defmodule CodingAgentFramework.StreamTest do
     assert later > at
   end
 
+  # F-355's new-2: a stop reads its session's log alone just before it acts. A turn the
+  # delegate began by itself since the last read (a later `init` while idle) is in the row it
+  # answers, saved, and every other session is left unread.
+  test "a read of one session folds that log alone and answers its row", ctx do
+    s = hold!(ctx, "o1")
+    {:ok, %{uuid: u}} = Stream.write(s, "o1", {:message, "then idle"})
+    idle = row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    hold!(ctx, "o2")
+    {:ok, %{rows: rows}} = Stream.rows(s)
+    other = Enum.find(rows, &(&1.session == "o2"))
+
+    init = &(JSON.encode!(%{type: "system", subtype: "init", session_id: &1}) <> "\n")
+    File.write!(Path.join([ctx.dir, "streams", "o1", "events.jsonl"]), init.("o1"), [:append])
+    File.write!(Path.join([ctx.dir, "streams", "o2", "events.jsonl"]), init.("o2"), [:append])
+
+    assert {:ok, %{session: "o1", idle: false, offset: offset}} = Stream.read_session(s, "o1")
+    assert offset == idle.offset + byte_size(init.("o1"))
+    {:ok, %{rows: rows}} = Stream.rows(s)
+    assert %{idle: false, offset: ^offset} = Enum.find(rows, &(&1.session == "o1"))
+    assert Enum.find(rows, &(&1.session == "o2")).offset == other.offset
+    assert {:refused, :not_followed} = Stream.read_session(s, "nobody")
+  end
+
   defp start!(ctx, opts \\ []) do
     {:ok, s} =
       Stream.start_link(

@@ -692,7 +692,13 @@ defmodule CodingAgentFramework.Delegates do
         case claimed(read, row, agent, fold, fix) do
           {:ok, ^state} ->
             checked = fix_check(fix, state)
-            if checked == :ok, do: act(s, row, agent, fold, fix, from), else: {:reply, checked, s}
+
+            cond do
+              checked != :ok -> {:reply, checked, s}
+              # A stop reads its session's log once more within the same bound (F-355).
+              fix in [:stop, {:stop, :force}] -> unbound(act(read, row, agent, fold, fix, from))
+              true -> act(s, row, agent, fold, fix, from)
+            end
 
           {:ok, now} ->
             moved(now, s)
@@ -2222,8 +2228,9 @@ defmodule CodingAgentFramework.Delegates do
   # The report delivered and nothing open to it, by Mailbox; Sessions waits for the exit, and
   # this process does not wait with it. An ended delegate has nothing left to stop.
 
-  defp act(s, row, agent, _fold, :stop, from, force) do
+  defp act(s, row, agent, fold, :stop, from, force) do
     with true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
+         :ok <- unmoved(s, row, agent, fold, {:stop, force}),
          {:ok, %{status: "delivered"}} <- report(s, row),
          {:ok, []} <-
            if(force, do: {:ok, []}, else: Mailbox.open_to(s.mailbox, row.name)) |> open() do
@@ -2242,6 +2249,37 @@ defmodule CodingAgentFramework.Delegates do
       other -> {:reply, other, s}
     end
   end
+
+  # F-355 (its new-2): the claimed state is `Stream`'s row as `Stream` last folded it, up to
+  # one interval old, and `end_session` cuts a turn that runs. So just before a headless stop
+  # acts, its session's log alone is read again (`Stream.read_session/3`), within what is left
+  # of the fix's bound: a line written since, such as a turn the delegate began by itself,
+  # moves the state, and the stop is refused `{:moved, now}` with nothing ended. A read that
+  # runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended. An interactive
+  # delegate's stop is checked by Sessions against its session file, read when it ends it.
+  defp unmoved(s, row, agent, fold, {:stop, force}) do
+    fix = if force, do: {:stop, :force}, else: :stop
+
+    with true <- Agents.headless?(agent) or :interactive,
+         {:ok, now} <-
+           bounded(
+             s,
+             :stream_session,
+             &Stream.read_session(s.stream, agent.session_id, timeout: &1)
+           ),
+         {:ok, before} <- claimed(s, row, agent, fold, fix),
+         {:ok, ^before} <- claimed(s, row, agent, now, fix) do
+      :ok
+    else
+      :interactive -> :ok
+      {:ok, moved} -> {:refused, {:moved, moved}}
+      other -> other
+    end
+  end
+
+  # A stop's act read within the fix's bound; the process keeps no bound past its call.
+  defp unbound({:reply, reply, s}), do: {:reply, reply, %{s | ends: nil}}
+  defp unbound({:noreply, s}), do: {:noreply, %{s | ends: nil}}
 
   # A row still starting: nothing of its process is read yet, and only its row moves it.
   defp starting(row) do
