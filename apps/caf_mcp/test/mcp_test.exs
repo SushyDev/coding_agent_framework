@@ -254,7 +254,7 @@ defmodule CodingAgentFramework.MCPTest do
         for %{name: name, inputSchema: %{properties: %{effort: effort}}} <- MCP.tools(mcp, agent),
             do: {name, effort}
 
-      assert Enum.map(efforts, &elem(&1, 0)) == ~w(start_delegate run_delegate)
+      assert Enum.map(efforts, &elem(&1, 0)) == ~w(start_delegate run_delegate start_main)
 
       for {_name, effort} <- efforts do
         assert %{type: "string", enum: ^levels, description: description} = effort

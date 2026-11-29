@@ -443,9 +443,11 @@ defmodule CodingAgentFramework.MainsTest do
     mains = mains(ctx)
     assert {:ok, _} = level(ctx, mains)
     until = limit(ctx, 3_600)
+    # F-361: the request the row keeps has every key the start named, its title among them.
+    named = [from: "app-main", title: "Acme - app", effort: "high"]
 
     assert {:ok, %{id: id, name: "app-epic", account: nil, session_id: nil, waiting: ^until}} =
-             Mains.start_main(mains, "app", "app-epic", "Plan it.", from: "app-main")
+             Mains.start_main(mains, "app", "app-epic", "Plan it.", named)
 
     assert %{status: "waiting", account: "", until: ^until, tell: "app-main"} =
              row = Starts.get(ctx.starts, id)
@@ -475,7 +477,12 @@ defmodule CodingAgentFramework.MainsTest do
 
     # The row says `starting` before the start asks `Scheduler` for its lease: wait for the lease.
     assert {:ok, [%{holder: {"main", _}}]} = await(fn -> leases(ctx, fn _ -> true end) end)
-    assert {:ok, _} = await(fn -> running(ctx, "app-epic") end)
+
+    assert {:ok, %{title: "Acme - app", effort: "high"}} =
+             await(fn -> running(ctx, "app-epic") end)
+
+    assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
+    assert {flag(argv, "--name"), flag(argv, "--effort")} == {"Acme - app", "high"}
 
     told = fn ->
       Mains.cue(mains, %{topic: "sessions:test", ids: []})

@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
   import CodingAgentFramework.TestHost, only: [test_dir: 0]
 
-  alias CodingAgentFramework.{Grants, MCP}
+  alias CodingAgentFramework.{Grants, MCP, Operator}
 
   defmodule StandIn do
     @moduledoc false
@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     end
 
     def start_main(test, _project, name, _brief, opts) do
-      send(test, {:start_main, name, opts[:meta]})
+      send(test, {:start_main, name, opts[:meta], opts[:effort]})
       {:ok, %{name: name}}
     end
   end
@@ -232,6 +232,38 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
            }
 
     assert {:ok, %{main: "app-two"}} = MCP.operate(mcp, "start_main", main)
-    assert_received {:start_main, "app-two", ^meta}
+    assert_received {:start_main, "app-two", ^meta, nil}
+  end
+
+  # F-361 (F-357's new-2): the tool takes `effort`, offered as the app's `efforts:`, and hands it
+  # to `Mains`, which checks the level; the operator's start names it as an option.
+  test "a main's start takes its effort through the tool and the operator's start",
+       %{mcp: mcp, tokens: t} do
+    listed = post(mcp, t["app-main"], "tools/list", %{})["tools"]
+    schema = Enum.find(listed, &(&1["name"] == "start_main"))["inputSchema"]
+    assert schema["properties"]["effort"]["enum"] == ~w(low medium high xhigh max)
+
+    main = %{"project" => "app", "name" => "app-two", "brief" => "Go."}
+
+    assert tool(mcp, t["app-main"], "start_main", Map.put(main, "effort", "high")) ==
+             %{"ok" => %{"main" => "app-two"}}
+
+    assert_received {:start_main, "app-two", nil, "high"}
+
+    assert tool(mcp, t["app-main"], "start_main", Map.put(main, "effort", 3)) ==
+             %{"refused" => ["bad", "args"]}
+
+    assert {:ok, %{main: "app-two"}} = Operator.start_main(mcp, "app", "app-two", "Go.")
+    assert_received {:start_main, "app-two", nil, nil}
+
+    assert {:ok, %{main: "app-two"}} =
+             Operator.start_main(mcp, "app", "app-two", "Go.", "opus", effort: "max")
+
+    assert_received {:start_main, "app-two", nil, "max"}
+
+    assert {:refused, {:bad, {:option, :wait}}} =
+             Operator.start_main(mcp, "app", "app-two", "Go.", nil, wait: false)
+
+    refute_received {:start_main, _, _, _}
   end
 end

@@ -44,16 +44,17 @@ defmodule CodingAgentFramework.Operator do
     args = %{"parent" => parent, "project" => project, "branch" => branch}
     args = Map.merge(args, %{"model" => model, "brief" => brief})
 
-    with {:ok, args} <- start_options(opts, args),
+    with {:ok, args} <- options(opts, args, ~w(effort interactive meta options wait)a),
          do: MCP.operate(mcp, "start_delegate", args)
   end
 
-  @start_options ~w(effort interactive meta options wait)a
-
-  defp start_options(opts, args) do
+  # The tool's options as its arguments, each named in `allowed`; any other refused, no call made.
+  defp options(opts, args, allowed) do
     Enum.reduce_while(opts, {:ok, args}, fn
-      {key, value}, {:ok, args} when key in @start_options ->
-        {:cont, {:ok, Map.put(args, Atom.to_string(key), value)}}
+      {key, value}, {:ok, args} when is_atom(key) ->
+        if key in allowed,
+          do: {:cont, {:ok, Map.put(args, Atom.to_string(key), value)}},
+          else: {:halt, {:refused, {:bad, {:option, key}}}}
 
       {key, _value}, _ ->
         {:halt, {:refused, {:bad, {:option, key}}}}
@@ -65,17 +66,23 @@ defmodule CodingAgentFramework.Operator do
 
   @doc """
   Starts main session `name` of `project` in its checkout, with `brief` from the operator as
-  its first message (F-141, `CodingAgentFramework.Mains`).
+  its first message (F-141, `CodingAgentFramework.Mains`), on `model` unless nil. `opts` are the
+  tool's own options: `effort:` (how hard the model thinks, one of `ClaudeCLI.efforts/0`, which
+  `Mains` checks and its resumes keep; F-361). Any other option is refused `{:bad, {:option,
+  key}}`, with no call made.
 
       Operator.start_main(mcp, "app", "app-epic", "Plan the epic.")
       #=> {:ok, %{main: "app-epic"}}
+      Operator.start_main(mcp, "app", "app-epic", "Plan the epic.", "opus", effort: "high")
+      #=> {:ok, %{main: "app-epic"}}
   """
-  @spec start_main(GenServer.server(), String.t(), String.t(), String.t(), String.t() | nil) ::
-          answer
-  def start_main(mcp, project, name, brief, model \\ nil) do
+  @spec start_main(GenServer.server(), s, s, s, s | nil, keyword) :: answer when s: String.t()
+  def start_main(mcp, project, name, brief, model \\ nil, opts \\ []) do
     args = %{"project" => project, "name" => name, "brief" => brief}
     args = if model, do: Map.put(args, "model", model), else: args
-    MCP.operate(mcp, "start_main", args)
+
+    with {:ok, args} <- options(opts, args, ~w(effort)a),
+         do: MCP.operate(mcp, "start_main", args)
   end
 
   @doc """

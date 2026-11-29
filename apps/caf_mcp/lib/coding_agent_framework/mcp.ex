@@ -45,7 +45,8 @@ defmodule CodingAgentFramework.MCP do
     (`answer/5`). A call through `call/4` has its answer in hand, so it is told `:written` at
     once;
   - `start_main(project, name, brief)` (F-141): `Grants.may_start_main?/2` (a main session, or
-    the operator), then the mains' `start_main/5`, the brief from the caller; answers `%{main:
+    the operator), then the mains' `start_main/5`, the brief from the caller, with its optional
+    `model` and `effort` (F-361; the level `Mains` checks, offered as `efforts:`); answers `%{main:
     name}` once the session runs, `{:unknown, {:dialog, kind}}` while its start waits on a
     person's answer to a startup dialog, `%{main: name, waiting: until}` while it waits at a
     usage limit (F-196; its outcome a notice from `framework` to the caller), or the start's
@@ -256,10 +257,11 @@ defmodule CodingAgentFramework.MCP do
       name: "start_main",
       description:
         "Starts a main session of a project under a name not in use, in its checkout; " <>
-          "the brief is its first message. Answers its name.",
+          "the brief is its first message. Answers its name. Its effort, when named, is " <>
+          "its launch's, which its resumes keep.",
       inputSchema: %{
         type: "object",
-        properties: %{project: @str, name: @name, brief: @str, model: @str},
+        properties: %{project: @str, name: @name, brief: @str, model: @str, effort: @effort},
         required: ["project", "name", "brief"]
       }
     },
@@ -780,12 +782,16 @@ defmodule CodingAgentFramework.MCP do
   # A main session's start answers once its session runs, or once it waits on a person.
   defp act(ctx, caller, _id, "start_main", %{"project" => p, "name" => n, "brief" => b} = a)
        when is_binary(p) and is_binary(n) and is_binary(b) do
-    with true <- is_nil(a["model"]) or is_binary(a["model"]) or {:refused, {:bad, :args}},
+    # `Mains` checks the effort's level (`ClaudeCLI.efforts/0`); the tool only needs a string.
+    with true <-
+           Enum.all?([a["model"], a["effort"]], &(is_nil(&1) or is_binary(&1))) or
+             {:refused, {:bad, :args}},
          {:ok, meta} <- app_meta(ctx, caller, a),
          :ok <- Grants.may_start_main?(ctx.grants, caller),
          true <- ctx.mains != nil or {:refused, :no_mains},
          {mod, server} = ctx.mains,
-         opts = [from: caller, model: a["model"], timeout: @start_wait, meta: meta],
+         opts = [from: caller, model: a["model"], effort: a["effort"], timeout: @start_wait],
+         opts = opts ++ [meta: meta],
          {:ok, %{name: name} = started} <- mod.start_main(server, p, n, b, opts),
          do: {:ok, Map.merge(%{main: name}, Map.take(started, [:waiting]))}
   end
