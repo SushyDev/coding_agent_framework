@@ -33,6 +33,10 @@ defmodule CodingAgentFramework.CopiesTest do
     : 2>/dev/null > "#{dir}/ssh-pids/$$" || exit 0
     while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
     shift
+    # A command naming the text in `cut-at` never reaches the host, as when the link drops.
+    if [ -e "#{dir}/cut-at" ]; then
+      case "$*" in *"$(#{program!(:cat)} "#{dir}/cut-at")"*) exit 255 ;; esac
+    fi
     if [ -e "#{dir}/cut" ]; then
       #{sh} -c "$*" </dev/null >/dev/null 2>&1 &
       : > "#{dir}/ssh-pids/$!"
@@ -53,6 +57,8 @@ defmodule CodingAgentFramework.CopiesTest do
     %{
       dir: dir,
       wt: wt,
+      git: git,
+      git_env: env,
       copies: copies,
       local: copy.(programs(), "w"),
       remote: copy.(remote, "w"),
@@ -76,8 +82,36 @@ defmodule CodingAgentFramework.CopiesTest do
 
     for f <- Path.wildcard(Path.join(path, "**"), match_dot: true),
         File.regular?(f),
+        rel = Path.relative_to(f, path),
+        not String.starts_with?(rel, ".git/"),
         into: MapSet.new(),
-        do: Path.relative_to(f, path)
+        do: rel
+  end
+
+  # What git answers in `dir`, with the test's git config.
+  defp git_in(c, dir, args) do
+    {out, 0} = System.cmd(program!(:git), ["-C", dir | args], env: c.git_env)
+    out
+  end
+
+  defp commit(c, message) do
+    c.git.(["add", "-A"])
+    c.git.(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message])
+  end
+
+  defp synced(c, copy, run, opts \\ []) do
+    assert {:ok, :taken} = Copies.take(c.copies, copy, run)
+    assert {:ok, _} = sync(c, copy, run, opts)
+    assert {:ok, :given} = Copies.give_back(c.copies, copy, run)
+  end
+
+  # The copy is a checkout of the worktree: its head and its status are the worktree's.
+  defp assert_checkout(c, copy) do
+    {:ok, {path, _}} = Copies.place(copy)
+    assert git_in(c, path, ["rev-parse", "HEAD"]) == git_in(c, c.wt, ["rev-parse", "HEAD"])
+    status = git_in(c, c.wt, ["status", "--porcelain"])
+    assert git_in(c, path, ["status", "--porcelain"]) == status
+    status
   end
 
   # A stand-in that holds the copy's lock on its host, as the host side of another sync would.
@@ -147,6 +181,97 @@ defmodule CodingAgentFramework.CopiesTest do
     end
   end
 
+  for reach <- [:local, :remote] do
+    test "StartsOnCheckout: the #{reach} copy is a checkout of the worktree's head and edits",
+         c do
+      copy = c[unquote(reach)]
+      File.write!(Path.join(c.wt, "a.txt"), "edited\n")
+      File.write!(Path.join(c.wt, "u.txt"), "untracked\n")
+      synced(c, copy, "r1")
+      assert assert_checkout(c, copy) == " M a.txt\n?? u.txt\n"
+
+      # A new commit is sent by the next sync, and the copy's head moves to it.
+      before = git_in(c, c.wt, ["rev-parse", "HEAD"])
+      commit(c, "second")
+      synced(c, copy, "r2")
+      assert assert_checkout(c, copy) == ""
+      {:ok, {path, _}} = Copies.place(copy)
+      assert git_in(c, path, ["rev-parse", "HEAD~1"]) == before
+      assert git_in(c, path, ["log", "--format=%s"]) == "second\nfirst\n"
+    end
+  end
+
+  test "StartsOnCheckout: a worktree with no commit leaves the copy's head unborn", c do
+    wt = Path.join(c.dir, "fresh")
+    File.mkdir_p!(wt)
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: c.git_env)
+    File.write!(Path.join(wt, "x.txt"), "x\n")
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
+    assert {:ok, _} = Copies.sync(c.copies, c.remote, "r1", wt, timeout: 10_000, lock_wait: 5_000)
+    {:ok, {path, _}} = Copies.place(c.remote)
+    assert git_in(c, path, ["status", "--porcelain"]) == "?? x.txt\n"
+
+    assert {_, 1} =
+             System.cmd(program!(:git), ["-C", path, "rev-parse", "-q", "--verify", "HEAD"])
+  end
+
+  for {step, at} <- [reset: "update-ref", rsync: "--server"] do
+    test "TrustHead: a sync cut at its #{step} is repaired by the next one", c do
+      synced(c, c.remote, "r1")
+      commit_file = Path.join(c.wt, "lib/new.txt")
+      File.write!(commit_file, "new\n")
+      commit(c, "second")
+      File.write!(Path.join(c.dir, "cut-at"), unquote(at))
+      assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+
+      assert {:refused, {:sync, reason}} = sync(c, c.remote, "r2", timeout: 2_000, lock_wait: 200)
+      assert elem(reason, 0) in [:git, :status]
+      {:ok, {path, _}} = Copies.place(c.remote)
+
+      refute File.exists?(Path.join(path, "lib/new.txt"))
+
+      File.rm!(Path.join(c.dir, "cut-at"))
+      # The cut sync keeps the turn until its host side can no longer take the lock.
+      assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r3") end, 10_000)
+      assert {:ok, _} = sync(c, c.remote, "r3")
+      assert assert_checkout(c, c.remote) == ""
+      assert File.read!(Path.join(path, "lib/new.txt")) == "new\n"
+    end
+  end
+
+  test "StartsOnCheckout: the copy's .git stays through a sync that removes a file", c do
+    synced(c, c.remote, "r1")
+    File.rm!(Path.join(c.wt, "lib/b.txt"))
+    synced(c, c.remote, "r2")
+    {:ok, {path, _}} = Copies.place(c.remote)
+    refute File.exists?(Path.join(path, "lib/b.txt"))
+    assert File.dir?(Path.join(path, ".git"))
+    assert assert_checkout(c, c.remote) == " D lib/b.txt\n"
+
+    commit(c, "removed")
+    synced(c, c.remote, "r3")
+    assert assert_checkout(c, c.remote) == ""
+  end
+
+  test "GitFallback: a host whose git fails the push refuses the sync, with no fallback", c do
+    bad = Path.join(c.dir, "old-git")
+    File.write!(bad, "#!#{program!(:sh)}\necho 'git: unknown command' >&2\nexit 1\n")
+    File.chmod!(bad, 0o755)
+    paths = Map.put(c.remote_programs.paths, :git, bad)
+    {:ok, old} = Programs.new(c.remote_programs.host, paths)
+    copy = c.copy.(old, "old")
+    assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
+    assert {:refused, {:sync, {:git, :push, _, out}}} = sync(c, copy, "r1")
+    assert out =~ "unknown command"
+    {:ok, {path, _}} = Copies.place(copy)
+    refute File.exists?(Path.join(path, "a.txt"))
+
+    {:ok, none} = Programs.new(c.remote_programs.host, Map.delete(paths, :git))
+    copy = c.copy.(none, "none")
+    assert {:ok, :taken} = Copies.take(c.copies, copy, "r2")
+    assert {:refused, {:no_program, [:git]}} = sync(c, copy, "r2")
+  end
+
   test "each write cues copies, and the table is a Tracker source of every copy's turn", c do
     me = self()
     dir = Path.join(c.dir, "cued")
@@ -209,7 +334,8 @@ defmodule CodingAgentFramework.CopiesTest do
     File.write!(Path.join(c.dir, "cut"), "")
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
 
-    assert {:refused, {:sync, {:status, _, _}}} =
+    # The push is the sync's first command: its host side waits for the lock after the cut.
+    assert {:refused, {:sync, {:git, :push, _, _}}} =
              sync(c, c.remote, "r1", timeout: 1_000, lock_wait: 1_000)
 
     assert {:refused, {:turn_held, "r1"}} = Copies.take(c.copies, c.remote, "r2")

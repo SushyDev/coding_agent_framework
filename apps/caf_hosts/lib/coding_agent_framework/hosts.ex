@@ -39,10 +39,10 @@ defmodule CodingAgentFramework.Hosts do
 
   @call 5_000
   @retry 30_000
-  # What a job, a service and a copy run on a host: the copy's sync (`rsync` under `flock`,
-  # `mkdir`, `sh`), the hold (`dtach`, `env`, `rm`), the records (`ps`, `kill`, `sleep`), the
-  # logs (`tail`, `head`, `wc`) and a service's port wait (`nc`).
-  @needs [:sh, :mkdir, :rm, :flock, :rsync, :dtach, :env, :ps, :kill, :sleep, :tail, :head] ++
+  # What a job, a service and a copy run on a host: the copy's sync (`rsync` and `git` under
+  # `flock`, `mkdir`, `sh`), the hold (`dtach`, `env`, `rm`), the records (`ps`, `kill`, `sleep`),
+  # the logs (`tail`, `head`, `wc`) and a service's port wait (`nc`).
+  @needs [:sh, :mkdir, :rm, :flock, :rsync, :git, :dtach, :env, :ps, :kill, :sleep, :tail, :head] ++
            [:wc, :nc]
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.

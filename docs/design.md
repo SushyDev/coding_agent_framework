@@ -1602,6 +1602,16 @@ its host, as it has since the first part built, so the workstation is one host a
   copy has the lock too. A sync deletes only what an earlier sync sent and the worktree no
   longer has, never what was made in the copy, since git's ignore rules cannot tell a build
   output from a file the worktree removed (F-74).
+  The copy is a git checkout, so a test that runs git there answers as in the worktree (F-329):
+  before the rsync, under the same lock, the sync pushes the worktree's head commit into the
+  copy's own `.git` (made by `git init` on its first sync; a push sends only the objects the
+  copy lacks), then resets the copy's HEAD, detached, and its index to that commit, leaving its
+  files alone; the rsync then lays the worktree's files over them, and its list never names
+  `.git`. The three commands share the sync's timeout and the turn. Every sync does all three,
+  so a cut push or reset is repaired by the next. A host whose git is missing is refused at the
+  placement (`no_program`), and one whose git fails a step refuses the sync: no run starts in
+  a copy that is not a checkout of its sync's commit (`Copy.tla`, StartsOnCheckout). The
+  worktree's staged changes are not kept: in the copy they read as unstaged.
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree");
 - a host that restarts ends every held job, sync and lock on it; a job it ended has no exit

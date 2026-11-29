@@ -174,7 +174,7 @@ defmodule CodingAgentFramework.Jobs do
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table);
   `:copies`, the `Copies` server; `:hosts`, each host's name to `%{programs: programs, dir:
   dir}`, its `Programs` (with `dtach`, `sh`, `env`, `rm`, `kill`, `sleep`, `mkdir`, `tail`, `ps`,
-  and for the copy `flock` and `rsync`) and its framework directory; `:on_late_end`, a function
+  and for the copy `flock`, `rsync` and `git`) and its framework directory; `:on_late_end`, a function
   of one argument that is handed each late end and answers `:ok` or `{:unknown, reason}`; and
   optionally `:interval` (ms between settles of the owed rows; without it, they settle only at
   its start and at `cue/2`), `:notify`, a function of one cue: after each write of a row it
