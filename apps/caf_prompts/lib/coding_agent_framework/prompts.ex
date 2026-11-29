@@ -141,7 +141,8 @@ defmodule CodingAgentFramework.Prompts do
   restart finds it stored and the parent reads it once (`Prompt.tla`'s `ParentToldOnce`). A
   builder waiting on a dialog is so never read as idle with no word.
 
-  **Cues.** It reads again on each cue of its owners (`reads/0`), and after a read that opened,
+  **Cues.** It reads again on each cue of its owners (`reads/0`), one read for every cue queued
+  before it (F-316, as `Inbox.tla`'s one `dirty` flag), and after a read that opened,
   moved or closed a prompt it calls `notify` with `%{topic: "prompts", ids: ids}`, the ids of
   those prompts: the inbox's one topic. An answer's own cue, once its row settled, is called
   from `answer/5`'s caller (F-295). The embedding app's tree starts one per instance.
@@ -528,6 +529,15 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
+  # Takes only the queued `:read` casts; every other message keeps its place and its order.
+  defp drain_reads do
+    receive do
+      {:"$gen_cast", :read} -> drain_reads()
+    after
+      0 -> :ok
+    end
+  end
+
   defp logins_db(nil), do: {:ok, nil}
   defp logins_db(path), do: Logins.Table.open(path)
 
@@ -541,7 +551,12 @@ defmodule CodingAgentFramework.Prompts do
   def handle_continue(:read, s), do: {:noreply, s |> rebuild() |> reread()}
 
   @impl true
-  def handle_cast(:read, s), do: {:noreply, reread(s)}
+  # Every cue queued before this one is answered by this one read (F-316), as `HooksSilent`'s
+  # queued checks are by one check (F-261): it reads the tables afresh, so it sees all they cued.
+  def handle_cast(:read, s) do
+    drain_reads()
+    {:noreply, reread(s)}
+  end
 
   # An answer's row settled (F-295): its caller cues the prompt itself. A prompt no read listed
   # (answered between two reads) is the inbox's now, so this read writes its close (F-297).

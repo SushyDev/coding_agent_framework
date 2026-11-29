@@ -627,6 +627,8 @@ Built, each from a checked model in `model/tla/`:
 - a usage row from before F-309 keeps its five-hour window's own time and source (F-317): the
   open that adds their columns gives them the row's, so a later weekly-only reading moves only
   the weekly window's.
+- the inbox reads once for every cue queued before it (F-316): a burst of owners' cues costs
+  `Prompts` one read of its tables, not one per cue, as `Interventions`' checks do (F-261).
 
 The remodel (F-115, taken in F-116) is done. F-162 designed the outside: the eight rules, the
 seven boxes, the agents' seven verbs, one process per agent under OTP, one inbox of prompts,
