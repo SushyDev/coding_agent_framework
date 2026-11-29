@@ -169,7 +169,7 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
     tick(ctx, @quiet)
     assert {:ok, %{ended: []}} = StuckBackgrounds.check(healer)
     assert {:ok, []} = Watch.read(ctx.watch, kind: "stuck_background")
-    assert {:ok, :alive} = alive(ctx)
+    assert {:ok, %{"bg" => %{process: :live}}} = Holder.Process.read(ctx.procs, ["bg"])
   end
 
   # A hung command writes nothing, so no cue comes: the interval reads it again (F-189's new-4).
@@ -214,13 +214,6 @@ defmodule CodingAgentFramework.StuckBackgroundsTest do
     if File.dir?("/proc/self"),
       do: assert({:ok, []} = answer),
       else: assert(answer == {:unknown, :no_proc})
-  end
-
-  defp alive(ctx) do
-    case Holder.Process.read(ctx.procs, ["bg"]) do
-      {:ok, %{"bg" => %{process: :live}}} -> {:ok, :alive}
-      other -> other
-    end
   end
 
   defp flush_reads do

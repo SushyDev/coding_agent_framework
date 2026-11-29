@@ -211,43 +211,75 @@ defmodule CodingAgentFramework.TestHost do
   defp variable(name), do: "CAF_" <> String.upcase(Atom.to_string(name))
 
   @doc """
-  Calls `check` until it returns `{:ok, value}` or `timeout` ms pass. The event is what `check`
-  reads (a file a stand-in writes, a process gone); the pause between reads only spaces them.
+  Calls `check` until it returns `{:ok, value}` for a `value` that `wanted` holds for, or
+  `timeout` ms pass. The event is what `check` reads (a file a stand-in writes, a process gone);
+  the pause between reads only spaces them. An `{:ok, value}` that `wanted` does not hold for is
+  a not-yet answer, so a part's read that answers `{:ok, state}` for every state can be the check
+  as it is, and only the wanted state ends the wait. Answers `{:ok, value}`, or
+  `{:timeout, last}` with the last answer that was not done.
+
+  With no `wanted`, any `{:ok, value}` ends the wait: such a check answers `{:ok, _}` only for
+  the state it waits on, and maps every other state to a not-yet answer. A check that passes a
+  part's answer through (`other -> other`) gives `wanted` instead.
+
+      await(fn -> Holder.state(holder, "alpha") end, &(&1 == :stale))
+      await(fn -> Delegates.fix_state(d, "app-main", "app-unit-one") end, &match?(%{held: [_]}, &1), 20_000)
   """
-  def await(check, timeout \\ 5_000) do
+  def await(check), do: await(check, &done/1, 5_000)
+  def await(check, timeout) when is_integer(timeout), do: await(check, &done/1, timeout)
+  def await(check, wanted) when is_function(wanted, 1), do: await(check, wanted, 5_000)
+
+  def await(check, wanted, timeout) when is_function(wanted, 1) and is_integer(timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
-    await(check, deadline, nil)
+    await(check, wanted, deadline, nil)
   end
 
-  defp await(check, deadline, last) do
+  defp await(check, wanted, deadline, last) do
     case check.() do
-      {:ok, value} ->
-        {:ok, value}
+      {:ok, value} = ok ->
+        if wanted.(value), do: ok, else: again(check, wanted, deadline, ok)
 
       other ->
-        if System.monotonic_time(:millisecond) > deadline do
-          {:timeout, other || last}
-        else
-          receive do
-          after
-            20 -> await(check, deadline, other)
-          end
-        end
+        again(check, wanted, deadline, other || last)
     end
   end
 
+  defp again(check, wanted, deadline, last) do
+    if System.monotonic_time(:millisecond) > deadline do
+      {:timeout, last}
+    else
+      receive do
+      after
+        20 -> await(check, wanted, deadline, last)
+      end
+    end
+  end
+
+  defp done(_value), do: true
+
   @doc """
-  Like `await/2` for a part that settles only at a cue. Each poll first calls `cue` (which sends
+  Like `await/3` for a part that settles only at a cue. Each poll first calls `cue` (which sends
   the cue the way the embedding app wires it), then waits until `server` has handled it, then calls
   `check`. A real host's sampler cues at each read, so a settle that decided nothing at one cue
   (a read that failed under load) is taken again at the next; one cue sent once and then waited
   on for the whole `timeout` is not what a host does. The wait on `server` ends at the same
   deadline, so the answer is `{:ok, value}`, or `{:timeout, last}` once `timeout` ms have
-  passed, as `await/2` answers.
+  passed, as `await/3` answers. `wanted` is as in `await/3`: an `{:ok, value}` it does not hold
+  for is not done.
 
       await_cued(sessions, fn -> Sessions.cue(sessions, cue) end, fn -> row_if_stopped() end, 10_000)
+      await_cued(sessions, cue, fn -> Holder.state(h, "alpha") end, &(&1 == :stale), 10_000)
   """
-  def await_cued(server, cue, check, timeout \\ 5_000) do
+  def await_cued(server, cue, check), do: await_cued(server, cue, check, &done/1, 5_000)
+
+  def await_cued(server, cue, check, timeout) when is_integer(timeout),
+    do: await_cued(server, cue, check, &done/1, timeout)
+
+  def await_cued(server, cue, check, wanted) when is_function(wanted, 1),
+    do: await_cued(server, cue, check, wanted, 5_000)
+
+  def await_cued(server, cue, check, wanted, timeout)
+      when is_function(wanted, 1) and is_integer(timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
     await(
@@ -256,6 +288,7 @@ defmodule CodingAgentFramework.TestHost do
         handled(server, deadline)
         check.()
       end,
+      wanted,
       timeout
     )
   end
@@ -330,7 +363,7 @@ defmodule CodingAgentFramework.TestHost do
     await(fn ->
       case File.read(path) do
         {:ok, text} when byte_size(text) >= byte_size(expected) -> {:ok, text}
-        # A short read is not done yet: `await/2` ends on any `{:ok, _}`.
+        # A short read is not done yet: with no `wanted`, `await/1` ends on any `{:ok, _}`.
         {:ok, text} -> {:short, text}
         other -> other
       end

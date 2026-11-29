@@ -509,14 +509,14 @@ defmodule CodingAgentFramework.MailboxTest do
     deadline = System.os_time(:millisecond) + 60_000
 
     {:ok, first} =
-      await(fn ->
-        cue(ctx)
-
-        case Mailbox.launch(mailbox(ctx), name, deadline, via: :stream) do
-          {:ok, %{id: _}} = ok -> ok
-          other -> other
-        end
-      end)
+      await(
+        fn ->
+          cue(ctx)
+          Mailbox.launch(mailbox(ctx), name, deadline, via: :stream)
+        end,
+        # `{:ok, :none}` while no row is due yet is not the mark.
+        &match?(%{id: _}, &1)
+      )
 
     launch = SessionsSetup.headless(ctx, :on_message)
     answer = call.(Keyword.put(launch, :first, Map.take(first, [:uuid, :text])))

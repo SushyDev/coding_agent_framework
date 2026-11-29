@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.HolderTest do
        %{holder: h} = ctx do
     {_child, master} = hold!(ctx, "alpha")
     kill(master, "-KILL")
-    assert {:ok, :stale} = await(fn -> stale(h) end)
+    assert {:ok, :stale} = await(fn -> Holder.state(h, "alpha") end, &(&1 == :stale))
     assert {:ok, [%{name: "alpha", state: :stale}]} = Holder.list(h)
 
     {_child, master2} = hold!(ctx, "alpha")
@@ -82,13 +82,6 @@ defmodule CodingAgentFramework.HolderTest do
     dtach = h.dtach
     socket = Path.join(dir, "alpha.sock")
     assert {:ok, [^dtach, "-a", ^socket | _]} = Holder.viewer_argv(h, "alpha")
-  end
-
-  defp stale(h) do
-    case Holder.state(h, "alpha") do
-      {:ok, :stale} -> {:ok, :stale}
-      other -> other
-    end
   end
 
   # Holds the stand-in and waits for its pids; ends both when the test ends.
