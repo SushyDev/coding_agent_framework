@@ -4,6 +4,8 @@ defmodule CodingAgentFramework.CopiesTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Copies.Table
+  doctest CodingAgentFramework.Copies.GitConfig
+  doctest CodingAgentFramework.Copies, only: [git_env: 1]
 
   import CodingAgentFramework.TestHost
 

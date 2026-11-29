@@ -44,10 +44,10 @@ defmodule CodingAgentFramework.Hosts do
   @retry 30_000
   # What a job, a service and a copy run on a host: the copy's sync (`rsync` and `git` under
   # `flock`, `mkdir`, `sh`), the hold (`dtach`, `env`, `rm`), the records (`ps`, `kill`, `sleep`),
-  # the logs (`tail`, `head`, `wc`), a service's port wait (`nc`), and the check of the host's
-  # locale (`locale`).
+  # the logs (`tail`, `head`, `wc`), a service's port wait (`nc`), the check of the host's
+  # locale (`locale`), and the write of its git config (`head`, `mv`; F-358).
   @needs [:sh, :mkdir, :rm, :flock, :rsync, :git, :dtach, :env, :ps, :kill, :sleep, :tail, :head] ++
-           [:wc, :nc, :locale]
+           [:wc, :nc, :locale, :mv]
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.
   @rsync {3, 1, 3}

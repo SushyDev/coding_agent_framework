@@ -54,7 +54,9 @@ defmodule CodingAgentFramework.Copies.Held do
   name to `%{programs: programs, dir: dir}` and optionally `env`, the environment every
   program held on that host runs in before its own (`{name, value}` pairs: the home's tool
   state, `CodingAgentFramework.ToolHome.env/2`, and the host's `PATH`, F-155), and `:copies`,
-  the `Copies` server. `run` names the copy's turn; `name` the socket.
+  the `Copies` server. `run` names the copy's turn; `name` the socket. On a host reached over
+  ssh, that environment ends with `Copies.git_env/1` (F-358), in place of any of its names the
+  entry gives, so a program held there reads this machine's git config.
 
   A host whose entry is `%{hosts: server}` is read from that `CodingAgentFramework.Hosts` in
   `mode`: `:place` for new work, which finds the host's programs within `timeout` and answers
@@ -78,7 +80,7 @@ defmodule CodingAgentFramework.Copies.Held do
          copies: copies,
          copy: copy,
          programs: programs,
-         env: Map.get(on, :env, []),
+         env: host_env(Map.get(on, :env, []), Copies.git_env(copy)),
          holder: holder,
          procs: procs,
          path: path,
@@ -88,6 +90,15 @@ defmodule CodingAgentFramework.Copies.Held do
          run: where.run
        }}
     end
+  end
+
+  # The framework's git config of another host (F-358) comes after the entry's env and takes
+  # its place, so no `env` of the host's own config applies; a job's own `env` still comes last.
+  defp host_env(env, []), do: env
+
+  defp host_env(env, git) do
+    names = for {name, _} <- git, do: name
+    Enum.reject(env, fn {name, _} -> name in names end) ++ git
   end
 
   @doc """

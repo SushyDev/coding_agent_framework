@@ -27,6 +27,14 @@ defmodule CodingAgentFramework.Copies do
   does all three, so one a drop or a restart cut is repaired by the next. A host whose git
   fails a step refuses the sync, and the run never starts in a copy that is not a checkout.
 
+  **The host's git config** (F-358): a git on another host reads this machine's config, never
+  the host user's own. After the reset and before the rsync, a sync to another host writes
+  `<dir>/git/config` there from this machine's `:git_config`, flattened (`Copies.GitConfig`),
+  and every git, job and service the framework starts there runs with `git_env/1`, the push's
+  and the reset's included (they read the version the last sync wrote). A write that fails
+  refuses the sync `{:git_config, …}`; it takes no lock, so the turn goes back at once. A sync
+  to this machine writes none.
+
   The copy's index is the worktree's (F-343), so what is staged reads the same there. When the
   worktree's index is not its head's tree, the sync writes it as a tree (from a copy of the
   index file, so the worktree's is never written), commits that tree with the head as parent
@@ -57,7 +65,7 @@ defmodule CodingAgentFramework.Copies do
   use GenServer
 
   alias CodingAgentFramework.{Host, Programs, Shell}
-  alias CodingAgentFramework.Copies.Table
+  alias CodingAgentFramework.Copies.{GitConfig, Table}
 
   @call 5_000
   @fetch_prefix ".caf-fetch-"
@@ -106,6 +114,10 @@ defmodule CodingAgentFramework.Copies do
     {"GIT_COMMITTER_EMAIL", "caf-copies@invalid"},
     {"GIT_COMMITTER_DATE", "@0 +0000"}
   ]
+  # The host's git config (F-358). $1..$5: mkdir, head, mv, its directory, its length. The file
+  # comes on stdin, goes whole under a temporary name, and is renamed into place.
+  @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
+                "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
 
   @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
@@ -115,7 +127,10 @@ defmodule CodingAgentFramework.Copies do
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table and the
   file lists); `:programs`, this machine's `Programs` with `git`, `rsync`, `sh` and `env`; and
   optionally `:notify`, a function of one cue: after each write of a row it gets `%{topic:
-  "copies"}`, with no ids, since a copy is keyed by three columns (`Copies.Table.meta/0`).
+  "copies"}`, with no ids, since a copy is keyed by three columns (`Copies.Table.meta/0`);
+  `:git_config`, the global git config file this machine's jobs read, which each sync to
+  another host copies there (F-358; without it, the host's file names no keys); and `:homes`,
+  the directories of this machine a copied value may not name (`Copies.GitConfig`).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -181,20 +196,23 @@ defmodule CodingAgentFramework.Copies do
     deadline = System.monotonic_time(:millisecond) + timeout
 
     with {:ok, {path, lock}} <- place(copy),
-         {:ok, _} <- Programs.take(copy.programs, @host_needs),
-         {:ok, %{local: local, dir: dir, shim: shim}} <- call(copies, :config),
+         {:ok, _} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
+         {:ok, %{local: local, dir: dir, shim: shim} = config} <- call(copies, :config),
+         {:ok, git_config} <- git_config(copy, config),
          {:ok, head} <- head(local, worktree),
          {:ok, index} <- index(local, worktree, head, dir),
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          {:ok, previous} <- call(copies, {:begin, key(copy), run, until, current}) do
       gone = for p <- previous -- current, not exists?(Path.join(worktree, p)), do: p
-      at = %{path: path, lock: lock, wait: wait, reach: reach(copy.programs.host, shim)}
+      reach = reach(copy.programs.host, shim)
+      at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
       step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
 
       outcome =
         with :ok <- push(local, copy.programs, worktree, head, index, at, step.()),
-             :ok <- reset(copy.programs, head, index, at, step.()) do
+             :ok <- reset(copy.programs, head, index, at, step.()),
+             :ok <- put_git_config(copy, git_config, step.()) do
           files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
           File.write!(files, Enum.join(current ++ gone, <<0>>))
           answer = rsync(local, copy.programs, worktree, files, at, step.())
@@ -207,6 +225,78 @@ defmodule CodingAgentFramework.Copies do
   end
 
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
+
+  defp host_needs(%Host{reach: :local}), do: @host_needs
+  defp host_needs(%Host{}), do: @host_needs ++ [:head, :mv]
+
+  @doc """
+  The variables every job, service and copy-side git on `copy`'s host runs with (F-358): on a
+  host reached over ssh, `GIT_CONFIG_GLOBAL` names the framework's file `<dir>/git/config` there,
+  which each sync writes from this machine's config, and `GIT_CONFIG_NOSYSTEM` keeps the host's
+  system file out, so the host user's own config never applies. None on this machine, whose
+  jobs already read its config.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/bin/ssh", "box", "/bin/kill")
+      iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, %{})
+      iex> CodingAgentFramework.Copies.git_env(%{programs: programs, dir: "/srv/caf"})
+      [{"GIT_CONFIG_GLOBAL", "/srv/caf/git/config"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+  """
+  @spec git_env(%{programs: Programs.t(), dir: String.t()}) :: [{String.t(), String.t()}]
+  def git_env(%{programs: %{host: %Host{reach: :local}}}), do: []
+
+  def git_env(%{programs: %{host: %Host{}}, dir: dir}),
+    do: [{"GIT_CONFIG_GLOBAL", git_config_path(dir)}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+
+  defp git_config_path(dir), do: Path.join([dir, "git", "config"])
+
+  # This machine's config as the host's file, read before anything is sent: under `env` with
+  # `Shell.git_env/1`, from Copies' own directory so no repository's conditional include
+  # applies. Without a `:git_config` the file names no keys. None for this machine.
+  defp git_config(%{programs: %{host: %Host{reach: :local}}}, _config), do: {:ok, nil}
+  defp git_config(_copy, %{git_config: nil}), do: GitConfig.flatten("", []) |> text()
+
+  defp git_config(_copy, %{local: local, dir: dir, git_config: file, homes: homes}) do
+    set = [{"GIT_CONFIG_GLOBAL", file}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    args = ["-C", dir, "config", "--global", "--list", "--includes", "-z"]
+    words = Shell.git_env(set) ++ [local.paths.git | args]
+
+    case Shell.run(local.host, local.paths.env, words, timeout: 30_000) do
+      {:ok, %{status: 0, output: out}} ->
+        out |> GitConfig.flatten(homes) |> text()
+
+      {:ok, %{status: s, output: out}} ->
+        {:refused, {:git_config, s, String.slice(out, -400, 400)}}
+
+      other ->
+        {:refused, {:git_config, other}}
+    end
+  end
+
+  # The file goes to the host as `Shell.run/4`'s input, so it is at most `Shell.input_max/0`.
+  defp text({iodata, _left}) do
+    text = IO.iodata_to_binary(iodata)
+    max = Shell.input_max()
+
+    if byte_size(text) <= max,
+      do: {:ok, text},
+      else: {:refused, {:git_config, :too_long, byte_size(text), max}}
+  end
+
+  # The file goes under a temporary name and is renamed into place, so a git reading it on the
+  # host reads one version whole. It is not the copy's, so it takes no lock.
+  defp put_git_config(_copy, nil, _opts), do: :ok
+
+  defp put_git_config(copy, text, opts) do
+    %{sh: sh, mkdir: mkdir, head: head, mv: mv} = copy.programs.paths
+    dir = Path.dirname(git_config_path(copy.dir))
+    args = ["-c", @put_config, "caf-copies", mkdir, head, mv, dir, "#{byte_size(text)}"]
+
+    case Shell.run(copy.programs.host, sh, args, Keyword.put(opts, :input, text)) do
+      {:ok, %{status: 0}} -> :ok
+      {:ok, %{status: s, output: out}} -> {:free, {:git_config, s, String.slice(out, -400, 400)}}
+      other -> {:free, {:git_config, other}}
+    end
+  end
 
   # The push of the worktree's head into the copy's own .git, which its host side makes with
   # git init on the copy's first sync. Only the objects the copy lacks go. The worktree's hooks
@@ -540,7 +630,7 @@ defmodule CodingAgentFramework.Copies do
     %{sh: sh, mkdir: mkdir, flock: flock, git: git, env: env} = programs.paths
     secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
     side = [mkdir, flock, sh, git, at.path, at.lock, secs, script | args]
-    [env | Shell.git_env()] ++ [sh, "-c", @git_side, "caf-copies" | side]
+    [env | Shell.git_env(at.git)] ++ [sh, "-c", @git_side, "caf-copies" | side]
   end
 
   # rsync splits `-e` on whitespace, so a home with a space (F-169) needs the shim quoted.
@@ -576,7 +666,8 @@ defmodule CodingAgentFramework.Copies do
       settle(db)
       notify = Keyword.get(opts, :notify, fn _ -> :ok end)
       cue(notify)
-      {:ok, %{db: db, local: local, dir: dir, shim: shim, notify: notify}}
+      git = %{git_config: Keyword.get(opts, :git_config), homes: Keyword.get(opts, :homes, [])}
+      {:ok, Map.merge(%{db: db, local: local, dir: dir, shim: shim, notify: notify}, git)}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
       refused -> {:stop, refused}
@@ -597,7 +688,9 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @impl true
-  def handle_call(:config, _from, s), do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim])}, s}
+  def handle_call(:config, _from, s),
+    do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes])}, s}
+
   def handle_call(:turns, _from, s), do: {:reply, Table.all(s.db), s}
 
   def handle_call({:take, key, run}, _from, s) do

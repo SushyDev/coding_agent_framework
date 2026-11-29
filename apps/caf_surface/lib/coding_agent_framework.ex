@@ -1189,6 +1189,17 @@ defmodule CodingAgentFramework do
     end
   end
 
+  # A job on another host reads the git config a job here reads, the home's (F-358), and no
+  # copied value names the framework home or the launch's home.
+  defp git(c) do
+    homes = Enum.reject([c.home, Map.get(c.env, :home)], &is_nil/1)
+
+    case List.keyfind(Map.get(c.env, :tools, []), "GIT_CONFIG_GLOBAL", 0) do
+      {_, file} -> [git_config: file, homes: homes]
+      nil -> [homes: homes]
+    end
+  end
+
   defp children(w, notify) do
     %{c: c, programs: p, db: db} = w
     grants = Grants.new(fn -> Sessions.Agents.read_tree(w.agents) end, operator: c.operator)
@@ -1641,7 +1652,9 @@ defmodule CodingAgentFramework do
          end},
         {:hosts, fn _ -> {Hosts, hosts: c.hosts} end},
         {:copies,
-         fn _ -> {Copies, dir: Config.path(c, "parts/copies"), programs: p, notify: notify} end},
+         fn _ ->
+           {Copies, [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++ git(c)}
+         end},
         {:jobs,
          fn pid ->
            {Jobs,
