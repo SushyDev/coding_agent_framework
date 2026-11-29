@@ -83,7 +83,9 @@ defmodule CodingAgentFramework.RemoteHostTest do
   defp run(c, id, host \\ "mac", argv \\ [program!(:cat), "a.txt"]) do
     # A copy of its own each, so two jobs at once never wait on one copy's turn.
     where = %{host: host, project: "app", name: "app-" <> id}
-    opts = [timeout: 10_000, start_timeout: 2_000, lease: c.lease]
+    # A held job's bound covers the test's work while it waits on the gate, which load
+    # lengthens (F-320). The start's bound stays: NotPlacedAway measures it.
+    opts = [timeout: scaled(10_000), start_timeout: 2_000, lease: c.lease]
     Jobs.run(c.jobs, id, where, c.repo, argv, opts)
   end
 
@@ -149,7 +151,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       end
     end
 
-    assert {:ok, _} = await(held?, 10_000)
+    assert {:ok, _} = await(held?, scaled(10_000))
 
     third = %{
       id: "m3",
@@ -167,8 +169,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "w1", "ws")
 
     File.write!(gate, "go\n")
-    for t <- runs, do: assert({:ok, %{exit: 0}} = Task.await(t, 20_000))
-    assert_receive {:lease, "m3", {:ok, %{units: %{"slot@mac" => 1}}}}, 10_000
+    for t <- runs, do: assert({:ok, %{exit: 0}} = Task.await(t, scaled(20_000)))
+    assert_receive {:lease, "m3", {:ok, %{units: %{"slot@mac" => 1}}}}, scaled(10_000)
   end
 
   describe "an agent's heavy command on the other host (F-296, RemoteRun.tla)" do

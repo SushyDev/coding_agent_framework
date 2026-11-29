@@ -106,7 +106,14 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       accounts: accounts
     ]
 
-    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: make_ref()))
+    # The new tables are made while Stream is quiet; `Delegates`' own open then finds them.
+    {mailbox, intake, dtable} =
+      quiet_stream(ctx, fn ->
+        mailbox = start_supervised!(mailbox_spec(mopts))
+        intake = start_supervised!({Intake, db: db, host: "test"})
+        {:ok, dtable} = Table.open(db)
+        {mailbox, intake, dtable}
+      end)
 
     opts = [
       host: "test",
@@ -123,12 +130,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       clock: fn -> Agent.get(ctx.clock, & &1) end,
       projects: %{"app" => project},
       inlet: inlet,
-      intake: start_supervised!({Intake, db: db, host: "test"}),
+      intake: intake,
       intake_db: db
     ]
 
     delegates = start_supervised!(Supervisor.child_spec({Delegates, opts}, restart: :temporary))
-    {:ok, dtable} = Table.open(db)
 
     {:ok,
      delegates: delegates,
@@ -891,10 +897,28 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     end
 
     mopts = Keyword.put(ctx.mopts, :notify, notify)
-    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: make_ref()))
+    mailbox = quiet_stream(ctx, fn -> start_supervised!(mailbox_spec(mopts)) end)
     opts = Keyword.put(ctx.dopts, :mailbox, mailbox)
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     {start_supervised!(child), mtable}
+  end
+
+  defp mailbox_spec(mopts), do: Supervisor.child_spec({Mailbox, mopts}, id: make_ref())
+
+  # Runs `fun` while `Stream` takes no step (F-320). Stream reads every 100 ms here and writes
+  # each read's time in one write; at a load of 59 on 12 cores that write held the file's write
+  # lock 200 ms to 1 s many times a run, so a Mailbox's open, whose schema and conversion each
+  # take that lock, could meet it held past its 2 s bound and refuse its start
+  # `{:sqlite, :busy}`. The suspend answers once
+  # Stream's step under way has ended, its write committed; it reads again at the resume.
+  defp quiet_stream(ctx, fun) do
+    :ok = :sys.suspend(ctx.stream)
+
+    try do
+      fun.()
+    after
+      :sys.resume(ctx.stream)
+    end
   end
 
   # A delegate whose Mailbox has a waiter held for it, its report taken.
@@ -902,7 +926,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     Process.exit(ctx.delegates, :kill)
     held = start_supervised!({CodingAgentFramework.DelegatesInteractiveTest.Held, self()})
     mopts = Keyword.put(ctx.mopts, :intake, held)
-    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: make_ref()))
+    mailbox = quiet_stream(ctx, fn -> start_supervised!(mailbox_spec(mopts)) end)
     opts = Keyword.put(ctx.dopts, :mailbox, mailbox)
     child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
     delegates = start_supervised!(child)
@@ -918,6 +942,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text), reply("m1", "Done.")])
     w = %{id: id, name: name, sid: sid, path: path, mailbox: mailbox, delegates: delegates}
+    w = Map.put(w, :transcripts, ctx.dopts[:transcripts])
 
     assert {:ok, %{report: "taken"}} =
              cue_until(
@@ -934,7 +959,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, {:queued, id}} = Mailbox.message(w.mailbox, "main", w.name, text)
     Mailbox.cue(w.mailbox, %{topic: "transcripts:test:work", ids: []})
     # The hand-on comes after a pass, which reads in a task (F-289); a loaded host takes seconds.
-    assert_receive {:waiter, handed}, 10_000
+    assert_receive {:waiter, handed}, scaled(10_000)
     CodingAgentFramework.WaiterStandIn.take(w.path, w.sid, handed, shape)
 
     {:ok, _} =
@@ -948,35 +973,47 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
             _ -> nil
           end
         end,
-        10_000
+        scaled(10_000)
       )
 
     id
   end
 
   # A timeout shows the row and the marks Delegates holds answered, so a failure says which side
-  # held the answer back (F-293).
+  # held the answer back (F-293). Delegates reads a delegate's turns again only once the
+  # transcript's reader has moved (F-261), and this test's `Transcripts` reads on no interval:
+  # each try reads it first, as a host's interval would (F-320). Had a cue come between the
+  # reader's last read and the reply's lines, the turns read without the reply stood for good.
   defp answered(w, id) do
     await(
       fn ->
+        Transcripts.read(w.transcripts)
         Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
-        done = :sys.get_state(w.delegates).answered
+        %{answered: done, own: own} = :sys.get_state(w.delegates)
 
         case Mailbox.reply(w.mailbox, id) do
-          {:ok, _} = ok -> ok
-          other -> {:not_yet, other, Mailbox.status(w.mailbox, id), done}
+          {:ok, _} = ok ->
+            ok
+
+          other ->
+            read = {Transcripts.offset(w.transcripts, "work", w.sid), File.stat!(w.path).size}
+            {:not_yet, other, Mailbox.status(w.mailbox, id), done, read, own}
         end
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
   defp told(ctx, w) do
-    await(fn ->
-      Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
-      :sys.get_state(w.delegates)
-      nonempty(turn_notices(ctx))
-    end)
+    await(
+      fn ->
+        Transcripts.read(w.transcripts)
+        Delegates.cue(w.delegates, %{topic: "transcripts:test:work"})
+        :sys.get_state(w.delegates)
+        nonempty(turn_notices(ctx))
+      end,
+      scaled(5_000)
+    )
   end
 
   defp brief(ctx, u) do
@@ -1108,7 +1145,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         row = Table.get(ctx.dtable, id)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 

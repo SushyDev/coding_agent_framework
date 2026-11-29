@@ -632,17 +632,22 @@ defmodule CodingAgentFramework.PromptsTest do
     id
   end
 
-  # The inbox read at each owner's cue, as `Cues` hands them on, until `done?` holds.
+  # The inbox read at each owner's cue, as `Cues` hands them on, until `done?` holds. A menu
+  # shows only once its stand-in drew it and a look of `Sessions` read the pane, which load
+  # lengthens (F-320).
   defp prompts_until(ctx, done?) do
-    await(fn ->
-      flush_cues()
-      Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    await(
+      fn ->
+        flush_cues()
+        Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
 
-      case Prompts.read(ctx.prompts) do
-        {:ok, ps} -> if done?.(ps), do: {:ok, ps}, else: ps
-        other -> other
-      end
-    end)
+        case Prompts.read(ctx.prompts) do
+          {:ok, ps} -> if done?.(ps), do: {:ok, ps}, else: ps
+          other -> other
+        end
+      end,
+      scaled(5_000)
+    )
   end
 
   # F-186: the usage limit's two prompts are the agent row's step, answered once through

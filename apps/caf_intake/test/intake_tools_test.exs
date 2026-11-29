@@ -109,6 +109,9 @@ defmodule CodingAgentFramework.IntakeToolsTest do
     assert t3["additionalContext"] == "The tests take a minute."
     refute Map.has_key?(t3, "updatedInput")
 
+    # The plug marks a row answered after it writes the response (Hold's Marked), by a cast from
+    # this process; a call after it is answered once the cast was handled (F-320).
+    :sys.get_state(intake)
     assert [r1, r2, r3] = rows(db)
     assert Enum.map([r1, r2, r3], &{&1.actor, &1.hold}) == List.duplicate({"app", "answered"}, 3)
     # The row keeps what the agent asked and what the app sent in its place.

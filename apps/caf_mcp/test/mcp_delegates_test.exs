@@ -423,7 +423,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     kill(pid)
 
     # Nothing cues Delegates here, so its own resume does not come first. Sessions sees the
-    # exit at its cues; a read of it after each cue answers once the cue is handled.
+    # exit at its cues; a read of it after each cue answers once the cue is handled. Only a
+    # state that reads it gone and ended ends the wait, as `await/2` ends on any `{:ok, _}`:
+    # the kill's exit comes later on a loaded host (F-320).
     {:ok, _} =
       await(
         fn ->
@@ -432,10 +434,10 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
           case Delegates.fix_state(ctx.delegates, "main", "app-unit-one") do
             {:ok, %{gone: true, ended: true}} = ok -> ok
-            other -> other
+            other -> {:waiting, other}
           end
         end,
-        10_000
+        scaled(10_000)
       )
 
     File.rm!(Path.join(ctx.dir, "hold"))
