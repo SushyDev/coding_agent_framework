@@ -8,7 +8,9 @@ defmodule CodingAgentFramework.Copies do
   A copy lives at `<dir>/copies/<project>/<name>` on its host, where `dir` is the host's
   framework directory: the workstation has copies too, under the framework home. A copy is a
   map: `%{programs: programs, dir: dir, project: project, name: name}`, whose `programs` are the
-  host's own (`sh`, `mkdir`, `flock`, `rsync`, `git`, `rm`) and name the host.
+  host's own (`sh`, `mkdir`, `flock`, `rsync`, `git`, `env`, `rm`) and name the host.
+  Every git it starts, here or on the host, runs under `env` with `Shell.git_env/1` (F-339), so
+  a `GIT_DIR` or an ssh the VM's environment names for git never reaches it.
 
   **The turn** is the table's row. A run takes it (`take/3`) before its sync, and gives it back
   (`give_back/3`) once its start is settled, which is the caller's act; `starting/3` marks that
@@ -79,7 +81,7 @@ defmodule CodingAgentFramework.Copies do
   # The branch of the copy's own .git the push writes. HEAD is detached, so no push to it is
   # refused as a push to the branch checked out.
   @ref "refs/heads/caf-sync"
-  @host_needs [:sh, :mkdir, :flock, :rsync, :git]
+  @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
 
   @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
   @type run :: String.t()
@@ -181,16 +183,18 @@ defmodule CodingAgentFramework.Copies do
   # The push of the worktree's head into the copy's own .git, which its host side makes with
   # git init on the copy's first sync. Only the objects the copy lacks go. The worktree's hooks
   # and signing settings are not the copy's business, so neither runs. The ssh is the rsync's,
-  # set in git's environment, which wins over an ssh this VM's environment names for git
+  # set in git's environment, in place of an ssh this VM's environment names for git
   # (`GIT_SSH_COMMAND`); "simple" makes git pass it only the host and the command.
   defp push(_local, _programs, _worktree, :none, _at, _opts), do: :ok
 
   defp push(local, programs, worktree, sha, at, opts) do
     {rsh, dest} = at.reach
     side = git_side(programs, at, @receive, [])
+    ssh = [{"GIT_SSH_COMMAND", rsh}, {"GIT_SSH_VARIANT", "simple"}]
 
     args =
-      ["GIT_SSH_COMMAND=" <> rsh, "GIT_SSH_VARIANT=simple", local.paths.git] ++
+      Shell.git_env(ssh) ++
+        [local.paths.git] ++
         ["-c", "push.gpgSign=false", "-C", worktree, "push", "--quiet", "--force"] ++
         ["--no-verify", "--recurse-submodules=no", "--receive-pack=" <> side] ++
         [dest <> ":" <> at.path, sha <> ":" <> @ref]
@@ -205,9 +209,9 @@ defmodule CodingAgentFramework.Copies do
   # rsync to lay the worktree's over them. It answers the head it set, which must be the sync's.
   defp reset(programs, head, at, opts) do
     sha = if head == :none, do: "", else: head
-    [sh | args] = git_side_words(programs, at, @reset, [sha])
+    [env | args] = git_side_words(programs, at, @reset, [sha])
 
-    case programs.host |> Shell.run(sh, args, opts) |> step(:reset, at.wait) do
+    case programs.host |> Shell.run(env, args, opts) |> step(:reset, at.wait) do
       {:ok, out} ->
         if last_line(out) == if(head == :none, do: "none", else: sha),
           do: :ok,
@@ -388,7 +392,7 @@ defmodule CodingAgentFramework.Copies do
   defp head(local, worktree) do
     args = ["-C", worktree, "rev-parse", "--verify", "-q", "HEAD"]
 
-    case Shell.run(local.host, local.paths.git, args, timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
       {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
       {:ok, %{status: 1, output: ""}} -> {:ok, :none}
       other -> {:refused, {:git, other}}
@@ -398,7 +402,7 @@ defmodule CodingAgentFramework.Copies do
   defp list(local, worktree) do
     args = ["-C", worktree, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
 
-    case Shell.run(local.host, local.paths.git, args, timeout: 30_000) do
+    case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
       {:ok, %{status: 0, output: out}} ->
         {:ok, out |> String.split(<<0>>, trim: true) |> Enum.uniq()}
 
@@ -406,6 +410,9 @@ defmodule CodingAgentFramework.Copies do
         {:refused, {:git, other}}
     end
   end
+
+  # `env`'s words for this machine's git with `args`, none of git's variables of the VM kept.
+  defp git(local, args), do: Shell.git_env() ++ [local.paths.git | args]
 
   defp record(worktree, paths) do
     Map.new(paths, fn p ->
@@ -437,11 +444,13 @@ defmodule CodingAgentFramework.Copies do
   defp git_side(programs, at, script, args),
     do: Shell.remote_line(programs.host, git_side_words(programs, at, script, args))
 
+  # The host's env clears git's variables there too: the host's environment, or this VM's that
+  # the local stand-in for ssh passes on, never names the repository the step acts on.
   defp git_side_words(programs, at, script, args) do
-    %{sh: sh, mkdir: mkdir, flock: flock, git: git} = programs.paths
+    %{sh: sh, mkdir: mkdir, flock: flock, git: git, env: env} = programs.paths
     secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
     side = [mkdir, flock, sh, git, at.path, at.lock, secs, script | args]
-    [sh, "-c", @git_side, "caf-copies" | side]
+    [env | Shell.git_env()] ++ [sh, "-c", @git_side, "caf-copies" | side]
   end
 
   # rsync splits `-e` on whitespace, so a home with a space (F-169) needs the shim quoted.
