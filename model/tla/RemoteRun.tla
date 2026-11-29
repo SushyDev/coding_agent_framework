@@ -43,6 +43,20 @@
 (* the host was away for the plug's bound or the stream was cut; "refused" *)
 (* (75) when nothing ran; "killed" when the agent ended it (Ctrl-C).       *)
 (*                                                                         *)
+(* F-354: a stop of the tree. Also models CodingAgentFramework.Runs.Drain *)
+(* (the child right after Jobs, so rest_for_one stops it before Jobs and  *)
+(* before the hooks' listener: its terminate ends each followed stream)   *)
+(* and Runs.Plug's followers. The drain ends every stream it follows with *)
+(* `ended unknown stopping`, so the wrapper exits 69, and ends the run's  *)
+(* process with no cancel: the job runs on, its row owed and its slot     *)
+(* held, as a restart leaves them, for the next start's settle. A wrapper *)
+(* that asks after the drain is refused (75) with nothing run. Then the   *)
+(* listener stops, cutting any stream still open, and the tree starts     *)
+(* again. One stop at most; only RemoteRun_Stop.cfg and its Break take    *)
+(* it (`Stops <- WithStop`), so the other configurations keep their state *)
+(* space. Rule `StopDrained`: no wrapper is cut by the listener across a  *)
+(* stop that drained.                                                     *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -66,10 +80,15 @@ Breaks == {
     "NoCancel",       \* the wrapper gone ends the run's process alone: the job runs on, unread
     "EndAtCancel",    \* the cancel's send is taken as the job's end, before it is read dead
     "SharedCopy",     \* a run starts in a copy whose job is not yet read ended
-    "Rewrite"         \* the call's end, on its way, is written to a row that already holds one
+    "Rewrite",        \* the call's end, on its way, is written to a row that already holds one
+    "SkipStream"      \* the stop's drain ends no stream: the listener cuts the wrapper
 }
 
 ASSUME Break \in Breaks
+
+\* Whether a stop of the tree comes (F-354): FALSE here, WithStop in RemoteRun_Stop.cfg.
+Stops == FALSE
+WithStop == TRUE
 
 Runs == 1..2
 Cap == 2
@@ -92,9 +111,13 @@ VARIABLES
             \*      was signaled there)
     ends,   \* r -> how many times the job's end was written to its row
     lease,  \* r -> r's lease holds the host's slot
-    up      \* the host answers the workstation
+    up,     \* the host answers the workstation
+    stop,   \* "run", "drained" (the stop's drain ran, the listener still up) or "started" (the
+            \*      listener stopped and the tree started again)
+    cut,    \* ghost: the wrappers the listener cut at the stop
+    kept    \* ghost: the runs whose job the stop left on the host, owed with no cancel
 
-vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up>>
+vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept>>
 
 -----------------------------------------------------------------------------
 
@@ -116,12 +139,16 @@ Init ==
     /\ ends = [r \in Runs |-> 0]
     /\ lease = [r \in Runs |-> FALSE]
     /\ up = TRUE
+    /\ stop = "run"
+    /\ cut = {}
+    /\ kept = {}
 
 \* The wrapper asks. A host away refuses the placement at once, and a copy busy refuses the ask
-\* before its row: nothing ran (75). Otherwise the row is written `asked`, its lease asked for.
+\* before its row: nothing ran (75). So does the plug once the stop's drain ran (F-354): no drain
+\* would follow the run. Otherwise the row is written `asked`, its lease asked for.
 Ask(r) ==
     /\ w[r] = "idle"
-    /\ IF up /\ (~Busy(r) \/ Break = "SharedCopy")
+    /\ IF up /\ (~Busy(r) \/ Break = "SharedCopy") /\ stop # "drained"
          THEN /\ w' = [w EXCEPT ![r] = "queued"]
               /\ row' = [row EXCEPT ![r] = "asked"]
               /\ UNCHANGED out
@@ -295,25 +322,65 @@ Back ==
     /\ up' = TRUE
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease>>
 
+\* F-354. A wrapper the stop finds: queued (its lease not granted) or running (its stream open).
+Followed(r) == w[r] \in {"queued", "running"}
+
+\* The run's process is ended with no cancel, as a restart ends it: a row still `asked` sent
+\* nothing (interrupted), and one running is owed its end, the job going on with its slot held.
+\* A write the call already sent still arrives.
+Leave(S) ==
+    /\ w' = [r \in Runs |-> IF r \in S THEN "done" ELSE w[r]]
+    /\ out' = [r \in Runs |-> IF r \in S THEN "unknown" ELSE out[r]]
+    /\ row' = [r \in Runs |->
+                 IF r \in S /\ row[r] = "asked" THEN "refused"
+                 ELSE IF r \in S /\ row[r] = "run" THEN "owed"
+                 ELSE row[r]]
+    /\ call' = [r \in Runs |-> IF r \in S /\ call[r] = "watch" THEN "none" ELSE call[r]]
+    /\ kept' = kept \cup {r \in S : row[r] = "run"}
+
+\* The stop's drain (`Runs.Drain`'s terminate, before Jobs and the listener stop): each followed
+\* stream ends `ended unknown stopping` and the wrapper exits 69.
+Drain ==
+    /\ Stops
+    /\ stop = "run"
+    /\ stop' = "drained"
+    /\ Leave(IF Break = "SkipStream" THEN {} ELSE {r \in Runs : Followed(r)})
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut>>
+
+\* The listener stops, cutting any stream still open (the wrapper exits 69, `cut`), and the tree
+\* starts again: Jobs settles the owed rows from the host (Settle), and the slots go with them.
+Restart ==
+    /\ stop = "drained"
+    /\ stop' = "started"
+    /\ cut' = {r \in Runs : Followed(r)}
+    /\ Leave({r \in Runs : Followed(r)})
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up>>
+
+\* The steps before F-354 keep the stop's variables.
+Same(A) == A /\ UNCHANGED <<stop, cut, kept>>
+
 Next ==
-    \/ \E r \in Runs :
+    \/ \E r \in Runs : Same(
         \/ Ask(r) \/ Grant(r) \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
         \/ Put(r) \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
-        \/ Settle(r) \/ Release(r)
-    \/ Go \/ Back
+        \/ Settle(r) \/ Release(r))
+    \/ Same(Go \/ Back)
+    \/ Drain \/ Restart
 
 \* The steps fairness is stated over, one group each, so the check stays small: the host's own
 \* (the job ends, a killed group dies), the plug's (each ends the wrapper or nears its end, and
 \* the log is finite), and the readers' of the host (the call's read, Jobs' cancel and settle).
-OnHost(r) == Exit(r) \/ Die(r)
-Plug(r) == Stream(r) \/ Finish(r) \/ GiveUp(r)
-Reader(r) == Read(r) \/ Cancel(r) \/ Settle(r)
+\* A stop gets none: it may never come.
+OnHost(r) == Same(Exit(r) \/ Die(r))
+Plug(r) == Same(Stream(r) \/ Finish(r) \/ GiveUp(r))
+Reader(r) == Same(Read(r) \/ Cancel(r) \/ Settle(r))
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Back)
+    /\ WF_vars(Same(Back))
     /\ \A r \in Runs :
-        /\ WF_vars(Expire(r)) /\ WF_vars(OnHost(r)) /\ WF_vars(Release(r)) /\ WF_vars(Put(r))
+        /\ WF_vars(Same(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Same(Release(r)))
+        /\ WF_vars(Same(Put(r)))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
 
 -----------------------------------------------------------------------------
@@ -331,6 +398,9 @@ TypeOK ==
     /\ ends \in [Runs -> 0..2]
     /\ lease \in [Runs -> BOOLEAN]
     /\ up \in BOOLEAN
+    /\ stop \in {"run", "drained", "started"}
+    /\ cut \subseteq Runs
+    /\ kept \subseteq Runs
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -348,8 +418,16 @@ WholeStream == \A r \in Runs : out[r] \in Codes => sent[r] = wrote[r]
 OneJobPerCopy == Cardinality({r \in Runs : job[r] # "none" /\ row[r] \in {"run", "owed"}}) <= 1
 
 \* A job nobody reads any more (its row owed: the run's process was ended) is ended on its host:
-\* while it lives, its cancel is owed or sent.
-OrphanEnded == \A r \in Runs : row[r] = "owed" /\ job[r] = "live" => cancel[r] # "no"
+\* while it lives, its cancel is owed or sent. A job a stop left (F-354) runs on, as after a
+\* restart: its row is owed to the next start, with no cancel.
+OrphanEnded ==
+    \A r \in Runs : row[r] = "owed" /\ job[r] = "live" /\ r \notin kept => cancel[r] # "no"
+
+\* No wrapper is cut by the listener across a stop that drained (F-354).
+StopDrained == cut = {}
+
+\* The stop leaves a job on its host as a restart does: never canceled, never taken as ended.
+StopKeepsJob == \A r \in kept : cancel[r] = "no" /\ (row[r] = "ended" => job[r] = "ended")
 
 \* The end read from the host is the row's end once, whoever read it.
 EndOnce == \A r \in Runs : ends[r] <= 1

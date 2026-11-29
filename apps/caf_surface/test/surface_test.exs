@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
-    keys = keys ++ ~w(services logins intake_drain scheduler_drain)a
+    keys = keys ++ ~w(services logins intake_drain scheduler_drain runs_drain)a
 
     keys =
       keys ++
@@ -1573,6 +1573,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     at = Enum.find_index(order, &(&1 == :scheduler))
     assert Enum.slice(order, at, 2) == [:scheduler, :scheduler_drain]
     assert Enum.find_index(order, &(&1 == :intake_http)) < at
+    # F-354: the remote runs' drain right after `Jobs`, so a stop ends it before `Jobs` too.
+    jobs = Enum.find_index(order, &(&1 == :jobs))
+    assert Enum.slice(order, jobs, 2) == [:jobs, :runs_drain]
 
     wrapper = Path.join(ctx.home, "bin/caf-run")
     sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 40_000) end

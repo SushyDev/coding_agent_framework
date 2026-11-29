@@ -67,8 +67,16 @@ defmodule CodingAgentFramework.Runs.Plug do
   `where:` (a function of the wrapper's agent and its directory answering `{:ok, %{project,
   name, worktree}}`, as `Sessions.Agents.place/2` does for an agent and `Runs.folder/2` for a
   run no agent asks for, F-304), `held:` (a function of a host answering what `Hosts` keeps of
-  it, `Hosts.held/2`), `remote_timeout:` (ms, the job's), `away:` and `poll:` (ms). The job's
+  it, `Hosts.held/2`), `remote_timeout:` (ms, the job's), `away:` and `poll:` (ms), and
+  `drain:` (a function answering the stop's `Runs.Drain`, F-354, or nil for none). The job's
   forwards are the command's entry's in `policy:` (`Runs.forwards/2`, F-334), never a field.
+
+  **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With a `drain:`, each run on another host
+  is followed by that drain while it streams, and a stop ends its stream `ended unknown
+  stopping` before the listener goes: the wrapper exits 69 and the job runs on, as a restart
+  leaves it. A function that answers no live drain (the tree stopping, or not yet started)
+  refuses the run `refused stopping -`, and nothing runs. A local run is not followed: its
+  wrapper `exec`s its command once granted.
 
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). The wrapper's host must be one the
   command's entry names; the run goes to the first host from it on that `held:` does not
@@ -127,7 +135,10 @@ defmodule CodingAgentFramework.Runs.Plug do
       held: Keyword.get(opts, :held, fn _host -> {:ok, :unknown} end),
       remote_timeout: Keyword.get(opts, :remote_timeout, Runs.remote_timeout()),
       away: Keyword.get(opts, :away, Runs.Remote.away()),
-      poll: Keyword.get(opts, :poll, Runs.Remote.poll())
+      poll: Keyword.get(opts, :poll, Runs.Remote.poll()),
+      # The stop's drain of the runs on another host (F-354, `Runs.Drain`), looked up at each
+      # run; nil when the app runs none, and then nothing follows them.
+      drain: Keyword.get(opts, :drain)
     }
   end
 
