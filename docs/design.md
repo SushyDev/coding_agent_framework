@@ -465,8 +465,13 @@ framework's hooks deciding:
     unknown stopping`, and the wrapper prints `caf-run: run on mac not followed to its end
     (stopping); job run-<id> may still be running` and exits 69. The job runs on, its row owed
     and its slot held, as a restart leaves them, and the next start's `Jobs` settles the row
-    from the host, which frees the slot. The wait is bound by the config's `intake_drain`
-    `timeout`. A run asked once the drain is gone, or before it starts, is refused `stopping`
+    from the host, which frees the slot. A run whose job the plug never read started, still
+    queued for its lease inside `Jobs.run/6` (F-359, `StopRefusesQueued`), reads the job's row
+    once its process is dead: a row `asked` or `interrupted`, or none, was never sent, so the
+    stream ends `refused stopping -` and the wrapper prints `caf-run: not run (stopping)` and
+    exits 75, as a run refused at the queue's drain does; any other row, or none read within
+    its bound, keeps the 69. The wait is bound by the config's `intake_drain` `timeout`. A run
+    asked once the drain is gone, or before it starts, is refused `stopping`
     (75) with nothing run. A local run is not followed: its wrapper `exec`'d its command;
   - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
     rerun into a copy whose job is not yet read ended (still running, or being canceled) is
@@ -3703,11 +3708,14 @@ lease), `TrueCode` (a wrapper exits with a code only when the job exited with it
 slot is freed once the job's end is read). Breaks: `FreeOnAway` (the give-up frees the slot
 while the job may run), `KeepSlot` (the give-up leaves the row to nobody), `ReportSuccess` (the
 give-up exits 0) and `CodeBeforeLog`. `RemoteRun_Stop` (F-354) adds one stop of the tree: the
-drain ends each followed stream `unknown` and ends the run's process with no cancel, a run asked
+drain ends each followed stream `unknown` (one still queued `refused`, F-359) and ends the
+run's process with no cancel, a run asked
 after it is refused, then the listener stops and the tree starts again. Invariants `StopDrained`
 (no wrapper is cut by the listener across a stop that drained) and `StopKeepsJob` (the job the
 stop left is never canceled, and its row ends only once the job did); `OrphanEnded` leaves out
-the jobs a stop left, as a restart does. Break `SkipStream` (the drain ends no stream).
+the jobs a stop left, as a restart does; `StopRefusesQueued` (a wrapper reads unknown only for a
+job that started on the host), also in `RemoteRun_Design`. Breaks `SkipStream` (the drain ends
+no stream) and `UnknownQueued` (the drain answers a queued wrapper unknown).
 
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a

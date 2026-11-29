@@ -49,10 +49,13 @@
 (* and Runs.Plug's followers. The drain ends every stream it follows with *)
 (* `ended unknown stopping`, so the wrapper exits 69, and ends the run's  *)
 (* process with no cancel: the job runs on, its row owed and its slot     *)
-(* held, as a restart leaves them, for the next start's settle. A wrapper *)
+(* held, as a restart leaves them, for the next start's settle. F-359: a  *)
+(* wrapper still queued for its lease, whose row the end of its process   *)
+(* leaves interrupted with nothing run, is answered `refused stopping`    *)
+(* (75) instead, never unknown (`StopRefusesQueued`). A wrapper           *)
 (* that asks after the drain is refused (75) with nothing run. Then the   *)
 (* listener stops, cutting any stream still open, and the tree starts     *)
-(* again. One stop at most; only RemoteRun_Stop.cfg and its Break take    *)
+(* again. One stop at most; only RemoteRun_Stop.cfg and its Breaks take   *)
 (* it (`Stops <- WithStop`), so the other configurations keep their state *)
 (* space. Rule `StopDrained`: no wrapper is cut by the listener across a  *)
 (* stop that drained.                                                     *)
@@ -81,7 +84,8 @@ Breaks == {
     "EndAtCancel",    \* the cancel's send is taken as the job's end, before it is read dead
     "SharedCopy",     \* a run starts in a copy whose job is not yet read ended
     "Rewrite",        \* the call's end, on its way, is written to a row that already holds one
-    "SkipStream"      \* the stop's drain ends no stream: the listener cuts the wrapper
+    "SkipStream",     \* the stop's drain ends no stream: the listener cuts the wrapper
+    "UnknownQueued"   \* the stop's drain answers a wrapper still queued unknown, as one running
 }
 
 ASSUME Break \in Breaks
@@ -327,10 +331,14 @@ Followed(r) == w[r] \in {"queued", "running"}
 
 \* The run's process is ended with no cancel, as a restart ends it: a row still `asked` sent
 \* nothing (interrupted), and one running is owed its end, the job going on with its slot held.
-\* A write the call already sent still arrives.
-Leave(S) ==
+\* A write the call already sent still arrives. At the drain (`refuse`, F-359), a wrapper whose
+\* row is still `asked` is told that nothing ran (75); the listener's cut tells nobody anything.
+Leave(S, refuse) ==
     /\ w' = [r \in Runs |-> IF r \in S THEN "done" ELSE w[r]]
-    /\ out' = [r \in Runs |-> IF r \in S THEN "unknown" ELSE out[r]]
+    /\ out' = [r \in Runs |->
+                 IF r \notin S THEN out[r]
+                 ELSE IF refuse /\ row[r] = "asked" /\ Break # "UnknownQueued" THEN "refused"
+                 ELSE "unknown"]
     /\ row' = [r \in Runs |->
                  IF r \in S /\ row[r] = "asked" THEN "refused"
                  ELSE IF r \in S /\ row[r] = "run" THEN "owed"
@@ -339,12 +347,13 @@ Leave(S) ==
     /\ kept' = kept \cup {r \in S : row[r] = "run"}
 
 \* The stop's drain (`Runs.Drain`'s terminate, before Jobs and the listener stop): each followed
-\* stream ends `ended unknown stopping` and the wrapper exits 69.
+\* stream ends `ended unknown stopping` and the wrapper exits 69; one still queued, whose row the
+\* end of its process leaves interrupted, reads `refused stopping` and exits 75 (F-359).
 Drain ==
     /\ Stops
     /\ stop = "run"
     /\ stop' = "drained"
-    /\ Leave(IF Break = "SkipStream" THEN {} ELSE {r \in Runs : Followed(r)})
+    /\ Leave(IF Break = "SkipStream" THEN {} ELSE {r \in Runs : Followed(r)}, TRUE)
     /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut>>
 
 \* The listener stops, cutting any stream still open (the wrapper exits 69, `cut`), and the tree
@@ -353,7 +362,7 @@ Restart ==
     /\ stop = "drained"
     /\ stop' = "started"
     /\ cut' = {r \in Runs : Followed(r)}
-    /\ Leave({r \in Runs : Followed(r)})
+    /\ Leave({r \in Runs : Followed(r)}, FALSE)
     /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up>>
 
 \* The steps before F-354 keep the stop's variables.
@@ -428,6 +437,10 @@ StopDrained == cut = {}
 
 \* The stop leaves a job on its host as a restart does: never canceled, never taken as ended.
 StopKeepsJob == \A r \in kept : cancel[r] = "no" /\ (row[r] = "ended" => job[r] = "ended")
+
+\* A wrapper reads unknown only for a job that started on the host: a stop before the start
+\* answers refused (F-359), as every other end of a queued ask does.
+StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
 
 \* The end read from the host is the row's end once, whoever read it.
 EndOnce == \A r \in Runs : ends[r] <= 1
