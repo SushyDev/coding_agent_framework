@@ -690,6 +690,53 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert ~w(a in-time) == Enum.map(granted, & &1.request_id)
   end
 
+  # F-340, `Schedule.tla`'s DrainStarts: a stop's drain refuses what waits, and nothing new
+  # queues until it reopens; a lease granted before is untouched.
+  test "a stop's drain refuses each queued request stopping, and nothing queues until reopen",
+       ctx do
+    s = start(ctx.opts)
+    assert {:ok, %{id: first}} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+    assert {:queued, %{id: "r2"}} = Scheduler.request(s, req("r2", :builder, %{"seat" => 1}))
+
+    assert {:ok, %{refused: 1}} = Scheduler.drain(s)
+    assert_receive {:lease, "r2", {:refused, {:stopping, nil}}}
+
+    assert [%{outcome: "refused", reason: "stopping", retry_at: nil}] =
+             Enum.filter(Scheduler.leases(s), &(&1.request_id == "r2"))
+
+    # Draining: a new request is refused at once, one that would be granted too; a lease asked
+    # again is still its own.
+    assert {:refused, {:stopping, nil}} =
+             Scheduler.request(s, req("r3", :heavy, %{"slot" => 1}))
+
+    assert {:ok, %{id: ^first, released_at: nil}} =
+             Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+
+    assert %{"seat" => 0} = Scheduler.waiting(s)
+    assert {:ok, %{refused: 0}} = Scheduler.drain(s)
+
+    assert {:ok, :open} = Scheduler.reopen(s)
+    assert {:queued, %{id: "r4"}} = Scheduler.request(s, req("r4", :builder, %{"seat" => 1}))
+    refute_received {:lease, "r2", _}
+  end
+
+  test "the drain's child drains when its supervisor stops it, and reopens when it starts",
+       ctx do
+    s = start(ctx.opts)
+    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
+    {:ok, _} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+    assert {:queued, _} = Scheduler.request(s, req("r2", :builder, %{"seat" => 1}))
+
+    :ok = stop_supervised(Scheduler.Drain)
+    assert_receive {:lease, "r2", {:refused, {:stopping, nil}}}
+
+    assert {:refused, {:stopping, nil}} =
+             Scheduler.request(s, req("r3", :builder, %{"seat" => 1}))
+
+    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
+    assert {:queued, _} = Scheduler.request(s, req("r4", :builder, %{"seat" => 1}))
+  end
+
   @doc false
   def handle_event(event, measurements, meta, test),
     do: send(test, {:telemetry, event, measurements, meta})

@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   again finds its lease), `outcome` (`granted` or `refused`), `class`, `module`, `account`,
   `units` (each resource's units, as JSON), `holder` (the row of the work the lease admits, as
   `[kind, key]`, whose owner says when its work ended), `asked_at` and `decided_at` (ms), and
-  `waited` (ms in the queue). A refused row has `reason` and `retry_at` (ms) and holds nothing.
+  `waited` (ms in the queue). A refused row has `reason` and `retry_at` (ms; nil for a stop's
+  `stopping`, F-340) and holds nothing.
   A granted row has `released_at` and `released_by` (`monitor` or `reclaim`) once released.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
@@ -123,7 +124,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc "Records `request`'s refusal: it holds nothing. Answers the row."
-  @spec refuse(db, map, atom, integer, integer) :: map
+  @spec refuse(db, map, term, integer | nil, integer) :: map
   def refuse(db, request, reason, retry_at, now),
     do: insert(db, request, "refused", now, reason: reason, retry_at: retry_at)
 

@@ -13,6 +13,9 @@ defmodule CafScheduler.MixProject do
     ]
   end
 
+  # The drain's child logs a drain that did not answer (F-340).
+  def application, do: [extra_applications: [:logger]]
+
   defp deps do
     [
       {:caf_store, in_umbrella: true},

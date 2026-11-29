@@ -25,9 +25,17 @@ defmodule CodingAgentFramework.Scheduler do
       reset), `:queue_full`, `:deadline` (a queued request waited its class's `max_wait`),
       `{:pressure, level, reading}` (it waited its class's `max_wait` and pressure bars the
       class still: the level and the reading that set it, `Scheduler.Pressure`'s), or
-      `:caller_gone` (its caller died, or its `wait` passed). `retry_at` is wall-clock ms. The
-      row's `reason` is the atom's name, or the pressure refusal as JSON,
+      `:caller_gone` (its caller died, or its `wait` passed), or `:stopping` (a stop's drain,
+      below). `retry_at` is wall-clock ms, or nil for `:stopping`, which has no time to give.
+      The row's `reason` is the atom's name, or the pressure refusal as JSON,
       `["pressure","severe",{"at":…}]`.
+
+  **A stop drains first** (F-340, `Schedule.tla`'s `DrainStarts`). `drain/2` refuses every
+  queued request `{:stopping, nil}`, its row written and its requester told, so a wrapper
+  queued on the hooks' listener reads its refusal before that listener stops, and no lease
+  goes to it later. From then on, until `reopen/1`, every request that has no lease yet is
+  refused so at once. `CodingAgentFramework.Scheduler.Drain` calls both: the tree starts it
+  right after the `Scheduler`, so `rest_for_one` stops it first.
 
   A refused request is a row too, so a view shows it, but for one: a call read after its
   caller stopped waiting (its call's `timeout:` passed while the call waited in the mailbox,
@@ -90,7 +98,7 @@ defmodule CodingAgentFramework.Scheduler do
   alias CodingAgentFramework.Scheduler.{Pressure, Queue, Table}
 
   @call 5_000
-  @reasons [:queue_full, :deadline, :allowance, :caller_gone]
+  @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping]
 
   @doc """
   Starts the `Scheduler`. Options: `db:` (its file), `host:` (its own host, and its topic's),
@@ -130,6 +138,28 @@ defmodule CodingAgentFramework.Scheduler do
     by = mono() + Keyword.get(opts, :timeout, @call)
     call(scheduler, {:request, request, self(), by}, opts)
   end
+
+  @doc """
+  A stop's drain (F-340): every queued request is refused `{:stopping, nil}`, its row written
+  and its requester told `{:lease, id, {:refused, {:stopping, nil}}}`, and every request from
+  now that has no lease yet is refused so at once, until `reopen/1`. A lease granted before
+  is untouched: its work runs on, and its row is read again after the next start. Answers
+  `{:ok, %{refused: n}}`. Option `timeout:` (ms, default 5 000).
+
+      Scheduler.drain(s, timeout: 2_000)
+      #=> {:ok, %{refused: 1}}
+  """
+  @spec drain(GenServer.server(), keyword) ::
+          {:ok, %{refused: non_neg_integer}} | {:refused, term} | {:unknown, term}
+  def drain(scheduler, opts \\ []), do: call(scheduler, :drain, opts)
+
+  @doc """
+  Ends a drain: requests queue again. `CodingAgentFramework.Scheduler.Drain` calls it when it
+  starts, so a drain whose stop was a restart of the parts after the `Scheduler` ends with it.
+  Answers `{:ok, :open}`.
+  """
+  @spec reopen(GenServer.server(), keyword) :: {:ok, :open} | {:refused, term} | {:unknown, term}
+  def reopen(scheduler, opts \\ []), do: call(scheduler, :reopen, opts)
 
   @doc "Every row, granted and refused, oldest first: for a view or a test."
   @spec leases(GenServer.server(), keyword) :: [map] | {:refused, term} | {:unknown, term}
@@ -241,6 +271,8 @@ defmodule CodingAgentFramework.Scheduler do
         rot: %{},
         seq: 0,
         monitored: MapSet.new(),
+        # A stop's drain has begun (F-340): nothing queues.
+        draining: false,
         # After a restart every unreleased row is read again by the reclaimer.
         reclaim: MapSet.new(Table.unreleased(db), & &1.id)
       }
@@ -266,6 +298,16 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, refused, s}
     end
   end
+
+  # `Schedule.tla`'s DrainStarts: one step refuses every queued request, so none is left for
+  # the listener's stop to cut.
+  def handle_call(:drain, _from, s) do
+    queued = s.entries
+    s = Enum.reduce(queued, %{s | draining: true}, &refuse_queued(&2, &1, :stopping, nil))
+    {:reply, {:ok, %{refused: length(queued)}}, s}
+  end
+
+  def handle_call(:reopen, _from, s), do: {:reply, {:ok, :open}, %{s | draining: false}}
 
   def handle_call(:leases, _from, s),
     do: {:reply, Table.all(s.db), s}
@@ -425,6 +467,8 @@ defmodule CodingAgentFramework.Scheduler do
     waiting = Enum.count(s.entries, &(&1.req.class == req.class))
 
     cond do
+      # A stop drains (F-340): nothing queues or is granted anew.
+      s.draining -> {:stopping, nil}
       spent = spent(s, req) -> {:allowance, spent}
       waiting >= by_class(s.bound, req.class) -> {:queue_full, now(s)}
       true -> nil

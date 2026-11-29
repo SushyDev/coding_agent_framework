@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
-    keys = keys ++ ~w(services logins intake_drain)a
+    keys = keys ++ ~w(services logins intake_drain scheduler_drain)a
 
     keys =
       keys ++
@@ -1541,17 +1541,80 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert [%{hold: "passed"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
   end
 
-  # F-335: a stop with no hook held drains nothing and changes no row.
+  # F-335, F-340: a stop with no hook held and no wrapper queued drains nothing and changes no
+  # intake row and no lease row.
   test "a tree stopped with no held hook settles no row", ctx do
     config = %{ctx.config | parts: %{intake_http: %{shutdown_timeout: 20_000}}}
-    start_supervised!({CodingAgentFramework, config})
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     {:ok, intake} = CodingAgentFramework.Intake.Table.open(Path.join(ctx.home, "caf.db"))
     {:ok, %{rows: before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
+    leases = Scheduler.leases(parts.scheduler)
 
     :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
 
     assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", config.ports.intake, [])
     assert {:ok, %{rows: ^before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
+    {:ok, db} = Scheduler.Table.open(Path.join(ctx.home, "caf.db"))
+    assert Scheduler.Table.all(db) == leases
+  end
+
+  # F-340: a heavy command's wrapper queued on the intake's port at a stop is refused `stopping`
+  # by `Scheduler.Drain` before the listener goes: it exits 75 with nothing run, the stop does
+  # not wait out the listener's bound, and after the next start its request holds no lease.
+  test "a tree stopped with a wrapper queued refuses it stopping, and grants it nothing after",
+       ctx do
+    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
+    heavy = [%{match: "^make", class: :heavy}]
+    # One slot, so the second wrapper queues behind the first.
+    resources = %{"seat" => 4, "slot" => 1}
+    config = %{ctx.config | parts: parts, heavy: heavy, resources: resources}
+    sup = start_supervised!({CodingAgentFramework, config})
+    order = sup |> Supervisor.which_children() |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+    at = Enum.find_index(order, &(&1 == :scheduler))
+    assert Enum.slice(order, at, 2) == [:scheduler, :scheduler_drain]
+    assert Enum.find_index(order, &(&1 == :intake_http)) < at
+
+    wrapper = Path.join(ctx.home, "bin/caf-run")
+    sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 40_000) end
+    gate = Path.join(ctx.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+
+    # The one slot, held by a run until the test opens its gate.
+    held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
+    first = Task.async(fn -> sh.(~s('#{wrapper}' heavy toolu_h app-main -- "#{held}")) end)
+    {:ok, _} = read_when(gate <> ".ran", "held")
+
+    err = Path.join(ctx.dir, "queued.err")
+    queued = ~s('#{wrapper}' heavy toolu_q app-main -- 'echo ran' 2> '#{err}')
+    second = Task.async(fn -> sh.(queued) end)
+    assert {:ok, _} = read_when(err, "caf-run: queued")
+
+    began = System.monotonic_time(:millisecond)
+    :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+    took = System.monotonic_time(:millisecond) - began
+
+    assert {:ok, %{status: 75, output: ""}} = Task.await(second, 40_000)
+    assert File.read!(err) == "caf-run: queued (position 1)\ncaf-run: not run (stopping)\n"
+    assert took < 20_000, "the stop took #{took} ms: the listener waited out its bound"
+
+    parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+    File.write!(gate, "go\n")
+    assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 40_000)
+
+    # The held run's lease is released by the reclaimer; the refused request holds none.
+    {:ok, _} =
+      await(
+        fn ->
+          case lease(parts, "run:toolu_h") do
+            %{released_at: at} when is_integer(at) -> {:ok, at}
+            other -> {:held, other}
+          end
+        end,
+        20_000
+      )
+
+    assert [%{outcome: "refused", reason: "stopping"}] =
+             Enum.filter(Scheduler.leases(parts.scheduler), &(&1.request_id == "run:toolu_q"))
   end
 
   # The test's held row, once a cue of `intake` names it.
