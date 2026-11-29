@@ -33,7 +33,8 @@ defmodule CodingAgentFramework.Interventions do
   `Intake.place/5` under the reader name `interventions` once each fact before it is recorded,
   so `Intake`'s prune never removes a prompt it has not read, and a restart starts from it,
   not from the first row (F-341, `model/tla/Prune.tla`). A place `Intake` did not take is given
-  again at the next read.
+  again at the next read. It is also given each `place_every:`, moved or not (F-351), so a
+  place goes stale only when this reader has been gone for `Intake`'s `place_stale:`.
 
   The embedding app's tree starts one per host, after `Acts`, `Transcripts` and `Mailbox`. It
   reads at start, at each cue of `intake` or `transcripts` (`reads/0`), and by `check/2`.
@@ -59,13 +60,18 @@ defmodule CodingAgentFramework.Interventions do
   @settle 60_000
   @slack 5_000
   @timeout 30_000
+  # The place is given again this often (F-351): well under half `Intake`'s default
+  # `place_stale:` (14 days), so a place goes stale only once this reader has been gone at
+  # least the bound less a day.
+  @place_every 24 * 60 * 60 * 1000
 
   @doc """
   Starts the reader. Options: `agents:` (a `Sessions.Agents` reader), `transcripts:`,
   `intake:` (the host's `Intake`, which stores its place), `intake_db:` (the file of
   `Intake`'s table), `mailbox_db:` (the file of `Mailbox`'s), `acts:`,
   `host:`, and optionally `person:` (the actor of its rows, default `"person"`), `settle:` and
-  `slack:` (ms), and `clock:` (wall-clock ms).
+  `slack:` (ms), `clock:` (wall-clock ms) and `place_every:` (ms between gives of its place
+  when it has not moved: at most half `Intake`'s `place_stale:`, a day by default).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -142,12 +148,14 @@ defmodule CodingAgentFramework.Interventions do
         seen: MapSet.new(rows, & &1.state),
         past: past,
         # The place `Intake` last stored, or nil before it took one.
-        stored: nil
+        stored: nil,
+        place_every: Keyword.get(opts, :place_every, @place_every)
       }
 
       # Given at once, so a prune before the first read keeps every prompt past it.
       s = store(s)
       send(self(), :check)
+      Process.send_after(self(), :place, s.place_every)
       {:ok, s}
     else
       {_, reason} -> {:stop, reason}
@@ -164,6 +172,15 @@ defmodule CodingAgentFramework.Interventions do
   def handle_info(:check, s) do
     drain_checks()
     {:noreply, elem(check_now(s), 1)}
+  end
+
+  # F-351: the place is given again each `place_every:`, moved or not, so its row's time says
+  # when this reader was last running and goes stale only once it has been gone that long
+  # (`model/tla/Prune.tla`'s Refresh). It gives the place whose facts are recorded; one
+  # `Intake` does not take stays unstored and goes at the next read or tick.
+  def handle_info(:place, s) do
+    Process.send_after(self(), :place, s.place_every)
+    {:noreply, store(%{s | stored: nil})}
   end
 
   # F-261: on a busy host cues come faster than a read ends; one read answers every cue queued

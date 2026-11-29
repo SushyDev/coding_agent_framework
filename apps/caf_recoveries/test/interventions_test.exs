@@ -77,7 +77,8 @@ defmodule CodingAgentFramework.InterventionsTest do
       path: path,
       clock: clock,
       opts: opts,
-      reader: reader
+      reader: reader,
+      owner: owner
     }
   end
 
@@ -99,6 +100,45 @@ defmodule CodingAgentFramework.InterventionsTest do
   end
 
   defp interrupt(text), do: %{"content" => [%{"type" => "text", "text" => text}]}
+
+  # F-351: an idle reader gives its place again each `place_every:`, though it has not moved,
+  # so a place 20 days old (past Intake's default bound of 14) is fresh at the next tick, and
+  # the prune never warns of it.
+  @tag capture_log: true
+  test "an idle reader writes its place again within place_every and is never warned of", ctx do
+    stop_supervised!(Interventions)
+    reader = start_supervised!({Interventions, Keyword.put(ctx.opts, :place_every, 50)})
+    {:ok, %{recorded: []}} = Interventions.check(reader)
+
+    day = 24 * 60 * 60 * 1000
+    wall = System.os_time(:millisecond)
+
+    IntakeTable.put_place(
+      ctx.intake,
+      "test",
+      "interventions",
+      "UserPromptSubmit",
+      0,
+      wall - 20 * day
+    )
+
+    # The next tick of its own timer, seen as it comes, then handled.
+    :erlang.trace(reader, true, [:receive])
+    assert_receive {:trace, ^reader, :receive, :place}, 5_000
+    _ = :sys.get_state(reader)
+    :erlang.trace(reader, false, [:receive])
+
+    assert IntakeTable.stale(ctx.intake, "test", wall - 1) == []
+    assert IntakeTable.place(ctx.intake, "test", "interventions") == 0
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(ctx.owner, :prune)
+        _ = :sys.get_state(ctx.owner)
+      end)
+
+    refute log =~ "interventions"
+  end
 
   defp now(ctx), do: Agent.get(ctx.clock, & &1)
   defp at(ctx, ms), do: Agent.update(ctx.clock, fn _ -> ms end)

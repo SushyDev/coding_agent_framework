@@ -112,14 +112,16 @@ defmodule CodingAgentFramework.Intake do
 
   use GenServer
 
+  require Logger
+
   alias CodingAgentFramework.Intake.{Event, Table}
 
   @deadline 570_000
   @tool_deadline 5_000
   # How long a call's duration row is kept (F-253): the tree reads durations of recent calls, and
-  # an older call keeps its transcript's `ms` while its `duration_ms` is nil.
+  # an older call keeps its transcript's `ms` while its `duration_ms` is nil. The prune takes
+  # them after it, by its rules (F-351).
   @tool_rows_keep 7 * 24 * 60 * 60 * 1000
-  @sweep_every 60_000
   # The prune (F-341): a row is kept a week, as a post-tool row is, since the tree reads a
   # week of calls' times and a shell's oldest `Stop`; a batch of 200 each minute takes three
   # times the rows the busiest hour measured writes, and holds a post back about 0.1 s (F-341's
@@ -219,16 +221,21 @@ defmodule CodingAgentFramework.Intake do
   waiter's heartbeats, 5,000 by default), `agent:` (`fun(account, session_id) -> name | nil`,
   for the events' `agent`), `stop:` (`fun(stop_event) -> :pass | {:block, reason}`, which
   makes each `Stop` a hold), `stop_deadline:` (ms a `Stop` is held, under the `Stop` hook's
-  600 s), `stop_cap:` (Claude Code's blocks in a row, 8), `tool_rows_keep:` (ms a `PostToolUse` or `PostToolUseFailure` row is kept before a sweep deletes it, 7 days), `project:` (`fun(agent) -> project |
+  600 s), `stop_cap:` (Claude Code's blocks in a row, 8), `project:` (`fun(agent) -> project |
   nil`, which a pause per project reads), `prune_keep:`, `prune_every:` and `prune_batch:`
   (the prune's kept span, 7 days; its interval, 60,000 ms; and the most rows one prune
-  deletes, 200) and `name:` (for the embedding app's tree; the library looks up no name).
+  deletes, 200), `tool_rows_keep:` (the kept span of a `PostToolUse` or `PostToolUseFailure`
+  row, 7 days), `place_stale:` (ms a reader's place may go unwritten and still hold the prune;
+  twice the longer kept span by default) and `name:` (for the embedding app's tree; the
+  library looks up no name).
 
   The prune (F-341, `model/tla/Prune.tla`) runs on a timer of this process, each
   `prune_every:` ms: one `Intake.Table.prune/4` of at most `prune_batch:` rows written before
-  `prune_keep:`, then a cue of the pruned ids on each account's topic, so the `Tracker` reads
-  them absent and drops them. A reader that keeps a place stores it with `place/5`, and no
-  prune passes it.
+  their kept span, then a cue of the pruned ids on each account's topic, so the `Tracker` reads
+  them absent and drops them. The post-tool rows go by the same rules (F-351). A reader that
+  keeps a place stores it with `place/5`, and no prune passes it while it is written within
+  `place_stale:`; one older no longer holds the prune (its row stays), and `Intake` logs one
+  warning naming the reader each time its place goes stale.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -698,13 +705,9 @@ defmodule CodingAgentFramework.Intake do
           session_start: Keyword.get(opts, :session_start),
           stop: Keyword.get(opts, :stop),
           stop_cap: Keyword.get(opts, :stop_cap, @stop_cap),
-          tool_rows_keep: Keyword.get(opts, :tool_rows_keep, @tool_rows_keep),
-          swept_at: nil,
-          prune: %{
-            keep: Keyword.get(opts, :prune_keep, @prune_keep),
-            every: Keyword.get(opts, :prune_every, @prune_every),
-            batch: Keyword.get(opts, :prune_batch, @prune_batch)
-          },
+          prune: prune_opts(opts),
+          # The readers whose place is stale, each warned of once.
+          stale: MapSet.new(),
           agent: Keyword.get(opts, :agent, fn _, _ -> nil end),
           project: Keyword.get(opts, :project, fn _ -> nil end),
           # {:agent | :project, name} -> :hold | :pass | {:block, reason}, as the table keeps them
@@ -733,8 +736,6 @@ defmodule CodingAgentFramework.Intake do
 
   @impl true
   def handle_call({:post, account, body}, from, state) do
-    state = sweep(state)
-
     case Event.parse(body) do
       %{event: "PreToolUse"} when state.pre_tool_use == nil ->
         {:reply, {:ok, :not_read}, state}
@@ -1235,7 +1236,11 @@ defmodule CodingAgentFramework.Intake do
   # One bounded batch per tick, in this process, which owns the table: a batch is one statement,
   # so a post waits at most that long (F-341's build note times it).
   def handle_info(:prune, state) do
-    pruned = Table.prune(state.db, state.host, now() - state.prune.keep, state.prune.batch)
+    at = now()
+    %{keep: keep, tool_keep: tool_keep, stale: bound, batch: batch} = state.prune
+    before = %{rows: at - keep, tool_rows: at - tool_keep, places: at - bound}
+    state = warn_stale(state, at - bound)
+    pruned = Table.prune(state.db, state.host, before, batch)
 
     for {account, ids} <- Enum.group_by(pruned, &elem(&1, 1), &elem(&1, 0)),
         do: cue(state, account, ids)
@@ -1617,17 +1622,34 @@ defmodule CodingAgentFramework.Intake do
   defp waiters_cue(state, account, session),
     do: state.notify.(%{topic: "intake:#{state.host}:#{account}:waiters", ids: [session]})
 
-  # Deletes the duration rows older than `tool_rows_keep:`, at most once a minute and with the
-  # post that finds one due: no timer, no process of its own.
-  defp sweep(%{swept_at: last} = state) do
-    at = now()
+  # The stale bound is twice the longer kept span by default (F-351), so a place goes stale only
+  # after a reader has written nothing for longer than any row it could miss has been kept.
+  defp prune_opts(opts) do
+    keep = Keyword.get(opts, :prune_keep, @prune_keep)
+    tool_keep = Keyword.get(opts, :tool_rows_keep, @tool_rows_keep)
 
-    if is_nil(last) or at - last >= @sweep_every do
-      Table.sweep_tool_rows(state.db, state.host, at - state.tool_rows_keep)
-      %{state | swept_at: at}
-    else
-      state
+    %{
+      keep: keep,
+      tool_keep: tool_keep,
+      stale: Keyword.get(opts, :place_stale, 2 * max(keep, tool_keep)),
+      every: Keyword.get(opts, :prune_every, @prune_every),
+      batch: Keyword.get(opts, :prune_batch, @prune_batch)
+    }
+  end
+
+  # One warning per reader each time its place goes stale; a place written again is forgotten
+  # here, so it is warned of again if it goes stale again.
+  defp warn_stale(state, since) do
+    stale = MapSet.new(Table.stale(state.db, state.host, since))
+
+    for reader <- MapSet.difference(stale, state.stale) do
+      Logger.warning(
+        "caf: intake place of reader #{inspect(reader)} on #{state.host} is stale; " <>
+          "the prune no longer keeps its rows"
+      )
     end
+
+    %{state | stale: stale}
   end
 
   defp now, do: System.os_time(:millisecond)

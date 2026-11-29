@@ -79,6 +79,35 @@ defmodule CodingAgentFramework.IntakePruneSourceTest do
     assert later == Map.drop(before, pruned)
   end
 
+  # F-351: a post-tool row past its own kept span was swept with no cue, so the Tracker showed
+  # it until it restarted; the prune takes it now, and its cue names it.
+  test "a post-tool row past its kept span reaches the Tracker as a pruned id", %{db: path} do
+    me = self()
+    source = {TableSource, table: Table, db: path, host: "h", account: "work"}
+    tracker = start_supervised!({Tracker, sources: [source], timer: false})
+
+    notify = fn cue ->
+      Tracker.cue(tracker, cue)
+      send(me, cue)
+    end
+
+    opts = [db: path, host: "h", notify: notify, prune_every: 3_600_000, prune_keep: 30 * @day]
+    intake = start_supervised!({Intake, opts})
+    {:ok, db} = Table.open(path)
+    assert events(tracker) == %{}
+
+    old = System.os_time(:millisecond) - 10 * @day
+    duration = JSON.encode!(%{"tool_use_id" => "tu1", "duration_ms" => 40})
+    tool = add(db, "PostToolUse", duration, old)
+    stop = add(db, "Stop", "{}", old + 1_000)
+    Tracker.cue(tracker, %{topic: "intake:h:work", ids: [tool, stop]})
+    assert Map.keys(events(tracker)) == [tool, stop]
+
+    send(intake, :prune)
+    assert_receive %{topic: "intake:h:work", ids: [^tool]}
+    assert Map.keys(events(tracker)) == [stop]
+  end
+
   test "a cue on a large table reads only the rows it names", %{db: path, start: start} do
     _intake = start.(prune_every: 3_600_000)
     {:ok, db} = Table.open(path)

@@ -89,6 +89,85 @@ defmodule CodingAgentFramework.IntakePruneTest do
     assert tick(intake) == []
   end
 
+  # F-351: the post-tool sweep is the prune's, so a session's newest row stays even when it is a
+  # post-tool row past its kept span, and the post-tool rows keep a span of their own.
+  test "a post-tool row goes by the prune's rules, after its own kept span", %{
+    start: start,
+    table: db,
+    old: old
+  } do
+    intake = start.(prune_every: 3_600_000, prune_keep: 30 * @day)
+    note = add(db, "Notification", nil, old)
+    swept = add(db, "PostToolUse", "s1", old)
+    failed = add(db, "PostToolUseFailure", "s1", old + 1)
+    newest = add(db, "PostToolUse", "s1", old + 2)
+    only = add(db, "PostToolUseFailure", "s2", old)
+
+    # A post does not delete a row: only the prune does.
+    body = JSON.encode!(%{hook_event_name: "Notification", session_id: "s3", message: "hi"})
+    assert {:ok, :stored} = Intake.post(intake, "work", body)
+    assert_receive %{topic: "intake:h:work", ids: [_]}
+    assert length(Table.rows_by_id(db, [swept, failed, newest, only])) == 4
+
+    assert tick(intake) == [swept, failed]
+
+    assert [%{id: ^note}, %{id: ^newest}, %{id: ^only}] =
+             Table.rows_by_id(db, [note, newest, only])
+  end
+
+  # F-351, from F-341's new-6: a place not written within `place_stale:` no longer holds the
+  # prune, and its row stays; a place written within it still holds.
+  @tag capture_log: true
+  test "a stale place no longer holds the prune, and a live one still does", %{
+    start: start,
+    table: db,
+    old: old
+  } do
+    intake = start.(prune_every: 3_600_000)
+    [p1, p2] = for _ <- 1..2, do: add(db, "UserPromptSubmit", nil, old)
+    note = add(db, "Notification", nil, old)
+
+    # Written 20 days ago, past the default bound of twice a week: stale. Written 10 days ago,
+    # within it: it still holds the prompts past it.
+    now = System.os_time(:millisecond)
+    Table.put_place(db, "h", "gone", nil, 0, now - 20 * @day)
+    Table.put_place(db, "h", "slow", "UserPromptSubmit", 0, now - 10 * @day)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == [note] end)
+    assert log =~ ~s(reader "gone")
+    refute log =~ ~s(reader "slow")
+    assert Enum.map(Table.rows_by_id(db, [p1, p2]), & &1.id) == [p1, p2]
+
+    # The row stays, and the warning is given once.
+    assert Table.place(db, "h", "gone") == 0
+    refute ExUnit.CaptureLog.capture_log(fn -> tick(intake) end) =~ ~s(reader "gone")
+  end
+
+  # F-351's new-2: a reader idle for 10 days and then gone for 8. It gave its place on its
+  # timer while it ran, so the place was written when it stopped, 8 days ago: fresh, and its
+  # unread prompts, older than the kept span, stay. Only 14 days after it stopped does the
+  # place go stale and the prompts go.
+  @tag capture_log: true
+  test "a reader idle and then gone keeps its unread prompts until 14 days after it stopped", %{
+    start: start,
+    table: db
+  } do
+    intake = start.(prune_every: 3_600_000)
+    now = System.os_time(:millisecond)
+    read = add(db, "UserPromptSubmit", nil, now - 18 * @day)
+    unread = for _ <- 1..2, do: add(db, "UserPromptSubmit", nil, now - div(15 * @day, 2))
+    Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 8 * @day)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == [read] end)
+    refute log =~ "interventions"
+    assert Enum.map(Table.rows_by_id(db, unread), & &1.id) == unread
+
+    # 14 days after it stopped, with no write since: stale, and the prompts go.
+    Table.put_place(db, "h", "interventions", "UserPromptSubmit", read, now - 15 * @day)
+    log = ExUnit.CaptureLog.capture_log(fn -> assert tick(intake) == unread end)
+    assert log =~ ~s(reader "interventions")
+  end
+
   test "the prune runs on its own timer", %{start: start, table: db, old: old} do
     note = add(db, "Notification", nil, old)
     start.(prune_every: 10)
@@ -100,7 +179,7 @@ defmodule CodingAgentFramework.IntakePruneTest do
   test "a batch walks the rows in id order, and each lookup searches an index", %{table: db} do
     plan =
       Enum.map(
-        Store.query(db, "EXPLAIN QUERY PLAN " <> Table.prune_statement(), [1, 1, 1]),
+        Store.query(db, "EXPLAIN QUERY PLAN " <> Table.prune_statement(), [1, 1, 1, 1, 1]),
         &List.last/1
       )
 

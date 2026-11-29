@@ -3240,7 +3240,7 @@ section.
   written only when the app gives `Intake` a callback for them, and are not stored as they come:
   they carry every tool input and output, and `Transcripts` reads those. `PostToolUse` and
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
-  `tool_use_id` and `duration_ms`, the call's own time. They are kept `tool_rows_keep:` (7 days) and then swept, at a post and at most once a minute; an older call shows `duration_ms` nil. A main session's waiter is the one `command` hook: it
+  `tool_use_id` and `duration_ms`, the call's own time. They are kept `tool_rows_keep:` (7 days) and then pruned by the prune's rules ("Pruned", F-351); an older call shows `duration_ms` nil. A main session's waiter is the one `command` hook: it
   posts to `/hooks/<account>/waiter` ("Delivery into a main session").
 - **One hold, six kinds** (F-115, R5). A hook that waits is a hold: a key, a deadline under
   the hook's `timeout`, a named decider, exactly one response, a late answer dropped, and a
@@ -3366,13 +3366,20 @@ section.
 - **Pruned** (F-341, `Prune.tla`). On a timer of its own process, every `prune_every` (a
   minute), `Intake` deletes at most `prune_batch` (200) rows, oldest first, and cues their ids,
   so the `Tracker` reads them absent and drops them. A row goes only when it is older than
-  `prune_keep` (a week, as the post-tool rows are kept), its hold is settled or it was never
-  held, it is no hold a metric reads (`holds/2`: no fact is pruned, "Metrics and healing"),
-  its id is at or before the place of every reader of its event, and a later row of its
-  session is there by id and by time, so each session's newest row stays for the fixes'
-  offsets, `HooksSilent` and the tree. A reader that keeps a place stores it with
-  `Intake.place/5` (`intake_places`) once the facts before it are recorded, and starts from it
-  after a restart: `Interventions` is the one (`UserPromptSubmit`).
+  its kept span (`prune_keep`, a week; a post-tool row's is `tool_rows_keep`, a week), its
+  hold is settled or it was never held, it is no hold a metric reads (`holds/2`: no fact is
+  pruned, "Metrics and healing"), its id is at or before the place of every reader of its
+  event, and a later row of its session is there by id and by time, so each session's newest
+  row stays for the fixes' offsets, `HooksSilent` and the tree. The post-tool rows go by this
+  one rule and cue (F-351); no other delete takes a row. A reader that keeps a place stores
+  it with `Intake.place/5` (`intake_places`) once the facts before it are recorded, and starts
+  from it after a restart: `Interventions` is the one (`UserPromptSubmit`). A place not
+  written for `place_stale` (twice the longer kept span) is stale: it no longer holds the
+  prune, its row stays, and `Intake` logs one warning naming the reader each time it goes
+  stale (F-351, `Prune.tla`'s `Stop`). A reader that keeps a place gives it again on its own
+  timer, moved or not, at least each half bound (`Interventions`' `place_every`, a day), so a
+  live reader's place never goes stale (`Prune.tla`'s `Refresh` and `Tick`), and a place goes
+  stale only once its reader has been gone for the bound less that interval.
 - **A person first.** Claude Code shows the dialog while the hook runs, the first answer closes
   it, and a person's answer does not end the hook. An answer the hook carries after that is
   dropped. So `answer` returns `{:ok, :sent}`, and whether the dialog took it is read later: the

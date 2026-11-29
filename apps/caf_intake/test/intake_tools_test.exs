@@ -460,43 +460,4 @@ defmodule CodingAgentFramework.IntakeToolsTest do
              "duration_ms" => 7
            }
   end
-
-  test "a sweep deletes duration rows past tool_rows_keep and keeps recent ones and other events",
-       %{db: db, start: start} do
-    {:ok, handle} = CodingAgentFramework.Intake.Table.open(db)
-    old = System.os_time(:millisecond) - 8 * 24 * 60 * 60 * 1000
-
-    for {event, key} <- [
-          {"PostToolUse", "old-1"},
-          {"PostToolUseFailure", "old-2"},
-          {"Notification", "old-3"}
-        ] do
-      row = %{event: event, session_id: "s1", key: key, data: nil, problem: nil, hold: false}
-      assert {:new, _} = CodingAgentFramework.Intake.Table.insert(handle, "h", "work", row, old)
-    end
-
-    intake = start.([])
-
-    ran =
-      body("PostToolUse", %{"tool_use_id" => "new", "tool_name" => "Bash", "duration_ms" => 1})
-
-    assert %{status: 200} = post(intake, ran)
-
-    # The first post sweeps: the old duration rows go; the old other event and the new row stay.
-    assert Enum.sort(Enum.map(rows(db), & &1.key)) == ["PostToolUse:s1:new", "old-3"]
-
-    # A second sweep within a minute does not run, so a row that is old again stays.
-    late = %{
-      event: "PostToolUse",
-      session_id: "s1",
-      key: "old-4",
-      data: nil,
-      problem: nil,
-      hold: false
-    }
-
-    assert {:new, _} = CodingAgentFramework.Intake.Table.insert(handle, "h", "work", late, old)
-    assert %{status: 200} = post(intake, ran)
-    assert "old-4" in Enum.map(rows(db), & &1.key)
-  end
 end
