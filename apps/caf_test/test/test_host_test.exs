@@ -62,4 +62,18 @@ defmodule CodingAgentFramework.TestHostTest do
     assert {:timeout, {:ok, :wrong}} =
              await_cued(server, cue, fn -> {:ok, :wrong} end, &(&1 == :wanted), 50)
   end
+
+  # F-342: the suite's timeout is ExUnit's 60 s grown by the factor the suite read, never less.
+  test "the per-test timeout is 60 s at no load, never less, and never :infinity" do
+    assert test_timeout(1) == 60_000
+
+    # `:infinity` is an atom, and an atom sorts above every number, so `>=` alone would pass it.
+    timeouts = Enum.map(1..20, &test_timeout/1)
+    assert Enum.all?(timeouts, &(is_integer(&1) and &1 >= 60_000))
+
+    # The one this suite runs with is the factor's it read.
+    timeout = ExUnit.configuration()[:timeout]
+    assert timeout == test_timeout() and timeout == scaled(60_000)
+    assert is_integer(timeout) and timeout >= 60_000
+  end
 end

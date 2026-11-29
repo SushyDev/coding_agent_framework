@@ -107,7 +107,7 @@ defmodule CodingAgentFramework.ShellGroupTest do
   end
 
   # A VM boots slowly on a loaded machine: its wait is bounded at 45 s, not :peer's 15.
-  @tag timeout: 90_000
+  @tag timeout: scaled(90_000)
   test "with a reaper, the VM's death ends the command's group, and not a held process" do
     dir = test_dir()
     paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
