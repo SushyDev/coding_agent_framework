@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.Tracker do
   its sources as `{module, opts}` (`CodingAgentFramework.Tracker.Source`), such as
   `{Tracker.TableSource, table: Registry.Table, db: path, host: "laptop", account: "work"}`.
   At start it reads every source in full, so a restarted `Tracker` comes back from the tables
-  alone.
+  alone. In full is what the views take: a table whose rows outgrow them answers those alone
+  (`Intake`'s, `Intake.Table.shown/3`, F-318), and its later rows come by id.
 
   A reader's cue (`cue/2`, which `Cues` hands it for every topic) names a topic and
   row ids; the `Tracker` re-reads those rows from the table by id. A cue is never the data, so

@@ -19,8 +19,9 @@ defmodule CodingAgentFramework.Intake.Table do
 
   Every read is by an index (F-314): by hold for `waiting/2`, `holds/2` and `start/3`; by
   session for `session/4` and `newest/4`; by event for `events/4` and `sweep_tool_rows/3`; by
-  `written_at` for `last_read/3`'s newest time; by key or id for the rest. A file made before
-  gains the indexes at its next open, since the schema makes them `IF NOT EXISTS`.
+  `written_at` for `last_read/3`'s newest time; by session and time for `shown/3`'s newest
+  rows (F-318); by key or id for the rest. A file made before gains the indexes at its next
+  open, since the schema makes them `IF NOT EXISTS`.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -43,6 +44,8 @@ defmodule CodingAgentFramework.Intake.Table do
     ON intake_events (host, account, session_id, id);
   CREATE INDEX IF NOT EXISTS intake_events_event ON intake_events (host, event, id);
   CREATE INDEX IF NOT EXISTS intake_events_written ON intake_events (host, account, written_at);
+  CREATE INDEX IF NOT EXISTS intake_events_newest
+    ON intake_events (host, account, session_id, written_at);
   CREATE TABLE IF NOT EXISTS intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS intake_stops (
     host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -63,7 +66,8 @@ defmodule CodingAgentFramework.Intake.Table do
   The table's metadata for `CodingAgentFramework.Reader`'s `Tracker` source (F-120's new-2): a
   writer's table, read per `{host, account}`, `:unread` until the host's `Intake` has started
   once (its `intake_starts` row) and read now after that, as every writer's table is; topic
-  `intake:<host>:<account>`, scope `{host, account}`, rows of kind `:events`.
+  `intake:<host>:<account>`, scope `{host, account}`, rows of kind `:events`. A read of every
+  row answers `shown/3`'s rows, not every row (F-318); a read by id answers those rows whole.
   """
   @spec meta() :: map
   def meta do
@@ -74,6 +78,7 @@ defmodule CodingAgentFramework.Intake.Table do
       reads: "intake_starts",
       read: [:started_at],
       load_read: &read_now/1,
+      all: &shown/2,
       columns: @columns,
       scope: [:host],
       filter: [:account],
@@ -88,6 +93,79 @@ defmodule CodingAgentFramework.Intake.Table do
     do: %{read_at: System.os_time(:millisecond)}
 
   defp read_now(_), do: %{read_at: nil}
+
+  defp shown(db, filter), do: shown(db, filter[:host], filter[:account])
+
+  @list Enum.map_join(@columns, ", ", &"s.#{&1}")
+
+  # A Stop input lists a shell task (`Tracker.Background`'s rule). The guards are `CASE`s, since
+  # SQLite does not promise to stop an `AND` early, and a JSON function raises on text that is
+  # not JSON.
+  @shell "CASE WHEN json_valid(s.data) AND json_type(s.data, '$.background_tasks') = 'array' " <>
+           "THEN EXISTS (SELECT 1 FROM json_each(s.data, '$.background_tasks') t " <>
+           "WHERE CASE WHEN t.type = 'object' THEN t.value ->> 'type' = 'shell' " <>
+           "AND json_type(t.value, '$.id') = 'text' ELSE 0 END) ELSE 0 END"
+
+  # A post-tool row that reports a call's own time (`Tracker.Tree`'s durations).
+  @duration "CASE WHEN json_valid(s.data) THEN json_type(s.data, '$.tool_use_id') = 'text' " <>
+              "AND json_type(s.data, '$.duration_ms') = 'integer' " <>
+              "AND s.data ->> 'duration_ms' >= 0 ELSE 0 END"
+
+  # A post-tool row's columns with its `data` cut to what the durations read.
+  @cut String.replace(
+         @list,
+         "s.data",
+         "json_object('tool_use_id', s.data ->> 'tool_use_id', " <>
+           "'duration_ms', s.data ->> 'duration_ms')"
+       )
+
+  # The `+` on `account` keeps the planner on the event index, where the rows of one event are,
+  # rather than the index by time, which holds every row of the account.
+  @shown [
+    newest:
+      "SELECT #{@list} FROM (SELECT session_id, max(written_at) AS at FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND session_id IS NOT NULL GROUP BY session_id) m " <>
+        "CROSS JOIN intake_events s ON s.host = ?1 AND s.account = ?2 " <>
+        "AND s.session_id = m.session_id AND s.written_at = m.at",
+    stops:
+      "SELECT #{@list} FROM (SELECT *, max(written_at) OVER (PARTITION BY session_id) AS at " <>
+        "FROM intake_events WHERE host = ?1 AND event = 'Stop' AND +account = ?2 " <>
+        "AND session_id IS NOT NULL) s WHERE s.written_at = s.at OR #{@shell}",
+    durations:
+      "SELECT #{@cut} FROM intake_events s WHERE s.host = ?1 " <>
+        "AND s.event IN ('PostToolUse', 'PostToolUseFailure') AND +s.account = ?2 " <>
+        "AND #{@duration}"
+  ]
+
+  @doc """
+  The rows of a host's account that the `Tracker`'s views take (F-318), oldest first: what its
+  source reads in place of every row. `Tracker.Tree` reads, of these rows, each session's
+  newest time (`last_event_at`), its `Stop` rows (`background`: the newest, and each that lists
+  a shell task, since the oldest of those that lists one the newest lists is `since`), and each
+  call's own time from its post-tool row (`tool_calls`' `duration_ms`). So the answer is each
+  session's newest row, those `Stop` rows, and the post-tool rows that report a time, with
+  their `data` cut to `tool_use_id` and `duration_ms`; a row in two of these is read whole.
+  Nothing a view shows counts every row. Each statement reads by an index.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "shown.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.shown(db, "laptop", "work")
+      []
+  """
+  @spec shown(db, String.t(), String.t()) :: [map]
+  def shown(db, host, account) do
+    @shown
+    |> Enum.flat_map(fn {_, sql} ->
+      for row <- Store.query(db, sql, [host, account]),
+          do: Map.new(Enum.zip(@columns, row))
+    end)
+    |> Enum.uniq_by(& &1.id)
+    |> Enum.sort_by(& &1.id)
+  end
+
+  @doc "The statements `shown/3` runs, by name: what a test reads the plans of."
+  @spec shown_statements() :: keyword(String.t())
+  def shown_statements, do: @shown
 
   @doc "Opens (and creates) the file at `path`, with the tables. A reader opens its own."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
