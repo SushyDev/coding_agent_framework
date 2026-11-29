@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, ClaudeCLI, Cues, HeadlessStandIn, Jobs, Mailbox, MCP}
-  alias CodingAgentFramework.{Mains, Services, Shell}
+  alias CodingAgentFramework.{Mains, Services, ScreenStandIn, Shell}
   alias CodingAgentFramework.{Delegates, Operator, Scheduler, Tmux, Tracker}
   alias CodingAgentFramework.Acts
   alias CodingAgentFramework.Config
@@ -1316,6 +1316,74 @@ defmodule CodingAgentFramework.SurfaceTest do
     # The operator's answer of a dialog the agent never showed: the inbox has none.
     assert {:refused, :settled} =
              CodingAgentFramework.Operator.answer_startup(parts.mcp, name, "trust", "Yes")
+  end
+
+  # F-310: a main whose delegate waits on a startup dialog sees it, to tell the person what to
+  # answer: `agents` gives the inbox's prompt for it, and `look` answers the dialog while there
+  # is no session. Who answers is unchanged: an agent's answer of it is refused, and the
+  # operator's, by the id the main read, settles it. The trust dialog before it is the
+  # operator's rule's, in the delegate's worktree (F-286).
+  test "a main sees the startup dialog its delegate waits on; only the operator answers it",
+       ctx do
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), dialogs: [:trust, :imports])
+
+    {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude, claude))
+    parts = start(config)
+    start = Map.put(args("unit/one"), "interactive", true)
+    assert {:unknown, _} = MCP.call(parts.mcp, "app-main", "start_delegate", start)
+
+    {:ok, [p]} =
+      await(
+        fn ->
+          case CodingAgentFramework.prompts(ctx.i, kind: "dialog") do
+            {:ok, [_] = ps} -> {:ok, ps}
+            _ -> nil
+          end
+        end,
+        20_000
+      )
+
+    name = p.agent
+    assert String.starts_with?(p.id, "dialog:#{name}:")
+    assert String.ends_with?(p.id, ":imports")
+
+    {:ok, tree} = MCP.call(parts.mcp, "app-main", "agents", %{})
+    assert %{state: "dialog", dialog: dialog} = Enum.find(tree.agents, &(&1.name == name))
+
+    assert dialog == %{
+             id: p.id,
+             kind: "imports",
+             status: "open",
+             text: p.text,
+             options: p.options
+           }
+
+    assert [_, _ | _] = dialog.options
+    refute Map.has_key?(Enum.find(tree.agents, &(&1.name == "app-main")), :dialog)
+
+    assert {:ok, %{state: "dialog", requests: _, dialog: ^dialog} = looked} =
+             MCP.call(parts.mcp, "app-main", "look", %{"agent" => name})
+
+    refute Map.has_key?(looked, :events)
+
+    # An agent's answer of it is refused as before: the `answer` tool holds no dialog, and
+    # `answer_startup` is the operator's.
+    allow = Enum.find(dialog.options, &(&1 =~ ~r/\AYes/))
+    answer = %{"agent" => name, "dialog" => dialog.id, "label" => "allow"}
+    id = dialog.id
+    assert {:refused, {:not_held, ^id}} = MCP.call(parts.mcp, "app-main", "answer", answer)
+    startup = %{"agent" => name, "kind" => "imports", "label" => allow}
+
+    assert {:refused, :operator_only} =
+             MCP.call(parts.mcp, "app-main", "answer_startup", startup)
+
+    assert {:ok, _} = CodingAgentFramework.answer(ctx.i, dialog.id, allow, config.operator)
+
+    {:ok, _} =
+      await(fn -> with {:ok, "yes"} = ok <- File.read(Path.join(ctx.dir, "imports")), do: ok end)
+
+    assert {:refused, :settled} = CodingAgentFramework.answer(ctx.i, dialog.id, allow, "sam")
   end
 
   # The Watch on the whole tree (F-182): a symptom the healer asks about is cued on `watch`,

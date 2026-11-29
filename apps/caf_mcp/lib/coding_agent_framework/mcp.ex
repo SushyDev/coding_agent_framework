@@ -351,13 +351,16 @@ defmodule CodingAgentFramework.MCP do
       name: "agents",
       description:
         "The tree: each agent's name, kind, project, parent, account, state, waits, " <>
-          "transcript path (nil before it has one) and subagents (each with its agent_id). A delegate that ended shows only with all: true.",
+          "transcript path (nil before it has one) and subagents (each with its agent_id). A delegate that ended shows only with all: true. " <>
+          "An agent in state dialog waits on a startup dialog, and its dialog is that dialog's prompt in the inbox " <>
+          "(id, kind, status, text, options). A person answers it, not an agent: tell the person its id and options.",
       inputSchema: %{type: "object", properties: %{all: %{type: "boolean"}}}
     },
     %{
       name: "look",
       description:
-        "An agent's last event-log lines, its open requests and its last transcript lines.",
+        "An agent's last event-log lines, its open requests and its last transcript lines. " <>
+          "For a delegate on a startup dialog before it has a session: its state, its requests and its dialog, as agents gives it.",
       inputSchema: %{type: "object", properties: %{agent: %{type: "string"}}, required: ["agent"]}
     },
     %{
@@ -515,7 +518,8 @@ defmodule CodingAgentFramework.MCP do
   is `{CodingAgentFramework.Mover, pid}`, which the `move` tool calls; without it `move` is
   refused `:no_mover`. `:prompts` (optional) is `{CodingAgentFramework.Prompts, pid}`, the
   inbox `answer_startup` and `withdraw` answer through (F-179); without it those tools are
-  refused `:no_prompts`. `:mains` (optional) is
+  refused `:no_prompts`, and an agent on a startup dialog has `dialog: {:refused, :no_prompts}`
+  in `agents` and `look` (F-310). `:mains` (optional) is
   `{CodingAgentFramework.Mains, pid}`, which `start_main` calls; without it that tool is refused
   `:no_mains`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
@@ -903,27 +907,23 @@ defmodule CodingAgentFramework.MCP do
 
     with :ok <- Grants.may_use?(ctx.grants, caller),
          {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: all),
-         do: {:ok, %{tree | agents: Enum.map(tree.agents, &Map.drop(&1, [:session_id, :host]))}}
+         do: {:ok, %{tree | agents: with_dialogs(ctx, tree.agents)}}
   end
 
+  # F-310: a delegate on a startup dialog has no session yet, so the dialog is all there is to
+  # read of it, and its parent reads it here to tell the person what to answer. It is the
+  # inbox's prompt as it is now: nothing new is read from the pane.
   defp act(ctx, caller, _id, "look", %{"agent" => agent}) when is_binary(agent) do
-    {mod, server} = ctx.stream
+    case close(ctx, caller, agent, :no_screen, true) do
+      {:dialog, a} ->
+        [d] = with_dialogs(ctx, [a])
+        {:ok, %{state: d.state, requests: d.waits_on, dialog: d.dialog}}
 
-    with {:ok, a} <- close(ctx, caller, agent, :no_screen),
-         {:ok, {tmod, t}} <- transcripts(ctx, a) do
-      events = mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step)
+      {:ok, a} ->
+        look(ctx, a)
 
-      transcript =
-        tmod.text(t, a.account, a.session_id, {:last, @window}, timeout: ctx.step, max: @read_max)
-
-      [events, transcript] =
-        Enum.map([events, transcript], &with({:ok, l} <- lines(&1, true), do: l.text))
-
-      # Stream follows a headless session only: an interactive one has no event log (F-240).
-      events =
-        if events == {:refused, :not_followed}, do: "not followed (interactive)", else: events
-
-      {:ok, %{state: a.state, requests: a.waits_on, events: events, transcript: transcript}}
+      other ->
+        other
     end
   end
 
@@ -998,6 +998,26 @@ defmodule CodingAgentFramework.MCP do
     if Enum.any?(@tools, &(&1.name == tool)),
       do: {:refused, {:bad, :args}},
       else: {:refused, {:unknown_tool, tool}}
+  end
+
+  defp look(ctx, a) do
+    {mod, server} = ctx.stream
+
+    with {:ok, {tmod, t}} <- transcripts(ctx, a) do
+      events = mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step)
+
+      transcript =
+        tmod.text(t, a.account, a.session_id, {:last, @window}, timeout: ctx.step, max: @read_max)
+
+      [events, transcript] =
+        Enum.map([events, transcript], &with({:ok, l} <- lines(&1, true), do: l.text))
+
+      # Stream follows a headless session only: an interactive one has no event log (F-240).
+      events =
+        if events == {:refused, :not_followed}, do: "not followed (interactive)", else: events
+
+      {:ok, %{state: a.state, requests: a.waits_on, events: events, transcript: transcript}}
+    end
   end
 
   # The claim holds the state its fix was decided on, so a read with no answer claims nothing
@@ -1109,7 +1129,9 @@ defmodule CodingAgentFramework.MCP do
 
   # A close read: `Grants` first, then the agent as the `Tracker`'s tree has it. A main session
   # has no screen and no known session until `Screen` and `Mains` exist (`main`, the refusal).
-  defp close(ctx, caller, agent, main) do
+  # `look` takes a delegate on a startup dialog with no session as `{:dialog, entry}` (F-310):
+  # the dialog is all there is to read of it.
+  defp close(ctx, caller, agent, main, dialog? \\ false) do
     {mod, server} = ctx.tracker
 
     with :ok <- Grants.may_read?(ctx.grants, caller, agent),
@@ -1117,11 +1139,51 @@ defmodule CodingAgentFramework.MCP do
       case Enum.find(tree.agents, &(&1.name == agent)) do
         nil -> {:unknown, {:not_in_tree, agent}}
         %{kind: "main"} -> {:refused, main}
+        %{session_id: nil, state: "dialog"} = a when dialog? -> {:dialog, a}
         %{session_id: nil, state: state} -> {:refused, {:no_session, state}}
         a -> {:ok, a}
       end
     end
   end
+
+  # The tree as a caller sees it: no session id or host, and each agent on a startup dialog with
+  # that dialog's prompt as the inbox holds it (F-310), read once for the whole tree and only
+  # when some agent waits on one. A startup dialog's prompt is known by its id's last part, never
+  # a running screen's `menu`; the newest of an agent's is the one shown. With no inbox, or one
+  # that did not answer, the field is that refusal or unknown, never left out.
+  defp with_dialogs(ctx, agents) do
+    agents = Enum.map(agents, &Map.drop(&1, [:session_id, :host]))
+
+    if Enum.any?(agents, &(&1.state == "dialog")) do
+      prompts = dialog_prompts(ctx)
+
+      Enum.map(agents, fn
+        %{state: "dialog", name: name} = a -> Map.put(a, :dialog, dialog_for(prompts, name))
+        a -> a
+      end)
+    else
+      agents
+    end
+  end
+
+  defp dialog_prompts(%{prompts: nil}), do: {:refused, :no_prompts}
+
+  defp dialog_prompts(ctx) do
+    {mod, server} = ctx.prompts
+    mod.read(server, [kind: "dialog"], timeout: ctx.step)
+  end
+
+  defp dialog_for({:ok, prompts}, name) do
+    shown =
+      for %{agent: ^name, id: id} = p <- prompts,
+          kind = id |> String.split(":") |> List.last(),
+          kind != "menu",
+          do: %{id: id, kind: kind, status: p.status, text: p.text, options: p.options}
+
+    List.last(shown)
+  end
+
+  defp dialog_for(other, _name), do: other
 
   defp transcripts(ctx, %{account: account}) do
     case ctx.transcripts do
