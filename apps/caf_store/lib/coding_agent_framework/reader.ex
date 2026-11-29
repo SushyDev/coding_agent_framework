@@ -29,8 +29,9 @@ defmodule CodingAgentFramework.Reader do
       `:order` (the rows' order, `"id"` by default, for a table keyed by several columns),
       `:load` (a row map as stored to the row as read), `:load_read` (the same for a reads
       row), `:dump` (a column and a value to what is stored), `:view` (rows and a source's
-      options to the rows it answers) and `:failed` (the word of a read whose reads row has a
-      newer `failed_at`).
+      options to the rows it answers), `:failed` (the word of a read whose reads row has a
+      newer `failed_at`) and `:all` (a function of the db and the filter that answers a
+      source's read of `:all` in place of every row: the rows its views take, F-318).
     * a writer's table (F-120's new-2) gives `reads: nil`, `columns:` (its own, in order) and
       `scope: []`: it has no reads table, so its source reads it now, and `read_at` is the
       time of that read.
@@ -253,8 +254,9 @@ defmodule CodingAgentFramework.Reader do
   end
 
   @doc """
-  A `Tracker` source's read: the rows with these ids, or every row with `:all`, within the
-  source's scope, and when its reader last read; `:unread` before that. A reads row with a
+  A `Tracker` source's read: the rows with these ids, or every row with `:all` (the rows
+  `meta.all` answers, when the table gives it: F-318), within the source's scope, and when its
+  reader last read; `:unread` before that. A reads row with a
   `failed_at` answers `{:unknown, {failed, at, problem}}`, so the fold keeps the last good rows.
   An id is global to the table, so a row of another scope is absent from the answer.
   """
@@ -262,7 +264,7 @@ defmodule CodingAgentFramework.Reader do
           :unread | {:ok, map} | {:unknown, term}
   def source_read(%{reads: nil} = meta, db, opts, ids) do
     filter = for k <- Map.get(meta, :filter, []), do: {k, Keyword.fetch!(opts, k)}
-    rows = if ids == :all, do: select(meta, db, filter), else: rows_by_id(meta, db, ids, filter)
+    rows = if ids == :all, do: all(meta, db, filter), else: rows_by_id(meta, db, ids, filter)
     view = Map.get(meta, :view, fn rows, _ -> rows end)
     {:ok, %{read_at: System.os_time(:millisecond), rows: view.(rows, opts)}}
   end
@@ -277,7 +279,7 @@ defmodule CodingAgentFramework.Reader do
 
       %{read_at: at} when is_integer(at) ->
         rows =
-          if ids == :all, do: select(meta, db, filter), else: rows_by_id(meta, db, ids, filter)
+          if ids == :all, do: all(meta, db, filter), else: rows_by_id(meta, db, ids, filter)
 
         {:ok, %{read_at: at, rows: Map.get(meta, :view, fn rows, _ -> rows end).(rows, opts)}}
 
@@ -285,4 +287,8 @@ defmodule CodingAgentFramework.Reader do
         :unread
     end
   end
+
+  # A table whose rows outgrow what its views show reads only those whole (F-318).
+  defp all(%{all: all} = meta, db, filter), do: Enum.map(all.(db, filter), &load(meta, &1))
+  defp all(meta, db, filter), do: select(meta, db, filter)
 end

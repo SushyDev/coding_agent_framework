@@ -59,7 +59,8 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
   CREATE TABLE intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   """
 
-  @indexes ~w(intake_events_event intake_events_hold intake_events_session intake_events_written)
+  @indexes ~w(intake_events_event intake_events_hold intake_events_newest intake_events_session
+               intake_events_written)
 
   test "each statement on intake_events searches by an index, and none scans it" do
     {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plan.db"))
@@ -76,6 +77,27 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
       for step <- on_table do
         refute step =~ ~r/^SCAN( TABLE)? intake_events/, "#{name} scans: #{inspect(plan)}"
         assert step =~ "USING", "#{name}: #{inspect(plan)}"
+      end
+    end
+  end
+
+  # The `Tracker`'s read of every row reads `shown/3`'s statements (F-318). Each searches an
+  # index of `intake_events`, and no step scans the table: a step that scans `s` scans a
+  # subquery's rows (`CO-ROUTINE s`), already narrowed by an index.
+  test "each statement of the narrow read searches by an index, and none scans the table" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "shown_plan.db"))
+
+    for {name, sql} <- Table.shown_statements() do
+      plan = Enum.map(Store.query(db, "EXPLAIN QUERY PLAN " <> sql, [1, 1]), &List.last/1)
+
+      assert Enum.any?(plan, &(&1 =~ ~r/USING (COVERING )?INDEX intake_events_/)),
+             "#{name}: #{inspect(plan)}"
+
+      for step <- plan do
+        refute step =~ ~r/^SCAN( TABLE)? intake_events/, "#{name} scans: #{inspect(plan)}"
+
+        if step =~ ~r/^SCAN s$/,
+          do: assert("CO-ROUTINE s" in plan, "#{name} scans: #{inspect(plan)}")
       end
     end
   end
@@ -117,6 +139,7 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
     assert Table.newest(db, "h", "work", "s1") == {:ok, 11}
     assert Enum.map(Table.events(db, "h", "UserPromptSubmit", 0), & &1.id) == [2]
     assert Table.last_read(db, "h", "work") == {:ok, %{read_at: 12}}
+    assert Enum.map(Table.shown(db, "h", "work"), & &1.id) == [2, 3]
   end
 
   defp old_columns,
