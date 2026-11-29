@@ -27,7 +27,9 @@ defmodule CodingAgentFramework.Intake do
     response is an empty body and the row `expired` or `passed`. Exactly one response goes out,
     and a decision after it is dropped. A request that closes first settles its row: `held`
     becomes `lost` and `deciding` becomes `unknown`, since its decision may have gone out; when
-    this process starts, it settles the rows the last one left the same way. The kinds differ
+    this process starts, it settles the rows the last one left the same way. A stop drains
+    first (`drain/2`, `CodingAgentFramework.Intake.Drain`): each held request gets a pass and
+    its row says `passed`, so none is left `held` for the next start. The kinds differ
     only in their decider, deadline and response:
   - `PermissionRequest`: decided by `answer/4`, which names the row; deadline `deadline:`, 570 s
     by default, before the hook's 600 s timeout. The dialog stays on the screen for a person.
@@ -138,6 +140,8 @@ defmodule CodingAgentFramework.Intake do
   # A secret goes into a curl config file between double quotes, so it keeps to these.
   @secret_chars ~r/\A[A-Za-z0-9._~+\/=-]{1,256}\z/
   @timeout 5_000
+  # How long a drain waits for the plug's writes of its passes: each is one local write.
+  @drain_timeout 2_000
   @tools %{pre_tool_use: "PreToolUse", post_tool_use: "PostToolUse", stop: "PostToolUse"}
   # Claude Code 2.1.322 reads a hook's `additionalContext` up to this many characters.
   @context_max 10_000
@@ -571,6 +575,47 @@ defmodule CodingAgentFramework.Intake do
   def waiter?(intake, account, session_id, opts \\ []),
     do: call(intake, {:waiter?, account, session_id}, opts)
 
+  @doc """
+  Drains the holds before a stop (F-335, `Hold.tla`'s `Drains`): each held request is answered
+  with a pass, the empty body a deadline gives, and its row says `passed` once the plug has
+  written it (`drained/3`). A row whose request is already gone, or goes before its pass is
+  written, settles `lost` at once, not at the next start. A waiter is passed as `pass_waiter/4`
+  passes it. A hold whose decision is in flight is left to its own end. From then on, until
+  `reopen/1`, every new hold is drained as it comes. It waits at most `timeout:` ms (2,000 by
+  default) for the plug's writes: a row not written by then settles `lost`, though its pass
+  may still go out. Returns `{:ok, %{passed: n, lost: n}}`, the rows it settled.
+
+  The tree calls it from `CodingAgentFramework.Intake.Drain`, which stops before the hooks'
+  listener, so the listener has no open request left when it stops.
+  """
+  @spec drain(GenServer.server(), keyword) ::
+          {:ok, %{passed: non_neg_integer, lost: non_neg_integer}}
+          | {:refused, term}
+          | {:unknown, term}
+  def drain(intake, opts \\ []) do
+    bound = Keyword.get(opts, :timeout, @drain_timeout)
+    call(intake, {:drain, bound}, timeout: bound + @timeout)
+  end
+
+  @doc """
+  Ends a drain: holds are kept again. `CodingAgentFramework.Intake.Drain` calls it when it
+  starts, so a drain that ran because the listener restarted, not because the tree stopped,
+  does not outlive that restart. Returns `{:ok, :open}`.
+  """
+  @spec reopen(GenServer.server(), keyword) :: {:ok, :open} | {:refused, term} | {:unknown, term}
+  def reopen(intake, opts \\ []), do: call(intake, :reopen, opts)
+
+  @doc "Tells the `Intake` that the drain's pass for hold `id` went out as the response."
+  @spec drained(GenServer.server(), term, reference) :: :ok
+  def drained(intake, id, ref) do
+    case GenServer.whereis(intake) do
+      pid when is_pid(pid) -> send(pid, {:drained, id, ref})
+      _ -> :ok
+    end
+
+    :ok
+  end
+
   @doc "Tells the `Intake` that the decision for hold `id` went out as the response."
   @spec written(GenServer.server(), term, reference) :: :ok
   def written(intake, id, ref), do: GenServer.cast(intake, {:written, id, ref})
@@ -623,7 +668,13 @@ defmodule CodingAgentFramework.Intake do
           project: Keyword.get(opts, :project, fn _ -> nil end),
           # {:agent | :project, name} -> :hold | :pass | {:block, reason}, as the table keeps them
           pauses: Map.new(Table.pauses(db, host), &{{&1.scope, &1.name}, pause_how(&1)}),
-          holds: %{}
+          holds: %{},
+          # F-335: a stop's drain has begun; each new hold is drained as it comes.
+          draining: false,
+          # id -> a hold whose pass the plug has been told to write, its row still held
+          drains: %{},
+          # the drain call waiting on `drains`: %{from, timer, passed, lost}, or nil
+          drain: nil
         }
 
         settled = Table.start(db, host, now())
@@ -752,6 +803,11 @@ defmodule CodingAgentFramework.Intake do
 
         state = Enum.reduce(older, state, fn {k, h}, state -> release(state, k, h, "passed") end)
 
+        # F-335: during a stop's drain a new waiter is passed at once, as the drain passed the
+        # others; its program exits 0 and wakes nothing.
+        state =
+          if state.draining, do: release(state, key, state.holds[key], "passed"), else: state
+
         wait = state.deadlines.waiter + @margins.waiter
         {:reply, {:ok, {:waiting, key, hold.ref, wait, state.beat}}, state}
 
@@ -790,6 +846,25 @@ defmodule CodingAgentFramework.Intake do
   def handle_call({:waiter?, account, session}, _from, state) do
     {:reply, {:ok, Map.has_key?(state.waiters, {account, session})}, state}
   end
+
+  def handle_call({:drain, _bound}, _from, %{drain: %{}} = state),
+    do: {:reply, {:refused, :draining}, state}
+
+  # Spec actions DrainStarts and Drains (F-335): each held request gets a pass; one whose
+  # decision is in flight is left to its own end. The reply waits on the plug's writes.
+  def handle_call({:drain, bound}, from, state) do
+    state = %{state | draining: true, drain: %{from: from, timer: nil, passed: 0, lost: 0}}
+
+    state =
+      for {id, hold} <- state.holds, not Map.has_key?(hold, :deciding), reduce: state do
+        state -> drain_hold(state, id, hold)
+      end
+
+    state = put_in(state.drain.timer, Process.send_after(self(), {:drain_bound, from}, bound))
+    {:noreply, drain_done(state)}
+  end
+
+  def handle_call(:reopen, _from, state), do: {:reply, {:ok, :open}, %{state | draining: false}}
 
   # Built in the callback's own process, unlinked, so neither a slow `agent` lookup nor a crash
   # reaches this process. The answer comes back as a message, and a crash or exit as `:DOWN`.
@@ -873,6 +948,8 @@ defmodule CodingAgentFramework.Intake do
 
         hold =
           case kind do
+            # F-335: during a stop's drain no decider is asked; the hold is passed below.
+            _ when state.draining -> hold
             :tool -> ask(state, id, hold, state.pre_tool_use, &tool_event(row, &1, &2))
             :post_tool -> ask(state, id, hold, state.post_tool_use, &tool_event(row, &1, &2))
             :start -> ask(state, id, hold, state.session_start, &start_event(row, &1, &2))
@@ -882,7 +959,10 @@ defmodule CodingAgentFramework.Intake do
 
         cue(state, account, [id])
         wait = state.deadlines[kind] + @margins[kind]
-        {:reply, {:ok, {:held, id, hold.ref, wait}}, put_in(state.holds[id], hold)}
+        state = put_in(state.holds[id], hold)
+        # The pass goes to the plug before this reply, so it is the first message it reads.
+        state = if state.draining, do: drain_hold(state, id, hold), else: state
+        {:reply, {:ok, {:held, id, hold.ref, wait}}, state}
 
       {:new, id} ->
         # Spec action Stored: the row is written before the plug's 200 (Acked).
@@ -1152,6 +1232,24 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  # F-335: the plug wrote a drained hold's pass.
+  def handle_info({:drained, id, ref}, state) do
+    case state.drains[id] do
+      %{ref: ^ref} -> {:noreply, state |> drain_end(id, "passed") |> drain_done()}
+      _ -> {:noreply, state}
+    end
+  end
+
+  # F-335: the drain's bound came with passes not yet written: their rows settle lost, though a
+  # pass may still go out.
+  def handle_info({:drain_bound, from}, %{drain: %{from: from}} = state) do
+    state = %{state | drain: %{state.drain | timer: nil}}
+    state = Enum.reduce(Map.keys(state.drains), state, &drain_end(&2, &1, "lost"))
+    {:noreply, drain_done(state)}
+  end
+
+  def handle_info({:drain_bound, _from}, state), do: {:noreply, state}
+
   def handle_info({:DOWN, mon, :process, _, reason}, state) do
     case Enum.find(state.holds, fn {_, h} -> mon in [h.mon, h[:wmon]] end) do
       # The callback crashed or exited before it answered: no decision.
@@ -1159,7 +1257,7 @@ defmodule CodingAgentFramework.Intake do
       # Spec actions HoldSettled and ToolSettled (Hold's Cut, then Settles): the request
       # closed before its response was written.
       {id, hold} -> {:noreply, settle(state, id, hold, reason)}
-      nil -> {:noreply, state}
+      nil -> {:noreply, drain_down(state, mon)}
     end
   end
 
@@ -1172,6 +1270,62 @@ defmodule CodingAgentFramework.Intake do
   defp settle(state, id, hold, _reason) do
     move(state, id, hold, "held", "lost", nil)
     drop(state, id, hold)
+  end
+
+  # F-335, Hold's Drains: a waiter has no row, and is passed as `pass_waiter/4` passes it. A
+  # held request whose plug is alive is told to write its pass, and leaves the holds, so no
+  # deadline, decider or answer reaches it after; its row stays held until the plug says the
+  # pass is written. One whose plug is gone settles lost at once (Hold's Settles).
+  defp drain_hold(state, key, %{kind: :waiter} = hold), do: release(state, key, hold, "passed")
+
+  defp drain_hold(state, id, hold) do
+    if Process.alive?(hold.pid) do
+      hold = unwatch(hold)
+      Process.cancel_timer(hold.timer)
+      send(hold.pid, {hold.ref, :drain})
+      %{state | holds: Map.delete(state.holds, id), drains: Map.put(state.drains, id, hold)}
+    else
+      count(settle(state, id, hold, :gone), "lost")
+    end
+  end
+
+  # A drained hold's end: `passed` once its pass is written, `lost` when its plug went first or
+  # the drain's bound came. A Stop passed ends the turn, as `release/5`'s does.
+  defp drain_end(state, id, row_end) do
+    {hold, drains} = Map.pop(state.drains, id)
+    Process.demonitor(hold.mon, [:flush])
+    move(state, id, hold, "held", row_end, nil)
+
+    if hold.kind == :stop and row_end == "passed",
+      do: Table.reset_blocks(state.db, state.host, hold.account, hold.session, now())
+
+    cue(state, hold, [id])
+    count(%{state | drains: drains}, row_end)
+  end
+
+  defp count(%{drain: %{} = drain} = state, "passed"),
+    do: %{state | drain: %{drain | passed: drain.passed + 1}}
+
+  defp count(%{drain: %{} = drain} = state, "lost"),
+    do: %{state | drain: %{drain | lost: drain.lost + 1}}
+
+  defp count(state, _row_end), do: state
+
+  # The drain call is answered once no drained hold waits on its plug.
+  defp drain_done(%{drain: %{} = drain, drains: drains} = state) when map_size(drains) == 0 do
+    if drain.timer, do: Process.cancel_timer(drain.timer)
+    GenServer.reply(drain.from, {:ok, Map.take(drain, [:passed, :lost])})
+    %{state | drain: nil}
+  end
+
+  defp drain_done(state), do: state
+
+  # F-335, Hold's Settles during the drain: a drained hold's plug ended before it wrote the pass.
+  defp drain_down(state, mon) do
+    case Enum.find(state.drains, fn {_, h} -> h.mon == mon end) do
+      {id, _} -> state |> drain_end(id, "lost") |> drain_done()
+      nil -> state
+    end
   end
 
   defp decided(_state, {:ok, state}), do: state

@@ -238,26 +238,27 @@ stopVars == <<turn, stp, scb, capq, sconn, srow, smarking, sout, swrong, ccBlock
               toolsRun, paused, pauses, faults>>
 vars == <<up, restarts, eventVars, dialogVars, toolVars, waiterVars, stopVars>>
 
-\* PermissionRequest's holds, and PreToolUse's.
+\* PermissionRequest's holds, and PreToolUse's. Hold's drain at a stop (F-335) is checked in
+\* Hold.tla alone; here a restart is any restart, a crash's too, so it has no drain.
 HP == INSTANCE Hold WITH
         Reqs <- Dialogs, conn <- conn, row <- hold, marking <- written, out <- sent,
-        wrong <- wrong,
+        wrong <- wrong, draining <- FALSE,
         Break <- CASE Break = "ByAgent" -> "NotNamed"
                    [] Break = "NoExpiry" -> "NoDeadline"
                    [] Break = "TrustAnswering" -> "TrustDeciding"
                    [] OTHER -> "none"
 HT == INSTANCE Hold WITH
         Reqs <- Calls, conn <- tconn, row <- trow, marking <- tmarking, out <- handed,
-        wrong <- twrong,
+        wrong <- twrong, draining <- FALSE,
         Break <- CASE Break = "TwoResponses" -> "TwoResponses"
                    [] Break = "LateSent" -> "LateSent"
                    [] OTHER -> "none"
 HW == INSTANCE Hold WITH
         Reqs <- Waiters, conn <- wconn, row <- wrow, marking <- wmarking, out <- wout,
-        wrong <- wwrong, Break <- "none"
+        wrong <- wwrong, draining <- FALSE, Break <- "none"
 HS == INSTANCE Hold WITH
         Reqs <- Stops, conn <- sconn, row <- srow, marking <- smarking, out <- sout,
-        wrong <- swrong, Break <- "none"
+        wrong <- swrong, draining <- FALSE, Break <- "none"
 
 -----------------------------------------------------------------------------
 Init ==

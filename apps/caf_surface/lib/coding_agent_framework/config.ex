@@ -253,7 +253,8 @@ defmodule CodingAgentFramework.Config do
     `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `intake_http` and `mcp_http`
     `shutdown_timeout`, how long a listener waits on its open connections at a stop before it
     ends them (5 s by default; about 500 ms is enough, since a stop ends a held hook either
-    way, F-314). Each is ms but for a count and a name. An option not named is the part's own
+    way, F-314); `intake_drain` `timeout`, how long a stop's drain waits for each held hook's
+    pass to be written before the listener goes (2 s by default, F-335). Each is ms but for a count and a name. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
 
@@ -744,6 +745,7 @@ defmodule CodingAgentFramework.Config do
     stream: [timeout: :ms, wake: :ms],
     mcp: [cap: :ms],
     intake_http: [shutdown_timeout: :ms],
+    intake_drain: [timeout: :ms],
     mcp_http: [shutdown_timeout: :ms]
   }
 

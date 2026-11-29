@@ -192,7 +192,7 @@ C == INSTANCE Claim WITH
 
 H == INSTANCE Hold WITH
        Reqs <- HeldPs, conn <- hconn, row <- hrow, marking <- hmarking, out <- hout,
-       wrong <- hwrong, Break <- "none"
+       wrong <- hwrong, draining <- FALSE, Break <- "none"
 
 -----------------------------------------------------------------------------
 (* The row: the steps an instancing spec takes, each with its own guards   *)
