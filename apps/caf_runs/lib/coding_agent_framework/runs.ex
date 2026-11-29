@@ -8,9 +8,10 @@ defmodule CodingAgentFramework.Runs do
   **The rewrite.** The app's list of heavy commands is data: each a pattern (a `Regex`, or a
   string compiled as one) anchored at the command's start, and the class its lease takes
   (`:heavy`, `:builder` or `:landing`); the first that matches decides. A pattern begins with
-  `^` or `\\A` and is not multiline, so a heredoc's body or a `grep`'s argument that holds the
-  same words never matches (F-348): `^(cd \\S+ && )?mix test` also takes a command run from
-  another directory. `pre_tool_use/2` is the
+  `^` or `\\A`, and it is compiled anchored, so every branch matches only at the command's
+  start and a heredoc's body or a `grep`'s argument that holds the same words never matches
+  (F-348, F-349): `^(cd \\S+ && )?mix test` also takes a command run from another directory.
+  `pre_tool_use/2` is the
   `PreToolUse` policy: the app's own callback answers first, and when it lets a `Bash` call run
   as it is (`:pass` or `:allow`, or a correction of its input) and the command matches, the
   call is corrected with `updatedInput` into
@@ -127,12 +128,12 @@ defmodule CodingAgentFramework.Runs do
 
   @type t :: %__MODULE__{}
   @type class :: :heavy | :builder | :landing
+  @typedoc "Why `heavy/1` refuses an entry (F-349)."
+  @type refusal :: :entry | :regex | :unanchored | :host | :forwards
 
   @classes [:heavy, :builder, :landing]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
-  # An inline option group that sets `m`, as `(?m)` or `(?im:`; `(?-m)` unsets it.
-  @inline_multiline ~r/\(\?[a-zA-Z]*m[a-zA-Z]*[):-]/
   # How long the owner's `ps` may take.
   @ps_timeout 5_000
   # The plug's `:wait` by default, and how long past it one ask may run (F-218): the slack is for
@@ -286,15 +287,14 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   The policy's data: the home (where `prepare/5` writes the wrapper), the app's heavy
   commands, and the workstation's `ps` and `env` (`programs`) for `state/2`. Answers
-  `{:ok, runs}`, or `{:refused, {:bad, :heavy}}` for a list out of shape, `{:refused, {:bad,
-  :heavy, {:unanchored, i}}}` for the entry at index `i` (from 0) whose pattern is not anchored
-  at the command's start, or `{:refused, {:bad, :forwards}}` for an entry whose `forwards:`
-  `Jobs.run/6` could not read (`heavy/1`).
+  `{:ok, runs}`, or `{:refused, {:bad, :heavy}}` for a list that is not a list, or `{:refused,
+  {:bad, :heavy, {reason, i}}}` for the entry at index `i` (from 0) that `heavy/1` refuses.
 
-  A pattern is anchored (F-348): it begins with `^` or `\\A` and is not multiline, by the `m`
-  flag or inline as `(?m)`. It is matched on the whole command, so a command that changes
-  directory first is taken only when the pattern says so, as `^(cd \\S+ && )?mix test` does,
-  and a heredoc or a `grep` whose text holds `mix test` is not.
+  A pattern is anchored (F-348, F-349): it begins with `^` or `\\A`, so a reader sees the
+  anchor, and it is compiled with PCRE's `anchored` option, so every branch of an alternation
+  matches only at the command's start, `m` or not. It is matched on the whole command, so a
+  command that changes directory first is taken only when the pattern says so, as `^(cd \\S+
+  && )?mix test` does, and a heredoc or a `grep` whose text holds `mix test` is not.
 
   An entry placed on a host may name its job's forwards (F-334): here the suite on `mac`
   reaches the workstation's database, which listens only on a Unix socket, through `PGHOST`
@@ -312,14 +312,14 @@ defmodule CodingAgentFramework.Runs do
       iex> [%{unix: "/run/user/1000/db/.s.PGSQL.5432"}] =
       ...>   CodingAgentFramework.Runs.forwards(runs, "mix test")
       iex> CodingAgentFramework.Runs.new("/srv/caf", programs, [%{match: "(", class: :heavy}])
-      {:refused, {:bad, :heavy}}
+      {:refused, {:bad, :heavy, {:regex, 0}}}
       iex> CodingAgentFramework.Runs.new("/srv/caf", programs,
       ...>   [%{match: "^make", class: :heavy}, %{match: "mix test", class: :heavy}])
       {:refused, {:bad, :heavy, {:unanchored, 1}}}
       iex> CodingAgentFramework.Runs.new("/srv/caf", programs,
       ...>   [%{match: "^mix test", class: :heavy, host: "mac",
       ...>      forwards: [%{unix: "relative.sock", env: []}]}])
-      {:refused, {:bad, :forwards}}
+      {:refused, {:bad, :heavy, {:forwards, 0}}}
   """
   @spec new(String.t(), Programs.t(), [%{match: Regex.t() | String.t(), class: class}]) ::
           {:ok, t} | {:refused, term}
@@ -336,26 +336,36 @@ defmodule CodingAgentFramework.Runs do
   order of preference, each named once (F-304), and optionally `forwards: [...]`, its job's
   forwards (F-334), checked by `Jobs.Forwards.check/1`, the check `Jobs.run/6` makes: `{:ok,
   [{regex, class, hosts, forwards}]}`, `hosts` a list, or nil for none, `forwards` a list,
-  empty for none; or `{:refused, {:bad, :heavy}}` for an entry out of shape or a string that
-  is not a regular expression, `{:refused, {:bad, :heavy, {:unanchored, i}}}` for the entry at
-  index `i` whose pattern does not begin with `^` or `\\A` or is multiline (F-348), or
-  `{:refused, {:bad, :forwards}}` for forwards out of shape.
-  `new/3` runs it; a config checks it, and each host's name, before start.
+  empty for none, `regex` the pattern compiled anchored. A list that is not a list is
+  `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad, :heavy, {reason, i}}}`,
+  `i` its index from 0 (F-349), and `reason` one of:
+
+  - `:entry`: not a map with `match` and a `class` of `:heavy`, `:builder` or `:landing`;
+  - `:regex`: a `match` that is neither a `Regex` nor a string that compiles as one;
+  - `:unanchored`: a pattern that does not begin with `^` or `\\A` (F-348);
+  - `:host`: a `host` that is not a name or a list of names, each once;
+  - `:forwards`: `forwards` that `Jobs.Forwards.check/1` refuses.
+
+  Each pattern is compiled with PCRE's `anchored` option, a `Regex` recompiled from its source
+  with its own options: every branch then matches only at the command's start, so `^make|mix
+  test` takes `mix test` but not `grep 'mix test' f`, and `m` cannot move the start to a later
+  line. `new/3` runs it; a config checks it, and each host's name, before start.
 
       iex> {:ok, [{r, :landing, nil, []}, {_, :heavy, ["mac"], []}, {_, :heavy, ["mac", "ws"], []}]} =
-      ...>   CodingAgentFramework.Runs.heavy([%{match: "^make", class: :landing},
+      ...>   CodingAgentFramework.Runs.heavy([%{match: "^make|mix test", class: :landing},
       ...>     %{match: "^mix test", class: :heavy, host: "mac"},
       ...>     %{match: ~r/\\Amix dialyzer/, class: :heavy, host: ["mac", "ws"]}])
-      iex> Regex.match?(r, "make all")
-      true
-      iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, host: ["mac", "mac"]}])
-      {:refused, {:bad, :heavy}}
-      iex> CodingAgentFramework.Runs.heavy([%{match: ~r/^make/m, class: :heavy}])
-      {:refused, {:bad, :heavy, {:unanchored, 0}}}
+      iex> {Regex.match?(r, "mix test"), Regex.match?(r, "grep 'mix test' f")}
+      {true, false}
+      iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy},
+      ...>   %{match: "^y", class: :heavy, host: ["mac", "mac"]}])
+      {:refused, {:bad, :heavy, {:host, 1}}}
+      iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :slow}])
+      {:refused, {:bad, :heavy, {:entry, 0}}}
   """
   @spec heavy(term) ::
           {:ok, [{Regex.t(), class, [String.t()] | nil, [map]}]}
-          | {:refused, {:bad, :heavy | :forwards}}
+          | {:refused, {:bad, :heavy} | {:bad, :heavy, {refusal, non_neg_integer}}}
   def heavy(list) when is_list(list) do
     list
     |> Enum.with_index()
@@ -373,15 +383,21 @@ defmodule CodingAgentFramework.Runs do
     forwards = Map.get(e, :forwards, [])
 
     case {regex(match), hosts(Map.get(e, :host)), Forwards.check(forwards)} do
-      {:bad, _, _} -> {:refused, {:bad, :heavy}}
-      {:unanchored, _, _} -> {:refused, {:bad, :heavy, {:unanchored, i}}}
-      {_, :bad, _} -> {:refused, {:bad, :heavy}}
-      {_, _, {:refused, _} = refused} -> refused
-      {r, hosts, :ok} -> {:ok, {r, class, hosts, forwards}}
+      {reason, _, _} when reason in [:regex, :unanchored] ->
+        {:refused, {:bad, :heavy, {reason, i}}}
+
+      {_, :bad, _} ->
+        {:refused, {:bad, :heavy, {:host, i}}}
+
+      {_, _, {:refused, _}} ->
+        {:refused, {:bad, :heavy, {:forwards, i}}}
+
+      {r, hosts, :ok} ->
+        {:ok, {r, class, hosts, forwards}}
     end
   end
 
-  defp entry(_, _), do: {:refused, {:bad, :heavy}}
+  defp entry(_, i), do: {:refused, {:bad, :heavy, {:entry, i}}}
 
   # One host, or several in order of preference, each named once (F-304).
   defp hosts(nil), do: nil
@@ -395,27 +411,22 @@ defmodule CodingAgentFramework.Runs do
 
   defp hosts(_), do: :bad
 
-  defp regex(%Regex{} = r), do: anchored(r)
-
-  defp regex(text) when is_binary(text) do
-    case Regex.compile(text) do
-      {:ok, r} -> anchored(r)
-      _ -> :bad
-    end
-  end
-
-  defp regex(_), do: :bad
+  defp regex(%Regex{} = r), do: anchored(Regex.source(r), Regex.opts(r))
+  defp regex(text) when is_binary(text), do: anchored(text, [])
+  defp regex(_), do: :regex
 
   # F-348: matched anywhere, a pattern also matched a heredoc's body or a `grep`'s argument, so
-  # the wrong command ran under the wrapper. Anchored, `^` is the command's own start; with the
-  # multiline option, by the flag or inline as `(?m)`, it would be any line's.
-  defp anchored(r) do
-    source = Regex.source(r)
-
-    cond do
-      :multiline in Regex.opts(r) or source =~ @inline_multiline -> :unanchored
-      String.starts_with?(source, ["^", "\\A"]) -> r
-      true -> :unanchored
+  # the wrong command ran under the wrapper. A leading `^` anchors only the first branch of an
+  # alternation, and with `m` only to some line's start; PCRE's `anchored` holds every branch to
+  # the subject's start whatever `m` says (F-349), so `m` needs no refusal of its own. The
+  # leading `^` stays required so a reader of the config sees the anchor.
+  defp anchored(source, opts) do
+    with true <- String.starts_with?(source, ["^", "\\A"]) or :unanchored,
+         {:ok, r} <- Regex.compile(source, Enum.uniq([:anchored | opts])) do
+      r
+    else
+      :unanchored -> if match?({:ok, _}, Regex.compile(source)), do: :unanchored, else: :regex
+      {:error, _} -> :regex
     end
   end
 

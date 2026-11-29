@@ -270,18 +270,35 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{}} = new(hosts: hosts, heavy: heavy)
     assert {:ok, %Config{}} = new(heavy: [%{match: "^make", class: :heavy, host: "ws"}])
     assert new(heavy: heavy) == {:refused, {:bad, :heavy, {:no_host, "mac"}}}
-    assert new(heavy: [%{match: "^make", class: :heavy, host: ""}]) == {:refused, {:bad, :heavy}}
+
+    assert new(heavy: [%{match: "^make", class: :heavy, host: ""}]) ==
+             {:refused, {:bad, :heavy, {:host, 0}}}
 
     # Hosts in order (F-304): each declared, each named once.
     listed = [%{match: "^mix test", class: :heavy, host: ["mac", "ws"]}]
     assert {:ok, %Config{}} = new(hosts: hosts, heavy: listed)
     assert new(heavy: listed) == {:refused, {:bad, :heavy, {:no_host, "mac"}}}
     twice = [%{match: "^make", class: :heavy, host: ["ws", "ws"]}]
-    assert new(heavy: twice) == {:refused, {:bad, :heavy}}
+    assert new(heavy: twice) == {:refused, {:bad, :heavy, {:host, 0}}}
 
     # F-348: a pattern not anchored at the command's start names its entry.
     unanchored = [%{match: "^make", class: :heavy}, %{match: "mix test", class: :heavy}]
     assert new(heavy: unanchored) == {:refused, {:bad, :heavy, {:unanchored, 1}}}
+
+    # F-349: every refusal of `Runs.heavy/1` passes through with its entry's index.
+    ok = %{match: "^make", class: :heavy}
+    forwards = Map.put(ok, :forwards, [%{unix: "rel.sock", env: []}])
+
+    for {entry, reason} <- [
+          {%{match: "^make"}, :entry},
+          {%{match: "(", class: :heavy}, :regex},
+          {%{match: "make", class: :heavy}, :unanchored},
+          {Map.put(ok, :host, ""), :host},
+          {forwards, :forwards}
+        ],
+        do: assert(new(heavy: [ok, entry]) == {:refused, {:bad, :heavy, {reason, 1}}})
+
+    assert new(heavy: :none) == {:refused, {:bad, :heavy}}
   end
 
   test "agents and restart_wait: an agentless tree on request; a bounded wait" do

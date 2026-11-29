@@ -46,10 +46,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     delegate's start, `{"seat": 1}`), `job_lease` (by class `heavy`, `builder`, `landing`, a
     slot each), and `heavy`, the heavy commands an agent's `Bash` runs under a lease (F-171):
     each `{"match": <regular expression>, "class": "heavy" | "builder" | "landing"}`, none by
-    default. The expression is anchored at the command's start (F-348): it begins with `^` or
-    `\\A` and is not multiline, so a heredoc or a `grep` that holds its words is not taken, and
-    `"^(cd \\\\S+ && )?mix test"` also takes the suite run from another directory; an
-    unanchored one is `{:bad, :heavy, {:unanchored, i}}`, `i` the index in `heavy`. A
+    default. The expression is anchored at the command's start (F-348, F-349): it begins with
+    `^` or `\\A` and every branch matches only there, so a heredoc or a `grep` that holds its
+    words is not taken, and `"^(cd \\\\S+ && )?mix test"` also takes the suite run from another
+    directory. An entry `Config.new/1` refuses is `{:bad, :heavy, {reason, i}}`, `i` the index
+    in `heavy`: `:regex` for an expression that does not compile, `:unanchored` for one without
+    the leading anchor, `:host` or `:forwards` for those keys out of shape. A
     landing's lock `land:<project>` is the app's, so no resource may take that name.
     An entry may name `host`, the host its match runs on (the workstation or one of `hosts`), or
     a list of them in order of preference, and `forwards`, the sockets of the workstation its
