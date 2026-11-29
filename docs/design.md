@@ -2367,7 +2367,17 @@ is told at most once per idle state across restarts.
   the `Registry` reads it beside the session's file (`line_effort`), and `Sessions` writes the
   level it names, `effort_source` `status_line`, so the level Claude Code's settings give, or an
   `/effort` in the session sets, shows once the session draws. A headless delegate draws no
-  status line, and its row keeps the launch's word. The
+  status line, and its row keeps the launch's word. The operator's switch of a running
+  interactive session (F-356, `Reload.tla`'s switch) is `Mailbox.set_model/4` and
+  `set_effort/4`: it waits, within `switch_wait:`, for a row open to the session to go first and
+  a turn under way to end, passes a waiter that holds the ended turn as the reload does, types
+  `/model <m>` or `/effort <l>` in one step of the `Inlet` (`Inlet.command/4`), and reads the
+  status line back: only a reading whose digest (`line_digest`, the `Registry`'s) differs from
+  the one read before the keys, and that names the value, confirms it, within
+  `switch_read_back:`, else `{:unknown, :no_read_back}` with the row unchanged. `Sessions`
+  (`switched/5`) then writes the operator's word to `model`, or the level to `effort` with
+  `effort_source` `status_line`. A switch to the value a reading first read within
+  `switch_fresh:` names types nothing. The
   tools' schema offers the levels as an `enum`, so a client picks and checks one before the call
   (F-219): `caf_mcp` does not use `caf_cli`, so `MCP.start_link/1` takes `efforts:` (a required
   list of strings, refused `{:bad, :efforts}` when missing, empty or not all strings) and the

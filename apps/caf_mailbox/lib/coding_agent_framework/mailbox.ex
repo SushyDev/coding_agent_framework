@@ -156,6 +156,14 @@ defmodule CodingAgentFramework.Mailbox do
   @hold 5_000
   # How often that wait reads them again.
   @look 100
+  # A switch's bounds (F-356): how long it waits for a turn under way to end with nothing typed,
+  # how long its read-back waits for a draw that names the new value, and how recent a reading
+  # must be to answer a switch to the value in force with nothing typed. Not measured.
+  @switch_wait 60_000
+  @read_back 10_000
+  @fresh 30_000
+  # How often the wait reads the turn again, in this process's step: each read is a Registry read.
+  @switch_look 250
   # How long a resume's launch waits for its session's offset (F-289): well within the launch
   # call's 5 s, so the call answers in its bound even while `Transcripts` reads a slow file.
   @offset 2_000
@@ -179,7 +187,10 @@ defmodule CodingAgentFramework.Mailbox do
   whose forced end of an agent settles its rows left `sending` at `Mailbox`'s own settle
   (F-172; without it only `ended_while_sending/3` settles them); `seated:`, a function of an
   agent's name that answers whether a row may go in to it now (`Delegates.Work.seated?/2`,
-  F-301; every row may by default).
+  F-301; every row may by default); `sessions:`, the host's `Sessions`, which writes a switch's
+  confirmed model or effort on the agent row (`set_model/4`, `set_effort/4`), with that switch's
+  bounds in ms, `switch_wait:` (60 000), `switch_read_back:` (10 000) and `switch_fresh:` (30 000),
+  which a config's `parts` may set.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -595,6 +606,79 @@ defmodule CodingAgentFramework.Mailbox do
     call(mailbox, {:reload_plugins, name, hold, timeout - hold - @step}, timeout: timeout)
   end
 
+  @doc """
+  Switches interactive agent `name`'s running session to `model`: `/model <model>` typed into
+  its idle turn, read back from its status line, and the agent row's `model` moved to the
+  operator's word once a draw since the Enter names it (F-356, `Reload.tla`'s switch). A
+  resume then launches at it.
+
+  The checks answer at once: `{:refused, :unknown_model}` for a name a start's model check
+  refuses or one with a space (`ClaudeCLI.model?/1`; no list of models is kept, so a model
+  Claude Code does not know ends `{:unknown, :no_read_back}`), `{:no_agent, name}`, `:headless`
+  (no screen, no status line), `:ended` (the row is not running, or its process was replaced),
+  `{:not_running, status}` (a start under way), `:no_inlet`, `:no_sessions`,
+  `:no_status_line` (the session drew none, so nothing could read it back), and `{:registry,
+  reason}` (its reading could not be read; nothing was typed). Then:
+
+  1. **Already in force.** A reading first read within `fresh:` ms (30 000) that names `model`
+     answers ok with nothing typed, and the row is written as a confirmed switch writes it.
+  2. **The wait.** In `Mailbox`'s own step, as the reload's pass is: with a row open to the
+     agent it waits for that row to go first by the waiter; with a turn under way, for its end;
+     with the turn ended and a waiter holding, the waiter is passed (it exits 0 and wakes
+     nothing). Past `wait:` ms (60 000) with nothing typed: `{:refused, :busy}`.
+  3. **The keys**, in one step of the `Inlet` (`Inlet.command/4`), into an idle turn with an
+     empty box. The reading's digest from just before is kept. A refusal of the turn or the
+     screen is the wait's again; any other refusal or unknown is the answer.
+  4. **The read-back.** The `Registry` is read until a reading whose digest differs from the
+     one kept names `model` (`model.id` is the word, or holds it between dashes: `opus` in
+     `claude-opus-4-5`), within `read_back:` ms (10 000): then `Sessions.switched/5` writes the
+     row and the answer is `{:ok, %{model: model}}`. Past it, `{:unknown, :no_read_back}`, the
+     row unchanged: the command went in, and no draw since named it.
+
+  The bounds are the instance's (`switch_wait:`, `switch_read_back:`, `switch_fresh:`); options
+  `wait:`, `read_back:` and `fresh:` (ms) set them for one call, and `timeout:` the call's own (by
+  default their sum and the steps').
+
+      Mailbox.set_model(mailbox, "app-main", "sonnet")
+      #=> {:ok, %{model: "sonnet"}}
+  """
+  @spec set_model(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, %{model: String.t()}} | {:refused, term} | {:unknown, term}
+  def set_model(mailbox, name, model, opts \\ []) do
+    if ClaudeCLI.model?(model),
+      do: switch(mailbox, name, {:model, model}, opts),
+      else: {:refused, :unknown_model}
+  end
+
+  @doc """
+  Switches interactive agent `name`'s running session to effort `level`, one of
+  `ClaudeCLI.efforts/0`: `/effort <level>` typed and read back as `set_model/4` does, from the
+  status line's `effort.level`. A confirmed switch writes `effort` with `effort_source`
+  `"status_line"`. Answers `{:ok, %{effort: level}}`, `{:refused, :bad_effort}` for a level not
+  in the list, and the rest as `set_model/4` does. Claude Code may lower a level the model does
+  not take; the read-back then never names it, and the answer is `{:unknown, :no_read_back}`.
+
+      Mailbox.set_effort(mailbox, "app-main", "high")
+      #=> {:ok, %{effort: "high"}}
+  """
+  @spec set_effort(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, %{effort: String.t()}} | {:refused, term} | {:unknown, term}
+  def set_effort(mailbox, name, level, opts \\ []) do
+    if level in ClaudeCLI.efforts(),
+      do: switch(mailbox, name, {:effort, level}, opts),
+      else: {:refused, :bad_effort}
+  end
+
+  # The instance's bounds, under the caller's own: the call waits for them all, each read of
+  # the reading and each pass a step, and the Inlet's write its own bound.
+  defp switch(mailbox, name, change, opts) do
+    with {:ok, bounds} <- call(mailbox, :switch_bounds, []) do
+      bounds = Map.merge(bounds, Map.new(Keyword.take(opts, [:wait, :read_back, :fresh])))
+      timeout = Keyword.get(opts, :timeout, bounds.wait + bounds.read_back + @inlet + 4 * @step)
+      call(mailbox, {:switch, name, change, bounds}, timeout: timeout)
+    end
+  end
+
   defp call(mailbox, request, opts) do
     timeout = Keyword.get(opts, :timeout, @step)
     GenServer.call(mailbox, request, timeout)
@@ -642,6 +726,15 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
+      s = Map.put(s, :sessions, opts[:sessions])
+
+      s =
+        Map.put(s, :switch, %{
+          wait: Keyword.get(opts, :switch_wait, @switch_wait),
+          read_back: Keyword.get(opts, :switch_read_back, @read_back),
+          fresh: Keyword.get(opts, :switch_fresh, @fresh)
+        })
+
       s = Map.put(s, :seated, Keyword.get(opts, :seated, fn _ -> true end))
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
     else
@@ -1056,6 +1149,45 @@ defmodule CodingAgentFramework.Mailbox do
         end
     end
   end
+
+  # The switch's checks of the row read here; its wait, keys and read-back in a task that
+  # answers the caller itself, each pass back in this process's step (`switch_pass`).
+  def handle_call({:switch, name, change, bounds}, from, s) do
+    row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
+
+    cond do
+      row == nil ->
+        {:reply, {:refused, {:no_agent, name}}, s}
+
+      Agents.headless?(row) ->
+        {:reply, {:refused, :headless}, s}
+
+      row.status in ["stopped", "ended"] ->
+        {:reply, {:refused, :ended}, s}
+
+      row.status != "running" ->
+        {:reply, {:refused, {:not_running, row.status}}, s}
+
+      s.typed == nil ->
+        {:reply, {:refused, :no_inlet}, s}
+
+      s.sessions == nil ->
+        {:reply, {:refused, :no_sessions}, s}
+
+      true ->
+        reads = Map.take(s, [:agents, :typed, :waiter, :sessions])
+        mailbox = self()
+
+        Task.start(fn ->
+          GenServer.reply(from, guarded(fn -> switching(mailbox, reads, row, change, bounds) end))
+        end)
+
+        {:noreply, s}
+    end
+  end
+
+  def handle_call({:switch_pass, name, pid}, _from, s), do: {:reply, switch_pass(s, name, pid), s}
+  def handle_call(:switch_bounds, _from, s), do: {:reply, {:ok, s.switch}, s}
 
   def handle_call({:reply, id}, _from, s) do
     case Table.get(s.db, id) do
@@ -1983,6 +2115,172 @@ defmodule CodingAgentFramework.Mailbox do
         answer
     end
   end
+
+  # The switch (F-356, `Reload.tla`'s `SwitchAsks` to `ReadBound`), in its own task: the value
+  # in force answers at once; else it waits, types and reads back.
+  defp switching(mailbox, reads, row, change, bounds) do
+    case line_now(reads, row) do
+      {:ok, nil} ->
+        {:refused, :no_status_line}
+
+      {:ok, line} ->
+        if now() - line.line_at <= bounds.fresh and names?(line, change),
+          do: confirmed(reads, row, change),
+          else: switch_wait(mailbox, reads, row, change, bounds, now() + bounds.wait)
+
+      other ->
+        unread(other)
+    end
+  end
+
+  # A read of the reading that failed before the keys: nothing was typed.
+  defp unread({:unknown, reason}), do: {:refused, {:registry, reason}}
+  defp unread(other), do: other
+
+  # Waits for an idle turn with no row open and no waiter, in `Mailbox`'s step (`SwitchPass`),
+  # then types in the Inlet's (`SwitchKeys`, `SwitchEnter`). Past `deadline` with nothing typed
+  # it is busy (`SwitchBusy`).
+  defp switch_wait(mailbox, reads, row, change, bounds, deadline) do
+    again = fn ->
+      if now() >= deadline do
+        {:refused, :busy}
+      else
+        receive do
+        after
+          @switch_look -> switch_wait(mailbox, reads, row, change, bounds, deadline)
+        end
+      end
+    end
+
+    case pass_call(mailbox, row) do
+      :wait ->
+        again.()
+
+      :typable ->
+        with {:ok, line} when line != nil <- line_now(reads, row) do
+          case switch_keys(reads, row, change) do
+            {:ok, :sent} ->
+              read_back(reads, row, change, line.line_digest, now() + bounds.read_back)
+
+            {:refused, {kind, _}} when kind in [:turn, :screen] ->
+              again.()
+
+            other ->
+              other
+          end
+        else
+          {:ok, nil} -> {:refused, :no_status_line}
+          other -> unread(other)
+        end
+
+      other ->
+        other
+    end
+  end
+
+  # A pass whose call did not answer in its step is waited on again: nothing was typed, and a
+  # waiter it may have passed holds nothing the switch needs.
+  defp pass_call(mailbox, row) do
+    GenServer.call(mailbox, {:switch_pass, row.name, row.pid}, @step)
+  catch
+    :exit, _ -> :wait
+  end
+
+  defp switch_keys(reads, row, change) do
+    text = switch_text(change)
+    turn = fn -> turn_now(reads, row.name, row.pid) end
+    opts = [release: row.release, turn: turn, timeout: @inlet]
+    Inlet.command(reads.typed.inlet, row.name, text, opts)
+  end
+
+  defp switch_text({:model, model}), do: "/model " <> model
+  defp switch_text({:effort, level}), do: "/effort " <> level
+
+  # The pass's step: a row open to the agent goes first, a turn under way ends first, and a
+  # waiter that holds the ended turn is passed (Reload.tla's `SwitchPass`).
+  defp switch_pass(s, name, pid) do
+    if Enum.any?(Table.open_rows(s.db), &(&1.to_agent == name)) do
+      :wait
+    else
+      case turn_now(s, name, pid) do
+        :ok -> :typable
+        {:refused, :waiter} -> waiter_pass(s, name)
+        {:refused, why} when why in [:no_row, :other_process] -> {:refused, :ended}
+        {:refused, _turn} -> :wait
+      end
+    end
+  end
+
+  defp waiter_pass(s, name) do
+    row = Agents.get(s.agents, name)
+
+    case Intake.pass_waiter(s.waiter.intake, row.account, row.session_id, timeout: @step) do
+      {:ok, :passed} -> :typable
+      {:refused, :no_waiter} -> :typable
+      # A text is in flight to it: that row goes first.
+      {:refused, :in_flight} -> :wait
+      other -> other
+    end
+  end
+
+  # The read-back (`Confirm`): a reading other than the one read before the keys, so a draw
+  # made since the Enter, that names the new value. Past `deadline`, unknown (`ReadBound`).
+  defp read_back(reads, row, change, before, deadline) do
+    case line_now(reads, row) do
+      {:ok, %{line_digest: digest} = line} when digest != before ->
+        if names?(line, change),
+          do: confirmed(reads, row, change),
+          else: later(reads, row, change, before, deadline)
+
+      {:ok, _same} ->
+        later(reads, row, change, before, deadline)
+
+      {:unknown, _} ->
+        later(reads, row, change, before, deadline)
+
+      other ->
+        other
+    end
+  end
+
+  defp later(reads, row, change, before, deadline) do
+    if now() >= deadline do
+      {:unknown, :no_read_back}
+    else
+      receive do
+      after
+        @look -> read_back(reads, row, change, before, deadline)
+      end
+    end
+  end
+
+  # The row's write, by its one writer: the answer is the value now on the row.
+  defp confirmed(reads, row, {field, value} = change) do
+    case Sessions.switched(reads.sessions, row.name, row.pid, change, timeout: @step) do
+      {:ok, _row} -> {:ok, %{field => value}}
+      {:refused, why} when why in [:no_session, :replaced] -> {:refused, :ended}
+      {:refused, {:not_running, _}} -> {:refused, :ended}
+      other -> other
+    end
+  end
+
+  # The session's newest status line reading, the Registry's row of its process read now: nil
+  # when it drew none.
+  defp line_now(reads, row) do
+    with {:ok, files} <- files(reads, row) do
+      file = Enum.find(files, &(&1.session_id == row.session_id and &1.pid == row.pid))
+      {:ok, if(file && file.line_digest, do: file)}
+    end
+  end
+
+  # Whether a reading names the value: the level as drawn; the model's word as its `model.id`
+  # or a run of its dash-separated parts (`opus` in `claude-opus-4-5`).
+  defp names?(%{line_effort: effort}, {:effort, level}), do: effort == level
+
+  defp names?(%{line_model: id}, {:model, model}) when is_binary(id),
+    do: id == model or String.contains?("-" <> id <> "-", "-" <> model <> "-")
+
+  defp names?(_line, _change), do: false
 
   defp bound(s, sent_at),
     do: Process.send_after(self(), :bound, max(sent_at + s.waiter.bound - now(), 0) + 1)

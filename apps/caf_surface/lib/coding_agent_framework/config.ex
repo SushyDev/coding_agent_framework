@@ -749,7 +749,7 @@ defmodule CodingAgentFramework.Config do
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
     scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil],
     logins: [max_age: :ms],
-    mailbox: [take_bound: :ms],
+    mailbox: [take_bound: :ms, switch_wait: :ms, switch_read_back: :ms, switch_fresh: :ms],
     prompts: [tool_input_bound: :count],
     mains: [clone_timeout: :ms],
     delegates: [idle_bound: :ms],

@@ -1437,6 +1437,7 @@ defmodule CodingAgentFramework do
             home: c.home,
             os: Programs.os(p),
             acts: pid.(:acts),
+            sessions: pid.(:sessions),
             seated: &Delegates.Work.seated?(w.seats, &1),
             notify: notify}
          end},

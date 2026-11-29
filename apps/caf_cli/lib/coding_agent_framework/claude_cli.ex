@@ -116,6 +116,22 @@ defmodule CodingAgentFramework.ClaudeCLI do
   def efforts, do: @efforts
 
   @doc """
+  Whether `model` may be passed as a model's name: what a start's `model:` check takes (not
+  empty, no leading dash, no control character) and no space, since `/model <m>` typed into a
+  session would split it (F-356). No list of models is checked: Claude Code decides.
+
+      iex> CodingAgentFramework.ClaudeCLI.model?("opus")
+      true
+      iex> CodingAgentFramework.ClaudeCLI.model?("--help")
+      false
+      iex> CodingAgentFramework.ClaudeCLI.model?("opus now")
+      false
+  """
+  @spec model?(term) :: boolean
+  def model?(model) when is_binary(model), do: word?(model) and not (model =~ ~r/\s/u)
+  def model?(_model), do: false
+
+  @doc """
   The modes `--permission-mode` takes, as `claude --help` lists them on the pinned release
   (F-227). `manual` asks before a tool runs (its init reads `"default"`); `auto` lets Claude
   Code's classifier decide.

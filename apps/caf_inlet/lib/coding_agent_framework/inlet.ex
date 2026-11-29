@@ -306,6 +306,40 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
+  @doc """
+  Types the slash command `text` into `session` and Enter, in one turn of the queue with the
+  checks `reload_plugins/3` makes there (F-356): the turn by `turn:`, an idle screen with an
+  empty box, the command fitting on the box's line, typed and seen in the box (`see:` ms), then
+  Enter. It reads no result line: a command such as `/model <m>` or `/effort <l>` is read back
+  by its caller (`Mailbox`'s switch reads the session's status line). Options `release:` and
+  `turn:` (required), `see:` and `timeout:`.
+
+  Answers `{:ok, :sent}` once the Enter went; refused as `reload_plugins/3` is when nothing was
+  typed, and `{:bad_command, text}` for a text that is not one line starting with `/`; unknown
+  once something may have been typed (`{:not_seen, reading}`, `Tmux`'s). An unknown command is
+  never typed again here.
+
+      iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
+      iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
+      iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
+      iex> CodingAgentFramework.Inlet.command(inlet, "alpha", "/effort high", release: nil, turn: fn -> :ok end)
+      {:refused, :no_release}
+      iex> CodingAgentFramework.Inlet.command(inlet, "alpha", "effort\\nhigh", release: nil, turn: fn -> :ok end)
+      {:refused, {:bad_command, "effort\\nhigh"}}
+  """
+  @spec command(GenServer.server(), String.t(), String.t(), keyword) :: outcome
+  def command(inlet, session, text, opts) do
+    checks = {Keyword.fetch!(opts, :release), Keyword.fetch!(opts, :turn)}
+
+    if String.starts_with?(text, "/") and not (text =~ ~r/[[:cntrl:]]/) do
+      with {:ok, _before} <-
+             call(inlet, {:slash, session, text, checks}, Keyword.get(opts, :see, @see), opts),
+           do: {:ok, :sent}
+    else
+      {:refused, {:bad_command, text}}
+    end
+  end
+
   # The result is read by one capture a call, not in the write's step: this process writes for
   # every session on its host, and a command may take seconds to draw its result.
   defp result(inlet, request, before, deadline, opts) do
@@ -419,6 +453,30 @@ defmodule CodingAgentFramework.Inlet do
 
   defp bound(_request, _state), do: 0
 
+  defp typed_command(session, text, {release, turn}, see, tmux, result?) do
+    with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
+         {:ok, pane} <- pane(tmux, session),
+         :ok <- turn(turn),
+         {:ok, width} <- empty_box(tmux, pane, session, release),
+         :ok <- fits(text, width),
+         {:ok, before} <- above(result?, tmux, pane, session, release, text),
+         {:ok, :sent} <- Tmux.write(tmux, pane, session, {:text, text}),
+         :seen <- seen(tmux, pane, session, release, text, now() + see),
+         {:ok, :sent} <- enter(tmux, pane, session) do
+      {:ok, before}
+    else
+      {:not_seen, reading} -> {:unknown, {:not_seen, reading}}
+      other -> other
+    end
+  end
+
+  defp above(false, _tmux, _pane, _session, _release, _text), do: {:ok, nil}
+
+  defp above(true, tmux, pane, session, release, text) do
+    with {:ok, %{above: before}} <- read_result(tmux, pane, session, release, text),
+         do: {:ok, before}
+  end
+
   defp act({:type, session, text, {release, turn}, buffer}, see, tmux) do
     with :ok <- Tmux.paste_text(text),
          :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
@@ -434,23 +492,13 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   # A typed command: `type`'s checks and writes. It answers the lines above the box read before
-  # the command was typed, which its result is told from.
-  defp act({:command, session, text, {release, turn}}, see, tmux) do
-    with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
-         {:ok, pane} <- pane(tmux, session),
-         :ok <- turn(turn),
-         {:ok, width} <- empty_box(tmux, pane, session, release),
-         :ok <- fits(text, width),
-         {:ok, %{above: before}} <- read_result(tmux, pane, session, release, text),
-         {:ok, :sent} <- Tmux.write(tmux, pane, session, {:text, text}),
-         :seen <- seen(tmux, pane, session, release, text, now() + see),
-         {:ok, :sent} <- enter(tmux, pane, session) do
-      {:ok, before}
-    else
-      {:not_seen, reading} -> {:unknown, {:not_seen, reading}}
-      other -> other
-    end
-  end
+  # the command was typed, which its result is told from. A command read back by its caller
+  # (`command/4`) reads none: `Screen` knows no result line of it.
+  defp act({:command, session, text, checks}, see, tmux),
+    do: typed_command(session, text, checks, see, tmux, true)
+
+  defp act({:slash, session, text, checks}, see, tmux),
+    do: typed_command(session, text, checks, see, tmux, false)
 
   defp act({:result, session, release, text}, _see, tmux) do
     with {:ok, pane} <- pane(tmux, session),
