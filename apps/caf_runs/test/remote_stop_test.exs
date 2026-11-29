@@ -69,7 +69,8 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
       db: Path.join(c.dir, "leases.db"),
       host: "ws",
       resources: %{"slot" => 1, {"slot", "box"} => 1},
-      holders: %{"job" => &Jobs.Work.state(c.work, &1)},
+      # "hold": a test's own lease on the host's slot, live until the test ends (F-359).
+      holders: %{"job" => &Jobs.Work.state(c.work, &1), "hold" => fn _ -> :live end},
       interval: 50
     ]
 
@@ -209,6 +210,58 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
     assert took < 5_000
     {:ok, db} = Scheduler.Table.open(Path.join(c.dir, "leases.db"))
     assert Scheduler.Table.all(db) == leases
+  end
+
+  # F-359, `StopRefusesQueued`: a run whose job still waits for its lease inside `Jobs.run/6`
+  # at a stop was never sent; the drain ends it `refused stopping -`, not unknown.
+  test "StopRefusesQueued: a stop ends a run still queued for its lease refused, and nothing ran",
+       c do
+    tree(c)
+    scheduler = part(c.tab, :scheduler)
+
+    hold = %{
+      id: "hold",
+      class: :heavy,
+      module: "test",
+      units: %{"slot" => 1},
+      holder: {"hold", "h1"},
+      where: %{host: "box"},
+      wait: 60_000
+    }
+
+    assert {:ok, _} = Scheduler.request(scheduler, hold)
+    marker = Path.join(c.dir, "ran")
+    err = Path.join(c.dir, "q1.err")
+    run = Task.async(fn -> wrapped(c, "toolu_q1", ~s(: mix test; : > '#{marker}'), err) end)
+
+    queued = fn ->
+      case {Jobs.row(part(c.tab, :jobs), "run-toolu_q1"), Scheduler.waiting(scheduler)} do
+        {{:ok, %{state: "asked"}}, %{"slot@box" => 1}} -> {:ok, :queued}
+        other -> {:waiting, other}
+      end
+    end
+
+    assert {:ok, :queued} = await(queued, 30_000)
+
+    took = stop_tree()
+
+    assert {:ok, %{status: 75, output: ""}} = Task.await(run, 30_000)
+    assert File.read!(err) == "caf-run: not run (stopping)\n"
+    assert took < @bound, "the stop took #{took} ms: the listener waited out its bound"
+    refute File.exists?(marker)
+
+    # Nothing was sent: the row is `asked` or `interrupted` (whether `Jobs` read the end of the
+    # run's process before it stopped too or not), never started, and it was granted no lease.
+    {:ok, db} = Jobs.Table.open(Path.join([c.dir, "jobs", "jobs.db"]))
+    assert %{state: state, cancel: nil} = Jobs.Table.get(db, "run-toolu_q1")
+    assert state in ["asked", "interrupted"]
+    {:ok, leases} = Scheduler.Table.open(Path.join(c.dir, "leases.db"))
+
+    granted =
+      for %{request_id: "job:run-toolu_q1", outcome: "granted"} = l <- Scheduler.Table.all(leases),
+          do: l
+
+    assert granted == []
   end
 
   test "a run on another host asked with no live drain is refused stopping, and nothing runs",

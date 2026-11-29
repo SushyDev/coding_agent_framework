@@ -84,7 +84,8 @@ defmodule CodingAgentFramework.Runs do
   for the plug's bound, the stream cut), 75 when it was refused and nothing ran. At a stop of
   the framework (F-354, `Runs.Drain`) it prints `caf-run: run on mac not followed to its end
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
-  next start reads its end. A wrapper that
+  next start reads its end. A run whose job was still waiting for its lease, so nothing was
+  sent, prints `caf-run: not run (stopping)` and exits 75 instead (F-359). A wrapper that
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 

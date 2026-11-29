@@ -12,7 +12,11 @@ defmodule CodingAgentFramework.Runs.Drain do
   process with no cancel. The wrapper prints `caf-run: run on <host> not followed to its end
   (stopping); job <id> may still be running` and exits 69. The job is not stopped: it runs on,
   its row owed and its slot held, as a restart leaves them, and the next start's `Jobs`
-  settles the row from the host, which frees the slot. `terminate/2` waits for every follower
+  settles the row from the host, which frees the slot. A follower whose job it never read
+  started (still queued for its lease inside `Jobs.run/6`, F-359) reads the job's row once its
+  run's process is dead: a row `asked` or `interrupted`, or none, means nothing was sent, so it
+  writes `refused stopping -` instead, and the wrapper prints `caf-run: not run (stopping)` and
+  exits 75, as for a run refused at the stop's queue. `terminate/2` waits for every follower
   to answer, end, or leave, at most `timeout:` ms (2,000 by default), and logs those it did not
   hear from. The supervisor's `shutdown` for it must be above `timeout:`.
 

@@ -52,8 +52,11 @@ defmodule CodingAgentFramework.Runs.Remote do
   followed by `Runs.Drain` while it streams. A stop's drain ends the stream `ended unknown
   stopping` and ends the run's process with no cancel: the job runs on, its row owed and its
   slot held, as a restart leaves them, and the next start's `Jobs` settles the row from the
-  host. A drain gone or not yet started refuses the run `refused stopping -` before anything is
-  asked.
+  host. A run whose job it never read started (F-359: still queued for its lease, or its copy
+  still syncing) reads the job's row once its process is dead: a row `asked` or `interrupted`,
+  or none, was never sent, and the stream ends `refused stopping -` (75) instead; any other row,
+  or one not read, keeps `ended unknown stopping`. A drain gone or not yet started refuses the
+  run `refused stopping -` before anything is asked.
 
   **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
   copy while a job there is not yet read ended (an earlier run, or one being canceled) is
@@ -69,6 +72,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   @poll 1_000
   @read 5_000
   @max 16_384
+  # How long a stop waits for a killed run's process to read dead before its row is read.
+  @dead 1_000
   @started ~w(running exited timedout canceled lost)
   # The agent's command, in its directory of the copy.
   @in_dir ~S(cd -- "$1" && eval "$2")
@@ -165,10 +170,10 @@ defmodule CodingAgentFramework.Runs.Remote do
         finish(st, opts, answer)
 
       # A stop (F-354): the run's process ends with no cancel, so the job runs on, its row owed
-      # and its slot held, as a restart leaves them; the wrapper reads its end unknown.
+      # and its slot held, as a restart leaves them; the wrapper reads its end unknown, or that
+      # nothing ran when its job was never sent (F-359).
       {:caf_runs_stop, ref, from} when ref == st.ref ->
-        abandon(st)
-        conn = last(st.conn, "ended unknown stopping")
+        conn = last(st.conn, stopped(st))
         send(from, {:caf_runs_stopped, ref})
         conn
     after
@@ -326,12 +331,47 @@ defmodule CodingAgentFramework.Runs.Remote do
     Jobs.cancel(st.jobs, st.id)
   end
 
+  # The end line of a run a stop ended. A job read started may run on: unknown. One never read
+  # started (F-359) is read from its row once the run's process is dead, so nothing can send it
+  # any more: a row still `asked` (its end not yet taken by `Jobs`), `interrupted`, or none was
+  # never sent, and the run is refused `stopping` (75). Any other row, a process not read dead
+  # within @dead ms, or `Jobs` not answering may have run: unknown.
+  defp stopped(%{started: true} = st) do
+    abandon(st)
+    "ended unknown stopping"
+  end
+
+  defp stopped(st) do
+    dead = Process.monitor(st.pid)
+    abandon(st)
+
+    receive do
+      # An answer it sent before it died came before its end.
+      {:DOWN, ^dead, :process, _, _} ->
+        drop(st)
+        unsent(Jobs.row(st.jobs, st.id))
+    after
+      @dead ->
+        Process.demonitor(dead, [:flush])
+        "ended unknown stopping"
+    end
+  end
+
+  defp unsent({:ok, %{state: state}}) when state in ~w(asked interrupted),
+    do: "refused stopping -"
+
+  defp unsent({:refused, {:no_job, _}}), do: "refused stopping -"
+  defp unsent(_row), do: "ended unknown stopping"
+
   # The run's process is ended; an answer it sent first is dropped. `Jobs` reads the end of the
   # call's process: a row still `asked` is interrupted, one running owed its end.
   defp abandon(st) do
     Process.unlink(st.pid)
     Process.exit(st.pid, :kill)
+    drop(st)
+  end
 
+  defp drop(st) do
     receive do
       {:remote, id, _} when id == st.id -> :ok
     after

@@ -74,7 +74,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With a `drain:`, each run on another host
   is followed by that drain while it streams, and a stop ends its stream `ended unknown
   stopping` before the listener goes: the wrapper exits 69 and the job runs on, as a restart
-  leaves it. A function that answers no live drain (the tree stopping, or not yet started)
+  leaves it; a run whose job was never sent (still queued for its lease) ends `refused stopping
+  -` instead (F-359), and its wrapper exits 75. A function that answers no live drain (the tree stopping, or not yet started)
   refuses the run `refused stopping -`, and nothing runs. A local run is not followed: its
   wrapper `exec`s its command once granted.
 
