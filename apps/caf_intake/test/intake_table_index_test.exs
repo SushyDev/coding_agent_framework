@@ -59,8 +59,14 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
   CREATE TABLE intake_starts (host TEXT PRIMARY KEY, started_at INTEGER NOT NULL);
   """
 
-  @indexes ~w(intake_events_event intake_events_hold intake_events_newest intake_events_session
-               intake_events_written)
+  @indexes ~w(intake_events_durations intake_events_event intake_events_hold intake_events_newest
+               intake_events_session intake_events_stops intake_events_written)
+
+  # The index each statement of the narrow read reads its marks by (F-321).
+  @by %{
+    stops: "INDEX intake_events_stops",
+    durations: "COVERING INDEX intake_events_durations"
+  }
 
   test "each statement on intake_events searches by an index, and none scans it" do
     {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "plan.db"))
@@ -99,7 +105,90 @@ defmodule CodingAgentFramework.IntakeTableIndexTest do
         if step =~ ~r/^SCAN s$/,
           do: assert("CO-ROUTINE s" in plan, "#{name} scans: #{inspect(plan)}")
       end
+
+      # The marks are read by their index, with no body parsed (F-321).
+      if by = @by[name] do
+        assert Enum.any?(plan, &(&1 =~ "USING #{by} ")), "#{name}: #{inspect(plan)}"
+        refute sql =~ ~r/json|->/i, "#{name} parses the body: #{sql}"
+      end
     end
+  end
+
+  test "a row written carries its marks, by whatever statement writes it" do
+    {:ok, db} = Table.open(Path.join(TestHost.test_dir(), "marks.db"))
+
+    for {key, event, data} <- marked_rows() do
+      row = %{key: key, event: event, session_id: "s1", data: data, problem: nil, hold: nil}
+      assert {:new, _} = Table.insert(db, "h", "work", row, 1)
+    end
+
+    assert marks(db) == expected_marks()
+  end
+
+  test "a file made before the marks gains them at the open that adds them, and only then" do
+    path = Path.join(TestHost.test_dir(), "old_marks.db")
+    {:ok, old} = Store.open(path, @old_schema, [])
+
+    for {key, event, data} <- marked_rows() do
+      Store.query(
+        old,
+        "INSERT INTO intake_events (host, account, key, event, session_id, data, written_at) " <>
+          "VALUES ('h', 'work', ?1, ?2, 's1', ?3, 1)",
+        [key, event, data]
+      )
+    end
+
+    {:ok, db} = Table.open(path)
+    assert marks(db) == expected_marks()
+
+    # A second open adds no column, so it runs no backfill: a mark cleared stays cleared.
+    Store.query(db, "UPDATE intake_events SET shells = NULL, duration_ms = NULL", [])
+    {:ok, again} = Table.open(path)
+
+    assert Enum.all?(marks(again), fn {_, _, ms, shells} -> ms == nil and shells == nil end)
+  end
+
+  # Rows whose marks the rules decide: a time and none, a shell and none, bodies of other shapes.
+  defp marked_rows do
+    [
+      {"k1", "PostToolUse", ~s({"tool_use_id":"tu1","duration_ms":12})},
+      {"k2", "PostToolUseFailure", ~s({"tool_use_id":"tu2","duration_ms":0})},
+      {"k3", "PostToolUse", ~s({"tool_use_id":"tu3"})},
+      {"k4", "PostToolUse", ~s({"tool_use_id":"tu4","duration_ms":-1})},
+      {"k5", "PostToolUse", ~s({"tool_use_id":"tu5","duration_ms":1.5})},
+      {"k6", "PostToolUse", "not json"},
+      {"k7", "Stop", ~s({"background_tasks":[{"id":"b1","type":"shell"}]})},
+      {"k8", "Stop", ~s({"background_tasks":[{"id":"a1","type":"agent"},"text"]})},
+      {"k9", "Stop", ~s({"background_tasks":{"x":{"id":"b1","type":"shell"}}})},
+      {"k10", "Stop", "not json"},
+      {"k11", "UserPromptSubmit", ~s({"tool_use_id":"tu11","duration_ms":3})}
+    ]
+  end
+
+  defp expected_marks do
+    [
+      {"k1", "tu1", 12, nil},
+      {"k2", "tu2", 0, nil},
+      {"k3", nil, nil, nil},
+      {"k4", nil, nil, nil},
+      {"k5", nil, nil, nil},
+      {"k6", nil, nil, nil},
+      {"k7", nil, nil, 1},
+      {"k8", nil, nil, nil},
+      {"k9", nil, nil, nil},
+      {"k10", nil, nil, nil},
+      {"k11", nil, nil, nil}
+    ]
+  end
+
+  defp marks(db) do
+    for [key, id, ms, shells] <-
+          Store.query(
+            db,
+            "SELECT key, tool_use_id, duration_ms, shells FROM intake_events ORDER BY id",
+            []
+          ),
+        do: {key, id, ms, shells}
   end
 
   test "a file made before the indexes gains them at open, and its rows read the same" do

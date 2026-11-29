@@ -23,6 +23,11 @@ defmodule CodingAgentFramework.Intake.Table do
   rows (F-318); by key or id for the rest. A file made before gains the indexes at its next
   open, since the schema makes them `IF NOT EXISTS`.
 
+  A row carries marks that `shown/3` reads in place of its body (F-321): a post-tool row that
+  reports a call's own time has its `tool_use_id` and `duration_ms` as columns, and a `Stop`
+  whose input lists a shell task has `shells` 1. A trigger writes them with the row; a file
+  made before gains them once, at the open that adds the columns.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
       iex> CodingAgentFramework.Intake.Table.rows(db, "laptop", "work")
@@ -56,8 +61,53 @@ defmodule CodingAgentFramework.Intake.Table do
     reason TEXT, set_by TEXT, set_at INTEGER NOT NULL, PRIMARY KEY (host, scope, name));
   """
 
+  # A post-tool row that reports a call's own time (`Tracker.Tree`'s durations), and a `Stop`
+  # whose input lists a shell task (`Tracker.Background`'s rule), over the row's `data`. The
+  # guards are `CASE`s, since SQLite does not promise to stop an `AND` early, and a JSON
+  # function raises on text that is not JSON.
+  @reports "CASE WHEN json_valid(data) THEN json_type(data, '$.tool_use_id') = 'text' " <>
+             "AND json_type(data, '$.duration_ms') = 'integer' " <>
+             "AND data ->> 'duration_ms' >= 0 ELSE 0 END"
+
+  @lists_shell "CASE WHEN json_valid(data) " <>
+                 "AND json_type(data, '$.background_tasks') = 'array' " <>
+                 "THEN EXISTS (SELECT 1 FROM json_each(data, '$.background_tasks') t " <>
+                 "WHERE CASE WHEN t.type = 'object' THEN t.value ->> 'type' = 'shell' " <>
+                 "AND json_type(t.value, '$.id') = 'text' ELSE 0 END) ELSE 0 END"
+
+  # The marks `shown/3` reads in place of the body (F-321): a post-tool row's `tool_use_id` and
+  # `duration_ms` when it reports a time, and `shells` 1 for a `Stop` that lists a shell task.
+  # One statement per column set: the backfill runs each on every row, the trigger on its row.
+  @durations "UPDATE intake_events SET tool_use_id = data ->> 'tool_use_id', " <>
+               "duration_ms = data ->> 'duration_ms' " <>
+               "WHERE event IN ('PostToolUse', 'PostToolUseFailure') AND #{@reports}"
+
+  @shells "UPDATE intake_events SET shells = 1 WHERE event = 'Stop' AND #{@lists_shell}"
+
+  # The marks' indexes and trigger come after the columns are added: a file made before has no
+  # such columns when the schema runs. The trigger marks a row as it is written, whatever
+  # statement writes it, so a row is never written without its marks.
+  @then """
+  CREATE INDEX IF NOT EXISTS intake_events_durations
+    ON intake_events (host, account, event, tool_use_id, duration_ms);
+  CREATE INDEX IF NOT EXISTS intake_events_stops
+    ON intake_events (host, account, event, session_id, written_at, shells);
+  CREATE TRIGGER IF NOT EXISTS intake_events_marks AFTER INSERT ON intake_events
+    WHEN NEW.event IN ('PostToolUse', 'PostToolUseFailure', 'Stop')
+  BEGIN
+    #{@durations} AND id = NEW.id;
+    #{@shells} AND id = NEW.id;
+  END;
+  """
+
   @open [
-    added: [intake_events: ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"]]
+    added: [
+      intake_events:
+        ["actor TEXT", "prompt TEXT", "deadline INTEGER", "held_at INTEGER"] ++
+          ["tool_use_id TEXT", "duration_ms INTEGER", "shells INTEGER"]
+    ],
+    when_added: "#{@durations}; #{@shells};",
+    then: @then
   ]
 
   @type db :: Store.db()
@@ -98,29 +148,11 @@ defmodule CodingAgentFramework.Intake.Table do
 
   @list Enum.map_join(@columns, ", ", &"s.#{&1}")
 
-  # A Stop input lists a shell task (`Tracker.Background`'s rule). The guards are `CASE`s, since
-  # SQLite does not promise to stop an `AND` early, and a JSON function raises on text that is
-  # not JSON.
-  @shell "CASE WHEN json_valid(s.data) AND json_type(s.data, '$.background_tasks') = 'array' " <>
-           "THEN EXISTS (SELECT 1 FROM json_each(s.data, '$.background_tasks') t " <>
-           "WHERE CASE WHEN t.type = 'object' THEN t.value ->> 'type' = 'shell' " <>
-           "AND json_type(t.value, '$.id') = 'text' ELSE 0 END) ELSE 0 END"
+  # A post-tool row as the tree reads it: what the durations index holds.
+  @cut ~w(id host account event tool_use_id duration_ms)a
 
-  # A post-tool row that reports a call's own time (`Tracker.Tree`'s durations).
-  @duration "CASE WHEN json_valid(s.data) THEN json_type(s.data, '$.tool_use_id') = 'text' " <>
-              "AND json_type(s.data, '$.duration_ms') = 'integer' " <>
-              "AND s.data ->> 'duration_ms' >= 0 ELSE 0 END"
-
-  # A post-tool row's columns with its `data` cut to what the durations read.
-  @cut String.replace(
-         @list,
-         "s.data",
-         "json_object('tool_use_id', s.data ->> 'tool_use_id', " <>
-           "'duration_ms', s.data ->> 'duration_ms')"
-       )
-
-  # The `+` on `account` keeps the planner on the event index, where the rows of one event are,
-  # rather than the index by time, which holds every row of the account.
+  # Each reads the marks by their index, with no JSON function (F-321). `stops` is each
+  # session's newest `Stop`, by the stops index, and every `Stop` marked as listing a shell.
   @shown [
     newest:
       "SELECT #{@list} FROM (SELECT session_id, max(written_at) AS at FROM intake_events " <>
@@ -128,13 +160,17 @@ defmodule CodingAgentFramework.Intake.Table do
         "CROSS JOIN intake_events s ON s.host = ?1 AND s.account = ?2 " <>
         "AND s.session_id = m.session_id AND s.written_at = m.at",
     stops:
-      "SELECT #{@list} FROM (SELECT *, max(written_at) OVER (PARTITION BY session_id) AS at " <>
-        "FROM intake_events WHERE host = ?1 AND event = 'Stop' AND +account = ?2 " <>
-        "AND session_id IS NOT NULL) s WHERE s.written_at = s.at OR #{@shell}",
+      "SELECT #{@list} FROM (SELECT session_id, max(written_at) AS at FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND event = 'Stop' AND session_id IS NOT NULL " <>
+        "GROUP BY session_id) m CROSS JOIN intake_events s ON s.host = ?1 " <>
+        "AND s.account = ?2 AND s.session_id = m.session_id AND s.written_at = m.at " <>
+        "AND s.event = 'Stop' UNION ALL SELECT #{@list} FROM intake_events s " <>
+        "WHERE s.host = ?1 AND s.account = ?2 AND s.event = 'Stop' AND s.shells = 1 " <>
+        "AND s.session_id IS NOT NULL",
     durations:
-      "SELECT #{@cut} FROM intake_events s WHERE s.host = ?1 " <>
-        "AND s.event IN ('PostToolUse', 'PostToolUseFailure') AND +s.account = ?2 " <>
-        "AND #{@duration}"
+      "SELECT #{Enum.join(@cut, ", ")} FROM intake_events " <>
+        "WHERE host = ?1 AND account = ?2 AND event IN ('PostToolUse', 'PostToolUseFailure') " <>
+        "AND duration_ms IS NOT NULL"
   ]
 
   @doc """
@@ -155,13 +191,22 @@ defmodule CodingAgentFramework.Intake.Table do
   @spec shown(db, String.t(), String.t()) :: [map]
   def shown(db, host, account) do
     @shown
-    |> Enum.flat_map(fn {_, sql} ->
-      for row <- Store.query(db, sql, [host, account]),
-          do: Map.new(Enum.zip(@columns, row))
+    |> Enum.flat_map(fn {name, sql} ->
+      for row <- Store.query(db, sql, [host, account]), do: shown_row(name, row)
     end)
     |> Enum.uniq_by(& &1.id)
     |> Enum.sort_by(& &1.id)
   end
+
+  # A post-tool row's `data` is made from its marks, so the row has the shape F-318's cut row
+  # had; the columns the durations index does not hold are nil.
+  defp shown_row(:durations, row) do
+    {marks, cut} = @cut |> Enum.zip(row) |> Map.new() |> Map.split([:tool_use_id, :duration_ms])
+    data = JSON.encode!(%{"tool_use_id" => marks.tool_use_id, "duration_ms" => marks.duration_ms})
+    @columns |> Map.new(&{&1, nil}) |> Map.merge(cut) |> Map.put(:data, data)
+  end
+
+  defp shown_row(_name, row), do: Map.new(Enum.zip(@columns, row))
 
   @doc "The statements `shown/3` runs, by name: what a test reads the plans of."
   @spec shown_statements() :: keyword(String.t())
