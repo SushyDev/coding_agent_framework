@@ -1613,6 +1613,17 @@ job's forwards (F-330), never through a service run on the host for it.
   UTF-8 locale on every system, and the `C` locale's own map for one the host lacks, so a host
   without it is refused at the placement, never run in `C`. The workstation is not changed: its
   programs run in the VM's own locale, and an agent's in the `LANG` its launch sets;
+- the library reads no environment, but a program it starts inherits the VM's, and git reads
+  some of it before its own flags and config (F-339): `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_COMMON_DIR` and `GIT_NAMESPACE` make a `git -C <dir>` act on another repository, and
+  `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT` and `GIT_CONFIG_PARAMETERS` pick its ssh and
+  settings (a sync's first push went to the real ssh this way, F-329). An embedding app that
+  runs inside a git hook has `GIT_DIR` and `GIT_INDEX_FILE` set. So every git the framework
+  starts runs without them: one under `env -i` (a worktree's and a checkout's git, built from
+  the project's own environment) has none to begin with, and one that keeps the VM's
+  environment (a copy's sync, here and on the host) runs under `env` with `Shell.git_env/1`
+  first, which removes each one the call does not set itself. The list is in that one function;
 - a job or service runs in a copy of the worktree it names. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification

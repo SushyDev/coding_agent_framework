@@ -28,6 +28,9 @@ defmodule CodingAgentFramework.Shell do
   `env` program, so the command is the same on this machine and over ssh (see
   `CodingAgentFramework.Holder.hold/4`).
 
+  A git the framework starts with the VM's environment runs under that `env` with `git_env/1`
+  first (F-339), so no repository or ssh this VM's environment names for git reaches it.
+
       host = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       CodingAgentFramework.Shell.run(host, "/run/bin/echo", ["hi"], timeout: 5_000)
       #=> {:ok, %{status: 0, output: "hi\\n"}}
@@ -50,6 +53,12 @@ defmodule CodingAgentFramework.Shell do
 
   # The smallest pipe buffer of the hosts the framework runs on: macOS starts a pipe at 16 KiB.
   @input_max 16_384
+
+  # What git reads from its environment before its own flags and config: a repository other
+  # than the one `-C` names, or an ssh other than the one the call chose (F-329's new-3).
+  @git_env ~w(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+              GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_SSH
+              GIT_SSH_COMMAND GIT_SSH_VARIANT GIT_CONFIG_PARAMETERS)
 
   @type result :: %{status: non_neg_integer, output: binary}
   @type outcome :: {:ok, result} | {:refused, term} | {:unknown, term}
@@ -246,6 +255,29 @@ defmodule CodingAgentFramework.Shell do
   def remote_line(%Host{} = host, words) do
     set = for {name, value} <- Host.locale_env(host), do: name <> "=" <> shell_quote(value)
     Enum.join(set ++ Enum.map(words, &shell_quote/1), " ")
+  end
+
+  @doc """
+  The words the `env` program takes before a git the framework starts (F-339): `-u` of each
+  variable git reads before its flags and config (the repository ones, such as `GIT_DIR` and
+  `GIT_INDEX_FILE`, the ssh ones, and `GIT_CONFIG_PARAMETERS`), then the call's own `set`. A
+  variable the call sets is not removed, so its value is the call's. An embedding app that runs
+  inside a git hook, where git sets `GIT_DIR`, still has each `git -C <dir>` act on `<dir>`.
+  Pure; the same words on this machine and, inside `remote_line/2`, on another host.
+
+      iex> words = CodingAgentFramework.Shell.git_env([{"GIT_SSH_VARIANT", "simple"}])
+      iex> Enum.take(words, 4)
+      ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE"]
+      iex> List.last(words)
+      "GIT_SSH_VARIANT=simple"
+      iex> "GIT_SSH_VARIANT" in words
+      false
+  """
+  @spec git_env([{String.t(), String.t()}]) :: [String.t()]
+  def git_env(set \\ []) do
+    names = for {name, _} <- set, do: name
+    unset = for name <- @git_env, name not in names, do: ["-u", name]
+    List.flatten(unset) ++ for({name, value} <- set, do: name <> "=" <> value)
   end
 
   @doc """
