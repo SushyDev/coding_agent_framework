@@ -23,7 +23,10 @@ defmodule CodingAgentFramework do
   and is restarted with it (the reaper's death ends every group it held). Each part starts after the parts it is given. The
   two HTTP endpoints start after the part they serve, on 127.0.0.1. `Intake.Drain` starts right
   after the hooks' listener, so a stop ends it first: it answers each held hook with a pass and
-  settles its row `passed` before the listener goes (F-335).
+  settles its row `passed` before the listener goes (F-335). `Scheduler.Drain` starts right
+  after the `Scheduler`, which starts after that listener, so a stop ends it before both: it
+  refuses each queued lease request `stopping`, and a heavy command's wrapper queued on the
+  listener reads `refused stopping -` before the listener goes (F-340).
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -1139,12 +1142,14 @@ defmodule CodingAgentFramework do
 
   # The drain's call waits its `timeout` and `Intake`'s call margin past it, so the child's
   # bound sits above both.
-  defp shutdown(c, :intake_drain),
-    do:
-      Config.options(c, :intake_drain, timeout: @drain_timeout)[:timeout] + 5_000 +
-        @listener_margin
+  defp shutdown(c, key) when key in [:intake_drain, :scheduler_drain],
+    do: drain_timeout(c) + 5_000 + @listener_margin
 
   defp shutdown(_c, _key), do: 5_000
+
+  # One bound for a stop's drains, the hooks' and the queue's (F-340): the config's
+  # `intake_drain` `timeout`.
+  defp drain_timeout(c), do: Config.options(c, :intake_drain, timeout: @drain_timeout)[:timeout]
 
   # A raised error, as the app records it (F-126's new-1): a part's process that ends by a
   # crash, not a `{:unknown, reason}` answer, which its caller already holds and an act's row
@@ -1400,6 +1405,13 @@ defmodule CodingAgentFramework do
               interval: every,
               notify: notify
             ] ++ allowance(w)}
+         end},
+        # Right after the `Scheduler`, so `rest_for_one` stops it before the `Scheduler` and the
+        # hooks' listener: its stop refuses each queued request `stopping`, and a wrapper queued
+        # on that listener reads it before the listener goes (F-340).
+        {:scheduler_drain,
+         fn pid ->
+           {Scheduler.Drain, scheduler: pid.(:scheduler), timeout: drain_timeout(c)}
          end},
         # Before `Delegates`, which stores each brief and report in it.
         {:mailbox,

@@ -29,6 +29,7 @@ defmodule CodingAgentFramework.Runs.Plug do
     * `refused <reason> <retry time>`: the `Scheduler`'s refusal, the time in UTC (ISO 8601);
       a pressure refusal goes on with its level and the reading that set it (F-276), `refused
       pressure <time> severe: memory full 2.00% over 1.00%`;
+      `stopping` when a stop's drain refused it, queued or new (F-340, `Scheduler.drain/2`),
       `used` when the id's lease is another process's or was released, `bad_<field>` for a
       request out of shape, a refusal of `units` by its first word, each with `-` for a time;
     * `unknown <reason>`: no answer from the `Scheduler` (gone, or past its deadline).
@@ -319,7 +320,11 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   # The whole reason (F-276): the word and the retry time, then, for pressure, the level and the
   # reading that set it, as the wrapper prints them.
+  # A refusal with no retry time, a stop's drain's (F-340), takes `-` as the other timeless
+  # refusals do, so the wrapper says `not run (stopping)`.
   @doc false
+  def refused(reason, nil), do: "refused #{word(reason)} -"
+
   def refused(reason, retry_at) do
     case reason do
       {:pressure, level, reading} ->

@@ -1180,7 +1180,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
-| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335) | each part's |
+| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) | each part's |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
@@ -1416,6 +1416,19 @@ any reply does (new-4).
   id, holds nothing, is a row the `Tracker` shows, and is never a failed run. Requests are
   idempotent by request id: the lease is looked up before any refusal is decided, so a second
   request answers the lease already granted.
+  - **A stop drains the queue first** (F-340, `Schedule.tla`'s `DrainStarts` and
+    `DrainedStop`). A heavy command's wrapper queued for its lease keeps a chunked response
+    open on the hooks' listener, which stops after the `Scheduler`. The tree's
+    `Scheduler.Drain` starts right after the `Scheduler`, so `rest_for_one` stops it before
+    both, and its `terminate` calls `Scheduler.drain/2`: every queued request is refused
+    `{:stopping, nil}` (a row with no retry time) and its requester told, and until
+    `Scheduler.reopen/1` (the child's next start) every request with no lease yet is refused
+    so at once. The plug writes `refused stopping -`, the wrapper prints `caf-run: not run
+    (stopping)` and exits 75 with nothing run, and the listener then has no queued wrapper
+    open. A lease granted before is untouched: a wrapper that became its command has no
+    stream, and its row is read by the reclaimer after the next start. The drain's call is
+    bound by the config's `intake_drain` `timeout`, one bound for both drains. A crash has no
+    drain.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting

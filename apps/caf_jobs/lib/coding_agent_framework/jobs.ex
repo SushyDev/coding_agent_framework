@@ -454,6 +454,8 @@ defmodule CodingAgentFramework.Jobs do
     {reason, retry_at} =
       case not_granted do
         {:refused, {reason, retry_at}} when is_integer(retry_at) -> {reason, retry_at}
+        # A stop's drain gives no time (F-340): ask again once the framework is back.
+        {:refused, {:stopping, nil}} -> {:stopping, now()}
         {:refused, reason} -> {reason, now()}
         {:unknown, reason} -> {{:unknown, reason}, now()}
       end
