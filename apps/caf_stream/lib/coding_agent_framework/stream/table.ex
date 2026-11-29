@@ -2,8 +2,10 @@ defmodule CodingAgentFramework.Stream.Table do
   @moduledoc """
   `stream_delegates`, one row per headless delegate a host's `Stream` follows, with its fold
   (`CodingAgentFramework.Stream.Fold`) and so its offset, its message and request rows and its
-  lines not yet claimed; and `stream_reads`, one row per host read at least once. `Stream` is
-  the one writer; any process may open the file and read.
+  lines not yet claimed; and `stream_reads`, one row per host read at least once, with the time
+  of the last read that wrote: the first, or one that changed a row. A read that changed nothing
+  writes no time (F-322), so `read_at` is not a sign that `Stream` still reads. `Stream` is the
+  one writer; any process may open the file and read.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Stream.Table.open(path)
@@ -52,7 +54,8 @@ defmodule CodingAgentFramework.Stream.Table do
   def open(path), do: Store.open(path, @schema)
 
   @doc """
-  A host's rows and when it was last read; `:unread` before. Each row holds its fold's fields
+  A host's rows and the time of the last read that wrote (the first, or one that changed a
+  row); `:unread` before the first. Each row holds its fold's fields
   beside `id`, `session`, `socket` and `transcript`, the lines' text left out, and
   `load_problems`: what was wrong with the stored fold (`[]` when nothing), as `load/1` says.
   """
@@ -72,7 +75,7 @@ defmodule CodingAgentFramework.Stream.Table do
     |> Enum.map(&to_row/1)
   end
 
-  @doc "When `host` was last read, or `:unread`."
+  @doc "The time of `host`'s last read that wrote, as `rows/2` gives it, or `:unread`."
   @spec last_read(db, String.t()) :: :unread | {:ok, integer}
   def last_read(db, host) do
     case Store.query(db, "SELECT read_at FROM stream_reads WHERE host = ?1", [host]) do
