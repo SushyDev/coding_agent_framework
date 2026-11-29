@@ -6,6 +6,8 @@ defmodule CodingAgentFramework.Tmux.CLI do
   A server is named `{:name, name}` (`tmux -L name`) or `{:socket, path}` (`tmux -S path`, used
   by tests so each owns its server). The server reads `config` when it starts, `/dev/null` by
   default: it is the framework's own, and a user's config could change its indexes or options.
+  Every client runs with `-u`, so what it prints keeps its tabs and its UTF-8 whatever the
+  caller's locale: under `LC_CTYPE=C`, tmux writes each of them as `_`.
 
       iex> host = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       iex> paths = %{tmux: "/run/bin/tmux", rm: "/run/bin/rm", sh: "/run/bin/sh", head: "/run/bin/head"}
@@ -360,7 +362,9 @@ defmodule CodingAgentFramework.Tmux.CLI do
     Shell.run(s.host, program, words, timeout: s.timeout)
   end
 
-  # tmux on this server, with its config, and `args`.
+  # tmux on this server, with its config, and `args`. `-u` because a client whose locale is not
+  # UTF-8 (a command over a non-interactive ssh has an empty `LANG`) writes each tab and each
+  # non-ASCII byte of a format's output as `_`, and every parser here splits on tabs (F-328).
   defp tmux_argv(%__MODULE__{server: server} = s, args) do
     socket =
       case server do
@@ -368,7 +372,7 @@ defmodule CodingAgentFramework.Tmux.CLI do
         {:socket, path} -> ["-S", path]
       end
 
-    [s.tmux | socket] ++ ["-f", s.config | args]
+    [s.tmux, "-u" | socket] ++ ["-f", s.config | args]
   end
 
   # The client that may start the server runs in a scope of its own, named anew each time.
