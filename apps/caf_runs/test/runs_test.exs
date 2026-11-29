@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.RunsTest do
 
       # The same id again takes no second slot: its lease was used.
       assert {:ok, %{status: 75, output: out}} = wrapped(ctx.runs, "toolu_1", "echo again")
-      assert out =~ "caf-run: not run: the lease was refused (used)"
+      assert out =~ "caf-run: not run: the lease was refused (used)\n"
       refute out =~ "again\n"
     end
 
@@ -236,7 +236,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{status: 75, output: long}} =
                sh.(~s('#{wrapper}' --wait 11 heavy toolu_l fix-1 -- 'echo long'))
 
-      assert long =~ "caf-run: not run: the lease was refused (long_wait)"
+      assert long =~ "caf-run: not run (long_wait)\n"
 
       for bad <- ["0", "1.5", "010", "abc"] do
         assert {:ok, %{status: 64}} =

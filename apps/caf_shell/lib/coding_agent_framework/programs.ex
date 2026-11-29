@@ -226,7 +226,13 @@ defmodule CodingAgentFramework.Programs do
     with [] <- names -- @names,
          {:ok, %{status: 0, output: out}} <- Shell.run(host, @sh, args, opts) do
       lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, "\t", parts: 2)
-      os = Enum.find_value(lines, :unknown, fn l -> with ["os", os] <- l, do: os_named(os) end)
+      # A line that is not the os's is nil, so the read never takes another line (F-336).
+      os =
+        Enum.find_value(
+          lines,
+          :unknown,
+          &with(["os", os] <- &1, do: os_named(os), else: (_ -> nil))
+        )
 
       charmap =
         Enum.find_value(lines, :unknown, &with(["charmap", c] <- &1, do: c, else: (_ -> nil)))

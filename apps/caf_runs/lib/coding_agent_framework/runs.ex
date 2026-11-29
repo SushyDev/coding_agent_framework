@@ -26,8 +26,12 @@ defmodule CodingAgentFramework.Runs do
   Granted, it `exec`s the command in `sh -c`: the process that asked becomes the command, so
   its output is the command's, its exit code is the command's, and the lease's holder is that
   process, `{"run", "<pid> <start time>"}`. Refused, it prints one line with the whole reason
-  (for pressure its level and the reading that set it, F-276) and the retry time and exits 75,
-  and nothing ran. A request pressure bars waits in the queue, its queued line saying so.
+  (for pressure its level and the reading that set it, F-276) and exits 75, and nothing ran.
+  The line names the lease only when the lease was refused (F-336): the `Scheduler`'s refusal,
+  `caf-run: not run: the lease was refused (caller_gone); try again after <time>`, or `used`, the
+  id's lease already taken, with no time. Any other refusal says only what happened, `caf-run:
+  not run (copy_busy)`, as for a forward with no listener, a bad host or a wait past the bound.
+  A request pressure bars waits in the queue, its queued line saying so.
 
   **A landing's class is the app's** (F-315). The class is the wrapper's first argument, so any
   agent could type `caf-run landing …` and be served ahead of builders and past `high`
@@ -254,7 +258,15 @@ defmodule CodingAgentFramework.Runs do
         why=$2 at=$3
         shift 3
         [ "$#" -eq 0 ] || why="$why $*"
-        printf 'caf-run: not run: the lease was refused (%s); try again after %s\n' "$why" "$at" >&2
+        # Only the `Scheduler`'s refusal gives a time, and `used` is the id's lease taken: those
+        # name the lease. A forward, a busy copy or a bad host is not one (F-336).
+        if [ "$at" != - ]; then
+          printf 'caf-run: not run: the lease was refused (%s); try again after %s\n' "$why" "$at" >&2
+        elif [ "$why" = used ]; then
+          printf 'caf-run: not run: the lease was refused (%s)\n' "$why" >&2
+        else
+          printf 'caf-run: not run (%s)\n' "$why" >&2
+        fi
         exit 75 ;;
       unknown*) why=${last#unknown } ;;
       *) why='the framework did not answer' ;;
