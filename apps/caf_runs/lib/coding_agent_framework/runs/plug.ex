@@ -9,8 +9,14 @@ defmodule CodingAgentFramework.Runs.Plug do
   The request's own process is the `Scheduler`'s requester, so a wrapper that goes away while
   queued leaves the queue, refused `caller_gone`. The request is `%{id: "run:" <> tool_use_id,
   class: class, module: agent, account: nil, units: units, holder: {"run", "<pid> <start>"},
-  wait: wait, where: %{host: host}}`, the units from the app's `units:` function of the class
-  and the agent. `host` is the plug's `host:`, the host it runs on: it answers 127.0.0.1 alone,
+  wait: wait, where: %{host: host}}`, the units from the app's `units:` function of the class,
+  the agent and the run's place: the `where:` answer for the wrapper's directory, read once
+  for the request, or nil when the wrapper sent none (F-315), so a run no agent asks for takes
+  its project from its folder. A request for class `landing` is the class only when its
+  command matches an entry of class `:landing` in the app's list (`policy:`, the first match
+  deciding, as the rewrite reads it), and is refused `landing_unlisted` otherwise, before
+  anything is asked: any wrapper can name a class, and the landing class is served ahead of
+  builders and passes `high` pressure (F-315). `host` is the plug's `host:`, the host it runs on: it answers 127.0.0.1 alone,
   so every wrapper it serves runs there, and the lease is that host's slot (F-292); without
   `host:` the request names none, the `Scheduler`'s own. `wait` is the wrapper's own
   (`caf-run --wait`, F-292), or else the plug's `wait:`; it is the request's caller deadline
@@ -51,7 +57,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   is then a local one, `granted <lease id>` or queued under the workstation's slot.
 
       iex> plug = CodingAgentFramework.Runs.Plug
-      iex> opts = plug.init(scheduler: fn -> nil end, units: fn _, _ -> {:ok, %{}} end, secret: "s")
+      iex> opts = plug.init(scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end,
+      ...>   secret: "s")
       iex> conn = Plug.Test.conn(:get, "/runs") |> plug.call(opts)
       iex> conn.status
       405
@@ -127,13 +134,36 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp lease(conn, opts, ask) do
     wait = ask.wait || opts.wait
 
-    case opts.units.(ask.class, ask.agent) do
-      _ when wait > opts.max_wait -> answer(conn, "refused long_wait -")
-      {:ok, units} when ask.host != nil -> remote(conn, opts, %{ask | wait: wait}, units)
-      {:ok, units} -> request(conn, opts, %{ask | wait: wait}, units)
-      {:refused, why} -> answer(conn, "refused #{word(why)} -")
+    cond do
+      wait > opts.max_wait ->
+        answer(conn, "refused long_wait -")
+
+      not listed?(opts.policy, ask) ->
+        answer(conn, "refused landing_unlisted -")
+
+      true ->
+        # The run's place, read once for the request: its units and a run on another host's
+        # copy both take it (F-315).
+        place = if ask.cwd, do: opts.where.(ask.agent, ask.cwd)
+        ask = Map.merge(ask, %{wait: wait, place: place})
+
+        case opts.units.(ask.class, ask.agent, place) do
+          {:ok, units} when ask.host != nil -> remote(conn, opts, ask, units)
+          {:ok, units} -> request(conn, opts, ask, units)
+          {:refused, why} -> answer(conn, "refused #{word(why)} -")
+        end
     end
   end
+
+  # The landing class is the app's word, never the asker's alone (F-315): its command must
+  # match an entry of class `:landing` in the app's list, the first match deciding, as the
+  # rewrite reads it. Any wrapper can name the class; only the app's list grants it.
+  defp listed?(_policy, %{class: class}) when class != :landing, do: true
+
+  defp listed?(%Runs{} = policy, %{command: command}) when is_binary(command),
+    do: Runs.class(policy, command) == {:ok, :landing}
+
+  defp listed?(_policy, _ask), do: false
 
   # The host is the app's, never the wrapper's word: the command must match an entry of the
   # app's list that names that host, as a wrapper on this host cannot name another (F-292). The

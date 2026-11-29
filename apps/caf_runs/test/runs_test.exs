@@ -106,7 +106,7 @@ defmodule CodingAgentFramework.RunsTest do
         {Runs.Plug,
          [
            scheduler: fn -> s end,
-           units: fn :heavy, _ -> {:ok, %{"slot" => 1}} end,
+           units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
            secret: @secret
          ] ++ plug_opts}
 
@@ -275,7 +275,7 @@ defmodule CodingAgentFramework.RunsTest do
            send(test, :asked)
            nil
          end,
-         units: fn _, _ -> {:ok, %{"slot" => 1}} end,
+         units: fn _, _, _ -> {:ok, %{"slot" => 1}} end,
          secret: @secret}
 
       server =
@@ -401,7 +401,11 @@ defmodule CodingAgentFramework.RunsTest do
 
   test "the endpoint refuses a wrong secret and a request out of shape" do
     opts =
-      Runs.Plug.init(scheduler: fn -> nil end, units: fn _, _ -> {:ok, %{}} end, secret: @secret)
+      Runs.Plug.init(
+        scheduler: fn -> nil end,
+        units: fn _, _, _ -> {:ok, %{}} end,
+        secret: @secret
+      )
 
     post = fn body, secret ->
       Plug.Test.conn(:post, "/runs", body)

@@ -1273,7 +1273,7 @@ defmodule CodingAgentFramework do
        fn pid ->
          # Its wrappers run on the workstation, so their slot is its (F-292); a command the
          # app's list places on another host runs there as a job, in the agent's copy (F-296).
-         units = &run_units(c, w, &1, &2)
+         units = &run_units(c, w, &1, &2, &3)
 
          runs = [
            scheduler: fn -> pid.(:scheduler) end,
@@ -1775,10 +1775,17 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # A heavy command's units, by its class and its agent's project, as a job's are.
-  defp run_units(c, w, class, agent) do
-    project = Map.get(Sessions.Agents.get(w.agents, agent) || %{}, :project)
-    job_units(c, class, project)
+  # A heavy command's units, by its class and its project, as a job's are: its agent's, or for
+  # a run no agent asks for, its folder's, the place `Runs.Plug` read once from `run_place/4`
+  # (F-315). A landing from a folder the framework does not know is refused with the folder's
+  # reason; other classes need no project.
+  defp run_units(c, w, class, agent, place) do
+    case {Sessions.Agents.get(w.agents, agent), place} do
+      {nil, {:ok, %{project: project}}} -> job_units(c, class, project)
+      {nil, {:refused, why}} when class == :landing -> {:refused, why}
+      {nil, _none} -> job_units(c, class, nil)
+      {row, _place} -> job_units(c, class, Map.get(row, :project))
+    end
   end
 
   # Where a heavy run on another host works: an agent's place, or, for a run no agent asks for

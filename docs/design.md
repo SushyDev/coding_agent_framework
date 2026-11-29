@@ -1498,7 +1498,14 @@ any reply does (new-4).
     app's declaration: in the example a heavy slot and its project's landing lock
     (`land:<project>`, capacity one), so it is one gang lease. The app names the class in its
     `Jobs.run/6` (`CodingAgentFramework.job_units/3`); an agent's heavy command takes its class
-    from the app's list of heavy commands (F-171). A refused job's row says why and when to
+    from the app's list of heavy commands (F-171). The class of a landing comes from the app's
+    list, never from the asker alone (F-315): a wrapper that asks `landing` is granted it only
+    when its command matches an entry of class `:landing` there (the first match deciding, as
+    the rewrite reads it), and is refused `landing_unlisted` otherwise, before any request, so
+    no agent jumps builders or passes `high` pressure by typing the class. A run no agent asks
+    for (the app's lander) takes its project, and so its landing lock, from its folder, the
+    same `Runs.folder/2` answer that places it on another host; a folder the framework does not
+    know refuses a landing with the folder's reason. A refused job's row says why and when to
     retry, under a new job id.
   - **Slots per host** (F-292, `HostSlots.tla`). A resource is declared by its name, the
     workstation's or of no host (a seat, a lock), or for another host as `{name, host}`
