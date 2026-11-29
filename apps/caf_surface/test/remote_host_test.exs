@@ -169,17 +169,32 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
   test "HostSlots: two heavy runs on a two-slot host run while a third queues, and the workstation's slot is its own",
        c do
-    gate = Path.join(c.dir, "gate")
-    {_, 0} = System.cmd(program!(:mkfifo), [gate])
-    held = [program!(:cat), gate]
-    runs = for id <- ~w(m1 m2), do: Task.async(fn -> run(c, id, "mac", held) end)
+    ids = ~w(m1 m2)
+    gate = &Path.join(c.dir, "gate-" <> &1)
+    waiting = &Path.join(c.dir, "waiting-" <> &1)
+    for id <- ids, do: {_, 0} = System.cmd(program!(:mkfifo), [gate.(id)])
 
+    # F-333: each held job opens its own gate before it says it waits, then reads one line. A
+    # FIFO's write reaches only the readers open at that moment, so a job that opened a shared
+    # gate after the test's one write waited until its timeout; two jobs reading one pipe also
+    # split its bytes, as `read` takes one at a time. Opened read-write, the open does not wait
+    # for a writer, and the line stays in the pipe until the job reads it.
+    held = fn id ->
+      line = "exec 3<>'#{gate.(id)}'; : > '#{waiting.(id)}'; read -r go <&3 && echo \"$go\""
+      [program!(:bash), "-c", line]
+    end
+
+    runs = for id <- ids, do: Task.async(fn -> run(c, id, "mac", held.(id)) end)
+
+    # The setup (each lease, copy and start) has this bound of its own; the job's timeout, kept
+    # on the host from its wrapper's start, covers only its run.
     held? = fn ->
-      case for(
-             %{released_at: nil, units: %{"slot@mac" => 1}} = l <- Scheduler.leases(c.scheduler),
-             do: l
-           ) do
-        [_, _] = two -> {:ok, two}
+      leases =
+        for %{released_at: nil, units: %{"slot@mac" => 1}} = l <- Scheduler.leases(c.scheduler),
+            do: l
+
+      case {leases, Enum.filter(ids, &File.exists?(waiting.(&1)))} do
+        {[_, _] = two, ^ids} -> {:ok, two}
         other -> {:held, other}
       end
     end
@@ -201,8 +216,11 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # The workstation's single slot is free: a job there runs at once.
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "w1", "ws")
 
-    File.write!(gate, "go\n")
-    for t <- runs, do: assert({:ok, %{exit: 0}} = Task.await(t, scaled(20_000)))
+    for id <- ids, do: File.write!(gate.(id), "go\n")
+
+    for t <- runs,
+        do: assert({:ok, %{exit: 0, log: "go\n"}} = Task.await(t, scaled(20_000)))
+
     assert_receive {:lease, "m3", {:ok, %{units: %{"slot@mac" => 1}}}}, scaled(10_000)
   end
 
