@@ -3100,7 +3100,13 @@ finished or failed one whose report is taken, or a refused one, once its agent r
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
 7.5 s by default, half a state read's bound), each read taking what is left of it; past it the
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
-goes on to the next row. A fix's state read asks no fresh read of `Stream`'s logs: a headless
+goes on to the next row. The idle pass after the walk, which reads each running row for an
+idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
+same budget, with a fix's call served after each, so it too holds a call one row at most. A
+read there that fails or runs out keeps the row's idle state as it was. A restarted `Delegates`
+asks `Stream` for no read before its first settle: it reads `Stream`'s rows as last folded,
+`Stream` reads each log on its own interval, and the cue of what it writes settles again.
+A fix's state read asks no fresh read of `Stream`'s logs: a headless
 delegate's state is `Stream`'s row as `Stream` last folded it, and an interactive one's is read
 from tables alone. Its reads of other processes take what is left of its own bound, not a
 step each, and one that runs out answers `{:unknown, {:timeout, step}}` with the step named.
