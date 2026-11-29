@@ -134,8 +134,11 @@ defmodule CodingAgentFramework.MailboxReloadTest do
   # ReloadAnswered, ReloadBound: a waiter whose hold never ends after the pass leaves the
   # reload unknown at the bound, with nothing typed.
   test "a waiter that never ends its hold leaves the reload unknown at the bound", ctx do
-    main(ctx, ctx.sessions)
+    main = main(ctx, ctx.sessions)
     m = mailbox(ctx, Keyword.put(ctx.mopts, :intake, start_supervised!({StuckIntake, self()})))
+    # The pass is taken only for a turn that reads ended: the start's first turn over, its
+    # session file idle, with the waiter held. A loaded host ends that turn later (F-320).
+    assert {:ok, "idle"} = idle(ctx, main)
 
     assert {:unknown, {:held, {:turn, :waiter}}} = Mailbox.reload_plugins(m, "main", hold: 500)
     assert_received :passed
@@ -156,6 +159,24 @@ defmodule CodingAgentFramework.MailboxReloadTest do
     pid = start_supervised!({Mailbox, mopts})
     Agent.update(ctx.route, fn _ -> pid end)
     pid
+  end
+
+  # The status the stand-in's session file says, once it says idle.
+  defp idle(ctx, main) do
+    file = Path.join([ctx.account.config_dir, "sessions", "#{main.pid}.json"])
+
+    await(
+      fn ->
+        # A file that reads busy is `{:ok, _}` too: only idle ends the wait.
+        with {:ok, text} <- File.read(file),
+             {:ok, %{"status" => "idle"}} <- JSON.decode(text) do
+          {:ok, "idle"}
+        else
+          other -> {:waiting, other}
+        end
+      end,
+      scaled(10_000)
+    )
   end
 
   defp await_waiter(ctx, main, want) do

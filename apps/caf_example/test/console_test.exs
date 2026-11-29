@@ -234,7 +234,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
     # Runs `act` until the output shows `text`.
     see = fn act, text ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, 20_000) do
+      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, scaled(20_000)) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end
@@ -282,7 +282,8 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     see.(fn -> Console.requests(caf, "app-main") end, "app-main holds no permission request")
 
     # The operator's run_delegate prints the report once it comes, from a process of its own.
-    :ok = Console.run_delegate(caf, "app-main", "app", "unit/two", "Go.", timeout: 20_000)
+    # Its bound covers a whole delegate's start and turn, which load lengthens (F-320).
+    :ok = Console.run_delegate(caf, "app-main", "app", "unit/two", "Go.", timeout: scaled(20_000))
     see.(fn -> :ok end, ~s|run_delegate unit/two: ok: %{|)
     assert out.() =~ ~s|delegate: "app-unit-two"|
 

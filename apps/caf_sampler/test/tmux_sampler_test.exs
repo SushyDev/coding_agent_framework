@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.TmuxSamplerTest do
     {_child, master} = hold!(ctx, "alpha")
     {:ok, _} = Tmux.new_session(ctx.server, "keeper", [program!(:cat)])
     kill(master, "-KILL")
-    assert {:ok, :stale} = await(fn -> stale(ctx.holder) end)
+    assert {:ok, :stale} = await(fn -> stale(ctx.holder) end, scaled(5_000))
     # A viewer's dtach -a would fail on the stale socket; a pane tagged for alpha stays.
     {:ok, pane} = Tmux.new_session(ctx.server, "alpha", [program!(:cat)])
     rows = sample!(ctx)
@@ -195,10 +195,12 @@ defmodule CodingAgentFramework.TmuxSamplerTest do
     Tmux.new_session(ctx.server, name, argv)
   end
 
+  # The socket reads live until the kernel has ended the killed master, which a loaded host does
+  # later: only `:stale` ends the wait, as `await/2` ends on any `{:ok, _}` (F-320).
   defp stale(holder) do
     case Holder.state(holder, "alpha") do
       {:ok, :stale} -> {:ok, :stale}
-      other -> other
+      other -> {:waiting, other}
     end
   end
 
