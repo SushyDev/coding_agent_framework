@@ -665,6 +665,12 @@ defmodule CodingAgentFramework.Sessions do
   no prune: removed when the path is gone from it. The branch stays. A tree kept settles its
   act `failed` with the refusal, its state freed, so the tree's next start tries it again.
 
+  The act's state is `<path>@<head>`. Once an act of that state ended without freeing it (a
+  restart cut it, git did not answer, or it removed a tree since made again at that head), the
+  next attempt is keyed after the newest one, `<path>@<head>~<id>` (F-324). A tree read gone
+  after a cut act records that act `verified`, once. The sweep's claims name this process as
+  their `healer:`, so its restart closes the ones it cut.
+
   Once the tree is gone, removed now or absent already (not listed, nothing at the path), each
   copy of it that the app's `copies:` lists is removed, as an act of its own (F-323, actor
   `framework`, act `remove_copy`, detail: the host, the copy's path there and the worktree).
@@ -3054,7 +3060,10 @@ defmodule CodingAgentFramework.Sessions do
 
     case sweepable(state, name) do
       %{} = row ->
+        # The sweep's claims name this process as their healer, so its restart closes the ones
+        # it cut (`Acts.interrupt/2` at its init, F-324).
         {run, acts, uses, copies} = {runner(state), state.acts, state.uses, state.copies}
+        acts = {acts, actor(state)}
         task = Task.async(fn -> {:swept, sweep_tree(run, acts, {uses, copies}, row)} end)
         put_in(state.sweeps.at, %{ref: task.ref, name: name, path: row.cwd})
 
@@ -3088,7 +3097,7 @@ defmodule CodingAgentFramework.Sessions do
     answer =
       with {:ok, list} <- git(run, project, :list) do
         case Worktree.listed(list, path) do
-          :absent -> absent(run, path)
+          :absent -> with {:ok, :absent} = gone <- absent(run, path), do: gone(acts, row, gone)
           listed -> remove_tree(run, acts, uses, row, list, listed)
         end
       end
@@ -3099,14 +3108,16 @@ defmodule CodingAgentFramework.Sessions do
     answer
   end
 
-  defp remove_tree(run, acts, uses, %{cwd: path, branch: branch} = row, list, listed) do
+  defp remove_tree(run, {acts, healer}, uses, %{cwd: path, branch: branch} = row, list, listed) do
     project = %{repo: row.repo}
     head = Worktree.head(list, path)
     detail = %{path: path, branch: branch, head: head, why: "agent ended"}
 
-    with {:ok, id} <-
-           Acts.claim(acts, @framework, row.name, "#{path}@#{head}", :remove_worktree,
-             detail: detail
+    with {:ok, state} <- tree_state(acts, row, "#{path}@#{head}"),
+         {:ok, id} <-
+           Acts.claim(acts, @framework, row.name, state, :remove_worktree,
+             detail: detail,
+             healer: healer
            ) do
       case swept(run, project, uses, row, listed) do
         {:refused, why} = refused ->
@@ -3117,6 +3128,51 @@ defmodule CodingAgentFramework.Sessions do
           Acts.answered(acts, id, answer)
           answer
       end
+    end
+  end
+
+  # The state a removal claims (F-324, Start.tla's SweepClaims): `<path>@<head>`, or, once an
+  # act of it ended, `<path>@<head>~<id>` after the newest one. Acts never reopens an ended row
+  # and keeps its state claimed: one a restart cut (`interrupted`), one git did not answer
+  # (`unknown`, the tree perhaps still there), and one that removed a tree since made again at
+  # that head. So the next attempt is keyed after it, and two sweeps after the same act meet in
+  # its claim. An open one is claimed by its own state, and refused `{:claimed, by}`.
+  defp tree_state(acts, row, base) do
+    case newest_tree_act(acts, row, &(&1 == base or String.starts_with?(&1, base <> "~"))) do
+      {:ok, nil} -> {:ok, base}
+      {:ok, %{status: status, state: state}} when status in ["claimed", "acted"] -> {:ok, state}
+      {:ok, %{id: id}} -> {:ok, "#{base}~#{id}"}
+      other -> other
+    end
+  end
+
+  # A tree gone at the read after a cut removal: git did remove it, so the cut act is recorded
+  # `verified`, once (keyed as the next attempt after it), and the sweep goes on to the copies.
+  defp gone({acts, _}, %{cwd: path} = row, gone) do
+    with {:ok, %{id: id, state: state} = act} <-
+           newest_tree_act(acts, row, &String.starts_with?(&1, path <> "@")),
+         true <- cut?(act) do
+      base = String.replace(state, ~r/~\d+\z/, "")
+      detail = %{path: path, cut: id, why: "absent after a cut removal"}
+
+      Acts.record(acts, @framework, row.name, :remove_worktree, :verified, [detail: detail],
+        state: "#{base}~#{id}"
+      )
+    end
+
+    gone
+  end
+
+  defp cut?(%{status: "interrupted"}), do: true
+  defp cut?(%{status: "settled", outcome: "unknown"}), do: true
+  defp cut?(_), do: false
+
+  # The newest removal act of the row's tree whose state still holds (a freed one moved its
+  # state into its detail) and matches `match?`.
+  defp newest_tree_act(acts, row, match?) do
+    with {:ok, rows} <-
+           Acts.rows(acts, actor: @framework, target: row.name, act: "remove_worktree") do
+      {:ok, rows |> Enum.filter(&(is_binary(&1.state) and match?.(&1.state))) |> List.last()}
     end
   end
 
@@ -3142,11 +3198,12 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  defp remove_copy(acts, row, %{host: host, path: path, remove: remove}, at) do
+  defp remove_copy({acts, healer}, row, %{host: host, path: path, remove: remove}, at) do
     state = "#{host}:#{row.project}/#{row.name}@#{at}"
     detail = %{host: host, path: path, worktree: row.cwd}
+    opts = [detail: detail, healer: healer]
 
-    with {:ok, id} <- Acts.claim(acts, @framework, row.name, state, :remove_copy, detail: detail),
+    with {:ok, id} <- Acts.claim(acts, @framework, row.name, state, :remove_copy, opts),
          do: Acts.answered(acts, id, call_fun(remove))
   end
 

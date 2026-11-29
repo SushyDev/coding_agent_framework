@@ -170,6 +170,21 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     refute File.exists?(c)
   end
 
+  test "CutTreeSwept: a removal a restart cut, the tree still there, is swept again", ctx do
+    path = ended!(ctx, "d13", "unit/thirteen")
+    {cut, state} = cut!(ctx, "d13", path)
+
+    # Acts keeps the cut row's state claimed, so the next attempt is keyed after it.
+    assert {:ok, 1} = Sessions.sweep(ctx.sweeper, ["d13"])
+    assert {:ok, [first, again]} = tree_acts(ctx, "d13", 2)
+    assert %{id: ^cut, status: "interrupted", state: ^state} = first
+    assert %{status: "settled", outcome: "verified"} = again
+    assert again.state == "#{state}~#{cut}"
+    # The sweep's own claim names Sessions as its healer, so a restart of it closes the claim.
+    assert %{"healer" => "sessions:" <> _} = JSON.decode!(again.detail)
+    refute File.exists?(path)
+  end
+
   describe "a swept tree's copies on another host (F-323, Start.tla's CopyRemoved)" do
     # No remote machine: the host's ssh is a stand-in that drops ssh's own arguments and runs
     # the command here, as the surface's and Copies' host tests do. The copy is made as a
@@ -214,7 +229,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert %{target: "c1", outcome: "verified"} = tree
       assert {:ok, [act]} = settled(ctx, 1, "remove_copy")
       assert %{actor: "framework", target: "c1", outcome: "verified"} = act
-      assert JSON.decode!(act.detail) == %{"host" => "mac", "path" => folder, "worktree" => path}
+      assert %{"host" => "mac", "path" => ^folder, "worktree" => ^path} = JSON.decode!(act.detail)
       refute File.exists?(path) or File.exists?(folder)
       assert Copies.turns(ctx.copies) == []
     end
@@ -240,6 +255,31 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert {:ok, [_, %{outcome: "verified"}]} = settled(ctx, 2, "remove_copy")
       assert {:ok, [_]} = settled(ctx, 1)
       refute File.exists?(folder)
+    end
+
+    test "a removal cut after git removed the tree: recorded verified, then the copy", ctx do
+      {path, copy} = copied!(ctx, "c3", "unit/c3")
+      {:ok, {folder, _lock}} = Copies.place(copy)
+      {cut, state} = cut!(ctx, "c3", path)
+      # The cut sweep's removal did run.
+      git!(ctx, ["-C", ctx.repo, "worktree", "remove", path])
+
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c3"])
+      assert {:ok, [_]} = settled(ctx, 1, "remove_copy")
+      assert {:ok, [first, gone]} = tree_acts(ctx, "c3", 2)
+      assert %{id: ^cut, status: "interrupted"} = first
+      assert %{status: "settled", outcome: "verified", state: gone_state} = gone
+      assert gone_state == "#{state}~#{cut}"
+      assert %{"cut" => ^cut, "path" => ^path} = JSON.decode!(gone.detail)
+      refute File.exists?(folder)
+
+      # Recorded once: the next sweep finds the tree absent and writes no act of it. The sweeps
+      # run in turn, so once the other name's act settled, this one's sweep has ended.
+      other = ended!(ctx, "c4", "unit/c4")
+      assert {:ok, 2} = Sessions.sweep(ctx.copier, ["c3", "c4"])
+      assert {:ok, [%{outcome: "verified"}]} = tree_acts(ctx, "c4", 1)
+      assert {:ok, [_, _]} = tree_acts(ctx, "c3", 2)
+      refute File.exists?(other)
     end
 
     # A delegate's tree with a copy on the other host, synced while it ran, then ended for good.
@@ -274,6 +314,27 @@ defmodule CodingAgentFramework.SessionsSweepTest do
   end
 
   defp delegate, do: [kind: :delegate, parent: "main"]
+
+  # A sweep's removal act of the tree at `path`, claimed as the sweep claims it and closed as a
+  # restart closes it: interrupted, its state still claimed. Answers its id and state.
+  defp cut!(ctx, name, path) do
+    head = String.trim(git!(ctx, ["-C", path, "rev-parse", "HEAD"]))
+    state = "#{path}@#{head}"
+    assert {:ok, id} = Acts.claim(ctx.acts, "framework", name, state, :remove_worktree)
+    assert {:ok, [^id]} = Acts.interrupt(ctx.acts, "framework")
+    {id, state}
+  end
+
+  # The `n` removal acts of `name`'s tree, once the newest has ended.
+  defp tree_acts(ctx, name, n) do
+    await(
+      fn ->
+        {:ok, rows} = Acts.rows(ctx.acts, target: name, act: "remove_worktree")
+        if length(rows) == n and List.last(rows).status == "settled", do: {:ok, rows}
+      end,
+      15_000
+    )
+  end
 
   # The rows of `act` once `n` of them settled.
   defp settled(ctx, n, act \\ "remove_worktree") do
