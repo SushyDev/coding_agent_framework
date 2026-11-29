@@ -1325,7 +1325,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   # 140 whose agent ended, and 10 interactive ones still running, whose transcript reads a
   # stand-in holds one row at a time. The stop's state read and its act are each answered
   # between two rows, while the settle is still held; and a row that can no longer move is not
-  # walked, though the delegate list and the cap show it as before.
+  # walked, though the delegate list and the cap show it as before. Each hold is announced; its
+  # bound covers what comes before it: a starting settle's `Stream.read`, and a served call's
+  # own reads of `Stream` (5 s each), which a loaded host makes slow.
+  @hold 30_000
   test "a stop is answered between two rows of a settle, and an ended row is not walked", ctx do
     assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
     wait = caller(ctx, u, 10_000)
@@ -1341,18 +1344,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     delegates = restart(ctx, transcripts: standin)
 
     # Its first settle holds at the first running row; the state read comes meanwhile.
-    assert_receive {:holding, ^standin}
+    assert_receive {:holding, ^standin}, @hold
     read = Task.async(fn -> Delegates.fix_state(delegates, "main", name) end)
     {:ok, _} = await(fn -> queued(delegates) end)
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
-    assert_receive {:holding, ^standin}
+    assert_receive {:holding, ^standin}, @hold
     assert {:ok, %{report: "taken"} = state} = Task.await(read, 5_000)
 
     # The stop's act, the same way: answered while the settle holds at the next row.
     stop = Task.async(fn -> Delegates.fix(delegates, "main", name, :stop, state) end)
     {:ok, _} = await(fn -> queued(delegates) end)
     :ok = __MODULE__.HeldTranscripts.release(standin, true)
-    assert_receive {:holding, ^standin}
+    assert_receive {:holding, ^standin}, @hold
     assert {:ok, :stopped} = Task.await(stop, 40_000)
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
 
