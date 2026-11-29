@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Copies do
   A copy lives at `<dir>/copies/<project>/<name>` on its host, where `dir` is the host's
   framework directory: the workstation has copies too, under the framework home. A copy is a
   map: `%{programs: programs, dir: dir, project: project, name: name}`, whose `programs` are the
-  host's own (`sh`, `mkdir`, `flock`, `rsync`, `rm`) and name the host.
+  host's own (`sh`, `mkdir`, `flock`, `rsync`, `git`, `rm`) and name the host.
 
   **The turn** is the table's row. A run takes it (`take/3`) before its sync, and gives it back
   (`give_back/3`) once its start is settled, which is the caller's act; `starting/3` marks that
@@ -17,8 +17,17 @@ defmodule CodingAgentFramework.Copies do
   turn whose sync was under way is taken as cut; one taken or synced is freed (its run's call
   ended with the restart and nothing started); one starting is kept for its caller to settle.
 
-  **The sync** (`sync/5`) sends every file git does not ignore: `git ls-files --cached --others
-  --exclude-standard`, so edits not yet committed and untracked files are in it. A path an
+  **The sync** (`sync/5`) leaves the copy a git checkout of the worktree's head (F-329), in
+  three commands, each on the host under the copy's lock, while the run holds the turn: a
+  `git push` of the head commit into the copy's own `.git` (made by `git init` on its first
+  sync), which sends only the objects the copy lacks; a reset of the copy's HEAD (detached) and
+  index to that commit, which leaves its files alone; then the rsync of the files. Every sync
+  does all three, so one a drop or a restart cut is repaired by the next. A host whose git
+  fails a step refuses the sync, and the run never starts in a copy that is not a checkout.
+
+  The rsync sends every file git does not ignore: `git ls-files --cached --others
+  --exclude-standard`, so edits not yet committed and untracked files are in it. The list
+  never names `.git`, so the copy's own is neither sent over nor deleted. A path an
   earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a file the
   copy has that no sync sent, such as a build output, stays. Before it sends, it records each
   path named in `:fetch` (size, time and hash) and answers the record, which `fetch/5` checks
@@ -49,13 +58,35 @@ defmodule CodingAgentFramework.Copies do
   @host_side "m=$1 f=$2 r=$3 d=$4 l=$5 w=$6; shift 6; \"$m\" -p \"$d\" || exit 1; " <>
                "\"$f\" -E 75 -w \"$w\" \"$l\" \"$r\" \"$@\"; s=$?; " <>
                "[ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
+  # A git step of the sync under the same lock (F-329). $1..$8: mkdir, flock, sh, git, the
+  # copy, its lock, the wait, the step's own script; then the step's arguments. The step's
+  # script gets git, the copy and those arguments. `git init` on a copy that is one already
+  # only rereads its templates.
+  @git_side "m=$1 f=$2 s=$3 g=$4 d=$5 l=$6 w=$7 x=$8; shift 8; \"$m\" -p \"$d\" || exit 1; " <>
+              "\"$f\" -E 75 -w \"$w\" \"$l\" \"$s\" -c \"$x\" caf-copies \"$g\" \"$d\" \"$@\"; " <>
+              "s=$?; [ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
+  # The push's host side: git push appends the copy's path, which the step does not read. Its
+  # stdout is the push's protocol, so init writes to stderr.
+  @receive "\"$1\" init -q \"$2\" >&2 && exec \"$1\" receive-pack \"$2\""
+  # The reset: HEAD detached at the commit and the index at its tree, the files left alone;
+  # with no commit (a worktree's unborn head), HEAD unborn and the index empty. It prints the
+  # head it set, which the sync checks.
+  @reset "g=$1 d=$2 c=$3; \"$g\" init -q \"$d\" >&2 || exit 1; if [ -n \"$c\" ]; then " <>
+           "\"$g\" -C \"$d\" update-ref --no-deref HEAD \"$c\" >&2 && " <>
+           "\"$g\" -C \"$d\" reset -q --mixed >&2 && \"$g\" -C \"$d\" rev-parse HEAD; else " <>
+           "\"$g\" -C \"$d\" symbolic-ref HEAD refs/heads/caf-none >&2 && " <>
+           "\"$g\" -C \"$d\" read-tree --empty >&2 && echo none; fi"
+  # The branch of the copy's own .git the push writes. HEAD is detached, so no push to it is
+  # refused as a push to the branch checked out.
+  @ref "refs/heads/caf-sync"
+  @host_needs [:sh, :mkdir, :flock, :rsync, :git]
 
   @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
   @type run :: String.t()
 
   @doc """
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table and the
-  file lists); `:programs`, this machine's `Programs` with `git`, `rsync` and `sh`; and
+  file lists); `:programs`, this machine's `Programs` with `git`, `rsync`, `sh` and `env`; and
   optionally `:notify`, a function of one cue: after each write of a row it gets `%{topic:
   "copies"}`, with no ids, since a copy is keyed by three columns (`Copies.Table.meta/0`).
   """
@@ -102,43 +133,125 @@ defmodule CodingAgentFramework.Copies do
 
   @doc """
   Brings the copy in step with `worktree`, for `run`, which holds the turn. Options: `:timeout`
-  (ms) of the rsync, `:lock_wait` (ms) the host side waits for the lock, `:fetch` the paths to
-  record, `:reaper` a `Shell.Reaper`. Answers `{:ok, %{record: %{path => %{size, mtime, hash} |
-  :absent}, files: n}}`, or `{:refused, {:sync, reason}}` when the sync was cut: `{:lock, ms}`
-  when the host side did not get the lock in time.
+  (ms) of the whole sync (push, reset and rsync share it), `:lock_wait` (ms) each host side
+  waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`. Answers
+  `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
+  {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
+  in time; `{:git, :push | :reset, status, output}` when the host's git failed a step, as a
+  git missing a command or too old does; `{:status, status, output}` for the rsync. A host
+  whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent.
   """
   @spec sync(GenServer.server(), copy, run, String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def sync(copies, copy, run, worktree, opts) do
     timeout = Keyword.fetch!(opts, :timeout)
     wait = Keyword.fetch!(opts, :lock_wait)
+    # The three commands share the one timeout, so every host side is sent before `until` less
+    # the wait, and none can take the lock after `until` (Copy.tla's LockSettled).
     until = System.os_time(:millisecond) + timeout + wait
+    deadline = System.monotonic_time(:millisecond) + timeout
 
     with {:ok, {path, lock}} <- place(copy),
+         {:ok, _} <- Programs.take(copy.programs, @host_needs),
          {:ok, %{local: local, dir: dir, shim: shim}} <- call(copies, :config),
+         {:ok, head} <- head(local, worktree),
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          {:ok, previous} <- call(copies, {:begin, key(copy), run, until, current}) do
       gone = for p <- previous -- current, not exists?(Path.join(worktree, p)), do: p
-      files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
-      File.write!(files, Enum.join(current ++ gone, <<0>>))
-      side = host_side(copy.programs, path, lock, wait)
-      {rsh, dest} = reach(copy.programs.host, shim)
-
-      # `--modify-window=-1` compares times to the nanosecond: the quick check of size and whole
-      # seconds skips an edit of the same size made in the same second (F-85, new-1).
-      args =
-        ["-lpt", "--modify-window=-1", "--files-from=" <> files, "--from0"] ++
-          ["--delete-missing-args", "-e", rsh] ++
-          ["--rsync-path=" <> side, worktree <> "/", dest <> ":" <> path <> "/"]
+      at = %{path: path, lock: lock, wait: wait, reach: reach(copy.programs.host, shim)}
+      step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
 
       outcome =
-        Shell.run(local.host, local.paths.rsync, args, Keyword.take(opts, [:reaper, :timeout]))
+        with :ok <- push(local, copy.programs, worktree, head, at, step.()),
+             :ok <- reset(copy.programs, head, at, step.()) do
+          files = Path.join(dir, "list-#{System.unique_integer([:positive])}")
+          File.write!(files, Enum.join(current ++ gone, <<0>>))
+          answer = rsync(local, copy.programs, worktree, files, at, step.())
+          File.rm(files)
+          answer
+        end
 
-      File.rm(files)
-      finish(copies, copy, run, current, record, wait, outcome)
+      finish(copies, copy, run, current, record, outcome)
     end
   end
+
+  defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
+
+  # The push of the worktree's head into the copy's own .git, which its host side makes with
+  # git init on the copy's first sync. Only the objects the copy lacks go. The worktree's hooks
+  # and signing settings are not the copy's business, so neither runs. The ssh is the rsync's,
+  # set in git's environment, which wins over an ssh this VM's environment names for git
+  # (`GIT_SSH_COMMAND`); "simple" makes git pass it only the host and the command.
+  defp push(_local, _programs, _worktree, :none, _at, _opts), do: :ok
+
+  defp push(local, programs, worktree, sha, at, opts) do
+    {rsh, dest} = at.reach
+    side = git_side(programs, at, @receive, [])
+
+    args =
+      ["GIT_SSH_COMMAND=" <> rsh, "GIT_SSH_VARIANT=simple", local.paths.git] ++
+        ["-c", "push.gpgSign=false", "-C", worktree, "push", "--quiet", "--force"] ++
+        ["--no-verify", "--recurse-submodules=no", "--receive-pack=" <> side] ++
+        [dest <> ":" <> at.path, sha <> ":" <> @ref]
+
+    case local.host |> Shell.run(local.paths.env, args, opts) |> step(:push, at.wait) do
+      {:ok, _} -> :ok
+      other -> other
+    end
+  end
+
+  # HEAD and the index at the pushed commit, under the lock; the files stay as they are, for the
+  # rsync to lay the worktree's over them. It answers the head it set, which must be the sync's.
+  defp reset(programs, head, at, opts) do
+    sha = if head == :none, do: "", else: head
+    [sh | args] = git_side_words(programs, at, @reset, [sha])
+
+    case programs.host |> Shell.run(sh, args, opts) |> step(:reset, at.wait) do
+      {:ok, out} ->
+        if last_line(out) == if(head == :none, do: "none", else: sha),
+          do: :ok,
+          else: {:cut, {:git, :reset, :head, String.slice(out, -400, 400)}}
+
+      other ->
+        other
+    end
+  end
+
+  defp rsync(local, programs, worktree, files, at, opts) do
+    {rsh, dest} = at.reach
+    side = host_side(programs, at.path, at.lock, at.wait)
+
+    # `--modify-window=-1` compares times to the nanosecond: the quick check of size and whole
+    # seconds skips an edit of the same size made in the same second (F-85, new-1). The list
+    # names only what git lists, so the copy's .git is never sent over, nor deleted.
+    args =
+      ["-lpt", "--modify-window=-1", "--files-from=" <> files, "--from0"] ++
+        ["--delete-missing-args", "-e", rsh] ++
+        ["--rsync-path=" <> side, worktree <> "/", dest <> ":" <> at.path <> "/"]
+
+    case local.host |> Shell.run(local.paths.rsync, args, opts) |> step(:rsync, at.wait) do
+      {:ok, _} -> :synced
+      other -> other
+    end
+  end
+
+  # One command's outcome: done; a host side that never took the lock and has exited (`:free`);
+  # or one that may still run on the host (`:cut`).
+  defp step({:ok, %{status: 0, output: out}}, _step, _wait), do: {:ok, out}
+
+  defp step({:ok, %{status: status, output: out}}, step, wait) do
+    cond do
+      out =~ "caf-copies: lock not taken" -> {:free, {:lock, wait}}
+      step == :rsync -> {:cut, {:status, status, String.slice(out, -400, 400)}}
+      true -> {:cut, {:git, step, status, String.slice(out, -400, 400)}}
+    end
+  end
+
+  defp step({:unknown, reason}, _step, _wait), do: {:cut, reason}
+  defp step({:refused, reason}, _step, _wait), do: {:free, reason}
+
+  defp last_line(out), do: out |> String.split("\n", trim: true) |> List.last() |> to_string()
 
   @doc """
   Brings each path of `record` (a sync's record) back from the copy into `worktree`, after a
@@ -259,26 +372,27 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  defp finish(copies, copy, run, current, record, wait, outcome) do
+  # A cut sync's turn waits for its host side; a free one (nothing of it is left on the host,
+  # such as a host side that said it never took the lock) goes back at once.
+  defp finish(copies, copy, run, current, record, outcome) do
     {how, answer} =
       case outcome do
-        {:ok, %{status: 0}} ->
-          {:synced, {:ok, %{record: record, files: length(current)}}}
-
-        {:ok, %{status: status, output: out}} ->
-          # The host side said it never took the lock, and has exited: nothing of it is left.
-          if out =~ "caf-copies: lock not taken",
-            do: {:free, {:refused, {:sync, {:lock, wait}}}},
-            else: {:cut, {:refused, {:sync, {:status, status, String.slice(out, -400, 400)}}}}
-
-        {:unknown, reason} ->
-          {:cut, {:refused, {:sync, reason}}}
-
-        {:refused, reason} ->
-          {:free, {:refused, {:sync, reason}}}
+        :synced -> {:synced, {:ok, %{record: record, files: length(current)}}}
+        {how, reason} -> {how, {:refused, {:sync, reason}}}
       end
 
     with :ok <- call(copies, {:finish, key(copy), run, how, current}), do: answer
+  end
+
+  # The worktree's head commit, or `:none` for a head with no commit yet.
+  defp head(local, worktree) do
+    args = ["-C", worktree, "rev-parse", "--verify", "-q", "HEAD"]
+
+    case Shell.run(local.host, local.paths.git, args, timeout: 30_000) do
+      {:ok, %{status: 0, output: out}} -> {:ok, String.trim(out)}
+      {:ok, %{status: 1, output: ""}} -> {:ok, :none}
+      other -> {:refused, {:git, other}}
+    end
   end
 
   defp list(local, worktree) do
@@ -321,6 +435,17 @@ defmodule CodingAgentFramework.Copies do
     )
   end
 
+  # A git step's host side as one line for a remote shell (git push's `--receive-pack`).
+  defp git_side(programs, at, script, args),
+    do: Enum.map_join(git_side_words(programs, at, script, args), " ", &Shell.shell_quote/1)
+
+  defp git_side_words(programs, at, script, args) do
+    %{sh: sh, mkdir: mkdir, flock: flock, git: git} = programs.paths
+    secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
+    side = [mkdir, flock, sh, git, at.path, at.lock, secs, script | args]
+    [sh, "-c", @git_side, "caf-copies" | side]
+  end
+
   # rsync splits `-e` on whitespace, so a home with a space (F-169) needs the shim quoted.
   defp reach(%Host{reach: :local}, shim), do: {Shell.shell_quote(shim), "localhost"}
   # rsync splits `-e` on whitespace and honors quotes, so each word goes quoted.
@@ -342,7 +467,7 @@ defmodule CodingAgentFramework.Copies do
     dir = Keyword.fetch!(opts, :dir)
     local = Keyword.fetch!(opts, :programs)
 
-    with {:ok, %{sh: sh}} <- Programs.take(local, [:git, :rsync, :sh]),
+    with {:ok, %{sh: sh}} <- Programs.take(local, [:git, :rsync, :sh, :env]),
          :ok <- File.mkdir_p(dir),
          {:ok, db} <- Table.open(Path.join(dir, "copies.db")) do
       # The workstation's stand-in for ssh: it drops the host name and runs the command, so

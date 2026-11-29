@@ -12,7 +12,10 @@
 (*             and given back once its start is settled, so two runs on    *)
 (*             one copy take turns; the sync itself (rsync over ssh, in    *)
 (*             memory), the record it takes of each named fetch path       *)
-(*             before it sends, and whether it completed;                  *)
+(*             before it sends, and whether it completed; since F-329 the  *)
+(*             sync's first two commands, the push of the worktree's head  *)
+(*             into the copy's own .git and the reset of the copy's HEAD   *)
+(*             and index to it, each on the host under the copy's lock;    *)
 (*   Jobs      each job's row (durable): asked, syncing, synced, starting, *)
 (*             running, then its end as read from the host (exited with    *)
 (*             its code, timed out, or lost); the run call (in memory),    *)
@@ -129,6 +132,16 @@
 (* claim's row on its state, and then waits for no one: ForwardReopened    *)
 (* finds it.                                                               *)
 (*                                                                         *)
+(* The copy as a checkout (F-329): the worktree's head is a commit number  *)
+(* the agent moves (Commit); a sync reads it, pushes it, resets the copy   *)
+(* to it, then sends the files, three commands each of whose host sides    *)
+(* takes the lock, does its step (GitDoes) or is refused by an old git     *)
+(* (GitRefuses), and exits. A cut push or reset is left for the next sync, *)
+(* which does both again. A run starts only on a copy whose head is its    *)
+(* sync's commit (StartsOnCheckout). Left abstract: the files of the       *)
+(* commit, a worktree with no commit (the copy's head is then unborn too), *)
+(* and the index's staged changes, which the copy does not keep.           *)
+(*                                                                         *)
 (* The Hosts box's contract (F-163): a run only on a synced copy           *)
 (* (StartsOnSyncedCopy), one sync writing at a time, an answer only what   *)
 (* the host holds (AnswerIsReal), fetches only named paths after the end   *)
@@ -155,6 +168,8 @@ CONSTANTS
     MaxFwdDrops,    \* drops of a forward's own ssh
     MaxFwdFails,    \* a forward's ssh that fails to connect while the connection is up
     MaxTaken,       \* another program taking a forward's local port
+    MaxCommits,     \* the agent's commits in the worktree, which move its head (F-329)
+    GitOld,         \* the host's git fails every step of the checkout (missing or too old)
     Break           \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -187,7 +202,11 @@ Breaks == {
     "ActWithoutCheck",      \* a reopen acts on its claim without reading that the service still runs
     "RetryFailed",          \* a reopen that failed is taken as a new loss, not sent to a person
     "ReopenInMemory",       \* a reopen is held in memory: the row still says open while it runs
-    "NoReopen"              \* Recoveries does not reopen a dropped forward
+    "NoReopen",             \* Recoveries does not reopen a dropped forward
+    "NoCheckout",           \* the sync sends the files only, so the copy is no git checkout
+    "GitWithoutLock",       \* the push and the reset run on the host without the copy's lock
+    "GitFallback",          \* a push or reset the host's git refused goes on to the files
+    "TrustHead"             \* a sync skips push and reset when the row says the copy has the head
 }
 
 ASSUME Break \in Breaks
@@ -195,6 +214,7 @@ ASSUME Jobs \cap Svcs = {} /\ Fetched \subseteq Paths /\ Fwds \subseteq Svcs
 ASSUME "none" \notin Codes /\ "timeout" \notin Codes
 ASSUME /\ MaxDrops \in Nat /\ MaxRestarts \in Nat /\ MaxEdits \in Nat /\ MaxLost \in Nat
        /\ MaxSvcRestarts \in Nat /\ MaxFwdDrops \in Nat /\ MaxFwdFails \in Nat /\ MaxTaken \in Nat
+       /\ MaxCommits \in Nat /\ GitOld \in BOOLEAN
 
 None == "none"
 Runs == Jobs \cup Svcs
@@ -219,6 +239,13 @@ Say(k) == [k |-> k, code |-> None, fetch |-> None]
 FwdRows == {None, "starting", "open", "reopening", "failed"}
 \* No forward command under way: a service's first start is gen 1.
 NoCmd == 0
+\* A copy with no .git, or no head read yet.
+NoHead == -1
+Heads == {NoHead} \cup (0..MaxCommits)
+\* A sync's three commands, each on the host under the copy's lock: the push
+\* of the head's objects (with the copy's git init), the reset of HEAD and the
+\* index to that commit, and the rsync of the files.
+Steps == {None, "push", "reset", "rsync"}
 
 VARIABLES
     \* The workstation, durable
@@ -244,7 +271,8 @@ VARIABLES
     inflight,   \* [Runs -> {None, "start", "end"}]: a command sent that may still land
     held,       \* [Runs -> 0..2]: the run's processes dtach holds (a job's is its wrapper)
     grp,        \* [Jobs -> BOOLEAN]: the job's process group has a process left
-    hs,         \* [Runs -> {None, "waiting", "writing"}]: the host's side of the run's sync
+    hs,         \* [Runs -> {None, "waiting", "writing", "wrote"}]: the host's side of the
+                \* run's current command of its sync ("wrote": a git step done, lock held)
     lock,       \* the run whose sync's host side holds the copy's lock, or None
     file,       \* [Runs -> FileVals]: a job's exit file
     past,       \* [Runs -> BOOLEAN]: a job's timeout has passed
@@ -280,16 +308,30 @@ VARIABLES
     reopened,   \* the states <<s, Key(s)>> a reopen acted on
     twice,      \* a reopen acted on a state a reopen acted on before
     fcut,       \* the states whose claim a restart cut off before a reopen
-    badReport   \* services whose row reported a forward open while its ssh did not hold the port
+    badReport,  \* services whose row reported a forward open while its ssh did not hold the port
+    \* The copy as a git checkout (F-329). The worktree:
+    whead,      \* its head commit, 0..MaxCommits
+    \* The framework's memory:
+    scommit,    \* [Runs -> Heads]: the head commit the run's sync read before it pushed
+    ph,         \* [Runs -> Steps]: the step of the run's sync whose command is under way
+    \* The workstation, durable, only under TrustHead:
+    known,      \* the head the copies table says the copy has
+    \* The host:
+    cobjs,      \* the commits whose objects the copy's own .git holds
+    chead,      \* the copy's HEAD and index, or NoHead: the copy is no checkout
+    \* Ghost:
+    badHead     \* runs that started on a copy whose head is not their sync's commit
 
 fclaimVars == <<fclaims, facting, fdone, reopened, twice, fcut>>
 
 fvars == <<gen, frow, opens, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
            badReport>>
 
+gvars == <<whead, scommit, ph, known, cobjs, chead, badHead>>
+
 vars == <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale, up, fw,
           inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
-          svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered, fvars>>
+          svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered, fvars, gvars>>
 
 TypeOK ==
     /\ row \in [Runs -> Rows]
@@ -308,7 +350,7 @@ TypeOK ==
     /\ inflight \in [Runs -> {None, "start", "end"}]
     /\ held \in [Runs -> 0..2]
     /\ grp \in [Jobs -> BOOLEAN]
-    /\ hs \in [Runs -> {None, "waiting", "writing"}]
+    /\ hs \in [Runs -> {None, "waiting", "writing", "wrote"}]
     /\ lock \in Runs \cup {None}
     /\ file \in [Runs -> FileVals]
     /\ past \in [Runs -> BOOLEAN]
@@ -327,6 +369,9 @@ TypeOK ==
     /\ port \in [Svcs -> {"free", "fwd", "other"}]
     /\ fto \in [Svcs -> Nat] /\ reopened \subseteq Svcs \X (Nat \X Nat)
     /\ twice \in BOOLEAN /\ fcut \subseteq Svcs \X (Nat \X Nat) /\ badReport \subseteq Svcs
+    /\ whead \in 0..MaxCommits /\ scommit \in [Runs -> Heads] /\ ph \in [Runs -> Steps]
+    /\ known \in Heads /\ cobjs \subseteq 0..MaxCommits /\ chead \in Heads
+    /\ badHead \subseteq Runs
 
 Init ==
     /\ row = [r \in Runs |-> "idle"]
@@ -364,6 +409,8 @@ Init ==
     /\ fdrops = 0 /\ ffails = 0 /\ taken = 0
     /\ fto = [s \in Svcs |-> 0] /\ reopened = {}
     /\ twice = FALSE /\ badReport = {}
+    /\ whead = 0 /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
+    /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
 
 Link == up /\ fw = "up"
 
@@ -421,6 +468,7 @@ AskJob(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* service_start, with keep: or without.
 AskService(s) ==
@@ -434,6 +482,7 @@ AskService(s) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* service_restart by its owner: the row says restarting before the end is sent.
 AskRestart(s) ==
@@ -447,6 +496,7 @@ AskRestart(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The agent, or a subagent, edits a path of the worktree: the file no longer
 \* matches any job's record of it.
@@ -459,12 +509,16 @@ Edit(p) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 \* The sync and the start
 
 \* The run takes the turn (written before rsync starts), records its named
-\* paths, and starts rsync, whose host side first waits for the copy's lock.
+\* paths, reads the worktree's head, and sends the push of that commit, whose
+\* host side first waits for the copy's lock. Every sync pushes and resets,
+\* whatever an earlier sync left: under TrustHead, a sync whose row says the
+\* copy has the head goes to the files at once.
 SyncBegins(r) ==
     /\ Link /\ row[r] = "asked" /\ call[r] = "waiting" /\ cmd[r] = None
     /\ turn = None \/ Break = "NoTurn"
@@ -475,10 +529,14 @@ SyncBegins(r) ==
     /\ cover' = [cover EXCEPT ![r] = {q \in Runs : ~fresh[q]}]
     /\ IF Break = "RecordAfterSync" THEN UNCHANGED stale ELSE Record(r)
     /\ since' = IF r \in Jobs THEN [since EXCEPT ![r] = {}] ELSE since
+    /\ scommit' = [scommit EXCEPT ![r] = whead]
+    /\ ph' = [ph EXCEPT ![r] = IF Break = "NoCheckout" \/ (Break = "TrustHead" /\ known = whead)
+                               THEN "rsync" ELSE "push"]
     /\ UNCHANGED <<rcode, owner, keep, alive, call, rd, fetchLeft, skipped, up, fw, inflight, held,
                    grp, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts, answer,
                    fresh, badStart, fetched, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, known, cobjs, chead, badHead>>
 
 \* Under SkipSync, a copy whole from an earlier sync is taken as in step.
 SyncSkipped(r) ==
@@ -490,19 +548,92 @@ SyncSkipped(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
-\* The host's side takes the copy's lock and begins writing the copy. It may
-\* do so after its local side ended, until it notices.
+\* The host's side of the sync's current command takes the copy's lock and
+\* begins writing: the copy's .git for a push or a reset, its files for the
+\* rsync. It may do so after its local side ended, until it notices.
+NoLock(r) ==
+    \/ Break = "NoHostLock" /\ ph[r] = "rsync"
+    \/ Break = "GitWithoutLock" /\ ph[r] \in {"push", "reset"}
+
 HostLocks(r) ==
     /\ hs[r] = "waiting"
-    /\ lock = None \/ Break = "NoHostLock"
+    /\ lock = None \/ NoLock(r)
     /\ hs' = [hs EXCEPT ![r] = "writing"]
-    /\ lock' = IF Break = "NoHostLock" THEN lock ELSE r
-    /\ whole' = FALSE
+    /\ lock' = IF NoLock(r) THEN lock ELSE r
+    /\ whole' = IF ph[r] = "rsync" THEN FALSE ELSE whole
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, inflight, held, grp, file, past, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
+
+\* The host's git does the step, and its host side still holds the lock: the
+\* push brings the commit's objects into the copy's .git (made by git init on
+\* the copy's first push); the reset sets the copy's HEAD and index to the
+\* commit, and leaves its files alone. A reset of a commit the copy lacks fails.
+GitDoes(r) ==
+    /\ ~GitOld /\ hs[r] = "writing"
+    /\ ph[r] = "push" \/ (ph[r] = "reset" /\ scommit[r] \in cobjs)
+    /\ hs' = [hs EXCEPT ![r] = "wrote"]
+    /\ IF ph[r] = "push"
+       THEN /\ cobjs' = cobjs \cup {scommit[r]}
+            /\ UNCHANGED chead
+       ELSE /\ chead' = scommit[r]
+            /\ UNCHANGED cobjs
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits,
+                   lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, scommit, ph, known, badHead>>
+
+\* The host's git refuses the step (missing, too old, or a reset of a commit
+\* the copy lacks) and its host side exits non-zero: the sync is cut, and the
+\* run refused (SyncCut). Under GitFallback, the sync goes on to the files.
+GitRefuses(r) ==
+    /\ hs[r] = "writing" /\ ph[r] \in {"push", "reset"}
+    /\ GitOld \/ (ph[r] = "reset" /\ scommit[r] \notin cobjs)
+    /\ lock' = IF lock = r THEN None ELSE lock
+    /\ IF Break = "GitFallback" /\ cmd[r] = "busy"
+       THEN /\ hs' = [hs EXCEPT ![r] = "waiting"]
+            /\ ph' = [ph EXCEPT ![r] = "rsync"]
+            /\ UNCHANGED cmd
+       ELSE /\ hs' = [hs EXCEPT ![r] = None]
+            /\ cmd' = [cmd EXCEPT ![r] = IF cmd[r] = "busy" THEN "cut" ELSE cmd[r]]
+            /\ UNCHANGED ph
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
+                   lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead>>
+
+\* The push or the reset answered 0: its host side exits, freeing the lock,
+\* and the next command is sent, whose host side waits for the lock again.
+\* The turn, held all along, keeps every other sync out between the two.
+StepDone(r) ==
+    /\ cmd[r] = "busy" /\ hs[r] = "wrote" /\ ph[r] \in {"push", "reset"}
+    /\ hs' = [hs EXCEPT ![r] = "waiting"]
+    /\ lock' = IF lock = r THEN None ELSE lock
+    /\ ph' = [ph EXCEPT ![r] = IF ph[r] = "push" THEN "reset" ELSE "rsync"]
+    \* Under TrustHead, the row takes the copy as at the head once the reset is sent.
+    /\ known' = IF Break = "TrustHead" /\ ph[r] = "push" THEN scommit[r] ELSE known
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
+                   lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead>>
+
+\* The agent commits in the worktree: its head moves, its files stay.
+Commit ==
+    /\ whead < MaxCommits
+    /\ whead' = whead + 1
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
+                   up, fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts,
+                   edits, lost, svcRestarts, answer, fresh, cover, badStart, fetched, since,
+                   clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead>>
 
 \* The lock's deadline passes while another sync's host side holds it: the
 \* host's side exits non-zero, and the local rsync with it.
@@ -514,6 +645,7 @@ HostGivesUp(r) ==
                    fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A host side whose local side ended (a drop, a restart, or its own give-up)
 \* notices and exits, and the lock goes with it.
@@ -525,21 +657,24 @@ HostSideEnds(r) ==
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* rsync completed: the host's side wrote every file and exits, freeing the lock.
 SyncCompletes(r) ==
-    /\ row[r] = "syncing" /\ cmd[r] = "busy" /\ hs[r] = "writing"
+    /\ row[r] = "syncing" /\ cmd[r] = "busy" /\ hs[r] = "writing" /\ ph[r] = "rsync"
     /\ row' = [row EXCEPT ![r] = "synced"]
     /\ cmd' = [cmd EXCEPT ![r] = None]
     /\ hs' = [hs EXCEPT ![r] = None]
+    /\ ph' = [ph EXCEPT ![r] = None]
     /\ lock' = IF lock = r THEN None ELSE lock
-    /\ whole' = \A q \in Runs \ {r} : hs[q] # "writing"
+    /\ whole' = \A q \in Runs \ {r} : ~(hs[q] = "writing" /\ ph[q] = "rsync")
     /\ fresh' = [q \in Runs |-> fresh[q] \/ q \in cover[r]]
     /\ IF Break = "RecordAfterSync" THEN Record(r) ELSE UNCHANGED stale
     /\ UNCHANGED <<rcode, turn, owner, keep, alive, call, rd, fetchLeft, skipped, up, fw, inflight,
                    held, grp, file, past, drops, restarts, edits, lost, svcRestarts, answer, cover,
                    badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead>>
 
 \* rsync exited non-zero: the copy stays partly synced, and nothing ran. The
 \* refusal is answered at once; only the turn waits for the host's side.
@@ -557,6 +692,7 @@ SyncCut(r) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The start's row is written, then `ssh host dtach -n …` is sent.
 StartSent(r) ==
@@ -574,6 +710,7 @@ StartSent(r) ==
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED <<fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* The host runs a command it got: a start holds a process (a job's command
 \* in a process group of its own), an end kills one.
@@ -584,12 +721,14 @@ Lands(r) ==
        THEN /\ held' = [held EXCEPT ![r] = held[r] + 1]
             /\ grp' = IF r \in Jobs THEN [grp EXCEPT ![r] = TRUE] ELSE grp
             /\ badStart' = IF whole /\ fresh[r] THEN badStart ELSE badStart \cup {r}
+            /\ badHead' = IF chead = scommit[r] THEN badHead ELSE badHead \cup {r}
        ELSE /\ held' = [held EXCEPT ![r] = IF held[r] > 0 THEN held[r] - 1 ELSE 0]
-            /\ UNCHANGED <<grp, badStart>>
+            /\ UNCHANGED <<grp, badStart, badHead>>
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale,
                    up, fw, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    answer, fresh, cover, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED <<whead, scommit, ph, known, cobjs, chead>>
 
 \* A command cut before the host ran it, past its deadline, never runs.
 NeverLands(r) ==
@@ -599,6 +738,7 @@ NeverLands(r) ==
                    up, fw, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* dtach -n answered 0 over the connection: the process is held.
 StartReplies(r) ==
@@ -612,6 +752,7 @@ StartReplies(r) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A cut command whose deadline passed: the framework may act on its row again.
 CutCleared(r) ==
@@ -622,6 +763,7 @@ CutCleared(r) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A start whose reply a drop or a restart cut is settled by reading the host,
 \* once its deadline has passed: held, or never started.
@@ -639,6 +781,7 @@ SettleStarting(r) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A row before its start whose call ended (a restart, or a give-up) is
 \* refused; a sync a restart cut gives the turn back as SyncCut does.
@@ -651,6 +794,7 @@ SettleUnasked(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A refused run still holding the turn gives it back once its sync's host
 \* side can no longer take the lock.
@@ -661,6 +805,7 @@ TurnBack(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 \* A job on the host
@@ -672,6 +817,7 @@ Tick(j) ==
                    up, fw, inflight, held, grp, hs, lock, file, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The command exits, leaving a child in its group or not. Its wrapper ends
 \* what is left of the group before it reaps the command, writes the code,
@@ -685,6 +831,7 @@ JobExits(j, c) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The wrapper on the host ends the job's group at its timeout and writes "timeout".
 HostTimesOut(j) ==
@@ -697,6 +844,7 @@ HostTimesOut(j) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* Under TimeoutFromFramework, the framework sends the end over ssh instead.
 FrameworkTimesOut(j) ==
@@ -709,6 +857,7 @@ FrameworkTimesOut(j) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The wrapper is killed on the host before it writes the exit file; its
 \* group goes with it (assumed: F-72's build note).
@@ -721,6 +870,7 @@ WrapperLost(j) ==
                    up, fw, inflight, hs, lock, file, past, whole, drops, restarts, edits,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The row a read of the exit file makes.
 Ended(j, v) ==
@@ -747,6 +897,7 @@ ReadSocket(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ReadFile(j) ==
     /\ ReadCan(j) /\ rd[j] = "dead"
@@ -756,6 +907,7 @@ ReadFile(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* Under ReadFileFirst: the file first, kept in memory, then the socket.
 ReadFileEarly(j) ==
@@ -765,6 +917,7 @@ ReadFileEarly(j) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ReadSocketLate(j) ==
     /\ Break = "ReadFileFirst" /\ ReadCan(j) /\ rd[j] \notin {None, "dead"}
@@ -774,6 +927,7 @@ ReadSocketLate(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* Under EndAtDeadline, the framework takes the timeout as the job's end.
 DeadlineTaken(j) ==
@@ -784,6 +938,7 @@ DeadlineTaken(j) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* What the call answers for a job's end, with the fetch's outcome.
 EndAnswer(j, f) ==
@@ -800,6 +955,7 @@ AnswerJob(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* rsync of the named paths, from the copy into the worktree, after the end was read.
 FetchBegins(j) ==
@@ -813,6 +969,7 @@ FetchBegins(j) ==
                    lock, file, past, whole, drops, restarts, edits, lost, svcRestarts, answer,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* One path: written into the worktree (rsync writes it whole, then renames it)
 \* if the worktree's file is still what the record says, or else a conflict,
@@ -832,6 +989,7 @@ FetchPath(j, p) ==
                    hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts, answer,
                    fresh, cover, badStart, since>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 FetchDone(j) ==
     /\ call[j] = "fetching" /\ cmd[j] = "busy" /\ fetchLeft[j] = {}
@@ -841,6 +999,7 @@ FetchDone(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A drop cut the fetch: the end is answered, and the fetch as unknown.
 FetchCut(j) ==
@@ -852,6 +1011,7 @@ FetchCut(j) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The call's deadline with the connection down: unknown{dropped}, or the end
 \* already read with its fetch unknown. A job's call waits for its timeout; one
@@ -868,6 +1028,7 @@ GiveUp(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 \* A service's end
@@ -880,6 +1041,7 @@ OwnerEnds ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* Services reads the owner's end: a kept service goes to the owner's parent,
 \* and any other is ended. One whose start is under way is taken once settled.
@@ -895,6 +1057,7 @@ OwnerSeen(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The end over ssh: the service's process, by its pid and start time, read
 \* live on the host. Under EndOnce the row is marked ended as it is sent.
@@ -908,6 +1071,7 @@ EndSent(s) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* After an end, a restart's row is asked again, and goes for the turn.
 AfterEnd(s) == row' = [row EXCEPT ![s] = CASE row[s] = "restarting" -> "asked"
@@ -924,6 +1088,7 @@ EndReplies(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* With no command in flight, a socket read dead confirms the end: after a
 \* cut end, after a restart, or when the process was gone already.
@@ -935,6 +1100,7 @@ EndConfirmed(s) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* A restart call whose service the owner's end ended answers refused.
 EndedCallAnswered(s) ==
@@ -944,6 +1110,7 @@ EndedCallAnswered(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 \* A service's forward, on the workstation: ssh -N -L held by dtach
@@ -962,6 +1129,7 @@ FwdStartSent(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, opens, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* dtach -n answered: the ssh is held, not yet listening. A restart of the
 \* framework before this step ends the local dtach -n, which then never holds.
@@ -973,6 +1141,7 @@ FwdLands(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fclaimVars, port, fdrops, ffails, taken,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* The ssh connects and listens on the local port, if it is free.
 SshBinds(s) ==
@@ -982,6 +1151,7 @@ SshBinds(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* With ExitOnForwardFailure the ssh exits when the port is taken, and ssh
 \* exits when it cannot connect; dtach's socket goes with it.
@@ -993,6 +1163,7 @@ SshFails(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, port, fdrops, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* The forward's own ssh drops, at any time.
 FwdDrops(s) ==
@@ -1002,6 +1173,7 @@ FwdDrops(s) ==
     /\ fdrops' = fdrops + 1
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, ffails, taken, fto, badReport>>
+    /\ UNCHANGED gvars
 
 \* Another program on the workstation takes the local port while it is free.
 OtherTakes(s) ==
@@ -1011,6 +1183,7 @@ OtherTakes(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fproc, fdrops, ffails, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* Is the forward open, as the framework reads it: its own ssh listens on the
 \* local port (the listener's pid is the forward's). Under OpenByPort, any
@@ -1050,6 +1223,7 @@ FwdSettles(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED <<gen, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto>>
+    /\ UNCHANGED gvars
 
 \* A forward whose socket reads dead while its service runs and its row says
 \* open is a loss. Recoveries claims it: the row says reopening, durable,
@@ -1064,6 +1238,7 @@ FwdLossClaimed(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, opens, fcmd, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 \* The claim is still current: the row runs the start it was claimed for,
 \* with the same open count (RF!Current). Under ActWithoutCheck, only that
@@ -1079,6 +1254,7 @@ FwdReopens(s) ==
                             /\ fcmd' = [fcmd EXCEPT ![s] = c.s[1]]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fproc, port, fdrops, ffails, taken, fto, badReport>>
+    /\ UNCHANGED gvars
 
 \* The act reads the claim no longer current (the service ended or
 \* restarted): it does nothing, and lets the claim go. The row's next start
@@ -1088,6 +1264,7 @@ FwdReopenMoot(s) ==
     /\ \E c \in Acting(s) : ~ClaimCurrent(c) /\ RF!LetGo(c)
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fproc, port, fdrops, ffails, taken, fto, badReport>>
+    /\ UNCHANGED gvars
 
 \* The service's end, or its restart, ends its forward first: by the
 \* forward's pid and start time, on the workstation.
@@ -1099,6 +1276,7 @@ FwdEnd(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 \* The connection and the framework
@@ -1112,6 +1290,7 @@ Drop ==
                    inflight, held, grp, hs, lock, file, past, whole, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 Reconnect ==
     /\ fw = "up" /\ ~up
@@ -1120,6 +1299,7 @@ Reconnect ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 \* The framework's node dies: its memory, its calls (each agent's MCP bridge
 \* answers its call with an error) and its connection go; the reaper ends the
@@ -1146,6 +1326,7 @@ FrameworkDies ==
                    clobbered>>
     /\ UNCHANGED <<gen, frow, opens, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
+    /\ UNCHANGED gvars
 
 FrameworkStarts ==
     /\ fw = "down"
@@ -1154,6 +1335,7 @@ FrameworkStarts ==
                    up, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
+    /\ UNCHANGED gvars
 
 ----------------------------------------------------------------------------
 
@@ -1161,9 +1343,11 @@ Next ==
     \/ \E j \in Jobs : AskJob(j)
     \/ \E s \in Svcs : AskService(s) \/ AskRestart(s)
     \/ \E p \in Paths : Edit(p)
+    \/ Commit
     \/ \E r \in Runs :
         \/ SyncBegins(r) \/ SyncSkipped(r) \/ SyncCompletes(r) \/ SyncCut(r)
         \/ HostLocks(r) \/ HostGivesUp(r) \/ HostSideEnds(r)
+        \/ GitDoes(r) \/ GitRefuses(r) \/ StepDone(r)
         \/ StartSent(r) \/ Lands(r) \/ NeverLands(r) \/ StartReplies(r) \/ CutCleared(r)
         \/ SettleStarting(r) \/ SettleUnasked(r) \/ TurnBack(r) \/ GiveUp(r)
     \/ \E j \in Jobs :
@@ -1188,6 +1372,7 @@ Fairness ==
          /\ WF_vars(SyncBegins(r)) /\ WF_vars(SyncSkipped(r)) /\ WF_vars(SyncCompletes(r))
          /\ WF_vars(SyncCut(r)) /\ WF_vars(HostLocks(r)) /\ WF_vars(HostGivesUp(r))
          /\ WF_vars(HostSideEnds(r)) /\ WF_vars(StartSent(r)) /\ WF_vars(Lands(r))
+         /\ WF_vars(GitDoes(r)) /\ WF_vars(GitRefuses(r)) /\ WF_vars(StepDone(r))
          /\ WF_vars(NeverLands(r)) /\ WF_vars(StartReplies(r)) /\ WF_vars(CutCleared(r))
          /\ WF_vars(SettleStarting(r)) /\ WF_vars(SettleUnasked(r)) /\ WF_vars(TurnBack(r))
          /\ WF_vars(GiveUp(r))
@@ -1213,9 +1398,14 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* run asked, and that no sync has written since.
 StartsOnSyncedCopy == badStart = {}
 
+\* A job or service starts only on a copy that is a git checkout of the head
+\* its sync read: HEAD and the index at that commit (F-329). A push or a reset
+\* that a drop or a restart cut leaves the copy for the next sync to repair.
+StartsOnCheckout == badHead = {}
+
 \* The copy is written by one sync at a time, counting the host's side of a
-\* sync whose local side a drop or a restart ended.
-OneSyncWrites == Cardinality({r \in Runs : hs[r] = "writing"}) <= 1
+\* sync whose local side a drop or a restart ended, and a git step's.
+OneSyncWrites == Cardinality({r \in Runs : hs[r] \in {"writing", "wrote"}}) <= 1
 
 \* Every held process is one the framework tracks under a live row.
 NoUntrackedProcess ==

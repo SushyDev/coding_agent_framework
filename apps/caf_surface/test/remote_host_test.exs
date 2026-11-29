@@ -93,6 +93,23 @@ defmodule CodingAgentFramework.RemoteHostTest do
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "j1")
   end
 
+  test "StartsOnCheckout: a job runs in a git checkout of the worktree, its edits on top", c do
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    git = program!(:git)
+    in_repo = fn args -> {_, 0} = System.cmd(git, ["-C", c.repo | args], env: env) end
+    in_repo.(["add", "a.txt"])
+    in_repo.(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"])
+    File.write!(Path.join(c.repo, "a.txt"), "two\n")
+    File.write!(Path.join(c.repo, "u.txt"), "u\n")
+    {head, 0} = System.cmd(git, ["-C", c.repo, "rev-parse", "HEAD"], env: env)
+    {status, 0} = System.cmd(git, ["-C", c.repo, "status", "--porcelain"], env: env)
+    assert status == " M a.txt\n?? u.txt\n"
+
+    command = "#{git} rev-parse HEAD && #{git} status --porcelain"
+    assert {:ok, %{exit: 0, log: log}} = run(c, "j1", "mac", [program!(:sh), "-c", command])
+    assert log == head <> status
+  end
+
   @tag :app_shape
   test "a job on a host declared as an app declares it runs with the programs found there", c do
     # The stand-in's ssh PATH has no program: each is found on the entry's `env` PATH.

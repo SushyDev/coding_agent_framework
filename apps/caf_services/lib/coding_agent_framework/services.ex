@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.Services do
   `:copies`, the `Copies` server; `:grants`, a `Grants`; `:ended`, a function of an agent's
   name that answers true once that agent has ended (the embedding app's durable row); `:hosts`, each host's name to
   `%{programs: programs, dir: dir}`, its `Programs` (with `dtach`, `sh`, `env`, `rm`, `kill`,
-  `sleep`, `mkdir`, `ps`, `tail`, `wc`, `nc` for a port wait, and for the copy `flock` and `rsync`) and its framework
+  `sleep`, `mkdir`, `ps`, `tail`, `wc`, `nc` for a port wait, and for the copy `flock`, `rsync` and `git`) and its framework
   directory, and for a host reached over ssh, `ssh_env`, the environment its forwards' ssh runs
   in (`{name, value}` pairs, none by default); `:workstation`, the name of the host forwards
   are held on (its programs also with `lsof`); and optionally `:acts`, the instance's `Acts`,
