@@ -30,8 +30,10 @@ defmodule CodingAgentFramework.Runs.Plug do
       a pressure refusal goes on with its level and the reading that set it (F-276), `refused
       pressure <time> severe: memory full 2.00% over 1.00%`;
       `stopping` when a stop's drain refused it, queued or new (F-340, `Scheduler.drain/2`),
-      `used` when the id's lease is another process's or was released, `bad_<field>` for a
-      request out of shape, a refusal of `units` by its first word, each with `-` for a time;
+      `used` when the id's lease is another process's or was released, `scheduler_gone` when
+      the `Scheduler` holding the queued request ended and no new one came within `rejoin:`
+      (F-350, below), `bad_<field>` for a request out of shape, a refusal of `units` by its
+      first word, each with `-` for a time;
     * `unknown <reason>`: no answer from the `Scheduler` (gone, or past its deadline).
 
   Queued, the response is chunked: `queued (position n)` first, `queued (position n; pressure
@@ -41,6 +43,23 @@ defmodule CodingAgentFramework.Runs.Plug do
   with no answer (the `Scheduler` gone quiet) ends `unknown no_answer`. `wait:` is ms,
   `Runs.wait/0` (600 000) by default. The wrapper's own bound for one ask is its wait and 5 s
   (`Runs.prepare/5`'s `:wait` without `--wait`).
+
+  **Through a restart** (F-350, `Schedule.tla`'s Reask and GiveUp). The queue is the
+  `Scheduler`'s memory, so while a request waits the plug monitors the `Scheduler` that holds
+  it. At its end the plug looks for the new one through `scheduler:` (a pid other than the one
+  that ended, alive), every 50 ms for at most `rejoin:` ms (2 000 by default) and never past
+  the wrapper's own time, and asks it again under the same id with the wait it has left,
+  writing no second `queued` line. The new `Scheduler` reads the ledger first: a grant written
+  before the end is handed back as `granted <lease id>`, never a second lease, and a request
+  with none is decided as any other. A refusal is told before its row is written, so it
+  reaches the plug before the end does. With no `Scheduler` in that time the answer is
+  `refused scheduler_gone -`, and the wrapper prints `caf-run: not run (scheduler_gone)` and
+  exits 75. The bound sits under the listener's 5 s stop, so a stop while the plug looks
+  answers the wrapper before the listener would cut it.
+
+      iex> CodingAgentFramework.Runs.Plug.init(scheduler: fn -> nil end, secret: "s",
+      ...>   units: fn _, _, _ -> {:ok, %{}} end).rejoin
+      2000
 
   A wrapper with a host (`--host`, F-296) is served by `CodingAgentFramework.Runs.Remote`, with
   the options `policy:` (the app's `Runs`, whose list must place the command on that host, or
@@ -80,6 +99,11 @@ defmodule CodingAgentFramework.Runs.Plug do
   # How long past the request's wait the plug holds the ask, for the `Scheduler`'s refusal at
   # that wait to reach the wrapper first.
   @slack 2_000
+  # How long the plug looks for a new `Scheduler` after the one holding its request ended
+  # (F-350): a restart takes ms, and the bound sits under the listener's 5 s stop, so at a stop
+  # the wrapper reads `scheduler_gone` before the listener would cut it. Looked for each 50 ms.
+  @rejoin 2_000
+  @find_every 50
 
   @impl true
   def init(opts) do
@@ -91,6 +115,7 @@ defmodule CodingAgentFramework.Runs.Plug do
       # Kept behind a function, so a crash report or `inspect` of the options never shows it.
       secret: fn -> secret end,
       beat: Keyword.get(opts, :beat, @beat),
+      rejoin: Keyword.get(opts, :rejoin, @rejoin),
       wait: Keyword.get(opts, :wait, Runs.wait()),
       max_wait: Keyword.get(opts, :max_wait, Runs.max_wait()),
       host: Keyword.get(opts, :host),
@@ -247,59 +272,137 @@ defmodule CodingAgentFramework.Runs.Plug do
 
     req = if opts.host, do: Map.put(req, :where, %{host: opts.host}), else: req
 
-    case ask(opts.scheduler.(), req) do
-      {:ok, lease} ->
-        answer(conn, granted(lease, holder))
+    scheduler = opts.scheduler.()
 
+    case ask(scheduler, req) do
       {:queued, %{position: n} = queued} ->
         conn = chunked(conn)
-        until = System.monotonic_time(:millisecond) + ask.wait + @slack
+        until = mono() + ask.wait + @slack
         line = "queued (position #{n}#{why_queued(queued[:barred])})\n"
+        w = watch(%{req: req, holder: holder, until: until}, scheduler)
 
         case if(ask.again, do: {:ok, conn}, else: chunk(conn, line)) do
-          {:ok, conn} -> wait(conn, req.id, holder, opts.beat, until)
-          {:error, _} -> conn
+          {:ok, conn} ->
+            wait(conn, opts, w)
+
+          {:error, _} ->
+            Process.demonitor(w.ref, [:flush])
+            conn
         end
 
-      {:refused, {reason, retry_at}} when is_integer(retry_at) ->
-        answer(conn, refused(reason, retry_at))
-
-      {:refused, why} ->
-        answer(conn, "refused #{word(why)} -")
-
-      {:unknown, why} ->
-        answer(conn, "unknown #{word(why)}")
+      answer ->
+        answer(conn, line(answer, holder))
     end
   end
 
   defp ask(nil, _req), do: {:unknown, :no_scheduler}
   defp ask(scheduler, req), do: Scheduler.request(scheduler, req)
 
+  # Every answer but `queued` as its one line.
+  defp line({:ok, lease}, holder), do: granted(lease, holder)
+
+  defp line({:refused, {reason, retry_at}}, _holder) when is_integer(retry_at),
+    do: refused(reason, retry_at)
+
+  defp line({:refused, why}, _holder), do: "refused #{word(why)} -"
+  defp line({:unknown, why}, _holder), do: "unknown #{word(why)}"
+
   # A lease the id already has is this wrapper's only while it holds it and it is not released:
   # a second process under one id never shares a slot.
   defp granted(%{holder: holder, released_at: nil, id: id}, holder), do: "granted #{id}"
   defp granted(_lease, _holder), do: "refused used -"
 
+  # The queue is the `Scheduler`'s memory, so the plug watches the one that holds its request
+  # (F-350, `Schedule.tla`'s Reask): at its end the request is held nowhere until asked again.
+  defp watch(w, scheduler),
+    do: Map.merge(w, %{scheduler: scheduler, ref: Process.monitor(scheduler)})
+
   # The one more answer the `Scheduler` owes, with a heartbeat between: a write that fails ends
-  # this process, and the `Scheduler` drops the request.
-  defp wait(conn, id, holder, beat, until) do
-    left = until - System.monotonic_time(:millisecond)
+  # this process, and the `Scheduler` drops the request. An answer sent before the `Scheduler`
+  # ended comes before its `:DOWN`, as both are from one process.
+  defp wait(conn, opts, %{req: %{id: id}, ref: ref} = w) do
+    left = w.until - mono()
 
     receive do
-      {:lease, ^id, {:ok, lease}} ->
-        last(conn, granted(lease, holder))
+      {:lease, ^id, answer} ->
+        Process.demonitor(ref, [:flush])
+        last(conn, line(answer, w.holder))
 
-      {:lease, ^id, {:refused, {reason, retry_at}}} ->
-        last(conn, refused(reason, retry_at))
+      {:DOWN, ^ref, :process, _, _} ->
+        rejoin(conn, opts, w)
     after
-      max(min(beat, left), 0) ->
+      max(min(opts.beat, left), 0) ->
         cond do
-          left <= 0 -> last(conn, "unknown no_answer")
-          match?({:ok, _}, chunk(conn, "\n")) -> wait(conn, id, holder, beat, until)
-          true -> conn
+          left <= 0 ->
+            Process.demonitor(ref, [:flush])
+            last(conn, "unknown no_answer")
+
+          match?({:ok, _}, chunk(conn, "\n")) ->
+            wait(conn, opts, w)
+
+          true ->
+            Process.demonitor(ref, [:flush])
+            conn
         end
     end
   end
+
+  # The `Scheduler` ended while the request waited (F-350). The new one is found the way the
+  # first was, within `rejoin:` and the wrapper's own time, and asked again under the same id
+  # with the time left: it looks the id's lease up first, so a grant written before the end is
+  # handed back, never a second. None found is `refused scheduler_gone -`: the wrapper exits 75
+  # with nothing run. At a stop the `Scheduler` stays gone through the listener's stop, so this
+  # bound, under the listener's, answers the wrapper before the listener cuts it.
+  defp rejoin(conn, opts, w) do
+    case find(opts, w.scheduler, min(mono() + opts.rejoin, w.until)) do
+      nil -> last(conn, "refused scheduler_gone -")
+      scheduler -> reask(conn, opts, w, scheduler)
+    end
+  end
+
+  defp find(opts, old, deadline) do
+    case opts.scheduler.() do
+      pid when is_pid(pid) and pid != old ->
+        if Process.alive?(pid), do: pid, else: find_later(opts, old, deadline)
+
+      _none_yet ->
+        find_later(opts, old, deadline)
+    end
+  end
+
+  defp find_later(opts, old, deadline) do
+    left = deadline - mono()
+
+    if left <= 0 do
+      nil
+    else
+      receive do
+      after
+        min(@find_every, left) -> find(opts, old, deadline)
+      end
+    end
+  end
+
+  defp reask(conn, opts, w, scheduler) do
+    left = w.until - @slack - mono()
+
+    case if(left > 0, do: Scheduler.request(scheduler, %{w.req | wait: left})) do
+      nil ->
+        last(conn, "unknown no_answer")
+
+      {:queued, _} ->
+        wait(conn, opts, watch(w, scheduler))
+
+      # It ended too, between the find and the ask.
+      {:refused, :no_scheduler} ->
+        rejoin(conn, opts, %{w | scheduler: scheduler})
+
+      answer ->
+        last(conn, line(answer, w.holder))
+    end
+  end
+
+  defp mono, do: System.monotonic_time(:millisecond)
 
   defp last(conn, line) do
     case chunk(conn, line <> "\n") do

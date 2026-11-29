@@ -1440,6 +1440,18 @@ any reply does (new-4).
     stream, and its row is read by the reclaimer after the next start. The drain's call is
     bound by the config's `intake_drain` `timeout`, one bound for both drains. A crash has no
     drain.
+  - **A queued wrapper asks again through a restart** (F-350, `Schedule.tla`'s `Reask` and
+    `GiveUp`, `Schedule_Rejoin`). The queue is the `Scheduler`'s memory, so while a wrapper
+    waits `Runs.Plug` monitors the `Scheduler` that holds its request. At its end the plug
+    finds the new one the way it found the first (no named process), within its `rejoin:`
+    bound (2 s) and the wrapper's own time, and asks again under the same id with the wait it
+    has left. The new `Scheduler` reads the ledger first, so a grant written before the end is
+    handed back and never a second; a refusal is told before its row is written, so it reached
+    the plug before the end did. With no `Scheduler` within the bound the plug writes `refused
+    scheduler_gone -`, and the wrapper prints `caf-run: not run (scheduler_gone)` and exits 75
+    with nothing run. The bound sits under the listener's stop, so at a stop, when the
+    `Scheduler` stays gone, a wrapper it no longer held is answered before the listener would
+    cut it (`DrainedStop`).
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting
