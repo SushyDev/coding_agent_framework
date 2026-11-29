@@ -688,6 +688,41 @@ defmodule CodingAgentFramework.MainsTest do
     assert Enum.any?(argvs, &(flags.(&1, nil) == {"app-main", "app-main", nil}))
   end
 
+  # F-357: a main's effort is the caller's, checked before any row, on `--effort` and its row; a
+  # resume that names none keeps the row's, and one that names one writes it.
+  test "a main's effort goes to its launch and row, and a resume keeps or changes it", ctx do
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+
+    assert {:refused, {:bad, :effort}} =
+             Mains.start_main(mains, "app", "app-epic", "Plan.", effort: "extreme")
+
+    assert {Starts.rows(ctx.starts, "test"), Agents.get(ctx.agents, "app-epic")} == {[], nil}
+
+    assert {:ok, _} = Mains.start_main(mains, "app", "app-epic", "Plan.", effort: "high")
+
+    assert {:ok, %{effort: "high", effort_source: "launch"}} =
+             await(fn -> running(ctx, "app-epic") end)
+
+    assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
+    assert flag(argv, "--effort") == "high"
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+
+    for {given, level} <- [{[], "high"}, {[effort: "low"], "low"}] do
+      assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+      free = fn -> if leases(ctx, &is_nil(&1.released_at)) == :none, do: {:ok, :free} end
+      assert {:ok, :free} = await(free)
+      File.rm_rf!(Path.join(ctx.dir, "argv"))
+      File.mkdir_p!(Path.join(ctx.dir, "argv"))
+      assert {:refused, {:bad, :effort}} = Mains.resume_main(mains, "app-epic", effort: "x")
+      assert {:ok, _} = Mains.resume_main(mains, "app-epic", given)
+      assert {:ok, %{effort: ^level}} = await(fn -> running(ctx, "app-epic") end)
+      assert {:ok, [argv]} = await(fn -> nonempty(ScreenStandIn.argvs(ctx.dir)) end)
+      assert flag(argv, "--effort") == level
+      assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+    end
+  end
+
   defp flag(argv, name), do: argv |> Enum.drop_while(&(&1 != name)) |> Enum.at(1)
 
   # F-146's new-5: the operator answers a main session's held PermissionRequest through

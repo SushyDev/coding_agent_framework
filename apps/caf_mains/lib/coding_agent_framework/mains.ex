@@ -175,7 +175,9 @@ defmodule CodingAgentFramework.Mains do
   Starts main session `name` of `project`, with `brief` (a string, or nil for none) as its
   first message (see the module doc). Options: `from:` (the brief's sender: a main session's
   name, or the operator's; the operator's by default), `model:` (the model it runs, else the
-  app's launch's, F-141's new-8), `meta:` (a map of the app's own keys kept on the agent row,
+  app's launch's, F-141's new-8), `effort:` (how hard it thinks, one of `ClaudeCLI.efforts/0`,
+  launched as `--effort` and kept on the agent row; refused `{:bad, :effort}` before any row,
+  F-357), `meta:` (a map of the app's own keys kept on the agent row,
   `Sessions.start/5`, F-154; refused `{:bad, :meta}` when not a map), `title:` (the title it is
   shown under in Remote Control's list and on its screen, such as `"Acme - shop"`, which the
   launch gives `--name` and `--remote-control`; the agent name by default, which stays the
@@ -197,7 +199,8 @@ defmodule CodingAgentFramework.Mains do
     timeout = Keyword.get(opts, :timeout, 300_000)
 
     start =
-      {:start_main, project, name, brief, opts[:from], opts[:model], opts[:meta], opts[:title]}
+      {:start_main, project, name, brief, opts[:from], {opts[:model], opts[:effort]}, opts[:meta],
+       opts[:title]}
 
     call(mains, start, timeout)
   end
@@ -212,7 +215,9 @@ defmodule CodingAgentFramework.Mains do
   others not refused (the most room), and resumed there; with none, the resume is refused
   `{:account, account, reason}`, or waits as a start does when every usable account is
   limited (`waiting: until`), and a copy refused `{:copy, reason}`, the row left on its
-  account. Options: `model:` (else the model its row keeps), `title:` (as `start_main/5`'s:
+  account. Options: `model:` (else the model its row keeps), `effort:` (as `start_main/5`'s;
+  else the effort its row keeps, which a switch or the status line may have moved, F-357),
+  `title:` (as `start_main/5`'s:
   a new title, which the row keeps from then on; else the title its row keeps, so an app
   changes a stopped main's title by naming it at its next resume), `state:` (the operator's fix,
   F-144: the state its claim in `Acts` holds, `fix_state/3`'s; the resume is refused `{:moved,
@@ -226,7 +231,8 @@ defmodule CodingAgentFramework.Mains do
   @spec resume_main(GenServer.server(), String.t(), keyword) :: outcome(map)
   def resume_main(mains, name, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 300_000)
-    resume = {:resume_main, name, opts[:model], Keyword.get(opts, :state, :any), opts[:title]}
+    models = {opts[:model], opts[:effort]}
+    resume = {:resume_main, name, models, Keyword.get(opts, :state, :any), opts[:title]}
     call(mains, resume, timeout)
   end
 
@@ -581,7 +587,11 @@ defmodule CodingAgentFramework.Mains do
     {:reply, reply, s}
   end
 
-  def handle_call({:start_main, project, name, brief, from_name, model, meta, title}, from, s) do
+  def handle_call(
+        {:start_main, project, name, brief, from_name, {model, effort}, meta, title},
+        from,
+        s
+      ) do
     with :ok <- name_ok(s, name),
          {:ok, p} <- Map.fetch(s.projects, project) |> known(project),
          :ok <- made(s, project),
@@ -589,13 +599,14 @@ defmodule CodingAgentFramework.Mains do
          :ok <- not_waiting(s, name),
          :ok <- brief_ok(brief),
          :ok <- model_ok(model),
+         :ok <- effort_ok(effort),
          true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
          :ok <- title_ok(title),
          picked = pick(s),
          :ok <- picked_or_limited(picked) do
       uuid = if brief, do: Stream.uuid()
       start = %{p: p, brief: brief, from: from_name || s.operator, model: model, meta: meta}
-      start = Map.put(start, :title, title)
+      start = Map.merge(start, %{title: title, effort: effort})
       start = Map.put(start, :resume, nil)
 
       case picked do
@@ -609,7 +620,7 @@ defmodule CodingAgentFramework.Mains do
 
   # F-141's new-5: a resume is new work, so it asks for a lease of its own, as a start does.
   # A fix's resume acts only on the state its claim holds (Team.tla's CanAct).
-  def handle_call({:resume_main, name, model, claimed, title}, from, s) do
+  def handle_call({:resume_main, name, {model, effort}, claimed, title}, from, s) do
     agent = Agents.get(s.agents, name)
 
     with :ok <- resumable(s, agent),
@@ -618,9 +629,11 @@ defmodule CodingAgentFramework.Mains do
          {:ok, p} <- Map.fetch(s.projects, agent.project) |> known(agent.project),
          :ok <- made(s, agent.project),
          :ok <- model_ok(model),
+         :ok <- effort_ok(effort),
          :ok <- title_ok(title) do
       start = %{p: p, brief: nil, from: nil, model: model, kept: agent.model, title: title}
-      start = Map.put(start, :resume, agent.session_id)
+      start = Map.merge(start, %{resume: agent.session_id, effort: effort})
+      start = Map.put(start, :kept_effort, agent[:effort])
 
       case resume_account(s, agent) do
         {:ok, account, copy} ->
@@ -1401,6 +1414,12 @@ defmodule CodingAgentFramework.Mains do
   defp model_ok(model) when is_binary(model) and model != "", do: :ok
   defp model_ok(_model), do: {:refused, {:bad, :model}}
 
+  # F-357: one of the levels `claude --effort` takes, or none.
+  defp effort_ok(nil), do: :ok
+
+  defp effort_ok(effort),
+    do: if(effort in ClaudeCLI.efforts(), do: :ok, else: {:refused, {:bad, :effort}})
+
   defp title_ok(nil), do: :ok
 
   defp title_ok(title) do
@@ -1516,7 +1535,7 @@ defmodule CodingAgentFramework.Mains do
       # so its trust and imports dialogs are the framework's to press (F-286, F-313).
       launch = [role: :parent, kind: :main, cwd: start.p.repo, project: row.project]
       launch = launch ++ [trusted: :checkout]
-      launch = launch ++ launch_model(s.launch, start)
+      launch = launch ++ (s.launch |> launch_model(start) |> launch_effort(start))
       launch = if launched, do: launch ++ [prompt: launched.text], else: launch
       # A start that names no metadata, and a resume, keep the row's (`Sessions.start/5`).
       launch = if start[:meta], do: launch ++ [meta: start.meta], else: launch
@@ -1609,6 +1628,17 @@ defmodule CodingAgentFramework.Mains do
        do: Keyword.delete(launch, :model)
 
   defp launch_model(launch, _start), do: launch
+
+  # The effort the caller names (F-357), as the model is: a resume that names none runs the one
+  # its row keeps (`Sessions` takes it again), and a start that names none the app's, if any.
+  defp launch_effort(launch, %{effort: effort}) when is_binary(effort),
+    do: Keyword.put(launch, :effort, effort)
+
+  defp launch_effort(launch, %{resume: resume, kept_effort: kept})
+       when is_binary(resume) and is_binary(kept),
+       do: Keyword.delete(launch, :effort)
+
+  defp launch_effort(launch, _start), do: launch
 
   # A resume carries no brief: what is queued to it goes in by its waiter once it runs.
   defp launch_first(_s, _row, %{resume: resume}) when is_binary(resume), do: {:ok, nil}

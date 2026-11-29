@@ -587,8 +587,10 @@ defmodule CodingAgentFramework.Sessions do
   @doc """
   Writes an operator's switch of running agent `name`'s model or effort on its row, once
   `Mailbox` read it back from the session's status line (F-356, `Reload.tla`'s `Confirm`):
-  `{:model, word}` writes the operator's word to `model`, so a resume launches at it;
-  `{:effort, level}` writes `effort` with `effort_source` `"status_line"`, as the status line's
+  `{:model, word}` writes the operator's word to `model`, so a resume launches at it, and
+  `{:model, word, id}` also the reading's `model.id` that confirmed it to `model_id` (F-357), so
+  a reader sees the resolved id beside the word (a start or resume clears it: nil until a switch
+  confirms one); `{:effort, level}` writes `effort` with `effort_source` `"status_line"`, as the status line's
   own fold does (`cue/2`). Written in one step of this process, the row's one writer, and only
   while the row is `running` with process `pid`, the one the switch typed into. Answers
   `{:ok, row}`; refused `:no_session`, `{:not_running, status}`, `:replaced` (another process
@@ -597,8 +599,13 @@ defmodule CodingAgentFramework.Sessions do
       Sessions.switched(sessions, "app-main", 4242, {:effort, "high"})
       #=> {:ok, %{name: "app-main", effort: "high", effort_source: "status_line", ...}}
   """
-  @spec switched(GenServer.server(), String.t(), integer, {:model | :effort, String.t()}, keyword) ::
-          outcome(map)
+  @spec switched(
+          GenServer.server(),
+          String.t(),
+          integer,
+          {:model | :effort, String.t()} | {:model, String.t(), String.t()},
+          keyword
+        ) :: outcome(map)
   def switched(sessions, name, pid, change, opts \\ []),
     do: call(sessions, {:switched, name, pid, change}, Keyword.get(opts, :timeout, @read))
 
@@ -2482,7 +2489,14 @@ defmodule CodingAgentFramework.Sessions do
   # A confirmed switch's fields (F-356): the operator's word for the model; the level, from the
   # status line, for the effort.
   defp switch_fields({:model, model}) do
-    if ClaudeCLI.model?(model), do: {:ok, model: model}, else: {:refused, {:bad, :model}}
+    if ClaudeCLI.model?(model),
+      do: {:ok, model: model, model_id: nil},
+      else: {:refused, {:bad, :model}}
+  end
+
+  defp switch_fields({:model, model, id}) when is_binary(id) do
+    with {:ok, fields} <- switch_fields({:model, model}),
+         do: {:ok, Keyword.put(fields, :model_id, id)}
   end
 
   defp switch_fields({:effort, level}) do

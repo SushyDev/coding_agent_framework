@@ -94,6 +94,31 @@ defmodule CodingAgentFramework.MCPTest do
       end
     end
 
+    # A `Mailbox` whose switch (F-356) answers by the value asked, so the test reaches each of
+    # its answers through the operator's tools (F-357).
+    def set_model(test, agent, model, _opts) do
+      send(test, {:set_model, agent, model})
+      switch_answer(:model, model)
+    end
+
+    def set_effort(test, agent, level, _opts) do
+      send(test, {:set_effort, agent, level})
+      switch_answer(:effort, level)
+    end
+
+    defp switch_answer(field, value) do
+      case value do
+        "unknown" -> {:refused, :unknown_model}
+        "bad" -> {:refused, :bad_effort}
+        "headless" -> {:refused, :headless}
+        "ended" -> {:refused, :ended}
+        "no_line" -> {:refused, :no_status_line}
+        "busy" -> {:refused, :busy}
+        "unread" -> {:unknown, :no_read_back}
+        _ -> {:ok, %{field => value}}
+      end
+    end
+
     # A `Delegates` too busy to read a fix's state within its bound (F-269's new-2).
     def fix_state(test, parent, agent) do
       send(test, {:fix_state, parent, agent})
@@ -569,7 +594,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert_received {:answer_startup, "app-main", "trust", "Yes", "op"}
 
     # The operator's own tools are in its list alone (F-172's new-5).
-    own = ~w(answer_startup end_main withdraw reload_plugins)
+    own = ~w(answer_startup end_main withdraw reload_plugins set_model set_effort)
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []
     assert own -- Enum.map(MCP.tools(operator, "app-main"), & &1.name) == own
 
@@ -607,6 +632,60 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert [{"app-fix", "failed", "headless"}] =
              for(r <- rows, r.target == "app-fix", do: {r.target, r.outcome, r.reason})
+  end
+
+  # F-357: the operator's switch is a row in `Acts` with no state, as a reload is, and the
+  # mailbox's every answer (F-356) reaches the caller as it is. No agent may switch.
+  test "the operator switches a session's model and effort, each answer as the mailbox's", ctx do
+    operator = operating(ctx)
+    acts = Process.get(:acts)
+
+    for {tool, key} <- [{"set_model", "model"}, {"set_effort", "effort"}] do
+      args = %{"agent" => "app-main", key => "high"}
+      assert tool(ctx.mcp, ctx.tokens["app-main"], tool, args) == %{"refused" => "operator_only"}
+    end
+
+    refute_received {:set_model, _, _}
+    refute_received {:set_effort, _, _}
+
+    answers = [
+      {"sonnet", {:ok, %{model: "sonnet"}}},
+      {"unknown", {:refused, :unknown_model}},
+      {"headless", {:refused, :headless}},
+      {"ended", {:refused, :ended}},
+      {"no_line", {:refused, :no_status_line}},
+      {"busy", {:refused, :busy}},
+      {"unread", {:unknown, :no_read_back}}
+    ]
+
+    for {model, answer} <- answers do
+      assert Operator.set_model(operator, "app-main", model) == answer
+      assert_received {:set_model, "app-main", ^model}
+    end
+
+    assert Operator.set_effort(operator, "app-main", "high") == {:ok, %{effort: "high"}}
+    assert Operator.set_effort(operator, "app-main", "bad") == {:refused, :bad_effort}
+    assert Operator.set_effort(operator, "app-main", "busy") == {:refused, :busy}
+    assert_received {:set_effort, "app-main", "high"}
+
+    # Each call is one act of its own, settled by its answer, the value in its detail.
+    {:ok, rows} = Acts.rows(acts, act: "set_model")
+    assert length(rows) == length(answers)
+
+    outcomes = for r <- rows, into: %{}, do: {r.detail, {r.actor, r.outcome}}
+    assert outcomes[~s({"model":"sonnet"})] == {"op", "verified"}
+    assert outcomes[~s({"model":"busy"})] == {"op", "failed"}
+    assert outcomes[~s({"model":"unread"})] == {"op", "unknown"}
+
+    {:ok, rows} = Acts.rows(acts, act: "set_effort")
+    assert length(rows) == 3
+
+    # A value that is not a string is refused before any act.
+    assert {:refused, {:bad, :args}} =
+             MCP.operate(operator, "set_effort", %{"agent" => "app-main", "effort" => 3})
+
+    {:ok, rows} = Acts.rows(acts, act: "set_effort")
+    assert length(rows) == 3
   end
 
   # F-269's new-2: a fix whose state read answers unknown takes no claim, since it has no state

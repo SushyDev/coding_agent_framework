@@ -98,7 +98,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
-              effort_source)a
+              effort_source model_id)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -109,7 +109,8 @@ defmodule CodingAgentFramework.Sessions.Table do
     repo TEXT, branch TEXT, worktree TEXT, options TEXT, model TEXT, release TEXT, move TEXT,
     move_from TEXT, move_to TEXT, move_act INTEGER, move_deadline INTEGER, dialog TEXT,
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
-    menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, UNIQUE (host, name));
+    menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
+    UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -122,7 +123,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # its answers (F-140), an end asked (F-144), the end's own time (F-165), and the app's own
   # metadata (F-154), a usage limit (F-185), a menu on a running screen (F-198), and a main
   # session's title (F-275), and the folder rule a start is trusted by (F-286), and the effort a
-  # start launched (F-346), and where the effort came from (F-347).
+  # start launched (F-346), and where the effort came from (F-347), and the model id a switch
+  # confirmed (F-357).
   @added [
     agents: [
       "release TEXT",
@@ -142,7 +144,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "title TEXT",
       "trust TEXT",
       "effort TEXT",
-      "effort_source TEXT"
+      "effort_source TEXT",
+      "model_id TEXT"
     ]
   ]
 
@@ -254,7 +257,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :title,
                :trust,
                :effort,
-               :effort_source
+               :effort_source,
+               :model_id
              ])
 
       Store.transaction(db, fn ->
@@ -295,7 +299,7 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
-         branch options model effort effort_source release meta title trust)a
+         branch options model model_id effort effort_source release meta title trust)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
@@ -381,6 +385,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   @doc """
   Sets `fields` (status, reason, viewer, pid, session_id, proc_start, deadline, worktree,
   parent, project, dialog, answers, end_asked, meta, usage_limit, menu, effort, effort_source,
+  model, model_id,
   and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`) on row `id`, with
   `updated_at`, and `ended_at` as the module doc says: a first done status stamps it, any other
   status clears it.

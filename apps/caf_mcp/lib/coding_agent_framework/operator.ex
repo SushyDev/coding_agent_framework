@@ -125,6 +125,36 @@ defmodule CodingAgentFramework.Operator do
   def reload_plugins(mcp, agent), do: fix(mcp, "reload_plugins", agent)
 
   @doc """
+  Switches interactive `agent`'s running session to `model` (F-357): `/model <model>` typed
+  into its idle turn, once a turn under way ends, and read back from its status line, through
+  `Mailbox.set_model/4` (F-356). The act is a row in `Acts`, actor the operator, with no state
+  claimed, settled by the answer, which is the mailbox's as it is: `{:ok, %{model: model}}`
+  once a draw since names it (the agent row then keeps the word, which a resume launches at,
+  and the reading's id as `model_id`); refused `:unknown_model`, `:headless`, `:ended`,
+  `:no_status_line`, `:busy` (past the wait with nothing typed) or the rest `Mailbox` names;
+  unknown `:no_read_back` when no draw since named it.
+
+      Operator.set_model(mcp, "app-main", "sonnet")
+      #=> {:ok, %{model: "sonnet"}}
+  """
+  @spec set_model(GenServer.server(), String.t(), String.t()) :: answer
+  def set_model(mcp, agent, model),
+    do: MCP.operate(mcp, "set_model", %{"agent" => agent, "model" => model})
+
+  @doc """
+  Switches interactive `agent`'s running session to effort `level`, one of
+  `ClaudeCLI.efforts/0`, as `set_model/3` does (`Mailbox.set_effort/4`): `{:ok, %{effort:
+  level}}`, the agent row's `effort` then the level with `effort_source` `"status_line"`;
+  refused `:bad_effort` for a level not in the list, and the rest as `set_model/3`.
+
+      Operator.set_effort(mcp, "app-main", "high")
+      #=> {:ok, %{effort: "high"}}
+  """
+  @spec set_effort(GenServer.server(), String.t(), String.t()) :: answer
+  def set_effort(mcp, agent, level),
+    do: MCP.operate(mcp, "set_effort", %{"agent" => agent, "effort" => level})
+
+  @doc """
   Answers `agent`'s open request `dialog` with `label`, `"allow"` or `"deny"`, under a claim:
   a delegate's through `Delegates`, as its parent would, and a main session's held
   `PermissionRequest` (`dialog` its row's id) through `Mains.answer/5` (F-147).

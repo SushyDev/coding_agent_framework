@@ -40,7 +40,9 @@ defmodule CodingAgentFramework.Accounts do
     that has the weekly window to `usage_file/2`, which `CodingAgentFramework.Usage` reads, and
     every text to `<status_dir/1>/<session id>.json`, one file per session, the newest reading
     of each (F-347), which `CodingAgentFramework.Registry` reads beside the session's file. It
-    prints nothing.
+    prints nothing. The setting has `refreshInterval` 10 (seconds, F-357): Claude Code draws
+    on a change and also every interval, so an idle session's reading stays newer than
+    `Mailbox`'s `switch_fresh:` (30 s), at one run of the script per session per interval.
 
   This module works on this machine's file system; see `docs/build-notes/F-15.md`.
 
@@ -64,6 +66,10 @@ defmodule CodingAgentFramework.Accounts do
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
   @rules ~w(allow deny ask additionalDirectories)
   @skill_overrides %{"auto-mode-setup" => "off"}
+  # The status line's `refreshInterval`, in seconds (F-357): the 2.1.322 bundle takes at least 1
+  # (`Math.max(1,n)*1000`) and redraws at that period beside its event-driven draws. Under
+  # `Mailbox`'s `switch_fresh:` (30 s) by a margin, so an idle session always has a fresh reading.
+  @refresh 10
   # F-298: the operator's rule (ask 559). Auto mode's check refuses a publish asked for in a
   # message rather than a typed prompt, so every session the framework starts may use the tool.
   @allowed_tools ["Artifact"]
@@ -495,6 +501,7 @@ defmodule CodingAgentFramework.Accounts do
       """
 
       command = %{"type" => "command", "command" => "#{sh_word(sh)} #{sh_word(script)}"}
+      command = Map.put(command, "refreshInterval", @refresh)
 
       {:ok,
        %{
