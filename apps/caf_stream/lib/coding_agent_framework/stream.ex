@@ -158,6 +158,8 @@ defmodule CodingAgentFramework.Stream do
   @doc """
   Reads each followed delegate's log, claims again what a restart left unclaimed, and sees its
   exit. Answers `{:ok, %{ids: ids, failed: [{session, reason}]}}`; a failed read changes nothing.
+  A read that changes no row writes nothing, its time included, except the host's first, which
+  records that it was read (F-322).
   """
   def read(stream, opts \\ []), do: call(stream, :read, opts)
 
@@ -201,7 +203,8 @@ defmodule CodingAgentFramework.Stream do
          home: Keyword.fetch!(opts, :home),
          timeout: Keyword.get(opts, :timeout, @timeout),
          wake: Keyword.get(opts, :wake, @wake),
-         delegates: Table.delegates(db, host.name)
+         delegates: Table.delegates(db, host.name),
+         read?: Table.last_read(db, host.name) != :unread
        }
        |> Map.merge(Reader.loop(opts))}
     else
@@ -284,8 +287,15 @@ defmodule CodingAgentFramework.Stream do
           end
       end)
 
-    written = Table.write(s.db, s.host.name, ids, System.os_time(:millisecond))
-    s = %{s | delegates: Map.merge(s.delegates, Map.new(ids))}
+    # A read that changed no row writes nothing, not even its time (F-322): an idle host's
+    # read every interval held the file's write lock for nothing. Only the first records the
+    # read, so the rows stop being `:unread`.
+    written =
+      if ids == [] and s.read?,
+        do: [],
+        else: Table.write(s.db, s.host.name, ids, System.os_time(:millisecond))
+
+    s = %{s | delegates: Map.merge(s.delegates, Map.new(ids)), read?: true}
     if written != [], do: s.notify.(%{topic: topic(s), ids: written})
     # Claim again what a restart left marked or spooled, for a live delegate only.
     s = Enum.reduce(Map.keys(s.delegates), s, &reclaim(&2, &1))

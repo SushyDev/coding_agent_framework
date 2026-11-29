@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.StreamTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Stream}
+  alias CodingAgentFramework.{ClaudeCLI, HeadlessStandIn, Holder, Store, Stream}
   alias CodingAgentFramework.Accounts.Account
   alias CodingAgentFramework.Stream.{Fold, Line, Table}
 
@@ -245,6 +245,39 @@ defmodule CodingAgentFramework.StreamTest do
     assert {:ok, _} = Stream.write(s, "w1", {:message, "after"})
   end
 
+  # F-322: every read wrote its time, so an idle host held the file's write lock each interval.
+  # `data_version` moves on this connection only when another one commits, so it counts writes
+  # without a clock.
+  test "a read that finds nothing new writes nothing; one that finds a line still does", ctx do
+    {:ok, db} = Table.open(ctx.db)
+    assert {:ok, []} = Stream.read(ctx.stream) |> ids()
+    # The first read is recorded, so the rows are no longer `:unread`.
+    assert {:ok, %{read_at: first, rows: []}} = Table.rows(db, "test")
+
+    s = hold!(ctx, "q1")
+    {:ok, %{uuid: u}} = Stream.write(s, "q1", {:message, "then idle"})
+    row!(ctx, s, &(&1.messages[u].state == :delivered and &1.idle))
+    {:ok, %{read_at: at, rows: [row]}} = Table.rows(db, "test")
+    assert at >= first
+
+    version = version(db)
+    for _ <- 1..20, do: assert({:ok, []} = Stream.read(s) |> ids())
+    assert version(db) == version
+    assert {:ok, %{read_at: ^at, rows: [^row]}} = Table.rows(db, "test")
+
+    # A restarted Stream on a file read before writes nothing on its idle reads either.
+    :ok = GenServer.stop(s)
+    s = start!(ctx)
+    for _ <- 1..5, do: assert({:ok, []} = Stream.read(s) |> ids())
+    assert version(db) == version
+
+    {:ok, %{uuid: u2}} = Stream.write(s, "q1", {:message, "a new line"})
+    assert version(db) != version
+    row!(ctx, s, &(&1.messages[u2].state == :delivered and &1.idle))
+    assert {:ok, %{read_at: later}} = Table.rows(db, "test")
+    assert later > at
+  end
+
   defp start!(ctx, opts \\ []) do
     {:ok, s} =
       Stream.start_link(
@@ -288,6 +321,11 @@ defmodule CodingAgentFramework.StreamTest do
     kill(pid)
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, session)) end, 10_000)
   end
+
+  defp ids({:ok, %{ids: ids, failed: []}}), do: {:ok, ids}
+  defp ids(other), do: other
+
+  defp version(db), do: Store.query(db, "PRAGMA data_version", [])
 
   defp absent({:ok, :absent}), do: {:ok, :absent}
   defp absent(other), do: {:not_yet, other}
