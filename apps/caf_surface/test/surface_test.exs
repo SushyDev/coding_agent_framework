@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
-    keys = keys ++ ~w(services logins)a
+    keys = keys ++ ~w(services logins intake_drain)a
 
     keys =
       keys ++
@@ -1495,13 +1495,21 @@ defmodule CodingAgentFramework.SurfaceTest do
   defp pids(ctx),
     do: {:ok, for(n <- ~w(app-unit-one app-unit-two), do: Table.get(ctx.sessions, "ws", n).pid)}
 
-  # F-314: a listener's `shutdown_timeout` bounds its stop. A hook held open on the intake's
-  # port ends with the stop: its row is `lost`, and the port takes no new connection.
-  test "a tree with a short listener bound stops with a held hook open, and the hold is lost",
+  # F-314, F-335: a hook held open on the intake's port at a stop is answered with a pass before
+  # the listener goes (`Intake.Drain`): the request reads 200 with an empty body, its row says
+  # `passed` right after the stop and after the next start, and the port takes no new
+  # connection. With no request open, the listener does not wait out its bound.
+  test "a tree stopped with a held hook open answers it with a pass, and the row says passed",
        ctx do
-    parts = %{intake_http: %{shutdown_timeout: 500}, mcp_http: %{shutdown_timeout: 500}}
+    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
     config = %{ctx.config | parts: parts}
-    start_supervised!({CodingAgentFramework, config})
+    sup = start_supervised!({CodingAgentFramework, config})
+
+    # The start order `rest_for_one` stops in reverse: the drain right after the listener, and
+    # the listener right after `Intake`. `which_children/1` lists the newest first.
+    order = sup |> Supervisor.which_children() |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
+    at = Enum.find_index(order, &(&1 == :intake))
+    assert Enum.slice(order, at, 3) == [:intake, :intake_http, :intake_drain]
     {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["intake"])
 
     hook = %{"hook_event_name" => "PermissionRequest", "session_id" => "f314"}
@@ -1519,17 +1527,31 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, intake} = CodingAgentFramework.Intake.Table.open(Path.join(ctx.home, "caf.db"))
     [%{id: id, hold: "held"}] = held(intake)
 
+    began = System.monotonic_time(:millisecond)
     :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+    took = System.monotonic_time(:millisecond) - began
 
-    assert {:error, _} = :gen_tcp.recv(socket, 0, 1_000)
+    assert {:ok, "HTTP/1.1 200 OK\r\n" <> rest} = :gen_tcp.recv(socket, 0, 1_000)
+    assert rest =~ ~r/content-length: 0\r\n/i
     assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", port, [])
 
-    # The stop may leave the row `held`: `Intake` can stop after the listener and before it
-    # reads the request's end. Its next start settles it `lost` (`Intake.Table.start/3`).
-    assert [%{hold: hold}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
-    assert hold in ~w(held lost)
+    assert [%{hold: "passed"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+    assert took < 20_000, "the stop took #{took} ms: the listener waited out its bound"
     start_supervised!({CodingAgentFramework, config})
-    assert [%{hold: "lost"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+    assert [%{hold: "passed"}] = CodingAgentFramework.Intake.Table.rows_by_id(intake, [id])
+  end
+
+  # F-335: a stop with no hook held drains nothing and changes no row.
+  test "a tree stopped with no held hook settles no row", ctx do
+    config = %{ctx.config | parts: %{intake_http: %{shutdown_timeout: 20_000}}}
+    start_supervised!({CodingAgentFramework, config})
+    {:ok, intake} = CodingAgentFramework.Intake.Table.open(Path.join(ctx.home, "caf.db"))
+    {:ok, %{rows: before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
+
+    :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+
+    assert {:error, :econnrefused} = :gen_tcp.connect(~c"127.0.0.1", config.ports.intake, [])
+    assert {:ok, %{rows: ^before}} = CodingAgentFramework.Intake.Table.rows(intake, "ws", "work")
   end
 
   # The test's held row, once a cue of `intake` names it.

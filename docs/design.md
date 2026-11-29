@@ -1180,7 +1180,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
-| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314) | each part's |
+| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335) | each part's |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
@@ -3287,6 +3287,14 @@ section.
   stays for a person. After the restart a row still "held" is "lost", and one "deciding" is
   "unknown", since its answer may not have gone out; a view shows both. A dialog whose hold is
   lost is answered by a person, on the screen or through Remote Control.
+- **A stop drains first** (F-335, `Hold.tla`'s `Drains`). The tree's `Intake.Drain` starts right
+  after the hooks' listener, so `rest_for_one` stops it first, and its `terminate` calls
+  `Intake.drain/2`: each held request gets a pass, the empty body a deadline gives, and its row
+  says "passed" once the plug has written it; a request whose plug is gone settles "lost" at
+  once. A waiter is passed. A hold that comes while the drain runs is passed as it comes. The
+  drain waits at most its `timeout` (the config's `intake_drain`, 2 s); a pass not written by
+  then is "lost". The listener then has no held request open and stops at once. A crash has no
+  drain: its rows settle at the next start, as above.
 - **A person first.** Claude Code shows the dialog while the hook runs, the first answer closes
   it, and a person's answer does not end the hook. An answer the hook carries after that is
   dropped. So `answer` returns `{:ok, :sent}`, and whether the dialog took it is read later: the

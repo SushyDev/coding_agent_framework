@@ -21,7 +21,9 @@ defmodule CodingAgentFramework do
   (`CodingAgentFramework.Home.Lock`), so it stops last, and the tree ends when it does. The
   host's `Shell.Reaper` comes next, so every process that runs commands with it starts after it
   and is restarted with it (the reaper's death ends every group it held). Each part starts after the parts it is given. The
-  two HTTP endpoints start after the part they serve, on 127.0.0.1.
+  two HTTP endpoints start after the part they serve, on 127.0.0.1. `Intake.Drain` starts right
+  after the hooks' listener, so a stop ends it first: it answers each held hook with a pass and
+  settles its row `passed` before the listener goes (F-335).
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -113,6 +115,9 @@ defmodule CodingAgentFramework do
   @listeners [:intake_http, :mcp_http]
   @listener_timeout 5_000
   @listener_margin 1_000
+  # How long a stop's drain waits for the plug's writes of its passes, by default (F-335); the
+  # child's own bound sits `@listener_margin` above it.
+  @drain_timeout 2_000
   @names "Elixir.CodingAgentFramework.Instance."
 
   @doc """
@@ -1131,6 +1136,14 @@ defmodule CodingAgentFramework do
     do: Config.options(c, key, shutdown_timeout: @listener_timeout)[:shutdown_timeout]
 
   defp shutdown(c, key) when key in @listeners, do: listener_timeout(c, key) + @listener_margin
+
+  # The drain's call waits its `timeout` and `Intake`'s call margin past it, so the child's
+  # bound sits above both.
+  defp shutdown(c, :intake_drain),
+    do:
+      Config.options(c, :intake_drain, timeout: @drain_timeout)[:timeout] + 5_000 +
+        @listener_margin
+
   defp shutdown(_c, _key), do: 5_000
 
   # A raised error, as the app records it (F-126's new-1): a part's process that ends by a
@@ -1291,6 +1304,10 @@ defmodule CodingAgentFramework do
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
          listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)
        end},
+      # Right after the hooks' listener, so `rest_for_one` stops it first: its stop drains the
+      # holds, each answered with a pass and its row `passed`, before the listener goes (F-335).
+      {:intake_drain,
+       fn pid -> {Intake.Drain, intake: pid.(:intake), timeout: @drain_timeout} end},
       # A viewer attached is a person's intervention in `Acts`, under the name `Interventions`
       # writes a person's others by (F-199).
       {:sampler,

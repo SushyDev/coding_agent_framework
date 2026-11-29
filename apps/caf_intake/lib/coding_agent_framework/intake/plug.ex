@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.Intake.Plug do
   status and writes no row: 404 for another path, 405 for another method, 403 from another
   address, 401 for a wrong secret, 503 when the `Intake` does not answer. A stored event gets
   200 with an empty body; a held `PermissionRequest`, `PreToolUse`, `PostToolUse`, `SessionStart` or
-  `Stop` gets its decision, or an empty body at its deadline.
+  `Stop` gets its decision, or an empty body at its deadline or at a stop's drain
+  (`Intake.drain/2`), whose write it confirms with `Intake.drained/3`.
 
   A waiter (`Intake.waiter_hook/5`) gets 200 at once and a chunked response: a newline every
   `beat` ms, and one at once on `{ref, :beat}`, then its text as the last chunk, or nothing
@@ -107,6 +108,13 @@ defmodule CodingAgentFramework.Intake.Plug do
 
       {^ref, :release} ->
         send_resp(conn, 200, "")
+
+      # Spec action Drains (F-335): a stop's pass, then the `Intake` is told it is written, and
+      # the row says passed. A write that fails ends this process, and the row settles lost.
+      {^ref, :drain} ->
+        conn = send_resp(conn, 200, "")
+        Intake.drained(intake, id, ref)
+        conn
 
       # The `Intake` stopped: its next start marks this row lost.
       {:DOWN, ^mon, :process, _, _} ->
