@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs the leak check's break (nix/host/leak-check/test.nix with `break = true`): a NixOS VM
+# switched to two configurations that each leak one way, a package on every user's PATH and a
+# line in /etc/profile, where `caf-leak-check compare` must fail and name the leak. It passes
+# when both are caught. It needs KVM, and it is not one of `nix flake check`'s checks.
+#
+# Arguments go to `nix build`. It never applies a configuration to this machine.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec nice -n 19 nix build ./nix/host#legacyPackages.x86_64-linux.leak-break --no-link --max-jobs 1 --cores 2 "$@"

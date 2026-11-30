@@ -18,8 +18,45 @@
       nixosModule = import ./module/nixos.nix { inherit nixpkgs; };
       darwinModule = import ./module/darwin.nix { inherit nixpkgs; };
       samples = import ./sample { inherit nixpkgs nix-darwin nixosModule darwinModule; };
+
+      # The leak check (leak-check/), which the operator runs as a host's own user around an
+      # apply, and the VM test that runs it around a join and a run.
+      systems = [ "x86_64-linux" "aarch64-darwin" ];
+      forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      leakCheck = pkgs: import ./leak-check { inherit pkgs; inherit (pkgs) lib; };
+      leakChecks = pkgs: {
+        leak-check-runs = import ./leak-check/runs.nix { inherit pkgs; leakCheck = leakCheck pkgs; };
+        leak-check-lint = pkgs.runCommand "caf-leak-check-lint" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
+          shellcheck -s sh ${./leak-check/caf-leak-check.sh}
+          touch $out
+        '';
+      };
+      leakTest =
+        pkgs: break:
+        import ./leak-check/test.nix {
+          inherit pkgs nixpkgs nixosModule break;
+          inherit (pkgs) lib;
+          leakCheck = leakCheck pkgs;
+        };
     in
     {
+      packages = forSystems (pkgs: rec {
+        caf-leak-check = leakCheck pkgs;
+        default = caf-leak-check;
+      });
+      apps = forSystems (pkgs: rec {
+        caf-leak-check = {
+          type = "app";
+          program = "${leakCheck pkgs}/bin/caf-leak-check";
+          meta.description = "Shows a pool host's own user unchanged by joining the pool and by a run";
+        };
+        default = caf-leak-check;
+      });
+
+      # The break: the VM test with a leak in each of two configurations, where compare must
+      # fail. Not a check, so `nix flake check` does not run it; `bin/check-leak-break` does.
+      legacyPackages.x86_64-linux.leak-break = leakTest nixpkgs.legacyPackages.x86_64-linux true;
+
       nixosModules.caf-host = nixosModule;
       nixosModules.default = nixosModule;
       darwinModules.caf-host = darwinModule;
@@ -33,13 +70,19 @@
           inherit nixpkgs samples;
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
           linux = true;
+        }
+        // leakChecks nixpkgs.legacyPackages.x86_64-linux
+        // {
+          # A NixOS VM, so it needs KVM: a join and a run leave a user of the host unchanged.
+          leak = leakTest nixpkgs.legacyPackages.x86_64-linux false;
         };
         # On a Mac the darwin sample builds; the NixOS one would need a Linux builder.
         aarch64-darwin = import ./checks.nix {
           inherit nixpkgs samples;
           pkgs = nixpkgs.legacyPackages.aarch64-darwin;
           linux = false;
-        };
+        }
+        // leakChecks nixpkgs.legacyPackages.aarch64-darwin;
       };
     };
 }
