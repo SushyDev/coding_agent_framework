@@ -97,6 +97,41 @@ defmodule CodingAgentFramework.SessionsSetup do
   end
 
   @doc """
+  Starts session `name` by `Sessions.start/4` on `ctx.account`, for a test that waits on the
+  start's startup dialog (F-404's new-2). This setup's clock moves only when a test moves it,
+  so a start that never reads its pane has no deadline of its own and would answer the
+  caller's bare 60 s timeout. Once `bound` ms pass with no answer (`scaled(15_000)`, at most
+  40 s, by default), this moves the clock past the start's deadline, so the start answers as
+  its deadline makes it, and answers `{:late, answer, row}`: `row` holds the agent row's
+  `status`, `reason`, `release` and `viewer`, so a failure says which step left the pane
+  unread. In time, it answers the start's own answer.
+
+      assert {:unknown, {:dialog, :trust}} = SessionsSetup.start_on_dialog(ctx, sessions, "main", launch)
+  """
+  def start_on_dialog(ctx, sessions, name, launch, bound \\ nil) do
+    bound = bound || min(scaled(15_000), 40_000)
+    task = Task.async(fn -> Sessions.start(sessions, name, ctx.account, launch) end)
+
+    case Task.yield(task, bound) do
+      {:ok, answer} ->
+        answer
+
+      nil ->
+        # Past any start's deadline: its timeout and a worktree's budget are far less.
+        Agent.update(ctx.clock, &(&1 + 3_600_000))
+
+        answer =
+          case Task.yield(task, scaled(20_000)) || Task.shutdown(task, :brutal_kill) do
+            {:ok, answer} -> answer
+            _ -> {:unknown, :no_answer_past_the_deadline}
+          end
+
+        row = Table.get(ctx.table, "test", name) || %{}
+        {:late, answer, Map.take(row, [:status, :reason, :release, :viewer])}
+    end
+  end
+
+  @doc """
   Waits on `Stream`'s cue until session `id`'s fold satisfies `ok?`, and answers it (F-183's
   new-6). `Stream` reads on its own interval here and announces each read that wrote; the fold
   is checked first and again at each cue, so one that came before the wait is not missed.

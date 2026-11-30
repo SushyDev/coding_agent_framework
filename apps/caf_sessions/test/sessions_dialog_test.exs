@@ -671,6 +671,68 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert one.state =~ "#{first}" and two.state =~ "#{second}"
   end
 
+  # F-410 (Dialog.tla's ReadRelease, then Read; Offered): F-404's forced case, a `--version`
+  # past `Sessions`' 5 s bound, but once. The start reads the release again at its next check,
+  # and the trust dialog is offered, well before the caller's 60 s.
+  test "a start whose release read timed out reads it again and offers its dialog", ctx do
+    sessions = sessions(ctx)
+    launch = Keyword.put(ctx.launch, :claude, version_fails(ctx, :sleep_once))
+    started = System.monotonic_time(:millisecond)
+
+    assert {:unknown, {:dialog, :trust}} =
+             SessionsSetup.start_on_dialog(ctx, sessions, "alpha", launch)
+
+    assert System.monotonic_time(:millisecond) - started < 30_000
+    assert %{status: "dialog", release: "2.1.322"} = Agents.get(ctx.agents, "alpha")
+  end
+
+  test "a start whose release read failed once reads it again and offers its dialog", ctx do
+    sessions = sessions(ctx)
+    launch = Keyword.put(ctx.launch, :claude, version_fails(ctx, :fail_once))
+
+    assert {:unknown, {:dialog, :trust}} =
+             SessionsSetup.start_on_dialog(ctx, sessions, "alpha", launch)
+
+    assert %{status: "dialog", release: "2.1.322"} = Agents.get(ctx.agents, "alpha")
+  end
+
+  # Deadline, UnknownNamed: a release never read reads no pane, so the dialog on it is never
+  # offered; at the deadline the row is unknown, reason `release`, and the start names the
+  # read's failure, never `no_session_file`. The test aid moves the still clock (F-404's new-2).
+  test "a start whose release is never read is unknown at its deadline, by its release", ctx do
+    sessions = sessions(ctx)
+    launch = Keyword.put(ctx.launch, :claude, version_fails(ctx, :fail))
+
+    assert {:late, {:unknown, {:release, {:exit, 1}}},
+            %{status: "unknown", reason: "release", release: nil, viewer: "open"}} =
+             SessionsSetup.start_on_dialog(ctx, sessions, "alpha", launch, scaled(5_000))
+  end
+
+  # A stand-in whose `--version` fails: `:fail` always (exit 1), `:fail_once` its first time,
+  # `:sleep_once` past `Sessions`' 5 s bound its first time; else the screen stand-in answers.
+  defp version_fails(ctx, how) do
+    claude = Keyword.fetch!(ctx.launch, :claude)
+    once = Path.join(ctx.dir, "version-once")
+
+    fail =
+      case how do
+        :fail -> "exit 1"
+        :fail_once -> "[ -e #{once} ] || { : > #{once}; exit 1; }"
+        :sleep_once -> "[ -e #{once} ] || { : > #{once}; #{program!(:sleep)} 6; }"
+      end
+
+    path = Path.join(ctx.dir, "claude-version-#{how}")
+
+    File.write!(path, """
+    #!#{program!(:bash)}
+    if [ "$1" = --version ]; then #{fail}; fi
+    exec #{claude} "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    path
+  end
+
   defp titled(ctx, title) do
     case Agents.dialog(Agents.get(ctx.agents, "alpha")) do
       %{title: ^title} = d -> {:ok, d}

@@ -41,7 +41,14 @@ defmodule CodingAgentFramework.Sessions do
   its program is: what `<claude> --version` prints first, as in `2.1.322 (Claude Code)`, read
   before the row is written (F-113's new-4). `Screen` reads the session's screen as that
   release draws it, and the `Inlet` refuses a typed write to a session whose release is nil (not
-  read) or has no reading. A headless session's is not read: nothing reads its screen.
+  read) or has no reading. A headless session's is not read: nothing reads its screen. A read
+  that fails (past its 5 s bound, a non-zero exit, a line that names no release) leaves the
+  release nil, and with `inlet:` the start reads it again at each check while it waits, one
+  read at a time in a task (F-410, `Dialog.tla`'s ReadRelease), since its pane, and so a
+  startup dialog on it, is read only by the release. One still not read at the deadline makes
+  the row `unknown`, reason `release`, never `orphan`: its pane may show a dialog no one read.
+  A read that answers after that is still written on the row, so the next read of its pane
+  finds the dialog.
 
   **An interactive start's prompt** (`prompt:`, F-137: `Mailbox`'s `launch` transport) is
   written to `<dtach dir>/<name>.prompt`, and the hold runs `ClaudeCLI.prompted/5`, which reads
@@ -340,6 +347,17 @@ defmodule CodingAgentFramework.Sessions do
   (`Delegate.tla`'s `Called`, F-166). A caller that gives up on a start and then reads the
   absence of its row as "never reached `Sessions`" passes it, earlier than that reading.
   With none, a start is taken whenever it comes.
+
+  An interactive start's pane is read by its release (`claude --version`, the module doc's
+  "The release"). A start whose release read failed reads it again at each check while it
+  waits, and offers a startup dialog once it is read (F-410); one whose release is still not
+  read at its deadline answers `{:unknown, {:release, why}}`, `why` the last read's failure
+  (`{:timeout, ms}`, `{:exit, status}`, `:unreadable`, …), and its row is `unknown` with
+  reason `release`, in place of `{:unknown, :no_session_file}`.
+
+      Sessions.start(sessions, "main", account, launch)
+      #=> {:unknown, {:dialog, :trust}}
+      #=> {:unknown, {:release, {:exit, 1}}}
 
       Sessions.start(sessions, "reviewer", account,
         role: :delegate, parent: "app-main", worktree: %{project: project, branch: "unit/review"},
@@ -977,7 +995,8 @@ defmodule CodingAgentFramework.Sessions do
          row = new_row(state, name, account, role, place, resume, way, deadline, launch),
          row = Map.merge(row, agent),
          row = Map.put(row, :trust, trust),
-         row = Map.put(row, :release, release(state, role, launch)),
+         release = release(state, role, launch),
+         row = Map.put(row, :release, release_of(release)),
          {:ok, viewer} <- viewer_command(state, row),
          {:ok, act} <- claim(state, name, resume) do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
@@ -991,7 +1010,11 @@ defmodule CodingAgentFramework.Sessions do
         deadline: deadline,
         way: way,
         viewer: viewer,
-        act: act
+        act: act,
+        # The release's read (F-410): read again at each check while it is unknown.
+        release: release,
+        claude: launch[:claude],
+        releasing: nil
       }
 
       case place.tree do
@@ -1813,6 +1836,12 @@ defmodule CodingAgentFramework.Sessions do
     {:noreply, look_later(state)}
   end
 
+  # A start's release read again (`reread/3`, F-410).
+  def handle_info({ref, {:release, name, started, answer}}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, released(state, ref, name, started, answer)}
+  end
+
   # A sweep ended (F-311): its path is given back, and the next name's turn is taken. Its
   # outcome is its act's.
   def handle_info({ref, {:swept, _answer}}, %{sweeps: %{at: %{ref: ref}}} = state) do
@@ -1890,7 +1919,7 @@ defmodule CodingAgentFramework.Sessions do
     else
       wait(state, name, pending, fn ->
         GenServer.reply(stop.from, {:unknown, {:no_exit, stop.sent}})
-        late(state, row)
+        late(state, row, pending)
       end)
     end
   end
@@ -1899,7 +1928,8 @@ defmodule CodingAgentFramework.Sessions do
   # interactive start's pane is read: a startup dialog the app's callback leaves to a person
   # answers the call at once, and the row waits (Dialog.tla's Read and Callback). Past the
   # deadline, a dialog on the pane, read in the same step, keeps the row waiting (Deadline);
-  # anything else is unknown.
+  # anything else is unknown. A pane is read by the row's release, so while that is not known
+  # it is read again, in a task (ReadRelease, F-410).
   defp check(state, name, %{kind: :start, row: row} = pending) do
     case confirm(state, row, true) do
       {:ok, file} ->
@@ -1913,7 +1943,8 @@ defmodule CodingAgentFramework.Sessions do
             state |> done(name, pending, {:unknown, {:dialog, kind}}) |> look_later()
 
           _ ->
-            wait(state, name, pending, fn -> late(state, row) end)
+            state = reread(state, name, pending)
+            wait(state, name, pending, fn -> late(state, row, state.pending[name]) end)
         end
     end
   end
@@ -1954,18 +1985,105 @@ defmodule CodingAgentFramework.Sessions do
   # An end's exit press under way: its answer moves the end on (`end_pressed/3`), not a check.
   defp check(state, _name, %{kind: :end_press}), do: state
 
-  # The start's deadline with no session file: a row on a dialog waits on a person.
-  defp late(state, row) do
+  # The start's deadline with no session file: a row on a dialog waits on a person. One whose
+  # pane was never read for want of a release is unknown, reason `release`, and the answer
+  # names the last read's failure (Dialog.tla's Deadline, F-410).
+  defp late(state, row, pending) do
     look_at(state, row)
 
-    case Table.get(state.db, row.host, row.name) do
-      %{status: "dialog"} = now ->
+    case {Table.get(state.db, row.host, row.name), unread(state, row, pending)} do
+      {%{status: "dialog"} = now, _} ->
         {:unknown, {:dialog, Dialog.shown(now).kind}}
+
+      {_, {:unknown, why}} ->
+        write(state, row, status: "unknown", reason: "release")
+        {:unknown, {:release, why}}
 
       _ ->
         why = unconfirmed(row)
         write(state, row, status: "unknown", reason: why)
         {:unknown, why}
+    end
+  end
+
+  # Why an interactive row's pane is not read (F-410): `{:unknown, why}` while the start's
+  # release is not known, with an `Inlet` to read it by; else `:read`. A row with no call under
+  # way (`nil`) keeps no read's failure: its release is nil.
+  defp unread(%{inlet: nil}, _row, _pending), do: :read
+
+  defp unread(_state, %{role: "parent", release: nil}, %{release: {:unknown, _} = unknown}),
+    do: unknown
+
+  defp unread(_state, %{role: "parent", release: nil}, nil), do: {:unknown, :no_release}
+
+  defp unread(_state, _row, _pending), do: :read
+
+  # ReadRelease (F-410): the release of a start whose read failed, read again in a task, one at
+  # a time, so a slow `claude --version` (up to `@version` ms) never holds the other calls. Its
+  # answer is `released/4`'s.
+  defp reread(state, name, %{releasing: nil, row: row} = pending) do
+    case unread(state, row, pending) do
+      {:unknown, _} ->
+        {host, claude} = {state.host, pending.claude}
+        started = (Table.get(state.db, row.host, name) || %{})[:started_at]
+
+        task =
+          Task.async(fn ->
+            answer =
+              try do
+                read_release(host, claude)
+              catch
+                how, _ -> {:unknown, {how, :release}}
+              end
+
+            {:release, name, started, answer}
+          end)
+
+        put_in(state.pending[name], %{pending | releasing: task.ref})
+
+      :read ->
+        state
+    end
+  end
+
+  defp reread(state, _name, _pending), do: state
+
+  # A release read again: the start's, while its call waits, on the row and the call's copy of
+  # it, so the next check reads the pane by it; a failure is the one the deadline names. Once
+  # the call answered, a release read is still the row's while it is the same start, unknown
+  # or starting, with no call under way, so the next settle's read of its pane finds its
+  # dialog (F-151).
+  defp released(state, ref, name, started, answer) do
+    case {state.pending[name], answer} do
+      {%{releasing: ^ref} = pending, {:ok, release}} ->
+        write(state, pending.row, release: release)
+
+        pending = %{
+          pending
+          | release: answer,
+            releasing: nil,
+            row: %{pending.row | release: release}
+        }
+
+        put_in(state.pending[name], pending)
+
+      {%{releasing: ^ref} = pending, _unknown} ->
+        put_in(state.pending[name], %{pending | release: answer, releasing: nil})
+
+      {nil, {:ok, release}} ->
+        case Table.get(state.db, state.host.name, name) do
+          %{status: status, started_at: ^started, release: nil} = row
+          when status in ["starting", "unknown"] ->
+            write(state, row, release: release)
+
+          _ ->
+            :ok
+        end
+
+        state
+
+      _ ->
+        state
     end
   end
 
@@ -2349,9 +2467,19 @@ defmodule CodingAgentFramework.Sessions do
       {:ok, file} ->
         running(state, row, file)
 
-      # A pane on a startup dialog waits on a person, never an orphan (Dialog.tla's Deadline).
+      # A pane on a startup dialog waits on a person, never an orphan (Dialog.tla's Deadline);
+      # nor does a pane never read for want of a release (F-410), which may show one.
       {:live, why} when past? ->
-        if look_at(state, row) == :none, do: orphan_held(state, row, why)
+        cond do
+          look_at(state, row) != :none ->
+            :ok
+
+          unread(state, row, nil) != :read ->
+            write(state, row, status: "unknown", reason: "release")
+
+          true ->
+            orphan_held(state, row, why)
+        end
 
       {:unheld, file} when past? ->
         orphan(state, row, file)
@@ -2825,19 +2953,32 @@ defmodule CodingAgentFramework.Sessions do
   defp required(:error, key), do: {:refused, {:missing, key}}
   defp required(ok, _key), do: ok
 
-  # The release the start launches, or nil when it cannot be read: no typed write then goes in.
-  defp release(state, :parent, launch) do
-    with "/" <> _ = claude <- launch[:claude],
-         {:ok, %{status: 0, output: out}} <-
-           Shell.run(state.host, claude, ["--version"], timeout: @version),
-         [_, release] <- Regex.run(~r/\A(\d+\.\d+\.\d+) /, out) do
-      release
-    else
-      _ -> nil
+  # The release an interactive start launches, `{:ok, release}`, or `{:unknown, why}` when the
+  # read failed (F-410): the row's release is nil then, and its check reads it again. A
+  # headless start's is not read (`:none`).
+  defp release(state, :parent, launch), do: read_release(state.host, launch[:claude])
+  defp release(_state, _role, _launch), do: :none
+
+  defp read_release(host, "/" <> _ = claude) do
+    case Shell.run(host, claude, ["--version"], timeout: @version) do
+      {:ok, %{status: 0, output: out}} ->
+        case Regex.run(~r/\A(\d+\.\d+\.\d+) /, out) do
+          [_, release] -> {:ok, release}
+          nil -> {:unknown, :unreadable}
+        end
+
+      {:ok, %{status: status}} ->
+        {:unknown, {:exit, status}}
+
+      {_refused_or_unknown, why} ->
+        {:unknown, why}
     end
   end
 
-  defp release(_state, _role, _launch), do: nil
+  defp read_release(_host, _claude), do: {:unknown, :no_claude}
+
+  defp release_of({:ok, release}), do: release
+  defp release_of(_unknown_or_none), do: nil
 
   defp cli(role, account, name, resume, launch, own) do
     keys =
