@@ -194,6 +194,19 @@ defmodule CodingAgentFramework.RemoteHostTest do
 
     assert pool.state in [:none, :fresh]
 
+    # The tree's Scheduler grants from the beats (F-370): the host has no revision file, so
+    # its beat vetoes it and a pool request waits; a request naming the pool host is refused.
+    ask = %{id: "p1", class: :heavy, module: "m", units: %{}, holder: {"job", "p1"}}
+
+    assert {:queued, %{barred: nil}} =
+             Scheduler.request(parts[:scheduler], Map.merge(ask, %{where: :pool, needs: %{}}))
+
+    assert {:refused, {:pool_host, "mac"}} =
+             Scheduler.request(
+               parts[:scheduler],
+               %{ask | id: "p2", units: %{"slot" => 1}} |> Map.put(:where, %{host: "mac"})
+             )
+
     # A pool host needs the revision its hosts should run.
     assert Config.new(Keyword.delete(fields, :pool)) == {:refused, {:bad, :pool, :revision}}
   end

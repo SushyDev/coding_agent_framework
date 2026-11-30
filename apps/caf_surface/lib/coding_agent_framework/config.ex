@@ -54,11 +54,12 @@ defmodule CodingAgentFramework.Config do
 
     An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
     pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
-    Nothing grants from that row yet (F-370). An entry without it has no beat;
+    The `Scheduler` grants a `where: :pool` request from those rows (F-370), and a pool host
+    takes no request that names it by `where: %{host: name}`. An entry without it has no beat;
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
     pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
-    and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory` and `level`, each with a
-    default. Refused `{:bad, :pool, key}` naming the first key out of shape;
+    and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory`, `level` and `lost`, each
+    with a default. Refused `{:bad, :pool, key}` naming the first key out of shape;
 
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
         ...>   env: %{path: "/bin"}, agents: false, pool: %{interval: 0, revision: "abc"})

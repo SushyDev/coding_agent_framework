@@ -15,8 +15,8 @@ defmodule CodingAgentFramework.Hosts.Beat do
   Options: `:hosts`, the `Hosts` part; `:name`, the host's name there; `:reaper`
   (`Shell.Reaper`), optional; `:notify`, optional, called with `{:beat, name, outcome}` after
   each beat, `outcome` `Hosts.beat/3`'s answer or why nothing was read; `:proc` and
-  `:revision`, the paths read on the host (`/proc` and `/etc/caf-host/revision`), which a test
-  points at files of its own.
+  `:revision` and `:cgroup`, the paths read on the host (`/proc`, `/etc/caf-host/revision` and
+  `/sys/fs/cgroup`), which a test points at files of its own.
 
       {:ok, _} = Beat.start_link(hosts: hosts, name: "mac")
   """
@@ -47,7 +47,8 @@ defmodule CodingAgentFramework.Hosts.Beat do
            reaper: opts[:reaper],
            notify: Keyword.get(opts, :notify, fn _ -> :ok end),
            proc: Keyword.get(opts, :proc, "/proc"),
-           revision: Keyword.get(opts, :revision, "/etc/caf-host/revision")
+           revision: Keyword.get(opts, :revision, "/etc/caf-host/revision"),
+           cgroup: Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
          })}
 
       other ->
@@ -70,7 +71,7 @@ defmodule CodingAgentFramework.Hosts.Beat do
   defp read(s) do
     opts = [timeout: s.timeout] ++ if(s.reaper, do: [reaper: s.reaper], else: [])
 
-    case Shell.run(s.host, @sh, Measure.args(s.path, s.proc, s.revision), opts) do
+    case Shell.run(s.host, @sh, Measure.args(s.path, s.proc, s.revision, s.cgroup), opts) do
       {:ok, %{status: 0, output: out}} ->
         Measure.parse(out)
 

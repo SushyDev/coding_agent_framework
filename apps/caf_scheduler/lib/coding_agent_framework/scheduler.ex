@@ -57,6 +57,22 @@ defmodule CodingAgentFramework.Scheduler do
   this host's: it gates only requests on this host, and another host's runs are bounded by
   their slots alone.
 
+  **The pool** (F-370, `model/tla/Pool.tla`). A request `where: :pool` carries `needs:`
+  (`Pool.Place.needs/1`'s shape; refused `{:bad, :needs}`) and `key:` (its run's history key,
+  or nil), and its `units` may be empty or name shared resources only. Its grant is one step:
+  the pool hosts' beat rows are read (only a fresh one, before its `late_at`, counts), then one
+  transaction reads the unreleased leases (so work granted and not yet running counts), ranks
+  the hosts by `Pool.Place.rank/3` with the key's history (`Scheduler.Pool` maps each row onto
+  its fields), and writes the lease on the first with its `host` and `needs`; its id is its
+  fence. With no host that takes it, it waits in the queue like any request and is refused
+  `:deadline` at its `max_wait`. Its veto is its host's beat's, never this host's pressure,
+  which still gates the requests on this host. A pool host takes only pool requests: one
+  named by `where: %{host: name}` is refused `{:pool_host, name}`, so no host is counted by
+  both. At each check a lease on a pool host whose beat expired is marked `lost_at` and keeps
+  its room; its holder's end releases it as any lease, or, once its host has been expired for
+  the pool's `lost` ms, it is released `host_lost`. Without `pool:` a pool request is refused
+  `:no_pool`.
+
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
@@ -95,9 +111,13 @@ defmodule CodingAgentFramework.Scheduler do
 
   use GenServer
 
-  alias CodingAgentFramework.Scheduler.{Pressure, Queue, Table}
+  alias CodingAgentFramework.Pool.Place
+  alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Table}
 
   @call 5_000
+  # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
+  # placeholder, which must pass every job's own timeout, since a job's wrapper ends it there.
+  @lost 3_600_000
   @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping]
 
   @doc """
@@ -112,7 +132,11 @@ defmodule CodingAgentFramework.Scheduler do
   queue holds, default 4, or a map by class), `max_wait:` (ms a queued request waits, default
   240 000, or a map by class), `age:` (ms after which a request goes first in its class, default
   120 000; nil for none), `interval:` (ms between asks of the holders' owners; without it only
-  at cues), `notify:` and `clock:` (wall-clock ms).
+  at cues), `notify:`, `clock:` (wall-clock ms, which the beats' times are on too), and `pool:`
+  (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
+  `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
+  `history:` (a function of a key answering its `run_history` rows) and `lost:` (ms, one hour
+  by default); out of shape it stops `{:bad, :pool}`.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -243,6 +267,7 @@ defmodule CodingAgentFramework.Scheduler do
     host = Keyword.fetch!(opts, :host)
 
     with {:ok, {capacity, per_host}} <- capacity(Keyword.fetch!(opts, :resources), host),
+         {:ok, pool} <- pool(Keyword.get(opts, :pool)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -271,6 +296,7 @@ defmodule CodingAgentFramework.Scheduler do
         rot: %{},
         seq: 0,
         monitored: MapSet.new(),
+        pool: pool,
         # A stop's drain has begun (F-340): nothing queues.
         draining: false,
         # After a restart every unreleased row is read again by the reclaimer.
@@ -491,19 +517,76 @@ defmodule CodingAgentFramework.Scheduler do
   defp serve(s) do
     s = Enum.reduce(s.entries, s, &expire_spent/2)
     s = Enum.reduce(s.entries, s, &expire_gone/2)
-    admitted? = fn e -> not bars?(s, e.req) end
     held = Table.held(s.db)
     t = now(s)
+    beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
+    leases = if beats != [], do: Table.unreleased(s.db), else: []
+    admitted? = &admitted?(s, &1.req, beats, leases, t)
 
     case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age) do
       :none ->
         s
 
       {:grant, e, reserved} ->
-        case Table.grant(s.db, e.req, s.capacity, reserved, t) do
+        case grant(s, e.req, reserved, beats, t) do
           {:ok, lease} -> serve(granted(s, e, lease))
           {:full, _} -> s
         end
+    end
+  end
+
+  # A pool request is vetoed by its host's own beat, inside `place/5`, never by this host's
+  # pressure (F-370): it is admitted while some fresh pool host takes it.
+  defp admitted?(s, %{host: :pool} = req, beats, leases, t),
+    do: place(s, req, beats, leases, t) != nil
+
+  defp admitted?(s, req, _beats, _leases, _t), do: not bars?(s, req)
+
+  # Pool.tla's Grant: the beats read just before, then one transaction that reads the leases,
+  # ranks the hosts and writes the lease on the first, with its host; its id is the fence.
+  defp grant(s, %{host: :pool} = req, reserved, beats, t),
+    do: Table.grant_pool(s.db, req, s.capacity, reserved, t, &place(s, req, beats, &1, t))
+
+  defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
+
+  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts, or nil.
+  defp place(s, req, beats, leases, t) do
+    hosts = Pool.hosts(beats, leases, s.pool.hosts, t)
+
+    case Place.rank(req.needs, hosts, history(s, req.key)) do
+      [{name, _estimate} | _] -> name
+      [] -> nil
+    end
+  end
+
+  # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate.
+  defp beats(s), do: with(rows when is_list(rows) <- s.pool.beats.(), do: rows, else: (_ -> []))
+
+  defp history(_s, nil), do: []
+
+  defp history(s, key),
+    do: with(rows when is_list(rows) <- s.pool.history.(key), do: rows, else: (_ -> []))
+
+  # Pool.tla's Expire and ReleaseLost: a lease on a pool host whose beat expired is marked lost
+  # and keeps its room; once the host has been expired for the pool's `lost` bound it is
+  # released `host_lost`. Its holder's end, read as for any lease, releases it before that.
+  defp lose(%{pool: nil} = s), do: s
+
+  defp lose(s) do
+    t = now(s)
+
+    case Enum.filter(Table.unreleased(s.db), & &1.host) do
+      [] ->
+        s
+
+      pool ->
+        {lose, release} = Pool.lost(beats(s), pool, t, s.pool.lost)
+        for l <- lose, Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
+
+        Enum.reduce(release, s, fn l, s ->
+          if Table.release(s.db, l.id, "host_lost", t) == :released, do: announce(s, l.id)
+          forget(s, l.id)
+        end)
     end
   end
 
@@ -583,7 +666,7 @@ defmodule CodingAgentFramework.Scheduler do
     rows = Map.new(Table.unreleased(s.db), &{&1.id, &1})
     s = Enum.reduce(s.reclaim, s, &ask_owner(&2, &1, rows[&1], "reclaim"))
     s = Enum.reduce(s.monitored, s, &ask_owner(&2, &1, rows[&1], "monitor"))
-    serve(s)
+    serve(lose(s))
   end
 
   # A row not among the unreleased ones was released: it is forgotten.
@@ -619,11 +702,13 @@ defmodule CodingAgentFramework.Scheduler do
   # then resolved on its host.
   defp checked(%{id: id, class: class, module: m, units: units, holder: {kind, _}} = req, s)
        when is_binary(id) and is_binary(m) and is_map(units) and is_binary(kind) do
+    # A pool request may take no unit beside its host's room (F-370).
     cond do
       class not in Queue.classes() ->
         {:refused, {:bad, :class}}
 
-      units == %{} or not Enum.all?(Map.keys(units), &(is_binary(&1) and not (&1 =~ "@"))) ->
+      (units == %{} and req[:where] != :pool) or
+          not Enum.all?(Map.keys(units), &(is_binary(&1) and not (&1 =~ "@"))) ->
         {:refused, {:bad, :units}}
 
       not Enum.all?(Map.values(units), &(is_integer(&1) and &1 > 0)) ->
@@ -634,7 +719,8 @@ defmodule CodingAgentFramework.Scheduler do
 
       true ->
         with {:ok, host} <- host_of(req, s),
-             {:ok, units} <- resolve(units, host, s) do
+             {:ok, units} <- resolve(units, host, s),
+             {:ok, req} <- pool_fields(req, host) do
           req = req |> Map.put_new(:account, nil) |> Map.put_new(:wait, nil)
           {:ok, %{req | units: units} |> Map.put(:host, host)}
         end
@@ -643,14 +729,50 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp checked(_req, _s), do: {:refused, {:bad, :request}}
 
-  defp host_of(%{where: %{host: host}}, _s) when is_binary(host), do: {:ok, host}
+  # A pool host takes only pool requests, and the pool takes none of a named host's slots, so
+  # the two never count one host twice (F-370).
+  defp host_of(%{where: :pool}, %{pool: nil}), do: {:refused, :no_pool}
+  defp host_of(%{where: :pool}, _s), do: {:ok, :pool}
+
+  defp host_of(%{where: %{host: host}}, s) when is_binary(host) do
+    if s.pool && host in s.pool.hosts, do: {:refused, {:pool_host, host}}, else: {:ok, host}
+  end
+
   defp host_of(%{where: _}, _s), do: {:refused, {:bad, :where}}
   defp host_of(_req, s), do: {:ok, s.host}
+
+  # A pool request's needs (`Pool.Place.needs/1`, F-369's shape) and its run's history key.
+  defp pool_fields(req, :pool) do
+    case {Place.needs(req[:needs]), req[:key]} do
+      {:bad, _} ->
+        {:refused, {:bad, :needs}}
+
+      {{:ok, needs}, key} when is_nil(key) or is_binary(key) ->
+        {:ok, Map.merge(req, %{needs: needs, key: key})}
+
+      _bad_key ->
+        {:refused, {:bad, :key}}
+    end
+  end
+
+  defp pool_fields(req, _host), do: {:ok, req}
 
   # HostSlots.tla's grant reads and takes only its own host's slot. On this host a unit is
   # the resource of its name. On another a resource declared per host is that host's, and
   # the rest (a seat, a lock) are shared; a request there that would take nothing of that
   # host's is refused, so it never falls back on this host's slot.
+  # A pool request's units are the shared ones beside its host's room (a landing's lock): a
+  # name declared per host is a host's slot, which the pool does not take.
+  defp resolve(units, :pool, s) do
+    case Enum.find(
+           Map.keys(units),
+           &(MapSet.member?(s.per_host, &1) or not is_map_key(s.capacity, &1))
+         ) do
+      nil -> {:ok, units}
+      bad -> {:refused, {:unknown_resource, bad}}
+    end
+  end
+
   defp resolve(units, host, %{host: host} = s) do
     case Enum.find(Map.keys(units), &(not Map.has_key?(s.capacity, &1))) do
       nil -> {:ok, units}
@@ -709,6 +831,21 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp capacity(_resources, _host), do: {:stop, {:bad, :resources}}
+
+  # The pool (F-370): its hosts' names, the reads of their beats and of a key's history, and
+  # the bound past which an expired host's leases are released.
+  defp pool(nil), do: {:ok, nil}
+
+  defp pool(opts) when is_list(opts) or is_map(opts) do
+    p = Map.merge(%{history: fn _ -> [] end, lost: @lost}, Map.new(opts))
+
+    if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
+         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0,
+       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost])},
+       else: {:stop, {:bad, :pool}}
+  end
+
+  defp pool(_opts), do: {:stop, {:bad, :pool}}
 
   # The other hosts it leases for: those of a `{name, host}` resource, checked by `capacity/2`.
   defp hosts(resources, host),

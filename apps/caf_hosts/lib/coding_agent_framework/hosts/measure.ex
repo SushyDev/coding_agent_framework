@@ -10,11 +10,16 @@ defmodule CodingAgentFramework.Hosts.Measure do
 
     * **Linux**: the cores from `<proc>/cpuinfo`'s `processor` lines, the load from
       `<proc>/loadavg`, the memory and the free memory from `<proc>/meminfo`'s `MemTotal` and
-      `MemAvailable`, and the pressure from `<proc>/pressure/{cpu,memory}`'s `some avg60`;
+      `MemAvailable`, the pressure from `<proc>/pressure/{cpu,memory}`'s `some avg60`, and
+      the room of each cgroup above the shell's own (`<proc>/self/cgroup`, under the cgroup
+      root) that caps its memory, `memory.max` less `memory.current` (F-370);
     * **macOS**: `sysctl -n` of `hw.ncpu`, `hw.memsize`, `vm.loadavg`, `kern.memorystatus_level`
       (the share of memory free, in percent) and `kern.memorystatus_vm_pressure_level` (1
       normal, 2 warn, 4 critical);
     * on both, the flake's revision from `/etc/caf-host/revision` (F-367).
+
+  **Free memory** on Linux is the lesser of `MemAvailable` and each such cgroup's room: the
+  `caf` user's slice may cap what its jobs get below what the host has free (F-368's new-2).
 
   **Free cores** are the cores less the 1-minute load, rounded down and never below 0. The load,
   not the run queue: on the workstation the run queue read once a second swung from 13 to 68
@@ -57,7 +62,8 @@ defmodule CodingAgentFramework.Hosts.Measure do
           | {:level, integer, integer}
           | {:unread, :psi | :level}
 
-  # $1: the PATH the host's entry names, or empty; $2: the proc directory; $3: the revision file.
+  # $1: the PATH the host's entry names, or empty; $2: the proc directory; $3: the revision file;
+  # $4: the cgroup root.
   # Every read's error goes to /dev/null, so a missing file is an empty section, never text.
   @script ~S"""
   [ -n "$1" ] && { PATH=$1; export PATH; }
@@ -77,6 +83,15 @@ defmodule CodingAgentFramework.Hosts.Measure do
     } 2>/dev/null
     echo "@cpu"; cat "$P/pressure/cpu" 2>/dev/null
     echo "@memory"; cat "$P/pressure/memory" 2>/dev/null
+    echo "@slice"
+    {
+      read -r g < "$P/self/cgroup" && d=$4${g#0::} &&
+        while [ "${#d}" -gt "${#4}" ]; do
+          read -r m < "$d/memory.max" && [ "$m" != max ] && read -r c < "$d/memory.current" &&
+            echo "$m $c"
+          d=${d%/*}
+        done
+    } 2>/dev/null
     ;;
   Darwin)
     PATH=$PATH:/usr/sbin:/sbin
@@ -92,13 +107,14 @@ defmodule CodingAgentFramework.Hosts.Measure do
   @doc """
   The beat's `/bin/sh` arguments: `path` the `PATH` it runs with (nil for the host's own),
   `proc` the proc directory (`/proc` on a host; a test's own elsewhere), `revision` the
-  revision file.
+  revision file, `cgroup` the cgroup root (`/sys/fs/cgroup` on a host).
 
-      iex> ["-c", _script, "sh", "", "/proc", "/etc/caf-host/revision"] =
+      iex> ["-c", _script, "sh", "", "/proc", "/etc/caf-host/revision", "/sys/fs/cgroup"] =
       ...>   CodingAgentFramework.Hosts.Measure.args(nil, "/proc", "/etc/caf-host/revision")
   """
-  @spec args(String.t() | nil, String.t(), String.t()) :: [String.t()]
-  def args(path, proc, revision), do: ["-c", @script, "sh", path || "", proc, revision]
+  @spec args(String.t() | nil, String.t(), String.t(), String.t()) :: [String.t()]
+  def args(path, proc, revision, cgroup \\ "/sys/fs/cgroup"),
+    do: ["-c", @script, "sh", path || "", proc, revision, cgroup]
 
   @doc """
   Reads one beat's output: `{:ok, measured}`, or `{:unknown, {:unread, what}}` when the host's
@@ -123,6 +139,7 @@ defmodule CodingAgentFramework.Hosts.Measure do
          {:ok, memory} <- need(:memory, kib(mem["MemTotal:"])),
          {:ok, free} <- need(:free_memory, kib(mem["MemAvailable:"])) do
       pressure = %{cpu: avg60(s["cpu"]), memory: avg60(s["memory"])}
+      free = Enum.min([free | slice(s["slice"])])
       {:ok, measured(:linux, cores, memory, load, free, pressure, s)}
     end
   end
@@ -224,6 +241,16 @@ defmodule CodingAgentFramework.Hosts.Measure do
 
   defp level(n) when n in [1, 2, 4], do: n
   defp level(_), do: nil
+
+  # Each capping cgroup's room, one `max current` line each; a line out of shape is left out.
+  defp slice(text) do
+    for line <- lines(text),
+        [m, c] <- [String.split(line)],
+        m = int(m),
+        c = int(c),
+        m != nil and c != nil,
+        do: max(0, m - c)
+  end
 
   defp avg60(nil), do: nil
 

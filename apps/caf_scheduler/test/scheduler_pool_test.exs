@@ -1,0 +1,215 @@
+defmodule CodingAgentFramework.SchedulerPoolTest do
+  @moduledoc """
+  The `Scheduler`'s pool grant (F-370) against `Pool.tla`: a `where: :pool` request goes to the
+  host `Pool.Place.rank/3` ranks first among the fresh pool beats, with its host and fence on
+  the row; a vetoed, late or full host is passed over; with none it waits, then a beat that
+  frees room grants it, or it is refused at its deadline; a lease on a host that expired is
+  lost, keeps its room and is released `host_lost` past the bound; a slot request is as before.
+  The beats, the history and the clock are stand-ins the test sets.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.Pool.Place
+  alias CodingAgentFramework.Scheduler
+  alias CodingAgentFramework.Scheduler.Pool
+
+  doctest Pool
+
+  @gb 1_000_000_000
+
+  setup do
+    {:ok, world} = Agent.start_link(fn -> %{beats: %{}, history: %{}, now: 1_000_000} end)
+    test = self()
+
+    pool = [
+      hosts: ["a", "b", "c", "d"],
+      beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
+      history: fn key -> Agent.get(world, &Map.get(&1.history, key, [])) end,
+      lost: 10_000
+    ]
+
+    opts = [
+      db: Path.join(test_dir(), "leases.db"),
+      host: "ws",
+      resources: %{"seat" => 1, {"slot", "mac"} => 1, "slot" => 1},
+      holders: %{"work" => fn _ -> :live end},
+      notify: &send(test, {:cue, &1}),
+      clock: fn -> Agent.get(world, & &1.now) end,
+      pool: pool,
+      max_wait: 60_000
+    ]
+
+    %{opts: opts, world: world}
+  end
+
+  # A fresh beat of `host` at the world's now, with `more` over a Linux host of 4 free cores.
+  defp beat(ctx, host, more \\ []) do
+    Agent.update(ctx.world, fn w ->
+      row =
+        Map.merge(
+          %{
+            host: host,
+            os: :linux,
+            cores: 4,
+            memory: 16 * @gb,
+            free_cores: 4,
+            free_memory: 16 * @gb,
+            veto: [],
+            beat_at: w.now,
+            late_at: w.now + 1_000,
+            expires_at: w.now + 2_000
+          },
+          Map.new(more)
+        )
+
+      put_in(w.beats[host], row)
+    end)
+  end
+
+  defp at(ctx, now), do: Agent.update(ctx.world, &%{&1 | now: now})
+  defp now(ctx), do: Agent.get(ctx.world, & &1.now)
+
+  defp pool(id, needs, more \\ []) do
+    Map.merge(
+      %{
+        id: id,
+        class: :heavy,
+        module: "m",
+        units: %{},
+        holder: {"work", id},
+        where: :pool,
+        needs: needs,
+        key: "suite"
+      },
+      Map.new(more)
+    )
+  end
+
+  defp start(ctx, more \\ []), do: start_supervised!({Scheduler, Keyword.merge(ctx.opts, more)})
+
+  defp row(s, id), do: Enum.find(Scheduler.leases(s), &(&1.id == id))
+
+  test "a request goes to the host the ranking puts first, with its host and fence", ctx do
+    beat(ctx, "a", free_cores: 4)
+    beat(ctx, "b", free_cores: 2)
+    history = [%{host: "a", duration: 800}, %{host: "b", duration: 300}]
+    Agent.update(ctx.world, &put_in(&1.history["suite"], history))
+    s = start(ctx)
+
+    # By free cores alone a comes first; by its history b does, and the grant takes b.
+    hosts = Pool.hosts(Agent.get(ctx.world, &Map.values(&1.beats)), [], ["a", "b"], now(ctx))
+    {:ok, needs} = Place.needs(%{cores: 2})
+    assert [{"b", 300}, {"a", 800}] = Place.rank(needs, hosts, history)
+
+    assert {:ok, %{id: fence, host: "b", needs: %{cores: 2}} = lease} =
+             Scheduler.request(s, pool("r1", %{cores: 2}))
+
+    assert %{outcome: "granted", host: "b", lost_at: nil} = row(s, fence)
+    assert lease.units == %{}
+
+    # Without history, by free cores: the next goes to a, under a greater fence.
+    assert {:ok, %{id: next, host: "a"}} =
+             Scheduler.request(s, pool("r2", %{cores: 1}, key: nil))
+
+    assert next > fence
+  end
+
+  test "a vetoed, a late and a full host are passed over", ctx do
+    beat(ctx, "a", free_cores: 4, veto: [{:cpu, 80.0, 50.0}])
+    beat(ctx, "b", free_cores: 4, late_at: now(ctx))
+    beat(ctx, "c", cores: 2, free_cores: 2)
+    beat(ctx, "d", free_cores: 1)
+    s = start(ctx)
+
+    # c's two cores taken by a lease granted since its beat, not yet running.
+    assert {:ok, %{host: "c"}} = Scheduler.request(s, pool("r1", %{host: "c", cores: 2}))
+    assert {:ok, %{host: "d"}} = Scheduler.request(s, pool("r2", %{cores: 1}))
+    # d's measure is spent too; a, b and c take nothing: the request waits.
+    assert {:queued, %{id: "r3", barred: nil}} = Scheduler.request(s, pool("r3", %{cores: 1}))
+  end
+
+  test "with no fitting host it waits, a beat that frees room grants it, a deadline refuses",
+       ctx do
+    beat(ctx, "a", free_cores: 0)
+    s = start(ctx, max_wait: %{main: 60_000, landing: 60_000, builder: 300, heavy: 60_000})
+
+    assert {:queued, %{id: "r1"}} = Scheduler.request(s, pool("r1", %{cores: 2}))
+    beat(ctx, "a", free_cores: 3)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r1", {:ok, %{host: "a"}}}
+
+    # A host's whole room is asked for and never frees: refused at the class's deadline.
+    assert {:queued, %{id: "r2"}} =
+             Scheduler.request(s, pool("r2", %{cores: 4}, class: :builder))
+
+    assert_receive {:lease, "r2", {:refused, {:deadline, _}}}, 2_000
+  end
+
+  test "a lease on an expired host is lost, keeps its room, and is released past the bound",
+       ctx do
+    beat(ctx, "a", cores: 2, free_cores: 2)
+    s = start(ctx)
+    assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, pool("r1", %{cores: 2}))
+    # The grant's own cue.
+    assert_received {:cue, %{ids: [^id]}}
+
+    # Expired: the lease is marked lost, and announced.
+    at(ctx, now(ctx) + 2_000)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:cue, %{ids: [^id]}}
+    assert %{lost_at: lost, released_at: nil} = row(s, id)
+    assert lost == now(ctx)
+
+    # The host answers again with its cores free: the lost lease still holds them.
+    beat(ctx, "a", cores: 2, free_cores: 2)
+    assert {:queued, %{id: "r2"}} = Scheduler.request(s, pool("r2", %{cores: 2}))
+
+    # It expires again, and past the bound its lost lease is released `host_lost`.
+    at(ctx, now(ctx) + 2_000)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    refute row(s, id).released_at
+    at(ctx, now(ctx) + 10_000)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:cue, %{ids: [^id]}}
+    assert %{released_by: "host_lost"} = row(s, id)
+
+    # Its next beat grants the request that waited.
+    beat(ctx, "a", cores: 2, free_cores: 2)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r2", {:ok, %{host: "a"}}}
+  end
+
+  test "a slot request is as before; a pool host takes no slot request; pressure is the host's",
+       ctx do
+    beat(ctx, "a")
+    s = start(ctx, pressure: [source: {:level, fn -> {:ok, 4} end}, interval: 5, window: 0])
+    assert_receive {:cue, %{pressure: :severe}}
+
+    slot = %{id: "m1", class: :heavy, module: "m", units: %{"slot" => 1}, holder: {"work", "m1"}}
+
+    assert {:ok, %{units: %{"slot@mac" => 1}, host: nil}} =
+             Scheduler.request(s, Map.put(slot, :where, %{host: "mac"}))
+
+    assert {:refused, {:pool_host, "a"}} =
+             Scheduler.request(s, %{slot | id: "m2"} |> Map.put(:where, %{host: "a"}))
+
+    # The workstation's severe pressure bars its own heavy run, not a pool one.
+    assert {:queued, %{barred: {:pressure, :severe, _}}} =
+             Scheduler.request(s, %{slot | id: "w1"})
+
+    assert {:ok, %{host: "a"}} = Scheduler.request(s, pool("p1", %{}))
+
+    # A pool request takes no host's slot, and needs out of shape are refused.
+    assert {:refused, {:unknown_resource, "slot"}} =
+             Scheduler.request(s, pool("p2", %{}, units: %{"slot" => 1}))
+
+    assert {:refused, {:bad, :needs}} = Scheduler.request(s, pool("p3", %{gpu: 1}))
+  end
+
+  test "a Scheduler without a pool refuses a pool request", ctx do
+    s = start(ctx, pool: nil)
+    assert {:refused, :no_pool} = Scheduler.request(s, pool("r1", %{}))
+  end
+end

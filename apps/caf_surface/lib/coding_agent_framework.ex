@@ -220,8 +220,10 @@ defmodule CodingAgentFramework do
          {:ok, programs} <- programs(c),
          {:ok, c} <- tools(c, programs),
          {:ok, jobs_work} <- Jobs.Work.open(Config.path(c, "parts/jobs")),
+         {:ok, beats} <- pool_beats(c),
          {:ok, w} <- agents_wiring(c, programs) do
       w = Map.merge(w, %{c: c, programs: programs, jobs_work: jobs_work, start_id: token()})
+      w = Map.put(w, :beats, beats)
       w = Map.merge(w, %{db: Config.path(c, "caf.db"), lock: lock})
       Supervisor.start_link(__MODULE__, w)
     end
@@ -1195,6 +1197,37 @@ defmodule CodingAgentFramework do
   # the config's `intake_drain` `timeout`.
   defp drain_timeout(c), do: Config.options(c, :intake_drain, timeout: @drain_timeout)[:timeout]
 
+  # The pool hosts' beats, on a connection of the `Scheduler`'s own to `Hosts`' file, so its
+  # pool grant (F-370) never waits on `Hosts`, which starts after it. None without a pool host.
+  defp pool_beats(c) do
+    with [_ | _] <- Hosts.pool_hosts(c.hosts),
+         dir = Config.path(c, "parts/hosts"),
+         :ok <- File.mkdir_p(dir) do
+      Hosts.Beats.open(Path.join(dir, "beats.db"))
+    else
+      [] -> {:ok, nil}
+      {:error, reason} -> {:refused, {:dir, reason}}
+    end
+  end
+
+  # The `Scheduler`'s pool (F-370): its hosts, their beats and a heavy entry's history, each
+  # read on a connection of its own; a read that fails is no beat, never a crash.
+  defp pool(%{beats: nil}), do: []
+
+  defp pool(%{c: c, beats: beats, jobs_work: work}) do
+    {:ok, p} = Hosts.pool(c.pool)
+
+    hosts = Hosts.pool_hosts(c.hosts)
+    read = fn -> read_beats(beats) end
+    [pool: [hosts: hosts, beats: read, history: &Jobs.Work.history(work, &1), lost: p.lost]]
+  end
+
+  defp read_beats(beats) do
+    Hosts.Beats.all(beats)
+  rescue
+    e -> {:unknown, {:read, Exception.message(e)}}
+  end
+
   # A raised error, as the app records it (F-126's new-1): a part's process that ends by a
   # crash, not a `{:unknown, reason}` answer, which its caller already holds and an act's row
   # already settles `unknown`. One unlinked watcher per part's process, which ends with it;
@@ -1479,7 +1512,7 @@ defmodule CodingAgentFramework do
               pressure: pressure(c, p),
               interval: every,
               notify: notify
-            ] ++ allowance(w)}
+            ] ++ allowance(w) ++ pool(w)}
          end},
         # Right after the `Scheduler`, so `rest_for_one` stops it before the `Scheduler` and the
         # hooks' listener: its stop refuses each queued request `stopping`, and a wrapper queued
