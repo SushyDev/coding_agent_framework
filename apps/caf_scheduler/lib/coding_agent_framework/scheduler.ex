@@ -73,13 +73,15 @@ defmodule CodingAgentFramework.Scheduler do
   the pool's `lost` ms, it is released `host_lost`. A host a placement found away
   (`away/3`, F-394) is passed over, as a late beat is, until a beat of it written after the
   mark. A pool request may name its `run:` (F-399) and its `copy:` (F-400, the key of the copy
-  a job `alone` holds; `Pool.tla`'s `NoGrantBesideOwn`), each a non-empty string or nil, else
-  `{:bad, :run}` or `{:bad, :copy}`, both written on its lease: it is not granted a host where
-  an unreleased lease of the same run or the same copy is, since that lease's job, the run's
-  older one or another run's in the copy, running or not yet read ended, holds the copy, and a
-  placement there would be refused `copy_busy` at once. It takes that host again once that
-  lease is released, so with no other host it waits in the queue. No ssh: the grant reads the
-  leases it already reads. Without `pool:` a pool request is refused `:no_pool`.
+  its job holds; `Pool.tla`'s `NoGrantBesideOwn`), each a non-empty string or nil, else
+  `{:bad, :run}` or `{:bad, :copy}`, both written on its lease, and `alone:` (F-402, a
+  boolean, false when left out, else `{:bad, :alone}`). It is not granted a host where an
+  unreleased lease of the same run is, nor, when `alone`, one where an unreleased lease of the
+  same copy is, alone or not: that lease's job, the run's older one or another run's in the
+  copy, running or not yet read ended, holds the copy, and a placement alone there would be
+  refused `copy_busy` at once. It takes that host again once that lease is released, so with
+  no other host it waits in the queue. No ssh: the grant reads the leases it already reads.
+  Without `pool:` a pool request is refused `:no_pool`.
 
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
@@ -611,9 +613,10 @@ defmodule CodingAgentFramework.Scheduler do
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
   # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not marked away and
-  # holding no lease of the request's run (F-399) or copy (F-400), or nil.
+  # holding no lease of the request's run (F-399) or, alone, its copy (F-400, F-402), or nil.
   defp place(s, req, beats, leases, t) do
-    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away, Map.take(req, [:run, :copy]))
+    own = Map.take(req, [:run, :copy, :alone])
+    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away, own)
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] -> name
@@ -804,9 +807,9 @@ defmodule CodingAgentFramework.Scheduler do
   defp host_of(_req, s), do: {:ok, s.host}
 
   # A pool request's needs (`Pool.Place.needs/1`, F-369's shape), its run's history key, and
-  # its run's name (F-399) and its copy's key (F-400).
+  # its run's name (F-399), its copy's key (F-400) and whether it is alone (F-402).
   defp pool_fields(req, :pool) do
-    {run, copy} = {req[:run], req[:copy]}
+    {run, copy, alone} = {req[:run], req[:copy], Map.get(req, :alone, false)}
 
     case {Place.needs(req[:needs]), req[:key]} do
       {:bad, _} ->
@@ -817,9 +820,17 @@ defmodule CodingAgentFramework.Scheduler do
 
       {{:ok, needs}, key} ->
         cond do
-          not name?(run) -> {:refused, {:bad, :run}}
-          not name?(copy) -> {:refused, {:bad, :copy}}
-          true -> {:ok, Map.merge(req, %{needs: needs, key: key, run: run, copy: copy})}
+          not name?(run) ->
+            {:refused, {:bad, :run}}
+
+          not name?(copy) ->
+            {:refused, {:bad, :copy}}
+
+          not is_boolean(alone) ->
+            {:refused, {:bad, :alone}}
+
+          true ->
+            {:ok, Map.merge(req, %{needs: needs, key: key, run: run, copy: copy, alone: alone})}
         end
     end
   end

@@ -167,21 +167,65 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     refute ran?(c, "r1")
   end
 
-  # The first job is not alone, so its lease names no copy and the grant does not pass a over
-  # (F-400): the placement's own check refuses the second.
-  test "Refuse: a pool job alone whose copy is busy on the granted host is refused there", c do
+  # F-402: the first job is not alone, and its lease carries its copy all the same, so the
+  # second, alone, is not granted a while it holds it: no `copy_busy` refusal, no row there.
+  test "NoGrantBesideOwn: a job alone behind a job not alone of its copy waits, then runs", c do
     Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
     where = %{project: "p", name: "shared"}
-    first = Task.async(fn -> run(c, "wait-c1", pool(where: where)) end)
+    first = Task.async(fn -> run(c, "wait-c1", pool(where: where, run: "c1")) end)
     {:ok, _} = running(c, "wait-c1")
 
-    assert {:refused, {:placement, :copy_busy}} = run(c, "c2", pool(where: where, alone: true))
-    assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "c2")
-    assert {:ok, _} = released(c, "c2")
-    refute ran?(c, "c2")
+    # A shared unit makes the queued request visible in `Scheduler.waiting/1`.
+    lease = %{pool()[:lease] | units: %{"slot" => 1}}
+    opts = pool(where: where, alone: true, run: "c2", lease: lease)
+    me = self()
+    spawn_link(fn -> send(me, {:answer, ask(c, "c2", 1, 5, opts)}) end)
+    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    Scheduler.cue(c.scheduler, %{topic: "jobs"})
+    assert %{"slot" => 1} = Scheduler.waiting(c.scheduler)
+    assert rows_on(c, "a", "c2") == []
+    assert lease_of(c, "c2-1") == nil
 
     File.write!(Path.join(c.dir, "go"), "")
     assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
+    assert_receive {:answer, {{:ok, %{exit: 0}}, 1}}, 20_000
+    assert rows_on(c, "a", "c2") == ["c2-1"]
+  end
+
+  # F-402's one copy refusal left: the old job's lease is released `host_lost` past the pool's
+  # bound while its row is still open (owed, its end not yet read), so the grant sees no lease
+  # of the copy on a and gives it; the placement's own check refuses it there.
+  test "Refuse: a job alone whose copy's lease was released past the bound is refused there",
+       c do
+    me = self()
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    spawn_link(fn -> send(me, {:old, run(c, "wait-o1", agent("o1", lease_read: 300))}) end)
+    {:ok, _} = running(c, "wait-o1")
+    %{lease: fence} = row(c, "wait-o1")
+    signal(c, "a", "STOP")
+    # Past a's expiry and the pool's 600 s bound: lost and released at the same check.
+    Agent.update(c.world, &%{&1 | now: &1.now + 800_000})
+    assert_receive {:old, {:unknown, {:lost, ^fence}}}, 10_000
+    assert {:ok, %{released_by: "host_lost"}} = released(c, "wait-o1")
+    signal(c, "a", "CONT")
+    beat(c, "a")
+
+    assert {:refused, {:placement, :copy_busy}} = run(c, "o2-1", agent("o2"))
+    assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "o2-1")
+    assert %{state: "running", late: "owed"} = row(c, "wait-o1")
+    refute ran?(c, "o2-1")
+
+    # Once the old row is read ended, the copy is free and the ask again runs on a.
+    File.write!(Path.join(c.dir, "go"), "")
+
+    await(fn ->
+      Jobs.cue(c.jobs, %{topic: "jobs"})
+      if row(c, "wait-o1").state == "exited", do: {:ok, :ended}
+    end)
+
+    assert {:ok, %{exit: 0}} = run(c, "o2-2", agent("o2"))
+    assert %{host: "a"} = row(c, "o2-2")
   end
 
   test "MovedOnlyWhenLost: a job whose host goes away waits on its lease, and ends once it is lost",
