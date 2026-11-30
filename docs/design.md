@@ -1655,7 +1655,10 @@ on the host as that user: its programs come from that user's own profile, at the
 devenv tests, and its config and data live under that user's home. The module changes nothing
 of the host's other users (their `PATH`, shell, git or editor config) and none of the services
 the host runs, and its checks show it: turning it on adds nothing to the system's packages, and
-every user, `/etc` file and unit it adds is its own. A secret is named by its path on the host,
+every user, `/etc` file and unit it adds is its own. The operator runs the flake's
+`caf-leak-check` as each of the host's own users around every apply (snapshot, apply, snapshot,
+compare, and `after-run` after a first run), and its VM test shows a join and a run leave such
+a user unchanged (F-379). A secret is named by its path on the host,
 never by its value, so none reaches the Nix store. The host's `/etc/caf-host/revision` holds the
 revision of the flake it runs, one line. Joining by a bare ssh connection to an account of the
 host's own, with nothing set up there, is gone. Until the placement stops reading a host's

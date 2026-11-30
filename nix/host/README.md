@@ -83,6 +83,45 @@ key may be.
 The host must run sshd (on NixOS, `services.openssh.enable`; on macOS, Remote Login). The module
 does not turn it on.
 
+## The leak check
+
+`caf-leak-check` (this flake's package and app) shows that joining the pool, and a run there,
+leave a host's own user as they were. Run it as each of the host's own users, unprivileged,
+around every apply of the flake:
+
+```sh
+nix run github:<owner>/coding_agent_framework?dir=nix/host#caf-leak-check -- snapshot ~/before.txt
+# the operator applies the flake: nixos-rebuild switch, or darwin-rebuild switch
+caf-leak-check snapshot ~/joined.txt
+caf-leak-check compare ~/before.txt ~/joined.txt
+# after the first run the framework sends there (mark its start with `touch ~/run-mark` first)
+caf-leak-check snapshot ~/ran.txt
+caf-leak-check after-run ~/joined.txt ~/ran.txt ~/run-mark
+```
+
+`compare` prints each line only in the first snapshot (`-`) or only in the second (`+`), and
+exits 0 when there is none and 1 when there is any; a bad call exits 2. `after-run` also lists
+the files in the home newer than the mark (the snapshots and the mark left out) and the user's
+processes whose command names `/etc/profiles/per-user/caf/` or caf's home, with their
+descendants (`CAF_LEAK_USER` names another user than `caf`).
+
+A snapshot records, for the user who runs it: the login shell from the account and the
+environment of a fresh login (`env -i` and `$SHELL -lc env`, sorted, without `PWD`, `OLDPWD`,
+`SHLVL`, `_` and the shell's clocks), its `PATH` entry by entry, every program name on that
+`PATH` and where it resolves, where the framework's own programs resolve (what `Hosts.needs/1`
+lists, tmux, curl, bash, `psql`, `postgres`, `initdb`, `pg_ctl`, `wg`, `wg-quick`), a hash of
+each shell rc, git, ssh and editor config file in the home and of the system's shell init
+(`/etc/profile`, `/etc/bashrc`, `/etc/zshenv`, …), `git config --global --list`, `crontab -l`,
+the user's systemd units (`list-unit-files`, and `list-units` without the system's devices and
+mounts) on Linux or launchd's labels and `~/Library/LaunchAgents` on macOS, and the TCP
+addresses that listen. It holds no time and no pid, so two snapshots of an unchanged user are
+the same file.
+
+What changes by itself still shows: a port another program opened between the snapshots, a
+unit the user started, a file the user wrote after the mark. Read each line; the check names
+differences, it does not judge them. On macOS `lsof` sees only the user's own listening
+sockets, and the launchd and `lsof` parts have not run on a Mac yet.
+
 ## Checks
 
 `bin/check-host-flake` runs `nix flake check ./nix/host` at nice 19. On Linux it builds the
@@ -92,3 +131,21 @@ packages, adds only its own users, `/etc` files and units and changes no other, 
 revision it is given, refuses every key that is not a path on the host, and runs its
 PostgreSQL server only with its option, on its socket alone, with its directories under the
 home.
+
+The leak check has three checks of its own. `leak-check-lint` runs shellcheck on it as POSIX
+sh, and `leak-check-runs` runs it in the build sandbox (on a Mac too): two snapshots of an
+unchanged home are the same file, and a changed, a new and a removed file are each named.
+`leak` (Linux, with KVM) is a NixOS VM test. A user of the host, alice, has a shell rc, a git
+config, a vim config and a user service of her own that listens on TCP. The test snapshots her,
+switches the VM to the same configuration with the pool host and its PostgreSQL server on,
+snapshots again, runs a stand-in job as `caf` over ssh, and snapshots after it; `compare` and
+`after-run` must find nothing. It also checks what the evaluation checks cannot: that sshd runs
+the job as `caf` with the profile first on its `PATH` and `C.UTF-8`, in `user-450.slice` with
+its `CPUWeight` and `MemoryMax`; that linger is on; that `caf-postgres` runs as `caf` in a
+network namespace of its own, with no TCP listener, the root read-only and the home writable,
+and answers `psql` on its `0700` socket as role `caf`; that `caf-wireguard` brings `caf0` up
+with its key read from its path; and that alice's service ran through it all with the same pid.
+
+`bin/check-leak-break` runs the break, the same VM with two configurations that each leak (a
+package in `environment.systemPackages`, a line in `/etc/profile`): it passes when `compare`
+fails on both and names the leak. It is not one of the flake's checks.
