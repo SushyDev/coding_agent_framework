@@ -75,6 +75,19 @@ defmodule CodingAgentFramework.Example.ConfigFile do
           ]
         }
 
+    An entry may instead say `"pool": true` (F-388): its runs go to whichever pool host the
+    `Scheduler` grants, so it names no `host`. A pool entry may name `db`, the database its run
+    is cloned from (F-372): `template`, the paths, relative to the checkout, whose contents key
+    the template, and `migrate`, the argv that builds it, its program an absolute path. A
+    `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `db` key that is not a list
+    of strings `{key, :not_a_list}`; `Runs.heavy/1` refuses `pool` with `host` as
+    `:pool_and_host`, and a `db` without `pool`, or with an absolute path or a relative program,
+    as `:db`:
+
+        {"match": "^mix test", "class": "heavy", "pool": true,
+         "db": {"template": ["priv/repo/migrations"],
+                "migrate": ["/run/current-system/sw/bin/mix", "ecto.migrate"]}}
+
   - `workstation`: this machine's host name (`ws`), and `hosts`, the other hosts, which take
     jobs (F-337): name to `ssh`, the destination ssh reaches it by with the home's ssh config,
     `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
@@ -123,7 +136,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
   @host ~w(ssh dir locale slots)
-  @heavy ~w(match class host forwards needs name)
+  @heavy ~w(match class host forwards needs name pool db)
+  # A pool entry's database (F-372, F-388).
+  @db ~w(template migrate)
   # A run's needs (F-369): each key's atom.
   @needs Map.new(~w(os host whole cores mem_per_core)a, &{Atom.to_string(&1), &1})
   @forward ~w(unix tcp env)
@@ -366,11 +381,15 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     with :ok <- known(e, @heavy, at <> "."),
          :ok <- heavy_host(Map.get(e, "host"), at, known),
          {:ok, forwards} <- forwards(Map.get(e, "forwards"), at <> ".forwards"),
-         {:ok, needs} <- needs(Map.get(e, "needs"), at <> ".needs") do
+         {:ok, needs} <- needs(Map.get(e, "needs"), at <> ".needs"),
+         {:ok, pool} <- pool(Map.get(e, "pool"), at <> ".pool"),
+         {:ok, db} <- db(Map.get(e, "db"), at <> ".db") do
       entry = %{match: m, class: @classes[c]}
       entry = if Map.has_key?(e, "host"), do: Map.put(entry, :host, e["host"]), else: entry
       entry = if Map.has_key?(e, "name"), do: Map.put(entry, :name, e["name"]), else: entry
       entry = if needs, do: Map.put(entry, :needs, needs), else: entry
+      entry = if pool != nil, do: Map.put(entry, :pool, pool), else: entry
+      entry = if db, do: Map.put(entry, :db, db), else: entry
       {:ok, if(forwards, do: Map.put(entry, :forwards, forwards), else: entry)}
     end
   end
@@ -383,6 +402,35 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp needs(needs, at) do
     with :ok <- known(needs, Map.keys(@needs), at <> "."),
          do: {:ok, Map.new(needs, fn {k, v} -> {@needs[k], v} end)}
+  end
+
+  # F-388: whether the entry's runs go to the pool; `Runs.heavy/1` refuses one with a host.
+  defp pool(nil, _at), do: {:ok, nil}
+  defp pool(pool, _at) when is_boolean(pool), do: {:ok, pool}
+  defp pool(_, at), do: {:refused, {at, :not_a_boolean}}
+
+  # A pool entry's database, both keys lists of strings; `Runs.heavy/1` checks that the paths
+  # are relative and the program absolute, and that only a pool entry names one.
+  defp db(nil, _at), do: {:ok, nil}
+
+  defp db(db, at) do
+    with :ok <- known(db, @db, at <> "."),
+         {:ok, template} <- strings(db, "template", at <> "."),
+         {:ok, migrate} <- strings(db, "migrate", at <> "."),
+         do: {:ok, %{template: template, migrate: migrate}}
+  end
+
+  defp strings(map, key, at) do
+    case Map.get(map, key) do
+      nil ->
+        {:refused, {at <> key, :missing}}
+
+      [_ | _] = l ->
+        if Enum.all?(l, &is_binary/1), do: {:ok, l}, else: {:refused, {at <> key, :not_a_list}}
+
+      _ ->
+        {:refused, {at <> key, :not_a_list}}
+    end
   end
 
   # One host or several, each the workstation or one of `hosts`.
