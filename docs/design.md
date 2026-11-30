@@ -4409,7 +4409,7 @@ Every action below is decided on the newest record and the screen read before it
 | the menu, the account unable to spend | presses "Stop and wait for limit to reset" at once, found by its label, checked on the screen in the same step (`Inlet`'s checked press, as a startup dialog's) | once per menu shown; a press whose outcome is unknown is never sent again, and the menu still shown after it is a `limit` prompt, whose answer clears that press once (`MenuPressedOnce`) |
 | the menu, the account able to spend | opens a `usage_credits` prompt: "stop and wait" or "use credits"; its default at its deadline is the stop; the answer is pressed as above | credits only by a person's answer (`NeverSpends`) |
 | a headless turn ended | nothing until the reset; a delegate's limited result is not its report, and its exit is not a kill (F-187) | — |
-| a delegate's turn ended at a limit whose reset is more than `move_after` away (default 2 hours, the config's), another usable account with room | one move through the `Mover` ("The move" below) | once per limit, its claim in `Acts` first (`MoveOnce`); refused, failed or unknown, a `limit` prompt |
+| a delegate on an account whose record (any agent's evidence) has its reset more than `move_after` away (default 2 hours, the config's), its own turn at the limit or not, another usable account with room (F-416b) | one move through the `Mover` ("The move" below) | once per limit, its claim in `Acts` first (`MoveOnce`); refused, failed or unknown, a `limit` prompt |
 | a screen the reading cannot place (a footer that says a turn runs, a dialog of another kind, a look that fails) | reads it again on a timer; past `look_after` (default 5 minutes, the config's) the `limit` prompt from the record alone, offering the move where the reset is far and another account has room (F-416a) | never waits on the screen past the bound (`LookEnds`); a main moves only by its answer |
 | at the reset, for each `limited` agent whose own wait did not go on | writes on its row that a word is owed, then stores one word to go on in `Mailbox` under the key `limit:<agent>:<resets_at>`; `Mailbox` hands it into an ended turn, or by `launch` as the prompt of a resume when the process is gone, under a lease the gate grants | at most one word per agent per limit, none to an agent whose own wait went on (`GoOnOnce`); past three go-ons in a row that each hit a limit again, a `limit` prompt in place of the fourth (`BoundedRetries`) |
 
@@ -4439,6 +4439,20 @@ own: its `limit` prompt (opened at `idle` or `own`, or at `look` past its bound,
 offers "move to <account>" beside "wait", and only a person's answer moves it
 (`NeverMovesMain`). The move is a remedy on the healer's allow-list (`move`), as `press_stop`
 and `go_on` are.
+
+Every delegate moves, not only one whose own turn hit the limit (F-416b, decided by the
+operator). `Usage`'s record of an account, from any agent's evidence, marks each running
+delegate on it that has no limit of its own `limited` until that reset: the row's `usage_limit`
+with no line of its own, marked as the account's (`account`), its step `idle`. A message sent
+to such a delegate is held by `Mailbox` until the reset or the move, as any row to a `limited`
+agent is (`NoRowIntoLimit`), and goes to the delegate on the other account once it moved. The
+healer moves it once its turn reads ended, through the `Mover`, with the claim key
+`limit_far:<agent>:<until>` as any; a running turn ends by itself, or at the limit, and then
+the delegate's own record moves it with its word. A delegate moved on the account's record has
+no word: it has no turn to go on, and a headless one gets the `Mover`'s own (F-193). Moved, its
+mark clears; not moved by the reset plus the margin, the mark clears there with no word. With
+no other account that has room, nothing moves and the row says why. A delegate at `look`
+whose move is due is moved before its screen is read. Mains are unchanged here.
 
 How a limited agent's move goes (F-187's new-1, decided; `Move.tla`'s `Limited`, built in
 F-191). The healer stores the word to go on first, under the limit's key, held while the agent
@@ -4615,6 +4629,14 @@ from the record alone, naming what was read; where the reset is more than `move_
 limit, and only the answer moves a main. A row that leaves `look` drops `look_at`, so its next
 `look` is bounded afresh. `Limit.tla` gains a screen the reader cannot place (`blind`),
 `LookBound` and the liveness `LookEnds`; `Break_Limit_NoLookBound` (no bound) fails it.
+
+Built in F-416b (the operator's decision 1, for delegates): `Limits` reads `Usage.readings/2`
+(`usage:`, on the `usage` cue) and marks each running delegate on a limited account that has no
+limit of its own (`account`), as "The move" above says. `Limit.tla` gains the constant `Swept`
+(the delegates the account's record moves; every delegate in the code), `acct`, Mark, AcctEnds,
+Elsewhere (another agent's record), Nears (a far reset comes only once no swept delegate waits
+to be claimed) and the liveness `SweptMoved`; `Break_Limit_WaitTurn` (a delegate limited only by
+its own turn) fails it. Hold applies only to a row with its own record.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

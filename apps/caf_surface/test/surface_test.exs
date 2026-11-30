@@ -1186,7 +1186,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     "delegates" => [:mailbox, :scheduler, :prompts],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
     "acts" => [:prompts],
-    "usage" => [:scheduler],
+    # An account's record marks and moves its delegates (F-416b).
+    "usage" => [:scheduler, :limits],
     "jobs" => [:scheduler],
     "mailbox" => [:delegates, :mover, :prompts],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).

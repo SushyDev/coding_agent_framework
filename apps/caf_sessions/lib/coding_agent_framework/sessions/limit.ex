@@ -114,7 +114,8 @@ defmodule CodingAgentFramework.Sessions.Limit do
   such prompt now, `{:refused, {:bad, :choice}}` for a choice it does not offer.
 
   - `limit`, `"go_on"`: the go-ons in a row start again, the screen is read again, and a press
-    whose outcome was unknown is cleared (`menu`), so the menu may be pressed once more;
+    whose outcome was unknown is cleared (`menu`), so the menu may be pressed once more (a
+    row limited by the account's record alone, F-416b, waits for the reset: `idle`);
   - `limit`, `"leave"`: nothing more acts on this limit (`left`);
   - `limit`, `"move"`, offered where the prompt names `move_to`: the move is the person's
     (`move`), a new act, and the go-ons in a row start again;
@@ -129,8 +130,12 @@ defmodule CodingAgentFramework.Sessions.Limit do
     end
   end
 
-  defp answered(l, "limit", "go_on", by),
-    do: Map.merge(l, %{"step" => "look", "goes" => 0, "menu" => (l["menu"] || 0) + 1, "by" => by})
+  # A row limited by the account's record alone (F-416b) has no screen at a limit to read: it
+  # waits for the reset as it is.
+  defp answered(l, "limit", "go_on", by) do
+    step = if l["account"] == true, do: "idle", else: "look"
+    Map.merge(l, %{"step" => step, "goes" => 0, "menu" => (l["menu"] || 0) + 1, "by" => by})
+  end
 
   defp answered(l, "limit", "leave", by), do: Map.merge(l, %{"step" => "left", "by" => by})
 

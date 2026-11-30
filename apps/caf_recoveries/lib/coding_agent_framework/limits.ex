@@ -52,6 +52,12 @@ defmodule CodingAgentFramework.Limits do
     only a person's answer moves it, a claim of its own. The move's row in `Acts`, read once
     the row no longer moves, makes the step `moved`; refused, failed, unknown or cut by a
     restart, it is the `limit` prompt, never a second move; the word then goes at the reset.
+  - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
+    an account, from any agent's evidence, marks each running delegate on it with no limit of
+    its own `limited` until that reset (`account`, no line), its step `idle`; once its turn
+    reads ended, `away/4` moves it as above with no word, since it has no turn to go on. A
+    delegate at `look` whose move is due is moved before its screen is read. Moved, or at the
+    reset plus the margin, its mark clears. With no account to move to, its row says why;
 
   **On the one shape** (F-182), as `CodingAgentFramework.AbsentMains` is: each limit is the
   symptom `limited`, shown only (state `limited:<agent>:<until>`), and each act's phase its own
@@ -102,7 +108,10 @@ defmodule CodingAgentFramework.Limits do
   - `room:`, agent row -> `{:ok, account}`, the account a move would go to now, or why none
     (`Mover.room/2`; refused `:no_mover` by default, so nothing moves);
   - `move:`, `(actor, name, to, act) ->` `Mover.move/4`'s answer, with the claim `act` made
-    here (refused `:no_mover` by default).
+    here (refused `:no_mover` by default);
+  - `usage:`, `->` `Usage.readings/2`'s answer: each account's record, whose `limited_until`
+    marks every running delegate on it with no limit of its own (F-416b; `:unread` by default,
+    so none is).
 
   Optionally `margin:` (ms past the reset, default 2 min: Claude Code's own wait went on 50 s
   after it, F-181), `credits:` (the `usage_credits` prompt's deadline, ms, default 10 min),
@@ -137,10 +146,10 @@ defmodule CodingAgentFramework.Limits do
   @doc """
   What it reads, for `Cues`: the agent rows, the transcripts and streams (the records), `Intake`
   (a `StopFailure`, a `quota_auto_resume_*`, a waiter held at a turn's end: the screen to read
-  again) and the `Watch`.
+  again), the `Watch` and `Usage` (an account's record, F-416b).
   """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(sessions transcripts stream intake watch), cue: &cue/2}
+  def reads, do: %{topics: ~w(sessions transcripts stream intake watch usage), cue: &cue/2}
 
   @doc """
   The newest limit record of an agent, from what was read of it (pure): `%{rec, after?,
@@ -209,6 +218,7 @@ defmodule CodingAgentFramework.Limits do
       press: Keyword.get(opts, :press, &Sessions.press_limit(sessions, &1, &2)),
       room: Keyword.get(opts, :room, fn _row -> {:refused, :no_mover} end),
       move: Keyword.get(opts, :move, fn _, _, _, _ -> {:refused, :no_mover} end),
+      usage: Keyword.get(opts, :usage, fn -> :unread end),
       move_after: Keyword.get(opts, :move_after, @move_after),
       look_after: Keyword.get(opts, :look_after, @look_after),
       actor: "limits:#{Keyword.fetch!(opts, :host)}",
@@ -274,6 +284,7 @@ defmodule CodingAgentFramework.Limits do
               do: id
 
         rows = Enum.filter(Agents.rows(s.agents), &healed?/1)
+        if mark(s, rows) != [], do: send(self(), :check)
         pass(s, rows)
         {{:ok, %{acted: acted}}, wake(s, rows)}
 
@@ -317,7 +328,14 @@ defmodule CodingAgentFramework.Limits do
     end)
   end
 
-  defp heal(_s, _list, _row, nil), do: nil
+  # A row limited by the account's record alone (F-416b) steps whether or not anything of the
+  # agent was read: it has no record of its own to read.
+  defp heal(s, list, row, nil) do
+    case Agents.limit(row) do
+      %{"account" => true} = cur -> step_limited(s, list, row, cur, nil)
+      _ -> nil
+    end
+  end
 
   defp heal(s, list, row, ev) do
     field = Limit.of(row)
@@ -329,7 +347,8 @@ defmodule CodingAgentFramework.Limits do
         read_limit(s, row, cur, field, ev.rec)
 
       # Continued: a turn ran after the row's record.
-      cur != nil and ev.after? and (ev.rec == nil or ev.rec.line == cur["line"]) ->
+      cur != nil and cur["account"] != true and ev.after? and
+          (ev.rec == nil or ev.rec.line == cur["line"]) ->
         Sessions.put_limit(s.sessions, row.name, Limit.cleared(cur), from: cur["step"])
         nil
 
@@ -339,17 +358,77 @@ defmodule CodingAgentFramework.Limits do
         nil
 
       cur != nil ->
-        record_limited(s, row, cur)
-        step(s, list, row, cur)
+        step_limited(s, list, row, cur, ev)
 
       true ->
         nil
     end
   end
 
+  # The row's phase. A row limited by the account's record alone (`account`, F-416b) is not
+  # limited past the reset plus the margin, unless its move is under way (Limit.tla's
+  # AcctEnds): it has no turn to go on, so no word goes. Before that it moves only once its
+  # turn reads ended (Limit.tla's Away): a running turn ends by itself, or at the limit, whose
+  # own record then moves it with its word.
+  defp step_limited(s, list, row, cur, ev) do
+    account? = cur["account"] == true
+
+    cond do
+      account? and cur["step"] != "move" and due?(s, cur) ->
+        Sessions.put_limit(s.sessions, row.name, Limit.cleared(cur), from: cur["step"])
+        nil
+
+      account? and cur["step"] == "idle" and not (ev != nil and ev.ended?) ->
+        record_limited(s, row, cur)
+        nil
+
+      true ->
+        record_limited(s, row, cur)
+        step(s, list, row, cur)
+    end
+  end
+
+  # Limit.tla's Mark (F-416b): `Usage`'s record of an account, from any agent's evidence, marks
+  # each running delegate on it with no limit of its own `limited` until that reset, its step
+  # `idle` and no line of its own (`account`). `Mailbox` then holds its rows until the reset
+  # or its move, and `away/4` moves it where the reset is far and another account has room.
+  # Answers the names it marked.
+  defp mark(s, rows) do
+    readings =
+      case s.usage.() do
+        {:ok, %{readings: readings}} -> readings
+        _unread -> %{}
+      end
+
+    for row <- rows,
+        row.kind == "delegate" and Agents.running?(row) and Agents.limit(row) == nil,
+        %{limited_until: until} = r <- [readings[row.account]],
+        is_integer(until) and until * 1000 > now(s) do
+      kept = Map.take(Limit.of(row) || %{}, ~w(goes noted))
+
+      l =
+        Map.merge(kept, %{
+          "until" => until,
+          "window" => r[:limit_window],
+          "spend" => r[:can_spend] == true,
+          "line" => nil,
+          "account" => true,
+          "step" => "idle"
+        })
+
+      Sessions.put_limit(s.sessions, row.name, l, from: nil)
+      record_limited(s, row, l)
+      row.name
+    end
+  end
+
   defp read_limit(s, row, cur, field, rec) do
     kept = Map.take(field || %{}, ~w(goes noted))
-    stays = Limit.step(cur) in ["unknown", "prompt"]
+    # A move claimed on the account's record stays (Limit.tla's Read, F-416b): a running delegate
+    # hit the limit itself first, and its row is now its own record's.
+    stays =
+      Limit.step(cur) in ["unknown", "prompt"] or
+        (cur["account"] == true and cur["step"] == "move")
 
     limit =
       Map.merge(kept, %{
@@ -360,7 +439,7 @@ defmodule CodingAgentFramework.Limits do
         "step" => if(stays, do: cur["step"], else: "look")
       })
 
-    limit = if stays, do: Map.merge(cur, limit), else: limit
+    limit = if stays, do: Map.merge(Map.delete(cur, "account"), limit), else: limit
     Sessions.put_limit(s.sessions, row.name, limit, from: Limit.step(cur))
     record_limited(s, row, limit)
     nil
@@ -378,7 +457,15 @@ defmodule CodingAgentFramework.Limits do
     })
   end
 
-  defp step(s, list, row, %{"step" => "look"} = l), do: look(s, list, row, l)
+  # A delegate whose move is due is moved before its screen is read (F-416b, Limit.tla's Away
+  # from `look`): the Mover's stop ends Claude Code's own wait or its menu. A move the `Watch`
+  # does not let go leaves the screen to read.
+  defp step(s, list, row, %{"step" => "look"} = l) do
+    case delegate?(row) and move_to(s, row, l) do
+      {:ok, to} -> own_move(s, list, row, l, to) || look(s, list, row, l)
+      _ -> look(s, list, row, l)
+    end
+  end
 
   # Limit.tla's CreditsDefault and CreditsGone: the stop at the deadline, as the framework's;
   # the menu gone first (a person at the viewer, an exit), the screen read again.
@@ -449,23 +536,34 @@ defmodule CodingAgentFramework.Limits do
   # Limit.tla's Away, before the reset: a reset more than `move_after:` away and another
   # account with room (`room:`), once per limit (the row's `away`). A delegate moves on its
   # own: the remedy `move` of kind `limit_far`, on the list and within its cap, claimed first.
-  # A main never does: its `limit` prompt opens, offering the move beside the wait.
+  # A main never does: its `limit` prompt opens, offering the move beside the wait. A delegate
+  # with no account to move to says why on its row (F-416b), and waits for the reset.
   defp away(s, list, row, l) do
-    case offer(s, row, l) do
-      %{"move_to" => to} = fields ->
-        if row.kind == "main",
-          do:
-            ask(
-              s,
-              row,
-              l,
-              "its limit resets in more than #{div(s.move_after, 60_000)} min",
-              fields
-            ),
-          else: own_move(s, list, row, l, to)
+    case move_to(s, row, l) do
+      {:ok, to} when row.kind == "main" ->
+        why = "its limit resets in more than #{div(s.move_after, 60_000)} min"
+        ask(s, row, l, why, %{"away" => l["until"], "move_to" => to})
 
-      _near_or_no_room ->
+      {:ok, to} ->
+        own_move(s, list, row, l, to)
+
+      {outcome, why} when outcome in [:refused, :unknown] and row.kind == "delegate" ->
+        text = "no account to move to: #{inspect(why)}"
+        if l["why"] != text, do: put(s, row.name, l, %{"why" => text})
+
+      _near_or_asked ->
         nil
+    end
+  end
+
+  # The account a move of this limit goes to now: `{:ok, to}`, `:asked` when this limit was
+  # offered or claimed already (the row's `away`), `:near` when its reset is `move_after:` away
+  # or less, or why no account has room (`room:`'s answer).
+  defp move_to(s, row, l) do
+    cond do
+      l["away"] == l["until"] -> :asked
+      l["until"] * 1000 - now(s) <= s.move_after -> :near
+      true -> s.room.(row)
     end
   end
 
@@ -497,8 +595,14 @@ defmodule CodingAgentFramework.Limits do
   # move's end, read from its row in `Acts` once the row is no longer moving.
   defp move(s, row, %{"act" => id} = l) when is_integer(id) do
     case Acts.get(s.acts, id) do
+      # A row limited by the account's record alone is no longer limited once moved: the
+      # limit was the other account's (F-416b, Limit.tla's MoveAct).
       {:ok, %{status: "settled", outcome: "verified"}} ->
-        put(s, row.name, l, %{"step" => "moved"})
+        if l["account"] == true,
+          do: Sessions.put_limit(s.sessions, row.name, Limit.cleared(l), from: "move"),
+          else: put(s, row.name, l, %{"step" => "moved"})
+
+        nil
 
       {:ok, %{status: status} = act} when status in ["settled", "interrupted"] ->
         ask(s, row, l, "its move did not go: #{act.outcome || status} #{act.reason || ""}")
@@ -548,6 +652,9 @@ defmodule CodingAgentFramework.Limits do
   # The word to go on, stored before the move under the limit's key, held while the agent is
   # limited: a delegate's as `Delegates`' word (no resume of its own; a finished one's too, its
   # report left taken, F-415), a main's as a notice through `Mailbox`.
+  # A row limited by the account's record alone has no turn to go on: no word (F-416b).
+  defp held_word(_s, _row, %{"account" => true}), do: {:ok, :none}
+
   defp held_word(s, row, l) do
     key = "limit:#{row.name}:#{l["until"]}"
 
@@ -601,11 +708,8 @@ defmodule CodingAgentFramework.Limits do
   defp placed(_other), do: "as nothing it could place"
 
   defp offer(s, row, l) do
-    with true <- l["away"] != l["until"],
-         true <- l["until"] * 1000 - now(s) > s.move_after,
-         {:ok, to} <- s.room.(row) do
-      %{"away" => l["until"], "move_to" => to}
-    else
+    case move_to(s, row, l) do
+      {:ok, to} -> %{"away" => l["until"], "move_to" => to}
       _near_or_no_room -> %{}
     end
   end

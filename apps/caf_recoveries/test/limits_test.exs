@@ -95,6 +95,7 @@ defmodule CodingAgentFramework.LimitsTest do
       # The Mover's pick and its move, told to the test; the move's end is the test's write of
       # the claim it was handed, as the Mover settles it.
       room: fn _row -> Agent.get(w, &Map.get(&1, :room, {:refused, :no_mover})) end,
+      usage: fn -> Agent.get(w, &Map.get(&1, :usage, :unread)) end,
       move: fn actor, name, to, act ->
         send(me, {:move, actor, name, to, act})
         Agent.get(w, &Map.get(&1, {:move, name}, {:ok, %{act: act}}))
@@ -141,6 +142,22 @@ defmodule CodingAgentFramework.LimitsTest do
       others = Enum.reject(Map.get(w, :transcripts, []), &(&1.session_id == t.session_id))
       Map.put(w, :transcripts, [t | others])
     end)
+  end
+
+  # The transcript's row of `name` with no limit line: its turn ended (a reply last) or runs.
+  defp turn!(ctx, name, ended) do
+    t = %{session_id: "sid-" <> name, limit: nil, ends_with_reply: ended}
+
+    Agent.update(ctx.world, fn w ->
+      others = Enum.reject(Map.get(w, :transcripts, []), &(&1.session_id == t.session_id))
+      Map.put(w, :transcripts, [t | others])
+    end)
+  end
+
+  # `Usage`'s record of the account "work": limited until `until` (s).
+  defp usage!(ctx, until) do
+    reading = %{limited_until: until, limit_window: "seven_day", can_spend: false}
+    Agent.update(ctx.world, &Map.put(&1, :usage, {:ok, %{readings: %{"work" => reading}}}))
   end
 
   defp screen!(ctx, screen), do: Agent.update(ctx.world, &Map.put(&1, :screen, screen))
@@ -590,6 +607,91 @@ defmodule CodingAgentFramework.LimitsTest do
     refute Map.has_key?(l, "move_to")
     assert Sessions.Limit.options(l) == ~w(go_on leave)
     refute_received {:pressed, _, _}
+  end
+
+  # SweptMoved and MoveOnce (F-416b, Limit.tla's Mark and Away): the account's record far from
+  # its reset, another account with room, every delegate on it moves once. The idle ones move
+  # on the record alone, with no word; the running one once its turn ended, here at the limit,
+  # its own record's word held first. A main is not marked or moved.
+  test "every delegate on a far-limited account moves once; a main stays", ctx do
+    far = 1_000_000 + 3 * 3600
+    [d1, _, _] = for name <- ~w(app-d1 app-d2 app-d3), do: agent!(ctx, name, kind: "delegate")
+    agent!(ctx, "app-epic")
+    turn!(ctx, "app-d1", true)
+    turn!(ctx, "app-d2", true)
+    turn!(ctx, "app-d3", false)
+    turn!(ctx, "app-epic", true)
+    usage!(ctx, far)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "move"
+    assert settle(healer, ctx, "app-d2") == "move"
+    assert_received {:move, "framework", "app-d1", "spare", id1}
+    assert_received {:move, "framework", "app-d2", "spare", _}
+    assert %{"account" => true, "line" => nil, "until" => ^far} = limit(ctx, "app-d1")
+    assert {:ok, %{state: state}} = Acts.get(ctx.acts, id1)
+    assert state =~ "limit_far:app-d1:#{far}"
+    refute_received {:held, _, _, _}
+    refute_received {:word, _, _, _}
+
+    # The running one waits for its turn's end; the main is not touched.
+    assert settle(healer, ctx, "app-d3") == "idle"
+    refute_received {:move, _, "app-d3", _, _}
+    assert limit(ctx, "app-epic") == nil
+
+    # The Mover settles a move, the row now on the other account: the mark clears, and nothing
+    # marks or moves it again.
+    assert {:ok, _} = Acts.acted(ctx.acts, id1)
+    assert {:ok, :verified} = Acts.answered(ctx.acts, id1, {:ok, "spare"})
+    Sessions.Table.update(ctx.table, d1, account: "spare")
+    assert settle(healer, ctx, "app-d1") == nil
+    assert limit(ctx, "app-d1") == nil
+
+    # The running one's turn ends at the limit: its own record, its word held, one move.
+    hit!(ctx, "app-d3", "d3", until: far)
+    assert settle(healer, ctx, "app-d3") == "move"
+    key = "limit:app-d3:#{far}"
+    assert_received {:held, "app-d3", _, ^key}
+    assert_received {:move, "framework", "app-d3", "spare", _}
+    refute Map.has_key?(limit(ctx, "app-d3"), "account")
+
+    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+    refute_received {:move, _, _, _, _}
+  end
+
+  # A record near its reset marks the delegates, so rows to them wait for it, and moves none and
+  # asks no one; at the reset plus the margin the mark clears with no word.
+  test "a limit near its reset moves nothing and clears at the reset", ctx do
+    agent!(ctx, "app-d1", kind: "delegate")
+    turn!(ctx, "app-d1", true)
+    usage!(ctx, @until)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "idle"
+    assert %{"account" => true} = limit(ctx, "app-d1")
+    refute_received {:move, _, _, _, _}
+
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-d1") == nil
+    assert limit(ctx, "app-d1") == nil
+    refute_received {:go_on, _, _, _}
+    refute_received {:word, _, _, _}
+  end
+
+  # With no account that has room nothing moves, and the delegate's row says why.
+  test "no account with room moves nothing, and says why", ctx do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-d1", kind: "delegate")
+    turn!(ctx, "app-d1", true)
+    usage!(ctx, far)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:allowance, 1_000_500_000}}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "idle"
+    assert limit(ctx, "app-d1")["why"] =~ "no account to move to: {:allowance"
+    refute_received {:move, _, _, _, _}
   end
 
   # The one shape: a kind off the list is asked in the Watch, and nothing acts.
