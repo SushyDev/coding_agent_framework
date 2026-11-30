@@ -1070,6 +1070,27 @@ newest first, at most 200, by `agent:`; each one added is cued on `refusals:<hos
 "No" at a dialog is not a refusal. It is a reader of rows other parts write, with no wait or
 answer of its own, so no spec changes.
 
+**An allowed call** (F-382, `Allow.tla`; built in F-382b and F-382c). The operator allows a
+refusal from the panel (`allow_action(agent, refusal_id)`), and no agent can, so an allow never
+launders a permission. The rule is the narrowest Claude Code accepts for that call, from the
+row's `tool_name` and `tool_input`: `Bash(<exact command>)`, `Edit(//<absolute path>)`,
+`Write(//…)`, `Read(//…)`, an MCP tool's exact name; any other refused `no_narrow_rule`. It goes
+into the agent's working directory's `.claude/settings.local.json`, the narrowest source a
+running session watches: Claude Code 2.1.322 never watches a `--settings` file, so the
+framework's own settings reach a session only at its start or resume. Claude Code sees the
+change once the file is still for 1 s, posts `ConfigChange` (`source` `local_settings`, the
+path) from each session that watches it, and then applies it. That post, from the agent's
+session, after the write, is the read-back; only then is the agent told to retry, once, through
+the `Mailbox`, naming the call. With no read-back by the act's deadline the act answers `{:unknown,
+:no_read_back}` and no notice goes. `remove_allowed(rule_id)` takes a rule out the same way, and
+`allowed_actions/2` lists each rule with its agent, session, text, refusal, actor, time and
+removal. Open for the operator (F-382's new-2 to new-5): main sessions of one project share
+their checkout's file; a rule outlives its session in that directory; the file must stay out of
+git; a refusal by a `deny` rule cannot be allowed, since deny rules win. A rule found before
+the auto mode classifier runs lets the call through without it, so a classifier's refusal is
+allowed the same way, but for a tool that declares `classifierOnly()` or a rule auto mode sets
+aside as dangerous (F-382's "Auto mode's classifier and allow rules").
+
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
 `DefaultOnlyDeclared`, `KeptAcrossRestart` and `Escalated` (a budget run out is a prompt), with
