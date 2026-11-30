@@ -3,8 +3,8 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
   The `Scheduler`'s pool grant (F-370) against `Pool.tla`: a `where: :pool` request goes to the
   host `Pool.Place.rank/3` ranks first among the fresh pool beats, with its host and fence on
   the row; a vetoed, late or full host is passed over; with none it waits, then a beat that
-  frees room grants it, or it is refused at its deadline; a host where the request's run holds
-  a lease is passed over until that lease is released; a lease on a host that expired is
+  frees room grants it, or it is refused at its deadline; a host where the request's run or its
+  copy holds a lease is passed over until that lease is released; a lease on a host that expired is
   lost, keeps its room and is released `host_lost` past the bound; a slot request is as before.
   The beats, the history and the clock are stand-ins the test sets.
   """
@@ -200,6 +200,30 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     # Without a run, only the room is read; a run out of shape is refused.
     assert {:ok, %{run: nil}} = Scheduler.request(s, pool("n-1", %{}))
     assert {:refused, {:bad, :run}} = Scheduler.request(s, pool("x-1", %{}, run: ""))
+  end
+
+  test "a run is granted no host where a lease of its copy is unreleased (F-400)", ctx do
+    beat(ctx, "a", free_cores: 4)
+    beat(ctx, "b", free_cores: 1)
+    {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
+    state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
+    s = start(ctx, holders: %{"work" => state})
+    k = ~s(["p","w"])
+
+    assert {:ok, %{id: old, host: "a", copy: ^k}} =
+             Scheduler.request(s, pool("c-1", %{}, run: "c", copy: k))
+
+    # Another run of the copy passes a over; a run of another copy, or of none, takes it.
+    assert {:ok, %{host: "b"}} = Scheduler.request(s, pool("d-1", %{}, run: "d", copy: k))
+    assert {:ok, %{host: "a", copy: nil}} = Scheduler.request(s, pool("e-1", %{}, run: "e"))
+    assert {:queued, %{id: "f-1"}} = Scheduler.request(s, pool("f-1", %{}, run: "f", copy: k))
+
+    Agent.update(ended, &MapSet.put(&1, "c-1"))
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "f-1", {:ok, %{host: "a", copy: ^k}}}
+    assert row(s, old).released_at
+
+    assert {:refused, {:bad, :copy}} = Scheduler.request(s, pool("x-1", %{}, copy: ""))
   end
 
   test "a lease on an expired host is lost, keeps its room, and is released past the bound",

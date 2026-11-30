@@ -21,7 +21,8 @@
 (* the last beats, the needs and the leases, and writes the lease with its *)
 (* host and fence; a request's `where: :pool`; the lost mark and the       *)
 (* release past the bound; F-370; the away mark, F-394; the run's own      *)
-(* lease read at the grant, F-399; a request's `run`),                     *)
+(* lease read at the grant, F-399; a request's `run`; its copy's leases    *)
+(* read at the grant, F-400; a request's `copy`),                          *)
 (* CodingAgentFramework.Scheduler.Pool                                     *)
 (* (the beat rows and the leases read as each host's room, fresh beats     *)
 (* only, not marked away, and which leases are lost or past the bound),    *)
@@ -53,12 +54,15 @@
 (* host while it is away to one per beat, by a record (`tried`) the code   *)
 (* does not keep.                                                          *)
 (*                                                                         *)
-(* A run whose older job still holds a lease on a host (lost, its end not  *)
-(* yet read) takes no grant there: that job holds the run's copy, and with *)
-(* one job per copy the placement would be refused `copy_busy` at once, a  *)
-(* row and a lease per ask (F-399). The grant reads it from the leases it  *)
+(* A run takes no grant on a host where a lease of its copy is (F-400):    *)
+(* the job of that lease, running or not yet read ended, holds the copy,   *)
+(* and with one job per copy the placement would be refused `copy_busy` at *)
+(* once, a row and a lease per ask. That job may be the run's own older    *)
+(* one, under a lost lease (F-399), or another run's of the same copy (two *)
+(* runs of one agent, `alone`). The grant reads it from the leases it      *)
 (* already reads, and the host takes the run again once that lease is      *)
-(* released (`NoGrantBesideOwn`).                                          *)
+(* released, so with no other host the run waits in the queue             *)
+(* (`NoGrantBesideOwn`).                                                   *)
 (*                                                                         *)
 (* A lost lease whose host never answers again is released once the host   *)
 (* has been expired for a bound (`Gone`, `ReleaseLost`; F-370). The bound  *)
@@ -72,7 +76,9 @@
 (* `whole` (a host with nothing else of the pool on it), its cores and its *)
 (* memory per core; a host has an `os`, cores and memory. Two hosts and    *)
 (* two runs, fixed below, keep it small; `Shape` sets whether run 2 takes  *)
-(* host a whole or needs what run 1 does (below). Ranking by estimated     *)
+(* host a whole or needs what run 1 does, and whether it shares run 1's    *)
+(* copy (below). A copy counts only for a run `alone`; a run not alone is  *)
+(* one whose copy no other run shares. Ranking by estimated                *)
 (* completion time from run history is a choice: the grant takes any       *)
 (* fitting host with room, so every rule here holds for every ranking.     *)
 (* Time is beats and expiries: a host's `age` is 0 just after a beat, 1    *)
@@ -120,7 +126,8 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Break,     \* "none", or the guard removed (see Breaks)
     MaxGrants, \* the last lease id the model gives out
-    Shape      \* "whole": run 2 takes host a whole; "shared": it needs what run 1 does
+    Shape      \* "whole": run 2 takes host a whole; "shared": it needs what run 1 does;
+               \* "copy": it needs what run 1 does, in run 1's copy
 
 Breaks == {
     "none",
@@ -134,12 +141,13 @@ Breaks == {
     "RoomIgnored",      \* the grant reads only the measured room, not the declared
     "ReleaseEarly",     \* a lost lease is released before its host passed the bound
     "AwayUnmarked",     \* a placement refused away does not mark its host away to the grant
-    "BesideOwn"         \* the grant does not read whether the run still holds a lease on the host
+    "BesideOwn",        \* the grant does not read whether the run's copy holds a lease on the host
+    "RunOnly"           \* the grant reads only the run's own leases, not its copy's (F-399's rule)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared"}
+ASSUME Shape \in {"whole", "shared", "copy"}
 
 Hosts == {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
@@ -150,9 +158,13 @@ MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
 \* run 1 on a, beside its lost one, fits a's room: only the run's own lease there keeps it off
 \* (F-399). In the shape "whole" run 2 needs Linux, names host a, and takes it whole. In
 \* "shared" it needs what run 1 does and takes no host whole, so the two runs' leases on b pass
-\* its cores, and only the declared room keeps them apart there (Break_Pool_RoomIgnored).
+\* its cores, and only the declared room keeps them apart there (Break_Pool_RoomIgnored). In
+\* "copy" it needs what run 1 does, in run 1's copy (two runs of one agent, F-400): no two
+\* leases of the two runs share a host, and only the copy's lease keeps run 2 off a host where
+\* run 1's job is (Break_Pool_RunOnly).
 Runs == 1..2
 WholeShape == Shape = "whole"
+CopyOf == [r \in Runs |-> IF Shape = "copy" THEN 1 ELSE r]
 NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
 NeedHost == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "a" ELSE "any"]
 Whole == [r \in Runs |-> r = 2 /\ WholeShape]
@@ -218,9 +230,12 @@ Alone(r, h) ==
     /\ Whole[r] => On(h) = {}
     /\ \A l \in On(h) : ~Whole[l.r]
 
-\* The run holds no lease on the host: no older job of its, not yet read ended, holds its copy
-\* there (F-399).
-CopyFree(r, h) == \A l \in On(h) : l.r # r
+\* No lease of the run's copy is on the host: no job of that copy, the run's older one (F-399)
+\* or another run's (F-400), running or not yet read ended, holds it there. Under RunOnly only
+\* the run's own leases are read, as F-399 built it.
+CopyFree(r, h) ==
+    IF Break = "RunOnly" THEN \A l \in On(h) : l.r # r
+    ELSE \A l \in On(h) : CopyOf[l.r] # CopyOf[r]
 
 \* The lease that is r's current grant.
 Current(r) == {l \in leases : l.r = r /\ l.f = fence[r]}
@@ -340,8 +355,8 @@ Place(l) ==
 
 \* The placement refused, nothing sent: `why` "away" when the host did not answer at the send or
 \* is no longer live, which marks it away to the grant until its next beat (not under
-\* AwayUnmarked); "other" when it answered and refused, which marks nothing (a copy busy with the
-\* run's own older job is never granted, `NoGrantBesideOwn`).
+\* AwayUnmarked); "other" when it answered and refused, which marks nothing (a copy busy with a
+\* job of the run's copy is never granted, `NoGrantBesideOwn`).
 \* The lease is released, and the run is back in the queue while its caller waits.
 Refuse(l, why) ==
     /\ l \in leases
@@ -457,9 +472,11 @@ NoGrantUnderVeto == [][\A l \in New : ~veto[l.h]]_vars
 \* host's next beat: at most one such grant per beat, so no run spins on a host that is away.
 AwayOncePerBeat == [][\A l \in New : l.r \notin tried[l.h]]_vars
 
-\* No grant goes to a run on a host where it still holds a lease: its older job there, not yet
-\* read ended, holds the run's copy, so the placement would be refused `copy_busy` (F-399).
-NoGrantBesideOwn == [][\A l \in New : \A m \in leases : m.h = l.h => m.r # l.r]_vars
+\* No grant goes to a run on a host where a lease of its copy still is: that lease's job, the
+\* run's older one (F-399) or another run's (F-400), running or not yet read ended, holds the
+\* copy, so the placement would be refused `copy_busy`.
+NoGrantBesideOwn ==
+    [][\A l \in New : \A m \in leases : m.h = l.h => CopyOf[m.r] # CopyOf[l.r]]_vars
 
 \* A run is granted again only once every lease it held before was lost to its host's expiry.
 RegrantOnlyAfterExpiry ==

@@ -22,10 +22,11 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   `Scheduler` was told are the pool's, and none a placement found away since (`away`, each
   host's name to the ms of its mark; F-394, `Pool.tla`'s `away`): a host marked at `t` counts
   again only with a beat whose `beat_at` is after `t`, as a late beat does. Given the request's
-  `run` (F-399, `Pool.tla`'s `NoGrantBesideOwn`), it passes over every host where an unreleased
-  lease of that run is: its older job there, not yet read ended, holds the run's copy, so a
+  `run` and `copy` (`own`; F-399, F-400, `Pool.tla`'s `NoGrantBesideOwn`), it passes over every
+  host where an unreleased lease of that run or of that copy is: its job there, the run's older
+  one or another run's in the same copy, running or not yet read ended, holds the copy, so a
   placement there would be refused `copy_busy`. The host counts again once that lease is
-  released.
+  released. A nil `run` or `copy` matches no lease.
 
       iex> alias CodingAgentFramework.Scheduler.Pool
       iex> beat = %{host: "a", os: :linux, cores: 4, memory: 8, free_cores: 3, free_memory: 6,
@@ -40,23 +41,28 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       0
       iex> Pool.hosts([beat], [], ["a"], 150, %{"a" => 90}) |> length()
       1
-      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, "r")
+      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, %{run: "r"})
       []
-      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, "q") |> length()
+      iex> Pool.hosts([beat], [Map.put(lease, :copy, "p/w")], ["a"], 150, %{}, %{copy: "p/w"})
+      []
+      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, %{run: "q"})
+      ...> |> length()
       1
   """
 
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
+  @typedoc "The request's run and copy (`alone`'s key), each nil or a string."
+  @type own :: %{optional(:run) => String.t() | nil, optional(:copy) => String.t() | nil}
+
   @doc """
   The pool hosts among `beats` with a fresh beat at `now` (ms), no `away` mark that beat is
-  not after, and no unreleased lease of `run` (nil: no run's own leases are read, only their
-  room), each as `host/2` reads it.
+  not after, and no unreleased lease of `own`'s run or copy (each nil: not read), each as
+  `host/2` reads it.
   """
-  @spec hosts([map], [map], [String.t()], integer, %{String.t() => integer}, String.t() | nil) ::
-          [map]
-  def hosts(beats, leases, pool, now, away \\ %{}, run \\ nil) do
-    busy = for %{host: host} = l <- leases, run != nil and l[:run] == run, do: host
+  @spec hosts([map], [map], [String.t()], integer, %{String.t() => integer}, own) :: [map]
+  def hosts(beats, leases, pool, now, away \\ %{}, own \\ %{}) do
+    busy = for %{host: host} = l <- leases, mine?(l, own), do: host
 
     for %{host: name} = beat <- beats,
         name in pool,
@@ -65,6 +71,13 @@ defmodule CodingAgentFramework.Scheduler.Pool do
         name not in busy do
       host(beat, Enum.filter(leases, &(&1[:host] == name)))
     end
+  end
+
+  # The run's own lease (F-399) or one of its copy (F-400). The run's check stays beside the
+  # copy's: it still keeps a run that is not `alone` (no copy) off its older job's host, and
+  # reads a lease written before F-400, which names no copy.
+  defp mine?(lease, own) do
+    Enum.any?([:run, :copy], fn k -> own[k] != nil and lease[k] == own[k] end)
   end
 
   @doc "A beat row and its host's unreleased leases as `Pool.Place.rank/3` reads a host."
