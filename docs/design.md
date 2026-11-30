@@ -1255,7 +1255,8 @@ used only in tests; setup a part's tests share with a higher app's tests lives i
 has its own tests and docs; a test of a Tracker source, or of two parts together, belongs to the
 higher app; the
 model (`model/tla/`), `bin/check-model`, devenv and the design stay at the root, and the gates
-run across every app. No app starts a process of its own: the embedding app's supervision tree
+run across every app. The pool host flake (`nix/host`, "Hosts") is a flake of its own beside
+devenv, checked by `bin/check-host-flake` whenever `nix/host` changes. No app starts a process of its own: the embedding app's supervision tree
 starts each part.
 
 The umbrella is how the framework is developed: each part's app declares what it uses, and the
