@@ -4410,6 +4410,7 @@ Every action below is decided on the newest record and the screen read before it
 | the menu, the account able to spend | opens a `usage_credits` prompt: "stop and wait" or "use credits"; its default at its deadline is the stop; the answer is pressed as above | credits only by a person's answer (`NeverSpends`) |
 | a headless turn ended | nothing until the reset; a delegate's limited result is not its report, and its exit is not a kill (F-187) | — |
 | a delegate's turn ended at a limit whose reset is more than `move_after` away (default 2 hours, the config's), another usable account with room | one move through the `Mover` ("The move" below) | once per limit, its claim in `Acts` first (`MoveOnce`); refused, failed or unknown, a `limit` prompt |
+| a screen the reading cannot place (a footer that says a turn runs, a dialog of another kind, a look that fails) | reads it again on a timer; past `look_after` (default 5 minutes, the config's) the `limit` prompt from the record alone, offering the move where the reset is far and another account has room (F-416a) | never waits on the screen past the bound (`LookEnds`); a main moves only by its answer |
 | at the reset, for each `limited` agent whose own wait did not go on | writes on its row that a word is owed, then stores one word to go on in `Mailbox` under the key `limit:<agent>:<resets_at>`; `Mailbox` hands it into an ended turn, or by `launch` as the prompt of a resume when the process is gone, under a lease the gate grants | at most one word per agent per limit, none to an agent whose own wait went on (`GoOnOnce`); past three go-ons in a row that each hit a limit again, a `limit` prompt in place of the fourth (`BoundedRetries`) |
 
 The go-ons in a row are counted on the agent row and start again when a turn ends by itself or
@@ -4434,9 +4435,10 @@ recorded in `Acts` before it acts, at most once per limit. A move refused or fai
 limited on its own account, waiting, with a `limit` prompt; one whose outcome is unknown, or
 whose claim a restart cut, is that prompt too, never a second move. An account able to spend
 credits is never counted as having room by its credits. A main session never moves on its
-own: its `limit` prompt offers "move to <account>" beside "wait", and only a person's answer
-moves it (`NeverMovesMain`). The move is a remedy on the healer's allow-list (`move`), as
-`press_stop` and `go_on` are.
+own: its `limit` prompt (opened at `idle` or `own`, or at `look` past its bound, F-416a)
+offers "move to <account>" beside "wait", and only a person's answer moves it
+(`NeverMovesMain`). The move is a remedy on the healer's allow-list (`move`), as `press_stop`
+and `go_on` are.
 
 How a limited agent's move goes (F-187's new-1, decided; `Move.tla`'s `Limited`, built in
 F-191). The healer stores the word to go on first, under the limit's key, held while the agent
@@ -4600,6 +4602,19 @@ report's turn, so the row's turn and its taken report stay as they were. At the 
 session takes it; a gone one is not resumed for it (`{:finished, :gone}`, a `limit` prompt).
 `Limit.tla`'s Hold stores the word before every move, `MoveEnds` checks a claimed move never
 stops there, and `Break_Limit_RefuseFinished` is the refusal seen.
+
+Built in F-416a (F-415's new-1, decided: a prompt after 5 minutes): the screen read is
+bounded. `look` waited on the screen alone: a footer that says a turn runs while the
+transcript shows none after the limit, a dialog of another kind (a limit menu whose labels the
+reading does not place among them), or a look that fails left the row at `look` with no timer,
+and a main limited days away sat there for hours with no prompt. Now such a screen writes the
+time the row began at `look` (`look_at`), the healer's timer reads it again, and past
+`look_after` (the config's `limits` option, 5 min by default) the row's `limit` prompt opens
+from the record alone, naming what was read; where the reset is more than `move_after` away and
+`Mover.room/2` finds another account with room, it offers the move as `Away` does, once per
+limit, and only the answer moves a main. A row that leaves `look` drops `look_at`, so its next
+`look` is bounded afresh. `Limit.tla` gains a screen the reader cannot place (`blind`),
+`LookBound` and the liveness `LookEnds`; `Break_Limit_NoLookBound` (no bound) fails it.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

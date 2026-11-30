@@ -68,7 +68,7 @@ defmodule CodingAgentFramework.LimitsTest do
     id
   end
 
-  defp healer!(ctx) do
+  defp healer!(ctx, extra \\ []) do
     me = self()
     w = ctx.world
 
@@ -118,7 +118,7 @@ defmodule CodingAgentFramework.LimitsTest do
       end
     ]
 
-    {:ok, healer} = Limits.start_link(opts)
+    {:ok, healer} = Limits.start_link(Keyword.merge(opts, extra))
     healer
   end
 
@@ -535,6 +535,61 @@ defmodule CodingAgentFramework.LimitsTest do
     assert_received {:move, "sam", "app-epic", "spare", id}
     assert {:ok, %{act: "move", detail: detail}} = Acts.get(ctx.acts, id)
     assert detail =~ "sam"
+  end
+
+  # LookEnds (F-416a, Limit.tla's LookBound): a main whose screen reads "running" throughout
+  # stays at `look`, read again by a timer; past `look_after` its `limit` prompt opens from the
+  # record alone, offering the move where the reset is far and another account has room. Nothing
+  # moves without a person's answer.
+  test "a main whose screen never places is asked after the bound, the move offered", ctx do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", until: far)
+    screen!(ctx, {:ok, %{state: :running}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx, look_after: 300_000)
+
+    assert settle(healer, ctx, "app-epic") == "look"
+    assert %{"look_at" => 1_000_000_000} = limit(ctx, "app-epic")
+    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert left > 290_000 and left <= 300_000
+
+    :counters.put(ctx.time, 1, 1_000_000_000 + 299_999)
+    assert settle(healer, ctx, "app-epic") == "look"
+
+    :counters.put(ctx.time, 1, 1_000_000_000 + 300_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    l = limit(ctx, "app-epic")
+    assert %{"move_to" => "spare", "away" => ^far} = l
+    assert l["why"] =~ "its screen read as running for 5 min"
+    refute Map.has_key?(l, "look_at")
+    assert Sessions.Limit.options(l) == ~w(go_on move leave)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:move, _, _, _, _}
+
+    # "Go on" reads the screen again, bounded afresh from this read; the move is not offered twice.
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "go_on", "sam")
+    assert settle(healer, ctx, "app-epic") == "look"
+    assert limit(ctx, "app-epic")["look_at"] == 1_000_300_000
+  end
+
+  # A read that fails, the reset near and no account with room: past the bound the prompt
+  # opens all the same, and offers no move.
+  test "a screen that cannot be read is asked after the bound, near its reset", ctx do
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1")
+    screen!(ctx, {:unknown, {:unrecognized, "2.1.999"}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx, look_after: 60_000)
+
+    assert settle(healer, ctx, "app-epic") == "look"
+    :counters.put(ctx.time, 1, 1_000_000_000 + 60_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    l = limit(ctx, "app-epic")
+    assert l["why"] =~ "as nothing it could place for 1 min"
+    refute Map.has_key?(l, "move_to")
+    assert Sessions.Limit.options(l) == ~w(go_on leave)
+    refute_received {:pressed, _, _}
   end
 
   # The one shape: a kind off the list is asked in the Watch, and nothing acts.
