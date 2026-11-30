@@ -43,6 +43,7 @@ defmodule CafSurface.MixProject do
       {:caf_services, in_umbrella: true},
       {:caf_scheduler, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
+      {:caf_refusals, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_stream, in_umbrella: true},

@@ -265,7 +265,8 @@ defmodule CodingAgentFramework.Config do
     scheduler's drain's call at a stop too (F-340) and of the remote runs' drain's wait for
     each followed stream's end (F-354); `prompts` `tool_input_bound`, the most
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
-    16 384 by default, F-345). Each is ms but for a count and a name. An option not named is the part's own
+    16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
+    call's `tool_input` (F-381). Each is ms but for a count and a name. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
 
@@ -751,6 +752,7 @@ defmodule CodingAgentFramework.Config do
     logins: [max_age: :ms],
     mailbox: [take_bound: :ms, switch_wait: :ms, switch_read_back: :ms, switch_fresh: :ms],
     prompts: [tool_input_bound: :count],
+    refusals: [tool_input_bound: :count],
     mains: [clone_timeout: :ms],
     delegates: [idle_bound: :ms],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],

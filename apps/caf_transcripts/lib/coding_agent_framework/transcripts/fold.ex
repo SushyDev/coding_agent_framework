@@ -79,6 +79,29 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   `tool_use_id` and `problem`), and `file_meta/3` reads its `agent-<agent id>.meta.json`, whose
   `toolUseId` gives the parent's call its `agent_id` while the subagent runs.
 
+  **A refused call** (F-381): when Claude Code's permission check refuses a call, 2.1.322
+  writes one user line whose only block is the call's `tool_result` with `is_error: true`, its
+  `content` the text the agent reads, and the line's `toolDenialKind`: `permission-rule` (a
+  `deny` rule, a mode that refuses such as don't ask, or a hook's deny) or `automode-blocked`,
+  `automode-unavailable` or `automode-parsing-error` (the auto mode's classifier). `refusals`
+  keeps each, newest first, at most 50: `id` (the call's `tool_use_id`), `agent` (a subagent's
+  id, nil for the session's own), `tool_name`, `tool_input` (the call's input as JSON, cut at
+  64 KiB on a character's boundary; nil when the fold did not read the call), `tool_input_cut`,
+  `reason` (the content's text, at most 4,000 characters), `kind`, `at` (ms) and `uuid`. A
+  person's "No" (`user-rejected`), an interrupt and a cancel are not refusals. The input of
+  each call whose result is not yet read is kept in `inputs`, at most 50 calls.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> use = ~s({"type":"assistant","message":{"id":"m1","content":) <>
+      ...>   ~s([{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"rm x"}}]}}\\n)
+      iex> no = ~s({"type":"user","toolDenialKind":"permission-rule","message":{"content":) <>
+      ...>   ~s([{"type":"tool_result","tool_use_id":"tu-1","is_error":true,) <>
+      ...>   ~s("content":"Denied."}]}}\\n)
+      iex> {:ok, fold} = Fold.take(Fold.new(), use <> no)
+      iex> [%{id: "tu-1", tool_input: input, reason: "Denied."}] = fold.refusals
+      iex> {input, fold.inputs}
+      {~s({"command":"rm x"}), %{}}
+
   **A bounded first read** (F-244): `take_from/2` folds a main file read from inside it, as
   `Transcripts` reads a long one the first time: from its first whole line, with `partial:
   true`. Such a fold does not know what was before that line: the session's first entries and
@@ -100,6 +123,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @preview 500
   @kept_tools 200
   @kept_agents 50
+  # A refused call (F-381): the kinds Claude Code's check gives one, and what the fold keeps.
+  @refused ~w(permission-rule automode-blocked automode-unavailable automode-parsing-error)
+  @kept_refusals 50
+  @kept_inputs 50
+  @input_bound 65_536
+  @reason_bound 4_000
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -129,6 +158,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           interrupts: [map],
           tools: [map],
           agent_tools: %{String.t() => [map]},
+          inputs: %{String.t() => map},
+          refusals: [map],
           last_event_at: integer | nil,
           files: %{String.t() => map},
           partial: boolean,
@@ -153,6 +184,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       interrupts: [],
       tools: [],
       agent_tools: %{},
+      inputs: %{},
+      refusals: [],
       last_event_at: nil,
       files: %{},
       partial: false,
@@ -846,7 +879,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     usage = Map.new(@usage, &{&1, fold.usage[&1] - prev.usage[&1] + counts[&1]})
     msg = %{id: id, texts: prev.texts ++ texts, usage: counts}
     fold = started(%{fold | message: msg, usage: usage, ends_with_reply: false}, content, e)
-    fold = %{fold | tools: calls(fold.tools, content, e)}
+    fold = %{fold | tools: calls(fold.tools, content, e)} |> asked(content, e, nil)
 
     if m["stop_reason"] == "end_turn" and msg.texts != [] do
       reply = %{message_id: id, uuid: e["uuid"], at: e["timestamp"], offset: at}
@@ -865,10 +898,18 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp read(fold, "user", %{"message" => %{"content" => content}} = e, at) do
     case user_kind(e, content) do
-      {:results, results} -> Enum.reduce(results, ends(fold, results, e), &result(&2, &1, e))
-      :notice -> ended(fold, content, e)
-      :meta -> fold
-      :prompt -> fold |> interrupt(content, e, at) |> prompt(content, e, at)
+      {:results, results} ->
+        fold = fold |> ends(results, e) |> refused(results, e, nil)
+        Enum.reduce(results, fold, &result(&2, &1, e))
+
+      :notice ->
+        ended(fold, content, e)
+
+      :meta ->
+        fold
+
+      :prompt ->
+        fold |> interrupt(content, e, at) |> prompt(content, e, at)
     end
   end
 
@@ -1076,8 +1117,15 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp side(fold, %{"agentId" => agent, "message" => %{"content" => c}} = e)
        when is_binary(agent) and is_list(c) do
     old = Map.get(fold.agent_tools, agent, [])
-    new = c |> Enum.filter(&match?(%{"type" => "tool_result"}, &1)) |> end_calls(old, e)
+    results = Enum.filter(c, &match?(%{"type" => "tool_result"}, &1))
+    new = end_calls(results, old, e)
     new = if e["type"] == "assistant", do: calls(new, c, e), else: new
+
+    fold =
+      if e["type"] == "assistant",
+        do: asked(fold, c, e, agent),
+        else: refused(fold, results, e, agent)
+
     agents = Map.put(fold.agent_tools, agent, new)
 
     agents =
@@ -1109,6 +1157,100 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   defp ends(fold, results, e), do: %{fold | tools: end_calls(results, fold.tools, e)}
+
+  # Each call's input, kept until its result is read (F-381): a refusal names what was refused.
+  # A call whose result never comes is dropped, the oldest first, past the bound.
+  defp asked(fold, content, e, agent) do
+    for %{"type" => "tool_use", "id" => id, "name" => name} = b <- content,
+        is_binary(id),
+        reduce: fold do
+      fold ->
+        {input, cut} = input_json(b["input"])
+        call = %{name: name, input: input, cut: cut, agent: agent, at: ms(e["timestamp"]) || 0}
+        inputs = Map.put(fold.inputs, id, call)
+
+        inputs =
+          if map_size(inputs) > @kept_inputs,
+            do: Map.delete(inputs, inputs |> Enum.min_by(fn {_, c} -> c.at end) |> elem(0)),
+            else: inputs
+
+        %{fold | inputs: inputs}
+    end
+  end
+
+  # A refusal is a line whose one block is a call's error result and whose `toolDenialKind`
+  # says the permission check refused it; every result ends its call's kept input.
+  defp refused(fold, results, e, agent) do
+    ids = for %{"tool_use_id" => id} <- results, is_binary(id), do: id
+    kind = e["toolDenialKind"]
+
+    fold =
+      case results do
+        [%{"tool_use_id" => id, "is_error" => true} = r]
+        when is_binary(id) and kind in @refused ->
+          if Enum.any?(fold.refusals, &(&1.id == id)),
+            do: fold,
+            else: refusal(fold, id, r, e, kind, agent)
+
+        _ ->
+          fold
+      end
+
+    %{fold | inputs: Map.drop(fold.inputs, ids)}
+  end
+
+  defp refusal(fold, id, result, e, kind, agent) do
+    call = Map.get(fold.inputs, id, %{name: nil, input: nil, cut: nil})
+
+    refusal = %{
+      id: id,
+      agent: agent,
+      tool_name: call.name,
+      tool_input: call.input,
+      tool_input_cut: call.cut,
+      reason: reason(result["content"]),
+      kind: kind,
+      at: ms(e["timestamp"]),
+      uuid: e["uuid"]
+    }
+
+    %{fold | refusals: Enum.take([refusal | fold.refusals], @kept_refusals)}
+  end
+
+  defp input_json(nil), do: {nil, nil}
+
+  defp input_json(input) do
+    json = JSON.encode!(input)
+    if byte_size(json) <= @input_bound, do: {json, false}, else: {cut(json, @input_bound), true}
+  end
+
+  @doc """
+  The longest prefix of `text` of at most `bound` bytes that is valid UTF-8, so a cut inside a
+  character drops that character's bytes.
+
+      iex> CodingAgentFramework.Transcripts.Fold.cut("añb", 2)
+      "a"
+  """
+  @spec cut(binary, non_neg_integer) :: binary
+  def cut(text, bound) when byte_size(text) <= bound, do: text
+  def cut(text, bound), do: whole(binary_part(text, 0, bound))
+
+  defp whole(bin) do
+    if String.valid?(bin), do: bin, else: whole(binary_part(bin, 0, byte_size(bin) - 1))
+  end
+
+  # What the agent read: the result's text, without the error tags some refusals carry.
+  defp reason(content) do
+    text =
+      case content do
+        t when is_binary(t) -> t
+        blocks when is_list(blocks) -> Enum.map_join(blocks, "\n", &(text(&1["text"]) || ""))
+        _ -> ""
+      end
+
+    text = text |> String.replace(~r{^<tool_use_error>|</tool_use_error>$}, "")
+    String.slice(text, 0, @reason_bound)
+  end
 
   # A result ends its call; one whose call the bound dropped, or never started here, ends none.
   defp end_calls(results, calls, e) do

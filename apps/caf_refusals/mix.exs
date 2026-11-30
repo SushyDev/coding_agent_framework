@@ -1,0 +1,28 @@
+defmodule CafRefusals.MixProject do
+  use Mix.Project
+
+  # Each tool call Claude Code's permission check refused, one row the operator sees (F-381),
+  # read from the transcripts' folds and told apart from the framework's own deny.
+  def project do
+    [
+      app: :caf_refusals,
+      version: "0.1.0",
+      build_path: "../../_build",
+      deps_path: "../../deps",
+      lockfile: "../../mix.lock",
+      elixir: "~> 1.20",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    [
+      {:caf_intake, in_umbrella: true},
+      {:caf_sessions, in_umbrella: true},
+      {:caf_store, in_umbrella: true},
+      {:caf_transcripts, in_umbrella: true},
+      {:caf_test, in_umbrella: true, only: :test},
+      {:plug, "~> 1.20", only: :test}
+    ]
+  end
+end
