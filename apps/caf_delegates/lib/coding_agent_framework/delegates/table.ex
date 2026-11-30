@@ -45,6 +45,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   """
 
   alias CodingAgentFramework.Store
+  require Logger
 
   @columns ~w(id host name branch model brief_uuid resume_uuid status reason resumes report
               text called_at deadline created_at updated_at tell effort until waited start taken_by
@@ -219,10 +220,37 @@ defmodule CodingAgentFramework.Delegates.Table do
 
   @doc """
   The start's request a `waiting` row keeps (`waiting/2`), read back as a term: `%{parent,
-  project, options, brief, how, meta}`, each nil (`how` `:headless`) for a row with none.
+  project, options, brief, how, meta}`, each nil (`how` `:headless`) for a key the kept term
+  lacks. A key the term holds that is not one of these is dropped with one warning naming the
+  keys and the row's id, not refused: an older row may hold a key a newer build no longer keeps.
+
+  Kept bytes that do not read as a map (a term that is not one, an atom this build never saw,
+  or none) answer `{:refused, :unreadable}`, not a request of nils, so the caller refuses the
+  row for what it is (F-391) and logs it. This function logs nothing for them: a reader that
+  only shows the row, as `Prompts` does, reads it on every pass.
+
+      iex> bytes = :erlang.term_to_binary(%{project: "app", brief: "Do it."})
+      iex> {:ok, request} = CodingAgentFramework.Delegates.Table.request(%{id: 3, start: bytes})
+      iex> {request.project, request.brief, request.how}
+      {"app", "Do it.", :headless}
+      iex> bytes = :erlang.term_to_binary([:not, :a, :map])
+      iex> CodingAgentFramework.Delegates.Table.request(%{id: 4, start: bytes})
+      {:refused, :unreadable}
   """
-  @spec request(map) :: map
-  def request(row), do: elem(Store.load(row[:start], @request), 0)
+  @spec request(map) :: {:ok, map} | {:refused, :unreadable}
+  def request(row) do
+    {request, problems} = Store.load(row[:start], @request)
+
+    if Enum.any?(problems, &(&1 in [:unreadable, :not_a_map])) do
+      {:refused, :unreadable}
+    else
+      for {:unknown_fields, keys} <- problems do
+        Logger.warning("delegates: start #{row[:id]}'s kept request drops keys #{inspect(keys)}")
+      end
+
+      {:ok, request}
+    end
+  end
 
   @doc "Sets `fields` on row `id`."
   @spec update(db, integer, keyword) :: :ok
