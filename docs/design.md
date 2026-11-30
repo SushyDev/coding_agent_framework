@@ -1667,6 +1667,27 @@ them in the user's profile. What a job there reaches on the workstation (a datab
 listens only on a Unix socket here, a TCP port) still comes to it through the ssh connection,
 as the job's forwards (F-330), until those go (F-374).
 
+A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
+marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after
+`Hosts`. The framework pulls the beat: no listener runs on the host. Each `pool.interval` the
+beat runs one shell command over the host's own ssh connection, bounded by `pool.timeout`, and
+reads what the host has (its OS, cores and memory), what it measures (its 1-minute load, the
+cores the load leaves free, rounded down, and its free memory), its pressure, and the flake's
+revision in `/etc/caf-host/revision`. Free cores come from the load, not the run queue: a run
+queue read once swings too far within seconds to stand for a period. Pressure only vetoes: on
+Linux each `some avg60` of `/proc/pressure/cpu` and `memory` over its bound vetoes, on macOS a
+memory pressure level at or above its bound (critical by default) does, and a pressure that
+cannot be read vetoes too, never taken for none. A host whose revision is not the pool's
+expected one, or that has none, is vetoed `:revision`, as a host behind. `Hosts` writes the
+latest beat to the host's one row of `host_beats`, with `beat_at`, `late_at` (one interval and
+its bound later) and `expires_at` (`pool.expiry` later). A beat that cannot be read writes
+nothing, so the host goes late and then expires by time alone, as `Pool.tla`'s `age` does, and
+its next beat that is read registers it again. `Hosts.states/2` and the app's panel
+(`CodingAgentFramework.holds/2`) show each pool host's beat, whether it is late or expired, and
+whether its revision is the expected one. Nothing grants from a beat yet: the `Scheduler` still
+leases each host's slots until F-370 grants from the beats. An entry without `pool: true` has
+no beat and no row.
+
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
   one `Registry` and one `Transcripts` over every account, and its `Inlet`; every agent's row,

@@ -52,6 +52,18 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, hosts: %{"mac" => %{dir: "/caf"}})
         {:refused, {:bad, :hosts, {:not_a_host, "mac"}}}
 
+    An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
+    pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
+    Nothing grants from that row yet (F-370). An entry without it has no beat;
+  - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
+    pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
+    and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory` and `level`, each with a
+    default. Refused `{:bad, :pool, key}` naming the first key out of shape;
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false, pool: %{interval: 0, revision: "abc"})
+        {:refused, {:bad, :pool, :interval}}
+
   - `accounts`: the Claude accounts' names; required, as `ports` and `claude` are, unless
     `agents: false` (below);
   - `projects`: name to the project, as `CodingAgentFramework.Mains` takes it: its `origin`
@@ -369,6 +381,7 @@ defmodule CodingAgentFramework.Config do
   alias CodingAgentFramework.{
     ClaudeCLI,
     Host,
+    Hosts,
     Mains,
     MCP,
     Runs,
@@ -401,6 +414,7 @@ defmodule CodingAgentFramework.Config do
     workstation: "ws",
     scope: :none,
     hosts: %{},
+    pool: nil,
     projects: %{},
     mains: %{},
     git: %{author: nil, projects: %{}},
@@ -552,6 +566,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_hosts(Map.get(fields, :hosts, %{}), Map.get(fields, :workstation, "ws"))) != nil ->
         {:refused, {:bad, :hosts, bad}}
+
+      (bad = bad_pool(fields)) != nil ->
+        {:refused, {:bad, :pool, bad}}
 
       # A heavy command placed on a host runs only on one the config declares (F-296).
       (bad = heavy_host(fields)) != nil ->
@@ -891,12 +908,23 @@ defmodule CodingAgentFramework.Config do
       {^workstation, _} ->
         {:workstation, workstation}
 
-      {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _}} ->
+      {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
+      when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
         nil
 
       {name, _} ->
         {:not_a_host, name}
     end)
+  end
+
+  # The beat's bounds are checked whenever they are given, and needed once a host is a pool
+  # host (F-368); `Hosts.pool/1` says what each is.
+  defp bad_pool(fields) do
+    pool = Map.get(fields, :pool)
+
+    if pool != nil or Hosts.pool_hosts(Map.get(fields, :hosts, %{})) != [] do
+      with {:refused, {:pool, key}} <- Hosts.pool(pool), do: key, else: (_ -> nil)
+    end
   end
 
   defp heavy_host(fields) do

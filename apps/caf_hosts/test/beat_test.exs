@@ -1,0 +1,226 @@
+defmodule CodingAgentFramework.Hosts.BeatTest do
+  # F-368: a pool host's beat, pulled over a real ssh connection to the test's own sshd
+  # (`TestSshd`), whose "host" is this machine. What the beat reads there is the test's: a proc
+  # directory of its own files, a `uname` and a `sysctl` that print what the test says, and a
+  # revision file. Each test waits on the beat's announced `{:beat, name, outcome}`.
+  use ExUnit.Case, async: true
+
+  doctest CodingAgentFramework.Hosts.Measure
+  doctest CodingAgentFramework.Hosts.Beats
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Hosts, Hosts.Beat, TestSshd}
+
+  @revision "0123456789abcdef"
+
+  setup do
+    dir = test_dir()
+    sshd = TestSshd.start(Path.join(dir, "sshd"))
+    bin = Path.join(dir, "bin")
+    proc = Path.join(dir, "proc")
+    File.mkdir_p!(bin)
+    File.mkdir_p!(Path.join(proc, "pressure"))
+    File.ln_s!(program!(:cat), Path.join(bin, "cat"))
+
+    script(bin, "uname", ~s(cat "#{dir}/os"))
+    # macOS's `sysctl -n <name>`: each name's value from a file of the test's.
+    script(bin, "sysctl", ~s(cat "#{dir}/sysctl/$2"))
+
+    File.write!(Path.join(dir, "os"), "Linux\n")
+    cpuinfo = for i <- 0..3, do: "processor\t: #{i}\nmodel name\t: test\n\n"
+    File.write!(Path.join(proc, "cpuinfo"), cpuinfo)
+    File.write!(Path.join(proc, "loadavg"), "1.50 1.20 0.90 3/400 1234\n")
+
+    File.write!(Path.join(proc, "meminfo"), """
+    MemTotal:        8000000 kB
+    MemFree:         1000000 kB
+    MemAvailable:    6000000 kB
+    """)
+
+    psi(proc, "cpu", 12.5)
+    psi(proc, "memory", 0.2)
+    File.write!(Path.join(dir, "revision"), @revision <> "\n")
+
+    %{dir: dir, sshd: sshd, bin: bin, proc: proc}
+  end
+
+  defp script(bin, name, body) do
+    path = Path.join(bin, name)
+    File.write!(path, "#!#{program!(:sh)}\n#{body}\n")
+    File.chmod!(path, 0o755)
+  end
+
+  defp psi(proc, file, avg60) do
+    File.write!(Path.join([proc, "pressure", file]), """
+    some avg10=0.00 avg60=#{:erlang.float_to_binary(avg60, decimals: 2)} avg300=0.00 total=1
+    full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+    """)
+  end
+
+  defp hosts(c, decl \\ %{pool: true}, pool \\ %{}) do
+    entry = Map.merge(%{host: c.sshd.host, dir: "/caf", env: [{"PATH", c.bin}]}, decl)
+    pool = Map.merge(%{revision: @revision, interval: 200, timeout: 10_000, expiry: 20_000}, pool)
+    opts = [hosts: %{"box" => entry}, dir: Path.join(c.dir, "hosts"), pool: pool]
+    start_supervised!({Hosts, opts})
+  end
+
+  defp beat(c, hosts) do
+    me = self()
+
+    opts = [
+      hosts: hosts,
+      name: "box",
+      proc: c.proc,
+      revision: Path.join(c.dir, "revision"),
+      notify: &send(me, &1)
+    ]
+
+    start_supervised!({Beat, opts})
+  end
+
+  test "a beat writes the measured row, and the next beat moves its times", c do
+    hosts = hosts(c)
+    beat(c, hosts)
+
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+
+    assert %{
+             host: "box",
+             os: :linux,
+             cores: 4,
+             memory: 8_192_000_000,
+             load: 1.5,
+             free_cores: 2,
+             free_memory: 6_144_000_000,
+             pressure: %{cpu: 12.5, memory: 0.2},
+             veto: [],
+             revision: @revision
+           } = row
+
+    assert row.late_at == row.beat_at + 200 + 10_000
+    assert row.expires_at == row.beat_at + 20_000
+
+    assert %{"box" => %{pool: pool}} = Hosts.states(hosts, row.beat_at)
+    assert %{beat: ^row, state: :fresh, late: false, expired: false, revision: :expected} = pool
+
+    # A beat on the same millisecond would not show the move, so wait for one that does.
+    second = await_later(row.beat_at)
+    assert second.expires_at - row.expires_at == second.beat_at - row.beat_at
+    assert second.late_at > row.late_at
+  end
+
+  defp await_later(at) do
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    if row.beat_at > at, do: row, else: await_later(at)
+  end
+
+  test "a Linux host's cpu or memory pressure over its bound vetoes it, with the reason", c do
+    psi(c.proc, "cpu", 61.25)
+    psi(c.proc, "memory", 11.5)
+    hosts = hosts(c, %{pool: true}, %{cpu: 50.0, memory: 10.0})
+    beat(c, hosts)
+
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert row.veto == [{:cpu, 61.25, 50.0}, {:memory, 11.5, 10.0}]
+  end
+
+  test "a Linux host whose pressure cannot be read is vetoed, never taken for none", c do
+    File.rm!(Path.join([c.proc, "pressure", "memory"]))
+    beat(c, hosts(c))
+
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert row.veto == [{:unread, :psi}]
+  end
+
+  test "a macOS host at critical memory pressure is vetoed with the level", c do
+    File.write!(Path.join(c.dir, "os"), "Darwin\n")
+    sysctl = Path.join(c.dir, "sysctl")
+    File.mkdir_p!(sysctl)
+
+    for {k, v} <- [
+          {"hw.ncpu", "8"},
+          {"hw.memsize", "17179869184"},
+          {"vm.loadavg", "{ 2.50 2.00 1.00 }"},
+          {"kern.memorystatus_level", "40"},
+          {"kern.memorystatus_vm_pressure_level", "4"}
+        ],
+        do: File.write!(Path.join(sysctl, k), v <> "\n")
+
+    beat(c, hosts(c))
+
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+
+    assert %{
+             os: :darwin,
+             cores: 8,
+             memory: 17_179_869_184,
+             load: 2.5,
+             free_cores: 5,
+             free_memory: 6_871_947_673,
+             pressure: %{level: 4},
+             veto: [{:level, 4, 4}]
+           } = row
+
+    # At warn, the default bound (critical) does not veto.
+    File.write!(Path.join(sysctl, "kern.memorystatus_vm_pressure_level"), "2\n")
+    assert %{veto: [], pressure: %{level: 2}} = await_veto([])
+  end
+
+  defp await_veto(veto) do
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    if row.veto == veto, do: row, else: await_veto(veto)
+  end
+
+  test "a host behind the expected revision, or with none, is vetoed :revision", c do
+    File.write!(Path.join(c.dir, "revision"), "fedcba9876543210\n")
+    hosts = hosts(c)
+    beat(c, hosts)
+
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert row.veto == [{:revision, "fedcba9876543210", @revision}]
+    assert %{"box" => %{pool: %{revision: :behind}}} = Hosts.states(hosts, row.beat_at)
+
+    File.rm!(Path.join(c.dir, "revision"))
+    assert %{revision: nil} = await_veto([{:revision, nil, @revision}])
+  end
+
+  test "a host whose beat stops is late, then expired, by time alone", c do
+    hosts = hosts(c)
+    beat(c, hosts)
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+
+    # The host stops answering: a beat that cannot be read writes nothing.
+    TestSshd.stop(c.sshd)
+    assert_receive {:beat, "box", {:unknown, _}}, 30_000
+    assert %{"box" => %{pool: %{beat: ^row}}} = Hosts.states(hosts, row.beat_at)
+
+    state = fn now ->
+      %{"box" => %{pool: p}} = Hosts.states(hosts, now)
+      {p.state, p.late, p.expired}
+    end
+
+    assert state.(row.late_at - 1) == {:fresh, false, false}
+    assert state.(row.late_at) == {:late, true, false}
+    assert state.(row.expires_at - 1) == {:late, true, false}
+    assert state.(row.expires_at) == {:expired, true, true}
+  end
+
+  test "a host entry without pool: true has no beat and no row", c do
+    hosts = hosts(c, %{})
+
+    assert {:refused, {:not_pool, "box"}} = Hosts.beat_of(hosts, "box")
+    me = self()
+    opts = [hosts: hosts, name: "box", notify: &send(me, &1)]
+    assert {:error, {{:refused, {:not_pool, "box"}}, _}} = start_supervised({Beat, opts})
+    assert Hosts.states(hosts) == %{}
+    refute File.exists?(Path.join(c.dir, "hosts"))
+    assert Hosts.pool_hosts(%{"box" => %{host: c.sshd.host, dir: "/caf"}}) == []
+  end
+
+  test "a pool host without the pool's revision stops the part's start", c do
+    entry = %{host: c.sshd.host, dir: "/caf", pool: true}
+    opts = [hosts: %{"box" => entry}, dir: Path.join(c.dir, "hosts"), pool: %{}]
+    assert {:error, {{:refused, {:pool, :revision}}, _}} = start_supervised({Hosts, opts})
+  end
+end
