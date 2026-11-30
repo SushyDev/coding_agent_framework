@@ -1,0 +1,367 @@
+-------------------------------- MODULE Pool --------------------------------
+(***************************************************************************)
+(* One shared queue of runs over a pool of hosts (F-366). A run declares   *)
+(* what it needs; a host declares what it has, registers, and is beaten    *)
+(* (renewed) by the framework; a host that goes the bound without a beat   *)
+(* expires, and comes back by registering again. Each beat carries what    *)
+(* the host measured: its free cores and whether its pressure vetoes new   *)
+(* work. The next run goes to a host that fits its needs, is registered    *)
+(* and not expired, is not vetoed, and has room both by what it declared   *)
+(* (the leases it holds) and by what it measured. Each grant writes the    *)
+(* host and a fence, the lease id, which only goes up, as the run's        *)
+(* current one. Placement comes after the grant: a placement the host      *)
+(* refuses (gone at the send) releases the lease with nothing sent, and    *)
+(* the run waits in the queue again. A host that expires after its job     *)
+(* was sent loses that job's lease to the run: the run is granted again    *)
+(* only after the expiry, and only while its caller still waits. A result  *)
+(* is written only when its fence is the run's current one, so a lost      *)
+(* host's late result never overwrites a newer grant's.                    *)
+(*                                                                         *)
+(* Models CodingAgentFramework.Scheduler (the grant: one step that reads   *)
+(* the last beats, the needs and the leases, and writes the lease with its *)
+(* host and fence; a request's `where: :pool`), CodingAgentFramework.Hosts *)
+(* (registration, the beat, the expiry, the measured room and veto),       *)
+(* CodingAgentFramework.Jobs (the placement after the grant, the result    *)
+(* written by a compare on the fence) and CodingAgentFramework.Runs.Plug   *)
+(* (a run's needs, its wait, and the re-grant while it still waits). The   *)
+(* later units build them (F-368 to F-376).                                *)
+(*                                                                         *)
+(* What it abstracts. A run's needs are its `os`, a named `host` or any,   *)
+(* `whole` (a host with nothing else of the pool on it), its cores and its *)
+(* memory per core; a host has an `os`, cores and memory. Two hosts and    *)
+(* two runs, fixed below, keep it small. Ranking by estimated              *)
+(* completion time from run history is a choice: the grant takes any       *)
+(* fitting host with room, so every rule here holds for every ranking.     *)
+(* Time is beats and expiries: a host's `age` is 0 just after a beat, 1    *)
+(* once one beat period passed without one, and the next period without    *)
+(* one expires it. The measure is one number of free cores, the            *)
+(* environment's, any value up to what the host has, set at each beat;     *)
+(* memory is held to what the host declared. A measure misses work granted *)
+(* but not yet running, so the declared room (the leases' cores and        *)
+(* memory against the host's) is what `RoomHolds` rests on, and the        *)
+(* measured room only bars more. A grant takes its cores off the measure   *)
+(* it read, so two grants between beats never both count the same free     *)
+(* cores. Pressure only vetoes: a host vetoed at its last beat takes no    *)
+(* grant. The beat is pulled by the framework over its ssh connection      *)
+(* (decided); the model does not depend on push or pull: a beat is one     *)
+(* step at any time while the host is registered, and a beat that does not *)
+(* come (the host asleep, off the network, slow to answer) is time passing *)
+(* without one. Whether the host answers a placement, and when it answers  *)
+(* the read of a job's end, is the environment's too: a placement is sent  *)
+(* or refused at any step, and an end is read at any step after the job    *)
+(* ended on its host, which it does whether or not the host answers. A     *)
+(* lease whose host expired after its job was sent is `lost`: the run no   *)
+(* longer counts it as its grant, but it still holds its host's room until *)
+(* its job's end is read there, since the job may still run (RemoteRun.tla *)
+(* keeps the slot so for a host away mid-run). The queue's order, classes, *)
+(* restarts and the request id's idempotence are Schedule.tla's; the       *)
+(* host's side of a start (the fence the wrapper takes before it runs) is  *)
+(* Schedule.tla's shape "Fence".                                           *)
+(*                                                                         *)
+(* `NoDoubleGrant` is defense in depth behind the re-grant only after the  *)
+(* expiry (`RegrantOnlyAfterExpiry`) and the release at a refused          *)
+(* placement: it fails only when one of those two is removed, and          *)
+(* Break_Pool_PlaceKeepsLease checks it.                                   *)
+(*                                                                         *)
+(* Fairness: a run that can be granted is granted, and a queued run is     *)
+(* refused at its caller's deadline (a deadline always comes). Beats,      *)
+(* expiries, placements, a job's end and its read, and a caller's going    *)
+(* get none.                                                               *)
+(*                                                                         *)
+(* Break: "none" is the design. Every other value removes one guard and    *)
+(* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+    Break,     \* "none", or the guard removed (see Breaks)
+    MaxGrants  \* the last lease id the model gives out
+
+Breaks == {
+    "none",
+    "NoFence",          \* a result is written whatever its fence
+    "GrantExpired",     \* the grant does not read whether the host is registered and not expired
+    "RegrantEarly",     \* a run is granted again once its host is late, before it expired
+    "WholeShared",      \* the grant does not keep a whole run alone on its host
+    "VetoIgnored",      \* the grant does not read the host's veto
+    "PlaceKeepsLease",  \* a placement the host refused keeps its lease
+    "NeedsIgnored",     \* the grant does not read the run's needs
+    "RoomIgnored"       \* the grant reads only the measured room, not the declared
+}
+
+ASSUME Break \in Breaks
+ASSUME MaxGrants \in Nat
+
+Hosts == {"a", "b"}
+OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
+CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
+MemOf == [h \in Hosts |-> IF h = "a" THEN 3 ELSE 2]
+
+\* Run 1 needs one core and two units of memory per core, on any host: a or b. Run 2 needs Linux,
+\* names host a, and takes it whole. A second lease of run 1 on a, beside its lost one, passes
+\* a's memory.
+Runs == 1..2
+NeedOs == [r \in Runs |-> IF r = 2 THEN "linux" ELSE "any"]
+NeedHost == [r \in Runs |-> IF r = 2 THEN "a" ELSE "any"]
+Whole == [r \in Runs |-> r = 2]
+NeedCores == [r \in Runs |-> 1]
+NeedMemPerCore == [r \in Runs |-> IF r = 1 THEN 2 ELSE 1]
+NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
+
+\* idle: not asked; queued; granted: holds a lease, its placement not yet sent; sent: its job
+\* was sent to its host; done: a result was written; refused: at its caller's deadline, or its
+\* placement refused once its caller was gone.
+States == {"idle", "queued", "granted", "sent", "done", "refused"}
+
+\* A host: none (never registered), live (registered, not expired), expired.
+HostStates == {"none", "live", "expired"}
+
+\* A lease: its run, host and fence; `st` granted (nothing sent), running (its job runs on the
+\* host) or ended (its job ended there, its end not yet read); `lost` once its host expired
+\* after its job was sent.
+Leases == [r : Runs, h : Hosts, f : 1..MaxGrants, st : {"granted", "running", "ended"},
+           lost : BOOLEAN]
+
+VARIABLES
+    rq,      \* r -> one of States
+    waits,   \* r -> its caller still waits
+    fence,   \* r -> its current fence, the id of its last grant, 0 before any
+    result,  \* r -> the fence of the result written, 0 before any
+    next,    \* the next lease id
+    leases,  \* the unreleased leases
+    hs,      \* h -> one of HostStates
+    age,     \* h -> beat periods since its last beat, 0 or 1
+    meas,    \* h -> the free cores its last beat measured, less what was granted since
+    veto     \* h -> its pressure vetoed new work at its last beat
+
+vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto>>
+
+-----------------------------------------------------------------------------
+
+On(h) == {l \in leases : l.h = h}
+
+RECURSIVE CoresIn(_), MemIn(_)
+CoresIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
+              NeedCores[l.r] + CoresIn(S \ {l})
+MemIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
+            NeedMem(l.r) + MemIn(S \ {l})
+
+\* What host h has, against what run r needs.
+Fits(r, h) ==
+    /\ NeedOs[r] \in {"any", OsOf[h]}
+    /\ NeedHost[r] \in {"any", h}
+    /\ NeedCores[r] <= CoresOf[h]
+    /\ NeedMem(r) <= MemOf[h]
+
+\* The declared room: the host's unreleased leases, lost ones included, leave room for r.
+DeclaredRoom(r, h) ==
+    /\ CoresIn(On(h)) + NeedCores[r] <= CoresOf[h]
+    /\ MemIn(On(h)) + NeedMem(r) <= MemOf[h]
+
+\* A whole run takes a host with nothing else on it, and nothing goes beside one.
+Alone(r, h) ==
+    /\ Whole[r] => On(h) = {}
+    /\ \A l \in On(h) : ~Whole[l.r]
+
+\* The lease that is r's current grant.
+Current(r) == {l \in leases : l.r = r /\ l.f = fence[r]}
+
+\* A beat's measure: any free cores up to what the host has, and a veto or none.
+Measure(h) ==
+    \E m \in 0..CoresOf[h], v \in BOOLEAN :
+        /\ meas' = [meas EXCEPT ![h] = m]
+        /\ veto' = [veto EXCEPT ![h] = v]
+
+Init ==
+    /\ rq = [r \in Runs |-> "idle"]
+    /\ waits = [r \in Runs |-> FALSE]
+    /\ fence = [r \in Runs |-> 0]
+    /\ result = [r \in Runs |-> 0]
+    /\ next = 1
+    /\ leases = {}
+    /\ hs = [h \in Hosts |-> "none"]
+    /\ age = [h \in Hosts |-> 0]
+    /\ meas = [h \in Hosts |-> 0]
+    /\ veto = [h \in Hosts |-> FALSE]
+
+\* A run is asked for with its needs, into the one queue.
+Ask(r) ==
+    /\ rq[r] = "idle"
+    /\ rq' = [rq EXCEPT ![r] = "queued"]
+    /\ waits' = [waits EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<fence, result, next, leases, hs, age, meas, veto>>
+
+\* A host registers, first or after it expired, with a first beat.
+Register(h) ==
+    /\ hs[h] \in {"none", "expired"}
+    /\ hs' = [hs EXCEPT ![h] = "live"]
+    /\ age' = [age EXCEPT ![h] = 0]
+    /\ Measure(h)
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases>>
+
+\* The framework beats a live host: renewed, with a new measure.
+Beat(h) ==
+    /\ hs[h] = "live"
+    /\ age' = [age EXCEPT ![h] = 0]
+    /\ Measure(h)
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs>>
+
+\* A beat period passes with no beat.
+Late(h) ==
+    /\ hs[h] = "live"
+    /\ age[h] = 0
+    /\ age' = [age EXCEPT ![h] = 1]
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, meas, veto>>
+
+\* The next period passes with no beat: the host expires, and every lease whose job was sent
+\* there is lost to its run.
+Expire(h) ==
+    /\ hs[h] = "live"
+    /\ age[h] = 1
+    /\ hs' = [hs EXCEPT ![h] = "expired"]
+    /\ leases' = {IF l.h = h /\ l.st # "granted" THEN [l EXCEPT !.lost = TRUE] ELSE l :
+                    l \in leases}
+    /\ UNCHANGED <<rq, waits, fence, result, next, age, meas, veto>>
+
+\* The grant: one step that reads the host's state and last beat, the run's needs, and the
+\* host's leases, and writes the lease with its host and a new fence.
+Grant(r, h) ==
+    /\ rq[r] = "queued"
+    /\ waits[r]
+    /\ next <= MaxGrants
+    /\ hs[h] = "live" \/ Break = "GrantExpired"
+    /\ Fits(r, h) \/ Break = "NeedsIgnored"
+    /\ ~veto[h] \/ Break = "VetoIgnored"
+    /\ NeedCores[r] <= meas[h]
+    /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
+    /\ Alone(r, h) \/ Break = "WholeShared"
+    /\ rq' = [rq EXCEPT ![r] = "granted"]
+    /\ fence' = [fence EXCEPT ![r] = next]
+    /\ next' = next + 1
+    /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE]}
+    /\ meas' = [meas EXCEPT ![h] = @ - NeedCores[r]]
+    /\ UNCHANGED <<waits, result, hs, age, veto>>
+
+\* The placement on the granted host, sent once the host answers while it is live.
+Place(l) ==
+    /\ l \in leases
+    /\ l.st = "granted"
+    /\ rq[l.r] = "granted"
+    /\ hs[l.h] = "live"
+    /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "running"]}
+    /\ rq' = [rq EXCEPT ![l.r] = "sent"]
+    /\ UNCHANGED <<waits, fence, result, next, hs, age, meas, veto>>
+
+\* The placement refused: the host did not answer at the send, or is no longer live. The lease
+\* is released with nothing sent, and the run is back in the queue while its caller waits.
+Refuse(l) ==
+    /\ l \in leases
+    /\ l.st = "granted"
+    /\ rq[l.r] = "granted"
+    /\ leases' = IF Break = "PlaceKeepsLease" THEN leases ELSE leases \ {l}
+    /\ rq' = [rq EXCEPT ![l.r] = IF waits[l.r] THEN "queued" ELSE "refused"]
+    /\ UNCHANGED <<waits, fence, result, next, hs, age, meas, veto>>
+
+\* A job ends on its host, whether or not the host answers.
+End(l) ==
+    /\ l \in leases
+    /\ l.st = "running"
+    /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "ended"]}
+    /\ UNCHANGED <<rq, waits, fence, result, next, hs, age, meas, veto>>
+
+\* A job's end is read from its host once it answers, and the lease is released. Its result
+\* is written only when its fence is the run's current one; else it is dropped. A run refused
+\* keeps that answer; its late result is still written, as a late end is handed on.
+Read(l) ==
+    /\ l \in leases
+    /\ l.st = "ended"
+    /\ leases' = leases \ {l}
+    /\ IF l.f = fence[l.r] \/ Break = "NoFence"
+         THEN /\ result' = [result EXCEPT ![l.r] = l.f]
+              /\ rq' = [rq EXCEPT ![l.r] = IF @ \in {"queued", "sent"} THEN "done" ELSE @]
+         ELSE UNCHANGED <<result, rq>>
+    /\ UNCHANGED <<waits, fence, next, hs, age, meas, veto>>
+
+\* A run whose current lease was lost goes back to the queue while its caller waits, to be
+\* granted again. Under RegrantEarly a host only late is taken as lost.
+Requeue(r) ==
+    /\ rq[r] = "sent"
+    /\ waits[r]
+    /\ \E l \in Current(r) :
+        \/ l.lost
+        \/ Break = "RegrantEarly" /\ hs[l.h] = "live" /\ age[l.h] = 1
+    /\ rq' = [rq EXCEPT ![r] = "queued"]
+    /\ UNCHANGED <<waits, fence, result, next, leases, hs, age, meas, veto>>
+
+\* A queued run's caller reaches its deadline, or goes: refused, holding nothing.
+Deadline(r) ==
+    /\ rq[r] = "queued"
+    /\ rq' = [rq EXCEPT ![r] = "refused"]
+    /\ waits' = [waits EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<fence, result, next, leases, hs, age, meas, veto>>
+
+\* The caller of a granted or sent run stops waiting; its run goes on, and is not granted again.
+Leave(r) ==
+    /\ rq[r] \in {"granted", "sent"}
+    /\ waits[r]
+    /\ waits' = [waits EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<rq, fence, result, next, leases, hs, age, meas, veto>>
+
+Next ==
+    \/ \E r \in Runs : Ask(r) \/ Requeue(r) \/ Deadline(r) \/ Leave(r)
+    \/ \E r \in Runs, h \in Hosts : Grant(r, h)
+    \/ \E h \in Hosts : Register(h) \/ Beat(h) \/ Late(h) \/ Expire(h)
+    \/ \E l \in leases : Place(l) \/ Refuse(l) \/ End(l) \/ Read(l)
+
+Spec ==
+    /\ Init /\ [][Next]_vars
+    /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(Deadline(r))
+
+-----------------------------------------------------------------------------
+
+TypeOK ==
+    /\ rq \in [Runs -> States]
+    /\ waits \in [Runs -> BOOLEAN]
+    /\ fence \in [Runs -> 0..MaxGrants]
+    /\ result \in [Runs -> 0..MaxGrants]
+    /\ next \in 1..(MaxGrants + 1)
+    /\ leases \subseteq Leases
+    /\ hs \in [Hosts -> HostStates]
+    /\ age \in [Hosts -> 0..1]
+    /\ \A h \in Hosts : meas[h] \in 0..CoresOf[h]
+    /\ veto \in [Hosts -> BOOLEAN]
+
+\* A result written is the run's current grant's: a lost host's late result never overwrites
+\* a newer one.
+ResultIsNewest == \A r \in Runs : result[r] \in {0, fence[r]}
+
+\* Every lease's host fits its run's needs.
+FitsNeeds == \A l \in leases : Fits(l.r, l.h)
+
+\* A whole run's lease is the only one on its host.
+WholeAlone == \A l \in leases : Whole[l.r] => On(l.h) = {l}
+
+\* The leases on a host, lost ones included, never pass what it declared it has.
+RoomHolds ==
+    \A h \in Hosts : CoresIn(On(h)) <= CoresOf[h] /\ MemIn(On(h)) <= MemOf[h]
+
+\* A run has at most one lease it still counts as its grant.
+NoDoubleGrant == \A r \in Runs : Cardinality({l \in leases : l.r = r /\ ~l.lost}) <= 1
+
+\* The leases a step adds as granted: a grant's.
+New == {l \in leases' \ leases : l.st = "granted"}
+
+\* No grant goes to a host that is not registered or has expired.
+NoGrantToExpired == [][\A l \in New : hs[l.h] = "live"]_vars
+
+\* No grant goes to a host its last beat vetoed.
+NoGrantUnderVeto == [][\A l \in New : ~veto[l.h]]_vars
+
+\* A run is granted again only once every lease it held before was lost to its host's expiry.
+RegrantOnlyAfterExpiry ==
+    [][\A r \in Runs : fence'[r] # fence[r] => \A l \in leases : l.r = r => l.lost]_vars
+
+\* Every queued run is answered within its wait: granted, or refused at its deadline.
+QueuedIsAnswered == \A r \in Runs : rq[r] = "queued" ~> rq[r] # "queued"
+
+=============================================================================
