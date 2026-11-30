@@ -385,7 +385,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   @doc """
   Sets `fields` (status, reason, viewer, pid, session_id, proc_start, deadline, worktree,
   parent, project, dialog, answers, end_asked, meta, usage_limit, menu, effort, effort_source,
-  model, model_id,
+  model, model_id, release (a start's read again, F-410),
   and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`) on row `id`, with
   `updated_at`, and `ended_at` as the module doc says: a first done status stamps it, any other
   status clears it.

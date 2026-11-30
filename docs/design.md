@@ -2414,6 +2414,17 @@ a cue: not started, not idle, and not free, so the `Scheduler` counts its lease 
 shows why (`Sessions.Agents.dialog/1`). The start's deadline does not end it, and a restart
 leaves it waiting.
 
+The pane is read as the row's release draws it (`claude --version`, read before the row is
+written), so a start whose release read failed reads no dialog (F-404's new-1). Such a start
+reads its release again at each check while it waits, one read at a time in a task, and the
+dialog is offered once the release is read (F-410). A read may fail for good: a start whose
+release is still not read at its deadline answers `{:unknown, {:release, why}}`, and its row is
+`unknown` with reason `release`, never `orphan`, since its pane may show a dialog no one read; a
+starting row a restart left is settled the same way. A read that answers after that is written
+on the row, and the next read of its pane finds the dialog. The start is not refused at a
+failed first read: nothing is held then, but a load spike that slows `claude --version` past
+its 5 s bound would refuse a main session's start and drop its brief.
+
 Nothing answers a startup dialog on its own but the operator's rule below. The app may give
 `Sessions` a callback, `fn kind, options -> {:answer, label} | :ask end`, asked once per kind;
 its default asks, and the example app asks. On `:ask` the start answers `{:unknown, {:dialog, kind}}` at once and the row waits.
@@ -3921,7 +3932,14 @@ refused, as before) breaks. F-286's `Dialog_Trusted` (the rule's folder: both di
 restart; with an end too in `slow/Dialog_TrustedEnds`) adds the framework's press of the trust
 and imports dialogs (`Rule`, `Trusted`, `RuleKinds`; the imports dialog by F-313) and the
 liveness `RulePasses`; under `Break_Dialog_TrustAny` the rule presses another folder's trust
-dialog, and under `Break_Dialog_ImportsAny` its imports dialog, and `OnlyAsked` breaks. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
+dialog, and under `Break_Dialog_ImportsAny` its imports dialog, and `OnlyAsked` breaks.
+F-410's `Dialog_Release` (both dialogs; a restart in `slow/Dialog_ReleaseRestarts`) adds a
+release read that may fail (`ReleaseFails`): the pane is read only with a release, which the
+start reads again (`ReadRelease`, with no fairness, so it may never come), and the deadline,
+fair now, makes a start with none `unknown`, reason `release`. It checks the invariant
+`UnknownNamed` and the liveness `Offered` (a start whose pane shows a dialog offers it or names
+its release); `Break_Dialog_ReleaseUnnamed`, F-404's code (the reason `no_session_file`),
+breaks `Offered`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's

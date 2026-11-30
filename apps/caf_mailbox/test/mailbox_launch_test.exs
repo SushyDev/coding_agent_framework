@@ -179,7 +179,9 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
 
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.merge(claude: claude, prompt: text)
 
-    answer = Sessions.start(sessions, "main", ctx.account, launch)
+    # Past a bound with no answer, the still clock moves past the start's deadline, so a start
+    # that never read its dialog answers with its row's release and viewer (F-404's new-2).
+    answer = SessionsSetup.start_on_dialog(ctx, sessions, "main", launch)
     assert {:unknown, {:dialog, :trust}} = answer
     assert {:ok, "sending"} = Mailbox.launched(m, one, answer)
 

@@ -115,6 +115,17 @@
 (* as the read's dialog, so no view sees it open; here they are two steps. *)
 (* Models `Sessions`' rule (`ruled?/2`, `decide_by_rule/3`), the row's     *)
 (* `trust`, and `Mains`' `trusted: :checkout`.                             *)
+(*                                                                         *)
+(* The release (F-410; with ReleaseFails). The pane is read as the row's   *)
+(* release draws it, so a start whose `claude --version` read failed reads *)
+(* no dialog. While the release is not known the start reads it again,     *)
+(* each read able to fail, for good too (ReadRelease, with no fairness).   *)
+(* Past the deadline with none, the row is `unknown`, reason `release`,    *)
+(* and the start answers that: never an orphan, since its pane may show a  *)
+(* dialog no one read. A release read later lets the next read of the     *)
+(* unknown row's pane find its dialog (F-151's peek). Models `Sessions`'   *)
+(* `release/3`, its read again in a task while the release is nil          *)
+(* (`reread/3`), the deadline's `late/2` and a starting row's settle.     *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -125,7 +136,8 @@ CONSTANTS
     MaxRestarts,  \* restarts of Sessions and of the agent's own process
     Ends,         \* whether an end may be asked of the row on a dialog (F-231)
     Trusted,      \* whether the operator's rule names the start's folder (F-286)
-    Break         \* "none", or the guard removed (see Breaks)
+    ReleaseFails, \* whether the start's release read may fail (F-410)
+    Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -140,11 +152,13 @@ Breaks == {
     "ByKind",        \* answers are kept by kind (F-203): a read whose kind has a prompt opens none
     "EndRefused",    \* an end asked while the start waits on a dialog is refused, as before F-231
     "TrustAny",      \* the rule presses the trust dialog of a folder it does not name
-    "ImportsAny"     \* the rule presses the imports dialog of a folder it does not name
+    "ImportsAny",    \* the rule presses the imports dialog of a folder it does not name
+    "ReleaseUnnamed" \* a start with no release goes unknown as `no_session_file`, as F-404 found
 }
 
 ASSUME Break \in Breaks
 ASSUME Trusted \in BOOLEAN
+ASSUME ReleaseFails \in BOOLEAN
 
 \* The kinds the operator's rule answers, of a folder it names: the trust dialog (F-286) and the
 \* imports dialog (F-313).
@@ -163,7 +177,12 @@ N == Len(Dialogs)
 Reads == 1..N
 Kinds == {Dialogs[i] : i \in Reads}
 Labels == {"yes", "no"}
-Statuses == {"starting", "dialog", "running", "orphan", "stopped", "ended"}
+Statuses == {"starting", "dialog", "running", "unknown", "orphan", "stopped", "ended"}
+
+\* The row's release: read, or none (the start's `claude --version` read failed); and the reason
+\* an unknown row gives.
+Releases == {"read", "none"}
+Whys == {"none", "release", "no_session_file"}
 
 \* The end's own steps: asked, its exit press under way, its TERM owed or sent; then ended,
 \* refused (EndRefused only), unknown (the process outlived the TERM) or cut (a restart).
@@ -199,13 +218,16 @@ VARIABLES
     unasked,   \* ghost: reads pressed that no one asked to answer
     killedOn,  \* ghost: the read the screen showed when Recoveries ended the process, 0 none
     ending,    \* the end asked of the row (F-231): one of EndStates
-    endRead    \* the read the end's exit press answers, 0 for none
+    endRead,   \* the read the end's exit press answers, 0 for none
+    release,   \* the row's release (F-410): one of Releases
+    why        \* the reason the row gives once unknown: one of Whys
 
 pRow == <<pst, pep, pclaims, pending, pdone, pacted, ptwice, pcut, pwrong>>
 endVars == <<ending, endRead>>
+relVars == <<release, why>>
 
 vars == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease,
-          sent, asked, wrong, unasked, killedOn, endVars>>
+          sent, asked, wrong, unasked, killedOn, endVars, relVars>>
 
 \* The prompt of each read: a person answers it, or the app's callback for a kind it chose.
 \* Its owner is this spec: the press, and the evidence a restart settles it by.
@@ -269,10 +291,12 @@ ViewerPress(label) ==
 (* Sessions *)
 
 \* The pane read while the row has no session file: a dialog shown is the row's, and opens its
-\* prompt. Under NoRead only the start's call reads it.
+\* prompt. Under NoRead only the start's call reads it. Only a row whose release is read has its
+\* pane read (the Inlet refuses `no_release`); an unknown row's is read too (F-151's peek).
 Read ==
     /\ up /\ live /\ OnDialog
-    /\ status \in {"starting", "dialog"}
+    /\ release = "read"
+    /\ status \in {"starting", "dialog", "unknown"}
     /\ Break = "NoRead" => status = "starting"
     /\ shown # at
     /\ status' = "dialog"
@@ -385,10 +409,11 @@ Stop ==
                    asked, wrong, unasked, killedOn>>
 
 \* Past the dialogs the session file names the process: the start goes on, as before.
-\* A row whose end is under way is never confirmed: its call holds the row (F-231).
+\* A row whose end is under way is never confirmed: its call holds the row (F-231). An unknown
+\* row is confirmed the same way, at a settle.
 Confirm ==
     /\ up /\ live /\ at = N + 1
-    /\ status \in {"starting", "dialog"}
+    /\ status \in {"starting", "dialog", "unknown"}
     /\ ending \notin Ending
     /\ status' = "running" /\ shown' = 0
     /\ UNCHANGED <<at, live, up, restarts, call, pRow, results, cleared, lease, sent, asked, wrong,
@@ -396,14 +421,28 @@ Confirm ==
 
 \* The start's deadline, with no session file: the pane is read in the same step, and a
 \* dialog makes the row wait on a person; anything else is an orphan, for Recoveries. Under
-\* DeadlineEnds the pane is not read.
+\* DeadlineEnds the pane is not read. A row with no release reads no pane (F-410): it is
+\* unknown, reason `release`, and the start answers that; under ReleaseUnnamed the reason is
+\* `no_session_file`, as F-404 found.
 Deadline ==
     /\ up /\ live /\ status = "starting" /\ at \in Reads
-    /\ IF OnDialog /\ Break # "DeadlineEnds"
-       THEN status' = "dialog" /\ shown' = at /\ OpensShown
-       ELSE status' = "orphan" /\ shown' = shown /\ UNCHANGED pRow
+    /\ IF release = "none"
+       THEN /\ status' = "unknown" /\ shown' = shown /\ UNCHANGED pRow
+            /\ why' = IF Break = "ReleaseUnnamed" THEN "no_session_file" ELSE "release"
+       ELSE /\ IF OnDialog /\ Break # "DeadlineEnds"
+               THEN status' = "dialog" /\ shown' = at /\ OpensShown
+               ELSE status' = "orphan" /\ shown' = shown /\ UNCHANGED pRow
+            /\ UNCHANGED why
     /\ UNCHANGED <<at, live, up, restarts, call, results, cleared, lease, sent, asked, wrong,
-                   unasked, killedOn>>
+                   unasked, killedOn, release>>
+
+\* The release read again while it is not known: by the start's check, and its late answer once
+\* the row is unknown. A read may fail each time, so it never has to come: no fairness.
+ReadRelease ==
+    /\ up /\ release = "none" /\ status \in {"starting", "unknown"}
+    /\ release' = "read"
+    /\ UNCHANGED <<why, at, live, status, shown, up, restarts, call, pRow, results, cleared,
+                   lease, sent, asked, wrong, unasked, killedOn>>
 
 \* Recoveries ends an orphan's process.
 Kill ==
@@ -554,10 +593,13 @@ Init ==
     /\ sent = [i \in Reads |-> 0]
     /\ asked = {} /\ wrong = {} /\ unasked = {} /\ killedOn = {}
     /\ ending = "none" /\ endRead = 0
+    /\ release \in IF ReleaseFails THEN Releases ELSE {"read"}
+    /\ why = "none"
 
-\* The steps before F-231 leave the end as it is; a restart cuts it.
+\* The steps before F-231 and F-410 leave the end and the release as they are; a restart cuts
+\* the end.
 Kept ==
-    \/ Draw \/ Read \/ Callback \/ Rule \/ Confirm \/ Deadline \/ Kill \/ Settle \/ Release
+    \/ Draw \/ Read \/ Callback \/ Rule \/ Confirm \/ Kill \/ Settle \/ Release
     \/ Recover \/ Stop
     \/ \E l \in Labels : ViewerPress(l) \/ Answer(l)
     \/ \E p \in pending : Press(p)
@@ -566,20 +608,23 @@ Kept ==
     \/ \E i \in Reads : Clear(i)
 
 Next ==
-    \/ Kept /\ UNCHANGED endVars
-    \/ Restart \/ RestartAgent
-    \/ AskEnd \/ EndSteps
+    \/ Kept /\ UNCHANGED <<endVars, relVars>>
+    \/ (Restart \/ RestartAgent \/ AskEnd \/ EndSteps) /\ UNCHANGED relVars
+    \/ (Deadline \/ ReadRelease) /\ UNCHANGED endVars
 
-\* A step before F-231, the end left as it is.
-K(A) == A /\ UNCHANGED endVars
+\* A step before F-231, the end and the release left as they are.
+K(A) == A /\ UNCHANGED <<endVars, relVars>>
 
+\* The deadline comes (the clock moves): a start whose release stays unknown is not left
+\* starting.
 Fairness ==
     /\ WF_vars(K(Draw)) /\ WF_vars(K(Read)) /\ WF_vars(K(Callback)) /\ WF_vars(K(Rule))
     /\ WF_vars(K(\E c \in call : Take(c)))
     /\ WF_vars(K(Confirm)) /\ WF_vars(K(Kill)) /\ WF_vars(K(Settle)) /\ WF_vars(K(Release))
     /\ WF_vars(K(Recover))
     /\ WF_vars(K(\E p \in pending : Press(p))) /\ WF_vars(K(\E r \in results : Pressed(r)))
-    /\ WF_vars(EndSteps)
+    /\ WF_vars(EndSteps /\ UNCHANGED relVars)
+    /\ WF_vars(Deadline /\ UNCHANGED endVars)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -597,6 +642,7 @@ TypeOK ==
     /\ cleared \subseteq Reads
     /\ lease \in {"held", "released"}
     /\ ending \in EndStates /\ endRead \in 0..N
+    /\ release \in Releases /\ why \in Whys
 
 \* Nothing answers a dialog unless a person, the app's callback or the operator's rule asked
 \* for that read.
@@ -625,9 +671,19 @@ LeaseWhileLive == lease = "released" => ~live
 KeptAcrossRestart ==
     \A i \in Reads : status = "dialog" /\ shown = i /\ live /\ Shows(i) => pst[i] \in P!Waiting
 
-\* A dialog the pane shows becomes the row's, after any answer, so a view shows the one shown.
+\* A dialog the pane shows becomes the row's, after any answer, so a view shows the one shown,
+\* unless the row names its release as why it reads no pane (F-410).
 DialogShown ==
-    \A i \in Reads : (at = i /\ live) ~> (shown = i \/ at # i \/ ~live)
+    \A i \in Reads : (at = i /\ live) ~> (shown = i \/ at # i \/ ~live \/ why = "release")
+
+\* A start whose pane shows a dialog offers it (the row `dialog`), or ends with its release named
+\* (F-410): never a row that waits on an unread dialog with no reason (F-404's new-1).
+Offered ==
+    (status = "starting" /\ OnDialog /\ live)
+        ~> (status = "dialog" \/ why = "release" \/ ~OnDialog \/ ~live)
+
+\* An unknown row says why: only a release never read makes one here.
+UnknownNamed == status = "unknown" => why = "release"
 
 \* Past the dialogs, the start goes on: the row runs.
 GoesOn == (at = N + 1 /\ live) ~> (status = "running" \/ ~live)
