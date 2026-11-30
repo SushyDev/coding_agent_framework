@@ -42,7 +42,13 @@ defmodule CodingAgentFramework.Jobs do
   nothing: the row is `refused` with that reason, so its lease is released, and the caller,
   which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers
   `:host_away` it marks the host away to the grant (`Scheduler.away/3`, F-394), so the ask
-  again is not granted that host before its next beat. Once the job runs, a wait on
+  again is not granted that host before its next beat. The request names the job's `run:`, so
+  the `Scheduler` grants no host where an older job of the same run still holds its lease (lost,
+  its end not yet read, F-399): that job holds the copy, and the placement there would be
+  refused `copy_busy` at once, a row and a lease for every ask again. With no other host the
+  ask waits until that row is read ended; with no newer grant, that end is the run's own (its
+  fence is the run's current one), so the grant then given is refused `run_ended` ("A run's
+  fence" below). Once the job runs, a wait on
   its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
   and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
   the row owed) or the host answers again. The `Scheduler` marks a lease lost at its checks,
@@ -573,6 +579,8 @@ defmodule CodingAgentFramework.Jobs do
            where: :pool,
            needs: needs,
            key: key,
+           # F-399: no grant where an older job of the run still holds the copy.
+           run: Keyword.get(opts, :run),
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}
 

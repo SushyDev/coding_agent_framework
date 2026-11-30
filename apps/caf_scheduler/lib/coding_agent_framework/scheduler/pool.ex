@@ -21,7 +21,11 @@ defmodule CodingAgentFramework.Scheduler.Pool do
   `hosts/5` passes only fresh beats, before their `late_at` (F-368's new-3), of the hosts the
   `Scheduler` was told are the pool's, and none a placement found away since (`away`, each
   host's name to the ms of its mark; F-394, `Pool.tla`'s `away`): a host marked at `t` counts
-  again only with a beat whose `beat_at` is after `t`, as a late beat does.
+  again only with a beat whose `beat_at` is after `t`, as a late beat does. Given the request's
+  `run` (F-399, `Pool.tla`'s `NoGrantBesideOwn`), it passes over every host where an unreleased
+  lease of that run is: its older job there, not yet read ended, holds the run's copy, so a
+  placement there would be refused `copy_busy`. The host counts again once that lease is
+  released.
 
       iex> alias CodingAgentFramework.Scheduler.Pool
       iex> beat = %{host: "a", os: :linux, cores: 4, memory: 8, free_cores: 3, free_memory: 6,
@@ -36,20 +40,29 @@ defmodule CodingAgentFramework.Scheduler.Pool do
       0
       iex> Pool.hosts([beat], [], ["a"], 150, %{"a" => 90}) |> length()
       1
+      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, "r")
+      []
+      iex> Pool.hosts([beat], [Map.put(lease, :run, "r")], ["a"], 150, %{}, "q") |> length()
+      1
   """
 
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
   @doc """
-  The pool hosts among `beats` with a fresh beat at `now` (ms) and no `away` mark that beat
-  is not after, each as `host/2` reads it.
+  The pool hosts among `beats` with a fresh beat at `now` (ms), no `away` mark that beat is
+  not after, and no unreleased lease of `run` (nil: no run's own leases are read, only their
+  room), each as `host/2` reads it.
   """
-  @spec hosts([map], [map], [String.t()], integer, %{String.t() => integer}) :: [map]
-  def hosts(beats, leases, pool, now, away \\ %{}) do
+  @spec hosts([map], [map], [String.t()], integer, %{String.t() => integer}, String.t() | nil) ::
+          [map]
+  def hosts(beats, leases, pool, now, away \\ %{}, run \\ nil) do
+    busy = for %{host: host} = l <- leases, run != nil and l[:run] == run, do: host
+
     for %{host: name} = beat <- beats,
         name in pool,
         now < beat.late_at,
-        beat.beat_at > Map.get(away, name, beat.beat_at - 1) do
+        beat.beat_at > Map.get(away, name, beat.beat_at - 1),
+        name not in busy do
       host(beat, Enum.filter(leases, &(&1[:host] == name)))
     end
   end

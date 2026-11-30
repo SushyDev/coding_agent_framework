@@ -20,7 +20,8 @@
 (* Models CodingAgentFramework.Scheduler (the grant: one step that reads   *)
 (* the last beats, the needs and the leases, and writes the lease with its *)
 (* host and fence; a request's `where: :pool`; the lost mark and the       *)
-(* release past the bound; F-370; the away mark, F-394),                   *)
+(* release past the bound; F-370; the away mark, F-394; the run's own      *)
+(* lease read at the grant, F-399; a request's `run`),                     *)
 (* CodingAgentFramework.Scheduler.Pool                                     *)
 (* (the beat rows and the leases read as each host's room, fresh beats     *)
 (* only, not marked away, and which leases are lost or past the bound),    *)
@@ -47,10 +48,17 @@
 (* to it until its next beat (`away`; F-394). A host whose sshd stopped    *)
 (* keeps a fresh beat until its next beat fails, and without the mark a    *)
 (* run asked again is granted it at once, refused, and granted again.      *)
-(* A placement refused for another reason (`copy_busy`: the host answered) *)
+(* A placement refused for another reason (the host answered and refused)  *)
 (* marks nothing. `AwayOncePerBeat` bounds the grants a run gets on a      *)
 (* host while it is away to one per beat, by a record (`tried`) the code   *)
 (* does not keep.                                                          *)
+(*                                                                         *)
+(* A run whose older job still holds a lease on a host (lost, its end not  *)
+(* yet read) takes no grant there: that job holds the run's copy, and with *)
+(* one job per copy the placement would be refused `copy_busy` at once, a  *)
+(* row and a lease per ask (F-399). The grant reads it from the leases it  *)
+(* already reads, and the host takes the run again once that lease is      *)
+(* released (`NoGrantBesideOwn`).                                          *)
 (*                                                                         *)
 (* A lost lease whose host never answers again is released once the host   *)
 (* has been expired for a bound (`Gone`, `ReleaseLost`; F-370). The bound  *)
@@ -63,7 +71,8 @@
 (* What it abstracts. A run's needs are its `os`, a named `host` or any,   *)
 (* `whole` (a host with nothing else of the pool on it), its cores and its *)
 (* memory per core; a host has an `os`, cores and memory. Two hosts and    *)
-(* two runs, fixed below, keep it small. Ranking by estimated              *)
+(* two runs, fixed below, keep it small; `Shape` sets whether run 2 takes  *)
+(* host a whole or needs what run 1 does (below). Ranking by estimated     *)
 (* completion time from run history is a choice: the grant takes any       *)
 (* fitting host with room, so every rule here holds for every ranking.     *)
 (* Time is beats and expiries: a host's `age` is 0 just after a beat, 1    *)
@@ -110,7 +119,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Break,     \* "none", or the guard removed (see Breaks)
-    MaxGrants  \* the last lease id the model gives out
+    MaxGrants, \* the last lease id the model gives out
+    Shape      \* "whole": run 2 takes host a whole; "shared": it needs what run 1 does
 
 Breaks == {
     "none",
@@ -123,26 +133,31 @@ Breaks == {
     "NeedsIgnored",     \* the grant does not read the run's needs
     "RoomIgnored",      \* the grant reads only the measured room, not the declared
     "ReleaseEarly",     \* a lost lease is released before its host passed the bound
-    "AwayUnmarked"      \* a placement refused away does not mark its host away to the grant
+    "AwayUnmarked",     \* a placement refused away does not mark its host away to the grant
+    "BesideOwn"         \* the grant does not read whether the run still holds a lease on the host
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
+ASSUME Shape \in {"whole", "shared"}
 
 Hosts == {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
 CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
-MemOf == [h \in Hosts |-> IF h = "a" THEN 3 ELSE 2]
+MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
 
-\* Run 1 needs one core and two units of memory per core, on any host: a or b. Run 2 needs Linux,
-\* names host a, and takes it whole. A second lease of run 1 on a, beside its lost one, passes
-\* a's memory.
+\* Run 1 needs one core and two units of memory per core, on any host: a or b. A second lease of
+\* run 1 on a, beside its lost one, fits a's room: only the run's own lease there keeps it off
+\* (F-399). In the shape "whole" run 2 needs Linux, names host a, and takes it whole. In
+\* "shared" it needs what run 1 does and takes no host whole, so the two runs' leases on b pass
+\* its cores, and only the declared room keeps them apart there (Break_Pool_RoomIgnored).
 Runs == 1..2
-NeedOs == [r \in Runs |-> IF r = 2 THEN "linux" ELSE "any"]
-NeedHost == [r \in Runs |-> IF r = 2 THEN "a" ELSE "any"]
-Whole == [r \in Runs |-> r = 2]
+WholeShape == Shape = "whole"
+NeedOs == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "linux" ELSE "any"]
+NeedHost == [r \in Runs |-> IF r = 2 /\ WholeShape THEN "a" ELSE "any"]
+Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
-NeedMemPerCore == [r \in Runs |-> IF r = 1 THEN 2 ELSE 1]
+NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
 
 \* idle: not asked; queued; granted: holds a lease, its placement not yet sent; sent: its job
@@ -202,6 +217,10 @@ DeclaredRoom(r, h) ==
 Alone(r, h) ==
     /\ Whole[r] => On(h) = {}
     /\ \A l \in On(h) : ~Whole[l.r]
+
+\* The run holds no lease on the host: no older job of its, not yet read ended, holds its copy
+\* there (F-399).
+CopyFree(r, h) == \A l \in On(h) : l.r # r
 
 \* The lease that is r's current grant.
 Current(r) == {l \in leases : l.r = r /\ l.f = fence[r]}
@@ -301,6 +320,7 @@ Grant(r, h) ==
     /\ NeedCores[r] <= meas[h]
     /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
     /\ Alone(r, h) \/ Break = "WholeShared"
+    /\ CopyFree(r, h) \/ Break = "BesideOwn"
     /\ rq' = [rq EXCEPT ![r] = "granted"]
     /\ fence' = [fence EXCEPT ![r] = next]
     /\ next' = next + 1
@@ -320,7 +340,8 @@ Place(l) ==
 
 \* The placement refused, nothing sent: `why` "away" when the host did not answer at the send or
 \* is no longer live, which marks it away to the grant until its next beat (not under
-\* AwayUnmarked); "other" when it answered and refused (its copy busy), which marks nothing.
+\* AwayUnmarked); "other" when it answered and refused, which marks nothing (a copy busy with the
+\* run's own older job is never granted, `NoGrantBesideOwn`).
 \* The lease is released, and the run is back in the queue while its caller waits.
 Refuse(l, why) ==
     /\ l \in leases
@@ -435,6 +456,10 @@ NoGrantUnderVeto == [][\A l \in New : ~veto[l.h]]_vars
 \* A run whose placement on a host was refused away is not granted that host again until the
 \* host's next beat: at most one such grant per beat, so no run spins on a host that is away.
 AwayOncePerBeat == [][\A l \in New : l.r \notin tried[l.h]]_vars
+
+\* No grant goes to a run on a host where it still holds a lease: its older job there, not yet
+\* read ended, holds the run's copy, so the placement would be refused `copy_busy` (F-399).
+NoGrantBesideOwn == [][\A l \in New : \A m \in leases : m.h = l.h => m.r # l.r]_vars
 
 \* A run is granted again only once every lease it held before was lost to its host's expiry.
 RegrantOnlyAfterExpiry ==
