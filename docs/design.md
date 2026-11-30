@@ -1597,7 +1597,11 @@ any reply does (new-4).
     new row's lease is the run's newest fence, and no row of the run holds an end, so F-371's
     run end is kept. A run with a job sent is never asked again: its stop still ends it
     `ended unknown stopping` (69), and an ask of it answers the run's end as `Jobs.result/2`
-    reads it.
+    reads it. The `Scheduler` alone ending (a crash) is the same case for such a run (F-418,
+    `RemoteRun.tla`'s `SchedulerEnds`, Break `SchedulerRefuses`): its job's wait for the lease
+    ends `scheduler_ended` at once, its row `refused` with nothing sent, often before
+    `rest_for_one` stops the drain after the `Scheduler`; `Runs.Remote` answers it `retry
+    scheduler_gone …`, as `Runs.Plug` does a slot run, and the wrapper asks again as above.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting
@@ -4053,7 +4057,10 @@ asks again once it is back, as a new job of its run, or ends at its own wait. In
 `RestartEndsNoWaiter` (the stop ends no waiting wrapper) and `NoSecondStart` (an ask again
 starts no second job of a run), with Breaks `StopRefuses` (the stop refuses it, 75), `SameId`
 (the ask again reuses the interrupted job's id, and is handed its released lease) and
-`RetryRunning` (a wrapper whose job was sent is told to ask again, its rows unread). Invariants `StopDrained`
+`RetryRunning` (a wrapper whose job was sent is told to ask again, its rows unread). Step
+`SchedulerEnds` (F-418): the `Scheduler` alone ends before the drain, and a run still queued
+is told `retry` by its own call's refusal; Break `SchedulerRefuses` (it is refused, 75).
+Invariants `StopDrained`
 (no wrapper is cut by the listener across a stop that drained) and `StopKeepsJob` (the job the
 stop left is never canceled, and its row ends only once the job did); `OrphanEnded` leaves out
 the jobs a stop left, as a restart does; `StopRefusesQueued` (a wrapper reads unknown only for a
