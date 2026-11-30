@@ -1,0 +1,296 @@
+defmodule CodingAgentFramework.Jobs.Database do
+  @moduledoc """
+  A run's own database on a pool host (F-372, `model/tla/Clone.tla`): the host-side steps
+  `Jobs.run/6` takes for its `db:` option. A pure module; each step is one shell on the host,
+  run with the host's `Shell`, against the `caf` user's own PostgreSQL server (F-378).
+
+  The server is found from the one line the host module writes to `/etc/caf-host/postgres`
+  (`server/3`): the socket's directory, the port its socket file is named for, and the server's
+  own `psql`, by tabs. A host entry names that file as `postgres:` to say it has a server.
+
+  **The template** of a migrations digest is `caf_tpl_<digest>` (`digest/3`: the files the app
+  names in the worktree and its migrate command). It is built once: a run that finds none
+  creates `caf_tpl_<digest>_build`, runs the migrate command against it in the copy, marks it a
+  template that takes no connection, and renames it into place only then. The create is atomic
+  in the server, so while one run builds, another of the same digest is refused
+  `{:db, :template_busy}` at once. A run whose build finds the name taken at its rename drops
+  its own build and clones the one there, so a template is never replaced. A new digest makes
+  a new template, and the old one is left as it is.
+
+  **The clone** is `caf_job_<id>`, made `TEMPLATE caf_tpl_<digest>` before the job's start and
+  dropped (`drop/4`, `WITH (FORCE)`) once its end is read. `orphans/3` lists the clones and the
+  builds on a host, for the sweep at `Jobs`' start.
+
+      iex> alias CodingAgentFramework.Jobs.Database
+      iex> Database.check(%{template: ["priv/migrations"], migrate: ["/bin/mix", "ecto.migrate"]})
+      :ok
+      iex> Database.check(%{template: ["/abs"], migrate: ["mix"]})
+      {:refused, {:bad, :db}}
+      iex> Database.clone_name("run-7")
+      {:ok, "caf_job_run-7"}
+      iex> Database.env(%{dir: "/var/lib/caf/postgres/run", port: "5432"}, "caf_job_run-7")
+      [{"PGHOST", "/var/lib/caf/postgres/run"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_job_run-7"}]
+  """
+
+  alias CodingAgentFramework.Shell
+
+  @published "/etc/caf-host/postgres"
+  # A PostgreSQL name holds 63 bytes; a longer one would be cut, and two runs could share it.
+  @name_max 63
+  @log_max 2_000
+
+  # $1 the file. One line, three fields by tabs; `none` when the host has no such file.
+  @server ~S"""
+  [ -e "$1" ] || { echo none; exit 0; }
+  IFS= read -r l < "$1" || exit 1
+  printf 'line\t%s\n' "$l"
+  """
+  # $1 psql, $2 the socket's directory, $3 the port; then each statement. Errors print only
+  # their SQLSTATE, so the answer is read the same in every locale.
+  @psql ~S"""
+  p=$1; export PGHOST=$2 PGPORT=$3; shift 3
+  for s do
+    "$p" -X -A -t -q -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d postgres -c "$s" 2>&1 || exit 1
+  done
+  """
+  # $1 psql, $2 dir, $3 port, $4 the template's name: `ready` when it is there; else `build`
+  # once this shell created its build database, or `busy` when another's is there (42P04).
+  @begin ~S"""
+  p=$1; export PGHOST=$2 PGPORT=$3; t=$4
+  q() { "$p" -X -A -t -q -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d postgres -c "$1" 2>&1; }
+  x=$(q "SELECT 1 FROM pg_database WHERE datname = '$t'") || { echo "$x"; exit 1; }
+  [ "$x" = 1 ] && { echo ready; exit 0; }
+  x=$(q "CREATE DATABASE \"${t}_build\"") && { echo build; exit 0; }
+  case $x in *42P04*) echo busy; exit 0 ;; esac
+  echo "$x"; exit 1
+  """
+  # $1 psql, $2 dir, $3 port, $4 the template's name. The build is marked and renamed into
+  # place; a name already taken (42P04) keeps its template, and this build is dropped.
+  @finish ~S"""
+  p=$1; export PGHOST=$2 PGPORT=$3; t=$4
+  q() { "$p" -X -A -t -q -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d postgres -c "$1" 2>&1; }
+  x=$(q "ALTER DATABASE \"${t}_build\" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false") ||
+    { echo "$x"; exit 1; }
+  x=$(q "ALTER DATABASE \"${t}_build\" RENAME TO \"$t\"") && { echo ready; exit 0; }
+  case $x in *42P04*) ;; *) echo "$x"; exit 1 ;; esac
+  q "ALTER DATABASE \"${t}_build\" IS_TEMPLATE false" >/dev/null
+  x=$(q "DROP DATABASE IF EXISTS \"${t}_build\" WITH (FORCE)") || { echo "$x"; exit 1; }
+  echo ready
+  """
+  # $1 the copy; then the migrate command, in the environment `env` gives it.
+  @migrate ~S"""
+  cd "$1" && shift && exec "$@"
+  """
+
+  @doc """
+  `:ok` for `nil` (no database) or `%{template: paths, migrate: argv}`: `paths` relative paths
+  in the worktree, at least one, none with `.` or `..`; `argv` a command whose program is an
+  absolute path. Anything else is `{:refused, {:bad, :db}}`.
+  """
+  @spec check(term) :: :ok | {:refused, {:bad, :db}}
+  def check(nil), do: :ok
+
+  def check(%{template: [_ | _] = paths, migrate: [program | _] = argv} = db)
+      when map_size(db) == 2 do
+    if Enum.all?(paths, &relative?/1) and Enum.all?(argv, &is_binary/1) and
+         Path.type(program) == :absolute,
+       do: :ok,
+       else: {:refused, {:bad, :db}}
+  end
+
+  def check(_), do: {:refused, {:bad, :db}}
+
+  @doc """
+  The migrations digest: the first 16 hex digits of a SHA-256 over every regular file under
+  `paths` in `worktree` (each one's path and bytes, in path order) and the migrate command.
+  A path that is not there is `{:refused, {:db, {:no_files, paths}}}`.
+  """
+  @spec digest(String.t(), [String.t()], [String.t()]) :: {:ok, String.t()} | {:refused, term}
+  def digest(worktree, paths, argv) do
+    case Enum.reject(paths, &File.exists?(Path.join(worktree, &1))) do
+      [] ->
+        files = paths |> Enum.flat_map(&files(worktree, &1)) |> Enum.uniq() |> Enum.sort()
+
+        hash =
+          Enum.reduce(files, :crypto.hash_init(:sha256), fn rel, h ->
+            bytes = File.read!(Path.join(worktree, rel))
+            :crypto.hash_update(h, [rel, 0, <<byte_size(bytes)::64>>, bytes])
+          end)
+          |> :crypto.hash_update(:erlang.term_to_binary(argv))
+          |> :crypto.hash_final()
+
+        {:ok, binary_part(Base.encode16(hash, case: :lower), 0, 16)}
+
+      missing ->
+        {:refused, {:db, {:no_files, missing}}}
+    end
+  end
+
+  @doc """
+  The clone's name for job `id`: `{:ok, "caf_job_<id>"}`, or `{:refused, {:bad, :db}}` for an id
+  of other than letters, digits, `-` and `_`, or one too long for a PostgreSQL name.
+  """
+  @spec clone_name(String.t()) :: {:ok, String.t()} | {:refused, {:bad, :db}}
+  def clone_name(id) do
+    name = "caf_job_" <> id
+
+    if id =~ ~r/\A[A-Za-z0-9_-]+\z/ and byte_size(name) <= @name_max,
+      do: {:ok, name},
+      else: {:refused, {:bad, :db}}
+  end
+
+  @doc "The template's name for a digest."
+  @spec template_name(String.t()) :: String.t()
+  def template_name(digest), do: "caf_tpl_" <> digest
+
+  @doc "The job's variables for its clone: `PGHOST`, `PGPORT` and `PGDATABASE`."
+  @spec env(map, String.t()) :: [{String.t(), String.t()}]
+  def env(server, name),
+    do: [{"PGHOST", server.dir}, {"PGPORT", server.port}, {"PGDATABASE", name}]
+
+  @doc """
+  The host's server, from the file the host module writes (`/etc/caf-host/postgres` unless
+  `file` names another): `{:ok, %{dir: dir, port: port, psql: psql}}`, `{:refused, {:db,
+  :no_server}}` when the file is not there, `{:refused, {:db, {:bad_server, line}}}`, or
+  `{:unknown, {:db, reason}}` when the host did not answer.
+  """
+  @spec server(map, String.t() | nil, timeout) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def server(ctx, file, timeout) do
+    case sh(ctx, @server, [file || @published], timeout) do
+      {:ok, %{status: 0, output: "none\n"}} ->
+        {:refused, {:db, :no_server}}
+
+      {:ok, %{status: 0, output: "line\t" <> line}} ->
+        case String.split(String.trim_trailing(line, "\n"), "\t") do
+          ["/" <> _ = dir, port, "/" <> _ = psql] -> {:ok, %{dir: dir, port: port, psql: psql}}
+          _ -> {:refused, {:db, {:bad_server, line}}}
+        end
+
+      other ->
+        {:unknown, {:db, {:server, other}}}
+    end
+  end
+
+  @doc """
+  Makes sure the template of `digest` is there, building it once if not: `migrate` runs in the
+  copy at `copy`, with `env` and the build database's variables, for at most `timeout` ms.
+  `:ok`; `{:refused, {:db, :template_busy}}` while another run builds it; `{:refused, {:db,
+  {:migrate, status, tail}}}` when the command failed (its build dropped); or `{:unknown, {:db,
+  reason}}`.
+  """
+  @spec template(map, map, String.t(), map, timeout) :: :ok | {:refused, term} | {:unknown, term}
+  def template(ctx, server, digest, %{copy: copy, argv: argv, env: env}, timeout) do
+    t = template_name(digest)
+
+    case psql(ctx, server, @begin, [t], timeout) do
+      {:ok, "ready\n"} -> :ok
+      {:ok, "busy\n"} -> {:refused, {:db, :template_busy}}
+      {:ok, "build\n"} -> build(ctx, server, t, {copy, argv, env}, timeout)
+      other -> {:unknown, {:db, {:template, other}}}
+    end
+  end
+
+  defp build(ctx, server, t, {copy, argv, env}, timeout) do
+    pairs = Enum.map(env ++ env(server, t <> "_build"), fn {k, v} -> "#{k}=#{v}" end)
+    args = pairs ++ [ctx.programs.paths.sh, "-c", @migrate, "caf-migrate", copy | argv]
+
+    case Shell.run(ctx.programs.host, ctx.programs.paths.env, args, timeout: timeout) do
+      {:ok, %{status: 0}} ->
+        case psql(ctx, server, @finish, [t], timeout) do
+          {:ok, "ready\n"} -> :ok
+          other -> {:unknown, {:db, {:template, other}}}
+        end
+
+      {:ok, %{status: status, output: out}} ->
+        drop(ctx, server, t <> "_build", timeout)
+        {:refused, {:db, {:migrate, status, tail(out)}}}
+
+      other ->
+        drop(ctx, server, t <> "_build", timeout)
+        {:unknown, {:db, {:migrate, other}}}
+    end
+  end
+
+  @doc """
+  Creates the clone `name` from the template of `digest`: `:ok`, `{:refused, {:db, {:clone,
+  output}}}` when the server refused it (a name already there), or `{:unknown, {:db, reason}}`.
+  """
+  @spec clone(map, map, String.t(), String.t(), timeout) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def clone(ctx, server, name, digest, timeout) do
+    sql = ~s(CREATE DATABASE "#{name}" TEMPLATE "#{template_name(digest)}")
+
+    case psql(ctx, server, @psql, [sql], timeout) do
+      {:ok, _} -> :ok
+      {:unknown, {:ok, %{status: 1, output: out}}} -> {:refused, {:db, {:clone, tail(out)}}}
+      other -> {:unknown, {:db, {:clone, other}}}
+    end
+  end
+
+  @doc "Drops database `name` if it is there, ending its sessions: `:ok` or `{:unknown, reason}`."
+  @spec drop(map, map, String.t(), timeout) :: :ok | {:unknown, term}
+  def drop(ctx, server, name, timeout) do
+    sql = ~s(DROP DATABASE IF EXISTS "#{name}" WITH \(FORCE\))
+
+    case psql(ctx, server, @psql, [sql], timeout) do
+      {:ok, _} -> :ok
+      other -> {:unknown, {:db, {:drop, other}}}
+    end
+  end
+
+  @doc """
+  The databases on the host a sweep may drop: `{:ok, %{clones: ids, builds: names}}`, the job
+  id of each `caf_job_<id>` and the name of each `caf_tpl_<digest>_build`; or `{:unknown,
+  reason}`.
+  """
+  @spec orphans(map, map, timeout) :: {:ok, map} | {:unknown, term}
+  def orphans(ctx, server, timeout) do
+    sql = "SELECT datname FROM pg_database WHERE datname LIKE 'caf\\_%'"
+
+    case psql(ctx, server, @psql, [sql], timeout) do
+      {:ok, out} ->
+        names = String.split(out, "\n", trim: true)
+        clones = for "caf_job_" <> id <- names, do: id
+        builds = Enum.filter(names, &(&1 =~ ~r/\Acaf_tpl_[0-9a-f]+_build\z/))
+        {:ok, %{clones: clones, builds: builds}}
+
+      other ->
+        {:unknown, {:db, {:orphans, other}}}
+    end
+  end
+
+  defp psql(ctx, server, script, args, timeout) do
+    case sh(ctx, script, [server.psql, server.dir, server.port | args], timeout) do
+      {:ok, %{status: 0, output: out}} -> {:ok, out}
+      other -> {:unknown, other}
+    end
+  end
+
+  defp sh(ctx, script, args, timeout),
+    do:
+      Shell.run(ctx.programs.host, ctx.programs.paths.sh, ["-c", script, "caf-db" | args],
+        timeout: timeout
+      )
+
+  defp tail(out) when byte_size(out) > @log_max,
+    do: binary_part(out, byte_size(out) - @log_max, @log_max)
+
+  defp tail(out), do: out
+
+  defp files(worktree, rel) do
+    full = Path.join(worktree, rel)
+
+    if File.dir?(full) do
+      Path.wildcard(Path.join(full, "**"), match_dot: true)
+      |> Enum.filter(&File.regular?/1)
+      |> Enum.map(&Path.relative_to(&1, worktree))
+    else
+      [rel]
+    end
+  end
+
+  defp relative?(p) when is_binary(p) and p != "",
+    do: Path.type(p) == :relative and Enum.all?(Path.split(p), &(&1 not in [".", ".."]))
+
+  defp relative?(_), do: false
+end

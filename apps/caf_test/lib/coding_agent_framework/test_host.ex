@@ -177,6 +177,9 @@ defmodule CodingAgentFramework.TestHost do
     :sleep,
     :nice,
     :locale,
+    :postgres,
+    :initdb,
+    :psql,
     true
   ]
 

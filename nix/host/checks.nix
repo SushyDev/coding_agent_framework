@@ -51,7 +51,7 @@ let
     users = { added = [ "caf" ]; changed = [ ]; };
     groups = { added = [ "caf" ]; changed = [ ]; };
     etc = {
-      added = [ "caf-host/revision" "profiles/per-user/caf" "ssh/authorized_keys.d/caf" ];
+      added = [ "caf-host/postgres" "caf-host/revision" "profiles/per-user/caf" "ssh/authorized_keys.d/caf" ];
       # The directory of every unit (each is compared under `units`) and the directory of every
       # module's tmpfiles rules, which the caf user's lines join.
       changed = [ "systemd/system" "tmpfiles.d" ];
@@ -66,7 +66,10 @@ let
   darwinDiff = {
     users = { added = [ "caf" ]; changed = [ ]; };
     groups = { added = [ "caf" ]; changed = [ ]; };
-    etc = { added = [ "caf-host/revision" "profiles/per-user/caf" "ssh/nix_authorized_keys.d/caf" ]; changed = [ ]; };
+    etc = {
+      added = [ "caf-host/postgres" "caf-host/revision" "profiles/per-user/caf" "ssh/nix_authorized_keys.d/caf" ];
+      changed = [ ];
+    };
     daemons = {
       added = [ "caf-postgres" "caf-wireguard" ];
       # The daemon that runs the activation script at boot, which now makes the caf user.
@@ -153,6 +156,8 @@ let
       plain = builtins.unsafeDiscardStringContext;
       accepted = lib.attrNames (lib.filterAttrs (_: change: !refused system change) (pgChanges cfg.home));
       under = p: lib.hasPrefix "${cfg.home}/" p;
+      etc = on.config.environment.etc;
+      published = etc ? "caf-host/postgres" && plain etc."caf-host/postgres".text == plain pg.published;
     in
     lib.filter (p: p != null) [
       (if unitPresent on && !unitPresent (system pgOff) && !unitPresent (system off) then null
@@ -169,6 +174,10 @@ let
       (if lib.hasInfix (plain "${pg.conf}") (plain pg.start.text) && lib.hasInfix "--username=${cfg.user}" (plain pg.start.text)
        then null else "the start script runs another config or role")
       (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
+      # F-372: what a job reads to reach the server, there exactly when the server is.
+      (if published && !((system pgOff).config.environment.etc ? "caf-host/postgres")
+          && pg.published == "${cfg.postgres.socketDir}\t5432\t${plain "${lib.getBin cfg.postgres.package}"}/bin/psql\n"
+       then null else "the published socket file")
     ]
     ++ unitFacts;
   checkPg = name: problems: holds name (problems == [ ]) (lib.concatStringsSep "; " problems);

@@ -75,6 +75,8 @@ in
     }
 
     (mkIf cfg.postgres.enable {
+      environment.etc."caf-host/postgres".text = postgres.published;
+
       # The user's own server (postgres.nix), not services.postgresql, which is the host's. It
       # has no network of its own, so no setting can make it listen on TCP, and the home is all
       # it may write.

@@ -1729,8 +1729,19 @@ no beat and no row.
   The server runs as `caf` (a system unit on NixOS, a launchd daemon on darwin), keeps its data
   under the home, and listens on no TCP address, only on one socket in a directory under the
   home with mode `0700`; `caf` is its one role, by peer authentication. That directory is what
-  a job's `PGHOST` names there. It is the server each run's database is cloned from a template
-  in (F-372), so a job on a pool host reaches its database without a forward;
+  a job's `PGHOST` names there. The module writes it, the port and the server's own `psql` to
+  `/etc/caf-host/postgres`, one line by tabs, and a host entry names that file as `postgres:`;
+- each run with a database (`Jobs.run/6`'s `db: %{template: paths, migrate: argv}`, F-372,
+  `Clone.tla`) clones one of its own on its pool host, so it reaches it without a forward. The
+  files `paths` names in the worktree and the app's migrate command hash to a digest, and the
+  host keeps one template per digest, `caf_tpl_<digest>`: built once, by `argv` run in the
+  synced copy against a fresh database, then marked a template that takes no connection and
+  renamed into its name only then. It is never rebuilt in place: a new digest makes a new
+  template. While one run builds it, another of that digest is refused `template_busy` at
+  once, not waited for. The run's clone, `caf_job_<id>`, is made from it before the start is
+  sent and named in the job's `PGHOST`, `PGPORT` and `PGDATABASE`, and dropped once the row
+  holds the job's end. At its start `Jobs` drops each clone on such a host whose job is not
+  open, and each build a restart cut;
 - another host may be away (asleep, off the network) and may lack programs, so nothing of it is
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
   programs over ssh with `Programs.find/3`, on the `PATH` the entry's `env` names when it names
@@ -3867,6 +3878,16 @@ vetoed, keep a whole run alone and have room by their leases and by their measur
 grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by
 the median of the run's own times there, else the median over every host scaled by cores,
 else by free cores.
+
+`Clone.tla` (F-372) models a run's own database on a pool host (`Jobs.run/6`'s `db:`,
+`Jobs.Database`): three runs over two migrations digests, each run's template built once
+through a build database whose create only one run wins (another is refused `template_busy`),
+a stale check that builds again and drops its build at the rename, the clone before the start,
+its drop once the row holds the end, a restart with its sweep, and rows removed. Invariants
+`CloneBeforeStart` (a running job's clone is there) and `NoSharedClone`; properties
+`TemplateImmutable` (each template is put in place once and stays), `CloneFromTemplate`,
+`DropAfterEnd` and `SweepDropsOrphans`. Breaks: `Shared` (the clone named for the digest) and
+`DropEarly` (the clone dropped while its job may run).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
