@@ -32,7 +32,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
        secret: @secret}
 
     bandit = {Bandit, plug: plug, ip: {127, 0, 0, 1}, port: port, startup_log: false}
-    server = start_supervised!(Supervisor.child_spec(bandit, id: {:listener, n}))
+    server = listen(Supervisor.child_spec(bandit, id: {:listener, n}), port)
     {:ok, {_, bound}} = ThousandIsland.listener_info(server)
     if port == 0, do: :ok = Runs.prepare(ctx.runs, programs(), bound, @secret)
 
@@ -41,6 +41,16 @@ defmodule CodingAgentFramework.RunsRestartTest do
     s = start_supervised!(Supervisor.child_spec({Scheduler, opts}, id: {:scheduler, n}))
     :ok = Agent.update(ctx.current, fn _ -> s end)
     {s, bound}
+  end
+
+  # The listener. Again on the port it left, the bind is tried until it succeeds, for at most
+  # 10 s (F-414's new-5): a stopped listener's socket may close a moment after its supervisor
+  # reads it ended, and the bind meanwhile fails `eaddrinuse`.
+  defp listen(spec, 0), do: start_supervised!(spec)
+
+  defp listen(spec, _port) do
+    {:ok, server} = CodingAgentFramework.TestHost.await(fn -> start_supervised(spec) end, 10_000)
+    server
   end
 
   # The stop in the tree's order: `Scheduler.Drain`, then the `Scheduler`, then the listener,

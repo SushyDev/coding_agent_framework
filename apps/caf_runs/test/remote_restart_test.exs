@@ -7,7 +7,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # `Scheduler`, `Copies`, `Jobs`, the drain, under `rest_for_one`), started again on the same
   # port and ledgers. Each host is a test sshd of this test's own (TestSshd): `box` takes the
   # `--host` runs under its slot, and `a` is the one pool host, found by a `Hosts` of the test's
-  # own, its beats a stand-in the test sets.
+  # own, its beats a stand-in the test sets. F-418 (`SchedulerEnds`): the `Scheduler` alone
+  # ending is told `retry scheduler_gone …` the same way.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
@@ -85,7 +86,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       policy: c.runs,
       jobs: fn -> find.(:jobs) end,
       where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
-      drain: fn -> find.(:drain) end,
+      # `follow: false`: the plug follows no drain (F-418's test).
+      drain: if(Map.get(c, :follow, true), do: fn -> find.(:drain) end),
       poll: 50,
       beat: 200,
       pool_timeout: 30_000,
@@ -224,8 +226,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     for %{request_id: ^request, outcome: "granted"} = l <- Scheduler.Table.all(db), do: l
   end
 
-  # Waits for the run's first job to be asked of the `Scheduler`, then stops the node.
-  defp stop_while_asked(c, job) do
+  # Waits for the run's first job to be asked of the `Scheduler`.
+  defp asked(c, job) do
     asked = fn ->
       case row(c, job) do
         {:ok, %{state: "asked"}} -> {:ok, :asked}
@@ -234,6 +236,27 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     end
 
     assert {:ok, :asked} = await(asked, 30_000)
+  end
+
+  # A job's call that waits for its queued request's answer: it monitors the `Scheduler` from
+  # `Jobs`' wait for the lease, entered only once the request was queued. A row `asked` alone
+  # may come before the request reached the `Scheduler`.
+  defp queued(scheduler) do
+    {:monitored_by, pids} = Process.info(scheduler, :monitored_by)
+    waiting = {Jobs, :await_lease, 3}
+
+    case Enum.find(
+           pids,
+           &match?({:current_function, ^waiting}, Process.info(&1, :current_function))
+         ) do
+      nil -> {:waiting, pids}
+      pid -> {:ok, pid}
+    end
+  end
+
+  # Waits for the run's first job to be asked of the `Scheduler`, then stops the node.
+  defp stop_while_asked(c, job) do
+    asked(c, job)
     :ok = stop_supervised(:tree)
   end
 
@@ -298,6 +321,46 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     # The ask again carried the first ask's time, so the Scheduler queued it from then.
     assert [%{asked_at: first}] = granted(c, "job:run-toolu_r2-2")
     assert first < stopped
+  end
+
+  # F-418, `RemoteRun.tla`'s `SchedulerEnds`. In the app's tree the `Scheduler`'s end and the
+  # drain that `rest_for_one` stops after it race for a waiting run; here the plug follows no
+  # drain, so the run's own call reads the end first, as when it wins that race.
+  test "SchedulerEnds: a pool run waiting for its grant when only the Scheduler ends asks again, once",
+       c do
+    c = Map.put(c, :follow, false)
+    :ets.insert(c.tab, {:units, %{}})
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    # No beat of the pool host yet: the run waits in the queue for its grant.
+    {run, err} = wrapper(c, "toolu_r5", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    asked(c, "run-toolu_r5-1")
+    scheduler = part(c.tab, :scheduler)
+    {:ok, _call} = await(fn -> queued(scheduler) end, 30_000)
+    killed = System.os_time(:millisecond)
+    Process.exit(scheduler, :kill)
+
+    # Its first line after the end: told to ask again, never refused (`not run: …`).
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), 30_000)
+    assert said =~ "caf-run: not granted yet (scheduler_gone)"
+    beat(c)
+
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    log = File.read!(err)
+    assert log =~ ~r/caf-run: not granted yet \(scheduler_gone\); asking again for up to \d+ s\n/
+    refute log =~ "(stopping)"
+    assert log =~ "caf-run: started on a (job run-toolu_r5-2)\n"
+    assert File.read!(marker) == "x\n"
+
+    # The first job sent nothing: its call wrote it `refused`, or, when `Jobs` was already
+    # stopping with the `Scheduler`'s end, the next `Jobs` read it `interrupted`. The second is
+    # the run's one grant and end, asked with the first ask's time.
+    assert {:ok, %{state: state}} = row(c, "run-toolu_r5-1")
+    assert state in ~w(refused interrupted)
+    assert {:ok, %{id: "run-toolu_r5-2"}} = Jobs.result(part(c.tab, :jobs), "run-toolu_r5")
+    assert granted(c, "job:run-toolu_r5-1") == []
+    assert [%{host: "a", asked_at: first}] = granted(c, "job:run-toolu_r5-2")
+    assert first < killed
   end
 
   test "a pool run whose job was sent is not asked again: its end is the run's, as F-371 reads it",

@@ -81,6 +81,14 @@
 (* `RestartEndsNoWaiter` and `NoSecondStart`; the slot of a held old      *)
 (* grant counts toward the host's until it is released.                   *)
 (*                                                                         *)
+(* F-418: the Scheduler alone ends (a crash). The queued run's call reads *)
+(* its end (`scheduler_ended`) and its row is refused, nothing sent; the  *)
+(* drain may come only after, as rest_for_one stops the parts after the   *)
+(* Scheduler, so the run itself answers `retry scheduler_gone`, never 75  *)
+(* (`SchedulerEnds`, Break `SchedulerRefuses`). The drain and the restart *)
+(* that follow are the stop's steps; the told wrapper asks again as at a  *)
+(* stop. Only the Stop configurations take it.                             *)
+(*                                                                         *)
 (* F-371: a run granted again. A run in `Regrants` whose host is away     *)
 (* past the bound while its caller waits (Pool.tla's lost lease) is        *)
 (* granted again on another host, under a newer fence: a second job row,  *)
@@ -130,8 +138,9 @@ Breaks == {
     "GrantAfterEnd",  \* a run is granted again after it holds its end
     "StopRefuses",    \* the stop ends a waiting wrapper refused (75), as before F-414
     "SameId",         \* the ask again after a stop reuses the interrupted job's id
-    "RetryRunning"    \* a wrapper whose job was sent is told to ask again, and its ask again
+    "RetryRunning",   \* a wrapper whose job was sent is told to ask again, and its ask again
                       \* reads no rows of the run
+    "SchedulerRefuses" \* a run whose Scheduler alone ended is refused (75), as before F-418
 }
 
 ASSUME Break \in Breaks
@@ -545,6 +554,27 @@ ReleaseOld(r) ==
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
                    kept, job2, result, copy, starts, gone>>
 
+\* F-418. The Scheduler alone ends, with r still queued for its lease: r's call reads its end
+\* before any drain (rest_for_one stops the drain after it, `Drain` here), its row is refused
+\* with nothing sent, and its wrapper is told to ask again, `retry scheduler_gone` (refused, 75,
+\* under SchedulerRefuses). The grant may have been written as the Scheduler ended, its answer
+\* read by nobody (`old`), and is released once the Scheduler reads the row's end.
+SchedulerEnds(r) ==
+    /\ Stops
+    /\ stop = "run"
+    /\ w[r] = "queued"
+    /\ row[r] = "asked"
+    /\ row' = [row EXCEPT ![r] = "refused"]
+    /\ IF Break = "SchedulerRefuses"
+         THEN /\ w' = [w EXCEPT ![r] = "done"]
+              /\ out' = [out EXCEPT ![r] = "refused"]
+              /\ gone' = gone \cup {r}
+         ELSE /\ w' = [w EXCEPT ![r] = "retry"]
+              /\ UNCHANGED <<out, gone>>
+    /\ \E h \in {old[r], "held"} : old' = [old EXCEPT ![r] = h]
+    /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, stop, cut, kept, job2,
+                   result, copy, starts>>
+
 \* The told wrapper's own wait passes, the tree back or not: 75 at its deadline, its own end.
 RetryEnds(r) ==
     /\ w[r] = "retry"
@@ -598,7 +628,7 @@ Next ==
         \/ Same(
             \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
             \/ ReleaseLost(r)) /\ UNCHANGED starts
-        \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r)
+        \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r) \/ SchedulerEnds(r)
     \/ Old(Go \/ Back)
     \/ Drain \/ Restart
 
@@ -681,7 +711,8 @@ StopKeepsJob == \A r \in kept : cancel[r] = "no" /\ (row[r] = "ended" => job[r] 
 StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
 
 \* F-414: the stop ends no waiting wrapper: one queued, or asking in the gap, is told to ask
-\* again; it ends at its own deadline, or with what its ask again gives.
+\* again; it ends at its own deadline, or with what its ask again gives. Nor does the end of the
+\* Scheduler alone (F-418): a run it held queued is told to ask again too.
 RestartEndsNoWaiter == gone = {}
 
 \* A run starts its job once: the ask again after a stop never starts a second (the rows are

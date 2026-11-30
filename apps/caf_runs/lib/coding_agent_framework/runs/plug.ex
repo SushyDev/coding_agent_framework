@@ -48,7 +48,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   first asked after it; it looks the id's lease up first, so a grant written before the stop
   is handed back, `granted <lease id>`, or `refused used -` once it is released. A run on
   another host or the pool whose job was never sent is answered `retry stopping …` too, and
-  asked again as a new job of its run (F-414, `Runs.Remote`).
+  asked again as a new job of its run (F-414, `Runs.Remote`); one whose `Scheduler` alone ended
+  as it waited for its lease is answered `retry scheduler_gone …` (F-418).
 
   Queued, the response is chunked: `queued (position n)` first, `queued (position n; pressure
   high: cpu some 31.00% over 25.00%)` when pressure bars the class (unless the wrapper asks

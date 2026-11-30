@@ -84,6 +84,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   may still run, keeps `ended unknown stopping`. A drain gone or not yet started answers the
   run `retry stopping …` before anything is asked.
 
+  **The `Scheduler` alone ended** (F-418, `RemoteRun.tla`'s `SchedulerEnds`). A crash of the
+  `Scheduler` while the job waits for its lease ends that wait at once, refused
+  `scheduler_ended` with its row `refused` and nothing sent, often before `rest_for_one` stops
+  the drain after it. That is not the run's end either: the stream ends `retry scheduler_gone
+  <first> <left> <deadline>`, as `Runs.Plug` answers a slot run, and the wrapper asks again
+  (below). A pool run one of whose jobs was lost still ends `ended unknown lost`.
+
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
   (nothing of the run was sent), it is a new job of the run, the next `n`: `run-<ask id>-<n>`,
@@ -417,6 +424,12 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       {:unknown, why} ->
         drained(st, opts, "ended unknown #{Runs.Plug.word(why)}")
+
+      # F-418, `RemoteRun.tla`'s `SchedulerEnds`: the `Scheduler` ended while the job waited for
+      # its lease, before any drain came (`rest_for_one` stops the drain after it). Nothing was
+      # sent and the row is `refused`, so the wrapper is told to ask again, as a slot run is.
+      {:refused, {:lease, {:scheduler_ended, _at}}} ->
+        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
 
       {:refused, {:lease, {reason, at}}} ->
         last(st.conn, Runs.Plug.refused(reason, at))
