@@ -1,5 +1,5 @@
 # The pool host on nix-darwin: the `caf` user with its own profile and home files, and an
-# optional WireGuard interface. It changes nothing of any other user or of any service the host
+# optional WireGuard interface and PostgreSQL server. It changes nothing of any other user or of any service the host
 # runs, and adds nothing to environment.systemPackages. macOS has no per-user slice: its limits
 # (niceness and the memory-pressure veto) are the framework's own, not this module's.
 { nixpkgs }:
@@ -9,6 +9,7 @@ let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
   files = import ./files.nix { inherit fpkgs lib cfg; isDarwin = true; };
+  postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) escapeShellArg mkIf;
   home = escapeShellArg cfg.home;
   owner = escapeShellArg "${cfg.user}:${cfg.user}";
@@ -48,10 +49,22 @@ in
         ln -sfn ${files.bashrc} ${home}/.profile
         chown -h ${owner} ${home}/.config/git/config ${home}/.bashrc ${home}/.profile
       '';
-
-      # PostgreSQL (F-378): the user's own server, on a Unix socket under its home and run as
-      # the user, comes here. It is not services.postgresql, which is the host's.
     }
+
+    (mkIf cfg.postgres.enable {
+      # The user's own server (postgres.nix), not services.postgresql, which is the host's. It
+      # starts at boot and is not restarted when it stops. Its log is in the home, which exists
+      # before launchd loads the daemon.
+      launchd.daemons.caf-postgres.serviceConfig = {
+        Label = "org.caf.postgres";
+        ProgramArguments = [ "${postgres.start}" ];
+        UserName = cfg.user;
+        GroupName = cfg.user;
+        RunAtLoad = true;
+        StandardOutPath = "${cfg.home}/caf-postgres.log";
+        StandardErrorPath = "${cfg.home}/caf-postgres.log";
+      };
+    })
 
     (mkIf cfg.wireguard.enable {
       # wg-quick brings the interface up (wireguard-go makes the utun) and exits; it reads the

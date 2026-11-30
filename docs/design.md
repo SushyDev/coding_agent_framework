@@ -1645,6 +1645,14 @@ as the job's forwards (F-330), until those go (F-374).
   directory of the framework's own (its copies, its dtach directory for services, and its
   logs). Nothing of Claude Code runs there, so no hook, session file or transcript is read from
   it;
+- a pool host's database is one PostgreSQL server of the `caf` user's own, which the module
+  runs when its `postgres` options turn it on (F-378), at the major the app's flake picks. It
+  is not the host's `services.postgresql`: a host runs one of those, and it stays the host's.
+  The server runs as `caf` (a system unit on NixOS, a launchd daemon on darwin), keeps its data
+  under the home, and listens on no TCP address, only on one socket in a directory under the
+  home with mode `0700`; `caf` is its one role, by peer authentication. That directory is what
+  a job's `PGHOST` names there. It is the server each run's database is cloned from a template
+  in (F-372), so a job on a pool host reaches its database without a forward;
 - another host may be away (asleep, off the network) and may lack programs, so nothing of it is
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
   programs over ssh with `Programs.find/3`, on the `PATH` the entry's `env` names when it names

@@ -41,6 +41,11 @@ The options, all under `services.caf-host`:
 | `authorizedKeyFile` | none, required | The framework's ssh public key, the one key that logs in as the user. |
 | `packages` | `[ ]` | The app's toolchain, in the user's profile only. |
 | `revision` | none, required | The flake's revision, written to `/etc/caf-host/revision`. |
+| `postgres.enable` | `false` | The user's own PostgreSQL server, on a Unix socket only. |
+| `postgres.package` | none, required when enabled | The server, e.g. `pkgs.postgresql_17`: the app picks the major. |
+| `postgres.dataDir` | `<home>/postgres/data` | Its data directory, under the home; initdb makes it on the first start. |
+| `postgres.socketDir` | `<home>/postgres/run` | The directory of its one socket, under the home: what a job's `PGHOST` names. |
+| `postgres.settings` | `{ }` | Lines of `postgresql.conf`; one that names the listen address, the socket, the auth files, the data directory or an include is refused. |
 | `wireguard.enable` | `false` | A WireGuard interface `caf0`, brought up by wg-quick. |
 | `wireguard.privateKeyFile` | none | The private key's path on the host. |
 | `wireguard.address` | `[ ]` | The interface's addresses, with prefix length. |
@@ -60,7 +65,15 @@ The options, all under `services.caf-host`:
   `PATH`) and `~/.config/git/config` (empty) to the store;
 - writes `/etc/caf-host/revision`;
 - with `wireguard.enable`, runs its own unit (systemd on NixOS, launchd on darwin) that brings
-  `caf0` up and reads every key from its path when it does.
+  `caf0` up and reads every key from its path when it does;
+- with `postgres.enable`, runs the user's own PostgreSQL server: `caf-postgres.service` on NixOS
+  (a system unit with `User=caf`, no network of its own, writing only under the home) and the
+  launchd daemon `org.caf.postgres` on darwin (`UserName=caf`, logging to
+  `<home>/caf-postgres.log`). The first start runs initdb into `dataDir`; a `dataDir` that
+  exists without `PG_VERSION` is refused, not written over. The server listens on no TCP address
+  (`listen_addresses = ''`), only on its socket in `socketDir` with mode `0700`, and its one
+  role is the user, by peer authentication. It is not the host's `services.postgresql`, which
+  stays the host's own. It is not restarted when it stops.
 
 Every secret is a path on the host, outside the Nix store: a Nix path, a store path or a value
 that is not an absolute path is refused when the configuration is evaluated, and no option
@@ -76,4 +89,6 @@ does not turn it on.
 sample NixOS host (a container, so no kernel) and evaluates the sample darwin host; on a Mac it
 builds the darwin one. The checks are in `checks.nix`: the module adds nothing to the system's
 packages, adds only its own users, `/etc` files and units and changes no other, writes the
-revision it is given, and refuses every key that is not a path on the host.
+revision it is given, refuses every key that is not a path on the host, and runs its
+PostgreSQL server only with its option, on its socket alone, with its directories under the
+home.
