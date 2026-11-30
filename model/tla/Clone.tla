@@ -21,6 +21,13 @@
 (* run's clone is refused while another run of its prefix whose row is     *)
 (* there holds one (`prefix_taken`). The spec gives j1 and j2 one prefix.  *)
 (*                                                                         *)
+(* An empty clone (F-411): a run whose `db:` names no paths and no migrate *)
+(* command has its clone made fresh from the server's own `template0`,     *)
+(* which is always there and is never built, locked, commented or retired  *)
+(* by `Jobs`. Such a run skips the build and the template's lock; its      *)
+(* clone, its prefix, its drop and the sweep are as any run's. The spec    *)
+(* lets each run ask for it, as the digest `Empty`.                        *)
+(*                                                                         *)
 (* Every name holds the `Jobs` instance's own name (F-386), and a sweep    *)
 (* reads only its own instance's names, so instances on one server share   *)
 (* no database: the spec is one instance's.                                *)
@@ -75,10 +82,12 @@ ASSUME Break \in Breaks
 Jobs == {"j1", "j2", "j3"}
 Digests == {"d1", "d2"}
 None == "none"
+\* The empty clone's "digest": no migrations, so no template of ours; it clones template0.
+Empty == "empty"
 
 \* The database a run's clone is: its own job's, or (Shared) its digest's.
 Name(j, d) == IF Break = "Shared" THEN d ELSE j
-Names == Jobs \cup Digests
+Names == Jobs \cup Digests \cup {Empty}
 
 \* The run's prefix: j1's and j2's ids hash alike.
 Prefixes == {"p12", "p3"}
@@ -92,7 +101,7 @@ Open == {"asked", "building", "built", "cloned", "running"}
 
 VARIABLES
     state,     \* j -> one of States
-    dig,       \* j -> the digest its migrations hash to, or None before it is asked
+    dig,       \* j -> the digest its migrations hash to, Empty for none, or None before it is asked
     ready,     \* d -> the template caf_<instance>_tpl_<d> is there, whole
     building,  \* d -> the run whose build database caf_<instance>_tpl_<d>_build is there, or None
     gen,       \* ghost: d -> how many times d's template was put in place
@@ -124,10 +133,11 @@ Init ==
     /\ latest = None
     /\ extra = [p \in Prefixes |-> FALSE]
 
-\* The run's row is written and its copy synced; its digest is of the files the app names.
+\* The run's row is written and its copy synced; its digest is of the files the app names, or
+\* Empty when it names none.
 Ask(j) ==
     /\ state[j] = "idle"
-    /\ \E d \in Digests :
+    /\ \E d \in Digests \cup {Empty} :
         /\ dig' = [dig EXCEPT ![j] = d]
         /\ state' = [state EXCEPT ![j] = "asked"]
     /\ UNCHANGED <<ready, building, gen, dbs, latest, extra>>
@@ -136,6 +146,7 @@ Ask(j) ==
 \* template came first and may be stale, so the template may already be there.
 BuildStart(j) ==
     /\ state[j] = "asked"
+    /\ dig[j] \in Digests
     /\ building[dig[j]] = None
     /\ building' = [building EXCEPT ![dig[j]] = j]
     /\ state' = [state EXCEPT ![j] = "building"]
@@ -144,6 +155,7 @@ BuildStart(j) ==
 \* Another run's build is there: refused template_busy, at once.
 Busy(j) ==
     /\ state[j] = "asked"
+    /\ dig[j] \in Digests
     /\ ~ready[dig[j]]
     /\ building[dig[j]] \notin {None, j}
     /\ state' = [state EXCEPT ![j] = "ended"]
@@ -176,6 +188,7 @@ BuildFail(j) ==
 \* write of its clone's name is refused prefix_taken while another run of its prefix whose row is
 \* there names a clone (PrefixTaken: not).
 MakeClone(j) ==
+    /\ dig[j] \in Digests
     /\ \/ state[j] = "built"
        \/ state[j] = "asked" /\ ready[dig[j]]
     /\ IF ~ready[dig[j]] \/ (PrefixTaken(j) /\ Break # "PrefixTaken")
@@ -189,6 +202,23 @@ MakeClone(j) ==
                 ELSE /\ state' = [state EXCEPT ![j] = "ended"]
                      /\ UNCHANGED dbs
     /\ UNCHANGED <<dig, ready, building, gen, extra>>
+
+\* The empty clone: CREATE DATABASE caf_<instance>_job_<id> TEMPLATE template0, which is always
+\* there. No build, no template's lock or comment: no template of ours changes, nor `latest`.
+\* The prefix's guard and a name already there refuse it as they refuse MakeClone.
+MakeEmpty(j) ==
+    /\ state[j] = "asked"
+    /\ dig[j] = Empty
+    /\ IF PrefixTaken(j) /\ Break # "PrefixTaken"
+       THEN /\ state' = [state EXCEPT ![j] = "ended"]
+            /\ UNCHANGED dbs
+       ELSE LET n == Name(j, Empty) IN
+                IF dbs[n] = {} \/ Break = "Shared"
+                THEN /\ dbs' = [dbs EXCEPT ![n] = @ \cup {j}]
+                     /\ state' = [state EXCEPT ![j] = "cloned"]
+                ELSE /\ state' = [state EXCEPT ![j] = "ended"]
+                     /\ UNCHANGED dbs
+    /\ UNCHANGED <<dig, ready, building, gen, latest, extra>>
 
 \* The start is sent, or refused before it (fence, forward, a row no longer asked).
 Start(j) ==
@@ -266,7 +296,7 @@ Done ==
 Next ==
     \/ \E j \in Jobs :
         \/ Ask(j) \/ BuildStart(j) \/ Busy(j) \/ BuildDone(j) \/ BuildFail(j)
-        \/ MakeClone(j) \/ Start(j) \/ Refuse(j) \/ End(j) \/ MakeExtra(j) \/ Drop(j) \/ Gone(j)
+        \/ MakeClone(j) \/ MakeEmpty(j) \/ Start(j) \/ Refuse(j) \/ End(j) \/ MakeExtra(j) \/ Drop(j) \/ Gone(j)
     \/ Restart
     \/ \E d \in Digests : Retire(d)
     \/ Done
@@ -275,7 +305,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ \A j \in Jobs :
         /\ WF_vars(Drop(j))
-        /\ WF_vars(BuildStart(j) \/ Busy(j) \/ MakeClone(j))
+        /\ WF_vars(BuildStart(j) \/ Busy(j) \/ MakeClone(j) \/ MakeEmpty(j))
         /\ WF_vars(BuildDone(j) \/ BuildFail(j))
         /\ WF_vars(Start(j) \/ Refuse(j))
 
@@ -283,7 +313,7 @@ Spec ==
 
 TypeOK ==
     /\ state \in [Jobs -> States]
-    /\ dig \in [Jobs -> Digests \cup {None}]
+    /\ dig \in [Jobs -> Digests \cup {Empty, None}]
     /\ ready \in [Digests -> BOOLEAN]
     /\ building \in [Digests -> Jobs \cup {None}]
     /\ gen \in [Digests -> 0..Cardinality(Jobs)]
@@ -310,9 +340,14 @@ TemplateKeptWhileUsed ==
             /\ d # latest
             /\ ~\E j \in Jobs : MayClone(j, d) /\ state'[j] = state[j]]_vars
 
-\* A clone is made only from a template there, whole.
+\* A clone is made only from a template there, whole: its digest's, or for an empty clone
+\* template0, which is always there.
 CloneFromTemplate ==
-    [][\A j \in Jobs : state[j] # "cloned" /\ state'[j] = "cloned" => ready[dig[j]]]_vars
+    [][\A j \in Jobs :
+        state[j] # "cloned" /\ state'[j] = "cloned" => dig[j] = Empty \/ ready[dig[j]]]_vars
+
+\* An empty clone takes no template's lock: no build is ever an empty run's.
+EmptyBuildsNothing == \A d \in Digests : building[d] = None \/ dig[building[d]] # Empty
 
 \* A run whose row holds its end has its clone dropped, unless its row is gone first.
 DropAfterEnd ==

@@ -339,6 +339,12 @@ defmodule CodingAgentFramework.Jobs do
   `<instance>` is this `Jobs`' own name (`start_link/1`), so two instances on one server share
   no database (F-386); an `id` is then at most 46 bytes.
 
+  `%{template: [], migrate: []}` asks for an empty clone (F-411): the same
+  `caf_<instance>_job_<id>`, made fresh from the server's `template0`, with no tables. No
+  template is built, kept or retired for it, so it is never refused `template_busy`; its
+  variables, its prefix, its drop and the sweep are as any clone's. Half of it, paths with no
+  command or a command with no paths, is `{:refused, {:bad, :db}}`.
+
   The job also gets `CAF_DB_PREFIX` (F-408): `caf_<instance>_x<hash>_`, 23 bytes, the hash
   the first 8 hex digits of a SHA-256 of `id`. It connects as the server's one role, its
   bootstrap superuser, so it may make and drop databases; one it makes for itself (a fresh
@@ -814,15 +820,32 @@ defmodule CodingAgentFramework.Jobs do
   defp digest(nil, _instance, _id, _worktree), do: {:ok, nil}
 
   defp digest(db, instance, id, worktree) do
-    with {:ok, _name} <- Database.clone_name(instance, id),
-         do: Database.digest(worktree, db.template, db.migrate)
+    with {:ok, _name} <- Database.clone_name(instance, id) do
+      # An empty clone (F-411) has no migrations, so no digest.
+      if db.template == [],
+        do: {:ok, nil},
+        else: Database.digest(worktree, db.template, db.migrate)
+    end
   end
 
   # The run's own database (F-372, Clone.tla), once its copy is synced and before its start is
   # sent: its digest's template, built here once if missing, then its clone. The row names the
   # clone before it is made, so a row that ends has it dropped, whatever ended it. A step that
-  # fails refuses the job: nothing of it ran.
+  # fails refuses the job: nothing of it ran. An empty clone (F-411) is made fresh from
+  # template0: no build, and no template's lock or comment.
   defp database(_jobs, _config, _ctx, _job, {nil, _digest}, _opts), do: {:ok, []}
+
+  defp database(jobs, config, ctx, {id, where}, {%{template: []}, nil}, _opts) do
+    {:ok, name} = Database.clone_name(config.instance, id)
+
+    with {:ok, {server, _}} <- server(config, where.host, @call),
+         :ok <- put(jobs, id, %{clone: name}),
+         :ok <- Database.clone(ctx, server, name, :empty, @call) do
+      {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
+    else
+      other -> refuse_start(jobs, ctx, id, other)
+    end
+  end
 
   defp database(jobs, config, ctx, {id, where}, {db, digest}, opts) do
     {:ok, name} = Database.clone_name(config.instance, id)

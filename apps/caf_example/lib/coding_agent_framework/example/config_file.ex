@@ -78,11 +78,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     An entry may instead say `"pool": true` (F-388): its runs go to whichever pool host the
     `Scheduler` grants, so it names no `host`. A pool entry may name `db`, the database its run
     is cloned from (F-372): `template`, the paths, relative to the checkout, whose contents key
-    the template, and `migrate`, the argv that builds it, its program an absolute path. A
+    the template, and `migrate`, the argv that builds it, its program an absolute path. Both
+    empty lists ask for an empty database of the run's own, with no migrations (F-411). A
     `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `db` key that is not a list
     of strings `{key, :not_a_list}`; `Runs.heavy/1` refuses `pool` with `host` as
-    `:pool_and_host`, and a `db` without `pool`, or with an absolute path or a relative program,
-    as `:db`; `Config.new/1` refuses a pool entry when no host is a pool host as
+    `:pool_and_host`, and a `db` without `pool`, with an absolute path or a relative program,
+    or with one list empty and not the other, as `:db`; `Config.new/1` refuses a pool entry when no host is a pool host as
     `:no_pool_host` (F-398):
 
         {"match": "^mix test", "class": "heavy", "pool": true,
@@ -473,8 +474,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp pool(pool, _at) when is_boolean(pool), do: {:ok, %{pool: pool}}
   defp pool(_, at), do: {:refused, {at, :not_a_boolean}}
 
-  # A pool entry's database, both keys lists of strings; `Runs.heavy/1` checks that the paths
-  # are relative and the program absolute, and that only a pool entry names one.
+  # A pool entry's database, both keys lists of strings, empty ones too; `Runs.heavy/1` checks
+  # the shape (both empty, F-411, or paths relative and the program absolute), and that only a
+  # pool entry names one.
   defp db(nil, _at), do: {:ok, nil}
 
   defp db(db, at) do
@@ -489,7 +491,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       nil ->
         {:refused, {at <> key, :missing}}
 
-      [_ | _] = l ->
+      l when is_list(l) ->
         if Enum.all?(l, &is_binary/1), do: {:ok, l}, else: {:refused, {at <> key, :not_a_list}}
 
       _ ->

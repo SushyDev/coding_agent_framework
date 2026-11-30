@@ -257,11 +257,19 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {db_with.(%{"template" => "priv"}), {at <> ".db.template", :not_a_list}},
       {db_with.(%{"migrate" => ["/bin/mix", 1]}), {at <> ".db.migrate", :not_a_list}},
       {db_with.(%{"template" => ["/abs"]}), {:bad, :heavy, {:db, 0}}},
-      {db_with.(%{"migrate" => ["mix"]}), {:bad, :heavy, {:db, 0}}}
+      {db_with.(%{"migrate" => ["mix"]}), {:bad, :heavy, {:db, 0}}},
+      # F-411: half of an empty database is refused.
+      {db_with.(%{"template" => []}), {:bad, :heavy, {:db, 0}}},
+      {db_with.(%{"migrate" => []}), {:bad, :heavy, {:db, 0}}}
     ]
 
     for {data, refusal} <- cases,
         do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
+
+    # F-411: both lists empty read as an empty database of the run's own.
+    empty = with.(%{"db" => %{"template" => [], "migrate" => []}})
+    assert {:ok, %Config{heavy: [first]}} = ConfigFile.read(write!(ctx, empty), ctx.env)
+    assert first.db == %{template: [], migrate: []}
   end
 
   # F-396: a pool host, its PostgreSQL file and the pool's beat, read into `Config.new/1`'s

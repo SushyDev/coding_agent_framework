@@ -395,8 +395,8 @@ defmodule CodingAgentFramework.Runs do
 
   An entry with `pool: true` and no `host:` is a pool entry (F-388): its runs go to the host the
   `Scheduler`'s pool grant names by its `needs:`. It may carry `db:`, its job's database as
-  `Jobs.run/6` takes it (`%{template: paths, migrate: argv}`, F-372), checked by
-  `Jobs.Database.check/1`.
+  `Jobs.run/6` takes it (`%{template: paths, migrate: argv}`, F-372, or `%{template: [],
+  migrate: []}` for an empty one, F-411), checked by `Jobs.Database.check/1`.
 
   Answers `{:ok, [entry]}` (`t:entry/0`), `hosts` a list, or nil for none, `forwards` a list,
   empty for none, `match` the pattern compiled anchored, `needs` with every default. A list

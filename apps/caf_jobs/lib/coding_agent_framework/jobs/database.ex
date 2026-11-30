@@ -24,7 +24,9 @@ defmodule CodingAgentFramework.Jobs.Database do
   cloned from. The sweep at `Jobs`' start retires one by it (`retire/3`).
 
   **The clone** is `caf_<instance>_job_<id>`, made from its digest's template before the job's
-  start and dropped (`drop/4`, `WITH (FORCE)`) once its end is read.
+  start and dropped (`drop/4`, `WITH (FORCE)`) once its end is read. An empty clone (F-411,
+  `db: %{template: [], migrate: []}`) has the same name and is made fresh from `template0`:
+  no digest, no build, no template kept for it.
 
   **The run's prefix** (F-408) is `caf_<instance>_x<hash>_`, the hash the first 8 hex digits
   of a SHA-256 of the job's id (`prefix/2`): 23 bytes, so a database the run makes under it
@@ -116,12 +118,25 @@ defmodule CodingAgentFramework.Jobs.Database do
   """
 
   @doc """
-  `:ok` for `nil` (no database) or `%{template: paths, migrate: argv}`: `paths` relative paths
-  in the worktree, at least one, none with `.` or `..`; `argv` a command whose program is an
-  absolute path. Anything else is `{:refused, {:bad, :db}}`.
+  `:ok` for `nil` (no database), for `%{template: [], migrate: []}` (an empty clone, F-411:
+  made fresh from the server's `template0`, with no template of its own), or for
+  `%{template: paths, migrate: argv}`: `paths` relative paths in the worktree, at least one,
+  none with `.` or `..`; `argv` a command whose program is an absolute path. Anything else is
+  `{:refused, {:bad, :db}}`, the two half-empty shapes among them: paths with no command would
+  name a template nothing builds, and a command with no paths a digest of the command alone, so
+  a change to the migrations would not make a new template.
+
+      iex> alias CodingAgentFramework.Jobs.Database
+      iex> Database.check(%{template: [], migrate: []})
+      :ok
+      iex> Database.check(%{template: [], migrate: ["/bin/mix", "ecto.migrate"]})
+      {:refused, {:bad, :db}}
+      iex> Database.check(%{template: ["priv/migrations"], migrate: []})
+      {:refused, {:bad, :db}}
   """
   @spec check(term) :: :ok | {:refused, {:bad, :db}}
   def check(nil), do: :ok
+  def check(%{template: [], migrate: []} = db) when map_size(db) == 2, do: :ok
 
   def check(%{template: [_ | _] = paths, migrate: [program | _] = argv} = db)
       when map_size(db) == 2 do
@@ -323,15 +338,27 @@ defmodule CodingAgentFramework.Jobs.Database do
 
   @doc """
   Creates the clone `name` from the template `tpl` (as `template/5` takes it), its comment
-  first naming it used now: `:ok`, `{:refused, {:db, {:clone, output}}}` when the server
-  refused it (a name already there, or the template gone), or `{:unknown, {:db, reason}}`.
+  first naming it used now, or for `tpl` `:empty` (F-411) fresh from the server's own
+  `template0`, which no comment marks: `:ok`, `{:refused, {:db, {:clone, output}}}` when the
+  server refused it (a name already there, or the template gone), or `{:unknown, {:db,
+  reason}}`.
   """
-  @spec clone(map, map, String.t(), map, timeout) :: :ok | {:refused, term} | {:unknown, term}
+  @spec clone(map, map, String.t(), map | :empty, timeout) ::
+          :ok | {:refused, term} | {:unknown, term}
   def clone(ctx, server, name, tpl, timeout) do
-    used = ~s(COMMENT ON DATABASE "#{tpl.name}" IS '#{comment(tpl)}')
-    sql = ~s(CREATE DATABASE "#{name}" TEMPLATE "#{tpl.name}")
+    statements =
+      case tpl do
+        :empty ->
+          [~s(CREATE DATABASE "#{name}" TEMPLATE template0)]
 
-    case psql(ctx, server, @psql, [used, sql], timeout) do
+        %{name: t} ->
+          [
+            ~s(COMMENT ON DATABASE "#{t}" IS '#{comment(tpl)}'),
+            ~s(CREATE DATABASE "#{name}" TEMPLATE "#{t}")
+          ]
+      end
+
+    case psql(ctx, server, @psql, statements, timeout) do
       {:ok, _} -> :ok
       {:unknown, {:ok, %{status: 1, output: out}}} -> {:refused, {:db, {:clone, tail(out)}}}
       other -> {:unknown, {:db, {:clone, other}}}
