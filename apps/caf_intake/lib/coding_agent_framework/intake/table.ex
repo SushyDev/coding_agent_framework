@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.Intake.Table do
   F-202 has none.
 
   Every read is by an index (F-314): by hold for `waiting/2`, `holds/2` and `start/3`; by
-  session for `session/4` and `newest/4`; by event for `events/4`; by
+  session for `session/4`, `newest/4` and `config_changes/6`; by event for `events/4`; by
   `written_at` for `last_read/3`'s newest time; by session and time for `shown/3`'s newest
   rows (F-318); by key or id for the rest. A file made before gains the indexes at its next
   open, since the schema makes them `IF NOT EXISTS`.
@@ -608,6 +608,55 @@ defmodule CodingAgentFramework.Intake.Table do
         "host = ?1 AND event = ?2 AND id > ?3 ORDER BY id",
         [host, event, past]
       )
+
+  @doc """
+  The `ConfigChange` posts of `account`'s session `session_id` written after `since` (ms, by
+  `written_at`), oldest first, at most `limit` (1 to 200, 50 by default): each `%{id,
+  session_id, source, file_path, at}`, `source` and `file_path` as Claude Code posted them
+  (`source` `local_settings` for a `.claude/settings.local.json`), or nil when the post had
+  none. A post is a session's read-back of a settings file it watches (F-382): it comes once the
+  file has been still for 1 s, before the session applies it. `:unread` before a start; a limit
+  out of range is refused.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "changes.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.config_changes(db, "laptop", "work", "s1", 0)
+      :unread
+      iex> CodingAgentFramework.Intake.Table.config_changes(db, "laptop", "work", "s1", 0, 0)
+      {:refused, {:bad, :limit}}
+  """
+  @spec config_changes(db, String.t(), String.t(), String.t(), integer, pos_integer) ::
+          :unread | {:ok, [map]} | {:refused, {:bad, :limit | :since}}
+  def config_changes(db, host, account, session_id, since, limit \\ 50)
+
+  def config_changes(db, host, account, session_id, since, limit)
+      when is_integer(since) and is_integer(limit) and limit in 1..200 do
+    with {:ok, _} <- last_read(db, host, account) do
+      # By the session's index, its rows in time order; the event narrows them.
+      sql =
+        "SELECT id, session_id, written_at, " <>
+          "CASE WHEN json_valid(data) THEN data ->> 'source' END, " <>
+          "CASE WHEN json_valid(data) THEN data ->> 'file_path' END " <>
+          "FROM intake_events WHERE host = ?1 AND account = ?2 AND session_id = ?3 " <>
+          "AND written_at > ?4 AND event = 'ConfigChange' ORDER BY written_at, id LIMIT ?5"
+
+      {:ok,
+       for [id, session, at, source, file] <-
+             Store.query(db, sql, [host, account, session_id, since, limit]) do
+         %{id: id, session_id: session, source: text(source), file_path: text(file), at: at}
+       end}
+    end
+  end
+
+  def config_changes(_db, _host, _account, _session_id, since, _limit) when not is_integer(since),
+    do: {:refused, {:bad, :since}}
+
+  def config_changes(_db, _host, _account, _session_id, _since, _limit),
+    do: {:refused, {:bad, :limit}}
+
+  # A field Claude Code posts as text; a post of another shape reads nil, never a guess.
+  defp text(value) when is_binary(value), do: value
+  defp text(_), do: nil
 
   @doc "The rows with these ids; an id with no row is absent."
   @spec rows_by_id(db, [integer]) :: [map]

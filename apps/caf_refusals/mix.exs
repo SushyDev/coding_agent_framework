@@ -22,7 +22,9 @@ defmodule CafRefusals.MixProject do
       {:caf_store, in_umbrella: true},
       {:caf_transcripts, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test},
-      {:plug, "~> 1.20", only: :test}
+      {:plug, "~> 1.20", only: :test},
+      {:bandit, "~> 1.14", only: :test},
+      {:stream_data, "~> 1.4", only: :test}
     ]
   end
 end

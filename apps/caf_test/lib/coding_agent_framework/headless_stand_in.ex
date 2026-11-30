@@ -27,11 +27,30 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     events, so a test reads the moment between them, F-204), and a third ends that turn with a
     `result` (`the command ended`, uuid `r-bg-<uuid>`) that names no message. Each wait takes one
     whole line, so one write never passes two;
+  - a message whose text is `bash <command>` is a `Bash` call of that command: refused, with
+    the `permission_denied` line a rule's refusal writes headless (F-381) and `refused
+    <command>` in `taken`, unless the session applies an allow rule `Bash(<command>)`, written
+    as `Refusals.Rule.text/1` writes it, when it runs (`ran <command>`); either way the turn
+    ends;
+  - written with `local_settings: true` (F-384), it watches `<cwd>/.claude/settings.local.json`
+    as Claude Code 2.1.322 does (F-382): it reads the file at its start, and once the file has
+    changed and then been still for 1 s (`awaitWriteFinish:{stabilityThreshold:n,
+    pollInterval:r}` with `pa=1000,ha=500`, polled here every 0.5 s too) it posts
+    `ConfigChange` to the `ConfigChange` hook its `--settings` file names, with the hook's
+    `x-caf-secret` header, records `config_change`, and only then applies the file (and
+    records `applied`), as the
+    bundle applies it in the hook's answer (`vs(le,Z).then((ve)=>{if(ve){…return} … Wn(le)})`).
+    The post is the bundle's `ccs`: `{...Ip(e,Sy()),hook_event_name:"ConfigChange",source:n,
+    file_path:r}`, `n` from `zRr` (`case"localSettings":return"local_settings"`), so its body
+    is `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `source`
+    `local_settings` and `file_path`. A post that fails still applies the file, as a hook that
+    fails open does. It reads the rule as a string of the file's `permissions.allow` list (a
+    command with `]` or `"` is not read); a session with none applied refuses every call;
   - for `interrupt`: a cancel of the request pending, and a `result`;
   - `end_session` ends it; a line that is not a JSON object ends it with status 1.
 
   It records each line it takes in `<dir>/taken` (`message <uuid>`, `answer <id>`, `interrupt`,
-  `end`, `invalid`), its arguments in `<dir>/argv/<session id>`, and its pid in `<dir>/pids/`, so a test ends what it started by pid; it
+  `end`, `invalid`, and `refused`, `ran`, `config_change` and `applied` above), its arguments in `<dir>/argv/<session id>`, and its pid in `<dir>/pids/`, so a test ends what it started by pid; it
   exits at once if that directory was already ended (`TestHost.end_recorded/2`). It ends after
   `idle` seconds with no input (`TestHost.stand_in_idle/0` by default), so no run leaves it for
   long.
@@ -41,15 +60,17 @@ defmodule CodingAgentFramework.HeadlessStandIn do
 
   @doc """
   Writes the stand-in for `mode` into `dir` and answers its path. It is written whole under
-  another name and renamed into place, since a start may be running the path (F-39).
+  another name and renamed into place, since a start may be running the path (F-39). `opts`:
+  `local_settings: true` watches the working directory's local settings (F-384).
   """
-  def write!(dir, mode \\ :on_message, idle \\ stand_in_idle())
+  def write!(dir, mode \\ :on_message, idle \\ stand_in_idle(), opts \\ [])
       when mode in [:at_start, :on_message, :never] do
-    path = Path.join(dir, "headless-#{mode}")
+    local = if opts[:local_settings], do: "1", else: ""
+    path = Path.join(dir, "headless-#{mode}" <> if(local == "1", do: "-local", else: ""))
     File.mkdir_p!(Path.join(dir, "pids"))
     File.mkdir_p!(Path.join(dir, "argv"))
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
-    File.write!(tmp, script(dir, mode, idle))
+    File.write!(tmp, script(dir, mode, idle, local))
     File.chmod!(tmp, 0o755)
     File.rename!(tmp, path)
     path
@@ -82,17 +103,18 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     end
   end
 
-  defp script(dir, mode, idle) do
+  defp script(dir, mode, idle, local) do
     ~S"""
     #!BASH
     if [ "$1 $2" = "auth status" ]; then
       printf '{"loggedIn": true, "authMethod": "stand_in", "loginExpiresAt": null}\n'; exit 0
     fi
-    sid='' args=("$@") prompt_tool=''
+    sid='' args=("$@") prompt_tool='' settings=''
     while [ $# -gt 0 ]; do
       case $1 in
         --session-id|--resume) sid=$2; shift 2 ;;
         --permission-prompt-tool) prompt_tool=$2; shift 2 ;;
+        --settings) settings=$2; shift 2 ;;
         *) shift ;;
       esac
     done
@@ -101,6 +123,56 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     rec() { printf '%s\n' "$1" >> "DIR/taken"; }
     ev() { printf '%s\n' "$1"; }
     field() { [[ $line =~ \"$1\":\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}"; }
+    # Epoch milliseconds; a string as JSON's string body.
+    ms() { local t=${EPOCHREALTIME/[.,]/}; printf '%s' "${t:0:13}"; }
+    json() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '%s' "$s"; }
+    # A rule's content as Claude Code escapes it: `\`, then `(` and `)`.
+    esc() { local s=${1//\\/\\\\}; s=${s//\(/\\(}; s=${s//\)/\\)}; printf '%s' "$s"; }
+    # The local settings the session applies (F-384), as it last read them.
+    lset="$PWD/.claude/settings.local.json" applied="DIR/applied-$$" tick="DIR/tick-$$"
+    # Whether the applied file's `permissions.allow` holds rule $1 as a string.
+    allowed() {
+      local a; [ -f "$applied" ] || return 1; a=$(<"$applied")
+      [[ $a =~ \"allow\"[[:space:]]*:[[:space:]]*\[([^]]*)\] ]] || return 1
+      [[ ${BASH_REMATCH[1]} == *"\"$(json "$1")\""* ]]
+    }
+    # The watcher: a change seen, then the file still for 1 s, is posted as `ConfigChange` and
+    # only then applied. It reads a FIFO no one writes, so each read waits its whole timeout,
+    # and ends within one once the stand-in has.
+    watch() {
+      : > "DIR/pids/$BASHPID"
+      exec 3<> "$tick"
+      local seen cur cand='' at=0 pending='' body
+      seen=$(<"$applied")
+      while kill -0 $$ 2>/dev/null; do
+        read -r -t 0.5 -u 3 _
+        cur=''; [ -f "$lset" ] && cur=$(<"$lset")
+        if [ "$cur" = "$seen" ]; then pending=''; continue; fi
+        if [ -z "$pending" ] || [ "$cur" != "$cand" ]; then
+          pending=1 cand=$cur at=$(ms); continue
+        fi
+        [ $(($(ms) - at)) -lt 1000 ] && continue
+        if [ -n "$hook_url" ]; then
+          body='{"session_id":"'"$sid"'","transcript_path":"","cwd":"'"$(json "$PWD")"'","permission_mode":"default","hook_event_name":"ConfigChange","source":"local_settings","file_path":"'"$(json "$lset")"'"}'
+          CURL -s -o /dev/null --max-time 10 -H 'content-type: application/json' \
+            -H "x-caf-secret: $hook_secret" --data-binary "$body" "$hook_url"
+          rec config_change
+        fi
+        printf '%s' "$cur" > "$applied.tmp"; MV -f "$applied.tmp" "$applied"
+        rec applied
+        seen=$cur pending=''
+      done
+    }
+    if [ -n "LOCAL" ]; then
+      : > "$applied"; [ -f "$lset" ] && printf '%s' "$(<"$lset")" > "$applied"
+      # The `ConfigChange` hook the `--settings` file names: its `url` and secret.
+      hook_url='' hook_secret='' s=''
+      [ -n "$settings" ] && s=$(<"$settings")
+      [[ $s == *'"ConfigChange"'* ]] && s=${s#*\"ConfigChange\"} || s=''
+      [[ $s =~ \"url\":[[:space:]]*\"([^\"]*)\" ]] && hook_url=${BASH_REMATCH[1]}
+      [[ $s =~ \"x-caf-secret\":[[:space:]]*\"([^\"]*)\" ]] && hook_secret=${BASH_REMATCH[1]}
+      MKFIFO "$tick" && watch < /dev/null > /dev/null &
+    fi
     turn_end() {
       ev '{"type":"assistant","session_id":"'"$sid"'","uuid":"a-'"$1"'","message":{"content":[]}}'
       ev '{"type":"rate_limit_event","session_id":"'"$sid"'","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.25,"resetsAt":1900000000}}}}'
@@ -164,6 +236,16 @@ defmodule CodingAgentFramework.HeadlessStandIn do
             *'"content":"half'*|*'"content":"From '*'): half'*)
               turn_end "$u"; half=1
               printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed",' ;;
+            *'"content":"bash '*|*'"content":"From '*'): bash '*)
+              # A Bash call: run under an applied allow rule, else refused as a rule refuses it.
+              c=$(field content); c=${c#From *): }; c=${c#bash }
+              if allowed "Bash($(esc "$c"))"; then
+                rec "ran $c"
+              else
+                ev '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"tu-'"$u"'","decision_reason_type":"rule","message":"Permission to use Bash with command '"$c"' has been denied.","session_id":"'"$sid"'"}'
+                rec "refused $c"
+              fi
+              turn_end "$u" ;;
             *) turn_end "$u" ;;
           esac ;;
         *'"type":"control_response"'*)
@@ -182,9 +264,14 @@ defmodule CodingAgentFramework.HeadlessStandIn do
       esac
     done
     """
+    # The words are replaced before the test's directory goes in, so no name in it is taken for one.
     |> String.replace("BASH", program!(:bash), global: false)
-    |> String.replace("DIR", dir)
     |> String.replace("MODE", Atom.to_string(mode))
     |> String.replace("IDLE", Integer.to_string(idle))
+    |> String.replace("LOCAL", local)
+    |> String.replace("MKFIFO", program!(:mkfifo))
+    |> String.replace("CURL", program!(:curl))
+    |> String.replace(" MV ", " #{program!(:mv)} ")
+    |> String.replace("DIR", dir)
   end
 end
