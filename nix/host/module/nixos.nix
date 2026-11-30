@@ -1,5 +1,5 @@
 # The pool host on NixOS: the `caf` system user with its own profile, home files, linger, slice
-# limits, and an optional WireGuard interface. It changes nothing of any other user or of any
+# limits, and an optional WireGuard interface and PostgreSQL server. It changes nothing of any other user or of any
 # service the host runs, and adds nothing to environment.systemPackages.
 { nixpkgs }:
 { config, lib, pkgs, ... }:
@@ -8,6 +8,7 @@ let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
   files = import ./files.nix { inherit fpkgs lib cfg; isDarwin = false; };
+  postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) mkIf mkOption types;
 in
 {
@@ -63,10 +64,32 @@ in
       ];
 
       environment.etc."caf-host/revision".text = "${toString cfg.revision}\n";
-
-      # PostgreSQL (F-378): the user's own server, on a Unix socket under its home and run as
-      # the user, comes here. It is not services.postgresql, which is the host's.
     }
+
+    (mkIf cfg.postgres.enable {
+      # The user's own server (postgres.nix), not services.postgresql, which is the host's. It
+      # has no network of its own, so no setting can make it listen on TCP, and the home is all
+      # it may write.
+      systemd.services.caf-postgres = {
+        description = "PostgreSQL of the coding agent framework's caf user";
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "notify";
+          User = cfg.user;
+          Group = cfg.user;
+          ExecStart = "${postgres.start}";
+          KillMode = "mixed";
+          # A fast shutdown: open sessions are ended rather than waited for.
+          KillSignal = "SIGINT";
+          TimeoutSec = 120;
+          PrivateNetwork = true;
+          PrivateTmp = true;
+          ProtectSystem = "strict";
+          ReadWritePaths = [ cfg.home ];
+          NoNewPrivileges = true;
+        };
+      };
+    })
 
     (mkIf (cfg.limits.cpuWeight != null || cfg.limits.memoryMax != null) {
       # A drop-in on the slice logind makes for the user, so its sessions, its linger units and

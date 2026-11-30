@@ -57,7 +57,7 @@ let
       changed = [ "systemd/system" "tmpfiles.d" ];
     };
     units = {
-      added = [ "caf-wireguard.service" "user-450.slice" ];
+      added = [ "caf-postgres.service" "caf-wireguard.service" "user-450.slice" ];
       # The unit that sets linger lists every user with linger on; the one that applies tmpfiles
       # rules at activation names their directory.
       changed = [ "linger-users.service" "systemd-tmpfiles-resetup.service" ];
@@ -68,7 +68,7 @@ let
     groups = { added = [ "caf" ]; changed = [ ]; };
     etc = { added = [ "caf-host/revision" "profiles/per-user/caf" "ssh/nix_authorized_keys.d/caf" ]; changed = [ ]; };
     daemons = {
-      added = [ "caf-wireguard" ];
+      added = [ "caf-postgres" "caf-wireguard" ];
       # The daemon that runs the activation script at boot, which now makes the caf user.
       changed = [ "activate-system" ];
     };
@@ -124,6 +124,71 @@ let
   );
 
   darwinRevision = darwinOn.config.environment.etc."caf-host/revision".text;
+
+  # The PostgreSQL server: its unit comes only with its option, listens on nothing but its
+  # socket, and keeps its directories under the home. Each entry is a reason it fails, or null.
+  pgChanges = home: {
+    noPackage.services.caf-host.postgres.package = lib.mkForce null;
+    dataOutside.services.caf-host.postgres.dataDir = lib.mkForce "/var/lib/postgresql";
+    socketOutside.services.caf-host.postgres.socketDir = lib.mkForce "/tmp";
+    socketDotDot.services.caf-host.postgres.socketDir = lib.mkForce "${home}/../run";
+    socketTooLong.services.caf-host.postgres.socketDir = lib.mkForce "${home}/${lib.fixedWidthString 90 "x" ""}";
+    tcpListen.services.caf-host.postgres.settings.listen_addresses = "*";
+    otherSocket.services.caf-host.postgres.settings.unix_socket_directories = "/tmp";
+    otherHba.services.caf-host.postgres.settings.hba_file = "/etc/pg_hba.conf";
+  };
+  pgOff = { services.caf-host.postgres.enable = lib.mkForce false; };
+  pgProblems =
+    system: on: unitPresent: unitFacts:
+    let
+      cfg = on.config.services.caf-host;
+      pg = import ./module/postgres.nix {
+        inherit lib cfg;
+        fpkgs = nixpkgs.legacyPackages.${on.config.nixpkgs.hostPlatform.system};
+      };
+      lines = lib.splitString "\n" pg.conf.text;
+      setting = k: lib.filter (lib.hasPrefix "${k} ") lines;
+      plain = builtins.unsafeDiscardStringContext;
+      accepted = lib.attrNames (lib.filterAttrs (_: change: !refused system change) (pgChanges cfg.home));
+      under = p: lib.hasPrefix "${cfg.home}/" p;
+    in
+    lib.filter (p: p != null) [
+      (if unitPresent on && !unitPresent (system pgOff) && !unitPresent (system off) then null
+       else "the server's unit is not there exactly when its option is on")
+      (if !on.config.services.postgresql.enable then null else "the host's services.postgresql is on")
+      (if setting "listen_addresses" == [ "listen_addresses = ''" ] then null else "a TCP listen setting")
+      (if setting "unix_socket_directories" == [ "unix_socket_directories = '${cfg.postgres.socketDir}'" ]
+          && setting "unix_socket_permissions" == [ "unix_socket_permissions = '0700'" ]
+       then null else "the socket's directory or mode")
+      (if lib.hasInfix "\nlocal all ${cfg.user} peer\n" pg.hba.text
+          && lib.length (lib.filter (l: l != "" && !lib.hasPrefix "#" l) (lib.splitString "\n" pg.hba.text)) == 1
+       then null else "an auth rule other than the user's peer rule")
+      (if under cfg.postgres.dataDir && under cfg.postgres.socketDir then null else "a directory outside the home")
+      (if lib.hasInfix (plain "${pg.conf}") (plain pg.start.text) && lib.hasInfix "--username=${cfg.user}" (plain pg.start.text)
+       then null else "the start script runs another config or role")
+      (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
+    ]
+    ++ unitFacts;
+  checkPg = name: problems: holds name (problems == [ ]) (lib.concatStringsSep "; " problems);
+
+  nixosPg =
+    let
+      s = nixosOn.config.systemd.services.caf-postgres.serviceConfig;
+    in
+    pgProblems samples.nixos nixosOn (sys: sys.config.systemd.units ? "caf-postgres.service") (
+      lib.optional (!(s.User == "caf" && s.PrivateNetwork && s.ReadWritePaths == [ nixosOn.config.services.caf-host.home ]))
+        "the unit is not the user's, or has a network, or writes outside the home"
+    );
+  darwinPg =
+    let
+      d = darwinOn.config.launchd.daemons.caf-postgres.serviceConfig;
+      home = darwinOn.config.services.caf-host.home;
+    in
+    pgProblems samples.darwin darwinOn (sys: sys.config.launchd.daemons ? caf-postgres) (
+      lib.optional (!(d.UserName == "caf" && d.Label == "org.caf.postgres"
+        && lib.hasPrefix "${home}/" d.StandardOutPath && lib.hasPrefix "${home}/" d.StandardErrorPath))
+        "the daemon is not the user's org.caf.postgres, or logs outside the home"
+    );
 in
 {
   darwin-system-packages = holds "darwin-system-packages" (sameSystemPackages darwinOn darwinOff)
@@ -136,6 +201,9 @@ in
     let missed = notRefused samples.darwin; in
     holds "darwin-key-paths" (missed == [ ] && darwinKeyless) "accepted ${builtins.toJSON missed}, or the config holds a key";
 
+  darwin-postgres = checkPg "darwin-postgres" darwinPg;
+
+  nixos-postgres = checkPg "nixos-postgres" nixosPg;
   nixos-system-packages = holds "nixos-system-packages" (sameSystemPackages nixosOn nixosOff)
     "the module added to environment.systemPackages";
   nixos-gains-only-its-own =

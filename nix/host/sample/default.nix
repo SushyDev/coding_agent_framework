@@ -26,6 +26,13 @@ let
       ];
     };
   };
+
+  # The server at the major the app would pick, and a setting of each kind.
+  postgres = pkgs: {
+    enable = true;
+    package = pkgs.postgresql_17;
+    settings = { fsync = false; max_connections = 200; shared_buffers = "128MB"; };
+  };
 in
 {
   inherit revision pool;
@@ -42,7 +49,11 @@ in
           networking.hostName = "pool-sample";
           services.openssh.enable = true;
           system.stateVersion = "26.05";
-          services.caf-host = pool // { limits.cpuWeight = 20; limits.memoryMax = "24G"; };
+          services.caf-host = pool // {
+            postgres = postgres nixpkgs.legacyPackages.x86_64-linux;
+            limits.cpuWeight = 20;
+            limits.memoryMax = "24G";
+          };
         }
         change
       ];
@@ -57,7 +68,7 @@ in
           nixpkgs.hostPlatform = "aarch64-darwin";
           networking.hostName = "pool-sample";
           system.stateVersion = 6;
-          services.caf-host = pool;
+          services.caf-host = pool // { postgres = postgres nixpkgs.legacyPackages.aarch64-darwin; };
         }
         change
       ];

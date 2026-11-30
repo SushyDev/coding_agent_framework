@@ -47,6 +47,35 @@ let
       };
     };
   };
+  # The server's directories stay under the user's home: a path below it, with no `.` or `..`
+  # step that could lead out. Its socket's path must fit a socket address (104 bytes on macOS,
+  # with the NUL), with the longest port.
+  pg = cfg.postgres;
+  underHome =
+    p:
+    lib.hasPrefix "${cfg.home}/" p
+    && !(lib.any (s: s == "" || s == "." || s == "..") (lib.drop 1 (lib.splitString "/" p)));
+  refusedSettings = lib.intersectLists (import ./postgres.nix { inherit fpkgs lib cfg; }).fixedKeys (
+    lib.attrNames pg.settings
+  );
+  postgresAssertions = lib.optionals pg.enable [
+    {
+      assertion = pg.package != null;
+      message = "services.caf-host.postgres.package must name the server (the app picks the major).";
+    }
+    {
+      assertion = underHome pg.dataDir && underHome pg.socketDir;
+      message = "services.caf-host.postgres.dataDir and socketDir must be under ${cfg.home}.";
+    }
+    {
+      assertion = lib.stringLength pg.socketDir + lib.stringLength "/.s.PGSQL.65535" <= 103;
+      message = "services.caf-host.postgres.socketDir is too long for a Unix socket's path.";
+    }
+    {
+      assertion = refusedSettings == [ ];
+      message = "services.caf-host.postgres.settings may not set ${lib.concatStringsSep ", " refusedSettings}: the module does.";
+    }
+  ];
 in
 {
   options.services.caf-host = {
@@ -108,6 +137,49 @@ in
       '';
     };
 
+    postgres = {
+      enable = lib.mkEnableOption "the user's own PostgreSQL server, on a Unix socket under its home";
+
+      package = mkOption {
+        type = types.nullOr types.package;
+        default = null;
+        example = lib.literalExpression "pkgs.postgresql_17";
+        description = ''
+          The server's package, required when the server is enabled: the app picks the major
+          version its migrations run on. A data directory made by another major is refused by
+          the server when it starts.
+        '';
+      };
+
+      dataDir = mkOption {
+        type = types.strMatching "/[^\n]+";
+        default = "${cfg.home}/postgres/data";
+        defaultText = lib.literalExpression ''"''${home}/postgres/data"'';
+        description = "The server's data directory, under the user's home; initdb makes it.";
+      };
+
+      socketDir = mkOption {
+        type = types.strMatching "/[^\n]+";
+        default = "${cfg.home}/postgres/run";
+        defaultText = lib.literalExpression ''"''${home}/postgres/run"'';
+        description = ''
+          The directory of the server's one socket, under the user's home: what a job's
+          `PGHOST` names.
+        '';
+      };
+
+      settings = mkOption {
+        type = types.attrsOf (types.oneOf [ types.bool types.int types.float types.str ]);
+        default = { };
+        example = { shared_buffers = "512MB"; fsync = false; };
+        description = ''
+          Lines of `postgresql.conf`. The module sets the listen address (none), the socket's
+          directory and mode, and the auth files; a setting that names one of those, the data
+          directory or an include is refused.
+        '';
+      };
+    };
+
     wireguard = {
       enable = lib.mkEnableOption "a WireGuard interface `caf0` for the pool's own network";
 
@@ -142,7 +214,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = [
+    assertions = postgresAssertions ++ [
       {
         assertion = cfg.authorizedKeyFile != null;
         message = "services.caf-host.authorizedKeyFile must name the framework's public key.";

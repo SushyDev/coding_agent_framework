@@ -1,0 +1,88 @@
+# The caf user's own PostgreSQL server: its config files and the script its unit runs. Both
+# platforms' units run the same script as the user. The server listens on a Unix socket under
+# the user's home and on no TCP address, and its one role is the user, by peer authentication.
+#
+# It is not the host's `services.postgresql`: a host runs one of those, and the host's own user
+# may already run it for something else.
+{ fpkgs, lib, cfg }:
+
+let
+  pg = cfg.postgres;
+
+  # What the module sets itself and the settings may not name: they would open TCP, move the
+  # socket, the data or the auth rules, or read another file in.
+  fixedKeys = [
+    "listen_addresses"
+    "unix_socket_directories"
+    "unix_socket_group"
+    "unix_socket_permissions"
+    "hba_file"
+    "ident_file"
+    "data_directory"
+    "config_file"
+    "include"
+    "include_dir"
+    "include_if_exists"
+  ];
+
+  value =
+    v:
+    if builtins.isBool v then
+      (if v then "on" else "off")
+    else if builtins.isString v then
+      "'${lib.replaceStrings [ "'" ] [ "''" ] v}'"
+    else
+      toString v;
+
+  hba = fpkgs.writeText "caf-postgres-hba.conf" ''
+    # Written by the caf-host module: the user, over the Unix socket, by its uid. Nothing else.
+    local all ${cfg.user} peer
+  '';
+
+  ident = fpkgs.writeText "caf-postgres-ident.conf" ''
+    # Written by the caf-host module: no user maps.
+  '';
+
+  fixed = {
+    listen_addresses = "";
+    unix_socket_directories = pg.socketDir;
+    unix_socket_permissions = "0700";
+    hba_file = "${hba}";
+    ident_file = "${ident}";
+  };
+
+  conf = fpkgs.writeText "caf-postgres.conf" (
+    "# Written by the caf-host module.\n"
+    + lib.concatStrings (
+      lib.mapAttrsToList (k: v: "${k} = ${value v}\n") (pg.settings // fixed)
+    )
+  );
+
+  bin = lib.getBin pg.package;
+in
+{
+  inherit fixedKeys conf hba;
+
+  # Makes the directories, runs initdb into a new directory on the first start (and moves it into
+  # place only when it is whole), then becomes the server. A data directory that exists without
+  # PG_VERSION is refused rather than written over.
+  start = fpkgs.writeShellScript "caf-postgres-start" ''
+    set -euo pipefail
+    umask 077
+    export PATH=${lib.makeBinPath [ fpkgs.coreutils ]}
+    data=${lib.escapeShellArg pg.dataDir}
+    socket=${lib.escapeShellArg pg.socketDir}
+    install -d -m 0700 "$socket" "$(dirname "$data")"
+    if [ ! -e "$data/PG_VERSION" ]; then
+      if [ -e "$data" ]; then
+        echo "caf-postgres: $data exists but holds no PG_VERSION; refusing to initdb over it" >&2
+        exit 1
+      fi
+      rm -rf "$data.initdb"
+      ${bin}/bin/initdb --pgdata="$data.initdb" --username=${lib.escapeShellArg cfg.user} \
+        --auth=peer --encoding=UTF8 --no-locale
+      mv "$data.initdb" "$data"
+    fi
+    exec ${bin}/bin/postgres -D "$data" -c config_file=${conf}
+  '';
+}
