@@ -760,6 +760,56 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{status: "delivered", via: "launch"}} = settled(ctx, w)
   end
 
+  # Limit.tla's Hold (F-415): an interactive delegate whose report was taken keeps its session,
+  # and a later turn of it stops at a limit. Its word to go on before a move is stored, as a
+  # notice under the limit's key, once: the row stays finished, its report and its turn as they
+  # were. At the reset a live session takes it; a gone one is not resumed for it.
+  test "a finished interactive delegate's later turn at a limit takes its word, once", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
+               interactive: true
+             )
+
+    text = "Go.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text), reply("m1", "Done.")])
+    assert {:ok, finished} = cue_until(ctx, id, &(&1.status == "finished"))
+
+    hit = %{
+      "type" => "assistant",
+      "uuid" => "a-limit",
+      "isApiErrorMessage" => true,
+      "apiError" => "usage_limit_reached",
+      "quotaLimits" => %{"status" => "rejected", "resetsAt" => 1_800_000_000},
+      "message" => %{"id" => "m2", "stop_reason" => "stop_sequence", "content" => []}
+    }
+
+    lines(path, [user("One more thing."), hit])
+    Transcripts.read(ctx.dopts[:transcripts])
+    key = "limit:#{name}:1800000000"
+
+    assert {:ok, :stored} = Delegates.go_on(ctx.delegates, name, "Go on.", key, resume: false)
+    assert {:ok, :live} = Delegates.go_on(ctx.delegates, name, "Go on.", key)
+
+    # Its report goes to its parent as any report does; the word moves no turn to it.
+    assert %{status: "finished", text: "Done.", resume_uuid: resume_uuid} =
+             Table.get(ctx.dtable, id)
+
+    assert resume_uuid == finished.resume_uuid
+
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
+    under = "key:" <> key
+
+    assert [%{kind: "notice", to_agent: ^name, reply_to: ^under}] =
+             Enum.filter(rows, &(&1.text == "Go on."))
+
+    assert {:ok, :stopped} = Sessions.stop(ctx.dopts[:sessions], name)
+    assert {:refused, {:finished, :gone}} = Delegates.go_on(ctx.delegates, name, "Go on.", key)
+  end
+
   # F-282: a branch's second delegate, started once its first is stopped. Its agent row named the
   # first's session, whose transcript is long by then, when its brief was marked; its start
   # made a new session, whose first line is the brief's. The brief settles delivered by it, and

@@ -50,6 +50,10 @@
 (* refused, failed or unknown leaves it to a `limit` prompt, never to a    *)
 (* second move. A main session never moves on its own: its `limit` prompt *)
 (* offers the move beside the wait, and only a person's answer moves it.   *)
+(* The word to go on is stored and held before the move (Hold), for every  *)
+(* agent: a delegate whose report was taken and whose session lives       *)
+(* (Finished; a later turn of it hit the limit) too, as Delegates.go_on    *)
+(* stores it for a `finished` row with its report left taken (F-415).      *)
 (*                                                                         *)
 (* Models Usage (the account's record: `limited_until`, read from any      *)
 (* agent's evidence), the Scheduler's gate on it, Sessions' turn state     *)
@@ -122,6 +126,7 @@ CONSTANTS
     Agents,       \* the agents on the account
     Headless,     \* the headless ones; the rest are interactive
     Mains,        \* the main sessions; the rest are delegates
+    Finished,     \* interactive delegates whose report was taken, their sessions live (F-415)
     Others,       \* another account exists that a move may go to
     CanSpend,     \* the account's record allows usage credits (`overageStatus`)
     MaxLimits,    \* the most times the account's window closes in one behavior
@@ -145,10 +150,12 @@ Breaks == {
     "MoveMain",        \* a main session is moved as a delegate is, on the framework's own
     "MoveTwice",       \* the move's claim is not checked, so a limit may be moved from twice
     "LimitReport",     \* a headless delegate's result at a limit is taken as its report
-    "NoRepick"         \* a waiting start goes at its reset on the pick it was refused by
+    "NoRepick",        \* a waiting start goes at its reset on the pick it was refused by
+    "RefuseFinished"   \* the word before a move is refused for a delegate whose report was taken
 }
 
 ASSUME Break \in Breaks
+ASSUME Finished \subseteq (Agents \ Headless) \ Mains
 ASSUME Headless \subseteq Agents /\ Mains \subseteq Agents /\ Others \in BOOLEAN
 ASSUME CanSpend \in BOOLEAN /\ Starts \in BOOLEAN
 ASSUME MaxLimits \in Nat \ {0} /\ Bound \in Nat \ {0} /\ AutoMax \in Nat
@@ -220,6 +227,7 @@ VARIABLES
     where,      \* Sessions: a -> "here", or "there" once moved to the other account
     mv,         \* Acts: a -> the limit whose move was claimed (or asked of a person; 0: none)
     mvBy,       \* Sessions: a -> the claimed move is a person's answer
+    held,       \* Mailbox: a -> the limit whose word to go on is stored and held for its move
     reported,   \* Delegates: a -> its report was taken (a headless delegate's)
     sr,         \* Delegates or Mains: the start's row (StartRows)
     sAt,        \* ... the limit whose reset its row waits for (0: none)
@@ -238,7 +246,7 @@ VARIABLES
 
 ccVars == <<cc, screen, live, autos, stale, hits, hitLim, menus>>
 rowVars == <<seen, lim, step, label, byPerson, cp, pp, goes, noted>>
-moveVars == <<far, room, where, mv, mvBy>>
+moveVars == <<far, room, where, mv, mvBy, held>>
 ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
 startVars == <<sr, sAt, sp>>
 vars == <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
@@ -280,7 +288,7 @@ Close ==
     /\ near' \in BOOLEAN
     /\ far' \in IF Others THEN BOOLEAN ELSE {FALSE}
     /\ UNCHANGED <<ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts, room,
-                   where, mv, mvBy>>
+                   where, mv, mvBy, held>>
 
 \* Time reaches the reset.
 Reset ==
@@ -613,7 +621,7 @@ Rooms ==
     /\ Others
     /\ room' = ~room
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, far, where, mv, mvBy>>
+                   ghosts, far, where, mv, mvBy, held>>
 
 \* Before the reset, an agent whose limit's reset is more than `move_after` away (`far`), with
 \* another usable account that has room, is moved: the agent row says first that this limit's
@@ -634,7 +642,7 @@ Away(a) ==
             /\ mvBy' = [mvBy EXCEPT ![a] = FALSE]
             /\ UNCHANGED pp
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
-                   due, wkey, req, pend, restarts, ghosts, far, room, where>>
+                   due, wkey, req, pend, restarts, ghosts, far, room, where, held>>
 
 \* A person answers a limit prompt "move": the move is theirs, a main's or a delegate's.
 AnswerMove(a) ==
@@ -647,7 +655,20 @@ AnswerMove(a) ==
     /\ streak' = [streak EXCEPT ![a] = 0]
     /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
                    pend, restarts, stored, ownGone, pressedOn, grants, wrong, far, room, where, mv,
-                   moves>>
+                   moves, held>>
+
+\* The claimed move's word to go on, stored first under the limit's key and held while the agent
+\* is limited (F-191; its carrying by the move's resume is Move.tla's WordStored), so a failed
+\* move's word at the reset is the same row. A delegate whose report was taken and whose session
+\* lives (Finished: an interactive one after its report, a later turn of it at the limit) gets
+\* it as any agent does (F-415): its turn at the limit is still to go on after the move, and its
+\* report stays taken. Under RefuseFinished it is refused for such a row, and nothing goes on.
+Hold(a) ==
+    /\ step[a] = "move" /\ held[a] # lim[a] /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ ~(Break = "RefuseFinished" /\ reported[a])
+    /\ held' = [held EXCEPT ![a] = lim[a]]
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+                   ghosts, far, room, where, mv, mvBy>>
 
 \* The Mover's one move, decided on the newest record: drained, ended, the conversation
 \* copied, resumed on the other account under its name and session id, where it runs. Refused
@@ -661,7 +682,7 @@ Moved(a) ==
     /\ stale' = [stale EXCEPT ![a] = FALSE]
 
 MoveAct(a) ==
-    /\ step[a] = "move" /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ step[a] = "move" /\ cc[a] \notin {"working", "done"} /\ Current(a) /\ held[a] = lim[a]
     /\ moves' = [moves EXCEPT ![a][lim[a]] = IF mvBy[a] THEN @ ELSE @ + 1]
     /\ wrong' = wrong \cup (IF a \in Mains /\ ~mvBy[a] THEN {"moved a main unasked"} ELSE {})
     /\ \/ /\ room /\ Moved(a)
@@ -675,7 +696,7 @@ MoveAct(a) ==
           /\ pp' = [pp EXCEPT ![a] = TRUE]
     /\ UNCHANGED <<n, win, near, autos, hits, hitLim, menus, outside, rec, seen, lim, label,
                    byPerson, cp, goes, noted, due, wkey, req, pend, restarts, stored, ownGone,
-                   pressedOn, streak, grants, far, room, mv, mvBy>>
+                   pressedOn, streak, grants, far, room, mv, mvBy, held>>
 
 \* Delegates reads a headless delegate's turn from its stream: the `result` that ends the turn
 \* its brief (or its word to go on) began is its report, and its work ends there. A result at a
@@ -778,7 +799,8 @@ Init ==
     /\ where = [a \in Agents |-> "here"]
     /\ mv = [a \in Agents |-> 0]
     /\ mvBy = [a \in Agents |-> FALSE]
-    /\ reported = [a \in Agents |-> FALSE]
+    /\ reported = [a \in Agents |-> a \in Finished]
+    /\ held = [a \in Agents |-> 0]
     /\ moves =[a \in Agents |-> [k \in Limits |-> 0]]
     /\ cc = [a \in Agents |-> "working"]
     /\ screen = [a \in Agents |-> "input"]
@@ -815,7 +837,7 @@ Init ==
 Framework(a) ==
     \/ Read(a) \/ Look(a) \/ CreditsDefault(a) \/ CreditsGone(a) \/ Press(a) \/ Unsure(a)
     \/ Abandoned(a) \/ Overdue(a) \/ GoOn(a) \/ Send(a) \/ Sent(a) \/ Deliver(a) \/ Continued(a)
-    \/ Ended(a) \/ Away(a) \/ MoveAct(a)
+    \/ Ended(a) \/ Away(a) \/ Hold(a) \/ MoveAct(a)
 
 Person(a) ==
     \/ GoesStale(a) \/ Esc(a) \/ Type(a) \/ Exit(a) \/ AnswerLimit(a) \/ AnswerMove(a) \/ Leave(a)
@@ -841,7 +863,7 @@ Fairness ==
           /\ WF_vars(Kept(Abandoned(a))) /\ WF_vars(Kept(Overdue(a))) /\ WF_vars(Kept(GoOn(a)))
           /\ WF_vars(Kept(Send(a))) /\ WF_vars(Kept(Sent(a))) /\ WF_vars(Kept(Deliver(a)))
           /\ WF_vars(Kept(Continued(a))) /\ WF_vars(Kept(Ended(a))) /\ WF_vars(Kept(Away(a)))
-          /\ WF_vars(Kept(MoveAct(a)))
+          /\ WF_vars(Kept(Hold(a))) /\ WF_vars(Kept(MoveAct(a)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -864,7 +886,7 @@ TypeOK ==
     /\ noted \in [Agents -> Limits]
     /\ pend \in [Agents -> Limits] /\ restarts \in 0..MaxRestarts
     /\ far \in BOOLEAN /\ room \in BOOLEAN /\ where \in [Agents -> {"here", "there"}]
-    /\ mv \in [Agents -> Limits] /\ mvBy \in [Agents -> BOOLEAN]
+    /\ mv \in [Agents -> Limits] /\ mvBy \in [Agents -> BOOLEAN] /\ held \in [Agents -> Limits]
     /\ reported \in [Agents -> BOOLEAN]
     /\ sr \in StartRows /\ sAt \in Limits /\ sp \in BOOLEAN
 
@@ -911,6 +933,9 @@ MoveOnce == \A a \in Agents : \A k \in Limits : moves[a][k] <= 1
 \* Liveness: every agent marked limited, once its limit's reset passed, goes on or is a
 \* person's prompt, or a person took it ("leave").
 NoAgentLeftLimited == \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ pp[a] \/ step[a] = "left")
+
+\* Liveness: a claimed move runs, or is a person's prompt: it never stops at its word (F-415).
+MoveEnds == \A a \in Agents : step[a] = "move" ~> step[a] # "move"
 
 \* Liveness: every limit record is read: the agent's row says so.
 RecordRead == \A a \in Agents : hits[a] > seen[a] ~> hits[a] = seen[a]
