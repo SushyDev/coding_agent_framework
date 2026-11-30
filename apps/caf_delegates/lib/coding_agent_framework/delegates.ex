@@ -418,9 +418,15 @@ defmodule CodingAgentFramework.Delegates do
   is `Sessions`'. With `resume: false` (before a move, F-191) the word is stored and nothing
   resumes: `{:ok, :stored}`, the move's resume carrying it.
 
-  Refused with nothing written: `{:no_delegate, name}`, `{:status, status}` for a row not
-  `running`, `{:not_limited, what}` for a turn not at a limit, and `:session_running` for a
-  process gone whose agent row is not yet free.
+  An interactive row `finished` (F-415: its report taken, its session live, a later turn of it
+  at the limit) takes the word too, as a notice under `key` (`Mailbox.notify/4`), as a main's
+  word: its report stays taken and its turn is not moved to the word. `{:ok, :stored}` with
+  `resume: false`, `{:ok, :live}` for a live process; a gone one is not resumed.
+
+  Refused with nothing written: `{:no_delegate, name}`, `{:status, status}` for a row neither
+  `running` nor an interactive `finished` one, `{:not_limited, what}` for a turn not at a
+  limit, `{:finished, :gone}` for a finished row's process gone with `resume: true`, and
+  `:session_running` for a process gone whose agent row is not yet free.
 
       Delegates.go_on(delegates, "app-unit-review", "Go on.", "limit:app-unit-review:1800000000")
       #=> {:ok, %{id: 1, name: "app-unit-review", session_id: "…", account: "work", …}}
@@ -676,20 +682,11 @@ defmodule CodingAgentFramework.Delegates do
     agent = row && agent(s, row)
 
     with %{} <- agent || {:refused, {:no_delegate, name}},
-         true <- row.status == "running" or {:refused, {:status, row.status}},
-         {:ok, live?} <- limited_turn(s, row, agent),
-         uuid = Turn.word_uuid(key),
-         {:ok, _} <- Mailbox.go_on(s.mailbox, row.name, text, uuid) do
-      if row.resume_uuid != uuid, do: write(s, row, resume_uuid: uuid)
-      row = Table.get(s.db, row.id)
-
-      cond do
-        # Before a move (F-191): the word is held, and the move's resume carries it.
-        not resume? -> {:reply, {:ok, :stored}, s}
-        live? and Agents.running?(agent) -> {:reply, {:ok, :live}, s}
-        Agents.free?(agent) -> went_on(s, row, agent, from)
-        true -> {:reply, {:refused, :session_running}, s}
-      end
+         true <- word_status?(row, agent) or {:refused, {:status, row.status}},
+         {:ok, live?} <- limited_turn(s, row, agent) do
+      if row.status == "finished",
+        do: {:reply, finished_word(s, row, live?, text, key, resume?), s},
+        else: running_word(s, row, agent, live?, {text, key, resume?}, from)
     else
       other -> {:reply, other, s}
     end
@@ -2022,6 +2019,54 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp interactive_limit(_s, _agent), do: :unread
+
+  # A row whose word to go on this stores: a running one, whose brief's turn (or an earlier
+  # word's) is still open, or a finished interactive one (F-415): its report was taken, its
+  # session lives, and a later turn of it stopped at the limit. A headless one's process ends
+  # with its report, so no later turn of it stops at a limit.
+  defp word_status?(%{status: "running"}, _agent), do: true
+  defp word_status?(%{status: "finished"}, agent), do: how(agent) == :interactive
+  defp word_status?(_row, _agent), do: false
+
+  # A running row's word is its turn's: the row's turn is that word's from now, so its reply
+  # is the report.
+  defp running_word(s, row, agent, live?, {text, key, resume?}, from) do
+    uuid = Turn.word_uuid(key)
+
+    case Mailbox.go_on(s.mailbox, row.name, text, uuid) do
+      {:ok, _} ->
+        if row.resume_uuid != uuid, do: write(s, row, resume_uuid: uuid)
+        row = Table.get(s.db, row.id)
+
+        cond do
+          # Before a move (F-191): the word is held, and the move's resume carries it.
+          not resume? -> {:reply, {:ok, :stored}, s}
+          live? and Agents.running?(agent) -> {:reply, {:ok, :live}, s}
+          Agents.free?(agent) -> went_on(s, row, agent, from)
+          true -> {:reply, {:refused, :session_running}, s}
+        end
+
+      other ->
+        {:reply, other, s}
+    end
+  end
+
+  # A finished row's word (F-415) goes on with the later turn that stopped at the limit, not
+  # with a report: its report stays taken, and the row's turn is not moved to the word, so
+  # nothing reads the word's reply as a second report. It is a notice under the limit's key,
+  # stored once per limit, as a main's word is. Held before a move, the move's resume carries
+  # it; at the reset `Mailbox` hands it into the live session's ended turn. A gone process is
+  # not resumed for it: the delegate's work is done, and the refusal writes nothing.
+  defp finished_word(s, row, live?, text, key, resume?) do
+    if resume? and not live? do
+      {:refused, {:finished, :gone}}
+    else
+      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+        {:ok, _} -> if resume?, do: {:ok, :live}, else: {:ok, :stored}
+        other -> other
+      end
+    end
+  end
 
   # The word to go on after a usage limit, as the resume's first line (F-152), or an
   # interactive one's prompt by launch (F-191), under the start's lease (no claim of its own:

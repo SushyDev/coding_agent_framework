@@ -537,8 +537,8 @@ defmodule CodingAgentFramework.Limits do
   end
 
   # The word to go on, stored before the move under the limit's key, held while the agent is
-  # limited: a headless delegate's as `Delegates`' word (no resume of its own), any other as a
-  # notice through `Mailbox`.
+  # limited: a delegate's as `Delegates`' word (no resume of its own; a finished one's too, its
+  # report left taken, F-415), a main's as a notice through `Mailbox`.
   defp held_word(s, row, l) do
     key = "limit:#{row.name}:#{l["until"]}"
 

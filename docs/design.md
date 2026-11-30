@@ -4409,7 +4409,7 @@ moves it (`NeverMovesMain`). The move is a remedy on the healer's allow-list (`m
 How a limited agent's move goes (F-187's new-1, decided; `Move.tla`'s `Limited`, built in
 F-191). The healer stores the word to go on first, under the limit's key, held while the agent
 is `limited` (a delegate's through `Delegates.go_on/5` with no resume of its own, a main's as
-the notice it gets at a reset); the word says only that the turn stopped at a usage limit and
+the notice it gets at a reset; `Limit.tla`'s Hold); the word says only that the turn stopped at a usage limit and
 to go on, true whether the agent moved or waited (F-187's new-3), so a failed move's word at the
 reset is the same row. Then the `Mover`, which takes the healer's claim as its own act:
 
@@ -4558,6 +4558,16 @@ asks the absence and clears it at once, `Watch.clear/3` as that person, as `Reco
 a `remedy` prompt's answer; a pick refused at the reset is still asked. `Heal.tla`'s
 SettledLeft takes the state as asked and closed in one step, `Remedies.tla`'s `LeftNotAsked`
 checks no prompt of it is open, and `Break_Remedies_AskLeft` (the leave not copied) breaks it.
+
+Built in F-415: an interactive delegate whose report was taken keeps its session, and a later
+turn of it (a message's) may stop at a limit. Its row in `Delegates` is `finished`, and
+`Delegates.go_on/5` refused its word, so its move stopped at the word. It now takes the word,
+as a notice under the limit's key, as a main's: the word is still needed, since after the move
+the resume carries it as its first row and the turn that stopped goes on, but it is not a
+report's turn, so the row's turn and its taken report stay as they were. At the reset a live
+session takes it; a gone one is not resumed for it (`{:finished, :gone}`, a `limit` prompt).
+`Limit.tla`'s Hold stores the word before every move, `MoveEnds` checks a claimed move never
+stops there, and `Break_Limit_RefuseFinished` is the refusal seen.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

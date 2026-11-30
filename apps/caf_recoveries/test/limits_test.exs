@@ -464,6 +464,43 @@ defmodule CodingAgentFramework.LimitsTest do
     assert_received {:go_on, "app-unit-n", _, ^key}
   end
 
+  # Limit.tla's Hold and MoveEnds (F-415): a delegate whose report was taken, its session live,
+  # a later turn of it at a limit far from its reset. `Delegates.go_on/5` stores its word for a
+  # finished row too (`{:ok, :stored}`, `DelegatesInteractiveTest`'s), so it moves once and its
+  # record ends `moved`. A word refused (as it was for such a row) is the `limit` prompt.
+  test "a finished delegate far from its reset moves once; a word refused is asked", ctx do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-unit-f", kind: "delegate")
+    agent!(ctx, "app-unit-g", kind: "delegate")
+    hit!(ctx, "app-unit-f", "f1", until: far)
+    hit!(ctx, "app-unit-g", "g1", until: far)
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+
+    Agent.update(
+      ctx.world,
+      &Map.merge(&1, %{
+        :room => {:ok, "spare"},
+        {:go_on, "app-unit-f"} => {:ok, :stored},
+        {:go_on, "app-unit-g"} => {:refused, {:status, "finished"}}
+      })
+    )
+
+    healer = healer!(ctx)
+    assert settle(healer, ctx, "app-unit-f") == "move"
+    key = "limit:app-unit-f:#{far}"
+    assert_received {:held, "app-unit-f", _text, ^key}
+    assert_received {:move, "framework", "app-unit-f", "spare", id}
+    assert {:ok, _} = Acts.acted(ctx.acts, id)
+    assert {:ok, :verified} = Acts.answered(ctx.acts, id, {:ok, "spare"})
+    assert settle(healer, ctx, "app-unit-f") == "moved"
+    refute_received {:move, _, "app-unit-f", _, _}
+    refute_received {:held, "app-unit-f", _, _}
+
+    assert step(ctx, "app-unit-g") == "prompt"
+    assert limit(ctx, "app-unit-g")["why"] =~ "finished"
+    refute_received {:move, _, "app-unit-g", _, _}
+  end
+
   # NeverMovesMain (F-191): a main far from its reset is never moved on the framework's own; its
   # `limit` prompt offers the move beside the wait, once per limit, and a person's answer moves
   # it, a claim of its own with the person named.
