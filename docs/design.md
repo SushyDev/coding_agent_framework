@@ -1705,7 +1705,17 @@ any reply does (new-4).
     stays expired for the pool's `lost` bound (one hour by default, a placeholder that must
     pass every job's own timeout, since a job's wrapper ends it on its host) has its leases
     released `host_lost` (`Pool.tla`'s `Gone` and `ReleaseLost`, rule `RunningKeepsLease`).
-    Runs.Plug places on the granted host from F-373; until then nothing asks `where: :pool`.
+    **A pool job asks its own lease** (F-387, `RemotePlace.tla`'s `PoolSpec`): `Jobs.run/6`'s
+    `lease: %{where: :pool, needs:, key:, class:, module:, units:}`. Its row is written `asked`
+    with no host, and the grant's host is written on it with the lease, in the one step that
+    compares against the run's end. The placement then runs on that host; one refused there
+    (the host away, or its copy busy there with `alone`) sent nothing: the row is `refused`,
+    the lease released, and the call answers `{:refused, {:placement, reason}}` so its caller
+    asks again. A pool job's host that stops answering does not end its call: its lease is read
+    until it is marked lost (`{:unknown, {:lost, fence}}`, the row owed) or the host answers,
+    so a pool app gives the `Scheduler` an `interval:`, the most the lost mark lags the expiry.
+    A job whose start bound and timeout pass the pool's `lost` is refused `too_long_for_pool`
+    before any row. Runs.Plug asks for it from F-388; until then nothing asks `where: :pool`.
     **A result is fenced** (F-371, `Pool.tla`'s `Read` and `ResultIsNewest`, `RemoteRun.tla`'s
     `RemoteRun_Regrant`): a run granted again is a new job of the same run (`Jobs.run/6`'s
     `run:`) under a newer lease, and each job's row keeps its lease id. A job's end, and the
@@ -1789,7 +1799,8 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   under the home, and listens on no TCP address, only on one socket in a directory under the
   home with mode `0700`; `caf` is its one role, by peer authentication. That directory is what
   a job's `PGHOST` names there. The module writes it, the port and the server's own `psql` to
-  `/etc/caf-host/postgres`, one line by tabs, and a host entry names that file as `postgres:`;
+  `/etc/caf-host/postgres`, one line by tabs. `Hosts` answers that file as a `pool: true`
+  host's `postgres:` without its entry naming it (F-387); an entry that names one keeps its own;
 - each run with a database (`Jobs.run/6`'s `db: %{template: paths, migrate: argv}`, F-372,
   `Clone.tla`) clones one of its own on its pool host, so it reaches it without a forward. The
   files `paths` names in the worktree and the app's migrate command hash to a digest, and the

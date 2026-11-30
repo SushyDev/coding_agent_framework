@@ -1238,6 +1238,14 @@ defmodule CodingAgentFramework do
     [pool: [hosts: hosts, beats: read, history: &Jobs.Work.history(work, &1), lost: p.lost]]
   end
 
+  # A pool job whose start and timeout outlast the pool's `lost` is refused (F-387).
+  defp jobs_pool(%{beats: nil}), do: []
+
+  defp jobs_pool(%{c: c}) do
+    {:ok, p} = Hosts.pool(c.pool)
+    [pool_lost: p.lost]
+  end
+
   defp read_beats(beats) do
     Hosts.Beats.all(beats)
   rescue
@@ -1790,7 +1798,7 @@ defmodule CodingAgentFramework do
               scheduler: pid.(:scheduler),
               nice: Config.nices(c),
               acts: pid.(:acts)
-            ] ++ notify_every}
+            ] ++ jobs_pool(w) ++ notify_every}
          end},
         # Right after `Jobs`, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
         # its stop ends each run on another host's stream `ended unknown stopping`, the job left

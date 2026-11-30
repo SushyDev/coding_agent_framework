@@ -1,0 +1,236 @@
+defmodule CodingAgentFramework.Jobs.PoolTest do
+  # F-387: a job that asks the pool (`RemotePlace.tla`'s `PoolSpec`). Two pool hosts, each a
+  # test sshd of this test's own (TestSshd) whose "host" is this machine, found by a `Hosts` of
+  # the test's own over ssh, with their programs on a directory of links. The beats the
+  # `Scheduler` grants from, and its clock, are stand-ins the test sets. Each test is named
+  # for the step or rule of the model it checks.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Scheduler, TestPostgres, TestSshd}
+
+  @gb 1_000_000_000
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    wt = Path.join(dir, "wt")
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    File.mkdir_p!(Path.join(wt, "migrations"))
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: env)
+    File.write!(Path.join(wt, "migrations/001.sql"), "CREATE TABLE one (n int);\n")
+
+    bin = Path.join(dir, "bin")
+    File.mkdir_p!(bin)
+
+    for name <- Hosts.needs(Host.local("x", "/bin/kill")),
+        do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    # `Programs.find/3` names the kernel with `uname -s`, which coreutils has beside kill.
+    File.ln_s!(Path.join(Path.dirname(program!(:kill)), "uname"), Path.join(bin, "uname"))
+
+    sshd = %{
+      "a" => TestSshd.start(Path.join(dir, "sshd-a"), name: "a"),
+      "b" => TestSshd.start(Path.join(dir, "sshd-b"), name: "b")
+    }
+
+    pg = TestPostgres.start(Path.join(dir, "pg"))
+
+    decl = fn name ->
+      %{host: sshd[name].host, dir: Path.join(dir, name), env: [{"PATH", bin}], pool: true}
+    end
+
+    # Host b's entry names this test's server; a's names none, so it is the host module's.
+    decls = %{"a" => decl.("a"), "b" => Map.put(decl.("b"), :postgres, pg.published)}
+    pool = %{revision: "r1"}
+    hosts = start_supervised!({Hosts, hosts: decls, dir: Path.join(dir, "hosts"), pool: pool})
+
+    {:ok, world} = Agent.start_link(fn -> %{beats: %{}, now: System.os_time(:millisecond)} end)
+    {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
+
+    scheduler =
+      start_supervised!(
+        {Scheduler,
+         db: Path.join(dir, "leases.db"),
+         host: "test",
+         resources: %{"slot" => 1},
+         holders: %{"job" => &Jobs.Work.state(work, &1)},
+         clock: fn -> Agent.get(world, & &1.now) end,
+         interval: 100,
+         pool: [
+           hosts: ["a", "b"],
+           beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
+           lost: 600_000
+         ]}
+      )
+
+    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    on = %{
+      "a" => %{hosts: hosts, dir: Path.join(dir, "a")},
+      "b" => %{hosts: hosts, dir: Path.join(dir, "b")},
+      "test" => %{programs: programs(), dir: Path.join(dir, "ws")}
+    }
+
+    jobs =
+      start_supervised!(
+        {Jobs,
+         dir: Path.join(dir, "jobs"),
+         copies: copies,
+         hosts: on,
+         on_late_end: fn _ -> :ok end,
+         scheduler: scheduler,
+         notify: &Scheduler.cue(scheduler, &1),
+         pool_lost: 600_000}
+      )
+
+    c = %{dir: dir, wt: wt, sshd: sshd, pg: pg, world: world, scheduler: scheduler, jobs: jobs}
+    for name <- ["a", "b"], do: beat(c, name)
+    c
+  end
+
+  # A fresh beat of `host` at the world's now: a Linux host of 4 free cores, or `more`.
+  defp beat(c, host, more \\ []) do
+    Agent.update(c.world, fn w ->
+      row = %{
+        host: host,
+        os: :linux,
+        cores: 4,
+        memory: 16 * @gb,
+        free_cores: 4,
+        free_memory: 16 * @gb,
+        veto: [],
+        beat_at: w.now,
+        late_at: w.now + 60_000,
+        expires_at: w.now + 120_000
+      }
+
+      put_in(w.beats[host], Map.merge(row, Map.new(more)))
+    end)
+  end
+
+  defp pool(more \\ []) do
+    lease = %{where: :pool, needs: %{}, key: nil, class: :heavy, module: "p", units: %{}}
+    Keyword.merge([lease: lease, timeout: 30_000], more)
+  end
+
+  # The job prints its copy's directory, then, as `wait-*`, waits (bounded) for the test's `go`;
+  # its mark says it ran.
+  defp run(c, id, opts) do
+    script = """
+    echo "$PWD"
+    case $1 in wait*) i=0; while [ ! -e "#{c.dir}/go" ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done ;; esac
+    : > "#{c.dir}/ran-$1"
+    """
+
+    {where, opts} = Keyword.pop(opts, :where, %{project: "p", name: "w-" <> id})
+    Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script, "caf-test", id], opts)
+  end
+
+  defp ran?(c, id), do: File.exists?(Path.join(c.dir, "ran-" <> id))
+
+  defp row(c, id) do
+    {:ok, row} = Jobs.row(c.jobs, id)
+    row
+  end
+
+  defp lease_of(c, id),
+    do: Enum.find(Scheduler.leases(c.scheduler), &(&1.request_id == "job:" <> id))
+
+  defp released(c, id),
+    do: await(fn -> if lease_of(c, id).released_at, do: {:ok, lease_of(c, id)} end)
+
+  defp running(c, id),
+    do:
+      await(fn ->
+        if match?({:ok, %{state: "running"}}, Jobs.row(c.jobs, id)), do: {:ok, :running}
+      end)
+
+  test "PoolGrant, Place: the row names the granted host, and the job runs there", c do
+    assert {:ok, %{exit: 0, log: log}} = run(c, "p1", pool())
+    %{host: host, lease: fence, state: "exited"} = row(c, "p1")
+    assert %{id: ^fence, host: ^host} = lease_of(c, "p1")
+    assert host in ["a", "b"]
+    assert String.starts_with?(log, Path.join(c.dir, host) <> "/")
+    assert {:ok, _} = released(c, "p1")
+  end
+
+  test "Refuse: a placement that finds its host away is refused, its lease released, nothing sent",
+       c do
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    TestSshd.stop(c.sshd["a"])
+
+    assert {:refused, {:placement, :host_away}} = run(c, "r1", pool())
+    assert %{state: "refused", reason: "host_away", host: "a"} = row(c, "r1")
+    assert {:ok, %{host: "a"}} = released(c, "r1")
+    refute ran?(c, "r1")
+  end
+
+  test "Refuse: a pool job alone whose copy is busy on the granted host is refused there", c do
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    where = %{project: "p", name: "shared"}
+    first = Task.async(fn -> run(c, "wait-c1", pool(where: where, alone: true)) end)
+    {:ok, _} = running(c, "wait-c1")
+
+    assert {:refused, {:placement, :copy_busy}} = run(c, "c2", pool(where: where, alone: true))
+    assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "c2")
+    assert {:ok, _} = released(c, "c2")
+    refute ran?(c, "c2")
+
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{exit: 0}} = Task.await(first, 15_000)
+  end
+
+  test "MovedOnlyWhenLost: a job whose host goes away waits on its lease, and ends once it is lost",
+       c do
+    me = self()
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+
+    spawn_link(fn -> send(me, {:answer, run(c, "wait-l1", pool(lease_read: 300))}) end)
+    {:ok, _} = running(c, "wait-l1")
+    %{lease: fence} = row(c, "wait-l1")
+    TestSshd.stop(c.sshd["a"])
+
+    # Its reads fail and its lease holds: no end, however many reads.
+    refute_receive {:answer, _}, 2_000
+    assert %{state: "running"} = row(c, "wait-l1")
+
+    # The host's beat expires: the Scheduler marks the lease lost at its next check.
+    Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
+    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, 10_000
+    assert %{state: "running", late: "owed"} = row(c, "wait-l1")
+    assert %{lost_at: lost, released_at: nil} = lease_of(c, "wait-l1")
+    assert is_integer(lost)
+    File.write!(Path.join(c.dir, "go"), "")
+  end
+
+  test "too long for the pool: refused before any row", c do
+    assert {:refused, :too_long_for_pool} = run(c, "t1", pool(timeout: 600_000))
+    assert {:refused, {:no_job, "t1"}} = Jobs.row(c.jobs, "t1")
+    assert lease_of(c, "t1") == nil
+  end
+
+  test "a pool job with a database gets its clone on the granted host", c do
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "a")})
+    migrate = "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
+    db = %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
+    sql = "SELECT current_database() FROM pg_tables WHERE tablename = 'one'"
+    script = ~s(#{program!(:psql)} -X -A -t -c "#{sql}")
+    where = %{project: "p", name: "w-d1"}
+    argv = [program!(:sh), "-c", script]
+
+    assert {:ok, %{exit: 0, log: log}} = Jobs.run(c.jobs, "d1", where, c.wt, argv, pool(db: db))
+    assert %{host: "b"} = row(c, "d1")
+    assert String.trim(log) =~ ~r/\Acaf_[0-9a-f]{8}_job_d1\z/
+  end
+
+  test "a slot job is unchanged: placed on its named host before its row", c do
+    lease = %{class: :heavy, module: "p", units: %{"slot" => 1}}
+    where = %{host: "test", project: "p", name: "w-s1"}
+
+    assert {:ok, %{exit: 0}} = run(c, "s1", lease: lease, timeout: 30_000, where: where)
+    assert %{host: "test", state: "exited"} = row(c, "s1")
+    assert %{host: nil} = lease_of(c, "s1")
+  end
+end
