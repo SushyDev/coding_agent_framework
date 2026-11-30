@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.SurfaceTest do
   alias CodingAgentFramework.{Mains, Services, ScreenStandIn, Shell}
   alias CodingAgentFramework.{Delegates, Operator, Scheduler, Tmux, Tracker}
   alias CodingAgentFramework.Acts
+
+  # The whole line a waiting wrapper prints once the drain answers it `retry`.
+  @stopping ~r/^caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/m
   alias CodingAgentFramework.Config
   alias CodingAgentFramework.Sessions.Table
 
@@ -1629,13 +1632,13 @@ defmodule CodingAgentFramework.SurfaceTest do
     err = Path.join(ctx.dir, "queued.err")
     queued = ~s('#{wrapper}' heavy toolu_q app-main -- 'echo ran' 2> '#{err}')
     second = Task.async(fn -> sh.(queued) end)
-    assert {:ok, _} = read_when(err, "caf-run: queued")
+    assert {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
 
     began = System.monotonic_time(:millisecond)
     :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
     took = System.monotonic_time(:millisecond) - began
 
-    assert {:ok, _} = read_when(err, "not granted yet (stopping)")
+    assert {:ok, _} = read_when(err, @stopping)
     assert took < 20_000, "the stop took #{took} ms: the listener waited out its bound"
 
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))

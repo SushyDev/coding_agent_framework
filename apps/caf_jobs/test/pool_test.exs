@@ -139,13 +139,16 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     do: Enum.find(Scheduler.leases(c.scheduler), &(&1.request_id == "job:" <> id))
 
   defp released(c, id),
-    do: await(fn -> if lease_of(c, id).released_at, do: {:ok, lease_of(c, id)} end)
+    do: await(fn -> if lease_of(c, id).released_at, do: {:ok, lease_of(c, id)} end, scaled(5_000))
 
   defp running(c, id),
     do:
-      await(fn ->
-        if match?({:ok, %{state: "running"}}, Jobs.row(c.jobs, id)), do: {:ok, :running}
-      end)
+      await(
+        fn ->
+          if match?({:ok, %{state: "running"}}, Jobs.row(c.jobs, id)), do: {:ok, :running}
+        end,
+        scaled(5_000)
+      )
 
   test "PoolGrant, Place: the row names the granted host, and the job runs there", c do
     assert {:ok, %{exit: 0, log: log}} = run(c, "p1", pool())
@@ -180,7 +183,11 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     opts = pool(where: where, alone: true, run: "c2", lease: lease)
     me = self()
     spawn_link(fn -> send(me, {:answer, ask(c, "c2", 1, 5, opts)}) end)
-    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    await(
+      fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end,
+      scaled(5_000)
+    )
 
     Scheduler.cue(c.scheduler, %{topic: "jobs"})
     assert %{"slot" => 1} = Scheduler.waiting(c.scheduler)
@@ -214,7 +221,7 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
     # The old job ends on a (the bound's promise), its row still owed: nothing reads it yet.
     File.write!(Path.join(c.dir, "go"), "")
-    await(fn -> if ran?(c, "wait-o1"), do: {:ok, :ended} end)
+    await(fn -> if ran?(c, "wait-o1"), do: {:ok, :ended} end, scaled(5_000))
     assert %{state: "running", late: "owed"} = row(c, "wait-o1")
 
     # The run alone asks until it runs, at most 5 more times. Its first ask is refused there,
@@ -295,7 +302,11 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
     me = self()
     spawn_link(fn -> send(me, {:answer, run(c, "q-2", opts)}) end)
-    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    await(
+      fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end,
+      scaled(5_000)
+    )
 
     # A check of the Scheduler's (a cue, then a call it answers after) grants nothing: a's beat
     # is fresh, but it is marked away.
@@ -351,7 +362,11 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     opts = cb.(lease: %{pool()[:lease] | units: %{"slot" => 1}})
     me = self()
     spawn_link(fn -> send(me, {:answer, run(c, "cb-2", opts)}) end)
-    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    await(
+      fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end,
+      scaled(5_000)
+    )
 
     # A check of the Scheduler's grants nothing: a's beat is fresh, but the run's lease holds it.
     Scheduler.cue(c.scheduler, %{topic: "jobs"})
@@ -364,10 +379,13 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     # refused `run_ended`, and nothing more runs on a.
     File.write!(Path.join(c.dir, "go"), "")
 
-    await(fn ->
-      Jobs.cue(c.jobs, %{topic: "jobs"})
-      if row(c, "wait-cb-1").state == "exited", do: {:ok, :ended}
-    end)
+    await(
+      fn ->
+        Jobs.cue(c.jobs, %{topic: "jobs"})
+        if row(c, "wait-cb-1").state == "exited", do: {:ok, :ended}
+      end,
+      scaled(5_000)
+    )
 
     assert_receive {:answer, {:refused, {:run_ended, "wait-cb-1"}}}, 20_000
     assert {:ok, %{host: "a"}} = released(c, "cb-2")
@@ -389,7 +407,11 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     opts = agent("k2", lease: %{pool()[:lease] | units: %{"slot" => 1}})
     me = self()
     spawn_link(fn -> send(me, {:answer, ask(c, "k2", 1, 5, opts)}) end)
-    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    await(
+      fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end,
+      scaled(5_000)
+    )
 
     # A check of the Scheduler's grants nothing: a's beat is fresh, but the copy's lease holds it.
     Scheduler.cue(c.scheduler, %{topic: "jobs"})

@@ -122,12 +122,15 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
   defp migrated(c), do: c.dir |> Path.join("migrated") |> File.read!() |> String.split()
 
   defp dropped(c, id) do
-    await(fn ->
-      case Jobs.row(c.jobs, id) do
-        {:ok, %{clone: nil}} -> {:ok, TestPostgres.databases(c.pg, job(c, id))}
-        other -> other
-      end
-    end)
+    await(
+      fn ->
+        case Jobs.row(c.jobs, id) do
+          {:ok, %{clone: nil}} -> {:ok, TestPostgres.databases(c.pg, job(c, id))}
+          other -> other
+        end
+      end,
+      scaled(5_000)
+    )
   end
 
   test "NoSharedClone, DropAfterEnd: two runs of one digest clone one template, each its own",
@@ -151,12 +154,15 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     first = Task.async(fn -> run(c, "b1") end)
 
     assert {:ok, [_build]} =
-             await(fn ->
-               case templates(c) do
-                 [] -> :none
-                 found -> {:ok, found}
-               end
-             end)
+             await(
+               fn ->
+                 case templates(c) do
+                   [] -> :none
+                   found -> {:ok, found}
+                 end
+               end,
+               scaled(5_000)
+             )
 
     assert {:refused, {:db, :template_busy}} = run(c, "b2")
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "b2")
