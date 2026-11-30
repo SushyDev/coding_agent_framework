@@ -110,6 +110,8 @@ let
         inherit lib isDarwin;
         fpkgs = nixpkgs.legacyPackages.${system.config.nixpkgs.hostPlatform.system};
         cfg = system.config.services.caf-host;
+        # Only the wg-quick config is read here.
+        systemPrograms = { };
       };
       inherit (files.wgConf) text;
     in

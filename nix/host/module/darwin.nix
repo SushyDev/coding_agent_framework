@@ -8,7 +8,12 @@
 let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
-  files = import ./files.nix { inherit fpkgs lib cfg; isDarwin = true; };
+  # `sysctl` (the memory-pressure level) is part of macOS, so the profile links the OS's own.
+  files = import ./files.nix {
+    inherit fpkgs lib cfg;
+    isDarwin = true;
+    systemPrograms.sysctl = "/usr/sbin/sysctl";
+  };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) escapeShellArg mkIf;
   home = escapeShellArg cfg.home;

@@ -57,12 +57,22 @@ The options, all under `services.caf-host`:
 
 - makes the user and group, with the home, a login shell (this flake's bash), linger on NixOS,
   and `authorizedKeyFile` as its one ssh key;
-- puts the framework's programs (what `Hosts.needs/1` lists, plus tmux and curl) and `packages`
-  in `/etc/profiles/per-user/caf`, the user's own profile. Nothing joins
-  `environment.systemPackages`, and the programs come from this flake's nixpkgs, the revision
-  devenv tests with, not the host's;
-- links the user's `~/.bashrc` and `~/.profile` (the `C.UTF-8` locale and the profile on
-  `PATH`) and `~/.config/git/config` (empty) to the store;
+- puts the framework's programs (what `Hosts.needs/1` lists, plus tmux, curl, cat, mkfifo, nice
+  and uname) and `packages` in `/etc/profiles/per-user/caf`, the user's own profile, with the
+  server's package when `postgres.enable` is on (psql, postgres, initdb, pg_ctl) and
+  wireguard-tools when `wireguard.enable` is. Nothing joins `environment.systemPackages`, and the
+  programs come from this flake's nixpkgs, the revision devenv tests with, not the host's. The
+  two that must be the system's own are linked in alone: on NixOS `systemd-run`, from the
+  `systemd.package` the host runs, and on macOS `/usr/sbin/sysctl`;
+- sets the user's `PATH` to that profile and nothing else, so a program missing from it is
+  missing, never found at the host's version: `~/.bashrc` and `~/.profile` (with the `C.UTF-8`
+  locale) for every ssh command, and on NixOS `~/.config/environment.d/99-caf-host.conf` for
+  every unit the user's own systemd manager starts (it is read after NixOS's
+  `/etc/environment.d/50-systemd-path.conf`, so it wins). No setuid wrapper is needed, so
+  `/run/wrappers/bin` is not on it. A `systemd-run --scope` runs in the caller's own
+  environment, so a scope sees the ssh `PATH`. The system units that run as the user
+  (`caf-postgres`) set their own `PATH` to store paths;
+- links `~/.config/git/config` (empty) to the store;
 - writes `/etc/caf-host/revision`;
 - with `wireguard.enable`, runs its own unit (systemd on NixOS, launchd on darwin) that brings
   `caf0` up and reads every key from its path when it does;
@@ -140,8 +150,10 @@ config, a vim config and a user service of her own that listens on TCP. The test
 switches the VM to the same configuration with the pool host and its PostgreSQL server on,
 snapshots again, runs a stand-in job as `caf` over ssh, and snapshots after it; `compare` and
 `after-run` must find nothing. It also checks what the evaluation checks cannot: that sshd runs
-the job as `caf` with the profile first on its `PATH` and `C.UTF-8`, in `user-450.slice` with
-its `CPUWeight` and `MemoryMax`; that linger is on; that `caf-postgres` runs as `caf` in a
+the job as `caf` with the profile as its whole `PATH` and `C.UTF-8`, in `user-450.slice` with
+its `CPUWeight` and `MemoryMax`; that a scope and a unit it starts with `systemd-run --user`
+see the same `PATH`; that every program the framework runs there is in the profile; that
+`hello`, on the host's `PATH` alone, is found by alice and not by the job; that linger is on; that `caf-postgres` runs as `caf` in a
 network namespace of its own, with no TCP listener, the root read-only and the home writable,
 and answers `psql` on its `0700` socket as role `caf`; that `caf-wireguard` brings `caf0` up
 with its key read from its path; and that alice's service ran through it all with the same pid.

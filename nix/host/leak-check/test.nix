@@ -72,6 +72,21 @@ let
   job = pkgs.writeText "job.sh" ''
     set -eu
     echo "path=$PATH"
+    # A program on the host's PATH alone: the job must not find it.
+    echo "hello=$(command -v hello || echo absent)"
+    # Every program the framework runs here is in the profile itself.
+    missing=
+    for n in sh bash mkdir rm mv flock rsync git dtach env ps kill sleep tail head wc cat mkfifo \
+      nice uname nc locale tmux curl systemd-run psql postgres initdb pg_ctl wg wg-quick; do
+      [ -x "/etc/profiles/per-user/caf/bin/$n" ] || missing="$missing $n"
+    done
+    echo "missing=$missing"
+    # A scope runs in the job's own environment; a unit in the user manager's. Neither may read
+    # stdin, which holds the rest of this script.
+    sh=$(command -v sh)
+    systemd-run --user --scope --collect --quiet "$sh" -c 'echo "scope=$PATH"' </dev/null
+    systemd-run --user --collect --quiet --pipe --wait "$sh" -c \
+      'echo "unit=$PATH"; echo "unithello=$(command -v hello || echo absent)"' </dev/null
     echo "git=$(command -v git)"
     echo "psql=$(command -v psql)"
     echo "lc=$LC_ALL"
@@ -110,6 +125,8 @@ pkgs.testers.runNixOSTest {
     };
     virtualisation.memorySize = 2048;
     virtualisation.additionalPaths = [ leakCheck pkgs.socat ];
+    # A program on every user's PATH that caf's profile lacks: a job as caf must not find it.
+    environment.systemPackages = [ pkgs.hello ];
     # The host before the apply is a specialization too, `off`, the same configuration: a VM
     # test's booted system and its specializations differ by the boot loader's package (grub),
     # which would show on alice's PATH.
@@ -195,6 +212,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"awk '$5 == \"/var/lib/caf\" {{ print $6 }}' /proc/{pid}/mountinfo | grep -q '^rw'")
 
     with subtest("a job runs as caf over ssh, on its own PATH, in its slice"):
+        # The host's own users still find the host's program.
+        alice("command -v hello")
         machine.succeed("install -m 0600 ${keys.snakeOilPrivateKey} /root/framework-key")
         alice("touch /tmp/leak/since")
         out = machine.succeed(
@@ -203,7 +222,12 @@ pkgs.testers.runNixOSTest {
         )
         print(out)
         got = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-        assert got["path"].startswith("/etc/profiles/per-user/caf/bin:"), got["path"]
+        assert got["path"] == "/etc/profiles/per-user/caf/bin", got["path"]
+        assert got["hello"] == "absent", got["hello"]
+        assert got["missing"] == "", got["missing"]
+        assert got["scope"] == got["path"], got["scope"]
+        assert got["unit"] == got["path"], got["unit"]
+        assert got["unithello"] == "absent", got["unithello"]
         assert got["git"] == "/etc/profiles/per-user/caf/bin/git", got["git"]
         assert got["psql"] == "/etc/profiles/per-user/caf/bin/psql", got["psql"]
         assert got["lc"] == "C.UTF-8", got["lc"]
