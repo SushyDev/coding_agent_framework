@@ -14,11 +14,16 @@ defmodule CodingAgentFramework.Jobs do
     * `{:unknown, :canceled}`: `cancel/2` ended the job on its host; nothing is fetched;
     * `{:unknown, {:settled, state}}`: the row already held an end, `state`, when this call
       read the job's (`Jobs` settled it first); the row keeps that one;
+    * `{:unknown, {:stale, fence}}`: the job's run was granted again, under `fence`, before
+      this call read the job's end: the end is the row's own, not the run's, and nothing is
+      fetched (F-371, below);
     * `{:unknown, :no_exit}`: the socket is dead and there is no exit file; nothing is fetched;
     * `{:unknown, :dropped}`: the call's deadline (the job's timeout) passed with the host
       unread; its end comes later, as a late end;
     * `{:refused, {:sync, reason}}`: the sync was cut, and nothing ran;
     * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below);
+    * `{:refused, {:run_ended, job}}`: the lease came after the job's run already held its end,
+      job `job`'s, and nothing ran (F-371, below);
     * `{:refused, {:copy_busy, other}}`: with `alone: true`, the copy has job `other` not yet
       read ended, and nothing ran (below).
 
@@ -58,6 +63,20 @@ defmodule CodingAgentFramework.Jobs do
   that lands late, after its lease was released, runs nothing (`Schedule.tla`'s
   `NoRunUnleased`).
 
+  **A run's fence** (F-371, `model/tla/RemoteRun.tla`'s `ResultIsNewest`, as `Pool.tla`'s). A
+  run granted again (its host lost, F-370) is a new job of the same run (`run:`), under a newer
+  lease. Each row keeps its lease id, and the run's current fence is the greatest its rows
+  hold. A job's end read from the host is the run's only while its fence is the run's current
+  one; under an older one it is written to the job's own row with `stale` (the newer fence),
+  so its lease is still released, and the call hears `{:unknown, {:stale, fence}}` and fetches
+  nothing; an owed row's stale end is not handed on (`late` reads `stale`). The other half of
+  the compare: a grant is written on its row only while the run holds no end, else the row is
+  refused `run_ended`. Both are one step in `Jobs`' process, so whichever comes first wins:
+  an end under the current fence, and the fetch after it, are never followed by a newer grant.
+  So a late end under the current fence (its caller gone, the run waiting in the queue again,
+  or its new request refused at its deadline) is the run's: it is the newest, and as any late
+  end it is handed to `:on_late_end`. `result/2` reads the run's end.
+
   **The fetch** (`fetch: paths`) begins once the end is read, and brings back only the named
   paths, each only while the worktree's file is still what the sync recorded
   (`CodingAgentFramework.Copies.fetch/5`). `fetch` is `:done`, `:none` (nothing named),
@@ -68,7 +87,7 @@ defmodule CodingAgentFramework.Jobs do
   cut (a row `starting` or `running` when `Jobs` starts), is owed its end. `Jobs` settles such
   rows from the host when it starts, on its `interval:` and at `cue/2`, and hands each end, once, to the
   embedding app's `:on_late_end` function, in `Jobs`' process:
-  `%{job: id, end: {:exit, code} | {:unknown, :timeout} | {:unknown, :canceled} | {:unknown,
+  `%{job: id, run: run, end: {:exit, code} | {:unknown, :timeout} | {:unknown, :canceled} | {:unknown,
   :no_exit} | {:refused,
   {:start, :not_held} | {:refused, :interrupted}}, fetch: :not_fetched}`. Nothing is fetched for a late end, and a later
   run fetches nothing for it. `Jobs` sends no message itself: the embedding app routes the end
@@ -147,6 +166,8 @@ defmodule CodingAgentFramework.Jobs do
   # How long a read made in `Jobs`' own process (its start, a cue) waits on the host.
   @settle_read 2_000
   @ended ~w(exited timedout canceled lost refused interrupted)
+  # The ends read from the host: the job ran.
+  @host_ends ~w(exited timedout canceled lost)
   # A row in one of these may still start, or runs, or ran with its end not yet read.
   @open ~w(asked starting running)
   # $1 ps, $2 kill, $3 mkdir, $4 the exit file, $5 the wrapper's pid, $6 its start time. Only
@@ -225,7 +246,10 @@ defmodule CodingAgentFramework.Jobs do
   `:alone` (default false): refused `{:copy_busy, other}` while the copy has another job not
   yet read ended (one job per copy, above). `:history` (F-369): the heavy entry's key the run's
   time is kept under once its call reads its end ("Its history" above); a key that is not a
-  non-empty string is `{:refused, {:bad, :history}}` before any row.
+  non-empty string is `{:refused, {:bad, :history}}` before any row. `:run` (F-371): the run the
+  job is a grant of, a non-empty string, when its caller grants a run again as a new job ("A
+  run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
+  :run}}` before any row.
 
   `:forwards` (F-330, `CodingAgentFramework.Jobs.Forwards`): sockets of this machine the job
   reaches on its host, each `%{unix: path, env: env}` or `%{tcp: {host, port}, env: env}`,
@@ -275,16 +299,19 @@ defmodule CodingAgentFramework.Jobs do
 
     db = Keyword.get(opts, :db)
 
+    run = Keyword.get(opts, :run)
+
     with :ok <- named(paths),
          :ok <- Forwards.check(forwards),
          :ok <- Database.check(db),
          :ok <- history_key(history),
+         :ok <- run_name(run),
          {:ok, digest} <- digest(db, id, worktree),
          {:ok, config} <- call(jobs, :config),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
          alone = Keyword.get(opts, :alone, false),
-         row = Map.put(row(id, where, worktree, argv), :history, history),
+         row = Map.merge(row(id, where, worktree, argv), %{history: history, run: run}),
          :ok <- call(jobs, {:ask, row, self(), alone}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
@@ -349,6 +376,7 @@ defmodule CodingAgentFramework.Jobs do
         :ok -> row_of(jobs, id)
         {:ok, :running} -> row_of(jobs, id)
         {:refused, {:start, :not_held}} -> row_of(jobs, id)
+        {:unknown, {:stale, _}} -> row_of(jobs, id)
         other -> other
       end
     end
@@ -414,6 +442,18 @@ defmodule CodingAgentFramework.Jobs do
   """
   @spec row(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def row(jobs, id), do: row_of(jobs, id)
+
+  @doc """
+  The end of run `run` (F-371, "A run's fence" above): `{:ok, row}`, the row of the run's job
+  whose end is the run's; `{:ok, :none}` while no job's is; `{:refused, {:no_run, run}}` when no
+  job is of that run; `{:unknown, reason}` when `Jobs` does not answer.
+
+      Jobs.result(jobs, "run-toolu_7")
+      #=> {:ok, %{id: "run-toolu_7-2", host: "b", lease: 2, state: "exited", code: 0, ...}}
+  """
+  @spec result(GenServer.server(), String.t()) ::
+          {:ok, map | :none} | {:refused, term} | {:unknown, term}
+  def result(jobs, run), do: call(jobs, {:result, run})
 
   defp context(jobs, id, where, start) do
     with {:ok, config} <- call(jobs, :config), do: context_of(config, id, where, start, :reach)
@@ -502,8 +542,11 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
+  # The grant is written on the row only while the job's run holds no end (F-371): a grant that
+  # comes after the run's end, such as one asked while the run waited in the queue again, is
+  # refused, its row refused, so its lease is released and nothing runs.
   defp leased({:ok, lease}, jobs, id) do
-    case put(jobs, id, %{lease: lease.id}) do
+    case call(jobs, {:lease, id, lease.id}) do
       :ok -> {:ok, lease}
       other -> other
     end
@@ -636,6 +679,7 @@ defmodule CodingAgentFramework.Jobs do
   defp settled?({:unknown, reason}) when reason in [:canceled, :no_exit], do: true
   defp settled?({:unknown, {:timeout, _}}), do: true
   defp settled?({:unknown, {:settled, _}}), do: true
+  defp settled?({:unknown, {:stale, _}}), do: true
   defp settled?(_), do: false
 
   # A start whose reply was cut, read once its deadline passed. Under a lease it is settled as
@@ -681,6 +725,10 @@ defmodule CodingAgentFramework.Jobs do
   defp history_key(nil), do: :ok
   defp history_key(key) when is_binary(key) and key != "", do: :ok
   defp history_key(_), do: {:refused, {:bad, :history}}
+
+  defp run_name(nil), do: :ok
+  defp run_name(run) when is_binary(run) and run != "", do: :ok
+  defp run_name(_), do: {:refused, {:bad, :run}}
 
   # Each named path is relative and stays inside the worktree.
   defp named(paths) do
@@ -1015,10 +1063,44 @@ defmodule CodingAgentFramework.Jobs do
         {:reply, {:refused, {:ended, state}}, s}
 
       row ->
-        new = Map.merge(row, fields)
+        new =
+          if is_map_key(fields, :state),
+            do: fenced(Map.merge(row, fields), s.db),
+            else: Map.merge(row, fields)
+
         reply = write(s, new)
         if reply == :ok, do: history(s, row, new)
+        reply = with :ok <- reply, do: stale(new)
         {:reply, reply, forget(s, id, fields), {:continue, {:drop, id}}}
+    end
+  end
+
+  # F-371: the grant is written on a row still `asked` only while its run holds no end; else
+  # the row is refused, so its lease is released and nothing is sent.
+  def handle_call({:lease, id, lease}, _from, s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_job, id}}, s}
+
+      %{state: "asked"} = row ->
+        case run_end(s.db, row) do
+          nil ->
+            {:reply, write(s, %{row | lease: lease}), s}
+
+          other ->
+            write(s, %{row | state: "refused", reason: "run_ended", retry_at: nil})
+            {:reply, {:refused, {:run_ended, other.id}}, forget(s, id, %{state: "refused"})}
+        end
+
+      row ->
+        {:reply, write(s, %{row | lease: lease}), s}
+    end
+  end
+
+  def handle_call({:result, run}, _from, s) do
+    case Table.of_run(s.db, run) do
+      [] -> {:reply, {:refused, {:no_run, run}}, s}
+      rows -> {:reply, {:ok, Enum.find(rows, :none, &run_end?/1)}, s}
     end
   end
 
@@ -1098,7 +1180,7 @@ defmodule CodingAgentFramework.Jobs do
   # one writer that hands it on. A row still live, or unread, waits for the next cue.
   defp settle_owed(s) do
     for %{late: "owed"} = row <- Table.all(s.db) do
-      put = fn fields -> write(s, Map.merge(Table.get(s.db, row.id), fields)) end
+      put = fn fields -> write(s, fenced(Map.merge(Table.get(s.db, row.id), fields), s.db)) end
 
       with {:ok, ctx} <- context_of(s.config, row.id, row, @settle_read, :reach) do
         settle_row(ctx, row, @settle_read, put)
@@ -1175,11 +1257,50 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
+  # F-371, RemoteRun.tla's `Decide`: an end read from the host is the run's only under the
+  # run's current fence, the greatest lease its rows hold; under an older one the row keeps it
+  # as its own, stale.
+  defp fenced(%{state: state, lease: lease, stale: nil} = row, db)
+       when state in @host_ends and is_integer(lease) do
+    case fence(db, row) do
+      current when current > lease -> %{row | stale: current}
+      _ -> row
+    end
+  end
+
+  defp fenced(row, _db), do: row
+
+  defp fence(db, row) do
+    db
+    |> Table.of_run(row.run || row.id)
+    |> Enum.map(& &1.lease)
+    |> Enum.filter(&is_integer/1)
+    |> Enum.max(fn -> nil end)
+  end
+
+  # The call that read a stale end hears it, and fetches nothing.
+  defp stale(%{stale: fence}) when is_integer(fence), do: {:unknown, {:stale, fence}}
+  defp stale(_row), do: :ok
+
+  # The row of another job of `row`'s run that holds the run's end. No grant is written after
+  # it, so every end that is not stale was read under the run's current fence.
+  defp run_end(db, row) do
+    Enum.find(Table.of_run(db, row.run || row.id), &(&1.id != row.id and run_end?(&1)))
+  end
+
+  defp run_end?(row), do: row.state in @host_ends and is_nil(row.stale)
+
   # Every write of a row goes here: an owed row that has ended is handed on, then marked told.
+  # One whose end is stale (F-371) is not the run's: it is not handed on, and is marked stale.
   # The hand-on answers `:ok` (the end is stored: told) or `{:unknown, reason}` (not stored: the
   # row stays owed, and the next cue hands it again). Any other answer is the app's bug: it raises.
+  defp write(s, %{late: "owed", stale: fence} = row) when is_integer(fence),
+    do: put_row(s, %{row | late: "stale"})
+
   defp write(s, %{late: "owed", state: state} = row) when state in @ended do
-    case s.on_late_end.(%{job: row.id, end: late_end(row), fetch: :not_fetched}) do
+    late = %{job: row.id, run: row[:run] || row.id, end: late_end(row), fetch: :not_fetched}
+
+    case s.on_late_end.(late) do
       :ok -> put_row(s, %{row | late: "told"})
       {:unknown, _reason} -> put_row(s, row)
     end

@@ -1371,7 +1371,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Stacks` | the worktrees and `gh stack` chains of a main session's work | — |
 | `Hosts` | one per instance, against `Host.tla` (F-280): what is known of each other host, `unknown`, `ready`, `away` or `lacking`. Each placement of new work there (a job's run, a service's start or restart) finds the host's programs over ssh within the placement's start timeout, with an rsync of 3.1.3 or later (the copy's times to the nanosecond), and keeps them for the reads of work already placed | no table: memory, found again after a restart |
 | `Copies` | a host's copy of each worktree, brought in step by rsync before each job or service, and removed with the worktree | `copies` |
-| `Jobs` | one-off commands on a host, in a copy: held, logged, ended by their exit or their timeout; each asks the `Scheduler` for a lease first, in the class its caller names, its row the holder (`Jobs.Work` answers for it), and its wrapper runs only under the fence of that lease ("A lease") | `jobs`, with each row's lease id and a lease refusal's reason and retry time |
+| `Jobs` | one-off commands on a host, in a copy: held, logged, ended by their exit or their timeout; each asks the `Scheduler` for a lease first, in the class its caller names, its row the holder (`Jobs.Work` answers for it), and its wrapper runs only under the fence of that lease ("A lease") | `jobs`, with each row's lease id (its fence), its run and a stale end's newer fence (F-371), and a lease refusal's reason and retry time |
 | `Runs` | a heavy native `Bash` command under a lease (F-171): the `PreToolUse` policy that rewrites a call the app lists as heavy into the wrapper `<home>/bin/caf-run`, the wrapper itself, its endpoint on the intake's port (`Runs.Plug`), a match placed on another host run there as a job with its log streamed back (`Runs.Remote`, F-296), and the lease's owner, the wrapper's own process read by `ps` | no table: the lease is the row |
 | `Services` | programs agents start and keep on a host, in a copy: held, owned, read, written to, restarted, with ports forwarded to the workstation; the forward is a second `Holder.Process` record of the service | `services` |
 | `Tracker` | the state views read: the fold of every reader. A view of some `parts:` (row kinds) builds and copies only those, each as the whole view has it; the tree and the tool calls are folded inside it, so only they reach the caller; a cue's read compares only the rows it names (F-299); `Intake`'s source reads in full only the rows the tree takes: each session's newest, its `Stop` rows that matter, and the post-tool rows' times (F-318) | — |
@@ -1703,6 +1703,16 @@ any reply does (new-4).
     pass every job's own timeout, since a job's wrapper ends it on its host) has its leases
     released `host_lost` (`Pool.tla`'s `Gone` and `ReleaseLost`, rule `RunningKeepsLease`).
     Runs.Plug places on the granted host from F-373; until then nothing asks `where: :pool`.
+    **A result is fenced** (F-371, `Pool.tla`'s `Read` and `ResultIsNewest`, `RemoteRun.tla`'s
+    `RemoteRun_Regrant`): a run granted again is a new job of the same run (`Jobs.run/6`'s
+    `run:`) under a newer lease, and each job's row keeps its lease id. A job's end, and the
+    fetch after it, are the run's only while its fence is the greatest its run's rows hold;
+    under an older one the end is the row's own, `stale`, its lease still released, its call
+    answered `{:unknown, {:stale, fence}}` with nothing fetched, and an owed one is not handed
+    on. A grant is written on its row only while the run holds no end, else refused
+    `run_ended`. Both compares are one step in `Jobs`' process, so no grant follows the run's
+    end, and a late end under the current fence (its caller gone, the run queued again, or its
+    new request refused at its deadline) is the run's, handed to `on_late_end` as any late end.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
@@ -3900,7 +3910,16 @@ after it is refused, then the listener stops and the tree starts again. Invarian
 stop left is never canceled, and its row ends only once the job did); `OrphanEnded` leaves out
 the jobs a stop left, as a restart does; `StopRefusesQueued` (a wrapper reads unknown only for a
 job that started on the host), also in `RemoteRun_Design`. Breaks `SkipStream` (the drain ends
-no stream) and `UnknownQueued` (the drain answers a queued wrapper unknown).
+no stream) and `UnknownQueued` (the drain answers a queued wrapper unknown). `RemoteRun_Regrant`
+(F-371; with its properties, `slow/RemoteRun_RegrantLiveness`) lets the first run be granted
+again on another host, under a newer fence, once its host is away while its caller waits: the
+first job's end, and its fetch, are the run's only under the run's current fence, else its own
+row's (stale); a grant is written only while the run holds no end; and a host lost so may never
+answer again, so its leases are released at the lost bound, once their jobs ended there.
+Invariant `ResultIsNewest` (as `Pool.tla`'s, in every configuration); `SlotFreed` and `EndRead`
+hold with a host that never comes back; action property `RunEndKept` (the run's end and its
+fetch, once written, are never replaced). Breaks `StaleEnd` (the old fence's end is written as
+the run's) and `GrantAfterEnd` (a run is granted again after it holds its end).
 
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a
