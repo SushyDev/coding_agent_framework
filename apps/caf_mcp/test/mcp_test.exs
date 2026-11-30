@@ -126,13 +126,16 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
-    # Its refusal `t2` is the same command again, so rule 3 answers it (F-389).
+    # Its refusal `t2` is the same command again, so rule 3 answers it (F-389), and `t3` the same
+    # command while rule 3's removal waits on its read-back (F-392).
     def allow_action(test, by, agent, refusal_id, _opts) do
       send(test, {:allow_action, by, agent, refusal_id})
 
-      if refusal_id == "refusal:w:s1:t2",
-        do: {:refused, {:allowed, 3}},
-        else: {:ok, %{rule_id: 3, rule: "Bash(mix test)"}}
+      case refusal_id do
+        "refusal:w:s1:t2" -> {:refused, {:allowed, 3}}
+        "refusal:w:s1:t3" -> {:refused, {:removing, 3}}
+        _ -> {:ok, %{rule_id: 3, rule: "Bash(mix test)"}}
+      end
     end
 
     def remove_allowed(test, by, rule_id, _opts) do
@@ -738,6 +741,11 @@ defmodule CodingAgentFramework.MCPTest do
     allowed = Operator.allow_action(operator, "app-fix", "refusal:w:s1:t2")
     assert allowed == {:refused, {:allowed, 3}}
     assert MCP.json(allowed) == %{"refused" => ["allowed", 3]}
+
+    # A removal of that text still waiting answers by its id, passed through too (F-392).
+    removing = Operator.allow_action(operator, "app-fix", "refusal:w:s1:t3")
+    assert removing == {:refused, {:removing, 3}}
+    assert MCP.json(removing) == %{"refused" => ["removing", 3]}
 
     assert {:ok, %{rule_id: 3}} = Operator.remove_allowed(operator, 3)
     assert {:refused, :not_found} = Operator.remove_allowed(operator, 4)

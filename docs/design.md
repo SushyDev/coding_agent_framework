@@ -1117,7 +1117,10 @@ sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git track
 `:bad_settings`, and `{:allowed, rule_id}` when a rule not removed already puts the same text in
 the same file (F-389, F-385's new-5: one command refused twice is two refusals and one text, and
 a second write would change nothing, so no `ConfigChange` could read it back; the first rule
-applies, and once it is removed the text may be allowed again). Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
+applies, and once it is removed the text may be allowed again), and `{:removing, rule_id}` while
+that rule's removal still waits on its read-back (F-392, F-389's new-2: Claude Code may fold the
+removal's write and the allow's into one change, so one post would read back both; once the
+removal settles, read back or unknown, the text is written as any allow). Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
 refusal is allowed once), writes its row, adds `/<prefix>.claude/settings.local.json` to the
 checkout's `info/exclude` (F-382's new-4), and merges the rule into the file by a temporary
 file and a rename, every other key and rule kept. The read-back is looked for on each `intake`
