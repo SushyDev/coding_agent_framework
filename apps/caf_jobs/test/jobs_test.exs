@@ -631,6 +631,106 @@ defmodule CodingAgentFramework.JobsTest do
     end
   end
 
+  describe "a run's fence (F-371, RemoteRun.tla's ResultIsNewest)" do
+    # The run's first grant on box (fence 1) waits on the fifo; box stops answering; the run is
+    # granted again on the workstation's host (fence 2) and its job there ends; then box
+    # answers again and its job ends. Answers the first call's answer.
+    defp regrant(c, first, second, opts) do
+      c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+      run = [run: "r", timeout: 30_000] ++ opts
+      a = Task.async(fn -> run(c, "ra", "box", first, heavy() ++ run) end)
+      {:ok, _} = pid(c, 1)
+      {:ok, _} = await(fn -> if row(c, "ra").state == "running", do: {:ok, :running} end)
+      File.write!(Path.join(c.dir, "down"), "")
+
+      assert {:ok, %{exit: 0} = b} = run(c, "rb", "test", second, heavy() ++ run)
+      assert lease_of(c, "rb").id > lease_of(c, "ra").id
+
+      File.rm!(Path.join(c.dir, "down"))
+      File.write!(Path.join(c.dir, "fifo"), "0\n")
+      {c, Task.await(a, 30_000), b}
+    end
+
+    test "the older grant's late end is its own row's, stale, and the run's end is the newer's",
+         c do
+      {c, a, _b} = regrant(c, ["wait"], ~w(exit 0), [])
+      fence = lease_of(c, "rb").id
+      assert {:unknown, {:stale, ^fence}} = a
+      assert %{state: "exited", code: 0, stale: ^fence, run: "r"} = row(c, "ra")
+      assert %{state: "exited", stale: nil} = row(c, "rb")
+      assert {:ok, %{id: "rb", lease: ^fence}} = Jobs.result(c.jobs, "r")
+      # The stale end still releases its lease.
+      assert {:ok, _} = released(c, "ra")
+      no_second(c.jobs)
+    end
+
+    test "the older grant's fetch writes nothing into the run's worktree", c do
+      fetch = [fetch: ["a.txt"]]
+      {_c, a, b} = regrant(c, ~w(writewait a.txt from-a), ~w(write a.txt from-b), fetch)
+      assert %{fetch: :done} = b
+      assert {:unknown, {:stale, _}} = a
+      assert File.read!(Path.join(c.wt, "a.txt")) == "from-b\n"
+      assert leftovers(c) == []
+    end
+
+    test "an older grant's owed end is not handed on; the newer grant's is the run's", c do
+      c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+      run = [run: "r"] ++ heavy()
+      a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
+      {:ok, _} = pid(c, 1)
+      File.write!(Path.join(c.dir, "down"), "")
+      assert {:unknown, :dropped} = Task.await(a, 15_000)
+
+      assert {:ok, %{exit: 0}} = run(c, "rb", "test", ~w(exit 0), run)
+      File.rm!(Path.join(c.dir, "down"))
+      # A cue settles the owed row once box answers again, as a host's reader cues `Jobs`.
+      stale = fn ->
+        Jobs.cue(c.jobs, %{topic: :host})
+        with %{late: "stale"} <- row(c, "ra"), do: {:ok, :stale}
+      end
+
+      {:ok, _} = await(stale)
+      assert %{state: "timedout", stale: stale} = row(c, "ra")
+      assert stale == lease_of(c, "rb").id
+      refute_received {:late, _}
+      assert {:ok, %{id: "rb"}} = Jobs.result(c.jobs, "r")
+    end
+
+    test "a run's late end under its current fence is the run's, and a grant after it is refused",
+         c do
+      c = leased(c, %{"slot" => 1, {"slot", "box"} => 1})
+      run = [run: "r"] ++ heavy()
+      a = Task.async(fn -> run(c, "ra", "box", ["wait"], [timeout: 1_000] ++ run) end)
+      {:ok, _} = pid(c, 1)
+      File.write!(Path.join(c.dir, "down"), "")
+      assert {:unknown, :dropped} = Task.await(a, 15_000)
+      assert {:ok, :none} = Jobs.result(c.jobs, "r")
+      File.rm!(Path.join(c.dir, "down"))
+
+      # Nothing newer was granted: the late end is the run's, and is handed on as the run's.
+      assert {:ok, %{job: "ra", run: "r", end: {:unknown, :timeout}}} = late(c.jobs)
+      assert {:ok, %{id: "ra", stale: nil}} = Jobs.result(c.jobs, "r")
+
+      # A grant that comes after the run's end (one asked while the run waited in the queue
+      # again) is refused, and its lease released; nothing runs.
+      assert {:refused, {:run_ended, "ra"}} = run(c, "rb", "test", ~w(exit 0), run)
+      assert %{state: "refused", reason: "run_ended"} = row(c, "rb")
+      assert {:ok, _} = released(c, "rb")
+      # Only the first job ever started.
+      assert [_] = File.ls!(Path.join(c.dir, "pids"))
+    end
+
+    test "a single run is its own: its end is the run's, as before", c do
+      c = leased(c, %{"slot" => 1})
+      assert {:ok, %{exit: 0}} = run(c, "j1", "test", ~w(exit 0), heavy())
+      assert %{run: nil, stale: nil, lease: lease} = row(c, "j1")
+      assert {:ok, %{id: "j1", lease: ^lease}} = Jobs.result(c.jobs, "j1")
+      assert {:refused, {:no_run, "nope"}} = Jobs.result(c.jobs, "nope")
+      assert {:refused, {:bad, :run}} = run(c, "j2", "test", ~w(exit 0), [run: ""] ++ heavy())
+      assert row(c, "j2") == nil
+    end
+  end
+
   defp write_whole_in(root, file) do
     path = Path.join(root, file)
     File.mkdir_p!(Path.dirname(path))

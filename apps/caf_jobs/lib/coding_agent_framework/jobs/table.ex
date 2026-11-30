@@ -18,7 +18,10 @@ defmodule CodingAgentFramework.Jobs.Table do
   heavy entry's key its run's time is kept under (F-369, `CodingAgentFramework.Jobs.History`),
   and `began` when its start was sent, wall-clock ms. `clone` is the name of the run's own
   database on its host (F-372, `CodingAgentFramework.Jobs.Database`) while it may be there, and
-  empty once it was dropped.
+  empty once it was dropped. `run` is the run the job is a grant of, when its caller named one
+  (F-371; else the job is its own run), and `stale` the run's current fence when the job's end
+  was read under an older one: the end is the row's own, never the run's. `late` is then
+  `stale`: the end is not handed on.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -30,7 +33,7 @@ defmodule CodingAgentFramework.Jobs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
-              retry_at argv cancel history began clone)a
+              retry_at argv cancel history began clone run stale)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -41,7 +44,9 @@ defmodule CodingAgentFramework.Jobs.Table do
     "cancel TEXT",
     "history TEXT",
     "began INTEGER",
-    "clone TEXT"
+    "clone TEXT",
+    "run TEXT",
+    "stale INTEGER"
   ]
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
@@ -85,6 +90,22 @@ defmodule CodingAgentFramework.Jobs.Table do
   @doc "Every row."
   @spec all(db) :: [map]
   def all(db), do: Store.select(db, "jobs", @columns, "1 = 1", [])
+
+  @doc """
+  The rows of run `run` (F-371): each job that names it, and the job whose id it is when that
+  job names none.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "run.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "r1", host: "a", project: "p", name: "w", state: "running", lease: 1}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | id: "r1-2", host: "b", lease: 2} |> Map.put(:run, "r1"))
+      iex> db |> Table.of_run("r1") |> Enum.map(& &1.lease) |> Enum.sort()
+      [1, 2]
+  """
+  @spec of_run(db, String.t()) :: [map]
+  def of_run(db, run), do: Store.select(db, "jobs", @columns, "COALESCE(run, id) = ?1", [run])
 
   @doc """
   The jobs that may still run in a copy of `worktree`, or fetch into it: `asked`, `starting`

@@ -60,6 +60,25 @@
 (* space. Rule `StopDrained`: no wrapper is cut by the listener across a  *)
 (* stop that drained.                                                     *)
 (*                                                                         *)
+(* F-371: a run granted again. A run in `Regrants` whose host is away     *)
+(* past the bound while its caller waits (Pool.tla's lost lease) is        *)
+(* granted again on another host, under a newer fence: a second job row,  *)
+(* of the same run, with a lease of its own, whose call reads its end.    *)
+(* Each job's row carries its lease's fence, and the run's current fence  *)
+(* is its newest grant's. A job's end, and its fetch, are the run's only  *)
+(* when the job's fence is the run's current one; an end under an older   *)
+(* fence is written to its own row only (stale), so its lease is still    *)
+(* released, and never becomes the run's result (`ResultIsNewest`, as     *)
+(* Pool.tla's). Both are one step in Jobs' process: the end's write, and  *)
+(* the newer grant's write on its row, which is refused once the run      *)
+(* holds an end, so no grant comes after the run's end. A lost host may   *)
+(* never answer again: its lease is released at the lost bound, once its  *)
+(* job ended there by its own timeout (Pool.tla's `Gone` and              *)
+(* `ReleaseLost`), so it is never held for ever (`SlotFreed`). Only       *)
+(* RemoteRun_Regrant.cfg and its Break take it (`Regrants <-              *)
+(* WithRegrant`). The second job's stream and the plug's own re-grant are *)
+(* F-373's: here that job runs, ends and is read, on a host that answers. *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -85,7 +104,9 @@ Breaks == {
     "SharedCopy",     \* a run starts in a copy whose job is not yet read ended
     "Rewrite",        \* the call's end, on its way, is written to a row that already holds one
     "SkipStream",     \* the stop's drain ends no stream: the listener cuts the wrapper
-    "UnknownQueued"   \* the stop's drain answers a wrapper still queued unknown, as one running
+    "UnknownQueued",  \* the stop's drain answers a wrapper still queued unknown, as one running
+    "StaleEnd",       \* an end under an older fence is written as the run's
+    "GrantAfterEnd"   \* a run is granted again after it holds its end
 }
 
 ASSUME Break \in Breaks
@@ -93,6 +114,10 @@ ASSUME Break \in Breaks
 \* Whether a stop of the tree comes (F-354): FALSE here, WithStop in RemoteRun_Stop.cfg.
 Stops == FALSE
 WithStop == TRUE
+
+\* The runs that may be granted again (F-371): none here, WithRegrant in RemoteRun_Regrant.cfg.
+Regrants == {}
+WithRegrant == {1}
 
 Runs == 1..2
 Cap == 2
@@ -119,9 +144,17 @@ VARIABLES
     stop,   \* "run", "drained" (the stop's drain ran, the listener still up) or "started" (the
             \*      listener stopped and the tree started again)
     cut,    \* ghost: the wrappers the listener cut at the stop
-    kept    \* ghost: the runs whose job the stop left on the host, owed with no cancel
+    kept,   \* ghost: the runs whose job the stop left on the host, owed with no cancel
+    job2,   \* r -> "none", "live", "ended" or "read": the job of r's second grant, on another
+            \*      host, under the newer fence (F-371); "read" once its end is written
+    result, \* r -> the fence of the end written as the run's, 0 before any
+    copy    \* r -> the fence of the fetch written into the run's worktree, 0 before any
 
-vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept>>
+vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
+          job2, result, copy>>
+
+\* The variables of the run's record (F-371).
+record == <<job2, result, copy>>
 
 -----------------------------------------------------------------------------
 
@@ -129,6 +162,24 @@ Held == Cardinality({r \in Runs : lease[r]})
 
 \* r's copy has a job of another run not yet read ended (the one copy both runs share).
 Busy(r) == \E o \in Runs \ {r} : row[o] \in {"asked", "run", "owed"}
+
+\* The run's current fence: its first grant's (1), or its second's (2) once granted again.
+Fence(r) == IF job2[r] = "none" THEN 1 ELSE 2
+
+\* No run was granted again: until then the host comes back. A host lost to a run's second
+\* grant (it expired) may never answer again.
+NoRegrant == \A r \in Runs : job2[r] = "none"
+
+\* The first job's end, just written to its row, is the run's only under the run's current
+\* fence, and so is its fetch (`fetch`: the call's write, which fetches; Jobs' settle does not).
+\* Under an older one the end stays its row's: stale. The fetch is kept only for a run that may
+\* be granted again: any other run's fence is always its first, so the rule holds of it as it
+\* is, and the other configurations keep their state space.
+Decide(r, fetch) ==
+    IF Fence(r) = 1 \/ Break = "StaleEnd"
+      THEN /\ result' = [result EXCEPT ![r] = 1]
+           /\ copy' = IF fetch /\ r \in Regrants THEN [copy EXCEPT ![r] = 1] ELSE copy
+      ELSE UNCHANGED <<result, copy>>
 
 Init ==
     /\ w = [r \in Runs |-> "idle"]
@@ -146,6 +197,9 @@ Init ==
     /\ stop = "run"
     /\ cut = {}
     /\ kept = {}
+    /\ job2 = [r \in Runs |-> "none"]
+    /\ result = [r \in Runs |-> 0]
+    /\ copy = [r \in Runs |-> 0]
 
 \* The wrapper asks. A host away refuses the placement at once, and a copy busy refuses the ask
 \* before its row: nothing ran (75). So does the plug once the stop's drain ran (F-354): no drain
@@ -213,22 +267,25 @@ Read(r) ==
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, cancel, ends, lease, up>>
 
 \* The call's write of the end arrives, even from a process since ended. It is the row's end only
-\* while the row holds none; a row already ended keeps the end it has.
+\* while the row holds none; a row already ended keeps the end it has. It, and the call's fetch
+\* after it, are the run's only under its current fence (F-371).
 Put(r) ==
     /\ call[r] = "read"
     /\ call' = [call EXCEPT ![r] = "none"]
     /\ IF row[r] \in {"run", "owed"} \/ Break = "Rewrite"
          THEN /\ row' = [row EXCEPT ![r] = "ended"]
               /\ ends' = [ends EXCEPT ![r] = @ + 1]
-         ELSE UNCHANGED <<row, ends>>
-    /\ UNCHANGED <<w, out, job, code, wrote, sent, cancel, lease, up>>
+              /\ Decide(r, TRUE)
+         ELSE UNCHANGED <<row, ends, result, copy>>
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, cancel, lease, up, job2>>
 
-\* The run answered the end its call wrote; the plug sends the end line once the log is read to
-\* its end, and the wrapper exits with the job's code.
+\* The run answered the end its call wrote, as the run's; the plug sends the end line once the
+\* log is read to its end, and the wrapper exits with the job's code.
 Finish(r) ==
     /\ w[r] = "running"
     /\ up
     /\ row[r] = "ended"
+    /\ result[r] = 1
     /\ sent[r] = wrote[r] \/ Break = "CodeBeforeLog"
     /\ w' = [w EXCEPT ![r] = "done"]
     /\ out' = [out EXCEPT ![r] = code[r]]
@@ -300,14 +357,16 @@ Die(r) ==
     /\ code' = [code EXCEPT ![r] = "canceled"]
     /\ UNCHANGED <<w, out, wrote, sent, row, call, cancel, ends, lease, up>>
 
-\* Jobs settles an owed row from the host once it answers and the job has ended.
+\* Jobs settles an owed row from the host once it answers and the job has ended: a late end, the
+\* run's under its current fence (handed on), else its own row's only. Nothing is fetched.
 Settle(r) ==
     /\ row[r] = "owed"
     /\ up
     /\ job[r] = "ended"
     /\ row' = [row EXCEPT ![r] = "ended"]
     /\ ends' = [ends EXCEPT ![r] = @ + 1]
-    /\ UNCHANGED <<w, out, job, code, wrote, sent, call, cancel, lease, up>>
+    /\ Decide(r, FALSE)
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, call, cancel, lease, up, job2>>
 
 \* The Scheduler reads the row's end and releases the lease.
 Release(r) ==
@@ -325,6 +384,55 @@ Back ==
     /\ ~up
     /\ up' = TRUE
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease>>
+
+\* F-371. The host away past the bound with r's job sent and its caller waiting: r is granted
+\* again on another host under a newer fence, its job started there. Jobs writes the grant on
+\* the new row only while the run holds no end; else the row is refused and nothing runs.
+Regrant(r) ==
+    /\ r \in Regrants
+    /\ job2[r] = "none"
+    /\ w[r] = "running"
+    /\ ~up
+    /\ result[r] = 0 \/ Break = "GrantAfterEnd"
+    /\ job2' =[job2 EXCEPT ![r] = "live"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, result,
+                   copy>>
+
+\* The second job ends on its host.
+Exit2(r) ==
+    /\ job2[r] = "live"
+    /\ job2' = [job2 EXCEPT ![r] = "ended"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, result,
+                   copy>>
+
+\* Its call reads its end, which its row takes; under the run's current fence, it and its fetch
+\* are the run's, and its own lease is released with it.
+Read2(r) ==
+    /\ job2[r] = "ended"
+    /\ job2' = [job2 EXCEPT ![r] = "read"]
+    /\ result' = [result EXCEPT ![r] = 2]
+    /\ copy' = [copy EXCEPT ![r] = 2]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up>>
+
+\* The wrapper exits with the run's end, the second job's.
+Finish2(r) ==
+    /\ w[r] = "running"
+    /\ result[r] = 2
+    /\ w' = [w EXCEPT ![r] = "done"]
+    /\ out' = [out EXCEPT ![r] = "0"]
+    /\ UNCHANGED <<job, code, wrote, sent, row, call, cancel, ends, lease, up, job2, result, copy>>
+
+\* A host lost to a second grant (it expired) may never answer again: each lease on it is
+\* released at the lost bound while it still does not, once its job has ended there by its own
+\* timeout (the bound's promise), its end never read. F-370 releases every lease on such a host.
+ReleaseLost(r) ==
+    /\ ~NoRegrant
+    /\ lease[r]
+    /\ ~up
+    /\ job[r] = "ended"
+    /\ lease' = [lease EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, up, job2, result,
+                   copy>>
 
 \* F-354. A wrapper the stop finds: queued (its lease not granted) or running (its stream open).
 Followed(r) == w[r] \in {"queued", "running"}
@@ -354,7 +462,7 @@ Drain ==
     /\ stop = "run"
     /\ stop' = "drained"
     /\ Leave(IF Break = "SkipStream" THEN {} ELSE {r \in Runs : Followed(r)}, TRUE)
-    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut>>
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut, job2, result, copy>>
 
 \* The listener stops, cutting any stream still open (the wrapper exits 69, `cut`), and the tree
 \* starts again: Jobs settles the owed rows from the host (Settle), and the slots go with them.
@@ -363,33 +471,39 @@ Restart ==
     /\ stop' = "started"
     /\ cut' = {r \in Runs : Followed(r)}
     /\ Leave({r \in Runs : Followed(r)}, FALSE)
-    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up>>
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, job2, result, copy>>
 
-\* The steps before F-354 keep the stop's variables.
+\* The steps before F-354 keep the stop's variables, and those before F-371 the run's record.
 Same(A) == A /\ UNCHANGED <<stop, cut, kept>>
+Old(A) == Same(A) /\ UNCHANGED record
 
 Next ==
-    \/ \E r \in Runs : Same(
-        \/ Ask(r) \/ Grant(r) \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
-        \/ Put(r) \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
-        \/ Settle(r) \/ Release(r))
-    \/ Same(Go \/ Back)
+    \/ \E r \in Runs :
+        \/ Old(
+            \/ Ask(r) \/ Grant(r) \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
+            \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
+            \/ Release(r))
+        \/ Same(
+            \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
+            \/ ReleaseLost(r))
+    \/ Old(Go \/ Back)
     \/ Drain \/ Restart
 
 \* The steps fairness is stated over, one group each, so the check stays small: the host's own
 \* (the job ends, a killed group dies), the plug's (each ends the wrapper or nears its end, and
 \* the log is finite), and the readers' of the host (the call's read, Jobs' cancel and settle).
-\* A stop gets none: it may never come.
-OnHost(r) == Same(Exit(r) \/ Die(r))
-Plug(r) == Same(Stream(r) \/ Finish(r) \/ GiveUp(r))
-Reader(r) == Same(Read(r) \/ Cancel(r) \/ Settle(r))
+\* A stop gets none: it may never come. Nor does a re-grant.
+OnHost(r) == Old(Exit(r) \/ Die(r))
+Plug(r) == Old(Stream(r) \/ Finish(r) \/ GiveUp(r)) \/ Same(Finish2(r))
+Reader(r) == Old(Read(r) \/ Cancel(r)) \/ Same(Settle(r))
+Second(r) == Same(Exit2(r) \/ Read2(r) \/ ReleaseLost(r))
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Same(Back))
+    /\ WF_vars(Old(Back) /\ NoRegrant)
     /\ \A r \in Runs :
-        /\ WF_vars(Same(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Same(Release(r)))
-        /\ WF_vars(Same(Put(r)))
+        /\ WF_vars(Old(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Old(Release(r)))
+        /\ WF_vars(Same(Put(r))) /\ WF_vars(Second(r))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
 
 -----------------------------------------------------------------------------
@@ -410,6 +524,9 @@ TypeOK ==
     /\ stop \in {"run", "drained", "started"}
     /\ cut \subseteq Runs
     /\ kept \subseteq Runs
+    /\ job2 \in [Runs -> {"none", "live", "ended", "read"}]
+    /\ result \in [Runs -> 0..2]
+    /\ copy \in [Runs -> 0..2]
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -417,11 +534,15 @@ HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
 \* A job runs on the host only under its unreleased lease.
 NoRunUnleased == \A r \in Runs : job[r] = "live" => lease[r]
 
-\* A wrapper exits with a code only when the job exited with that code.
-TrueCode == \A r \in Runs : out[r] \in Codes => job[r] = "ended" /\ code[r] = out[r]
+\* A wrapper exits with a code only when the run's end is a job's that exited with that code:
+\* the first job's, or the second's (F-371).
+TrueCode ==
+    \A r \in Runs : out[r] \in Codes =>
+        \/ result[r] = 1 /\ job[r] = "ended" /\ code[r] = out[r]
+        \/ result[r] = 2 /\ job2[r] = "read"
 
-\* A wrapper exits with the job's code only once every line of the log reached it.
-WholeStream == \A r \in Runs : out[r] \in Codes => sent[r] = wrote[r]
+\* A wrapper exits with the first job's code only once every line of its log reached it.
+WholeStream == \A r \in Runs : out[r] \in Codes /\ result[r] # 2 => sent[r] = wrote[r]
 
 \* One copy runs one job at a time: a job started and not yet read ended has the copy alone.
 OneJobPerCopy == Cardinality({r \in Runs : job[r] # "none" /\ row[r] \in {"run", "owed"}}) <= 1
@@ -445,13 +566,25 @@ StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
 \* The end read from the host is the row's end once, whoever read it.
 EndOnce == \A r \in Runs : ends[r] <= 1
 
+\* The run's end, and the fetch written into its worktree, are its current grant's: a lost
+\* host's late end never overwrites a newer grant's (F-371, as Pool.tla's).
+ResultIsNewest == \A r \in Runs : result[r] \in {0, Fence(r)} /\ copy[r] \in {0, Fence(r)}
+
+\* The run's end, once written, is never replaced: no grant follows it, so neither its end nor
+\* the fetch after it is written over by a newer job's (F-371).
+RunEndKept ==
+    [][\A r \in Runs : /\ result[r] # 0 => result'[r] = result[r]
+                       /\ copy[r] # 0 => copy'[r] = copy[r]]_vars
+
 \* Every wrapper exits.
 WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running"} ~> w[r] = "done"
 
-\* Every slot is freed, a host away, a cut or an interrupt included: once the job's end is read.
+\* Every slot is freed, a host away, a cut or an interrupt included: once the job's end is read,
+\* or, for a lease lost to a second grant whose host never answers, at the lost bound (F-371).
 SlotFreed == \A r \in Runs : lease[r] ~> ~lease[r]
 
-\* Every end on the host becomes the row's, the wrapper there or not.
-EndRead == \A r \in Runs : job[r] = "ended" ~> row[r] = "ended"
+\* Every end on the host becomes the row's, the wrapper there or not, unless its host never
+\* answers again and its lease was released at the lost bound.
+EndRead == \A r \in Runs : job[r] = "ended" ~> (row[r] = "ended" \/ ~lease[r])
 
 =============================================================================
