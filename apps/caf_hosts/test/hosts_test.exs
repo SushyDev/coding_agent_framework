@@ -55,6 +55,26 @@ defmodule CodingAgentFramework.HostsTest do
     assert {:ok, %{programs: ^programs}} = Hosts.reach(c.hosts, "mac", :reach, 5_000)
   end
 
+  test "a pool host's entry names the host module's server unless it names its own (F-387)", c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+
+    decls = %{
+      "pool" => %{host: mac, dir: "/caf", pool: true},
+      "own" => %{host: mac, dir: "/caf", pool: true, postgres: "/srv/pg"},
+      "plain" => %{host: mac, dir: "/caf"}
+    }
+
+    opts = [hosts: decls, dir: Path.join(c.dir, "pool"), pool: %{revision: "r1"}]
+    hosts = start_supervised!(Supervisor.child_spec({Hosts, opts}, id: :pool))
+
+    assert {:ok, %{postgres: "/etc/caf-host/postgres"}} =
+             Hosts.reach(hosts, "pool", :place, 5_000)
+
+    assert {:ok, %{postgres: "/srv/pg"}} = Hosts.reach(hosts, "own", :place, 5_000)
+    assert {:ok, plain} = Hosts.reach(hosts, "plain", :place, 5_000)
+    refute Map.has_key?(plain, :postgres)
+  end
+
   test "NotPlacedAway: a ready host that stops answering refuses new work, then joins", c do
     assert {:ok, _} = Hosts.reach(c.hosts, "mac", :place, 5_000)
     File.write!(Path.join(c.dir, "down"), "")

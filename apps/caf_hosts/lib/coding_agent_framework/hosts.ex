@@ -72,12 +72,17 @@ defmodule CodingAgentFramework.Hosts do
     lost: 3_600_000
   }
 
+  # The file the host module writes for a pool host's PostgreSQL server (F-372): its socket's
+  # directory, its port and its psql.
+  @postgres "/etc/caf-host/postgres"
+
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.
   @rsync {3, 1, 3}
 
   @type mode :: :place | :reach
   @type entry :: %{
+          optional(:postgres) => String.t(),
           programs: Programs.t(),
           dir: String.t(),
           env: [{String.t(), String.t()}],
@@ -100,7 +105,9 @@ defmodule CodingAgentFramework.Hosts do
   Starts the part. Options: `:hosts`, each host's name to `%{host: host, dir: dir}`, `host`
   reached over ssh (`CodingAgentFramework.Host.ssh/5`) and `dir` its framework directory, and
   optionally `env`, the environment every program held there runs in before its own, and
-  `ssh_env`, the environment a forward's ssh runs in, and `pool: true` for a pool host;
+  `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
+  PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
+  `pool: true` for a pool host;
   `:retry` (ms). With a pool host: `:dir`, a directory of this machine of the part's own, and
   `:pool`, the beat's bounds (`pool/1`). A pool host without a valid `:pool` or `:dir` stops
   the start with the refusal.
@@ -291,7 +298,14 @@ defmodule CodingAgentFramework.Hosts do
       env: Map.get(decl, :env, []),
       ssh_env: Map.get(decl, :ssh_env, [])
     }
+    |> Map.merge(postgres(decl))
   end
+
+  # F-372's new-5: a pool host's server is the one its host module publishes, so its entry need
+  # not name it. An entry that names one keeps its own.
+  defp postgres(%{postgres: file}) when is_binary(file), do: %{postgres: file}
+  defp postgres(%{pool: true}), do: %{postgres: @postgres}
+  defp postgres(_decl), do: %{}
 
   # `rsync  version 3.2.7  protocol version 31`; any other line reads as no version.
   defp version(line) do

@@ -190,6 +190,17 @@ defmodule CodingAgentFramework.Scheduler do
   def leases(scheduler, opts \\ []), do: call(scheduler, :leases, opts)
 
   @doc """
+  Lease `id`'s row (F-387): `{:ok, row}`, or `{:refused, {:no_lease, id}}`. A pool job whose
+  host does not answer reads it to know whether its lease was marked lost (`lost_at`).
+
+      Scheduler.lease(s, 12)
+      #=> {:ok, %{id: 12, host: "a", lost_at: nil, released_at: nil, ...}}
+  """
+  @spec lease(GenServer.server(), integer, keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def lease(scheduler, id, opts \\ []), do: call(scheduler, {:lease, id}, opts)
+
+  @doc """
   The host's pressure now: `level` (`:ok`, `:high` or `:severe`, as the gates read it), the
   `reading` that set it (`Scheduler.Pressure`'s, nil at `ok`), its
   `source` (`:psi`, `:none`, or a `{:level, read}` source's `name:`), `at` (the wall-clock ms of
@@ -337,6 +348,13 @@ defmodule CodingAgentFramework.Scheduler do
 
   def handle_call(:leases, _from, s),
     do: {:reply, Table.all(s.db), s}
+
+  def handle_call({:lease, id}, _from, s) do
+    case Table.get(s.db, id) do
+      nil -> {:reply, {:refused, {:no_lease, id}}, s}
+      row -> {:reply, {:ok, row}, s}
+    end
+  end
 
   def handle_call(:pressure, _from, s) do
     source = with {:level, _} <- s.source, do: s.source_name

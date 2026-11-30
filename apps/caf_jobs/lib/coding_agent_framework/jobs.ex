@@ -20,12 +20,33 @@ defmodule CodingAgentFramework.Jobs do
     * `{:unknown, :no_exit}`: the socket is dead and there is no exit file; nothing is fetched;
     * `{:unknown, :dropped}`: the call's deadline (the job's timeout) passed with the host
       unread; its end comes later, as a late end;
+    * `{:unknown, {:lost, fence}}`: a pool job's host stopped answering and the `Scheduler`
+      marked its lease, `fence`, lost; the job may still run there, and its end comes later,
+      as a late end (F-387, below);
     * `{:refused, {:sync, reason}}`: the sync was cut, and nothing ran;
     * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below);
     * `{:refused, {:run_ended, job}}`: the lease came after the job's run already held its end,
       job `job`'s, and nothing ran (F-371, below);
     * `{:refused, {:copy_busy, other}}`: with `alone: true`, the copy has job `other` not yet
-      read ended, and nothing ran (below).
+      read ended, and nothing ran (below);
+    * `{:refused, {:placement, reason}}`: a pool job's placement on its granted host was
+      refused (`:host_away`, `:copy_busy`, or the host's own refusal), and nothing ran (F-387,
+      below).
+
+  **A pool job** (F-387, `model/tla/RemotePlace.tla`'s `PoolSpec`). A lease `where: :pool`
+  names no host: the row is written `asked` with none (an empty `host`), the request asks the
+  `Scheduler` for the pool, and the grant's host is written on the row with the lease, in the
+  one step that compares against the run's end (below). The placement then runs on that host:
+  the host found, its copy synced, the job started there. A placement refused there (the host
+  away, or with `alone: true` its copy busy on that host, checked in that same step) sent
+  nothing: the row is `refused` with that reason, so its lease is released, and the caller,
+  which may ask again, hears `{:refused, {:placement, reason}}`. Once the job runs, a wait on
+  its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
+  and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
+  the row owed) or the host answers again. The `Scheduler` marks a lease lost at its checks,
+  so a pool app gives it an `interval:`. A pool job whose start bound and timeout together
+  pass the pool's `:pool_lost` would run past its lease's release `host_lost`: it is refused
+  `{:refused, :too_long_for_pool}` before any row.
 
   **One job per copy** (F-308, `model/tla/RemoteRun.tla`'s `OneJobPerCopy`). A run with
   `alone: true` is refused `{:copy_busy, other}` before its row and its lease while its copy
@@ -47,7 +68,8 @@ defmodule CodingAgentFramework.Jobs do
   a run asks it for a lease before the copy's turn, in the class its caller names (`lease:`,
   `%{class: :heavy | :builder | :landing, module: m, units: units}`): one request for every
   unit the job needs, so a landing's slot and lock come in one gang lease or not at all. It
-  names the job's host (`where: %{host: host}`), so a slot is that host's (F-292). The
+  names the job's host (`where: %{host: host}`), so a slot is that host's (F-292); a pool
+  lease names none ("A pool job" above). The
   holder is the job's row, written `asked` first; `Jobs.Work` answers for it, and the lease
   lasts until the row holds the job's end. Queued, the run waits in the caller's process for
   the one more answer, at most `:lease_wait` ms, which the request carries, so no lease is
@@ -201,6 +223,8 @@ defmodule CodingAgentFramework.Jobs do
   if "$1" "$2" 2>/dev/null; then echo revoked; elif [ -d "$2" ]; then echo taken; fi
   """
   @lease_wait 300_000
+  # The longest one wait on a pool job's host lasts (F-387): a host gone quiet is found within it.
+  @lease_read 15_000
   @history_keep 20
   # A week, in ms (F-386).
   @template_keep 7 * 24 * 3_600_000
@@ -227,7 +251,10 @@ defmodule CodingAgentFramework.Jobs do
   one that is not a positive integer stops the start with `{:bad, :history_keep}`. And
   `:template_keep`, the ms a database template no clone was made from for is kept past, unless
   it is the newest of its migrations (a week by default, F-386); one that is not a positive
-  integer stops the start with `{:bad, :template_keep}`. The instance's name, which every
+  integer stops the start with `{:bad, :template_keep}`. And `:pool_lost`, the pool's `lost`
+  (ms, `CodingAgentFramework.Hosts.pool/1`'s, as the `Scheduler` has it), without which no pool
+  job runs (F-387); one that is not a positive integer stops the start with `{:bad,
+  :pool_lost}`. The instance's name, which every
   database it makes holds, is in the file `instance` under `:dir` (F-386).
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -250,6 +277,18 @@ defmodule CodingAgentFramework.Jobs do
   `scheduler:`, `:lease` (`%{class: class, module: module, units: units}`, the class one of
   `:landing`, `:builder`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
+  A pool lease (F-387, "A pool job" above) is `%{where: :pool, needs: needs, key: key, class:
+  class, module: module, units: units}`, `needs` as `CodingAgentFramework.Pool.Place.needs/1`
+  reads them and `key` the run's history key or nil; `where` then names no host (one it names
+  is not read). `:lease_read` (ms, 15 000 by default) bounds each wait on its host. Without a
+  `scheduler:` or a `:pool_lost` it is refused `:no_pool`, and one too long for the pool
+  `:too_long_for_pool`, before any row:
+
+      Jobs.run(jobs, "run-toolu_7-1", %{project: "web", name: "fix-login"}, worktree,
+        ["/usr/bin/mix", "test"], timeout: 600_000, run: "run-toolu_7",
+        lease: %{where: :pool, needs: %{cores: 4}, key: "^mix test", class: :heavy,
+                 module: "web", units: %{}})
+      #=> {:refused, {:placement, :host_away}}
   `:alone` (default false): refused `{:copy_busy, other}` while the copy has another job not
   yet read ended (one job per copy, above). `:history` (F-369): the heavy entry's key the run's
   time is kept under once its call reads its end ("Its history" above); a key that is not a
@@ -321,11 +360,14 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, config} <- call(jobs, :config),
          {:ok, digest} <- digest(db, config.instance, id, worktree),
          {:ok, ask} <- lease_request(config, id, where, opts),
-         {:ok, ctx} <- context_of(config, id, where, start, :place),
+         :ok <- pool_bound(config, ask, start + timeout),
+         {:ok, ctx} <- before_row(config, id, where, start, ask),
          alone = Keyword.get(opts, :alone, false),
-         row = Map.merge(row(id, where, worktree, argv), %{history: history, run: run}),
-         :ok <- call(jobs, {:ask, row, self(), alone}),
-         {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
+         row = Map.merge(row(id, where, worktree, argv, ctx), %{history: history, run: run}),
+         # A pool job's copy is known only once the grant names its host: checked there.
+         :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
+         {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
+         {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
          {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
@@ -342,10 +384,12 @@ defmodule CodingAgentFramework.Jobs do
       put = &put(jobs, id, &1)
       interval = Keyword.get(opts, :interval, 200)
 
+      lost = lost_check(config.scheduler, lease)
+
       # dtach's held reply: the job is live. Its reply cut: the host is read until the deadline.
       read = fn
         :reply -> {:ok, :live}
-        :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end)
+        :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end, lost)
       end
 
       # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
@@ -361,7 +405,8 @@ defmodule CodingAgentFramework.Jobs do
              :ok <- advance(jobs, ctx, id, starting),
              held = Held.hold(ctx, @wrapper, args, argv, env, nice),
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
-             {:ok, value} <- wait_end(ctx, bound, Keyword.get(opts, :interval, 200)),
+             slice = Keyword.get(opts, :lease_read, @lease_read),
+             {:ok, value} <- wait_end(ctx, bound, interval, lost && {lost, slice}),
              :ok <- put_end(put, value) do
           fetch = fn -> fetch(ctx, worktree, record, opts) end
           answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
@@ -502,10 +547,36 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # The lease a run asks for, when `Jobs` has a `Scheduler`: the caller names its class.
-  defp lease_request(%{scheduler: nil}, _id, _where, _opts), do: {:ok, nil}
+  # A pool job needs the `Scheduler`'s grant to have a host at all.
+  defp lease_request(%{scheduler: nil}, _id, _where, opts) do
+    case Keyword.get(opts, :lease) do
+      %{where: :pool} -> {:refused, :no_pool}
+      _ -> {:ok, nil}
+    end
+  end
 
   defp lease_request(_config, id, where, opts) do
     case Keyword.get(opts, :lease) do
+      # A pool request (F-387) names no host: the grant does (Pool.tla).
+      %{where: :pool, needs: needs, key: key, class: class, module: module, units: units}
+      when class in [:landing, :builder, :heavy] ->
+        {:ok,
+         %{
+           id: "job:" <> id,
+           class: class,
+           module: module,
+           account: nil,
+           units: units,
+           holder: {"job", id},
+           where: :pool,
+           needs: needs,
+           key: key,
+           wait: Keyword.get(opts, :lease_wait, @lease_wait)
+         }}
+
+      %{where: _} ->
+        {:refused, {:bad, :lease}}
+
       %{class: class, module: module, units: units} when class in [:landing, :builder, :heavy] ->
         {:ok,
          %{
@@ -528,14 +599,78 @@ defmodule CodingAgentFramework.Jobs do
 
   # Schedule.tla: the row (`asked`) is the lease's holder, written before the lease is asked for.
   # A queued request's one more answer comes to this process, the caller's.
-  defp lease(_jobs, _id, nil, nil, _opts), do: {:ok, nil}
+  defp lease(_jobs, _id, nil, nil, _opts, _alone), do: {:ok, nil}
 
-  defp lease(jobs, id, scheduler, ask, opts) do
+  defp lease(jobs, id, scheduler, ask, opts, alone) do
+    place = if ask.where == :pool, do: %{alone: alone}
+
     case Scheduler.request(scheduler, ask) do
-      {:queued, %{id: request}} -> await_lease(scheduler, request, opts) |> leased(jobs, id)
-      answer -> leased(answer, jobs, id)
+      {:queued, %{id: request}} ->
+        await_lease(scheduler, request, opts) |> leased(jobs, id, place)
+
+      answer ->
+        leased(answer, jobs, id, place)
     end
   end
+
+  # F-370's new-1: a pool lease is released `host_lost` once its host has been expired for the
+  # pool's `lost`; a job that could still run past that would run unleased.
+  defp pool_bound(%{pool_lost: lost}, %{where: :pool}, bound) do
+    cond do
+      not is_integer(lost) -> {:refused, :no_pool}
+      bound > lost -> {:refused, :too_long_for_pool}
+      true -> :ok
+    end
+  end
+
+  defp pool_bound(_config, _ask, _bound), do: :ok
+
+  # A job of a host it names is placed there before its row (`RemotePlace.tla`'s `Spec`); a
+  # pool job only once its grant names its host (`PoolSpec`, `placed/5`).
+  defp before_row(_config, _id, _where, _start, %{where: :pool}), do: {:ok, nil}
+
+  defp before_row(config, id, where, start, _ask),
+    do: context_of(config, id, where, start, :place)
+
+  # `PoolSpec`'s Place and Refuse: the pool job's placement runs on the host its grant named,
+  # written on its row with the lease. One refused there (the host away, or anything else that
+  # keeps work off it) sent nothing: the row is refused, so its lease is released, and the
+  # caller asks again.
+  defp placed(_jobs, _config, {_id, where, _start}, %{} = ctx, _lease), do: {:ok, where, ctx}
+
+  defp placed(jobs, config, {id, where, start}, nil, %{host: host}) do
+    where = Map.put(where, :host, host)
+
+    case context_of(config, id, where, start, :place) do
+      {:ok, ctx} ->
+        {:ok, where, ctx}
+
+      other ->
+        why =
+          case other do
+            {:refused, {:host_away, _}} -> :host_away
+            {:refused, why} -> why
+            {:unknown, why} -> {:unknown, why}
+          end
+
+        put(jobs, id, %{state: "refused", reason: reason_text(why), retry_at: nil})
+        {:refused, {:placement, why}}
+    end
+  end
+
+  # While a pool job's host does not answer, its lease is read (F-373's new-4): once the
+  # `Scheduler` marked it lost, the call ends, and its caller may grant the run again. A read
+  # that fails says nothing: the job's reads go on.
+  defp lost_check(scheduler, %{id: id, host: host}) when is_binary(host) do
+    fn ->
+      case Scheduler.lease(scheduler, id) do
+        {:ok, %{lost_at: at}} when is_integer(at) -> {:lost, id}
+        _held_or_unread -> :held
+      end
+    end
+  end
+
+  defp lost_check(_scheduler, _lease), do: nil
 
   defp await_lease(scheduler, request, opts) do
     ref = Process.monitor(scheduler)
@@ -556,9 +691,12 @@ defmodule CodingAgentFramework.Jobs do
 
   # The grant is written on the row only while the job's run holds no end (F-371): a grant that
   # comes after the run's end, such as one asked while the run waited in the queue again, is
-  # refused, its row refused, so its lease is released and nothing runs.
-  defp leased({:ok, lease}, jobs, id) do
-    case call(jobs, {:lease, id, lease.id}) do
+  # refused, its row refused, so its lease is released and nothing runs. A pool grant's host is
+  # written with it, in the same step (F-387).
+  defp leased({:ok, lease}, jobs, id, place) do
+    place = place && Map.put(place, :host, lease.host)
+
+    case call(jobs, {:lease, id, lease.id, place}) do
       :ok -> {:ok, lease}
       other -> other
     end
@@ -567,7 +705,7 @@ defmodule CodingAgentFramework.Jobs do
   # Every other answer is a refusal of the job, never a failed run: its row says why and when
   # to ask again. A lease granted to a request whose answer was unknown is released, since the
   # row now says its work ended.
-  defp leased(not_granted, jobs, id) do
+  defp leased(not_granted, jobs, id, _place) do
     {reason, retry_at} =
       case not_granted do
         {:refused, {reason, retry_at}} when is_integer(retry_at) -> {reason, retry_at}
@@ -577,17 +715,14 @@ defmodule CodingAgentFramework.Jobs do
         {:unknown, reason} -> {{:unknown, reason}, now()}
       end
 
-    text =
-      case reason do
-        reason when is_atom(reason) -> Atom.to_string(reason)
-        # The level and the reading are the lease row's; the job's row names the gate.
-        {:pressure, _level, _reading} -> "pressure"
-        reason -> inspect(reason)
-      end
-
-    put(jobs, id, %{state: "refused", reason: text, retry_at: retry_at})
+    put(jobs, id, %{state: "refused", reason: reason_text(reason), retry_at: retry_at})
     {:refused, {:lease, {reason, retry_at}}}
   end
+
+  defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
+  # The level and the reading are the lease row's; the job's row names the gate.
+  defp reason_text({:pressure, _level, _reading}), do: "pressure"
+  defp reason_text(reason), do: inspect(reason)
 
   defp lease_id(nil), do: ""
   defp lease_id(%{id: id}), do: Integer.to_string(id)
@@ -776,12 +911,15 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # A call that gave up owes its caller the job's end, once the host is read.
-  defp owe({:unknown, :dropped} = dropped, jobs, id) do
-    call(jobs, {:owe, id})
-    dropped
-  end
-
+  # So does one that ended on its lease lost (F-387): the job may still run on its host.
+  defp owe({:unknown, :dropped} = dropped, jobs, id), do: owed(dropped, jobs, id)
+  defp owe({:unknown, {:lost, _}} = lost, jobs, id), do: owed(lost, jobs, id)
   defp owe(answer, _jobs, _id), do: answer
+
+  defp owed(answer, jobs, id) do
+    call(jobs, {:owe, id})
+    answer
+  end
 
   # One read of the row's job on the host, as after a restart; `put` writes the row.
   defp settle_row(ctx, row, timeout, put) do
@@ -822,7 +960,7 @@ defmodule CodingAgentFramework.Jobs do
   # One read waits on the host while the job lives, until the call's deadline and a grace for
   # the host's own end of it. A read that fails is tried again until the deadline. The deadline
   # is on the monotonic clock, as it lives in this call only.
-  defp wait_end(ctx, deadline, interval) do
+  defp wait_end(ctx, deadline, interval, nil) do
     retry(deadline, interval, fn -> read(ctx, :wait, max(deadline - mono(), 0) + @grace) end)
     |> case do
       {:ok, {:end, value}} -> {:ok, value}
@@ -831,17 +969,45 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp retry(deadline, interval, read) do
+  # A pool job (F-387) waits in slices of at most `slice` ms, so a host that stops answering
+  # is found within one, and its lease read (`lost_check/2`), however long the job's timeout.
+  defp wait_end(ctx, deadline, interval, {lost, slice}) do
+    until = deadline + @grace
+    read = fn -> read(ctx, :wait, min(max(until - mono(), 0), slice)) end
+
+    case retry(deadline, interval, read, lost) do
+      {:ok, {:end, value}} ->
+        {:ok, value}
+
+      {:ok, :live} ->
+        if mono() >= until,
+          do: {:unknown, :dropped},
+          else: wait_end(ctx, deadline, interval, {lost, slice})
+
+      other ->
+        other
+    end
+  end
+
+  # A read that fails is tried again until the deadline; under a pool lease, only while the
+  # lease is not lost.
+  defp retry(deadline, interval, read, lost \\ nil) do
     case read.() do
       {:ok, _} = ok ->
         ok
 
       _ ->
-        if mono() >= deadline do
-          {:unknown, :dropped}
-        else
-          pause(min(interval, deadline - mono()))
-          retry(deadline, interval, read)
+        case if(lost, do: lost.(), else: :held) do
+          {:lost, _} = gone ->
+            {:unknown, gone}
+
+          :held ->
+            if mono() >= deadline do
+              {:unknown, :dropped}
+            else
+              pause(min(interval, deadline - mono()))
+              retry(deadline, interval, read, lost)
+            end
         end
     end
   end
@@ -946,11 +1112,12 @@ defmodule CodingAgentFramework.Jobs do
 
   defp mono, do: System.monotonic_time(:millisecond)
 
-  defp row(id, where, worktree, argv) do
+  # A pool job's row names no host until its grant does: empty, as the column is not null.
+  defp row(id, where, worktree, argv, ctx) do
     %{
       id: id,
       argv: Store.text(argv),
-      host: where.host,
+      host: if(ctx, do: where.host, else: ""),
       project: where.project,
       name: where.name,
       state: "asked",
@@ -980,6 +1147,7 @@ defmodule CodingAgentFramework.Jobs do
 
     with :ok <- keep(Keyword.get(opts, :history_keep, @history_keep), :history_keep),
          :ok <- keep(Keyword.get(opts, :template_keep, @template_keep), :template_keep),
+         :ok <- keep(Keyword.get(opts, :pool_lost, 1), :pool_lost),
          :ok <- File.mkdir_p(dir),
          {:ok, instance} <- Database.instance(dir),
          {:ok, db} <- Table.open(Path.join(dir, "jobs.db")) do
@@ -991,6 +1159,7 @@ defmodule CodingAgentFramework.Jobs do
         acts: Keyword.get(opts, :acts),
         history_keep: Keyword.get(opts, :history_keep, @history_keep),
         template_keep: Keyword.get(opts, :template_keep, @template_keep),
+        pool_lost: Keyword.get(opts, :pool_lost),
         instance: instance
       }
 
@@ -1099,23 +1268,33 @@ defmodule CodingAgentFramework.Jobs do
 
   # F-371: the grant is written on a row still `asked` only while its run holds no end; else
   # the row is refused, so its lease is released and nothing is sent.
-  def handle_call({:lease, id, lease}, _from, s) do
+  # F-387: a pool grant's host is written with it, and with `alone` its copy is checked there
+  # in the same step: a copy busy on that host is a placement refused (F-373's new-5).
+  def handle_call({:lease, id, lease, place}, _from, s) do
     case Table.get(s.db, id) do
       nil ->
         {:reply, {:refused, {:no_job, id}}, s}
 
       %{state: "asked"} = row ->
-        case run_end(s.db, row) do
-          nil ->
-            {:reply, write(s, %{row | lease: lease}), s}
+        granted = granted(row, lease, place)
 
-          other ->
+        cond do
+          other = run_end(s.db, row) ->
             write(s, %{row | state: "refused", reason: "run_ended", retry_at: nil})
             {:reply, {:refused, {:run_ended, other.id}}, forget(s, id, %{state: "refused"})}
+
+          place && place.alone && busy(s.db, granted) ->
+            # The grant is the row's still, as a placement refused away keeps it: every grant
+            # of the run counts toward its fence.
+            write(s, %{granted | state: "refused", reason: "copy_busy", retry_at: nil})
+            {:reply, {:refused, {:placement, :copy_busy}}, forget(s, id, %{state: "refused"})}
+
+          true ->
+            {:reply, write(s, granted), s}
         end
 
       row ->
-        {:reply, write(s, %{row | lease: lease}), s}
+        {:reply, write(s, granted(row, lease, place)), s}
     end
   end
 
@@ -1175,6 +1354,9 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp history(_s, _row, _new), do: :ok
+
+  defp granted(row, lease, nil), do: %{row | lease: lease}
+  defp granted(row, lease, %{host: host}), do: %{row | lease: lease, host: host}
 
   # A row its run has settled needs no watch on its caller.
   defp forget(s, id, %{state: state}) when state in @ended do
