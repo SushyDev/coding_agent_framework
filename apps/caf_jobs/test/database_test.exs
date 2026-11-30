@@ -9,6 +9,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, TestPostgres, TestSshd}
+  alias CodingAgentFramework.Jobs.Database
 
   setup do
     dir = test_dir()
@@ -34,6 +35,8 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     ]
 
     jobs = start_supervised!({Jobs, opts})
+    # Its start's sweep is done once it answers a call, so a test's databases come after it.
+    {:refused, {:no_job, _}} = Jobs.row(jobs, "none")
     inst = File.read!(Path.join([dir, "jobs", "instance"])) |> String.trim()
     %{dir: dir, wt: wt, pg: pg, opts: opts, jobs: jobs, inst: inst, copies: copies}
   end
@@ -56,13 +59,33 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
       "SELECT current_database() || ' ' || string_agg(tablename, ',' ORDER BY tablename) " <>
         "FROM pg_tables WHERE schemaname = 'public'"
 
-    script = ~s(#{program!(:psql)} -X -A -t -c "#{sql}" > "#{c.dir}/seen-#{id}")
+    seen = ~s(#{program!(:psql)} -X -A -t -c "#{sql}" > "#{c.dir}/seen-#{id}")
+    script = Keyword.get(opts, :script, seen)
     where = %{host: Keyword.get(opts, :host, "box"), project: "p", name: "w-" <> id}
     db = Keyword.get(opts, :db, db(c))
     Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: 30_000, db: db)
   end
 
+  # A job that makes two databases of its own under its `CAF_DB_PREFIX`, writes the prefix to
+  # `seen-<id>`, then waits while `hold-<id>` exists (bounded).
+  defp extras(c, id) do
+    psql = "#{program!(:psql)} -X -q -v ON_ERROR_STOP=1"
+
+    """
+    #{psql} -c "CREATE DATABASE \\"${CAF_DB_PREFIX}a\\"" || exit 1
+    #{psql} -c "CREATE DATABASE \\"${CAF_DB_PREFIX}b\\"" || exit 1
+    echo "$CAF_DB_PREFIX" > "#{c.dir}/seen-#{id}"
+    i=0; while [ -e "#{c.dir}/hold-#{id}" ] && [ $i -lt 400 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done
+    """
+  end
+
   defp seen(c, id), do: String.trim(File.read!(Path.join(c.dir, "seen-#{id}")))
+
+  # The job's start waits on its copy's sync and its clone, so the wait is a run's.
+  defp await_seen(c, id) do
+    file = Path.join(c.dir, "seen-#{id}")
+    await(fn -> if File.exists?(file), do: {:ok, seen(c, id)} end, 30_000)
+  end
 
   defp job(c, id), do: "caf_#{c.inst}_job_" <> id
 
@@ -246,5 +269,76 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
     assert {:refused, {:db, :no_server}} = run(c, "x3", host: "bare")
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "x3")
+  end
+
+  # F-408: a run's extra databases, under its own prefix.
+
+  test "NoExtraWithoutClone: what a job makes under CAF_DB_PREFIX goes with its clone; another run's and another instance's stay",
+       c do
+    prefix = Database.prefix(c.inst, "e1")
+    other = if c.inst == "ffffffff", do: "eeeeeeee", else: "ffffffff"
+    # Another run's, another instance's of the same id, and one an unescaped `_` would match.
+    keep = [
+      Database.prefix(c.inst, "e2") <> "keep",
+      Database.prefix(other, "e1") <> "keep",
+      String.trim_trailing(prefix, "_") <> "Zkeep"
+    ]
+
+    for name <- keep, do: create(c, name)
+
+    assert {:ok, %{exit: 0}} = run(c, "e1", script: extras(c, "e1"))
+    assert seen(c, "e1") == prefix
+    assert byte_size(prefix) == 23
+
+    assert {:ok, []} = dropped(c, "e1")
+    assert TestPostgres.databases(c.pg, prefix) == []
+    for name <- keep, do: assert(TestPostgres.databases(c.pg, name) == [name])
+  end
+
+  test "SweepDropsOrphans: after a crash, the next start drops the prefix of a run with no row and keeps a running one's until its end",
+       c do
+    ghost = Database.prefix(c.inst, "ghost")
+    for s <- ["a", "b"], do: create(c, ghost <> s)
+
+    File.write!(Path.join(c.dir, "hold-e3"), "")
+    spawn(fn -> run(c, "e3", script: extras(c, "e3")) end)
+    assert {:ok, prefix} = await_seen(c, "e3")
+
+    # The crash: `Jobs` goes while the job runs, its row `running`; the job runs on.
+    c = restart(c, c.opts)
+    assert TestPostgres.databases(c.pg, ghost) == []
+    assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
+
+    File.rm!(Path.join(c.dir, "hold-e3"))
+
+    gone = fn ->
+      case Jobs.row(c.jobs, "e3") do
+        {:ok, %{clone: nil, state: "exited"}} -> {:ok, TestPostgres.databases(c.pg, prefix)}
+        other -> other
+      end
+    end
+
+    assert {:ok, []} =
+             await_cued(c.jobs, fn -> Jobs.cue(c.jobs, %{topic: :f408}) end, gone, 30_000)
+
+    assert TestPostgres.databases(c.pg, job(c, "e3")) == []
+  end
+
+  test "ExtrasKeptWhileRunning: a run whose id hashes as a running one's is refused prefix_taken",
+       c do
+    # Two ids whose SHA-256 begin alike, c51deb06.
+    assert Database.prefix(c.inst, "c17439") == Database.prefix(c.inst, "c24164")
+    File.write!(Path.join(c.dir, "hold-c17439"), "")
+    first = Task.async(fn -> run(c, "c17439", script: extras(c, "c17439")) end)
+    assert {:ok, prefix} = await_seen(c, "c17439")
+
+    assert {:refused, {:db, {:prefix_taken, "c17439"}}} = run(c, "c24164")
+    assert {:ok, %{state: "refused", clone: nil}} = Jobs.row(c.jobs, "c24164")
+    assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
+
+    File.rm!(Path.join(c.dir, "hold-c17439"))
+    assert {:ok, %{exit: 0}} = Task.await(first, 30_000)
+    assert {:ok, []} = dropped(c, "c17439")
+    assert TestPostgres.databases(c.pg, prefix) == []
   end
 end

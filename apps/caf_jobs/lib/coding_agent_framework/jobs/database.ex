@@ -24,9 +24,19 @@ defmodule CodingAgentFramework.Jobs.Database do
   cloned from. The sweep at `Jobs`' start retires one by it (`retire/3`).
 
   **The clone** is `caf_<instance>_job_<id>`, made from its digest's template before the job's
-  start and dropped (`drop/4`, `WITH (FORCE)`) once its end is read. `orphans/4` lists what a
-  sweep may drop on a host: the instance's clones, builds and templates, and apart from them
-  the names made before F-386 (`caf_job_<id>`, `caf_tpl_<digest>` and its build).
+  start and dropped (`drop/4`, `WITH (FORCE)`) once its end is read.
+
+  **The run's prefix** (F-408) is `caf_<instance>_x<hash>_`, the hash the first 8 hex digits
+  of a SHA-256 of the job's id (`prefix/2`): 23 bytes, so a database the run makes under it
+  has a name of at most 63 bytes when what follows the prefix is at most 40. The job gets it
+  as `CAF_DB_PREFIX` and may make databases of its own under it while it runs; the drop after
+  its end drops every database whose name begins with it (`drop_prefix/4`) before the clone.
+  Two ids may hash alike: `Jobs` refuses a clone while another row that names a clone has its
+  prefix.
+
+  `orphans/4` lists what a sweep may drop on a host: the instance's clones, builds, templates
+  and prefixes, and apart from them the names made before F-386 (`caf_job_<id>`,
+  `caf_tpl_<digest>` and its build).
 
       iex> alias CodingAgentFramework.Jobs.Database
       iex> Database.check(%{template: ["priv/migrations"], migrate: ["/bin/mix", "ecto.migrate"]})
@@ -35,10 +45,13 @@ defmodule CodingAgentFramework.Jobs.Database do
       {:refused, {:bad, :db}}
       iex> Database.clone_name("0a1b2c3d", "run-7")
       {:ok, "caf_0a1b2c3d_job_run-7"}
+      iex> Database.prefix("0a1b2c3d", "run-7")
+      "caf_0a1b2c3d_xb4c05df0_"
       iex> Database.template_name("0a1b2c3d", "00ff00ff00ff00ff")
       "caf_0a1b2c3d_tpl_00ff00ff00ff00ff"
-      iex> Database.env(%{dir: "/var/lib/caf/postgres/run", port: "5432"}, "caf_0a1b2c3d_job_r")
-      [{"PGHOST", "/var/lib/caf/postgres/run"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_0a1b2c3d_job_r"}]
+      iex> Database.env(%{dir: "/run/pg", port: "5432"}, "caf_0a1b2c3d_job_r", "caf_0a1b2c3d_x454349e4_")
+      [{"PGHOST", "/run/pg"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_0a1b2c3d_job_r"},
+       {"CAF_DB_PREFIX", "caf_0a1b2c3d_x454349e4_"}]
   """
 
   alias CodingAgentFramework.Shell
@@ -89,6 +102,13 @@ defmodule CodingAgentFramework.Jobs.Database do
   q "ALTER DATABASE \"${t}_build\" IS_TEMPLATE false" >/dev/null
   x=$(q "DROP DATABASE IF EXISTS \"${t}_build\" WITH (FORCE)") || { echo "$x"; exit 1; }
   echo ready
+  """
+  # $1 psql, $2 dir, $3 port, $4 a SELECT whose columns are statements: psql runs each one by
+  # itself (`\gexec`), out of any transaction, as DROP DATABASE needs; a null one is skipped.
+  @gexec ~S"""
+  p=$1; export PGHOST=$2 PGPORT=$3
+  printf '%s \\gexec\n' "$4" |
+    "$p" -X -A -t -q -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d postgres 2>&1
   """
   # $1 the copy; then the migrate command, in the environment `env` gives it.
   @migrate ~S"""
@@ -181,6 +201,16 @@ defmodule CodingAgentFramework.Jobs.Database do
       else: {:refused, {:bad, :db}}
   end
 
+  @doc """
+  The prefix of job `id`'s extra databases: `caf_<instance>_x<hash>_`, the hash the first 8
+  hex digits of a SHA-256 of the id. Every id has one, of 23 bytes.
+  """
+  @spec prefix(String.t(), String.t()) :: String.t()
+  def prefix(instance, id) do
+    hash = :crypto.hash(:sha256, id) |> Base.encode16(case: :lower) |> binary_part(0, 8)
+    "caf_#{instance}_x#{hash}_"
+  end
+
   @doc "The template's name for a digest."
   @spec template_name(String.t(), String.t()) :: String.t()
   def template_name(instance, digest), do: "caf_#{instance}_tpl_" <> digest
@@ -220,10 +250,15 @@ defmodule CodingAgentFramework.Jobs.Database do
     for t <- used, t.used < now - keep, newest[t.family] != t.name, do: t.name
   end
 
-  @doc "The job's variables for its clone: `PGHOST`, `PGPORT` and `PGDATABASE`."
-  @spec env(map, String.t()) :: [{String.t(), String.t()}]
-  def env(server, name),
-    do: [{"PGHOST", server.dir}, {"PGPORT", server.port}, {"PGDATABASE", name}]
+  @doc """
+  The variables of a database `name` on `server`: `PGHOST`, `PGPORT` and `PGDATABASE`, and for
+  a job's clone its `prefix` as `CAF_DB_PREFIX`.
+  """
+  @spec env(map, String.t(), String.t() | nil) :: [{String.t(), String.t()}]
+  def env(server, name, prefix \\ nil) do
+    pg = [{"PGHOST", server.dir}, {"PGPORT", server.port}, {"PGDATABASE", name}]
+    if prefix, do: pg ++ [{"CAF_DB_PREFIX", prefix}], else: pg
+  end
 
   @doc """
   The host's server, from the file the host module writes (`/etc/caf-host/postgres` unless
@@ -315,6 +350,26 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
+  Drops every database whose name begins with `prefix` (a job's, `prefix/2`), ending its
+  sessions, a template among them made an ordinary database first: `:ok` or `{:unknown,
+  reason}`. The prefix's `\\`, `_` and `%` are escaped in its `LIKE`.
+  """
+  @spec drop_prefix(map, map, String.t(), timeout) :: :ok | {:unknown, term}
+  def drop_prefix(ctx, server, prefix, timeout) do
+    like = String.replace(prefix, ["\\", "_", "%"], &("\\" <> &1))
+
+    sql =
+      "SELECT CASE WHEN datistemplate THEN format('ALTER DATABASE %I IS_TEMPLATE false', " <>
+        "datname) END, format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) " <>
+        "FROM pg_database WHERE datname LIKE '#{like}%' ESCAPE '\\'"
+
+    case psql(ctx, server, @gexec, [sql], timeout) do
+      {:ok, _} -> :ok
+      other -> {:unknown, {:db, {:drop_prefix, other}}}
+    end
+  end
+
+  @doc """
   Drops the template `name`: it is made an ordinary database first, as the server drops no
   template. `:ok` or `{:unknown, reason}`.
   """
@@ -331,9 +386,10 @@ defmodule CodingAgentFramework.Jobs.Database do
 
   @doc """
   The databases of `instance` on the host a sweep may drop: `{:ok, %{clones: ids, builds:
-  names, templates: [%{name: name, family: family, used: ms}], legacy: %{clones: ids, builds:
-  names, templates: names}}}`, where `legacy` holds the names made before F-386, of no
-  instance. A template whose comment cannot be read has `family` and `used` `nil`. Another
+  names, templates: [%{name: name, family: family, used: ms}], prefixes: prefixes, legacy:
+  %{clones: ids, builds: names, templates: names}}}`, where `prefixes` are the runs' prefixes
+  (`prefix/2`) some database's name begins with, and `legacy` holds the names made before
+  F-386, of no instance. A template whose comment cannot be read has `family` and `used` `nil`. Another
   instance's names are in none of them. `{:unknown, reason}` when the host did not answer.
   """
   @spec orphans(map, map, String.t(), timeout) :: {:ok, map} | {:unknown, term}
@@ -350,7 +406,14 @@ defmodule CodingAgentFramework.Jobs.Database do
 
         legacy = sort(found, "caf_")
         own = sort(found, "caf_#{instance}_")
-        {:ok, Map.put(own, :legacy, %{legacy | templates: Enum.map(legacy.templates, & &1.name)})}
+        p = Regex.escape("caf_#{instance}_x")
+
+        prefixes =
+          for({n, _} <- found, [pre] <- [Regex.run(~r/\A#{p}[0-9a-f]{8}_/, n)], do: pre)
+          |> Enum.uniq()
+
+        legacy = %{legacy | templates: Enum.map(legacy.templates, & &1.name)}
+        {:ok, own |> Map.put(:prefixes, prefixes) |> Map.put(:legacy, legacy)}
 
       other ->
         {:unknown, {:db, {:orphans, other}}}
