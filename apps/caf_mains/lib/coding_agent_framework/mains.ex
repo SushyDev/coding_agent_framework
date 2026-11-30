@@ -104,6 +104,7 @@ defmodule CodingAgentFramework.Mains do
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mains.{Checkout, Import, Rename, Starts, Table, Work}
   alias CodingAgentFramework.Sessions.{Agents, Worktree}
+  require Logger
 
   # Sessions' own timeout for a start; its hold's and its viewer's bounds come on top.
   @call 30_000
@@ -883,9 +884,8 @@ defmodule CodingAgentFramework.Mains do
   end
 
   defp repick(s, row) do
-    start = Starts.request(row)
-
-    with {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
+    with {:ok, start} <- kept(row),
+         {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
          start = Map.put(start, :p, p),
          {:ok, account, copy} <- again_account(s, row, start) do
       # The call's time as `Starts.starting/2` stamps it, which the agent row's start is read by.
@@ -914,6 +914,19 @@ defmodule CodingAgentFramework.Mains do
 
       {:unknown, _} ->
         s
+    end
+  end
+
+  # The row's kept request, or the row refused for it (F-390): a request that does not read is
+  # never taken as one of nils, which would name a wrong cause.
+  defp kept(row) do
+    case Starts.request(row) do
+      {:ok, start} ->
+        {:ok, start}
+
+      {:refused, why} ->
+        Logger.warning("mains: start #{row.id}'s kept request is #{why}: the start is refused")
+        {:refused, {:request, why}}
     end
   end
 

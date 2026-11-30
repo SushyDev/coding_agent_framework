@@ -517,7 +517,8 @@ defmodule CodingAgentFramework.MainsTest do
 
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          assert Map.take(Starts.request(row), Map.keys(kept)) == kept
+          assert {:ok, request} = Starts.request(row)
+          assert Map.take(request, Map.keys(kept)) == kept
         end)
 
       refute log =~ "drops keys"
@@ -556,13 +557,50 @@ defmodule CodingAgentFramework.MainsTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        assert %{project: "app", title: "Acme - app", brief: nil} =
-                 request = Starts.request(%{id: 41, start: bytes})
+        assert {:ok, %{project: "app", title: "Acme - app", brief: nil} = request} =
+                 Starts.request(%{id: 41, start: bytes})
 
         refute Map.has_key?(request, :gone)
       end)
 
     assert log =~ "start 41's kept request drops keys [:gone]"
+  end
+
+  # F-390 (F-365's new-1): a waiting row whose kept bytes do not read as a request is refused
+  # `{:request, :unreadable}` at its repick, with one warning naming its id, not
+  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
+  # an atom this build never saw (written by hand, so this test never makes the atom).
+  test "a waiting start whose kept request does not read is refused for that", ctx do
+    name = "f390_an_atom_this_build_never_saw"
+    unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
+    assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
+    rows = for bytes <- [:erlang.term_to_binary([:not, :a, :map]), unseen], do: kept(ctx, bytes)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        mains = mains(ctx)
+
+        for id <- rows do
+          assert {:ok, row} = await(fn -> start_row(ctx, id, "refused") end)
+          assert row.reason == CodingAgentFramework.Store.text({:request, :unreadable})
+        end
+
+        GenServer.stop(mains)
+      end)
+
+    for id <- rows do
+      assert [_] = Regex.scan(~r/start #{id}'s kept request is unreadable/, log)
+    end
+  end
+
+  # A waiting row due now whose `start` column holds `bytes` as they are.
+  defp kept(ctx, bytes) do
+    now = System.os_time(:millisecond)
+    keys = [host: "test", project: "app", name: "app-epic-#{now}", account: "", deadline: 0]
+    times = [called_at: now, created_at: now, updated_at: now, until: 0]
+    fields = keys ++ times ++ [status: "waiting", start: {:blob, bytes}]
+    [[id]] = CodingAgentFramework.Store.insert(ctx.starts, "main_starts", fields, "RETURNING id")
+    id
   end
 
   # `Delegate.tla`'s CallerLate and Called past the deadline, for `Mains`' start (F-166's new-1,

@@ -1367,7 +1367,7 @@ defmodule CodingAgentFramework.Prompts do
       ) ++
         Enum.map(
           if(s.mdb, do: Mains.Starts.with_status(s.mdb, s.host, "waiting"), else: []),
-          &{"main", &1, Mains.Starts.request(&1)}
+          &{"main", &1, main_request(&1)}
         )
 
     for {owner, row, request} <- waiting, row.waited == nil do
@@ -1388,6 +1388,15 @@ defmodule CodingAgentFramework.Prompts do
         opened_at: row.updated_at,
         deadline: row.deadline
       }
+    end
+  end
+
+  # A waiting main's request, or none when its kept bytes do not read (F-390): its prompt still
+  # shows, so a person can leave it, and `Mains` refuses the row at its deadline.
+  defp main_request(row) do
+    case Mains.Starts.request(row) do
+      {:ok, request} -> request
+      {:refused, :unreadable} -> %{project: nil}
     end
   end
 
