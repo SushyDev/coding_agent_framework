@@ -309,7 +309,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     agent(c, "app-tracked", tracked, "st")
     File.mkdir_p!(Path.join(tracked, ".claude"))
     File.write!(Settings.path(tracked), "{}")
-    {_, 0} = System.cmd("git", ["-C", tracked, "add", ".claude/settings.local.json"])
+    # Forced: a person's global ignore may name the file already.
+    {_, 0} = System.cmd("git", ["-C", tracked, "add", "-f", ".claude/settings.local.json"])
     plain = Path.join(c.dir, "plain")
     File.mkdir_p!(plain)
     agent(c, "app-plain", plain, "sp")
