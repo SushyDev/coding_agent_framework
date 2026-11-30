@@ -183,7 +183,9 @@ defmodule CodingAgentFramework.Config do
     `:host`, `:forwards`, `:needs` or `:name`, as that function says; a list that is not a
     list is `{:bad, :heavy}`. An entry may carry `needs:`, what its run needs of a pool host
     (`%{os:, host:, whole:, cores:, mem_per_core:}`, each optional), and `name:`, the key its
-    runs' history goes by (F-369); both pass through to `Runs`. An entry
+    runs' history goes by (F-369); both pass through to `Runs`. An entry with `pool: true` and
+    no `host` goes to the pool's grant and may carry `db:`, its job's database (F-388); with a
+    `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. An entry
     with `host: name`, a host of `hosts`, runs its match there as a job in the agent's copy,
     under that host's slot (`{"slot", name}` in `resources`), its output streamed back and its
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,

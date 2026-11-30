@@ -31,7 +31,28 @@ defmodule CodingAgentFramework.Runs.Remote do
   go on, and only once they have failed for `away:` ms in a row (30 s by default) does the run
   end `ended unknown host_away`. Its process is ended then, and the job canceled (below): the
   job may still run on the host, so its lease is released once `Jobs` reads its end there,
-  never before (`NoRunUnleased`); a host away takes no new work meanwhile.
+  never before (`NoRunUnleased`); a host away takes no new work meanwhile. A pool run is never
+  ended so (below).
+
+  **A pool run** (F-388, `model/tla/RemotePlace.tla`'s `PoolSpec`, `Pool.tla`'s grant). For a
+  pool entry the run's job asks the pool itself: `Jobs.run/6` with `lease: %{where: :pool,
+  needs:, key:, class:, module:, units:}`, `run: "run-<ask id>"`, the job id `run-<ask id>-<n>`
+  for its `n`th grant from 1, the entry's `db:`, the plug's `pool_timeout:` and `lease_read:`,
+  and the wait left of the caller's as its `lease_wait:`. The started line names the host the
+  job's row says. The answers that ask again, as the next job, while the caller's wait lasts
+  and the run holds no end (`Jobs.result/2`), each a line `note <job> <why>; asking the pool
+  again` first:
+
+    * `{:refused, {:placement, why}}` (`Refuse`: nothing was sent, the lease released);
+    * `{:unknown, {:lost, fence}}` (`Regrant`: the lease lost, its job's row owed, its end the
+      row's own, stale once a newer grant holds the run's fence).
+
+  `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again, ends with
+  the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched`. Past the
+  caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
+  `ended unknown lost` (69) once a job of it was lost, as does any refusal after that. Its log
+  reads that fail never end it at `away:` (F-387's new-1): it waits for `Jobs.run/6`'s answer,
+  which comes once its host answers or its lease is lost.
 
   **The wrapper gone** (the agent's Ctrl-C, or Claude Code's own timeout; F-308): the next
   write fails, and the run's process is ended the same way. Nobody reads the job's end any
@@ -107,20 +128,20 @@ defmodule CodingAgentFramework.Runs.Remote do
       where = %{host: ask.host, project: place.project, name: place.name}
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
       lease = %{class: ask.class, module: ask.agent, units: units}
-      run_opts = [timeout: opts.remote_timeout, lease: lease, lease_wait: ask.wait]
-      run_opts = run_opts ++ [fetch: Map.get(ask, :fetch) || [], alone: true]
+      run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true]
       run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
-      me = self()
+      job = %{where: where, worktree: place.worktree, argv: argv, lease: lease, opts: run_opts}
 
-      # Linked, so a crash of either ends both; every other end of this request ends it too.
-      pid =
-        spawn_link(fn ->
-          send(me, {:remote, id, Jobs.run(jobs, id, where, place.worktree, argv, run_opts)})
-        end)
+      st = %{conn: conn, jobs: jobs, id: id, host: ask.host, job: job, pool: nil}
+      st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
+      st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait})
 
-      st = %{conn: conn, jobs: jobs, id: id, pid: pid, host: ask.host, offset: 0, rest: ""}
-      st = Map.merge(st, %{started: false, failing: nil, beat: now() + opts.beat})
-      st = Map.merge(st, %{fallback: fallback, drain: drain, ref: ref})
+      st =
+        case ask[:pool] do
+          %{} = pool -> send_job(%{st | pool: Map.merge(pool, %{run: id, n: 1, lost: nil})}, opts)
+          _ -> send_job(st, opts)
+        end
+
       conn = loop(st, opts)
       leave(st)
       conn
@@ -128,6 +149,39 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:jobs, nil} -> last(conn, "unknown no_jobs")
       {:refused, why} -> last(conn, "refused #{Runs.Plug.word(why)} -")
     end
+  end
+
+  # The run's job, in a process of its own. A pool run's is the run's `n`th grant (F-388): job
+  # `run-<ask id>-<n>` of run `run-<ask id>`, asked of the pool with the wait left of the
+  # caller's.
+  defp send_job(st, opts) do
+    %{where: where, worktree: worktree, argv: argv, lease: lease} = st.job
+
+    {id, where, run_opts} =
+      case st.pool do
+        nil ->
+          {st.id, where, [timeout: opts.remote_timeout, lease: lease, lease_wait: st.wait]}
+
+        pool ->
+          lease = Map.merge(lease, %{where: :pool, needs: pool.needs, key: pool.key})
+          left = max(st.deadline - now(), 1)
+          timeout = Map.get(opts, :pool_timeout, opts.remote_timeout)
+          more = [timeout: timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
+          read = Map.get(opts, :lease_read)
+          more = if read, do: [lease_read: read] ++ more, else: more
+          {"#{pool.run}-#{pool.n}", Map.delete(where, :host), more}
+      end
+
+    run_opts = run_opts ++ st.job.opts
+    me = self()
+
+    # Linked, so a crash of either ends both; every other end of this request ends it too.
+    pid =
+      spawn_link(fn ->
+        send(me, {:remote, id, Jobs.run(st.jobs, id, where, worktree, argv, run_opts)})
+      end)
+
+    Map.merge(st, %{id: id, pid: pid, offset: 0, rest: "", started: false, failing: nil})
   end
 
   defp inside(worktree, cwd) do
@@ -197,16 +251,23 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   defp tick(st, opts) do
-    with {:ok, st} <- start(st), {:ok, st} <- read(st, opts), do: beat(st, opts)
+    with {:ok, st} <- start(st), {:ok, st} <- away(read(st, opts)), do: beat(st, opts)
   end
+
+  # A pool run's host away does not end it (F-387's new-1, `RemotePlace.tla`'s `Regrant`): its
+  # reads go on, and `Jobs.run/6` answers once the host answers or its lease is lost.
+  defp away({:away, %{pool: %{}} = st}), do: {:ok, st}
+  defp away(read), do: read
 
   # The job's row says when it started; its log is read only from then.
   defp start(%{started: true} = st), do: {:ok, st}
 
   defp start(st) do
     case Jobs.row(st.jobs, st.id) do
-      {:ok, %{state: state}} when state in @started ->
-        send_text(%{st | started: true}, "started on #{st.host} (job #{st.id})\n")
+      # A pool job's host is its grant's, on its row (F-388).
+      {:ok, %{state: state} = row} when state in @started ->
+        host = if st.pool, do: row.host, else: st.host
+        send_text(%{st | started: true, host: host}, "started on #{host} (job #{st.id})\n")
 
       _ ->
         {:ok, st}
@@ -261,19 +322,99 @@ defmodule CodingAgentFramework.Runs.Remote do
   # ended before its end was read, so nothing writes the log after.
   defp finish(st, opts, answer) do
     Process.unlink(st.pid)
+    pool = st.pool
 
     case answer do
-      {:ok, %{exit: code} = e} -> drained(st, opts, "ended exit #{code}#{fetched(e)}")
-      {:unknown, {:timeout, e}} -> drained(st, opts, "ended timeout#{fetched(e)}")
-      {:unknown, :dropped} -> last(st.conn, "ended unknown dropped")
-      {:unknown, why} -> drained(st, opts, "ended unknown #{Runs.Plug.word(why)}")
-      {:refused, {:lease, {reason, at}}} -> last(st.conn, Runs.Plug.refused(reason, at))
-      {:refused, {:job_exists, _}} -> last(st.conn, "ended unknown job_exists")
-      {:refused, {:host_away, _} = why} -> away(st, why)
+      # A pool run (F-388, `RemotePlace.tla`'s `Refuse` and `Regrant`): a placement refused after
+      # the grant sent nothing, and a lost lease leaves its job to its row; either asks again.
+      {:refused, {:placement, why}} when pool != nil ->
+        again(st, opts, "placement #{Runs.Plug.word(why)}")
+
+      {:unknown, {:lost, _}} when pool != nil ->
+        again(st, opts, {:lost, st.host})
+
+      {:refused, {:run_ended, _}} when pool != nil ->
+        result(st)
+
+      # Once a job of the run may still run, nothing refused now says that nothing ran.
+      {:refused, _} when pool != nil and pool.lost != nil ->
+        last(st.conn, "ended unknown lost")
+
+      {:ok, %{exit: code} = e} ->
+        drained(st, opts, "ended exit #{code}#{fetched(e)}")
+
+      {:unknown, {:timeout, e}} ->
+        drained(st, opts, "ended timeout#{fetched(e)}")
+
+      {:unknown, :dropped} ->
+        last(st.conn, "ended unknown dropped")
+
+      {:unknown, why} ->
+        drained(st, opts, "ended unknown #{Runs.Plug.word(why)}")
+
+      {:refused, {:lease, {reason, at}}} ->
+        last(st.conn, Runs.Plug.refused(reason, at))
+
+      {:refused, {:job_exists, _}} ->
+        last(st.conn, "ended unknown job_exists")
+
+      {:refused, {:host_away, _} = why} ->
+        away(st, why)
+
       # F-334: a forward that did not come up, or forwards out of shape; nothing ran.
-      {:refused, {:forward, why}} -> last(st.conn, "refused forward_#{Runs.Plug.word(why)} -")
-      {:refused, {:bad, :forwards}} -> last(st.conn, "refused bad_forwards -")
-      {:refused, why} -> last(st.conn, "refused #{Runs.Plug.word(why)} -")
+      {:refused, {:forward, why}} ->
+        last(st.conn, "refused forward_#{Runs.Plug.word(why)} -")
+
+      {:refused, {:bad, :forwards}} ->
+        last(st.conn, "refused bad_forwards -")
+
+      {:refused, why} ->
+        last(st.conn, "refused #{Runs.Plug.word(why)} -")
+    end
+  end
+
+  # The run asks the pool again, as its next job (F-366's new-5, F-371's new-3): never once the
+  # run has its end, which is then the wrapper's, and never past the caller's deadline. A job
+  # lost may still run, so past the deadline its end is unknown, not refused.
+  defp again(st, opts, why) do
+    {lost, why} =
+      case why do
+        {:lost, host} -> {st.id, "lost on #{host}"}
+        why -> {st.pool.lost, why}
+      end
+
+    cond do
+      match?({:ok, %{}}, Jobs.result(st.jobs, st.pool.run)) ->
+        result(st)
+
+      now() >= st.deadline ->
+        last(st.conn, if(lost, do: "ended unknown lost", else: "refused pool_deadline -"))
+
+      true ->
+        pool = %{st.pool | n: st.pool.n + 1, lost: lost}
+
+        case send_text(st, "note #{st.id} #{why}; asking the pool again\n") do
+          {:ok, st} -> loop(send_job(%{st | pool: pool}, opts), opts)
+          {:gone, st} -> st.conn
+        end
+    end
+  end
+
+  # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
+  # so nothing is fetched.
+  defp result(st) do
+    case Jobs.result(st.jobs, st.pool.run) do
+      {:ok, %{state: "exited", code: code}} ->
+        last(st.conn, "ended exit #{code} fetch not_fetched")
+
+      {:ok, %{state: "timedout"}} ->
+        last(st.conn, "ended timeout fetch not_fetched")
+
+      {:ok, %{state: state}} ->
+        last(st.conn, "ended unknown #{state}")
+
+      _ ->
+        last(st.conn, "ended unknown no_result")
     end
   end
 

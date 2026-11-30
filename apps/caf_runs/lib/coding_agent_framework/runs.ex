@@ -111,6 +111,16 @@ defmodule CodingAgentFramework.Runs do
   on the workstation it then runs the command itself under that host's slot, as any local
   heavy command. A job that was sent is never moved.
 
+  **To the pool** (F-388, `model/tla/RemotePlace.tla`'s `PoolSpec`). An entry with `pool: true`
+  and no host, `%{match: ~r/^mix test\\b/, class: :heavy, pool: true, needs: %{cores: 4}}`, is
+  rewritten with `--pool`, and the wrapper sends its command and its directory as for a host.
+  The run goes where the `Scheduler`'s pool grant says (`Runs.Remote`), and the wrapper prints
+  `caf-run: started on <host> (job run-<id>-<n>)`, the run's `n`th grant. A grant whose
+  placement was refused, or whose host went quiet until its lease was lost, is asked again,
+  `caf-run: run-<id>-1 lost on a; asking the pool again`. Its exits are a host run's, and two
+  more: 75 with `not run (pool_deadline)` when the wait passed with nothing run, and 69 with
+  `no end (lost)` when it passed after a job of the run may still run.
+
   **The end.** The lease's owner is the process itself (`state/2`, for the `Scheduler`'s
   `holders:`): live while that pid runs with that start time, ended once it does not, read by
   `ps` (`Holder.Process.liveness/3`) on the `Scheduler`'s interval and after its restart. So
@@ -125,7 +135,7 @@ defmodule CodingAgentFramework.Runs do
   """
 
   alias CodingAgentFramework.{Holder, Programs}
-  alias CodingAgentFramework.Jobs.Forwards
+  alias CodingAgentFramework.Jobs.{Database, Forwards}
   alias CodingAgentFramework.Pool.Place
 
   @enforce_keys [:home, :heavy, :host, :env, :ps]
@@ -134,11 +144,22 @@ defmodule CodingAgentFramework.Runs do
   @type t :: %__MODULE__{}
   @type class :: :heavy | :builder | :landing
   @typedoc "Why `heavy/1` refuses an entry (F-349)."
-  @type refusal :: :entry | :regex | :unanchored | :host | :forwards | :needs | :name
+  @type refusal ::
+          :entry
+          | :regex
+          | :unanchored
+          | :host
+          | :forwards
+          | :needs
+          | :name
+          | :pool
+          | :pool_and_host
+          | :db
   @typedoc """
   An entry as `heavy/1` reads it: its pattern compiled anchored, its class, its hosts in order
   (nil for none), its forwards, its needs (`CodingAgentFramework.Pool.Place.needs/1`'s, every
-  default filled in) and the key its runs' history goes by (F-369).
+  default filled in), the key its runs' history goes by (F-369), and whether it is a pool entry
+  with its job's database or nil (F-388).
   """
   @type entry :: %{
           match: Regex.t(),
@@ -146,7 +167,9 @@ defmodule CodingAgentFramework.Runs do
           hosts: [String.t()] | nil,
           forwards: [map],
           needs: Place.needs(),
-          key: String.t()
+          key: String.t(),
+          pool: boolean,
+          db: map | nil
         }
 
   @classes [:heavy, :builder, :landing]
@@ -179,18 +202,19 @@ defmodule CodingAgentFramework.Runs do
   # path of an ask nobody answered.
   @wrapper ~S"""
   exec 3>&1
-  w=${CAF_RUN_WAIT-} host= fetch= unleased=${CAF_RUN_UNLEASED-}
+  w=${CAF_RUN_WAIT-} host= pool= fetch= unleased=${CAF_RUN_UNLEASED-}
   while [ "$#" -ge 2 ]; do
     case $1 in
       --wait) w=$2; shift 2 ;;
       --host) host=$2; shift 2 ;;
+      --pool) pool=1; shift ;;
       --fetch) fetch="$fetch$2
   "; shift 2 ;;
       *) break ;;
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--host <host>] [--fetch <path>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--host <host> | --pool] [--fetch <path>]... <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -200,10 +224,12 @@ defmodule CodingAgentFramework.Runs do
     *) asked=$((w + 5)); [ "$w" -le "${unanswered%.*}" ] || unanswered=$w ;;
   esac
   class=$1 id=$2 agent=$3 cmd=$5
-  if [ -n "$host" ]; then
+  # F-388: a pool run is named by where its grant sends it, which only the stream says.
+  on=$host; [ -z "$pool" ] || on=pool
+  if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
-    set -- --data-urlencode "host=$host" --data-urlencode "cmd=$cmd" --data-urlencode "cwd=$PWD" \
-      --data-urlencode "fetch=$fetch"
+    set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
+      --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch"
   elif [ "$class" = landing ]; then
     # F-315: the app's list grants a landing by its command, and a run with no agent takes its
     # project from its folder.
@@ -264,22 +290,22 @@ defmodule CodingAgentFramework.Runs do
         case $2 in
           exit) fetched "${last#* fetch }"; exit "$3" ;;
           timeout)
-            printf 'caf-run: the job on %s passed its timeout, and the host ended it\n' "$host" >&2
+            printf 'caf-run: the job on %s passed its timeout, and the host ended it\n' "$on" >&2
             fetched "${last#* fetch }"
             exit 124 ;;
           # F-354: the framework stopped while the job ran; the next start reads its end.
           unknown) [ "$3" != stopping ] || {
             printf 'caf-run: run on %s not followed to its end (stopping); job run-%s may still be running\n' \
-              "$host" "$id" >&2
+              "$on" "$id" >&2
             fetched not_fetched
             exit 69; } ;;
         esac
         printf 'caf-run: the run on %s has no end (%s); its job may still run there\n' \
-          "$host" "${last#ended unknown }" >&2
+          "$on" "${last#ended unknown }" >&2
         fetched not_fetched
         exit 69 ;;
       cut)
-        printf 'caf-run: the run on %s was cut off; its job may still run there\n' "$host" >&2
+        printf 'caf-run: the run on %s was cut off; its job may still run there\n' "$on" >&2
         fetched not_fetched
         exit 69 ;;
       refused*)
@@ -367,6 +393,11 @@ defmodule CodingAgentFramework.Runs do
   `needs.host` stands beside the entry's `host:`, which works as before. And it may carry
   `name:`, the key its runs' history goes by; without one the key is its pattern's source.
 
+  An entry with `pool: true` and no `host:` is a pool entry (F-388): its runs go to the host the
+  `Scheduler`'s pool grant names by its `needs:`. It may carry `db:`, its job's database as
+  `Jobs.run/6` takes it (`%{template: paths, migrate: argv}`, F-372), checked by
+  `Jobs.Database.check/1`.
+
   Answers `{:ok, [entry]}` (`t:entry/0`), `hosts` a list, or nil for none, `forwards` a list,
   empty for none, `match` the pattern compiled anchored, `needs` with every default. A list
   that is not a list is `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad,
@@ -378,7 +409,11 @@ defmodule CodingAgentFramework.Runs do
   - `:host`: a `host` that is not a name or a list of names, each once;
   - `:forwards`: `forwards` that `Jobs.Forwards.check/1` refuses;
   - `:needs`: `needs` out of shape, or with a key it does not know (F-369);
-  - `:name`: a `name` that is not a non-empty string (F-369).
+  - `:name`: a `name` that is not a non-empty string (F-369);
+  - `:pool`: a `pool` that is not a boolean (F-388);
+  - `:pool_and_host`: `pool: true` beside a `host` (F-388): a pool run goes where its grant
+    says, never to a host the entry names;
+  - `:db`: a `db` out of shape, or on an entry that is not a pool entry (F-388).
 
   Each pattern is compiled with PCRE's `anchored` option, a `Regex` recompiled from its source
   with its own options: every branch then matches only at the command's start, so `^make|mix
@@ -423,29 +458,46 @@ defmodule CodingAgentFramework.Runs do
     forwards = Map.get(e, :forwards, [])
     checked = {regex(match), hosts(Map.get(e, :host)), Forwards.check(forwards)}
 
-    case {checked, Place.needs(Map.get(e, :needs)), name(Map.get(e, :name, :none))} do
-      {{reason, _, _}, _, _} when reason in [:regex, :unanchored] ->
+    case {checked, Place.needs(Map.get(e, :needs)), name(Map.get(e, :name, :none)), pool(e)} do
+      {{reason, _, _}, _, _, _} when reason in [:regex, :unanchored] ->
         {:refused, {:bad, :heavy, {reason, i}}}
 
-      {{_, :bad, _}, _, _} ->
+      {{_, :bad, _}, _, _, _} ->
         {:refused, {:bad, :heavy, {:host, i}}}
 
-      {{_, _, {:refused, _}}, _, _} ->
+      {{_, _, {:refused, _}}, _, _, _} ->
         {:refused, {:bad, :heavy, {:forwards, i}}}
 
-      {_, :bad, _} ->
+      {_, :bad, _, _} ->
         {:refused, {:bad, :heavy, {:needs, i}}}
 
-      {_, _, :bad} ->
+      {_, _, :bad, _} ->
         {:refused, {:bad, :heavy, {:name, i}}}
 
-      {{r, hosts, :ok}, {:ok, needs}, name} ->
+      {_, _, _, {:refused, reason}} ->
+        {:refused, {:bad, :heavy, {reason, i}}}
+
+      {{r, hosts, :ok}, {:ok, needs}, name, {:ok, pool, db}} ->
         key = name || Regex.source(r)
-        {:ok, %{match: r, class: class, hosts: hosts, forwards: forwards, needs: needs, key: key}}
+        e = %{match: r, class: class, hosts: hosts, forwards: forwards, needs: needs, key: key}
+        {:ok, Map.merge(e, %{pool: pool, db: db})}
     end
   end
 
   defp read_entry(_, i), do: {:refused, {:bad, :heavy, {:entry, i}}}
+
+  # F-388: a pool entry names no host, and only a pool entry names a database.
+  defp pool(e) do
+    {pool, db} = {Map.get(e, :pool, false), Map.get(e, :db)}
+
+    cond do
+      not is_boolean(pool) -> {:refused, :pool}
+      pool and Map.get(e, :host) != nil -> {:refused, :pool_and_host}
+      db != nil and not pool -> {:refused, :db}
+      Database.check(db) != :ok -> {:refused, :db}
+      true -> {:ok, pool, db}
+    end
+  end
 
   # An entry's own name keys its history past an edit of its pattern (F-369).
   defp name(:none), do: nil
@@ -855,12 +907,21 @@ defmodule CodingAgentFramework.Runs do
          true <- is_binary(id) and id =~ @id and is_binary(agent) and agent =~ @agent,
          false <- String.starts_with?(command, sh_quote(wrapper(runs))),
          {:ok, class, host} <- place(runs, command) do
-      on = if host, do: [:"--host", host], else: []
+      on = on(runs, command, host)
       line = Enum.map_join([wrapper(runs)] ++ on ++ [class, id, agent], " ", &sh_quote/1)
       line = line <> " -- "
       {:allow, [updated_input: %{input | "command" => line <> sh_quote(command)}] ++ context}
     else
       _ -> answer
+    end
+  end
+
+  # Where the wrapper sends the run: the pool (F-388), the entry's first host, or here.
+  defp on(runs, command, host) do
+    cond do
+      match?({:ok, %{pool: true}}, entry(runs, command)) -> [:"--pool"]
+      host -> [:"--host", host]
+      true -> []
     end
   end
 
@@ -904,12 +965,14 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  host, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `host` is the one
   its `--host` names (F-296), with the command (`cmd`), the wrapper's absolute directory
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
-  worktree: an absolute one or one with `..` is `{:bad, :fetch}`. A run on the plug's own host
+  worktree: an absolute one or one with `..` is `{:bad, :fetch}`. `pool` is true for a wrapper
+  given `--pool` (F-388), which sends the same fields with no host; both is `{:bad, :pool}`.
+  A run on the plug's own host
   fetches nothing, since its files are already there; it sends its command and its directory
   only for class `landing` (F-315), and each is nil when not sent.
 
@@ -918,7 +981,7 @@ defmodule CodingAgentFramework.Runs do
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
         holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, host: nil,
-        command: nil, cwd: nil, fetch: nil}}
+        pool: false, command: nil, cwd: nil, fetch: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -943,7 +1006,11 @@ defmodule CodingAgentFramework.Runs do
       not ((fields["wait"] || "") =~ ~r/\A([1-9][0-9]{0,7})?\z/) ->
         {:refused, {:bad, :wait}}
 
-      fields["host"] in [nil, ""] ->
+      fields["pool"] not in [nil, "", "1"] or
+          (fields["pool"] == "1" and fields["host"] not in [nil, ""]) ->
+        {:refused, {:bad, :pool}}
+
+      fields["host"] in [nil, ""] and fields["pool"] != "1" ->
         local(fields, start)
 
       not (is_binary(fields["cmd"]) and fields["cmd"] != "") ->
@@ -956,7 +1023,9 @@ defmodule CodingAgentFramework.Runs do
         {:refused, {:bad, :fetch}}
 
       true ->
-        remote = %{host: fields["host"], command: fields["cmd"], cwd: fields["cwd"]}
+        host = if fields["host"] != "", do: fields["host"]
+        remote = %{host: host, pool: fields["pool"] == "1", command: fields["cmd"]}
+        remote = Map.put(remote, :cwd, fields["cwd"])
         {:ok, Map.merge(asked(fields, start), Map.put(remote, :fetch, fetch(fields["fetch"])))}
     end
   end
@@ -974,7 +1043,8 @@ defmodule CodingAgentFramework.Runs do
         {:refused, {:bad, :cwd}}
 
       true ->
-        {:ok, Map.merge(asked(fields, start), %{host: nil, command: cmd, cwd: cwd, fetch: nil})}
+        local = %{host: nil, pool: false, command: cmd, cwd: cwd, fetch: nil}
+        {:ok, Map.merge(asked(fields, start), local)}
     end
   end
 

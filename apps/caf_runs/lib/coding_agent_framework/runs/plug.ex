@@ -71,6 +71,11 @@ defmodule CodingAgentFramework.Runs.Plug do
   `drain:` (a function answering the stop's `Runs.Drain`, F-354, or nil for none). The job's
   forwards are the command's entry's in `policy:` (`Runs.forwards/2`, F-334), never a field.
 
+  A wrapper with `--pool` (F-388) is served by `Runs.Remote` as a pool run when the command's
+  entry in `policy:` is a pool entry, and refused `bad_pool` otherwise; its job's timeout is
+  `pool_timeout:` (ms, `Runs.remote_timeout/0` by default; the tree passes one that fits the
+  pool's `lost`), and `lease_read:` (ms, or nil for `Jobs`' own) bounds each wait on its host.
+
   **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With a `drain:`, each run on another host
   is followed by that drain while it streams, and a stop ends its stream `ended unknown
   stopping` before the listener goes: the wrapper exits 69 and the job runs on, as a restart
@@ -135,6 +140,9 @@ defmodule CodingAgentFramework.Runs.Plug do
       # What `Hosts` keeps of a host, with no ssh (F-304, `Hosts.held/2`).
       held: Keyword.get(opts, :held, fn _host -> {:ok, :unknown} end),
       remote_timeout: Keyword.get(opts, :remote_timeout, Runs.remote_timeout()),
+      # A pool run's job timeout, and its waits on its host (F-388; nil: `Jobs`' own).
+      pool_timeout: Keyword.get(opts, :pool_timeout, Runs.remote_timeout()),
+      lease_read: Keyword.get(opts, :lease_read),
       away: Keyword.get(opts, :away, Runs.Remote.away()),
       poll: Keyword.get(opts, :poll, Runs.Remote.poll()),
       # The stop's drain of the runs on another host (F-354, `Runs.Drain`), looked up at each
@@ -187,6 +195,7 @@ defmodule CodingAgentFramework.Runs.Plug do
         ask = Map.merge(ask, %{wait: wait, place: place})
 
         case opts.units.(ask.class, ask.agent, place) do
+          {:ok, units} when ask.pool -> pool(conn, opts, ask, units)
           {:ok, units} when ask.host != nil -> remote(conn, opts, ask, units)
           {:ok, units} -> request(conn, opts, ask, units)
           {:refused, why} -> answer(conn, "refused #{word(why)} -")
@@ -223,6 +232,20 @@ defmodule CodingAgentFramework.Runs.Plug do
       conn |> chunked() |> note(skipped, host) |> go(opts, own, ask, units, host, rest)
     else
       _ -> answer(conn, "refused bad_host -")
+    end
+  end
+
+  # A pool run (F-388, `RemotePlace.tla`'s `PoolSpec`): the command's entry must be a pool
+  # entry of the app's list, as for a host the wrapper's word alone never decides. `Jobs` asks
+  # the pool and places the job where the grant says.
+  defp pool(conn, opts, ask, units) do
+    with %Runs{} = policy <- opts.policy,
+         {:ok, %{pool: true} = entry} <- Runs.entry(policy, ask.command) do
+      pool = Map.take(entry, [:needs, :key, :db])
+      ask = Map.merge(ask, %{forwards: entry.forwards, history: entry.key, pool: pool})
+      Runs.Remote.run(chunked(conn), opts, ask, units)
+    else
+      _ -> answer(conn, "refused bad_pool -")
     end
   end
 

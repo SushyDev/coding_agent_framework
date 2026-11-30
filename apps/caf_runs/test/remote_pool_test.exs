@@ -1,0 +1,333 @@
+defmodule CodingAgentFramework.Runs.RemotePoolTest do
+  # F-388, `RemotePlace.tla`'s `PoolSpec` from the caller's side: the agent's wrapper asks the
+  # plug for an unpinned heavy run, and the plug runs it as a job of the pool through
+  # `Jobs.run/6`. Two pool hosts, each a test sshd of this test's own (TestSshd) whose "host" is
+  # this machine, found by a `Hosts` of the test's own, as `caf_jobs`' pool test has them. The
+  # beats the `Scheduler` grants from, and its clock, are stand-ins the test sets. Each test is
+  # named for the step or rule of the model it checks.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost, except: [await: 1, await: 2, await: 3]
+
+  alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Runs, Scheduler, Shell}
+  alias CodingAgentFramework.{TestHost, TestPostgres, TestSshd}
+
+  @secret "s3cret"
+  @gb 1_000_000_000
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    wt = Path.join(dir, "wt")
+    env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    File.mkdir_p!(Path.join(wt, "migrations"))
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: env)
+    File.write!(Path.join(wt, "migrations/001.sql"), "CREATE TABLE one (n int);\n")
+
+    bin = Path.join(dir, "bin")
+    File.mkdir_p!(bin)
+
+    for name <- Hosts.needs(Host.local("x", "/bin/kill")),
+        do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    File.ln_s!(Path.join(Path.dirname(program!(:kill)), "uname"), Path.join(bin, "uname"))
+
+    sshd = %{
+      "a" => TestSshd.start(Path.join(dir, "sshd-a"), name: "a"),
+      "b" => TestSshd.start(Path.join(dir, "sshd-b"), name: "b")
+    }
+
+    pg = TestPostgres.start(Path.join(dir, "pg"))
+
+    decl = fn name ->
+      %{host: sshd[name].host, dir: Path.join(dir, name), env: [{"PATH", bin}], pool: true}
+    end
+
+    # Only b names a database server, so a run with `db:` can go only there.
+    decls = %{"a" => decl.("a"), "b" => Map.put(decl.("b"), :postgres, pg.published)}
+    hosts_dir = Path.join(dir, "hosts")
+
+    hosts =
+      start_supervised!(
+        {Hosts, hosts: decls, dir: hosts_dir, pool: %{revision: "r1"}, retry: 200}
+      )
+
+    {:ok, world} = Agent.start_link(fn -> %{beats: %{}, now: System.os_time(:millisecond)} end)
+    {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
+
+    scheduler =
+      start_supervised!(
+        {Scheduler,
+         db: Path.join(dir, "leases.db"),
+         host: "ws",
+         resources: %{"slot" => 1},
+         holders: %{"job" => &Jobs.Work.state(work, &1)},
+         clock: fn -> Agent.get(world, & &1.now) end,
+         interval: 100,
+         pool: [
+           hosts: ["a", "b"],
+           beats: fn -> Agent.get(world, &Map.values(&1.beats)) end,
+           lost: 600_000
+         ]}
+      )
+
+    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    on = %{
+      "a" => %{hosts: hosts, dir: Path.join(dir, "a")},
+      "b" => %{hosts: hosts, dir: Path.join(dir, "b")}
+    }
+
+    jobs =
+      start_supervised!(
+        {Jobs,
+         dir: Path.join(dir, "jobs"),
+         copies: copies,
+         hosts: on,
+         on_late_end: fn _ -> :ok end,
+         scheduler: scheduler,
+         notify: &Scheduler.cue(scheduler, &1),
+         interval: 200,
+         pool_lost: 600_000}
+      )
+
+    migrate = "for f in migrations/*.sql; do #{program!(:psql)} -X -q -f \"$f\" || exit 1; done"
+
+    heavy = [
+      %{match: ~r/^: suite\b/, class: :heavy, pool: true, name: "suite"},
+      %{
+        match: ~r/^: dbsuite\b/,
+        class: :heavy,
+        pool: true,
+        db: %{template: ["migrations"], migrate: [program!(:sh), "-c", migrate]}
+      },
+      %{match: ~r/^: pinned\b/, class: :heavy, host: "a"}
+    ]
+
+    {:ok, runs} = Runs.new(Path.join(dir, "runs"), programs(), heavy)
+
+    plug = [
+      scheduler: fn -> scheduler end,
+      units: fn :heavy, _agent, _place -> {:ok, %{}} end,
+      secret: @secret,
+      host: "ws",
+      policy: runs,
+      jobs: fn -> jobs end,
+      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: wt}} end,
+      away: 300,
+      poll: 50,
+      beat: 200,
+      pool_timeout: 30_000,
+      lease_read: 300
+    ]
+
+    server =
+      start_supervised!(
+        {Bandit, plug: {Runs.Plug, plug}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    :ok = Runs.prepare(runs, programs(), port, @secret)
+
+    c = %{dir: dir, wt: wt, sshd: sshd, world: world, jobs: jobs, runs: runs}
+    for name <- ["a", "b"], do: beat(c, name)
+    c
+  end
+
+  # A fresh beat of `host` at the world's now: a Linux host of 4 free cores, or `more`.
+  defp beat(c, host, more \\ []) do
+    Agent.update(c.world, fn w ->
+      row = %{
+        host: host,
+        os: :linux,
+        cores: 8,
+        memory: 16 * @gb,
+        free_cores: 4,
+        free_memory: 16 * @gb,
+        veto: [],
+        beat_at: w.now,
+        late_at: w.now + 60_000,
+        expires_at: w.now + 120_000
+      }
+
+      put_in(w.beats[host], Map.merge(row, Map.new(more)))
+    end)
+  end
+
+  defp no_beat(c, host), do: Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, host)})
+
+  # Every beat goes past its expiry, and `host` alone is beaten again: the others' leases are
+  # marked lost at the `Scheduler`'s next check.
+  defp expire_all_but(c, host) do
+    Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
+    beat(c, host)
+  end
+
+  # The call as Claude Code runs it once the policy rewrote it, in the agent's worktree.
+  defp wrapped(c, id, command) do
+    pre = Runs.pre_tool_use(c.runs, nil)
+    event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: id}
+
+    {:allow, updated_input: %{"command" => line}} =
+      pre.(Map.put(event, :tool_input, %{"command" => command}))
+
+    sh = "cd '#{c.wt}' && #{line}"
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+  end
+
+  # The job prints its copy's directory; on host a it first waits (bounded) for the test's `go`.
+  defp waits_on_a(c, word) do
+    wait =
+      "i=0; while [ ! -e '#{c.dir}/go' ] && [ $i -lt 600 ]; do #{program!(:sleep)} 0.05; i=$((i+1)); done"
+
+    ~s(: #{word}; case "$PWD" in '#{c.dir}/a/'*\) #{wait} ;; esac; echo "on $PWD")
+  end
+
+  defp row(c, id) do
+    {:ok, row} = Jobs.row(c.jobs, id)
+    row
+  end
+
+  defp await_row(c, id, wanted, timeout \\ 20_000),
+    do: TestHost.await(fn -> Jobs.row(c.jobs, id) end, wanted, timeout)
+
+  # STOP keeps the host's sshd listening while it answers nothing: a host gone quiet that comes
+  # back at CONT. Only this test's own sshd, by the pid file it wrote.
+  defp signal(c, host, sig) do
+    pid = c.dir |> Path.join("sshd-#{host}/sshd.pid") |> File.read!() |> String.trim()
+    {_, 0} = System.cmd(program!(:kill), ["-#{sig}", pid])
+    :ok
+  end
+
+  test "PoolGrant, Place: an unpinned run goes to the host the ranking puts first, and the wrapper gets its end",
+       c do
+    beat(c, "b", free_cores: 8)
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_p1", ": suite; echo \"on $PWD\"")
+    assert out =~ "caf-run: started on b (job run-toolu_p1-1)\n"
+    assert out =~ "on #{c.dir}/b/"
+    assert %{host: "b", state: "exited", run: "run-toolu_p1"} = row(c, "run-toolu_p1-1")
+    assert {:ok, %{id: "run-toolu_p1-1"}} = Jobs.result(c.jobs, "run-toolu_p1")
+    # F-369's new-1: a pool run is a job wherever it goes, so its time is kept.
+    assert [%{host: "b", job: "run-toolu_p1-1", ended: "exited"}] = Jobs.history(c.jobs, "suite")
+  end
+
+  test "Refuse: a placement refused after the grant is asked again, and runs on the other host",
+       c do
+    beat(c, "b", free_cores: 8)
+    TestSshd.stop(c.sshd["b"])
+    t = Task.async(fn -> wrapped(c, "toolu_p2", ": suite; echo \"on $PWD\"") end)
+
+    # The first grant goes to b, whose placement finds it away; once b's beat is gone the run
+    # is granted a.
+    assert {:ok, _} = await_row(c, "run-toolu_p2-1", &(&1.state == "refused"))
+    assert %{host: "b", reason: "host_away"} = row(c, "run-toolu_p2-1")
+    no_beat(c, "b")
+
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: run-toolu_p2-1 placement host_away; asking the pool again\n"
+    assert out =~ ~r/caf-run: started on a \(job run-toolu_p2-\d+\)\n/
+    assert out =~ "on #{c.dir}/a/"
+
+    {:ok, %{id: last}} = Jobs.result(c.jobs, "run-toolu_p2")
+    rows = Enum.filter(Jobs.rows(c.jobs), &(&1.run == "run-toolu_p2"))
+
+    assert [%{id: ^last, host: "a", state: "exited"}] =
+             Enum.reject(rows, &(&1.state == "refused"))
+
+    assert Enum.all?(rows -- [row(c, last)], &(&1.host == "b" and &1.reason == "host_away"))
+  end
+
+  test "Regrant: a run whose host goes quiet and expires is asked again under its next job id, and the older end is stale",
+       c do
+    beat(c, "a", free_cores: 8)
+    on_exit(fn -> signal(c, "a", "CONT") end)
+    t = Task.async(fn -> wrapped(c, "toolu_l1", waits_on_a(c, "suite")) end)
+
+    assert {:ok, _} = await_row(c, "run-toolu_l1-1", &(&1.state == "running"))
+    assert %{host: "a"} = row(c, "run-toolu_l1-1")
+    signal(c, "a", "STOP")
+    expire_all_but(c, "b")
+
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: run-toolu_l1-1 lost on a; asking the pool again\n"
+    assert out =~ "caf-run: started on b (job run-toolu_l1-2)\n"
+    assert out =~ "on #{c.dir}/b/"
+    %{lease: newer} = row(c, "run-toolu_l1-2")
+    assert {:ok, %{id: "run-toolu_l1-2"}} = Jobs.result(c.jobs, "run-toolu_l1")
+
+    # The host comes back and the older job ends there: its end is its row's, stale.
+    File.write!(Path.join(c.dir, "go"), "")
+    signal(c, "a", "CONT")
+    assert {:ok, %{state: "exited", stale: ^newer}} = await_row(c, "run-toolu_l1-1", & &1.stale)
+    assert {:ok, %{id: "run-toolu_l1-2"}} = Jobs.result(c.jobs, "run-toolu_l1")
+  end
+
+  test "a pool run is not ended at the away bound: it waits for its job's answer", c do
+    no_beat(c, "b")
+    t = Task.async(fn -> wrapped(c, "toolu_w1", waits_on_a(c, "suite")) end)
+
+    assert {:ok, _} = await_row(c, "run-toolu_w1-1", &(&1.state == "running"))
+    TestSshd.stop(c.sshd["a"])
+
+    # Its log reads fail far past the plug's 300 ms away bound, and its lease holds: no end.
+    assert Task.yield(t, 2_000) == nil
+    assert %{state: "running"} = row(c, "run-toolu_w1-1")
+
+    # Its lease lost, it is asked again on b, and the wrapper gets that end.
+    expire_all_but(c, "b")
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    refute out =~ "host_away"
+    assert out =~ "caf-run: run-toolu_w1-1 lost on a; asking the pool again\n"
+    assert out =~ "caf-run: started on b (job run-toolu_w1-2)\n"
+    File.write!(Path.join(c.dir, "go"), "")
+  end
+
+  test "a pool run with a database gets its clone on the granted host", c do
+    no_beat(c, "a")
+    sql = "SELECT current_database() FROM pg_tables WHERE tablename = 'one'"
+    command = ~s(: dbsuite; #{program!(:psql)} -X -A -t -c "#{sql}")
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_d1", command)
+    assert out =~ "caf-run: started on b (job run-toolu_d1-1)\n"
+    assert out =~ ~r/^caf_[0-9a-f]{8}_job_run-toolu_d1-1$/m
+  end
+
+  test "an entry with a host keeps its path; the pool's entry rules", c do
+    pre = Runs.pre_tool_use(c.runs, nil)
+    event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: "toolu_h1"}
+    line = &pre.(Map.put(event, :tool_input, %{"command" => &1}))
+    assert {:allow, updated_input: %{"command" => pinned}} = line.(": pinned")
+    assert pinned =~ "--host 'a' heavy"
+    refute pinned =~ "--pool"
+    assert {:allow, updated_input: %{"command" => pooled}} = line.(": suite")
+    assert pooled =~ "--pool heavy"
+
+    # A wrapper's `--pool` for a command the list does not send to the pool is refused.
+    wrapper = Runs.wrapper(c.runs)
+    sh = "cd '#{c.wt}' && '#{wrapper}' --pool heavy toolu_h2 fix-1 -- ': pinned'"
+
+    assert {:ok, %{status: 75, output: out}} =
+             Shell.run(host(), program!(:sh), ["-c", sh], timeout: 30_000)
+
+    assert out =~ "caf-run: not run (bad_pool)\n"
+
+    for {entry, reason} <- [
+          {%{pool: true, host: "a"}, :pool_and_host},
+          {%{pool: "yes"}, :pool},
+          {%{db: %{template: ["m"], migrate: ["/bin/true"]}}, :db},
+          {%{pool: true, db: %{template: ["/abs"], migrate: ["/bin/true"]}}, :db}
+        ] do
+      e = Map.merge(%{match: "^x", class: :heavy}, entry)
+      assert {:refused, {:bad, :heavy, {^reason, 0}}} = Runs.heavy([e])
+    end
+
+    fields = %{"class" => "heavy", "id" => "t", "agent" => "fix-1", "pid" => "1"}
+    fields = Map.merge(fields, %{"start" => "x", "cmd" => ": x", "cwd" => "/w"})
+
+    assert {:refused, {:bad, :pool}} =
+             Runs.ask(Map.merge(fields, %{"host" => "a", "pool" => "1"}))
+
+    assert {:ok, %{pool: true, host: nil}} = Runs.ask(Map.put(fields, "pool", "1"))
+  end
+end
