@@ -129,7 +129,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
           %{"tcp" => %{"host" => "127.0.0.1", "port" => 6379}, "env" => %{"R" => "port"}}
         ]
       },
-      %{"match" => "^mix dialyzer", "class" => "builder", "host" => ["mac", "box"]}
+      %{
+        "match" => "^mix dialyzer",
+        "class" => "builder",
+        "host" => ["mac", "box"],
+        "name" => "dialyzer",
+        "needs" => %{"os" => "darwin", "whole" => true, "cores" => 2, "mem_per_core" => 1024}
+      }
     ]
 
     data =
@@ -164,7 +170,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
                  %{tcp: {"127.0.0.1", 6379}, env: [{"R", :port}]}
                ]
              },
-             %{match: "^mix dialyzer", class: :builder, host: ["mac", "box"]}
+             %{
+               match: "^mix dialyzer",
+               class: :builder,
+               host: ["mac", "box"],
+               name: "dialyzer",
+               needs: %{os: "darwin", whole: true, cores: 2, mem_per_core: 1024}
+             }
            ]
 
     # Each refusal names its key; then `Runs`' own check reads the forward.
@@ -197,7 +209,11 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {forward.(%{"unix" => "db.sock"}), {:bad, :heavy, {:forwards, 0}}},
       {with.(%{"match" => "^("}), {:bad, :heavy, {:regex, 0}}},
       {with.(%{"host" => ["mac", "mac"]}), {:bad, :heavy, {:host, 0}}},
-      {with.(%{"match" => "mix test"}), {:bad, :heavy, {:unanchored, 0}}}
+      {with.(%{"match" => "mix test"}), {:bad, :heavy, {:unanchored, 0}}},
+      {with.(%{"needs" => %{"gpu" => 1}}), {at <> ".needs.gpu", :unknown_key}},
+      {with.(%{"needs" => []}), {at <> ".needs", :not_an_object}},
+      {with.(%{"needs" => %{"os" => "windows"}}), {:bad, :heavy, {:needs, 0}}},
+      {with.(%{"name" => ""}), {:bad, :heavy, {:name, 0}}}
     ]
 
     for {data, refusal} <- cases,

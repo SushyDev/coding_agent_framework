@@ -80,6 +80,14 @@ defmodule CodingAgentFramework.Jobs do
   that ends during its start or run leaves the row owed, as a restart does. It and `{:refused,
   {:start, :not_held}}` are not an end: the job never ran.
 
+  **Its history** (F-369, `CodingAgentFramework.Jobs.History`). A run given `history: key`, a
+  heavy entry's key, writes one `run_history` row when its own call reads its end: the key,
+  the host, the time from its start sent to its end read, and the exit (`exited` with its code,
+  or `timedout`). A canceled or lost job, one never run, and an end read late (owed, after a
+  restart or a call that gave up) write none, since none says how long the run took. Only the
+  last `:history_keep` rows (20 by default) of each key and host are kept. `history/2` reads
+  them.
+
   At its start, `Jobs` also removes the temporary folder of a fetch a restart cut
   (`CodingAgentFramework.Copies.sweep_fetch/1`), under the worktree of each row whose job had
   ended, and nowhere else.
@@ -106,7 +114,7 @@ defmodule CodingAgentFramework.Jobs do
 
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
-  alias CodingAgentFramework.Jobs.{Forwards, Table}
+  alias CodingAgentFramework.Jobs.{Forwards, History, Table}
 
   @call 5_000
   @log_max 16_384
@@ -167,6 +175,7 @@ defmodule CodingAgentFramework.Jobs do
   if "$1" "$2" 2>/dev/null; then echo revoked; elif [ -d "$2" ]; then echo taken; fi
   """
   @lease_wait 300_000
+  @history_keep 20
 
   @type where :: %{host: String.t(), project: String.t(), name: String.t()}
 
@@ -184,7 +193,9 @@ defmodule CodingAgentFramework.Jobs do
   `Holder.Process.hold/4`'s `nice:`, on its own host (F-312). None by default: a job runs at
   what its host's launcher runs at. A host whose programs name no `nice` runs the job so too,
   and with `:acts`, the instance's `Acts`, that start is a row, actor `jobs`, target
-  `job:<id>`, act `unlowered`, outcome `not_verified`, reason `{:no_program, :nice}`.
+  `job:<id>`, act `unlowered`, outcome `not_verified`, reason `{:no_program, :nice}`. And
+  `:history_keep`, how many `run_history` rows each key and host keeps (20 by default, F-369);
+  one that is not a positive integer stops the start with `{:bad, :history_keep}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -207,7 +218,9 @@ defmodule CodingAgentFramework.Jobs do
   `:landing`, `:builder`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
   `:alone` (default false): refused `{:copy_busy, other}` while the copy has another job not
-  yet read ended (one job per copy, above).
+  yet read ended (one job per copy, above). `:history` (F-369): the heavy entry's key the run's
+  time is kept under once its call reads its end ("Its history" above); a key that is not a
+  non-empty string is `{:refused, {:bad, :history}}` before any row.
 
   `:forwards` (F-330, `CodingAgentFramework.Jobs.Forwards`): sockets of this machine the job
   reaches on its host, each `%{unix: path, env: env}` or `%{tcp: {host, port}, env: env}`,
@@ -230,13 +243,17 @@ defmodule CodingAgentFramework.Jobs do
 
     forwards = Keyword.get(opts, :forwards, [])
 
+    history = Keyword.get(opts, :history)
+
     with :ok <- named(paths),
          :ok <- Forwards.check(forwards),
+         :ok <- history_key(history),
          {:ok, config} <- call(jobs, :config),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
          alone = Keyword.get(opts, :alone, false),
-         :ok <- call(jobs, {:ask, row(id, where, worktree, argv), self(), alone}),
+         row = Map.put(row(id, where, worktree, argv), :history, history),
+         :ok <- call(jobs, {:ask, row, self(), alone}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
@@ -261,7 +278,7 @@ defmodule CodingAgentFramework.Jobs do
 
       # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
       # process, that made it `interrupted` ended its lease, so nothing is sent.
-      starting = %{state: "starting", start_until: now + start, deadline: deadline}
+      starting = %{state: "starting", start_until: now + start, deadline: deadline, began: now}
 
       nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
 
@@ -341,6 +358,18 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, text} <- bounded(ctx, offset, max, Keyword.get(opts, :timeout, @call)),
          do: {:ok, %{text: text, next: offset + byte_size(text)}}
   end
+
+  @doc """
+  The `run_history` rows of heavy entry `key`, every host's, oldest first (F-369): each
+  `%{key, host, job, duration, ended, code, at}`, as `CodingAgentFramework.Pool.Place.rank/3`
+  reads them. `{:unknown, reason}` when `Jobs` does not answer.
+
+      Jobs.history(jobs, "^mix test")
+      #=> [%{key: "^mix test", host: "mac", job: "run-toolu_7", duration: 84_210,
+      #      ended: "exited", code: 0, at: 1_796_000_000_000}]
+  """
+  @spec history(GenServer.server(), String.t()) :: [map] | {:unknown, term}
+  def history(jobs, key), do: call(jobs, {:history, key})
 
   @doc "Every job's row, for a view or a test."
   @spec rows(GenServer.server()) :: [map] | {:unknown, term}
@@ -568,6 +597,13 @@ defmodule CodingAgentFramework.Jobs do
         other
     end
   end
+
+  defp keep(n) when is_integer(n) and n > 0, do: :ok
+  defp keep(_), do: {:bad, :history_keep}
+
+  defp history_key(nil), do: :ok
+  defp history_key(key) when is_binary(key) and key != "", do: :ok
+  defp history_key(_), do: {:refused, {:bad, :history}}
 
   # Each named path is relative and stays inside the worktree.
   defp named(paths) do
@@ -799,14 +835,16 @@ defmodule CodingAgentFramework.Jobs do
   def init(opts) do
     dir = Keyword.fetch!(opts, :dir)
 
-    with :ok <- File.mkdir_p(dir),
+    with :ok <- keep(Keyword.get(opts, :history_keep, @history_keep)),
+         :ok <- File.mkdir_p(dir),
          {:ok, db} <- Table.open(Path.join(dir, "jobs.db")) do
       config = %{
         hosts: Keyword.fetch!(opts, :hosts),
         copies: Keyword.fetch!(opts, :copies),
         scheduler: Keyword.get(opts, :scheduler),
         nice: Keyword.get(opts, :nice, %{}),
-        acts: Keyword.get(opts, :acts)
+        acts: Keyword.get(opts, :acts),
+        history_keep: Keyword.get(opts, :history_keep, @history_keep)
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.
@@ -868,6 +906,7 @@ defmodule CodingAgentFramework.Jobs do
   def handle_call(:config, _from, s), do: {:reply, {:ok, s.config}, s}
   def handle_call(:rows, _from, s), do: {:reply, Table.all(s.db), s}
   def handle_call({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
+  def handle_call({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
 
   # The copy's check and the row's write are one step here, so two runs `alone` never share it.
   def handle_call({:ask, %{id: id} = row, caller, alone}, _from, s) do
@@ -897,7 +936,10 @@ defmodule CodingAgentFramework.Jobs do
         {:reply, {:refused, {:ended, state}}, s}
 
       row ->
-        {:reply, write(s, Map.merge(row, fields)), forget(s, id, fields)}
+        new = Map.merge(row, fields)
+        reply = write(s, new)
+        if reply == :ok, do: history(s, row, new)
+        {:reply, reply, forget(s, id, fields)}
     end
   end
 
@@ -935,6 +977,20 @@ defmodule CodingAgentFramework.Jobs do
       row -> {:reply, write(s, %{row | late: "owed"}), s}
     end
   end
+
+  # F-369: an end the run's own call read, of a run with a history key, is its time on that
+  # host. An owed row's end was read late, so its time is not the run's; it writes none.
+  defp history(s, %{state: from}, %{history: key, began: began, late: nil} = row)
+       when from not in @ended and is_binary(key) and is_integer(began) do
+    if row.state in ~w(exited timedout) do
+      at = now()
+      fields = %{key: key, host: row.host, job: row.id, duration: max(at - began, 0)}
+      fields = Map.merge(fields, %{ended: row.state, code: row.code, at: at})
+      History.record(s.db, fields, s.config.history_keep)
+    end
+  end
+
+  defp history(_s, _row, _new), do: :ok
 
   # A row its run has settled needs no watch on its caller.
   defp forget(s, id, %{state: state}) when state in @ended do

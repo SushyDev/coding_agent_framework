@@ -294,7 +294,9 @@ defmodule CodingAgentFramework.ConfigTest do
           {%{match: "(", class: :heavy}, :regex},
           {%{match: "make", class: :heavy}, :unanchored},
           {Map.put(ok, :host, ""), :host},
-          {forwards, :forwards}
+          {forwards, :forwards},
+          {Map.put(ok, :needs, %{cores: 0}), :needs},
+          {Map.put(ok, :name, 7), :name}
         ],
         do: assert(new(heavy: [ok, entry]) == {:refused, {:bad, :heavy, {reason, 1}}})
 

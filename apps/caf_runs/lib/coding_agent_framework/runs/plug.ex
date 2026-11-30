@@ -217,6 +217,9 @@ defmodule CodingAgentFramework.Runs.Plug do
       {:ok, host, skipped, rest} = choose(opts, own, order)
       # The job's forwards are the entry's, the app's word alone (F-334).
       ask = Map.put(ask, :forwards, Runs.forwards(policy, ask.command))
+      # Its time is kept under the entry's key once `Jobs` reads its end (F-369).
+      {:ok, %{key: key}} = Runs.entry(policy, ask.command)
+      ask = Map.put(ask, :history, key)
       conn |> chunked() |> note(skipped, host) |> go(opts, own, ask, units, host, rest)
     else
       _ -> answer(conn, "refused bad_host -")

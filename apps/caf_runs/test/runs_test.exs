@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.RunsTest do
         assert Runs.class(runs, "echo done\nmix test") == :none
       end
 
-      {:ok, [{r, :heavy, nil, []}]} = Runs.heavy([%{match: ~r/^mix/im, class: :heavy}])
+      {:ok, [%{match: r, hosts: nil}]} = Runs.heavy([%{match: ~r/^mix/im, class: :heavy}])
       assert Enum.sort(Regex.opts(r)) == [:anchored, :caseless, :multiline]
       assert Regex.match?(r, "MIX test")
     end
@@ -156,6 +156,79 @@ defmodule CodingAgentFramework.RunsTest do
       assert Runs.class(cd, "cd /w && mix test") == {:ok, :heavy}
       assert Runs.class(cd, "mix test") == {:ok, :heavy}
       assert Runs.class(cd, "cd /w && cat <<EOF\nmix test\nEOF") == :none
+    end
+  end
+
+  describe "a heavy entry's needs and its history key (F-369)" do
+    test "each needs field reads into the entry, and every other has its default" do
+      read = fn needs ->
+        {:ok, [entry]} = Runs.heavy([%{match: "^mix test", class: :heavy, needs: needs}])
+        entry.needs
+      end
+
+      default = %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0}
+      {:ok, [plain]} = Runs.heavy([%{match: "^mix test", class: :heavy}])
+      assert plain.needs == default
+
+      for {field, value} <- [
+            os: "linux",
+            os: "darwin",
+            host: "mac",
+            whole: true,
+            cores: 8,
+            mem_per_core: 2_147_483_648
+          ],
+          do: assert(read.(%{field => value}) == Map.put(default, field, value))
+
+      all = %{os: "darwin", host: "mac", whole: true, cores: 4, mem_per_core: 1024}
+      assert read.(all) == all
+    end
+
+    test "each bad needs field, or an unknown one, refuses with its index" do
+      ok = %{match: "^x", class: :heavy}
+      at = &Runs.heavy([ok, ok, Map.put(ok, :needs, &1)])
+
+      for bad <- [
+            %{os: "macos"},
+            %{os: :linux},
+            %{host: ""},
+            %{host: ["a"]},
+            %{whole: 1},
+            %{cores: 0},
+            %{cores: "2"},
+            %{mem_per_core: -1},
+            %{mem_per_core: 1.5},
+            %{gpu: 1},
+            [cores: 2],
+            "linux"
+          ],
+          do: assert(at.(bad) == {:refused, {:bad, :heavy, {:needs, 2}}}, inspect(bad))
+    end
+
+    test "an entry with a host keeps working beside a named host in its needs" do
+      runs =
+        runs("/srv/caf", [%{match: "^mix test", class: :heavy, host: "mac", needs: %{host: "b"}}])
+
+      assert Runs.place(runs, "mix test") == {:ok, :heavy, "mac"}
+      assert {:ok, %{hosts: ["mac"], needs: %{host: "b"}}} = Runs.entry(runs, "mix test")
+    end
+
+    test "the history key is the entry's name, else its pattern's source" do
+      {:ok, [a, b, c]} =
+        Runs.heavy([
+          %{match: "^mix test", class: :heavy},
+          %{match: ~r/^mix dialyzer/, class: :heavy},
+          %{match: "^make", class: :heavy, name: "make-suite"}
+        ])
+
+      assert {a.key, b.key, c.key} == {"^mix test", "^mix dialyzer", "make-suite"}
+
+      for bad <- ["", 1, :suite],
+          do:
+            assert(
+              Runs.heavy([%{match: "^x", class: :heavy, name: bad}]) ==
+                {:refused, {:bad, :heavy, {:name, 0}}}
+            )
     end
   end
 

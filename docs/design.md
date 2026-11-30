@@ -415,6 +415,16 @@ framework's hooks deciding:
     wrapper's line. A forward that does not come up ends the run `refused forward_<reason> -`
     and the wrapper exits 75 with nothing run; a run on the workstation ignores them, since
     the socket is already there;
+  - **its needs and its history** (F-369, ahead of the pool's grant, F-370): an entry may say
+    what a run needs of a pool host, `needs: %{os: "linux" | "darwin", host: name, whole:
+    boolean, cores: n, mem_per_core: bytes}`, each optional (any OS, any host, not whole, one
+    core, no memory by default), and a `name:`, its history key (its pattern's source without
+    one); either out of shape is `{:bad, :heavy, {:needs, i}}` or `{:name, i}`. The plug passes
+    the key to the job, and `Jobs` writes one `run_history` row (key, host, time from start
+    sent to end read, exit) when the run's own call reads an exit or a timeout, keeping the last
+    `history_keep` (20) of each key and host; a canceled or lost job and an end read late write
+    none. `Pool.Place.rank/3` (`caf_scheduler`, pure) orders the hosts a run may go to by them,
+    and nothing reads either yet;
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. A run no agent
     asks for (the app's own lander or script, F-304) is placed by the wrapper's directory
@@ -3803,7 +3813,12 @@ beat is pushed or pulled. Invariants `ResultIsNewest`, `FitsNeeds`, `WholeAlone`
 and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto` and
 `RegrantOnlyAfterExpiry`; liveness `QueuedIsAnswered`. Breaks: `NoFence` (a lost host's late
 result overwrites the newer one), `GrantExpired`, `RegrantEarly`, `WholeShared`, `VetoIgnored`,
-`PlaceKeepsLease`, `NeedsIgnored` and `RoomIgnored`.
+`PlaceKeepsLease`, `NeedsIgnored` and `RoomIgnored`. The ranking the model leaves a choice is
+`Pool.Place.rank/3` (F-369), a pure function: it keeps the hosts that fit the needs, are not
+vetoed, keep a whole run alone and have room by their leases and by their measure less the
+grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by
+the median of the run's own times there, else the median over every host scaled by cores,
+else by free cores.
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
