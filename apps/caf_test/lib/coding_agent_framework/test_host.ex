@@ -239,6 +239,11 @@ defmodule CodingAgentFramework.TestHost do
   as it is, and only the wanted state ends the wait. Answers `{:ok, value}`, or
   `{:timeout, last}` with the last answer that was not done.
 
+  With no `timeout`, the bound is `scaled(5_000)`: what a check reads (a process, tmux, a file)
+  is work a loaded host slows, so the default grows with the load the suite read (F-421). A
+  `timeout` given is taken as it is. The default raises, as `scaled/1` does, in a VM that never
+  called `read_load!/0`, such as a `:peer` VM; a wait there passes its bound.
+
   With no `wanted`, any `{:ok, value}` ends the wait: such a check answers `{:ok, _}` only for
   the state it waits on, and maps every other state to a not-yet answer. A check that passes a
   part's answer through (`other -> other`) gives `wanted` instead.
@@ -246,9 +251,9 @@ defmodule CodingAgentFramework.TestHost do
       await(fn -> Holder.state(holder, "alpha") end, &(&1 == :stale))
       await(fn -> Delegates.fix_state(d, "app-main", "app-unit-one") end, &match?(%{held: [_]}, &1), 20_000)
   """
-  def await(check), do: await(check, &done/1, 5_000)
+  def await(check), do: await(check, &done/1, scaled(5_000))
   def await(check, timeout) when is_integer(timeout), do: await(check, &done/1, timeout)
-  def await(check, wanted) when is_function(wanted, 1), do: await(check, wanted, 5_000)
+  def await(check, wanted) when is_function(wanted, 1), do: await(check, wanted, scaled(5_000))
 
   def await(check, wanted, timeout) when is_function(wanted, 1) and is_integer(timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
@@ -285,19 +290,20 @@ defmodule CodingAgentFramework.TestHost do
   (a read that failed under load) is taken again at the next; one cue sent once and then waited
   on for the whole `timeout` is not what a host does. The wait on `server` ends at the same
   deadline, so the answer is `{:ok, value}`, or `{:timeout, last}` once `timeout` ms have
-  passed, as `await/3` answers. `wanted` is as in `await/3`: an `{:ok, value}` it does not hold
-  for is not done.
+  passed, as `await/3` answers. `wanted` and the default `timeout`, `scaled(5_000)`, are as in
+  `await/3`: an `{:ok, value}` `wanted` does not hold for is not done.
 
       await_cued(sessions, fn -> Sessions.cue(sessions, cue) end, fn -> row_if_stopped() end, 10_000)
       await_cued(sessions, cue, fn -> Holder.state(h, "alpha") end, &(&1 == :stale), 10_000)
   """
-  def await_cued(server, cue, check), do: await_cued(server, cue, check, &done/1, 5_000)
+  def await_cued(server, cue, check),
+    do: await_cued(server, cue, check, &done/1, scaled(5_000))
 
   def await_cued(server, cue, check, timeout) when is_integer(timeout),
     do: await_cued(server, cue, check, &done/1, timeout)
 
   def await_cued(server, cue, check, wanted) when is_function(wanted, 1),
-    do: await_cued(server, cue, check, wanted, 5_000)
+    do: await_cued(server, cue, check, wanted, scaled(5_000))
 
   def await_cued(server, cue, check, wanted, timeout)
       when is_function(wanted, 1) and is_integer(timeout) do
@@ -407,13 +413,14 @@ defmodule CodingAgentFramework.TestHost do
   the text the wait is for: a string the file contains, or a regex it matches (for a line whose
   words the test does not know, such as a pid). A file that holds other text, however long, is
   not done yet. Answers `{:ok, text}` with the whole file, so a caller that means the file is
-  exactly that text says so in its match; or `{:timeout, last}` with the last read.
+  exactly that text says so in its match; or `{:timeout, last}` with the last read. The default
+  `timeout` is `scaled(5_000)`, as `await/1`'s is.
 
       read_when(out, "begun\\n", scaled(2_000))
       {:ok, "yes\\n"} = read_when(out, "yes\\n")
       {:ok, text} = read_when(pid_file, ~r/\\A\\d+\\n/)
   """
-  def read_when(path, expected, timeout \\ 5_000)
+  def read_when(path, expected, timeout \\ scaled(5_000))
       when (is_binary(expected) or is_struct(expected, Regex)) and is_integer(timeout) do
     await(
       fn ->
@@ -438,11 +445,16 @@ defmodule CodingAgentFramework.TestHost do
   @doc """
   Starts a `Shell.Reaper`, runs `path` with it in a process of its own, and writes `announce`
   once the reaper holds the command's group. For a `:peer` VM, which has this module's code.
+  Such a VM never read the load, so `scaled/1` raises there: the wait for the group is bounded by
+  the command's own `timeout`, past which the command is ended anyway.
   """
   def run_reaped(path, args, timeout, announce) do
     {:ok, reaper} = Shell.Reaper.start_link(programs: programs())
     spawn(fn -> Shell.run(host(), path, args, timeout: timeout, reaper: reaper) end)
-    {:ok, _} = await(fn -> if Shell.Reaper.held(reaper) == %{}, do: :none, else: {:ok, :held} end)
+
+    {:ok, _} =
+      await(fn -> if Shell.Reaper.held(reaper) == %{}, do: :none, else: {:ok, :held} end, timeout)
+
     File.write!(announce, "held\n")
   end
 
@@ -484,12 +496,12 @@ defmodule CodingAgentFramework.TestHost do
   that starts after this cannot record and exits at once, and one that recorded is ended here.
   A pid is signaled only while its command line names `dir`, so a pid another program reused is
   never touched. Each gets CONT, since a stopped one acts on nothing else, then TERM; one alive
-  after `wait` ms gets KILL. Answers the pids that were alive.
+  after `wait` ms (by default `scaled(5_000)`) gets KILL. Answers the pids that were alive.
 
       iex> CodingAgentFramework.TestHost.end_recorded(CodingAgentFramework.TestHost.test_dir())
       []
   """
-  def end_recorded(dir, wait \\ 5_000) do
+  def end_recorded(dir, wait \\ scaled(5_000)) do
     for pids <- Path.wildcard(Path.join(dir, "**/pids")), File.dir?(pids) do
       File.rename(pids, "#{pids}.ended-#{System.unique_integer([:positive])}")
     end
