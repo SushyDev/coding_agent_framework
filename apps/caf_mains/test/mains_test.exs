@@ -502,6 +502,69 @@ defmodule CodingAgentFramework.MainsTest do
     assert text =~ "has started on work"
   end
 
+  # F-365 (F-361's new-1): the request a waiting row keeps is the one `Mains` built, with every
+  # option `start_main/5` and `resume_main/3` keep set, and `Starts.request/1` reads it whole.
+  test "a start's and a resume's kept requests read back whole", ctx do
+    room = start_supervised!(Supervisor.child_spec({Agent, fn -> :room end}, id: :room))
+    more = [allowance: fn _ -> Agent.get(room, & &1) end]
+    mains = mains(%{ctx | mains_opts: Keyword.merge(ctx.mains_opts, more)})
+    assert {:ok, _} = level(ctx, mains)
+
+    whole = fn id, want ->
+      row = Starts.get(ctx.starts, id)
+      kept = :erlang.binary_to_term(row.start)
+      assert kept == want
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert Map.take(Starts.request(row), Map.keys(kept)) == kept
+        end)
+
+      refute log =~ "drops keys"
+    end
+
+    # A stopped main with a model and an effort on its row; its account spent, it resumes with
+    # every option set, and waits.
+    assert {:ok, _} =
+             Mains.start_main(mains, "app", "app-epic", nil, model: "sonnet", effort: "low")
+
+    assert {:ok, %{session_id: sid}} = await(fn -> running(ctx, "app-epic") end)
+    assert {:ok, _} = await(fn -> settled(ctx, mains) end)
+    assert {:ok, :stopped} = Sessions.stop(ctx.sessions, "app-epic")
+    assert {:ok, :none} = await(fn -> held(ctx) end)
+    Agent.update(room, fn _ -> {:spent, 4_000_000_000_000} end)
+    assert {:ok, state} = Mains.fix_state(mains, "app-epic")
+    opts = [model: "opus", effort: "high", title: "Acme - app 2", state: state]
+    assert {:ok, %{id: id, waiting: _}} = Mains.resume_main(mains, "app-epic", opts)
+    want = %{project: "app", brief: nil, from: nil, model: "opus", kept: "sonnet", resume: sid}
+    whole.(id, Map.merge(want, %{title: "Acme - app 2", effort: "high", kept_effort: "low"}))
+    assert {:ok, :left} = Mains.answer_wait(mains, id, "leave", "sam")
+
+    # A start at a limit, with every option it keeps.
+    limit(ctx, 3_600)
+    meta = %{"ticket" => "7"}
+    opts = [from: "app-epic", model: "opus", effort: "max", meta: meta, title: "Acme - main"]
+    assert {:ok, %{id: id, waiting: _}} = Mains.start_main(mains, "app", "app-main", "Go.", opts)
+    want = %{project: "app", brief: "Go.", from: "app-epic", model: "opus", meta: meta}
+    whole.(id, Map.merge(want, %{title: "Acme - main", effort: "max", resume: nil}))
+  end
+
+  # F-365: a kept request with a key this build does not list keeps its known keys, and names
+  # the ones it dropped, with the row's id.
+  test "a kept request's unknown key is dropped with a warning naming it" do
+    bytes = :erlang.term_to_binary(%{project: "app", title: "Acme - app", gone: 1})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{project: "app", title: "Acme - app", brief: nil} =
+                 request = Starts.request(%{id: 41, start: bytes})
+
+        refute Map.has_key?(request, :gone)
+      end)
+
+    assert log =~ "start 41's kept request drops keys [:gone]"
+  end
+
   # `Delegate.tla`'s CallerLate and Called past the deadline, for `Mains`' start (F-166's new-1,
   # F-172): a request that waited in `Sessions`' queue past its caller's deadline is refused
   # there and makes nothing, so no session runs under a row `Mains` refuses at its own deadline.
