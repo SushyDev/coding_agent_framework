@@ -1790,14 +1790,22 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
 - each run with a database (`Jobs.run/6`'s `db: %{template: paths, migrate: argv}`, F-372,
   `Clone.tla`) clones one of its own on its pool host, so it reaches it without a forward. The
   files `paths` names in the worktree and the app's migrate command hash to a digest, and the
-  host keeps one template per digest, `caf_tpl_<digest>`: built once, by `argv` run in the
-  synced copy against a fresh database, then marked a template that takes no connection and
-  renamed into its name only then. It is never rebuilt in place: a new digest makes a new
+  host keeps one template per digest, `caf_<instance>_tpl_<digest>`: built once, by `argv` run
+  in the synced copy against a fresh database, then marked a template that takes no connection
+  and renamed into its name only then. It is never rebuilt in place: a new digest makes a new
   template. While one run builds it, another of that digest is refused `template_busy` at
-  once, not waited for. The run's clone, `caf_job_<id>`, is made from it before the start is
-  sent and named in the job's `PGHOST`, `PGPORT` and `PGDATABASE`, and dropped once the row
-  holds the job's end. At its start `Jobs` drops each clone on such a host whose job is not
-  open, and each build a restart cut;
+  once, not waited for. The run's clone, `caf_<instance>_job_<id>`, is made from it before the
+  start is sent and named in the job's `PGHOST`, `PGPORT` and `PGDATABASE`, and dropped once
+  the row holds the job's end. `<instance>` is the `Jobs` instance's own name, eight hex
+  digits made once and kept in the file `instance` beside its table (F-386), so two instances
+  on one server, of one app or of two, never make or sweep each other's databases. At its
+  start `Jobs` drops, of its own names only, each clone on such a host whose job is not open,
+  each build a restart cut, and each template no clone was made from for `:template_keep` (a
+  week unless set) that is not the one last used of its migrations (its project and `paths`).
+  A template's comment holds that family and the time it was last put in place or cloned
+  from. Only that sweep retires a template: before it, no run of the instance is between its
+  template and its clone. The names of before F-386, of no instance, are swept the same way
+  once and never made again;
 - another host may be away (asleep, off the network) and may lack programs, so nothing of it is
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
   programs over ssh with `Programs.find/3`, on the `PATH` the entry's `env` names when it names
@@ -3959,15 +3967,17 @@ the promise that every job sent there has ended by its own timeout; `RunningKeep
 lease whose job may still run is never released) is its rule, and `Break_Pool_ReleaseEarly`
 fails it.
 
-`Clone.tla` (F-372) models a run's own database on a pool host (`Jobs.run/6`'s `db:`,
-`Jobs.Database`): three runs over two migrations digests, each run's template built once
+`Clone.tla` (F-372, F-386) models one `Jobs` instance's databases on a pool host (`Jobs.run/6`'s
+`db:`, `Jobs.Database`): three runs over two migrations digests, each run's template built once
 through a build database whose create only one run wins (another is refused `template_busy`),
 a stale check that builds again and drops its build at the rename, the clone before the start,
-its drop once the row holds the end, a restart with its sweep, and rows removed. Invariants
-`CloneBeforeStart` (a running job's clone is there) and `NoSharedClone`; properties
-`TemplateImmutable` (each template is put in place once and stays), `CloneFromTemplate`,
-`DropAfterEnd` and `SweepDropsOrphans`. Breaks: `Shared` (the clone named for the digest) and
-`DropEarly` (the clone dropped while its job may run).
+its drop once the row holds the end, a restart with its sweep, which also retires any template
+but the one last used, and rows removed. Invariants `CloneBeforeStart` (a running job's clone
+is there) and `NoSharedClone`; properties `TemplateImmutable` (a template is put in place whole
+and never replaced while there), `TemplateKeptWhileUsed` (a template a run may yet clone from,
+or the newest, is never dropped), `CloneFromTemplate`, `DropAfterEnd` and `SweepDropsOrphans`.
+Breaks: `Shared` (the clone named for the digest), `DropEarly` (the clone dropped while its job
+may run) and `RetireAnytime` (a template retired away from a start).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

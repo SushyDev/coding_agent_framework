@@ -1,35 +1,44 @@
 defmodule CodingAgentFramework.Jobs.Database do
   @moduledoc """
-  A run's own database on a pool host (F-372, `model/tla/Clone.tla`): the host-side steps
-  `Jobs.run/6` takes for its `db:` option. A pure module; each step is one shell on the host,
-  run with the host's `Shell`, against the `caf` user's own PostgreSQL server (F-378).
+  A run's own database on a pool host (F-372, F-386, `model/tla/Clone.tla`): the host-side
+  steps `Jobs.run/6` takes for its `db:` option. A pure module; each step is one shell on the
+  host, run with the host's `Shell`, against the `caf` user's own PostgreSQL server (F-378).
 
   The server is found from the one line the host module writes to `/etc/caf-host/postgres`
   (`server/3`): the socket's directory, the port its socket file is named for, and the server's
   own `psql`, by tabs. A host entry names that file as `postgres:` to say it has a server.
 
-  **The template** of a migrations digest is `caf_tpl_<digest>` (`digest/3`: the files the app
-  names in the worktree and its migrate command). It is built once: a run that finds none
-  creates `caf_tpl_<digest>_build`, runs the migrate command against it in the copy, marks it a
-  template that takes no connection, and renames it into place only then. The create is atomic
-  in the server, so while one run builds, another of the same digest is refused
+  **Every name holds the instance** (F-386): the `Jobs` instance's own name, eight hex digits
+  kept in the file `instance` beside its table (`instance/1`). Two `Jobs` on one server, of one
+  app or of two, never make or sweep each other's databases.
+
+  **The template** of a migrations digest is `caf_<instance>_tpl_<digest>` (`digest/3`: the
+  files the app names in the worktree and its migrate command). It is built once: a run that
+  finds none creates `<template>_build`, runs the migrate command against it in the copy, marks
+  it a template that takes no connection, and renames it into place only then. The create is
+  atomic in the server, so while one run builds, another of the same digest is refused
   `{:db, :template_busy}` at once. A run whose build finds the name taken at its rename drops
   its own build and clones the one there, so a template is never replaced. A new digest makes
-  a new template, and the old one is left as it is.
+  a new template. A template's comment is `<family> <ms>`: its migrations' family (`family/2`:
+  the project and the paths, not what is in them) and the time it was last put in place or
+  cloned from. The sweep at `Jobs`' start retires one by it (`retire/3`).
 
-  **The clone** is `caf_job_<id>`, made `TEMPLATE caf_tpl_<digest>` before the job's start and
-  dropped (`drop/4`, `WITH (FORCE)`) once its end is read. `orphans/3` lists the clones and the
-  builds on a host, for the sweep at `Jobs`' start.
+  **The clone** is `caf_<instance>_job_<id>`, made from its digest's template before the job's
+  start and dropped (`drop/4`, `WITH (FORCE)`) once its end is read. `orphans/4` lists what a
+  sweep may drop on a host: the instance's clones, builds and templates, and apart from them
+  the names made before F-386 (`caf_job_<id>`, `caf_tpl_<digest>` and its build).
 
       iex> alias CodingAgentFramework.Jobs.Database
       iex> Database.check(%{template: ["priv/migrations"], migrate: ["/bin/mix", "ecto.migrate"]})
       :ok
       iex> Database.check(%{template: ["/abs"], migrate: ["mix"]})
       {:refused, {:bad, :db}}
-      iex> Database.clone_name("run-7")
-      {:ok, "caf_job_run-7"}
-      iex> Database.env(%{dir: "/var/lib/caf/postgres/run", port: "5432"}, "caf_job_run-7")
-      [{"PGHOST", "/var/lib/caf/postgres/run"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_job_run-7"}]
+      iex> Database.clone_name("0a1b2c3d", "run-7")
+      {:ok, "caf_0a1b2c3d_job_run-7"}
+      iex> Database.template_name("0a1b2c3d", "00ff00ff00ff00ff")
+      "caf_0a1b2c3d_tpl_00ff00ff00ff00ff"
+      iex> Database.env(%{dir: "/var/lib/caf/postgres/run", port: "5432"}, "caf_0a1b2c3d_job_r")
+      [{"PGHOST", "/var/lib/caf/postgres/run"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_0a1b2c3d_job_r"}]
   """
 
   alias CodingAgentFramework.Shell
@@ -64,14 +73,18 @@ defmodule CodingAgentFramework.Jobs.Database do
   case $x in *42P04*) echo busy; exit 0 ;; esac
   echo "$x"; exit 1
   """
-  # $1 psql, $2 dir, $3 port, $4 the template's name. The build is marked and renamed into
-  # place; a name already taken (42P04) keeps its template, and this build is dropped.
+  # $1 psql, $2 dir, $3 port, $4 the template's name, $5 its comment. The build is marked and
+  # renamed into place; a name already taken (42P04) keeps its template, and this build is
+  # dropped (the clone's own step then writes the comment of the one there).
   @finish ~S"""
   p=$1; export PGHOST=$2 PGPORT=$3; t=$4
   q() { "$p" -X -A -t -q -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -d postgres -c "$1" 2>&1; }
   x=$(q "ALTER DATABASE \"${t}_build\" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false") ||
     { echo "$x"; exit 1; }
-  x=$(q "ALTER DATABASE \"${t}_build\" RENAME TO \"$t\"") && { echo ready; exit 0; }
+  x=$(q "ALTER DATABASE \"${t}_build\" RENAME TO \"$t\"") && {
+    x=$(q "COMMENT ON DATABASE \"$t\" IS '$5'") || { echo "$x"; exit 1; }
+    echo ready; exit 0
+  }
   case $x in *42P04*) ;; *) echo "$x"; exit 1 ;; esac
   q "ALTER DATABASE \"${t}_build\" IS_TEMPLATE false" >/dev/null
   x=$(q "DROP DATABASE IF EXISTS \"${t}_build\" WITH (FORCE)") || { echo "$x"; exit 1; }
@@ -127,12 +140,41 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
-  The clone's name for job `id`: `{:ok, "caf_job_<id>"}`, or `{:refused, {:bad, :db}}` for an id
-  of other than letters, digits, `-` and `_`, or one too long for a PostgreSQL name.
+  The instance's name, from the file `instance` in `dir` (the `Jobs` table's directory): eight
+  hex digits, made at random and written once (to a temporary file, then renamed), so it holds
+  while the directory does. `{:ok, name}`; `{:refused, {:bad, :instance}}` for a file that holds
+  anything else; `{:error, reason}` when the file could not be read or written.
   """
-  @spec clone_name(String.t()) :: {:ok, String.t()} | {:refused, {:bad, :db}}
-  def clone_name(id) do
-    name = "caf_job_" <> id
+  @spec instance(String.t()) :: {:ok, String.t()} | {:refused, {:bad, :instance}} | {:error, term}
+  def instance(dir) do
+    file = Path.join(dir, "instance")
+
+    case File.read(file) do
+      {:ok, text} ->
+        name = String.trim_trailing(text, "\n")
+        if name =~ ~r/\A[0-9a-f]{8}\z/, do: {:ok, name}, else: {:refused, {:bad, :instance}}
+
+      {:error, :enoent} ->
+        name = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
+        temp = file <> ".new"
+
+        with :ok <- File.write(temp, name <> "\n"),
+             :ok <- File.rename(temp, file),
+             do: {:ok, name}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc """
+  The clone's name for job `id`: `{:ok, "caf_<instance>_job_<id>"}`, or `{:refused, {:bad,
+  :db}}` for an id of other than letters, digits, `-` and `_`, or one too long for a PostgreSQL
+  name (46 bytes at most).
+  """
+  @spec clone_name(String.t(), String.t()) :: {:ok, String.t()} | {:refused, {:bad, :db}}
+  def clone_name(instance, id) do
+    name = "caf_#{instance}_job_" <> id
 
     if id =~ ~r/\A[A-Za-z0-9_-]+\z/ and byte_size(name) <= @name_max,
       do: {:ok, name},
@@ -140,8 +182,43 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc "The template's name for a digest."
-  @spec template_name(String.t()) :: String.t()
-  def template_name(digest), do: "caf_tpl_" <> digest
+  @spec template_name(String.t(), String.t()) :: String.t()
+  def template_name(instance, digest), do: "caf_#{instance}_tpl_" <> digest
+
+  @doc """
+  The family of a run's migrations: the first 8 hex digits of a SHA-256 over its project and
+  its `db:`'s paths. Its templates of every digest are one family, and the sweep keeps the one
+  of them last used (`retire/3`).
+  """
+  @spec family(String.t(), [String.t()]) :: String.t()
+  def family(project, paths) do
+    hash = :crypto.hash(:sha256, :erlang.term_to_binary({project, Enum.sort(paths)}))
+    binary_part(Base.encode16(hash, case: :lower), 0, 8)
+  end
+
+  @doc """
+  The templates a sweep retires, of `templates` as `orphans/4` gives them: each last used more
+  than `keep` ms before `now` and not the one of its family last used. A template whose comment
+  could not be read is kept.
+
+      iex> alias CodingAgentFramework.Jobs.Database
+      iex> Database.retire([
+      ...>   %{name: "a", family: "f", used: 10}, %{name: "b", family: "f", used: 20},
+      ...>   %{name: "c", family: "f", used: 95}, %{name: "d", family: "g", used: 5},
+      ...>   %{name: "e", family: nil, used: nil}], 50, 100)
+      ["a", "b"]
+  """
+  @spec retire([map], pos_integer, integer) :: [String.t()]
+  def retire(templates, keep, now) do
+    used = Enum.filter(templates, &is_integer(&1.used))
+
+    newest =
+      used
+      |> Enum.group_by(& &1.family)
+      |> Map.new(fn {family, of} -> {family, Enum.max_by(of, & &1.used).name} end)
+
+    for t <- used, t.used < now - keep, newest[t.family] != t.name, do: t.name
+  end
 
   @doc "The job's variables for its clone: `PGHOST`, `PGPORT` and `PGDATABASE`."
   @spec env(map, String.t()) :: [{String.t(), String.t()}]
@@ -172,31 +249,29 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
-  Makes sure the template of `digest` is there, building it once if not: `migrate` runs in the
-  copy at `copy`, with `env` and the build database's variables, for at most `timeout` ms.
-  `:ok`; `{:refused, {:db, :template_busy}}` while another run builds it; `{:refused, {:db,
-  {:migrate, status, tail}}}` when the command failed (its build dropped); or `{:unknown, {:db,
-  reason}}`.
+  Makes sure the template `tpl` (`%{name: template_name, family: family}`) is there, building
+  it once if not: `migrate` runs in the copy at `copy`, with `env` and the build database's
+  variables, for at most `timeout` ms. `:ok`; `{:refused, {:db, :template_busy}}` while another
+  run builds it; `{:refused, {:db, {:migrate, status, tail}}}` when the command failed (its
+  build dropped); or `{:unknown, {:db, reason}}`.
   """
-  @spec template(map, map, String.t(), map, timeout) :: :ok | {:refused, term} | {:unknown, term}
-  def template(ctx, server, digest, %{copy: copy, argv: argv, env: env}, timeout) do
-    t = template_name(digest)
-
-    case psql(ctx, server, @begin, [t], timeout) do
+  @spec template(map, map, map, map, timeout) :: :ok | {:refused, term} | {:unknown, term}
+  def template(ctx, server, tpl, %{copy: copy, argv: argv, env: env}, timeout) do
+    case psql(ctx, server, @begin, [tpl.name], timeout) do
       {:ok, "ready\n"} -> :ok
       {:ok, "busy\n"} -> {:refused, {:db, :template_busy}}
-      {:ok, "build\n"} -> build(ctx, server, t, {copy, argv, env}, timeout)
+      {:ok, "build\n"} -> build(ctx, server, tpl, {copy, argv, env}, timeout)
       other -> {:unknown, {:db, {:template, other}}}
     end
   end
 
-  defp build(ctx, server, t, {copy, argv, env}, timeout) do
+  defp build(ctx, server, %{name: t} = tpl, {copy, argv, env}, timeout) do
     pairs = Enum.map(env ++ env(server, t <> "_build"), fn {k, v} -> "#{k}=#{v}" end)
     args = pairs ++ [ctx.programs.paths.sh, "-c", @migrate, "caf-migrate", copy | argv]
 
     case Shell.run(ctx.programs.host, ctx.programs.paths.env, args, timeout: timeout) do
       {:ok, %{status: 0}} ->
-        case psql(ctx, server, @finish, [t], timeout) do
+        case psql(ctx, server, @finish, [t, comment(tpl)], timeout) do
           {:ok, "ready\n"} -> :ok
           other -> {:unknown, {:db, {:template, other}}}
         end
@@ -212,15 +287,16 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
-  Creates the clone `name` from the template of `digest`: `:ok`, `{:refused, {:db, {:clone,
-  output}}}` when the server refused it (a name already there), or `{:unknown, {:db, reason}}`.
+  Creates the clone `name` from the template `tpl` (as `template/5` takes it), its comment
+  first naming it used now: `:ok`, `{:refused, {:db, {:clone, output}}}` when the server
+  refused it (a name already there, or the template gone), or `{:unknown, {:db, reason}}`.
   """
-  @spec clone(map, map, String.t(), String.t(), timeout) ::
-          :ok | {:refused, term} | {:unknown, term}
-  def clone(ctx, server, name, digest, timeout) do
-    sql = ~s(CREATE DATABASE "#{name}" TEMPLATE "#{template_name(digest)}")
+  @spec clone(map, map, String.t(), map, timeout) :: :ok | {:refused, term} | {:unknown, term}
+  def clone(ctx, server, name, tpl, timeout) do
+    used = ~s(COMMENT ON DATABASE "#{tpl.name}" IS '#{comment(tpl)}')
+    sql = ~s(CREATE DATABASE "#{name}" TEMPLATE "#{tpl.name}")
 
-    case psql(ctx, server, @psql, [sql], timeout) do
+    case psql(ctx, server, @psql, [used, sql], timeout) do
       {:ok, _} -> :ok
       {:unknown, {:ok, %{status: 1, output: out}}} -> {:refused, {:db, {:clone, tail(out)}}}
       other -> {:unknown, {:db, {:clone, other}}}
@@ -239,23 +315,66 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
-  The databases on the host a sweep may drop: `{:ok, %{clones: ids, builds: names}}`, the job
-  id of each `caf_job_<id>` and the name of each `caf_tpl_<digest>_build`; or `{:unknown,
-  reason}`.
+  Drops the template `name`: it is made an ordinary database first, as the server drops no
+  template. `:ok` or `{:unknown, reason}`.
   """
-  @spec orphans(map, map, timeout) :: {:ok, map} | {:unknown, term}
-  def orphans(ctx, server, timeout) do
-    sql = "SELECT datname FROM pg_database WHERE datname LIKE 'caf\\_%'"
+  @spec drop_template(map, map, String.t(), timeout) :: :ok | {:unknown, term}
+  def drop_template(ctx, server, name, timeout) do
+    plain = ~s(ALTER DATABASE "#{name}" IS_TEMPLATE false)
+    sql = ~s(DROP DATABASE IF EXISTS "#{name}" WITH \(FORCE\))
+
+    case psql(ctx, server, @psql, [plain, sql], timeout) do
+      {:ok, _} -> :ok
+      other -> {:unknown, {:db, {:drop, other}}}
+    end
+  end
+
+  @doc """
+  The databases of `instance` on the host a sweep may drop: `{:ok, %{clones: ids, builds:
+  names, templates: [%{name: name, family: family, used: ms}], legacy: %{clones: ids, builds:
+  names, templates: names}}}`, where `legacy` holds the names made before F-386, of no
+  instance. A template whose comment cannot be read has `family` and `used` `nil`. Another
+  instance's names are in none of them. `{:unknown, reason}` when the host did not answer.
+  """
+  @spec orphans(map, map, String.t(), timeout) :: {:ok, map} | {:unknown, term}
+  def orphans(ctx, server, instance, timeout) do
+    sql =
+      "SELECT datname || '|' || coalesce(shobj_description(oid, 'pg_database'), '') " <>
+        "FROM pg_database WHERE datname LIKE 'caf\\_%'"
 
     case psql(ctx, server, @psql, [sql], timeout) do
       {:ok, out} ->
-        names = String.split(out, "\n", trim: true)
-        clones = for "caf_job_" <> id <- names, do: id
-        builds = Enum.filter(names, &(&1 =~ ~r/\Acaf_tpl_[0-9a-f]+_build\z/))
-        {:ok, %{clones: clones, builds: builds}}
+        found =
+          for l <- String.split(out, "\n", trim: true),
+              do: List.to_tuple(String.split(l, "|", parts: 2))
+
+        legacy = sort(found, "caf_")
+        own = sort(found, "caf_#{instance}_")
+        {:ok, Map.put(own, :legacy, %{legacy | templates: Enum.map(legacy.templates, & &1.name)})}
 
       other ->
         {:unknown, {:db, {:orphans, other}}}
+    end
+  end
+
+  defp comment(tpl), do: "#{tpl.family} #{System.os_time(:millisecond)}"
+
+  # The clones, builds and templates among `found` whose names begin `prefix`.
+  defp sort(found, prefix) do
+    p = Regex.escape(prefix)
+    names = Enum.map(found, &elem(&1, 0))
+
+    %{
+      clones: for(n <- names, [_, id] <- [Regex.run(~r/\A#{p}job_(.+)\z/, n)], do: id),
+      builds: for(n <- names, n =~ ~r/\A#{p}tpl_[0-9a-f]+_build\z/, do: n),
+      templates: for({n, note} <- found, n =~ ~r/\A#{p}tpl_[0-9a-f]+\z/, do: used(n, note))
+    }
+  end
+
+  defp used(name, note) do
+    case Regex.run(~r/\A([0-9a-f]{8}) ([0-9]+)\z/, note) do
+      [_, family, ms] -> %{name: name, family: family, used: String.to_integer(ms)}
+      nil -> %{name: name, family: nil, used: nil}
     end
   end
 
