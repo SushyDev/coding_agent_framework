@@ -220,6 +220,48 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
         do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
   end
 
+  # F-395: a pool entry and its database, read into `Runs.heavy/1`'s shape (F-388).
+  test "a heavy entry's pool and db read into Runs', each refusal named", ctx do
+    db = %{"template" => ["priv/repo/migrations"], "migrate" => ["/bin/mix", "ecto.migrate"]}
+    entry = %{"match" => "^mix test", "class" => "heavy", "pool" => true, "db" => db}
+
+    data =
+      Map.merge(ctx.data, %{
+        "hosts" => %{"mac" => %{"ssh" => "mac", "dir" => "/caf"}},
+        "scheduler" => %{"heavy" => [entry, %{"match" => "^mix x", "class" => "heavy"}]}
+      })
+
+    assert {:ok, %Config{} = c} = ConfigFile.read(write!(ctx, data), ctx.env)
+    template = %{template: ["priv/repo/migrations"], migrate: ["/bin/mix", "ecto.migrate"]}
+
+    assert c.heavy == [
+             %{match: "^mix test", class: :heavy, pool: true, db: template},
+             %{match: "^mix x", class: :heavy}
+           ]
+
+    # `Config.new/1` has read those through `Runs.heavy/1`; each refusal names its key, then
+    # `Runs`' own refusals come through.
+    with = fn changes -> put_in(data, ["scheduler", "heavy"], [Map.merge(entry, changes)]) end
+    db_with = fn changes -> with.(%{"db" => Map.merge(db, changes)}) end
+    at = "scheduler.heavy.0"
+
+    cases = [
+      {with.(%{"host" => "mac"}), {:bad, :heavy, {:pool_and_host, 0}}},
+      {with.(%{"pool" => "yes"}), {at <> ".pool", :not_a_boolean}},
+      {with.(%{"pool" => false}), {:bad, :heavy, {:db, 0}}},
+      {with.(%{"db" => []}), {at <> ".db", :not_an_object}},
+      {db_with.(%{"seed" => []}), {at <> ".db.seed", :unknown_key}},
+      {with.(%{"db" => Map.delete(db, "migrate")}), {at <> ".db.migrate", :missing}},
+      {db_with.(%{"template" => "priv"}), {at <> ".db.template", :not_a_list}},
+      {db_with.(%{"migrate" => ["/bin/mix", 1]}), {at <> ".db.migrate", :not_a_list}},
+      {db_with.(%{"template" => ["/abs"]}), {:bad, :heavy, {:db, 0}}},
+      {db_with.(%{"migrate" => ["mix"]}), {:bad, :heavy, {:db, 0}}}
+    ]
+
+    for {data, refusal} <- cases,
+        do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
+  end
+
   test "each refusal names its key", ctx do
     app = ctx.data["projects"]["app"]
     project = fn changes -> put_in(ctx.data, ["projects", "app"], Map.merge(app, changes)) end

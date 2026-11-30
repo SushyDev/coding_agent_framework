@@ -1439,7 +1439,8 @@ The LiveView side is a library of components over the `Tracker`, with one exampl
 (the framework home, the workstation, other hosts, accounts, projects, ports), read from a
 JSON file checked whole at start with each refusal named (its `workstation` and `hosts` keys
 name the hosts, each over ssh with its own slot, and a `scheduler.heavy` entry's `host` and
-`forwards` send a suite to one and reach this machine's sockets from there, F-337), and `bin/caf-example` runs it with
+`forwards` send a suite to one and reach this machine's sockets from there, F-337, and its
+`pool` and `db` send it to the pool with a database cloned for it, F-395), and `bin/caf-example` runs it with
 the operator's console in IEx (F-146; the end-to-end run is `docs/e2e.md`); one supervision
 tree starts every part in the order each needs, the reaper first, and one `Cues` per instance;
 it makes the `start_id` of `Acts` once per start, and reads the hook secret, kept per home
