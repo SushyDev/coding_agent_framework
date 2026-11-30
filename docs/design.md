@@ -1755,7 +1755,9 @@ any reply does (new-4).
     The run's check stays beside the copy's, for a run not alone and for a lease written before
     F-400, which names no copy. The placement's own `copy_busy` check stays too: the one case
     the grant does not see is a lease released `host_lost` past the bound while its row is still
-    open, its end not yet read. A pool job's host that stops answering does not end its call: its lease is read
+    open, its end not yet read. A refusal behind such an owed row settles the owed rows at
+    once (F-403), so that case costs about one refused row, not one per ask until `Jobs`' next
+    tick or cue. A pool job's host that stops answering does not end its call: its lease is read
     until it is marked lost (`{:unknown, {:lost, fence}}`, the row owed) or the host answers,
     so a pool app gives the `Scheduler` an `interval:`, the most the lost mark lags the expiry.
     A job whose start bound and timeout pass the pool's `lost` is refused `too_long_for_pool`

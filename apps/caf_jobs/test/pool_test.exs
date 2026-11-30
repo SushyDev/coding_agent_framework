@@ -195,7 +195,8 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
   # F-402's one copy refusal left: the old job's lease is released `host_lost` past the pool's
   # bound while its row is still open (owed, its end not yet read), so the grant sees no lease
-  # of the copy on a and gives it; the placement's own check refuses it there.
+  # of the copy on a and gives it; the placement's own check refuses it there. F-403: that
+  # refusal settles the owed rows at once, so the ask again runs, with no cue of `Jobs`'.
   test "Refuse: a job alone whose copy's lease was released past the bound is refused there",
        c do
     me = self()
@@ -211,21 +212,20 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     signal(c, "a", "CONT")
     beat(c, "a")
 
-    assert {:refused, {:placement, :copy_busy}} = run(c, "o2-1", agent("o2"))
-    assert %{state: "refused", reason: "copy_busy", host: "a"} = row(c, "o2-1")
-    assert %{state: "running", late: "owed"} = row(c, "wait-o1")
-    refute ran?(c, "o2-1")
-
-    # Once the old row is read ended, the copy is free and the ask again runs on a.
+    # The old job ends on a (the bound's promise), its row still owed: nothing reads it yet.
     File.write!(Path.join(c.dir, "go"), "")
+    await(fn -> if ran?(c, "wait-o1"), do: {:ok, :ended} end)
+    assert %{state: "running", late: "owed"} = row(c, "wait-o1")
 
-    await(fn ->
-      Jobs.cue(c.jobs, %{topic: "jobs"})
-      if row(c, "wait-o1").state == "exited", do: {:ok, :ended}
-    end)
-
-    assert {:ok, %{exit: 0}} = run(c, "o2-2", agent("o2"))
-    assert %{host: "a"} = row(c, "o2-2")
+    # The run alone asks until it runs, at most 5 more times. Its first ask is refused there,
+    # and that refusal reads the owed row: at most two refused (one more if the wrapper's exit
+    # was not yet written at that read), then it runs on a.
+    assert {{:ok, %{exit: 0}}, n} = ask(c, "o2", 1, 5, agent("o2"))
+    assert n in 2..3
+    refused = for i <- 1..(n - 1), do: row(c, "o2-#{i}")
+    assert Enum.all?(refused, &match?(%{state: "refused", reason: "copy_busy", host: "a"}, &1))
+    assert %{host: "a", state: "exited"} = row(c, "o2-#{n}")
+    assert %{state: "exited"} = row(c, "wait-o1")
   end
 
   test "MovedOnlyWhenLost: a job whose host goes away waits on its lease, and ends once it is lost",
