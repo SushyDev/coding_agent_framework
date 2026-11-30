@@ -233,8 +233,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert Enum.map(rows, &{&1.actor, &1.target, &1.outcome}) ==
              List.duplicate({"op", "app-unit", "verified"}, 2)
 
-    # The same refusal is allowed once.
-    assert {:refused, {:already_claimed, _}} =
+    # The same refusal again, while its rule is in force, is answered by that rule (F-389).
+    assert {:refused, {:allowed, ^one}} =
              Refusals.allow_action(c.refusals, "op", "app-unit", first, wait)
 
     # A removal takes the rule out, keeps every other key, and is read back.
@@ -244,6 +244,11 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert {:ok, [_, %{removed: %{by: "op", state: "ok", at: at}}]} = Refusals.allowed(c.refusals)
     assert is_integer(at)
     assert {:refused, :removed} = Refusals.remove_allowed(c.refusals, "op", one, wait)
+
+    # Once removed, the same refusal is still allowed only once.
+    assert {:refused, {:already_claimed, _}} =
+             Refusals.allow_action(c.refusals, "op", "app-unit", first, wait)
+
     assert {:refused, :not_found} = Refusals.remove_allowed(c.refusals, "op", 999, wait)
     refute_received {:notice, _, _, _}
 
@@ -277,6 +282,59 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
              {"framework", "verified"},
              {"op", "verified"}
            ]
+  end
+
+  # F-385's new-5: one command refused twice is two refusals and one text in the file.
+  test "a second allow of a rule in force is refused by its id; after its removal it writes", c do
+    work = checkout(c, "twice")
+    agent(c, "app-twice", work, "s3")
+    local = Settings.path(work)
+    path = HeadlessStandIn.write!(c.dir, :on_message, stand_in_idle(), local_settings: true)
+
+    claude =
+      Port.open({:spawn_executable, path}, [
+        :binary,
+        {:line, 65_536},
+        args: ["-p", "--session-id", "s3", "--settings", c.settings],
+        cd: work
+      ])
+
+    say(claude, "u1", "bash mix test")
+    until(claude, ~s("uuid":"r-u1"))
+    first = refusal(c, "app-twice", "s3", command: "mix test")
+    second = refusal(c, "app-twice", "s3", command: "mix test")
+    wait = [wait: scaled(15_000)]
+
+    assert {:ok, %{rule_id: one, rule: "Bash(mix test)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-twice", first, wait)
+
+    assert_received {:notice, "app-twice", _, _}
+    held = File.read!(local)
+    exclude = exclude(work)
+
+    # Nothing is written and no act is claimed: the file, the exclude, the rows, the acts.
+    assert {:refused, {:allowed, ^one}} =
+             Refusals.allow_action(c.refusals, "op", "app-twice", second, wait)
+
+    assert File.read!(local) == held
+    assert exclude(work) == exclude
+    assert {:ok, [%{rule_id: ^one}]} = Refusals.allowed(c.refusals, agent: "app-twice")
+    assert {:ok, [_]} = Acts.rows(c.acts, act: "allow_action")
+    refute_received {:notice, _, _, _}
+
+    # Once the first is removed, the same text is allowed again, and reads back.
+    assert {:ok, %{rule_id: ^one}} = Refusals.remove_allowed(c.refusals, "op", one, wait)
+    assert allow_file(local) == []
+
+    assert {:ok, %{rule_id: two, rule: "Bash(mix test)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-twice", second, wait)
+
+    assert two != one
+    assert_received {:notice, "app-twice", _, key}
+    assert key == "allow:#{two}"
+    assert allow_file(local) == ["Bash(mix test)"]
+    assert {:ok, [%{rule_id: ^two, state: "ok"}, _]} = Refusals.allowed(c.refusals)
+    Port.close(claude)
   end
 
   test "with no read-back by the deadline the act is unknown, with no notice", c do

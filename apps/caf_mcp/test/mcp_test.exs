@@ -126,9 +126,13 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
+    # Its refusal `t2` is the same command again, so rule 3 answers it (F-389).
     def allow_action(test, by, agent, refusal_id, _opts) do
       send(test, {:allow_action, by, agent, refusal_id})
-      {:ok, %{rule_id: 3, rule: "Bash(mix test)"}}
+
+      if refusal_id == "refusal:w:s1:t2",
+        do: {:refused, {:allowed, 3}},
+        else: {:ok, %{rule_id: 3, rule: "Bash(mix test)"}}
     end
 
     def remove_allowed(test, by, rule_id, _opts) do
@@ -729,6 +733,12 @@ defmodule CodingAgentFramework.MCPTest do
              Operator.allow_action(operator, "app-fix", "refusal:w:s1:t1")
 
     assert_received {:allow_action, "op", "app-fix", "refusal:w:s1:t1"}
+
+    # A rule already in force names its id, passed through as it came (F-389).
+    allowed = Operator.allow_action(operator, "app-fix", "refusal:w:s1:t2")
+    assert allowed == {:refused, {:allowed, 3}}
+    assert MCP.json(allowed) == %{"refused" => ["allowed", 3]}
+
     assert {:ok, %{rule_id: 3}} = Operator.remove_allowed(operator, 3)
     assert {:refused, :not_found} = Operator.remove_allowed(operator, 4)
     assert_received {:remove_allowed, "op", 3}
