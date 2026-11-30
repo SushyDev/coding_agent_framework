@@ -185,7 +185,9 @@ defmodule CodingAgentFramework.Config do
     (`%{os:, host:, whole:, cores:, mem_per_core:}`, each optional), and `name:`, the key its
     runs' history goes by (F-369); both pass through to `Runs`. An entry with `pool: true` and
     no `host` goes to the pool's grant and may carry `db:`, its job's database (F-388); with a
-    `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. An entry
+    `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. It needs
+    a pool host, a host of `hosts` with `pool: true`: without one it is `{:bad, :heavy,
+    {:no_pool_host, i}}` (F-398), since its every run would be refused `:no_pool`. An entry
     with `host: name`, a host of `hosts`, runs its match there as a job in the agent's copy,
     under that host's slot (`{"slot", name}` in `resources`), its output streamed back and its
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,
@@ -577,6 +579,11 @@ defmodule CodingAgentFramework.Config do
       (bad = heavy_host(fields)) != nil ->
         {:refused, {:bad, :heavy, {:no_host, bad}}}
 
+      # A pool entry with no pool host to grant it would be refused at every run (F-396's
+      # new-1), so the config is refused at start.
+      (i = no_pool_host(fields)) != nil ->
+        {:refused, {:bad, :heavy, {:no_pool_host, i}}}
+
       Watch.check_remedies(Map.get(fields, :remedies, %{})) != :ok ->
         {:refused, {:bad, :remedies}}
 
@@ -934,6 +941,14 @@ defmodule CodingAgentFramework.Config do
     known = [Map.get(fields, :workstation, "ws") | Map.keys(Map.get(fields, :hosts, %{}))]
     {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
     Enum.find_value(heavy, fn %{hosts: hosts} -> Enum.find(hosts || [], &(&1 not in known)) end)
+  end
+
+  defp no_pool_host(fields) do
+    {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
+
+    if Hosts.pool_hosts(Map.get(fields, :hosts, %{})) == [] do
+      Enum.find_index(heavy, & &1.pool)
+    end
   end
 
   # A name with no control character; on macOS a tree that runs agents must have it (see `user`

@@ -303,6 +303,20 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(heavy: :none) == {:refused, {:bad, :heavy}}
   end
 
+  # F-398, from F-396's new-1: a pool entry with no pool host would be refused at every run.
+  test "heavy: a pool entry needs a pool host to grant it" do
+    mac = Host.ssh("mac", "/usr/bin/ssh", "me@mac.local", "/bin/kill")
+    plain = %{"mac" => %{host: mac, dir: "/Users/me/caf"}}
+    pooled = %{"mac" => %{host: mac, dir: "/Users/me/caf", pool: true}}
+    heavy = [%{match: "^make", class: :heavy}, %{match: "^mix test", class: :heavy, pool: true}]
+
+    assert new(heavy: heavy) == {:refused, {:bad, :heavy, {:no_pool_host, 1}}}
+    assert new(hosts: plain, heavy: heavy) == {:refused, {:bad, :heavy, {:no_pool_host, 1}}}
+
+    assert {:ok, %Config{}} = new(hosts: pooled, pool: %{revision: "abc"}, heavy: heavy)
+    assert {:ok, %Config{}} = new(hosts: plain, heavy: [hd(heavy)])
+  end
+
   test "agents and restart_wait: an agentless tree on request; a bounded wait" do
     assert {:ok, %Config{agents: true, restart_wait: 5_000}} = new([])
 

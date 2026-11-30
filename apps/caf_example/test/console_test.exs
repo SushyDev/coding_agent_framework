@@ -225,9 +225,11 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     db = %{"template" => ["priv/repo/migrations"], "migrate" => ["/bin/mix", "ecto.migrate"]}
     entry = %{"match" => "^mix test", "class" => "heavy", "pool" => true, "db" => db}
 
+    # A pool entry needs a pool host to grant it (F-398).
     data =
       Map.merge(ctx.data, %{
-        "hosts" => %{"mac" => %{"ssh" => "mac", "dir" => "/caf"}},
+        "hosts" => %{"mac" => %{"ssh" => "mac", "dir" => "/caf", "pool" => true}},
+        "pool" => %{"revision" => "0a1b2c3d"},
         "scheduler" => %{"heavy" => [entry, %{"match" => "^mix x", "class" => "heavy"}]}
       })
 
@@ -310,7 +312,9 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {Map.delete(data, "pool"), {:bad, :pool, :revision}},
       {pool.(%{"level" => 3}), {:bad, :pool, :level}},
       {pool.(%{"cpu" => -1}), {:bad, :pool, :cpu}},
-      {pool.(%{"expiry" => 10_000}), {:bad, :pool, :expiry}}
+      {pool.(%{"expiry" => 10_000}), {:bad, :pool, :expiry}},
+      # F-398: the file's pool entry with no pool host left to grant it.
+      {host.(%{"pool" => false}), {:bad, :heavy, {:no_pool_host, 0}}}
     ]
 
     for {data, refusal} <- cases,
