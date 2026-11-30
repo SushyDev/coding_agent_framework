@@ -53,7 +53,9 @@ defmodule CodingAgentFramework.Jobs do
   the run's own (its fence is the run's current one), so the grant then given is refused
   `run_ended` ("A run's fence" below); behind another run's job, it then runs. The placement's
   own check still refuses `copy_busy` where the grant does not see the copy: a lease released
-  `host_lost` past the pool's bound while its row is still open, its end not yet read.
+  `host_lost` past the pool's bound while its row is still open, its end not yet read. That
+  refusal settles the owed rows at once (F-403), so the ask again most likely finds the copy
+  free: about one refusal, not one per ask until the next tick or cue.
   Once the job runs, a wait on
   its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
   and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
@@ -1318,11 +1320,19 @@ defmodule CodingAgentFramework.Jobs do
             write(s, %{row | state: "refused", reason: "run_ended", retry_at: nil})
             {:reply, {:refused, {:run_ended, other.id}}, forget(s, id, %{state: "refused"})}
 
-          place && place.alone && busy(s.db, granted) ->
+          holder = place && place.alone && busy(s.db, granted) ->
             # The grant is the row's still, as a placement refused away keeps it: every grant
             # of the run counts toward its fence.
             write(s, %{granted | state: "refused", reason: "copy_busy", retry_at: nil})
-            {:reply, {:refused, {:placement, :copy_busy}}, forget(s, id, %{state: "refused"})}
+            s = forget(s, id, %{state: "refused"})
+            reply = {:refused, {:placement, :copy_busy}}
+
+            # F-403: a holder owed its end (its lease released `host_lost` past the bound, the
+            # one case the grant does not see, F-402) is read now, not at the next tick or cue:
+            # the host was just granted from a fresh beat, so the ask again finds the copy free.
+            if Table.get(s.db, holder).late == "owed",
+              do: {:reply, reply, s, {:continue, :settle}},
+              else: {:reply, reply, s}
 
           true ->
             {:reply, write(s, granted), s}
