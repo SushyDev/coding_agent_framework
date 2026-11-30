@@ -3937,7 +3937,18 @@ at a time), `NeverTwice` (the command starts at most once), `OneSlot` and `Never
 sent stays its host's); liveness `RunEnds` and `SlotFreed`. Breaks: `AskNextEarly` (the next
 host asked while a slow find runs on), `LeaseFirst` (the slot asked before the placement and
 kept on the fallback), `CutAsAway` (a cut start taken as not sent) and `MoveOnAway` (a job
-whose host went away started again on the next).
+whose host went away started again on the next). Its pool shape (F-373, `PoolSpec`,
+`RemotePlace_Pool`) is placement after the grant, as `Pool.tla` has it, for the code F-373
+builds: the run is asked for, the grant names a pool host whose beat is fresh, and the placement
+there sends the start or finds the host away and sends nothing, which releases the lease and
+puts the run back in the queue while its caller waits; a host that expires has every lease
+there marked lost, sent or not (the code's mark, F-370's new-2), and the run is granted again
+only once that lease is lost and its job's row reads sent, the old job running on under the
+lost lease. Invariant `OneGrant` (at most one lease the run counts as its grant); action
+properties `SentUnderCurrent` (a placement never sends after the run was granted again) and
+`MovedOnlyWhenLost`; liveness `RunEnds` and `SlotFreed`. Breaks: `PlaceKeepsLease`,
+`RegrantUnsent` (granted again on the lost mark alone) and `RegrantEarly` (granted again while
+the host is only away). The order shape stays until F-376 removes it.
 
 `Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of the
 placement's code (F-371, F-373); until they land, `HostSlots.tla` and `RemotePlace.tla` model
