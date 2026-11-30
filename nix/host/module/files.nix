@@ -1,15 +1,17 @@
 # The store files the two modules place: the user's profile, its shell init, its git config and
 # the WireGuard interface's wg-quick config. None holds a secret: keys are read from their paths
 # on the host when the interface starts.
-{ fpkgs, lib, cfg, isDarwin }:
+{ fpkgs, lib, cfg, isDarwin, systemPrograms }:
 
 let
   # Every program `Hosts.needs/1` lists (apps/caf_hosts/lib/coding_agent_framework/hosts.ex),
   # plus tmux and curl: the copy's sync (rsync, git, flock, mkdir, sh), the hold (dtach, env,
   # rm), the records (ps, kill, sleep), the logs (tail, head, wc), a service's port wait (nc),
   # the locale check (locale) and the git config write (head, mv). coreutils brings env, mv,
-  # head, mkdir, rm, kill, sleep, tail and wc. `systemd-run` (a `:systemd_user` host) is the
-  # system's own, in /run/current-system/sw/bin on NixOS.
+  # head, mkdir, rm, kill, sleep, tail, wc, cat, mkfifo, nice and uname. The programs that must be
+  # the system's own (`systemd-run` on NixOS, `sysctl` on macOS) are linked in by `systemPrograms`,
+  # and the server's tools and wg join when their options are on, so the profile is all the
+  # user's `PATH` holds (F-383).
   programs = [
     fpkgs.bashInteractive
     fpkgs.coreutils
@@ -22,7 +24,10 @@ let
     fpkgs.netcat
     fpkgs.curl
     locale
-  ];
+    systemLinks
+  ]
+  ++ lib.optional (cfg.postgres.enable && cfg.postgres.package != null) cfg.postgres.package
+  ++ lib.optional cfg.wireguard.enable fpkgs.wireguard-tools;
 
   # `locale` alone: glibc's on Linux, macOS's from its adv_cmds, as in devenv.nix. The whole
   # package would also bring ldd, iconv and the rest.
@@ -35,25 +40,52 @@ let
       ln -s ${lib.getExe' from "locale"} $out/bin/locale
     '';
 
+  # The system's own programs, each one alone, by its path on the host: `systemd-run` must talk
+  # to the systemd the host runs, and macOS's `sysctl` is part of the OS. A name to a path.
+  systemLinks = fpkgs.runCommand "caf-host-system-programs" { } (
+    "mkdir -p $out/bin\n"
+    + lib.concatStrings (
+      lib.mapAttrsToList (n: p: "ln -s ${lib.escapeShellArg p} $out/bin/${lib.escapeShellArg n}\n") systemPrograms
+    )
+  );
+
   profileDir = "/etc/profiles/per-user/${cfg.user}";
+
+  # The user's whole `PATH`, for its ssh commands and its own units alike: its profile and
+  # nothing of the host's, so a program missing there is missing, never the host's version.
+  path = "${profileDir}/bin";
+
+  # What the profile holds. A package the app also names in `packages` is listed once.
+  paths = lib.unique (programs ++ cfg.packages);
 in
 {
-  inherit programs profileDir;
+  inherit profileDir path paths;
 
   profile = fpkgs.buildEnv {
     name = "caf-host-profile";
-    paths = programs ++ cfg.packages;
+    inherit paths;
   };
 
   shell = "${fpkgs.bashInteractive}/bin/bash";
 
   # Read by the user's bash on every ssh command (nixpkgs' bash sources ~/.bashrc when sshd runs
   # it) and by a login shell through ~/.profile. The locale is F-332's; the framework still sets
-  # it on each command itself.
+  # it on each command itself. `PATH` replaces what the host's shell init set (F-383).
   bashrc = fpkgs.writeText "caf-host-bashrc" ''
     # Written by the caf-host module; edits are replaced on the next activation.
     export LC_ALL=C.UTF-8 LANG=C.UTF-8
-    export PATH=${profileDir}/bin''${PATH:+:$PATH}
+    export PATH=${path}
+  '';
+
+  # The same for the user's own systemd manager (NixOS), read by its environment generator from
+  # ~/.config/environment.d, so a unit it starts sees the same `PATH` as an ssh command. The
+  # generator reads every environment.d file in the order of their names, the later winning, and
+  # NixOS's /etc/environment.d/50-systemd-path.conf sets the host's PATH: this one is 99-.
+  environmentd = fpkgs.writeText "caf-host-environment.conf" ''
+    # Written by the caf-host module; edits are replaced on the next activation.
+    LC_ALL=C.UTF-8
+    LANG=C.UTF-8
+    PATH=${path}
   '';
 
   # The user's own git config, so a git it runs reads nothing of another user's. The framework's

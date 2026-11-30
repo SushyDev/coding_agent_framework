@@ -7,7 +7,13 @@
 let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
-  files = import ./files.nix { inherit fpkgs lib cfg; isDarwin = false; };
+  # `systemd-run` is the host's own, the one the running systemd ships: it talks to that
+  # manager. It needs no setuid wrapper, so `/run/wrappers/bin` stays off the user's PATH.
+  files = import ./files.nix {
+    inherit fpkgs lib cfg;
+    isDarwin = false;
+    systemPrograms.systemd-run = "${config.systemd.package}/bin/systemd-run";
+  };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) mkIf mkOption types;
 in
@@ -49,7 +55,7 @@ in
         # A path, not a package: a package shell joins environment.systemPackages.
         shell = files.shell;
         linger = true;
-        packages = files.programs ++ cfg.packages;
+        packages = files.paths;
         openssh.authorizedKeys.keyFiles = lib.optional (cfg.authorizedKeyFile != null) cfg.authorizedKeyFile;
       };
 
@@ -59,6 +65,8 @@ in
         "d ${cfg.home}/.config 0700 ${cfg.user} ${cfg.user} -"
         "d ${cfg.home}/.config/git 0700 ${cfg.user} ${cfg.user} -"
         "L+ ${cfg.home}/.config/git/config - - - - ${files.gitconfig}"
+        "d ${cfg.home}/.config/environment.d 0700 ${cfg.user} ${cfg.user} -"
+        "L+ ${cfg.home}/.config/environment.d/99-caf-host.conf - - - - ${files.environmentd}"
         "L+ ${cfg.home}/.bashrc - - - - ${files.bashrc}"
         "L+ ${cfg.home}/.profile - - - - ${files.bashrc}"
       ];

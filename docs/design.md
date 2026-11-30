@@ -1673,7 +1673,10 @@ A host joins by importing its module, `caf-host`, through the embedding app's ow
 adds the app's toolchain and the revision; the operator applies it, and an agent never does.
 The module makes a system user of the framework's own, `caf`, and the framework runs everything
 on the host as that user: its programs come from that user's own profile, at the versions
-devenv tests, and its config and data live under that user's home. The module changes nothing
+devenv tests, and its config and data live under that user's home. That profile is the user's
+whole `PATH`, for its ssh commands and its own systemd units alike, so a program missing from
+it is missing, never found at the host's version; the module links into it alone the two the
+system must provide, `systemd-run` on NixOS and `sysctl` on macOS (F-383). The module changes nothing
 of the host's other users (their `PATH`, shell, git or editor config) and none of the services
 the host runs, and its checks show it: turning it on adds nothing to the system's packages, and
 every user, `/etc` file and unit it adds is its own. The operator runs the flake's
