@@ -367,6 +367,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
 
   # The view's words for a turn state: what a person reads, never what decides a write.
   defp word(:running), do: "working"
+  # A turn ended with a background command still running (`shell`): still at work, as before
+  # F-406 split the reading for `Mailbox`.
+  defp word(:background), do: "working"
   defp word(:waiting), do: "waiting"
   defp word(:gone), do: "gone"
   defp word(:unread), do: "unread"

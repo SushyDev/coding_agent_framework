@@ -15,8 +15,10 @@ defmodule CodingAgentFramework.Sessions.TurnTest do
     assert Turn.interactive(@main, [@session_file], false) == :idle
     assert Turn.interactive(@main, [@session_file], :unread) == :idle
     assert Turn.interactive(@main, [%{@session_file | status: "busy"}], true) == :running
-    # A background command still runs after the turn ended (Claude Code 2.1.322, F-142).
-    assert Turn.interactive(@main, [%{@session_file | status: "shell"}], true) == :running
+    # A background command still runs after the turn ended (Claude Code 2.1.322, F-142): the
+    # turn has ended, and a typed line goes in (F-406).
+    assert Turn.interactive(@main, [%{@session_file | status: "shell"}], true) == :ended
+    assert Turn.interactive(@main, [%{@session_file | status: "shell"}], false) == :background
     assert Turn.interactive(@main, [%{@session_file | status: "waiting"}], true) == :waiting
     assert Turn.interactive(@main, [%{@session_file | alive: :gone}], true) == :gone
     assert Turn.interactive(@main, [%{@session_file | status: "new"}], true) == :unread

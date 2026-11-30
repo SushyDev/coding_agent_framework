@@ -94,7 +94,8 @@ settle made it due again. Read it in the order of one row:
 - `Store` writes the row due. `First(i)` is the row `Mailbox` picks: none to its addressee in
   flight, none before it (`Precedes`: made due again, or older from the same sender).
 - `Mark(i, t)` writes `"sending"` while the addressee's process runs (`pr`), its turn has
-  ended (`idle`; a `"call"` answers inside the turn that called) and its row is not stopping;
+  ended (`Ended(a)`: `idle`, whether or not a background command the turn started still runs,
+  `shell`, F-406; a `"call"` answers inside the turn that called) and its row is not stopping;
   `hand` holds the rows whose transport has not answered. `Reaches` says which transport fits:
   `"stream"` for a headless session, `"waiter"` while a waiter of the current process is
   connected (`waiter[a] = pr[a]`), `"typed"` when none is (a row in `Long` is typed as a
@@ -123,7 +124,9 @@ Alone, its own `Next` adds senders, sessions (`Prompted`, `SelfStarts`, `TurnEnd
 to the session is sending), `Over` (a delegate's end) and restarts. `Delivery_Interactive`
 checks the invariants on one interactive session with two senders; `Delivery_Turns` its
 liveness; `Delivery_Stream`, `Delivery_Replies` and `Delivery_Answers` a headless one;
-`Delivery_Calls` a call. Liveness costs much more than the invariants, so the liveness
+`Delivery_Calls` a call; `Delivery_Shell` a session with no waiter whose turn ends with a
+background command that may never end (`ShellEnds`), which the stop's `IdleRead` waits for and
+the typed write does not (`IntoShell`). Liveness costs much more than the invariants, so the liveness
 configurations are the smaller ones.
 
 ## `Agent.tla`

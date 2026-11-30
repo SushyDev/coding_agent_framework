@@ -2882,7 +2882,7 @@ carries goes as a pointer to its file (F-155, "The launch").
   Code's turn-end line (`system` `turn_duration`, written after the reply and the Stop hooks'
   `stop_hook_summary`; checked against each pinned release) follows the reply, or its session
   file reads its turn ended. A background command the turn started may run on after the turn,
-  and the session file then reads `shell`, which `Sessions.Turn` reads as running; the turn-end
+  and the session file then reads `shell`, which `Delegates` reads as a turn not ended; the turn-end
   line ends the report's turn whatever runs, so a report is never held behind a hung command,
   as a headless one's is not ("A background command outlives its report"; `Delegate.tla`'s
   `ReportTurnEnded`, `Break_Delegate_BackgroundHolds`, F-269). A message due to the delegate
@@ -3123,7 +3123,8 @@ the first row as its prompt (`launch`, "Delivery") needs none. What is due is he
 a waiter connects; a view shows a session idle with no waiter and something due, and the
 `Inlet`'s checked write reaches it, as one more transport of the same row. It **pastes** the
 row (F-279, decided), any number of lines, the row's uuid at its end, only when the session
-file reads idle with no waiter held and the screen shows an empty box, both read again in the
+file reads idle, or `shell` (its turn ended with a background command still running, F-406,
+"Delivery"), with no waiter held and the screen shows an empty box, both read again in the
 write's own step. The text, inside bracketed paste's own markers (`ESC [200~` and `ESC [201~`,
 F-287), goes to a tmux buffer named for the row's uuid, from stdin, never on a command line
 (`load-buffer -b <name> -`); the buffer is pasted as it is, its escapes kept and its newlines
@@ -3467,6 +3468,15 @@ changed (R6).
   exception: Claude Code queues a waiter's answer and takes it into a person's turn still
   running, at its next tool boundary, and nothing is typed, so it goes into an ended turn or
   is queued into the running one (measured for F-127; `Delivery.tla`'s `OnlyIntoEndedTurn`).
+  A turn that ended with a background command it started still running is an ended turn here
+  (F-406): its session file says `shell` until the command ends, which may be never (a bare
+  `cat` on stdin ran for 16 hours, and four rows waited behind it), and Claude Code takes a
+  typed line then as at `idle` (measured on 2.1.322, F-142). `Sessions.Turn.file_state/1` reads
+  `shell` as `:background`, which `Mailbox`'s typed write takes as `:idle` and, with a waiter
+  held, as `:ended`; the command runs on. The stop and the move read the file's own `idle`, so
+  they still wait for the command (`{:not_idle, "shell"}`): their SIGTERM would end it
+  (`Delivery.tla`'s `Ended`, `IdleRead`, `IntoShell`, `Break_Delivery_ShellRunning`;
+  `Move.tla`'s `NothingLost`).
 - **The transport is the target's**, and each transport names its evidence and what a restart
   does to a row it left `sending`:
 

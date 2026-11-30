@@ -272,6 +272,43 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert %{status: "sending"} = Table.get(ctx.mtable, two)
   end
 
+  # IntoShell, Break_Delivery_ShellRunning (F-406): a turn that ended with a background command
+  # still running reads `shell`, and takes a typed line as `idle` does. A row held `running`
+  # while the turn ran is typed at the next pass, once, and delivered while `shell` holds; the
+  # command runs on. The stop's and the move's readings still wait for `idle` (F-142).
+  test "a turn ended with a background command still running takes a typed row", ctx do
+    main = main(ctx)
+    since(ctx, main)
+    set_turn(ctx, main, "busy")
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "one")
+    assert {:ok, %{status: "queued"}} = until(ctx, one, &(&1.attempt == "running"))
+    assert ScreenStandIn.submitted(ctx.dir) == []
+
+    # The turn ends; a command it started in the background, a bare `cat` on stdin, runs on.
+    command = Port.open({:spawn_executable, program!(:cat)}, [:binary])
+    {:os_pid, command_pid} = Port.info(command, :os_pid)
+    shell_at = set_turn(ctx, main, "shell")
+
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+    line1 = "From d1 (message): one [delivery #{u1}]"
+    cue(ctx)
+    assert {:ok, [^line1]} = submitted(ctx, 1)
+
+    # The stand-in ran the line's turn and said idle; the command still runs, so `shell` again.
+    turn_done(ctx, main, shell_at)
+    set_turn(ctx, main, "shell")
+    user_line(main, line1)
+    assert {:ok, %{via: "typed", again: 0}} = until(ctx, one, &(&1.status == "delivered"))
+    assert ScreenStandIn.submitted(ctx.dir) == [line1]
+    assert %{"status" => "shell"} = session_file(ctx, main)
+
+    # F-142 unchanged: a stop and a move's stop are refused while the command runs.
+    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(ctx.sessions, "main")
+    assert {:refused, {:not_idle, "shell"}} = Sessions.stop(ctx.sessions, "main", for: :move)
+    assert alive?(main.pid) and alive?(command_pid)
+    Port.close(command)
+  end
+
   # F-233: the operator's reload goes in as a typed row does, its turn read in the write's step;
   # a headless delegate, or a name with no row, takes nothing.
   test "reloads an idle main session's plugins, and refuses a headless delegate", ctx do
@@ -302,6 +339,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # session file saying idle, newer than `since`. Its screen is no sign: it draws once a burst
   # of keys is in, so the empty box from before the line can still show.
   defp running(ctx, main, since) do
+    turn_done(ctx, main, since)
+    set_turn(ctx, main, "busy")
+  end
+
+  defp turn_done(ctx, main, since) do
     assert {:ok, _} =
              await(
                fn ->
@@ -312,8 +354,6 @@ defmodule CodingAgentFramework.MailboxTypedTest do
                end,
                scaled(5_000)
              )
-
-    set_turn(ctx, main, "busy")
   end
 
   # The time of the session file's last write before any line is typed: the end of the start
@@ -336,9 +376,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   defp set_turn(ctx, main, status) do
     path = Path.join([ctx.account.config_dir, "sessions", "#{main.pid}.json"])
     json = session_file(ctx, main)
-    json = %{json | "status" => status, "updatedAt" => System.os_time(:millisecond)}
+    at = System.os_time(:millisecond)
+    json = %{json | "status" => status, "updatedAt" => at}
     File.write!(path <> ".tmp", JSON.encode!(json))
     File.rename!(path <> ".tmp", path)
+    at
   end
 
   # The user line Claude Code writes for a prompt typed into an ended turn.
