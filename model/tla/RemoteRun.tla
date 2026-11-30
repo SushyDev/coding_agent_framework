@@ -53,12 +53,33 @@
 (* wrapper still queued for its lease, whose row the end of its process   *)
 (* leaves interrupted with nothing run, is answered `refused stopping`    *)
 (* (75) instead, never unknown (`StopRefusesQueued`). A wrapper           *)
-(* that asks after the drain is refused (75) with nothing run. Then the   *)
+(* that asks after the drain is refused (75) with nothing run (both told  *)
+(* to ask again since F-414, below). Then the                             *)
 (* listener stops, cutting any stream still open, and the tree starts     *)
-(* again. One stop at most; only RemoteRun_Stop.cfg and its Breaks take   *)
-(* it (`Stops <- WithStop`), so the other configurations keep their state *)
-(* space. Rule `StopDrained`: no wrapper is cut by the listener across a  *)
+(* again. One stop at most; only the Stop configurations and their       *)
+(* Breaks take it (`Stops <- WithStop`), so the other configurations keep *)
+(* their state space. Rule `StopDrained`: no wrapper is cut by the       *)
+(* listener across a                                                       *)
 (* stop that drained.                                                     *)
+(*                                                                         *)
+(* F-414: a waiting run outlives the stop. The wrapper still queued, and  *)
+(* one that asks once the drain ran, is answered `retry` (F-412's line),  *)
+(* not refused: it waits through the gap and, once the tree is back, asks *)
+(* again with its first ask's time, until its own wait passes (then 75,   *)
+(* its deadline's, not the stop's: `RestartEndsNoWaiter`). The ask again  *)
+(* writes a new job row of the same run (the job id's next `n`), never    *)
+(* the interrupted one again, and only while no job of the run was sent   *)
+(* (Runs.Remote reads the run's rows; one sent is answered its end, as    *)
+(* F-371 reads it). Why a new id: the Scheduler answers an id's lease     *)
+(* from its ledger, released or not. A request whose grant came as its    *)
+(* caller died (`old`, "held") has that lease released once its row reads *)
+(* interrupted; the same id asked again would be handed the released      *)
+(* lease and start under it (Break `SameId`). A new id is a new request:  *)
+(* the old grant, held for a moment beside it, belongs to a row that can  *)
+(* never send, and the new row's lease is the run's newest fence, so      *)
+(* F-371's run end is kept (no row of the run held an end). Rules         *)
+(* `RestartEndsNoWaiter` and `NoSecondStart`; the slot of a held old      *)
+(* grant counts toward the host's until it is released.                   *)
 (*                                                                         *)
 (* F-371: a run granted again. A run in `Regrants` whose host is away     *)
 (* past the bound while its caller waits (Pool.tla's lost lease) is        *)
@@ -106,12 +127,17 @@ Breaks == {
     "SkipStream",     \* the stop's drain ends no stream: the listener cuts the wrapper
     "UnknownQueued",  \* the stop's drain answers a wrapper still queued unknown, as one running
     "StaleEnd",       \* an end under an older fence is written as the run's
-    "GrantAfterEnd"   \* a run is granted again after it holds its end
+    "GrantAfterEnd",  \* a run is granted again after it holds its end
+    "StopRefuses",    \* the stop ends a waiting wrapper refused (75), as before F-414
+    "SameId",         \* the ask again after a stop reuses the interrupted job's id
+    "RetryRunning"    \* a wrapper whose job was sent is told to ask again, and its ask again
+                      \* reads no rows of the run
 }
 
 ASSUME Break \in Breaks
 
-\* Whether a stop of the tree comes (F-354): FALSE here, WithStop in RemoteRun_Stop.cfg.
+\* Whether a stop of the tree comes (F-354): FALSE here, WithStop in slow/RemoteRun_Stop.cfg,
+\* RemoteRun_StopOne.cfg and their Breaks.
 Stops == FALSE
 WithStop == TRUE
 
@@ -120,13 +146,16 @@ Regrants == {}
 WithRegrant == {1}
 
 Runs == 1..2
+\* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
+OneRun == 1..1
 Cap == 2
 Lines == 1
 Codes == {"0"}
 Outs == Codes \cup {"none", "unknown", "refused", "killed"}
 
 VARIABLES
-    w,      \* r -> "idle", "queued", "running" or "done": the wrapper and its ask
+    w,      \* r -> "idle", "queued", "running", "retry" (told to ask again, F-414) or "done":
+            \*      the wrapper and its ask
     out,    \* r -> the wrapper's exit (Outs), "none" until it exits
     job,    \* r -> "none", "live" or "ended": the job on the host
     code,   \* r -> the code the job exited with, "canceled", or "none"
@@ -148,17 +177,25 @@ VARIABLES
     job2,   \* r -> "none", "live", "ended" or "read": the job of r's second grant, on another
             \*      host, under the newer fence (F-371); "read" once its end is written
     result, \* r -> the fence of the end written as the run's, 0 before any
-    copy    \* r -> the fence of the fetch written into the run's worktree, 0 before any
+    copy,   \* r -> the fence of the fetch written into the run's worktree, 0 before any
+    old,    \* r -> the ledger's lease of r's interrupted job id (F-414): "none", "held" (granted
+            \*      as its caller died, its answer read by nobody) or "released"
+    starts, \* ghost: r -> how many of r's jobs were started under its first grant's path
+    gone    \* ghost: the wrappers the stop itself ended refused (75)
 
 vars == <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
-          job2, result, copy>>
+          job2, result, copy, old, starts, gone>>
 
 \* The variables of the run's record (F-371).
 record == <<job2, result, copy>>
 
+\* The variables only a stop and the ask again change (F-414).
+again == <<old, gone>>
+
 -----------------------------------------------------------------------------
 
-Held == Cardinality({r \in Runs : lease[r]})
+\* The host's slots held: the runs' leases, and a held old grant until it is released.
+Held == Cardinality({r \in Runs : lease[r]}) + Cardinality({r \in Runs : old[r] = "held"})
 
 \* r's copy has a job of another run not yet read ended (the one copy both runs share).
 Busy(r) == \E o \in Runs \ {r} : row[o] \in {"asked", "run", "owed"}
@@ -200,20 +237,32 @@ Init ==
     /\ job2 = [r \in Runs |-> "none"]
     /\ result = [r \in Runs |-> 0]
     /\ copy = [r \in Runs |-> 0]
+    /\ old = [r \in Runs |-> "none"]
+    /\ starts = [r \in Runs |-> 0]
+    /\ gone = {}
 
-\* The wrapper asks. A host away refuses the placement at once, and a copy busy refuses the ask
-\* before its row: nothing ran (75). So does the plug once the stop's drain ran (F-354): no drain
-\* would follow the run. Otherwise the row is written `asked`, its lease asked for.
+\* The wrapper asks. Once the stop's drain ran (F-354) no drain would follow the run: nothing is
+\* asked, and the wrapper is told to ask again (F-414), or refused (75) under the Break. Else a
+\* host away refuses the placement at once, and a copy busy refuses the ask before its row:
+\* nothing ran (75). Otherwise the row is written `asked`, its lease asked for.
 Ask(r) ==
     /\ w[r] = "idle"
-    /\ IF up /\ (~Busy(r) \/ Break = "SharedCopy") /\ stop # "drained"
-         THEN /\ w' = [w EXCEPT ![r] = "queued"]
-              /\ row' = [row EXCEPT ![r] = "asked"]
-              /\ UNCHANGED out
-         ELSE /\ w' = [w EXCEPT ![r] = "done"]
+    /\ CASE stop = "drained" /\ Break # "StopRefuses" ->
+              w' = [w EXCEPT ![r] = "retry"] /\ UNCHANGED <<out, row, gone>>
+         [] stop = "drained" ->
+              /\ w' = [w EXCEPT ![r] = "done"]
               /\ out' = [out EXCEPT ![r] = "refused"]
+              /\ gone' = gone \cup {r}
               /\ UNCHANGED row
-    /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up>>
+         [] up /\ (~Busy(r) \/ Break = "SharedCopy") ->
+              /\ w' = [w EXCEPT ![r] = "queued"]
+              /\ row' = [row EXCEPT ![r] = "asked"]
+              /\ UNCHANGED <<out, gone>>
+         [] OTHER ->
+              /\ w' = [w EXCEPT ![r] = "done"]
+              /\ out' = [out EXCEPT ![r] = "refused"]
+              /\ UNCHANGED <<row, gone>>
+    /\ UNCHANGED <<job, code, wrote, sent, call, cancel, ends, lease, up, old, starts>>
 
 \* Placed, leased and started in one step: the row is the lease's holder, the call watches.
 Grant(r) ==
@@ -226,6 +275,7 @@ Grant(r) ==
     /\ row' = [row EXCEPT ![r] = "run"]
     /\ call' = [call EXCEPT ![r] = "watch"]
     /\ job' = [job EXCEPT ![r] = "live"]
+    /\ starts' = [starts EXCEPT ![r] = @ + 1]
     /\ UNCHANGED <<out, code, wrote, sent, cancel, ends, up>>
 
 \* A queued ask ends at its wait: refused, nothing ran.
@@ -440,29 +490,42 @@ Followed(r) == w[r] \in {"queued", "running"}
 \* The run's process is ended with no cancel, as a restart ends it: a row still `asked` sent
 \* nothing (interrupted), and one running is owed its end, the job going on with its slot held.
 \* A write the call already sent still arrives. At the drain (`refuse`, F-359), a wrapper whose
-\* row is still `asked` is told that nothing ran (75); the listener's cut tells nobody anything.
+\* row is still `asked` is told to ask again (F-414; refused, 75, under StopRefuses); the
+\* listener's cut tells nobody anything. Its request's grant may have come as its process died,
+\* its answer read by nobody: the ledger then holds a lease for its id (`old`).
+Retried(r) == row[r] = "asked" \/ (Break = "RetryRunning" /\ row[r] = "run")
+
 Leave(S, refuse) ==
-    /\ w' = [r \in Runs |-> IF r \in S THEN "done" ELSE w[r]]
+    /\ w' = [r \in Runs |->
+               IF r \notin S THEN w[r]
+               ELSE IF refuse /\ Retried(r) /\ Break \notin {"UnknownQueued", "StopRefuses"}
+                 THEN "retry"
+               ELSE "done"]
     /\ out' = [r \in Runs |->
                  IF r \notin S THEN out[r]
-                 ELSE IF refuse /\ row[r] = "asked" /\ Break # "UnknownQueued" THEN "refused"
+                 ELSE IF refuse /\ Retried(r) /\ Break # "UnknownQueued"
+                   THEN IF Break = "StopRefuses" THEN "refused" ELSE out[r]
                  ELSE "unknown"]
+    /\ gone' = gone \cup {r \in S : refuse /\ Retried(r) /\ Break = "StopRefuses"}
     /\ row' = [r \in Runs |->
                  IF r \in S /\ row[r] = "asked" THEN "refused"
                  ELSE IF r \in S /\ row[r] = "run" THEN "owed"
                  ELSE row[r]]
     /\ call' = [r \in Runs |-> IF r \in S /\ call[r] = "watch" THEN "none" ELSE call[r]]
     /\ kept' = kept \cup {r \in S : row[r] = "run"}
+    /\ \E g \in SUBSET {r \in S : row[r] = "asked"} :
+         old' = [r \in Runs |-> IF r \in g THEN "held" ELSE old[r]]
 
 \* The stop's drain (`Runs.Drain`'s terminate, before Jobs and the listener stop): each followed
 \* stream ends `ended unknown stopping` and the wrapper exits 69; one still queued, whose row the
-\* end of its process leaves interrupted, reads `refused stopping` and exits 75 (F-359).
+\* end of its process leaves interrupted, reads `retry stopping` (F-414) and asks again later.
 Drain ==
     /\ Stops
     /\ stop = "run"
     /\ stop' = "drained"
     /\ Leave(IF Break = "SkipStream" THEN {} ELSE {r \in Runs : Followed(r)}, TRUE)
-    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut, job2, result, copy>>
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, cut, job2, result, copy,
+                   starts>>
 
 \* The listener stops, cutting any stream still open (the wrapper exits 69, `cut`), and the tree
 \* starts again: Jobs settles the owed rows from the host (Settle), and the slots go with them.
@@ -471,45 +534,96 @@ Restart ==
     /\ stop' = "started"
     /\ cut' = {r \in Runs : Followed(r)}
     /\ Leave({r \in Runs : Followed(r)}, FALSE)
-    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, job2, result, copy>>
+    /\ UNCHANGED <<job, code, wrote, sent, cancel, ends, lease, up, job2, result, copy, starts>>
 
-\* The steps before F-354 keep the stop's variables, and those before F-371 the run's record.
-Same(A) == A /\ UNCHANGED <<stop, cut, kept>>
-Old(A) == Same(A) /\ UNCHANGED record
+\* F-414. The Scheduler releases a held old grant: its holder, the interrupted row, holds an end.
+\* Under SameId the row is the ask again's too, so it is released only while that row holds one.
+ReleaseOld(r) ==
+    /\ old[r] = "held"
+    /\ Break # "SameId" \/ row[r] \in {"refused", "ended"}
+    /\ old' = [old EXCEPT ![r] = "released"]
+    /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
+                   kept, job2, result, copy, starts, gone>>
+
+\* The told wrapper's own wait passes, the tree back or not: 75 at its deadline, its own end.
+RetryEnds(r) ==
+    /\ w[r] = "retry"
+    /\ w' = [w EXCEPT ![r] = "done"]
+    /\ out' = [out EXCEPT ![r] = "refused"]
+    /\ UNCHANGED <<job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut, kept,
+                   job2, result, copy, old, starts, gone>>
+
+\* The told wrapper asks again once the tree is back (an ask in the gap is told again, a
+\* stutter here). Runs.Remote reads the run's rows: only when none was sent (`job` none) does it
+\* ask again, as a new row, the job id's next `n`, placed as a first ask is. Under SameId the
+\* interrupted id is asked again: the Scheduler hands back its ledger's lease at once, held
+\* (one lease) or released (started unleased). Under RetryRunning the rows are not read.
+Reask(r) ==
+    /\ w[r] = "retry"
+    /\ stop = "started"
+    /\ job[r] = "none" \/ Break = "RetryRunning"
+    /\ IF Break = "SameId" /\ old[r] # "none" /\ up
+         THEN /\ w' = [w EXCEPT ![r] = "running"]
+              /\ row' = [row EXCEPT ![r] = "run"]
+              /\ call' = [call EXCEPT ![r] = "watch"]
+              /\ job' = [job EXCEPT ![r] = "live"]
+              /\ lease' = [lease EXCEPT ![r] = old[r] = "held"]
+              /\ old' = [old EXCEPT ![r] = "none"]
+              /\ starts' = [starts EXCEPT ![r] = @ + 1]
+              /\ UNCHANGED out
+         ELSE /\ IF up /\ ~Busy(r)
+                   THEN /\ w' = [w EXCEPT ![r] = "queued"]
+                        /\ row' = [row EXCEPT ![r] = "asked"]
+                        /\ UNCHANGED out
+                   ELSE /\ w' = [w EXCEPT ![r] = "done"]
+                        /\ out' = [out EXCEPT ![r] = "refused"]
+                        /\ UNCHANGED row
+              /\ UNCHANGED <<call, job, lease, old, starts>>
+    /\ UNCHANGED <<code, wrote, sent, cancel, ends, up, stop, cut, kept, job2, result, copy,
+                   gone>>
+
+\* The steps before F-354 keep the stop's variables, and those before F-371 the run's record;
+\* those before F-414 its own.
+Same(A) == A /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED again
+Old(A) == Same(A) /\ UNCHANGED record /\ UNCHANGED starts
 
 Next ==
     \/ \E r \in Runs :
         \/ Old(
-            \/ Ask(r) \/ Grant(r) \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
+            \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
             \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
             \/ Release(r))
+        \/ Ask(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record
+        \/ Grant(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record /\ UNCHANGED again
         \/ Same(
             \/ Put(r) \/ Settle(r) \/ Regrant(r) \/ Exit2(r) \/ Read2(r) \/ Finish2(r)
-            \/ ReleaseLost(r))
+            \/ ReleaseLost(r)) /\ UNCHANGED starts
+        \/ ReleaseOld(r) \/ RetryEnds(r) \/ Reask(r)
     \/ Old(Go \/ Back)
     \/ Drain \/ Restart
 
 \* The steps fairness is stated over, one group each, so the check stays small: the host's own
 \* (the job ends, a killed group dies), the plug's (each ends the wrapper or nears its end, and
 \* the log is finite), and the readers' of the host (the call's read, Jobs' cancel and settle).
-\* A stop gets none: it may never come. Nor does a re-grant.
+\* A stop gets none: it may never come. Nor does a re-grant. A told wrapper's wait passes.
 OnHost(r) == Old(Exit(r) \/ Die(r))
-Plug(r) == Old(Stream(r) \/ Finish(r) \/ GiveUp(r)) \/ Same(Finish2(r))
-Reader(r) == Old(Read(r) \/ Cancel(r)) \/ Same(Settle(r))
-Second(r) == Same(Exit2(r) \/ Read2(r) \/ ReleaseLost(r))
+Plug(r) == Old(Stream(r) \/ Finish(r) \/ GiveUp(r)) \/ (Same(Finish2(r)) /\ UNCHANGED starts)
+Reader(r) == Old(Read(r) \/ Cancel(r)) \/ (Same(Settle(r)) /\ UNCHANGED starts)
+Second(r) == Same(Exit2(r) \/ Read2(r) \/ ReleaseLost(r)) /\ UNCHANGED starts
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Old(Back) /\ NoRegrant)
     /\ \A r \in Runs :
         /\ WF_vars(Old(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Old(Release(r)))
-        /\ WF_vars(Same(Put(r))) /\ WF_vars(Second(r))
+        /\ WF_vars(Same(Put(r)) /\ UNCHANGED starts) /\ WF_vars(Second(r))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
+        /\ WF_vars(RetryEnds(r)) /\ WF_vars(ReleaseOld(r))
 
 -----------------------------------------------------------------------------
 
 TypeOK ==
-    /\ w \in [Runs -> {"idle", "queued", "running", "done"}]
+    /\ w \in [Runs -> {"idle", "queued", "running", "retry", "done"}]
     /\ out \in [Runs -> Outs]
     /\ job \in [Runs -> {"none", "live", "ended"}]
     /\ code \in [Runs -> Codes \cup {"none", "canceled"}]
@@ -527,6 +641,9 @@ TypeOK ==
     /\ job2 \in [Runs -> {"none", "live", "ended", "read"}]
     /\ result \in [Runs -> 0..2]
     /\ copy \in [Runs -> 0..2]
+    /\ old \in [Runs -> {"none", "held", "released"}]
+    /\ starts \in [Runs -> 0..2]
+    /\ gone \subseteq Runs
 
 \* The jobs running on the host never pass its slots, a host away or not.
 HostCapacity == Cardinality({r \in Runs : job[r] = "live"}) <= Cap
@@ -560,8 +677,16 @@ StopDrained == cut = {}
 StopKeepsJob == \A r \in kept : cancel[r] = "no" /\ (row[r] = "ended" => job[r] = "ended")
 
 \* A wrapper reads unknown only for a job that started on the host: a stop before the start
-\* answers refused (F-359), as every other end of a queued ask does.
+\* answers retry (F-359, F-414), and every other end of a queued ask refused.
 StopRefusesQueued == \A r \in Runs : out[r] = "unknown" => job[r] # "none"
+
+\* F-414: the stop ends no waiting wrapper: one queued, or asking in the gap, is told to ask
+\* again; it ends at its own deadline, or with what its ask again gives.
+RestartEndsNoWaiter == gone = {}
+
+\* A run starts its job once: the ask again after a stop never starts a second (the rows are
+\* read, so a run whose job was sent is never asked again; its end is F-371's).
+NoSecondStart == \A r \in Runs : starts[r] <= 1
 
 \* The end read from the host is the row's end once, whoever read it.
 EndOnce == \A r \in Runs : ends[r] <= 1
@@ -577,7 +702,7 @@ RunEndKept ==
                        /\ copy[r] # 0 => copy'[r] = copy[r]]_vars
 
 \* Every wrapper exits.
-WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running"} ~> w[r] = "done"
+WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running", "retry"} ~> w[r] = "done"
 
 \* Every slot is freed, a host away, a cut or an interrupt included: once the job's end is read,
 \* or, for a lease lost to a second grant whose host never answers, at the lost bound (F-371).

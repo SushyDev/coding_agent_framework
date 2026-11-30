@@ -15,13 +15,13 @@ defmodule CodingAgentFramework.Runs.Drain do
   settles the row from the host, which frees the slot. A follower whose job it never read
   started (still queued for its lease inside `Jobs.run/6`, F-359) reads the job's row once its
   run's process is dead: a row `asked` or `interrupted`, or none, means nothing was sent, so it
-  writes `refused stopping -` instead, and the wrapper prints `caf-run: not run (stopping)` and
-  exits 75, as for a run refused at the stop's queue. `terminate/2` waits for every follower
+  writes `retry stopping …` instead (F-414), and the wrapper asks again, once the node is back,
+  as a new job of its run (`Runs.Remote`). `terminate/2` waits for every follower
   to answer, end, or leave, at most `timeout:` ms (2,000 by default), and logs those it did not
   hear from. The supervisor's `shutdown` for it must be above `timeout:`.
 
-  Once drained, or while it is not started, there is nothing to follow: the plug refuses a new
-  run on another host `refused stopping -`, and nothing runs.
+  Once drained, or while it is not started, there is nothing to follow: the plug answers a new
+  run on another host `retry stopping …` (F-414), and nothing runs.
 
       children = [
         {CodingAgentFramework.Jobs, dir: dir, copies: copies, hosts: hosts, on_late_end: &route/1},

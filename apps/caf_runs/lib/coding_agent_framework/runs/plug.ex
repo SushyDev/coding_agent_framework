@@ -47,7 +47,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   requests by their first ask's time, so the re-asked one keeps its place before those that
   first asked after it; it looks the id's lease up first, so a grant written before the stop
   is handed back, `granted <lease id>`, or `refused used -` once it is released. A run on
-  another host or the pool is not yet asked again so (F-412's new-1).
+  another host or the pool whose job was never sent is answered `retry stopping …` too, and
+  asked again as a new job of its run (F-414, `Runs.Remote`).
 
   Queued, the response is chunked: `queued (position n)` first, `queued (position n; pressure
   high: cpu some 31.00% over 25.00%)` when pressure bars the class (unless the wrapper asks
@@ -92,10 +93,11 @@ defmodule CodingAgentFramework.Runs.Plug do
   **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With a `drain:`, each run on another host
   is followed by that drain while it streams, and a stop ends its stream `ended unknown
   stopping` before the listener goes: the wrapper exits 69 and the job runs on, as a restart
-  leaves it; a run whose job was never sent (still queued for its lease) ends `refused stopping
-  -` instead (F-359), and its wrapper exits 75. A function that answers no live drain (the tree stopping, or not yet started)
-  refuses the run `refused stopping -`, and nothing runs. A local run is not followed: its
-  wrapper `exec`s its command once granted.
+  leaves it; a run whose job was never sent (still queued for its lease) is answered `retry
+  stopping …` instead (F-414; before it `refused stopping -`, F-359), and its wrapper asks
+  again. A function that answers no live drain (the tree stopping, or not yet started) answers
+  the run `retry stopping …` too, and nothing runs. A local run is not followed: its wrapper
+  `exec`s its command once granted.
 
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). The wrapper's host must be one the
   command's entry names; the run goes to the first host from it on that `held:` does not
@@ -375,8 +377,10 @@ defmodule CodingAgentFramework.Runs.Plug do
   # F-412, `Schedule.tla`'s `retry`: `retry <why> <first ask ms> <seconds left> <deadline>`. The
   # wrapper asks again under its id with that first ask's time while the seconds left last, and
   # at its deadline prints the line the `Scheduler`'s `caller_gone` would give. A wait already
-  # passed is that refusal now.
-  defp retry(why, %{first: first, total: total}) do
+  # passed is that refusal now. `Runs.Remote` answers a run on another host or the pool so at a
+  # stop (F-414).
+  @doc false
+  def retry(why, %{first: first, total: total}) do
     now = wall()
     left = first + total - now
 

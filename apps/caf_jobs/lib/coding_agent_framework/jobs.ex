@@ -294,6 +294,10 @@ defmodule CodingAgentFramework.Jobs do
   `scheduler:`, `:lease` (`%{class: class, module: module, units: units}`, the class one of
   `:landing`, `:builder`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
+  `:first` (F-414): the wall-clock ms of the first ask of the run this job asks again for, after
+  a stop told its caller to ask again; the request carries it, so the `Scheduler` keeps the
+  run's place among its module's requests (`Scheduler`'s `first`). One that is not an integer
+  is refused by the `Scheduler`, `{:refused, {:lease, {{:bad, :first}, at}}}`.
   A pool lease (F-387, "A pool job" above) is `%{where: :pool, needs: needs, key: key, class:
   class, module: module, units: units}`, `needs` as `CodingAgentFramework.Pool.Place.needs/1`
   reads them and `key` the run's history key or nil; `where` then names no host (one it names
@@ -547,6 +551,18 @@ defmodule CodingAgentFramework.Jobs do
           {:ok, map | :none} | {:refused, term} | {:unknown, term}
   def result(jobs, run), do: call(jobs, {:result, run})
 
+  @doc """
+  Every job row of run `run` (F-414): the run's own row (`id` `run`, no `:run`) and each job
+  asked with `run: run`, in no set order; `[]` when there is none, or `{:unknown, reason}` when
+  `Jobs` does not answer. A caller asking a run again after a stop reads them to tell whether
+  any job of it was sent, and which id comes next.
+
+      Jobs.of_run(jobs, "run-toolu_7")
+      #=> [%{id: "run-toolu_7-1", state: "interrupted", ...}]
+  """
+  @spec of_run(GenServer.server(), String.t()) :: [map] | {:unknown, term}
+  def of_run(jobs, run), do: call(jobs, {:of_run, run})
+
   defp context(jobs, id, where, start) do
     with {:ok, config} <- call(jobs, :config), do: context_of(config, id, where, start, :reach)
   end
@@ -590,7 +606,15 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp lease_request(_config, id, where, opts) do
+  defp lease_request(config, id, where, opts) do
+    case {lease_fields(config, id, where, opts), Keyword.get(opts, :first)} do
+      # F-414: a run asked again after a stop keeps its first ask's place in the queue.
+      {{:ok, req}, first} when first != nil -> {:ok, Map.put(req, :first, first)}
+      {answer, _first} -> answer
+    end
+  end
+
+  defp lease_fields(_config, id, where, opts) do
     case Keyword.get(opts, :lease) do
       # A pool request (F-387) names no host: the grant does (Pool.tla).
       %{where: :pool, needs: needs, key: key, class: class, module: module, units: units}
@@ -1298,6 +1322,7 @@ defmodule CodingAgentFramework.Jobs do
   def handle_call(:rows, _from, s), do: {:reply, Table.all(s.db), s}
   def handle_call({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
   def handle_call({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
+  def handle_call({:of_run, run}, _from, s), do: {:reply, Table.of_run(s.db, run), s}
 
   # The copy's check and the row's write are one step here, so two runs `alone` never share it.
   def handle_call({:ask, %{id: id} = row, caller, alone}, _from, s) do
