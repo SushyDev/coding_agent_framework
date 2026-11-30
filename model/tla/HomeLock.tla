@@ -76,7 +76,7 @@ VARIABLES
     file,  \* the lock's file is in the home
     how    \* t -> how tree t last died: "vm" (its VM died) or "tree" (in a VM that lives on)
 
-vars == <<pc, lock, gone, file, how>
+vars == <<pc, lock, gone, file, how>>
 
 -----------------------------------------------------------------------------
 
