@@ -38,6 +38,34 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
              await(fn -> if viewer(ctx, "d1") =~ ~s("subtype":"init"), do: {:ok, :shown} end)
   end
 
+  # F-363: the wrapper moves the program's streams off the pty. With no process on it, dtach's
+  # master waited in wait() and accepted no connection, so the 129th check of its socket, and
+  # every one after, waited out the holder's shell. The wrapper's keeper holds the pty while the
+  # program lives, and lets it go within its 1 s poll once the program has ended.
+  test "a held headless delegate's socket answers every check, and goes soon after its end",
+       ctx do
+    assert {:ok, _} =
+             Sessions.start(ctx.sessions, "d1", ctx.account, headless(ctx, :on_message))
+
+    took =
+      for _ <- 1..300 do
+        began = System.monotonic_time(:millisecond)
+        assert {:ok, :live} = Holder.state(ctx.holder, "d1")
+        System.monotonic_time(:millisecond) - began
+      end
+
+    # A check the master does not take waits out the holder's 5 s shell.
+    assert Enum.max(took) < ctx.holder.timeout
+
+    HeadlessStandIn.kill_all(ctx.dir)
+    ended = System.monotonic_time(:millisecond)
+    {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "d1")) end, 10_000)
+    gone = System.monotonic_time(:millisecond) - ended
+
+    # One poll of the keeper (1 s), and its `ps` and the master's exit on a loaded host.
+    assert gone < 3_000, "socket went #{gone} ms after the program's end"
+  end
+
   # F-312: the stand-in runs at the delegate's niceness under the pid the row records; the VM
   # keeps its own.
   test "a delegate starts at its kind's niceness, and its row's pid is that process", ctx do

@@ -215,7 +215,7 @@ defmodule CodingAgentFramework.StreamTest do
   test "a process that exits before a read sees it live is seen gone once its hold is told",
        ctx do
     {:ok, %{dir: dir, fifo: fifo}} = Stream.follow(ctx.stream, "e1", "e1", "/none")
-    argv = ClaudeCLI.wrapper(program!(:sh), dir, fifo, [program!(true)])
+    argv = ClaudeCLI.wrapper(wrap(), dir, fifo, [program!(true)])
     {:ok, _} = Holder.hold(ctx.holder, "e1", argv, env: [])
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, "e1")) end)
 
@@ -301,6 +301,25 @@ defmodule CodingAgentFramework.StreamTest do
     assert {:refused, :not_followed} = Stream.read_session(s, "nobody")
   end
 
+  # F-363's new-2: a session read's shell runs take what is left of its caller's bound. Here
+  # the holder's check never ends (its dtach is a program that waits for ever), so with a
+  # 3 s bound the run is ended inside it, and `Stream` answers its next call at once rather
+  # than staying in the check for its own 5 s after the caller gave up.
+  test "a read of one session runs within its caller's bound", ctx do
+    s = hold!(ctx, "o1")
+    GenServer.stop(s)
+    hung = Path.join(ctx.dir, "dtach-hung")
+    File.write!(hung, "#!#{program!(:sh)}\nexec #{program!(:tail)} -f /dev/null\n")
+    File.chmod!(hung, 0o755)
+    s = start!(%{ctx | holder: %{ctx.holder | dtach: hung}})
+
+    began = System.monotonic_time(:millisecond)
+    assert {:unknown, {:timeout, run}} = Stream.read_session(s, "o1", timeout: 3_000)
+    took = System.monotonic_time(:millisecond) - began
+    assert run < 3_000 and took < 3_000
+    assert {:ok, %{rows: [%{session: "o1"}]}} = Stream.rows(s, timeout: 1_000)
+  end
+
   defp start!(ctx, opts \\ []) do
     {:ok, s} =
       Stream.start_link(
@@ -331,7 +350,7 @@ defmodule CodingAgentFramework.StreamTest do
     %{argv: argv, env: env} = launch || stand_in(ctx, session_id: session)
     transcript = Path.join(ctx.dir, "#{session}.jsonl")
     {:ok, %{dir: dir, fifo: fifo}} = Stream.follow(s, session, session, transcript)
-    argv = ClaudeCLI.wrapper(program!(:sh), dir, fifo, argv)
+    argv = ClaudeCLI.wrapper(wrap(), dir, fifo, argv)
     {:ok, _} = Holder.Process.hold(ctx.procs, session, argv, env: env)
     row!(ctx, s, &(&1.session == session and &1.live_seen))
     s
@@ -344,6 +363,9 @@ defmodule CodingAgentFramework.StreamTest do
     kill(pid)
     {:ok, :absent} = await(fn -> absent(Holder.state(ctx.holder, session)) end, 10_000)
   end
+
+  # The host's programs the wrapper runs: its shell, and the keeper's `ps` and `sleep`.
+  defp wrap, do: %{sh: program!(:sh), ps: program!(:ps), sleep: program!(:sleep)}
 
   defp ids({:ok, %{ids: ids, failed: []}}), do: {:ok, ids}
   defp ids(other), do: other
