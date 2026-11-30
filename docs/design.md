@@ -1255,7 +1255,8 @@ used only in tests; setup a part's tests share with a higher app's tests lives i
 has its own tests and docs; a test of a Tracker source, or of two parts together, belongs to the
 higher app; the
 model (`model/tla/`), `bin/check-model`, devenv and the design stay at the root, and the gates
-run across every app. No app starts a process of its own: the embedding app's supervision tree
+run across every app. The pool host flake (`nix/host`, "Hosts") is a flake of its own beside
+devenv, checked by `bin/check-host-flake` whenever `nix/host` changes. No app starts a process of its own: the embedding app's supervision tree
 starts each part.
 
 The umbrella is how the framework is developed: each part's app declares what it uses, and the
@@ -1616,10 +1617,22 @@ Agents run only on the workstation; other hosts run jobs and services, the way a
 edits files over ssh keeps the editor local and runs commands remotely. Every key still carries
 its host, as it has since the first part built, so the workstation is one host among them.
 
-A second host needs nothing but the framework's ssh connection to it: nothing is installed or
-set up on it by hand, on any OS. What a job there reaches on the workstation (a database that
-listens only on a Unix socket here, a TCP port) comes to it through that connection, as the
-job's forwards (F-330), never through a service run on the host for it.
+A pool host is set up by one Nix flake, `nix/host` (F-367), the same for NixOS and nix-darwin.
+A host joins by importing its module, `caf-host`, through the embedding app's own flake, which
+adds the app's toolchain and the revision; the operator applies it, and an agent never does.
+The module makes a system user of the framework's own, `caf`, and the framework runs everything
+on the host as that user: its programs come from that user's own profile, at the versions
+devenv tests, and its config and data live under that user's home. The module changes nothing
+of the host's other users (their `PATH`, shell, git or editor config) and none of the services
+the host runs, and its checks show it: turning it on adds nothing to the system's packages, and
+every user, `/etc` file and unit it adds is its own. A secret is named by its path on the host,
+never by its value, so none reaches the Nix store. The host's `/etc/caf-host/revision` holds the
+revision of the flake it runs, one line. Joining by a bare ssh connection to an account of the
+host's own, with nothing set up there, is gone. Until the placement stops reading a host's
+programs and locale (F-375), it still reads them over ssh as the bullets below say, and finds
+them in the user's profile. What a job there reaches on the workstation (a database that
+listens only on a Unix socket here, a TCP port) still comes to it through the ssh connection,
+as the job's forwards (F-330), until those go (F-374).
 
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
@@ -1652,8 +1665,8 @@ job's forwards (F-330), never through a service run on the host for it.
   (F-303). Only a part an app starts outside the tree with an entry of its own programs runs
   those programs as they are, and an empty set there is refused `{:no_program, names}`;
 - every program the framework starts on another host runs in a UTF-8 locale the framework sets
-  itself, since nothing is set up on a host by hand (F-332). A command over a non-interactive
-  ssh starts with an empty `LANG`, in the `C` locale, and a tmux server started there copies
+  itself (F-332); the `caf` user's shell init sets the same, but nothing relies on it. A
+  command over a non-interactive ssh starts with an empty `LANG`, in the `C` locale, and a tmux server started there copies
   that into every pane, so a file name, a test's output or a program's terminal past ASCII came
   out mangled. A host declares its `locale` (`Host.ssh/5`), `C.UTF-8` unless it names another,
   which Linux (glibc 2.35 and later) and macOS both have. Every command `Shell` sends there

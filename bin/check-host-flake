@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Checks the pool host flake in nix/host: `nix flake check`, at the lowest CPU priority, one
+# build at a time. It evaluates both modules' sample hosts, builds the NixOS one (the darwin
+# one builds only on a Mac) and runs the checks in nix/host/checks.nix. It never applies a
+# configuration to this machine.
+#
+#   bin/check-host-flake               every check of this machine's system
+#   bin/check-host-flake --no-build    the checks that hold at evaluation, and no build
+#
+# Arguments go to `nix flake check`. It needs `nix` with flakes on the PATH; devenv does not
+# provide it. Run it when nix/host changes: a first run downloads and builds a NixOS system.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec nice -n 19 nix flake check ./nix/host --max-jobs 1 --cores 2 "$@"
