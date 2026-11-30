@@ -268,9 +268,23 @@ defmodule CodingAgentFramework.ClaudeCLI do
   # The pid is `Holder.Process`'s record, with its start time, written by the hold around this
   # (F-118's new-4). Each process reads its own FIFO, so a line left waiting for an earlier one
   # never reaches it.
+  #
+  # The keeper (F-363): once no process holds the pty, dtach's master reads EIO and waits in
+  # wait() for the program, and accepts no connection until it exits, so after 128 checks
+  # (`Holder.state`, its socket's queue) every check waits out its shell. The program's own
+  # streams leave the pty, so a background shell keeps it, with stdin from /dev/null and the
+  # FIFO closed. It ends once the record's pid ($$, which `exec` gives the program) is gone or
+  # a zombie, whose state holds a `Z` on Linux's `ps` and on macOS's (no other state letter of
+  # either is a `Z`): not by `kill -0`, which is true of a zombie, and the master reaps the
+  # program only after its read fails, which this shell's exit makes. Most often it does not
+  # poll to its end: the program leads the pty's session, so its exit hangs the pty up and the
+  # keeper, in its foreground group, ends at once by SIGHUP. Its `sleep 1` is a poll on the
+  # host, not a wait of the framework's: nothing waits on it, and it ends with the program. The
+  # socket goes within one poll of the program's end.
   @wrapper ~S"""
-  d=$1 f=$2; shift 2
+  d=$1 f=$2 p=$3 s=$4; shift 4
   exec 3<>"$f"
+  ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   """
 
@@ -330,17 +344,24 @@ defmodule CodingAgentFramework.ClaudeCLI do
   @doc """
   `argv` run by the wrapper that holds a headless delegate's log in `dir`
   (`<home>/streams/<session>/`) and its stdin on `fifo`, this process's own FIFO, which
-  `Stream.follow/5` made and answered: the host's `sh` runs it, and dtach holds that, under
-  `Holder.Process`'s record; `exec` keeps the pid, so it is the held process's. Pure.
+  `Stream.follow/5` made and answered: the host's `sh` (`programs.sh`) runs it, and dtach holds
+  that, under `Holder.Process`'s record; `exec` keeps the pid, so it is the held process's.
+  The program's streams leave the pty, so a keeper shell holds the pty until the program has
+  ended, polling it each second with the host's `ps` and `sleep` (`programs.ps`,
+  `programs.sleep`): without it dtach would stop taking connections to the socket (F-363).
+  Pure.
 
-      iex> [sh, "-c", _script, "caf-stream", "/h/streams/s1", "/h/streams/s1/in.0", "/run/bin/claude"] =
-      ...>   CodingAgentFramework.ClaudeCLI.wrapper("/run/bin/sh", "/h/streams/s1",
+      iex> programs = %{sh: "/run/bin/sh", ps: "/run/bin/ps", sleep: "/run/bin/sleep"}
+      iex> [sh, "-c", _script, "caf-stream", "/h/streams/s1", "/h/streams/s1/in.0", "/run/bin/ps",
+      ...>  "/run/bin/sleep", "/run/bin/claude"] =
+      ...>   CodingAgentFramework.ClaudeCLI.wrapper(programs, "/h/streams/s1",
       ...>     "/h/streams/s1/in.0", ["/run/bin/claude"])
       iex> sh
       "/run/bin/sh"
   """
-  @spec wrapper(String.t(), String.t(), String.t(), [String.t()]) :: [String.t()]
-  def wrapper(sh, dir, fifo, argv), do: [sh, "-c", @wrapper, "caf-stream", dir, fifo | argv]
+  @spec wrapper(map, String.t(), String.t(), [String.t()]) :: [String.t()]
+  def wrapper(%{sh: sh, ps: ps, sleep: sleep}, dir, fifo, argv),
+    do: [sh, "-c", @wrapper, "caf-stream", dir, fifo, ps, sleep | argv]
 
   # The launch's prompt from a file (F-137): read into the last argument, after `--`, so no
   # shell string ever holds it; the file goes once read, and a read that fails starts nothing.

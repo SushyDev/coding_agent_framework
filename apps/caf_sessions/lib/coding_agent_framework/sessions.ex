@@ -3420,7 +3420,8 @@ defmodule CodingAgentFramework.Sessions do
   defp prepare(state, %{stream: stream} = way, name) do
     case Stream.follow(stream, way.session_id, name, way.transcript, timeout: @stream) do
       {:ok, %{dir: dir, fifo: fifo}} ->
-        {:ok, ClaudeCLI.wrapper(state.holder.sh, dir, fifo, way.cli.argv)}
+        programs = %{sh: state.holder.sh, ps: state.procs.ps, sleep: state.procs.sleep}
+        {:ok, ClaudeCLI.wrapper(programs, dir, fifo, way.cli.argv)}
 
       {_, reason} ->
         {:refused, {:follow, reason}}

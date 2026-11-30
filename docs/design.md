@@ -2678,13 +2678,27 @@ reading for delegates:
   start does not, so a new start of a name that ended never reads the old log. Each process has
   its own FIFO `in.<n>`, with `n` the row's resume count, made with `mkfifo` by the follow
   before the process starts; an old one stays, unread. dtach holds this wrapper, run by `sh` in
-  the clean environment, with the directory, the FIFO and the command:
+  the clean environment, with the directory, the FIFO, the host's `ps` and `sleep`, and the
+  command:
 
   ```sh
-  d=$1 f=$2; shift 2
+  d=$1 f=$2 p=$3 s=$4; shift 4
   exec 3<>"$f"
+  ( while t=$("$p" -o stat= -p $$); do case $t in *Z*) exit;; esac; "$s" 1; done ) </dev/null 3<&- &
   exec "$@" <&3 3<&- >>"$d/events.jsonl" 2>>"$d/stderr.log"
   ```
+
+  **A keeper holds the pty** (F-363). The delegate's three streams leave the pty. With no
+  process on it, dtach's master reads end of file from the pty, waits in `wait()` for its child,
+  and accepts no connection until the child exits. Then each check of the socket
+  (`Holder.state`, `dtach -p`) stays in the socket's queue of 128, and every check after that
+  waits out its shell. So the wrapper's background shell keeps the pty, with stdin from
+  `/dev/null` and the FIFO closed. It ends once the delegate's pid is a zombie or gone. A
+  zombie's state holds a `Z` on Linux's and macOS's `ps`. `kill -0` would not work: it is true of
+  a zombie, and the master reaps the delegate only after its pty read fails. The delegate leads
+  the pty's session, so its exit usually hangs the pty up and ends the keeper at once. Failing
+  that, the keeper ends within its 1 s poll, and the socket goes with it. That `sleep` is a
+  poll on the host, and nothing in the framework waits on it.
 
   The delegate's stdin is the FIFO opened read-write, so it holds a writer itself and its stdin
   never reaches end of file: the framework's restarts and its writers' exits never end it.
@@ -3117,7 +3131,8 @@ the report and the rows open to it). A stop, which ends a turn that runs, reads 
 just before it acts, `Stream` reads that delegate's log alone (`Stream.read_session/3`) within
 what is left of the fix's bound. A line written since the fold, such as a turn the delegate
 began by itself, moves the state, and the stop is refused `{:moved, now}` with nothing ended;
-a read that runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended.
+a read that runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended. Each shell
+run of that read takes what is left of the bound, so `Stream` answers within it (F-363).
 
 **The operator** acts through these same tools and checks, as the parent of every main session
 (F-109). No agent messages the operator: it is no agent's addressee, and an agent reaches a

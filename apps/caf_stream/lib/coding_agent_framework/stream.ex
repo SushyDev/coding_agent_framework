@@ -170,10 +170,17 @@ defmodule CodingAgentFramework.Stream do
   the delegate began since `Stream`'s last read is seen without a read of every log.
   `{:refused, :not_followed}` for a session it does not follow; a failed read changes nothing.
 
+  Each shell run of the read takes what is left of `timeout:` (less the time `Shell` may take
+  past a run's own timeout), at most `Stream`'s own per run, so a slow run answers `{:unknown,
+  {:timeout, ms}}` inside the caller's bound rather than waiting it out (F-363).
+
       Stream.read_session(stream, "6f1c…", timeout: 4_000)
       #=> {:ok, %{session: "6f1c…", offset: 9100, gone: false, …}}
   """
-  def read_session(stream, session, opts \\ []), do: call(stream, {:read_session, session}, opts)
+  def read_session(stream, session, opts \\ []) do
+    ends = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 6 * @timeout)
+    call(stream, {:read_session, session, ends}, opts)
+  end
 
   @doc "The rows, as `Table.rows/2` gives them."
   def rows(stream, opts \\ []), do: call(stream, :rows, opts)
@@ -272,7 +279,7 @@ defmodule CodingAgentFramework.Stream do
 
   def handle_call(:rows, _from, s), do: {:reply, Table.rows(s.db, s.host.name), s}
 
-  def handle_call({:read_session, session}, _from, s) do
+  def handle_call({:read_session, session, ends}, _from, s) do
     case s.delegates[session] do
       nil ->
         {:reply, {:refused, :not_followed}, s}
@@ -281,7 +288,7 @@ defmodule CodingAgentFramework.Stream do
         {:reply, session_row(s, session), s}
 
       d ->
-        case read_one(s, session, d) do
+        case read_one(s, session, d, ends) do
           {:ok, ^d} ->
             {:reply, session_row(s, session), s}
 
@@ -337,18 +344,22 @@ defmodule CodingAgentFramework.Stream do
     {{:ok, %{ids: written, failed: Enum.reverse(failed)}}, s}
   end
 
-  defp read_one(s, session, d) do
+  # `ends`, a caller's deadline (`read_session/3`), bounds each shell run of the read; nil, for
+  # `Stream`'s own reads, leaves each its `timeout:`.
+  defp read_one(s, session, d, ends \\ nil) do
+    log = Path.join(dir(s.home, session), "events.jsonl")
+
     # The pid is checked before the log is read, so a delegate seen gone has written its last
     # whole line before this read.
-    with {:ok, state} <- Holder.state(s.holder, d.socket),
-         {:ok, bytes} <- tail(s, Path.join(dir(s.home, session), "events.jsonl"), d.fold.offset) do
+    with {:ok, state} <- Holder.state(within(s, ends).holder, d.socket),
+         {:ok, bytes} <- tail(within(s, ends), log, d.fold.offset) do
       # Read: the whole lines, handled; the offset is saved with them in one transaction.
       fold = %{Fold.take(d.fold, bytes) | live_seen: d.fold.live_seen or state == :live}
       now = System.os_time(:millisecond)
       fold = fold |> Fold.stamp(now) |> Fold.unwake(now, s.wake)
 
       if state != :live and fold.live_seen,
-        do: exit_seen(s, %{d | fold: fold}),
+        do: exit_seen(within(s, ends), %{d | fold: fold}),
         else: {:ok, %{d | fold: fold}}
     end
   end
@@ -427,6 +438,16 @@ defmodule CodingAgentFramework.Stream do
   end
 
   defp left(ends), do: max(ends - System.monotonic_time(:millisecond), 1)
+
+  # The state for one shell run within `ends`: what is left, less what `Shell` may take past a
+  # run's timeout (`Shell.bound/1`), at most the run's own timeout. Only the run's timeouts
+  # change, and the state it gives is never kept.
+  defp within(s, nil), do: s
+
+  defp within(s, ends) do
+    run = min(s.timeout, max(left(ends) - (Shell.bound(1) - 1), 1))
+    %{s | timeout: run, holder: %{s.holder | timeout: run}}
+  end
 
   defp live(s, d) do
     case Holder.state(s.holder, d.socket) do
