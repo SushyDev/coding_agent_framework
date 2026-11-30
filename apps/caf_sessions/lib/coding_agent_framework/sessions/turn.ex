@@ -18,6 +18,11 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
   - `:ended`: the turn has ended, by evidence enough to decide a write into the session;
   - `:idle`: an interactive session's file reads idle, and nothing else says so;
+  - `:background`: an interactive session's turn has ended with a background command it started
+    still running (the file's `shell`, F-406). Claude Code takes a typed line then as at `idle`,
+    so `Mailbox`'s typed write reads it as `:idle` (`Mailbox.Transport.Typed.turn/2`), and with
+    a waiter held it is `:ended`. A stop or a move never reads this state: `Sessions`' SIGTERM
+    waits for the file's own `idle` (F-142), since it would end the command;
   - `:running`: a turn runs;
   - `:waiting`: a turn waits on a person (a held `can_use_tool` request, the file's `waiting`);
   - `:ending`: a headless session's `end_session` was written;
@@ -48,6 +53,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
   @type t ::
           :ended
           | :idle
+          | :background
           | :running
           | :waiting
           | :ending
@@ -112,9 +118,9 @@ defmodule CodingAgentFramework.Sessions.Turn do
   An interactive session's turn: `:dialog` while its row waits on a dialog, `:not_running` for
   any other row that is not `running`, `:limited` while it is; then its session file among `files` (`file/2`) and
   `waiter`, `true` when `Intake` holds the session's waiter,
-  `false` when it does not, `:unread` when it was not read. Only a file that reads idle with a
-  waiter held is `:ended`; a waiter held while the file reads busy is a turn a person's prompt
-  started, `:running`.
+  `false` when it does not, `:unread` when it was not read. Only a file that reads idle, or
+  `shell` (`:background`), with a waiter held is `:ended`; a waiter held while the file reads
+  busy is a turn a person's prompt started, `:running`.
 
       iex> CodingAgentFramework.Sessions.Turn.interactive(%{status: "dialog"}, [], false)
       :dialog
@@ -127,7 +133,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
       Agents.running?(row) ->
         case file_state(file(row, files)) do
-          :idle when waiter == true -> :ended
+          ended when ended in [:idle, :background] and waiter == true -> :ended
           state -> state
         end
 
@@ -141,14 +147,28 @@ defmodule CodingAgentFramework.Sessions.Turn do
   end
 
   @doc """
-  What a session file alone says of the turn: `:running` (`busy`, or `shell`: the turn ended
-  and a background command of it still runs, measured on Claude Code 2.1.322), `:waiting`,
-  `:idle`, `:gone` for a file whose process is not live, `:unread` with no file or a status
-  this build does not know (the field is not documented, and is checked per release).
+  What a session file alone says of the turn: `:running` (`busy`), `:background` (`shell`: the
+  turn ended and a background command of it still runs, measured on Claude Code 2.1.322),
+  `:waiting`, `:idle`, `:gone` for a file whose process is not live, `:unread` with no file or
+  a status this build does not know (the field is not documented, and is checked per release).
+
+  Who reads `:background` how (F-406): `Mailbox`'s delivery as an ended turn, since Claude Code
+  takes a typed line then (`Delivery.tla`'s `Ended`, `IntoShell`); the `Tracker` shows it as
+  `working`; `Delegates`' read of an interactive delegate's turn end as not ended, as before
+  (its report's turn is closed by the transcript's turn-end line whatever runs, F-269).
+  The stop and the move do not read this function: `Sessions.stop/3` sends its SIGTERM only on
+  the file's own `idle` and refuses `shell` as `{:not_idle, "shell"}`, so a background command
+  is never ended by it (F-142, `Move.tla`'s `NothingLost`).
+
+      iex> alias CodingAgentFramework.Sessions.Turn
+      iex> Turn.file_state(%{alive: :live, status: "shell"})
+      :background
+      iex> Turn.file_state(%{alive: :live, status: "busy"})
+      :running
   """
   @spec file_state(map | nil) :: t
   def file_state(%{alive: :live, status: "busy"}), do: :running
-  def file_state(%{alive: :live, status: "shell"}), do: :running
+  def file_state(%{alive: :live, status: "shell"}), do: :background
   def file_state(%{alive: :live, status: "waiting"}), do: :waiting
   def file_state(%{alive: :live, status: "idle"}), do: :idle
   def file_state(%{alive: alive}) when alive in [:gone, :replaced], do: :gone

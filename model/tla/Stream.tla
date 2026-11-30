@@ -228,6 +228,7 @@ D == INSTANCE Delivery WITH
        unsure <- {}, lost <- {},
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
+       Shells <- {}, shell <- [a \in {Dg} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
 \* A message's row: due, then sending (Stream's "writing"), then delivered;

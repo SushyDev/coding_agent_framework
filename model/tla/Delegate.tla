@@ -366,6 +366,7 @@ D == INSTANCE Delivery WITH
        call <- dcall,
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
+       Shells <- {}, shell <- [a \in {Parent} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
 \* Delegates that count against the cap: started, or starting, and not yet ended.

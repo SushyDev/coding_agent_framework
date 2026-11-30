@@ -44,7 +44,8 @@ defmodule CodingAgentFramework.Mailbox do
     `Intake`'s waiter cue;
   - `typed`, for an interactive session with no waiter held, when `Mailbox` was given `inlet:`
     (with `registry:`, `transcripts:` and `accounts:`): only while its row is `running` and its
-    session file reads idle, handed to `Inlet.type/4` with the row's uuid at its end
+    session file reads idle, or `shell` (its turn ended with a background command still
+    running, which may never end: F-406), handed to `Inlet.type/4` with the row's uuid at its end
     (`Transport.Typed`), which pastes it, any number of lines, into a tmux buffer named for the
     row's uuid (F-279). The `Inlet` reads the turn again in its own step, with the screen as
     the session's recorded release draws it, and pastes only into an ended turn with an empty
@@ -1911,8 +1912,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp waiter?(s, srow),
     do: Intake.waiter?(s.waiter.intake, srow.account, srow.session_id, timeout: @step)
 
-  # The typed write: marked only once the session file reads idle (a row is not marked and
-  # unmarked at every cue while a turn runs); the Inlet reads the turn again in its own step,
+  # The typed write: marked only once the session file reads idle, or `shell`, a turn ended with
+  # a background command still running, which may never end (F-406), so a row is not marked and
+  # unmarked at every cue while a turn runs; the Inlet reads the turn again in its own step,
   # with the screen. `sent_at` at the mark is the latest the keys can go in, the Inlet's call
   # timeout past it, so a restart before the answer waits that long and the bound. `turn` is
   # the pass's read (`look/2`).

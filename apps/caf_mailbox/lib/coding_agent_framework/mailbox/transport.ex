@@ -313,18 +313,22 @@ defmodule CodingAgentFramework.Mailbox.Transport.Typed do
 
   @doc """
   The `Inlet`'s turn check, from `Sessions.Turn.interactive/3` read in the write's step: `:ok`
-  for `:idle` (the file reads idle, and no waiter is held) when the row's process is still the
-  one the row was marked for. `:ended` means a waiter is held now, which is the `waiter`
-  transport's.
+  for `:idle` (the file reads idle, and no waiter is held) and for `:background` (the file
+  reads `shell`: the turn ended with a background command still running, which takes a typed
+  line as an idle one does; F-406, `Delivery.tla`'s `Ended`), when the row's process is still
+  the one the row was marked for. `:ended` means a waiter is held now, which is the `waiter`
+  transport's. The command is left to run: nothing here ends it.
 
       iex> CodingAgentFramework.Mailbox.Transport.Typed.turn(:idle, true)
+      :ok
+      iex> CodingAgentFramework.Mailbox.Transport.Typed.turn(:background, true)
       :ok
       iex> CodingAgentFramework.Mailbox.Transport.Typed.turn(:running, true)
       {:refused, :running}
   """
   @spec turn(atom, boolean) :: :ok | {:refused, term}
   def turn(_state, false), do: {:refused, :other_process}
-  def turn(:idle, true), do: :ok
+  def turn(state, true) when state in [:idle, :background], do: :ok
   def turn(:ended, true), do: {:refused, :waiter}
   def turn(state, true), do: {:refused, state}
 

@@ -88,6 +88,20 @@
 (* a resume, and a second end in that turn gives the notice (the second   *)
 (* kill's report).                                                         *)
 (*                                                                         *)
+(* A turn that ends with a background command it started still running    *)
+(* (F-406): its session file says `shell`, not `idle`, until the command  *)
+(* ends, which may be never (a bare `cat` on stdin). Claude Code takes a  *)
+(* typed line then as at `idle` (measured on 2.1.322, F-142), so Mailbox's *)
+(* delivery reads it as an ended turn (`Ended`): the typed write and the  *)
+(* wake line go in. The stop's idle read keeps it running (IdleRead): its *)
+(* SIGTERM would end the command, which Move.tla checks (NothingLost,     *)
+(* Break_Move_ShellIsIdle). Alone, the sessions in Shells have no waiter  *)
+(* (an interactive delegate's), so only the typed write reaches them; a   *)
+(* command ends or not (ShellEnds, no fairness). IntoShell: a row due to  *)
+(* such a session arrives. ShellRunning reads `shell` as running for the  *)
+(* delivery too, as the code did before F-406: a row waits as long as the *)
+(* command runs, for ever.                                                 *)
+(*                                                                         *)
 (* A session whose row is stopping gets no row: Mailbox does not mark one *)
 (* for it, and Sessions' idle read before the SIGTERM waits until no row  *)
 (* to it is sending (F-118's new-2; F-122's new-1). A session that ended  *)
@@ -208,7 +222,9 @@ CONSTANTS
     Long,          \* rows past the bound of the typed write's paste (F-279)
     Wide,          \* the Long rows with no pointer line to paste (F-240)
     Launched,      \* alone: sessions with no process at first, started with their first row
-    Break          \* "none", or the guard removed (see Breaks)
+    Shells,        \* alone: interactive sessions with no waiter whose turn may end with a
+                   \* background command still running (F-406)
+    Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -245,13 +261,15 @@ Breaks == {
     "SettleAtIdle",          \* a typed row's line delivers it only while its turn reads ended (F-277)
     "LostMark",              \* a start that lost its mark's answer tells Mailbox nothing (F-284)
     "ReadInMailbox",         \* a settle's read is a step of Mailbox: a call waits through it (F-289)
-    "StaleEvidence"          \* a read is applied to a row written since it was read (F-289)
+    "StaleEvidence",         \* a read is applied to a row written since it was read (F-289)
+    "ShellRunning"           \* the delivery reads a turn ended with a command running as running (F-406)
 }
 
 ASSUME Break \in Breaks
 ASSUME Headless \subseteq Addrs /\ Awaited \subseteq Ids /\ Long \subseteq Ids
 ASSUME Wide \subseteq Long
 ASSUME Launched \subseteq Addrs
+ASSUME Shells \subseteq Addrs \ Headless
 ASSUME ClientLeaves \in BOOLEAN /\ SelfTurns \in BOOLEAN /\ Continues \in BOOLEAN
 
 Framework == "framework"
@@ -293,6 +311,7 @@ VARIABLES
     restarts, lives, ends, prompts, stops, readAt,
     forced,    \* alone: the sessions whose end the operator forced (F-170), kept in Acts
     fcall,     \* alone, memory: the forced ends whose operator's call still runs (SettleInCall)
+    shell,     \* a -> a background command a turn of a's process started still runs (F-406)
     \* alone: the settle pass (F-289)
     ev,        \* memory: i -> the evidence the pass's reader read for i, not yet applied
     asks,      \* a call waits for Mailbox's answer
@@ -300,7 +319,7 @@ VARIABLES
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 avars == <<up, pr, idle, stopping, over, turned>>
-alone == <<restarts, lives, ends, prompts, stops, readAt, forced, fcall>>
+alone == <<restarts, lives, ends, prompts, stops, readAt, forced, fcall, shell>>
 pvars == <<ev, asks, late>>
 vars == <<avars, dvars, alone, pvars>>
 
@@ -333,6 +352,11 @@ Ready(a) == a \notin Launched \/ \E i \in To(a) : row[i].at = pr[a] /\ InTx(i)
 \* session in Launched, marked while no process runs (`at` is 0).
 ForStart(i) == row[i].via = "launch" \/ (row[i].via = "stream" /\ row[i].at = 0)
 
+\* Mailbox's delivery reads a's turn ended: the file says `idle`, or `shell`,
+\* a turn ended with a background command still running, which takes a typed
+\* line as `idle` does (F-406). ShellRunning reads `shell` as running.
+Ended(a) == idle[a] /\ (~shell[a] \/ Break # "ShellRunning")
+
 \* The row Mailbox picks for its addressee: no row to it in flight, none before it.
 First(i) ==
     /\ row[i].st = "due"
@@ -359,7 +383,7 @@ Open(i) ==
     /\ CASE ForStart(i)            -> pr[a] = 0 /\ ~over[a]
          [] row[i].via = "stream" -> pr[a] = p
          [] row[i].via = "waiter" -> waiter[a] = p
-         [] OTHER                 -> pr[a] = p /\ idle[a] /\ waiter[a] # p
+         [] OTHER                 -> pr[a] = p /\ Ended(a) /\ waiter[a] # p
 
 Due(i) == [row[i] EXCEPT !.st = "due", !.via = "none", !.at = 0, !.unheard = FALSE]
 DueAgain(i) == [Due(i) EXCEPT !.again = TRUE]
@@ -394,7 +418,7 @@ Mark(i, t) ==
     IN
     /\ up /\ a \in Addrs /\ First(i) /\ ~over[a]
     /\ IF pr[a] = 0 THEN start ELSE t # "launch" /\ (t # "stream" \/ Ready(a))
-    /\ idle[a] \/ t \in {"call", "waiter"} \/ Break = "IntoRunningTurn"
+    /\ Ended(a) \/ t \in {"call", "waiter"} \/ Break = "IntoRunningTurn"
     /\ ~stopping[a] \/ Break = "MarkWhileStopping"
     /\ Reaches(i, t)
     /\ row' = [row EXCEPT ![i].st = "sending", ![i].via = t, ![i].at = pr[a]]
@@ -566,7 +590,7 @@ SettleSeen(i, read) ==
 Stuck(i) ==
     LET a == row[i].to IN
     /\ up /\ i \in Wide /\ First(i) /\ a \notin Headless
-    /\ pr[a] # 0 /\ idle[a] /\ waiter[a] # pr[a]
+    /\ pr[a] # 0 /\ Ended(a) /\ waiter[a] # pr[a]
 
 \* The wake line: a short fixed line typed in the row's place, once per row.
 \* Its mark (`woke`) is in the table, written before the keys go, so a
@@ -675,9 +699,9 @@ SettleCut(i) ==
 (* The waiter, the fold, a restart and a session's end *)
 
 \* A turn's end starts the session's next waiter, which connects: never
-\* before a turn of the process has ended.
+\* before a turn of the process has ended. A session in Shells has none.
 Connects(a) ==
-    /\ up /\ a \notin Headless /\ pr[a] # 0 /\ idle[a] /\ turned[a] /\ waiter[a] # pr[a]
+    /\ up /\ a \notin Headless /\ a \notin Shells /\ pr[a] # 0 /\ idle[a] /\ turned[a] /\ waiter[a] # pr[a]
     /\ waiter' = [waiter EXCEPT ![a] = pr[a]]
     /\ UNCHANGED <<row, hand, claimed, wire, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
@@ -917,7 +941,7 @@ Init ==
     /\ idle = [a \in Addrs |-> TRUE] /\ stopping = [a \in Addrs |-> FALSE]
     /\ over = [a \in Addrs |-> FALSE] /\ turned = [a \in Addrs |-> FALSE]
     /\ ends = 0 /\ prompts = 0 /\ stops = 0 /\ readAt = [a \in Addrs |-> 0] /\ forced = {}
-    /\ fcall = {}
+    /\ fcall = {} /\ shell = [a \in Addrs |-> FALSE]
     /\ row = [i \in Ids |-> NoRow] /\ hand = {} /\ claimed = {}
     /\ wire = [i \in Ids |-> 0] /\ waiter = [a \in Addrs |-> 0]
     /\ call = [i \in Ids |-> "none"]
@@ -948,22 +972,34 @@ Prompted(a) ==
     /\ a \notin Headless /\ pr[a] # 0 /\ idle[a] /\ prompts < MaxPrompts
     /\ idle' = [idle EXCEPT ![a] = FALSE] /\ prompts' = prompts + 1
     /\ UNCHANGED <<up, pr, stopping, over, turned, dvars, restarts, lives, ends, stops, readAt,
-                   forced, fcall>>
+                   forced, fcall, shell>>
 
 SelfStarts(a) ==
     /\ SelfTurns /\ a \in Headless /\ pr[a] # 0 /\ idle[a]
     /\ idle' = [idle EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<up, pr, stopping, over, turned, dvars, alone>>
 
+\* A turn of a session in Shells may end with a background command it
+\* started still running (`bg`): its session file then says `shell`.
 TurnEnds(a) ==
     /\ pr[a] # 0 /\ ~idle[a]
     /\ idle' = [idle EXCEPT ![a] = TRUE] /\ turned' = [turned EXCEPT ![a] = TRUE] /\ Result(a)
-    /\ UNCHANGED <<up, pr, stopping, over, alone>>
+    /\ \E bg \in IF a \in Shells THEN BOOLEAN ELSE {FALSE} :
+          shell' = [shell EXCEPT ![a] = @ \/ bg]
+    /\ UNCHANGED <<up, pr, stopping, over, restarts, lives, ends, prompts, stops, readAt, forced,
+                   fcall>>
 
-\* The process ends, by itself (Ends) or by the stop's SIGTERM (Term).
+\* a's background command ends, or never does (no fairness: a bare `cat` on
+\* stdin runs until its process ends).
+ShellEnds(a) ==
+    /\ shell[a] /\ shell' = [shell EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<avars, dvars, restarts, lives, ends, prompts, stops, readAt, forced, fcall>>
+
+\* The process ends, by itself (Ends) or by the stop's SIGTERM (Term), and
+\* its background commands with it.
 ProcEnds(a, term) ==
     /\ pr' = [pr EXCEPT ![a] = 0] /\ idle' = [idle EXCEPT ![a] = TRUE]
-    /\ turned' = [turned EXCEPT ![a] = FALSE]
+    /\ turned' = [turned EXCEPT ![a] = FALSE] /\ shell' = [shell EXCEPT ![a] = FALSE]
     /\ readAt' = [readAt EXCEPT ![a] = 0] /\ Exited(a, term)
 
 Ends(a) ==
@@ -975,7 +1011,7 @@ Ends(a) ==
 NewProcess(a) ==
     /\ lives' = [lives EXCEPT ![a] = @ + 1] /\ pr' = [pr EXCEPT ![a] = lives[a] + 1]
     /\ idle' = [idle EXCEPT ![a] = TRUE] /\ stopping' = [stopping EXCEPT ![a] = FALSE]
-    /\ turned' = [turned EXCEPT ![a] = FALSE]
+    /\ turned' = [turned EXCEPT ![a] = FALSE] /\ shell' = [shell EXCEPT ![a] = FALSE]
 
 \* A launched session starts only with its first row; under BriefAfterInit
 \* a headless one starts bare.
@@ -997,13 +1033,15 @@ StopAsked(a) ==
     /\ up /\ pr[a] # 0 /\ ~stopping[a] /\ stops < MaxStops
     /\ stopping' = [stopping EXCEPT ![a] = TRUE] /\ stops' = stops + 1
     /\ UNCHANGED <<up, pr, idle, over, turned, dvars, restarts, lives, ends, prompts, readAt,
-                   forced, fcall>>
+                   forced, fcall, shell>>
 
+\* The stop's idle read reads `shell` as running, not as Ended does: its
+\* SIGTERM would end the background command (F-142; Move.tla's NothingLost).
 IdleRead(a) ==
-    /\ up /\ stopping[a] /\ pr[a] # 0 /\ idle[a] /\ readAt[a] = 0
+    /\ up /\ stopping[a] /\ pr[a] # 0 /\ idle[a] /\ ~shell[a] /\ readAt[a] = 0
     /\ Break = "StopWhileSending" \/ ~\E i \in To(a) : row[i].st = "sending"
     /\ readAt' = [readAt EXCEPT ![a] = pr[a]]
-    /\ UNCHANGED <<avars, dvars, restarts, lives, ends, prompts, stops, forced, fcall>>
+    /\ UNCHANGED <<avars, dvars, restarts, lives, ends, prompts, stops, forced, fcall, shell>>
 
 Term(a) ==
     /\ readAt[a] # 0 /\ readAt[a] = pr[a] /\ ProcEnds(a, TRUE)
@@ -1016,8 +1054,8 @@ Term(a) ==
 \* ends for good, in one step. The rows still sending to it settle unknown
 \* (ForceSettled).
 ForcedEnd(a) ==
-    /\ up /\ a \notin Headless /\ stopping[a] /\ pr[a] # 0 /\ idle[a]
-    /\ over' = [over EXCEPT ![a] = TRUE] /\ forced' = forced \cup {a}
+    /\ up /\ a \notin Headless /\ stopping[a] /\ pr[a] # 0 /\ idle[a] /\ ~shell[a]
+    /\ over' =[over EXCEPT ![a] = TRUE] /\ forced' = forced \cup {a}
     /\ fcall' = fcall \cup {a}
     /\ ProcEnds(a, FALSE)
     /\ UNCHANGED <<up, stopping, restarts, lives, ends, prompts, stops>>
@@ -1033,7 +1071,7 @@ FrameworkDies ==
     /\ up /\ restarts < MaxRestarts
     /\ up' = FALSE /\ restarts' = restarts + 1 /\ readAt' = [a \in Addrs |-> 0]
     /\ Restart /\ fcall' = {}
-    /\ UNCHANGED <<pr, idle, stopping, over, turned, lives, ends, prompts, stops, forced>>
+    /\ UNCHANGED <<pr, idle, stopping, over, turned, lives, ends, prompts, stops, forced, shell>>
 
 FrameworkStarts ==
     /\ ~up /\ up' = TRUE
@@ -1046,7 +1084,8 @@ AgentRestart(a) ==
     /\ up /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1 /\ readAt' = [readAt EXCEPT ![a] = 0]
     /\ \E went \in BOOLEAN : AgentCut(a, went)
-    /\ UNCHANGED <<up, pr, idle, stopping, over, turned, lives, ends, prompts, stops, forced, fcall>>
+    /\ UNCHANGED <<up, pr, idle, stopping, over, turned, lives, ends, prompts, stops, forced, fcall,
+                   shell>>
 
 \* The agent calls run_delegate in a turn, on a row stored for it.
 CallMade(i) ==
@@ -1064,7 +1103,7 @@ Steps ==
     \/ FrameworkStarts
     \/ \E a \in Addrs : \/ Prompted(a) \/ SelfStarts(a) \/ TurnEnds(a) \/ Ends(a)
                         \/ Resumed(a) \/ StopAsked(a) \/ IdleRead(a) \/ Term(a) \/ Over(a)
-                        \/ ForcedEnd(a) \/ Continued(a)
+                        \/ ForcedEnd(a) \/ Continued(a) \/ ShellEnds(a)
                         \/ Mailbox(Connects(a)) \/ Mailbox(WaiterEnds(a))
                         \/ AgentRestart(a)
     \/ \E i \in Ids : \/ \E s \in Senders, a \in Addrs : Sends(i, s, a)
@@ -1122,6 +1161,7 @@ TypeOK ==
     /\ call \in [Ids -> {"none", "waiting", "timedout", "writing", "wrote", "failed", "gone",
                          "done"}]
     /\ fold \in [Ids -> {"none", "turn", "result", "exited"}]
+    /\ shell \in [Addrs -> BOOLEAN]
 
 \* Each row is in a transcript at most once. The one exception is a call's
 \* write that may have reached the agent before its row was due again.
@@ -1194,11 +1234,20 @@ SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 \* that no waiter took within the wait bound is undelivered (F-240), and
 \* only then. WaitForever breaks it: that row, and every row behind it,
 \* waits for ever.
-Arrives ==
-    \A i \in Ids : row[i].st = "due"
-                     ~> (row[i].st \in {"delivered", "ended"}
-                         \/ (row[i].st = "unknown" /\ row[i].to \in forced)
-                         \/ (row[i].st = "undelivered" /\ i \in Wide))
+Settled(i) ==
+    \/ row[i].st \in {"delivered", "ended"}
+    \/ row[i].st = "unknown" /\ row[i].to \in forced
+    \/ row[i].st = "undelivered" /\ i \in Wide
+
+Arrives == \A i \in Ids : row[i].st = "due" ~> Settled(i)
+
+\* A row due to a session whose turn ended with a background command still
+\* running arrives, whether or not the command ever ends (F-406): the typed
+\* write goes into that ended turn. ShellRunning breaks it.
+IntoShell ==
+    \A i \in Ids : (row[i].st = "due" /\ row[i].to \in Shells /\ idle[row[i].to]
+                    /\ shell[row[i].to])
+                     ~> Settled(i)
 
 \* A row is unknown only by a forced end, and undelivered only by the wait
 \* bound (F-240).
