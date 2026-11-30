@@ -33,7 +33,9 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
       on_late_end: fn _ -> :ok end
     ]
 
-    %{dir: dir, wt: wt, pg: pg, opts: opts, jobs: start_supervised!({Jobs, opts})}
+    jobs = start_supervised!({Jobs, opts})
+    inst = File.read!(Path.join([dir, "jobs", "instance"])) |> String.trim()
+    %{dir: dir, wt: wt, pg: pg, opts: opts, jobs: jobs, inst: inst, copies: copies}
   end
 
   # The app's migrate command: it counts its runs, waits while `hold` exists (bounded), and
@@ -62,12 +64,44 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   defp seen(c, id), do: String.trim(File.read!(Path.join(c.dir, "seen-#{id}")))
 
+  defp job(c, id), do: "caf_#{c.inst}_job_" <> id
+
+  defp templates(c), do: TestPostgres.databases(c.pg, "caf_#{c.inst}_tpl_")
+
+  # A restart of the instance; its sweep runs in its continue, before it answers any call.
+  defp restart(c, opts) do
+    stop_supervised!(Jobs)
+    jobs = start_supervised!({Jobs, opts})
+    {:refused, {:no_job, _}} = Jobs.row(jobs, "none")
+    %{c | jobs: jobs}
+  end
+
+  defp create(c, name), do: {:ok, _} = TestPostgres.query(c.pg, ~s(CREATE DATABASE "#{name}"))
+
+  # Names template `t` last used `ago` ms before now, keeping its family.
+  defp used(c, t, ago) do
+    of = "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = '#{t}'"
+    {:ok, note} = TestPostgres.query(c.pg, of)
+    [family, _] = String.split(String.trim(note), " ")
+    at = System.os_time(:millisecond) - ago
+    {:ok, _} = TestPostgres.query(c.pg, ~s(COMMENT ON DATABASE "#{t}" IS '#{family} #{at}'))
+  end
+
+  # A new migration, then a run that makes its template: that template's name.
+  defp new_template(c, id, n) do
+    before = templates(c)
+    File.write!(Path.join(c.wt, "migrations/00#{n}.sql"), "CREATE TABLE t#{n} (n int);\n")
+    assert {:ok, %{exit: 0}} = run(c, id)
+    [t] = templates(c) -- before
+    t
+  end
+
   defp migrated(c), do: c.dir |> Path.join("migrated") |> File.read!() |> String.split()
 
   defp dropped(c, id) do
     await(fn ->
       case Jobs.row(c.jobs, id) do
-        {:ok, %{clone: nil}} -> {:ok, TestPostgres.databases(c.pg, "caf_job_" <> id)}
+        {:ok, %{clone: nil}} -> {:ok, TestPostgres.databases(c.pg, job(c, id))}
         other -> other
       end
     end)
@@ -78,15 +112,15 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     assert {:ok, %{exit: 0}} = run(c, "r1")
     assert {:ok, %{exit: 0}} = run(c, "r2")
 
-    assert seen(c, "r1") == "caf_job_r1 one"
-    assert seen(c, "r2") == "caf_job_r2 one"
-    assert [template] = TestPostgres.databases(c.pg, "caf_tpl_")
+    assert seen(c, "r1") == job(c, "r1") <> " one"
+    assert seen(c, "r2") == job(c, "r2") <> " one"
+    assert [template] = templates(c)
     # Built once, into its build database, before it took its name.
     assert migrated(c) == [template <> "_build"]
 
     assert {:ok, []} = dropped(c, "r1")
     assert {:ok, []} = dropped(c, "r2")
-    assert TestPostgres.databases(c.pg, "caf_job_") == []
+    assert TestPostgres.databases(c.pg, job(c, "")) == []
   end
 
   test "TemplateImmutable: a run while its template is built is refused template_busy", c do
@@ -95,7 +129,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
     assert {:ok, [_build]} =
              await(fn ->
-               case TestPostgres.databases(c.pg, "caf_tpl_") do
+               case templates(c) do
                  [] -> :none
                  found -> {:ok, found}
                end
@@ -113,7 +147,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   test "TemplateImmutable: a new migration makes a new template; the old one is untouched", c do
     assert {:ok, %{exit: 0}} = run(c, "m1")
-    [old] = TestPostgres.databases(c.pg, "caf_tpl_")
+    [old] = templates(c)
     of = "SELECT oid, datistemplate, datallowconn FROM pg_database WHERE datname = '#{old}'"
     {:ok, before} = TestPostgres.query(c.pg, of)
     assert before =~ "|t|f"
@@ -121,30 +155,85 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     File.write!(Path.join(c.wt, "migrations/002.sql"), "CREATE TABLE two (n int);\n")
     assert {:ok, %{exit: 0}} = run(c, "m2")
 
-    assert seen(c, "m2") == "caf_job_m2 one,two"
-    assert [_, _] = templates = TestPostgres.databases(c.pg, "caf_tpl_")
+    assert seen(c, "m2") == job(c, "m2") <> " one,two"
+    assert [_, _] = templates = templates(c)
     assert old in templates
     assert {:ok, ^before} = TestPostgres.query(c.pg, of)
   end
 
-  test "SweepDropsOrphans: at its start, Jobs drops a clone whose job is gone and a cut build",
+  test "SweepDropsOrphans: at its start, Jobs drops a clone whose job is gone and a cut build, and the names of before F-386 once",
        c do
-    {:ok, _} = TestPostgres.query(c.pg, ~s(CREATE DATABASE "caf_job_ghost"))
-    {:ok, _} = TestPostgres.query(c.pg, ~s(CREATE DATABASE "caf_tpl_0123abcd_build"))
-    {:ok, _} = TestPostgres.query(c.pg, ~s(CREATE DATABASE "keep"))
+    create(c, job(c, "ghost"))
+    create(c, "caf_#{c.inst}_tpl_0123abcd_build")
+    # Of before F-386: a clone, a cut build and a template, of no instance.
+    create(c, "caf_job_ghost")
+    create(c, "caf_tpl_0123abcd_build")
+    create(c, "caf_tpl_0123abcd")
+    {:ok, _} = TestPostgres.query(c.pg, ~s(ALTER DATABASE "caf_tpl_0123abcd" IS_TEMPLATE true))
+    create(c, "keep")
 
-    stop_supervised!(Jobs)
-    start_supervised!({Jobs, c.opts})
+    restart(c, c.opts)
 
-    assert {:ok, []} =
-             await(fn ->
-               case TestPostgres.databases(c.pg, "caf_") do
-                 [] -> {:ok, []}
-                 left -> {:left, left}
-               end
-             end)
-
+    assert TestPostgres.databases(c.pg, "caf_") == []
     assert TestPostgres.databases(c.pg, "keep") == ["keep"]
+  end
+
+  test "names per instance: two Jobs on one server each sweep only their own", c do
+    opts = Keyword.put(c.opts, :dir, Path.join(c.dir, "jobs2"))
+    other = start_supervised!(Supervisor.child_spec({Jobs, opts}, id: :other))
+    inst = File.read!(Path.join([c.dir, "jobs2", "instance"])) |> String.trim()
+    assert inst =~ ~r/\A[0-9a-f]{8}\z/ and inst != c.inst
+
+    assert {:ok, %{exit: 0}} = run(c, "a1")
+    assert {:ok, %{exit: 0}} = run(%{c | jobs: other}, "a1")
+    assert seen(c, "a1") == "caf_#{inst}_job_a1 one"
+    assert [_] = templates(c)
+    assert [_] = TestPostgres.databases(c.pg, "caf_#{inst}_tpl_")
+
+    # Each one's clone of a job the other also has a row of, and a cut build, once the real
+    # clones are dropped.
+    assert {:ok, []} = dropped(c, "a1")
+    assert {:ok, []} = dropped(%{c | jobs: other, inst: inst}, "a1")
+
+    for i <- [c.inst, inst] do
+      create(c, "caf_#{i}_job_a1")
+      create(c, "caf_#{i}_tpl_0123abcd_build")
+    end
+
+    c = restart(c, c.opts)
+    assert TestPostgres.databases(c.pg, job(c, "")) == []
+    assert TestPostgres.databases(c.pg, "caf_#{inst}_") |> length() == 3
+
+    stop_supervised!(:other)
+
+    start_supervised!(Supervisor.child_spec({Jobs, opts}, id: :other))
+    |> Jobs.row("none")
+
+    assert TestPostgres.databases(c.pg, "caf_#{inst}_job_") == []
+    assert TestPostgres.databases(c.pg, "caf_#{inst}_tpl_") |> length() == 1
+    assert [_] = templates(c)
+  end
+
+  test "TemplateKeptWhileUsed: a template unused past the bound goes; the newest and one used within it stay",
+       c do
+    opts = Keyword.put(c.opts, :template_keep, 3_600_000)
+    t1 = new_template(c, "k1", 2)
+    t2 = new_template(c, "k2", 3)
+    t3 = new_template(c, "k3", 4)
+
+    used(c, t1, 3 * 3_600_000)
+    used(c, t2, 60_000)
+    c = restart(c, opts)
+    assert templates(c) == Enum.sort([t2, t3])
+
+    # Past the bound, the one of its migrations last used stays.
+    used(c, t2, 3 * 3_600_000)
+    used(c, t3, 2 * 3_600_000)
+    c = restart(c, opts)
+    assert templates(c) == [t3]
+
+    assert {:ok, %{exit: 0}} = run(c, "k4")
+    assert seen(c, "k4") == job(c, "k4") <> " one,t2,t3,t4"
   end
 
   test "a database's shape it cannot read is refused before any row, and a host without a server refuses the job",

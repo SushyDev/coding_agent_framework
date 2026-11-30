@@ -109,7 +109,8 @@ defmodule CodingAgentFramework.Jobs do
 
   **Its database** (F-372, `run/6`'s `:db`, `model/tla/Clone.tla`): a run may clone a
   database of its own from its migrations' template on its host's server before its start;
-  the clone is dropped once its row holds the job's end.
+  the clone is dropped once its row holds the job's end. Every name it makes there holds the
+  instance's own (F-386), and a template unused for `:template_keep` goes at a start.
 
   At its start, `Jobs` also removes the temporary folder of a fetch a restart cut
   (`CodingAgentFramework.Copies.sweep_fetch/1`), under the worktree of each row whose job had
@@ -201,6 +202,8 @@ defmodule CodingAgentFramework.Jobs do
   """
   @lease_wait 300_000
   @history_keep 20
+  # A week, in ms (F-386).
+  @template_keep 7 * 24 * 3_600_000
 
   @type where :: %{host: String.t(), project: String.t(), name: String.t()}
 
@@ -221,7 +224,11 @@ defmodule CodingAgentFramework.Jobs do
   and with `:acts`, the instance's `Acts`, that start is a row, actor `jobs`, target
   `job:<id>`, act `unlowered`, outcome `not_verified`, reason `{:no_program, :nice}`. And
   `:history_keep`, how many `run_history` rows each key and host keeps (20 by default, F-369);
-  one that is not a positive integer stops the start with `{:bad, :history_keep}`.
+  one that is not a positive integer stops the start with `{:bad, :history_keep}`. And
+  `:template_keep`, the ms a database template no clone was made from for is kept past, unless
+  it is the newest of its migrations (a week by default, F-386); one that is not a positive
+  integer stops the start with `{:bad, :template_keep}`. The instance's name, which every
+  database it makes holds, is in the file `instance` under `:dir` (F-386).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -268,14 +275,19 @@ defmodule CodingAgentFramework.Jobs do
   the host's entry names as `postgres:` (the file the host module writes,
   `/etc/caf-host/postgres`). `paths` are the files in the worktree the migrations are (a
   directory is every file under it), and `argv` the app's migrate command. Their digest names
-  a template, `caf_tpl_<digest>`, built on the host once if missing: once the copy is synced,
-  `argv` runs in it, with the job's `:env` and a fresh database's `PGHOST`, `PGPORT` and
-  `PGDATABASE`, for at most `:timeout`; then the database is marked a template and takes its
-  name. The job's clone, `caf_job_<id>`, is made from it before the start is sent, and the job
-  gets its `PGHOST` (the socket's directory), `PGPORT` and `PGDATABASE`. The clone is dropped
-  once the row holds the job's end, whatever ended it, and tried again at each settle; at its
-  start `Jobs` drops every clone on such a host whose job is not open, and every cut build. A
-  new digest makes a new template and leaves the old one as it is. Before any row, a shape it
+  a template, `caf_<instance>_tpl_<digest>`, built on the host once if missing: once the copy
+  is synced, `argv` runs in it, with the job's `:env` and a fresh database's `PGHOST`, `PGPORT`
+  and `PGDATABASE`, for at most `:timeout`; then the database is marked a template and takes
+  its name. The job's clone, `caf_<instance>_job_<id>`, is made from it before the start is
+  sent, and the job gets its `PGHOST` (the socket's directory), `PGPORT` and `PGDATABASE`.
+  `<instance>` is this `Jobs`' own name (`start_link/1`), so two instances on one server share
+  no database (F-386); an `id` is then at most 46 bytes. The clone is dropped once the row
+  holds the job's end, whatever ended it, and tried again at each settle. At its start `Jobs`
+  sweeps each such host, only its own names: every clone whose job is not open, every cut
+  build, and every template no clone was made from for `:template_keep` that is not the one
+  last used of its project's `paths`. A new digest makes a new template and leaves the old one
+  to that sweep. The names of before F-386 (`caf_job_<id>`, `caf_tpl_<digest>`) are swept the
+  same way, by the job's id for a clone, and none is made again. Before any row, a shape it
   cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
   paths}}}`. After the sync, nothing having run: `{:refused, {:db, :no_server}}` (the entry
   names no file, or the host has none), `{:refused, {:db, :template_busy}}` (another run builds
@@ -306,8 +318,8 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.check(db),
          :ok <- history_key(history),
          :ok <- run_name(run),
-         {:ok, digest} <- digest(db, id, worktree),
          {:ok, config} <- call(jobs, :config),
+         {:ok, digest} <- digest(db, config.instance, id, worktree),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
          alone = Keyword.get(opts, :alone, false),
@@ -316,7 +328,7 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
-         {:ok, db_env} <- database(jobs, config, ctx, {id, where.host}, {db, digest}, opts),
+         {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
          :ok <- fence(jobs, ctx, id, lease),
          {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
       now = now()
@@ -614,10 +626,10 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # The run's migrations digest (F-372), read in the worktree before any row.
-  defp digest(nil, _id, _worktree), do: {:ok, nil}
+  defp digest(nil, _instance, _id, _worktree), do: {:ok, nil}
 
-  defp digest(db, id, worktree) do
-    with {:ok, _name} <- Database.clone_name(id),
+  defp digest(db, instance, id, worktree) do
+    with {:ok, _name} <- Database.clone_name(instance, id),
          do: Database.digest(worktree, db.template, db.migrate)
   end
 
@@ -627,16 +639,22 @@ defmodule CodingAgentFramework.Jobs do
   # fails refuses the job: nothing of it ran.
   defp database(_jobs, _config, _ctx, _job, {nil, _digest}, _opts), do: {:ok, []}
 
-  defp database(jobs, config, ctx, {id, host}, {db, digest}, opts) do
-    {:ok, name} = Database.clone_name(id)
+  defp database(jobs, config, ctx, {id, where}, {db, digest}, opts) do
+    {:ok, name} = Database.clone_name(config.instance, id)
+
+    tpl = %{
+      name: Database.template_name(config.instance, digest),
+      family: Database.family(where.project, db.template)
+    }
+
     names = MapSet.new(Keyword.get(opts, :env, []), &elem(&1, 0))
     env = Enum.reject(ctx.env, &MapSet.member?(names, elem(&1, 0))) ++ Keyword.get(opts, :env, [])
     step = %{copy: ctx.path, argv: db.migrate, env: env}
 
-    with {:ok, {server, _}} <- server(config, host, @call),
-         :ok <- Database.template(ctx, server, digest, step, Keyword.fetch!(opts, :timeout)),
+    with {:ok, {server, _}} <- server(config, where.host, @call),
+         :ok <- Database.template(ctx, server, tpl, step, Keyword.fetch!(opts, :timeout)),
          :ok <- put(jobs, id, %{clone: name}),
-         :ok <- Database.clone(ctx, server, name, digest, @call) do
+         :ok <- Database.clone(ctx, server, name, tpl, @call) do
       {:ok, Database.env(server, name)}
     else
       other -> refuse_start(jobs, ctx, id, other)
@@ -719,8 +737,8 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp keep(n) when is_integer(n) and n > 0, do: :ok
-  defp keep(_), do: {:bad, :history_keep}
+  defp keep(n, _what) when is_integer(n) and n > 0, do: :ok
+  defp keep(_, what), do: {:bad, what}
 
   defp history_key(nil), do: :ok
   defp history_key(key) when is_binary(key) and key != "", do: :ok
@@ -960,8 +978,10 @@ defmodule CodingAgentFramework.Jobs do
   def init(opts) do
     dir = Keyword.fetch!(opts, :dir)
 
-    with :ok <- keep(Keyword.get(opts, :history_keep, @history_keep)),
+    with :ok <- keep(Keyword.get(opts, :history_keep, @history_keep), :history_keep),
+         :ok <- keep(Keyword.get(opts, :template_keep, @template_keep), :template_keep),
          :ok <- File.mkdir_p(dir),
+         {:ok, instance} <- Database.instance(dir),
          {:ok, db} <- Table.open(Path.join(dir, "jobs.db")) do
       config = %{
         hosts: Keyword.fetch!(opts, :hosts),
@@ -969,7 +989,9 @@ defmodule CodingAgentFramework.Jobs do
         scheduler: Keyword.get(opts, :scheduler),
         nice: Keyword.get(opts, :nice, %{}),
         acts: Keyword.get(opts, :acts),
-        history_keep: Keyword.get(opts, :history_keep, @history_keep)
+        history_keep: Keyword.get(opts, :history_keep, @history_keep),
+        template_keep: Keyword.get(opts, :template_keep, @template_keep),
+        instance: instance
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.
@@ -1208,19 +1230,34 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # Clone.tla's Restart: at its start, `Jobs` drops on each host with a server every build a
-  # restart cut and every clone whose job is not open (ended, or its row gone). A host that does
-  # not answer is swept at the next start.
+  # restart cut, every clone whose job is not open (ended, or its row gone), and every template
+  # past `:template_keep` but the newest of its family (F-386). Only its own instance's names,
+  # and those of before F-386, which name no instance. Here alone a template is retired: no
+  # run of this `Jobs` is between its template and its clone yet, as each first asks this
+  # process for its config, and one of the process a restart ended writes its clone's name to
+  # a process that is gone (Clone.tla's TemplateKeptWhileUsed). A host that does not answer is
+  # swept at the next start.
   defp sweep(s) do
     rows = Map.new(Table.all(s.db), &{&1.id, &1.state})
+    now = System.os_time(:millisecond)
 
     for {host, %{postgres: _}} <- s.config.hosts,
         {:ok, {server, ctx}} <- [server(s.config, host, @settle_read)],
-        {:ok, found} <- [Database.orphans(ctx, server, @settle_read)] do
-      for build <- found.builds, do: Database.drop(ctx, server, build, @call)
+        {:ok, found} <- [Database.orphans(ctx, server, s.config.instance, @settle_read)] do
+      old = found.legacy
 
-      for id <- found.clones,
+      for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @call)
+
+      for {prefix, ids} <- [
+            {"caf_#{s.config.instance}_job_", found.clones},
+            {"caf_job_", old.clones}
+          ],
+          id <- ids,
           rows[id] not in @open,
-          do: Database.drop(ctx, server, "caf_job_" <> id, @call)
+          do: Database.drop(ctx, server, prefix <> id, @call)
+
+      for t <- Database.retire(found.templates, s.config.template_keep, now) ++ old.templates,
+          do: Database.drop_template(ctx, server, t, @call)
     end
 
     s
