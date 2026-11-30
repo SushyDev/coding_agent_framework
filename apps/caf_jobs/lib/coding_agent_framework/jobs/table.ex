@@ -14,7 +14,9 @@ defmodule CodingAgentFramework.Jobs.Table do
   `retry_at` (wall-clock ms): not a failed run, and when to ask again, under a new id. `host`, `project` and `name`
   name the copy it runs in; `argv` is the command, as JSON, written with the row; `deadline` is the call's, wall-clock ms. `late` is `owed` once its
   call answered unknown or was cut by a restart, and `told` once its end was handed on. `cancel`
-  is `asked` once a caller asked `Jobs` to end the job on its host (F-308).
+  is `asked` once a caller asked `Jobs` to end the job on its host (F-308). `history` is the
+  heavy entry's key its run's time is kept under (F-369, `CodingAgentFramework.Jobs.History`),
+  and `began` when its start was sent, wall-clock ms.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -22,10 +24,11 @@ defmodule CodingAgentFramework.Jobs.Table do
       nil
   """
 
+  alias CodingAgentFramework.Jobs.History
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
-              retry_at argv cancel)a
+              retry_at argv cancel history began)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -33,7 +36,9 @@ defmodule CodingAgentFramework.Jobs.Table do
     "reason TEXT",
     "retry_at INTEGER",
     "argv TEXT",
-    "cancel TEXT"
+    "cancel TEXT",
+    "history TEXT",
+    "began INTEGER"
   ]
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
@@ -66,9 +71,9 @@ defmodule CodingAgentFramework.Jobs.Table do
     }
   end
 
-  @doc "Opens (and creates) the file at `path`, with the table."
+  @doc "Opens (and creates) the file at `path`, with the table and `run_history` (F-369)."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema, added: [jobs: @added])
+  def open(path), do: Store.open(path, @schema <> History.schema(), added: [jobs: @added])
 
   @doc "The row of `id`, or nil."
   @spec get(db, String.t()) :: map | nil

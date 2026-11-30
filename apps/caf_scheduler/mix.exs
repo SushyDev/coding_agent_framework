@@ -20,7 +20,8 @@ defmodule CafScheduler.MixProject do
     [
       {:caf_store, in_umbrella: true},
       {:telemetry, "~> 1.4"},
-      {:caf_test, in_umbrella: true, only: :test}
+      {:caf_test, in_umbrella: true, only: :test},
+      {:stream_data, "~> 1.4", only: :test}
     ]
   end
 end

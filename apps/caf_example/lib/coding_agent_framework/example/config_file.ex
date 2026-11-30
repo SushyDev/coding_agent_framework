@@ -51,7 +51,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     words is not taken, and `"^(cd \\\\S+ && )?mix test"` also takes the suite run from another
     directory. An entry `Config.new/1` refuses is `{:bad, :heavy, {reason, i}}`, `i` the index
     in `heavy`: `:regex` for an expression that does not compile, `:unanchored` for one without
-    the leading anchor, `:host` or `:forwards` for those keys out of shape. A
+    the leading anchor, `:host`, `:forwards` or `:needs` for those keys out of shape, `:name`
+    for a `name` that is not a non-empty string. An entry may carry `needs`, what its run needs
+    of a pool host (F-369), `{"os": "linux" | "darwin", "host": <name>, "whole": <boolean>,
+    "cores": <n>, "mem_per_core": <bytes>}`, each optional, and `name`, the key its runs'
+    history goes by (its expression by default). A
     landing's lock `land:<project>` is the app's, so no resource may take that name.
     An entry may name `host`, the host its match runs on (the workstation or one of `hosts`), or
     a list of them in order of preference, and `forwards`, the sockets of the workstation its
@@ -119,7 +123,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
   @host ~w(ssh dir locale slots)
-  @heavy ~w(match class host forwards)
+  @heavy ~w(match class host forwards needs name)
+  # A run's needs (F-369): each key's atom.
+  @needs Map.new(~w(os host whole cores mem_per_core)a, &{Atom.to_string(&1), &1})
   @forward ~w(unix tcp env)
   # A forward's `env` value: one of these words is its atom, any other string is itself.
   @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
@@ -359,14 +365,25 @@ defmodule CodingAgentFramework.Example.ConfigFile do
        when is_binary(m) and is_map_key(@classes, c) do
     with :ok <- known(e, @heavy, at <> "."),
          :ok <- heavy_host(Map.get(e, "host"), at, known),
-         {:ok, forwards} <- forwards(Map.get(e, "forwards"), at <> ".forwards") do
+         {:ok, forwards} <- forwards(Map.get(e, "forwards"), at <> ".forwards"),
+         {:ok, needs} <- needs(Map.get(e, "needs"), at <> ".needs") do
       entry = %{match: m, class: @classes[c]}
       entry = if Map.has_key?(e, "host"), do: Map.put(entry, :host, e["host"]), else: entry
+      entry = if Map.has_key?(e, "name"), do: Map.put(entry, :name, e["name"]), else: entry
+      entry = if needs, do: Map.put(entry, :needs, needs), else: entry
       {:ok, if(forwards, do: Map.put(entry, :forwards, forwards), else: entry)}
     end
   end
 
   defp heavy_entry(_, at, _), do: {:refused, {at, :not_a_command}}
+
+  # F-369: the keys a run's needs may name; `Runs.heavy/1` checks their values.
+  defp needs(nil, _at), do: {:ok, nil}
+
+  defp needs(needs, at) do
+    with :ok <- known(needs, Map.keys(@needs), at <> "."),
+         do: {:ok, Map.new(needs, fn {k, v} -> {@needs[k], v} end)}
+  end
 
   # One host or several, each the workstation or one of `hosts`.
   defp heavy_host(nil, _at, _known), do: :ok

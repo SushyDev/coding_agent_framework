@@ -38,6 +38,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
         match: ~r/^: mix test\b/,
         class: :heavy,
         host: "box",
+        name: "suite",
         forwards: [%{unix: db, env: [{"PGHOST", :dir}, {"PGPORT", "5432"}]}]
       },
       %{
@@ -125,6 +126,9 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     assert out =~ "sent\n"
     assert_receive {:bytes, "hello"}, 5_000
     assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_f1")
+    # F-369: the run's time on box is kept under its entry's name.
+    assert [%{host: "box", job: "run-toolu_f1", ended: "exited", code: 0}] =
+             Jobs.history(c.jobs, "suite")
   end
 
   test "FailedForwardRefuses: a forward whose socket nothing listens on ends refused, and nothing ran",
@@ -138,6 +142,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     refute out =~ "started on"
     refute File.exists?(marker)
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_f2")
+    assert Jobs.history(c.jobs, Regex.source(~r/^: mix check\b/)) == []
   end
 
   test "a heavy entry's forwards out of shape refuse the list at once" do

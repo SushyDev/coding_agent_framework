@@ -48,6 +48,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   shape `Jobs` cannot read `refused bad_forwards -`; either way nothing ran. A run the plug
   takes on the workstation instead has no forwards: the socket is already there.
 
+  **Its history** (F-369). The job's `history:` is the matched entry's key (`Runs.entry/2`), so
+  `Jobs` writes the run's time on that host once the run's call reads its end.
+
   **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With the plug's `drain:`, the run is
   followed by `Runs.Drain` while it streams. A stop's drain ends the stream `ended unknown
   stopping` and ends the run's process with no cancel: the job runs on, its row owed and its
@@ -106,7 +109,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       lease = %{class: ask.class, module: ask.agent, units: units}
       run_opts = [timeout: opts.remote_timeout, lease: lease, lease_wait: ask.wait]
       run_opts = run_opts ++ [fetch: Map.get(ask, :fetch) || [], alone: true]
-      run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, [])]
+      run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
       me = self()
 
       # Linked, so a crash of either ends both; every other end of this request ends it too.

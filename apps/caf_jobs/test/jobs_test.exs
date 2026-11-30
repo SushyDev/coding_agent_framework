@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.JobsTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Jobs.Table
+  doctest CodingAgentFramework.Jobs.History
   doctest CodingAgentFramework.Jobs.Work
 
   import CodingAgentFramework.TestHost
@@ -281,6 +282,59 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{job: "jd", end: {:unknown, :timeout}, fetch: :not_fetched}} = late(c.jobs)
     assert %{state: "timedout", late: "told"} = Enum.find(Jobs.rows(c.jobs), &(&1.id == "jd"))
     no_second(c.jobs)
+  end
+
+  describe "run history (F-369)" do
+    test "a run with a history key writes one row at its end; past N per key and host the oldest go",
+         c do
+      stop_supervised!(Jobs)
+      jobs = start_supervised!({Jobs, c.opts ++ [history_keep: 2]})
+      c = %{c | jobs: jobs}
+      suite = [history: "^mix test"]
+
+      assert {:ok, %{exit: 0}} = run(c, "h1", "test", ~w(exit 0), suite)
+      assert [row] = Jobs.history(jobs, "^mix test")
+      assert %{key: "^mix test", host: "test", job: "h1", ended: "exited", code: 0} = row
+      assert is_integer(row.duration) and row.duration >= 0
+      assert is_integer(row.at)
+
+      # A run with no key writes none; another key and another host keep rows of their own.
+      assert {:ok, %{exit: 0}} = run(c, "h0", "test", ~w(exit 0))
+      assert {:ok, %{exit: 0}} = run(c, "hb", "box", ~w(exit 0), suite)
+      assert {:ok, %{exit: 0}} = run(c, "hk", "test", ~w(exit 0), history: "lint")
+
+      assert {:ok, %{exit: 3}} = run(c, "h2", "test", ~w(exit 3), suite)
+      assert {:ok, %{exit: 0}} = run(c, "h3", "test", ~w(exit 0), suite)
+
+      assert [{"box", "hb", 0}, {"test", "h2", 3}, {"test", "h3", 0}] ==
+               jobs
+               |> Jobs.history("^mix test")
+               |> Enum.map(&{&1.host, &1.job, &1.code})
+               |> Enum.sort()
+
+      assert [%{job: "hk"}] = Jobs.history(jobs, "lint")
+    end
+
+    test "a timeout is a row with no code; an end read late writes none", c do
+      assert {:unknown, {:timeout, _}} =
+               run(c, "ht", "box", ["wait"], timeout: 500, history: "suite")
+
+      assert [%{job: "ht", ended: "timedout", code: nil}] = Jobs.history(c.jobs, "suite")
+
+      task = Task.async(fn -> run(c, "hd", "box", ["wait"], timeout: 1_000, history: "suite") end)
+      {:ok, _} = pid(c, 2)
+      File.write!(Path.join(c.dir, "down"), "")
+      assert {:unknown, :dropped} = Task.await(task, 15_000)
+      File.rm!(Path.join(c.dir, "down"))
+      assert {:ok, %{job: "hd", end: {:unknown, :timeout}}} = late(c.jobs)
+      assert [%{job: "ht"}] = Jobs.history(c.jobs, "suite")
+    end
+
+    test "a key that is not a name is refused before any row", c do
+      assert {:refused, {:bad, :history}} = run(c, "hx", "test", ~w(exit 0), history: "")
+      assert {:refused, {:bad, :history}} = run(c, "hy", "test", ~w(exit 0), history: :suite)
+      assert row(c, "hx") == nil
+    end
   end
 
   test "JobGoneAtEnd: a child the command left in its group is ended at the command's exit",

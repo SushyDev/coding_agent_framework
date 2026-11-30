@@ -126,6 +126,7 @@ defmodule CodingAgentFramework.Runs do
 
   alias CodingAgentFramework.{Holder, Programs}
   alias CodingAgentFramework.Jobs.Forwards
+  alias CodingAgentFramework.Pool.Place
 
   @enforce_keys [:home, :heavy, :host, :env, :ps]
   defstruct [:home, :heavy, :host, :env, :ps]
@@ -133,7 +134,20 @@ defmodule CodingAgentFramework.Runs do
   @type t :: %__MODULE__{}
   @type class :: :heavy | :builder | :landing
   @typedoc "Why `heavy/1` refuses an entry (F-349)."
-  @type refusal :: :entry | :regex | :unanchored | :host | :forwards
+  @type refusal :: :entry | :regex | :unanchored | :host | :forwards | :needs | :name
+  @typedoc """
+  An entry as `heavy/1` reads it: its pattern compiled anchored, its class, its hosts in order
+  (nil for none), its forwards, its needs (`CodingAgentFramework.Pool.Place.needs/1`'s, every
+  default filled in) and the key its runs' history goes by (F-369).
+  """
+  @type entry :: %{
+          match: Regex.t(),
+          class: class,
+          hosts: [String.t()] | nil,
+          forwards: [map],
+          needs: Place.needs(),
+          key: String.t()
+        }
 
   @classes [:heavy, :builder, :landing]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
@@ -344,29 +358,45 @@ defmodule CodingAgentFramework.Runs do
   Checks the app's list of heavy commands, each `%{match: regex_or_string, class: class}` and
   optionally `host: name`, the host a match runs on (F-296), or `host: [name, …]`, hosts in
   order of preference, each named once (F-304), and optionally `forwards: [...]`, its job's
-  forwards (F-334), checked by `Jobs.Forwards.check/1`, the check `Jobs.run/6` makes: `{:ok,
-  [{regex, class, hosts, forwards}]}`, `hosts` a list, or nil for none, `forwards` a list,
-  empty for none, `regex` the pattern compiled anchored. A list that is not a list is
-  `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad, :heavy, {reason, i}}}`,
-  `i` its index from 0 (F-349), and `reason` one of:
+  forwards (F-334), checked by `Jobs.Forwards.check/1`, the check `Jobs.run/6` makes.
+
+  An entry may also carry `needs:` (F-369), what a run of it needs of a pool host, `%{os:
+  "linux" | "darwin", host: name, whole: boolean, cores: n, mem_per_core: bytes}`, each
+  optional: by default any OS, any host, not whole, one core and no memory
+  (`CodingAgentFramework.Pool.Place.needs/1`, the check the pool's ranking reads them by). A
+  `needs.host` stands beside the entry's `host:`, which works as before. And it may carry
+  `name:`, the key its runs' history goes by; without one the key is its pattern's source.
+
+  Answers `{:ok, [entry]}` (`t:entry/0`), `hosts` a list, or nil for none, `forwards` a list,
+  empty for none, `match` the pattern compiled anchored, `needs` with every default. A list
+  that is not a list is `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad,
+  :heavy, {reason, i}}}`, `i` its index from 0 (F-349), and `reason` one of:
 
   - `:entry`: not a map with `match` and a `class` of `:heavy`, `:builder` or `:landing`;
   - `:regex`: a `match` that is neither a `Regex` nor a string that compiles as one;
   - `:unanchored`: a pattern that does not begin with `^` or `\\A` (F-348);
   - `:host`: a `host` that is not a name or a list of names, each once;
-  - `:forwards`: `forwards` that `Jobs.Forwards.check/1` refuses.
+  - `:forwards`: `forwards` that `Jobs.Forwards.check/1` refuses;
+  - `:needs`: `needs` out of shape, or with a key it does not know (F-369);
+  - `:name`: a `name` that is not a non-empty string (F-369).
 
   Each pattern is compiled with PCRE's `anchored` option, a `Regex` recompiled from its source
   with its own options: every branch then matches only at the command's start, so `^make|mix
   test` takes `mix test` but not `grep 'mix test' f`, and `m` cannot move the start to a later
   line. `new/3` runs it; a config checks it, and each host's name, before start.
 
-      iex> {:ok, [{r, :landing, nil, []}, {_, :heavy, ["mac"], []}, {_, :heavy, ["mac", "ws"], []}]} =
+      iex> {:ok, [%{match: r, class: :landing, hosts: nil, forwards: [], key: "^make|mix test"},
+      ...>        %{class: :heavy, hosts: ["mac"]}, %{hosts: ["mac", "ws"]} = suite]} =
       ...>   CodingAgentFramework.Runs.heavy([%{match: "^make|mix test", class: :landing},
       ...>     %{match: "^mix test", class: :heavy, host: "mac"},
-      ...>     %{match: ~r/\\Amix dialyzer/, class: :heavy, host: ["mac", "ws"]}])
+      ...>     %{match: ~r/\\Amix dialyzer/, class: :heavy, host: ["mac", "ws"], name: "dialyzer",
+      ...>       needs: %{os: "linux", cores: 4}}])
       iex> {Regex.match?(r, "mix test"), Regex.match?(r, "grep 'mix test' f")}
       {true, false}
+      iex> {suite.key, suite.needs}
+      {"dialyzer", %{os: "linux", host: nil, whole: false, cores: 4, mem_per_core: 0}}
+      iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, needs: %{cores: 0}}])
+      {:refused, {:bad, :heavy, {:needs, 0}}}
       iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy},
       ...>   %{match: "^y", class: :heavy, host: ["mac", "mac"]}])
       {:refused, {:bad, :heavy, {:host, 1}}}
@@ -374,13 +404,13 @@ defmodule CodingAgentFramework.Runs do
       {:refused, {:bad, :heavy, {:entry, 0}}}
   """
   @spec heavy(term) ::
-          {:ok, [{Regex.t(), class, [String.t()] | nil, [map]}]}
+          {:ok, [entry]}
           | {:refused, {:bad, :heavy} | {:bad, :heavy, {refusal, non_neg_integer}}}
   def heavy(list) when is_list(list) do
     list
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, []}, fn {entry, i}, {:ok, acc} ->
-      case entry(entry, i) do
+      case read_entry(entry, i) do
         {:ok, e} -> {:cont, {:ok, acc ++ [e]}}
         {:refused, _} = refused -> {:halt, refused}
       end
@@ -389,25 +419,38 @@ defmodule CodingAgentFramework.Runs do
 
   def heavy(_), do: {:refused, {:bad, :heavy}}
 
-  defp entry(%{match: match, class: class} = e, i) when class in @classes do
+  defp read_entry(%{match: match, class: class} = e, i) when class in @classes do
     forwards = Map.get(e, :forwards, [])
+    checked = {regex(match), hosts(Map.get(e, :host)), Forwards.check(forwards)}
 
-    case {regex(match), hosts(Map.get(e, :host)), Forwards.check(forwards)} do
-      {reason, _, _} when reason in [:regex, :unanchored] ->
+    case {checked, Place.needs(Map.get(e, :needs)), name(Map.get(e, :name, :none))} do
+      {{reason, _, _}, _, _} when reason in [:regex, :unanchored] ->
         {:refused, {:bad, :heavy, {reason, i}}}
 
-      {_, :bad, _} ->
+      {{_, :bad, _}, _, _} ->
         {:refused, {:bad, :heavy, {:host, i}}}
 
-      {_, _, {:refused, _}} ->
+      {{_, _, {:refused, _}}, _, _} ->
         {:refused, {:bad, :heavy, {:forwards, i}}}
 
-      {r, hosts, :ok} ->
-        {:ok, {r, class, hosts, forwards}}
+      {_, :bad, _} ->
+        {:refused, {:bad, :heavy, {:needs, i}}}
+
+      {_, _, :bad} ->
+        {:refused, {:bad, :heavy, {:name, i}}}
+
+      {{r, hosts, :ok}, {:ok, needs}, name} ->
+        key = name || Regex.source(r)
+        {:ok, %{match: r, class: class, hosts: hosts, forwards: forwards, needs: needs, key: key}}
     end
   end
 
-  defp entry(_, i), do: {:refused, {:bad, :heavy, {:entry, i}}}
+  defp read_entry(_, i), do: {:refused, {:bad, :heavy, {:entry, i}}}
+
+  # An entry's own name keys its history past an edit of its pattern (F-369).
+  defp name(:none), do: nil
+  defp name(name) when is_binary(name) and name != "", do: name
+  defp name(_), do: :bad
 
   # One host, or several in order of preference, each named once (F-304).
   defp hosts(nil), do: nil
@@ -503,7 +546,7 @@ defmodule CodingAgentFramework.Runs do
   @spec hosts(t, String.t()) :: {:ok, class, [String.t()] | nil} | :none
   def hosts(%__MODULE__{} = runs, command) do
     case first(runs, command) do
-      {_, class, hosts, _forwards} -> {:ok, class, hosts}
+      %{class: class, hosts: hosts} -> {:ok, class, hosts}
       nil -> :none
     end
   end
@@ -525,13 +568,34 @@ defmodule CodingAgentFramework.Runs do
   @spec forwards(t, String.t()) :: [map]
   def forwards(%__MODULE__{} = runs, command) do
     case first(runs, command) do
-      {_, _class, _hosts, forwards} -> forwards
+      %{forwards: forwards} -> forwards
       nil -> []
     end
   end
 
+  @doc """
+  The first heavy entry `command` matches, as `heavy/1` reads it (its `needs` and its history
+  `key` included, F-369), or `:none`. `Runs.Plug` passes its key to the job, so `Jobs` writes
+  the run's time under it.
+
+      iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
+      ...>   CodingAgentFramework.TestHost.programs(),
+      ...>   [%{match: "^mix test", class: :heavy, host: "mac", needs: %{whole: true}}])
+      iex> {:ok, %{key: "^mix test", needs: %{whole: true}}} =
+      ...>   CodingAgentFramework.Runs.entry(runs, "mix test")
+      iex> CodingAgentFramework.Runs.entry(runs, "ls")
+      :none
+  """
+  @spec entry(t, String.t()) :: {:ok, entry} | :none
+  def entry(%__MODULE__{} = runs, command) do
+    case first(runs, command) do
+      %{} = entry -> {:ok, entry}
+      nil -> :none
+    end
+  end
+
   defp first(%__MODULE__{heavy: heavy}, command),
-    do: Enum.find(heavy, fn {r, _, _, _} -> Regex.match?(r, command) end)
+    do: Enum.find(heavy, &Regex.match?(&1.match, command))
 
   @doc """
   The folders the framework knows, as `folder/2` reads them: `checkouts`, each configured
