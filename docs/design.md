@@ -1602,6 +1602,12 @@ any reply does (new-4).
     ends `scheduler_ended` at once, its row `refused` with nothing sent, often before
     `rest_for_one` stops the drain after the `Scheduler`; `Runs.Remote` answers it `retry
     scheduler_gone …`, as `Runs.Plug` does a slot run, and the wrapper asks again as above.
+    The same holds when it ended before the request was queued (F-419): the request's call
+    answers `no_scheduler` (already gone) or an unknown exit (gone during the call), and
+    the row is `refused`. Nothing was sent, since the request comes before the start. A grant
+    the ended `Scheduler` may have written is held by that row and released, and the ask
+    again is a new job id, so it is never handed back. `SchedulerEnds` takes any row `asked`,
+    queued or not.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting

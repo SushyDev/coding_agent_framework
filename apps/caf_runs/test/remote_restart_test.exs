@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # port and ledgers. Each host is a test sshd of this test's own (TestSshd): `box` takes the
   # `--host` runs under its slot, and `a` is the one pool host, found by a `Hosts` of the test's
   # own, its beats a stand-in the test sets. F-418 (`SchedulerEnds`): the `Scheduler` alone
-  # ending is told `retry scheduler_gone …` the same way.
+  # ending is told `retry scheduler_gone …` the same way, and so (F-419) is one that ended
+  # before the request was queued.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
@@ -254,6 +255,57 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     end
   end
 
+  # A job's call still in its lease request's call to the `Scheduler` (F-419): it monitors the
+  # `Scheduler` while it waits for the reply, inside `Jobs`' lease step (which no other call
+  # to the `Scheduler` passes through).
+  defp requesting(scheduler) do
+    {:monitored_by, pids} = Process.info(scheduler, :monitored_by)
+
+    in_request = fn pid ->
+      case Process.info(pid, :current_stacktrace) do
+        {:current_stacktrace, frames} ->
+          Enum.any?(frames, &match?({Jobs, :lease, 6, _}, &1))
+
+        nil ->
+          false
+      end
+    end
+
+    case Enum.find(pids, in_request) do
+      nil -> {:waiting, pids}
+      pid -> {:ok, pid}
+    end
+  end
+
+  # The wrapper's first line after the `Scheduler`'s end: told to ask again, never refused
+  # (`not run: …`). Answers the wall-clock time it was read, after the first ask.
+  defp told(err) do
+    assert {:ok, said} = await(fn -> File.read(err) end, &(&1 =~ "caf-run: not "), 30_000)
+    assert said =~ "caf-run: not granted yet (scheduler_gone)"
+    System.os_time(:millisecond)
+  end
+
+  # The run told to ask again ran once, as its next job, granted once with its first ask's time.
+  defp ran_once(c, id, {run, err, marker}, told) do
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    log = File.read!(err)
+    retry = ~r/caf-run: not granted yet \(scheduler_gone\); asking again for up to \d+ s\n/
+    assert [_once] = Regex.scan(retry, log)
+    refute log =~ "(stopping)"
+    assert log =~ "caf-run: started on a (job run-#{id}-2)\n"
+    assert File.read!(marker) == "x\n"
+
+    # The first job sent nothing: its call wrote it `refused`, or the next `Jobs` read it
+    # `interrupted` when its own `Jobs` was stopping. It holds no grant.
+    assert {:ok, %{state: state}} = row(c, "run-#{id}-1")
+    assert state in ~w(refused interrupted)
+    assert {:ok, %{id: second}} = Jobs.result(part(c.tab, :jobs), "run-#{id}")
+    assert second == "run-#{id}-2"
+    assert granted(c, "job:run-#{id}-1") == []
+    assert [%{host: "a", asked_at: first}] = granted(c, "job:run-#{id}-2")
+    assert first < told
+  end
+
   # Waits for the run's first job to be asked of the `Scheduler`, then stops the node.
   defp stop_while_asked(c, job) do
     asked(c, job)
@@ -361,6 +413,44 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert granted(c, "job:run-toolu_r5-1") == []
     assert [%{host: "a", asked_at: first}] = granted(c, "job:run-toolu_r5-2")
     assert first < killed
+  end
+
+  # F-419: the `Scheduler` ends during the job's lease request's call, before the request is
+  # queued; the call exits, `{:unknown, {:exit, :killed}}`. The `Scheduler` is held still
+  # (`:sys.suspend/1`) so the call is surely in it when it ends. No drain is followed, as above.
+  test "a pool run whose Scheduler ends during its lease request asks again, once", c do
+    c = Map.put(c, :follow, false)
+    :ets.insert(c.tab, {:units, %{}})
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    scheduler = part(c.tab, :scheduler)
+    :ok = :sys.suspend(scheduler)
+    {run, err} = wrapper(c, "toolu_r6", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    {:ok, _call} = await(fn -> requesting(scheduler) end, 30_000)
+    Process.exit(scheduler, :kill)
+
+    told = told(err)
+    beat(c)
+    ran_once(c, "toolu_r6", {run, err, marker}, told)
+  end
+
+  # F-419: the `Scheduler` is already gone when the job asks for its lease: `Jobs` still holds
+  # its pid, as in the moment before `rest_for_one` restarts `Jobs` after it. Only the
+  # `Scheduler` is stopped, so `Jobs` answers `no_scheduler`; then both come back.
+  test "a pool run asked while its Scheduler is already gone asks again, once", c do
+    :ets.insert(c.tab, {:units, %{}})
+    first_tree(c)
+    sup = part(c.tab, :sup)
+    :ok = Supervisor.terminate_child(sup, :scheduler)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_r7", "--pool", ": suite; echo x >> #{marker}; echo ran")
+
+    told = told(err)
+    {:ok, _} = Supervisor.restart_child(sup, :scheduler)
+    # `Jobs` again, with the new `Scheduler`'s pid (`rest_for_one` restarts the drain after it).
+    Process.exit(part(c.tab, :jobs), :kill)
+    beat(c)
+    ran_once(c, "toolu_r7", {run, err, marker}, told)
   end
 
   test "a pool run whose job was sent is not asked again: its end is the run's, as F-371 reads it",
