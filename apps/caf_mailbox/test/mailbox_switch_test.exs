@@ -150,17 +150,19 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     main(ctx, ctx.sessions, status_line: :draw, effort: "high")
     m = mailbox(ctx, ctx.sessions)
     assert {:ok, first} = digest(ctx, nil)
-    started = System.monotonic_time(:millisecond)
 
-    # Two draws more with nothing typed: the session redraws while idle.
-    assert {:ok, second} = digest(ctx, first)
-    assert {:ok, third} = digest(ctx, second)
-    assert System.monotonic_time(:millisecond) - started >= 1_500
+    # Two draws more with nothing typed: the session redraws while idle. The interval is read
+    # from the draws' own times, not from when this test saw them: on a loaded host the first
+    # can be seen late and the third at once (F-401).
+    assert {:ok, second} = digest(ctx, first.digest)
+    assert {:ok, third} = digest(ctx, second.digest)
+
+    assert third.at - first.at >= 1_500
 
     assert {:ok, %{effort: "high"}} = Mailbox.set_effort(m, "main", "high", fresh: 1_500)
     assert ScreenStandIn.submitted(ctx.dir) == []
     assert %{effort: "high", effort_source: "status_line"} = row(ctx)
-    assert {:ok, _} = digest(ctx, third)
+    assert {:ok, _} = digest(ctx, third.digest)
   end
 
   test "the checks refuse before anything is typed", ctx do
@@ -233,15 +235,25 @@ defmodule CodingAgentFramework.MailboxSwitchTest do
     end)
   end
 
-  # The session's reading's digest, once the Registry reads one other than `before`.
+  # The session's reading once the Registry reads one whose digest is not `before`: its digest,
+  # and the draw's own time, its input's `total_duration_ms` (the stand-in's time since its
+  # start as it drew), from the status file whose bytes the digest is of. A file that moved on
+  # since the read is taken with the next read.
   defp digest(ctx, before) do
     await(fn ->
       {:ok, _} = CodingAgentFramework.Registry.read(ctx.registry)
       {:ok, %{rows: rows}} = CodingAgentFramework.Registry.rows(ctx.registry, "work")
 
-      case Enum.find(rows, &(&1.line_digest not in [nil, before])) do
-        nil -> nil
-        row -> {:ok, row.line_digest}
+      with %{line_digest: digest, session_id: sid} <-
+             Enum.find(rows, &(&1.line_digest not in [nil, before])),
+           file = Path.join(Accounts.status_dir(ctx.account.config_dir), "#{sid}.json"),
+           {:ok, bytes} <- File.read(file),
+           ^digest <-
+             :crypto.hash(:sha256, bytes) |> binary_part(0, 16) |> Base.encode16(case: :lower),
+           {:ok, %{"cost" => %{"total_duration_ms" => at}}} <- JSON.decode(bytes) do
+        {:ok, %{digest: digest, at: at}}
+      else
+        _ -> nil
       end
     end)
   end

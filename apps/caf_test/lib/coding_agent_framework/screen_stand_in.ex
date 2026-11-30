@@ -37,7 +37,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     check passes before a start;
   - `--version` prints the release as Claude Code does (`2.1.322 (Claude Code)`) and exits;
   - the argument after `--` is the start's prompt, run as its first turn: written to
-    `<dir>/prompts/<pid>` (`prompts/1`), its session file `busy`, then `idle`;
+    `<dir>/prompts/<pid>` (`prompts/1`), its session file `busy`, then `idle`; once that turn
+    ended, or at its first `idle` with no prompt, `settled/2` answers that `idle`'s time;
   - written with `dialogs: [:trust, :imports]` (or `trust: true`, the trust dialog alone), it
     first draws each startup dialog's screen in turn, its first option selected, as 2.1.322
     does: `trust-dialog`'s, then `imports-dialog`'s. Down and Up move the selection, Enter
@@ -248,6 +249,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     File.mkdir_p!(screens)
     File.mkdir_p!(Path.join(dir, "pids"))
     File.mkdir_p!(Path.join(dir, "prompts"))
+    File.mkdir_p!(Path.join(dir, "settled"))
     File.mkdir_p!(Path.join(dir, "argv"))
     {top, bottom} = split_at_box(File.read!(Path.join(fixtures(release), "text-typed.txt")))
     # The rule above the box is drawn by the script, with the session's name when it has one.
@@ -335,6 +337,26 @@ defmodule CodingAgentFramework.ScreenStandIn do
     case File.ls(Path.join(dir, "prompts")) do
       {:ok, files} -> Enum.map(files, &File.read!(Path.join([dir, "prompts", &1])))
       {:error, :enoent} -> []
+    end
+  end
+
+  @doc """
+  Whether the stand-in started in `dir` as process `pid` has settled: its start's first turn,
+  the start prompt's, has ended (F-401). `Sessions.start/4` may answer while that turn still
+  runs, so a test that reads the session file's times or status right after a start reads this
+  first, or it may take the session file's first `idle` for the turn's end (F-397's new-1).
+
+  Answers `{:ok, updated_at}`, the `updatedAt` (epoch ms) of the session file's `idle` that
+  ended the turn, or `{:ok, nil}` for a stand-in written with `session_file: false`; nil until
+  then, so it fits `TestHost.await/2`:
+
+      {:ok, since} = await(fn -> ScreenStandIn.settled(dir, pid) end)
+  """
+  def settled(dir, pid) do
+    case File.read(Path.join([dir, "settled", "#{pid}"])) do
+      {:ok, ""} -> {:ok, nil}
+      {:ok, ms} -> {:ok, String.to_integer(ms)}
+      {:error, :enoent} -> nil
     end
   end
 
@@ -488,7 +510,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     [ $# -gt 0 ] && screen=$1
     : 2>/dev/null > "#{dir}/pids/$$" || exit 0
     printf '%s\\n' "$given" 2>/dev/null > "#{dir}/argv/$$"
-    file=''
+    file='' wrote_at=''
     [ -n "#{session_file}" ] && file="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/sessions/$$.json}"
     # Epoch milliseconds, as the real file's `startedAt` and `updatedAt` are.
     ms() { local t=${EPOCHREALTIME/./}; printf '%s' "${t:0:13}"; }
@@ -510,8 +532,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
       waiting=''
       [ "$1" = waiting ] && waiting=', "waitingFor": "dialog open"'
       #{program!(:mkdir)} -p "${file%/*}"
+      wrote_at=$(ms)
       printf '{"pid": %d, "sessionId": "%s", "cwd": "%s", "startedAt": %s, "procStart": "%s", "version": "%s", "kind": "interactive", "name": "%s", "status": "%s", "updatedAt": %s%s}' \\
-        $$ "${resume:-stand-in-$$}" "$(json "$PWD")" "$started" "$start" '#{release}' "$(json "$name")" "$1" "$(ms)" "$waiting" > "$file.tmp"
+        $$ "${resume:-stand-in-$$}" "$(json "$PWD")" "$started" "$start" '#{release}' "$(json "$name")" "$1" "$wrote_at" "$waiting" > "$file.tmp"
       #{program!(:mv)} -f "$file.tmp" "$file"
     }
     # The rule above the box: the fixture's, or with --name the name in it, as 2.1.322 draws it.
@@ -604,14 +627,19 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # Past the startup dialogs: the session file, then the start's prompt as the first turn.
     # `busy` comes before the prompt's file, so a test that has seen the prompt knows the file's
     # next `idle` is the turn's end, not the one before it.
+    # Once that turn has ended (or at once, with no prompt), `<dir>/settled/<pid>` holds the
+    # `updatedAt` of the session file's `idle` that ended it (`settled/2`), renamed into place.
     first() {
       announce idle
       statusline
-      [ -n "$prompt" ] || return 0
-      announce busy
-      printf '%s' "$prompt" > "#{dir}/prompts/$$"
-      tx
-      announce idle
+      if [ -n "$prompt" ]; then
+        announce busy
+        printf '%s' "$prompt" > "#{dir}/prompts/$$"
+        tx
+        announce idle
+      fi
+      printf '%s' "$wrote_at" > "#{dir}/settled/$$.tmp"
+      #{program!(:mv)} -f "#{dir}/settled/$$.tmp" "#{dir}/settled/$$"
     }
     # `box` is the text the box holds, `view` how it is drawn, `pastes` the pastes in it.
     box='' view='' pastes=0
