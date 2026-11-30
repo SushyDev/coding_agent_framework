@@ -27,6 +27,7 @@ defmodule CodingAgentFramework.Mains.Starts do
   """
 
   alias CodingAgentFramework.Store
+  require Logger
 
   @columns ~w(id host project name account brief_uuid status reason called_at deadline
               created_at updated_at resume until waited start tell)a
@@ -93,11 +94,27 @@ defmodule CodingAgentFramework.Mains.Starts do
   @doc """
   The start's request a `waiting` row keeps (`waiting/2`), read back as a term: `%{project,
   brief, from, model, meta, resume, kept, effort, kept_effort, title}`, each nil for a row with
-  none. `Store.load/2` drops a key not listed here, so every key a start or resume keeps is
-  listed (F-357's new-1: a waited start's `title` was lost).
+  none. `Store.load/2` keeps only the keys listed here, so every key a start or resume keeps is
+  listed (F-357's new-1: a waited start's `title` was lost), and a test builds both requests
+  through `Mains` and reads them back whole (F-365). A key the row holds that is not listed is
+  dropped with one warning naming the keys and the row's id, not refused: an older row may hold
+  a key a newer build no longer keeps.
+
+      iex> bytes = :erlang.term_to_binary(%{project: "app", title: "Acme - app"})
+      iex> request = CodingAgentFramework.Mains.Starts.request(%{id: 3, start: bytes})
+      iex> {request.project, request.title, request.brief}
+      {"app", "Acme - app", nil}
   """
   @spec request(map) :: map
-  def request(row), do: elem(Store.load(row[:start], @request), 0)
+  def request(row) do
+    {request, problems} = Store.load(row[:start], @request)
+
+    for {:unknown_fields, keys} <- problems do
+      Logger.warning("mains: start #{row[:id]}'s kept request drops keys #{inspect(keys)}")
+    end
+
+    request
+  end
 
   @doc "Sets `fields` on row `id`."
   @spec update(db, integer, keyword) :: :ok
