@@ -209,6 +209,9 @@ defmodule CodingAgentFramework.Delegates do
   It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
   (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
   on its own `interval:`, and its cues reach `cue/2`. Only a stop reads its one session's log.
+  So it asks the `stream:` for its interval first (`Stream.interval/2`), before any row, and a
+  `Stream` with none refuses the start as `{:error, {:bad, :stream_interval}}` (F-393); a
+  `Stream` that does not answer refuses it with that call's `{:unknown, reason}`'s reason.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -465,7 +468,9 @@ defmodule CodingAgentFramework.Delegates do
     keys = ~w(host sessions stream usage accounts transcripts mailbox projects launch)a
     s = Map.new(keys, &{&1, Keyword.fetch!(opts, &1)})
 
-    with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+    # First, so a refused start changes no row.
+    with :ok <- reads_alone(s.stream),
+         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), s.host),
          {:ok, _} <- hand_over(s.sessions, Table.old_tree(db)),
          :ok <- Table.rebuild(db),
@@ -517,6 +522,18 @@ defmodule CodingAgentFramework.Delegates do
       {:ok, s, {:continue, :settle}}
     else
       {_, reason} -> {:stop, reason}
+    end
+  end
+
+  # F-393 (F-360's new-3): it never asks `Stream` for a read of every log, so a `Stream` with
+  # no interval would fold nothing for it. The tree starts `Stream` before it, so the call
+  # needs no process that was not already up; its bound is a start's, so a `Stream` busy in a
+  # slow read of every log delays the start rather than failing it.
+  defp reads_alone(stream) do
+    case Stream.interval(stream, timeout: @call) do
+      {:ok, ms} when is_integer(ms) and ms > 0 -> :ok
+      {:ok, _} -> {:refused, {:bad, :stream_interval}}
+      other -> other
     end
   end
 
