@@ -48,7 +48,9 @@ defmodule CodingAgentFramework.Sessions do
   startup dialog on it, is read only by the release. One still not read at the deadline makes
   the row `unknown`, reason `release`, never `orphan`: its pane may show a dialog no one read.
   A read that answers after that is still written on the row, so the next read of its pane
-  finds the dialog.
+  finds the dialog. The row keeps the launch's `claude` path (F-424), so a release still nil
+  after the call, a running row's or an unknown one's, even after a restart of `Sessions`, is
+  read again at its settle, one read per name at a time in a task.
 
   **An interactive start's prompt** (`prompt:`, F-137: `Mailbox`'s `launch` transport) is
   written to `<dtach dir>/<name>.prompt`, and the hold runs `ClaudeCLI.prompted/5`, which reads
@@ -353,11 +355,18 @@ defmodule CodingAgentFramework.Sessions do
   waits, and offers a startup dialog once it is read (F-410); one whose release is still not
   read at its deadline answers `{:unknown, {:release, why}}`, `why` the last read's failure
   (`{:timeout, ms}`, `{:exit, status}`, `:unreadable`, …), and its row is `unknown` with
-  reason `release`, in place of `{:unknown, :no_session_file}`.
+  reason `release`, in place of `{:unknown, :no_session_file}`. A read of the pane that fails
+  is not a screen with no dialog (F-424): a start whose pane read at its deadline fails (its
+  viewer did not open or is gone, or the `Inlet` did not answer) answers `{:unknown, {:viewer,
+  why}}`, `why` that read's failure (`:no_pane`, `{:timeout, ms}`, …), and its row is
+  `unknown` with reason `viewer`, never `orphan`: a later read of its pane finds its dialog.
+  The row keeps the launch's `claude:` path, so a release still nil once the call answered is
+  read again at a settle of the row, running or unknown.
 
       Sessions.start(sessions, "main", account, launch)
       #=> {:unknown, {:dialog, :trust}}
       #=> {:unknown, {:release, {:exit, 1}}}
+      #=> {:unknown, {:viewer, :no_pane}}
 
       Sessions.start(sessions, "reviewer", account,
         role: :delegate, parent: "app-main", worktree: %{project: project, branch: "unit/review"},
@@ -884,6 +893,8 @@ defmodule CodingAgentFramework.Sessions do
         look: Keyword.get(opts, :look, 5_000),
         looking: false,
         peeking: %{},
+        # name -> the ref of the read again of a release a row with no call has nil (F-424).
+        rereading: %{},
         # name -> the ref of the read of a running row's pane for a menu under way (F-198).
         menus: %{},
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
@@ -997,6 +1008,8 @@ defmodule CodingAgentFramework.Sessions do
          row = Map.put(row, :trust, trust),
          release = release(state, role, launch),
          row = Map.put(row, :release, release_of(release)),
+         # The program's path, so a release not read is read again after the call (F-424).
+         row = Map.put(row, :claude, if(role == :parent, do: launch[:claude])),
          {:ok, viewer} <- viewer_command(state, row),
          {:ok, act} <- claim(state, name, resume) do
       # RowWritten: the row first, as starting, with the start's wall-clock deadline.
@@ -1836,10 +1849,30 @@ defmodule CodingAgentFramework.Sessions do
     {:noreply, look_later(state)}
   end
 
-  # A start's release read again (`reread/3`, F-410).
+  # A start's release read again (`reread/3`, F-410), or a settled row's (F-424).
   def handle_info({ref, {:release, name, started, answer}}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, released(state, ref, name, started, answer)}
+
+    state =
+      if state.rereading[name] == ref,
+        do: %{state | rereading: Map.delete(state.rereading, name)},
+        else: state
+
+    {:noreply, state |> released(ref, name, started, answer) |> look_later()}
+  end
+
+  # A settle's read again of a running or unknown row's nil release (F-424): one read per name
+  # at a time, none while a call is under way for it, by the path the row keeps.
+  def handle_info({:reread, name}, state) do
+    row = Table.get(state.db, state.host.name, name)
+
+    if Map.has_key?(state.rereading, name) or Map.has_key?(state.pending, name) or
+         not rereadable?(state, row) do
+      {:noreply, state}
+    else
+      task = release_task(state.host, row.claude, name, row.started_at)
+      {:noreply, %{state | rereading: Map.put(state.rereading, name, task.ref)}}
+    end
   end
 
   # A sweep ended (F-311): its path is given back, and the next name's turn is taken. Its
@@ -1987,17 +2020,23 @@ defmodule CodingAgentFramework.Sessions do
 
   # The start's deadline with no session file: a row on a dialog waits on a person. One whose
   # pane was never read for want of a release is unknown, reason `release`, and the answer
-  # names the last read's failure (Dialog.tla's Deadline, F-410).
+  # names the last read's failure (Dialog.tla's Deadline, F-410). One whose pane read, in the
+  # same step, failed is unknown, reason `viewer`, and the answer names that failure (F-424):
+  # a failed read is not a screen with no dialog.
   defp late(state, row, pending) do
-    look_at(state, row)
+    looked = look_at(state, row)
 
-    case {Table.get(state.db, row.host, row.name), unread(state, row, pending)} do
-      {%{status: "dialog"} = now, _} ->
+    case {Table.get(state.db, row.host, row.name), unread(state, row, pending), looked} do
+      {%{status: "dialog"} = now, _, _} ->
         {:unknown, {:dialog, Dialog.shown(now).kind}}
 
-      {_, {:unknown, why}} ->
+      {_, {:unknown, why}, _} ->
         write(state, row, status: "unknown", reason: "release")
         {:unknown, {:release, why}}
+
+      {_, :read, {:unread, why}} ->
+        write(state, row, status: "unknown", reason: "viewer")
+        {:unknown, {:viewer, why}}
 
       _ ->
         why = unconfirmed(row)
@@ -2024,21 +2063,8 @@ defmodule CodingAgentFramework.Sessions do
   defp reread(state, name, %{releasing: nil, row: row} = pending) do
     case unread(state, row, pending) do
       {:unknown, _} ->
-        {host, claude} = {state.host, pending.claude}
         started = (Table.get(state.db, row.host, name) || %{})[:started_at]
-
-        task =
-          Task.async(fn ->
-            answer =
-              try do
-                read_release(host, claude)
-              catch
-                how, _ -> {:unknown, {how, :release}}
-              end
-
-            {:release, name, started, answer}
-          end)
-
+        task = release_task(state.host, pending.claude, name, started)
         put_in(state.pending[name], %{pending | releasing: task.ref})
 
       :read ->
@@ -2048,11 +2074,40 @@ defmodule CodingAgentFramework.Sessions do
 
   defp reread(state, _name, _pending), do: state
 
+  # `claude --version` read in a task, answered to this process as `{:release, …}`.
+  defp release_task(host, claude, name, started) do
+    Task.async(fn ->
+      answer =
+        try do
+          read_release(host, claude)
+        catch
+          how, _ -> {:unknown, {how, :release}}
+        end
+
+      {:release, name, started, answer}
+    end)
+  end
+
+  # A row with no call under way whose release a settle reads again (F-424): an interactive one,
+  # running or unknown, with a nil release, the path it launched, and an `Inlet` to read its pane
+  # by the release.
+  defp rereadable?(%{inlet: nil}, _row), do: false
+
+  defp rereadable?(_state, %{role: "parent", release: nil, claude: "/" <> _, status: status}),
+    do: status in ["running", "unknown"]
+
+  defp rereadable?(_state, _row), do: false
+
+  defp reread_later(state, row) do
+    if rereadable?(state, row), do: send(self(), {:reread, row.name})
+    :ok
+  end
+
   # A release read again: the start's, while its call waits, on the row and the call's copy of
   # it, so the next check reads the pane by it; a failure is the one the deadline names. Once
   # the call answered, a release read is still the row's while it is the same start, unknown
   # or starting, with no call under way, so the next settle's read of its pane finds its
-  # dialog (F-151).
+  # dialog (F-151); and a running row's (F-424), so its typed writes go and its menus are read.
   defp released(state, ref, name, started, answer) do
     case {state.pending[name], answer} do
       {%{releasing: ^ref} = pending, {:ok, release}} ->
@@ -2073,7 +2128,7 @@ defmodule CodingAgentFramework.Sessions do
       {nil, {:ok, release}} ->
         case Table.get(state.db, state.host.name, name) do
           %{status: status, started_at: ^started, release: nil} = row
-          when status in ["starting", "unknown"] ->
+          when status in ["starting", "unknown", "running"] ->
             write(state, row, release: release)
 
           _ ->
@@ -2089,7 +2144,11 @@ defmodule CodingAgentFramework.Sessions do
 
   # Reads an interactive start's pane (Dialog.tla's Read): a startup dialog becomes the row's,
   # with a cue, and the app's callback is asked once for its kind. Answers `{:ask, kind}` when
-  # the dialog waits on a person, `:pressed` when an answer to it went or was tried, or `:none`.
+  # the dialog waits on a person, `:pressed` when an answer to it went or was tried, `:none` for
+  # a screen with no startup dialog, or `{:unread, why}` for a read that failed (F-424): the
+  # viewer did not open or is gone, the `Inlet` refused (`:no_release`) or did not answer. A
+  # screen `Screen` does not recognize was read: it is `:none`. With no `Inlet`, or for a
+  # headless row, the pane is never read and the answer is `:none`, as before.
   defp look_at(%{inlet: nil}, _row), do: :none
   defp look_at(_state, %{role: role}) when role != "parent", do: :none
 
@@ -2103,7 +2162,7 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # What a read of the row's pane showed: a startup dialog becomes the row's, as `look_at/2`
-  # says; anything else, or a failed read, decides nothing.
+  # says; anything else, or a failed read, decides nothing, and a failed read says so.
   defp shown(state, row, look) do
     with {:ok, screen} <- look,
          true <- Dialog.startup?(screen),
@@ -2121,6 +2180,8 @@ defmodule CodingAgentFramework.Sessions do
         decide(state, Table.get(state.db, row.host, row.name), shown)
       end
     else
+      {:unknown, {:unrecognized, _}} -> :none
+      {failed, why} when failed in [:refused, :unknown] -> {:unread, why}
       _ -> :none
     end
   end
@@ -2468,17 +2529,19 @@ defmodule CodingAgentFramework.Sessions do
         running(state, row, file)
 
       # A pane on a startup dialog waits on a person, never an orphan (Dialog.tla's Deadline);
-      # nor does a pane never read for want of a release (F-410), which may show one.
+      # nor does a pane not read, for want of a release (F-410) or by a read that failed
+      # (F-424), which may show one: unknown, with that reason.
       {:live, why} when past? ->
-        cond do
-          look_at(state, row) != :none ->
-            :ok
-
-          unread(state, row, nil) != :read ->
-            write(state, row, status: "unknown", reason: "release")
-
-          true ->
+        case look_at(state, row) do
+          :none ->
             orphan_held(state, row, why)
+
+          {:unread, _} ->
+            reason = if unread(state, row, nil) == :read, do: "viewer", else: "release"
+            write(state, row, status: "unknown", reason: reason)
+
+          _dialog ->
+            :ok
         end
 
       {:unheld, file} when past? ->
@@ -2510,13 +2573,21 @@ defmodule CodingAgentFramework.Sessions do
   # that process runs on a dead socket, and stopped once its socket is dead with no such file.
   # Else its pane is read, in a task (`peek/2`, F-153): a start that met a screen `Screen` does
   # not read (Claude Code's first run on a new account, say) went unknown, and the startup
-  # dialog after it becomes the row's (F-151).
+  # dialog after it becomes the row's (F-151). A nil release is read again first (F-424).
   defp settle_row(state, %{status: "unknown"} = row, read?) do
     case confirm(state, row, read?) do
-      {:ok, file} -> running(state, row, file)
-      {:unheld, file} -> orphan(state, row, file)
-      {:dead, _} -> write(state, row, status: "stopped")
-      _ -> peek(state, row)
+      {:ok, file} ->
+        running(state, row, file)
+
+      {:unheld, file} ->
+        orphan(state, row, file)
+
+      {:dead, _} ->
+        write(state, row, status: "stopped")
+
+      _ ->
+        reread_later(state, row)
+        peek(state, row)
     end
   end
 
@@ -2581,8 +2652,9 @@ defmodule CodingAgentFramework.Sessions do
             do: write(state, row, status: "stopped", reason: "exited"),
             else: undecided(row, "process #{gone}, socket #{inspect(socket)}")
 
+        # A live interactive row whose release was never read reads it again (F-424).
         :live ->
-          :ok
+          reread_later(state, row)
 
         other ->
           undecided(row, "process #{inspect(other)}")

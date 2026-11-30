@@ -2477,7 +2477,17 @@ release is still not read at its deadline answers `{:unknown, {:release, why}}`,
 starting row a restart left is settled the same way. A read that answers after that is written
 on the row, and the next read of its pane finds the dialog. The start is not refused at a
 failed first read: nothing is held then, but a load spike that slows `claude --version` past
-its 5 s bound would refuse a main session's start and drop its brief.
+its 5 s bound would refuse a main session's start and drop its brief. The row keeps the
+launch's `claude` path, so a release still not read once the call answered (a start confirmed
+with no dialog, say) is read again at a settle of the row, running or unknown, after a restart
+too (F-424); until then the `Inlet` types nothing to it.
+
+A read of the pane that fails is not a screen with no dialog (F-410's new-1). The pane is read
+through the row's viewer, which may not have opened or may be gone, and the `Inlet` may not
+answer. A start whose pane read at its deadline fails answers `{:unknown, {:viewer, why}}`, and
+its row is `unknown` with reason `viewer`, never `orphan`; a starting row a restart left is
+settled the same way, and a later read of the unknown row's pane finds its dialog (F-424). A
+screen `Screen` does not recognize was read, so it counts as no dialog, as before.
 
 Nothing answers a startup dialog on its own but the operator's rule below. The app may give
 `Sessions` a callback, `fn kind, options -> {:answer, label} | :ask end`, asked once per kind;
@@ -3993,7 +4003,10 @@ start reads again (`ReadRelease`, with no fairness, so it may never come), and t
 fair now, makes a start with none `unknown`, reason `release`. It checks the invariant
 `UnknownNamed` and the liveness `Offered` (a start whose pane shows a dialog offers it or names
 its release); `Break_Dialog_ReleaseUnnamed`, F-404's code (the reason `no_session_file`),
-breaks `Offered`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
+breaks `Offered`. F-424's `Dialog_Viewer` adds a pane read that may fail (`ViewerFails`,
+`ViewerChanges` with no fairness): nothing is read while it fails, and a start whose deadline's
+read fails is `unknown`, reason `viewer`; `Break_Dialog_ViewerUnread` (a failed read taken as no
+dialog, so the row is an orphan) breaks `NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
