@@ -1596,10 +1596,11 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert Scheduler.Table.all(db) == leases
   end
 
-  # F-340: a heavy command's wrapper queued on the intake's port at a stop is refused `stopping`
-  # by `Scheduler.Drain` before the listener goes: it exits 75 with nothing run, the stop does
-  # not wait out the listener's bound, and after the next start its request holds no lease.
-  test "a tree stopped with a wrapper queued refuses it stopping, and grants it nothing after",
+  # F-340, F-412: a heavy command's wrapper queued on the intake's port at a stop is told
+  # `retry` by `Scheduler.Drain` before the listener goes, so the stop does not wait out the
+  # listener's bound. The wrapper is not ended: it asks again under its id, and after the next
+  # start it is granted once and runs once.
+  test "a tree stopped with a wrapper queued tells it to retry, and grants it once after",
        ctx do
     parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
     heavy = [%{match: "^make", class: :heavy}]
@@ -1634,15 +1635,31 @@ defmodule CodingAgentFramework.SurfaceTest do
     :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
     took = System.monotonic_time(:millisecond) - began
 
-    assert {:ok, %{status: 75, output: ""}} = Task.await(second, 40_000)
-    assert File.read!(err) == "caf-run: queued (position 1)\ncaf-run: not run (stopping)\n"
+    assert {:ok, _} = read_when(err, "not granted yet (stopping)")
     assert took < 20_000, "the stop took #{took} ms: the listener waited out its bound"
 
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
+
+    # The wrapper asked the new tree again: its request waits behind the held run.
+    {:ok, _} =
+      await(
+        fn ->
+          case Scheduler.waiting(parts.scheduler) do
+            %{"slot" => 1} -> {:ok, :queued}
+            other -> {:none, other}
+          end
+        end,
+        20_000
+      )
+
     File.write!(gate, "go\n")
     assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 40_000)
+    assert {:ok, %{status: 0, output: "ran\n"}} = Task.await(second, 40_000)
 
-    # The held run's lease is released by the reclaimer; the refused request holds none.
+    assert File.read!(err) =~
+             ~r/\Acaf-run: queued \(position 1\)\ncaf-run: not granted yet \(stopping\); asking again for up to \d+ s\n\z/
+
+    # The held run's lease is released by the reclaimer; the asked-again request has one grant.
     {:ok, _} =
       await(
         fn ->
@@ -1654,7 +1671,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         20_000
       )
 
-    assert [%{outcome: "refused", reason: "stopping"}] =
+    assert [%{outcome: "refused", reason: "stopping"}, %{outcome: "granted"}] =
              Enum.filter(Scheduler.leases(parts.scheduler), &(&1.request_id == "run:toolu_q"))
   end
 

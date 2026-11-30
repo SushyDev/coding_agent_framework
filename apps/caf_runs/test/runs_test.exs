@@ -395,41 +395,6 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, _} = await(fn -> released?(s, "toolu_b") end)
     end
 
-    # F-340: a stop's drain refuses a queued wrapper with no time; the one running goes on.
-    test "queued at a stop's drain: refused stopping, exit 75, nothing run", ctx do
-      s = serve(ctx)
-      gate = Path.join(ctx.dir, "gate")
-      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
-
-      first =
-        Task.async(fn ->
-          wrapped(ctx.runs, "toolu_a", ~s(echo held > '#{gate}.ran'; exec cat '#{gate}'))
-        end)
-
-      {:ok, _} = read_when(gate <> ".ran", "held")
-
-      err = Path.join(ctx.dir, "second.err")
-      cmd = ~s('#{Runs.wrapper(ctx.runs)}' heavy toolu_b fix-1 -- 'echo second' 2> '#{err}')
-
-      second =
-        Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
-
-      assert {:ok, _} = read_when(err, "caf-run: queued")
-      assert {:ok, %{refused: 1}} = Scheduler.drain(s)
-
-      assert {:ok, %{status: 75, output: ""}} = Task.await(second, 20_000)
-      assert File.read!(err) == "caf-run: queued (position 1)\ncaf-run: not run (stopping)\n"
-
-      # The run the drain found running is not touched.
-      File.write!(gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 20_000)
-
-      refute Enum.any?(
-               Scheduler.leases(s),
-               &(&1.request_id == "run:toolu_b" and &1.outcome == "granted")
-             )
-    end
-
     # F-350: the plug watches the `Scheduler` while its wrapper waits. After a restart it asks
     # the new one again under the same id; the slot freed, the wrapper is granted once and runs.
     test "queued through a restart of the Scheduler: asked again, granted once, and run", ctx do
@@ -462,22 +427,6 @@ defmodule CodingAgentFramework.RunsTest do
 
       assert [%{outcome: "granted"}] =
                Enum.filter(Scheduler.leases(new), &(&1.request_id == "run:toolu_b"))
-    end
-
-    # F-350: with no `Scheduler` back within the plug's bound, the wrapper is refused
-    # `scheduler_gone`, exits 75, and runs nothing.
-    test "queued when the Scheduler ends and none comes back: scheduler_gone, exit 75", ctx do
-      find = tree(ctx, :temporary, rejoin: 300)
-      q = held_and_queued(ctx)
-      kill!(find.())
-
-      assert {:ok, %{status: 75, output: ""}} = Task.await(q.second, 20_000)
-
-      assert File.read!(q.err) ==
-               "caf-run: queued (position 1)\ncaf-run: not run (scheduler_gone)\n"
-
-      File.write!(q.gate, "go\n")
-      assert {:ok, %{status: 0, output: "go\n"}} = Task.await(q.first, 20_000)
     end
 
     # F-350: the ledger is the truth. A grant written for the id before the `Scheduler` ended,

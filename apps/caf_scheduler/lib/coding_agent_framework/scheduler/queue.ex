@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   - **Inside a class**, a request that has waited `age` ms or more goes first, oldest first
     (aging reorders only inside its class, so it never passes the next class); otherwise the
     modules take turns, from the one after the module served last, and one module's requests go
-    in the order they came.
+    in the order they first asked (`asked_at`, then the order they came; F-412).
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> landing = %{seq: 1, asked_at: 0, req: %{class: :landing, module: "m", units: %{"slot" => 1, "lock" => 1}}}
@@ -112,7 +112,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
       [] ->
         modules = fit |> Enum.map(& &1.req.module) |> Enum.uniq() |> Enum.sort()
         module = Enum.find(modules, hd(modules), &(last == nil or &1 > last))
-        fit |> Enum.filter(&(&1.req.module == module)) |> Enum.min_by(& &1.seq)
+        # A module's requests in the order they first asked (F-412): one asked again after a
+        # stop keeps its place by its first ask's time.
+        fit |> Enum.filter(&(&1.req.module == module)) |> Enum.min_by(&{&1.asked_at, &1.seq})
 
       aged ->
         Enum.min_by(aged, &{&1.asked_at, &1.seq})
