@@ -212,7 +212,8 @@ defmodule CodingAgentFramework.Operator do
   `:not_found`, `:ended`, `:denied_by_rule`, `:classifier_only`, `:input_cut`,
   `:no_narrow_rule`, `:no_worktree`, `:shared_directory`, `:not_git`, `:tracked`,
   `:bad_settings`, `{:allowed, rule_id}` (rule `rule_id`, not removed, already puts the same
-  text in the same file), `{:already_claimed, by}`
+  text in the same file), `{:removing, rule_id}` (rule `rule_id`'s removal of that text still
+  waits on its read-back), `{:already_claimed, by}`
   (`CodingAgentFramework.Refusals.allow_action/5`).
 
       Operator.allow_action(mcp, "app-unit", "refusal:work:s1:toolu_1")

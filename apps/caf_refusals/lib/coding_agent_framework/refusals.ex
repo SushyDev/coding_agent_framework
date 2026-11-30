@@ -122,7 +122,10 @@ defmodule CodingAgentFramework.Refusals do
   tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
   `{:allowed, rule_id}` (a rule not removed, `rule_id`, already puts the same text in the same
   file, as when one command was refused twice; it applies, and writing it again would change
-  nothing to read back), or `Acts`' `{:already_claimed, by}` for a refusal allowed before.
+  nothing to read back), `{:removing, rule_id}` (rule `rule_id`'s removal of the same text from
+  the same file still waits on its read-back, and one change could read back both writes; once
+  it settles, read back or unknown, the text may be written), or `Acts`' `{:already_claimed,
+  by}` for a refusal allowed before.
   Otherwise answers `{:ok,
   %{rule_id: id, rule: text}}` once the session read the rule back and the retry notice is
   stored, or `{:unknown, :no_read_back}` with no notice by `wait:` ms (#{@read_back} by
@@ -481,15 +484,22 @@ defmodule CodingAgentFramework.Refusals do
 
   # F-385's new-5: the file holds a text once, so writing it again changes nothing, Claude Code
   # posts no `ConfigChange`, and the act could only expire. The live row that wrote it answers.
+  # F-389's new-2: while a removal of the text still waits on its read-back, Claude Code may
+  # fold that write and this one into one change, and one post would read back both; the
+  # removal answers until it settles.
   defp not_allowed(s, path, rule) do
-    live =
+    rows =
       s.db
       |> Table.allowed_rows(s.host, nil, nil)
-      |> Enum.filter(&(is_nil(&1.removed_at) and &1.file_path == path and &1.rule == rule))
+      |> Enum.filter(&(&1.file_path == path and &1.rule == rule))
 
-    case List.last(live) do
-      nil -> :ok
-      row -> {:refused, {:allowed, row.id}}
+    live = Enum.filter(rows, &is_nil(&1.removed_at))
+    removing = Enum.filter(rows, &(&1.removed_at != nil and &1.remove_state == "waiting"))
+
+    case {List.last(live), List.last(removing)} do
+      {%{id: id}, _} -> {:refused, {:allowed, id}}
+      {nil, %{id: id}} -> {:refused, {:removing, id}}
+      {nil, nil} -> :ok
     end
   end
 

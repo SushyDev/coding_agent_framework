@@ -337,6 +337,78 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     Port.close(claude)
   end
 
+  # F-389's new-2: Claude Code may fold a removal's write and a new allow's into one change.
+  test "an allow while the same text's removal waits is refused by its id; after, it writes", c do
+    work = checkout(c, "again")
+    agent(c, "app-again", work, "s4")
+    local = Settings.path(work)
+    path = HeadlessStandIn.write!(c.dir, :on_message, stand_in_idle(), local_settings: true)
+
+    claude =
+      Port.open({:spawn_executable, path}, [
+        :binary,
+        {:line, 65_536},
+        args: ["-p", "--session-id", "s4", "--settings", c.settings],
+        cd: work
+      ])
+
+    say(claude, "u1", "bash mix test")
+    until(claude, ~s("uuid":"r-u1"))
+    first = refusal(c, "app-again", "s4", command: "mix test")
+    second = refusal(c, "app-again", "s4", command: "mix test")
+    wait = [wait: scaled(15_000)]
+
+    assert {:ok, %{rule_id: one}} =
+             Refusals.allow_action(c.refusals, "op", "app-again", first, wait)
+
+    assert_received {:notice, "app-again", _, _}
+    applied = fn n -> Enum.count(HeadlessStandIn.taken(c.dir), &(&1 == "applied")) >= n end
+    assert {:ok, _} = await(fn -> if applied.(1), do: {:ok, 1} end, scaled(5_000))
+
+    # The session is stopped, as a loaded host stops it, so the removal's read-back waits.
+    pids = File.ls!(Path.join(c.dir, "pids"))
+    for pid <- pids, do: assert({:ok, %{status: 0}} = kill(pid, "-STOP"))
+    me = self()
+
+    spawn_link(fn ->
+      send(me, {:removed, Refusals.remove_allowed(c.refusals, "op", one, wait)})
+    end)
+
+    assert {:ok, _} =
+             await(
+               fn ->
+                 case Refusals.allowed(c.refusals, agent: "app-again") do
+                   {:ok, [%{removed: %{state: "waiting"}}]} -> {:ok, 1}
+                   _ -> nil
+                 end
+               end,
+               scaled(5_000)
+             )
+
+    held = File.read!(local)
+    assert allow_file(local) == []
+
+    assert {:refused, {:removing, ^one}} =
+             Refusals.allow_action(c.refusals, "op", "app-again", second, wait)
+
+    assert File.read!(local) == held
+    assert {:ok, [%{rule_id: ^one}]} = Refusals.allowed(c.refusals, agent: "app-again")
+    assert {:ok, [_]} = Acts.rows(c.acts, act: "allow_action")
+
+    # The session goes on, reads the removal back, and the text is allowed again.
+    for pid <- pids, do: assert({:ok, %{status: 0}} = kill(pid, "-CONT"))
+    assert_receive {:removed, {:ok, %{rule_id: ^one}}}, scaled(15_000)
+
+    assert {:ok, %{rule_id: two, rule: "Bash(mix test)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-again", second, wait)
+
+    assert_received {:notice, "app-again", _, key}
+    assert key == "allow:#{two}"
+    assert allow_file(local) == ["Bash(mix test)"]
+    refute_received {:notice, _, _, _}
+    Port.close(claude)
+  end
+
   test "with no read-back by the deadline the act is unknown, with no notice", c do
     work = checkout(c, "quiet")
     agent(c, "app-quiet", work, "s2")
