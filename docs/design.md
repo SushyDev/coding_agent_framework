@@ -1732,7 +1732,14 @@ any reply does (new-4).
     compares against the run's end. The placement then runs on that host; one refused there
     (the host away, or its copy busy there with `alone`) sent nothing: the row is `refused`,
     the lease released, and the call answers `{:refused, {:placement, reason}}` so its caller
-    asks again. A pool job's host that stops answering does not end its call: its lease is read
+    asks again. **A host found away is not granted again before it beats** (F-394, `Pool.tla`'s
+    `away` and `AwayOncePerBeat`): a host whose sshd stopped keeps a fresh beat until its next
+    beat fails, so before it answers `host_away` the job marks the host away to the grant
+    (`Scheduler.away/3`, by its lease id; no ssh), and the grant passes the host over until a
+    beat of it written after the mark, as it passes a late one. A run asked again goes to
+    another host, or waits for that beat; a refusal for its copy busy marks nothing. The mark
+    is in the `Scheduler`'s memory: a restart forgets it, and the host is granted at most once
+    more before its next beat. A pool job's host that stops answering does not end its call: its lease is read
     until it is marked lost (`{:unknown, {:lost, fence}}`, the row owed) or the host answers,
     so a pool app gives the `Scheduler` an `interval:`, the most the lost mark lags the expiry.
     A job whose start bound and timeout pass the pool's `lost` is refused `too_long_for_pool`
@@ -3975,8 +3982,9 @@ kept on the fallback), `CutAsAway` (a cut start taken as not sent) and `MoveOnAw
 whose host went away started again on the next). Its pool shape (F-373, `PoolSpec`,
 `RemotePlace_Pool`) is placement after the grant, as `Pool.tla` has it, for the code F-373
 builds: the run is asked for, the grant names a pool host whose beat is fresh, and the placement
-there sends the start or finds the host away and sends nothing, which releases the lease and
-puts the run back in the queue while its caller waits; a host that expires has every lease
+there sends the start or finds the host away and sends nothing, which releases the lease,
+marks the host's beat late to the grant until its next beat (F-394), and puts the run back in
+the queue while its caller waits; a host that expires has every lease
 there marked lost, sent or not (the code's mark, F-370's new-2), and the run is granted again
 only once that lease is lost and its job's row reads sent, the old job running on under the
 lost lease. Invariant `OneGrant` (at most one lease the run counts as its grant); action
@@ -3993,14 +4001,19 @@ per core), a host what it has, and each host registers, is beaten, goes late, ex
 registers again, each beat measuring its free cores and a veto. A grant takes a fitting host
 that is live, not vetoed and has room by its leases and by its measure, and writes the host and
 a fence (the lease id); a placement after the grant may be refused, which releases the lease
-with nothing sent; a host that expires after its job was sent loses that lease to the run, which
+with nothing sent, and one refused because the host did not answer marks the host away to the
+grant until its next beat (F-394; one refused with the host answering, its copy busy, marks
+nothing); a host that expires after its job was sent loses that lease to the run, which
 is granted again only then and only while its caller waits; a result is written only under the
 run's current fence. Ranking is any choice among fitting hosts, and the model holds whether the
 beat is pushed or pulled. Invariants `ResultIsNewest`, `FitsNeeds`, `WholeAlone`, `RoomHolds`
-and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto` and
+and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto`,
+`AwayOncePerBeat` (a run refused away on a host is not granted it again before the host's next
+beat, read from a record of those refusals the code does not keep) and
 `RegrantOnlyAfterExpiry`; liveness `QueuedIsAnswered`. Breaks: `NoFence` (a lost host's late
 result overwrites the newer one), `GrantExpired`, `RegrantEarly`, `WholeShared`, `VetoIgnored`,
-`PlaceKeepsLease`, `NeedsIgnored`, `RoomIgnored` and `ReleaseEarly`. The ranking the model leaves a choice is
+`PlaceKeepsLease`, `NeedsIgnored`, `RoomIgnored`, `ReleaseEarly` and `AwayUnmarked` (a placement
+refused away marks nothing). The ranking the model leaves a choice is
 `Pool.Place.rank/3` (F-369), a pure function: it keeps the hosts that fit the needs, are not
 vetoed, keep a whole run alone and have room by their leases and by their measure less the
 grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by

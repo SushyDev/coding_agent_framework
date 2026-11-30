@@ -147,6 +147,33 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert_receive {:lease, "r2", {:refused, {:deadline, _}}}, 2_000
   end
 
+  test "a host marked away takes no grant until a beat after the mark (Pool.tla's away)", ctx do
+    beat(ctx, "a", free_cores: 4)
+    beat(ctx, "b", free_cores: 1)
+    s = start(ctx)
+
+    assert {:ok, %{id: id, host: "a"}} = Scheduler.request(s, pool("r1", %{cores: 1}))
+    assert {:ok, "a"} = Scheduler.away(s, id)
+
+    # a's beat is still fresh and ranks first, but the mark passes it over: b takes the next.
+    assert {:ok, %{host: "b"}} = Scheduler.request(s, pool("r2", %{cores: 1}))
+    assert {:queued, %{id: "r3"}} = Scheduler.request(s, pool("r3", %{cores: 1}))
+
+    # A beat written at the mark's own ms is not after it; one later is.
+    beat(ctx, "a", free_cores: 4)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert Scheduler.leases(s) |> Enum.all?(&(&1.request_id != "r3"))
+    at(ctx, now(ctx) + 1)
+    beat(ctx, "a", free_cores: 4)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r3", {:ok, %{host: "a"}}}
+
+    assert {:refused, {:no_lease, 999}} = Scheduler.away(s, 999)
+    slot = %{pool("s1", nil) | where: %{host: "ws"}, units: %{"slot" => 1}}
+    assert {:ok, %{id: slot_id}} = Scheduler.request(s, Map.drop(slot, [:needs, :key]))
+    assert {:refused, {:not_pool, ^slot_id}} = Scheduler.away(s, slot_id)
+  end
+
   test "a lease on an expired host is lost, keeps its room, and is released past the bound",
        ctx do
     beat(ctx, "a", cores: 2, free_cores: 2)
