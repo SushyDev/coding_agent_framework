@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.Jobs.Work do
       :ended
   """
 
-  alias CodingAgentFramework.Jobs.Table
+  alias CodingAgentFramework.Jobs.{History, Table}
 
   @enforce_keys [:db]
   defstruct [:db]
@@ -42,6 +42,22 @@ defmodule CodingAgentFramework.Jobs.Work do
       %{state: state} when state in @live -> :live
       _ended_or_none -> :ended
     end
+  rescue
+    e -> {:unknown, {:read, Exception.message(e)}}
+  end
+
+  @doc """
+  The `run_history` rows of heavy entry `key` (`Jobs.History.of/2`), read on this connection,
+  so the `Scheduler`'s pool grant (F-370) never waits on `Jobs`' process; `{:unknown, reason}`
+  when the file cannot be read.
+
+      iex> {:ok, work} = CodingAgentFramework.Jobs.Work.open(CodingAgentFramework.TestHost.test_dir())
+      iex> CodingAgentFramework.Jobs.Work.history(work, "^mix test")
+      []
+  """
+  @spec history(t, String.t()) :: [map] | {:unknown, term}
+  def history(%__MODULE__{db: db}, key) do
+    History.of(db, key)
   rescue
     e -> {:unknown, {:read, Exception.message(e)}}
   end

@@ -37,8 +37,8 @@ defmodule CodingAgentFramework.Hosts do
   (`Hosts.Measure.judge/2`, a host behind the expected revision vetoed `:revision`) and writes
   its row of `host_beats` (`Hosts.Beats`) in `<dir>/beats.db`. `states/2` answers each pool
   host's latest beat, whether it is late or expired at that time, and whether its revision is
-  the expected one. Nothing grants from it yet: the `Scheduler` still leases each host's slots
-  (F-370). An entry without `pool: true` has no beat and no row, and a part with no pool host
+  the expected one. The `Scheduler` grants its pool requests from these rows, read on a
+  connection of its own (F-370). An entry without `pool: true` has no beat and no row, and a part with no pool host
   opens no file.
 
       {:ok, hosts} = Hosts.start_link(hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf"}})
@@ -60,8 +60,17 @@ defmodule CodingAgentFramework.Hosts do
            [:wc, :nc, :locale, :mv]
   # The pool's beat (F-368): placeholders until they are measured on a pool host, but the revision,
   # which the app gives. The cpu and memory bounds are `some avg60` percentages; the level is
-  # macOS's memory pressure level at which a host is vetoed (4, critical).
-  @pool %{interval: 15_000, timeout: 10_000, expiry: 60_000, cpu: 50.0, memory: 10.0, level: 4}
+  # macOS's memory pressure level at which a host is vetoed (4, critical). `lost` is how long a
+  # host stays expired before the `Scheduler` releases its leases (F-370).
+  @pool %{
+    interval: 15_000,
+    timeout: 10_000,
+    expiry: 60_000,
+    cpu: 50.0,
+    memory: 10.0,
+    level: 4,
+    lost: 3_600_000
+  }
 
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.
@@ -140,7 +149,9 @@ defmodule CodingAgentFramework.Hosts do
   {:pool, key}}` for the first key out of shape. `revision` (the flake revision every pool host
   should run, a string) is required; `interval` (ms between beats), `timeout` (the bound of
   one beat's shell run) and `expiry` (ms from a beat to its host's expiry, longer than the
-  interval and the timeout together) are positive integers; `cpu` and `memory` (Linux's `some
+  interval and the timeout together) and `lost` (ms a host stays expired before the
+  `Scheduler` releases its leases `host_lost`, one hour by default, longer than any job's
+  timeout should be; F-370) are positive integers; `cpu` and `memory` (Linux's `some
   avg60` bounds, percent) are numbers; `level` (macOS's memory pressure level that vetoes) is
   2 or 4.
 
@@ -164,7 +175,7 @@ defmodule CodingAgentFramework.Hosts do
       not (is_binary(p[:revision]) and p[:revision] != "") ->
         {:refused, {:pool, :revision}}
 
-      (bad = Enum.find([:interval, :timeout, :expiry], &(not ms?.(p[&1])))) != nil ->
+      (bad = Enum.find([:interval, :timeout, :expiry, :lost], &(not ms?.(p[&1])))) != nil ->
         {:refused, {:pool, bad}}
 
       p.expiry <= p.interval + p.timeout ->

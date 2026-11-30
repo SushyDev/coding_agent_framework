@@ -407,7 +407,8 @@ framework's hooks deciding:
     with no job row, so nothing was sent, goes to the next such host once, and the wrapper
     prints `caf-run: mac away; running on ws`; on the workstation it then runs as any local
     heavy command, under that slot. A job that was sent is never moved, and a run holds one
-    host's slot at a time, since a placement comes before its lease;
+    host's slot at a time, since a placement comes before its lease (a pool request's grant
+    comes before its placement instead, "The pool" under "A lease", F-370);
   - **its forwards** (F-334) are the entry's too, `forwards: [%{unix: path, env: [...]}]` in
     the shape `Jobs.run/6` takes (F-330, "Hosts"), checked by `Runs.new/3` with `Jobs`' own
     check: the plug passes the matched entry's to the job, so a suite on `mac` reaches the
@@ -1661,7 +1662,30 @@ any reply does (new-4).
     by their slots alone (decided, F-292: the smaller rule; reading another host's pressure
     over ssh would put an ssh on every sample, and the static slot count is how a macOS host's
     heavy runs are bounded already). A host away refuses a job at its placement, before any
-    request, so it never queues and never holds a slot.
+    request, so it never queues and never holds a slot. A pool host (below) takes no such
+    request: one that names it is refused `{:pool_host, name}`, so the slots and the pool never
+    count one host twice (decided, F-370), until F-376 removes the slots.
+  - **The pool** (F-370, `Pool.tla`'s `Grant`). A request `where: :pool` carries its run's
+    `needs:` (F-369's shape) and its history `key:`, and no unit of a host's (its units, if
+    any, are shared ones, such as a landing's lock). The grant comes first and the placement
+    after it, on the host the grant chose: the `Scheduler` reads the pool hosts' beat rows on a
+    connection of its own (only a fresh beat, before its `late_at`), then one transaction reads
+    the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the key's history, and
+    writes the lease on the first with its `host` and `needs`; its id is the fence the job's
+    result is later written under. Room is counted both ways the model asks: by the leases
+    against what the host has (granted and not yet running included, lost ones included) and
+    by the beat's measure less what was granted since that beat. On Linux the measured free
+    memory is already the lesser of the host's and its `caf` slice's room (`Hosts.Measure`).
+    With no host that takes it, the request waits in the queue like any other and is refused
+    `deadline` at its class's `max_wait`. **Pressure is per host**: a pool grant is vetoed by
+    its host's beat (its PSI or memory level, or a revision behind), never by the
+    workstation's pressure, which gates only the requests on the workstation, as before. A
+    lease on a pool host whose beat expired is marked `lost_at` and keeps its room: its job
+    may still run there. Its holder's end, read as for any lease, releases it; a host that
+    stays expired for the pool's `lost` bound (one hour by default, a placeholder that must
+    pass every job's own timeout, since a job's wrapper ends it on its host) has its leases
+    released `host_lost` (`Pool.tla`'s `Gone` and `ReleaseLost`, rule `RunningKeepsLease`).
+    Runs.Plug places on the granted host from F-373; until then nothing asks `where: :pool`.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
@@ -1712,9 +1736,10 @@ its bound later) and `expires_at` (`pool.expiry` later). A beat that cannot be r
 nothing, so the host goes late and then expires by time alone, as `Pool.tla`'s `age` does, and
 its next beat that is read registers it again. `Hosts.states/2` and the app's panel
 (`CodingAgentFramework.holds/2`) show each pool host's beat, whether it is late or expired, and
-whether its revision is the expected one. Nothing grants from a beat yet: the `Scheduler` still
-leases each host's slots until F-370 grants from the beats. An entry without `pool: true` has
-no beat and no row.
+whether its revision is the expected one. The `Scheduler` grants pool requests from these rows
+("The pool", under "A lease"; F-370). On Linux the beat also reads the room of each cgroup
+above its shell that caps memory (`memory.max` less `memory.current`), and its free memory is
+the least of those and `MemAvailable`. An entry without `pool: true` has no beat and no row.
 
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
@@ -3864,8 +3889,9 @@ host asked while a slow find runs on), `LeaseFirst` (the slot asked before the p
 kept on the fallback), `CutAsAway` (a cut start taken as not sent) and `MoveOnAway` (a job
 whose host went away started again on the next).
 
-`Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of its code;
-until they land, `HostSlots.tla` and `RemotePlace.tla` model the code as it is. One shared
+`Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of the
+placement's code (F-371, F-373); until they land, `HostSlots.tla` and `RemotePlace.tla` model
+the placement and the slots as they are. One shared
 queue feeds two hosts; a run declares its needs (`os`, a named `host`, `whole`, cores, memory
 per core), a host what it has, and each host registers, is beaten, goes late, expires and
 registers again, each beat measuring its free cores and a veto. A grant takes a fitting host
@@ -3878,12 +3904,18 @@ beat is pushed or pulled. Invariants `ResultIsNewest`, `FitsNeeds`, `WholeAlone`
 and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto` and
 `RegrantOnlyAfterExpiry`; liveness `QueuedIsAnswered`. Breaks: `NoFence` (a lost host's late
 result overwrites the newer one), `GrantExpired`, `RegrantEarly`, `WholeShared`, `VetoIgnored`,
-`PlaceKeepsLease`, `NeedsIgnored` and `RoomIgnored`. The ranking the model leaves a choice is
+`PlaceKeepsLease`, `NeedsIgnored`, `RoomIgnored` and `ReleaseEarly`. The ranking the model leaves a choice is
 `Pool.Place.rank/3` (F-369), a pure function: it keeps the hosts that fit the needs, are not
 vetoed, keep a whole run alone and have room by their leases and by their measure less the
 grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by
 the median of the run's own times there, else the median over every host scaled by cores,
-else by free cores.
+else by free cores. The `Scheduler`'s grant of a `where: :pool` request (F-370) is the model's
+`Grant`: it reads only a fresh beat (`age` 0, before `late_at`), so a late host takes nothing
+until it is beaten again. A lost lease of a host that never answers is released once the host
+has been expired for the pool's `lost` bound (`Gone`, `ReleaseLost`), the bound standing for
+the promise that every job sent there has ended by its own timeout; `RunningKeepsLease` (a
+lease whose job may still run is never released) is its rule, and `Break_Pool_ReleaseEarly`
+fails it.
 
 `Clone.tla` (F-372) models a run's own database on a pool host (`Jobs.run/6`'s `db:`,
 `Jobs.Database`): three runs over two migrations digests, each run's template built once

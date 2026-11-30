@@ -10,7 +10,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
   `[kind, key]`, whose owner says when its work ended), `asked_at` and `decided_at` (ms), and
   `waited` (ms in the queue). A refused row has `reason` and `retry_at` (ms; nil for a stop's
   `stopping`, F-340) and holds nothing.
-  A granted row has `released_at` and `released_by` (`monitor` or `reclaim`) once released.
+  A granted row has `released_at` and `released_by` (`monitor`, `reclaim`, or `host_lost` for a
+  pool lease whose host passed the bound, F-370) once released. A pool lease (F-370) also has
+  `host`, the host it was granted on, `needs` (its run's, as JSON) and `lost_at` (ms, once its
+  host expired; it holds its room on until it is released). Its id is its fence.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -34,7 +37,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
-              waited reason retry_at released_at released_by)a
+              waited reason retry_at released_at released_by host needs lost_at)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -46,6 +49,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
     WHERE outcome = 'granted';
   CREATE INDEX IF NOT EXISTS leases_held ON leases (outcome, released_at);
   """
+
+  # A pool lease's (F-370), added to a file made before.
+  @added ["host TEXT", "needs TEXT", "lost_at INTEGER"]
+  @needs [:os, :host, :whole, :cores, :mem_per_core]
 
   @type db :: Store.db()
 
@@ -65,13 +72,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
       group: "leases",
       kind: :leases,
       name: nil,
+      open: [added: [leases: @added]],
       load: &load/1
     }
   end
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: [leases: @added])
 
   @doc "The granted lease of `request_id`, released or not, or nil."
   @spec lease(db, String.t()) :: map | nil
@@ -121,6 +129,55 @@ defmodule CodingAgentFramework.Scheduler.Table do
         {resource, _} -> {:full, resource}
       end
     end)
+  end
+
+  @doc """
+  A pool request's grant (F-370, `Pool.tla`'s `Grant`): in one immediate transaction, its shared
+  units fit as in `grant/5`, then `choose` gets every unreleased lease and answers the host to
+  grant on, or nil, and the lease is written with that host and the request's `needs`. Answers
+  `{:ok, lease}`, or `{:full, resource}` with `:pool` when no host was chosen.
+  """
+  @spec grant_pool(db, map, map, map, integer, ([map] -> String.t() | nil)) ::
+          {:ok, map} | {:full, String.t() | :pool}
+  def grant_pool(db, request, capacity, reserved, now, choose) do
+    Store.transaction(db, fn ->
+      held = held(db)
+
+      full =
+        Enum.find(Enum.sort(request.units), fn {r, n} ->
+          Map.get(held, r, 0) + Map.get(reserved, r, 0) + n > Map.get(capacity, r, 0)
+        end)
+
+      host = if full == nil, do: choose.(unreleased(db))
+
+      cond do
+        full != nil ->
+          {:full, elem(full, 0)}
+
+        host == nil ->
+          {:full, :pool}
+
+        true ->
+          extra = [waited: now - request.asked_at, host: host, needs: request.needs]
+          {:ok, insert(db, request, "granted", now, extra)}
+      end
+    end)
+  end
+
+  @doc """
+  Marks pool lease `id` lost at `now` (its host expired), once: `:lost` or `:already` (marked
+  before, released, or no such lease). It keeps its room until it is released.
+  """
+  @spec lose(db, integer, integer) :: :lost | :already
+  def lose(db, id, now) do
+    sql =
+      "UPDATE leases SET lost_at = ?2 WHERE id = ?1 AND outcome = 'granted' " <>
+        "AND released_at IS NULL AND lost_at IS NULL RETURNING id"
+
+    case Store.query(db, sql, [id, now]) do
+      [[^id]] -> :lost
+      [] -> :already
+    end
   end
 
   @doc "Records `request`'s refusal: it holds nothing. Answers the row."
@@ -177,7 +234,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   defp select(db, where, args),
     do: db |> Store.select("leases", @columns, where <> " ORDER BY id", args) |> Enum.map(&load/1)
 
-  # The stored JSON back to terms: units as a map, the holder as `{kind, key}`.
+  # The stored JSON back to terms: units as a map, the holder as `{kind, key}`, a pool lease's
+  # needs with `Pool.Place`'s keys.
   defp load(row) do
     units = with u when is_binary(u) <- row.units, {:ok, m} <- JSON.decode(u), do: m
 
@@ -187,6 +245,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
            do: {kind, key},
            else: (_ -> nil)
 
-    %{row | units: units, holder: holder}
+    needs =
+      with n when is_binary(n) <- row.needs,
+           {:ok, %{} = m} <- JSON.decode(n),
+           do: Map.new(@needs, &{&1, m[Atom.to_string(&1)]}),
+           else: (_ -> nil)
+
+    %{row | units: units, holder: holder, needs: needs}
   end
 end

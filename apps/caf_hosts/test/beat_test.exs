@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
     start_supervised!({Hosts, opts})
   end
 
-  defp beat(c, hosts) do
+  defp beat(c, hosts, more \\ []) do
     me = self()
 
     opts = [
@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
       notify: &send(me, &1)
     ]
 
-    start_supervised!({Beat, opts})
+    start_supervised!({Beat, opts ++ more})
   end
 
   test "a beat writes the measured row, and the next beat moves its times", c do
@@ -123,6 +123,24 @@ defmodule CodingAgentFramework.Hosts.BeatTest do
 
     assert_receive {:beat, "box", {:ok, row}}, 15_000
     assert row.veto == [{:cpu, 61.25, 50.0}, {:memory, 11.5, 10.0}]
+  end
+
+  test "a Linux host's free memory is no more than its capping cgroups' room", c do
+    # The shell's cgroup sits in a slice capped at 4 GB with 1 GB used, under one that is not.
+    File.mkdir_p!(Path.join(c.proc, "self"))
+    File.write!(Path.join([c.proc, "self", "cgroup"]), "0::/user.slice/user-9.slice/s.scope\n")
+    root = Path.join(c.dir, "cgroup")
+    caps = [{"user.slice", "max", "5"}, {"user.slice/user-9.slice", "4000000000", "1000000000"}]
+
+    for {dir, max, current} <- caps ++ [{"user.slice/user-9.slice/s.scope", "max", "7"}] do
+      File.mkdir_p!(Path.join(root, dir))
+      File.write!(Path.join([root, dir, "memory.max"]), max <> "\n")
+      File.write!(Path.join([root, dir, "memory.current"]), current <> "\n")
+    end
+
+    beat(c, hosts(c), cgroup: root)
+    assert_receive {:beat, "box", {:ok, row}}, 15_000
+    assert row.free_memory == 3_000_000_000
   end
 
   test "a Linux host whose pressure cannot be read is vetoed, never taken for none", c do

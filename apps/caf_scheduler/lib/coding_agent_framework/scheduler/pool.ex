@@ -1,0 +1,97 @@
+defmodule CodingAgentFramework.Scheduler.Pool do
+  @moduledoc """
+  What the `Scheduler`'s grant of a pool request reads (F-370; `model/tla/Pool.tla`'s `Grant`,
+  `Expire`, `Gone` and `ReleaseLost`). A pure module over the pool hosts' beat rows
+  (`Hosts.Beats`' shape) and the unreleased lease rows (`Scheduler.Table`'s).
+
+  **A host's room** (`host/2`) is the one map from a beat row and its host's leases onto the
+  fields `CodingAgentFramework.Pool.Place.rank/3` reads (F-369's new-3):
+
+    * `name` is the row's `host`; `os` its OS as a string (`"linux"`, `"darwin"`), as needs
+      name it; `cores` and `mem` its `cores` and `memory`;
+    * `free_cores` and `free_mem` its measured `free_cores` and `free_memory`. On Linux the beat
+      already takes the lesser of the host's free memory and its `caf` slice's room (F-368's
+      new-2, `Hosts.Measure`);
+    * `veto` nil for an empty list, else the row's reasons;
+    * `granted`: the cores, memory, count and `whole` of every unreleased lease on the host,
+      lost ones included (`Pool.tla`'s `DeclaredRoom` and `Alone`);
+    * `since`: the cores and memory of those granted at or after the row's `beat_at`, which its
+      measure cannot have seen (F-366's new-2).
+
+  `hosts/4` passes only fresh beats, before their `late_at` (F-368's new-3), of the hosts the
+  `Scheduler` was told are the pool's.
+
+      iex> alias CodingAgentFramework.Scheduler.Pool
+      iex> beat = %{host: "a", os: :linux, cores: 4, memory: 8, free_cores: 3, free_memory: 6,
+      ...>   veto: [], beat_at: 100, late_at: 200, expires_at: 300}
+      iex> lease = %{host: "a", decided_at: 150, needs: %{cores: 1, mem_per_core: 2, whole: false}}
+      iex> Pool.host(beat, [lease])
+      %{name: "a", os: "linux", cores: 4, mem: 8, free_cores: 3, free_mem: 6, veto: nil,
+        granted: %{cores: 1, mem: 2, runs: 1, whole: false}, since: %{cores: 1, mem: 2}}
+      iex> Pool.hosts([beat], [lease], ["a"], 200)
+      []
+  """
+
+  @none %{cores: 0, mem: 0, runs: 0, whole: false}
+
+  @doc "The pool hosts among `beats` with a fresh beat at `now` (ms), each as `host/2` reads it."
+  @spec hosts([map], [map], [String.t()], integer) :: [map]
+  def hosts(beats, leases, pool, now) do
+    for %{host: name} = beat <- beats, name in pool, now < beat.late_at do
+      host(beat, Enum.filter(leases, &(&1[:host] == name)))
+    end
+  end
+
+  @doc "A beat row and its host's unreleased leases as `Pool.Place.rank/3` reads a host."
+  @spec host(map, [map]) :: map
+  def host(beat, leases) do
+    since = Enum.filter(leases, &(&1.decided_at >= beat.beat_at))
+
+    %{
+      name: beat.host,
+      os: Atom.to_string(beat.os),
+      cores: beat.cores,
+      mem: beat.memory,
+      free_cores: beat.free_cores,
+      free_mem: beat.free_memory,
+      veto: if(beat.veto == [], do: nil, else: beat.veto),
+      granted: granted(leases),
+      since: Map.take(granted(since), [:cores, :mem])
+    }
+  end
+
+  @doc """
+  The leases on an expired pool host at `now`, `{lose, release}`: `lose` the unreleased ones not
+  yet marked lost, `release` those whose host has been expired for `bound` ms (`host_lost`). A
+  lease on a host with no beat row is in neither.
+
+      iex> beat = %{host: "a", expires_at: 300}
+      iex> l = %{id: 1, host: "a", lost_at: nil}
+      iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 299, 1_000)
+      {[], []}
+      iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 300, 1_000)
+      {[l], []}
+      iex> CodingAgentFramework.Scheduler.Pool.lost([beat], [l], 1_300, 1_000)
+      {[l], [l]}
+  """
+  @spec lost([map], [map], integer, pos_integer) :: {[map], [map]}
+  def lost(beats, leases, now, bound) do
+    expires = Map.new(beats, &{&1.host, &1.expires_at})
+    expired = for l <- leases, at = expires[l[:host]], now >= at, do: {l, at}
+
+    {for({l, _} <- expired, l.lost_at == nil, do: l),
+     for({l, at} <- expired, now >= at + bound, do: l)}
+  end
+
+  defp granted(leases) do
+    for %{needs: n} <- leases, reduce: @none do
+      acc ->
+        %{
+          cores: acc.cores + n.cores,
+          mem: acc.mem + n.cores * n.mem_per_core,
+          runs: acc.runs + 1,
+          whole: acc.whole or n.whole
+        }
+    end
+  end
+end
