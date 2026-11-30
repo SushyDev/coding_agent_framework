@@ -262,6 +262,61 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
         do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
   end
 
+  # F-396: a pool host, its PostgreSQL file and the pool's beat, read into `Config.new/1`'s
+  # `hosts` and `pool` (F-368, F-387).
+  test "a pool host and the pool's beat read into Config's, each refusal named", ctx do
+    pi = %{"ssh" => "pi", "dir" => "/caf", "pool" => true, "postgres" => "/etc/pg/server"}
+    beat = %{"revision" => "0a1b2c3d", "interval" => 10_000, "cpu" => 20, "level" => 2}
+
+    data =
+      Map.merge(ctx.data, %{
+        "hosts" => %{"pi" => pi, "mac" => %{"ssh" => "mac", "dir" => "/caf", "pool" => false}},
+        "pool" => beat,
+        "scheduler" => %{
+          "heavy" => [%{"match" => "^mix test", "class" => "heavy", "pool" => true}]
+        }
+      })
+
+    assert {:ok, %Config{} = c} = ConfigFile.read(write!(ctx, data), ctx.env)
+    assert %{pool: true, postgres: "/etc/pg/server", dir: "/caf"} = c.hosts["pi"]
+    assert %{pool: false, dir: "/caf"} = c.hosts["mac"]
+    refute Map.has_key?(c.hosts["mac"], :postgres)
+    assert c.pool == %{revision: "0a1b2c3d", interval: 10_000, cpu: 20, level: 2}
+    assert c.resources[{"slot", "pi"}] == 1
+
+    # Without `postgres`, the host carries none, and `Hosts` takes the host module's (F-387).
+    no_pg = put_in(data, ["hosts", "pi"], Map.delete(pi, "postgres"))
+    assert {:ok, c} = ConfigFile.read(write!(ctx, no_pg), ctx.env)
+    refute Map.has_key?(c.hosts["pi"], :postgres)
+
+    host = fn changes -> put_in(data, ["hosts", "pi"], Map.merge(pi, changes)) end
+    pool = fn changes -> Map.put(data, "pool", Map.merge(beat, changes)) end
+
+    cases = [
+      {host.(%{"pool" => "yes"}), {"hosts.pi.pool", :not_a_boolean}},
+      {host.(%{"postgres" => "etc/pg"}), {"hosts.pi.postgres", :not_absolute}},
+      {host.(%{"postgres" => 1}), {"hosts.pi.postgres", :not_a_string}},
+      {Map.put(data, "pool", []), {"pool", :not_an_object}},
+      {pool.(%{"bounds" => 1}), {"pool.bounds", :unknown_key}},
+      {pool.(%{"revision" => ""}), {"pool.revision", :not_a_string}},
+      {pool.(%{"interval" => 0}), {"pool.interval", :not_positive}},
+      {pool.(%{"timeout" => "5s"}), {"pool.timeout", :not_positive}},
+      {pool.(%{"expiry" => 1.5}), {"pool.expiry", :not_positive}},
+      {pool.(%{"lost" => -1}), {"pool.lost", :not_positive}},
+      {pool.(%{"memory" => "10"}), {"pool.memory", :not_a_number}},
+      {pool.(%{"level" => 2.0}), {"pool.level", :not_an_integer}},
+      # `Config.new/1`'s own refusals, through `Hosts.pool/1`.
+      {Map.put(data, "pool", Map.delete(beat, "revision")), {:bad, :pool, :revision}},
+      {Map.delete(data, "pool"), {:bad, :pool, :revision}},
+      {pool.(%{"level" => 3}), {:bad, :pool, :level}},
+      {pool.(%{"cpu" => -1}), {:bad, :pool, :cpu}},
+      {pool.(%{"expiry" => 10_000}), {:bad, :pool, :expiry}}
+    ]
+
+    for {data, refusal} <- cases,
+        do: assert(ConfigFile.read(write!(ctx, data), ctx.env) == {:refused, refusal})
+  end
+
   test "each refusal names its key", ctx do
     app = ctx.data["projects"]["app"]
     project = fn changes -> put_in(ctx.data, ["projects", "app"], Map.merge(app, changes)) end
