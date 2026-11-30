@@ -1246,6 +1246,15 @@ defmodule CodingAgentFramework do
     [pool_lost: p.lost]
   end
 
+  # A pool run's job, with `Jobs`' 5 s start bound, fits within the pool's `lost`, so it is not
+  # refused `too_long_for_pool` (F-388): the plug's remote timeout, or less on a short `lost`.
+  defp runs_pool(%{beats: nil}), do: []
+
+  defp runs_pool(%{c: c}) do
+    {:ok, p} = Hosts.pool(c.pool)
+    [pool_timeout: min(Runs.remote_timeout(), p.lost - 5_000)]
+  end
+
   defp read_beats(beats) do
     Hosts.Beats.all(beats)
   rescue
@@ -1426,17 +1435,18 @@ defmodule CodingAgentFramework do
          units = &run_units(c, w, &1, &2, &3)
          known = run_known(c)
 
-         runs = [
-           scheduler: fn -> pid.(:scheduler) end,
-           units: units,
-           host: host,
-           policy: w.runs,
-           jobs: fn -> pid.(:jobs) end,
-           where: &run_place(w, known, &1, &2),
-           held: &Hosts.held(pid.(:hosts), &1),
-           # Started after it, so looked up at each run (F-354).
-           drain: fn -> pid.(:runs_drain) end
-         ]
+         runs =
+           [
+             scheduler: fn -> pid.(:scheduler) end,
+             units: units,
+             host: host,
+             policy: w.runs,
+             jobs: fn -> pid.(:jobs) end,
+             where: &run_place(w, known, &1, &2),
+             held: &Hosts.held(pid.(:hosts), &1),
+             # Started after it, so looked up at each run (F-354).
+             drain: fn -> pid.(:runs_drain) end
+           ] ++ runs_pool(w)
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
          listener(c, :intake_http, plug: {Endpoint, opts}, port: c.ports.intake)

@@ -394,7 +394,9 @@ framework's hooks deciding:
   curl's `--max-time`, its wait and 5 s, and an ask cut there is no answer (F-218). The plug
   answers 127.0.0.1 alone, so every wrapper runs on the plug's own host, the workstation, and
   its lease is that host's slot (`Runs.Plug`'s `host:`, the config's `workstation`; F-292).
-  A heavy command the app's list places on another host runs there (F-296, `RemoteRun.tla`):
+  A heavy command the app's list places on another host runs there (F-296, `RemoteRun.tla`),
+  and one it sends to the pool runs where the pool's grant says (F-388, `RemotePlace.tla`'s
+  `PoolSpec`, `Pool.tla`):
   - **the host** is the entry's, `%{match: ~r/^mix test\b/, class: :heavy, host: "mac"}`, a
     host of the config's `hosts` (else `{:bad, :heavy, {:no_host, name}}`); the rewrite adds
     `--host 'mac'`, and the plug runs it there only when its own match of the command names
@@ -425,7 +427,17 @@ framework's hooks deciding:
     sent to end read, exit) when the run's own call reads an exit or a timeout, keeping the last
     `history_keep` (20) of each key and host; a canceled or lost job and an end read late write
     none. `Pool.Place.rank/3` (`caf_scheduler`, pure) orders the hosts a run may go to by them,
-    and nothing reads either yet;
+    and the pool's grant reads them for a pool entry (F-370, below);
+  - **the pool** (F-388, `RemotePlace.tla`'s `PoolSpec`, `Pool.tla`): an entry with `pool:
+    true` and no `host` (both is `{:bad, :heavy, {:pool_and_host, i}}`) is rewritten with
+    `--pool`, and its run is a job that asks the pool itself (`Jobs.run/6`'s pool lease, F-387),
+    job `run-<id>-<n>` of run `run-<id>` for its `n`th grant, and runs where the grant says,
+    with the entry's `db:` (F-372) there. A placement refused after the grant, or a lease lost
+    while its host was quiet, asks again as the next job while the wrapper's wait lasts and
+    the run holds no end (F-366's new-5, F-371's new-3); the run's end is `Jobs.result/2`'s, a
+    lost job's late end stale under the newer fence. A pool run is never ended `host_away` at
+    the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
+    (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run;
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. A run no agent
     asks for (the app's own lander or script, F-304) is placed by the wrapper's directory
@@ -1667,7 +1679,9 @@ any reply does (new-4).
     same `Runs.folder/2` answer that places it on another host; a folder the framework does not
     know refuses a landing with the folder's reason. A refused job's row says why and when to
     retry, under a new job id.
-  - **Slots per host** (F-292, `HostSlots.tla`). A resource is declared by its name, the
+  - **Slots per host** (F-292, `HostSlots.tla`). A pool entry's run takes no slot: its lease
+    is the pool's grant, by its needs against the host's beat (F-388, `Pool.tla`, "The pool"
+    under "A lease"). A resource is declared by its name, the
     workstation's or of no host (a seat, a lock), or for another host as `{name, host}`
     (`{"slot", "mac"} => 2`); a name declared for any host is per host, and its plain name is
     the workstation's. A request names its host, `where: %{host: name}`, absent for the
