@@ -82,7 +82,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `db` key that is not a list
     of strings `{key, :not_a_list}`; `Runs.heavy/1` refuses `pool` with `host` as
     `:pool_and_host`, and a `db` without `pool`, or with an absolute path or a relative program,
-    as `:db`:
+    as `:db`; `Config.new/1` refuses a pool entry when no host is a pool host as
+    `:no_pool_host` (F-398):
 
         {"match": "^mix test", "class": "heavy", "pool": true,
          "db": {"template": ["priv/repo/migrations"],

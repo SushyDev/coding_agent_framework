@@ -429,7 +429,8 @@ framework's hooks deciding:
     none. `Pool.Place.rank/3` (`caf_scheduler`, pure) orders the hosts a run may go to by them,
     and the pool's grant reads them for a pool entry (F-370, below);
   - **the pool** (F-388, `RemotePlace.tla`'s `PoolSpec`, `Pool.tla`): an entry with `pool:
-    true` and no `host` (both is `{:bad, :heavy, {:pool_and_host, i}}`) is rewritten with
+    true` and no `host` (both is `{:bad, :heavy, {:pool_and_host, i}}`, and one in a config
+    with no pool host `{:bad, :heavy, {:no_pool_host, i}}`, F-398) is rewritten with
     `--pool`, and its run is a job that asks the pool itself (`Jobs.run/6`'s pool lease, F-387),
     job `run-<id>-<n>` of run `run-<id>` for its `n`th grant, and runs where the grant says,
     with the entry's `db:` (F-372) there. A placement refused after the grant, or a lease lost
