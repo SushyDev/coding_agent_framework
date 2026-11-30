@@ -15,8 +15,11 @@ defmodule CodingAgentFramework.Intake.Event do
       :not_json
   """
 
+  # `ConfigChange` (F-384) is the read-back of a rule written into a watched settings file: a
+  # session posts it once it sees the file changed, before it applies the file (F-382).
   @names ~w(SessionEnd Stop StopFailure SubagentStart SubagentStop Notification
-            UserPromptSubmit PermissionRequest PermissionDenied PostToolUse PostToolUseFailure)
+            UserPromptSubmit PermissionRequest PermissionDenied PostToolUse PostToolUseFailure
+            ConfigChange)
   # Posted only when the app gives `Intake` a callback for them. Claude Code 2.1.322 runs no
   # `http` hook on SessionStart (F-236), so its post comes from `Intake.start_hook/4`'s command.
   @tools ~w(PreToolUse SessionStart)

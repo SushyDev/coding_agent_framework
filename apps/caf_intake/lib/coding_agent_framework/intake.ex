@@ -68,6 +68,11 @@ defmodule CodingAgentFramework.Intake do
     no callback a `PostToolUse` has no row.
   - A tool call's row keeps `data` empty until a decision is taken: `Transcripts` holds the
     tool's input and output.
+  - `ConfigChange` (F-384) is recorded, never held: a session posts it with `source` and
+    `file_path` once a settings file it watches has changed and been still for 1 s, and applies
+    the file after the answer (Claude Code 2.1.322, F-382). It is the read-back of a rule the
+    framework writes into an agent's `.claude/settings.local.json`;
+    `CodingAgentFramework.Intake.Table.config_changes/6` reads a session's posts since a time.
   - `SessionStart` (F-236), with the app's `session_start:` callback: each start is held and the
     callback asked, in a process of its own, with `tool_deadline:` as a tool call's. `{:context,
     text}` answers `hookSpecificOutput.additionalContext`, at most 10,000 characters as

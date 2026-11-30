@@ -1070,11 +1070,15 @@ newest first, at most 200, by `agent:`; each one added is cued on `refusals:<hos
 "No" at a dialog is not a refusal. It is a reader of rows other parts write, with no wait or
 answer of its own, so no spec changes.
 
-**An allowed call** (F-382, `Allow.tla`; built in F-382b and F-382c). The operator allows a
+**An allowed call** (F-382, `Allow.tla`; the rule and its read-back built in F-384, the
+operations in F-385). The operator allows a
 refusal from the panel (`allow_action(agent, refusal_id)`), and no agent can, so an allow never
 launders a permission. The rule is the narrowest Claude Code accepts for that call, from the
-row's `tool_name` and `tool_input`: `Bash(<exact command>)`, `Edit(//<absolute path>)`,
-`Write(//…)`, `Read(//…)`, an MCP tool's exact name; any other refused `no_narrow_rule`. It goes
+row's `tool_name` and `tool_input` (`Refusals.Rule.text/1`, pure): `Bash(<exact command>)`,
+`Edit(//<absolute path>)`, `Write(//…)`, `Read(//…)`, an MCP tool's exact name,
+`Artifact(url:<url>)` for a call that names a URL; any other refused `no_narrow_rule`, as are a
+command with an unescaped `*` or ending in `:*`, a relative path or one with a glob character,
+an `Artifact` call with no URL, and an input that was cut. It goes
 into the agent's working directory's `.claude/settings.local.json`, the narrowest source a
 running session watches: Claude Code 2.1.322 never watches a `--settings` file, so the
 framework's own settings reach a session only at its start or resume. Claude Code sees the
@@ -3430,8 +3434,10 @@ section.
 
 - **Transport.** Each account's settings name an `http` hook for each event the framework
   reads: SessionEnd, Stop, StopFailure, SubagentStart, SubagentStop, Notification,
-  UserPromptSubmit, PermissionRequest and PermissionDenied. Claude Code 2.1.322 runs no `http`
-  hook on `SessionStart` (or `Setup`): it skips it and logs "HTTP hooks are not supported for
+  UserPromptSubmit, PermissionRequest, PermissionDenied and ConfigChange (F-384: a session's
+  read-back of a settings file it watches, recorded only, with its `source` and `file_path`;
+  `Intake.Table.config_changes/6` reads a session's posts since a time, at most 200). Claude
+  Code 2.1.322 runs no `http` hook on `SessionStart` (or `Setup`): it skips it and logs "HTTP hooks are not supported for
   SessionStart" (F-236), so the framework writes none, and a start is known by its session file. Each hook posts to
   `http://127.0.0.1:<port>/hooks/<account>` on the framework's node, with the home's secret
   (kept per home, so it outlives a restart) in a header, and sets its own `timeout`. No program
