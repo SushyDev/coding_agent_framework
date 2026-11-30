@@ -1,8 +1,9 @@
 defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
   @moduledoc false
   # Plays `Transcripts` for a settle's walk (F-344): every read answers unknown at once, but
-  # while armed the next `offset` read, the first read of an interactive row's step, is held
-  # and announced to the test, which releases it.
+  # while armed the next transcript `read`, the first call of an interactive row's step that
+  # reaches the reader (its offset is read without it, F-405), is held and announced to the
+  # test, which releases it.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
@@ -19,7 +20,7 @@ defmodule CodingAgentFramework.DelegatesTest.HeldTranscripts do
     {:reply, :ok, %{s | hold: again, held: nil}}
   end
 
-  def handle_call({:offset, _session}, from, %{hold: true} = s) do
+  def handle_call({:read, _sessions}, from, %{hold: true} = s) do
     send(s.test, {:holding, self()})
     {:noreply, %{s | hold: false, held: from}}
   end
@@ -77,10 +78,11 @@ end
 
 defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   @moduledoc false
-  # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each `offset` read,
-  # the first read of an interactive row's step, is announced with its session; the first is
-  # held and never answered, so its row's step can only end by its budget. Every other read
-  # answers unknown at once.
+  # Plays `Transcripts` for a settle's row budget (F-355; F-344's new-1): each transcript
+  # `read`, the first call of an interactive row's step that reaches the reader (its offset is
+  # read without it, F-405), is announced with its session; the first is held and never
+  # answered, so its row's step can only end by its budget. Every other read answers unknown
+  # at once.
   use GenServer
 
   def start_link(test), do: GenServer.start_link(__MODULE__, test)
@@ -89,8 +91,8 @@ defmodule CodingAgentFramework.DelegatesTest.BudgetTranscripts do
   def init(test), do: {:ok, %{test: test, held: false}}
 
   @impl true
-  def handle_call({:offset, {_account, session}}, _from, s) do
-    send(s.test, {:offset, session, self()})
+  def handle_call({:read, [{_account, session, _path}]}, _from, s) do
+    send(s.test, {:read, session, self()})
     if s.held, do: {:reply, {:unknown, :stand_in}, s}, else: {:noreply, %{s | held: true}}
   end
 
@@ -1612,8 +1614,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     {{first, second}, log} =
       ExUnit.CaptureLog.with_log(fn ->
         restart(ctx, transcripts: standin, row_budget: 1_000)
-        assert_receive {:offset, first, ^standin}, @hold
-        assert_receive {:offset, second, ^standin}, @hold
+        assert_receive {:read, first, ^standin}, @hold
+        assert_receive {:read, second, ^standin}, @hold
         {first, second}
       end)
 
