@@ -387,7 +387,12 @@ framework's hooks deciding:
   answer, or an `unknown` one (no `Scheduler`, as while the app restarts), it asks again once a
   second until its no-answer bound has passed by the clock since its first such ask: 30 s, or
   its wait when that is longer (F-217). Then it exits 75 with the reason, and nothing ran
-  (F-302, the operator's rule). It fails closed, not open as a hook does. A wrapper that ran
+  (F-302, the operator's rule). A `retry` line (a stop's drain, or a `Scheduler` lost; F-412,
+  "A waiting wrapper outlives a stop" below) is not an end: from it the wrapper asks again
+  under the same id with its first ask's time, pausing 1 s, then 2, 4 and 8 s, and its bound
+  is what is left of its own wait; past it, it prints the line its deadline gives, `not run:
+  the lease was refused (caller_gone); try again after <time>`, and exits 75. It fails
+  closed, not open as a hook does. A wrapper that ran
   unleased whenever the `Scheduler` was slow or restarting let every waiting heavy command on
   the host start at once, which raised the load that made it slow. `CAF_RUN_UNLEASED=1` in its
   environment is the caller's explicit choice to run unleased at that bound. One ask is bound by
@@ -1546,8 +1551,8 @@ any reply does (new-4).
     both, and its `terminate` calls `Scheduler.drain/2`: every queued request is refused
     `{:stopping, nil}` (a row with no retry time) and its requester told, and until
     `Scheduler.reopen/1` (the child's next start) every request with no lease yet is refused
-    so at once. The plug writes `refused stopping -`, the wrapper prints `caf-run: not run
-    (stopping)` and exits 75 with nothing run, and the listener then has no queued wrapper
+    so at once. The plug writes `retry stopping …` (F-412, below; before it `refused stopping
+    -`, an exit 75), and the listener then has no queued wrapper
     open. A lease granted before is untouched: a wrapper that became its command has no
     stream, and its row is read by the reclaimer after the next start. The drain's call is
     bound by the config's `intake_drain` `timeout`, one bound for both drains. A crash has no
@@ -1560,11 +1565,26 @@ any reply does (new-4).
     bound (2 s) and the wrapper's own time, and asks again under the same id with the wait it
     has left. The new `Scheduler` reads the ledger first, so a grant written before the end is
     handed back and never a second; a refusal is told before its row is written, so it reached
-    the plug before the end did. With no `Scheduler` within the bound the plug writes `refused
-    scheduler_gone -`, and the wrapper prints `caf-run: not run (scheduler_gone)` and exits 75
-    with nothing run. The bound sits under the listener's stop, so at a stop, when the
-    `Scheduler` stays gone, a wrapper it no longer held is answered before the listener would
-    cut it (`DrainedStop`).
+    the plug before the end did. With no `Scheduler` within the bound the plug writes `retry
+    scheduler_gone …` (F-412; before it `refused scheduler_gone -`, an exit 75). The bound sits
+    under the listener's stop, so at a stop, when the `Scheduler` stays gone, a wrapper it no
+    longer held is answered before the listener would cut it (`DrainedStop`).
+  - **A waiting wrapper outlives a stop** (F-412, `Schedule.tla`'s shape `Restart`,
+    `RestartEndsNoWaiter`, `KeepsOrder`). The app restarts the node that hosts the tree at each
+    of its own landings, so a stop must not end a wrapper whose wait has not passed: one run
+    lost to a stop waits again from the start. The plug answers a request the drain refused,
+    and one a `Scheduler` lost, `retry <why> <first> <left> <deadline>`: `first` is the
+    wall-clock ms of the wrapper's first ask, `left` the whole seconds left of its wait,
+    `deadline` its end. The wrapper prints `caf-run: not granted yet (stopping); asking again
+    for up to <left> s` once, and asks again under the same id with `first=<first>`, through
+    the gap and after it, within `left` (the pauses above). The plug runs the wait from
+    `first` (never later than its clock), so a wait that passed is refused `caller_gone` at
+    once, and passes `first` to the `Scheduler`, which orders a module's requests by their
+    first ask's time (and ages them by it), so the re-asked request keeps its place before
+    those first asked after it. It looks the id's lease up first: a grant written before the
+    stop is handed back while its holder holds it, `used` otherwise, never a second lease.
+    Only a run on this host is asked again so; a run on another host or the pool still ends
+    at a stop as F-354 and F-359 say (F-412's new-1).
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting

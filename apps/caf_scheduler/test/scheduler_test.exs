@@ -737,6 +737,26 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert {:queued, _} = Scheduler.request(s, req("r4", :builder, %{"seat" => 1}))
   end
 
+  # F-412, `Schedule.tla`'s Place and KeepsOrder: a request asked again after a stop carries
+  # its first ask's time, and goes before its module's requests first asked after it, though
+  # it came later.
+  test "a request asked with its first ask's time keeps its place in its module", ctx do
+    s = start(ctx.opts)
+    {:ok, _} = Scheduler.request(s, req("held", :builder, %{"seat" => 1}))
+    first = System.os_time(:millisecond) - 10_000
+    assert {:queued, %{position: 1}} = Scheduler.request(s, req("b", :builder, %{"seat" => 1}))
+
+    assert {:queued, %{position: 1}} =
+             Scheduler.request(s, req("a", :builder, %{"seat" => 1}, first: first))
+
+    assert {:refused, {:bad, :first}} =
+             Scheduler.request(s, req("c", :builder, %{"seat" => 1}, first: "x"))
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "a", {:ok, _}}
+    refute_received {:lease, "b", _}
+  end
+
   @doc false
   def handle_event(event, measurements, meta, test),
     do: send(test, {:telemetry, event, measurements, meta})

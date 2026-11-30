@@ -109,18 +109,37 @@
 (* a stop the tree's Scheduler.Drain, right after the Scheduler, stops     *)
 (* first (`rest_for_one`), and its drain refuses every queued request      *)
 (* `stopping` in one step of the Scheduler (`DrainStarts`); from then a    *)
-(* request that would queue is refused so too. Each refused wrapper is     *)
-(* owed its line, `refused stopping -`, and the listener's stop lets a     *)
-(* handler with its answer in hand write it, so a stop that drained leaves *)
-(* no queued wrapper open to be cut (`DrainedStop`). `Stops` is the stop   *)
-(* and the next start: the Scheduler's memory goes, as a restart's does,   *)
-(* and the drain ends with it. A run already started is not touched: its   *)
-(* wrapper became the command, so it has no stream, and its lease is read  *)
-(* by the reclaimer after the next start, as after any restart. A refused  *)
-(* request is final for its id (`RefusedIsNotFailed`): its wrapper exits   *)
-(* 75 and asks no more, so no lease goes to it after the start. No         *)
-(* restart comes while a stop drains (a supervisor that is stopping its    *)
-(* children restarts none).                                                *)
+(* request that would queue is refused so too. Each such wrapper is owed   *)
+(* its line, since F-412 a retry line (below), and the listener's stop     *)
+(* lets a handler with its answer in hand write it, so a stop that drained *)
+(* leaves no queued wrapper open to be cut (`DrainedStop`). `Stops` is the *)
+(* stop and the next start: the Scheduler's memory goes, as a restart's    *)
+(* does, and the drain ends with it; a stop that began ends (fair). A run  *)
+(* already started is not touched: its wrapper became the command, so it  *)
+(* has no stream, and its lease is read by the reclaimer after the next    *)
+(* start, as after any restart. No restart comes while a stop drains (a    *)
+(* supervisor that is stopping its children restarts none).               *)
+(*                                                                         *)
+(* The wrapper through a stop (F-412, shape "Restart": two heavy runs of   *)
+(* one module on one slot, one stop, each caller free to go). Runs.Plug    *)
+(* answers a wrapper the drain refused `retry` (`ans` "retry"), never      *)
+(* `stopping`: the wrapper (the script Runs writes) is not ended. It asks  *)
+(* again under the same id (Reask from "retry"), carrying the time of its  *)
+(* first ask, at any step while its own wait lasts, during the stop and    *)
+(* after it; a re-ask the draining Scheduler reads is answered `retry`     *)
+(* again, and one nobody reads (the node gone) is no step. The new         *)
+(* Scheduler looks the id's lease up first, so a grant written before the  *)
+(* stop is handed back, never a second (NoDoubleGrant), and                *)
+(* Scheduler.Queue orders the request by its first ask time, so it        *)
+(* keeps its place among the requests first asked after it (KeepsOrder).   *)
+(* A wrapper whose wait passes in the gap goes (CallerGone) and ends with  *)
+(* its own deadline's line. A plug that finds no Scheduler within its      *)
+(* bound answers `retry` too (GiveUp). `ans` "gone" is the old end, a      *)
+(* wrapper ended 75 by a stop or a restart while it waited; only the       *)
+(* Break StopRefuses gives it, and RestartEndsNoWaiter forbids it.         *)
+(* The first ask time is a stamp in the order the requests first asked     *)
+(* (`firstAsk`), the clock's reading being left abstract; only "Restart"   *)
+(* stamps, so the other shapes keep their state spaces.                    *)
 (*                                                                         *)
 (* The plug through a restart (F-350, shape "Drain" with MaxCrashes 1,     *)
 (* Schedule_Rejoin, slow/Schedule_RejoinLiveness). While its wrapper       *)
@@ -130,10 +149,10 @@
 (* it has left (Reask). The new Scheduler looks the id's lease up first,   *)
 (* so a grant written before the restart is handed back, never a second    *)
 (* (NoDoubleGrant); else the request is decided as any other. A plug that  *)
-(* finds no Scheduler within its bound answers `refused scheduler_gone -`  *)
-(* (GiveUp, `ans` "gone"): its wrapper exits 75 with nothing run, and a    *)
-(* lease written for it before the restart is read by the reclaimer once   *)
-(* its process ends (GoneIsReleased). At a stop the Scheduler stays gone   *)
+(* finds no Scheduler within its bound answers `retry scheduler_gone`      *)
+(* (GiveUp, `ans` "retry"; before F-412 `refused scheduler_gone -`, an     *)
+(* exit 75): its wrapper asks again under the same id, so a lease written  *)
+(* for it before the restart is handed back. At a stop the Scheduler stays *)
 (* through the listener's stop, so a wrapper it no longer holds is         *)
 (* answered so within the plug's bound, which is under the listener's, and *)
 (* none is cut (DrainedStop). Under NoWatch the plug does not watch: such  *)
@@ -189,7 +208,7 @@ EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
-                      \* "Native" or "Barred"
+                      \* "Native", "Barred", "Drain" or "Restart"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -219,11 +238,14 @@ Breaks == {
     "NoCallerDeadline",   \* a call carries no deadline: one read after its caller went is taken as waiting
     "BarredSkipsQueue",   \* pressure that bars a request refuses it at once, and its requester asks again
     "NoDrain",            \* a stop's drain refuses nothing: the listener stops with wrappers queued
-    "NoWatch"             \* the plug does not watch the Scheduler: after a restart it neither asks again nor answers
+    "NoWatch",            \* the plug does not watch the Scheduler: after a restart it neither asks again nor answers
+    "StopRefuses",        \* a stop and a lost Scheduler end a waiting wrapper (75), as before F-412
+    "NewKey",             \* a wrapper asks again under a new id: its lease and its place are not looked for
+    "NoFirst"             \* a wrapper asks again with no first ask time: it is queued as the newest
 }
 
 ASSUME Break \in Breaks
-ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain"}
+ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -257,7 +279,7 @@ Table ==
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* Two heavy runs of one module on one slot: the second's place behind the
       \* first, and each caller may go.
-      [] Shape = "Barred" ->
+      [] Shape \in {"Barred", "Restart"} ->
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
@@ -270,26 +292,30 @@ Reqs == 1..Len(Table)
 \* Whether the host's wrapper and fence are in the shape.
 Hosted == Shape = "Fence"
 \* Whether the requester is the native wrapper, its process the holder.
-Native == Shape \in {"Native", "Drain"}
+Native == Shape \in {"Native", "Drain", "Restart"}
 \* Whether the tree stops once, draining first (F-340, shape "Drain").
-Stopping == Shape = "Drain"
+Stopping == Shape \in {"Drain", "Restart"}
 \* Whether a caller may go while it waits (shape "Barred").
-CallersGo == Shape = "Barred"
+CallersGo == Shape \in {"Barred", "Restart"}
 \* Whether a call waits in the scheduler's mailbox before it is read (F-306):
 \* only where its caller may go meanwhile.
-Split == CallersGo
+Split == Shape = "Barred"
+\* Whether a request carries its first ask time (F-412, shape "Restart").
+Stamped == Shape = "Restart"
 Accounts == {Table[r].account : r \in Reqs}
 NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \in ms : k <= m
 
-\* "gone": the plug found no Scheduler within its bound after one ended (F-350).
-Answers == {"idle", "asking", "queued", "granted", "refused", "gone"}
+\* "retry": a stop or a Scheduler lost told the wrapper to ask again (F-412);
+\* "gone": the wrapper was ended so, with nothing run (only under StopRefuses).
+Answers == {"idle", "asking", "queued", "granted", "refused", "retry", "gone"}
 
 VARIABLES
     leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases)]
     queue,      \* in memory: class -> its queued requests, in the order they came
     rot,        \* in memory: class -> the module whose turn it is
     wait,       \* in memory: r -> the ticks left before its deadline, while queued
-    pending,    \* in memory: r -> the answer owed to its requester: "none", "queued", "granted", "refused"
+    pending,    \* in memory: r -> the answer owed to its requester: "none", "queued", "granted", "refused",
+                \* "retry" or "gone"
     monitored,  \* in memory: the lease ids whose holder this run monitors
     ans,        \* the requester's: r -> the last answer it read ("asking" before any)
     work,       \* the owner's row of the work r admits: "starting", "live" or "ended"
@@ -306,14 +332,17 @@ VARIABLES
     late,       \* ghost: r -> its call was read after its caller had gone
     draining,   \* in memory: a stop's drain has begun (F-340)
     stops,      \* the stops so far
-    cut         \* ghost: r -> the Scheduler held it queued when the listener stopped
+    cut,        \* ghost: r -> the Scheduler held it queued when the listener stopped
+    firstAsk    \* the requester's: r -> the stamp of its first ask, which its asks carry (F-412)
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
-          crashes, caller, before, inbox, late, draining, stops, cut>>
+          crashes, caller, before, inbox, late, draining, stops, cut, firstAsk>>
 
-\* What only the stop's steps change: every other step keeps it.
+\* What only the stop's steps change: every other step keeps it. Only an ask
+\* changes the first ask time (Stamps).
 drainVars == <<draining, stops, cut>>
-Kept(A) == A /\ UNCHANGED drainVars
+Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk>>
+Stamps(A) == A /\ UNCHANGED drainVars
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -334,6 +363,13 @@ Held(x) == HeldIn(x, Ids)
 InQueue(r) == \E k \in 1..Len(queue[Table[r].class]) : queue[Table[r].class][k] = r
 Queued == {r \in Reqs : InQueue(r)}
 Remove(s, r) == SelectSeq(s, LAMBDA q : q # r)
+
+\* r placed by its first ask's stamp t, after every request first asked no
+\* later (F-412): a queue is in the order its requests first asked. Where
+\* nothing is stamped every stamp is 0, and r goes last.
+Place(s, r, t) ==
+    LET n == Cardinality({k \in 1..Len(s) : firstAsk[s[k]] <= t})
+    IN  SubSeq(s, 1, n) \o <<r>> \o SubSeq(s, n + 1, Len(s))
 
 \* The units of x the waiting requests of a class higher than c need: the next
 \* free units, which they hold.
@@ -415,34 +451,40 @@ Init ==
     /\ draining = FALSE
     /\ stops = 0
     /\ cut = [r \in Reqs |-> FALSE]
+    /\ firstAsk = [r \in Reqs |-> 0]
 
 \* r's requester still waits for a lease: it asked, holds none, was not
 \* refused, and has not gone.
 Waits(r) ==
-    /\ ans[r] \in {"asking", "queued"} /\ pending[r] # "refused"
+    /\ ans[r] \in {"asking", "queued", "retry"} /\ pending[r] # "refused"
     /\ caller[r] = "waits" /\ ~HasLease(r)
 
 \* The scheduler decides r's first answer at once: the lease r already has;
 \* refused for a spent budget or a full queue; or queued, with its deadline
 \* started, barred by pressure or not. Under NotIdempotent the lease is not
 \* looked for; under RefuseBeforeLookup it is looked for last. While a
-\* stop drains (F-340) a request that would queue is refused `stopping`,
-\* but under NoDrain. Under
+\* stop drains (F-340) a request that would queue is answered `retry`
+\* (F-412; under StopRefuses refused `stopping`, "gone"), but under NoDrain.
+\* A request is queued by its first ask's stamp `t` (Place). Under
 \* BarredSkipsQueue a request pressure bars is refused for it and holds no
 \* place: its requester asks again later, as an app's poll does (modeled as
-\* no answer owed, so it may Reask).
-Decide(r) ==
+\* no answer owed, so it may Reask). `fresh`: the request is taken as a new
+\* id's (NewKey), so its lease is not looked for.
+StopAnswer == IF Break = "StopRefuses" THEN "gone" ELSE "retry"
+
+Decide(r, fresh, t) ==
     LET c == Table[r].class
-        refused == \/ ~budgetOk[Table[r].account] \/ Len(queue[c]) >= QueueBound
-                   \/ draining /\ Break # "NoDrain"
+        stop == draining /\ Break # "NoDrain"
+        refused == ~budgetOk[Table[r].account] \/ Len(queue[c]) >= QueueBound
         barred == Break = "BarredSkipsQueue" /\ (SevereBars(r) \/ HighBars(r))
-        found == HasLease(r) /\ Break # "NotIdempotent"
+        found == HasLease(r) /\ Break # "NotIdempotent" /\ ~fresh
         answer(a) == pending' = [pending EXCEPT ![r] = a] /\ UNCHANGED <<queue, wait>>
     IN  IF found /\ Break # "RefuseBeforeLookup" THEN answer("granted")
+        ELSE IF stop THEN answer(StopAnswer)
         ELSE IF refused THEN answer("refused")
         ELSE IF found THEN answer("granted")
         ELSE IF barred THEN UNCHANGED <<queue, wait, pending>>
-        ELSE /\ queue' = [queue EXCEPT ![c] = Append(@, r)]
+        ELSE /\ queue' = [queue EXCEPT ![c] = Place(@, r, t)]
              /\ wait' = [wait EXCEPT ![r] = MaxWait]
              /\ pending' = [pending EXCEPT ![r] = "queued"]
 
@@ -450,16 +492,20 @@ Decide(r) ==
 \* in the scheduler's mailbox until Receive, and its caller may go first
 \* (F-306); elsewhere the scheduler decides it in the same step, so those
 \* shapes keep their state spaces.
-Send(r) ==
+Send(r, fresh, t) ==
     IF Split
     THEN inbox' = [inbox EXCEPT ![r] = "sent"] /\ UNCHANGED <<queue, wait, pending, late, before>>
-    ELSE Decide(r) /\ UNCHANGED <<inbox, late, before>>
+    ELSE Decide(r, fresh, t) /\ UNCHANGED <<inbox, late, before>>
 
 \* A requester asks for the first time, its owner's row written `starting`.
+\* In shape "Restart" its ask is stamped after every earlier first ask.
 Ask(r) ==
+    LET t == IF Stamped THEN Cardinality({q \in Reqs : ans[q] # "idle"}) + 1 ELSE 0
+    IN
     /\ ans[r] = "idle" /\ work[r] = "starting" /\ run[r] = "none"
     /\ ans' = [ans EXCEPT ![r] = "asking"]
-    /\ Send(r)
+    /\ firstAsk' = [firstAsk EXCEPT ![r] = t]
+    /\ Send(r, FALSE, t)
     /\ UNCHANGED <<leases, rot, monitored, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* A requester still waiting after a restart asks again under the same id.
@@ -471,21 +517,37 @@ Unheld(r) ==
     /\ ans[r] \in {"asking", "queued"} /\ work[r] = "starting" /\ run[r] = "none"
     /\ ~InQueue(r) /\ pending[r] = "none" /\ caller[r] = "waits" /\ inbox[r] = "none"
 
+\* The wrapper read `retry` (F-412) and has not gone: its own wait lasts.
+Between(r) ==
+    /\ ans[r] = "retry" /\ work[r] = "starting" /\ run[r] = "none"
+    /\ ~InQueue(r) /\ pending[r] = "none" /\ caller[r] = "waits" /\ inbox[r] = "none"
+
 Watches == ~(Native /\ Break = "NoWatch")
 
+\* The plug's ask again (Unheld, F-350) keeps the request it holds. The
+\* wrapper's (Between, F-412) carries the id and the first ask's stamp; under
+\* NewKey it is a new id's, and under NewKey or NoFirst it carries no first
+\* ask time and is queued as the newest ask (`firstAsk` keeps the true one).
 Reask(r) ==
+    LET wrapper == Between(r)
+        fresh == wrapper /\ Break = "NewKey"
+        t == IF Stamped /\ wrapper /\ Break \in {"NewKey", "NoFirst"} THEN Len(Table) + 1
+             ELSE firstAsk[r]
+    IN
     /\ Break # "NoReask" /\ Watches
-    /\ Unheld(r)
-    /\ Send(r)
-    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
+    /\ Unheld(r) \/ wrapper
+    /\ Send(r, fresh, t)
+    /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller,
+                   firstAsk>>
 
 \* The plug finds no Scheduler within its bound after the one it watched
-\* ended (F-350): it answers `refused scheduler_gone -`, and its wrapper runs
-\* nothing. The bound may pass however soon the restart comes, so this is
-\* not fair. A lease granted before the restart stays the reclaimer's.
+\* ended (F-350): it answers `retry scheduler_gone`, and its wrapper asks
+\* again (F-412; under StopRefuses `refused scheduler_gone -`, and it runs
+\* nothing). The bound may pass however soon the restart comes, so this is
+\* not fair. A lease granted before the restart is the new ask's answer.
 GiveUp(r) ==
     /\ Native /\ Watches /\ Unheld(r)
-    /\ ans' = [ans EXCEPT ![r] = "gone"]
+    /\ ans' = [ans EXCEPT ![r] = StopAnswer]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late>>
 
@@ -506,7 +568,8 @@ Receive(r) ==
     /\ inbox' = [inbox EXCEPT ![r] = "none"]
     /\ late' = [late EXCEPT ![r] = @ \/ gone]
     /\ before' = [before EXCEPT ![r] = {q \in Reqs \ {r} : Waits(q) /\ inbox[q] = "none"}]
-    /\ IF gone /\ Break # "NoCallerDeadline" THEN UNCHANGED <<queue, wait, pending>> ELSE Decide(r)
+    /\ IF gone /\ Break # "NoCallerDeadline" THEN UNCHANGED <<queue, wait, pending>>
+       ELSE Decide(r, FALSE, firstAsk[r])
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
 
 \* The grant: one transaction that checks capacity and inserts the row,
@@ -660,10 +723,11 @@ WrapperEnds(r) ==
     /\ \E how \in {"done", "killed"} : run' = [run EXCEPT ![r] = how]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
-\* A caller waiting for its answer goes, at any step (shape "Barred"): the
-\* deadline its request carries passes, or its process dies.
+\* A caller waiting for its answer goes, at any step (shapes "Barred" and
+\* "Restart"): the deadline its request carries passes, or its process dies;
+\* in "Restart" also between its asks after a `retry`, as its own wait ends.
 CallerGone(r) ==
-    /\ CallersGo /\ caller[r] = "waits" /\ ans[r] \in {"asking", "queued"}
+    /\ CallersGo /\ caller[r] = "waits" /\ ans[r] \in {"asking", "queued", "retry"}
     /\ caller' = [caller EXCEPT ![r] = "gone"]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, before, inbox, late>>
@@ -682,9 +746,10 @@ Budget(a) ==
 
 \* The tree's stop begins: Scheduler.Drain, right after the Scheduler, stops
 \* first, and its one call refuses every queued request `stopping` and
-\* frees its place; each requester is owed that refusal, and a request that
-\* would queue from now is refused too (Decide). Under NoDrain it refuses
-\* nothing.
+\* frees its place; each requester is owed the plug's line for it, `retry`
+\* (F-412; under StopRefuses `refused stopping -`, "gone"), and a request
+\* that would queue from now is answered so too (Decide). Under NoDrain it
+\* refuses nothing.
 DrainStarts ==
     /\ Stopping /\ ~draining /\ stops = 0
     /\ draining' = TRUE
@@ -692,23 +757,24 @@ DrainStarts ==
        THEN UNCHANGED <<queue, wait, pending>>
        ELSE /\ queue' = [c \in Classes |-> <<>>]
             /\ wait' = [r \in Reqs |-> 0]
-            /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN "refused" ELSE pending[r]]
+            /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN StopAnswer ELSE pending[r]]
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
-                   caller, before, inbox, late, stops, cut>>
+                   caller, before, inbox, late, stops, cut, firstAsk>>
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
 \* so each answer owed is read; a wrapper the Scheduler still held queued
 \* is cut (`cut`). A wrapper it no longer holds (after a restart, before
-\* its plug asked again) is answered `scheduler_gone` by its plug, whose
-\* bound is under the listener's, and is cut only under NoWatch (F-350).
-\* The Scheduler's memory goes, as at a restart, and the drain with it;
-\* the rows, the owners' rows and the wrappers stay.
+\* its plug asked again) is answered `retry scheduler_gone` by its plug,
+\* whose bound is under the listener's, and is cut only under NoWatch
+\* (F-350). The Scheduler's memory goes, as at a restart, and the drain
+\* with it; the rows, the owners' rows and the wrappers stay. A wrapper
+\* between its asks has no ask open to cut.
 Stops ==
     /\ draining
     /\ cut' = [r \in Reqs |-> cut[r] \/ InQueue(r) \/ (~Watches /\ Unheld(r))]
     /\ ans' = [r \in Reqs |-> IF pending[r] # "none" THEN pending[r]
-                              ELSE IF Watches /\ Unheld(r) THEN "gone"
+                              ELSE IF Watches /\ Unheld(r) THEN StopAnswer
                               ELSE ans[r]]
     /\ pending' = [r \in Reqs |-> "none"]
     /\ queue' = [c \in Classes |-> <<>>]
@@ -718,10 +784,12 @@ Stops ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ draining' = FALSE
     /\ stops' = stops + 1
-    /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late>>
+    /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
+                   firstAsk>>
 
 Next ==
-    \/ Kept(\/ \E r \in Reqs : Ask(r) \/ Reask(r) \/ Receive(r) \/ Insert(r) \/ Tell(r)
+    \/ Stamps(\E r \in Reqs : Ask(r) \/ Reask(r))
+    \/ Kept(\/ \E r \in Reqs : Receive(r) \/ Insert(r) \/ Tell(r)
                 \/ Expire(r) \/ WorkStarts(r) \/ WorkEnds(r) \/ WrapperRuns(r)
                 \/ WrapperExits(r) \/ WrapperEnds(r) \/ CallerGone(r) \/ GiveUp(r)
             \/ Tick
@@ -732,9 +800,11 @@ Next ==
     \/ DrainStarts
     \/ Stops
 
-\* A stop is never fair: it comes at any step or not at all.
+\* A stop's start is never fair: it comes at any step or not at all. A stop
+\* that began ends: the supervisor stops each child within its bound.
 Fairness ==
-    /\ \A r \in Reqs : /\ WF_vars(Kept(Reask(r))) /\ WF_vars(Kept(Receive(r)))
+    /\ WF_vars(Stops)
+    /\ \A r \in Reqs : /\ WF_vars(Stamps(Reask(r))) /\ WF_vars(Kept(Receive(r)))
                        /\ WF_vars(Kept(Insert(r))) /\ WF_vars(Kept(Tell(r)))
                        /\ WF_vars(Kept(Expire(r)))
     /\ WF_vars(Kept(Tick))
@@ -756,7 +826,7 @@ TypeOK ==
     /\ \A c \in Classes : \A k \in 1..Len(queue[c]) : Table[queue[c][k]].class = c
     /\ rot \in [Classes -> 1..NModules]
     /\ wait \in [Reqs -> 0..MaxWait]
-    /\ pending \in [Reqs -> {"none", "queued", "granted", "refused"}]
+    /\ pending \in [Reqs -> {"none", "queued", "granted", "refused", "retry", "gone"}]
     /\ monitored \subseteq Ids
     /\ ans \in [Reqs -> Answers]
     /\ work \in [Reqs -> {"starting", "live", "ended"}]
@@ -772,6 +842,7 @@ TypeOK ==
     /\ draining \in BOOLEAN
     /\ stops \in 0..1
     /\ cut \in [Reqs -> BOOLEAN]
+    /\ firstAsk \in [Reqs -> 0..Len(Table)]
 
 \* For every resource, the units the unreleased rows hold never pass its capacity.
 CapacityHolds == \A x \in Resources : Held(x) <= Capacity[x]
@@ -837,12 +908,28 @@ KeepsPlace ==
               /\ Table[r].module = Table[NewReq].module
               /\ Waits(r))]_vars
 
-\* Every waiting requester is answered, granted or refused (or, a native
-\* wrapper's plug that found no Scheduler, `scheduler_gone`), unless its
-\* owner settles its row ended first, or it has gone. Never left waiting
-\* on a Scheduler that is gone (F-350).
+\* A restart that is not too long (F-412): no wrapper waiting with its own
+\* wait not passed is ended by a stop or a restart. It reads `retry` and
+\* asks again; only its own deadline or its end ends it.
+RestartEndsNoWaiter == \A r \in Reqs : ans[r] # "gone"
+
+\* A re-asked request keeps its place (F-412): no grant goes to a request
+\* while one of the same class and module first asked before it is queued
+\* and its caller waits. Only shape "Restart" stamps the first asks.
+KeepsOrder ==
+    [][NewLease =>
+         \A q \in Queued :
+            (/\ Table[q].class = Table[NewReq].class
+             /\ Table[q].module = Table[NewReq].module
+             /\ caller[q] = "waits")
+            => firstAsk[q] >= firstAsk[NewReq]]_vars
+
+\* Every waiting requester is answered, granted or refused (or, under
+\* StopRefuses, ended by a stop), unless its owner settles its row ended
+\* first, or it has gone. Never left waiting on a Scheduler that is gone
+\* (F-350), nor told to ask again forever (F-412).
 QueuedIsAnswered ==
-    \A r \in Reqs : ans[r] \in {"asking", "queued"}
+    \A r \in Reqs : ans[r] \in {"asking", "queued", "retry"}
                       ~> (ans[r] \in {"granted", "refused", "gone"} \/ work[r] = "ended"
                           \/ caller[r] = "gone")
 

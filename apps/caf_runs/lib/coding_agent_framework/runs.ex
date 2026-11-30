@@ -64,6 +64,14 @@ defmodule CodingAgentFramework.Runs do
   wrapper's environment keeps the old way for a caller that asks for it: the command then runs
   without a lease at that bound, and the wrapper says so.
 
+  **Through a stop** (F-412, `Runs.Plug`'s `retry` line). A stop's drain, or a `Scheduler`
+  lost, answers `retry <why> <first> <left> <deadline>`, which is not an end: the wrapper
+  prints `caf-run: not granted yet (stopping); asking again for up to <left> s` once and asks
+  again under the same id, sending `first`, after a pause of 1 s, then 2, 4 and 8 s, while
+  `left` seconds last by its timer. Its answers then are as above; past `left` it prints
+  `caf-run: not run: the lease was refused (caller_gone); try again after <deadline>`, its
+  deadline's line, and exits 75 with nothing run, never unleased.
+
   **Each ask is bounded too** (F-218). A connection the intake accepts and then stalls without
   closing would hold the wrapper, and so the agent's command. The ask's `--max-time` is the
   plug's `:wait` plus 5 s (`prepare/5`'s `:wait`, `wait/0` by default, as the plug's): a queued
@@ -240,7 +248,7 @@ defmodule CodingAgentFramework.Runs do
   # F-304: whether the paths `--fetch` named came back, once the end is read.
   fetched() { [ -z "$fetch" ] || printf 'caf-run: fetch %s\n' "$1" >&2; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
-  again=0 d=
+  again=0 d= first= until= p=1
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
@@ -257,6 +265,11 @@ defmodule CodingAgentFramework.Runs do
   }
   # F-302: past the no-answer bound, nothing runs unless the caller asked for it.
   closed() {
+    # F-412: told to ask again, its own wait passed first: the line its deadline gives.
+    if [ -n "$until" ]; then
+      printf 'caf-run: not run: the lease was refused (caller_gone); try again after %s\n' "$until" >&2
+      exit 75
+    fi
     if [ "$unleased" = 1 ]; then
       printf 'caf-run: no lease (%s); the command runs without one\n' "$1" >&2
       run
@@ -270,7 +283,7 @@ defmodule CodingAgentFramework.Runs do
     last=$("$curl" -sN --max-time "$asked" -K "$cfg" --data-urlencode "class=$class" \
         --data-urlencode "id=$id" --data-urlencode "agent=$agent" --data-urlencode "pid=$$" \
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
-        "$@" "$url" 2>/dev/null |
+        --data-urlencode "first=$first" "$@" "$url" 2>/dev/null |
       { s=
         while IFS= read -r line; do
           case $line in
@@ -279,7 +292,7 @@ defmodule CodingAgentFramework.Runs do
             'o '*) printf '%s\n' "${line#o }" >&3 ;;
             'p '*) printf '%s' "${line#p }" >&3 ;;
             started*) s=1; printf 'caf-run: %s\n' "$line" >&2 ;;
-            granted*|refused*|unknown*|ended*) printf '%s\n' "$line"; exit 0 ;;
+            granted*|refused*|unknown*|ended*|retry*) printf '%s\n' "$line"; exit 0 ;;
           esac
         done
         [ -z "$s" ] || echo cut; })
@@ -324,13 +337,28 @@ defmodule CodingAgentFramework.Runs do
           printf 'caf-run: not run (%s)\n' "$why" >&2
         fi
         exit 75 ;;
+      # F-412: `retry <why> <first ask ms> <seconds left> <deadline>`, from a stop's drain or a
+      # Scheduler lost. Not an end: it asks again under the same id with its first ask's time,
+      # while what is left of its own wait lasts, the timer now that bound.
+      retry*)
+        r=${last#retry } why=${r%% *}
+        r=${r#* } first=${r%% *}
+        r=${r#* } left=${r%% *} at=${r#* }
+        [ -n "$until" ] ||
+          printf 'caf-run: not granted yet (%s); asking again for up to %s s\n' "$why" "$left" >&2
+        until=$at
+        ! timer || kill "$d" 2>/dev/null
+        "$sleep" "$left" </dev/null >/dev/null 2>&1 & d=$!
+        [ -n "$host$pool" ] || asked=$((left + 5)) ;;
       unknown*) why=${last#unknown } ;;
       *) why='the framework did not answer' ;;
     esac
     [ -n "$d" ] || { "$sleep" "$unanswered" </dev/null >/dev/null 2>&1 & d=$!; }
     timer || closed "$why"
     again=1
-    "$sleep" 1
+    # After a `retry` the pause grows, 1 s to 8 s: a node's restart takes a minute or more.
+    "$sleep" "$p"
+    [ -z "$until" ] || [ "$p" -ge 8 ] || p=$((p * 2))
   done
   """
 
@@ -965,9 +993,10 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  first, host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
-  ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `host` is the one
+  ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `first` is the
+  wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `host` is the one
   its `--host` names (F-296), with the command (`cmd`), the wrapper's absolute directory
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
   worktree: an absolute one or one with `..` is `{:bad, :fetch}`. `pool` is true for a wrapper
@@ -980,7 +1009,7 @@ defmodule CodingAgentFramework.Runs do
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
-        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, host: nil,
+        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, host: nil,
         pool: false, command: nil, cwd: nil, fetch: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
@@ -1005,6 +1034,9 @@ defmodule CodingAgentFramework.Runs do
 
       not ((fields["wait"] || "") =~ ~r/\A([1-9][0-9]{0,7})?\z/) ->
         {:refused, {:bad, :wait}}
+
+      not ((fields["first"] || "") =~ ~r/\A([1-9][0-9]{0,15})?\z/) ->
+        {:refused, {:bad, :first}}
 
       fields["pool"] not in [nil, "", "1"] or
           (fields["pool"] == "1" and fields["host"] not in [nil, ""]) ->
@@ -1070,7 +1102,8 @@ defmodule CodingAgentFramework.Runs do
       holder: fields["pid"] <> " " <> start,
       again: fields["again"] == "1",
       wait:
-        if(fields["wait"] in [nil, ""], do: nil, else: String.to_integer(fields["wait"]) * 1000)
+        if(fields["wait"] in [nil, ""], do: nil, else: String.to_integer(fields["wait"]) * 1000),
+      first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"]))
     }
   end
 end

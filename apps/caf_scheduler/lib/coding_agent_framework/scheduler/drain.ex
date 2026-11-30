@@ -5,7 +5,8 @@ defmodule CodingAgentFramework.Scheduler.Drain do
   `:rest_for_one` supervisor, so a stop ends it first. It does nothing while it runs. Its
   `terminate/2` calls `Scheduler.drain/2`, so each queued request is refused `stopping` and its
   requester told: a heavy command's wrapper queued on the hooks' listener (`Runs.Plug`) reads
-  `refused stopping -` and ends its response, so that listener, which stops after the
+  `retry stopping …` (F-412: it asks again after the stop) and ends its response, so that
+  listener, which stops after the
   `Scheduler`, has no queued wrapper open and need not wait its bound for one. A lease granted
   before is untouched. It traps exits, so `terminate/2` runs when its supervisor stops it.
 

@@ -29,12 +29,25 @@ defmodule CodingAgentFramework.Runs.Plug do
     * `refused <reason> <retry time>`: the `Scheduler`'s refusal, the time in UTC (ISO 8601);
       a pressure refusal goes on with its level and the reading that set it (F-276), `refused
       pressure <time> severe: memory full 2.00% over 1.00%`;
-      `stopping` when a stop's drain refused it, queued or new (F-340, `Scheduler.drain/2`),
-      `used` when the id's lease is another process's or was released, `scheduler_gone` when
-      the `Scheduler` holding the queued request ended and no new one came within `rejoin:`
-      (F-350, below), `bad_<field>` for a request out of shape, a refusal of `units` by its
-      first word, each with `-` for a time;
+      `used` when the id's lease is another process's or was released, `bad_<field>` for a
+      request out of shape, a refusal of `units` by its first word, each with `-` for a time;
+    * `retry <why> <first> <left> <deadline>` (F-412, below): not an end. `why` is `stopping`
+      when a stop's drain refused the request, queued or new (F-340, `Scheduler.drain/2`), or
+      `scheduler_gone` when the `Scheduler` ended as it was asked, or while it held the queued
+      request and no new one came within `rejoin:` (F-350); `first` is the wall-clock ms of the
+      first ask, `left` the whole seconds left of the wait, `deadline` its end in UTC;
     * `unknown <reason>`: no answer from the `Scheduler` (gone, or past its deadline).
+
+  **Through a stop** (F-412, `Schedule.tla`'s shape `Restart`). The app restarts its node, so
+  the stop's drain must not end a wrapper that waits: the plug answers it `retry`, and the
+  wrapper asks again under the same id with `first=<first>`, while its wait lasts, through the
+  gap and after it. The wait runs from `first` (a time ahead of the plug's clock is taken as
+  now), so a request asked again keeps its deadline, and one whose wait has passed is refused
+  `caller_gone` at once, the line its deadline gives. The `Scheduler` orders a module's
+  requests by their first ask's time, so the re-asked one keeps its place before those that
+  first asked after it; it looks the id's lease up first, so a grant written before the stop
+  is handed back, `granted <lease id>`, or `refused used -` once it is released. A run on
+  another host or the pool is not yet asked again so (F-412's new-1).
 
   Queued, the response is chunked: `queued (position n)` first, `queued (position n; pressure
   high: cpu some 31.00% over 25.00%)` when pressure bars the class (unless the wrapper asks
@@ -53,9 +66,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   before the end is handed back as `granted <lease id>`, never a second lease, and a request
   with none is decided as any other. A refusal is told before its row is written, so it
   reaches the plug before the end does. With no `Scheduler` in that time the answer is
-  `refused scheduler_gone -`, and the wrapper prints `caf-run: not run (scheduler_gone)` and
-  exits 75. The bound sits under the listener's 5 s stop, so a stop while the plug looks
-  answers the wrapper before the listener would cut it.
+  `retry scheduler_gone …` (F-412; before it `refused scheduler_gone -`, an exit 75). The bound
+  sits under the listener's 5 s stop, so a stop while the plug looks answers the wrapper before
+  the listener would cut it.
 
       iex> CodingAgentFramework.Runs.Plug.init(scheduler: fn -> nil end, secret: "s",
       ...>   units: fn _, _, _ -> {:ok, %{}} end).rejoin
@@ -179,20 +192,29 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp secret?(_, _), do: false
 
   defp lease(conn, opts, ask) do
-    wait = ask.wait || opts.wait
+    total = ask.wait || opts.wait
+    now = wall()
+    # F-412: a wrapper asking again after a `retry` names its first ask's time; its wait runs
+    # from then. A time ahead of this clock is taken as now.
+    first = min(ask.first || now, now)
+    wait = first + total - now
 
     cond do
-      wait > opts.max_wait ->
+      total > opts.max_wait ->
         answer(conn, "refused long_wait -")
 
       not listed?(opts.policy, ask) ->
         answer(conn, "refused landing_unlisted -")
 
+      # Its wait passed while it asked again: the line its deadline gives.
+      wait <= 0 ->
+        answer(conn, refused(:caller_gone, now))
+
       true ->
         # The run's place, read once for the request: its units and a run on another host's
         # copy both take it (F-315).
         place = if ask.cwd, do: opts.where.(ask.agent, ask.cwd)
-        ask = Map.merge(ask, %{wait: wait, place: place})
+        ask = Map.merge(ask, %{wait: wait, first: first, total: total, place: place})
 
         case opts.units.(ask.class, ask.agent, place) do
           {:ok, units} when ask.pool -> pool(conn, opts, ask, units)
@@ -297,7 +319,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp request(conn, opts, ask, units) do
     holder = {"run", ask.holder}
 
-    # The wait is the request's deadline: past it nobody reads a grant (F-276).
+    # The wait is the request's deadline: past it nobody reads a grant (F-276). The first ask's
+    # time orders it among its module's requests (F-412).
     req = %{
       id: "run:" <> ask.id,
       class: ask.class,
@@ -305,19 +328,20 @@ defmodule CodingAgentFramework.Runs.Plug do
       account: nil,
       units: units,
       holder: holder,
-      wait: ask.wait
+      wait: ask.wait,
+      first: ask.first
     }
 
     req = if opts.host, do: Map.put(req, :where, %{host: opts.host}), else: req
+    w = %{req: req, holder: holder, first: ask.first, total: ask.total}
 
     scheduler = opts.scheduler.()
 
     case ask(scheduler, req) do
       {:queued, %{position: n} = queued} ->
         conn = chunked(conn)
-        until = mono() + ask.wait + @slack
         line = "queued (position #{n}#{why_queued(queued[:barred])})\n"
-        w = watch(%{req: req, holder: holder, until: until}, scheduler)
+        w = watch(Map.put(w, :until, mono() + ask.wait + @slack), scheduler)
 
         case if(ask.again, do: {:ok, conn}, else: chunk(conn, line)) do
           {:ok, conn} ->
@@ -329,21 +353,37 @@ defmodule CodingAgentFramework.Runs.Plug do
         end
 
       answer ->
-        answer(conn, line(answer, holder))
+        answer(conn, line(answer, w))
     end
   end
 
   defp ask(nil, _req), do: {:unknown, :no_scheduler}
   defp ask(scheduler, req), do: Scheduler.request(scheduler, req)
 
-  # Every answer but `queued` as its one line.
-  defp line({:ok, lease}, holder), do: granted(lease, holder)
+  # Every answer but `queued` as its one line. A stop's drain, or a `Scheduler` that ended as
+  # it was asked, is not the wrapper's end (F-412): it is told to ask again.
+  defp line({:ok, lease}, w), do: granted(lease, w.holder)
+  defp line({:refused, {:stopping, _}}, w), do: retry(:stopping, w)
+  defp line({:refused, :no_scheduler}, w), do: retry(:scheduler_gone, w)
 
-  defp line({:refused, {reason, retry_at}}, _holder) when is_integer(retry_at),
+  defp line({:refused, {reason, retry_at}}, _w) when is_integer(retry_at),
     do: refused(reason, retry_at)
 
-  defp line({:refused, why}, _holder), do: "refused #{word(why)} -"
-  defp line({:unknown, why}, _holder), do: "unknown #{word(why)}"
+  defp line({:refused, why}, _w), do: "refused #{word(why)} -"
+  defp line({:unknown, why}, _w), do: "unknown #{word(why)}"
+
+  # F-412, `Schedule.tla`'s `retry`: `retry <why> <first ask ms> <seconds left> <deadline>`. The
+  # wrapper asks again under its id with that first ask's time while the seconds left last, and
+  # at its deadline prints the line the `Scheduler`'s `caller_gone` would give. A wait already
+  # passed is that refusal now.
+  defp retry(why, %{first: first, total: total}) do
+    now = wall()
+    left = first + total - now
+
+    if left > 0,
+      do: "retry #{word(why)} #{first} #{div(left + 999, 1000)} #{time(first + total)}",
+      else: refused(:caller_gone, now)
+  end
 
   # A lease the id already has is this wrapper's only while it holds it and it is not released:
   # a second process under one id never shares a slot.
@@ -364,7 +404,7 @@ defmodule CodingAgentFramework.Runs.Plug do
     receive do
       {:lease, ^id, answer} ->
         Process.demonitor(ref, [:flush])
-        last(conn, line(answer, w.holder))
+        last(conn, line(answer, w))
 
       {:DOWN, ^ref, :process, _, _} ->
         rejoin(conn, opts, w)
@@ -388,12 +428,13 @@ defmodule CodingAgentFramework.Runs.Plug do
   # The `Scheduler` ended while the request waited (F-350). The new one is found the way the
   # first was, within `rejoin:` and the wrapper's own time, and asked again under the same id
   # with the time left: it looks the id's lease up first, so a grant written before the end is
-  # handed back, never a second. None found is `refused scheduler_gone -`: the wrapper exits 75
-  # with nothing run. At a stop the `Scheduler` stays gone through the listener's stop, so this
-  # bound, under the listener's, answers the wrapper before the listener cuts it.
+  # handed back, never a second. None found is `retry scheduler_gone …` (F-412): the wrapper
+  # asks again itself, under the same id. At a stop the `Scheduler` stays gone through the
+  # listener's stop, so this bound, under the listener's, answers the wrapper before the
+  # listener cuts it.
   defp rejoin(conn, opts, w) do
     case find(opts, w.scheduler, min(mono() + opts.rejoin, w.until)) do
-      nil -> last(conn, "refused scheduler_gone -")
+      nil -> last(conn, retry(:scheduler_gone, w))
       scheduler -> reask(conn, opts, w, scheduler)
     end
   end
@@ -436,11 +477,14 @@ defmodule CodingAgentFramework.Runs.Plug do
         rejoin(conn, opts, %{w | scheduler: scheduler})
 
       answer ->
-        last(conn, line(answer, w.holder))
+        last(conn, line(answer, w))
     end
   end
 
   defp mono, do: System.monotonic_time(:millisecond)
+
+  # The first ask's time outlives this VM (a restart of the node), so it is the wall clock's.
+  defp wall, do: System.os_time(:millisecond)
 
   defp last(conn, line) do
     case chunk(conn, line <> "\n") do

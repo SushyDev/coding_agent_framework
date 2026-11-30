@@ -9,9 +9,12 @@ defmodule CodingAgentFramework.Scheduler do
   class), its `account` (or nil), the `units` of each declared resource it needs, all taken in
   one lease, and its `holder`, `{kind, key}`: the row of the work the lease admits (an agent
   row, a job row), whose owner says when that work ended, and optionally its caller's `wait`
-  (ms from now that the caller waits for its answer, its call's bound; F-276), and optionally
-  its host, `where: %{host: name}`, absent for the `Scheduler`'s own (F-292). The answer
-  comes at once:
+  (ms from now that the caller waits for its answer, its call's bound; F-276), optionally
+  its host, `where: %{host: name}`, absent for the `Scheduler`'s own (F-292), and optionally
+  `first`, the wall-clock ms (on the `clock:`) of its first ask, for a request asked again
+  after a stop (F-412): it is taken as the time it asked, never later than now, so it keeps
+  its place among its module's requests (which go in the order they first asked) and its age.
+  The answer comes at once:
 
     * `{:ok, lease}`: granted now, or granted before under this id (the lease is looked up
       before any refusal is decided);
@@ -360,7 +363,7 @@ defmodule CodingAgentFramework.Scheduler do
       {:ok, req} ->
         if caller_gone?(pid, by),
           do: {:reply, gone(req), s},
-          else: receive_request(s, Map.put(req, :asked_at, now(s)), pid)
+          else: receive_request(s, Map.put(req, :asked_at, asked_at(req, s)), pid)
 
       refused ->
         {:reply, refused, s}
@@ -550,6 +553,12 @@ defmodule CodingAgentFramework.Scheduler do
     barred = if bars?(s, e.req), do: barred(s)
     %{id: e.req.id, position: position(s, e), barred: barred}
   end
+
+  # F-412, `Schedule.tla`'s `Place`: a request asked again after a stop carries its first
+  # ask's time, so it keeps its place among its module's requests and its age; never later
+  # than now.
+  defp asked_at(%{first: first}, s) when is_integer(first), do: min(first, now(s))
+  defp asked_at(_req, s), do: now(s)
 
   # Pressure refuses nothing here: a request it bars queues and keeps its place (F-276).
   defp refusal(s, req) do
@@ -781,6 +790,9 @@ defmodule CodingAgentFramework.Scheduler do
 
       not (req[:wait] == nil or (is_integer(req[:wait]) and req[:wait] > 0)) ->
         {:refused, {:bad, :wait}}
+
+      not (req[:first] == nil or is_integer(req[:first])) ->
+        {:refused, {:bad, :first}}
 
       true ->
         with {:ok, host} <- host_of(req, s),
