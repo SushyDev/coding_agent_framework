@@ -1863,7 +1863,12 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   more. The drop after its end drops every database whose name begins with the prefix, then
   the clone. A job that ends sessions ends only its own database's (`current_database()`).
   Two ids may hash alike: a run's clone is refused `prefix_taken` while another row that names
-  a clone has its prefix, so one run's drop never takes another's. `<instance>` is the `Jobs`
+  a clone has its prefix, so one run's drop never takes another's. `db: %{template: [],
+  migrate: []}` is an empty clone (F-411), for an app whose tests want an empty database of
+  their own and no migrations: the same `caf_<instance>_job_<id>`, made fresh from the
+  server's `template0`, with no digest, no build and no template kept; its variables, prefix,
+  drop and sweep are any clone's. Half of it, paths with no command or a command with no paths,
+  is refused `{:bad, :db}`. `<instance>` is the `Jobs`
   instance's own name, eight hex digits made once and kept in the file `instance` beside its
   table (F-386), so two instances on one server, of one app or of two, never make or sweep
   each other's databases. At its start `Jobs` drops, of its own names only, each clone and
@@ -4090,8 +4095,9 @@ the promise that every job sent there has ended by its own timeout; `RunningKeep
 lease whose job may still run is never released) is its rule, and `Break_Pool_ReleaseEarly`
 fails it.
 
-`Clone.tla` (F-372, F-386, F-408) models one `Jobs` instance's databases on a pool host
-(`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests, each run's
+`Clone.tla` (F-372, F-386, F-408, F-411) models one `Jobs` instance's databases on a pool host
+(`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests or an empty
+clone (from `template0`, past the build and the template's lock: `EmptyBuildsNothing`), each run's
 template built once through a build database whose create only one run wins (another is refused
 `template_busy`), a stale check that builds again and drops its build at the rename, the clone
 before the start, the extra databases a running job makes under its prefix (two of the runs

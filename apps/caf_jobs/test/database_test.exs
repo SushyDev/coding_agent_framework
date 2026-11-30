@@ -271,6 +271,42 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "x3")
   end
 
+  # F-411: an empty clone, of no migrations.
+
+  test "an empty clone: the job gets a fresh database of its own, no template is made, and it is dropped at the end",
+       c do
+    count =
+      "SELECT current_database() || ' ' || count(*) FROM pg_tables WHERE schemaname = 'public'"
+
+    script = """
+    echo "$PGDATABASE $CAF_DB_PREFIX" > "#{c.dir}/env-z1"
+    #{program!(:psql)} -X -A -t -c "#{count}" > "#{c.dir}/seen-z1"
+    """
+
+    empty = %{template: [], migrate: []}
+    assert {:ok, %{exit: 0}} = run(c, "z1", db: empty, script: script)
+
+    # No tables: made from template0, not from the worktree's migrations.
+    assert seen(c, "z1") == job(c, "z1") <> " 0"
+    env = c.dir |> Path.join("env-z1") |> File.read!() |> String.trim()
+    assert env == job(c, "z1") <> " " <> Database.prefix(c.inst, "z1")
+    refute File.exists?(Path.join(c.dir, "migrated"))
+    assert templates(c) == []
+
+    assert {:ok, []} = dropped(c, "z1")
+    assert templates(c) == []
+  end
+
+  test "half of an empty clone is refused bad db before any row", c do
+    for {id, db} <- [
+          {"h1", %{template: [], migrate: [program!(:sh)]}},
+          {"h2", %{template: ["migrations"], migrate: []}}
+        ] do
+      assert {:refused, {:bad, :db}} = run(c, id, db: db)
+      assert {:refused, {:no_job, ^id}} = Jobs.row(c.jobs, id)
+    end
+  end
+
   # F-408: a run's extra databases, under its own prefix.
 
   test "NoExtraWithoutClone: what a job makes under CAF_DB_PREFIX goes with its clone; another run's and another instance's stay",
