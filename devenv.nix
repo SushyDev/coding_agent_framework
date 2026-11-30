@@ -28,6 +28,8 @@ let
   #   - id: the OS user's name, which bin/caf-login sets as USER (F-173's new-2).
   #   - nice: what starts each held program and heavy run at its class's CPU niceness (F-312).
   #   - locale: whether a host has the UTF-8 locale its commands run in (`locale charmap`, F-332).
+  #   - postgres, initdb, psql: the server a test runs as a pool host's own, in its own
+  #     directory, which a run's database is cloned in (F-372). Tests only.
   #   - tlc and java: TLA+ checks of model/tla (bin/check-model). Development only.
   programs = {
     TMUX = lib.getExe pkgs.tmux;
@@ -64,6 +66,9 @@ let
     SLEEP = lib.getExe' pkgs.coreutils "sleep";
     NICE = lib.getExe' pkgs.coreutils "nice";
     TRUE = lib.getExe' pkgs.coreutils "true";
+    POSTGRES = lib.getExe' pkgs.postgresql_17 "postgres";
+    INITDB = lib.getExe' pkgs.postgresql_17 "initdb";
+    PSQL = lib.getExe' pkgs.postgresql_17 "psql";
     # glibc's on Linux; macOS's comes with its adv_cmds.
     LOCALE =
       if pkgs.stdenv.isDarwin then lib.getExe' pkgs.darwin.adv_cmds "locale"

@@ -88,6 +88,10 @@ defmodule CodingAgentFramework.Jobs do
   last `:history_keep` rows (20 by default) of each key and host are kept. `history/2` reads
   them.
 
+  **Its database** (F-372, `run/6`'s `:db`, `model/tla/Clone.tla`): a run may clone a
+  database of its own from its migrations' template on its host's server before its start;
+  the clone is dropped once its row holds the job's end.
+
   At its start, `Jobs` also removes the temporary folder of a fetch a restart cut
   (`CodingAgentFramework.Copies.sweep_fetch/1`), under the worktree of each row whose job had
   ended, and nowhere else.
@@ -114,7 +118,7 @@ defmodule CodingAgentFramework.Jobs do
 
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
-  alias CodingAgentFramework.Jobs.{Forwards, History, Table}
+  alias CodingAgentFramework.Jobs.{Database, Forwards, History, Table}
 
   @call 5_000
   @log_max 16_384
@@ -183,7 +187,8 @@ defmodule CodingAgentFramework.Jobs do
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table);
   `:copies`, the `Copies` server; `:hosts`, each host's name to `%{programs: programs, dir:
   dir}`, its `Programs` (with `dtach`, `sh`, `env`, `rm`, `kill`, `sleep`, `mkdir`, `tail`, `ps`,
-  and for the copy `flock`, `rsync` and `git`) and its framework directory; `:on_late_end`, a function
+  and for the copy `flock`, `rsync` and `git`) and its framework directory, and on a pool host
+  with a database `postgres:`, the file that names its server (`run/6`'s `:db`; F-372); `:on_late_end`, a function
   of one argument that is handed each late end and answers `:ok` or `{:unknown, reason}`; and
   optionally `:interval` (ms between settles of the owed rows; without it, they settle only at
   its start and at `cue/2`), `:notify`, a function of one cue: after each write of a row it
@@ -233,6 +238,29 @@ defmodule CodingAgentFramework.Jobs do
       Jobs.run(jobs, "j8", where, worktree, ["/usr/bin/mix", "test"], timeout: 600_000,
         forwards: [%{unix: "/run/user/1000/x/.s.PGSQL.55434",
                      env: [{"PGHOST", :dir}, {"PGPORT", "55434"}]}])
+
+  `:db` (F-372, `CodingAgentFramework.Jobs.Database`, `model/tla/Clone.tla`): `%{template:
+  paths, migrate: argv}`, a database of the job's own on its host's PostgreSQL server, which
+  the host's entry names as `postgres:` (the file the host module writes,
+  `/etc/caf-host/postgres`). `paths` are the files in the worktree the migrations are (a
+  directory is every file under it), and `argv` the app's migrate command. Their digest names
+  a template, `caf_tpl_<digest>`, built on the host once if missing: once the copy is synced,
+  `argv` runs in it, with the job's `:env` and a fresh database's `PGHOST`, `PGPORT` and
+  `PGDATABASE`, for at most `:timeout`; then the database is marked a template and takes its
+  name. The job's clone, `caf_job_<id>`, is made from it before the start is sent, and the job
+  gets its `PGHOST` (the socket's directory), `PGPORT` and `PGDATABASE`. The clone is dropped
+  once the row holds the job's end, whatever ended it, and tried again at each settle; at its
+  start `Jobs` drops every clone on such a host whose job is not open, and every cut build. A
+  new digest makes a new template and leaves the old one as it is. Before any row, a shape it
+  cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
+  paths}}}`. After the sync, nothing having run: `{:refused, {:db, :no_server}}` (the entry
+  names no file, or the host has none), `{:refused, {:db, :template_busy}}` (another run builds
+  the template now: decided, it is refused at once, not waited for), `{:refused, {:db,
+  {:migrate, status, tail}}}`, `{:refused, {:db, {:clone, output}}}`, or `{:unknown, {:db,
+  reason}}` when the host did not answer a step; the row is then `refused`.
+
+      Jobs.run(jobs, "j9", where, worktree, ["/usr/bin/mix", "test"], timeout: 600_000,
+        db: %{template: ["priv/repo/migrations"], migrate: ["/usr/bin/mix", "ecto.migrate"]})
   """
   @spec run(GenServer.server(), String.t(), where, String.t(), [String.t()], keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -245,9 +273,13 @@ defmodule CodingAgentFramework.Jobs do
 
     history = Keyword.get(opts, :history)
 
+    db = Keyword.get(opts, :db)
+
     with :ok <- named(paths),
          :ok <- Forwards.check(forwards),
+         :ok <- Database.check(db),
          :ok <- history_key(history),
+         {:ok, digest} <- digest(db, id, worktree),
          {:ok, config} <- call(jobs, :config),
          {:ok, ask} <- lease_request(config, id, where, opts),
          {:ok, ctx} <- context_of(config, id, where, start, :place),
@@ -257,6 +289,7 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
+         {:ok, db_env} <- database(jobs, config, ctx, {id, where.host}, {db, digest}, opts),
          :ok <- fence(jobs, ctx, id, lease),
          {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
       now = now()
@@ -282,7 +315,7 @@ defmodule CodingAgentFramework.Jobs do
 
       nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
 
-      env = Keyword.get(opts, :env, []) ++ fwd.env
+      env = Keyword.get(opts, :env, []) ++ fwd.env ++ db_env
 
       answer =
         with :ok <- still_up(jobs, ctx, id, fwd),
@@ -534,6 +567,50 @@ defmodule CodingAgentFramework.Jobs do
     case Forwards.open(ctx, forwards, until, start, reaper: Keyword.get(opts, :reaper)) do
       {:ok, fwd} -> {:ok, fwd}
       {:refused, _} = refused -> refuse_start(jobs, ctx, id, refused)
+    end
+  end
+
+  # The run's migrations digest (F-372), read in the worktree before any row.
+  defp digest(nil, _id, _worktree), do: {:ok, nil}
+
+  defp digest(db, id, worktree) do
+    with {:ok, _name} <- Database.clone_name(id),
+         do: Database.digest(worktree, db.template, db.migrate)
+  end
+
+  # The run's own database (F-372, Clone.tla), once its copy is synced and before its start is
+  # sent: its digest's template, built here once if missing, then its clone. The row names the
+  # clone before it is made, so a row that ends has it dropped, whatever ended it. A step that
+  # fails refuses the job: nothing of it ran.
+  defp database(_jobs, _config, _ctx, _job, {nil, _digest}, _opts), do: {:ok, []}
+
+  defp database(jobs, config, ctx, {id, host}, {db, digest}, opts) do
+    {:ok, name} = Database.clone_name(id)
+    names = MapSet.new(Keyword.get(opts, :env, []), &elem(&1, 0))
+    env = Enum.reject(ctx.env, &MapSet.member?(names, elem(&1, 0))) ++ Keyword.get(opts, :env, [])
+    step = %{copy: ctx.path, argv: db.migrate, env: env}
+
+    with {:ok, {server, _}} <- server(config, host, @call),
+         :ok <- Database.template(ctx, server, digest, step, Keyword.fetch!(opts, :timeout)),
+         :ok <- put(jobs, id, %{clone: name}),
+         :ok <- Database.clone(ctx, server, name, digest, @call) do
+      {:ok, Database.env(server, name)}
+    else
+      other -> refuse_start(jobs, ctx, id, other)
+    end
+  end
+
+  # The host's server, from the file its entry names (`postgres:`); none named, it has none.
+  defp server(config, host, timeout) do
+    with {:ok, on} <- Held.host(config.hosts, host, :reach, timeout) do
+      case on do
+        %{postgres: file, programs: programs} ->
+          ctx = %{programs: programs}
+          with {:ok, server} <- Database.server(ctx, file, timeout), do: {:ok, {server, ctx}}
+
+        _ ->
+          {:refused, {:db, :no_server}}
+      end
     end
   end
 
@@ -865,7 +942,7 @@ defmodule CodingAgentFramework.Jobs do
           do: Copies.sweep_fetch(wt)
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
-      {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :settle}}
+      {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :start}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
       refused -> {:stop, refused}
@@ -873,7 +950,9 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   @impl true
+  def handle_continue(:start, s), do: {:noreply, s |> sweep() |> settle_owed()}
   def handle_continue(:settle, s), do: {:noreply, settle_owed(s)}
+  def handle_continue({:drop, id}, s), do: {:noreply, drop_clones(s, &(&1.id == id))}
 
   @impl true
   def handle_cast(:cue, s), do: {:noreply, settle_owed(s)}
@@ -899,7 +978,7 @@ defmodule CodingAgentFramework.Jobs do
         :ok
     end
 
-    {:noreply, s}
+    {:noreply, s, {:continue, {:drop, id}}}
   end
 
   @impl true
@@ -939,7 +1018,7 @@ defmodule CodingAgentFramework.Jobs do
         new = Map.merge(row, fields)
         reply = write(s, new)
         if reply == :ok, do: history(s, row, new)
-        {:reply, reply, forget(s, id, fields)}
+        {:reply, reply, forget(s, id, fields), {:continue, {:drop, id}}}
     end
   end
 
@@ -952,7 +1031,8 @@ defmodule CodingAgentFramework.Jobs do
 
       %{state: "asked"} = row ->
         {:reply,
-         with(:ok <- write(s, %{row | state: "interrupted", late: "owed"}), do: {:ok, :asked}), s}
+         with(:ok <- write(s, %{row | state: "interrupted", late: "owed"}), do: {:ok, :asked}), s,
+         {:continue, {:drop, id}}}
 
       %{state: state} = row when state in @open ->
         reply = with :ok <- write(s, %{row | cancel: "asked", late: "owed"}), do: {:ok, :asked}
@@ -1027,6 +1107,38 @@ defmodule CodingAgentFramework.Jobs do
 
       # An end already written, whose hand-on a crash cut.
       with %{late: "owed"} = now <- Table.get(s.db, row.id), do: write(s, now)
+    end
+
+    drop_clones(s, fn _ -> true end)
+  end
+
+  # Clone.tla's Drop (F-372): a row that holds its end has its clone dropped, and then names
+  # none. A drop the host did not answer is tried again at the next settle.
+  defp drop_clones(s, which) do
+    for %{clone: name, state: state} = row <- Table.cloned(s.db),
+        state in @ended and which.(row) do
+      with {:ok, {server, ctx}} <- server(s.config, row.host, @settle_read),
+           :ok <- Database.drop(ctx, server, name, @call),
+           do: put_row(s, %{Table.get(s.db, row.id) | clone: nil})
+    end
+
+    s
+  end
+
+  # Clone.tla's Restart: at its start, `Jobs` drops on each host with a server every build a
+  # restart cut and every clone whose job is not open (ended, or its row gone). A host that does
+  # not answer is swept at the next start.
+  defp sweep(s) do
+    rows = Map.new(Table.all(s.db), &{&1.id, &1.state})
+
+    for {host, %{postgres: _}} <- s.config.hosts,
+        {:ok, {server, ctx}} <- [server(s.config, host, @settle_read)],
+        {:ok, found} <- [Database.orphans(ctx, server, @settle_read)] do
+      for build <- found.builds, do: Database.drop(ctx, server, build, @call)
+
+      for id <- found.clones,
+          rows[id] not in @open,
+          do: Database.drop(ctx, server, "caf_job_" <> id, @call)
     end
 
     s

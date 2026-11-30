@@ -63,6 +63,10 @@ in
 {
   inherit fixedKeys conf hba;
 
+  # `/etc/caf-host/postgres` (F-372): one line a job's run reads to reach the server, the socket's
+  # directory, the port its socket file is named for, and the server's own psql, by tabs.
+  published = "${pg.socketDir}\t${toString (pg.settings.port or 5432)}\t${bin}/bin/psql\n";
+
   # Makes the directories, runs initdb into a new directory on the first start (and moves it into
   # place only when it is whole), then becomes the server. A data directory that exists without
   # PG_VERSION is refused rather than written over.

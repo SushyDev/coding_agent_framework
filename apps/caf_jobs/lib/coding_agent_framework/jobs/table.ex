@@ -16,7 +16,9 @@ defmodule CodingAgentFramework.Jobs.Table do
   call answered unknown or was cut by a restart, and `told` once its end was handed on. `cancel`
   is `asked` once a caller asked `Jobs` to end the job on its host (F-308). `history` is the
   heavy entry's key its run's time is kept under (F-369, `CodingAgentFramework.Jobs.History`),
-  and `began` when its start was sent, wall-clock ms.
+  and `began` when its start was sent, wall-clock ms. `clone` is the name of the run's own
+  database on its host (F-372, `CodingAgentFramework.Jobs.Database`) while it may be there, and
+  empty once it was dropped.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -28,7 +30,7 @@ defmodule CodingAgentFramework.Jobs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
-              retry_at argv cancel history began)a
+              retry_at argv cancel history began clone)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -38,7 +40,8 @@ defmodule CodingAgentFramework.Jobs.Table do
     "argv TEXT",
     "cancel TEXT",
     "history TEXT",
-    "began INTEGER"
+    "began INTEGER",
+    "clone TEXT"
   ]
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
@@ -106,6 +109,10 @@ defmodule CodingAgentFramework.Jobs.Table do
         "worktree = ?1 AND state IN ('asked', 'starting', 'running')",
         [worktree]
       )
+
+  @doc "The rows that name a clone (F-372): one that may still be on its host."
+  @spec cloned(db) :: [map]
+  def cloned(db), do: Store.select(db, "jobs", @columns, "clone IS NOT NULL", [])
 
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok

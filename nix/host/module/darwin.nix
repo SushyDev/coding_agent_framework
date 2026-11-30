@@ -57,6 +57,8 @@ in
     }
 
     (mkIf cfg.postgres.enable {
+      environment.etc."caf-host/postgres".text = postgres.published;
+
       # The user's own server (postgres.nix), not services.postgresql, which is the host's. It
       # starts at boot and is not restarted when it stops. Its log is in the home, which exists
       # before launchd loads the daemon.

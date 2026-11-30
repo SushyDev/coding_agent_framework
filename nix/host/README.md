@@ -83,7 +83,9 @@ The options, all under `services.caf-host`:
   exists without `PG_VERSION` is refused, not written over. The server listens on no TCP address
   (`listen_addresses = ''`), only on its socket in `socketDir` with mode `0700`, and its one
   role is the user, by peer authentication. It is not the host's `services.postgresql`, which
-  stays the host's own. It is not restarted when it stops.
+  stays the host's own. It is not restarted when it stops. It writes `/etc/caf-host/postgres`,
+  one world-readable line: `socketDir`, the port (the `port` setting, 5432 unless set) and the
+  server's own `psql`, separated by tabs. That is how a job's run finds the server (F-372).
 
 Every secret is a path on the host, outside the Nix store: a Nix path, a store path or a value
 that is not an absolute path is refused when the configuration is evaluated, and no option
