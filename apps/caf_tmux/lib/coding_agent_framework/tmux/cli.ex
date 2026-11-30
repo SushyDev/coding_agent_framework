@@ -34,6 +34,10 @@ defmodule CodingAgentFramework.Tmux.CLI do
   on one server, so no restart can come between the check and the send. A missing pane leaves
   `#{pane_id}` empty and is refused as `:no_pane`. `kill_pane/3` and `respawn_pane/4` run
   `kill-pane` and `respawn-pane -k` in place of `send-keys`, under the same check.
+
+  A tmux client that exits 1 saying `no server running on …`, `error connecting to …` or `server
+  exited unexpectedly` (it reached the server as the server exited, F-422) is refused
+  `:no_server`: the server is gone by the time the client answers.
   """
 
   @behaviour CodingAgentFramework.Tmux
@@ -395,6 +399,13 @@ defmodule CodingAgentFramework.Tmux.CLI do
   defp failure({:ok, %{status: status, output: out}}), do: {:unknown, {:tmux, status, out}}
   defp failure(other), do: other
 
+  # F-422: a client that reaches the server as it exits gets "server exited unexpectedly", and the
+  # server is gone by the time it answers, as with the other two.
   defp no_server?(out),
-    do: String.starts_with?(out, ["no server running on", "error connecting to"])
+    do:
+      String.starts_with?(out, [
+        "no server running on",
+        "error connecting to",
+        "server exited unexpectedly"
+      ])
 end
