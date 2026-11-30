@@ -105,6 +105,32 @@ defmodule CodingAgentFramework.Transcripts.Table do
   end
 
   @doc """
+  The refused calls of the rows with these ids, or of every row of `host` with `:all` (F-381):
+  per row its `id`, `account`, `session_id` and its fold's `refusals`
+  (`CodingAgentFramework.Transcripts.Fold`), which the rows `rows/3` reads leave out. A row
+  with none is left out.
+  """
+  @spec refusals(db, String.t(), :all | [integer]) :: [map]
+  def refusals(db, host, ids) do
+    {where, args} =
+      case ids do
+        :all -> {"host = ?1", [host]}
+        ids -> {"host = ?1 AND id IN (#{Store.marks(length(ids), 2)})", [host | ids]}
+      end
+
+    for row <-
+          Store.select(
+            db,
+            "transcripts_sessions",
+            [:id, :account, :session_id, :fold],
+            where,
+            args
+          ),
+        %{refusals: [_ | _] = refusals} <- [load_fold(row.fold)],
+        do: %{id: row.id, account: row.account, session_id: row.session_id, refusals: refusals}
+  end
+
+  @doc """
   A stored fold, or a new one when the bytes are not a fold this writer wrote: total, so a
   broken row is read again from its file's start rather than stopping a read.
   """
@@ -128,6 +154,8 @@ defmodule CodingAgentFramework.Transcripts.Table do
   defp to_row(row) do
     fold = load_fold(row.fold)
     files = Map.new(fold.files, fn {agent, f} -> {agent, Map.delete(f, :seam)} end)
-    Map.merge(Map.delete(row, :fold), %{Map.drop(fold, [:seam, :message]) | files: files})
+    # A call's input and a refusal's are `refusals/2`'s, not every reader's (F-381).
+    kept = Map.drop(fold, [:seam, :message, :inputs, :refusals])
+    Map.merge(Map.delete(row, :fold), %{kept | files: files})
   end
 end

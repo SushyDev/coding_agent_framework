@@ -109,6 +109,100 @@ defmodule CodingAgentFramework.ScreenStandIn do
   @doc "The options of the menu `--screen menu` draws, in order."
   def menu, do: @menu
 
+  @doc """
+  Appends to transcript `path` a tool call and Claude Code's refusal of it, the two lines
+  2.1.322 writes (F-381; from its bundle, never a live session): the assistant's `tool_use`,
+  then one user line whose only block is the call's `tool_result` with `is_error: true`, its
+  `toolUseResult` `"Error: <text>"` and its `toolDenialKind`, as the bundle's `De({content:
+  [{type:"tool_result",content:fs,is_error:!0,tool_use_id:n}],toolUseResult:`Error: ${fs}`,
+  toolDenialKind:$ce(rr),…})` builds it. Each `kind` gives the text and the denial kind its
+  source gives:
+
+  - `:rule`, a `deny` rule on a Bash command: "Permission to use Bash with command <command>
+    has been denied.", `permission-rule`;
+  - `:mode`, don't ask mode: "Permission to use <tool> has been denied because Claude Code is
+    running in don't ask mode.", `permission-rule` (the bundle adds a sentence it reads from
+    its state, left out here);
+  - `:classifier`: "Permission for this action was denied by the Claude Code auto mode
+    classifier. Reason: <reason>", `automode-blocked`;
+  - `:hook`, a `PreToolUse` hook's deny: its reason, `permission-rule`, since `$ce` gives any
+    deny that is not the classifier's or a person's that kind;
+  - `:person`, a person's "No" at the dialog: `user-rejected`.
+
+  Options: `id:` (the call's id), `tool:` ("Bash"), `input:` (`%{"command" => …}`), `reason:`
+  (the classifier's or the hook's), `session:`, `at:` (an ISO 8601 time) and `agent:` (a
+  subagent's id: the lines are a sidechain's). Answers the call's id.
+  """
+  def refuse(path, kind, opts \\ []) do
+    id = Keyword.get(opts, :id, "toolu_#{System.unique_integer([:positive])}")
+    tool = Keyword.get(opts, :tool, "Bash")
+    input = Keyword.get(opts, :input, %{"command" => "rm -rf build"})
+    reason = Keyword.get(opts, :reason, "Deleting files outside the task.")
+
+    {text, denial} =
+      case kind do
+        :rule ->
+          {"Permission to use Bash with command #{input["command"]} has been denied.",
+           "permission-rule"}
+
+        :mode ->
+          {"Permission to use #{tool} has been denied because Claude Code is running in don't ask mode.",
+           "permission-rule"}
+
+        :classifier ->
+          {"Permission for this action was denied by the Claude Code auto mode classifier. Reason: " <>
+             reason, "automode-blocked"}
+
+        :hook ->
+          {reason, "permission-rule"}
+
+        :person ->
+          {"The user doesn't want to proceed with this tool use.", "user-rejected"}
+      end
+
+    base = %{
+      "sessionId" => Keyword.get(opts, :session, "stand-in"),
+      "timestamp" => Keyword.get(opts, :at, "2026-11-30T09:00:00.000Z"),
+      "isSidechain" => Keyword.has_key?(opts, :agent),
+      "userType" => "external",
+      "version" => "2.1.322"
+    }
+
+    base = if opts[:agent], do: Map.put(base, "agentId", opts[:agent]), else: base
+    use_uuid = "a-#{id}"
+
+    call =
+      Map.merge(base, %{
+        "type" => "assistant",
+        "uuid" => use_uuid,
+        "message" => %{
+          "id" => "msg-#{id}",
+          "role" => "assistant",
+          "stop_reason" => "tool_use",
+          "content" => [%{"type" => "tool_use", "id" => id, "name" => tool, "input" => input}]
+        }
+      })
+
+    refusal =
+      Map.merge(base, %{
+        "type" => "user",
+        "uuid" => "u-#{id}",
+        "parentUuid" => use_uuid,
+        "sourceToolAssistantUUID" => use_uuid,
+        "toolUseResult" => "Error: " <> text,
+        "toolDenialKind" => denial,
+        "message" => %{
+          "role" => "user",
+          "content" => [
+            %{"type" => "tool_result", "content" => text, "is_error" => true, "tool_use_id" => id}
+          ]
+        }
+      })
+
+    File.write!(path, JSON.encode!(call) <> "\n" <> JSON.encode!(refusal) <> "\n", [:append])
+    id
+  end
+
   @doc "What a person or the framework answered the menu with in `dir`: a label, `esc`, or nil."
   def menu_answer(dir) do
     case File.read(Path.join(dir, "menu")) do

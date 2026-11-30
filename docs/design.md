@@ -1041,6 +1041,25 @@ option needs its description, as `ask` says; the app checks an ask first with
 `CodingAgentFramework.check_ask/1`, the same function `Mailbox` refuses one by. Not yet: the parent's answer through `steer` (still `answer` under `Grants`' claim), the
 `expired` prompts kept shown, and the kinds that need a reading first.
 
+**A refused call** (F-381) waits on no one, so it is no prompt: it is a row of its own,
+`Refusals`' (`caf_refusals`), which the operator reads beside the inbox so that a later unit
+(F-382) can allow exactly that action from there. A refusal is a tool call Claude Code's
+permission check refused: a `deny` rule, a mode that refuses (don't ask) or the auto mode's
+classifier. On 2.1.322 no hook carries the first two (`PermissionDenied` fires only for the
+classifier's, and no `PostToolUse*` fires for a call that never ran), and every one is a line of
+the transcript: the call's error result with its `toolDenialKind`. So `Transcripts`' fold keeps
+each (`refusals`, with the call's input from its `tool_use`), and `Refusals` writes one row per
+refusal, once, on the `transcripts` cue: `refusal_id` (`refusal:<account>:<session>:<call>`),
+the agent, a subagent's id, the account and session, `tool_name`, `tool_input` and
+`tool_input_cut` (cut as a permission prompt's, `parts.refusals.tool_input_bound`), `reason`
+(what the agent read), `kind` (Claude Code's `toolDenialKind`) and `at`. A hook's deny reads
+`permission-rule` in the transcript too, so the framework's own (the app's `PreToolUse` deny, a
+permission answered deny) is told by `Intake`'s row of that call, whose decision is written
+before its response goes (`Hold.tla`), and is kept `own`, never read. `refusals/2` reads them
+newest first, at most 200, by `agent:`; each one added is cued on `refusals:<host>`. A person's
+"No" at a dialog is not a refusal. It is a reader of rows other parts write, with no wait or
+answer of its own, so no spec changes.
+
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
 `DefaultOnlyDeclared`, `KeptAcrossRestart` and `Escalated` (a budget run out is a prompt), with
@@ -1284,6 +1303,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `ClaudeCLI` | the command line and environment of a session, per role and account, and the paths of a headless session's stream directory | — |
 | `Registry` | one per host, over every account the framework holds: reads Claude Code's `<config>/sessions/*.json`, and so each held agent's pid and its session file's `status`, each file live by its pid and its `procStart`, written as `ps -o lstart=` in UTC (macOS) or as a bare integer, the start in clock ticks (Linux, F-246); a start in ticks is turned into the `ps` form as it is read, the `ps` text taken between two reads of `/proc/<pid>/stat` that both hold those ticks, else the file is `replaced` and its row has no start (F-252), so every row's start is in the one form every check and signal compares; a `Reader` | `registry_sessions` |
 | `Transcripts` | one per host, over every account: a session's transcript tail, its chats, its subagents and its tool calls (a sidechain's under its agent id, F-235; on 2.1.322 read from each subagent's own file in `<session id>/subagents/`, found by listing it on each read; a file never read whose meta says the subagent finished is not read, and a running one's first read takes at most its last 1 MB, F-237; a main transcript with no stored fold is read the first time from its last 1 MB too, its fold `partial`, F-244), and whether a transcript holds a delivery's line; a `Reader` | `transcripts_sessions` |
+| `Refusals` | one per host (F-381): each tool call Claude Code's permission check refused, from the transcripts' folds on their cue, one row written once, the framework's own deny kept `own` and never read; `refusals/2` reads them | `refusals` |
 | `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code release, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text | — |
 | `Inlet` | the checked typed write into an interactive session with no waiter: `Screen`'s box check, then a paste into a buffer named for the write, under `Tmux`'s one-command check (F-279), one per host; and the typed commands a session's start or a tool needs (a startup dialog's checked press, `/mcp reconnect`, the interrupt key, and the operator's `/reload-plugins`, whose result line it reads outside its write's step, F-233), and a read of a pane for `Sessions`. It is one transport of `Mailbox` | no table |
 | `Stream` | a headless session's transport: a FIFO per process, a spool removed as the line's claim, the event log read from an offset, and its `can_use_tool` requests. Its fold of the log (each message's replay, each result) is evidence `Mailbox` and `Sessions` read; it keeps no delivery state of its own. A read that changes no row writes nothing, its time included: `stream_reads` holds the time of the first read or of the last that changed a row (F-322) | `stream_delegates` |
@@ -1329,14 +1349,14 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `sessions:<host>` | `Sessions` | `Delegates`, `Mailbox`, `Mover`, `Scheduler`, `Mains` (a start that runs or is refused), `Prompts`, `AbsentMains`, `Limits` (a limit's phase moved, or a person's answer), the app's end of an owner's services |
 | `mains:<host>` | `Mains` | `Scheduler` (a main session's start ended) |
-| `transcripts:<host>:<account>` | `Transcripts` | `Delegates`, `Mailbox` (a waiter row's lines are read only on this cue, the waiters' and the take bound), `Usage` (a transcript's limit line, F-185), `Limits` (an agent's limit line, and a turn after it), `Interventions` (an interrupt line, F-194) |
+| `transcripts:<host>:<account>` | `Transcripts` | `Delegates`, `Mailbox` (a waiter row's lines are read only on this cue, the waiters' and the take bound), `Usage` (a transcript's limit line, F-185), `Limits` (an agent's limit line, and a turn after it), `Interventions` (an interrupt line, F-194), `Refusals` (a refused call, F-381) |
 | `delegates:<host>` | `Delegates` | `Mailbox`, `Scheduler` (a delegate's work ended) |
 | `mailbox` | `Mailbox` | `Delegates`, `Mover` |
 | `intake:<host>:<account>:waiters` | `Intake` | `Mailbox`, `Limits` (a turn ended: its screen read again) |
 | `usage:<host>:<account>` | `Usage` | `Scheduler` (a queued request's window ran out) |
 | `jobs` | `Jobs` | `Scheduler` (a job's work ended) |
 | `intake:<host>:<account>` | `Intake` | `Prompts`, `HooksSilent`, `Limits` (a `StopFailure` or a `quota_auto_resume_*`: the screen read again, F-186), `Interventions` (a prompt a person typed, F-194) |
-| `acts:…`, `services`, `copies`, `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
+| `acts:…`, `services`, `copies`, `refusals:<host>` (F-381), `scheduler:<host>` (a lease's row, or `pressure: level` at each change of the level) | their parts | none |
 
 No cue says that a host's job or service changed, so `Jobs` and `Services` settle their rows on
 their own interval, as a reader reads, and `Stream` reads its logs on one; each of the three

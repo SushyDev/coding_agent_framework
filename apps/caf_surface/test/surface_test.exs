@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++
         ~w(prompts mains absent_mains limits stuck_backgrounds hooks_silent interventions)a ++
-        ~w(mcp mcp_http ends)a
+        ~w(mcp mcp_http ends refusals)a
 
     assert Enum.sort(Map.keys(parts)) ==
              Enum.sort(keys ++ [:registry, :transcripts])
@@ -1169,7 +1169,16 @@ defmodule CodingAgentFramework.SurfaceTest do
     # settles its healer's claim (F-203).
     "mains" => [:scheduler, :prompts, :absent_mains],
     # A transcript's limit line is the account's record (F-185).
-    "transcripts" => [:delegates, :mailbox, :hooks_silent, :usage, :limits, :interventions],
+    # A refused call is a row the operator sees (F-381).
+    "transcripts" => [
+      :delegates,
+      :mailbox,
+      :hooks_silent,
+      :usage,
+      :limits,
+      :interventions,
+      :refusals
+    ],
     "delegates" => [:mailbox, :scheduler, :prompts],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
     "acts" => [:prompts],
@@ -1413,6 +1422,25 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, :answered} = CodingAgentFramework.answer(ctx.i, id, "approve", "sam")
     assert {:ok, %{"end_owed" => %{allowed: true}}} = CodingAgentFramework.remedies(ctx.i, :list)
     assert {:refused, :no_instance} = CodingAgentFramework.symptoms("nope")
+  end
+
+  # F-381: a call Claude Code's check refused, in a transcript the tree's `Transcripts` reads,
+  # is cued on `refusals:<host>` and read by `refusals/2`, the part wired by the declarations.
+  test "a refused call in a transcript is a row the app reads, cued once", ctx do
+    parts = start(ctx.config)
+    {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["refusals"])
+    file = Path.join(ctx.dir, "s9.jsonl")
+    id = ScreenStandIn.refuse(file, :rule, session: "s9")
+    {:ok, _} = CodingAgentFramework.Transcripts.read(parts.transcripts, [{"work", "s9", file}])
+
+    refusal = "refusal:work:s9:#{id}"
+    assert_receive {:caf_cue, %{topic: "refusals:" <> _, ids: [^refusal]}}, 20_000
+
+    assert {:ok, [%{refusal_id: ^refusal, kind: "permission-rule", tool_name: "Bash"}]} =
+             CodingAgentFramework.refusals(ctx.i, limit: 10)
+
+    assert {:refused, {:bad, :limit}} = CodingAgentFramework.refusals(ctx.i, limit: 500)
+    assert {:refused, :no_instance} = CodingAgentFramework.refusals("nope")
   end
 
   # F-265: an app reads its agents' rows by session id or by a meta key, each with the turn the

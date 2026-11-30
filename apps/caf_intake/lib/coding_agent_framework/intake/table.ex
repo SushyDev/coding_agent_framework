@@ -612,4 +612,42 @@ defmodule CodingAgentFramework.Intake.Table do
   @doc "The rows with these ids; an id with no row is absent."
   @spec rows_by_id(db, [integer]) :: [map]
   def rows_by_id(db, ids), do: Store.rows_by_id(db, "intake_events", @columns, ids)
+
+  @doc """
+  The calls of `account`'s session `session_id`, of these `tool_use_ids`, that a hold of ours
+  refused (F-381): a `PreToolUse` row whose decision is the app's `deny`, or a
+  `PermissionRequest` row whose decision is a `deny` an answer gave. The decision is the row's
+  from `deciding` on, written before the response goes (`Hold.tla`), so before Claude Code can
+  write the call's result. Answers the ids, by the row's key.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "denied.db")
+      iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
+      iex> CodingAgentFramework.Intake.Table.denied(db, "laptop", "work", "s1", ["tu-1"])
+      MapSet.new()
+  """
+  @spec denied(db, String.t(), String.t(), String.t(), [String.t()]) :: MapSet.t(String.t())
+  def denied(_db, _host, _account, _session_id, []), do: MapSet.new()
+
+  def denied(db, host, account, session_id, tool_use_ids) do
+    ids =
+      for id <- tool_use_ids,
+          e <- ~w(PreToolUse PermissionRequest),
+          into: %{},
+          do: {"#{e}:#{session_id}:#{id}", id}
+
+    keys = Map.keys(ids)
+
+    deny =
+      "CASE WHEN json_valid(decision) THEN coalesce(" <>
+        "decision ->> '$.hookSpecificOutput.permissionDecision', " <>
+        "decision ->> '$.hookSpecificOutput.decision.behavior') = 'deny' ELSE 0 END"
+
+    sql =
+      "SELECT key FROM intake_events WHERE host = ?1 AND account = ?2 AND " <>
+        "key IN (#{Store.marks(length(keys), 3)}) AND decision IS NOT NULL AND #{deny}"
+
+    for [key] <- Store.query(db, sql, [host, account | keys]),
+        into: MapSet.new(),
+        do: ids[key]
+  end
 end

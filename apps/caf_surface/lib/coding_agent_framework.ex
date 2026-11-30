@@ -55,6 +55,12 @@ defmodule CodingAgentFramework do
   the answer's place, and the first of the two settles the ask (F-172). A delegate's parent is
   told once that its delegate waits.
 
+  **Refusals** (F-381, `CodingAgentFramework.Refusals`). A tool call Claude Code's permission
+  check refused (a `deny` rule, a mode that refuses, the auto mode's classifier) waits on no
+  one, so it is no prompt: it is a row the app reads with `refusals/2` and re-reads on the
+  `refusals:<host>` cue. The framework's own deny (a `PreToolUse` callback's, a permission
+  answered deny) is never one.
+
   **The tree.** It opens no part's table: the tree `Grants` reads, an agent's worktree, the
   agent a hook names and whether an agent has ended are `Sessions.Agents`' functions over the
   agent rows. `Mains` declares the main sessions the config names, holds each project's
@@ -104,6 +110,7 @@ defmodule CodingAgentFramework do
     Programs,
     Prompts,
     Recoveries,
+    Refusals,
     Registry,
     Services,
     Watch
@@ -744,6 +751,7 @@ defmodule CodingAgentFramework do
   | `intake:<host>:<account>` | `ids`: the hooks' rows' ids (`Intake.Table`) |
   | `intake:<host>:<account>:waiters` | `ids`: the session id whose waiter came or went |
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
+  | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state |
 
@@ -885,6 +893,23 @@ defmodule CodingAgentFramework do
   @spec answered(String.t(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def answered(instance, filter \\ []) do
     with {:ok, prompts} <- part(instance, :prompts), do: Prompts.answered(prompts, filter)
+  end
+
+  @doc """
+  The tool calls Claude Code's permission check refused in the instance the config named
+  `instance` (F-381, `CodingAgentFramework.Refusals`, its module doc says each field), newest
+  first: a `deny` rule's, a refusing mode's and the auto mode classifier's, never the
+  framework's own deny. `filter`: `limit:` (1 to 200, 50 by default) and `agent:` (that
+  agent's). Each one added is cued on `refusals:<host>` (`subscribe/2`). Answers `{:ok, rows}`,
+  `{:refused, :no_instance}`, `{:refused, {:bad, key}}`, or `{:unknown, reason}`.
+
+      {:ok, [%{refusal_id: id, agent: "app-unit", tool_name: "Bash", kind: "permission-rule"}]} =
+        CodingAgentFramework.refusals("a", agent: "app-unit", limit: 20)
+  """
+  @spec refusals(String.t(), keyword) ::
+          {:ok, [Refusals.row()]} | {:refused, term} | {:unknown, term}
+  def refusals(instance, filter \\ []) do
+    with {:ok, refusals} <- part(instance, :refusals), do: Refusals.read(refusals, filter)
   end
 
   @doc """
@@ -1042,6 +1067,7 @@ defmodule CodingAgentFramework do
       hooks_silent: HooksSilent.reads(),
       interventions: Interventions.reads(),
       prompts: Prompts.reads(),
+      refusals: Refusals.reads(),
       ends: Ends.reads()
     ]
   end
@@ -1069,6 +1095,7 @@ defmodule CodingAgentFramework do
       jobs: Jobs.writes(),
       services: Services.writes(),
       prompts: Prompts.writes(),
+      refusals: Refusals.writes(),
       watch: Watch.writes(),
       logins: Logins.writes()
     ]
@@ -1568,6 +1595,18 @@ defmodule CodingAgentFramework do
              notify: notify,
              name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
            }
+         end},
+        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381).
+        {:refusals,
+         fn _ ->
+           {Refusals,
+            host: host,
+            db: db,
+            transcripts_db: db,
+            intake_db: db,
+            sessions_db: db,
+            notify: notify,
+            name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
          end},
         # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
         # of `Mains` restarts it, so the pid it holds is the live one.
