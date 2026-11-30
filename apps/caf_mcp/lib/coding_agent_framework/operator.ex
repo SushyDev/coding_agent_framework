@@ -211,7 +211,9 @@ defmodule CodingAgentFramework.Operator do
   deadline (no notice; the rule stays written and listed); or refused with nothing written:
   `:not_found`, `:ended`, `:denied_by_rule`, `:classifier_only`, `:input_cut`,
   `:no_narrow_rule`, `:no_worktree`, `:shared_directory`, `:not_git`, `:tracked`,
-  `:bad_settings`, `{:already_claimed, by}` (`CodingAgentFramework.Refusals.allow_action/5`).
+  `:bad_settings`, `{:allowed, rule_id}` (rule `rule_id`, not removed, already puts the same
+  text in the same file), `{:already_claimed, by}`
+  (`CodingAgentFramework.Refusals.allow_action/5`).
 
       Operator.allow_action(mcp, "app-unit", "refusal:work:s1:toolu_1")
       #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}

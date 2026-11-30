@@ -1101,8 +1101,11 @@ refuses, writing nothing, `:not_found`, `:ended` (the agent's row ended or runs 
 session), `:denied_by_rule` (deny is checked first), `:classifier_only`, `:input_cut` (kept
 apart from `:no_narrow_rule` so the operator sees why), `:no_narrow_rule`, `:no_worktree`,
 `:shared_directory` (another live agent works in the same directory: F-382's new-2, so main
-sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file) and
-`:bad_settings`. Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
+sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file),
+`:bad_settings`, and `{:allowed, rule_id}` when a rule not removed already puts the same text in
+the same file (F-389, F-385's new-5: one command refused twice is two refusals and one text, and
+a second write would change nothing, so no `ConfigChange` could read it back; the first rule
+applies, and once it is removed the text may be allowed again). Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
 refusal is allowed once), writes its row, adds `/<prefix>.claude/settings.local.json` to the
 checkout's `info/exclude` (F-382's new-4), and merges the rule into the file by a temporary
 file and a rename, every other key and rule kept. The read-back is looked for on each `intake`

@@ -119,8 +119,11 @@ defmodule CodingAgentFramework.Refusals do
   `:input_cut` (the row's input was cut, so no rule names the call) or `:no_narrow_rule`
   (`Rule.text/1`), `:no_worktree` (the row has no working directory), `:shared_directory`
   (another live agent works there, so the rule would reach it too), `:not_git`, `:tracked` (git
-  tracks the file), `:bad_settings` (the file is not one a write could keep as it was), or
-  `Acts`' `{:already_claimed, by}` for a refusal allowed before. Otherwise answers `{:ok,
+  tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
+  `{:allowed, rule_id}` (a rule not removed, `rule_id`, already puts the same text in the same
+  file, as when one command was refused twice; it applies, and writing it again would change
+  nothing to read back), or `Acts`' `{:already_claimed, by}` for a refusal allowed before.
+  Otherwise answers `{:ok,
   %{rule_id: id, rule: text}}` once the session read the rule back and the retry notice is
   stored, or `{:unknown, :no_read_back}` with no notice by `wait:` ms (#{@read_back} by
   default): the rule stays written and listed. The act in `Acts` is settled by that answer.
@@ -316,6 +319,7 @@ defmodule CodingAgentFramework.Refusals do
          {:ok, git} <- Settings.git(cwd),
          path = Settings.path(cwd),
          {:ok, _} <- Settings.read(path),
+         :ok <- not_allowed(s, path, rule),
          detail = %{refusal_id: refusal_id, rule: rule},
          {:ok, act} <-
            Acts.claim(s.acts, by, agent, "allow:" <> refusal_id, "allow_action", detail: detail) do
@@ -472,6 +476,20 @@ defmodule CodingAgentFramework.Refusals do
       end
     else
       other -> {other, s}
+    end
+  end
+
+  # F-385's new-5: the file holds a text once, so writing it again changes nothing, Claude Code
+  # posts no `ConfigChange`, and the act could only expire. The live row that wrote it answers.
+  defp not_allowed(s, path, rule) do
+    live =
+      s.db
+      |> Table.allowed_rows(s.host, nil, nil)
+      |> Enum.filter(&(is_nil(&1.removed_at) and &1.file_path == path and &1.rule == rule))
+
+    case List.last(live) do
+      nil -> :ok
+      row -> {:refused, {:allowed, row.id}}
     end
   end
 
