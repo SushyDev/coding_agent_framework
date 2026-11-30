@@ -205,6 +205,68 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     File.write!(Path.join(c.dir, "go"), "")
   end
 
+  # The caller's side of `PoolSpec`'s Refuse (F-388's plug): a refused placement asks again as
+  # the next job of the run, at most `left` more times.
+  defp ask(c, run, n, left, opts) do
+    case {run(c, "#{run}-#{n}", opts), left} do
+      {{:refused, {:placement, _}}, left} when left > 0 -> ask(c, run, n + 1, left - 1, opts)
+      {answer, _} -> {answer, n}
+    end
+  end
+
+  defp rows_on(c, host, run) do
+    for %{id: id, host: ^host} <- Jobs.rows(c.jobs), String.starts_with?(id, run <> "-"), do: id
+  end
+
+  # STOP keeps the host's sshd listening while it answers nothing: a host gone quiet that comes
+  # back at CONT. Only this test's own sshd, by the pid file it wrote.
+  defp signal(c, host, sig) do
+    pid = c.dir |> Path.join("sshd-#{host}/sshd.pid") |> File.read!() |> String.trim()
+    {_, 0} = System.cmd(program!(:kill), ["-#{sig}", pid])
+    :ok
+  end
+
+  test "AwayOncePerBeat: a host found away is not granted again before its next beat", c do
+    # The ranking puts a first (more free cores); a's sshd is gone while its beat stays fresh.
+    beat(c, "b", free_cores: 1)
+    TestSshd.stop(c.sshd["a"])
+
+    assert {{:ok, %{exit: 0}}, 2} = ask(c, "aw", 1, 5, pool())
+    assert rows_on(c, "a", "aw") == ["aw-1"]
+    assert %{state: "refused", reason: "host_away"} = row(c, "aw-1")
+    assert %{host: "b", state: "exited"} = row(c, "aw-2")
+  end
+
+  test "AwayOncePerBeat: with no other host the run waits for the host's next beat, then runs",
+       c do
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    signal(c, "a", "STOP")
+    # A shared unit makes the queued request visible in `Scheduler.waiting/1`.
+    opts = pool(start_timeout: 2_000, lease: %{pool()[:lease] | units: %{"slot" => 1}})
+
+    assert {:refused, {:placement, :host_away}} = run(c, "q-1", opts)
+    assert {:ok, _} = released(c, "q-1")
+
+    me = self()
+    spawn_link(fn -> send(me, {:answer, run(c, "q-2", opts)}) end)
+    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    # A check of the Scheduler's (a cue, then a call it answers after) grants nothing: a's beat
+    # is fresh, but it is marked away.
+    Scheduler.cue(c.scheduler, %{topic: "jobs"})
+    assert %{"slot" => 1} = Scheduler.waiting(c.scheduler)
+    assert rows_on(c, "a", "q") == ["q-1"]
+    assert lease_of(c, "q-2") == nil
+
+    # The host comes back and is beaten after the mark: the queued run is granted it and runs.
+    signal(c, "a", "CONT")
+    Agent.update(c.world, &%{&1 | now: &1.now + 1_000})
+    beat(c, "a")
+    Scheduler.cue(c.scheduler, %{topic: "jobs"})
+    assert_receive {:answer, {:ok, %{exit: 0}}}, 20_000
+    assert Enum.sort(rows_on(c, "a", "q")) == ["q-1", "q-2"]
+  end
+
   test "too long for the pool: refused before any row", c do
     assert {:refused, :too_long_for_pool} = run(c, "t1", pool(timeout: 600_000))
     assert {:refused, {:no_job, "t1"}} = Jobs.row(c.jobs, "t1")

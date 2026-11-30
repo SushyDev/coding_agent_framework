@@ -18,8 +18,10 @@ defmodule CodingAgentFramework.Scheduler.Pool do
     * `since`: the cores and memory of those granted at or after the row's `beat_at`, which its
       measure cannot have seen (F-366's new-2).
 
-  `hosts/4` passes only fresh beats, before their `late_at` (F-368's new-3), of the hosts the
-  `Scheduler` was told are the pool's.
+  `hosts/5` passes only fresh beats, before their `late_at` (F-368's new-3), of the hosts the
+  `Scheduler` was told are the pool's, and none a placement found away since (`away`, each
+  host's name to the ms of its mark; F-394, `Pool.tla`'s `away`): a host marked at `t` counts
+  again only with a beat whose `beat_at` is after `t`, as a late beat does.
 
       iex> alias CodingAgentFramework.Scheduler.Pool
       iex> beat = %{host: "a", os: :linux, cores: 4, memory: 8, free_cores: 3, free_memory: 6,
@@ -30,14 +32,24 @@ defmodule CodingAgentFramework.Scheduler.Pool do
         granted: %{cores: 1, mem: 2, runs: 1, whole: false}, since: %{cores: 1, mem: 2}}
       iex> Pool.hosts([beat], [lease], ["a"], 200)
       []
+      iex> Pool.hosts([beat], [], ["a"], 150, %{"a" => 120}) |> length()
+      0
+      iex> Pool.hosts([beat], [], ["a"], 150, %{"a" => 90}) |> length()
+      1
   """
 
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
-  @doc "The pool hosts among `beats` with a fresh beat at `now` (ms), each as `host/2` reads it."
-  @spec hosts([map], [map], [String.t()], integer) :: [map]
-  def hosts(beats, leases, pool, now) do
-    for %{host: name} = beat <- beats, name in pool, now < beat.late_at do
+  @doc """
+  The pool hosts among `beats` with a fresh beat at `now` (ms) and no `away` mark that beat
+  is not after, each as `host/2` reads it.
+  """
+  @spec hosts([map], [map], [String.t()], integer, %{String.t() => integer}) :: [map]
+  def hosts(beats, leases, pool, now, away \\ %{}) do
+    for %{host: name} = beat <- beats,
+        name in pool,
+        now < beat.late_at,
+        beat.beat_at > Map.get(away, name, beat.beat_at - 1) do
       host(beat, Enum.filter(leases, &(&1[:host] == name)))
     end
   end

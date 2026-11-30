@@ -70,8 +70,9 @@ defmodule CodingAgentFramework.Scheduler do
   named by `where: %{host: name}` is refused `{:pool_host, name}`, so no host is counted by
   both. At each check a lease on a pool host whose beat expired is marked `lost_at` and keeps
   its room; its holder's end releases it as any lease, or, once its host has been expired for
-  the pool's `lost` ms, it is released `host_lost`. Without `pool:` a pool request is refused
-  `:no_pool`.
+  the pool's `lost` ms, it is released `host_lost`. A host a placement found away
+  (`away/3`, F-394) is passed over, as a late beat is, until a beat of it written after the
+  mark. Without `pool:` a pool request is refused `:no_pool`.
 
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
@@ -201,6 +202,25 @@ defmodule CodingAgentFramework.Scheduler do
   def lease(scheduler, id, opts \\ []), do: call(scheduler, {:lease, id}, opts)
 
   @doc """
+  Marks pool lease `id`'s host away to the grant (F-394, `Pool.tla`'s `away`): its placement
+  found the host away, so no pool request is granted that host until a beat of it written
+  after now, as a late beat is not. A host whose sshd stopped keeps a fresh beat until its next
+  beat fails; without the mark a run asked again would be granted it at once. `Jobs` calls it
+  for a pool job whose placement is refused `host_away`, before it answers. No ssh: the mark
+  is in this process's memory, and a restart forgets it (the host is then granted at most
+  once more before its next beat).
+
+  Answers `{:ok, host}`; `{:refused, {:no_lease, id}}`, or `{:refused, {:not_pool, id}}` for a
+  lease with no pool host. Option `timeout:` (ms, default 5 000).
+
+      Scheduler.away(s, 12)
+      #=> {:ok, "a"}
+  """
+  @spec away(GenServer.server(), integer, keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def away(scheduler, id, opts \\ []), do: call(scheduler, {:away, id}, opts)
+
+  @doc """
   The host's pressure now: `level` (`:ok`, `:high` or `:severe`, as the gates read it), the
   `reading` that set it (`Scheduler.Pressure`'s, nil at `ok`), its
   `source` (`:psi`, `:none`, or a `{:level, read}` source's `name:`), `at` (the wall-clock ms of
@@ -308,6 +328,8 @@ defmodule CodingAgentFramework.Scheduler do
         seq: 0,
         monitored: MapSet.new(),
         pool: pool,
+        # Each pool host a placement found away, to the ms of that mark (F-394).
+        away: %{},
         # A stop's drain has begun (F-340): nothing queues.
         draining: false,
         # After a restart every unreleased row is read again by the reclaimer.
@@ -353,6 +375,20 @@ defmodule CodingAgentFramework.Scheduler do
     case Table.get(s.db, id) do
       nil -> {:reply, {:refused, {:no_lease, id}}, s}
       row -> {:reply, {:ok, row}, s}
+    end
+  end
+
+  # Pool.tla's Refuse with `why` away: the mark is read by the next grant (`place/5`).
+  def handle_call({:away, id}, _from, s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_lease, id}}, s}
+
+      %{host: host} when is_binary(host) and host != "" ->
+        {:reply, {:ok, host}, %{s | away: Map.put(s.away, host, now(s))}}
+
+      _ ->
+        {:reply, {:refused, {:not_pool, id}}, s}
     end
   end
 
@@ -567,9 +603,9 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
-  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts, or nil.
+  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not marked away, or nil.
   defp place(s, req, beats, leases, t) do
-    hosts = Pool.hosts(beats, leases, s.pool.hosts, t)
+    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away)
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] -> name

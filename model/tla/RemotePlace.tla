@@ -6,7 +6,8 @@
 (* The run of an entry with `pool: true` is asked for with its needs; the  *)
 (* grant names a pool host whose beat is fresh, and the run's copy and job *)
 (* go there under that lease. A placement the host refuses (away at the    *)
-(* placement's find, nothing sent) releases the lease, and the run waits   *)
+(* placement's find, nothing sent) releases the lease and marks the host   *)
+(* away to the grant until its next beat (F-394), and the run waits        *)
 (* in the queue again while its caller waits (F-366 new-5: decided). A     *)
 (* host whose beat expires has every lease there marked lost, sent or not, *)
 (* as the code marks them (F-370 new-2); the run is granted again only     *)
@@ -393,11 +394,13 @@ Place(r) ==
     /\ UNCHANGED <<up, step, at, lease, ran, out, beat, lost, grants>> /\ UNCHANGED orderVars
 
 \* The placement finds the host away and sends nothing: the lease is released (kept under the
-\* Break), and the run waits in the queue again.
+\* Break), and the run waits in the queue again. The host is marked away to the grant as a late
+\* beat is, so it takes no grant until its next beat (Pool.tla's `away`, F-394).
 Refuse(r) ==
     /\ placing[r]
     /\ ~up[r]
     /\ placing' = [placing EXCEPT ![r] = FALSE]
+    /\ beat' = [beat EXCEPT ![r] = IF @ = "fresh" THEN "late" ELSE @]
     /\ IF Break = "PlaceKeepsLease"
          THEN UNCHANGED <<lease, lost>>
          ELSE /\ lease' = [lease EXCEPT ![r] = FALSE]
@@ -406,7 +409,7 @@ Refuse(r) ==
          THEN /\ step' = "queued"
               /\ at' = "none"
          ELSE UNCHANGED <<step, at>>
-    /\ UNCHANGED <<up, job, ran, out, beat, grants>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, job, ran, out, grants>> /\ UNCHANGED orderVars
 
 \* The framework beats a host that answers; a period passes with no beat, then the next one,
 \* and the host expires: every lease of the run there is marked lost, sent or not.

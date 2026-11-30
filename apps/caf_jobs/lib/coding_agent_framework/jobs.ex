@@ -40,7 +40,9 @@ defmodule CodingAgentFramework.Jobs do
   the host found, its copy synced, the job started there. A placement refused there (the host
   away, or with `alone: true` its copy busy on that host, checked in that same step) sent
   nothing: the row is `refused` with that reason, so its lease is released, and the caller,
-  which may ask again, hears `{:refused, {:placement, reason}}`. Once the job runs, a wait on
+  which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers
+  `:host_away` it marks the host away to the grant (`Scheduler.away/3`, F-394), so the ask
+  again is not granted that host before its next beat. Once the job runs, a wait on
   its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
   and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
   the row owed) or the host answers again. The `Scheduler` marks a lease lost at its checks,
@@ -635,10 +637,11 @@ defmodule CodingAgentFramework.Jobs do
   # `PoolSpec`'s Place and Refuse: the pool job's placement runs on the host its grant named,
   # written on its row with the lease. One refused there (the host away, or anything else that
   # keeps work off it) sent nothing: the row is refused, so its lease is released, and the
-  # caller asks again.
+  # caller asks again. A host found away is first marked so to the grant (F-394), so the ask
+  # again is not granted it before its next beat.
   defp placed(_jobs, _config, {_id, where, _start}, %{} = ctx, _lease), do: {:ok, where, ctx}
 
-  defp placed(jobs, config, {id, where, start}, nil, %{host: host}) do
+  defp placed(jobs, config, {id, where, start}, nil, %{id: lease, host: host}) do
     where = Map.put(where, :host, host)
 
     case context_of(config, id, where, start, :place) do
@@ -653,8 +656,19 @@ defmodule CodingAgentFramework.Jobs do
             {:unknown, why} -> {:unknown, why}
           end
 
+        if why == :host_away, do: mark_away(config.scheduler, lease)
         put(jobs, id, %{state: "refused", reason: reason_text(why), retry_at: nil})
         {:refused, {:placement, why}}
+    end
+  end
+
+  # A mark the Scheduler did not take changes nothing the job answers: the placement was
+  # refused either way, and at worst the host is granted once more before its next beat.
+  defp mark_away(scheduler, lease) do
+    case Scheduler.away(scheduler, lease) do
+      {:ok, _host} -> :marked
+      {:refused, _} -> :unmarked
+      {:unknown, _} -> :unmarked
     end
   end
 
