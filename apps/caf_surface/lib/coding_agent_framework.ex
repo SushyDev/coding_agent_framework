@@ -214,7 +214,8 @@ defmodule CodingAgentFramework do
   end
 
   defp start_tree(c, lock) do
-    with :ok <- mkdirs(c),
+    with :ok <- listener_fds(c),
+         :ok <- mkdirs(c),
          # Before anything else is written under the home, a refused kind included.
          :ok <- Home.mark(c),
          {:ok, programs} <- programs(c),
@@ -1191,10 +1192,70 @@ defmodule CodingAgentFramework do
 
   # A listener on 127.0.0.1 (F-314): at a stop it ends its open connections, a held hook's
   # among them, within its `shutdown_timeout`, and the child's own bound sits above it, so the
-  # server ends them itself before its supervisor would kill it.
+  # server ends them itself before its supervisor would kill it. With the app's own socket
+  # (`parts`' `fd`, F-413) it listens on that socket instead, which the app keeps open across a
+  # restart of its node; `:gen_tcp` takes an fd only with port 0 and no `ip`.
   defp listener(c, key, opts) do
     tcp = [shutdown_timeout: listener_timeout(c, key)]
-    {Bandit, opts ++ [ip: @local, startup_log: false, thousand_island_options: tcp]}
+
+    case listener_fd(c, key) do
+      {:ok, nil} ->
+        {Bandit, opts ++ [ip: @local, startup_log: false, thousand_island_options: tcp]}
+
+      {:ok, fd} ->
+        tcp = tcp ++ [transport_options: [fd: fd]]
+        opts = Keyword.put(opts, :port, 0)
+        {Bandit, opts ++ [startup_log: false, thousand_island_options: tcp]}
+
+      refused ->
+        refused
+    end
+  end
+
+  # The socket `parts` gives listener `key`, or nil, once it is read to be 127.0.0.1 on the
+  # port the hooks and the MCP config point at. The framework does not choose an inherited
+  # socket's address, so it reads it here: in the child's build, before Bandit opens the socket
+  # and before any acceptor runs, at the first start and at each restart alike (F-413). The
+  # socket it opens to read is closed after, which leaves the fd open.
+  defp listener_fd(c, key) do
+    with fd when fd != nil <- Config.options(c, key, [])[:fd],
+         {:ok, socket} <- fd_socket(key, fd) do
+      at = :inet.sockname(socket)
+      :gen_tcp.close(socket)
+      advertised = Map.fetch!(c.ports, listener_port(key))
+
+      case at do
+        {:ok, {@local, ^advertised}} -> {:ok, fd}
+        {:ok, other} -> {:refused, {:fd_not_loopback, key, other}}
+        {:error, why} -> {:refused, {:fd_unusable, key, why}}
+      end
+    else
+      nil -> {:ok, nil}
+      refused -> refused
+    end
+  end
+
+  defp fd_socket(key, fd) do
+    case :gen_tcp.listen(0, fd: fd, active: false) do
+      {:ok, socket} -> {:ok, socket}
+      {:error, why} -> {:refused, {:fd_unusable, key, why}}
+    end
+  end
+
+  defp listener_port(:intake_http), do: :intake
+  defp listener_port(:mcp_http), do: :mcp
+
+  # Each listener's socket read before the tree starts, so an fd that is not 127.0.0.1 on its
+  # port refuses the start by name with nothing started.
+  defp listener_fds(%Config{agents: false}), do: :ok
+
+  defp listener_fds(c) do
+    Enum.find_value(@listeners, :ok, fn key ->
+      case listener_fd(c, key) do
+        {:ok, _} -> nil
+        refused -> refused
+      end
+    end)
   end
 
   defp listener_timeout(c, key),
