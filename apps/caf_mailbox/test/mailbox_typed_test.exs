@@ -319,25 +319,10 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # The time of the session file's last write before any line is typed: the end of the start
   # prompt's turn. `Sessions.start/4` may answer before that turn ends, and its `idle` is newer
   # than the one before it, so `running/3` would take it for the typed line's (F-397). The
-  # stand-in says `busy` before it writes the prompt's file, so once that file is in, the
-  # session file's next `idle` is the prompt turn's end.
+  # stand-in announces that turn's end, with its `idle`'s time (`ScreenStandIn.settled/2`).
   defp since(ctx, main) do
-    assert {:ok, _} =
-             await(
-               fn -> if ScreenStandIn.prompts(ctx.dir) != [], do: {:ok, :prompted} end,
-               scaled(5_000)
-             )
-
-    assert {:ok, %{"updatedAt" => at}} =
-             await(
-               fn ->
-                 case session_file(ctx, main) do
-                   %{"status" => "idle"} = file -> {:ok, file}
-                   other -> other
-                 end
-               end,
-               scaled(5_000)
-             )
+    assert {:ok, at} =
+             await(fn -> ScreenStandIn.settled(ctx.dir, main.pid) end, scaled(10_000))
 
     at
   end

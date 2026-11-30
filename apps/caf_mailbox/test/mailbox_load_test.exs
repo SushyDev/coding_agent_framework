@@ -157,14 +157,23 @@ defmodule CodingAgentFramework.MailboxLoadTest do
     assert [{:ok, {:queued, _}}, {:ok, %{id: _}}, {:ok, %{id: ^back}}, {:ok, [_]}] =
              Enum.map(times, &elem(&1, 0))
 
-    # The resume's launch read its offset from the reader's memory, before its answer.
+    # The resume's launch read its offset from the reader's memory, before its answer. The
+    # pass's slow reads grow with the load, so the wait's bound does too (F-326 new-3). The
+    # wait ends on the offset's write, whatever it is: a reader that kept the read waiting past
+    # `Mailbox`'s own fixed offset bound wrote 0, the file's first byte, and no wait mends that
+    # (F-401). It is the claim, so it is asserted, by name.
     size = File.stat!(ctx.files["back"]).size
-    # The pass's slow reads grow with the load, so its bound does too (F-326 new-3).
-    {:ok, _} =
+
+    {:ok, from} =
       await(
-        fn -> if Table.get(ctx.mtable, back).from_byte == size, do: {:ok, true} end,
+        fn ->
+          with %{from_byte: from} when is_integer(from) <- Table.get(ctx.mtable, back),
+               do: {:ok, from}
+        end,
         scaled(5_000)
       )
+
+    assert from == size, "the launch's offset read gave #{from}, not #{size}: the reader was busy"
 
     # Each row's line comes: the next passes settle every row delivered.
     for id <- ids do
