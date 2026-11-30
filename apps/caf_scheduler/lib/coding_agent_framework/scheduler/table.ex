@@ -14,8 +14,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   pool lease whose host passed the bound, F-370) once released. A pool lease (F-370) also has
   `host`, the host it was granted on, `needs` (its run's, as JSON) and `lost_at` (ms, once its
   host expired; it holds its room on until it is released), `run`, the name of the run it is a
-  grant of, or nil (F-399), and `copy`, the key of the copy its job holds `alone`, or nil
-  (F-400). Its id is its fence.
+  grant of, or nil (F-399), and `copy`, the key of the copy its job holds, alone or not, or
+  nil (F-400, F-402). Its id is its fence.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.

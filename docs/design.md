@@ -1747,12 +1747,15 @@ any reply does (new-4).
     leases it already reads, so no ssh and no mark: the host takes the run again once that lease
     is released, and with no other host the ask waits; with no newer grant, the old job's end is
     then the run's, so that grant is refused `run_ended`. **Nor is a run granted a host where
-    another job holds its copy** (F-400): a job `alone` also carries its copy (`copy:`, its
-    project and name), written on its lease, and the grant passes over a host where an
-    unreleased lease of the same copy is. The pool is a queue: a second run of one agent, both
-    alone, goes to another host or waits, with no row there, until the first's lease is
-    released, then runs. The run's check stays beside the copy's, for a run not alone and for a
-    lease written before F-400, which names no copy. A pool job's host that stops answering does not end its call: its lease is read
+    another job holds its copy** (F-400, F-402): every pool job carries its copy (`copy:`, its
+    project and name), written on its lease, and whether it is `alone:`; the grant passes a job
+    alone over a host where an unreleased lease of the same copy is, alone or not, as one job
+    per copy refuses only a job alone. The pool is a queue: a second run of one agent goes to
+    another host or waits, with no row there, until the first's lease is released, then runs.
+    The run's check stays beside the copy's, for a run not alone and for a lease written before
+    F-400, which names no copy. The placement's own `copy_busy` check stays too: the one case
+    the grant does not see is a lease released `host_lost` past the bound while its row is still
+    open, its end not yet read. A pool job's host that stops answering does not end its call: its lease is read
     until it is marked lost (`{:unknown, {:lost, fence}}`, the row owed) or the host answers,
     so a pool app gives the `Scheduler` an `interval:`, the most the lost mark lags the expiry.
     A job whose start bound and timeout pass the pool's `lost` is refused `too_long_for_pool`
@@ -4017,8 +4020,8 @@ that is live, not vetoed and has room by its leases and by its measure, and writ
 a fence (the lease id); a placement after the grant may be refused, which releases the lease
 with nothing sent, and one refused because the host did not answer marks the host away to the
 grant until its next beat (F-394; one refused with the host answering marks nothing); a run
-is granted no host where a lease of its copy is, its older job's (F-399) or another run's in
-the same copy (F-400); a host
+is granted no host where its own lease is (F-399), nor, alone, one where a lease of its copy
+is, another run's alone (F-400) or not (F-402; every lease carries its copy); a host
 that expires after its job was sent loses that lease to the run, which
 is granted again only then and only while its caller waits; a result is written only under the
 run's current fence. Ranking is any choice among fitting hosts, and the model holds whether the
@@ -4027,13 +4030,16 @@ and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto`,
 `AwayOncePerBeat` (a run refused away on a host is not granted it again before the host's next
 beat, read from a record of those refusals the code does not keep), `NoGrantBesideOwn` and
 `RegrantOnlyAfterExpiry`; liveness `QueuedIsAnswered`. A constant `Shape` gives run 2 host a
-whole (`"whole"`, every configuration but four) or run 1's needs (`"shared"`), so that two
+whole (`"whole"`, every configuration but six) or run 1's needs (`"shared"`), so that two
 runs' leases can meet on one host for `RoomIgnored` (F-399), or run 1's needs in run 1's copy
-(`"copy"`, F-400: two runs of one agent, `slow/Pool_Copy` and `Break_Pool_RunOnly`). Breaks: `NoFence` (a lost host's late
+(`"copy"`, F-400: two runs of one agent, `slow/Pool_Copy` and `Break_Pool_RunOnly`), or that
+with run 1 not alone (`"mixed"`, F-402, `slow/Pool_Mixed` and `Break_Pool_CopyUnwritten`).
+The one copy refusal left is a lease released past the bound with its end unread. Breaks: `NoFence` (a lost host's late
 result overwrites the newer one), `GrantExpired`, `RegrantEarly`, `WholeShared`, `VetoIgnored`,
 `PlaceKeepsLease`, `NeedsIgnored`, `RoomIgnored`, `ReleaseEarly`, `AwayUnmarked` (a placement
 refused away marks nothing), `BesideOwn` (the grant does not read the copy's leases) and
-`RunOnly` (it reads only the run's own, F-399's rule). The ranking the model leaves a choice is
+`RunOnly` (it reads only the run's own, F-399's rule) and `CopyUnwritten` (a lease of a run
+not alone carries no copy, F-400's rule). The ranking the model leaves a choice is
 `Pool.Place.rank/3` (F-369), a pure function: it keeps the hosts that fit the needs, are not
 vetoed, keep a whole run alone and have room by their leases and by their measure less the
 grants since it (the model's `Fits`, `Alone`, `DeclaredRoom` and measure), and orders them by

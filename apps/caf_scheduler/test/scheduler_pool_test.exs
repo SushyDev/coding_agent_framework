@@ -202,28 +202,43 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert {:refused, {:bad, :run}} = Scheduler.request(s, pool("x-1", %{}, run: ""))
   end
 
-  test "a run is granted no host where a lease of its copy is unreleased (F-400)", ctx do
+  test "a run alone is granted no host where a lease of its copy is unreleased (F-400, F-402)",
+       ctx do
     beat(ctx, "a", free_cores: 4)
     beat(ctx, "b", free_cores: 1)
     {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
     state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
     s = start(ctx, holders: %{"work" => state})
     k = ~s(["p","w"])
+    alone = [copy: k, alone: true]
 
+    # A run not alone writes its copy on its lease too.
     assert {:ok, %{id: old, host: "a", copy: ^k}} =
              Scheduler.request(s, pool("c-1", %{}, run: "c", copy: k))
 
-    # Another run of the copy passes a over; a run of another copy, or of none, takes it.
-    assert {:ok, %{host: "b"}} = Scheduler.request(s, pool("d-1", %{}, run: "d", copy: k))
-    assert {:ok, %{host: "a", copy: nil}} = Scheduler.request(s, pool("e-1", %{}, run: "e"))
-    assert {:queued, %{id: "f-1"}} = Scheduler.request(s, pool("f-1", %{}, run: "f", copy: k))
+    # A run alone of the copy passes a over; a run of the copy not alone reads no copy, and
+    # takes a; a run of no copy takes it too.
+    assert {:ok, %{host: "b"}} = Scheduler.request(s, pool("d-1", %{}, [run: "d"] ++ alone))
 
+    assert {:ok, %{id: next, host: "a"}} =
+             Scheduler.request(s, pool("e-1", %{}, run: "e", copy: k))
+
+    assert {:ok, %{host: "a", copy: nil}} = Scheduler.request(s, pool("g-1", %{}, run: "g"))
+    assert {:queued, %{id: "f-1"}} = Scheduler.request(s, pool("f-1", %{}, [run: "f"] ++ alone))
+
+    # a takes the run alone once both leases of its copy there are released.
     Agent.update(ended, &MapSet.put(&1, "c-1"))
     Scheduler.cue(s, %{topic: "jobs:ws"})
-    assert_receive {:lease, "f-1", {:ok, %{host: "a", copy: ^k}}}
+    # The call is answered after the cue's check: c-1 is released, and e-1's lease still holds a.
     assert row(s, old).released_at
+    refute Enum.any?(Scheduler.leases(s), &(&1.request_id == "f-1"))
+    Agent.update(ended, &MapSet.put(&1, "e-1"))
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "f-1", {:ok, %{host: "a", copy: ^k}}}
+    assert row(s, next).released_at
 
     assert {:refused, {:bad, :copy}} = Scheduler.request(s, pool("x-1", %{}, copy: ""))
+    assert {:refused, {:bad, :alone}} = Scheduler.request(s, pool("x-2", %{}, alone: "yes"))
   end
 
   test "a lease on an expired host is lost, keeps its room, and is released past the bound",

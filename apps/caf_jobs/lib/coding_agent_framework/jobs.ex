@@ -42,16 +42,19 @@ defmodule CodingAgentFramework.Jobs do
   nothing: the row is `refused` with that reason, so its lease is released, and the caller,
   which may ask again, hears `{:refused, {:placement, reason}}`. Before it answers
   `:host_away` it marks the host away to the grant (`Scheduler.away/3`, F-394), so the ask
-  again is not granted that host before its next beat. The request names the job's `run:` and,
-  with `alone: true`, its copy (`copy:`, its project and name), so the `Scheduler` grants no
-  host where an older job of the same run still holds its lease (lost, its end not yet read,
-  F-399), nor one where another job of the same copy, alone, runs or is not yet read ended
-  (F-400): that job holds the copy, and the placement there would be refused `copy_busy` at
-  once, a row and a lease for every ask again. With no other host the ask waits in the queue,
-  with no row on that host, until that lease is released. For the run's own older job, with
-  no newer grant, that end is the run's own (its fence is the run's current one), so the grant
-  then given is refused `run_ended` ("A run's fence" below); behind another run's job, it then
-  runs. Once the job runs, a wait on
+  again is not granted that host before its next beat. The request names the job's `run:`, its
+  copy (`copy:`, its project and name, on every pool request, F-402) and whether it is
+  `alone:`, so the `Scheduler` grants no host where an older job of the same run still holds
+  its lease (lost, its end not yet read, F-399), nor, to a job alone, one where another job of
+  the same copy, alone or not, runs or is not yet read ended (F-400, F-402): that job holds the
+  copy, and the placement there would be refused `copy_busy` at once, a row and a lease for
+  every ask again. With no other host the ask waits in the queue, with no row on that host,
+  until that lease is released. For the run's own older job, with no newer grant, that end is
+  the run's own (its fence is the run's current one), so the grant then given is refused
+  `run_ended` ("A run's fence" below); behind another run's job, it then runs. The placement's
+  own check still refuses `copy_busy` where the grant does not see the copy: a lease released
+  `host_lost` past the pool's bound while its row is still open, its end not yet read.
+  Once the job runs, a wait on
   its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
   and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
   the row owed) or the host answers again. The `Scheduler` marks a lease lost at its checks,
@@ -584,8 +587,9 @@ defmodule CodingAgentFramework.Jobs do
            key: key,
            # F-399: no grant where an older job of the run still holds the copy.
            run: Keyword.get(opts, :run),
-           # F-400: nor where another job holds this one's copy, alone.
-           copy: copy_key(where, Keyword.get(opts, :alone, false)),
+           # F-400: nor, alone, where another job holds this one's copy, alone or not (F-402).
+           copy: copy_key(where),
+           alone: Keyword.get(opts, :alone, false) == true,
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}
 
@@ -612,10 +616,9 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  # The copy a pool job `alone` holds, as the grant compares it (F-400): `busy/2`'s project
-  # and name, the host being the grant's. A job not alone holds no copy.
-  defp copy_key(where, true), do: JSON.encode!([where.project, where.name])
-  defp copy_key(_where, _alone), do: nil
+  # The copy a pool job holds, alone or not, as the grant compares it (F-400, F-402):
+  # `busy/2`'s project and name, the host being the grant's.
+  defp copy_key(where), do: JSON.encode!([where.project, where.name])
 
   # Schedule.tla: the row (`asked`) is the lease's holder, written before the lease is asked for.
   # A queued request's one more answer comes to this process, the caller's.
