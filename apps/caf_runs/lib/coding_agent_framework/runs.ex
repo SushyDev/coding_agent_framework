@@ -93,7 +93,8 @@ defmodule CodingAgentFramework.Runs do
   the framework (F-354, `Runs.Drain`) it prints `caf-run: run on mac not followed to its end
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
   next start reads its end. A run whose job was still waiting for its lease, so nothing was
-  sent, prints `caf-run: not run (stopping)` and exits 75 instead (F-359). A wrapper that
+  sent, is told `retry stopping …` instead (F-359, F-414) and asks again through the stop, as
+  above; its job is then `run-<id>-<n>`, the run's next. A wrapper that
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 
@@ -204,7 +205,9 @@ defmodule CodingAgentFramework.Runs do
   # answer starts one sleep of the whole bound beside the asks, and the wrapper asks again only
   # while it lives. A count of one-second sleeps overshoots, since each wakes late under load.
   # The timer is this shell's own child, so its pid is no other program's until this shell
-  # reaps it; it is ended only while `kill -0` finds it, before the command runs.
+  # reaps it; it is ended only while `kill -0` finds it, before the command runs or at a run's
+  # end on another host. It holds no copy of the output (`3>&-`, F-414): a run on another host
+  # asked again after a `retry` ends while it still sleeps, and its caller waits for that pipe.
   #
   # One ask's bound is curl's `--max-time` (F-218). A cut ask prints no answer, so it takes the
   # path of an ask nobody answered.
@@ -299,6 +302,7 @@ defmodule CodingAgentFramework.Runs do
     case $last in
       granted*) run ;;
       ended*)
+        ! timer || kill "$d" 2>/dev/null
         set -- $last
         case $2 in
           exit) fetched "${last#* fetch }"; exit "$3" ;;
@@ -318,6 +322,7 @@ defmodule CodingAgentFramework.Runs do
         fetched not_fetched
         exit 69 ;;
       cut)
+        ! timer || kill "$d" 2>/dev/null
         printf 'caf-run: the run on %s was cut off; its job may still run there\n' "$on" >&2
         fetched not_fetched
         exit 69 ;;
@@ -348,12 +353,12 @@ defmodule CodingAgentFramework.Runs do
           printf 'caf-run: not granted yet (%s); asking again for up to %s s\n' "$why" "$left" >&2
         until=$at
         ! timer || kill "$d" 2>/dev/null
-        "$sleep" "$left" </dev/null >/dev/null 2>&1 & d=$!
+        "$sleep" "$left" </dev/null >/dev/null 2>&1 3>&- & d=$!
         [ -n "$host$pool" ] || asked=$((left + 5)) ;;
       unknown*) why=${last#unknown } ;;
       *) why='the framework did not answer' ;;
     esac
-    [ -n "$d" ] || { "$sleep" "$unanswered" </dev/null >/dev/null 2>&1 & d=$!; }
+    [ -n "$d" ] || { "$sleep" "$unanswered" </dev/null >/dev/null 2>&1 3>&- & d=$!; }
     timer || closed "$why"
     again=1
     # After a `retry` the pause grows, 1 s to 8 s: a node's restart takes a minute or more.

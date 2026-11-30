@@ -78,9 +78,22 @@ defmodule CodingAgentFramework.Runs.Remote do
   slot held, as a restart leaves them, and the next start's `Jobs` settles the row from the
   host. A run whose job it never read started (F-359: still queued for its lease, or its copy
   still syncing) reads the job's row once its process is dead: a row `asked` or `interrupted`,
-  or none, was never sent, and the stream ends `refused stopping -` (75) instead; any other row,
-  or one not read, keeps `ended unknown stopping`. A drain gone or not yet started refuses the
-  run `refused stopping -` before anything is asked.
+  or none, was never sent, and the stream ends `retry stopping <first> <left> <deadline>`
+  (F-414, `Runs.Plug`'s line; before it `refused stopping -`, 75): the wrapper asks again once
+  the node is back. Any other row, one not read, or a pool run one of whose jobs was lost and
+  may still run, keeps `ended unknown stopping`. A drain gone or not yet started answers the
+  run `retry stopping …` before anything is asked.
+
+  **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
+  (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
+  (nothing of the run was sent), it is a new job of the run, the next `n`: `run-<ask id>-<n>`,
+  and for a run on a named host `run: "run-<ask id>"` beside it. Never the interrupted job's id
+  again: the `Scheduler` answers an id's lease from its ledger, released or not, so a grant
+  that came as the old call died would be handed back after its release. The job's lease
+  request carries the plug's `first` (`Jobs.run/6`'s `:first`), so it keeps its first ask's
+  place. A run with a job sent, or one still asked by a live call, starts nothing: the answer
+  is the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched`, or
+  `ended unknown job_exists` while it has none.
 
   **One job per copy** (F-308): the run asks `Jobs` with `alone: true`, so a rerun into the same
   copy while a job there is not yet read ended (an earlier run, or one being canceled) is
@@ -124,30 +137,82 @@ defmodule CodingAgentFramework.Runs.Remote do
          {:ok, place} <- ask.place,
          {:ok, dir} <- inside(place.worktree, ask.cwd),
          {:ok, drain, ref} <- follow(Map.get(opts, :drain)) do
-      id = "run-" <> ask.id
+      run = "run-" <> ask.id
       where = %{host: ask.host, project: place.project, name: place.name}
       argv = ["/bin/sh", "-c", @in_dir, "caf-run", dir, ask.command]
       lease = %{class: ask.class, module: ask.agent, units: units}
-      run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true]
+      run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true, first: ask[:first]]
       run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
       job = %{where: where, worktree: place.worktree, argv: argv, lease: lease, opts: run_opts}
 
-      st = %{conn: conn, jobs: jobs, id: id, host: ask.host, job: job, pool: nil}
+      st = %{conn: conn, jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil}
       st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
-      st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait})
+      st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait, ask: ask})
 
-      st =
-        case ask[:pool] do
-          %{} = pool -> send_job(%{st | pool: Map.merge(pool, %{run: id, n: 1, lost: nil})}, opts)
-          _ -> send_job(st, opts)
+      conn =
+        case next(st) do
+          {:ok, n} ->
+            st = begin(st, ask, n, opts)
+            conn = loop(st, opts)
+            leave(st)
+            conn
+
+          {:end, line} ->
+            leave(st)
+            last(conn, line)
         end
 
-      conn = loop(st, opts)
-      leave(st)
       conn
     else
       {:jobs, nil} -> last(conn, "unknown no_jobs")
+      {:drain, :stopping} -> last(conn, Runs.Plug.retry(:stopping, ask))
       {:refused, why} -> last(conn, "refused #{Runs.Plug.word(why)} -")
+    end
+  end
+
+  # The run's `n`th job: a pool run's is `run-<ask id>-<n>`; a run on a named host's first is
+  # `run-<ask id>`, and a later one `run-<ask id>-<n>` of run `run-<ask id>` (F-414).
+  defp begin(st, ask, n, opts) do
+    case ask[:pool] do
+      %{} = pool ->
+        send_job(%{st | pool: Map.merge(pool, %{run: st.run, n: n, lost: nil})}, opts)
+
+      _ when n == 1 ->
+        send_job(st, opts)
+
+      _ ->
+        job = %{st.job | opts: [run: st.run] ++ st.job.opts}
+        send_job(%{st | id: "#{st.run}-#{n}", job: job}, opts)
+    end
+  end
+
+  # F-414, `RemoteRun.tla`'s `Reask`: an ask again after a stop (its wrapper told `retry`) is a
+  # new job of the same run, the next `n`, never the interrupted job's id again: the
+  # `Scheduler` answers an id's lease from its ledger, released or not. It is asked only while
+  # no job of the run was sent, each row `interrupted` or `refused`; a run with a job sent, or
+  # one still `asked` by a call that lives, is never started again: it ends with the run's end,
+  # as F-371 reads it, or `ended unknown job_exists` while it has none. A first ask has no rows.
+  defp next(st) do
+    case Jobs.of_run(st.jobs, st.run) do
+      [] ->
+        {:ok, 1}
+
+      [_ | _] = rows ->
+        if Enum.all?(rows, &(&1.state in ~w(interrupted refused))),
+          do: {:ok, Enum.max(Enum.map(rows, &nth(st.run, &1.id))) + 1},
+          else: {:end, end_line(st.jobs, st.run, "ended unknown job_exists")}
+
+      {:unknown, why} ->
+        {:end, "unknown #{Runs.Plug.word(why)}"}
+    end
+  end
+
+  defp nth(run, run), do: 1
+
+  defp nth(run, id) do
+    case Integer.parse(String.replace_prefix(id, run <> "-", "")) do
+      {n, ""} -> n
+      _ -> 1
     end
   end
 
@@ -195,7 +260,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   # The stop's drain follows the run while it streams (F-354): an app with no drain follows
-  # none, and one whose drain is gone or not yet started runs nothing.
+  # none, and one whose drain is gone or not yet started runs nothing: its wrapper is told to ask
+  # again (F-414), as the node is stopping or starting.
   defp follow(nil), do: {:ok, nil, nil}
 
   defp follow(drain) do
@@ -203,7 +269,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
     case Drain.follow(drain) do
       {:ok, ref} -> {:ok, drain, ref}
-      {:refused, :stopping} -> {:refused, :stopping}
+      {:refused, :stopping} -> {:drain, :stopping}
     end
   end
 
@@ -402,19 +468,14 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
   # so nothing is fetched.
-  defp result(st) do
-    case Jobs.result(st.jobs, st.pool.run) do
-      {:ok, %{state: "exited", code: code}} ->
-        last(st.conn, "ended exit #{code} fetch not_fetched")
+  defp result(st), do: last(st.conn, end_line(st.jobs, st.pool.run, "ended unknown no_result"))
 
-      {:ok, %{state: "timedout"}} ->
-        last(st.conn, "ended timeout fetch not_fetched")
-
-      {:ok, %{state: state}} ->
-        last(st.conn, "ended unknown #{state}")
-
-      _ ->
-        last(st.conn, "ended unknown no_result")
+  defp end_line(jobs, run, none) do
+    case Jobs.result(jobs, run) do
+      {:ok, %{state: "exited", code: code}} -> "ended exit #{code} fetch not_fetched"
+      {:ok, %{state: "timedout"}} -> "ended timeout fetch not_fetched"
+      {:ok, %{state: state}} -> "ended unknown #{state}"
+      _ -> none
     end
   end
 
@@ -478,9 +539,16 @@ defmodule CodingAgentFramework.Runs.Remote do
   # The end line of a run a stop ended. A job read started may run on: unknown. One never read
   # started (F-359) is read from its row once the run's process is dead, so nothing can send it
   # any more: a row still `asked` (its end not yet taken by `Jobs`), `interrupted`, or none was
-  # never sent, and the run is refused `stopping` (75). Any other row, a process not read dead
-  # within @dead ms, or `Jobs` not answering may have run: unknown.
+  # never sent, and the wrapper is told to ask again, `retry stopping …` (F-414; before it, the
+  # run was refused `stopping`, 75). Any other row, a process not read dead within @dead ms,
+  # `Jobs` not answering, or a pool run one of whose jobs was lost and may still run, may have
+  # run: unknown.
   defp stopped(%{started: true} = st) do
+    abandon(st)
+    "ended unknown stopping"
+  end
+
+  defp stopped(%{pool: %{lost: lost}} = st) when lost != nil do
     abandon(st)
     "ended unknown stopping"
   end
@@ -493,7 +561,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       # An answer it sent before it died came before its end.
       {:DOWN, ^dead, :process, _, _} ->
         drop(st)
-        unsent(Jobs.row(st.jobs, st.id))
+        unsent(st, Jobs.row(st.jobs, st.id))
     after
       @dead ->
         Process.demonitor(dead, [:flush])
@@ -501,11 +569,11 @@ defmodule CodingAgentFramework.Runs.Remote do
     end
   end
 
-  defp unsent({:ok, %{state: state}}) when state in ~w(asked interrupted),
-    do: "refused stopping -"
+  defp unsent(st, {:ok, %{state: state}}) when state in ~w(asked interrupted),
+    do: Runs.Plug.retry(:stopping, st.ask)
 
-  defp unsent({:refused, {:no_job, _}}), do: "refused stopping -"
-  defp unsent(_row), do: "ended unknown stopping"
+  defp unsent(st, {:refused, {:no_job, _}}), do: Runs.Plug.retry(:stopping, st.ask)
+  defp unsent(_st, _row), do: "ended unknown stopping"
 
   # The run's process is ended; an answer it sent first is dropped. `Jobs` reads the end of the
   # call's process: a row still `asked` is interrupted, one running owed its end.

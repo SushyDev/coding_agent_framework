@@ -497,11 +497,12 @@ framework's hooks deciding:
     from the host, which frees the slot. A run whose job the plug never read started, still
     queued for its lease inside `Jobs.run/6` (F-359, `StopRefusesQueued`), reads the job's row
     once its process is dead: a row `asked` or `interrupted`, or none, was never sent, so the
-    stream ends `refused stopping -` and the wrapper prints `caf-run: not run (stopping)` and
-    exits 75, as a run refused at the queue's drain does; any other row, or none read within
-    its bound, keeps the 69. The wait is bound by the config's `intake_drain` `timeout`. A run
-    asked once the drain is gone, or before it starts, is refused `stopping`
-    (75) with nothing run. A local run is not followed: its wrapper `exec`'d its command;
+    stream ends `retry stopping …` and the wrapper asks again once the node is back (F-414,
+    "A waiting wrapper outlives a stop" below; before it `refused stopping -`, 75); any other
+    row, none read within its bound, or a pool run one of whose jobs was lost, keeps the 69.
+    The wait is bound by the config's `intake_drain` `timeout`. A run asked once the drain is
+    gone, or before it starts, is told `retry stopping …` too, with nothing run. A local run is
+    not followed: its wrapper `exec`'d its command;
   - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
     rerun into a copy whose job is not yet read ended (still running, or being canceled) is
     refused `copy_busy` before its row and its lease, and the wrapper exits 75. Refused, not
@@ -1583,8 +1584,20 @@ any reply does (new-4).
     first ask's time (and ages them by it), so the re-asked request keeps its place before
     those first asked after it. It looks the id's lease up first: a grant written before the
     stop is handed back while its holder holds it, `used` otherwise, never a second lease.
-    Only a run on this host is asked again so; a run on another host or the pool still ends
-    at a stop as F-354 and F-359 say (F-412's new-1).
+    A run on another host (`--host`) or the pool outlives a stop too (F-414, `RemoteRun.tla`'s
+    `Reask`, `RestartEndsNoWaiter`, `NoSecondStart`). Its lease is asked inside `Jobs.run/6`,
+    so a stop while its job's row is still `asked` (nothing sent) answers it `retry stopping
+    …`, as does an ask while the stop's drain is gone or not yet started. Each ask reads the
+    run's rows (`Jobs.of_run/2`). Only while every one is `interrupted` or `refused` does it
+    ask again, as a new job of the same run, the job id's next `n` (`run-<id>-<n>`), its
+    request carrying `first` (`Jobs.run/6`'s `:first`). Never the interrupted job's own id:
+    the `Scheduler` answers an id's lease from its ledger, released or not, so a grant that
+    came as the old call died would be handed back after its holder's end released it, and
+    the job would start unleased (Break `SameId`). The old grant's holder never sends; the
+    new row's lease is the run's newest fence, and no row of the run holds an end, so F-371's
+    run end is kept. A run with a job sent is never asked again: its stop still ends it
+    `ended unknown stopping` (69), and an ask of it answers the run's end as `Jobs.result/2`
+    reads it.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. A class is served only when no waiting request of a higher class can
     be granted, a grant takes no unit a waiting request of a higher class needs (a waiting
@@ -4031,10 +4044,16 @@ lease), `TrueCode` (a wrapper exits with a code only when the job exited with it
 `WholeStream` (only after every line reached it); liveness `WrapperEnds` and `SlotFreed` (every
 slot is freed once the job's end is read). Breaks: `FreeOnAway` (the give-up frees the slot
 while the job may run), `KeepSlot` (the give-up leaves the row to nobody), `ReportSuccess` (the
-give-up exits 0) and `CodeBeforeLog`. `RemoteRun_Stop` (F-354) adds one stop of the tree: the
-drain ends each followed stream `unknown` (one still queued `refused`, F-359) and ends the
-run's process with no cancel, a run asked
-after it is refused, then the listener stops and the tree starts again. Invariants `StopDrained`
+give-up exits 0) and `CodeBeforeLog`. `slow/RemoteRun_Stop` (F-354; with one run,
+`RemoteRun_StopOne`, the fast check, F-414) adds one stop of the tree: the
+drain ends each followed stream `unknown` (one still queued is told `retry`, F-359, F-414) and
+ends the run's process with no cancel, a run asked
+after it is told `retry` too, then the listener stops and the tree starts again; a told wrapper
+asks again once it is back, as a new job of its run, or ends at its own wait. Invariants
+`RestartEndsNoWaiter` (the stop ends no waiting wrapper) and `NoSecondStart` (an ask again
+starts no second job of a run), with Breaks `StopRefuses` (the stop refuses it, 75), `SameId`
+(the ask again reuses the interrupted job's id, and is handed its released lease) and
+`RetryRunning` (a wrapper whose job was sent is told to ask again, its rows unread). Invariants `StopDrained`
 (no wrapper is cut by the listener across a stop that drained) and `StopKeepsJob` (the job the
 stop left is never canceled, and its row ends only once the job did); `OrphanEnded` leaves out
 the jobs a stop left, as a restart does; `StopRefusesQueued` (a wrapper reads unknown only for a

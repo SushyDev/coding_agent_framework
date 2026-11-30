@@ -1,0 +1,347 @@
+defmodule CodingAgentFramework.Runs.RemoteRestartTest do
+  # F-414, `RemoteRun.tla`'s `Reask` and `RestartEndsNoWaiter`: a run on another host or the
+  # pool, still waiting for its lease when the node stops, is told `retry stopping …`, and its
+  # wrapper asks again once the node is back, as a new job of its run (the job id's next `n`);
+  # it is granted once and runs once. A run whose job was sent is never started again: its end
+  # is the run's, as F-371 reads it. The tree is the app's, in its order (the listener, the
+  # `Scheduler`, `Copies`, `Jobs`, the drain, under `rest_for_one`), started again on the same
+  # port and ledgers. Each host is a test sshd of this test's own (TestSshd): `box` takes the
+  # `--host` runs under its slot, and `a` is the one pool host, found by a `Hosts` of the test's
+  # own, its beats a stand-in the test sets.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Programs, Runs, Scheduler, Shell}
+  alias CodingAgentFramework.TestSshd
+
+  @secret "s3cret"
+  @gb 1_000_000_000
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    wt = Path.join(dir, "wt")
+    git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    File.mkdir_p!(wt)
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: git)
+    File.write!(Path.join(wt, "a.txt"), "one\n")
+
+    # The pool host's PATH holds what `Hosts` needs of it, as `caf_jobs`' pool test has it.
+    bin = Path.join(dir, "bin")
+    File.mkdir_p!(bin)
+
+    for name <- Hosts.needs(Host.local("x", "/bin/kill")),
+        do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    File.ln_s!(Path.join(Path.dirname(program!(:kill)), "uname"), Path.join(bin, "uname"))
+
+    box = TestSshd.start(Path.join(dir, "sshd-box"))
+    a = TestSshd.start(Path.join(dir, "sshd-a"), name: "a")
+    {:ok, remote} = Programs.new(box.host, programs().paths)
+    decl = %{host: a.host, dir: Path.join(dir, "a"), env: [{"PATH", bin}], pool: true}
+
+    hosts =
+      start_supervised!(
+        {Hosts,
+         hosts: %{"a" => decl}, dir: Path.join(dir, "hosts"), pool: %{revision: "r1"}, retry: 200}
+      )
+
+    heavy = [
+      %{match: ~r/^: pinned\b/, class: :heavy, host: "box"},
+      %{match: ~r/^: suite\b/, class: :heavy, pool: true, name: "suite"}
+    ]
+
+    {:ok, runs} = Runs.new(Path.join(dir, "runs"), programs(), heavy)
+    {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
+    {:ok, world} = Agent.start_link(fn -> %{} end)
+    tab = :ets.new(:parts, [:public])
+
+    on = %{
+      "box" => %{programs: remote, dir: Path.join(dir, "box")},
+      "a" => %{hosts: hosts, dir: Path.join(dir, "a")}
+    }
+
+    %{dir: dir, wt: wt, runs: runs, work: work, world: world, tab: tab, on: on}
+  end
+
+  defp part(tab, key) do
+    case :ets.lookup(tab, key) do
+      [{^key, pid}] -> pid
+      [] -> nil
+    end
+  end
+
+  # The node, its listener on `port`.
+  defp start_tree(c, port) do
+    find = &part(c.tab, &1)
+
+    plug = [
+      scheduler: fn -> find.(:scheduler) end,
+      # The pool asks for no unit of this host; a run on `box` takes its slot.
+      units: fn :heavy, _agent, _place -> {:ok, :ets.lookup_element(c.tab, :units, 2)} end,
+      secret: @secret,
+      host: "ws",
+      policy: c.runs,
+      jobs: fn -> find.(:jobs) end,
+      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
+      drain: fn -> find.(:drain) end,
+      poll: 50,
+      beat: 200,
+      pool_timeout: 30_000,
+      lease_read: 300
+    ]
+
+    listener =
+      {Bandit,
+       plug: {Runs.Plug, plug},
+       ip: {127, 0, 0, 1},
+       port: port,
+       startup_log: false,
+       thousand_island_options: [shutdown_timeout: 20_000]}
+
+    scheduler = [
+      db: Path.join(c.dir, "leases.db"),
+      host: "ws",
+      resources: %{"slot" => 1, {"slot", "box"} => 1},
+      # "hold": the test's own lease on `box`'s slot, live while the table says so.
+      holders: %{
+        "job" => &Jobs.Work.state(c.work, &1),
+        "hold" => fn _ -> if :ets.member(c.tab, :hold), do: :live, else: :ended end
+      },
+      interval: 50,
+      pool: [hosts: ["a"], beats: fn -> Agent.get(c.world, &Map.values/1) end, lost: 600_000]
+    ]
+
+    jobs = fn ->
+      {Jobs,
+       dir: Path.join(c.dir, "jobs"),
+       copies: find.(:copies),
+       hosts: c.on,
+       on_late_end: fn _late -> :ok end,
+       scheduler: find.(:scheduler),
+       notify: &Scheduler.cue(find.(:scheduler), &1),
+       interval: 100,
+       pool_lost: 600_000}
+    end
+
+    copies = fn -> {Copies, dir: Path.join(c.dir, "copies"), programs: programs()} end
+
+    children = [
+      # Its stop waits for its connections, so the port is free once the tree is stopped.
+      child(c.tab, :listener, fn -> listener end, 25_000),
+      child(c.tab, :scheduler, fn -> {Scheduler, scheduler} end),
+      child(c.tab, :copies, copies),
+      child(c.tab, :jobs, jobs),
+      child(c.tab, :drain, fn -> {Runs.Drain, timeout: 2_000} end, 8_000)
+    ]
+
+    start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
+
+    with {:ok, sup} <- start_supervised(%{id: :tree, type: :supervisor, start: start}) do
+      :ets.insert(c.tab, {:sup, sup})
+      {:ok, sup}
+    end
+  end
+
+  # The node again on its port, once the old listener's socket is closed: a stopped listener's
+  # socket may close a moment after its supervisor reads it ended.
+  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, 10_000)
+
+  # The first start takes a port below the kernel's ephemeral range (32768 and up), so no
+  # outgoing connection of the test (an ssh, a curl) takes it while the node is down; one in
+  # use is tried again with another. The wrapper is written for it.
+  defp first_tree(c, tries \\ 10) do
+    port = 20_000 + :rand.uniform(12_000)
+
+    case start_tree(c, port) do
+      {:ok, _sup} ->
+        :ok = Runs.prepare(c.runs, programs(), port, @secret)
+        port
+
+      {:error, _} when tries > 1 ->
+        first_tree(c, tries - 1)
+    end
+  end
+
+  defp child(tab, key, build, shutdown \\ 5_000),
+    do: %{id: key, start: {__MODULE__, :start_part, [tab, key, build]}, shutdown: shutdown}
+
+  @doc false
+  def start_part(tab, key, build) do
+    {module, opts} = build.()
+
+    with {:ok, pid} <- module.start_link(opts) do
+      :ets.insert(tab, {key, pid})
+      {:ok, pid}
+    end
+  end
+
+  # A fresh beat of the pool host: a Linux host of 4 free cores.
+  defp beat(c) do
+    now = System.os_time(:millisecond)
+
+    row = %{
+      host: "a",
+      os: :linux,
+      cores: 8,
+      memory: 16 * @gb,
+      free_cores: 4,
+      free_memory: 16 * @gb,
+      veto: [],
+      beat_at: now,
+      late_at: now + 60_000,
+      expires_at: now + 120_000
+    }
+
+    Agent.update(c.world, &Map.put(&1, "a", row))
+  end
+
+  # The wrapper itself, in the agent's worktree, its errors to `<id>.err`.
+  defp wrapper(c, id, where, command) do
+    err = Path.join(c.dir, id <> ".err")
+    w = Runs.wrapper(c.runs)
+    sh = ~s(cd '#{c.wt}' && '#{w}' #{where} heavy #{id} fix-1 -- '#{command}' 2> '#{err}')
+    task = Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000) end)
+    {task, err}
+  end
+
+  # The wrapper's end, or a failure that shows what it wrote.
+  defp finish(run, err) do
+    case Task.yield(run, 60_000) || Task.shutdown(run) do
+      {:ok, result} ->
+        result
+
+      _ ->
+        flunk("the wrapper did not end; it wrote:\n" <> File.read!(err))
+    end
+  end
+
+  defp row(c, id), do: Jobs.row(part(c.tab, :jobs), id)
+
+  defp granted(c, request) do
+    {:ok, db} = Scheduler.Table.open(Path.join(c.dir, "leases.db"))
+    for %{request_id: ^request, outcome: "granted"} = l <- Scheduler.Table.all(db), do: l
+  end
+
+  # Waits for the run's first job to be asked of the `Scheduler`, then stops the node.
+  defp stop_while_asked(c, job) do
+    asked = fn ->
+      case row(c, job) do
+        {:ok, %{state: "asked"}} -> {:ok, :asked}
+        other -> {:waiting, other}
+      end
+    end
+
+    assert {:ok, :asked} = await(asked, 30_000)
+    :ok = stop_supervised(:tree)
+  end
+
+  test "Reask: a pool run waiting for its grant through a stop asks again, is granted once and runs once",
+       c do
+    :ets.insert(c.tab, {:units, %{}})
+    port = first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    # No beat of the pool host yet: the run waits in the queue for its grant.
+    {run, err} = wrapper(c, "toolu_r1", "--pool", ": suite; echo x >> #{marker}; echo ran")
+    stop_while_asked(c, "run-toolu_r1-1")
+    stopped = System.os_time(:millisecond)
+
+    tree(c, port)
+    beat(c)
+
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    log = File.read!(err)
+    assert log =~ ~r/caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/
+    assert log =~ "caf-run: started on a (job run-toolu_r1-2)\n"
+    assert File.read!(marker) == "x\n"
+
+    # The first job sent nothing and held no lease; the second is the run's one grant and end.
+    assert {:ok, %{state: "interrupted"}} = row(c, "run-toolu_r1-1")
+    assert {:ok, %{id: "run-toolu_r1-2"}} = Jobs.result(part(c.tab, :jobs), "run-toolu_r1")
+    assert granted(c, "job:run-toolu_r1-1") == []
+    assert [%{host: "a", asked_at: first}] = granted(c, "job:run-toolu_r1-2")
+    assert first < stopped
+  end
+
+  test "Reask: a --host run waiting for its slot through a stop asks again, in its first ask's place",
+       c do
+    :ets.insert(c.tab, {:units, %{"slot" => 1}})
+    :ets.insert(c.tab, {:hold, true})
+    port = first_tree(c)
+
+    hold = %{
+      id: "hold",
+      class: :heavy,
+      module: "test",
+      units: %{"slot" => 1},
+      holder: {"hold", "h1"},
+      where: %{host: "box"},
+      wait: 60_000
+    }
+
+    assert {:ok, _} = Scheduler.request(part(c.tab, :scheduler), hold)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_r2", "--host box", ": pinned; echo x >> #{marker}; echo ran")
+    stop_while_asked(c, "run-toolu_r2")
+    stopped = System.os_time(:millisecond)
+
+    tree(c, port)
+    :ets.delete(c.tab, :hold)
+
+    assert {:ok, %{status: 0, output: "ran\n"}} = finish(run, err)
+    assert File.read!(err) =~ "caf-run: started on box (job run-toolu_r2-2)\n"
+    assert File.read!(marker) == "x\n"
+    assert {:ok, %{state: "interrupted"}} = row(c, "run-toolu_r2")
+    assert {:ok, %{state: "exited", run: "run-toolu_r2"}} = row(c, "run-toolu_r2-2")
+    assert granted(c, "job:run-toolu_r2") == []
+    # The ask again carried the first ask's time, so the Scheduler queued it from then.
+    assert [%{asked_at: first}] = granted(c, "job:run-toolu_r2-2")
+    assert first < stopped
+  end
+
+  test "a pool run whose job was sent is not asked again: its end is the run's, as F-371 reads it",
+       c do
+    :ets.insert(c.tab, {:units, %{}})
+    beat(c)
+    port = first_tree(c)
+    gate = Path.join(c.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    command = ": suite; echo x >> #{gate}.ran; read -r x < #{gate}; echo after"
+    {run, err} = wrapper(c, "toolu_r3", "--pool", command)
+    {:ok, _} = read_when(gate <> ".ran", "x\n", 30_000)
+    :ok = stop_supervised(:tree)
+
+    # Sent: the stop ends it unknown (69), never `retry`.
+    assert {:ok, %{status: 69}} = Task.await(run, 30_000)
+    refute File.read!(err) =~ "asking again"
+
+    tree(c, port)
+    File.write!(gate, "go\n")
+    jobs = part(c.tab, :jobs)
+    ended = &match?(%{id: "run-toolu_r3-1", state: "exited"}, &1)
+    assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, 20_000)
+
+    # The same run asked again starts nothing: it answers the run's end.
+    {again, _err} = wrapper(c, "toolu_r3", "--pool", command)
+    assert {:ok, %{status: 0, output: ""}} = Task.await(again, 30_000)
+    assert File.read!(gate <> ".ran") == "x\n"
+    assert {:refused, {:no_job, _}} = row(c, "run-toolu_r3-2")
+  end
+
+  test "a run on another host asked with no live drain is told to ask again, and ends at its wait",
+       c do
+    :ets.insert(c.tab, {:units, %{"slot" => 1}})
+    first_tree(c)
+    :ok = Supervisor.terminate_child(part(c.tab, :sup), :drain)
+    marker = Path.join(c.dir, "ran")
+    {run, err} = wrapper(c, "toolu_r4", "--host box --wait 3", ": pinned; : > #{marker}")
+
+    assert {:ok, %{status: 75}} = Task.await(run, 30_000)
+    log = File.read!(err)
+    assert log =~ "caf-run: not granted yet (stopping)"
+    assert log =~ "caf-run: not run: the lease was refused (caller_gone); try again after"
+    refute File.exists?(marker)
+    assert {:refused, {:no_job, _}} = row(c, "run-toolu_r4")
+  end
+end
