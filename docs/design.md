@@ -3761,6 +3761,22 @@ host asked while a slow find runs on), `LeaseFirst` (the slot asked before the p
 kept on the fallback), `CutAsAway` (a cut start taken as not sent) and `MoveOnAway` (a job
 whose host went away started again on the next).
 
+`Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of its code;
+until they land, `HostSlots.tla` and `RemotePlace.tla` model the code as it is. One shared
+queue feeds two hosts; a run declares its needs (`os`, a named `host`, `whole`, cores, memory
+per core), a host what it has, and each host registers, is beaten, goes late, expires and
+registers again, each beat measuring its free cores and a veto. A grant takes a fitting host
+that is live, not vetoed and has room by its leases and by its measure, and writes the host and
+a fence (the lease id); a placement after the grant may be refused, which releases the lease
+with nothing sent; a host that expires after its job was sent loses that lease to the run, which
+is granted again only then and only while its caller waits; a result is written only under the
+run's current fence. Ranking is any choice among fitting hosts, and the model holds whether the
+beat is pushed or pulled. Invariants `ResultIsNewest`, `FitsNeeds`, `WholeAlone`, `RoomHolds`
+and `NoDoubleGrant`; action properties `NoGrantToExpired`, `NoGrantUnderVeto` and
+`RegrantOnlyAfterExpiry`; liveness `QueuedIsAnswered`. Breaks: `NoFence` (a lost host's late
+result overwrites the newer one), `GrantExpired`, `RegrantEarly`, `WholeShared`, `VetoIgnored`,
+`PlaceKeepsLease`, `NeedsIgnored` and `RoomIgnored`.
+
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its
 process outside the BEAM, its turn, its stop, its `hand` and its press, and the agent process's
