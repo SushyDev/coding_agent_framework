@@ -213,7 +213,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     child = Path.join(ctx.dir, "child")
     script = ~s(#{program!(:sleep)} 30 & echo $! > "#{child}"; ) <> echo_tail!(ctx.dir)
     hold!(ctx, "group", script)
-    {:ok, text} = read_when(child, "1")
+    {:ok, text} = read_when(child, ~r/\A\d+\n/)
     sleeper = text |> String.trim() |> String.to_integer()
     {:ok, %{"group" => %{record: record}}} = Holder.Process.read(p, ["group"])
     assert {:ok, :ended} = Holder.Process.end_held(p, "group", record, 5_000, group: true)
@@ -263,7 +263,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     sleep = program!(:sleep)
     script = ~s(set -m; #{sleep} 0.2 & echo $! > "#{file}"; exec #{sleep} 30)
     hold!(ctx, "parent", script)
-    {:ok, text} = read_when(file, "1")
+    {:ok, text} = read_when(file, ~r/\A\d+\n/)
     zombie = text |> String.trim() |> String.to_integer()
     assert {:ok, :zombie} = await(fn -> zombie_state(zombie) end)
     zombie

@@ -14,6 +14,9 @@ defmodule CodingAgentFramework.RunsRestartTest do
 
   @secret "s3cret"
 
+  # The whole line a waiting wrapper prints once the drain answers it `retry`.
+  @stopping ~r/^caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/m
+
   setup do
     dir = test_dir()
     {:ok, runs} = Runs.new(dir, programs(), [%{match: ~r/^make\b/, class: :heavy}])
@@ -58,7 +61,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
   defp down(ctx, n, s, errs) do
     start_supervised!(Supervisor.child_spec({Scheduler.Drain, scheduler: s}, id: {:drain, n}))
     :ok = stop_supervised({:drain, n})
-    for err <- errs, do: {:ok, _} = read_when(err, "not granted yet (stopping)")
+    for err <- errs, do: {:ok, _} = read_when(err, @stopping)
     :ok = Agent.update(ctx.current, fn _ -> nil end)
     :ok = stop_supervised({:scheduler, n})
     :ok = stop_supervised({:listener, n})
@@ -103,7 +106,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {s1, port} = up(ctx, 1)
     {h, gate} = held(ctx)
     {b, err} = wrapper(ctx, "toolu_b", "echo second")
-    {:ok, _} = read_when(err, "caf-run: queued")
+    {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
 
     down(ctx, 1, s1, [err])
     {s2, ^port} = up(ctx, 2, port)
@@ -126,9 +129,9 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {h, gate} = held(ctx)
     order = Path.join(ctx.dir, "order")
     {a, a_err} = wrapper(ctx, "toolu_a", "echo a >> #{order}")
-    {:ok, _} = read_when(a_err, "caf-run: queued")
+    {:ok, _} = read_when(a_err, "caf-run: queued (position 1)\n")
     {b, b_err} = wrapper(ctx, "toolu_b", "echo b >> #{order}")
-    {:ok, _} = read_when(b_err, "caf-run: queued")
+    {:ok, _} = read_when(b_err, "caf-run: queued (position 2)\n")
 
     down(ctx, 1, s1, [a_err, b_err])
     {s2, ^port} = up(ctx, 2, port)
@@ -149,7 +152,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {s1, _port} = up(ctx, 1)
     {h, gate} = held(ctx)
     {b, err} = wrapper(ctx, "toolu_b", "echo second", "--wait 6")
-    {:ok, _} = read_when(err, "caf-run: queued")
+    {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
     down(ctx, 1, s1, [err])
 
     assert {:ok, %{status: 75, output: ""}} = Task.await(b, 40_000)

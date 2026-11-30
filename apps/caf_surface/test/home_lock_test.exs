@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.HomeLockTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, Home}
+  alias CodingAgentFramework.{Config, Home, Store}
 
   setup do
     %{dir: test_dir()}
@@ -50,6 +50,17 @@ defmodule CodingAgentFramework.HomeLockTest do
   end
 
   defp record(c), do: File.read!(Path.join(c.home, "home.holder"))
+
+  defp free(lock) do
+    case Store.hold(lock) do
+      {:ok, db} ->
+        :ok = Store.let_go(db)
+        {:ok, :free}
+
+      refused ->
+        refused
+    end
+  end
 
   test "a second start on a held home is refused at once, names the holder, touches nothing",
        ctx do
@@ -109,10 +120,15 @@ defmodule CodingAgentFramework.HomeLockTest do
     lock = holder(sup)
     {tree, held} = {Process.monitor(sup), Process.monitor(lock)}
 
-    # A death with no cleanup: the holder's file is closed as its process goes.
+    # A death with no cleanup. The tree's whole stop is work a loaded host lengthens.
     Process.exit(lock, :kill)
-    assert_receive {:DOWN, ^held, :process, _, :killed}, 5_000
-    assert_receive {:DOWN, ^tree, :process, _, :shutdown}, 5_000
+    assert_receive {:DOWN, ^held, :process, _, :killed}, scaled(5_000)
+    assert_receive {:DOWN, ^tree, :process, _, :shutdown}, scaled(10_000)
+
+    # The holder's connection is closed when the dead process's memory is freed, which need not
+    # come before the `:DOWN` (`Store.hold/1`). So the test waits for the lock itself to
+    # be free, the event b's one try needs, by a take of its own that it lets go at once (F-420).
+    assert {:ok, :free} = await(fn -> free(Path.join(home, "home.lock")) end, scaled(5_000))
 
     # Its record stays behind, and blocks nothing.
     assert record(a) =~ "instance #{a.instance}\n"
@@ -170,7 +186,10 @@ defmodule CodingAgentFramework.HomeLockTest do
 
     # A hard death: the operating system gives the lock back as the VM goes.
     kill(vm, "-KILL")
-    assert {:ok, :gone} = await(fn -> if alive?(vm), do: :alive, else: {:ok, :gone} end)
+
+    assert {:ok, :gone} =
+             await(fn -> if alive?(vm), do: :alive, else: {:ok, :gone} end, scaled(5_000))
+
     start(b)
     assert record(b) =~ "os_pid #{System.pid()}\n"
   end
@@ -196,7 +215,7 @@ defmodule CodingAgentFramework.HomeLockTest do
 
       Enum.each(tasks, &send(&1.pid, :go))
 
-      case Task.await_many(tasks, 10_000) do
+      case Task.await_many(tasks, scaled(10_000)) do
         [{:ok, sup}, {:refused, {:home_held, _}}] -> stop(sup)
         [{:refused, {:home_held, _}}, {:ok, sup}] -> stop(sup)
         other -> flunk("one tree and one refusal on #{home}, got #{inspect(other)}")

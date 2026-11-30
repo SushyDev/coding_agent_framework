@@ -403,23 +403,32 @@ defmodule CodingAgentFramework.TestHost do
   end
 
   @doc """
-  Reads a file a stand-in writes, once it has `expected`'s length, within `timeout` ms.
+  Reads a file a stand-in writes, once it holds `expected`, within `timeout` ms. `expected` is
+  the text the wait is for: a string the file contains, or a regex it matches (for a line whose
+  words the test does not know, such as a pid). A file that holds other text, however long, is
+  not done yet. Answers `{:ok, text}` with the whole file, so a caller that means the file is
+  exactly that text says so in its match; or `{:timeout, last}` with the last read.
 
-      read_when(out, "begun", scaled(2_000))
+      read_when(out, "begun\\n", scaled(2_000))
+      {:ok, "yes\\n"} = read_when(out, "yes\\n")
+      {:ok, text} = read_when(pid_file, ~r/\\A\\d+\\n/)
   """
-  def read_when(path, expected, timeout \\ 5_000) do
+  def read_when(path, expected, timeout \\ 5_000)
+      when (is_binary(expected) or is_struct(expected, Regex)) and is_integer(timeout) do
     await(
       fn ->
         case File.read(path) do
-          {:ok, text} when byte_size(text) >= byte_size(expected) -> {:ok, text}
-          # A short read is not done yet: with no `wanted`, `await/1` ends on any `{:ok, _}`.
-          {:ok, text} -> {:short, text}
+          # Not done is not `{:ok, _}`: with no `wanted`, `await/2` ends on any `{:ok, _}`.
+          {:ok, text} -> if holds?(text, expected), do: {:ok, text}, else: {:not_yet, text}
           other -> other
         end
       end,
       timeout
     )
   end
+
+  defp holds?(text, %Regex{} = expected), do: Regex.match?(expected, text)
+  defp holds?(text, expected), do: String.contains?(text, expected)
 
   @doc "Ends a process this test started, by its pid; one already gone is fine."
   def kill(pid, signal \\ "-TERM") do

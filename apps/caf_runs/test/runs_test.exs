@@ -315,7 +315,7 @@ defmodule CodingAgentFramework.RunsTest do
       second =
         Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
 
-      assert {:ok, _} = read_when(err, "caf-run: queued")
+      assert {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
       %{gate: gate, first: first, second: second, err: err}
     end
 
@@ -386,7 +386,8 @@ defmodule CodingAgentFramework.RunsTest do
       second =
         Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end)
 
-      assert {:ok, "caf-run: queued (position 1)\n"} = read_when(err, "caf-run: queued")
+      assert {:ok, "caf-run: queued (position 1)\n"} =
+               read_when(err, "caf-run: queued (position 1)\n")
 
       File.write!(gate, "go\n")
       assert {:ok, %{status: 0, output: "go\n"}} = Task.await(first, 20_000)
@@ -512,7 +513,7 @@ defmodule CodingAgentFramework.RunsTest do
           sh.(~s('#{wrapper}' --wait 8 heavy toolu_w fix-1 -- 'echo kept' 2> '#{err}'))
         end)
 
-      assert {:ok, _} = read_when(err, "caf-run: queued")
+      assert {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
 
       # Behind it, one with no wait, then one whose wait comes from the environment.
       assert {:ok, %{status: 75, output: plain}} =

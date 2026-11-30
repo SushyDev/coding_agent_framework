@@ -114,12 +114,15 @@ defmodule CodingAgentFramework.JobsTest do
   end
 
   defp pid(c, n) do
-    await(fn ->
-      case File.ls!(Path.join(c.dir, "pids")) do
-        pids when length(pids) >= n -> {:ok, pids}
-        _ -> :none
-      end
-    end)
+    await(
+      fn ->
+        case File.ls!(Path.join(c.dir, "pids")) do
+          pids when length(pids) >= n -> {:ok, pids}
+          _ -> :none
+        end
+      end,
+      scaled(5_000)
+    )
   end
 
   # A late end, handed on at a cue the way a host's reader cues `Jobs`.
@@ -143,7 +146,8 @@ defmodule CodingAgentFramework.JobsTest do
 
   defp leftovers(c), do: Path.wildcard(Path.join(c.wt, "**/.caf-fetch-*"), match_dot: true)
 
-  defp gone(pid), do: await(fn -> if alive?(pid), do: :alive, else: {:ok, :gone} end)
+  defp gone(pid),
+    do: await(fn -> if alive?(pid), do: :alive, else: {:ok, :gone} end, scaled(5_000))
 
   test "the table is a Tracker source of every host's jobs, on the topic Jobs cues" do
     alias CodingAgentFramework.{Jobs.Table, Reader}
@@ -179,9 +183,12 @@ defmodule CodingAgentFramework.JobsTest do
     test "BoundedRead: a log read on #{host} from an offset answers at most the bound", c do
       assert {:ok, %{exit: 0}} = run(c, "jc", unquote(host), ~w(chatty))
       # The log is written by dtach's own process, and may still be coming when the exit is known.
-      await(fn ->
-        with {:ok, %{text: <<_>>}} <- Jobs.log(c.jobs, "jc", 150_000, max: 1), do: {:ok, :whole}
-      end)
+      await(
+        fn ->
+          with {:ok, %{text: <<_>>}} <- Jobs.log(c.jobs, "jc", 150_000, max: 1), do: {:ok, :whole}
+        end,
+        scaled(5_000)
+      )
 
       assert {:ok, %{text: first, next: 100}} = Jobs.log(c.jobs, "jc", 0, max: 100)
       assert byte_size(first) == 100
@@ -372,12 +379,15 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, _} = pid(c, 1)
 
     {:ok, _} =
-      await(fn -> if Enum.any?(Jobs.rows(c.jobs), &(&1.state == "running")), do: {:ok, 1} end)
+      await(
+        fn -> if Enum.any?(Jobs.rows(c.jobs), &(&1.state == "running")), do: {:ok, 1} end,
+        scaled(5_000)
+      )
 
     stop_supervised!(Jobs)
     Task.shutdown(task, :brutal_kill)
     File.write!(Path.join(c.dir, "fifo"), "4\n")
-    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jr.exit"), "4\n")
+    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jr.exit"), "4\n", scaled(5_000))
     jobs = start_supervised!({Jobs, c.opts})
 
     assert {:ok, %{job: "jr", end: {:exit, 4}, fetch: :not_fetched}} = late(jobs)
@@ -391,12 +401,15 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, _} = pid(c, 1)
 
     {:ok, _} =
-      await(fn -> if Enum.any?(Jobs.rows(c.jobs), &(&1.state == "running")), do: {:ok, 1} end)
+      await(
+        fn -> if Enum.any?(Jobs.rows(c.jobs), &(&1.state == "running")), do: {:ok, 1} end,
+        scaled(5_000)
+      )
 
     stop_supervised!(Jobs)
     Task.shutdown(task, :brutal_kill)
     File.write!(Path.join(c.dir, "fifo"), "5\n")
-    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jk.exit"), "5\n")
+    {:ok, _} = read_when(Path.join(c.dir, "box/jobs/jk.exit"), "5\n", scaled(5_000))
     File.write!(Path.join(c.dir, "unknown-once"), "")
     jobs = start_supervised!({Jobs, c.opts})
 
@@ -471,7 +484,7 @@ defmodule CodingAgentFramework.JobsTest do
     assert_receive {:late, %{job: "ji", end: {:exit, 4}}}
     assert_receive {:late, %{job: "ji", end: {:exit, 4}}}
     assert_receive {:cue, %{topic: "jobs", ids: ["ji"]}}
-    {:ok, _} = await(fn -> ok_told(db, "ji") end)
+    {:ok, _} = await(fn -> ok_told(db, "ji") end, scaled(5_000))
   end
 
   defp ok_told(db, id),
@@ -517,7 +530,7 @@ defmodule CodingAgentFramework.JobsTest do
     do: Enum.find(Scheduler.leases(c.scheduler), &(&1.request_id == "job:" <> id))
 
   defp released(c, id) do
-    await(fn -> if lease_of(c, id).released_at, do: {:ok, lease_of(c, id)} end)
+    await(fn -> if lease_of(c, id).released_at, do: {:ok, lease_of(c, id)} end, scaled(5_000))
   end
 
   test "NoRunUnleased: a job asks for its lease first, runs under it, and its end releases it",
@@ -549,7 +562,7 @@ defmodule CodingAgentFramework.JobsTest do
     first = Task.async(fn -> run(c, "jh1", "test", ["wait"], heavy("a")) end)
     {:ok, _} = pid(c, 1)
     second = Task.async(fn -> run(c, "jh2", "test", ~w(exit 0), heavy("b")) end)
-    {:ok, _} = await(fn -> if row(c, "jh2"), do: {:ok, :asked} end)
+    {:ok, _} = await(fn -> if row(c, "jh2"), do: {:ok, :asked} end, scaled(5_000))
     assert %{state: "asked"} = row(c, "jh2")
     assert lease_of(c, "jh2") == nil
 
@@ -566,7 +579,7 @@ defmodule CodingAgentFramework.JobsTest do
     units = %{"slot" => 1, "land:p" => 1}
     landing = [lease: %{class: :landing, module: "p", units: units}]
     land = Task.async(fn -> run(c, "jg2", "test", ~w(exit 0), landing) end)
-    {:ok, _} = await(fn -> if row(c, "jg2"), do: {:ok, :asked} end)
+    {:ok, _} = await(fn -> if row(c, "jg2"), do: {:ok, :asked} end, scaled(5_000))
 
     # The lock is free, but the slot is not: the landing holds neither while it waits.
     held = fn -> Enum.filter(Scheduler.leases(c.scheduler), &is_nil(&1.released_at)) end
@@ -602,7 +615,7 @@ defmodule CodingAgentFramework.JobsTest do
     jobs = start_supervised!({Jobs, c.opts})
     assert {:ok, %{state: "refused"}} = Jobs.settle(jobs, "jn")
     assert File.dir?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
-    assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end)
+    assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
   end
 
   defp settled(jobs, id) do
@@ -617,7 +630,7 @@ defmodule CodingAgentFramework.JobsTest do
     first = Task.async(fn -> run(c, "jc1", "test", ["wait"], heavy()) end)
     {:ok, _} = pid(c, 1)
     caller = Task.async(fn -> run(c, "jc2", "test", ~w(exit 0), heavy()) end)
-    {:ok, _} = await(fn -> if row(c, "jc2"), do: {:ok, :asked} end)
+    {:ok, _} = await(fn -> if row(c, "jc2"), do: {:ok, :asked} end, scaled(5_000))
     Task.shutdown(caller, :brutal_kill)
 
     assert {:ok, %{job: "jc2", end: {:refused, :interrupted}}} = late(c.jobs)
@@ -640,7 +653,10 @@ defmodule CodingAgentFramework.JobsTest do
       run = [run: "r", timeout: 30_000] ++ opts
       a = Task.async(fn -> run(c, "ra", "box", first, heavy() ++ run) end)
       {:ok, _} = pid(c, 1)
-      {:ok, _} = await(fn -> if row(c, "ra").state == "running", do: {:ok, :running} end)
+
+      {:ok, _} =
+        await(fn -> if row(c, "ra").state == "running", do: {:ok, :running} end, scaled(5_000))
+
       File.write!(Path.join(c.dir, "down"), "")
 
       assert {:ok, %{exit: 0} = b} = run(c, "rb", "test", second, heavy() ++ run)
