@@ -1679,6 +1679,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     refute_received {:stream_read, ^standin}
   end
 
+  # F-393 (F-360's new-3): since no read of every log is asked, a `Stream` with no interval
+  # would fold nothing for it. The start is refused by name.
+  test "a Stream with no interval refuses Delegates' start by name", ctx do
+    db = Path.join(ctx.dir, "still.db")
+    still = [programs: programs(), holder: ctx.holder, home: ctx.dir, db: db]
+    still = start_supervised!(Supervisor.child_spec({Stream, still}, id: :still))
+    assert {:ok, nil} = Stream.interval(still)
+    assert {:ok, 100} = Stream.interval(ctx.stream)
+
+    opts = ctx.dopts |> Keyword.put(:mailbox, mailbox(ctx)) |> Keyword.put(:stream, still)
+    assert {:error, {:bad, :stream_interval}} = GenServer.start(Delegates, opts)
+  end
+
   # F-153's new-7 (`Team.tla`'s RefusedEnded): a start refused once its call reached Sessions,
   # its process gone with no report, as the first end-to-end run left one whose init never
   # came. No process of it runs again, so its agent row is ended, and it holds its parent's end

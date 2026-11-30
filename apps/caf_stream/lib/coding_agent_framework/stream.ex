@@ -53,7 +53,9 @@ defmodule CodingAgentFramework.Stream do
   Starts a `Stream`. Options: `programs:` (naming sh, rm, cat, tail, mkdir and mkfifo),
   `holder:` (the `Holder` whose sockets hold the delegates), `home:` (the framework home on the
   host), `db:`, and optionally `notify:`, `interval:` (ms between reads, as `read/2` reads;
-  without it, reads happen only on `read/2`), `timeout:` (ms per shell run, default 5 s) and
+  without it, reads happen only on `read/2`, and a `Delegates` given this `Stream` refuses to
+  start, since it never asks for a read of every log: `interval/2`), `timeout:` (ms per shell
+  run, default 5 s) and
   `wake:` (ms a delegate whose background command ended while its turn read ended reads busy,
   waiting for the `system`/`init` of the turn the end begins, default 30 s; past it the turn
   reads ended again and the fold counts it in `unwoken`, `Fold.unwake/3`).
@@ -182,6 +184,16 @@ defmodule CodingAgentFramework.Stream do
     call(stream, {:read_session, session, ends}, opts)
   end
 
+  @doc """
+  The ms between its own reads, as `interval:` gave them: `{:ok, ms}`, or `{:ok, nil}` when it
+  reads only on `read/2`. `Delegates` asks it once, at its start, and refuses a `Stream` with
+  none (F-393).
+
+      Stream.interval(stream)
+      #=> {:ok, 2_000}
+  """
+  def interval(stream, opts \\ []), do: call(stream, :interval, opts)
+
   @doc "The rows, as `Table.rows/2` gives them."
   def rows(stream, opts \\ []), do: call(stream, :rows, opts)
 
@@ -278,6 +290,8 @@ defmodule CodingAgentFramework.Stream do
   end
 
   def handle_call(:rows, _from, s), do: {:reply, Table.rows(s.db, s.host.name), s}
+
+  def handle_call(:interval, _from, s), do: {:reply, {:ok, s.interval}, s}
 
   def handle_call({:read_session, session, ends}, _from, s) do
     case s.delegates[session] do
