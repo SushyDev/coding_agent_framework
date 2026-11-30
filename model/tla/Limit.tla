@@ -55,6 +55,14 @@
 (* (Finished; a later turn of it hit the limit) too, as Delegates.go_on    *)
 (* stores it for a `finished` row with its report left taken (F-415).      *)
 (*                                                                         *)
+(* The screen read is bounded (F-416a). A screen the reader cannot place   *)
+(* (`blind`: a footer that says a turn runs while the record shows none   *)
+(* after the limit, a dialog of another kind, a read that fails) leaves    *)
+(* the row at `look`, read again on a timer; past `look_after` (5 min) the *)
+(* row's `limit` prompt opens from the record alone (LookBound), offering  *)
+(* the move where the reset is far and another account has room. A main    *)
+(* moves only by its answer, as from Away.                                 *)
+(*                                                                         *)
 (* Models Usage (the account's record: `limited_until`, read from any      *)
 (* agent's evidence), the Scheduler's gate on it, Sessions' turn state     *)
 (* (`limited`, its remedy's phase on the agent row, and the checked press  *)
@@ -151,7 +159,8 @@ Breaks == {
     "MoveTwice",       \* the move's claim is not checked, so a limit may be moved from twice
     "LimitReport",     \* a headless delegate's result at a limit is taken as its report
     "NoRepick",        \* a waiting start goes at its reset on the pick it was refused by
-    "RefuseFinished"   \* the word before a move is refused for a delegate whose report was taken
+    "RefuseFinished",  \* the word before a move is refused for a delegate whose report was taken
+    "NoLookBound"      \* a screen the reader cannot place is waited on, with no bound
 }
 
 ASSUME Break \in Breaks
@@ -209,6 +218,7 @@ VARIABLES
     hits,       \* a -> limit records it wrote (its transcript, its StopFailure, its stream)
     hitLim,     \* a -> the limit its last record names
     menus,      \* a -> menus it showed
+    blind,      \* a -> the screen reader cannot place what a's screen shows (F-416a)
     outside,    \* a person's acts and stale waits so far
     \* the framework, durable
     rec,        \* Usage: the account's record, the limit it is limited by until its reset (0: none)
@@ -250,10 +260,11 @@ moveVars == <<far, room, where, mv, mvBy, held>>
 ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
 startVars == <<sr, sAt, sp>>
 vars == <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-          moveVars, reported, startVars>>
+          moveVars, reported, startVars, blind>>
 
-\* Every action but Report and the start's leaves the report and the start as they are.
-Kept(A) == A /\ UNCHANGED <<reported, startVars>>
+\* Every action but Report, the start's and the screen's placing leaves the report, the start
+\* and `blind` as they are.
+Kept(A) == A /\ UNCHANGED <<reported, startVars, blind>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -386,6 +397,25 @@ Exit(a) ==
     /\ UNCHANGED <<n, win, near, cc, autos, hits, hitLim, menus, rec, rowVars, due, wkey, req, pend,
                    restarts, ghosts, moveVars>>
 
+\* The screen reader cannot place what an interactive agent at its limit shows (F-415's new-1):
+\* a footer that says a turn runs while its transcript shows no turn after the limit, a dialog
+\* of another kind (a limit menu whose labels it does not place among them), a read that fails.
+\* It may stay so for good, or be placed again later. Only Look reads it, so it changes only
+\* while the row is at `look`.
+Unplaced ==
+    UNCHANGED <<n, win, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
+                rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars>>
+
+Blind(a) ==
+    /\ a \in Interactive /\ live[a] /\ step[a] = "look" /\ ~blind[a]
+    /\ blind' = [blind EXCEPT ![a] = TRUE]
+    /\ Unplaced
+
+Sees(a) ==
+    /\ blind[a] /\ step[a] = "look"
+    /\ blind' = [blind EXCEPT ![a] = FALSE]
+    /\ Unplaced
+
 \* Another start, resume or lease on the account is asked for.
 Ask ==
     /\ req = "none"
@@ -411,9 +441,11 @@ Read(a) ==
                    pend, restarts, ghosts, moveVars>>
 
 \* The screen read: Claude Code's own wait is watched; the menu is pressed, or first asked of
-\* a person where the account can spend; an ended turn waits for the reset.
+\* a person where the account can spend; an ended turn waits for the reset. A screen the reader
+\* cannot place (`blind`) is not read: LookBound.
 Look(a) ==
     /\ step[a] = "look" /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ a \in Headless \/ ~live[a] \/ ~blind[a]
     /\ CASE a \in Headless \/ ~live[a] \/ screen[a] = "input" ->
               step' = [step EXCEPT ![a] = "idle"] /\ UNCHANGED <<label, byPerson, cp>>
          [] screen[a] = "wait" ->
@@ -429,6 +461,22 @@ Look(a) ==
               /\ UNCHANGED cp
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, pp, goes, noted, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
+
+\* The screen read is bounded (F-416a): while the reader cannot place a's screen (`blind`), Look
+\* takes no step, and the row is read again on a timer. Past the bound (`look_after`) the row's
+\* limit prompt opens from the record alone, the screen never waited on past it. Where the reset
+\* is far and another account has room, the prompt offers the move, once per limit as Away's
+\* does; only a person's answer moves the agent. The bound is a time, so it may pass before a
+\* screen that can be placed is read; the code reads first. Under NoLookBound nothing does.
+LookBound(a) ==
+    /\ Break # "NoLookBound"
+    /\ step[a] = "look" /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ a \in Interactive /\ live[a]
+    /\ step' = [step EXCEPT ![a] = "prompt"]
+    /\ pp' = [pp EXCEPT ![a] = TRUE]
+    /\ mv' = IF Others /\ ~Passed(lim[a]) /\ far /\ room THEN [mv EXCEPT ![a] = lim[a]] ELSE mv
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+                   due, wkey, req, pend, restarts, ghosts, far, room, where, mvBy, held>>
 
 \* A person answers the usage_credits prompt.
 AnswerCredits(a, l) ==
@@ -708,7 +756,7 @@ Report(a) ==
     /\ reported' = [reported EXCEPT ![a] = TRUE]
     /\ wrong' = IF cc[a] = "hit" THEN wrong \cup {"reported a limit"} ELSE wrong
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars>>
+                   stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars, blind>>
 
 \* A start of new work is asked for: a delegate's, a main's, or a resume that must leave its
 \* account.
@@ -716,7 +764,7 @@ StartAsked ==
     /\ Starts /\ sr = "none"
     /\ sr' = "new"
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sAt, sp>>
+                   ghosts, moveVars, reported, sAt, sp, blind>>
 
 \* Its owner picks its account on Usage's record (Usage.pick): another usable account with
 \* room takes it; this one only while its record says it is not limited. Refused at a limit
@@ -732,7 +780,7 @@ Pick ==
          [] OTHER ->
               sr' = "granted" /\ grants' = grants + 1 /\ UNCHANGED <<sAt, sp>>
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported>>
+                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, blind>>
 
 \* A person answers the start's limit prompt "wait": the row waits for its reset as it would.
 AnswerWait ==
@@ -740,7 +788,7 @@ AnswerWait ==
     /\ sr = "waiting" /\ sp
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sr, sAt>>
+                   moveVars, reported, sr, sAt, blind>>
 
 \* ... or "leave": the row is refused, `left`, and nothing starts.
 AnswerLeave ==
@@ -748,14 +796,14 @@ AnswerLeave ==
     /\ sr = "waiting" /\ sp
     /\ sr' = "left" /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sAt>>
+                   moveVars, reported, sAt, blind>>
 
 \* Its deadline, the reset plus the margin, takes the default, the wait, as the framework's.
 WaitDefault ==
     /\ sr = "waiting" /\ sp /\ Passed(sAt)
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sr, sAt>>
+                   ghosts, moveVars, reported, sr, sAt, blind>>
 
 \* At the reset plus the margin, its prompt answered or its default taken, the owner picks again
 \* under the row's own request id (Pick). Under NoRepick it starts on the pick it was refused by.
@@ -765,7 +813,8 @@ StartAtReset ==
        THEN sr' = "granted" /\ grants' = grants + 1
        ELSE sr' = "again" /\ UNCHANGED grants
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, sAt, sp>>
+                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, sAt, sp,
+                   blind>>
 
 \* The Scheduler answers the other request at once: granted only where the gate admits.
 Answer ==
@@ -789,7 +838,7 @@ Restart ==
     \* at its reset waits to be picked again. A start whose row was not yet written is cut.
     /\ sr' = CASE sr = "new" -> "cut" [] sr = "again" -> "waiting" [] OTHER -> sr
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
-                   due, wkey, req, ghosts, moveVars, reported, sAt, sp>>
+                   due, wkey, req, ghosts, moveVars, reported, sAt, sp, blind>>
 
 -----------------------------------------------------------------------------
 
@@ -810,6 +859,7 @@ Init ==
     /\ hits = [a \in Agents |-> 0]
     /\ hitLim = [a \in Agents |-> 0]
     /\ menus = [a \in Agents |-> 0]
+    /\ blind = [a \in Agents |-> FALSE]
     /\ outside = 0
     /\ rec = 0
     /\ seen = [a \in Agents |-> 0]
@@ -837,7 +887,7 @@ Init ==
 Framework(a) ==
     \/ Read(a) \/ Look(a) \/ CreditsDefault(a) \/ CreditsGone(a) \/ Press(a) \/ Unsure(a)
     \/ Abandoned(a) \/ Overdue(a) \/ GoOn(a) \/ Send(a) \/ Sent(a) \/ Deliver(a) \/ Continued(a)
-    \/ Ended(a) \/ Away(a) \/ Hold(a) \/ MoveAct(a)
+    \/ Ended(a) \/ Away(a) \/ Hold(a) \/ MoveAct(a) \/ LookBound(a)
 
 Person(a) ==
     \/ GoesStale(a) \/ Esc(a) \/ Type(a) \/ Exit(a) \/ AnswerLimit(a) \/ AnswerMove(a) \/ Leave(a)
@@ -852,6 +902,7 @@ Next ==
     \/ \E a \in Agents :
           \/ Kept(Hit(a) \/ TurnEnds(a) \/ AutoGo(a) \/ Framework(a) \/ Person(a))
           \/ Report(a)
+          \/ Blind(a) \/ Sees(a)
 
 Fairness ==
     /\ WF_vars(Kept(Reset)) /\ WF_vars(Kept(Answer))
@@ -864,6 +915,7 @@ Fairness ==
           /\ WF_vars(Kept(Send(a))) /\ WF_vars(Kept(Sent(a))) /\ WF_vars(Kept(Deliver(a)))
           /\ WF_vars(Kept(Continued(a))) /\ WF_vars(Kept(Ended(a))) /\ WF_vars(Kept(Away(a)))
           /\ WF_vars(Kept(Hold(a))) /\ WF_vars(Kept(MoveAct(a)))
+          /\ WF_vars(Kept(LookBound(a)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -877,6 +929,7 @@ TypeOK ==
     /\ live \in [Agents -> BOOLEAN] /\ autos \in [Agents -> Nat]
     /\ stale \in [Agents -> BOOLEAN]
     /\ hits \in [Agents -> Nat] /\ hitLim \in [Agents -> Limits] /\ menus \in [Agents -> Nat]
+    /\ blind \in [Agents -> BOOLEAN]
     /\ outside \in 0..MaxOutside
     /\ rec \in Limits /\ seen \in [Agents -> Nat] /\ lim \in [Agents -> Limits]
     /\ step \in [Agents -> Steps] /\ label \in [Agents -> Labels]
@@ -936,6 +989,10 @@ NoAgentLeftLimited == \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ pp[a] \/ st
 
 \* Liveness: a claimed move runs, or is a person's prompt: it never stops at its word (F-415).
 MoveEnds == \A a \in Agents : step[a] = "move" ~> step[a] # "move"
+
+\* Liveness: a row at `look` leaves it: the screen read places it, or past the bound its limit
+\* prompt opens from the record alone, even when the screen is never placed (F-416a).
+LookEnds == \A a \in Agents : step[a] = "look" ~> step[a] # "look"
 
 \* Liveness: every limit record is read: the agent's row says so.
 RecordRead == \A a \in Agents : hits[a] > seen[a] ~> hits[a] = seen[a]

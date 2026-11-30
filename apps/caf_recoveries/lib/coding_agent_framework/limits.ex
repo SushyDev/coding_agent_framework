@@ -24,7 +24,10 @@ defmodule CodingAgentFramework.Limits do
   - `look`: the screen read (`look:`). Claude Code's own wait is `own`; the menu is `press` of
     its stop, found by its label, or `credits` where the record says the account can spend (a
     `usage_credits` prompt whose default at its deadline, `credits:` ms, is the stop); an ended
-    turn, a gone process or a headless one is `idle`;
+    turn, a gone process or a headless one is `idle`. A screen it cannot place (a footer that
+    says a turn runs, a dialog of another kind, a read that fails) keeps the row at `look`, read
+    again on a timer; past `look_after:` the `limit` prompt opens from the record alone,
+    offering the move where the reset is far and another account has room (F-416a);
   - `own`: watched. The wait ended with no turn is `look` again (the menu's stop); the wait still
     shown at the reset plus the margin (`margin:` ms) is a `limit` prompt. Nothing is typed;
   - `press` (`limit_menu`, remedy `press_stop`): claimed, then `Sessions.press_limit/3`, the
@@ -77,6 +80,7 @@ defmodule CodingAgentFramework.Limits do
   @credits 600_000
   @bound 3
   @move_after 7_200_000
+  @look_after 300_000
   @timeout 60_000
   @limit_api "usage_limit_reached"
   # One text for every agent (F-187's new-3): true whether it moved or waited for the reset.
@@ -103,7 +107,8 @@ defmodule CodingAgentFramework.Limits do
   Optionally `margin:` (ms past the reset, default 2 min: Claude Code's own wait went on 50 s
   after it, F-181), `credits:` (the `usage_credits` prompt's deadline, ms, default 10 min),
   `bound:` (go-ons in a row, default 3), `move_after:` (ms: a reset further away than this is
-  moved from, default 2 h) and `clock:` (ms).
+  moved from, default 2 h), `look_after:` (ms: how long a screen the reading cannot place keeps
+  a row at `look` before its `limit` prompt opens, default 5 min) and `clock:` (ms).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -205,6 +210,7 @@ defmodule CodingAgentFramework.Limits do
       room: Keyword.get(opts, :room, fn _row -> {:refused, :no_mover} end),
       move: Keyword.get(opts, :move, fn _, _, _, _ -> {:refused, :no_mover} end),
       move_after: Keyword.get(opts, :move_after, @move_after),
+      look_after: Keyword.get(opts, :look_after, @look_after),
       actor: "limits:#{Keyword.fetch!(opts, :host)}",
       margin: Keyword.get(opts, :margin, @margin),
       credits: Keyword.get(opts, :credits, @credits),
@@ -445,18 +451,21 @@ defmodule CodingAgentFramework.Limits do
   # own: the remedy `move` of kind `limit_far`, on the list and within its cap, claimed first.
   # A main never does: its `limit` prompt opens, offering the move beside the wait.
   defp away(s, list, row, l) do
-    with true <- l["away"] != l["until"],
-         true <- l["until"] * 1000 - now(s) > s.move_after,
-         {:ok, to} <- s.room.(row) do
-      if row.kind == "main",
-        do:
-          ask(s, row, l, "its limit resets in more than #{div(s.move_after, 60_000)} min", %{
-            "away" => l["until"],
-            "move_to" => to
-          }),
-        else: own_move(s, list, row, l, to)
-    else
-      _near_or_no_room -> nil
+    case offer(s, row, l) do
+      %{"move_to" => to} = fields ->
+        if row.kind == "main",
+          do:
+            ask(
+              s,
+              row,
+              l,
+              "its limit resets in more than #{div(s.move_after, 60_000)} min",
+              fields
+            ),
+          else: own_move(s, list, row, l, to)
+
+      _near_or_no_room ->
+        nil
     end
   end
 
@@ -562,9 +571,42 @@ defmodule CodingAgentFramework.Limits do
         %{state: state} when state in [:idle, :exited] ->
           put(s, row.name, l, %{"step" => "idle"})
 
-        _running_or_unread ->
-          nil
+        unplaced ->
+          look_bound(s, row, l, unplaced)
       end
+    end
+  end
+
+  # Limit.tla's LookBound (F-416a): a screen this cannot place (a footer that says a turn runs,
+  # a dialog of another kind, a read that fails) keeps the row at `look` from `look_at`, read
+  # again by the timer; past `look_after:` the `limit` prompt opens from the record alone,
+  # offering the move where `away/4` would. A main moves only by its answer.
+  defp look_bound(s, row, l, shown) do
+    cond do
+      not is_integer(l["look_at"]) ->
+        put(s, row.name, l, %{"look_at" => now(s)})
+
+      now(s) - l["look_at"] >= s.look_after ->
+        why = "its screen read #{placed(shown)} for #{div(s.look_after, 60_000)} min"
+        ask(s, row, l, why, offer(s, row, l))
+
+      true ->
+        nil
+    end
+  end
+
+  defp placed(:unread), do: "as nothing it could place"
+  defp placed(%{state: :dialog, kind: kind}), do: "as a dialog of kind #{kind}"
+  defp placed(%{state: state}), do: "as #{state}"
+  defp placed(_other), do: "as nothing it could place"
+
+  defp offer(s, row, l) do
+    with true <- l["away"] != l["until"],
+         true <- l["until"] * 1000 - now(s) > s.move_after,
+         {:ok, to} <- s.room.(row) do
+      %{"away" => l["until"], "move_to" => to}
+    else
+      _near_or_no_room -> %{}
     end
   end
 
@@ -769,9 +811,13 @@ defmodule CodingAgentFramework.Limits do
   defp ask(s, row, l, why, fields \\ %{}),
     do: put(s, row.name, l, Map.merge(%{"step" => "prompt", "why" => why}, fields))
 
-  # A phase written from the step this check read; a person's answer meanwhile wins.
+  # A phase written from the step this check read; a person's answer meanwhile wins. A row that
+  # leaves `look` drops the time it began there, so its next `look` is bounded afresh.
   defp put(s, name, l, fields) do
-    case Sessions.put_limit(s.sessions, name, Map.merge(l, fields), from: l["step"]) do
+    new = Map.merge(l, fields)
+    new = if new["step"] == "look", do: new, else: Map.delete(new, "look_at")
+
+    case Sessions.put_limit(s.sessions, name, new, from: l["step"]) do
       {:ok, _} ->
         nil
 
@@ -813,6 +859,7 @@ defmodule CodingAgentFramework.Limits do
 
   defp at(s, %{"step" => step} = l) when step in ["idle", "own"], do: l["until"] * 1000 + s.margin
   defp at(_s, %{"step" => "credits"} = l), do: l["deadline"]
+  defp at(s, %{"step" => "look", "look_at" => at}) when is_integer(at), do: at + s.look_after
   defp at(_s, _l), do: nil
 
   defp due?(s, l), do: now(s) >= l["until"] * 1000 + s.margin
