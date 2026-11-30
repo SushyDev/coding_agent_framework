@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.HomeLockTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Config, Home, Store}
+  alias CodingAgentFramework.{Config, Home}
 
   setup do
     %{dir: test_dir()}
@@ -51,17 +51,6 @@ defmodule CodingAgentFramework.HomeLockTest do
 
   defp record(c), do: File.read!(Path.join(c.home, "home.holder"))
 
-  defp free(lock) do
-    case Store.hold(lock) do
-      {:ok, db} ->
-        :ok = Store.let_go(db)
-        {:ok, :free}
-
-      refused ->
-        refused
-    end
-  end
-
   test "a second start on a held home is refused at once, names the holder, touches nothing",
        ctx do
     home = Path.join(ctx.dir, "home")
@@ -82,7 +71,7 @@ defmodule CodingAgentFramework.HomeLockTest do
     assert files(home) == before
     assert record(a) == record
     assert CodingAgentFramework.agent_rows(b.instance) == {:refused, :no_instance}
-    assert Home.Lock.whereis(b.instance) == nil
+    assert Home.Lock.whereis(b.instance) == []
 
     # The kind is read with no lock, while the home is held.
     assert CodingAgentFramework.home_kind(b) == {:ok, :agentless}
@@ -125,15 +114,64 @@ defmodule CodingAgentFramework.HomeLockTest do
     assert_receive {:DOWN, ^held, :process, _, :killed}, scaled(5_000)
     assert_receive {:DOWN, ^tree, :process, _, :shutdown}, scaled(10_000)
 
-    # The holder's connection is closed when the dead process's memory is freed, which need not
-    # come before the `:DOWN` (`Store.hold/1`). So the test waits for the lock itself to
-    # be free, the event b's one try needs, by a take of its own that it lets go at once (F-420).
-    assert {:ok, :free} = await(fn -> free(Path.join(home, "home.lock")) end, scaled(5_000))
-
-    # Its record stays behind, and blocks nothing.
+    # The keeper closed the lock's connection before the tree ended, so b's one try, made at
+    # once, takes the home (F-423). Its record stays behind, and blocks nothing.
     assert record(a) =~ "instance #{a.instance}\n"
     start(b)
     assert record(b) =~ "instance #{b.instance}\n"
+  end
+
+  # F-420's new-1: a killed holder's connection was closed only when its memory was freed, which
+  # can come after its tree's `:DOWN`, so a start right then could be refused `home_held`. Each
+  # round kills the holder or its keeper, then starts at once on the tree's `:DOWN`; a second
+  # start while that one lives is still refused.
+  @tag :capture_log
+  test "a start made as a killed tree's end is announced takes its home, 20 times", ctx do
+    home = Path.join(ctx.dir, "home")
+    sup = start(config(home))
+
+    Enum.reduce(1..20, sup, fn n, sup ->
+      key = if rem(n, 2) == 0, do: :home, else: :home_keeper
+      victim = CodingAgentFramework.parts(sup)[key]
+      tree = Process.monitor(sup)
+      Process.exit(victim, :kill)
+      assert_receive {:DOWN, ^tree, :process, _, _}, scaled(10_000)
+
+      next = config(home)
+
+      again =
+        case CodingAgentFramework.start_link(next) do
+          {:ok, again} -> again
+          other -> flunk("round #{n}: #{inspect(other)}")
+        end
+
+      Process.unlink(again)
+      on_exit(fn -> stop(again) end)
+
+      assert {:refused, {:home_held, %{instance: instance}}} =
+               CodingAgentFramework.start_link(config(home))
+
+      assert instance == next.instance
+      again
+    end)
+  end
+
+  @tag :capture_log
+  test "a start of the same name made as its holder is killed waits for it and its keeper",
+       ctx do
+    a = config(Path.join(ctx.dir, "home"))
+    sup = start(a)
+    [holder, keeper] = Home.Lock.whereis(a.instance)
+    assert {holder, keeper} == {holder(sup), CodingAgentFramework.parts(sup).home_keeper}
+    Process.exit(holder, :kill)
+
+    again = start(a)
+    refute Process.alive?(keeper)
+
+    assert Home.Lock.whereis(a.instance) == [
+             holder(again),
+             CodingAgentFramework.parts(again).home_keeper
+           ]
   end
 
   # A second VM on this host holds the home by the same take as a start's first step, then dies

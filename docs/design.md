@@ -1163,7 +1163,8 @@ One config and one supervisor in; a few calls and one stream of cues out.
   another tree holds, in this VM or another, is refused `{:home_held, holder}` at once and
   touches nothing. The take is one try that gets the lock or is refused, and the lock is one
   the operating system gives back when its holder dies, so a death leaves nothing a person
-  must clear, and the next start takes the home.
+  must clear, and the next start takes the home. A tree that ends in a VM that lives on has
+  given the lock back by the time its end is announced (F-423).
 - **Calls.** `operate(caf, actor, verb, args)`: the seven verbs as the operator, and the
   operator's own: `end_main`, a main session's `move` and `resume`, a remedy's `approve` and
   `revoke`, a symptom's `clear`. `answer(caf, prompt, choice)` answers any prompt, in place of
@@ -1235,10 +1236,15 @@ SQLite's write lock on `<home>/home.lock`, an empty file of its own, by an immed
 transaction it never commits (`Store.hold/1`, one try with no busy wait), before `Home.mark/1`
 or any other open under the home, and keeps it for the tree's life. The OS gives that lock
 back when the VM dies, and the holder's connection is closed when it ends; the tree ends when
-its holder does. A refusal names the holder's record, `<home>/home.holder` (its instance, its
-VM's OS pid, its node and when it took the home), which a normal stop removes. A start of the
-same name waits for the old holder to end within `restart_wait`, as it waits for the old
-`Registry`. `home_kind/1` takes no lock. F-260 added `conversation/3`: an agent's
+its holder does. F-423 gave the holder a keeper, a process that shares its one connection and
+is the tree's very first child: each closes the connection when the other ends, and the tree
+ends only after the keeper, so a tree that ends in a VM that lives on, whatever of it was
+killed, has given its home back before its end is announced. A connection no process refers to
+is closed only when it is collected, after its process's `:DOWN`, which is why one process
+alone could not promise that. A refusal names the holder's record, `<home>/home.holder` (its
+instance, its VM's OS pid, its node and when it took the home), which a normal stop removes. A
+start of the same name waits for the old holder and keeper to end within `restart_wait`, as it
+waits for the old `Registry`. `home_kind/1` takes no lock. F-260 added `conversation/3`: an agent's
 conversation as entries (`prompt`, `assistant`, `tool_call`, `notice`, `interrupt`, `system`),
 each read by the fold's own rules (`Transcripts.Fold.entries/2`), a delivered message's entry
 with its row's uuid, an opaque cursor for what came since, and the rows still queued for the
