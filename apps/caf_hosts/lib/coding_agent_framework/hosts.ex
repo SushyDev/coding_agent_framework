@@ -31,6 +31,16 @@ defmodule CodingAgentFramework.Hosts do
 
   Each find runs in the caller's process, so one host's find never waits on another's.
 
+  **A pool host's beat** (F-368, `model/tla/Pool.tla`). An entry with `pool: true` is a pool
+  host: its `CodingAgentFramework.Hosts.Beat`, a process the tree starts beside this part,
+  reads it on the pool's interval and hands what it read to `beat/3`, which judges it
+  (`Hosts.Measure.judge/2`, a host behind the expected revision vetoed `:revision`) and writes
+  its row of `host_beats` (`Hosts.Beats`) in `<dir>/beats.db`. `states/2` answers each pool
+  host's latest beat, whether it is late or expired at that time, and whether its revision is
+  the expected one. Nothing grants from it yet: the `Scheduler` still leases each host's slots
+  (F-370). An entry without `pool: true` has no beat and no row, and a part with no pool host
+  opens no file.
+
       {:ok, hosts} = Hosts.start_link(hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf"}})
       Hosts.reach(hosts, "mac", :place, 5_000)
       #=> {:ok, %{programs: programs, dir: "/Users/me/caf", env: [], ssh_env: []}}
@@ -38,7 +48,7 @@ defmodule CodingAgentFramework.Hosts do
 
   use GenServer
 
-  alias CodingAgentFramework.{Host, Programs, Shell}
+  alias CodingAgentFramework.{Host, Hosts.Beats, Hosts.Measure, Programs, Shell}
 
   @call 5_000
   @retry 30_000
@@ -48,6 +58,11 @@ defmodule CodingAgentFramework.Hosts do
   # locale (`locale`), and the write of its git config (`head`, `mv`; F-358).
   @needs [:sh, :mkdir, :rm, :flock, :rsync, :git, :dtach, :env, :ps, :kill, :sleep, :tail, :head] ++
            [:wc, :nc, :locale, :mv]
+  # The pool's beat (F-368): placeholders until they are measured on a pool host, but the revision,
+  # which the app gives. The cpu and memory bounds are `some avg60` percentages; the level is
+  # macOS's memory pressure level at which a host is vetoed (4, critical).
+  @pool %{interval: 15_000, timeout: 10_000, expiry: 60_000, cpu: 50.0, memory: 10.0, level: 4}
+
   # `--modify-window=-1`, the copy's comparison of times to the nanosecond, came in rsync
   # 3.1.3; its protocol is 31.
   @rsync {3, 1, 3}
@@ -76,7 +91,10 @@ defmodule CodingAgentFramework.Hosts do
   Starts the part. Options: `:hosts`, each host's name to `%{host: host, dir: dir}`, `host`
   reached over ssh (`CodingAgentFramework.Host.ssh/5`) and `dir` its framework directory, and
   optionally `env`, the environment every program held there runs in before its own, and
-  `ssh_env`, the environment a forward's ssh runs in; `:retry` (ms).
+  `ssh_env`, the environment a forward's ssh runs in, and `pool: true` for a pool host;
+  `:retry` (ms). With a pool host: `:dir`, a directory of this machine of the part's own, and
+  `:pool`, the beat's bounds (`pool/1`). A pool host without a valid `:pool` or `:dir` stops
+  the start with the refusal.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -118,11 +136,96 @@ defmodule CodingAgentFramework.Hosts do
   end
 
   @doc """
-  What is kept of each host: its state (`:unknown`, `:ready`, `:away` or `:lacking`), the
-  answer a placement gave, and when, for a view or a test.
+  The pool's beat with `opts` over the defaults, checked whole: `{:ok, pool}` or `{:refused,
+  {:pool, key}}` for the first key out of shape. `revision` (the flake revision every pool host
+  should run, a string) is required; `interval` (ms between beats), `timeout` (the bound of
+  one beat's shell run) and `expiry` (ms from a beat to its host's expiry, longer than the
+  interval and the timeout together) are positive integers; `cpu` and `memory` (Linux's `some
+  avg60` bounds, percent) are numbers; `level` (macOS's memory pressure level that vetoes) is
+  2 or 4.
+
+      iex> {:ok, pool} = CodingAgentFramework.Hosts.pool(%{revision: "abc"})
+      iex> {pool.interval, pool.expiry, pool.level}
+      {15000, 60000, 4}
+      iex> CodingAgentFramework.Hosts.pool(%{revision: "abc", interval: 50_000})
+      {:refused, {:pool, :expiry}}
+      iex> CodingAgentFramework.Hosts.pool(%{})
+      {:refused, {:pool, :revision}}
   """
-  @spec states(GenServer.server()) :: %{String.t() => map} | {:unknown, term}
-  def states(hosts), do: call(hosts, :states)
+  @spec pool(map | keyword | nil) :: {:ok, map} | {:refused, {:pool, atom}}
+  def pool(opts) when is_map(opts) or is_list(opts) do
+    p = Map.merge(@pool, Map.new(opts))
+    ms? = &(is_integer(&1) and &1 > 0)
+
+    cond do
+      (bad = Enum.find(Map.keys(p), &(&1 not in [:revision | Map.keys(@pool)]))) != nil ->
+        {:refused, {:pool, bad}}
+
+      not (is_binary(p[:revision]) and p[:revision] != "") ->
+        {:refused, {:pool, :revision}}
+
+      (bad = Enum.find([:interval, :timeout, :expiry], &(not ms?.(p[&1])))) != nil ->
+        {:refused, {:pool, bad}}
+
+      p.expiry <= p.interval + p.timeout ->
+        {:refused, {:pool, :expiry}}
+
+      (bad = Enum.find([:cpu, :memory], &(not (is_number(p[&1]) and p[&1] >= 0)))) != nil ->
+        {:refused, {:pool, bad}}
+
+      p.level not in [2, 4] ->
+        {:refused, {:pool, :level}}
+
+      true ->
+        {:ok, p}
+    end
+  end
+
+  def pool(_opts), do: {:refused, {:pool, :revision}}
+
+  @doc """
+  The pool hosts among `decls` (the entries `start_link/1` takes): each one with `pool: true`,
+  by name. The tree starts one `Hosts.Beat` for each.
+
+      iex> CodingAgentFramework.Hosts.pool_hosts(%{"a" => %{pool: true}, "b" => %{}})
+      ["a"]
+  """
+  @spec pool_hosts(map) :: [String.t()]
+  def pool_hosts(decls), do: for({name, %{pool: true}} <- decls, do: name) |> Enum.sort()
+
+  @doc """
+  What pool host `name`'s beat runs with: `{:ok, %{host: host, path: path, interval: ms,
+  timeout: ms}}`, `path` the `PATH` its entry's `env` names or nil; `{:refused, {:not_pool,
+  name}}` for a host without `pool: true`, `{:refused, {:no_host, name}}` for one not declared.
+  """
+  @spec beat_of(GenServer.server(), String.t()) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def beat_of(hosts, name), do: call(hosts, {:beat_of, name})
+
+  @doc """
+  Writes pool host `name`'s beat: `measured` (`Hosts.Measure.parse/1`'s), judged against the
+  pool's bounds, with `beat_at` now and its `late_at` and `expires_at`. Answers `{:ok, row}`,
+  the row as `Hosts.Beats` reads it.
+  """
+  @spec beat(GenServer.server(), String.t(), Measure.measured()) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def beat(hosts, name, measured), do: call(hosts, {:beat, name, measured})
+
+  @doc """
+  What is kept of each host: its state (`:unknown`, `:ready`, `:away` or `:lacking`), the
+  answer a placement gave, and when, for a view or a test. A pool host's also has `pool`, its
+  beat at `now` (wall-clock ms):
+
+      %{beat: row | nil, state: :none | :fresh | :late | :expired, late: boolean,
+        expired: boolean, revision: :expected | :behind | nil}
+
+  `row` is its `host_beats` row (nil before its first beat, `state` `:none`); `late` once a
+  beat period and its bound passed without a beat, `expired` once the expiry passed (`late`
+  stays true), as `Pool.tla`'s `age` and `hs` say; `revision` whether its last beat read the
+  pool's expected revision.
+  """
+  @spec states(GenServer.server(), integer) :: %{String.t() => map} | {:unknown, term}
+  def states(hosts, now \\ System.os_time(:millisecond)), do: call(hosts, {:states, now})
 
   # The programs are looked up on the PATH the entry's `env` gives them, when it names one, since
   # that is the PATH they run with there (F-291); ssh's own PATH can lack it (a Mac's Homebrew).
@@ -197,9 +300,34 @@ defmodule CodingAgentFramework.Hosts do
 
   @impl true
   def init(opts) do
-    {:ok,
-     %{decls: Keyword.fetch!(opts, :hosts), retry: Keyword.get(opts, :retry, @retry), kept: %{}}}
+    decls = Keyword.fetch!(opts, :hosts)
+    s = %{decls: decls, retry: Keyword.get(opts, :retry, @retry), kept: %{}, pool: nil, db: nil}
+
+    case pool_hosts(decls) do
+      [] -> {:ok, s}
+      _pool -> open_pool(s, opts)
+    end
   end
+
+  # Only a part with a pool host opens its file, so nothing changes for a config without one.
+  defp open_pool(s, opts) do
+    with {:ok, pool} <- pool(opts[:pool]),
+         {:ok, dir} <- Keyword.fetch(opts, :dir) |> dir(),
+         {:ok, db} <- Beats.open(Path.join(dir, "beats.db")) do
+      {:ok, %{s | pool: pool, db: db}}
+    else
+      refused -> {:stop, refused}
+    end
+  end
+
+  defp dir({:ok, "/" <> _ = dir}) do
+    case File.mkdir_p(dir) do
+      :ok -> {:ok, dir}
+      {:error, reason} -> {:refused, {:dir, reason}}
+    end
+  end
+
+  defp dir(_), do: {:refused, {:pool, :dir}}
 
   @impl true
   def handle_call({:get, name}, _from, s) do
@@ -216,7 +344,52 @@ defmodule CodingAgentFramework.Hosts do
     end
   end
 
-  def handle_call(:states, _from, s), do: {:reply, s.kept, s}
+  def handle_call({:beat_of, name}, _from, s) do
+    case Map.fetch(s.decls, name) do
+      {:ok, %{pool: true} = decl} ->
+        path = with {"PATH", path} <- List.keyfind(Map.get(decl, :env, []), "PATH", 0), do: path
+        beat = %{host: decl.host, path: path, interval: s.pool.interval, timeout: s.pool.timeout}
+        {:reply, {:ok, beat}, s}
+
+      {:ok, _} ->
+        {:reply, {:refused, {:not_pool, name}}, s}
+
+      :error ->
+        {:reply, {:refused, {:no_host, name}}, s}
+    end
+  end
+
+  def handle_call({:beat, name, measured}, _from, s) do
+    case Map.fetch(s.decls, name) do
+      {:ok, %{pool: true}} ->
+        p = s.pool
+        at = System.os_time(:millisecond)
+        times = %{beat_at: at, late_at: at + p.interval + p.timeout, expires_at: at + p.expiry}
+        :ok = Beats.put(s.db, name, measured, Measure.judge(measured, p), times)
+        {:reply, {:ok, Enum.find(Beats.all(s.db), &(&1.host == name))}, s}
+
+      {:ok, _} ->
+        {:reply, {:refused, {:not_pool, name}}, s}
+
+      :error ->
+        {:reply, {:refused, {:no_host, name}}, s}
+    end
+  end
+
+  def handle_call({:states, _now}, _from, %{db: nil} = s), do: {:reply, s.kept, s}
+
+  def handle_call({:states, now}, _from, s) do
+    rows = Map.new(Beats.all(s.db), &{&1.host, &1})
+
+    states =
+      for name <- pool_hosts(s.decls), reduce: s.kept do
+        acc ->
+          pool = pool_state(Map.get(rows, name), now, s.pool.revision)
+          Map.update(acc, name, %{state: :unknown, pool: pool}, &Map.put(&1, :pool, pool))
+      end
+
+    {:reply, states, s}
+  end
 
   @impl true
   # A find that began before the one kept answers what the host was, not what it is.
@@ -225,6 +398,21 @@ defmodule CodingAgentFramework.Hosts do
       %{at: at} when at > begun -> {:noreply, s}
       _ -> {:noreply, put_in(s.kept[name], kept(answer, begun))}
     end
+  end
+
+  defp pool_state(nil, _now, _expected),
+    do: %{beat: nil, state: :none, late: false, expired: false, revision: nil}
+
+  defp pool_state(row, now, expected) do
+    state = Beats.state(row, now)
+
+    %{
+      beat: row,
+      state: state,
+      late: state in [:late, :expired],
+      expired: state == :expired,
+      revision: if(row.revision == expected, do: :expected, else: :behind)
+    }
   end
 
   defp kept({:ok, entry}, at), do: %{state: :ready, entry: entry, answer: :ok, at: at}

@@ -460,7 +460,8 @@ defmodule CodingAgentFramework do
   them together and the pressure is only in the `Scheduler`'s process; each table is read once,
   read-only, from where its part keeps it, and the pressure by `Scheduler.pressure/2`.
 
-  Answers `{:ok, %{leases: leases, copies: copies, resources: resources, pressure: pressure}}`:
+  Answers `{:ok, %{leases: leases, copies: copies, resources: resources, pressure: pressure,
+  hosts: hosts}}`:
 
     * `leases`: every granted lease not yet released, oldest first, then the last `ended:`
       released ones, newest first. Each is `%{id, request, class, module, account, units,
@@ -481,12 +482,15 @@ defmodule CodingAgentFramework do
     * `pressure`: `Scheduler.pressure/2`'s `%{level, reading, source, at, unread, shares,
       hosts}`: the shares and thresholds of the last span at every level, and an entry per
       other host, `unread: :not_sampled` (F-300).
+    * `hosts`: `Hosts.states/2`'s, now: each other host's placement state, and each pool
+      host's `pool`, its latest beat, whether it is late or expired, and whether its revision
+      is the expected one (F-368). Nothing grants from a beat yet (F-370).
 
   The three files are read one after another, the leases first, so a job may show its end
   before its lease's release, never the other way round. Option `ended:`, 0 to 200, default 20.
 
   `{:refused, :no_instance}`; `{:refused, {:bad, :ended}}`; the store's `{:refused, {:sqlite,
-  reason}}`; or the `Scheduler`'s `{:unknown, reason}`.
+  reason}}`; or the `Scheduler`'s or `Hosts`' `{:unknown, reason}`.
 
       {:ok, %{leases: [%{class: "landing", job: %{log: log, state: "running"}} | _],
               resources: %{"slot" => %{capacity: 2, held: 2, waiting: 1}},
@@ -504,7 +508,9 @@ defmodule CodingAgentFramework do
          {:ok, jobs} <- job_rows(c, leases),
          {:ok, copies} <- copy_rows(c),
          %{level: _} = pressure <- Scheduler.pressure(scheduler),
-         %{} = waiting <- Scheduler.waiting(scheduler) do
+         %{} = waiting <- Scheduler.waiting(scheduler),
+         {:ok, hosts_part} <- tree_part(instance, :hosts),
+         %{} = hosts <- Hosts.states(hosts_part) do
       held =
         for %{released_at: nil, units: units} <- leases, {r, n} <- units, reduce: %{} do
           acc -> Map.update(acc, r, n, &(&1 + n))
@@ -519,7 +525,8 @@ defmodule CodingAgentFramework do
              k = Scheduler.key(r)
              {r, %{capacity: n, held: held[k] || 0, waiting: waiting[k] || 0}}
            end),
-         pressure: pressure
+         pressure: pressure,
+         hosts: hosts
        }}
     end
   end
@@ -1108,11 +1115,12 @@ defmodule CodingAgentFramework do
     # The app's subscriptions, owned by this supervisor so a restarted `Cues` keeps them.
     w = Map.put(w, :subscriptions, :ets.new(Cues, [:public]))
 
-    # A tree that runs no agent starts only what a lease needs (`Config.agentless/0`).
-    started = fn key -> w.c.agents or key in Config.agentless() end
+    # A tree that runs no agent starts only what a lease needs (`Config.agentless/0`), with each
+    # pool host's beat beside `Hosts`.
+    started = fn key -> w.c.agents or key in Config.agentless() or match?({:beat, _}, key) end
 
     children =
-      for {key, build} <- children(w, notify),
+      for {key, build} <- beats(children(w, notify), w.c),
           started.(key),
           do: %{
             id: key,
@@ -1229,6 +1237,24 @@ defmodule CodingAgentFramework do
       {_, file} -> [git_config: file, homes: homes]
       nil -> [homes: homes]
     end
+  end
+
+  # Each pool host's beat (F-368), keyed `{:beat, name}`, right after `Hosts`, which it reads its
+  # host and bounds from and writes its row through, so `rest_for_one` restarts it with `Hosts`.
+  defp beats(children, c) do
+    Enum.flat_map(children, fn
+      {:hosts, _} = hosts ->
+        beats =
+          for name <- Hosts.pool_hosts(c.hosts) do
+            {{:beat, name},
+             fn pid -> {Hosts.Beat, hosts: pid.(:hosts), name: name, reaper: pid.(:reaper)} end}
+          end
+
+        [hosts | beats]
+
+      other ->
+        [other]
+    end)
   end
 
   defp children(w, notify) do
@@ -1693,7 +1719,8 @@ defmodule CodingAgentFramework do
               host: host
             ] ++ place_every(c)}
          end},
-        {:hosts, fn _ -> {Hosts, hosts: c.hosts} end},
+        {:hosts,
+         fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},
         {:copies,
          fn _ ->
            {Copies, [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++ git(c)}

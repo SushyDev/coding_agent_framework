@@ -78,7 +78,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     lease = %{class: :heavy, module: "app", units: units}
 
     %{dir: dir, bin: bin, repo: repo, jobs: parts.jobs, scheduler: parts.scheduler, lease: lease}
-    |> Map.merge(%{hosts: parts.hosts, mac: mac})
+    |> Map.merge(%{hosts: parts.hosts, mac: mac, config: config, keys: Map.keys(parts)})
   end
 
   defp link(bin, name, target), do: File.ln_s!(target, Path.join(bin, name))
@@ -155,6 +155,47 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # The stand-in's ssh PATH has no program: each is found on the entry's `env` PATH.
     assert {:ok, %{exit: 0, log: "one\n"}} = run(c, "j1", "mac", ["cat", "a.txt"])
     assert %{"mac" => %{state: :ready}} = Hosts.states(c.hosts)
+  end
+
+  # F-368: only a pool host has a beat, so a config without one starts what it started before.
+  test "a host without pool: true has no beat in the tree, and the panel shows none", c do
+    refute Enum.any?(c.keys, &match?({:beat, _}, &1))
+    assert {:ok, %{hosts: hosts}} = CodingAgentFramework.holds(c.config.instance)
+    refute Enum.any?(Map.values(hosts), &is_map_key(&1, :pool))
+    refute File.exists?(Config.path(c.config, "parts/hosts"))
+  end
+
+  test "a pool host has its beat beside Hosts, and the panel shows its beat (F-368)", c do
+    entry = %{host: c.mac, dir: Path.join(c.dir, "mac"), pool: true}
+
+    fields = [
+      home: Path.join(c.dir, "pool-home"),
+      instance: "pool-#{System.unique_integer([:positive])}",
+      programs: c.config.programs,
+      env: %{path: "/nonexistent"},
+      agents: false,
+      hosts: %{"mac" => entry},
+      pool: %{revision: "abc"},
+      resources: c.config.resources,
+      pressure: c.config.pressure
+    ]
+
+    {:ok, config} = Config.new(fields)
+
+    File.mkdir_p!(config.home)
+
+    parts =
+      CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}, id: :pool))
+
+    assert is_pid(parts[{:beat, "mac"}])
+
+    assert {:ok, %{hosts: %{"mac" => %{pool: pool}}}} =
+             CodingAgentFramework.holds(config.instance)
+
+    assert pool.state in [:none, :fresh]
+
+    # A pool host needs the revision its hosts should run.
+    assert Config.new(Keyword.delete(fields, :pool)) == {:refused, {:bad, :pool, :revision}}
   end
 
   test "an entry of empty programs, read as it is outside the tree, refuses with 2 elements" do
