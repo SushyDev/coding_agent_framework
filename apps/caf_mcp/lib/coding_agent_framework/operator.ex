@@ -202,6 +202,50 @@ defmodule CodingAgentFramework.Operator do
     MCP.operate(mcp, "answer_startup", args)
   end
 
+  @doc """
+  Allows exactly the call refused in `refusal_id`, agent `agent`'s (F-385, `Allow.tla`): the
+  narrowest rule for it goes into the agent's `<cwd>/.claude/settings.local.json`, and once the
+  agent's session posts `ConfigChange` for that file the agent is told once, through the
+  `Mailbox`, to retry the call it names. One act in `Acts` per refusal, actor the operator.
+  Answers `{:ok, %{rule_id, rule}}`; `{:unknown, :no_read_back}` when no read-back came by the
+  deadline (no notice; the rule stays written and listed); or refused with nothing written:
+  `:not_found`, `:ended`, `:denied_by_rule`, `:classifier_only`, `:input_cut`,
+  `:no_narrow_rule`, `:no_worktree`, `:shared_directory`, `:not_git`, `:tracked`,
+  `:bad_settings`, `{:already_claimed, by}` (`CodingAgentFramework.Refusals.allow_action/5`).
+
+      Operator.allow_action(mcp, "app-unit", "refusal:work:s1:toolu_1")
+      #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}
+  """
+  @spec allow_action(GenServer.server(), String.t(), String.t()) :: answer
+  def allow_action(mcp, agent, refusal_id),
+    do: MCP.operate(mcp, "allow_action", %{"agent" => agent, "refusal_id" => refusal_id})
+
+  @doc """
+  Takes rule `rule_id` an allow wrote out of its file, keeping every other key and rule, and
+  marks it removed: `{:ok, %{rule_id, removed_at}}`, `{:unknown, :no_read_back}` when the
+  session still running did not read the file back, or refused `:not_found`, `:removed` or
+  `:waiting` (its allow still waits on its read-back).
+
+      Operator.remove_allowed(mcp, 3)
+      #=> {:ok, %{rule_id: 3, removed_at: 1_796_029_200_000}}
+  """
+  @spec remove_allowed(GenServer.server(), integer) :: answer
+  def remove_allowed(mcp, rule_id),
+    do: MCP.operate(mcp, "remove_allowed", %{"rule_id" => rule_id})
+
+  @doc """
+  The rules the operator's allows wrote, newest first: `{:ok, %{rules: rows}}`, each row as
+  `CodingAgentFramework.Refusals.allowed/3` says. `opts`: `agent:` and `limit:` (1 to 200).
+
+      Operator.allowed_actions(mcp, agent: "app-unit")
+      #=> {:ok, %{rules: [%{rule_id: 3, rule: "Bash(mix test --only unit)", removed: nil}]}}
+  """
+  @spec allowed_actions(GenServer.server(), keyword) :: answer
+  def allowed_actions(mcp, opts \\ []) do
+    with {:ok, args} <- options(opts, %{}, ~w(agent limit)a),
+         do: MCP.operate(mcp, "allowed_actions", args)
+  end
+
   @doc "Resumes `agent` whose process died, once per state, under a claim."
   @spec resume(GenServer.server(), String.t()) :: answer
   def resume(mcp, agent), do: fix(mcp, "resume", agent)

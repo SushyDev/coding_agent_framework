@@ -127,6 +127,13 @@ defmodule CodingAgentFramework.MCP do
     `%{effort: l}`, refused `:unknown_model`, `:bad_effort`, `:headless`, `:ended`,
     `:no_status_line`, `:busy` and the rest `Mailbox` names, or unknown `:no_read_back`. The
     row is settled by that answer.
+  - `allow_action(agent, refusal_id)`, `remove_allowed(rule_id)` and `allowed_actions(agent,
+    limit)`: the operator's alone (F-385, `Allow.tla`); any other caller is refused
+    `:operator_only`, so no agent writes a rule. `Refusals.allow_action/5`,
+    `remove_allowed/4` and `allowed/3`, as they answer: `%{rule_id, rule}` once the agent's
+    session read the rule back and its one retry notice is stored, `{:unknown,
+    :no_read_back}` with none, or the refusal that wrote nothing; `allowed_actions` answers
+    `%{rules: rows}`. Refused `:no_refusals` without `refusals:`.
   - `end_main(name)`: the operator's alone (F-143); any other caller is refused
     `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
     (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
@@ -144,7 +151,7 @@ defmodule CodingAgentFramework.MCP do
   **The operator** calls the same tools through `operate/3`, which writes its row under the
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
   token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`,
-  `set_model`, `set_effort`) are refused
+  `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
@@ -209,7 +216,9 @@ defmodule CodingAgentFramework.MCP do
   }
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort)
+  @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action
+               remove_allowed allowed_actions)
+  @allow ~w(allow_action remove_allowed allowed_actions)
 
   @tools [
     %{
@@ -537,6 +546,38 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "allow_action",
+      description:
+        "The operator's: writes the narrowest rule for exactly one refused call into the " <>
+          "agent's local settings, waits for its session to read it back, then tells the " <>
+          "agent once to retry the call.",
+      inputSchema: %{
+        type: "object",
+        properties: %{agent: @str, refusal_id: %{type: "string", description: "a refusal's id"}},
+        required: ["agent", "refusal_id"]
+      }
+    },
+    %{
+      name: "remove_allowed",
+      description:
+        "The operator's: takes a rule an allow wrote out of its file, and marks it removed.",
+      inputSchema: %{
+        type: "object",
+        properties: %{rule_id: %{type: "integer"}},
+        required: ["rule_id"]
+      }
+    },
+    %{
+      name: "allowed_actions",
+      description:
+        "The operator's: the rules its allows wrote, newest first, with their agent, " <>
+          "session, text, refusal, who and when, and their removal.",
+      inputSchema: %{
+        type: "object",
+        properties: %{agent: @str, limit: %{type: "integer", minimum: 1, maximum: 200}}
+      }
+    },
+    %{
       name: "reload",
       description: "Reloads your own tools.",
       inputSchema: %{type: "object", properties: %{}}
@@ -561,7 +602,9 @@ defmodule CodingAgentFramework.MCP do
   refused `:no_prompts`, and an agent on a startup dialog has `dialog: {:refused, :no_prompts}`
   in `agents` and `look` (F-310). `:mains` (optional) is
   `{CodingAgentFramework.Mains, pid}`, which `start_main` calls; without it that tool is refused
-  `:no_mains`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
+  `:no_mains`. `:refusals` (optional, F-385) is `{CodingAgentFramework.Refusals, pid}`, which
+  `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
+  `:no_refusals`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
   queue. A host under load may give more; the library never scales it by load.
@@ -599,6 +642,7 @@ defmodule CodingAgentFramework.MCP do
   @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
+  `allow_action`, `remove_allowed`, `allowed_actions`,
   which only the operator sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
@@ -884,6 +928,17 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-385: the operator's allow of a refused call, its removal and its list, through `Refusals`,
+  # the rules' one writer, which claims each act in `Acts` and settles it by its answer. No agent
+  # may call one, so an allow never launders a permission (Allow.tla's RuleOnlyFromOperator).
+  defp act(ctx, caller, _id, tool, args) when tool in @allow do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.refusals != nil or {:refused, :no_refusals} do
+      {mod, server} = ctx.refusals
+      allow(mod, server, caller, tool, args)
+    end
+  end
+
   defp act(ctx, caller, _id, "reload", _args) do
     with :ok <- Grants.may_use?(ctx.grants, caller),
          do: {:ok, %{tools: Enum.map(listed(ctx, caller), & &1.name)}}
@@ -1063,6 +1118,22 @@ defmodule CodingAgentFramework.MCP do
       do: {:refused, {:bad, :args}},
       else: {:refused, {:unknown_tool, tool}}
   end
+
+  defp allow(mod, server, caller, "allow_action", %{"agent" => a, "refusal_id" => r})
+       when is_binary(a) and is_binary(r),
+       do: mod.allow_action(server, caller, a, r, [])
+
+  defp allow(mod, server, caller, "remove_allowed", %{"rule_id" => id}) when is_integer(id),
+    do: mod.remove_allowed(server, caller, id, [])
+
+  defp allow(mod, server, _caller, "allowed_actions", args) do
+    filter = for {k, v} <- args, k in ["agent", "limit"], do: {String.to_existing_atom(k), v}
+
+    with {:ok, rows} <- mod.allowed(server, filter, []),
+         do: {:ok, %{rules: rows}}
+  end
+
+  defp allow(_mod, _server, _caller, _tool, _args), do: {:refused, {:bad, :args}}
 
   defp look(ctx, a) do
     {mod, server} = ctx.stream
@@ -1481,6 +1552,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :tools, tools(efforts))
       ctx = Map.put(ctx, :mover, Keyword.get(opts, :mover))
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
+      ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}}

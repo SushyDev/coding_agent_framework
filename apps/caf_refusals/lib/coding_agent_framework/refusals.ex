@@ -2,8 +2,8 @@ defmodule CodingAgentFramework.Refusals do
   @moduledoc """
   Each tool call Claude Code's permission check refused, as one row the operator sees
   (`docs/design.md`, "Prompts", F-381): a `deny` rule's, a mode's that refuses (don't ask), and
-  the auto mode classifier's. It is the first half of the operator's allow from the panel; the
-  allow itself is not here.
+  the auto mode classifier's. It is the first half of the operator's allow from the panel, and
+  the writer of the rules that allow writes (below).
 
   **Where a refusal shows** (Claude Code 2.1.322; the bundle's lines are in
   `docs/build-notes/F-381.md`). No hook fires for a call a rule or a mode refused: the
@@ -37,15 +37,35 @@ defmodule CodingAgentFramework.Refusals do
         Refusals.read(refusals, agent: "app-unit")
 
   Each row it adds is cued once, `%{topic: "refusals:<host>", ids: refusal_ids}`.
+
+  **The operator's allow** (F-385, `model/tla/Allow.tla`). It is also the one writer of the
+  rules the operator allows: `allow_action/5`, `remove_allowed/4` and `allowed/3`, called by
+  `CodingAgentFramework.MCP`'s tools of the same names, which only the operator may call. An
+  allow refuses, writing nothing, a refusal it cannot make exactly allowable; otherwise it
+  claims its act in `Acts` (one per refusal), writes the rule's row, puts the file's path in
+  the checkout's `info/exclude` and the rule into the agent's
+  `<cwd>/.claude/settings.local.json` (`Refusals.Settings`), and waits, by its deadline and
+  without blocking this process, for its session's `ConfigChange` with that path since the
+  write (the `intake` cues). Only then is the agent told to retry, once, through
+  `Mailbox.notify/4` under the key `allow:<rule_id>`. A removal takes the rule out the same
+  way and waits the same way while the session runs, with no notice. When an agent's row
+  settles ended (the `sessions` cues, and every ended agent at its start) its rules are
+  removed, each as an act whose actor is `framework`. A restart keeps each act's row and
+  writes nothing again: an act still waiting is read back or expires by its row's deadline.
   """
 
   use GenServer
 
-  alias CodingAgentFramework.{Intake, Transcripts}
-  alias CodingAgentFramework.Refusals.Table
+  alias CodingAgentFramework.{Acts, Intake, Transcripts}
+  alias CodingAgentFramework.Refusals.{Rule, Settings, Table}
   alias CodingAgentFramework.Sessions.Agents
 
   @timeout 5_000
+  # How long an allow or a removal waits for its read-back by default: Claude Code 2.1.322 sees
+  # a change once the file is still for 1 s, polling every 0.5 s, or every 2 s where native
+  # watching delivers nothing (F-382), so this leaves a loaded host room.
+  @read_back 30_000
+  @framework "framework"
   @tool_input_bound 16_384
   @page 200
   @default_page 50
@@ -70,7 +90,10 @@ defmodule CodingAgentFramework.Refusals do
   `intake_db:` and `sessions_db:` (the files it reads), and optionally `notify:` (a function of
   one cue), `tool_input_bound:` (bytes, #{@tool_input_bound} by default) and `name:` (for the
   embedding app's tree; the library looks up no name). At its start it reads every fold of the
-  host, so a refusal made while it was down is a row then.
+  host, so a refusal made while it was down is a row then. The allow needs `acts:` (the
+  instance's `CodingAgentFramework.Acts`) and `mailbox:` (`{CodingAgentFramework.Mailbox, pid}`,
+  or a stand-in with its `notify/4`); without them `allow_action/5` and `remove_allowed/4` are
+  refused `:no_acts` or `:no_mailbox`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -79,11 +102,80 @@ defmodule CodingAgentFramework.Refusals do
   @spec writes() :: [String.t()]
   def writes, do: ~w(refusals:*)
 
-  @doc "What it reads, for `Cues`: the transcripts' cues, each a read of the rows they name."
+  @doc """
+  What it reads, for `Cues`: the transcripts' cues, each a read of the rows they name; the
+  intake's, each a look for the read-back of an act that waits on one; and the agent rows', each
+  a look for an agent that ended.
+  """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(transcripts), cue: &cue/2}
+  def reads, do: %{topics: ~w(transcripts intake sessions), cue: &cue/2}
 
-  @doc "Hands it a transcripts' cue. Answers `:ok` at once."
+  @doc """
+  Allows exactly the call of refusal `refusal_id`, agent `agent`'s, as `by` (the operator; its
+  caller, `MCP`, checks that): `Allow.tla`'s `Allow`, `AllowRead` and `Notice`. Refused, with
+  nothing written, `:not_found` (no such refusal of that agent, or the framework's own),
+  `:ended` (the agent's row ended or runs another session), `:denied_by_rule` (a `deny` rule
+  refused it, and deny rules win), `:classifier_only` (`Rule.classifier_only?/1`),
+  `:input_cut` (the row's input was cut, so no rule names the call) or `:no_narrow_rule`
+  (`Rule.text/1`), `:no_worktree` (the row has no working directory), `:shared_directory`
+  (another live agent works there, so the rule would reach it too), `:not_git`, `:tracked` (git
+  tracks the file), `:bad_settings` (the file is not one a write could keep as it was), or
+  `Acts`' `{:already_claimed, by}` for a refusal allowed before. Otherwise answers `{:ok,
+  %{rule_id: id, rule: text}}` once the session read the rule back and the retry notice is
+  stored, or `{:unknown, :no_read_back}` with no notice by `wait:` ms (#{@read_back} by
+  default): the rule stays written and listed. The act in `Acts` is settled by that answer.
+
+      Refusals.allow_action(refusals, "operator", "app-unit", "refusal:work:s1:toolu_1")
+      #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}
+  """
+  @spec allow_action(GenServer.server(), String.t(), String.t(), String.t(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def allow_action(refusals, by, agent, refusal_id, opts \\ []) do
+    with {:ok, wait} <- wait(opts),
+         true <- (is_binary(agent) and is_binary(refusal_id)) or {:refused, {:bad, :args}},
+         do: call(refusals, {:allow, by, agent, refusal_id, wait}, timeout: wait + @timeout)
+  end
+
+  @doc """
+  Takes allowed rule `rule_id` out of its file as `by`, the same way (`Allow.tla`'s `Remove`):
+  `{:ok, %{rule_id: id, removed_at: ms}}` once its session read the file back, or at once when
+  its session no longer runs; `{:unknown, :no_read_back}` with none by `wait:`, the rule then
+  out of the file and listed removed. A rule another live row of the same file names stays in
+  the file. Refused `:not_found`, `:removed` (removed before) and `:waiting` (its allow still
+  waits on its read-back).
+
+      Refusals.remove_allowed(refusals, "operator", 3)
+      #=> {:ok, %{rule_id: 3, removed_at: 1_796_029_200_000}}
+  """
+  @spec remove_allowed(GenServer.server(), String.t(), integer, keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def remove_allowed(refusals, by, rule_id, opts \\ []) do
+    with {:ok, wait} <- wait(opts),
+         true <- is_integer(rule_id) or {:refused, {:bad, :rule_id}},
+         do: call(refusals, {:remove, by, rule_id, wait}, timeout: wait + @timeout)
+  end
+
+  defp wait(opts) do
+    case Keyword.get(opts, :wait, @read_back) do
+      wait when is_integer(wait) and wait > 0 and wait <= 600_000 -> {:ok, wait}
+      _ -> {:refused, {:bad, :wait}}
+    end
+  end
+
+  @doc """
+  The rules the operator's allows wrote, newest first, within `filter`: `limit:` (1 to
+  #{@page}, #{@default_page} by default) and `agent:`. Each is `%{rule_id, agent, account,
+  session_id, cwd, file_path, rule, refusal_id, tool_name, tool_input, by, at, state,
+  removed}`: `state` the allow's (`waiting`, `ok`, `unknown`), `removed` nil or `%{by, at,
+  state}` (`by` `framework` when its agent ended).
+  """
+  @spec allowed(GenServer.server(), keyword, keyword) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def allowed(refusals, filter \\ [], opts \\ []) do
+    with {:ok, limit, agent} <- check(filter), do: call(refusals, {:allowed, limit, agent}, opts)
+  end
+
+  @doc "Hands it a transcripts', intake's or agent rows' cue. Answers `:ok` at once."
   @spec cue(GenServer.server(), map) :: :ok
   def cue(refusals, cue), do: GenServer.cast(refusals, {:cue, cue})
 
@@ -142,7 +234,12 @@ defmodule CodingAgentFramework.Refusals do
         idb: idb,
         agents: agents,
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
-        bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound)
+        bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
+        acts: Keyword.get(opts, :acts),
+        mailbox: Keyword.get(opts, :mailbox),
+        # {:allow | :remove, rule id} -> the caller waiting on it (nil after a restart) and its
+        # deadline's timer.
+        waits: %{}
       }
 
       {:ok, s, {:continue, :all}}
@@ -152,17 +249,36 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   @impl true
-  def handle_continue(:all, s), do: {:noreply, take(s, :all)}
+  def handle_continue(:all, s) do
+    s = take(s, :all)
+    # Each act a restart cut goes on by its row's own deadline, its caller gone.
+    s =
+      Enum.reduce(Table.allowed_rows(s.db, s.host, nil, nil), s, fn row, s ->
+        cond do
+          row.state == "waiting" ->
+            arm(s, {:allow, row.id}, nil, row.deadline - now())
+
+          row.remove_state == "waiting" ->
+            arm(s, {:remove, row.id}, nil, row.remove_deadline - now())
+
+          true ->
+            s
+        end
+      end)
+
+    {:noreply, ended(s, :all)}
+  end
 
   @impl true
   def handle_cast({:cue, %{topic: topic} = cue}, s) do
-    case String.split(topic, ":") do
-      ["transcripts", host, _account] when host == s.host ->
-        ids = Map.get(cue, :ids)
-        {:noreply, take(s, if(is_list(ids), do: ids, else: :all))}
+    ids = Map.get(cue, :ids)
+    ids = if is_list(ids), do: ids, else: :all
 
-      _ ->
-        {:noreply, s}
+    case String.split(topic, ":") do
+      ["transcripts", host, _account] when host == s.host -> {:noreply, take(s, ids)}
+      ["intake", host, account] when host == s.host -> {:noreply, look(s, account)}
+      ["sessions", host] when host == s.host -> {:noreply, ended(s, ids)}
+      _ -> {:noreply, s}
     end
   end
 
@@ -181,6 +297,331 @@ defmodule CodingAgentFramework.Refusals do
 
     {:reply, {:ok, Table.newest(s.db, s.host, limit, agent)}, s}
   end
+
+  def handle_call({:allowed, limit, agent}, _from, s),
+    do: {:reply, {:ok, Enum.map(Table.allowed_rows(s.db, s.host, limit, agent), &listed/1)}, s}
+
+  # Allow.tla's Allow: every refusal first, with nothing written; then the act's row, the
+  # rule's row and the write, in this one step of the rules' one writer.
+  def handle_call({:allow, by, agent, refusal_id, wait}, from, s) do
+    with :ok <- parts(s),
+         {:ok, refusal} <- refusal(s, agent, refusal_id),
+         {:ok, row} <- live(s, agent, refusal),
+         :ok <- not_denied(refusal),
+         false <- Rule.classifier_only?(refusal) && {:refused, :classifier_only},
+         false <- refusal.tool_input_cut == true && {:refused, :input_cut},
+         {:ok, rule} <- Rule.text(refusal),
+         {:ok, cwd} <- cwd(row),
+         :ok <- alone(s, agent, cwd),
+         {:ok, git} <- Settings.git(cwd),
+         path = Settings.path(cwd),
+         {:ok, _} <- Settings.read(path),
+         detail = %{refusal_id: refusal_id, rule: rule},
+         {:ok, act} <-
+           Acts.claim(s.acts, by, agent, "allow:" <> refusal_id, "allow_action", detail: detail) do
+      at = now()
+
+      fields = %{
+        host: s.host,
+        agent: agent,
+        account: refusal.account,
+        session_id: refusal.session_id,
+        cwd: cwd,
+        file_path: path,
+        rule: rule,
+        refusal_id: refusal_id,
+        tool_name: refusal.tool_name,
+        tool_input: refusal.tool_input,
+        by: by,
+        at: at,
+        deadline: at + wait,
+        state: "waiting",
+        act: act
+      }
+
+      id = Table.add_allowed(s.db, fields)
+
+      with :ok <- Settings.exclude(git), :ok <- Settings.add(path, rule) do
+        {:noreply, arm(s, {:allow, id}, from, wait)}
+      else
+        failed ->
+          failed = unknown(failed)
+          Table.update_allowed(s.db, id, state: "unknown")
+          Acts.answered(s.acts, act, failed)
+          {:reply, failed, s}
+      end
+    else
+      {:refused, _} = refused -> {:reply, refused, s}
+      {:unknown, _} = unknown -> {:reply, unknown, s}
+    end
+  end
+
+  def handle_call({:remove, by, id, wait}, from, s) do
+    with :ok <- parts(s),
+         %{} = row <- Table.allowed(s.db, s.host, id) || {:refused, :not_found},
+         true <- is_nil(row.removed_at) or {:refused, :removed},
+         true <- row.state != "waiting" or {:refused, :waiting} do
+      case remove(s, row, by, wait, from) do
+        {:noreply, s} -> {:noreply, s}
+        {answer, s} -> {:reply, answer, s}
+      end
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  @impl true
+  def handle_info({:deadline, key}, s) do
+    case s.waits[key] do
+      %{} -> {:noreply, s |> look_one(key) |> expire(key)}
+      nil -> {:noreply, s}
+    end
+  end
+
+  defp parts(%{acts: nil}), do: {:refused, :no_acts}
+  defp parts(%{mailbox: nil}), do: {:refused, :no_mailbox}
+  defp parts(_s), do: :ok
+
+  # The refusal, of this agent: its row names it, or names none and is its current session's.
+  defp refusal(s, agent, refusal_id) do
+    with %{own: false} = r <- Table.get(s.db, s.host, refusal_id),
+         row = Agents.get(s.agents, agent),
+         true <-
+           r.agent == agent or
+             (is_nil(r.agent) and row != nil and row.account == r.account and
+                row.session_id == r.session_id) do
+      {:ok, r}
+    else
+      _ -> {:refused, :not_found}
+    end
+  end
+
+  # Allow.tla's Allow takes a running session: the agent's row, not ended, on the same session.
+  defp live(s, agent, refusal) do
+    case Agents.get(s.agents, agent) do
+      nil ->
+        {:refused, :not_found}
+
+      row ->
+        if Agents.ended?(row) or row.account != refusal.account or
+             row.session_id != refusal.session_id,
+           do: {:refused, :ended},
+           else: {:ok, row}
+    end
+  end
+
+  # A deny rule's text (`pXt`, F-382's new-5): deny rules are checked first, so no allow rule
+  # lets the call through. A mode's refusal says more after "denied".
+  defp not_denied(%{kind: "permission-rule", reason: reason}) when is_binary(reason) do
+    if reason =~ ~r/\APermission to use .+ has been denied\.\z/s,
+      do: {:refused, :denied_by_rule},
+      else: :ok
+  end
+
+  defp not_denied(_refusal), do: :ok
+
+  defp cwd(%{cwd: "/" <> _ = cwd}), do: {:ok, cwd}
+  defp cwd(_row), do: {:refused, :no_worktree}
+
+  # F-382's new-2: a rule in a directory reaches every session there.
+  defp alone(s, agent, cwd) do
+    shared =
+      Enum.any?(Agents.rows(s.agents), fn r ->
+        r.name != agent and r.cwd == cwd and Agents.active?(r)
+      end)
+
+    if shared, do: {:refused, :shared_directory}, else: :ok
+  end
+
+  defp unknown({:unknown, _} = unknown), do: unknown
+  defp unknown(other), do: {:unknown, other}
+
+  # Allow.tla's Remove: the act's row, the removal's fields, then the write. While the session
+  # runs the removal waits for its read-back; once it no longer does, nothing reads the file.
+  defp remove(s, row, by, wait, from) do
+    detail = %{rule_id: row.id, rule: row.rule}
+
+    with {:ok, act} <-
+           Acts.claim(s.acts, by, row.agent, "remove:#{row.id}", "remove_allowed", detail: detail) do
+      at = now()
+      reads = running?(s, row)
+      state = if reads, do: "waiting", else: "ok"
+
+      Table.update_allowed(s.db, row.id,
+        removed_at: at,
+        removed_by: by,
+        remove_act: act,
+        remove_state: state,
+        remove_deadline: at + wait
+      )
+
+      case drop(s, row) do
+        :ok when reads ->
+          {:noreply, arm(s, {:remove, row.id}, from, wait)}
+
+        :ok ->
+          answer = {:ok, %{rule_id: row.id, removed_at: at}}
+          Acts.answered(s.acts, act, answer)
+          {answer, s}
+
+        failed ->
+          failed = unknown(failed)
+          Table.update_allowed(s.db, row.id, remove_state: "unknown")
+          Acts.answered(s.acts, act, failed)
+          {failed, s}
+      end
+    else
+      other -> {other, s}
+    end
+  end
+
+  # The rule's text leaves the file unless another live row of that file names it.
+  defp drop(s, row) do
+    kept =
+      Enum.any?(Table.allowed_rows(s.db, s.host, nil, nil), fn r ->
+        r.id != row.id and is_nil(r.removed_at) and r.file_path == row.file_path and
+          r.rule == row.rule
+      end)
+
+    if kept, do: :ok, else: Settings.drop(row.file_path, row.rule)
+  end
+
+  defp running?(s, row) do
+    case Agents.get(s.agents, row.agent) do
+      nil -> false
+      a -> not Agents.ended?(a) and a.account == row.account and a.session_id == row.session_id
+    end
+  end
+
+  defp arm(s, key, from, wait) do
+    timer = Process.send_after(self(), {:deadline, key}, max(wait, 0))
+    s = %{s | waits: Map.put(s.waits, key, %{from: from, timer: timer})}
+    look_one(s, key)
+  end
+
+  # On an intake cue of `account`: each act waiting on a session of it looks for its read-back.
+  defp look(s, account) do
+    Enum.reduce(Map.keys(s.waits), s, fn {_, id} = key, s ->
+      case Table.allowed(s.db, s.host, id) do
+        %{account: ^account} -> look_one(s, key)
+        _ -> s
+      end
+    end)
+  end
+
+  # Allow.tla's ReadsBack: a ConfigChange of the session, naming the file, after the act wrote.
+  defp look_one(s, {kind, id} = key) do
+    with %{} <- s.waits[key],
+         row = Table.allowed(s.db, s.host, id),
+         since = if(kind == :allow, do: row.at, else: row.removed_at),
+         {:ok, posts} <-
+           Intake.Table.config_changes(s.idb, s.host, row.account, row.session_id, since, 200),
+         %{at: read} <- Enum.find(posts, &(&1.file_path == row.file_path)) do
+      read_back(s, key, row, read)
+    else
+      _ -> s
+    end
+  end
+
+  # Allow.tla's AllowRead then Notice: the notice is stored once, under the rule's key, and only
+  # then does the act answer ok.
+  defp read_back(s, {:allow, id} = key, row, read) do
+    {mod, server} = s.mailbox
+    text = notice(row)
+
+    answer =
+      case mod.notify(server, row.agent, text, key: "allow:#{id}", timeout: @timeout) do
+        {:ok, _} -> {:ok, %{rule_id: id, rule: row.rule}}
+        {:refused, reason} -> {:unknown, {:notice, reason}}
+        {:unknown, reason} -> {:unknown, {:notice, reason}}
+      end
+
+    state = if match?({:ok, _}, answer), do: "ok", else: "unknown"
+    Table.update_allowed(s.db, id, state: state, read_at: read)
+    Acts.answered(s.acts, row.act, answer)
+    done(s, key, answer)
+  end
+
+  defp read_back(s, {:remove, id} = key, row, _read) do
+    answer = {:ok, %{rule_id: id, removed_at: row.removed_at}}
+    Table.update_allowed(s.db, id, remove_state: "ok")
+    Acts.answered(s.acts, row.remove_act, answer)
+    done(s, key, answer)
+  end
+
+  defp notice(row) do
+    "The operator allowed your refused #{row.tool_name} call with the rule #{row.rule}, and " <>
+      "your session has read it. Retry that call once, as it was: #{row.tool_name} " <>
+      "#{row.tool_input}"
+  end
+
+  # Allow.tla's AllowExpire and RemoveExpire: no read-back by the deadline, and no notice.
+  defp expire(s, {kind, id} = key) do
+    case s.waits[key] do
+      nil ->
+        s
+
+      _ ->
+        row = Table.allowed(s.db, s.host, id)
+        answer = {:unknown, :no_read_back}
+
+        if kind == :allow do
+          Table.update_allowed(s.db, id, state: "unknown")
+          Acts.answered(s.acts, row.act, answer)
+        else
+          Table.update_allowed(s.db, id, remove_state: "unknown")
+          Acts.answered(s.acts, row.remove_act, answer)
+        end
+
+        done(s, key, answer)
+    end
+  end
+
+  defp done(s, key, answer) do
+    %{from: from, timer: timer} = s.waits[key]
+    Process.cancel_timer(timer)
+    if from, do: GenServer.reply(from, answer)
+    %{s | waits: Map.delete(s.waits, key)}
+  end
+
+  # F-382's new-3: an agent that ended has its rules removed, each as an act of the framework's.
+  # An allow still waiting expires first, since its session will read nothing more.
+  defp ended(%{acts: nil} = s, _ids), do: s
+
+  defp ended(s, ids) do
+    names = MapSet.new(Agents.ended_names(s.agents, ids))
+
+    if MapSet.size(names) == 0 do
+      s
+    else
+      for row <- Table.allowed_rows(s.db, s.host, nil, nil),
+          MapSet.member?(names, row.agent),
+          reduce: s do
+        s ->
+          s = s |> expire({:allow, row.id}) |> expire({:remove, row.id})
+
+          if is_nil(row.removed_at) do
+            {_answer, s} = remove(s, Table.allowed(s.db, s.host, row.id), @framework, 0, nil)
+            s
+          else
+            s
+          end
+      end
+    end
+  end
+
+  defp listed(row) do
+    removed =
+      if row.removed_at,
+        do: %{by: row.removed_by, at: row.removed_at, state: row.remove_state}
+
+    row
+    |> Map.take(~w(agent account session_id cwd file_path rule refusal_id tool_name tool_input
+                   by at state)a)
+    |> Map.merge(%{rule_id: row.id, removed: removed})
+  end
+
+  defp now, do: System.os_time(:millisecond)
 
   # Every refusal of the rows the cue names becomes a row once; the framework's own are kept,
   # `own`, so no later read takes one for a refusal.

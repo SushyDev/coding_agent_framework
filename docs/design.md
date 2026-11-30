@@ -1089,12 +1089,29 @@ session, after the write, is the read-back; only then is the agent told to retry
 the `Mailbox`, naming the call. With no read-back by the act's deadline the act answers `{:unknown,
 :no_read_back}` and no notice goes. `remove_allowed(rule_id)` takes a rule out the same way, and
 `allowed_actions/2` lists each rule with its agent, session, text, refusal, actor, time and
-removal. Open for the operator (F-382's new-2 to new-5): main sessions of one project share
-their checkout's file; a rule outlives its session in that directory; the file must stay out of
-git; a refusal by a `deny` rule cannot be allowed, since deny rules win. A rule found before
-the auto mode classifier runs lets the call through without it, so a classifier's refusal is
-allowed the same way, but for a tool that declares `classifierOnly()` or a rule auto mode sets
-aside as dangerous (F-382's "Auto mode's classifier and allow rules").
+removal. A rule found before the auto mode classifier runs lets the call through without it, so
+a classifier's refusal is allowed the same way, but for a tool that declares `classifierOnly()`
+or a rule auto mode sets aside as dangerous (F-382's "Auto mode's classifier and allow rules").
+
+Built in F-385: `Refusals` is the rules' one writer, with a row per rule (`allowed`: its agent,
+session, directory, file, text, refusal, actor, time, the act that wrote it and the one that
+removed it), and the three are operator-only tools of `MCP` (`Operator.allow_action/3`,
+`remove_allowed/2`, `allowed_actions/2`; the app's read is `allowed_actions/2`). An allow
+refuses, writing nothing, `:not_found`, `:ended` (the agent's row ended or runs another
+session), `:denied_by_rule` (deny is checked first), `:classifier_only`, `:input_cut` (kept
+apart from `:no_narrow_rule` so the operator sees why), `:no_narrow_rule`, `:no_worktree`,
+`:shared_directory` (another live agent works in the same directory: F-382's new-2, so main
+sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file) and
+`:bad_settings`. Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
+refusal is allowed once), writes its row, adds `/<prefix>.claude/settings.local.json` to the
+checkout's `info/exclude` (F-382's new-4), and merges the rule into the file by a temporary
+file and a rename, every other key and rule kept. The read-back is looked for on each `intake`
+cue and once at the deadline, without blocking the writer; the notice is `Mailbox.notify/4`
+under the key `allow:<rule_id>`, so a restart stores it once. A removal waits the same way while
+the session runs, answers at once when it no longer does, and is refused `:removed` or
+`:waiting` (its allow still waits); a text another live row of the file names stays in it. When
+an agent's row settles ended its rules are removed, each as an act of `framework` (F-382's
+new-3).
 
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
@@ -3281,7 +3298,11 @@ keeps a row to no session), so no settle reads it again, and never delivered: th
 by the message's id (`Mailbox.reply/2`, built in F-142), which answers the reply's text with
 its status (F-146's new-4, built in F-147). The operator's `run_delegate` hands the report to the operator, who
 waited for it. Either way the main session sees the act as it sees any act on its child: in the
-log, not as a message.
+log, not as a message. Some tools are the operator's alone and listed to no agent: among them
+`allow_action`, `remove_allowed` and `allowed_actions` (F-385, "An allowed call" under
+"Prompts"), so only a person's act, never an agent's call, writes a permission rule; the agent
+hears of an allow only as the framework's one retry notice, after its session read the rule
+back.
 
 **An ask** (F-138; `Team.tla`'s `Ask`, `Answers`) is a row from the agent to the operator, kept
 for the app as a reply to the operator is: stored, never delivered. The app reads the open asks
@@ -3461,7 +3482,9 @@ section.
   reads: SessionEnd, Stop, StopFailure, SubagentStart, SubagentStop, Notification,
   UserPromptSubmit, PermissionRequest, PermissionDenied and ConfigChange (F-384: a session's
   read-back of a settings file it watches, recorded only, with its `source` and `file_path`;
-  `Intake.Table.config_changes/6` reads a session's posts since a time, at most 200). Claude
+  `Intake.Table.config_changes/6` reads a session's posts since a time, at most 200; each post
+  is a row of its own, keyed by its body and the time it was received, since two changes of one
+  file in one turn post the same body: `Intake.tla`'s `Changes` and `EachChangeRow`, F-385). Claude
   Code 2.1.322 runs no `http` hook on `SessionStart` (or `Setup`): it skips it and logs "HTTP hooks are not supported for
   SessionStart" (F-236), so the framework writes none, and a start is known by its session file. Each hook posts to
   `http://127.0.0.1:<port>/hooks/<account>` on the framework's node, with the home's secret
