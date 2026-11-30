@@ -70,6 +70,19 @@ defmodule CodingAgentFramework.IntakeConfigChangeTest do
     assert Table.config_changes(reader, "h", "work", "s1", nil) == {:refused, {:bad, :since}}
   end
 
+  # Intake.tla's EachChangeRow (F-385, from F-384's new-1): two changes of one file in one turn
+  # post the same body, and each is a row of its own.
+  test "two posts of the same body are two changes, two rows", %{db: db, start: start} do
+    intake = start.([])
+    {:ok, reader} = Table.open(db)
+    body = change("s1", "/w/.claude/settings.local.json")
+    assert %{status: 200} = post(intake, body)
+    assert {:ok, [first]} = Table.config_changes(reader, "h", "work", "s1", 0)
+    assert %{status: 200} = post(intake, body)
+    assert {:ok, [^first, second]} = Table.config_changes(reader, "h", "work", "s1", 0)
+    assert second.id != first.id and second.file_path == first.file_path
+  end
+
   test "a post with no source or path reads them nil, never a guess", %{db: db, start: start} do
     intake = start.([])
     assert %{status: 200} = post(intake, body("ConfigChange", %{"source" => 3}))
