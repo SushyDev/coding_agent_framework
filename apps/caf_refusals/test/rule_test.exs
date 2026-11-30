@@ -17,8 +17,6 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
     assert Rule.text(row("Bash", %{"command" => "mix test --only real"})) ==
              {:ok, "Bash(mix test --only real)"}
 
-    # An escaped star is no wildcard, as the bundle's `sGs` reads it.
-    assert Rule.text(row("Bash", %{"command" => ~S(echo \*)})) == {:ok, ~S"Bash(echo \\*)"}
     assert Rule.text(row("Edit", %{"file_path" => "/w/a.ex"})) == {:ok, "Edit(//w/a.ex)"}
     assert Rule.text(row("Write", %{"file_path" => "/w/b.md"})) == {:ok, "Write(//w/b.md)"}
 
@@ -40,6 +38,8 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
     for {tool, input} <- [
           {"Bash", %{"command" => "rm -rf *"}},
           {"Bash", %{"command" => ~S(echo \\*)}},
+          # An escaped star too, held until a real test shows how it matches (F-382's new-5).
+          {"Bash", %{"command" => ~S(echo \*)}},
           {"Bash", %{"command" => "npm run:*"}},
           {"Bash", %{"command" => ""}},
           {"Bash", %{}},

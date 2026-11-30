@@ -1077,7 +1077,7 @@ launders a permission. The rule is the narrowest Claude Code accepts for that ca
 row's `tool_name` and `tool_input` (`Refusals.Rule.text/1`, pure): `Bash(<exact command>)`,
 `Edit(//<absolute path>)`, `Write(//…)`, `Read(//…)`, an MCP tool's exact name,
 `Artifact(url:<url>)` for a call that names a URL; any other refused `no_narrow_rule`, as are a
-command with an unescaped `*` or ending in `:*`, a relative path or one with a glob character,
+command with any `*` (an escaped `\*` until a real test shows how it matches), a relative path or one with a glob character,
 an `Artifact` call with no URL, and an input that was cut. It goes
 into the agent's working directory's `.claude/settings.local.json`, the narrowest source a
 running session watches: Claude Code 2.1.322 never watches a `--settings` file, so the

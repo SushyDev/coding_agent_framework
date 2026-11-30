@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.Refusals.Rule do
 
   | Tool | Rule | Refused `no_narrow_rule` |
   |---|---|---|
-  | `Bash` | `Bash(<exact command>)` | an empty command, one with an unescaped `*` (a wildcard rule) or ending in `:*` (a prefix rule) |
+  | `Bash` | `Bash(<exact command>)` | an empty command, or one with any `*`: unescaped it is a wildcard rule, at the end after `:` a prefix rule, and escaped (`\*`) it is held until a real test shows how an exact rule matches it (F-382's new-5) |
   | `Edit`, `Write`, `Read` | `<Tool>(//<absolute path>)` | a relative path, or one with a glob character (`*`, `?`, `[`, `]`, `{`, `}`, `\`) |
   | an MCP tool, `mcp__<server>__<tool>` | its bare name | — |
   | `Artifact` | `Artifact(url:<url>)` | a call with no `url` (a first publish): only the bare name covers it, which is wider than the call, so that is the operator's choice, not this function's |
@@ -130,8 +130,10 @@ defmodule CodingAgentFramework.Refusals.Rule do
   defp decode(_), do: :error
 
   defp rule("Bash", %{"command" => command}) when is_binary(command) and command != "" do
-    # The bundle's `S4e`: `:*` at the end is a prefix rule, an unescaped `*` a wildcard.
-    if String.ends_with?(command, ":*") or wildcard?(command),
+    # The bundle's `S4e`: `:*` at the end is a prefix rule, an unescaped `*` a wildcard. An
+    # escaped `\*` is refused too until a real test shows how an exact rule matches it (F-382's
+    # new-5): the safe side for a permission rule.
+    if String.contains?(command, "*"),
       do: :error,
       else: {:ok, "Bash(#{escape(command)})"}
   end
@@ -150,9 +152,6 @@ defmodule CodingAgentFramework.Refusals.Rule do
     do: {:ok, "Artifact(#{escape("url:" <> url)})"}
 
   defp rule(_tool, _input), do: :error
-
-  # The bundle's `sGs`: a `*` with an even run of `\` before it.
-  defp wildcard?(command), do: unescaped(String.codepoints(command), "*") != []
 
   defp escape(content),
     do:
