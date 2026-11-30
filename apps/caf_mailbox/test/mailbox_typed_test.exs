@@ -41,7 +41,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
       registry: ctx.registry,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000,
+      # A test writes a typed row's user line only after the stand-in's turn for it, which a
+      # loaded host makes longer: past this bound the row is typed again (F-397).
+      take_bound: scaled(1_000),
       home: ctx.dir
     ]
 
@@ -135,11 +137,14 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     {:ok, {:queued, long}} = Mailbox.message(mailbox, "d1", "main", text)
 
     assert {:ok, %{status: "queued", attempt: ~s(["too_long","no_home"])}} =
-             await(fn ->
-               Mailbox.status(mailbox, 0)
-               row = Table.get(ctx.mtable, long)
-               if row.attempt, do: {:ok, row}, else: row
-             end)
+             await(
+               fn ->
+                 Mailbox.status(mailbox, 0)
+                 row = Table.get(ctx.mtable, long)
+                 if row.attempt, do: {:ok, row}, else: row
+               end,
+               scaled(5_000)
+             )
 
     assert {:ok, ["[framework] a message is waiting for you."]} = submitted(ctx, 1)
     assert %{status: "queued"} = Table.get(ctx.mtable, long)
@@ -226,8 +231,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert line1 =~ "a message for you is in `" and line1 =~ "[delivery #{u1}]"
     running(ctx, main, since)
 
+    # Typed once, within its take bound.
     user_line(main, line1)
-    assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert {:ok, %{again: 0}} = until(ctx, one, &(&1.status == "delivered"))
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
 
     set_turn(ctx, main, "idle")
@@ -297,18 +303,44 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # of keys is in, so the empty box from before the line can still show.
   defp running(ctx, main, since) do
     assert {:ok, _} =
-             await(fn ->
-               case session_file(ctx, main) do
-                 %{"status" => "idle", "updatedAt" => at} = file when at > since -> {:ok, file}
-                 other -> other
-               end
-             end)
+             await(
+               fn ->
+                 case session_file(ctx, main) do
+                   %{"status" => "idle", "updatedAt" => at} = file when at > since -> {:ok, file}
+                   other -> other
+                 end
+               end,
+               scaled(5_000)
+             )
 
     set_turn(ctx, main, "busy")
   end
 
-  # The time of the session file's last write, before any line is typed.
-  defp since(ctx, main), do: session_file(ctx, main)["updatedAt"]
+  # The time of the session file's last write before any line is typed: the end of the start
+  # prompt's turn. `Sessions.start/4` may answer before that turn ends, and its `idle` is newer
+  # than the one before it, so `running/3` would take it for the typed line's (F-397). The
+  # stand-in says `busy` before it writes the prompt's file, so once that file is in, the
+  # session file's next `idle` is the prompt turn's end.
+  defp since(ctx, main) do
+    assert {:ok, _} =
+             await(
+               fn -> if ScreenStandIn.prompts(ctx.dir) != [], do: {:ok, :prompted} end,
+               scaled(5_000)
+             )
+
+    assert {:ok, %{"updatedAt" => at}} =
+             await(
+               fn ->
+                 case session_file(ctx, main) do
+                   %{"status" => "idle"} = file -> {:ok, file}
+                   other -> other
+                 end
+               end,
+               scaled(5_000)
+             )
+
+    at
+  end
 
   defp session_file(ctx, main) do
     path = Path.join([ctx.account.config_dir, "sessions", "#{main.pid}.json"])
@@ -337,7 +369,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
         lines = ScreenStandIn.submitted(ctx.dir)
         if length(lines) >= n, do: {:ok, lines}, else: lines
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -354,7 +386,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -363,7 +395,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   # runs no pass: a cue that came during one starts the next before this one ends.
   defp cued(mailbox, cue) do
     Mailbox.cue(mailbox, cue)
-    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, 10_000)
+    {:ok, _} = await(fn -> if passed?(mailbox), do: {:ok, :passed} end, scaled(10_000))
   end
 
   # A Mailbox the test stopped or restarted runs no pass of this cue: its successor settles on
