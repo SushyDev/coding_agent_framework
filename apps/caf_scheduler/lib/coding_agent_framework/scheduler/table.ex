@@ -13,8 +13,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   A granted row has `released_at` and `released_by` (`monitor`, `reclaim`, or `host_lost` for a
   pool lease whose host passed the bound, F-370) once released. A pool lease (F-370) also has
   `host`, the host it was granted on, `needs` (its run's, as JSON) and `lost_at` (ms, once its
-  host expired; it holds its room on until it is released), and `run`, the name of the run it
-  is a grant of, or nil (F-399). Its id is its fence.
+  host expired; it holds its room on until it is released), `run`, the name of the run it is a
+  grant of, or nil (F-399), and `copy`, the key of the copy its job holds `alone`, or nil
+  (F-400). Its id is its fence.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -38,7 +39,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
-              waited reason retry_at released_at released_by host needs lost_at run)a
+              waited reason retry_at released_at released_by host needs lost_at run copy)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -51,8 +52,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE INDEX IF NOT EXISTS leases_held ON leases (outcome, released_at);
   """
 
-  # A pool lease's (F-370; its run's name, F-399), added to a file made before.
-  @added ["host TEXT", "needs TEXT", "lost_at INTEGER", "run TEXT"]
+  # A pool lease's (F-370; its run's name, F-399; its copy's key, F-400), added to a file made
+  # before.
+  @added ["host TEXT", "needs TEXT", "lost_at INTEGER", "run TEXT", "copy TEXT"]
   @needs [:os, :host, :whole, :cores, :mem_per_core]
 
   @type db :: Store.db()
@@ -135,8 +137,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @doc """
   A pool request's grant (F-370, `Pool.tla`'s `Grant`): in one immediate transaction, its shared
   units fit as in `grant/5`, then `choose` gets every unreleased lease and answers the host to
-  grant on, or nil, and the lease is written with that host and the request's `needs` and
-  `run`. Answers
+  grant on, or nil, and the lease is written with that host and the request's `needs`, `run`
+  and `copy`. Answers
   `{:ok, lease}`, or `{:full, resource}` with `:pool` when no host was chosen.
   """
   @spec grant_pool(db, map, map, map, integer, ([map] -> String.t() | nil)) ::
@@ -160,8 +162,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
           {:full, :pool}
 
         true ->
-          extra = [waited: now - request.asked_at, host: host, needs: request.needs]
-          {:ok, insert(db, request, "granted", now, extra ++ [run: request[:run]])}
+          own = [run: request[:run], copy: request[:copy]]
+          extra = [waited: now - request.asked_at, host: host, needs: request.needs] ++ own
+          {:ok, insert(db, request, "granted", now, extra)}
       end
     end)
   end

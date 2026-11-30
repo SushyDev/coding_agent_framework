@@ -46,7 +46,8 @@
 (* held, places its first, as F-296 does. In the pool shape the two other  *)
 (* hosts are the pool, a run's old job holds its host's copy until its end *)
 (* is read (one job per copy), so a grant goes only to a host where the    *)
-(* run holds no lease (the Scheduler reads it, F-399), and at most         *)
+(* run holds no lease (the Scheduler reads the run's and its copy's,       *)
+(* F-399, F-400; another run of the copy is Pool.tla's), and at most       *)
 (* `MaxGrants` grants are given.                                           *)
 (*                                                                         *)
 (* Fairness: a find answers, a sent start lands or is fenced, a job ends,  *)
@@ -371,8 +372,8 @@ Ask ==
 
 \* The grant names a pool host whose last beat is fresh and where the run holds no lease: an
 \* older job of the run there, not yet read ended, holds its copy, so a placement there would be
-\* refused `copy_busy` (the Scheduler reads the run's leases, F-399; Pool.tla's
-\* `NoGrantBesideOwn`). The placement on it begins under the lease, nothing sent yet. The job
+\* refused `copy_busy` (the Scheduler reads the run's leases, F-399, and its copy's, F-400;
+\* Pool.tla's `NoGrantBesideOwn`). The placement on it begins under the lease, nothing sent yet. The job
 \* is a new row.
 PoolGrant(r) ==
     /\ step = "queued"
