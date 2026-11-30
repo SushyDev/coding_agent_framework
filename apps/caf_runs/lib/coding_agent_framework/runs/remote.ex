@@ -89,7 +89,12 @@ defmodule CodingAgentFramework.Runs.Remote do
   `scheduler_ended` with its row `refused` and nothing sent, often before `rest_for_one` stops
   the drain after it. That is not the run's end either: the stream ends `retry scheduler_gone
   <first> <left> <deadline>`, as `Runs.Plug` answers a slot run, and the wrapper asks again
-  (below). A pool run one of whose jobs was lost still ends `ended unknown lost`.
+  (below). A `Scheduler` that ended before the request was queued is answered the same way
+  (F-419): one already gone when asked (`no_scheduler`), or one gone during the request's call
+  (`unknown exit`). The request is asked before anything is sent, and the ask again is a new
+  job id. A grant the ended `Scheduler` may have written is held by this row, now `refused`,
+  so it is released and never handed on. A pool run one of whose jobs was lost still ends
+  `ended unknown lost`.
 
   **Asked again** (F-414, `RemoteRun.tla`'s `Reask`). Each ask reads the run's rows first
   (`Jobs.of_run/2`). With none, its job is the first. With every row `interrupted` or `refused`
@@ -429,6 +434,18 @@ defmodule CodingAgentFramework.Runs.Remote do
       # its lease, before any drain came (`rest_for_one` stops the drain after it). Nothing was
       # sent and the row is `refused`, so the wrapper is told to ask again, as a slot run is.
       {:refused, {:lease, {:scheduler_ended, _at}}} ->
+        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
+
+      # F-419: the `Scheduler` ended before the request was queued. It was already gone when
+      # asked (`no_scheduler`: `Jobs` holds its pid until `rest_for_one` restarts `Jobs`), or it
+      # ended during the request's call (`{:unknown, {:exit, _}}`). Both come from the lease
+      # request, so nothing was sent. The unknown one may hold a grant written as it ended, but
+      # the grant's holder is this row, now `refused`, so it is released at the holder check,
+      # and the ask again is a new job id, never handed that grant.
+      {:refused, {:lease, {:no_scheduler, _at}}} ->
+        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
+
+      {:refused, {:lease, {{:unknown, {:exit, _}}, _at}}} ->
         last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
 
       {:refused, {:lease, {reason, at}}} ->
