@@ -1787,6 +1787,7 @@ defmodule CodingAgentFramework do
          fn pid ->
            {inlet, mailbox, mains} = {pid.(:inlet), pid.(:mailbox), pid.(:mains)}
            {delegates, mover} = {pid.(:delegates), pid.(:mover)}
+           usage = pid.(:usage)
            {transcripts, stream} = {pid.(:transcripts), pid.(:stream)}
            sessions = pid.(:sessions)
 
@@ -1804,7 +1805,8 @@ defmodule CodingAgentFramework do
             resume: &resume_limited(mains, &1),
             go_on: &Delegates.go_on(delegates, &1, &2, &3, &4),
             room: &Mover.room(mover, &1.name),
-            move: &Mover.move(mover, &1, &2, to: &3, act: &4)}
+            move: &Mover.move(mover, &1, &2, to: &3, act: &4),
+            usage: fn -> Usage.readings(usage) end}
          end},
         # The healer of a background command that hangs after its delegate's report (F-184):
         # it reads `Stream`'s folds and ends a group by its record. A hung command writes

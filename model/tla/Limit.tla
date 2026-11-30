@@ -63,6 +63,21 @@
 (* the move where the reset is far and another account has room. A main    *)
 (* moves only by its answer, as from Away.                                 *)
 (*                                                                         *)
+(* Every delegate moves off a far-limited account (F-416b, decided by the  *)
+(* operator), its own turn at the limit or not. Usage's record of the      *)
+(* account, from any agent's evidence, is written onto each live           *)
+(* delegate's row that has no limit of its own (Mark): the row is          *)
+(* `limited` by the account's record (`acct`, no line of its own), so      *)
+(* Mailbox holds its rows until the reset or the move. Then Away claims    *)
+(* its move as any delegate's once its turn ended: a running one's turn    *)
+(* ends by itself, or at the limit, whose own record then moves it with    *)
+(* its word. A row moved on the account's record has no word: it           *)
+(* has no turn to go on (Hold is only for a row with its own record), and  *)
+(* the Mover's own word starts a headless one. A row moved is no longer    *)
+(* limited; one not moved by the reset is cleared there (AcctEnds). A      *)
+(* delegate at `look` is moved before its screen is read. A far reset is   *)
+(* hours away, so the framework's steps come first (Nears).               *)
+(*                                                                         *)
 (* Models Usage (the account's record: `limited_until`, read from any      *)
 (* agent's evidence), the Scheduler's gate on it, Sessions' turn state     *)
 (* (`limited`, its remedy's phase on the agent row, and the checked press  *)
@@ -135,6 +150,7 @@ CONSTANTS
     Headless,     \* the headless ones; the rest are interactive
     Mains,        \* the main sessions; the rest are delegates
     Finished,     \* interactive delegates whose report was taken, their sessions live (F-415)
+    Swept,        \* delegates the account's record moves (F-416b; every delegate in the code)
     Others,       \* another account exists that a move may go to
     CanSpend,     \* the account's record allows usage credits (`overageStatus`)
     MaxLimits,    \* the most times the account's window closes in one behavior
@@ -160,11 +176,13 @@ Breaks == {
     "LimitReport",     \* a headless delegate's result at a limit is taken as its report
     "NoRepick",        \* a waiting start goes at its reset on the pick it was refused by
     "RefuseFinished",  \* the word before a move is refused for a delegate whose report was taken
-    "NoLookBound"      \* a screen the reader cannot place is waited on, with no bound
+    "NoLookBound",     \* a screen the reader cannot place is waited on, with no bound
+    "WaitTurn"         \* a delegate moves only once its own turn hit the limit
 }
 
 ASSUME Break \in Breaks
 ASSUME Finished \subseteq (Agents \ Headless) \ Mains
+ASSUME Swept \subseteq Agents \ Mains
 ASSUME Headless \subseteq Agents /\ Mains \subseteq Agents /\ Others \in BOOLEAN
 ASSUME CanSpend \in BOOLEAN /\ Starts \in BOOLEAN
 ASSUME MaxLimits \in Nat \ {0} /\ Bound \in Nat \ {0} /\ AutoMax \in Nat
@@ -238,6 +256,7 @@ VARIABLES
     mv,         \* Acts: a -> the limit whose move was claimed (or asked of a person; 0: none)
     mvBy,       \* Sessions: a -> the claimed move is a person's answer
     held,       \* Mailbox: a -> the limit whose word to go on is stored and held for its move
+    acct,       \* Sessions: a -> its row is limited by the account's record alone (F-416b)
     reported,   \* Delegates: a -> its report was taken (a headless delegate's)
     sr,         \* Delegates or Mains: the start's row (StartRows)
     sAt,        \* ... the limit whose reset its row waits for (0: none)
@@ -260,11 +279,12 @@ moveVars == <<far, room, where, mv, mvBy, held>>
 ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
 startVars == <<sr, sAt, sp>>
 vars == <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-          moveVars, reported, startVars, blind>>
+          moveVars, reported, startVars, blind, acct>>
 
 \* Every action but Report, the start's and the screen's placing leaves the report, the start
-\* and `blind` as they are.
-Kept(A) == A /\ UNCHANGED <<reported, startVars, blind>>
+\* and `blind` as they are; and but the ones in KeptRow, `acct`.
+KeptRow(A) == A /\ UNCHANGED <<reported, startVars, blind>>
+Kept(A) == KeptRow(A) /\ UNCHANGED acct
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -289,6 +309,18 @@ Max(x, y) == IF x >= y THEN x ELSE y
 \* Every limit record of a is read: an act is decided on the newest evidence (Team.tla's Needed).
 Current(a) == seen[a] = hits[a]
 
+\* a's limit is far from its reset and another usable account has room: its move is due, once
+\* per limit (Away).
+AwayReady(a) ==
+    Others /\ lim[a] > 0 /\ ~Passed(lim[a]) /\ far /\ room /\ Current(a) /\ mv[a] # lim[a]
+
+\* A delegate on the account that its record, far from its reset, is to move (F-416b): live and
+\* here, not yet claimed for this limit, its row with no limit or this one, read or waiting.
+Sweepable(a) ==
+    /\ a \in Swept /\ Others /\ Limited /\ far /\ room /\ live[a] /\ where[a] = "here"
+    /\ mv[a] # rec
+    /\ lim[a] = 0 \/ (lim[a] = rec /\ step[a] \in {"look", "idle", "own"})
+
 -----------------------------------------------------------------------------
 (* The account and Claude Code *)
 
@@ -302,10 +334,30 @@ Close ==
                    where, mv, mvBy, held>>
 
 \* Time reaches the reset.
+\* A far reset (`far`) is hours away: time first brings it near (Nears) where the account's
+\* record moves delegates (Swept).
 Reset ==
-    /\ win = "closed"
+    /\ win = "closed" /\ (~far \/ Swept = {})
     /\ win' = "open"
     /\ UNCHANGED <<n, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts, moveVars>>
+
+\* Time brings a far reset near (under `move_after`). The framework's steps take seconds and a
+\* far reset is hours away, so this comes only once no delegate waits to be moved (Sweepable,
+\* below), the move's claim made.
+Nears ==
+    /\ Swept # {} /\ far /\ win = "closed"
+    /\ \A a \in Swept : ~Sweepable(a)
+    /\ far' = FALSE
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+                   ghosts, room, where, mv, mvBy, held>>
+
+\* Usage reads a limit record of another agent on the account, one this spec does not name
+\* (a main, another delegate): the account is limited, whatever the agents here show.
+Elsewhere ==
+    /\ Swept # {} /\ win = "closed" /\ rec < n
+    /\ rec' = n
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rowVars, due, wkey, req, pend, restarts, ghosts,
+                   moveVars>>
 
 \* A turn that runs while the window is closed ends at the limit, and its record is written.
 \* An interactive session waits by itself where it can, or shows the menu.
@@ -404,7 +456,8 @@ Exit(a) ==
 \* while the row is at `look`.
 Unplaced ==
     UNCHANGED <<n, win, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
-                rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars>>
+                rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars,
+                acct>>
 
 Blind(a) ==
     /\ a \in Interactive /\ live[a] /\ step[a] = "look" /\ ~blind[a]
@@ -429,14 +482,18 @@ Ask ==
 \* reset, and a's row is `limited`, its screen to be read. An open limit prompt stays, and so
 \* does a press whose outcome is unknown: a record read late never makes it pressable again.
 \* The prompt is the row's step, so its step stays too (F-186's new-3): nothing acts on the
-\* row until the person answers or a turn runs.
+\* row until the person answers or a turn runs. A move claimed on the account's record stays too
+\* (F-416b: a running delegate may hit the limit itself first); the row is now its own record's,
+\* so its word is held before the move.
 Read(a) ==
     /\ hits[a] > seen[a]
     /\ seen' = [seen EXCEPT ![a] = hits[a]]
     /\ rec' = Max(rec, hitLim[a])
     /\ lim' = [lim EXCEPT ![a] = hitLim[a]]
-    /\ step' = [step EXCEPT ![a] = IF @ \in {"unknown", "prompt"} THEN @ ELSE "look"]
+    /\ step' = [step EXCEPT ![a] =
+                    IF @ \in {"unknown", "prompt"} \/ (@ = "move" /\ acct[a]) THEN @ ELSE "look"]
     /\ cp' = [cp EXCEPT ![a] = FALSE]
+    /\ acct' = [acct EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<n, win, near, ccVars, outside, label, byPerson, pp, goes, noted, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
 
@@ -445,6 +502,7 @@ Read(a) ==
 \* cannot place (`blind`) is not read: LookBound.
 Look(a) ==
     /\ step[a] = "look" /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ ~(a \in Swept /\ AwayReady(a))
     /\ a \in Headless \/ ~live[a] \/ ~blind[a]
     /\ CASE a \in Headless \/ ~live[a] \/ screen[a] = "input" ->
               step' = [step EXCEPT ![a] = "idle"] /\ UNCHANGED <<label, byPerson, cp>>
@@ -471,6 +529,7 @@ Look(a) ==
 LookBound(a) ==
     /\ Break # "NoLookBound"
     /\ step[a] = "look" /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ ~(a \in Swept /\ AwayReady(a))
     /\ a \in Interactive /\ live[a]
     /\ step' = [step EXCEPT ![a] = "prompt"]
     /\ pp' = [pp EXCEPT ![a] = TRUE]
@@ -568,7 +627,7 @@ Overdue(a) ==
 \* while Claude Code's own wait shows; under NoBound the go-ons are not counted.
 GoOn(a) ==
     /\ step[a] = "idle" \/ (Break = "IgnoreOwnWait" /\ step[a] = "own")
-    /\ cc[a] \notin {"working", "done"}
+    /\ cc[a] \notin {"working", "done"} /\ ~acct[a]
     /\ Passed(lim[a]) /\ Current(a)
     /\ IF goes[a] >= Bound /\ Break # "NoBound"
        THEN /\ step' = [step EXCEPT ![a] = "prompt"]
@@ -624,7 +683,7 @@ Deliver(a) ==
 \* A turn ran after the limit: a's own wait, the word, a person. The row is no longer limited,
 \* and its open prompts are withdrawn.
 Continued(a) ==
-    /\ lim[a] > 0 /\ cc[a] \in {"working", "done"}
+    /\ lim[a] > 0 /\ cc[a] \in {"working", "done"} /\ ~acct[a]
     /\ lim' = [lim EXCEPT ![a] = 0]
     /\ step' = [step EXCEPT ![a] = "none"]
     /\ cp' = [cp EXCEPT ![a] = FALSE]
@@ -648,7 +707,7 @@ AnswerLimit(a) ==
     /\ pp' = [pp EXCEPT ![a] = FALSE]
     /\ goes' = [goes EXCEPT ![a] = 0]
     /\ streak' = [streak EXCEPT ![a] = 0]
-    /\ step' = [step EXCEPT ![a] = IF @ = "prompt" THEN "look" ELSE @]
+    /\ step' = [step EXCEPT ![a] = IF @ # "prompt" THEN @ ELSE IF acct[a] THEN "idle" ELSE "look"]
     /\ pressedOn' = [pressedOn EXCEPT ![a] = 0]
     /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
                    pend, restarts, stored, ownGone, grants, wrong, moveVars, moves>>
@@ -675,10 +734,14 @@ Rooms ==
 \* another usable account that has room, is moved: the agent row says first that this limit's
 \* move is claimed (the act's row in Acts), once per limit. A delegate moves on its own; a main
 \* session never does: its limit prompt opens, offering the move beside the wait. Under MoveMain
-\* a main moves as a delegate does; under MoveTwice the claim is not checked.
+\* a main moves as a delegate does; under MoveTwice the claim is not checked. A swept
+\* delegate (F-416b) is moved from `look` too, before its screen is read, and a row limited by
+\* the account's record alone once its turn ended: a running one's turn ends by itself or at
+\* the limit, its own record then.
 Away(a) ==
     /\ Others
-    /\ step[a] \in {"idle", "own"} /\ cc[a] \notin {"working", "done"}
+    /\ step[a] \in {"idle", "own"} \/ (step[a] = "look" /\ a \in Swept)
+    /\ cc[a] \notin {"working", "done"} \/ (acct[a] /\ cc[a] = "done")
     /\ ~Passed(lim[a]) /\ far /\ room /\ Current(a)
     /\ mv[a] # lim[a] \/ Break = "MoveTwice"
     /\ mv' = [mv EXCEPT ![a] = lim[a]]
@@ -713,6 +776,7 @@ AnswerMove(a) ==
 \* report stays taken. Under RefuseFinished it is refused for such a row, and nothing goes on.
 Hold(a) ==
     /\ step[a] = "move" /\ held[a] # lim[a] /\ cc[a] \notin {"working", "done"} /\ Current(a)
+    /\ ~acct[a]
     /\ ~(Break = "RefuseFinished" /\ reported[a])
     /\ held' = [held EXCEPT ![a] = lim[a]]
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
@@ -728,23 +792,53 @@ Moved(a) ==
     /\ cc' = [cc EXCEPT ![a] = "working"]
     /\ screen' = [screen EXCEPT ![a] = "input"]
     /\ stale' = [stale EXCEPT ![a] = FALSE]
+    /\ acct' = [acct EXCEPT ![a] = FALSE]
 
+\* A row limited by the account's record alone (acct, F-416b) has no word held: it moves idle,
+\* or once its running turn ended; while the turn runs the Mover's drain may fail it to the
+\* prompt. Moved, its row is not limited: the limit was the other account's.
 MoveAct(a) ==
-    /\ step[a] = "move" /\ cc[a] \notin {"working", "done"} /\ Current(a) /\ held[a] = lim[a]
+    /\ step[a] = "move" /\ Current(a)
+    /\ acct[a] \/ (cc[a] \notin {"working", "done"} /\ held[a] = lim[a])
     /\ moves' = [moves EXCEPT ![a][lim[a]] = IF mvBy[a] THEN @ ELSE @ + 1]
     /\ wrong' = wrong \cup (IF a \in Mains /\ ~mvBy[a] THEN {"moved a main unasked"} ELSE {})
-    /\ \/ /\ room /\ Moved(a)
-          /\ step' = [step EXCEPT ![a] = "moved"]
+    /\ \/ /\ room /\ cc[a] # "working" /\ Moved(a)
+          /\ step' = [step EXCEPT ![a] = IF acct[a] THEN "none" ELSE "moved"]
+          /\ lim' = [lim EXCEPT ![a] = IF acct[a] THEN 0 ELSE @]
           /\ UNCHANGED pp
        \/ /\ step' = [step EXCEPT ![a] = "prompt"]
           /\ pp' = [pp EXCEPT ![a] = TRUE]
-          /\ UNCHANGED <<cc, screen, live, stale, where>>
-       \/ /\ room /\ Moved(a)
+          /\ UNCHANGED <<cc, screen, live, stale, where, lim, acct>>
+       \/ /\ room /\ cc[a] # "working" /\ Moved(a)
           /\ step' = [step EXCEPT ![a] = "prompt"]
           /\ pp' = [pp EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<n, win, near, autos, hits, hitLim, menus, outside, rec, seen, lim, label,
+          /\ UNCHANGED lim
+    /\ UNCHANGED <<n, win, near, autos, hits, hitLim, menus, outside, rec, seen, label,
                    byPerson, cp, goes, noted, due, wkey, req, pend, restarts, stored, ownGone,
                    pressedOn, streak, grants, far, room, mv, mvBy, held>>
+
+\* Usage's record of the account, far from its reset or not, is written onto a live delegate's
+\* row that has no limit (F-416b): `limited` by it, its own record none, waiting. Its move is
+\* Away's. Under WaitTurn it is not: a delegate is limited only by its own turn.
+Mark(a) ==
+    /\ Break # "WaitTurn"
+    /\ a \in Swept /\ lim[a] = 0 /\ live[a] /\ where[a] = "here" /\ Limited /\ Current(a)
+    /\ lim' = [lim EXCEPT ![a] = rec]
+    /\ step' = [step EXCEPT ![a] = "idle"]
+    /\ acct' = [acct EXCEPT ![a] = TRUE]
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, cp, pp, goes, noted,
+                   due, wkey, req, pend, restarts, ghosts, moveVars>>
+
+\* At the reset a row limited by the account's record alone is not limited any more, and its
+\* prompt is withdrawn: it has no turn to go on, so no word goes (GoOn is its own record's).
+AcctEnds(a) ==
+    /\ acct[a] /\ Passed(lim[a]) /\ step[a] # "move"
+    /\ lim' = [lim EXCEPT ![a] = 0]
+    /\ step' = [step EXCEPT ![a] = "none"]
+    /\ pp' = [pp EXCEPT ![a] = FALSE]
+    /\ acct' = [acct EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, cp, goes, noted,
+                   due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* Delegates reads a headless delegate's turn from its stream: the `result` that ends the turn
 \* its brief (or its word to go on) began is its report, and its work ends there. A result at a
@@ -756,7 +850,8 @@ Report(a) ==
     /\ reported' = [reported EXCEPT ![a] = TRUE]
     /\ wrong' = IF cc[a] = "hit" THEN wrong \cup {"reported a limit"} ELSE wrong
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars, blind>>
+                   stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars, blind,
+                   acct>>
 
 \* A start of new work is asked for: a delegate's, a main's, or a resume that must leave its
 \* account.
@@ -764,7 +859,7 @@ StartAsked ==
     /\ Starts /\ sr = "none"
     /\ sr' = "new"
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sAt, sp, blind>>
+                   ghosts, moveVars, reported, sAt, sp, blind, acct>>
 
 \* Its owner picks its account on Usage's record (Usage.pick): another usable account with
 \* room takes it; this one only while its record says it is not limited. Refused at a limit
@@ -780,7 +875,8 @@ Pick ==
          [] OTHER ->
               sr' = "granted" /\ grants' = grants + 1 /\ UNCHANGED <<sAt, sp>>
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, blind>>
+                   stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, blind,
+                   acct>>
 
 \* A person answers the start's limit prompt "wait": the row waits for its reset as it would.
 AnswerWait ==
@@ -788,7 +884,7 @@ AnswerWait ==
     /\ sr = "waiting" /\ sp
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sr, sAt, blind>>
+                   moveVars, reported, sr, sAt, blind, acct>>
 
 \* ... or "leave": the row is refused, `left`, and nothing starts.
 AnswerLeave ==
@@ -796,14 +892,14 @@ AnswerLeave ==
     /\ sr = "waiting" /\ sp
     /\ sr' = "left" /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
-                   moveVars, reported, sAt, blind>>
+                   moveVars, reported, sAt, blind, acct>>
 
 \* Its deadline, the reset plus the margin, takes the default, the wait, as the framework's.
 WaitDefault ==
     /\ sr = "waiting" /\ sp /\ Passed(sAt)
     /\ sp' = FALSE
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
-                   ghosts, moveVars, reported, sr, sAt, blind>>
+                   ghosts, moveVars, reported, sr, sAt, blind, acct>>
 
 \* At the reset plus the margin, its prompt answered or its default taken, the owner picks again
 \* under the row's own request id (Pick). Under NoRepick it starts on the pick it was refused by.
@@ -814,7 +910,7 @@ StartAtReset ==
        ELSE sr' = "again" /\ UNCHANGED grants
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, sAt, sp,
-                   blind>>
+                   blind, acct>>
 
 \* The Scheduler answers the other request at once: granted only where the gate admits.
 Answer ==
@@ -838,7 +934,7 @@ Restart ==
     \* at its reset waits to be picked again. A start whose row was not yet written is cut.
     /\ sr' = CASE sr = "new" -> "cut" [] sr = "again" -> "waiting" [] OTHER -> sr
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
-                   due, wkey, req, ghosts, moveVars, reported, sAt, sp, blind>>
+                   due, wkey, req, ghosts, moveVars, reported, sAt, sp, blind, acct>>
 
 -----------------------------------------------------------------------------
 
@@ -850,6 +946,7 @@ Init ==
     /\ mvBy = [a \in Agents |-> FALSE]
     /\ reported = [a \in Agents |-> a \in Finished]
     /\ held = [a \in Agents |-> 0]
+    /\ acct = [a \in Agents |-> FALSE]
     /\ moves =[a \in Agents |-> [k \in Limits |-> 0]]
     /\ cc = [a \in Agents |-> "working"]
     /\ screen = [a \in Agents |-> "input"]
@@ -885,9 +982,12 @@ Init ==
     /\ wrong = {}
 
 Framework(a) ==
-    \/ Read(a) \/ Look(a) \/ CreditsDefault(a) \/ CreditsGone(a) \/ Press(a) \/ Unsure(a)
+    \/ Look(a) \/ CreditsDefault(a) \/ CreditsGone(a) \/ Press(a) \/ Unsure(a)
     \/ Abandoned(a) \/ Overdue(a) \/ GoOn(a) \/ Send(a) \/ Sent(a) \/ Deliver(a) \/ Continued(a)
-    \/ Ended(a) \/ Away(a) \/ Hold(a) \/ MoveAct(a) \/ LookBound(a)
+    \/ Ended(a) \/ Away(a) \/ Hold(a) \/ LookBound(a)
+
+\* The framework's steps that write `acct`.
+RowFramework(a) == Read(a) \/ MoveAct(a) \/ Mark(a) \/ AcctEnds(a)
 
 Person(a) ==
     \/ GoesStale(a) \/ Esc(a) \/ Type(a) \/ Exit(a) \/ AnswerLimit(a) \/ AnswerMove(a) \/ Leave(a)
@@ -897,25 +997,29 @@ Person(a) ==
 Start == StartAsked \/ Pick \/ AnswerWait \/ AnswerLeave \/ WaitDefault \/ StartAtReset
 
 Next ==
-    \/ Kept(Close \/ Reset \/ Ask \/ Answer \/ Rooms)
+    \/ Kept(Close \/ Reset \/ Ask \/ Answer \/ Rooms \/ Nears \/ Elsewhere)
     \/ Restart \/ Start
     \/ \E a \in Agents :
           \/ Kept(Hit(a) \/ TurnEnds(a) \/ AutoGo(a) \/ Framework(a) \/ Person(a))
+          \/ KeptRow(RowFramework(a))
           \/ Report(a)
           \/ Blind(a) \/ Sees(a)
 
 Fairness ==
-    /\ WF_vars(Kept(Reset)) /\ WF_vars(Kept(Answer))
+    /\ WF_vars(Kept(Reset)) /\ WF_vars(Kept(Answer)) /\ WF_vars(Kept(Nears))
     /\ WF_vars(Pick) /\ WF_vars(WaitDefault) /\ WF_vars(StartAtReset)
     /\ \A a \in Agents :
           /\ WF_vars(Kept(Hit(a))) /\ WF_vars(Kept(AutoGo(a)))
-          /\ WF_vars(Kept(Read(a))) /\ WF_vars(Kept(Look(a))) /\ WF_vars(Kept(CreditsDefault(a)))
+          /\ WF_vars(KeptRow(Read(a))) /\ WF_vars(Kept(Look(a))) /\ WF_vars(Kept(CreditsDefault(a)))
           /\ WF_vars(Kept(CreditsGone(a))) /\ WF_vars(Kept(Press(a))) /\ WF_vars(Kept(Unsure(a)))
           /\ WF_vars(Kept(Abandoned(a))) /\ WF_vars(Kept(Overdue(a))) /\ WF_vars(Kept(GoOn(a)))
           /\ WF_vars(Kept(Send(a))) /\ WF_vars(Kept(Sent(a))) /\ WF_vars(Kept(Deliver(a)))
           /\ WF_vars(Kept(Continued(a))) /\ WF_vars(Kept(Ended(a))) /\ WF_vars(Kept(Away(a)))
-          /\ WF_vars(Kept(Hold(a))) /\ WF_vars(Kept(MoveAct(a)))
-          /\ WF_vars(Kept(LookBound(a)))
+          /\ WF_vars(Kept(Hold(a))) /\ WF_vars(KeptRow(MoveAct(a)))
+          /\ WF_vars(Kept(LookBound(a))) /\ WF_vars(KeptRow(Mark(a))) /\ WF_vars(KeptRow(AcctEnds(a)))
+          \* A swept delegate's move is claimed at a check that finds room, however often the other
+          \* account's room comes and goes: its look waits for that move, not the screen.
+          /\ a \in Swept => SF_vars(Kept(Away(a)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -940,6 +1044,7 @@ TypeOK ==
     /\ pend \in [Agents -> Limits] /\ restarts \in 0..MaxRestarts
     /\ far \in BOOLEAN /\ room \in BOOLEAN /\ where \in [Agents -> {"here", "there"}]
     /\ mv \in [Agents -> Limits] /\ mvBy \in [Agents -> BOOLEAN] /\ held \in [Agents -> Limits]
+    /\ acct \in [Agents -> BOOLEAN]
     /\ reported \in [Agents -> BOOLEAN]
     /\ sr \in StartRows /\ sAt \in Limits /\ sp \in BOOLEAN
 
@@ -989,6 +1094,12 @@ NoAgentLeftLimited == \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ pp[a] \/ st
 
 \* Liveness: a claimed move runs, or is a person's prompt: it never stops at its word (F-415).
 MoveEnds == \A a \in Agents : step[a] = "move" ~> step[a] # "move"
+
+\* Liveness (F-416b): a delegate on an account whose record is far from its reset, another
+\* account with room, has its move claimed for that limit, idle or running, its own turn at the
+\* limit or not; unless the other account has no room any more, or its process ended first (a
+\* gone delegate with no limit of its own has nothing to move). MoveOnce keeps it to one move.
+SweptMoved == \A a \in Swept : Sweepable(a) ~> (mv[a] = rec \/ ~room \/ ~live[a])
 
 \* Liveness: a row at `look` leaves it: the screen read places it, or past the bound its limit
 \* prompt opens from the record alone, even when the screen is never placed (F-416a).
