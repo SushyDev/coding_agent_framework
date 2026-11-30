@@ -100,20 +100,32 @@ defmodule CodingAgentFramework.Mains.Starts do
   dropped with one warning naming the keys and the row's id, not refused: an older row may hold
   a key a newer build no longer keeps.
 
+  Kept bytes that do not read as a map (a term that is not one, an atom this build never saw,
+  or none) answer `{:refused, :unreadable}`, not a request of nils, so the caller refuses the
+  row for what it is (F-365's new-1) and logs it. This function logs nothing for them: a reader
+  that only shows the row, as `Prompts` does, reads it on every pass.
+
       iex> bytes = :erlang.term_to_binary(%{project: "app", title: "Acme - app"})
-      iex> request = CodingAgentFramework.Mains.Starts.request(%{id: 3, start: bytes})
+      iex> {:ok, request} = CodingAgentFramework.Mains.Starts.request(%{id: 3, start: bytes})
       iex> {request.project, request.title, request.brief}
       {"app", "Acme - app", nil}
+      iex> bytes = :erlang.term_to_binary([:not, :a, :map])
+      iex> CodingAgentFramework.Mains.Starts.request(%{id: 4, start: bytes})
+      {:refused, :unreadable}
   """
-  @spec request(map) :: map
+  @spec request(map) :: {:ok, map} | {:refused, :unreadable}
   def request(row) do
     {request, problems} = Store.load(row[:start], @request)
 
-    for {:unknown_fields, keys} <- problems do
-      Logger.warning("mains: start #{row[:id]}'s kept request drops keys #{inspect(keys)}")
-    end
+    if Enum.any?(problems, &(&1 in [:unreadable, :not_a_map])) do
+      {:refused, :unreadable}
+    else
+      for {:unknown_fields, keys} <- problems do
+        Logger.warning("mains: start #{row[:id]}'s kept request drops keys #{inspect(keys)}")
+      end
 
-    request
+      {:ok, request}
+    end
   end
 
   @doc "Sets `fields` on row `id`."
