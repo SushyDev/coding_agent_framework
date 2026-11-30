@@ -1671,6 +1671,97 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
   end
 
+  # F-413: the app's own sockets, as socket activation passes them, are the listeners'. Each is
+  # held open by this test as the app's node would be, so the fd outlives the listener on it.
+  test "the listeners serve on the app's sockets, and a restarted one serves on the same fd",
+       ctx do
+    {intake, port} = loopback_socket()
+    {mcp, mcp_port} = loopback_socket()
+    {:ok, fd} = :inet.getfd(intake)
+    {:ok, mcp_fd} = :inet.getfd(mcp)
+    parts = %{intake_http: %{fd: fd}, mcp_http: %{fd: mcp_fd}}
+    config = %{ctx.config | ports: %{intake: port, mcp: mcp_port}, parts: parts}
+    sup = start_supervised!({CodingAgentFramework, config})
+
+    assert {:ok, "HTTP/1.1 401 " <> _} = no_secret_hook(port)
+    assert {:ok, "HTTP/1.1 " <> _} = no_secret_hook(mcp_port)
+
+    # A request sent while the listener is down waits in the socket's backlog, and the listener
+    # its supervisor starts again takes the same fd and answers it.
+    :ok = Supervisor.terminate_child(sup, :intake_http)
+    {:ok, waiting} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+    :ok =
+      :gen_tcp.send(waiting, "POST /hooks/work HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n")
+
+    assert {:ok, _} = Supervisor.restart_child(sup, :intake_http)
+    assert {:ok, "HTTP/1.1 401 " <> _} = :gen_tcp.recv(waiting, 0, 5_000)
+    assert {:ok, "HTTP/1.1 401 " <> _} = no_secret_hook(port)
+
+    # The listeners close their sockets before this test closes its own, as an app's node
+    # never holds a second port on the fd: two ports in one node on one fd take its polling
+    # from each other.
+    :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+  end
+
+  # F-413: the framework does not choose an inherited socket's address, so it reads it, and
+  # refuses a start whose socket is not 127.0.0.1 on the advertised port, or is no socket.
+  test "a listener's fd that is not loopback on its port, or not usable, refuses the start",
+       ctx do
+    {:ok, any} = :gen_tcp.listen(0, ip: {0, 0, 0, 0}, active: false)
+    on_exit(fn -> :gen_tcp.close(any) end)
+    {:ok, any_port} = :inet.port(any)
+    {:ok, any_fd} = :inet.getfd(any)
+    {local, local_port} = loopback_socket()
+    {:ok, local_fd} = :inet.getfd(local)
+
+    with_fd = fn ports, parts ->
+      %{ctx.config | ports: Map.merge(ctx.config.ports, ports), parts: parts}
+    end
+
+    config = with_fd.(%{intake: any_port}, %{intake_http: %{fd: any_fd}})
+
+    assert CodingAgentFramework.start_link(config) ==
+             {:refused, {:fd_not_loopback, :intake_http, {{0, 0, 0, 0}, any_port}}}
+
+    # Loopback, but not the port the MCP config points at.
+    config = with_fd.(%{}, %{mcp_http: %{fd: local_fd}})
+
+    assert CodingAgentFramework.start_link(config) ==
+             {:refused, {:fd_not_loopback, :mcp_http, {{127, 0, 0, 1}, local_port}}}
+
+    config = with_fd.(%{}, %{intake_http: %{fd: 1_000_000}})
+
+    assert CodingAgentFramework.start_link(config) ==
+             {:refused, {:fd_unusable, :intake_http, :ebadf}}
+
+    for bad <- [-1, "3", 1.5] do
+      fields = Keyword.put(ctx.fields, :parts, %{intake_http: %{fd: bad}})
+      assert Config.new(fields) == {:refused, {:bad, :parts, {:intake_http, :fd}}}
+    end
+
+    # The refused starts started nothing and left the home free.
+    start_supervised!({CodingAgentFramework, ctx.config})
+  end
+
+  # A listening socket on 127.0.0.1 that this test holds open, and its port.
+  defp loopback_socket do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false)
+    on_exit(fn -> :gen_tcp.close(socket) end)
+    {:ok, port} = :inet.port(socket)
+    {socket, port}
+  end
+
+  # A hook posted with no secret: the intake's plug answers it 401.
+  defp no_secret_hook(port) do
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+    :ok =
+      :gen_tcp.send(socket, "POST /hooks/work HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n")
+
+    :gen_tcp.recv(socket, 0, 5_000)
+  end
+
   # The secret the account's hooks post with, as the start wrote them.
   defp hook_secret(home) do
     {:ok, accounts} = Accounts.new(home, ["work"])

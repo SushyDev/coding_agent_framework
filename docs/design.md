@@ -1284,7 +1284,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `projects`, `mains` | the projects, and the main sessions declared on them | none |
 | `main_model`, `operator` | a main session's model; the operator's name | `"opus"`, `"operator"` |
 | `permission_modes` | each role's `--permission-mode` (`main`, `interactive`, `headless`), pinned, not the account's own default; `manual` asks before a tool runs, so the request reaches the inbox (F-227) | `auto`, `auto`, `manual` |
-| `ports` | `%{intake, mcp}` on 127.0.0.1 | required, unless `agents: false` |
+| `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused | required, unless `agents: false` |
 | `git` | the author agents commit as, and each project's override | no author |
 | `claude`, `env`, `user` | what every launch shares; the OS user (required on macOS) | required, `env` with its `path` for every tree (F-203); with `agents: false` only `env` (F-201) |
 | `tool_timeout`, `margin` | Claude Code's MCP tool timeout, and what `run_delegate` keeps under it | 1 h, 1 min |
@@ -1298,7 +1298,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
-| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354) | each part's |
+| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314) and `fd` (F-413); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354) | each part's |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |

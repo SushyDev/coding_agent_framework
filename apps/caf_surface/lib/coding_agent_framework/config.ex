@@ -279,13 +279,18 @@ defmodule CodingAgentFramework.Config do
     `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `intake_http` and `mcp_http`
     `shutdown_timeout`, how long a listener waits on its open connections at a stop before it
     ends them (5 s by default; about 500 ms is enough, since a stop ends a held hook either
-    way, F-314); `intake_drain` `timeout`, how long a stop's drain waits for each held hook's
+    way, F-314), and `fd`, a listening socket the app holds open across a restart of its node
+    (systemd's `LISTEN_FDS`, launchd's `Sockets`) for the listener to take in place of opening
+    its own (none by default, F-413): it must be bound to 127.0.0.1 on the listener's port in
+    `ports`, or the start is refused `{:refused, {:fd_not_loopback, part, {ip, port}}}`, and one
+    the node cannot listen on is refused `{:refused, {:fd_unusable, part, reason}}`; a
+    listener its supervisor restarts takes the same fd again; `intake_drain` `timeout`, how long a stop's drain waits for each held hook's
     pass to be written before the listener goes (2 s by default, F-335), and the bound of the
     scheduler's drain's call at a stop too (F-340) and of the remote runs' drain's wait for
     each followed stream's end (F-354); `prompts` `tool_input_bound`, the most
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
     16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
-    call's `tool_input` (F-381). Each is ms but for a count and a name. An option not named is the part's own
+    call's `tool_input` (F-381). Each is ms but for a count, a name and an fd. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
 
@@ -793,9 +798,9 @@ defmodule CodingAgentFramework.Config do
     transcripts: [timeout: :ms],
     stream: [timeout: :ms, wake: :ms],
     mcp: [cap: :ms],
-    intake_http: [shutdown_timeout: :ms],
+    intake_http: [shutdown_timeout: :ms, fd: :fd],
     intake_drain: [timeout: :ms],
-    mcp_http: [shutdown_timeout: :ms]
+    mcp_http: [shutdown_timeout: :ms, fd: :fd]
   }
 
   @doc """
@@ -842,6 +847,8 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:ms, v), do: is_integer(v) and v > 0
   defp typed?({:ms, below}, v), do: typed?(:ms, v) and v < below
   defp typed?(:count, v), do: is_integer(v) and v > 0
+  # `:gen_tcp` reads a negative fd as none and opens a socket of its own (F-413).
+  defp typed?(:fd, v), do: is_integer(v) and v >= 0
   defp typed?(:path, v), do: path?(v)
   defp typed?(:name, v), do: is_binary(v) and String.trim(v) != ""
   defp typed?(:ms_or_nil, v), do: v == nil or typed?(:ms, v)

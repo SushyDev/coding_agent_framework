@@ -386,10 +386,11 @@ defmodule CodingAgentFramework.ConfigTest do
       :path => "/srv/caf/old.db",
       :name => "sam",
       :ms_or_nil => nil,
-      :by_class => %{main: 1, landing: 2, builder: 3, heavy: 4}
+      :by_class => %{main: 1, landing: 2, builder: 3, heavy: 4},
+      :fd => 0
     }
 
-    bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " "}
+    bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " ", :fd => -1}
     bad = Map.put(bad, :by_class, %{main: 1})
 
     for {part, options} <- Config.parts(), {option, type} <- options do
