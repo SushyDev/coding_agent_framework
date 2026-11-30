@@ -72,7 +72,12 @@ defmodule CodingAgentFramework.Scheduler do
   its room; its holder's end releases it as any lease, or, once its host has been expired for
   the pool's `lost` ms, it is released `host_lost`. A host a placement found away
   (`away/3`, F-394) is passed over, as a late beat is, until a beat of it written after the
-  mark. Without `pool:` a pool request is refused `:no_pool`.
+  mark. A pool request may name its `run:` (F-399, `Pool.tla`'s `NoGrantBesideOwn`; a
+  non-empty string or nil, else `{:bad, :run}`), written on its lease: it is not granted a host
+  where an unreleased lease of the same run is, since that run's older job there, not yet read
+  ended, holds the copy, and a placement there would be refused `copy_busy` at once. It takes
+  that host again once that lease is released, so with no other host it waits. No ssh: the
+  grant reads the leases it already reads. Without `pool:` a pool request is refused `:no_pool`.
 
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
@@ -603,9 +608,10 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
-  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not marked away, or nil.
+  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not marked away and
+  # holding no lease of the request's run (F-399), or nil.
   defp place(s, req, beats, leases, t) do
-    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away)
+    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away, req.run)
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] -> name
@@ -795,17 +801,23 @@ defmodule CodingAgentFramework.Scheduler do
   defp host_of(%{where: _}, _s), do: {:refused, {:bad, :where}}
   defp host_of(_req, s), do: {:ok, s.host}
 
-  # A pool request's needs (`Pool.Place.needs/1`, F-369's shape) and its run's history key.
+  # A pool request's needs (`Pool.Place.needs/1`, F-369's shape), its run's history key, and
+  # its run's name (F-399).
   defp pool_fields(req, :pool) do
+    run = req[:run]
+
     case {Place.needs(req[:needs]), req[:key]} do
       {:bad, _} ->
         {:refused, {:bad, :needs}}
 
-      {{:ok, needs}, key} when is_nil(key) or is_binary(key) ->
-        {:ok, Map.merge(req, %{needs: needs, key: key})}
-
-      _bad_key ->
+      {{:ok, _}, key} when not (is_nil(key) or is_binary(key)) ->
         {:refused, {:bad, :key}}
+
+      {{:ok, needs}, key} when is_nil(run) or (is_binary(run) and run != "") ->
+        {:ok, Map.merge(req, %{needs: needs, key: key, run: run})}
+
+      _bad_run ->
+        {:refused, {:bad, :run}}
     end
   end
 

@@ -267,6 +267,68 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     assert Enum.sort(rows_on(c, "a", "q")) == ["q-1", "q-2"]
   end
 
+  # F-399: run `cb`'s first job, alone in its copy, runs on a until its host stops answering and
+  # its lease is lost; the host then answers and beats again, its job still running there.
+  defp lost_on_a(c, opts) do
+    me = self()
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    spawn_link(fn -> send(me, {:old, run(c, "wait-cb-1", opts.(lease_read: 300))}) end)
+    {:ok, _} = running(c, "wait-cb-1")
+    %{lease: fence} = row(c, "wait-cb-1")
+    signal(c, "a", "STOP")
+    Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
+    assert_receive {:old, {:unknown, {:lost, ^fence}}}, 10_000
+    signal(c, "a", "CONT")
+    beat(c, "a")
+  end
+
+  defp of_run(c, host, run),
+    do: for(%{id: id, host: ^host, run: ^run} <- Jobs.rows(c.jobs), do: id)
+
+  test "NoGrantBesideOwn: a run whose old job still holds a is granted b, not a", c do
+    cb = fn more -> pool([where: %{project: "p", name: "cb"}, alone: true, run: "cb"] ++ more) end
+    lost_on_a(c, cb)
+    # a ranks first (more free cores) and has room; only the run's lease there keeps it off.
+    beat(c, "b", free_cores: 1)
+
+    assert {{:ok, %{exit: 0}}, 2} = ask(c, "cb", 2, 5, cb.([]))
+    assert %{host: "b", state: "exited"} = row(c, "cb-2")
+    assert of_run(c, "a", "cb") == ["wait-cb-1"]
+    File.write!(Path.join(c.dir, "go"), "")
+  end
+
+  test "NoGrantBesideOwn: with only a, the ask waits with no row there until the old job ends",
+       c do
+    cb = fn more -> pool([where: %{project: "p", name: "cb"}, alone: true, run: "cb"] ++ more) end
+    lost_on_a(c, cb)
+    # A shared unit makes the queued request visible in `Scheduler.waiting/1`.
+    opts = cb.(lease: %{pool()[:lease] | units: %{"slot" => 1}})
+    me = self()
+    spawn_link(fn -> send(me, {:answer, run(c, "cb-2", opts)}) end)
+    await(fn -> if Scheduler.waiting(c.scheduler)["slot"] == 1, do: {:ok, :queued} end)
+
+    # A check of the Scheduler's grants nothing: a's beat is fresh, but the run's lease holds it.
+    Scheduler.cue(c.scheduler, %{topic: "jobs"})
+    assert %{"slot" => 1} = Scheduler.waiting(c.scheduler)
+    assert of_run(c, "a", "cb") == ["wait-cb-1"]
+    assert lease_of(c, "cb-2") == nil
+
+    # The old job ends and its row is read ended: its lease is released, and the ask is granted
+    # a. That end is under the run's current fence, so it is the run's (F-371): the grant is
+    # refused `run_ended`, and nothing more runs on a.
+    File.write!(Path.join(c.dir, "go"), "")
+
+    await(fn ->
+      Jobs.cue(c.jobs, %{topic: "jobs"})
+      if row(c, "wait-cb-1").state == "exited", do: {:ok, :ended}
+    end)
+
+    assert_receive {:answer, {:refused, {:run_ended, "wait-cb-1"}}}, 20_000
+    assert {:ok, %{host: "a"}} = released(c, "cb-2")
+    assert of_run(c, "a", "cb") == ["wait-cb-1"]
+    assert {:ok, %{id: "wait-cb-1", state: "exited"}} = Jobs.result(c.jobs, "cb")
+  end
+
   test "too long for the pool: refused before any row", c do
     assert {:refused, :too_long_for_pool} = run(c, "t1", pool(timeout: 600_000))
     assert {:refused, {:no_job, "t1"}} = Jobs.row(c.jobs, "t1")
