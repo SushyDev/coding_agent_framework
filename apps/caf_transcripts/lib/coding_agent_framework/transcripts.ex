@@ -55,6 +55,8 @@ defmodule CodingAgentFramework.Transcripts do
   alias CodingAgentFramework.Transcripts.{Fold, Table}
 
   @timeout 10_000
+  # The label of each reader's table of offsets (`offset/4`); not a registered name.
+  @offsets CodingAgentFramework.Transcripts.Offsets
   @first_read 1_048_576
   # `$2` is the host's tail, by its path from `Programs`; `-c +N` prints from byte N (POSIX).
   # With a bound (`$4`, bytes, and `$5`, the host's head) only that many bytes are read; a pipe
@@ -212,17 +214,49 @@ defmodule CodingAgentFramework.Transcripts do
 
   @doc """
   How far the reader has read the session `{account, session_id}`'s transcript: its fold's
-  offset in bytes, from memory, with no file read (F-261). A caller that read the transcript
-  before keeps what it found while this has not moved. Answers `{:ok, offset}`, or
-  `{:refused, :unknown_session}` for a session never read.
+  offset in bytes, with no file read (F-261). A caller that read the transcript before keeps
+  what it found while this has not moved. Answers `{:ok, offset}`, `{:refused,
+  :unknown_session}` for a session never read, or `{:refused, :no_transcripts}` when
+  `transcripts` is not a running `Transcripts` on this node.
+
+  It is read in the caller's process, from the table of offsets the reader keeps (F-405), so
+  it never waits behind the reader's file reads: during a read it answers the offset as the
+  last read that finished left it, as a call queued before that read would have. The table
+  belongs to the reader's process and ends with it; a reader started again fills its own from
+  its stored folds. The options are taken for the shape of the other reads and not used.
 
       Transcripts.offset(transcripts, "work", "s1")
       #=> {:ok, 812}
   """
   @spec offset(GenServer.server(), String.t(), String.t(), keyword) ::
-          {:ok, non_neg_integer} | {:refused, term} | {:unknown, term}
-  def offset(transcripts, account, session_id, opts \\ []),
-    do: call(transcripts, {:offset, {account, session_id}}, opts)
+          {:ok, non_neg_integer} | {:refused, term}
+  def offset(transcripts, account, session_id, _opts \\ []) do
+    with {:ok, table} <- offsets(transcripts) do
+      case :ets.lookup(table, {account, session_id}) do
+        [{_key, offset}] -> {:ok, offset}
+        [] -> {:refused, :unknown_session}
+      end
+    end
+  rescue
+    # The reader ended between finding its table and reading it: the table ended with it.
+    ArgumentError -> {:refused, :no_transcripts}
+  end
+
+  # The reader's table is found by its process among the node's tables, by the label every
+  # reader gives its own and the process that owns it. The label is no registered name: each
+  # reader's table is its own, so two readers in one VM never share one.
+  defp offsets(transcripts) do
+    pid = GenServer.whereis(transcripts)
+
+    found =
+      is_pid(pid) and
+        Enum.find(
+          :ets.all(),
+          &(:ets.info(&1, :name) == @offsets and :ets.info(&1, :owner) == pid)
+        )
+
+    if found, do: {:ok, found}, else: {:refused, :no_transcripts}
+  end
 
   @doc """
   A session's conversation from the transcript at `path`, read on this reader's host (F-260):
@@ -351,11 +385,18 @@ defmodule CodingAgentFramework.Transcripts do
 
     with {:ok, paths} <- Programs.take(programs, [:sh, :tail, :head, :wc]),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
+      folds = Table.folds(db, host.name)
+      # Protected: only this process writes it, any process reads it. No heir, so it ends
+      # with this process, and no caller trusts an offset a reader that died left behind.
+      offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
+      true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
+
       state = %{
         host: host,
         accounts: opts |> Keyword.fetch!(:accounts) |> Enum.sort(),
         db: db,
-        folds: Table.folds(db, host.name),
+        folds: folds,
+        offsets: offsets,
         programs: paths,
         timeout: Keyword.get(opts, :timeout, @timeout),
         first_read: Keyword.get(opts, :first_read, @first_read)
@@ -400,16 +441,6 @@ defmodule CodingAgentFramework.Transcripts do
             :no_file -> {:ok, false}
             other -> other
           end
-      end
-
-    {:reply, reply, state}
-  end
-
-  def handle_call({:offset, key}, _from, state) do
-    reply =
-      case state.folds[key] do
-        %{fold: %{offset: offset}} -> {:ok, offset}
-        _ -> {:refused, :unknown_session}
       end
 
     {:reply, reply, state}
@@ -790,6 +821,10 @@ defmodule CodingAgentFramework.Transcripts do
 
     for %{scope: [host: host, account: account]} = result <- results,
         do: Reader.cue(state.notify, "transcripts:#{host}:#{account}", result)
+
+    # Each session that changed, its offset for `offset/4`, written before the read answers.
+    changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
+    true = :ets.insert(state.offsets, for(key <- changed, do: {key, folds[key].fold.offset}))
 
     ids = Enum.flat_map(results, & &1.ids)
     {{:ok, %{ids: ids, failed: Enum.reverse(failed)}}, %{state | folds: folds}}

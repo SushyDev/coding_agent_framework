@@ -538,6 +538,67 @@ defmodule CodingAgentFramework.TranscriptsTest do
       assert {:refused, :unknown_session} = Transcripts.contains(t, "a", "nope", "m", "t", 0)
     end
 
+    # F-405 (F-401's new-1): the offset was served by the reader's process, so it waited
+    # behind the reads queued before it. Here a tail stand-in holds each read until the test
+    # lets it go; the offset answers meanwhile, and two readers in one VM keep their own.
+    test "an offset answers while the reader is held in a read, and each reader keeps its own",
+         ctx do
+      gate = Path.join(ctx.dir, "gate")
+      held = Path.join(ctx.dir, "held")
+      tail = Path.join(ctx.dir, "held-tail")
+      sh = TestHost.program!(:sh)
+
+      File.write!(tail, """
+      #!#{sh}
+      if [ -e "#{gate}" ]; then
+        : > "#{held}"
+        while [ -e "#{gate}" ]; do sleep 0.05; done
+      fi
+      exec #{TestHost.program!(:tail)} "$@"
+      """)
+
+      File.chmod!(tail, 0o755)
+      programs = TestHost.programs(TestHost.host(), %{tail: tail})
+      one = prompt("p1", "go") <> "\n"
+      File.write!(ctx.path, one)
+      {:ok, t} = Transcripts.start_link(Keyword.put(ctx.opts, :programs, programs))
+      {:ok, %{failed: []}} = Transcripts.read(t, [{"a", "s1", ctx.path}])
+
+      other = Path.join(ctx.dir, "other")
+      File.mkdir_p!(other)
+      two = Path.join(other, "s1.jsonl")
+      File.write!(two, one <> one)
+      opts = Keyword.put(ctx.opts, :db, Path.join(other, "t.db"))
+      {:ok, u} = Transcripts.start_link(opts)
+      {:ok, %{failed: []}} = Transcripts.read(u, [{"a", "s1", two}])
+
+      # The reader is held in a text read: the offset still answers, and so does the other
+      # reader's, each its own.
+      File.write!(gate, "")
+      File.write!(ctx.path, one, [:append])
+      reading = Task.async(fn -> Transcripts.text(t, "a", "s1", 0, timeout: 60_000) end)
+      {:ok, _} = TestHost.await(fn -> if File.exists?(held), do: {:ok, true} end, 30_000)
+
+      assert {:ok, byte_size(one)} == Transcripts.offset(t, "a", "s1")
+      assert {:ok, 2 * byte_size(one)} == Transcripts.offset(u, "a", "s1")
+      assert {:refused, :unknown_session} = Transcripts.offset(t, "a", "s2")
+      assert Task.yield(reading, 0) == nil
+
+      File.rm!(gate)
+      assert {:ok, %{bytes: bytes, from: 0}} = Task.await(reading, 60_000)
+      assert bytes == one <> one
+
+      # A read moves it before it answers; a reader that ended leaves no offset behind.
+      {:ok, %{failed: []}} = Transcripts.read(t)
+      assert {:ok, 2 * byte_size(one)} == Transcripts.offset(t, "a", "s1")
+      GenServer.stop(t)
+      assert {:refused, :no_transcripts} = Transcripts.offset(t, "a", "s1")
+
+      # Started again, it answers what it stored.
+      {:ok, t} = Transcripts.start_link(Keyword.put(ctx.opts, :programs, programs))
+      assert {:ok, 2 * byte_size(one)} == Transcripts.offset(t, "a", "s1")
+    end
+
     test "one Transcripts over every account: a session id in two accounts is two rows, read on its interval",
          ctx do
       moved = Path.join(ctx.dir, "s1-b.jsonl")

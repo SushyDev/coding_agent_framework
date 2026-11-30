@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.MailboxLoadTest do
   # the load, so a scaled bound of 20 s or more would pass a call the pass kept waiting.
   @bound 5_000
 
-  setup do
+  setup ctx do
     dir = test_dir()
     db = Path.join(dir, "caf.db")
     names = for n <- 1..@rows, do: "a#{n}"
@@ -85,8 +85,16 @@ defmodule CodingAgentFramework.MailboxLoadTest do
         {name, path}
       end
 
+    # Each read marks that it began, then waits: a test sees the reader is in a read.
     tail = Path.join(dir, "slow-tail")
-    File.write!(tail, "#!#{program!(:sh)}\nsleep #{@hold}\nexec #{program!(:tail)} \"$@\"\n")
+    hold = Map.get(ctx, :hold, @hold)
+    reading = Path.join(dir, "reading")
+
+    File.write!(
+      tail,
+      "#!#{program!(:sh)}\n: > #{reading}\nsleep #{hold}\nexec #{program!(:tail)} \"$@\"\n"
+    )
+
     File.chmod!(tail, 0o755)
 
     transcripts =
@@ -119,7 +127,62 @@ defmodule CodingAgentFramework.MailboxLoadTest do
       )
 
     {:ok, mtable} = Table.open(db)
-    {:ok, mailbox: mailbox, mtable: mtable, files: files, names: names, transcripts: transcripts}
+
+    {:ok,
+     mailbox: mailbox,
+     mtable: mtable,
+     files: files,
+     names: names,
+     transcripts: transcripts,
+     reading: reading}
+  end
+
+  # F-405 (F-401's new-1): the offset was served by the reader's process, behind its held
+  # reads, so a resume's launch read none within `Mailbox`'s 2 s and wrote 0. Here each read is
+  # held 1.0 s, F-401's variant, and six are queued: the reader is busy far past the 2 s while
+  # the launch reads the offset, which answers at once from the reader's table.
+  @tag hold: "1.0"
+  test "a resume's launch writes the offset while the reader is held in its reads", ctx do
+    m = ctx.mailbox
+    t = ctx.transcripts
+    size = File.stat!(ctx.files["back"]).size
+    {:ok, {:queued, back}} = Mailbox.message(m, "lead", "back", "welcome back")
+
+    File.rm_rf!(ctx.reading)
+
+    reads =
+      for _ <- 1..6,
+          do:
+            Task.async(fn ->
+              Transcripts.text(t, "work", "sid-back", 0, timeout: scaled(60_000))
+            end)
+
+    {:ok, _} = await(fn -> if File.exists?(ctx.reading), do: {:ok, true} end, scaled(30_000))
+
+    {offset, ms} = timed(fn -> Transcripts.offset(t, "work", "sid-back") end)
+    assert offset == {:ok, size}
+    assert ms < 1_000, "the offset took #{ms} ms: it waited behind a held read"
+    assert Task.yield(List.last(reads), 0) == nil, "the reader was not busy"
+
+    deadline = System.os_time(:millisecond) + scaled(60_000)
+    {launch, ms} = timed(fn -> Mailbox.launch(m, "back", deadline) end)
+    assert {:ok, %{id: ^back}} = launch
+    assert ms < @bound, "the launch took #{ms} ms"
+
+    {:ok, from} =
+      await(
+        fn ->
+          with %{from_byte: from} when is_integer(from) <- Table.get(ctx.mtable, back),
+               do: {:ok, from}
+        end,
+        scaled(5_000)
+      )
+
+    assert from == size, "the launch's offset read gave #{from}, not #{size}"
+    assert Task.yield(List.last(reads), 0) == nil, "the reader was not busy"
+
+    answers = Task.await_many(reads, scaled(60_000))
+    assert Enum.all?(answers, &match?({:ok, %{from: 0}}, &1)), inspect(answers)
   end
 
   test "message, launch and ended answer within the bound while a pass reads every row", ctx do

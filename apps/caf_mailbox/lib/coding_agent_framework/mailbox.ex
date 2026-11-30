@@ -338,7 +338,7 @@ defmodule CodingAgentFramework.Mailbox do
   start or resume the caller makes next, which must end by `deadline` (wall-clock ms). The
   caller tells the start's answer with `launched/3`. For a resume (the agent row names a
   session), the answer comes once that session's transcript offset is read from `Transcripts`'
-  memory (`Transcripts.offset/4`, F-289), with no file read, within 2 s; a session it never read,
+  table (`Transcripts.offset/4`, F-289, F-405), with no file read, within 2 s; a session it never read,
   or one whose offset is not read by then, is settled from the transcript's first byte. Answers `{:ok, %{id, uuid, text}}`,
   `{:ok, :none}` when no row is due, or `{:refused, reason}` with nothing marked:
   `{:sending, ids}` while a row to `to` is in flight, `:no_transcripts` for a `Mailbox` with no
@@ -2383,10 +2383,11 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # A resume's launch (F-289): its session's offset as the reader holds it, from memory
-  # (`Transcripts.offset/4`, no file read), read in a task before the caller's start, which may
-  # begin once it answers. No offset within `@offset` (a session never read, or a reader busy
-  # past it) is the file's first byte: the settle reads more, never less. A settle
+  # A resume's launch (F-289): its session's offset as the reader holds it, from its table
+  # (`Transcripts.offset/4`, no file read, and not behind the reader's reads: F-405), read in a
+  # task before the caller's start, which may begin once it answers. No offset within
+  # `@offset` (a session never read) is the file's first byte: the settle reads more, never
+  # less. A settle
   # reads from the first byte until the offset is written back here, a write the start's own
   # answer may come before: it goes only on the row as marked, of the session it was read for.
   defp launch_offset(s, m, srow, caller, reply) do
