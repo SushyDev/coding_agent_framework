@@ -1363,7 +1363,7 @@ defmodule CodingAgentFramework.Prompts do
     waiting =
       Enum.map(
         if(s.ddb, do: Delegates.Table.with_status(s.ddb, s.host, ["waiting"]), else: []),
-        &{"delegate", &1, Delegates.Table.request(&1)}
+        &{"delegate", &1, delegate_request(&1)}
       ) ++
         Enum.map(
           if(s.mdb, do: Mains.Starts.with_status(s.mdb, s.host, "waiting"), else: []),
@@ -1397,6 +1397,15 @@ defmodule CodingAgentFramework.Prompts do
     case Mains.Starts.request(row) do
       {:ok, request} -> request
       {:refused, :unreadable} -> %{project: nil}
+    end
+  end
+
+  # A waiting delegate's request, or none when its kept bytes do not read (F-391): its prompt
+  # still shows, so a person can leave it, and `Delegates` refuses the row at its deadline.
+  defp delegate_request(row) do
+    case Delegates.Table.request(row) do
+      {:ok, request} -> request
+      {:refused, :unreadable} -> %{parent: nil, project: nil}
     end
   end
 

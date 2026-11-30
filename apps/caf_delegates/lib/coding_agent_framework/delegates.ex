@@ -1158,9 +1158,8 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp repick(s, row) do
-    start = request(row)
-
-    with {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
+    with {:ok, start} <- request(row),
+         {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
          {:ok, account} <- pick(s) do
       # The call's time as `Table.starting/2` stamps it, which the agent row's start is read by.
       now = System.os_time(:millisecond)
@@ -1201,7 +1200,21 @@ defmodule CodingAgentFramework.Delegates do
 
   defp wait_answer(_s, _row, _choice, _who), do: {:refused, {:bad, :choice}}
 
-  defp request(row), do: Table.request(row)
+  # The row's kept request, or the row refused for it (F-391): a request that does not read is
+  # never taken as one of nils, which would name a wrong cause.
+  defp request(row) do
+    case Table.request(row) do
+      {:ok, start} ->
+        {:ok, start}
+
+      {:refused, why} ->
+        Logger.warning(
+          "delegates: start #{row.id}'s kept request is #{why}: the start is refused"
+        )
+
+        {:refused, {:request, why}}
+    end
+  end
 
   # Delegate.tla's StartTold and StartCleared (F-170): a start that answered queued at once,
   # once its row has left starting with no call under way, is told to the parent its row names,

@@ -912,6 +912,68 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert session_row(ctx, "app-unit-one") == nil
   end
 
+  # F-391 (F-390's new-1): a waiting row whose kept bytes do not read as a request is refused
+  # `{:request, :unreadable}` at its repick, with one warning naming its id, not
+  # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
+  # an atom this build never saw (written by hand, so this test never makes the atom).
+  test "a waiting start whose kept request does not read is refused for that", ctx do
+    name = "f391_an_atom_this_build_never_saw"
+    unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
+    assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
+    bad = [:erlang.term_to_binary([:not, :a, :map]), unseen]
+
+    {ids, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        ids = for {bytes, n} <- Enum.with_index(bad), do: kept(ctx, "unit/u#{n}", bytes)
+
+        for id <- ids do
+          assert {:ok, row} = cue_until(ctx, id, &(&1.status == "refused"))
+          assert row.reason == CodingAgentFramework.Store.text({:request, :unreadable})
+        end
+
+        # A pass after the refusals: each is warned of once.
+        cue(ctx, current(ctx))
+        ids
+      end)
+
+    for id <- ids do
+      assert [_] = Regex.scan(~r/start #{id}'s kept request is unreadable/, log)
+    end
+  end
+
+  # A waiting row due now, with no parent to tell, whose `start` column holds `bytes` as they
+  # are.
+  defp kept(ctx, branch, bytes) do
+    name = "app-" <> String.replace(branch, "/", "-")
+    keys = %{host: "test", name: name, branch: branch, model: "sonnet", brief_uuid: name}
+    row = Map.merge(keys, %{deadline: 0, until: 0, start: %{}})
+    id = Table.waiting(ctx.dtable, row)
+    :ok = Table.update(ctx.dtable, id, start: {:blob, bytes})
+    id
+  end
+
+  # F-391: a kept request read back whole is unchanged; one with a key `Table` does not list
+  # keeps its known keys and names the key it drops, not silently.
+  test "a waiting start's kept request reads back whole, and an unknown key is named" do
+    kept = %{parent: "main", project: "app", options: [x: 1], brief: "Go.", how: :tmux, meta: %{}}
+    bytes = :erlang.term_to_binary(kept)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ^kept} = Table.request(%{id: 51, start: bytes})
+      end)
+
+    refute log =~ "drops keys"
+    bytes = :erlang.term_to_binary(Map.put(kept, :gone, 1))
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, ^kept} = Table.request(%{id: 52, start: bytes})
+      end)
+
+    assert log =~ "start 52's kept request drops keys [:gone]"
+  end
+
   test "no delegate starts under a parent a move drains", ctx do
     id = Sessions.Table.declare(ctx.table, "test", "main", "app")
     :ok = Sessions.Table.update(ctx.table, id, move: "draining")
