@@ -5,7 +5,9 @@ defmodule CodingAgentFramework.Intake.Event do
 
   The row's `key` is what a second post of the same event repeats: `session_id` with the
   event's own id where it has one (`tool_use_id`, `prompt_id` for a prompt, the start's
-  `source`, `agent_id` for a subagent), and otherwise a hash of the body.
+  `source`, `agent_id` for a subagent), and otherwise a hash of the body. `Intake` adds the time
+  it received the post to the key of a `Stop` it holds and of every `ConfigChange` (F-385): each
+  is posted once, and two of them may carry the same body.
 
       iex> body = ~s({"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt_id": "p"})
       iex> CodingAgentFramework.Intake.Event.parse(body)

@@ -20,8 +20,12 @@
 (*                                                                         *)
 (* Models the allow and remove acts of CodingAgentFramework.Operator and  *)
 (* CodingAgentFramework.MCP (`allow_action`, `remove_allowed`), the        *)
-(* rules' writer (to be built after this model, F-382's split), and the  *)
-(* `ConfigChange` rows CodingAgentFramework.Intake keeps.                 *)
+(* rules' writer CodingAgentFramework.Refusals (F-385) with its            *)
+(* Refusals.Settings, and the `ConfigChange` rows                          *)
+(* CodingAgentFramework.Intake keeps (each post a row, Intake.tla's       *)
+(* EachChangeRow). Once the session has ended nothing reads the file: an   *)
+(* allow still waiting answers unknown then, and a removal answers at      *)
+(* once, as the writer's removal of an ended agent's rules does.           *)
 (*                                                                         *)
 (* Left abstract: the rule's text (a pure function of the refusal row);   *)
 (* the `Mailbox`'s own delivery of the notice (`Delivery.tla`): a notice   *)
@@ -157,20 +161,23 @@ Notice(r) ==
     /\ UNCHANGED <<alive, file, applied, ever, posts, allowAt, remove, removeAt,
                    writes, byAgent>>
 
-\* No read-back by the deadline: unknown, and no notice.
+\* No read-back by the deadline, or none to come since the session ended:
+\* unknown, and no notice.
 AllowExpire(r) ==
     /\ allow[r] = "waiting"
-    /\ now >= allowAt[r] + Bound
+    /\ now >= allowAt[r] + Bound \/ ~alive
     /\ allow' = [allow EXCEPT ![r] = "unknown"]
     /\ Tick
     /\ UNCHANGED <<alive, file, applied, ever, posts, allowAt, remove, removeAt,
                    writes, notices, byAgent>>
 
-\* The operator's removal of a rule an allow wrote, whatever its answer was.
+\* The operator's removal of a rule an allow wrote, whatever its answer was,
+\* or the framework's once the agent ended: it waits for a read-back only
+\* while the session runs.
 Remove(r) ==
     /\ allow[r] \in {"ok", "unknown"}
     /\ remove[r] = "none"
-    /\ remove' = [remove EXCEPT ![r] = "waiting"]
+    /\ remove' = [remove EXCEPT ![r] = IF alive THEN "waiting" ELSE "ok"]
     /\ removeAt' = [removeAt EXCEPT ![r] = now]
     /\ file' = file \ {r}
     /\ Tick
@@ -187,7 +194,7 @@ RemoveRead(r) ==
 
 RemoveExpire(r) ==
     /\ remove[r] = "waiting"
-    /\ now >= removeAt[r] + Bound
+    /\ now >= removeAt[r] + Bound \/ ~alive
     /\ remove' = [remove EXCEPT ![r] = "unknown"]
     /\ Tick
     /\ UNCHANGED <<alive, file, applied, ever, posts, allow, allowAt, removeAt,

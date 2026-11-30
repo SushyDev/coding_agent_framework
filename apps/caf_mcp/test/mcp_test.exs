@@ -125,6 +125,22 @@ defmodule CodingAgentFramework.MCPTest do
       {:unknown, {:timeout, 15_000}}
     end
 
+    # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
+    def allow_action(test, by, agent, refusal_id, _opts) do
+      send(test, {:allow_action, by, agent, refusal_id})
+      {:ok, %{rule_id: 3, rule: "Bash(mix test)"}}
+    end
+
+    def remove_allowed(test, by, rule_id, _opts) do
+      send(test, {:remove_allowed, by, rule_id})
+      if rule_id == 3, do: {:ok, %{rule_id: 3, removed_at: 9}}, else: {:refused, :not_found}
+    end
+
+    def allowed(test, filter, _opts) do
+      send(test, {:allowed, filter})
+      {:ok, [%{rule_id: 3, rule: "Bash(mix test)", removed: nil}]}
+    end
+
     # A `Mover` that begins every move at once.
     def move(test, actor, agent, opts) do
       send(test, {:move, actor, agent, opts})
@@ -594,7 +610,10 @@ defmodule CodingAgentFramework.MCPTest do
     assert_received {:answer_startup, "app-main", "trust", "Yes", "op"}
 
     # The operator's own tools are in its list alone (F-172's new-5).
-    own = ~w(answer_startup end_main withdraw reload_plugins set_model set_effort)
+    own =
+      ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action) ++
+        ~w(remove_allowed allowed_actions)
+
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []
     assert own -- Enum.map(MCP.tools(operator, "app-main"), & &1.name) == own
 
@@ -688,6 +707,60 @@ defmodule CodingAgentFramework.MCPTest do
     assert length(rows) == 3
   end
 
+  # F-385, Allow.tla's RuleOnlyFromOperator: an agent's call of the allow's tools is refused
+  # before `Refusals` is reached; the operator's reaches it under the operator's name.
+  test "only the operator allows, removes and lists allowed actions", ctx do
+    operator = operating(ctx)
+    main = token(elem(MCP.issue(operator, "app-main"), 1))
+
+    for {name, args} <- [
+          {"allow_action", %{"agent" => "app-fix", "refusal_id" => "refusal:w:s1:t1"}},
+          {"remove_allowed", %{"rule_id" => 3}},
+          {"allowed_actions", %{}}
+        ] do
+      assert tool(operator, main, name, args) == %{"refused" => "operator_only"}
+    end
+
+    refute_received {:allow_action, _, _, _}
+    refute_received {:remove_allowed, _, _}
+    refute_received {:allowed, _}
+
+    assert {:ok, %{rule_id: 3, rule: "Bash(mix test)"}} =
+             Operator.allow_action(operator, "app-fix", "refusal:w:s1:t1")
+
+    assert_received {:allow_action, "op", "app-fix", "refusal:w:s1:t1"}
+    assert {:ok, %{rule_id: 3}} = Operator.remove_allowed(operator, 3)
+    assert {:refused, :not_found} = Operator.remove_allowed(operator, 4)
+    assert_received {:remove_allowed, "op", 3}
+
+    assert {:refused, {:bad, :args}} =
+             MCP.operate(operator, "remove_allowed", %{"rule_id" => "3"})
+
+    assert {:ok, %{rules: [%{rule_id: 3}]}} =
+             Operator.allowed_actions(operator, agent: "app-fix", limit: 5)
+
+    assert_received {:allowed, filter}
+    assert Enum.sort(filter) == [agent: "app-fix", limit: 5]
+    assert {:refused, {:bad, {:option, :kind}}} = Operator.allowed_actions(operator, kind: "x")
+
+    # Without `refusals:` the tools are refused by name.
+    assert {:refused, :no_refusals} = MCP.operate(no_refusals(ctx), "allowed_actions", %{})
+  end
+
+  defp no_refusals(ctx) do
+    tree = fn -> [%{name: "app-main", parent: nil}] end
+    dir = Path.join(ctx[:dir] || test_dir(), "no-refusals")
+    File.mkdir_p!(dir)
+
+    opts =
+      [dir: dir, port: 4794, grants: Grants.new(tree, operator: "op"), acts: :unused] ++
+        Enum.map(~w(mailbox delegates services tracker stream)a, &{&1, {StandIn, self()}}) ++
+        [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
+        [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
+
+    start_supervised!(Supervisor.child_spec({MCP, opts}, id: :no_refusals))
+  end
+
   # F-269's new-2: a fix whose state read answers unknown takes no claim, since it has no state
   # to claim; the call is an act of its own, outcome unknown with the read's reason, and the
   # caller gets the unknown whole. A second such call is a second act.
@@ -730,7 +803,10 @@ defmodule CodingAgentFramework.MCPTest do
 
     opts =
       [dir: dir, port: 4793, grants: Grants.new(tree, operator: "op"), acts: acts] ++
-        Enum.map(~w(mailbox delegates services tracker stream mains prompts)a, &{&1, stand_in}) ++
+        Enum.map(
+          ~w(mailbox delegates services tracker stream mains prompts refusals)a,
+          &{&1, stand_in}
+        ) ++
         [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 

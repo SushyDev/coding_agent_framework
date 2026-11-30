@@ -124,11 +124,20 @@
 (* folds the waiter into Sessions' hand; the held permission request is a  *)
 (* prompt of Prompt.tla's (B1), which instances Hold. No gap for           *)
 (* Boxes.tla.                                                              *)
+(*                                                                         *)
+(* ConfigChange (F-385, from F-384's new-1): an event in Changes is one    *)
+(* change of a watched settings file, and each post of it is a change of   *)
+(* its own: Claude Code never retries a post, and two changes of one file  *)
+(* in one turn post the same body. So a change is never deduped (its key   *)
+(* is its body and the time Intake received it), and each post stored is  *)
+(* a row (EachChangeRow), which an allow's read-back counts on             *)
+(* (Allow.tla). Every other event is stored once (StoredOnce).            *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS
     Events,       \* hook events other than PermissionRequest, by id
+    Changes,      \* the events among Events that are ConfigChange posts, never deduped
     MaxPosts,     \* posts of one event: more than one is a duplicate
     MaxDialogs,   \* permission dialogs of the session, 1..MaxDialogs, in order
     MaxCalls,     \* tool calls of the session, each with its PreToolUse hook
@@ -157,10 +166,12 @@ Breaks == {
     "RefuseUnknown",    \* text whose write was cut is told refused, not unknown
     "NoCap",            \* the callback's block is handed at every count, past Claude Code's cap
     "CountInMemory",    \* the count of blocks is kept in memory, so a restart forgets it
-    "IgnorePause"       \* a Stop held while paused is decided by the callback
+    "IgnorePause",      \* a Stop held while paused is decided by the callback
+    "DedupeChanges"     \* a second ConfigChange of the same body is taken for the first
 }
 
 ASSUME Break \in Breaks
+ASSUME Changes \subseteq Events
 ASSUME MaxPosts \in Nat /\ MaxDialogs \in Nat /\ MaxCalls \in Nat /\ MaxRestarts \in Nat
 ASSUME MaxWaiters \in Nat /\ MaxTexts \in Nat
 ASSUME MaxStops \in Nat /\ MaxToolCalls \in Nat /\ MaxPauses \in Nat /\ Cap \in Nat \ {0}
@@ -354,12 +365,16 @@ Posted(e) ==
     /\ UNCHANGED <<toolVars, waiterVars, stopVars>>
     /\ UNCHANGED <<up, restarts, toStore, toAck, rows, acked, dialogVars>>
 
-\* The row is written once per event: a second post of it finds the row.
+\* The row is written once per event: a second post of it finds the row. A
+\* change's post is a change of its own, so each is a row: its key holds the
+\* time Intake received it.
 Stored(e) ==
     /\ up /\ inflight[e] > 0 /\ Break # "AckBeforeStore"
     /\ inflight' = [inflight EXCEPT ![e] = @ - 1]
     /\ toAck' = [toAck EXCEPT ![e] = @ + 1]
-    /\ rows' = [rows EXCEPT ![e] = IF @ = 0 \/ Break = "NoDedupe" THEN @ + 1 ELSE @]
+    /\ rows' = [rows EXCEPT ![e] =
+                  IF @ = 0 \/ Break = "NoDedupe" \/ (e \in Changes /\ Break # "DedupeChanges")
+                  THEN @ + 1 ELSE @]
     /\ UNCHANGED <<toolVars, waiterVars, stopVars>>
     /\ UNCHANGED <<up, restarts, posts, toStore, acked, dialogVars>>
 
@@ -871,8 +886,12 @@ TypeOK ==
 \* A 200 goes back only for an event whose row is written.
 AckedIsStored == \A e \in Events : acked[e] > 0 => rows[e] > 0
 
-\* An event posted twice has one row.
-StoredOnce == \A e \in Events : rows[e] <= 1
+\* An event posted twice has one row; two posts of a change are two changes.
+StoredOnce == \A e \in Events \ Changes : rows[e] <= 1
+
+\* Each change acknowledged has a row of its own, so a second change of the
+\* same body in one turn reads back too (F-384's new-1).
+EachChangeRow == \A e \in Changes : rows[e] >= acked[e]
 
 \* At most one answer goes to one hook.
 SentAtMostOnce == HP!OneResponse

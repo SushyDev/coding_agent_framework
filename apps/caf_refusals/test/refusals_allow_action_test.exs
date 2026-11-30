@@ -1,0 +1,355 @@
+defmodule CodingAgentFramework.RefusalsAllowActionTest do
+  @moduledoc """
+  The operator's allow (F-385, `Allow.tla`) over its real sources: a real `Intake` over HTTP,
+  real `Acts`, the agent rows `Sessions` keeps, each test's own git checkout, and the headless
+  stand-in, which watches its local settings as Claude Code 2.1.322 does and posts
+  `ConfigChange` (F-384). The `Mailbox` is a stand-in with its `notify/4`, so the test sees each
+  notice. Each step waits on an announced event: the stand-in's lines, the answer of the act,
+  and a read after a cue handed in.
+  """
+  use ExUnit.Case, async: true
+
+  doctest CodingAgentFramework.Refusals.Settings
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Acts, HeadlessStandIn, Intake, Refusals}
+  alias CodingAgentFramework.Refusals.{Settings, Table}
+  alias CodingAgentFramework.Sessions
+
+  @secret "s3cr3t"
+
+  defmodule Box do
+    @moduledoc false
+    # A `Mailbox` whose `notify/4` stores every notice and tells the test.
+    def notify(test, to, text, opts) do
+      send(test, {:notice, to, text, opts[:key]})
+      {:ok, {:queued, 1}}
+    end
+  end
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    me = self()
+    db = Path.join(dir, "caf.db")
+    {:ok, sdb} = Sessions.Table.open(db)
+    {:ok, rdb} = Table.open(db)
+
+    acts =
+      start_supervised!(
+        {Acts, db: Path.join(dir, "acts.db"), start_id: "s1", host: "h", instance: "o"}
+      )
+
+    refusals =
+      start_supervised!(
+        {Refusals,
+         host: "h",
+         db: db,
+         transcripts_db: db,
+         intake_db: db,
+         sessions_db: db,
+         acts: acts,
+         mailbox: {Box, me}}
+      )
+
+    # The intake's cues reach the refusals as `Cues` would hand them on, and the test.
+    notify = fn cue ->
+      send(me, cue)
+      Refusals.cue(refusals, cue)
+    end
+
+    intake = start_supervised!({Intake, db: db, host: "h", notify: notify})
+    plug = {Intake.Plug, intake: intake, secret: @secret}
+
+    server =
+      start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    settings = Path.join(dir, "settings.json")
+    File.write!(settings, JSON.encode!(%{"hooks" => Intake.hooks(port, "work", @secret)}))
+
+    %{dir: dir, sdb: sdb, rdb: rdb, acts: acts, refusals: refusals, settings: settings}
+  end
+
+  # A git checkout of the test's own, its directory created.
+  defp checkout(c, name) do
+    path = Path.join(c.dir, name)
+    File.mkdir_p!(path)
+    {_, 0} = System.cmd("git", ["init", "-q", path])
+    path
+  end
+
+  # An agent row running session `session` in `cwd`; answers its row id.
+  defp agent(c, name, cwd, session, status \\ "running") do
+    id = Sessions.Table.declare(c.sdb, "h", name, "app")
+
+    Sessions.Table.update(c.sdb, id,
+      account: "work",
+      session_id: session,
+      status: status,
+      cwd: cwd
+    )
+
+    id
+  end
+
+  # A refusal row of `agent`'s session, as `Refusals` writes one; answers its id.
+  defp refusal(c, agent, session, fields) do
+    id = "refusal:work:#{session}:toolu_#{System.unique_integer([:positive])}"
+    command = Keyword.get(fields, :command, "mix test")
+
+    row = %{
+      refusal_id: id,
+      account: "work",
+      session_id: session,
+      tool_use_id: List.last(String.split(id, ":")),
+      agent: agent,
+      subagent: nil,
+      tool_name: Keyword.get(fields, :tool, "Bash"),
+      tool_input: Keyword.get(fields, :input, JSON.encode!(%{"command" => command})),
+      tool_input_cut: Keyword.get(fields, :cut, false),
+      reason:
+        Keyword.get(
+          fields,
+          :reason,
+          "Permission to use Bash has been denied because Claude Code is running in don't ask mode."
+        ),
+      kind: Keyword.get(fields, :kind, "permission-rule"),
+      at: System.os_time(:millisecond),
+      own: false
+    }
+
+    Table.add(c.rdb, "h", [row], row.at)
+    id
+  end
+
+  defp until(claude, fragment, seen \\ []) do
+    receive do
+      {^claude, {:data, {:eol, line}}} ->
+        seen = [line | seen]
+        if line =~ fragment, do: Enum.reverse(seen), else: until(claude, fragment, seen)
+    after
+      scaled(10_000) -> flunk("no line with #{fragment}, after #{inspect(Enum.reverse(seen))}")
+    end
+  end
+
+  defp say(claude, uuid, text) do
+    line = JSON.encode!(%{"type" => "user", "uuid" => uuid, "message" => %{"content" => text}})
+    Port.command(claude, line <> "\n")
+  end
+
+  # The checkout's exclude, "" when git's template made none.
+  defp exclude(dir) do
+    case File.read(Path.join([dir, ".git", "info", "exclude"])) do
+      {:ok, text} -> text
+      {:error, :enoent} -> ""
+    end
+  end
+
+  defp allow_file(path), do: get_in(JSON.decode!(File.read!(path)), ["permissions", "allow"])
+
+  test "an allowed Bash call reads back, is noticed once and runs; a second in the turn too", c do
+    work = checkout(c, "work")
+    row = agent(c, "app-unit", work, "s1")
+    local = Settings.path(work)
+    # The file holds other keys and rules already; the writer keeps each as it was.
+    File.mkdir_p!(Path.dirname(local))
+
+    File.write!(
+      local,
+      JSON.encode!(%{"model" => "opus", "permissions" => %{"deny" => ["Bash(rm x)"]}})
+    )
+
+    path = HeadlessStandIn.write!(c.dir, :on_message, stand_in_idle(), local_settings: true)
+
+    claude =
+      Port.open({:spawn_executable, path}, [
+        :binary,
+        {:line, 65_536},
+        args: ["-p", "--session-id", "s1", "--settings", c.settings],
+        cd: work
+      ])
+
+    say(claude, "u1", "bash mix test --only unit")
+    until(claude, ~s("uuid":"r-u1"))
+    say(claude, "u2", "bash mix format")
+    until(claude, ~s("uuid":"r-u2"))
+    assert "refused mix format" in HeadlessStandIn.taken(c.dir)
+
+    first = refusal(c, "app-unit", "s1", command: "mix test --only unit")
+    second = refusal(c, "app-unit", "s1", command: "mix format")
+    wait = [wait: scaled(15_000)]
+
+    assert {:ok, %{rule_id: one, rule: "Bash(mix test --only unit)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-unit", first, wait)
+
+    assert_received {:notice, "app-unit", text, key}
+    assert key == "allow:#{one}"
+    assert text =~ ~s(Bash {"command":"mix test --only unit"})
+    assert "config_change" in HeadlessStandIn.taken(c.dir)
+
+    # The path is kept out of git, in the checkout's own exclude.
+    assert exclude(work) =~
+             ~r{^/\.claude/settings\.local\.json$}m
+
+    # A second allow in the same turn: the session posts the same body again, and the intake
+    # keeps it as a change of its own (F-384's new-1), so this one reads back too.
+    assert {:ok, %{rule_id: two, rule: "Bash(mix format)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-unit", second, wait)
+
+    assert_received {:notice, "app-unit", _, key}
+    assert key == "allow:#{two}"
+    refute_received {:notice, _, _, _}
+    assert Enum.count(HeadlessStandIn.taken(c.dir), &(&1 == "config_change")) == 2
+
+    assert allow_file(local) == ["Bash(mix test --only unit)", "Bash(mix format)"]
+
+    assert %{"model" => "opus", "permissions" => %{"deny" => ["Bash(rm x)"]}} =
+             JSON.decode!(File.read!(local))
+
+    # The agent retries the call it was told of, and it runs.
+    say(claude, "u3", "bash mix test --only unit")
+    until(claude, ~s("uuid":"r-u3"))
+    assert List.last(HeadlessStandIn.taken(c.dir)) == "ran mix test --only unit"
+
+    # The list names each rule, who and when; each act in `Acts` is the operator's, verified.
+    assert {:ok, [listed_two, listed_one]} = Refusals.allowed(c.refusals, agent: "app-unit")
+
+    assert %{
+             rule_id: ^one,
+             agent: "app-unit",
+             session_id: "s1",
+             rule: "Bash(mix test --only unit)",
+             refusal_id: ^first,
+             by: "op",
+             state: "ok",
+             removed: nil
+           } = listed_one
+
+    assert is_integer(listed_one.at) and listed_two.rule_id == two
+    {:ok, rows} = Acts.rows(c.acts, act: "allow_action")
+
+    assert Enum.map(rows, &{&1.actor, &1.target, &1.outcome}) ==
+             List.duplicate({"op", "app-unit", "verified"}, 2)
+
+    # The same refusal is allowed once.
+    assert {:refused, {:already_claimed, _}} =
+             Refusals.allow_action(c.refusals, "op", "app-unit", first, wait)
+
+    # A removal takes the rule out, keeps every other key, and is read back.
+    assert {:ok, %{rule_id: ^one}} = Refusals.remove_allowed(c.refusals, "op", one, wait)
+    assert allow_file(local) == ["Bash(mix format)"]
+    assert JSON.decode!(File.read!(local))["model"] == "opus"
+    assert {:ok, [_, %{removed: %{by: "op", state: "ok", at: at}}]} = Refusals.allowed(c.refusals)
+    assert is_integer(at)
+    assert {:refused, :removed} = Refusals.remove_allowed(c.refusals, "op", one, wait)
+    assert {:refused, :not_found} = Refusals.remove_allowed(c.refusals, "op", 999, wait)
+    refute_received {:notice, _, _, _}
+
+    # Once the session applied the removal, the call is refused again.
+    assert {:ok, _} =
+             await(
+               fn ->
+                 if Enum.count(HeadlessStandIn.taken(c.dir), &(&1 == "applied")) >= 3,
+                   do: {:ok, 1}
+               end,
+               scaled(5_000)
+             )
+
+    say(claude, "u4", "bash mix test --only unit")
+    until(claude, ~s("uuid":"r-u4"))
+    assert List.last(HeadlessStandIn.taken(c.dir)) == "refused mix test --only unit"
+    Port.close(claude)
+
+    # The agent ends: its rules are removed, each by the framework, with no wait.
+    Sessions.Table.update(c.sdb, row, status: "ended")
+    Refusals.cue(c.refusals, %{topic: "sessions:h", ids: [row]})
+
+    assert {:ok, [%{rule_id: ^two, removed: %{by: "framework", state: "ok"}}, _]} =
+             Refusals.allowed(c.refusals)
+
+    assert allow_file(local) == []
+    assert JSON.decode!(File.read!(local))["permissions"]["deny"] == ["Bash(rm x)"]
+    {:ok, rows} = Acts.rows(c.acts, act: "remove_allowed")
+
+    assert Enum.sort(Enum.map(rows, &{&1.actor, &1.outcome})) == [
+             {"framework", "verified"},
+             {"op", "verified"}
+           ]
+  end
+
+  test "with no read-back by the deadline the act is unknown, with no notice", c do
+    work = checkout(c, "quiet")
+    agent(c, "app-quiet", work, "s2")
+    id = refusal(c, "app-quiet", "s2", command: "mix compile")
+
+    assert {:unknown, :no_read_back} =
+             Refusals.allow_action(c.refusals, "op", "app-quiet", id, wait: 1_000)
+
+    refute_received {:notice, _, _, _}
+    # The rule stays written and listed.
+    assert allow_file(Settings.path(work)) == ["Bash(mix compile)"]
+
+    assert {:ok, [%{state: "unknown", removed: nil}]} =
+             Refusals.allowed(c.refusals, agent: "app-quiet")
+
+    assert {:ok, [%{outcome: "unknown", reason: reason}]} = Acts.rows(c.acts, act: "allow_action")
+    assert reason =~ "no_read_back"
+  end
+
+  test "each refusal of an allow writes nothing", c do
+    work = checkout(c, "work")
+    agent(c, "app-unit", work, "s1")
+    agent(c, "app-old", checkout(c, "old"), "s9", "ended")
+    shared = checkout(c, "shared")
+    agent(c, "app-a", shared, "sa")
+    agent(c, "app-b", shared, "sb")
+    tracked = checkout(c, "tracked")
+    agent(c, "app-tracked", tracked, "st")
+    File.mkdir_p!(Path.join(tracked, ".claude"))
+    File.write!(Settings.path(tracked), "{}")
+    # Forced: a person's global ignore may name the file already.
+    {_, 0} = System.cmd("git", ["-C", tracked, "add", "-f", ".claude/settings.local.json"])
+    plain = Path.join(c.dir, "plain")
+    File.mkdir_p!(plain)
+    agent(c, "app-plain", plain, "sp")
+
+    unit = &refusal(c, "app-unit", "s1", &1)
+
+    cases = [
+      {:not_found, "app-unit", "refusal:work:s1:none"},
+      # Another agent's refusal is not this one's.
+      {:not_found, "app-unit", refusal(c, "app-a", "sa", [])},
+      {:ended, "app-old", refusal(c, "app-old", "s9", [])},
+      # A refusal of an earlier session of the same agent.
+      {:ended, "app-unit", refusal(c, "app-unit", "s0", [])},
+      {:denied_by_rule, "app-unit",
+       unit.(reason: "Permission to use Bash with command mix test has been denied.")},
+      {:classifier_only, "app-unit",
+       unit.(tool: "SubagentHandback", input: ~s({"message":"done"}), kind: "automode-blocked")},
+      {:classifier_only, "app-unit", unit.(command: "python3", kind: "automode-blocked")},
+      {:input_cut, "app-unit", unit.(input: ~s({"command":"mix te), cut: true)},
+      {:no_narrow_rule, "app-unit", unit.(command: "rm *.log")},
+      {:no_narrow_rule, "app-unit", unit.(tool: "WebFetch", input: ~s({"url":"https://x"}))},
+      {:shared_directory, "app-a", refusal(c, "app-a", "sa", [])},
+      {:tracked, "app-tracked", refusal(c, "app-tracked", "st", [])},
+      {:not_git, "app-plain", refusal(c, "app-plain", "sp", [])}
+    ]
+
+    for {reason, agent, id} <- cases do
+      assert {reason, {:refused, reason}} ==
+               {reason, Refusals.allow_action(c.refusals, "op", agent, id, wait: 1_000)}
+    end
+
+    for dir <- [work, shared, plain], do: refute(File.exists?(Path.join(dir, ".claude")))
+    assert File.read!(Settings.path(tracked)) == "{}"
+
+    for dir <- [work, shared, tracked],
+        do: refute(exclude(dir) =~ "settings.local")
+
+    assert {:ok, []} = Refusals.allowed(c.refusals)
+    assert {:ok, []} = Acts.rows(c.acts, act: "allow_action")
+    refute_received {:notice, _, _, _}
+  end
+end

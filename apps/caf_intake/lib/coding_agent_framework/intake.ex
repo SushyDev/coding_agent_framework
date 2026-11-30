@@ -763,6 +763,11 @@ defmodule CodingAgentFramework.Intake do
         # is a hold of its own, under a key no other post repeats.
         store(%{row | hold: true, key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
 
+      # Intake.tla's Changes (F-385): each post is a change of the file, and two changes in one
+      # turn post the same body, so the key holds the time it was received and is never deduped.
+      %{event: "ConfigChange", problem: nil} = row ->
+        store(%{row | key: "#{row.key}:#{now()}:#{unique()}"}, account, from, state)
+
       row ->
         store(row, account, from, state)
     end

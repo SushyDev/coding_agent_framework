@@ -922,6 +922,22 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  The rules the operator's allows wrote in the instance the config named `instance` (F-385,
+  `CodingAgentFramework.Refusals.allowed/3`), newest first: each with its `rule_id`, agent,
+  session, rule text, the refusal it came from, who wrote it and when, its allow's `state`, and
+  `removed` (nil, or `%{by, at, state}`, `by` `framework` when its agent ended). `opts`:
+  `limit:` (1 to 200, 50 by default) and `agent:`. The allow and its removal are the
+  operator's acts, `CodingAgentFramework.Operator.allow_action/3` and `remove_allowed/2`.
+
+      {:ok, [%{rule_id: 3, rule: "Bash(mix test --only unit)", removed: nil}]} =
+        CodingAgentFramework.allowed_actions("a", agent: "app-unit")
+  """
+  @spec allowed_actions(String.t(), keyword) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def allowed_actions(instance, opts \\ []) do
+    with {:ok, refusals} <- part(instance, :refusals), do: Refusals.allowed(refusals, opts)
+  end
+
+  @doc """
   Sets open prompt `id` aside for `who`, a person, in the instance the config named
   `instance` (`Prompts.hide/3`): it stays open and answerable, `prompts/2` shows it `hidden:
   %{by, at}`, and `prompts(instance, hidden: false)` leaves it out. Cued on `prompts`. Answers
@@ -1655,15 +1671,18 @@ defmodule CodingAgentFramework do
              name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
            }
          end},
-        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381).
+        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381), and after
+        # `Acts` and `Mailbox`, which the operator's allow claims in and notifies through (F-385).
         {:refusals,
-         fn _ ->
+         fn pid ->
            {Refusals,
             host: host,
             db: db,
             transcripts_db: db,
             intake_db: db,
             sessions_db: db,
+            acts: pid.(:acts),
+            mailbox: {Mailbox, pid.(:mailbox)},
             notify: notify,
             name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
          end},
@@ -1815,6 +1834,7 @@ defmodule CodingAgentFramework do
               mover: {Mover, pid.(:mover)},
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
+              refusals: {Refusals, pid.(:refusals)},
               extensions: extensions}
            end
          end},

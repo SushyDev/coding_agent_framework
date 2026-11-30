@@ -51,6 +51,11 @@ defmodule CodingAgentFramework.Refusals.Rule do
   """
 
   @globs ~w(* ? [ ] { } \\)
+  # The bundle's `nxs` (its `Rxr` and the shells after it): an allow rule that names one of these
+  # as the whole command is set aside as dangerous when auto mode starts (`ite`, `xxr`).
+  @interpreters ["python", "python3", "python2", "node", "deno", "tsx", "ruby", "perl", "php"] ++
+                  ["lua", "npx", "bunx", "npm run", "yarn run", "pnpm run", "bun run", "bash"] ++
+                  ["sh", "ssh", "zsh", "fish", "eval", "exec", "env", "xargs", "sudo"]
 
   @doc """
   The narrowest rule for the refused call `row`: `{:ok, text}` or `{:refused,
@@ -69,6 +74,37 @@ defmodule CodingAgentFramework.Refusals.Rule do
   end
 
   def text(_row), do: {:refused, :no_narrow_rule}
+
+  @doc """
+  Whether Claude Code 2.1.322 would set aside any allow rule for the refused call `row`, so the
+  auto mode classifier still reviews it (F-382's "Auto mode's classifier and allow rules";
+  F-385): the tool declares `classifierOnly()` (in 2.1.322 only `SubagentHandback`), or the
+  rule is one `ite` calls dangerous. For an exact `Bash` rule that is a command that, trimmed
+  and in lower case, is one of the shells and interpreters of the bundle's list (`xxr` over
+  `nxs`); its other cases need a `*`, which `text/1` refuses anyway.
+
+      iex> alias CodingAgentFramework.Refusals.Rule
+      iex> Rule.classifier_only?(%{tool_name: "SubagentHandback", tool_input: ~s({"message":"x"})})
+      true
+      iex> Rule.classifier_only?(%{tool_name: "Bash", tool_input: ~s({"command":" Python3 "})})
+      true
+      iex> Rule.classifier_only?(%{tool_name: "Bash", tool_input: ~s({"command":"python3 a.py"})})
+      false
+  """
+  @spec classifier_only?(map) :: boolean
+  def classifier_only?(%{tool_name: "SubagentHandback"}), do: true
+
+  def classifier_only?(%{tool_name: "Bash", tool_input: input}) do
+    case decode(input) do
+      {:ok, %{"command" => command}} when is_binary(command) ->
+        String.downcase(String.trim(command)) in @interpreters
+
+      _ ->
+        false
+    end
+  end
+
+  def classifier_only?(_row), do: false
 
   @doc """
   A rule's text read back as Claude Code 2.1.322 reads it (`Z0`, `Er`, `g2s`): the first `(`
