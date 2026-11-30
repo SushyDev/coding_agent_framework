@@ -92,7 +92,25 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     jobs (F-337): name to `ssh`, the destination ssh reaches it by with the home's ssh config,
     `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
     its commands run in when it lacks `C.UTF-8`, and `slots`, the capacity of its `{"slot",
-    name}` resource (1). A host may not take the workstation's name.
+    name}` resource (1). A host may not take the workstation's name. A host with `"pool":
+    true` is a pool host (F-368), which a pool entry's run is granted (F-370), and `postgres`
+    names the file that says where its PostgreSQL server is, an absolute path
+    (`/etc/caf-host/postgres` on a pool host by default, F-387). A `pool` that is not a boolean
+    is `{key, :not_a_boolean}`, and a `postgres` that is not absolute `{key, :not_absolute}`.
+  - `pool`: the pool hosts' beat (F-368), `Hosts.pool/1`'s keys: `revision`, the flake
+    revision every pool host should run (required once a host is a pool host), and the bounds
+    `interval`, `timeout`, `expiry` and `lost` (ms), `cpu` and `memory` (percent) and `level`
+    (2 or 4), each with a default. Here `pi` takes the pool's runs:
+
+        "hosts": {"pi": {"ssh": "pi", "dir": "/caf", "pool": true,
+                         "postgres": "/etc/caf-host/postgres"}},
+        "pool": {"revision": "0a1b2c3d", "interval": 15000}
+
+    A key out of type is `{"pool.<key>", why}`: `:not_a_string` for `revision`,
+    `:not_positive` for a bound in ms, `:not_a_number` for `cpu` or `memory`, `:not_an_integer`
+    for `level`. `Config.new/1` checks the rest and refuses `{:bad, :pool, key}`: no
+    `revision` with a pool host, a `level` other than 2 or 4, a negative `cpu` or `memory`, an
+    `expiry` not past `interval` and `timeout` together.
   - `launch`: what every agent's launch shares: `claude` (by default devenv's, `CAF_CLAUDE`),
     `model` (a main session's, `opus`), and its environment, `home` (`HOME`), `path` (devenv's
     programs' directories, then `/usr/bin:/bin:/usr/sbin:/sbin`, so a session's tools are
@@ -130,12 +148,17 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   alias CodingAgentFramework.{Host, Programs, ToolHome}
 
   @top ~w(home instance accounts ports projects scheduler launch operator interval git
-           workstation hosts)
+           workstation hosts pool)
   @project ~w(origin trunk mains branches cap setup setup_timeout env git dir)
   @git ~w(name email signing_key)
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
-  @host ~w(ssh dir locale slots)
+  @host ~w(ssh dir locale slots pool postgres)
+  # The pool hosts' beat (F-368), `Hosts.pool/1`'s keys: each key's atom.
+  @pool Map.new(
+          ~w(revision interval timeout expiry cpu memory level lost)a,
+          &{Atom.to_string(&1), &1}
+        )
   @heavy ~w(match class host forwards needs name pool db)
   # A pool entry's database (F-372, F-388).
   @db ~w(template migrate)
@@ -180,6 +203,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, hosts} <- hosts(Map.get(data, "hosts", %{}), workstation),
          known = [workstation | Map.keys(hosts)],
          {:ok, scheduler} <- scheduler(Map.get(data, "scheduler", %{}), known),
+         {:ok, pool} <- pool_beat(Map.get(data, "pool")),
          {:ok, instance} <- name(data, "instance", "example", @short),
          {:ok, operator} <- name(data, "operator", "operator", @agent),
          {:ok, interval} <- positive(data, "interval", 2_000),
@@ -211,7 +235,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         resources: Map.merge(scheduler.resources, slots(hosts)),
         lease: scheduler.lease,
         job_lease: scheduler.job_lease,
-        heavy: scheduler.heavy
+        heavy: scheduler.heavy,
+        pool: pool
       )
     end
   end
@@ -336,14 +361,50 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          :ok <- known(h, @host, at),
          {:ok, ssh} <- text(h, "ssh", at),
          {:ok, dir} <- absolute(h, "dir", at),
-         {:ok, slots} <- positive(h, "slots", 1, at) do
+         {:ok, slots} <- positive(h, "slots", 1, at),
+         {:ok, pool} <- pool(Map.get(h, "pool"), at <> "pool"),
+         {:ok, postgres} <- postgres(h, at) do
+      decl = Map.merge(%{ssh: ssh, dir: dir, slots: slots}, Map.merge(pool, postgres))
+
       case Map.get(h, "locale") do
-        nil -> {:ok, %{ssh: ssh, dir: dir, slots: slots, opts: []}}
-        l when is_binary(l) -> locale(l, %{ssh: ssh, dir: dir, slots: slots}, at)
+        nil -> {:ok, Map.put(decl, :opts, [])}
+        l when is_binary(l) -> locale(l, decl, at)
         _ -> {:refused, {at <> "locale", :not_a_string}}
       end
     end
   end
+
+  # A pool host's PostgreSQL file (F-372), which F-387 defaults to the host module's; the key
+  # overrides it on a pool host or names a server on any other.
+  defp postgres(h, at) do
+    if Map.has_key?(h, "postgres"),
+      do: with({:ok, p} <- absolute(h, "postgres", at), do: {:ok, %{postgres: p}}),
+      else: {:ok, %{}}
+  end
+
+  # The pool hosts' beat (F-368): each key's type here, and `Hosts.pool/1`, through
+  # `Config.new/1`, the rest: `revision` once a host is a pool host, `level` 2 or 4, `cpu` and
+  # `memory` not negative, and `expiry` past `interval` and `timeout` together.
+  defp pool_beat(nil), do: {:ok, nil}
+
+  defp pool_beat(pool) do
+    with :ok <- known(pool, Map.keys(@pool), "pool.") do
+      Enum.reduce_while(Enum.sort(pool), {:ok, %{}}, fn {key, v}, {:ok, acc} ->
+        case beat_value(key, v) do
+          :ok -> {:cont, {:ok, Map.put(acc, @pool[key], v)}}
+          why -> {:halt, {:refused, {"pool." <> key, why}}}
+        end
+      end)
+    end
+  end
+
+  defp beat_value("revision", v), do: if(text?(v), do: :ok, else: :not_a_string)
+
+  defp beat_value(k, v) when k in ~w(cpu memory),
+    do: if(is_number(v), do: :ok, else: :not_a_number)
+
+  defp beat_value("level", v), do: if(is_integer(v), do: :ok, else: :not_an_integer)
+  defp beat_value(_ms, v), do: if(is_integer(v) and v > 0, do: :ok, else: :not_positive)
 
   defp locale(l, h, at) do
     if l =~ @locale,
@@ -355,7 +416,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   # home's ssh options.
   defp host(name, h, home, programs) do
     opts = [options: ToolHome.ssh_options(home)] ++ h.opts
-    %{host: Host.ssh(name, programs.ssh, h.ssh, programs.kill, opts), dir: h.dir}
+    decl = %{host: Host.ssh(name, programs.ssh, h.ssh, programs.kill, opts), dir: h.dir}
+    Map.merge(decl, Map.take(h, [:pool, :postgres]))
   end
 
   # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292).
@@ -388,7 +450,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       entry = if Map.has_key?(e, "host"), do: Map.put(entry, :host, e["host"]), else: entry
       entry = if Map.has_key?(e, "name"), do: Map.put(entry, :name, e["name"]), else: entry
       entry = if needs, do: Map.put(entry, :needs, needs), else: entry
-      entry = if pool != nil, do: Map.put(entry, :pool, pool), else: entry
+      entry = Map.merge(entry, pool)
       entry = if db, do: Map.put(entry, :db, db), else: entry
       {:ok, if(forwards, do: Map.put(entry, :forwards, forwards), else: entry)}
     end
@@ -405,8 +467,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   end
 
   # F-388: whether the entry's runs go to the pool; `Runs.heavy/1` refuses one with a host.
-  defp pool(nil, _at), do: {:ok, nil}
-  defp pool(pool, _at) when is_boolean(pool), do: {:ok, pool}
+  # F-368: whether a host is a pool host. Either way only a given key is passed on.
+  defp pool(nil, _at), do: {:ok, %{}}
+  defp pool(pool, _at) when is_boolean(pool), do: {:ok, %{pool: pool}}
   defp pool(_, at), do: {:refused, {at, :not_a_boolean}}
 
   # A pool entry's database, both keys lists of strings; `Runs.heavy/1` checks that the paths
