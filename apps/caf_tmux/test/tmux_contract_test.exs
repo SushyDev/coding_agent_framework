@@ -271,6 +271,31 @@ defmodule CodingAgentFramework.TmuxContractTest do
     end
   end
 
+  # F-422: a client that reaches the server as it exits prints "server exited unexpectedly" and
+  # exits 1. A stand-in for tmux answers that way to every command.
+  describe "a client that meets its server as it exits" do
+    setup do
+      dir = test_dir()
+      stand_in = Path.join(dir, "tmux-exited")
+      script = "#!#{program!(:sh)}\nprintf 'server exited unexpectedly\\n' >&2\nexit 1\n"
+      File.write!(stand_in, script)
+      File.chmod!(stand_in, 0o755)
+      socket = Path.join(dir, "tmux.sock")
+      {:ok, server} = CLI.new(programs(host(), %{tmux: stand_in}), {:socket, socket})
+      {:ok, server: server}
+    end
+
+    test "reads it as no server, whatever the command", %{server: server} do
+      assert {:refused, :no_server} = Tmux.list_panes(server)
+      assert {:refused, :no_server} = Tmux.list_clients(server)
+      assert {:refused, :no_server} = Tmux.write(server, "%0", "alpha", {:text, "x"})
+      assert {:refused, :no_server} = Tmux.write(server, "%0", "alpha", {:paste, "caf-x1", "x"})
+      assert {:refused, :no_server} = Tmux.capture(server, "%0", "alpha")
+      assert {:refused, :no_server} = Tmux.kill_session(server, "alpha")
+      assert {:refused, :no_server} = Tmux.kill_server(server)
+    end
+  end
+
   defp tmux(%{server: server, socket: socket}, args) do
     {:ok, %{status: 0, output: out}} =
       Shell.run(server.host, server.tmux, ["-S", socket | args], timeout: 5_000)
