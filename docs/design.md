@@ -1856,11 +1856,18 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   template. While one run builds it, another of that digest is refused `template_busy` at
   once, not waited for. The run's clone, `caf_<instance>_job_<id>`, is made from it before the
   start is sent and named in the job's `PGHOST`, `PGPORT` and `PGDATABASE`, and dropped once
-  the row holds the job's end. `<instance>` is the `Jobs` instance's own name, eight hex
-  digits made once and kept in the file `instance` beside its table (F-386), so two instances
-  on one server, of one app or of two, never make or sweep each other's databases. At its
-  start `Jobs` drops, of its own names only, each clone on such a host whose job is not open,
-  each build a restart cut, and each template no clone was made from for `:template_keep` (a
+  the row holds the job's end. The job also gets `CAF_DB_PREFIX` (F-408),
+  `caf_<instance>_x<hash>_` (23 bytes, the hash the first 8 hex digits of a SHA-256 of its
+  id): it connects as the server's one role, its bootstrap superuser, and a database it makes
+  for itself (a fresh one per test run, say) is named with the prefix and at most 40 bytes
+  more. The drop after its end drops every database whose name begins with the prefix, then
+  the clone. A job that ends sessions ends only its own database's (`current_database()`).
+  Two ids may hash alike: a run's clone is refused `prefix_taken` while another row that names
+  a clone has its prefix, so one run's drop never takes another's. `<instance>` is the `Jobs`
+  instance's own name, eight hex digits made once and kept in the file `instance` beside its
+  table (F-386), so two instances on one server, of one app or of two, never make or sweep
+  each other's databases. At its start `Jobs` drops, of its own names only, each clone and
+  each prefix on such a host whose job is not open, each build a restart cut, and each template no clone was made from for `:template_keep` (a
   week unless set) that is not the one last used of its migrations (its project and `paths`).
   A template's comment holds that family and the time it was last put in place or cloned
   from. Only that sweep retires a template: before it, no run of the instance is between its
@@ -4055,17 +4062,23 @@ the promise that every job sent there has ended by its own timeout; `RunningKeep
 lease whose job may still run is never released) is its rule, and `Break_Pool_ReleaseEarly`
 fails it.
 
-`Clone.tla` (F-372, F-386) models one `Jobs` instance's databases on a pool host (`Jobs.run/6`'s
-`db:`, `Jobs.Database`): three runs over two migrations digests, each run's template built once
-through a build database whose create only one run wins (another is refused `template_busy`),
-a stale check that builds again and drops its build at the rename, the clone before the start,
-its drop once the row holds the end, a restart with its sweep, which also retires any template
-but the one last used, and rows removed. Invariants `CloneBeforeStart` (a running job's clone
-is there) and `NoSharedClone`; properties `TemplateImmutable` (a template is put in place whole
-and never replaced while there), `TemplateKeptWhileUsed` (a template a run may yet clone from,
-or the newest, is never dropped), `CloneFromTemplate`, `DropAfterEnd` and `SweepDropsOrphans`.
-Breaks: `Shared` (the clone named for the digest), `DropEarly` (the clone dropped while its job
-may run) and `RetireAnytime` (a template retired away from a start).
+`Clone.tla` (F-372, F-386, F-408) models one `Jobs` instance's databases on a pool host
+(`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests, each run's
+template built once through a build database whose create only one run wins (another is refused
+`template_busy`), a stale check that builds again and drops its build at the rename, the clone
+before the start, the extra databases a running job makes under its prefix (two of the runs
+share one, as two ids that hash alike), the drop of the prefix and the clone once the row holds
+the end, a restart with its sweep, which also drops every prefix with no open run and retires
+any template but the one last used, and rows removed. Invariants `CloneBeforeStart` (a running
+job's clone is there), `NoSharedClone` and `NoExtraWithoutClone` (a prefix's databases are
+there only while a run of it holds its clone); properties `TemplateImmutable` (a template is
+put in place whole and never replaced while there), `TemplateKeptWhileUsed` (a template a run
+may yet clone from, or the newest, is never dropped), `ExtrasKeptWhileRunning` (no other run's
+drop takes a running job's extras), `CloneFromTemplate`, `DropAfterEnd` and
+`SweepDropsOrphans`. Breaks: `Shared` (the clone named for the digest), `DropEarly` (the clone
+dropped while its job may run), `RetireAnytime` (a template retired away from a start),
+`CloneOnly` (the drop and the sweep take the clone alone) and `PrefixTaken` (a clone made while
+another run of its prefix holds one).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

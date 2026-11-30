@@ -147,7 +147,8 @@ defmodule CodingAgentFramework.Jobs do
 
   **Its database** (F-372, `run/6`'s `:db`, `model/tla/Clone.tla`): a run may clone a
   database of its own from its migrations' template on its host's server before its start;
-  the clone is dropped once its row holds the job's end. Every name it makes there holds the
+  the clone, and every database the job made under its prefix (`CAF_DB_PREFIX`, F-408), are
+  dropped once its row holds the job's end. Every name it makes there holds the
   instance's own (F-386), and a template unused for `:template_keep` goes at a start.
 
   At its start, `Jobs` also removes the temporary folder of a fetch a restart cut
@@ -336,10 +337,22 @@ defmodule CodingAgentFramework.Jobs do
   its name. The job's clone, `caf_<instance>_job_<id>`, is made from it before the start is
   sent, and the job gets its `PGHOST` (the socket's directory), `PGPORT` and `PGDATABASE`.
   `<instance>` is this `Jobs`' own name (`start_link/1`), so two instances on one server share
-  no database (F-386); an `id` is then at most 46 bytes. The clone is dropped once the row
+  no database (F-386); an `id` is then at most 46 bytes.
+
+  The job also gets `CAF_DB_PREFIX` (F-408): `caf_<instance>_x<hash>_`, 23 bytes, the hash
+  the first 8 hex digits of a SHA-256 of `id`. It connects as the server's one role, its
+  bootstrap superuser, so it may make and drop databases; one it makes for itself (a fresh
+  database per test run, say) is named with the prefix, followed by at most 40 bytes. A job
+  that ends sessions should end only those of its own database, `WHERE datname =
+  current_database()`, as another run's are on the same server. Two ids may hash alike: a
+  job whose prefix another row naming a clone has is refused `{:refused, {:db,
+  {:prefix_taken, other_id}}}` before its clone, nothing having run.
+
+  The clone, and every database whose name begins with the prefix, are dropped once the row
   holds the job's end, whatever ended it, and tried again at each settle. At its start `Jobs`
-  sweeps each such host, only its own names: every clone whose job is not open, every cut
-  build, and every template no clone was made from for `:template_keep` that is not the one
+  sweeps each such host, only its own names: every clone and every prefix whose job is not
+  open, every cut build, and every template no clone was made from for `:template_keep` that
+  is not the one
   last used of its project's `paths`. A new digest makes a new template and leaves the old one
   to that sweep. The names of before F-386 (`caf_job_<id>`, `caf_tpl_<digest>`) are swept the
   same way, by the job's id for a clone, and none is made again. Before any row, a shape it
@@ -827,7 +840,7 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.template(ctx, server, tpl, step, Keyword.fetch!(opts, :timeout)),
          :ok <- put(jobs, id, %{clone: name}),
          :ok <- Database.clone(ctx, server, name, tpl, @call) do
-      {:ok, Database.env(server, name)}
+      {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
     else
       other -> refuse_start(jobs, ctx, id, other)
     end
@@ -1282,15 +1295,21 @@ defmodule CodingAgentFramework.Jobs do
 
   # A row that holds an end keeps it: a write of a state still on its way from a call whose row
   # `Jobs` has settled is refused (`EndOnce`).
+  # A clone's name is written only while no other row that names a clone has its prefix (two ids
+  # whose hashes are alike, F-408): one run's drop never takes another's databases
+  # (Clone.tla's ExtrasKeptWhileRunning).
   def handle_call({:put, id, fields}, _from, s) do
-    case Table.get(s.db, id) do
-      nil ->
+    case {Table.get(s.db, id), prefix_taken(s, id, fields)} do
+      {nil, _} ->
         {:reply, {:refused, {:no_job, id}}, s}
 
-      %{state: state} when is_map_key(fields, :state) and state in @ended ->
+      {%{state: state}, _} when is_map_key(fields, :state) and state in @ended ->
         {:reply, {:refused, {:ended, state}}, s}
 
-      row ->
+      {_, other} when other != nil ->
+        {:reply, {:refused, {:db, {:prefix_taken, other}}}, s}
+
+      {row, nil} ->
         new =
           if is_map_key(fields, :state),
             do: fenced(Map.merge(row, fields), s.db),
@@ -1443,12 +1462,27 @@ defmodule CodingAgentFramework.Jobs do
     drop_clones(s, fn _ -> true end)
   end
 
-  # Clone.tla's Drop (F-372): a row that holds its end has its clone dropped, and then names
-  # none. A drop the host did not answer is tried again at the next settle.
+  # The other row that names a clone and has the prefix of `id`, when `fields` name its clone.
+  defp prefix_taken(s, id, %{clone: name}) when is_binary(name) do
+    prefix = Database.prefix(s.config.instance, id)
+
+    Enum.find_value(Table.cloned(s.db), fn row ->
+      if row.id != id and Database.prefix(s.config.instance, row.id) == prefix, do: row.id
+    end)
+  end
+
+  defp prefix_taken(_s, _id, _fields), do: nil
+
+  # Clone.tla's Drop (F-372, F-408): a row that holds its end has every database of its prefix
+  # dropped, then its clone, and then names none. A drop the host did not answer is tried again
+  # at the next settle.
   defp drop_clones(s, which) do
     for %{clone: name, state: state} = row <- Table.cloned(s.db),
         state in @ended and which.(row) do
+      prefix = Database.prefix(s.config.instance, row.id)
+
       with {:ok, {server, ctx}} <- server(s.config, row.host, @settle_read),
+           :ok <- Database.drop_prefix(ctx, server, prefix, @call),
            :ok <- Database.drop(ctx, server, name, @call),
            do: put_row(s, %{Table.get(s.db, row.id) | clone: nil})
     end
@@ -1457,8 +1491,9 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # Clone.tla's Restart: at its start, `Jobs` drops on each host with a server every build a
-  # restart cut, every clone whose job is not open (ended, or its row gone), and every template
-  # past `:template_keep` but the newest of its family (F-386). Only its own instance's names,
+  # restart cut, every clone and every prefix (F-408) whose job is not open (ended, or its row
+  # gone), and every template past `:template_keep` but the newest of its family (F-386). Only
+  # its own instance's names,
   # and those of before F-386, which name no instance. Here alone a template is retired: no
   # run of this `Jobs` is between its template and its clone yet, as each first asks this
   # process for its config, and one of the process a restart ended writes its clone's name to
@@ -1467,6 +1502,12 @@ defmodule CodingAgentFramework.Jobs do
   defp sweep(s) do
     rows = Map.new(Table.all(s.db), &{&1.id, &1.state})
     now = System.os_time(:millisecond)
+
+    open =
+      for {id, state} <- rows,
+          state in @open,
+          into: MapSet.new(),
+          do: Database.prefix(s.config.instance, id)
 
     for {host, %{postgres: _}} <- s.config.hosts,
         {:ok, {server, ctx}} <- [server(s.config, host, @settle_read)],
@@ -1482,6 +1523,10 @@ defmodule CodingAgentFramework.Jobs do
           id <- ids,
           rows[id] not in @open,
           do: Database.drop(ctx, server, prefix <> id, @call)
+
+      for prefix <- found.prefixes,
+          not MapSet.member?(open, prefix),
+          do: Database.drop_prefix(ctx, server, prefix, @call)
 
       for t <- Database.retire(found.templates, s.config.template_keep, now) ++ old.templates,
           do: Database.drop_template(ctx, server, t, @call)
