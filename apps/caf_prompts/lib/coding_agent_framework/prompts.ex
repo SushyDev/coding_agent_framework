@@ -19,6 +19,7 @@ defmodule CodingAgentFramework.Prompts do
   | `remedy` | the same row answered `act` (F-196), shown `answering` | no row in `Acts` of that act has ended, and its state did not pass before its act (F-203) |
   | `login` | `Logins`' row of an account whose login a check refused (F-181) | no check found it logged in since |
   | `limit` | `Sessions`' agent row at a usage limit the healer left to a person (F-186) | its step is `prompt` |
+  | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
   | `limit` | `Delegates`' or `Mains`' start row refused at a usage limit (F-196) | the row is `waiting`, not answered for this reset |
 
@@ -33,7 +34,7 @@ defmodule CodingAgentFramework.Prompts do
   is its own prompt, F-206),
   `"ask:<mailbox id>"`, `"remedy:<symptom id>"`, `"login:<account>:<refused_at>"` (`refused_at`
   the wall-clock ms of the check that refused it, so an account refused again after a login
-  is a new prompt, F-205), `"limit:<agent>:<until>"`,
+  is a new prompt, F-205), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
   `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"` and `"limit:start:main:<row>"`);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
   `act`, its act not yet ended),
@@ -45,7 +46,8 @@ defmodule CodingAgentFramework.Prompts do
   or for an ask its questions, each with its options; `opened_at` and `deadline` wall-clock ms,
   `deadline` nil for a kind that waits for ever (a stream's request among them: Claude Code
   waits on the stream for its answer); `hidden` nil, or `%{by, at}` for a prompt a person set
-  aside (`hide/3`). A `usage_credits` prompt has the deadline the
+  aside (`hide/3`). An account's `limit` prompt also has `ticked`, the mains it lists, each
+  ticked to move, and `agent` nil. A `usage_credits` prompt has the deadline the
   healer set, whose default is the stop, the healer's (`CodingAgentFramework.Limits`); an
   agent's `limit` prompt has none, and a start's has its row's: the reset plus the margin, at
   which its owner takes the default, the wait, and picks its account again.
@@ -395,6 +397,10 @@ defmodule CodingAgentFramework.Prompts do
     limit far from its reset, F-191: the healer moves it to the account the prompt names, the
     person's act); `usage_credits`: one of its options' labels,
     the menu's stop or its usage credits (`Sessions.answer_limit/6`).
+  - the account's `limit` prompt (`limit:account:<account>:<until>`, F-416c): a list of the mains
+    to move, some of its `ticked`, each once, or `"wait"` (none). Each main it lists takes its
+    own answer through `Sessions.answer_limit/6`: a ticked one `"move"`, the others `"go_on"`.
+    Answers `{:ok, %{moving: names, answers: %{name => answer}}}`.
 
   The prompt is read now and must be `open`, and the choice one it offers; the owner then takes
   it (`Intake.answer/4` with `by: who`, `Sessions.answer_dialog/5` with `by: who`,
@@ -1435,21 +1441,60 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  # The usage limit's prompts, by the row's step (`Sessions.Limit.prompt/1`).
+  # The usage limit's prompts, by the row's step (`Sessions.Limit.prompt/1`); the mains of one
+  # account's pool in one prompt (F-416c).
   defp limits(rows) do
-    for row <- rows, l = Agents.limit(row), kind = Limit.prompt(l) do
-      fields = %{
-        id: "#{kind}:#{row.name}:#{l["until"]}",
-        kind: kind,
+    own =
+      for row <- rows, l = Agents.limit(row), kind = Limit.prompt(l), l["pool"] == nil do
+        fields = %{
+          id: "#{kind}:#{row.name}:#{l["until"]}",
+          kind: kind,
+          status: "open",
+          subagent: nil,
+          text: limit_text(kind, l),
+          options: Limit.options(l),
+          opened_at: row.updated_at,
+          deadline: if(kind == "usage_credits", do: l["deadline"])
+        }
+
+        Map.merge(of(row), fields)
+      end
+
+    own ++ pools(rows)
+  end
+
+  # One prompt per account and limit (F-416c, `Limit.tla`'s AnswerAccount): every main whose
+  # move to another account is asked, by its row's `pool`, each ticked to move. Its answer is
+  # the mains to move, a list of `options`, or "wait", which moves none. No deadline.
+  defp pools(rows) do
+    pooled =
+      for row <- rows,
+          l = Agents.limit(row),
+          Limit.prompt(l) == "limit" and is_binary(l["pool"]) and is_binary(l["move_to"]),
+          do: {l["pool"], row, l}
+
+    for {pool, members} <- Enum.group_by(pooled, &elem(&1, 0), &Tuple.delete_at(&1, 0)) do
+      members = Enum.sort_by(members, fn {row, _} -> row.name end)
+      names = for {row, _} <- members, do: row.name
+      {_, first} = hd(members)
+      to = Enum.map_join(members, ", ", fn {row, l} -> "#{row.name} to #{l["move_to"]}" end)
+      [account | _] = String.split(pool, ":")
+
+      text =
+        "usage limit (#{first["window"] || "window"}) of account #{account} until " <>
+          "#{first["until"]}: move each main ticked (#{to}), or wait for the reset"
+
+      Map.merge(of(nil), %{
+        id: "limit:account:#{pool}",
+        kind: "limit",
         status: "open",
         subagent: nil,
-        text: limit_text(kind, l),
-        options: Limit.options(l),
-        opened_at: row.updated_at,
-        deadline: if(kind == "usage_credits", do: l["deadline"])
-      }
-
-      Map.merge(of(row), fields)
+        text: text,
+        options: names ++ ["wait"],
+        ticked: names,
+        opened_at: members |> Enum.map(fn {row, _} -> row.updated_at end) |> Enum.min(),
+        deadline: nil
+      })
     end
   end
 
@@ -1506,6 +1551,9 @@ defmodule CodingAgentFramework.Prompts do
       ["limit", "start", "main", n] when s.mdb != nil ->
         settled_if(Mains.Starts.get(s.mdb, int(n)) != nil)
 
+      ["limit", "account", account, _until] ->
+        settled_if(Enum.any?(Agents.rows(s.agents), &(&1.account == account)))
+
       [kind, agent, _until] when kind in ["limit", "usage_credits"] ->
         settled_if(Agents.get(s.agents, agent) != nil)
 
@@ -1558,6 +1606,19 @@ defmodule CodingAgentFramework.Prompts do
     do: if(choice in options, do: {:ok, choice}, else: {:refused, {:bad, :choice}})
 
   defp choose(%{kind: "login"}, "check", _who), do: {:ok, :check}
+
+  # The account's prompt (F-416c): the mains to move, some of those it ticked, each once, or
+  # "wait" (none).
+  defp choose(%{id: "limit:account:" <> _}, "wait", _who), do: {:ok, []}
+
+  defp choose(%{id: "limit:account:" <> _, ticked: names}, moving, _who)
+       when is_list(moving) and moving != [] do
+    if Enum.uniq(moving) == moving and Enum.all?(moving, &(&1 in names)),
+      do: {:ok, moving},
+      else: {:refused, {:bad, :choice}}
+  end
+
+  defp choose(%{id: "limit:account:" <> _}, _choice, _who), do: {:refused, {:bad, :choice}}
 
   defp choose(%{kind: kind, options: options}, choice, _who)
        when kind in ["limit", "usage_credits"],
@@ -1649,6 +1710,18 @@ defmodule CodingAgentFramework.Prompts do
       {:refused, why} when why in [:settled, :no_start] -> {:refused, :settled}
       other -> other
     end
+  end
+
+  # Each main the account's prompt lists takes its own answer through `Sessions` (F-416c): a
+  # ticked one "move", the others "go on", which waits for the reset. Answers each one's.
+  defp hand(owners, %{id: "limit:account:" <> _, ticked: names}, moving, who) do
+    answers =
+      for name <- names, into: %{} do
+        choice = if name in moving, do: "move", else: "go_on"
+        {name, Sessions.answer_limit(owners.sessions, name, "limit", choice, who)}
+      end
+
+    {:ok, %{moving: moving, answers: answers}}
   end
 
   defp hand(owners, %{kind: kind, agent: agent}, choice, who)

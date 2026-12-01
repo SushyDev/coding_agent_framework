@@ -48,8 +48,10 @@ defmodule CodingAgentFramework.Limits do
     move (`limit_far`, remedy `move`), claimed, the step `move` with its act on the row, the
     word to go on stored first under the limit's key and held (`go_on:` with `resume: false`,
     or `word:`), then `move:`, the `Mover`'s one move, which takes the claim as its own. A
-    main's is the `limit` prompt, offering the move (`move_to`) beside the wait and the leave;
-    only a person's answer moves it, a claim of its own. The move's row in `Acts`, read once
+    main's is its account's one `limit` prompt (F-416c: the row's `pool`, `<account>:<until>`,
+    which `Prompts` lists as `limit:account:<account>:<until>` with every main of it ticked;
+    a main past `look_after:` with its move offered joins it too); only that answer moves it,
+    a claim of its own. The move's row in `Acts`, read once
     the row no longer moves, makes the step `moved`; refused, failed, unknown or cut by a
     restart, it is the `limit` prompt, never a second move; the word then goes at the reset.
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
@@ -542,7 +544,7 @@ defmodule CodingAgentFramework.Limits do
     case move_to(s, row, l) do
       {:ok, to} when row.kind == "main" ->
         why = "its limit resets in more than #{div(s.move_after, 60_000)} min"
-        ask(s, row, l, why, %{"away" => l["until"], "move_to" => to})
+        ask(s, row, l, why, pooled(row, l, %{"away" => l["until"], "move_to" => to}))
 
       {:ok, to} ->
         own_move(s, list, row, l, to)
@@ -695,12 +697,20 @@ defmodule CodingAgentFramework.Limits do
 
       now(s) - l["look_at"] >= s.look_after ->
         why = "its screen read #{placed(shown)} for #{div(s.look_after, 60_000)} min"
-        ask(s, row, l, why, offer(s, row, l))
+        ask(s, row, l, why, pooled(row, l, offer(s, row, l)))
 
       true ->
         nil
     end
   end
+
+  # A main offered its move is asked in its account's one prompt (F-416c, Limit.tla's Away and
+  # LookBound): `pool`, `<account>:<until>`, names it, and `Prompts` lists the mains of a pool
+  # as one prompt in place of one each. A delegate, or a prompt with no move offered, is its own.
+  defp pooled(%{kind: "main"} = row, l, %{"move_to" => _} = fields),
+    do: Map.put(fields, "pool", "#{row.account}:#{l["until"]}")
+
+  defp pooled(_row, _l, fields), do: fields
 
   defp placed(:unread), do: "as nothing it could place"
   defp placed(%{state: :dialog, kind: kind}), do: "as a dialog of kind #{kind}"
@@ -916,10 +926,13 @@ defmodule CodingAgentFramework.Limits do
     do: put(s, row.name, l, Map.merge(%{"step" => "prompt", "why" => why}, fields))
 
   # A phase written from the step this check read; a person's answer meanwhile wins. A row that
-  # leaves `look` drops the time it began there, so its next `look` is bounded afresh.
+  # leaves `look` drops the time it began there, so its next `look` is bounded afresh. A write
+  # that does not name the account's prompt (`pool`, F-416c) takes the row out of it, so a later
+  # prompt of its own (a move that did not go) is its own.
   defp put(s, name, l, fields) do
     new = Map.merge(l, fields)
     new = if new["step"] == "look", do: new, else: Map.delete(new, "look_at")
+    new = if Map.has_key?(fields, "pool"), do: new, else: Map.delete(new, "pool")
 
     case Sessions.put_limit(s.sessions, name, new, from: l["step"]) do
       {:ok, _} ->
