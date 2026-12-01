@@ -554,6 +554,41 @@ defmodule CodingAgentFramework.LimitsTest do
     assert detail =~ "sam"
   end
 
+  # NeverMovesMain and AccountMoveOnce (F-416c, Limit.tla's Away and AnswerAccount): two mains
+  # far from their reset, another account with room, are asked in their account's one prompt
+  # (`pool`), and nothing moves until it is answered. The answer moves the one ticked, once; the
+  # other waits, and neither is asked again for this limit.
+  test "the mains of a far-limited account are asked in one prompt, and move by its answer",
+       ctx do
+    far = 1_000_000 + 3 * 3600
+    for name <- ~w(app-epic app-saga), do: agent!(ctx, name)
+    hit!(ctx, "app-epic", "a1", until: far)
+    hit!(ctx, "app-saga", "b1", until: far)
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx)
+
+    for name <- ~w(app-epic app-saga) do
+      assert settle(healer, ctx, name) == "prompt"
+      assert %{"pool" => pool, "move_to" => "spare", "away" => ^far} = limit(ctx, name)
+      assert pool == "work:#{far}"
+    end
+
+    refute_received {:move, _, _, _, _}
+
+    # The answer that ticked app-epic alone, as Prompts hands it to each main's row.
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "move", "sam")
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-saga", "limit", "go_on", "sam")
+    assert settle(healer, ctx, "app-epic") == "move"
+    assert_received {:move, "sam", "app-epic", "spare", _}
+    assert settle(healer, ctx, "app-saga") == "idle"
+    refute Map.has_key?(limit(ctx, "app-saga"), "pool")
+
+    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+    refute_received {:move, _, _, _, _}
+    assert step(ctx, "app-saga") == "idle"
+  end
+
   # LookEnds (F-416a, Limit.tla's LookBound): a main whose screen reads "running" throughout
   # stays at `look`, read again by a timer; past `look_after` its `limit` prompt opens from the
   # record alone, offering the move where the reset is far and another account has room. Nothing
@@ -579,6 +614,8 @@ defmodule CodingAgentFramework.LimitsTest do
     l = limit(ctx, "app-epic")
     assert %{"move_to" => "spare", "away" => ^far} = l
     assert l["why"] =~ "its screen read as running for 5 min"
+    # Folded into its account's one prompt (F-416c), not a prompt of its own.
+    assert l["pool"] == "work:#{far}"
     refute Map.has_key?(l, "look_at")
     assert Sessions.Limit.options(l) == ~w(go_on move leave)
     assert settle(healer, ctx, "app-epic") == "prompt"

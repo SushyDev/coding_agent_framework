@@ -946,7 +946,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `startup` | `Sessions`, from a dialog read on the pane: trust, imports, and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
 | `plan` | `Sessions`, from a held call of Claude Code's plan exit | `Intake`'s hold |
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
-| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it |
+| `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
 | `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181) | a person, at `bin/caf-login`, then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
@@ -4435,9 +4435,12 @@ recorded in `Acts` before it acts, at most once per limit. A move refused or fai
 limited on its own account, waiting, with a `limit` prompt; one whose outcome is unknown, or
 whose claim a restart cut, is that prompt too, never a second move. An account able to spend
 credits is never counted as having room by its credits. A main session never moves on its
-own: its `limit` prompt (opened at `idle` or `own`, or at `look` past its bound, F-416a)
-offers "move to <account>" beside "wait", and only a person's answer moves it
-(`NeverMovesMain`). The move is a remedy on the healer's allow-list (`move`), as `press_stop`
+own: its account's one `limit` prompt (F-416c, decided by the operator) lists every main
+whose move is due, each ticked to move to the account with room, and only its answer moves
+one (`NeverMovesMain`). A main joins it at `idle` or `own`, or at `look` past its bound
+(F-416a), never with a prompt of its own beside it (`OnePrompt`). The answer is the set of mains
+to move: each moves once through the `Mover` (`AccountMoveOnce`), and the others wait as by "go
+on"; `wait`, the default with no deadline, moves none. The move is a remedy on the healer's allow-list (`move`), as `press_stop`
 and `go_on` are.
 
 Every delegate moves, not only one whose own turn hit the limit (F-416b, decided by the
@@ -4637,6 +4640,17 @@ limit of its own (`account`), as "The move" above says. `Limit.tla` gains the co
 Elsewhere (another agent's record), Nears (a far reset comes only once no swept delegate waits
 to be claimed) and the liveness `SweptMoved`; `Break_Limit_WaitTurn` (a delegate limited only by
 its own turn) fails it. Hold applies only to a row with its own record.
+
+Built in F-416c (the operator's decision 1, for mains): `Limits` writes a main's offered move
+as its row's `pool` (`<account>:<until>`, beside `move_to`), from Away or from `look` past its
+bound, and `Prompts` lists the rows of one pool as one prompt, `limit:account:<account>:<until>`,
+with `options` the mains and `wait`, `ticked` every main, and no deadline. Its answer is a list
+of mains or `"wait"`; `Prompts` hands each main its own `Sessions.answer_limit/6`, `"move"` or
+`"go_on"`. A later prompt of a main's own (a move that did not go) leaves the pool. The
+framework has no view of prompts: an app shows `ticked` as checkboxes. `Limit.tla` gains
+`Pooled` (the mains asked this way; every main in the code), `listed`, AnswerAccount, the
+invariants `AccountMoveOnce` and `OnePrompt`, and the Breaks `MoveListed`, `AskTwice` and
+`TwoPrompts`.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

@@ -652,6 +652,62 @@ defmodule CodingAgentFramework.PromptsTest do
 
   # F-186: the usage limit's two prompts are the agent row's step, answered once through
   # `Sessions`, its one writer.
+  # F-416c (`Limit.tla`'s AnswerAccount): the mains of one account's pool are one prompt, both
+  # ticked; the answer is the mains to move, each row answered once, the others waiting.
+  test "the mains far from an account's reset are one prompt, answered with the ones to move",
+       ctx do
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+
+    for name <- ~w(alpha beta) do
+      row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+      id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+      Sessions.Table.update(table, id, status: "running")
+
+      asked = %{"until" => 9, "step" => "prompt", "window" => "seven_day", "away" => 9}
+      fields = %{"move_to" => "spare", "pool" => "work:9", "why" => "far"}
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, Map.merge(asked, fields))
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+
+    assert {:ok, [%{id: "limit:account:work:9" = id, deadline: nil} = prompt]} =
+             Prompts.read(ctx.prompts, kind: "limit")
+
+    assert %{options: ~w(alpha beta wait), ticked: ~w(alpha beta), agent: nil} = prompt
+    assert prompt.text =~ "alpha to spare, beta to spare"
+    assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, ["gamma"], "sam")
+
+    assert {:refused, {:bad, :choice}} =
+             Prompts.answer(ctx.prompts, id, ["alpha", "alpha"], "sam")
+
+    assert {:ok, %{moving: ["alpha"]}} = Prompts.answer(ctx.prompts, id, ["alpha"], "sam")
+    assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "wait", "sam")
+
+    steps =
+      for name <- ~w(alpha beta),
+          do: Sessions.Limit.of(Sessions.Table.get(table, "test", name))["step"]
+
+    assert steps == ["move", "look"]
+    assert {:ok, []} = Prompts.read(ctx.prompts, kind: "limit")
+
+    # "wait" moves none.
+    for name <- ~w(alpha beta) do
+      l = Sessions.Limit.of(Sessions.Table.get(table, "test", name))
+      again = Map.merge(l, %{"step" => "prompt", "until" => 10, "pool" => "work:10"})
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, again)
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [%{id: "limit:account:work:10" = id}]} = Prompts.read(ctx.prompts, kind: "limit")
+    assert {:ok, %{moving: []}} = Prompts.answer(ctx.prompts, id, "wait", "sam")
+
+    steps =
+      for name <- ~w(alpha beta),
+          do: Sessions.Limit.of(Sessions.Table.get(table, "test", name))["step"]
+
+    assert steps == ["look", "look"]
+  end
+
   test "a usage limit's limit and usage_credits prompts, each answered once", ctx do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
     row = %{host: "test", name: "alpha", socket: "alpha", account: "work", cwd: ctx.dir}
