@@ -207,6 +207,13 @@
 (* and the other sessions' calls run on. Its init re-adopts from the row   *)
 (* by the same steps as the whole one's, so every property holds under    *)
 (* both. With one session the two reach the same states.                   *)
+(*                                                                         *)
+(* Refined elsewhere (F-410, F-424): Adopt's orphan, and the start's       *)
+(* unknown at its deadline, leave out the pane. For an interactive row     *)
+(* Dialog.tla's Deadline refines both, for the call's deadline and a       *)
+(* restart's settle alike: a pane that shows a dialog keeps the row on it, *)
+(* and a pane not read (no release, or a read that failed) makes the row   *)
+(* unknown with that reason, never an orphan Recoveries would end.         *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 

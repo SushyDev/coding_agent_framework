@@ -126,6 +126,16 @@
 (* unknown row's pane find its dialog (F-151's peek). Models `Sessions`'   *)
 (* `release/3`, its read again in a task while the release is nil          *)
 (* (`reread/3`), the deadline's `late/2` and a starting row's settle.     *)
+(*                                                                         *)
+(* The viewer (F-424; with ViewerFails). The pane is read through the      *)
+(* row's viewer, which may not have opened, or be lost, and a read may     *)
+(* fail for other reasons; while it fails (`viewer` none) nothing is read, *)
+(* and a failed read is not a read that found no dialog. Reads fail and    *)
+(* succeed again on their own (ViewerChanges, with no fairness). A start   *)
+(* whose deadline's read fails is `unknown`, reason `viewer`, and answers  *)
+(* that: never an orphan. A later read of the unknown row's pane finds its *)
+(* dialog, as for the release. Models `Sessions`' `look_at/2`, which tells *)
+(* a failed read (`{:unread, why}`) from one with no dialog (`:none`).     *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -137,6 +147,7 @@ CONSTANTS
     Ends,         \* whether an end may be asked of the row on a dialog (F-231)
     Trusted,      \* whether the operator's rule names the start's folder (F-286)
     ReleaseFails, \* whether the start's release read may fail (F-410)
+    ViewerFails,  \* whether a read of the start's pane may fail (F-424)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -153,12 +164,14 @@ Breaks == {
     "EndRefused",    \* an end asked while the start waits on a dialog is refused, as before F-231
     "TrustAny",      \* the rule presses the trust dialog of a folder it does not name
     "ImportsAny",    \* the rule presses the imports dialog of a folder it does not name
-    "ReleaseUnnamed" \* a start with no release goes unknown as `no_session_file`, as F-404 found
+    "ReleaseUnnamed", \* a start with no release goes unknown as `no_session_file`, as F-404 found
+    "ViewerUnread"   \* a failed read of the pane reads as no dialog, as F-410's new-1 found
 }
 
 ASSUME Break \in Breaks
 ASSUME Trusted \in BOOLEAN
 ASSUME ReleaseFails \in BOOLEAN
+ASSUME ViewerFails \in BOOLEAN
 
 \* The kinds the operator's rule answers, of a folder it names: the trust dialog (F-286) and the
 \* imports dialog (F-313).
@@ -182,7 +195,11 @@ Statuses == {"starting", "dialog", "running", "unknown", "orphan", "stopped", "e
 \* The row's release: read, or none (the start's `claude --version` read failed); and the reason
 \* an unknown row gives.
 Releases == {"read", "none"}
-Whys == {"none", "release", "no_session_file"}
+Whys == {"none", "release", "viewer", "no_session_file"}
+
+\* Whether a read of the pane succeeds now: open, or none (the viewer did not open or was lost,
+\* or the Inlet's read answered a failure).
+Viewers == {"open", "none"}
 
 \* The end's own steps: asked, its exit press under way, its TERM owed or sent; then ended,
 \* refused (EndRefused only), unknown (the process outlived the TERM) or cut (a restart).
@@ -220,11 +237,12 @@ VARIABLES
     ending,    \* the end asked of the row (F-231): one of EndStates
     endRead,   \* the read the end's exit press answers, 0 for none
     release,   \* the row's release (F-410): one of Releases
-    why        \* the reason the row gives once unknown: one of Whys
+    why,       \* the reason the row gives once unknown: one of Whys
+    viewer     \* whether a read of the pane succeeds (F-424): one of Viewers
 
 pRow == <<pst, pep, pclaims, pending, pdone, pacted, ptwice, pcut, pwrong>>
 endVars == <<ending, endRead>>
-relVars == <<release, why>>
+relVars == <<release, why, viewer>>
 
 vars == <<at, live, status, shown, up, restarts, call, pRow, results, cleared, lease,
           sent, asked, wrong, unasked, killedOn, endVars, relVars>>
@@ -292,10 +310,11 @@ ViewerPress(label) ==
 
 \* The pane read while the row has no session file: a dialog shown is the row's, and opens its
 \* prompt. Under NoRead only the start's call reads it. Only a row whose release is read has its
-\* pane read (the Inlet refuses `no_release`); an unknown row's is read too (F-151's peek).
+\* pane read (the Inlet refuses `no_release`); an unknown row's is read too (F-151's peek). A
+\* read that fails (F-424) reads nothing.
 Read ==
     /\ up /\ live /\ OnDialog
-    /\ release = "read"
+    /\ release = "read" /\ viewer = "open"
     /\ status \in {"starting", "dialog", "unknown"}
     /\ Break = "NoRead" => status = "starting"
     /\ shown # at
@@ -423,25 +442,38 @@ Confirm ==
 \* dialog makes the row wait on a person; anything else is an orphan, for Recoveries. Under
 \* DeadlineEnds the pane is not read. A row with no release reads no pane (F-410): it is
 \* unknown, reason `release`, and the start answers that; under ReleaseUnnamed the reason is
-\* `no_session_file`, as F-404 found.
+\* `no_session_file`, as F-404 found. A read that fails (F-424) is unknown, reason `viewer`;
+\* under ViewerUnread it reads as no dialog, so the row is an orphan.
 Deadline ==
     /\ up /\ live /\ status = "starting" /\ at \in Reads
     /\ IF release = "none"
        THEN /\ status' = "unknown" /\ shown' = shown /\ UNCHANGED pRow
             /\ why' = IF Break = "ReleaseUnnamed" THEN "no_session_file" ELSE "release"
-       ELSE /\ IF OnDialog /\ Break # "DeadlineEnds"
+       ELSE IF viewer = "none" /\ Break # "ViewerUnread"
+       THEN /\ status' = "unknown" /\ shown' = shown /\ UNCHANGED pRow
+            /\ why' = "viewer"
+       ELSE /\ IF OnDialog /\ viewer = "open" /\ Break # "DeadlineEnds"
                THEN status' = "dialog" /\ shown' = at /\ OpensShown
                ELSE status' = "orphan" /\ shown' = shown /\ UNCHANGED pRow
             /\ UNCHANGED why
     /\ UNCHANGED <<at, live, up, restarts, call, results, cleared, lease, sent, asked, wrong,
-                   unasked, killedOn, release>>
+                   unasked, killedOn, release, viewer>>
+
+\* A read of the pane fails, or succeeds again (F-424): the viewer did not open, or was lost and
+\* reopened (Recoveries), or the Inlet's read answered a failure. No fairness: it may fail for
+\* good.
+ViewerChanges ==
+    /\ ViewerFails
+    /\ viewer' = IF viewer = "open" THEN "none" ELSE "open"
+    /\ UNCHANGED <<release, why, at, live, status, shown, up, restarts, call, pRow, results,
+                   cleared, lease, sent, asked, wrong, unasked, killedOn>>
 
 \* The release read again while it is not known: by the start's check, and its late answer once
 \* the row is unknown. A read may fail each time, so it never has to come: no fairness.
 ReadRelease ==
     /\ up /\ release = "none" /\ status \in {"starting", "unknown"}
     /\ release' = "read"
-    /\ UNCHANGED <<why, at, live, status, shown, up, restarts, call, pRow, results, cleared,
+    /\ UNCHANGED <<why, viewer, at, live, status, shown, up, restarts, call, pRow, results, cleared,
                    lease, sent, asked, wrong, unasked, killedOn>>
 
 \* Recoveries ends an orphan's process.
@@ -595,6 +627,7 @@ Init ==
     /\ ending = "none" /\ endRead = 0
     /\ release \in IF ReleaseFails THEN Releases ELSE {"read"}
     /\ why = "none"
+    /\ viewer \in IF ViewerFails THEN Viewers ELSE {"open"}
 
 \* The steps before F-231 and F-410 leave the end and the release as they are; a restart cuts
 \* the end.
@@ -610,7 +643,7 @@ Kept ==
 Next ==
     \/ Kept /\ UNCHANGED <<endVars, relVars>>
     \/ (Restart \/ RestartAgent \/ AskEnd \/ EndSteps) /\ UNCHANGED relVars
-    \/ (Deadline \/ ReadRelease) /\ UNCHANGED endVars
+    \/ (Deadline \/ ReadRelease \/ ViewerChanges) /\ UNCHANGED endVars
 
 \* A step before F-231, the end and the release left as they are.
 K(A) == A /\ UNCHANGED <<endVars, relVars>>
@@ -642,7 +675,7 @@ TypeOK ==
     /\ cleared \subseteq Reads
     /\ lease \in {"held", "released"}
     /\ ending \in EndStates /\ endRead \in 0..N
-    /\ release \in Releases /\ why \in Whys
+    /\ release \in Releases /\ why \in Whys /\ viewer \in Viewers
 
 \* Nothing answers a dialog unless a person, the app's callback or the operator's rule asked
 \* for that read.
@@ -672,18 +705,22 @@ KeptAcrossRestart ==
     \A i \in Reads : status = "dialog" /\ shown = i /\ live /\ Shows(i) => pst[i] \in P!Waiting
 
 \* A dialog the pane shows becomes the row's, after any answer, so a view shows the one shown,
-\* unless the row names its release as why it reads no pane (F-410).
+\* unless the row names its release as why it reads no pane (F-410), or a read of the pane fails
+\* (F-424).
 DialogShown ==
-    \A i \in Reads : (at = i /\ live) ~> (shown = i \/ at # i \/ ~live \/ why = "release")
+    \A i \in Reads :
+        (at = i /\ live) ~> (shown = i \/ at # i \/ ~live \/ why = "release" \/ viewer = "none")
 
-\* A start whose pane shows a dialog offers it (the row `dialog`), or ends with its release named
-\* (F-410): never a row that waits on an unread dialog with no reason (F-404's new-1).
+\* A start whose pane shows a dialog offers it (the row `dialog`), or ends with its release or its
+\* failed read named (F-410, F-424): never a row that waits on an unread dialog with no reason
+\* (F-404's new-1), nor an orphan.
 Offered ==
     (status = "starting" /\ OnDialog /\ live)
-        ~> (status = "dialog" \/ why = "release" \/ ~OnDialog \/ ~live)
+        ~> (status = "dialog" \/ why \in {"release", "viewer"} \/ ~OnDialog \/ ~live)
 
-\* An unknown row says why: only a release never read makes one here.
-UnknownNamed == status = "unknown" => why = "release"
+\* An unknown row says why: only a release never read, or a read of the pane that failed, makes
+\* one here.
+UnknownNamed == status = "unknown" => why \in {"release", "viewer"}
 
 \* Past the dialogs, the start goes on: the row runs.
 GoesOn == (at = N + 1 /\ live) ~> (status = "running" \/ ~live)

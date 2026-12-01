@@ -708,10 +708,84 @@ defmodule CodingAgentFramework.SessionsDialogTest do
              SessionsSetup.start_on_dialog(ctx, sessions, "alpha", launch, scaled(5_000))
   end
 
+  # F-424 (Dialog.tla's Deadline, ViewerUnread): a read of the pane that fails is not a screen
+  # with no dialog. A tmux session of the start's name, untagged, is there first, so the viewer
+  # does not open and no pane is the start's: the trust dialog is never read. At the deadline
+  # the row is unknown, reason `viewer`, never `no_session_file` (nor, after a restart, orphan).
+  test "a start whose viewer did not open is unknown at its deadline, by its viewer", ctx do
+    sessions = sessions(ctx)
+    {:ok, pane} = Tmux.new_session(ctx.server, "alpha", [program!(:sleep), "600"])
+    args = ["-S", Path.join(ctx.dir, "tmux.sock"), "set-option", "-p", "-t", pane]
+    server = ctx.server
+
+    {:ok, %{status: 0}} =
+      Shell.run(server.host, server.tmux, args ++ ["-u", server.tag], timeout: 5_000)
+
+    assert {:late, {:unknown, {:viewer, :no_pane}}, %{status: "unknown", reason: "viewer"} = row} =
+             SessionsSetup.start_on_dialog(ctx, sessions, "alpha", ctx.launch, scaled(5_000))
+
+    assert row.viewer != "open"
+  end
+
+  # F-424 (F-410's new-2): a start confirmed with no dialog while its release read failed runs
+  # with a nil release, so the `Inlet` refuses to type to it. The row keeps the launch's path,
+  # and a settle of the running row reads its release again; the write then goes.
+  test "a running row whose release was never read reads it again at a settle", ctx do
+    sessions = sessions(ctx)
+    {launch, flag} = release_fails_until_removed(ctx)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    assert %{status: "running", release: nil} = row = Agents.get(ctx.agents, "alpha")
+    assert {:refused, :no_release} = type(ctx, row)
+
+    File.rm!(flag)
+    assert {:ok, row} = await(fn -> release_read(ctx, sessions) end)
+    assert {:ok, :sent} = type(ctx, row)
+  end
+
+  # The same after a restart of `Sessions`: the call's memory is gone, and the path is the
+  # row's.
+  test "after a restart, a running row whose release was never read reads it again", ctx do
+    sessions = sessions(ctx)
+    {launch, flag} = release_fails_until_removed(ctx)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    assert %{status: "running", release: nil, claude: "/" <> _} = Agents.get(ctx.agents, "alpha")
+
+    :ok = GenServer.stop(sessions)
+    File.rm!(flag)
+    sessions = sessions(ctx)
+    assert {:ok, row} = await(fn -> release_read(ctx, sessions) end)
+    assert {:ok, :sent} = type(ctx, row)
+  end
+
+  # A stand-in with no startup dialog whose `--version` fails while a flag file is there.
+  defp release_fails_until_removed(ctx) do
+    flag = Path.join(ctx.dir, "version-fails")
+    File.write!(flag, "")
+    idle = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle())
+    claude = version_fails(ctx, {:while, flag}, idle)
+    {Keyword.put(ctx.launch, :claude, claude), flag}
+  end
+
+  defp release_read(ctx, sessions) do
+    {:ok, _} = Registry.read(ctx.registry)
+    Sessions.cue(sessions, %{topic: "registry:test:work", ids: []})
+
+    case Agents.get(ctx.agents, "alpha") do
+      %{status: "running", release: "2.1.322"} = row -> {:ok, row}
+      row -> {row.status, row.release}
+    end
+  end
+
+  defp type(ctx, row) do
+    opts = [release: row.release, buffer: "caf-f424", turn: fn -> :ok end, see: scaled(2_000)]
+    Inlet.type(ctx.inlet, "alpha", "hello", opts)
+  end
+
   # A stand-in whose `--version` fails: `:fail` always (exit 1), `:fail_once` its first time,
-  # `:sleep_once` past `Sessions`' 5 s bound its first time; else the screen stand-in answers.
-  defp version_fails(ctx, how) do
-    claude = Keyword.fetch!(ctx.launch, :claude)
+  # `:sleep_once` past `Sessions`' 5 s bound its first time, `{:while, flag}` while `flag` is
+  # there; else the screen stand-in answers.
+  defp version_fails(ctx, how, claude \\ nil) do
+    claude = claude || Keyword.fetch!(ctx.launch, :claude)
     once = Path.join(ctx.dir, "version-once")
 
     fail =
@@ -719,9 +793,10 @@ defmodule CodingAgentFramework.SessionsDialogTest do
         :fail -> "exit 1"
         :fail_once -> "[ -e #{once} ] || { : > #{once}; exit 1; }"
         :sleep_once -> "[ -e #{once} ] || { : > #{once}; #{program!(:sleep)} 6; }"
+        {:while, flag} -> "[ -e #{flag} ] && exit 1"
       end
 
-    path = Path.join(ctx.dir, "claude-version-#{how}")
+    path = Path.join(ctx.dir, "claude-version-#{if is_atom(how), do: how, else: :while}")
 
     File.write!(path, """
     #!#{program!(:bash)}

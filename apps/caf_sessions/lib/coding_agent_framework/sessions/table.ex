@@ -35,7 +35,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   line, so its row keeps the launch's. A resume whose launch names none takes the row's effort
   again, as it takes the model, and one that names another writes that one (F-346); either way
   its source is `launch` again until a new reading. `release` is the Claude Code release an
-  interactive start launched, as its `--version` reads, or NULL when it was not read. `title`
+  interactive start launched, as its `--version` reads, or NULL when it was not read. `claude`
+  is the path of the program the start launched, by which a release not read is read again
+  after the start's call (F-424), or NULL for a launch that named none. `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
   `trust` is the operator's rule that trusts the start's folder (F-286): `worktree` (a worktree
@@ -98,7 +100,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
-              effort_source model_id)a
+              effort_source model_id claude)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -110,6 +112,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     move_from TEXT, move_to TEXT, move_act INTEGER, move_deadline INTEGER, dialog TEXT,
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
+    claude TEXT,
     UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -124,7 +127,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   # metadata (F-154), a usage limit (F-185), a menu on a running screen (F-198), and a main
   # session's title (F-275), and the folder rule a start is trusted by (F-286), and the effort a
   # start launched (F-346), and where the effort came from (F-347), and the model id a switch
-  # confirmed (F-357).
+  # confirmed (F-357), and the program a start launched (F-424).
   @added [
     agents: [
       "release TEXT",
@@ -145,7 +148,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "trust TEXT",
       "effort TEXT",
       "effort_source TEXT",
-      "model_id TEXT"
+      "model_id TEXT",
+      "claude TEXT"
     ]
   ]
 
@@ -258,7 +262,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :trust,
                :effort,
                :effort_source,
-               :model_id
+               :model_id,
+               :claude
              ])
 
       Store.transaction(db, fn ->
@@ -299,7 +304,7 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     keys =
       ~w(host name kind parent project socket account role cwd resume session_id deadline repo
-         branch options model model_id effort effort_source release meta title trust)a
+         branch options model model_id effort effort_source release claude meta title trust)a
 
     fields =
       Enum.map(keys, &{&1, start[&1]}) ++ [status: "starting", started_at: now, updated_at: now]
