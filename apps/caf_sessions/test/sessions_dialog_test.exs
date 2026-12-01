@@ -757,6 +757,56 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert {:ok, :sent} = type(ctx, row)
   end
 
+  # F-426 (Dialog.tla's Deadline, ScreenUnread): a screen `Screen` does not recognize, as a
+  # startup dialog a new release draws differently, is not a screen with no dialog. The stand-in
+  # draws such a screen and writes no session file: at the deadline the row is unknown, reason
+  # `screen`, never `no_session_file` (nor, after a restart, orphan).
+  test "a start whose pane shows an unrecognized screen is unknown at its deadline", ctx do
+    sessions = sessions(ctx)
+    launch = Keyword.put(ctx.launch, :claude, strange_screen(ctx))
+
+    assert {:late, {:unknown, {:screen, {:unrecognized, "2.1.322"}}},
+            %{status: "unknown", reason: "screen", release: "2.1.322", viewer: "open"}} =
+             SessionsSetup.start_on_dialog(ctx, sessions, "alpha", launch, scaled(5_000))
+  end
+
+  # F-426 (F-424's new-3): a running row whose release was never read reads it again on the
+  # look interval, with no cue.
+  test "a quiet running row whose release was never read reads it on the look interval", ctx do
+    sessions = sessions(ctx)
+    {launch, flag} = release_fails_until_removed(ctx)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+    assert %{status: "running", release: nil} = Agents.get(ctx.agents, "alpha")
+
+    File.rm!(flag)
+
+    assert {:ok, row} =
+             await(fn ->
+               case Agents.get(ctx.agents, "alpha") do
+                 %{status: "running", release: "2.1.322"} = row -> {:ok, row}
+                 row -> {row.status, row.release}
+               end
+             end)
+
+    assert {:ok, :sent} = type(ctx, row)
+  end
+
+  # A program that answers `--version` as the stand-in does and draws a screen no reading of
+  # 2.1.322 places, then waits, with no session file.
+  defp strange_screen(ctx) do
+    path = Path.join(ctx.dir, "claude-strange")
+
+    File.write!(path, """
+    #!#{program!(:bash)}
+    if [ "$1" = --version ]; then exec #{Keyword.fetch!(ctx.launch, :claude)} "$@"; fi
+    printf 'A screen drawn as no reading of this release knows\\n'
+    exec #{program!(:sleep)} 600
+    """)
+
+    File.chmod!(path, 0o755)
+    path
+  end
+
   # A stand-in with no startup dialog whose `--version` fails while a flag file is there.
   defp release_fails_until_removed(ctx) do
     flag = Path.join(ctx.dir, "version-fails")

@@ -50,7 +50,8 @@ defmodule CodingAgentFramework.Sessions do
   A read that answers after that is still written on the row, so the next read of its pane
   finds the dialog. The row keeps the launch's `claude` path (F-424), so a release still nil
   after the call, a running row's or an unknown one's, even after a restart of `Sessions`, is
-  read again at its settle, one read per name at a time in a task.
+  read again at its settle, and a running row's on each look interval too (F-426), one read per
+  name at a time in a task.
 
   **An interactive start's prompt** (`prompt:`, F-137: `Mailbox`'s `launch` transport) is
   written to `<dtach dir>/<name>.prompt`, and the hold runs `ClaudeCLI.prompted/5`, which reads
@@ -164,7 +165,9 @@ defmodule CodingAgentFramework.Sessions do
   while the session file (a delegate's recorded pid) names a live process:
 
   - `starting` (left by a restart): `running` when confirmed; past its deadline, `orphan` for a
-    live socket (with the held program's record) or an unheld process (reason `unheld`, with
+    live socket whose pane was read with no startup dialog on it (with the held program's
+    record; a pane not read, or not recognized, is `unknown`) or an unheld process (reason
+    `unheld`, with
     the file's pid and start time, or a delegate's record), and `refused{interrupted}` for a
     dead socket otherwise;
   - `unknown`: `running` when confirmed, `orphan` when unheld, `stopped` when its socket is
@@ -360,13 +363,19 @@ defmodule CodingAgentFramework.Sessions do
   viewer did not open or is gone, or the `Inlet` did not answer) answers `{:unknown, {:viewer,
   why}}`, `why` that read's failure (`:no_pane`, `{:timeout, ms}`, …), and its row is
   `unknown` with reason `viewer`, never `orphan`: a later read of its pane finds its dialog.
+  Nor is a screen `Screen` does not recognize (F-426), as a startup dialog a new release draws
+  differently: a start whose pane shows one at its deadline answers `{:unknown, {:screen,
+  {:unrecognized, release}}}`, and its row is `unknown` with reason `screen`, never `orphan`.
+  Only a read that recognized a screen with no dialog leaves `{:unknown, :no_session_file}`.
   The row keeps the launch's `claude:` path, so a release still nil once the call answered is
-  read again at a settle of the row, running or unknown.
+  read again at a settle of the row, running or unknown, and a running row's on each look
+  interval (`look:`) too, with no cue.
 
       Sessions.start(sessions, "main", account, launch)
       #=> {:unknown, {:dialog, :trust}}
       #=> {:unknown, {:release, {:exit, 1}}}
       #=> {:unknown, {:viewer, :no_pane}}
+      #=> {:unknown, {:screen, {:unrecognized, "2.1.322"}}}
 
       Sessions.start(sessions, "reviewer", account,
         role: :delegate, parent: "app-main", worktree: %{project: project, branch: "unit/review"},
@@ -1739,7 +1748,8 @@ defmodule CodingAgentFramework.Sessions do
     {:noreply, look_later(state)}
   end
 
-  # The rows that wait on a person: each pane read again, and each row settled.
+  # The rows that wait on a person: each pane read again, and each row settled. A running row
+  # whose release was never read reads it again here too (F-426), so a quiet one needs no cue.
   def handle_info(:look, state) do
     state = %{state | looking: false}
     for row <- settling(state, :all, "dialog"), do: settle_row(state, row, false)
@@ -1747,6 +1757,8 @@ defmodule CodingAgentFramework.Sessions do
     for row <- settling(state, :all, "unknown"),
         row.role == "parent",
         do: settle_row(state, row, false)
+
+    for row <- settling(state, :all, "running"), do: reread_later(state, row)
 
     {:noreply, state |> read_menus() |> look_later()}
   end
@@ -2022,7 +2034,8 @@ defmodule CodingAgentFramework.Sessions do
   # pane was never read for want of a release is unknown, reason `release`, and the answer
   # names the last read's failure (Dialog.tla's Deadline, F-410). One whose pane read, in the
   # same step, failed is unknown, reason `viewer`, and the answer names that failure (F-424):
-  # a failed read is not a screen with no dialog.
+  # a failed read is not a screen with no dialog. One whose pane shows a screen `Screen` does
+  # not recognize is unknown, reason `screen` (F-426): it may be a dialog drawn differently.
   defp late(state, row, pending) do
     looked = look_at(state, row)
 
@@ -2037,6 +2050,10 @@ defmodule CodingAgentFramework.Sessions do
       {_, :read, {:unread, why}} ->
         write(state, row, status: "unknown", reason: "viewer")
         {:unknown, {:viewer, why}}
+
+      {_, :read, {:unrecognized, _} = why} ->
+        write(state, row, status: "unknown", reason: "screen")
+        {:unknown, {:screen, why}}
 
       _ ->
         why = unconfirmed(row)
@@ -2147,8 +2164,9 @@ defmodule CodingAgentFramework.Sessions do
   # the dialog waits on a person, `:pressed` when an answer to it went or was tried, `:none` for
   # a screen with no startup dialog, or `{:unread, why}` for a read that failed (F-424): the
   # viewer did not open or is gone, the `Inlet` refused (`:no_release`) or did not answer. A
-  # screen `Screen` does not recognize was read: it is `:none`. With no `Inlet`, or for a
-  # headless row, the pane is never read and the answer is `:none`, as before.
+  # screen `Screen` does not recognize, as a dialog a new release draws differently, is
+  # neither: `{:unrecognized, release}` (F-426). With no `Inlet`, or for a headless row, the
+  # pane is never read and the answer is `:none`, as before.
   defp look_at(%{inlet: nil}, _row), do: :none
   defp look_at(_state, %{role: role}) when role != "parent", do: :none
 
@@ -2180,7 +2198,7 @@ defmodule CodingAgentFramework.Sessions do
         decide(state, Table.get(state.db, row.host, row.name), shown)
       end
     else
-      {:unknown, {:unrecognized, _}} -> :none
+      {:unknown, {:unrecognized, _} = unrecognized} -> unrecognized
       {failed, why} when failed in [:refused, :unknown] -> {:unread, why}
       _ -> :none
     end
@@ -2438,7 +2456,7 @@ defmodule CodingAgentFramework.Sessions do
   defp menu_row?(_row), do: false
 
   # One read of the waiting rows' panes `look` ms from now, while any row waits on a person or
-  # runs interactive, its pane read for a menu.
+  # runs interactive, its pane read for a menu, or its release read again (F-426).
   defp look_later(%{looking: true} = state), do: state
 
   defp look_later(state) do
@@ -2447,7 +2465,11 @@ defmodule CodingAgentFramework.Sessions do
 
     menus =
       if state.inlet,
-        do: Enum.filter(Table.with_status(state.db, state.host.name, "running"), &menu_row?/1),
+        do:
+          Enum.filter(
+            Table.with_status(state.db, state.host.name, "running"),
+            &(menu_row?(&1) or rereadable?(state, &1))
+          ),
         else: []
 
     if Table.with_status(state.db, state.host.name, "dialog") == [] and unknown == [] and
@@ -2530,7 +2552,8 @@ defmodule CodingAgentFramework.Sessions do
 
       # A pane on a startup dialog waits on a person, never an orphan (Dialog.tla's Deadline);
       # nor does a pane not read, for want of a release (F-410) or by a read that failed
-      # (F-424), which may show one: unknown, with that reason.
+      # (F-424), nor one whose screen `Screen` does not recognize (F-426), which may show one:
+      # unknown, with that reason. Only a screen read with no dialog makes an orphan.
       {:live, why} when past? ->
         case look_at(state, row) do
           :none ->
@@ -2539,6 +2562,9 @@ defmodule CodingAgentFramework.Sessions do
           {:unread, _} ->
             reason = if unread(state, row, nil) == :read, do: "viewer", else: "release"
             write(state, row, status: "unknown", reason: reason)
+
+          {:unrecognized, _} ->
+            write(state, row, status: "unknown", reason: "screen")
 
           _dialog ->
             :ok
