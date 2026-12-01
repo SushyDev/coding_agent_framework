@@ -195,7 +195,10 @@ defmodule CodingAgentFramework do
   refused `{:refused, {:home_held, holder}}` at once, `holder` the holder's record (its
   instance, OS pid, node and `taken_at`) or `:unknown`, having started and written nothing. A
   start that took the home and is then refused gives it back. A start of the same name waits
-  for that instance's old holder to end, as for its `Registry`, within `restart_wait`.
+  for that instance's old holder and its keeper to end, as for its `Registry`, within
+  `restart_wait`. A tree that ended in a VM that lives on, whatever of it was killed, has given
+  its home back by the time its end is announced, so another start made then takes the home
+  (F-423).
   """
   @spec start_link(Config.t()) :: Supervisor.on_start() | {:refused, term} | {:unknown, term}
   def start_link(%Config{} = c) do
@@ -1043,17 +1046,16 @@ defmodule CodingAgentFramework do
   # Two instances of one name in one app would share a name to find them by. A tree just killed
   # still holds its name while its `Registry` exits, so a parent's restart at once would be
   # refused and spend its budget (F-195): the start waits for that `Registry` to end, up to the
-  # config's `restart_wait`. Its home's holder (`Home.Lock`) is waited for the same way, within
-  # the same bound: a tree killed whole gives its home back only as that holder ends (F-215).
+  # config's `restart_wait`. Its home's holder and keeper (`Home.Lock`) are waited for the same
+  # way, within the same bound: a tree killed whole gives its home back only as they end (F-215,
+  # F-423).
   defp unique(c) do
     until = System.monotonic_time(:millisecond) + c.restart_wait
     registry = with {:ok, name} <- registry(c.instance), do: Process.whereis(name)
 
-    with :ok <- ended(registry, until),
-         :ok <- ended(Home.Lock.whereis(c.instance), until) do
-      :ok
-    else
-      :running -> {:refused, {:instance_running, c.instance}}
+    case Enum.find([registry | Home.Lock.whereis(c.instance)], &(ended(&1, until) != :ok)) do
+      nil -> :ok
+      _running -> {:refused, {:instance_running, c.instance}}
     end
   end
 
@@ -1147,8 +1149,17 @@ defmodule CodingAgentFramework do
             shutdown: shutdown(w.c, key)
           }
 
-    # The home's holder, which took the home before this tree started: first, so it stops last,
-    # and the tree ends when it does, since the home is no longer held (F-215).
+    # The home's holder, which took the home before this tree started, and its keeper: first, so
+    # they stop last, and the tree ends when either does, since the home is no longer held
+    # (F-215). The keeper is first of all, so the tree ends after it has closed the lock's
+    # connection, whichever process was killed (F-423).
+    keeper = %{
+      id: :home_keeper,
+      start: {Home.Lock, :adopt_keeper, [w.lock]},
+      restart: :temporary,
+      significant: true
+    }
+
     home = %{
       id: :home,
       start: {Home.Lock, :adopt, [w.lock]},
@@ -1158,7 +1169,7 @@ defmodule CodingAgentFramework do
 
     %{max_restarts: n, max_seconds: s} = w.c.restarts
 
-    Supervisor.init([home | children],
+    Supervisor.init([keeper, home | children],
       strategy: :rest_for_one,
       max_restarts: n,
       max_seconds: s,
