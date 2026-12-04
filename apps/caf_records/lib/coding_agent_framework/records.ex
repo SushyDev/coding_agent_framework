@@ -40,6 +40,8 @@ defmodule CodingAgentFramework.Records do
   @types ~w(contains proves relates blocks supersedes split_from)
   @key ~r/\A(?:([A-Z][A-Z0-9]*)-)?(FEAT|KB|PRF|REL)-([1-9][0-9]*)\z/
   @max_list 50
+  # The most a priority or a cursor may be: far inside SQLite's 64-bit integers.
+  @max_int 1_000_000_000
   @timeout 5_000
 
   @doc """
@@ -82,7 +84,8 @@ defmodule CodingAgentFramework.Records do
 
   @doc """
   As `lookup/2`, with the record's links: `links`, each `%{type: type, direction: :out | :in,
-  record: other}`, `other` a tombstone for a broken link.
+  record: other}`, `other` a tombstone for a broken link, at most #{@max_list} of each type and
+  direction; and `link_counts`, how many there are of each `{type, direction}`.
   """
   @spec get(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def get(records, text), do: call(records, {:get, text})
@@ -185,33 +188,67 @@ defmodule CodingAgentFramework.Records do
   def handle_call({:get, key}, _from, s) do
     reply =
       with {:ok, r, form} <- find(s, key) do
-        links =
-          for {f, t, type} <- Table.links_of(s.db, r.id) do
-            {dir, other} = if f == r.id, do: {:out, t}, else: {:in, f}
-            %{type: type, direction: dir, record: view(s, Table.row(s.db, other))}
-          end
+        # At most `@max_list` links of each type and direction, with how many there are.
+        groups =
+          s.db
+          |> Table.links_of(r.id)
+          |> Enum.map(fn {f, t, type} ->
+            if f == r.id, do: {type, :out, t}, else: {type, :in, f}
+          end)
+          |> Enum.group_by(fn {type, dir, _} -> {type, dir} end)
 
-        {:ok, %{record: r, form: form, links: links}}
+        links =
+          for {_, group} <- Enum.sort(groups),
+              {type, dir, other} <- Enum.take(group, @max_list),
+              do: %{type: type, direction: dir, record: view(s, Table.row(s.db, other))}
+
+        counts = Map.new(groups, fn {group, all} -> {group, length(all)} end)
+        {:ok, %{record: r, form: form, links: links, link_counts: counts}}
       end
 
     {:reply, reply, s}
   end
 
   def handle_call({:list, filter}, _from, s), do: {:reply, select(s, filter, nil), s}
-  def handle_call({:search, text, filter}, _from, s), do: {:reply, select(s, filter, text), s}
 
-  def handle_call(request, _from, s) do
-    {reply, ids} = Table.transaction(s.db, fn -> write(s, request) end)
+  def handle_call({:search, text, filter}, _from, s) do
+    reply =
+      if is_binary(text) and String.trim(text) != "",
+        do: select(s, filter, text),
+        else: {:refused, {:bad, :text}}
+
+    {:reply, reply, s}
+  end
+
+  def handle_call({:create, by, _} = request, _from, s), do: write_call(request, by, s)
+
+  def handle_call({kind, by, _, _} = request, _from, s) when kind in [:move, :delete],
+    do: write_call(request, by, s)
+
+  def handle_call({kind, by, _, _, _} = request, _from, s) when kind in [:link, :unlink],
+    do: write_call(request, by, s)
+
+  def handle_call({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
+  def handle_call(_request, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
+
+  # Who writes is a name, which the history keeps; then the write, in one transaction.
+  defp write_call(_request, by, s) when not is_binary(by) or by == "",
+    do: {:reply, {:refused, {:bad, :by}}, s}
+
+  defp write_call(request, _by, s) do
+    {reply, ids} = written(Table.transaction(s.db, fn -> write(s, request) end))
     if ids != [], do: s.notify.(%{topic: "records", ids: ids})
     {:reply, reply, s}
   end
+
+  defp write(_s, {:create, _by, f}) when not is_map(f), do: {:refused, {:bad, :fields}}
 
   defp write(s, {:create, by, f}) do
     with {:ok, kind} <- fetch_in(f, :kind, Map.keys(@kinds)),
          {:ok, title} <- line(f[:title], :title),
          :ok <- optional(f[:body], &is_binary/1, :body),
          :ok <- optional(f[:project], &(is_binary(&1) and &1 != ""), :project),
-         :ok <- optional(f[:meta], &is_map/1, :meta),
+         {:ok, meta} <- meta(f[:meta]),
          :ok <- priority(kind, f[:priority]) do
       now = s.clock.()
       number = Table.next_number(s.db, kind)
@@ -226,13 +263,13 @@ defmodule CodingAgentFramework.Records do
           body: f[:body],
           status: if(feature, do: "triage"),
           priority: f[:priority],
-          meta: f[:meta] && JSON.encode!(f[:meta]),
+          meta: meta,
           created_by: by,
           created_at: now,
           updated_at: now
         )
 
-      fact(s, id, by, "created", mover(s, by), to_status: if(feature, do: "triage"))
+      fact(s, id, by, "created", nil, to_status: if(feature, do: "triage"))
       {{:ok, view(s, Table.row(s.db, id))}, [id]}
     end
     |> written()
@@ -263,6 +300,9 @@ defmodule CodingAgentFramework.Records do
     |> written()
   end
 
+  defp write(_s, {:move, _by, _key, change}) when not is_map(change),
+    do: {:refused, {:bad, :change}}
+
   defp write(s, {:move, by, key, change}) do
     mover = mover(s, by)
 
@@ -281,7 +321,10 @@ defmodule CodingAgentFramework.Records do
       else
         Table.update(s.db, r.id, [{:updated_at, s.clock.()} | fields])
 
-        fact(s, r.id, by, if(fields[:status], do: "moved", else: "prioritized"), mover,
+        # The mover is written on a status move alone: one of `Status.movers/0`.
+        moved = fields[:status] != nil
+
+        fact(s, r.id, by, if(moved, do: "moved", else: "prioritized"), if(moved, do: mover),
           from_status: fields[:status] && r.status,
           to_status: fields[:status],
           priority: fields[:priority],
@@ -295,17 +338,22 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp write(s, {:delete, by, key, reason}) do
-    with {:ok, r} <- live(s, key) do
+    with true <- is_nil(reason) or is_binary(reason) or {:refused, {:bad, :reason}},
+         {:ok, r} <- live(s, key) do
       now = s.clock.()
       Table.update(s.db, r.id, deleted_at: now, updated_at: now)
-      fact(s, r.id, by, "deleted", mover(s, by), reason: reason)
+      fact(s, r.id, by, "deleted", nil, reason: reason)
       {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
     end
     |> written()
   end
 
   defp write(s, {:alias, name, key}) do
-    with true <- (is_binary(name) and name != "") or {:refused, {:bad, :alias}},
+    # An alias never has a key's shape, prefixed or not, so aliases and keys stay apart and a
+    # lookup has one answer (`Records.tla`'s `KeysUnique`; F-429's new-6).
+    with true <-
+           (is_binary(name) and name != "" and not Regex.match?(@key, name)) or
+             {:refused, {:bad, :alias}},
          {:ok, r, _} <- find(s, key) do
       case Table.add_alias(s.db, name, r.id, s.clock.()) do
         :ok -> {:ok, [r.id]}
@@ -370,6 +418,8 @@ defmodule CodingAgentFramework.Records do
     end
   end
 
+  defp select(_s, filter, _text) when not is_map(filter), do: {:refused, {:bad, :filter}}
+
   defp select(s, filter, text) do
     with {:ok, where, args} <- where(s, filter, text),
          {:ok, offset} <- cursor(filter[:after]),
@@ -394,7 +444,7 @@ defmodule CodingAgentFramework.Records do
 
     with {:ok, conds} <- add(conds, filter[:kind], &kind_cond/1),
          {:ok, conds} <- add(conds, filter[:status], &status_cond/1),
-         {:ok, conds} <- add(conds, filter[:project], &{:ok, {"project = ?", [&1]}}),
+         {:ok, conds} <- add(conds, filter[:project], &project_cond/1),
          {:ok, conds} <- add(conds, text, &text_cond/1),
          {:ok, conds} <- add(conds, filter[:linked], &linked_cond(s, &1)) do
       {sql, args} =
@@ -429,6 +479,9 @@ defmodule CodingAgentFramework.Records do
       else: {:refused, {:bad, :kind}}
   end
 
+  defp project_cond(p) when is_binary(p), do: {:ok, {"project = ?", [p]}}
+  defp project_cond(_), do: {:refused, {:bad, :project}}
+
   defp status_cond(status) when is_binary(status), do: status_cond([status])
 
   defp status_cond(statuses) when is_list(statuses) and statuses != [] do
@@ -447,7 +500,7 @@ defmodule CodingAgentFramework.Records do
 
   defp text_cond(_), do: {:refused, {:bad, :text}}
 
-  defp linked_cond(s, %{key: key, type: type} = l) when type in @types do
+  defp linked_cond(s, %{key: key, type: type} = l) when is_binary(key) and type in @types do
     with {:ok, r, _} <- find(s, key) do
       case Map.get(l, :direction, "out") do
         "out" ->
@@ -467,7 +520,7 @@ defmodule CodingAgentFramework.Records do
   defp linked_cond(_s, _linked), do: {:refused, {:bad, :linked}}
 
   defp cursor(nil), do: {:ok, 0}
-  defp cursor(n) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp cursor(n) when is_integer(n) and n in 0..@max_int, do: {:ok, n}
   defp cursor(_), do: {:refused, {:bad, :after}}
 
   defp limit(nil), do: {:ok, @max_list}
@@ -561,6 +614,17 @@ defmodule CodingAgentFramework.Records do
   defp optional(v, check, field), do: if(check.(v), do: :ok, else: {:refused, {:bad, field}})
 
   defp priority(_kind, nil), do: :ok
-  defp priority("feature", p) when is_integer(p) and p >= 0, do: :ok
+  defp priority("feature", p) when is_integer(p) and p in 0..@max_int, do: :ok
   defp priority(_kind, _p), do: {:refused, {:bad, :priority}}
+
+  # The app's own fields, written as JSON: one that does not encode is refused before the write.
+  defp meta(nil), do: {:ok, nil}
+
+  defp meta(m) when is_map(m) do
+    {:ok, JSON.encode!(m)}
+  rescue
+    _ -> {:refused, {:bad, :meta}}
+  end
+
+  defp meta(_), do: {:refused, {:bad, :meta}}
 end

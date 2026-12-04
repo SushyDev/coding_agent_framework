@@ -9,8 +9,8 @@ defmodule CodingAgentFramework.Records.Table do
     date or files), read back as it was written; `created_by`, `created_at`, `updated_at` (ms)
     and `deleted_at` (ms, a tombstone; nil while live).
   - `records_facts`: the records' history, one row per create, status move, priority change
-    and delete: `record`, `fact`, `from_status`, `to_status`, `priority`, `mover`, `by`,
-    `reason` and `at`.
+    and delete: `record`, `fact`, `from_status`, `to_status`, `priority`, `mover` (on a status
+    move only, one of `Records.Status.movers/0`), `by` (who asked), `reason` and `at`.
   - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.Records.Table do
     deleted_at INTEGER, UNIQUE (kind, number));
   CREATE TABLE IF NOT EXISTS records_facts (
     id INTEGER PRIMARY KEY, record INTEGER NOT NULL, fact TEXT NOT NULL, from_status TEXT,
-    to_status TEXT, priority INTEGER, mover TEXT NOT NULL, by TEXT NOT NULL, reason TEXT,
+    to_status TEXT, priority INTEGER, mover TEXT, by TEXT NOT NULL, reason TEXT,
     at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS records_facts_record ON records_facts (record);
   CREATE TABLE IF NOT EXISTS record_links (

@@ -104,15 +104,29 @@ defmodule CodingAgentFramework.Records.Extension do
   end
 
   defp act(r, _by, "get", a) do
-    with {:ok, %{record: rec, form: form, links: links}} <- Records.get(r, a["key"] || "") do
+    with {:ok, %{record: rec, form: form, links: links, link_counts: counts}} <-
+           Records.get(r, a["key"] || "") do
       head = line(rec) <> if(form == :alias, do: " (as #{a["key"]})", else: "")
       made = "by #{rec.created_by}, #{age(rec.created_at)}" <> project(rec)
 
+      # Each type's links, then `<shown> of <count>` where more are linked than shown.
       links =
         links
-        |> Enum.sort_by(&{&1.type, &1.direction == :in})
-        |> Enum.map(fn %{type: t, direction: d, record: o} ->
-          "#{if d == :in, do: "in "}#{t} #{line(o)}#{if o.deleted_at, do: " broken"}"
+        |> Enum.group_by(&{&1.type, &1.direction})
+        |> Enum.sort_by(fn {{type, dir}, _} -> {type, dir == :in} end)
+        |> Enum.flat_map(fn {{t, d} = group, shown} ->
+          lines =
+            Enum.map(shown, fn %{record: o} ->
+              "#{if d == :in, do: "in "}#{t} #{line(o)}#{if o.deleted_at, do: " broken"}"
+            end)
+
+          more = counts[group] - length(shown)
+
+          lines ++
+            if(more > 0,
+              do: ["#{if d == :in, do: "in "}#{t}: #{length(shown)} of #{counts[group]}"],
+              else: []
+            )
         end)
 
       body = if a["body"] == true and rec.body, do: ["", rec.body], else: []

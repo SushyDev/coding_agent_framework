@@ -77,6 +77,11 @@ defmodule CodingAgentFramework.RecordsTest do
 
     assert :ok = Records.add_alias(r, "D-458", "FEAT-1")
     assert :ok = Records.add_alias(r, "D-458", "FEAT-1")
+
+    # An alias of a key's shape, prefixed or not, would give a lookup two answers.
+    for name <- ~w(FEAT-12 CAT-FEAT-12 KB-3 X1-REL-4),
+        do: assert({:refused, {:bad, :alias}} = Records.add_alias(r, name, "FEAT-1"))
+
     assert {:refused, {:alias_taken, "D-458"}} = Records.add_alias(r, "D-458", "FEAT-2")
     assert {:ok, %{form: :alias, record: %{key: "FEAT-1"}}} = Records.lookup(r, "D-458")
 
@@ -280,6 +285,75 @@ defmodule CodingAgentFramework.RecordsTest do
 
     assert {:refused, {:bad, :act}} = verb(r, %{"act" => "delete", "key" => "FEAT-2"})
     assert {:unknown, :no_records} = Verb.call(nil, "a", %{"act" => "get"})
+  end
+
+  test "a caller's input of any shape is refused, and the writer lives on" do
+    r = start()
+    feature(r, "One")
+
+    refusals = [
+      {:list, fn -> Records.list(r, %{project: %{"a" => 1}}) end, {:bad, :project}},
+      {:list, fn -> Records.list(r, %{kind: ["feature"]}) end, {:bad, :kind}},
+      {:list, fn -> Records.list(r, %{status: [%{}]}) end, {:bad, :status}},
+      {:list, fn -> Records.list(r, %{linked: %{key: 1, type: "contains"}}) end, {:bad, :linked}},
+      {:list, fn -> Records.list(r, %{after: 1.5}) end, {:bad, :after}},
+      {:list, fn -> Records.list(r, %{after: Integer.pow(2, 70)}) end, {:bad, :after}},
+      {:list, fn -> Records.list(r, %{limit: "9"}) end, {:bad, :limit}},
+      {:list, fn -> Records.list(r, [:x]) end, {:bad, :filter}},
+      {:search, fn -> Records.search(r, nil) end, {:bad, :text}},
+      {:search, fn -> Records.search(r, "") end, {:bad, :text}},
+      {:search, fn -> Records.search(r, ["x"]) end, {:bad, :text}},
+      {:create, fn -> Records.create(r, %{}, %{kind: "feature", title: "x"}) end, {:bad, :by}},
+      {:create, fn -> Records.create(r, "a", [:x]) end, {:bad, :fields}},
+      {:create, fn -> Records.create(r, "a", %{kind: "feature", title: "x", meta: %{a: {1}}}) end,
+       {:bad, :meta}},
+      {:create, fn -> Records.create(r, "a", %{kind: "feature", title: "x", meta: [1]}) end,
+       {:bad, :meta}},
+      {:create,
+       fn ->
+         Records.create(r, "a", %{kind: "feature", title: "x", priority: Integer.pow(2, 70)})
+       end, {:bad, :priority}},
+      {:create, fn -> Records.create(r, "a", %{kind: "feature", title: 7}) end, {:bad, :title}},
+      {:link, fn -> Records.link(r, "a", %{}, "contains", "FEAT-1") end, {:no_record, %{}}},
+      {:link, fn -> Records.link(r, "a", "FEAT-1", ["contains"], "FEAT-1") end, {:bad, :type}},
+      {:move, fn -> Records.move(r, "app-main", "FEAT-1", [:x]) end, {:bad, :change}},
+      {:move, fn -> Records.move(r, "app-main", "FEAT-1", %{to: %{}, reason: "x"}) end,
+       {:not_allowed,
+        %{from: "triage", to: %{}, allowed: ~w(research development blocked dropped)}}},
+      {:delete, fn -> Records.delete(r, "op", "FEAT-1", 5) end, {:bad, :reason}},
+      {:get, fn -> Records.get(r, {:a}) end, {:no_record, {:a}}},
+      {:request, fn -> GenServer.call(r, {:drop_all}) end, {:bad, :request}}
+    ]
+
+    for {_, ask, why} <- refusals, do: assert({:refused, ^why} = ask.())
+
+    assert {:refused, {:bad, :text}} = Verb.call(r, "app-main", %{"act" => "search"})
+
+    assert {:refused, {:bad, :linked}} =
+             Verb.call(r, "app-main", %{"act" => "list", "linked" => 3})
+
+    assert Process.alive?(r)
+    assert {:ok, %{count: 1}} = Records.list(r, %{})
+  end
+
+  test "a get shows at most fifty links of a type, with their count" do
+    r = start()
+    for n <- 1..56, do: feature(r, "F#{n}")
+
+    for n <- 2..56,
+        do: {:ok, :written} = Records.link(r, "app-main", "FEAT-1", "relates", "FEAT-#{n}")
+
+    {:ok, :written} = Records.link(r, "app-main", "FEAT-2", "blocks", "FEAT-1")
+
+    {:ok, %{links: links, link_counts: counts}} = Records.get(r, "FEAT-1")
+    assert length(links) == 51
+    assert counts == %{{"relates", :out} => 55, {"blocks", :in} => 1}
+
+    {:ok, text} = verb(r, %{"act" => "get", "key" => "FEAT-1"})
+    lines = String.split(text, "\n")
+    assert "relates: 50 of 55" in lines
+    assert "in blocks [[FEAT-2]] F2 (triage)" in lines
+    assert length(lines) == 2 + 51 + 1
   end
 
   test "the verb is one tool named as its bundle, which the endpoint's check takes" do
