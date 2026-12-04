@@ -118,14 +118,17 @@ defmodule CodingAgentFramework.Delegates do
   report was delivered, its process idles in an ended turn, waiting on no person, with no row
   to it open in `Mailbox`, and that state has lasted `end_bound:` from this process's first
   read of it, it is stopped as a parent's stop stops it: a claim in `Acts` (actor
-  `delegates:<host>`, act `stop`), a headless one's log read again just before, then
-  `Sessions.stop/3`, and its agent row `ended` at the next cue. Any event of it or a row to it
-  starts the bound again, so a message sent before the end goes in as before. An interactive
-  delegate started with `keep: true` is left for a stop.
+  `delegates:<host>`, act `stop`), a headless one's log read again just before, `Mailbox` read
+  again for any row open to it (queued or sending) in the task that then calls
+  `Sessions.stop/3`, and its agent row `ended` at the next cue. A stop not made for an open
+  row, or one that did not answer ok, is tried again while the state lasts. While it is under
+  way a parent's `:stop` answers `{:ok, :ending}`. Any event of it or a row to it starts the
+  bound again, so a message sent before the end goes in as before. An interactive delegate
+  started with `keep: true` is left for a stop.
 
-  **The cap** counts a parent's delegates that are starting, waiting, running or resuming:
-  never one whose report was taken, ended or not, so a parent is never refused for work that
-  is done.
+  **The cap** counts a parent's delegates that are starting, waiting, running or resuming, and
+  one whose report was taken only while it is busy again (its report not yet delivered, a turn
+  running or a row to it open), so a parent is never refused for work that is done.
 
   **A parent's fix** (`fix_state/3`, `fix_check/2`, `fix/5`; `Team.tla`'s `Needed` and
   `FixActs`) is checked against the state and claimed by its caller (`MCP`); here it acts only
@@ -173,6 +176,8 @@ defmodule CodingAgentFramework.Delegates do
   @margin 120_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
+  # ... and how soon an own end not handed on, or one whose stop did not answer ok, is tried again.
+  @end_retry 60_000
   @twice "The delegate was killed twice before its last reply; it is not resumed again."
 
   @doc """
@@ -361,6 +366,8 @@ defmodule CodingAgentFramework.Delegates do
   - `:stop`: `Sessions.stop/3`, which writes `end_session` through
     `Stream`, only once `Mailbox` has the report delivered and no row to the delegate still
     `queued` or `sending`; else `{:refused, {:report, status}}` or `{:refused, {:open, ids}}`.
+    While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
+    nothing a second time.
     Of a row still `starting` (F-152): `Sessions.stop/3` ends its held program by SIGTERM to
     its record, `{:ok, :stopped}` once it is gone, and the start settles refused. Any other fix
     of such a row is `{:refused, {:not_started, "starting"}}`.
@@ -587,6 +594,20 @@ defmodule CodingAgentFramework.Delegates do
   def handle_cast(:cue, s) do
     drain_cues()
     {:noreply, settle(s)}
+  end
+
+  # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
+  # in the state it was read in, the end is tried again, at once at the next settle and at the
+  # latest at a wake `@end_retry` from now.
+  def handle_cast({:own_end_failed, id, key}, s) do
+    case s.quiet[id] do
+      %{key: ^key, stopped: true} = entry ->
+        wake = woken(entry.wake, @end_retry)
+        {:noreply, put_in(s.quiet[id], %{entry | stopped: false, wake: wake})}
+
+      _ ->
+        {:noreply, s}
+    end
   end
 
   # F-261: on a busy host cues come faster than a settle ends, and each queued cue would run a
@@ -906,27 +927,32 @@ defmodule CodingAgentFramework.Delegates do
   # The parent's cap, with the start of `name` in it: its delegates the tree holds, and its
   # starts under way here, whose agent row may not be written yet (a start a restart cut before
   # it reached `Sessions` never will). A name started again is counted once (StartAgain).
-  # F-437 (`Delegate.tla`'s Active): a delegate whose report was taken holds no slot, ended or
-  # not, so a parent is never refused for work that is done.
+  # F-437 (`Delegate.tla`'s Active): a delegate whose report was taken holds no slot while it is
+  # not busy, ended or not, so a parent is never refused for work that is done. One taken up
+  # again (its report not yet delivered, a turn running, a row to it open: `quiet_state/4`'s
+  # `:busy`) counts again; one whose state could not be read does not.
   defp holding(s, parent, name) do
     starting = for {_, %{parent: ^parent, name: n}} <- s.pending, do: n
     # A start that waits at a usage limit holds its place too (F-196).
     waiting = for %{tell: ^parent, name: n} <- Table.with_status(s.db, s.host, ["waiting"]), do: n
 
     done =
-      for %{status: status, report: "taken", name: n} <- Table.latest(s.db, s.host),
+      for %{status: status, report: "taken", name: n} = row <- Table.latest(s.db, s.host),
           status in Table.reported(),
-          into: MapSet.new(),
-          do: n
+          into: %{},
+          do: {n, row}
 
     held =
       for %{kind: "delegate", parent: ^parent, name: n} = agent <- Agents.rows(s.agents),
           Agents.active?(agent),
-          not MapSet.member?(done, n),
+          not Map.has_key?(done, n) or busy?(s, done[n], agent),
           do: n
 
     length(Enum.uniq([name | held ++ starting ++ waiting]))
   end
+
+  defp busy?(s, row, agent),
+    do: Agents.running?(agent) and quiet_state(s, row, agent) == :busy
 
   # A start idempotent per branch (`Delegates.Turn.again/3`): `{:go, false}` for a new start,
   # `{:go, true}` to start a name whose row has no report and whose process is gone, the
@@ -1975,20 +2001,26 @@ defmodule CodingAgentFramework.Delegates do
       {:quiet, key, fold} ->
         entry =
           case s.quiet[row.id] do
-            %{key: ^key} = entry ->
-              entry
-
-            _ ->
-              # One wake at the bound, when the end may come; not a poll.
-              Process.send_after(self(), :deadline, s.end_bound)
-              %{key: key, since: now, stopped: false}
+            %{key: ^key} = entry -> entry
+            _ -> %{key: key, since: now, stopped: false, tries: 0, wake: nil}
           end
 
-        stopped =
-          entry.stopped or
-            (now - entry.since >= s.end_bound and end_quiet(s, row, agent, entry, fold))
+        left = s.end_bound - (now - entry.since)
 
-        put_in(s.quiet[row.id], %{entry | stopped: stopped})
+        cond do
+          entry.stopped ->
+            s
+
+          left <= 0 ->
+            stopped = end_quiet(s, row, agent, entry, fold)
+            # Not handed on (its log moved, or its claim was not taken): a wake to try again.
+            wake = if stopped, do: entry.wake, else: woken(entry.wake, @end_retry)
+            entry = %{entry | stopped: stopped, tries: entry.tries + 1, wake: wake}
+            put_in(s.quiet[row.id], entry)
+
+          true ->
+            put_in(s.quiet[row.id], %{entry | wake: woken(entry.wake, left)})
+        end
 
       :busy ->
         %{s | quiet: Map.delete(s.quiet, row.id)}
@@ -1998,19 +2030,31 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # The end a stop takes: its claim in `Acts`, on the state this process read (its key and when
-  # it first read it, so a restart claims anew); a headless delegate's log read again just
-  # before, so a turn it began since moves it (as `unmoved/5`); then `Sessions.stop/3` in a task,
-  # and the agent row `ended` at the cue after, as for a stop. True once the stop is handed on.
+  # The end a stop takes: its claim in `Acts`, on the state this process read (its key, when it
+  # first read it and the try, so a restart or a retry claims anew); a headless delegate's log
+  # read again just before, so a turn it began since moves it (as `unmoved/5`); then, in a task,
+  # `Mailbox` read again for any row open to it, queued or sending (`Sessions.stop/3` refuses
+  # only a sending one, and an interactive delegate has no log to read), and `Sessions.stop/3`
+  # only when none is; the agent row `ended` at the cue after, as for a stop. True once the
+  # stop is handed on. A stop not made, or one that did not answer ok, is told back
+  # (`{:own_end_failed, id, key}`), and the end is tried again while the state lasts.
   defp end_quiet(s, row, agent, entry, fold) do
     with :ok <- still(s, agent, fold),
          {:ok, act} <- claim_end(s, row, entry) do
       Logger.info("Delegates: #{row.name} is finished and quiet past #{s.end_bound} ms; it ends")
       me = self()
+      key = entry.key
 
       Task.start(fn ->
-        answer = Sessions.stop(s.sessions, row.name, timeout: @call)
+        answer =
+          case Mailbox.open_to(s.mailbox, row.name, timeout: @step) do
+            {:ok, []} -> Sessions.stop(s.sessions, row.name, timeout: @call)
+            {:ok, ids} -> {:refused, {:open, ids}}
+            other -> other
+          end
+
         if act, do: Acts.answered(s.acts, act, answer)
+        unless match?({:ok, _}, answer), do: GenServer.cast(me, {:own_end_failed, row.id, key})
         GenServer.cast(me, :cue)
       end)
 
@@ -2018,6 +2062,14 @@ defmodule CodingAgentFramework.Delegates do
     else
       _ -> false
     end
+  end
+
+  # A wake at the bound in this process's own time: the bound is read on the app's clock, so a
+  # wake that came before it passed is set again for what is left. One is pending at a time.
+  defp woken(ref, ms) do
+    if is_reference(ref) and Process.read_timer(ref),
+      do: ref,
+      else: Process.send_after(self(), :deadline, max(ms, 0))
   end
 
   defp still(s, agent, fold) do
@@ -2039,7 +2091,7 @@ defmodule CodingAgentFramework.Delegates do
   defp claim_end(%{acts: nil}, _row, _entry), do: {:ok, nil}
 
   defp claim_end(s, row, entry) do
-    state = %{delegate: row.id, offset: entry.key, since: entry.since}
+    state = %{delegate: row.id, offset: entry.key, since: entry.since, try: entry.tries}
     Acts.claim(s.acts, actor(s), row.name, state, :stop)
   end
 
@@ -2485,7 +2537,9 @@ defmodule CodingAgentFramework.Delegates do
   # this process does not wait with it. An ended delegate has nothing left to stop.
 
   defp act(s, row, agent, fold, :stop, from, force) do
-    with true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
+    # F-437: a delegate whose own end is under way is not stopped a second time.
+    with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
+         true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- unmoved(s, row, agent, fold, {:stop, force}),
          {:ok, %{status: "delivered"}} <- report(s, row),
          {:ok, []} <-

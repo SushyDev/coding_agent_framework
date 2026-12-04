@@ -224,9 +224,15 @@
 (* NoSelfEnd leaves the end to a parent's stop that may never come;        *)
 (* EndsWithMessage ends it with a row in flight. A delegate the parent or  *)
 (* the operator kept (`keep`) never ends by itself: left abstract, its end *)
-(* is a stop's, as before. The cap counts a delegate only until its report *)
-(* is handed to Mailbox: one whose report was taken holds no slot, ended   *)
-(* or not (Active).                                                        *)
+(* is a stop's, as before. The end is one step here: the model does not   *)
+(* represent a stop that is refused or never answered; the code tries     *)
+(* such an end again while the delegate stays quiet. The cap counts a      *)
+(* delegate until its report is handed to Mailbox (Working), and one taken *)
+(* up again by a message or a turn while that lasts (Reused, in Active):   *)
+(* one whose report was taken holds no slot while it is quiet, ended or   *)
+(* not. So a reused delegate may bring the count over the cap after a     *)
+(* start the cap let in; CapHeld bounds the delegates at work, which only *)
+(* a start adds to.                                                        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -392,11 +398,21 @@ D == INSTANCE Delivery WITH
        Shells <- {}, shell <- [a \in {Parent} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
-\* Delegates that count against the cap: started, or starting, and not yet ended, and
-\* never one whose report was handed to Mailbox (F-437): its work is done.
-Active == {d \in Delegates :
-             \/ status[d] \in {"starting", "running", "resuming"}
-             \/ status[d] \in {"finished", "failed"} /\ row[d].st = "none"}
+\* Delegates at work: started, or starting, and their report not yet handed to Mailbox.
+Working == {d \in Delegates :
+              \/ status[d] \in {"starting", "running", "resuming"}
+              \/ status[d] \in {"finished", "failed"} /\ row[d].st = "none"}
+
+\* F-437: a finished delegate whose report was taken, taken up again: its live process is not
+\* idle with its report delivered and nothing due to it (the code's `quiet_state` reads `busy`).
+Reused(d) ==
+    /\ status[d] = "finished" /\ row[d].st # "none" /\ proc[d] \notin {"none", "dead"}
+    /\ ~(row[d].st = "delivered" /\ proc[d] = "idle" /\ inbox[d] = 0 /\ mpipe[d] = 0
+         /\ pipe[d] = 0)
+
+\* Delegates that count against the cap at a start: those at work, and those taken up again.
+\* One whose report was taken holds no slot while it is quiet, ended or not.
+Active == Working \cup {d \in Delegates : Reused(d)}
 Counted == IF Break = "CapSkipsStarting"
              THEN {d \in Active : status[d] # "starting"} ELSE Active
 
@@ -1320,7 +1336,7 @@ ResumedAtMostOnce == \A d \in Delegates : resumes[d] <= 1 /\ resumed[d] <= 1
 SecondKillNotRetried ==
     \A d \in Delegates : status[d] = "failed" => resumes[d] = 1 /\ proc[d] = "dead"
 
-CapHeld == Cardinality(Active) <= Cap
+CapHeld == Cardinality(Working) <= Cap
 
 \* An interactive delegate's report is the reply to its brief: never a
 \* later turn a person started in it.

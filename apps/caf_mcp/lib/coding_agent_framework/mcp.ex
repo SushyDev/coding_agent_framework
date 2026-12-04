@@ -1661,7 +1661,7 @@ defmodule CodingAgentFramework.MCP do
                 Map.get(args, "interactive") == true,
                 meta,
                 Map.get(args, "effort"),
-                Map.get(args, "keep") == true
+                Map.get(args, "keep", false)
               ]}
   end
 
