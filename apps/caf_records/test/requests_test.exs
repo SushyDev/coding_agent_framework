@@ -12,7 +12,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Records
-  alias CodingAgentFramework.Records.Requests
+  alias CodingAgentFramework.Records.{Requests, Table}
   alias CodingAgentFramework.Records.Extension, as: Verb
 
   doctest Requests
@@ -71,9 +71,24 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     uuid
   end
 
-  defp stop(records, sid \\ "s1") do
+  # A `Stop` as `Intake` holds it: its row held while the rule is asked, then answered with what
+  # the rule said, as the response that went out.
+  defp stop(ctx, records, sid \\ "s1") do
+    row = %{key: "Stop:#{sid}:#{tick(ctx)}", event: "Stop", session_id: sid, data: "{}"}
+    row = Map.merge(row, %{problem: nil, hold: true})
+    at = Agent.get(ctx.clock, & &1)
+    {:new, id} = IntakeTable.insert(ctx.intake, "test", "work", row, at)
     event = %{agent: @sessions[sid], account: "work", session_id: sid, blocks: 0, input: %{}}
-    Records.stop_rule(event, [], fn :records -> records end)
+    answer = Records.stop_rule(event, [], fn :records -> records end)
+
+    decision =
+      case answer do
+        {:block, reason} -> JSON.encode!(%{"decision" => "block", "reason" => reason})
+        :pass -> ""
+      end
+
+    true = IntakeTable.move(ctx.intake, id, "held", "answered", decision, at)
+    answer
   end
 
   defp features(records) do
@@ -84,11 +99,11 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   test "an unmarked prompt is held once, then filed as a triage feature from its text", ctx do
     prompt(ctx, "s1", "Add dark mode.\nWith a toggle in the header.")
 
-    assert {:block, reminder} = stop(ctx.records)
+    assert {:block, reminder} = stop(ctx, ctx.records)
     assert reminder =~ "asked: true"
     assert features(ctx.records) == []
 
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
     assert [%{key: key, title: "Add dark mode.", status: "triage"} = f] = features(ctx.records)
     assert f.body == "Add dark mode.\nWith a toggle in the header."
     assert %{created_by: "records", meta: %{"agent" => "app-main", "session_id" => "s1"}} = f
@@ -97,7 +112,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
              Records.history(ctx.records, key)
 
     # Filed once: the next turn's Stop holds nothing.
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
     assert [_one] = features(ctx.records)
   end
 
@@ -111,7 +126,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
                asked: true
              })
 
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
 
     prompt(ctx, "s1", "Thanks.")
 
@@ -125,14 +140,14 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
                "reason" => "a thanks"
              })
 
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
 
     prompt(ctx, "s1", "Also the footer.")
 
     assert {:ok, %{record: "FEAT-1"}} =
              Records.mark(ctx.records, "app-main", %{key: "FEAT-1"})
 
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
     assert [%{key: "FEAT-1"}] = features(ctx.records)
     assert {:refused, :no_open_request} = Records.mark(ctx.records, "app-main", %{key: "FEAT-1"})
   end
@@ -144,13 +159,16 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     row(ctx, "app-unit", "app-main", "The report.", "reply")
     row(ctx, "operator", "app-unit", "Build F-9.", "brief")
     row(ctx, "operator", "app-unit", "A word to a delegate.")
-    prompt(ctx, "s1", Transport.Typed.wake("u-9"))
+    woke = row(ctx, "app-unit", "app-main", "A long text.")
+    %{id: woke_id} = MailboxTable.by_uuid(ctx.mailbox, woke)
+    MailboxTable.update(ctx.mailbox, woke_id, woke_at: Agent.get(ctx.clock, & &1))
+    prompt(ctx, "s1", Transport.Typed.wake(woke))
     prompt(ctx, "s1", "<task-notification>\n<status>completed</status>")
     # A delegate's own prompt is not a main session's.
     prompt(ctx, "s2", "Typed into a delegate.")
 
-    assert :pass = stop(ctx.records)
-    assert :pass = stop(ctx.records, "s2")
+    assert :pass = stop(ctx, ctx.records)
+    assert :pass = stop(ctx, ctx.records, "s2")
     assert features(ctx.records) == []
   end
 
@@ -159,11 +177,11 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     # However it reached the pane, its prompt carries the row's mark: not counted twice.
     prompt(ctx, "s1", "From operator (message): Ship the release notes. [delivery #{uuid}]")
 
-    assert {:block, _} = stop(ctx.records)
-    assert :pass = stop(ctx.records)
+    assert {:block, _} = stop(ctx, ctx.records)
+    assert :pass = stop(ctx, ctx.records)
     assert [%{title: "Ship the release notes."} = f] = features(ctx.records)
     assert f.meta["request"] == "delivery:#{uuid}"
-    assert :pass = stop(ctx.records)
+    assert :pass = stop(ctx, ctx.records)
   end
 
   test "the sweep after a restart files a cut request turn once", ctx do
@@ -180,8 +198,8 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
 
     records = start(ctx, :third)
     assert [_one] = features(records)
-    assert {:block, _} = stop(records)
-    assert :pass = stop(records)
+    assert {:block, _} = stop(ctx, records)
+    assert :pass = stop(ctx, records)
     assert [_, %{title: "And the signup page."}] = features(records)
   end
 
@@ -193,7 +211,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     prompt(ctx, "s1", "An old prompt.")
 
     records = start(ctx, :fresh)
-    assert :pass = stop(records)
+    assert :pass = stop(ctx, records)
     assert features(records) == []
   end
 
@@ -208,10 +226,71 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
           Transport.Launch.pointer(Transport.pointer_line("/h/due/d1/7.md", false), "u1"),
           Transport.Typed.wake("u1")
         ] do
-      refute Requests.person?(text), text
+      refute Requests.person?(text, fn _kind, "u1" -> true end), text
     end
 
     # `stream` and `call` reach no prompt: a headless delegate's line and a tool's result.
-    assert Requests.person?("Add dark mode.")
+    assert Requests.person?("Add dark mode.", fn _kind, _uuid -> true end)
+  end
+
+  # A held turn is not an ended one (`Records.tla`'s Sweep needs the turn ended): a restart
+  # between the block and the agent's create files nothing, and the create is the one feature.
+  test "a restart between the hold and the create gives exactly one feature", ctx do
+    prompt(ctx, "s1", "Add dark mode.")
+    assert {:block, _} = stop(ctx, ctx.records)
+    stop_supervised!(:first)
+
+    records = start(ctx, :second)
+    assert features(records) == []
+
+    assert {:ok, %{marked: "prompt:" <> _}} =
+             Records.create(records, "app-main", %{kind: "feature", title: "Dark", asked: true})
+
+    assert :pass = stop(ctx, records)
+    assert [%{title: "Dark"}] = features(records)
+  end
+
+  test "a turn is blocked at most once: a request after the block is filed at the next Stop",
+       ctx do
+    prompt(ctx, "s1", "Add dark mode.")
+    assert {:block, _} = stop(ctx, ctx.records)
+
+    assert {:ok, _} =
+             Records.create(ctx.records, "app-main", %{
+               kind: "feature",
+               title: "Dark",
+               asked: true
+             })
+
+    # The operator's message, queued into the turn the block kept running.
+    row(ctx, "operator", "app-main", "And the footer.")
+
+    assert :pass = stop(ctx, ctx.records)
+    assert [%{title: "Dark"}, %{title: "And the footer."}] = features(ctx.records)
+  end
+
+  test "an open request holds no place, and a read takes at most a batch of rows", ctx do
+    first = prompt(ctx, "s1", "Add dark mode.")
+    assert {:block, _} = stop(ctx, ctx.records)
+    {:ok, table} = Table.open(ctx.db)
+    assert Table.place(table, "intake") >= first
+
+    # A delegate's prompts, which are no requests, more than one read takes.
+    ids = for i <- 1..(Requests.batch() + 10), do: prompt(ctx, "s2", "step #{i}")
+    asked = prompt(ctx, "s1", "And the footer.")
+
+    # One read: the first request is marked, and the place stops at the batch's last row.
+    assert {:ok, %{source: one}} =
+             Records.mark(ctx.records, "app-main", %{key: "none", reason: "a thanks"})
+
+    assert one == "prompt:test:#{first}"
+    assert Table.place(table, "intake") == Enum.at(ids, Requests.batch() - 1)
+
+    # The next read goes on from there, and finds the request past it.
+    assert {:ok, %{source: source}} =
+             Records.mark(ctx.records, "app-main", %{key: "none", reason: "a thanks"})
+
+    assert source == "prompt:test:#{asked}"
+    assert Table.place(table, "intake") == asked
   end
 end

@@ -3972,7 +3972,8 @@ request has two sources, each read once by its own key (`Records.Requests`, F-43
 - **A typed prompt** (`prompt:<host>:<intake id>`): a main session's `UserPromptSubmit` whose
   prompt carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
   every text `Mailbox` hands: typed, launched, or a waiter's) nor the wake mark (`[wake
-  <uuid>]`, on the wake line it types in a refused row's place, F-430b), and does not begin with
+  <uuid>]`, on the wake line it types in a refused row's place, F-430b) that names a row
+  handed to that agent (for a wake, one whose wake line was typed), and does not begin with
   `<task-notification>` (Claude Code's own turn, F-257).
 - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
   operator to a main session, once `delivered`, titled from the row's own text. It is read from
@@ -3983,20 +3984,27 @@ request has two sources, each read once by its own key (`Records.Requests`, F-43
 `Records.tla` leaves which prompt is a request abstract (every prompt in it is one), so this
 choice is the code's and the model is unchanged.
 
-**Built** (F-430b): `record_marks` (a source's mark: the feature it is filed to, or
-`no_request` with a reason, and when its `Stop` was held) and `record_places` (how far the
-reader has read each source; a first start reads from the newest rows, so nothing asked before
-the part existed is filed). `create`'s `asked: true` and the act `mark` (`key`: a feature, or
-`none` with a reason) mark the caller's newest open request. `Records.stop_rule/3` is a
-`ToolHooks.stop/3` as it stands: the app's own `stop/3` calls it first, and its block wins. A
-main session's open request is held once with a short reminder; at the next `Stop`, each one
-still open is filed as a `triage` feature (title its first line, body the whole text, `meta`
-naming the source, agent and session; mover `records`, reason `unrecorded_request`), row
-first, and the turn passes. The sweep at each start files each open request whose turn ended
-with no hold: a later `Stop` not held now, a later prompt, or the session's end in `Intake`. A
-turn cut by a restart posts no `Stop`, so the sweep files it once its session shows its end or
-its next prompt; before that, the next turn's `Stop` holds and files it. The reader keeps its
-place in `Intake`'s prompts with `Intake.place/5` as reader `records`, given again each day.
+**Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
+session, text and time, and its mark: the feature it is filed to, or `no_request` with a
+reason) and `record_places` (how far the reader has read each source; a first start reads from
+the newest rows, so nothing asked before the part existed is filed). Each read takes at most a
+batch of each source's rows and keeps the requests in them, so the places move past every row
+read and an open request holds no place, nor `Intake`'s prune. `create`'s `asked: true` and the
+act `mark` (`key`: a feature, or `none` with a reason) mark the caller's newest open request.
+`Records.stop_rule/3` is a `ToolHooks.stop/3` as it stands; the tree does not add it to every
+`Stop` (decided, F-430b's new-5): the embedding app's `stop/3` calls it first, and its block
+wins. A main session's turn with a request open is blocked once with a short reminder; at a
+later `Stop`, once a block of the reminder went out in that turn or since the oldest request
+open (its `Intake` row deciding or answered with it), each request still open is filed as a
+`triage` feature (title its first line, body the whole text, `meta` naming the source, agent
+and session; mover `records`, reason `unrecorded_request`), row first, and the turn passes.
+Nothing is written for the block, so one that never went out leaves the next `Stop` to remind
+again. The sweep at each start and once a day files each open request whose turn ended with no
+hold: a later `Stop` that passed, a later prompt, or the session's end in `Intake`; a `Stop`
+held or blocked is no end. A turn cut by a restart posts no `Stop`, so the sweep files it once
+its session shows its end or its next prompt; before that, the next turn's `Stop` holds and
+files it. The reader keeps its place in `Intake`'s prompts with `Intake.place/5` as reader
+`records`, given again each day.
 
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,

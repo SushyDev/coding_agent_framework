@@ -262,7 +262,7 @@ defmodule CodingAgentFramework.Interventions do
             prompt = decode(row.data)["prompt"]
 
             framework =
-              notification?(prompt) or Typed.wakes(prompt) != [] or
+              notification?(prompt) or Enum.any?(Typed.wakes(prompt), &woke?(s, &1, name)) or
                 Enum.any?(marks(prompt), &handed?(s, &1, name))
 
             fact = if framework, do: [], else: [typed_fact(s, row, name, prompt)]
@@ -292,6 +292,15 @@ defmodule CodingAgentFramework.Interventions do
 
   defp handed?(s, uuid, name),
     do: match?(%{to_agent: ^name}, MailboxTable.by_uuid(s.mailbox, uuid))
+
+  # A wake mark is the framework's only when it names a row to that agent whose wake line was
+  # typed (F-430b).
+  defp woke?(s, uuid, name) do
+    match?(
+      %{to_agent: ^name, woke_at: at} when is_integer(at),
+      MailboxTable.by_uuid(s.mailbox, uuid)
+    )
+  end
 
   # The interrupt lines of an interactive agent's transcript that no act of the framework's
   # explains.

@@ -50,6 +50,8 @@ defmodule CodingAgentFramework.Records do
   @place_every 24 * 60 * 60 * 1000
   # Its name among the readers whose places `Intake` keeps.
   @reader "records"
+  # What a block of the rule carries, which `Intake`'s row of that `Stop` keeps.
+  @reminder_mark "Record the request first"
   @reminder "Record the request first: records(act: \"create\", kind: \"feature\", title: ..., " <>
               "asked: true) for a new one, records(act: \"mark\", key: \"FEAT-n\") for one that " <>
               "is there, or records(act: \"mark\", key: \"none\", reason: ...) when it asks nothing."
@@ -252,8 +254,8 @@ defmodule CodingAgentFramework.Records do
   # The sweep after a start (`Records.tla`'s Sweep, F-429's new-5): each request whose turn
   # ended while no hold kept it (the framework was down at its `Stop`, or its hold was drained)
   # is filed now. A first start reads from the sources' ends, so no request asked before the
-  # part existed is filed. The place is given to `Intake` once a day too, so its prune keeps
-  # every prompt not read yet and the place never goes stale while this part runs.
+  # part existed is filed. It sweeps again once a day, when it gives its place to `Intake` again,
+  # so its prune keeps every prompt not read yet and the place never goes stale while it runs.
   @impl true
   def handle_continue(:sweep, %{requests: nil} = s), do: {:noreply, s}
 
@@ -264,15 +266,17 @@ defmodule CodingAgentFramework.Records do
       Table.put_place(s.db, "mailbox", ends.mailbox)
     end
 
-    ended = Enum.filter(open_requests(s, nil), &Requests.ended?(s.requests, &1))
-    file(s, ended)
+    sweep(s)
     send(self(), :place)
     {:noreply, s}
   end
 
   @impl true
+  def handle_info(:place, %{requests: nil} = s), do: {:noreply, s}
+
   def handle_info(:place, s) do
     Process.send_after(self(), :place, @place_every)
+    sweep(s)
     {:noreply, give_place(s)}
   end
 
@@ -509,66 +513,82 @@ defmodule CodingAgentFramework.Records do
         nil
 
       r ->
-        Table.put_mark(s.db, r.source, agent, fields ++ [by: agent, marked_at: s.clock.()])
+        Table.mark(s.db, r.source, fields ++ [by: agent, marked_at: s.clock.()])
         r.source
     end
   end
 
   # The request rule a turn's held `Stop` asks (`Records.tla`'s StopPass and Fallback): a main
-  # session's requests still open are held once, with the reminder; at the next `Stop` each one
-  # still open is filed as a `triage` feature first, and then the turn passes.
+  # session's turn with requests open is blocked once, with the reminder; at a later `Stop` of
+  # the session, once that block went out (its `Intake` row is deciding or answered with it),
+  # each request still open is filed as a `triage` feature first, and the turn passes. Nothing
+  # is written for the block: what holds it is `Intake`'s row, so a block that never went out
+  # (the call timed out) leaves the next `Stop` to remind again.
   defp stop(%{requests: nil}, _event), do: :pass
 
-  defp stop(s, %{agent: agent}) when is_binary(agent) do
+  defp stop(s, %{agent: agent, account: account, session_id: sid})
+       when is_binary(agent) and is_binary(sid) do
     open = if mover(s, agent) == "main", do: open_requests(s, agent), else: []
-    unheld = Enum.filter(open, &is_nil(&1.held_at))
 
     cond do
       open == [] ->
         :pass
 
-      unheld != [] ->
-        now = s.clock.()
-
-        Table.transaction(s.db, fn ->
-          for r <- unheld, do: Table.put_mark(s.db, r.source, r.agent, held_at: now)
-        end)
-
-        {:block, @reminder}
-
-      true ->
+      # At most one block a turn: one since the turn's prompt, or since the oldest request open.
+      Requests.blocked?(
+        s.requests,
+        account,
+        sid,
+        since(s, account, sid, hd(open).at),
+        @reminder_mark
+      ) ->
         file(s, open)
         :pass
+
+      true ->
+        {:block, @reminder}
     end
   end
 
   defp stop(_s, _event), do: :pass
 
-  # The requests of `agent` (or of every main session, for nil) not filed yet, oldest first,
-  # each with `held_at`. The places move past every source read and filed.
+  defp since(s, account, sid, at) do
+    case Requests.turn_start(s.requests, account, sid) do
+      nil -> at
+      start -> min(start, at)
+    end
+  end
+
+  # The requests of `agent` (or of every main session, for nil) not filed yet, oldest first.
+  # Each read first keeps the requests in the next rows of the sources (at most a batch of
+  # each), so the places move past every row read and an open request holds no place.
   defp open_requests(s, agent) do
+    scan(s)
+    Table.open_requests(s.db, agent)
+  end
+
+  defp scan(s) do
     places = %{
       intake: Table.place(s.db, "intake") || 0,
       mailbox: Table.place(s.db, "mailbox") || 0
     }
 
-    open? = fn source -> filed(s, source) == nil end
-    {found, moved} = Requests.read(s.requests, places, open?, s.clock.())
+    {found, moved} = Requests.read(s.requests, places, s.clock.())
+
+    # The requests before the places: a stop between them reads the rows again, and a request
+    # read again is kept once. (Inside a write's transaction when a write reads.)
+    Table.add_requests(s.db, found)
     if moved.intake != places.intake, do: Table.put_place(s.db, "intake", moved.intake)
     if moved.mailbox != places.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
-    marks = Table.marks(s.db, Enum.map(found, & &1.source))
-
-    for r <- found,
-        agent == nil or r.agent == agent,
-        do: Map.put(r, :held_at, marks[r.source][:held_at])
   end
 
-  defp filed(s, source) do
-    case Table.marks(s.db, [source])[source] do
-      %{record: nil, no_request: nil} -> nil
-      nil -> nil
-      mark -> mark
-    end
+  # The sweep (`Records.tla`'s Sweep): each open request whose turn ended with no hold to keep
+  # it is filed.
+  defp sweep(s) do
+    s
+    |> open_requests(nil)
+    |> Enum.filter(&Requests.ended?(s.requests, &1))
+    |> then(&file(s, &1))
   end
 
   # Each request filed as a `triage` feature from its text, mover `records`, reason
@@ -602,7 +622,7 @@ defmodule CodingAgentFramework.Records do
       reason: "unrecorded_request"
     )
 
-    Table.put_mark(s.db, r.source, r.agent, record: id, by: "records", marked_at: now)
+    Table.mark(s.db, r.source, record: id, by: "records", marked_at: now)
     id
   end
 
@@ -616,8 +636,6 @@ defmodule CodingAgentFramework.Records do
 
     if line == "", do: "(an empty request)", else: String.slice(line, 0, 120)
   end
-
-  defp give_place(%{requests: nil} = s), do: s
 
   defp give_place(s) do
     with pid when pid != nil <- s.intake.(),
