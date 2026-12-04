@@ -31,7 +31,8 @@ defmodule CodingAgentFramework.Delegates.Table do
   `seat` is a finished row's seat (F-301, `Delegate.tla`'s `seat`): NULL while it holds its
   lease, then `closing`, `free`, `asking`, and NULL again once a lease is granted for its next
   turn. `seats` counts its asks for a seat (each asks under a request id of its number), and
-  `asked_for` is the id of the newest `Mailbox` row to it when it last asked.
+  `asked_for` is the id of the newest `Mailbox` row to it when it last asked. `keep` is 1 for
+  an interactive delegate its start kept (F-437): it never ends by itself once finished.
 
   **Migration** (F-129): a file an earlier build made also has `parent`, `project`, `account`,
   `brief`, `session_id`, `mark` and `options`, and the status `ended`. `old_tree/1` reads what
@@ -49,7 +50,7 @@ defmodule CodingAgentFramework.Delegates.Table do
 
   @columns ~w(id host name branch model brief_uuid resume_uuid status reason resumes report
               text called_at deadline created_at updated_at tell effort until waited start taken_by
-              seat seats asked_for)a
+              seat seats asked_for keep)a
 
   @create """
   (id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
@@ -57,11 +58,11 @@ defmodule CodingAgentFramework.Delegates.Table do
     reason TEXT, resumes INTEGER NOT NULL, report TEXT NOT NULL, text TEXT,
     called_at INTEGER NOT NULL, deadline INTEGER NOT NULL, created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL, tell TEXT, effort TEXT, until INTEGER, waited TEXT, start BLOB,
-    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER)
+    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER)
   """
   @schema "CREATE TABLE IF NOT EXISTS delegates #{@create};"
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
-  # a limit, F-196; `taken_by`, F-202; the seat, F-301).
+  # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437).
   @added [
     delegates: [
       "tell TEXT",
@@ -72,7 +73,8 @@ defmodule CodingAgentFramework.Delegates.Table do
       "taken_by TEXT",
       "seat TEXT",
       "seats INTEGER",
-      "asked_for INTEGER"
+      "asked_for INTEGER",
+      "keep INTEGER"
     ]
   ]
 
@@ -195,7 +197,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec starting(db, map) :: integer
   def starting(db, start) do
     now = System.os_time(:millisecond)
-    keys = ~w(host name branch model effort brief_uuid deadline)a
+    keys = ~w(host name branch model effort brief_uuid deadline keep)a
     first = [status: "starting", resumes: 0, report: "none", called_at: now, created_at: now]
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [updated_at: now]
     [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")
@@ -210,7 +212,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec waiting(db, map) :: integer
   def waiting(db, start) do
     now = System.os_time(:millisecond)
-    keys = ~w(host name branch model effort brief_uuid deadline until tell)a
+    keys = ~w(host name branch model effort brief_uuid deadline until tell keep)a
     first = [status: "waiting", resumes: 0, report: "none", called_at: now, created_at: now]
     blob = {:start, {:blob, :erlang.term_to_binary(start.start)}}
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [blob, updated_at: now]

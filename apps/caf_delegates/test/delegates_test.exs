@@ -1438,7 +1438,6 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix(current(ctx), "main", name, :stop, state)
 
     assert {:ok, :delivered} = settle(wait, :written)
-    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
 
     # A row to it still open refuses the stop too: it would be cut. The word goes in while a
     # turn the parent's message started waits on a permission, so the row stays due.
@@ -1480,6 +1479,70 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "ended"} = session_row(ctx, name)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:refused, _} = Delegates.fix(current(ctx), "main", name, :stop, state)
+  end
+
+  # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.
+  # The end is a stop's: its claim in Acts, then Sessions' stop, and the agent row `ended`.
+  test "a delegate whose report was taken ends by itself past its bound, with no stop", ctx do
+    acts = with_acts(ctx)
+    {id, name} = delivered(ctx)
+    since = quiet_seen(ctx, id)
+
+    # Its report was taken: it holds no slot of its parent's cap of one, before its end too.
+    hold(ctx)
+    assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
+    assert two != id
+
+    # Short of the bound nothing happens; past it, it ends.
+    tick(ctx, 600_000 - 1)
+    cue(ctx, current(ctx))
+    assert %{status: "running"} = session_row(ctx, name)
+    assert :sys.get_state(current(ctx)).quiet[id].since == since
+    tick(ctx, 1)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+
+    assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    assert [%{act: "stop", target: ^name, state: state}] = stops(acts)
+    assert %{"delegate" => ^id, "since" => ^since} = JSON.decode!(state)
+  end
+
+  # F-437: a message before the bound goes in as before, and its turn starts the bound again.
+  test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
+       ctx do
+    {id, name} = delivered(ctx)
+    first = quiet_seen(ctx, id)
+    tick(ctx, 300_000)
+
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, id, &(&1.idle and &1.messages[mu].state == :delivered))
+    assert "message #{mu}" in HeadlessStandIn.taken(ctx.dir)
+
+    # The first read's bound has passed, not the new state's: it runs on.
+    {:ok, _} = await(fn -> if quiet_seen(ctx, id) > first, do: {:ok, 1} end)
+    tick(ctx, 300_000)
+    cue(ctx, current(ctx))
+    assert %{status: "running"} = session_row(ctx, name)
+
+    tick(ctx, 300_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+  end
+
+  # F-437, Delegate.tla's Active: the cap counts only the delegates still at work.
+  test "a parent with three finished delegates and one running starts another, under a cap of 3",
+       ctx do
+    projects = Keyword.fetch!(ctx.dopts, :projects)
+    restart(ctx, projects: Map.update!(projects, "app", &%{&1 | cap: 3}))
+    for n <- ~w(app-unit-a app-unit-b app-unit-c), do: finished_row(ctx, n, "running")
+    # Only an interactive delegate is kept past its report.
+    assert {:refused, {:bad, :keep}} = start_with(ctx, keep: true)
+    hold(ctx)
+    assert {:ok, %{id: one}} = start(ctx, "app", "unit/one")
+    assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
+    assert one != two
+    assert Agents.children(ctx.agents, "main") == 5
   end
 
   # F-344, `Team.tla`'s RowWalked, ReadInBound and Walked: on a live tree a parent's stop of its
@@ -1967,6 +2030,42 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   defp current(ctx), do: Process.get(:delegates, ctx.delegates)
+
+  # F-437: a delegate of `main` whose report was taken by a call and delivered. Answers its row's
+  # id and its name.
+  defp delivered(ctx) do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    {id, name}
+  end
+
+  # Cues until Delegates has read row `id` quiet (F-437): its bound runs from that read, whose
+  # time it answers.
+  defp quiet_seen(ctx, id) do
+    {:ok, since} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        if entry = :sys.get_state(current(ctx)).quiet[id], do: {:ok, entry.since}
+      end)
+
+    since
+  end
+
+  # Waits for agent `name`'s row to be `ended`, with no cue from the test.
+  defp ended(ctx, name) do
+    {:ok, _} =
+      await(fn ->
+        case session_row(ctx, name) do
+          %{status: "ended"} = row -> {:ok, row}
+          _ -> :none
+        end
+      end)
+  end
+
+  defp stops(acts), do: Enum.filter(own_acts(acts), &(&1.act == "stop"))
 
   # An `Acts` in this test's directory, given to a Delegates started again with it.
   defp with_acts(ctx) do

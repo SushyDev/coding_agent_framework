@@ -511,7 +511,7 @@ defmodule CodingAgentFramework.MCPTest do
              %{"ok" => %{"delegate" => "app-unit-queued", "queued" => 2}}
 
     assert_received {:start_opts, "unit/queued", opts}
-    assert opts[:wait] == false
+    assert opts[:wait] == false and opts[:keep] == false
 
     waits = Map.merge(args, %{"branch" => "unit/one", "wait" => true})
 
@@ -529,12 +529,15 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:ok, %{delegate: "app-unit-one"}} =
              Operator.start_delegate(operator, "app-main", "app", "unit/one", "opus", "Go.",
                interactive: true,
+               keep: true,
                meta: %{"card" => 41},
                options: %{"env" => %{"APP_MODE" => "review"}}
              )
 
     assert_received {:start_opts, "unit/one", opts}
     assert opts[:wait] == true and opts[:interactive] == true
+    # F-437: the operator's keep is the tool's `keep`; an agent's call that names none keeps none.
+    assert opts[:keep] == true
     assert opts[:meta] == %{"card" => 41}
     assert opts[:options] == %{"env" => %{"APP_MODE" => "review"}}
     assert opts[:effort] == nil
