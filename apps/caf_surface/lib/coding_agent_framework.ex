@@ -2193,7 +2193,9 @@ defmodule CodingAgentFramework do
 
   defp prepare(c, accounts, programs, secret) do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
-    data = %{programs: programs, intake: %{port: c.ports.intake, secret: secret, tools: tools}}
+    intake = %{port: c.ports.intake, secret: secret, tools: tools}
+    # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
+    data = %{programs: programs, intake: intake, settings: c.claude_settings}
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->
       case Accounts.prepare(accounts, a, data) do

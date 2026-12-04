@@ -182,6 +182,57 @@ defmodule CodingAgentFramework.SurfaceTest do
              MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/three"))
   end
 
+  # F-433: every session starts with the shared settings, under the framework's own.
+  test "a delegate's launch reads the shared Claude Code settings; a config's own value wins",
+       ctx do
+    parts = start(ctx.config)
+
+    name =
+      started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/settings")))
+
+    {:ok, argv} =
+      await(fn ->
+        with %{session_id: sid} <- Table.get(ctx.sessions, "ws", name),
+             do: ok(HeadlessStandIn.argv(ctx.dir, sid))
+      end)
+
+    [file | _] = Enum.drop_while(argv, &(&1 != "--settings")) |> tl()
+    launched = JSON.decode!(File.read!(file))
+
+    assert Map.take(launched, Map.keys(Config.claude_settings())) == %{
+             "autoCompactWindow" => 300_000,
+             "workflowKeywordTriggerEnabled" => false,
+             "feedbackSurveyRate" => 0,
+             "awaySummaryEnabled" => false
+           }
+
+    # The framework's own keys are there beside them.
+    assert %{"autoContinueAtUsageLimit" => true, "remoteControlAtStartup" => false} = launched
+    assert %{"hooks" => %{"Stop" => _}, "includeGitInstructions" => false} = launched
+
+    # A start with a config of its own: the account's files carry its value, and the defaults it
+    # does not name.
+    :ok = stop_supervised({CodingAgentFramework, ctx.i})
+    own = %{"autoCompactWindow" => 450_000, "feedbackSurveyRate" => nil}
+    {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude_settings, own))
+    start(config)
+    {:ok, accounts} = Accounts.new(ctx.home, ["work"])
+    {:ok, dir} = Accounts.config_dir(accounts, "work")
+
+    for which <- ~w(parent delegate) do
+      account = JSON.decode!(File.read!(Path.join([dir, "framework", which <> ".settings.json"])))
+
+      assert %{
+               "autoCompactWindow" => 450_000,
+               "workflowKeywordTriggerEnabled" => false,
+               "awaySummaryEnabled" => false,
+               "autoContinueAtUsageLimit" => true
+             } = account
+
+      refute Map.has_key?(account, "feedbackSurveyRate")
+    end
+  end
+
   # An app's landing runs through `Jobs` itself (F-171's new-3): no agent's tool runs a job.
   test "a job's late end is kept in its row, told, and cued on jobs", ctx do
     start(ctx.config)

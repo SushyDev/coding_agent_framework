@@ -197,6 +197,61 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(usable: bad) == {:refused, {:bad, :usable, why}})
   end
 
+  # F-433: the shared Claude Code settings, the decided defaults with the config's keys over
+  # them, and never a key the framework writes.
+  test "claude_settings: defaults, a value overridden or dropped, a framework key refused" do
+    assert {:ok, %Config{claude_settings: defaults}} = new([])
+
+    assert defaults == %{
+             "autoCompactWindow" => 300_000,
+             "workflowKeywordTriggerEnabled" => false,
+             "feedbackSurveyRate" => 0,
+             "awaySummaryEnabled" => false
+           }
+
+    own = %{
+      "autoCompactWindow" => 500_000,
+      "awaySummaryEnabled" => nil,
+      "spinnerTipsEnabled" => false
+    }
+
+    assert {:ok, %Config{claude_settings: shared}} = new(claude_settings: own)
+
+    assert shared == %{
+             "autoCompactWindow" => 500_000,
+             "workflowKeywordTriggerEnabled" => false,
+             "feedbackSurveyRate" => 0,
+             "spinnerTipsEnabled" => false
+           }
+
+    for key <-
+          ~w(autoContinueAtUsageLimit hooks statusLine remoteControlAtStartup env) ++
+            ~w(disableAllHooks) do
+      assert new(claude_settings: %{key => true}) ==
+               {:refused, {:bad, :claude_settings, {:reserved, key}}}
+    end
+
+    assert new(claude_settings: %{"skillOverrides" => %{"auto-mode-setup" => "on"}}) ==
+             {:refused, {:bad, :claude_settings, {:reserved_skill, "auto-mode-setup"}}}
+
+    for bad <- [99_999, "300000", 3.0e5] do
+      assert new(claude_settings: %{"autoCompactWindow" => bad}) ==
+               {:refused, {:bad, :claude_settings, {:autoCompactWindow, bad}}}
+    end
+
+    assert new(claude_settings: %{autoCompactWindow: 300_000}) ==
+             {:refused, {:bad, :claude_settings, {:bad_key, :autoCompactWindow}}}
+
+    assert new(claude_settings: [{"autoCompactWindow", 300_000}]) ==
+             {:refused, {:bad, :claude_settings, :not_a_map}}
+
+    # A tree that runs no agent reads no session's settings.
+    agentless = [home: "/srv/caf", instance: "a", programs: %{}, env: %{path: "/bin"}]
+
+    assert Config.new(agentless ++ [agents: false, claude_settings: %{}]) ==
+             {:refused, {:bad, :claude_settings}}
+  end
+
   # F-207's new-1 of F-205: a home no service can start in is refused here, not at each start.
   test "home: at most 69 bytes for a tree that runs services, 93 for one that does not" do
     home = fn n -> "/" <> String.duplicate("h", n - 1) end
