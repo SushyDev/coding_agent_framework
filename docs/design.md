@@ -2480,14 +2480,19 @@ failed first read: nothing is held then, but a load spike that slows `claude --v
 its 5 s bound would refuse a main session's start and drop its brief. The row keeps the
 launch's `claude` path, so a release still not read once the call answered (a start confirmed
 with no dialog, say) is read again at a settle of the row, running or unknown, after a restart
-too (F-424); until then the `Inlet` types nothing to it.
+too (F-424), and a running row's on each look interval as well, so a quiet one needs no cue
+(F-426); until then the `Inlet` types nothing to it.
 
 A read of the pane that fails is not a screen with no dialog (F-410's new-1). The pane is read
 through the row's viewer, which may not have opened or may be gone, and the `Inlet` may not
 answer. A start whose pane read at its deadline fails answers `{:unknown, {:viewer, why}}`, and
 its row is `unknown` with reason `viewer`, never `orphan`; a starting row a restart left is
-settled the same way, and a later read of the unknown row's pane finds its dialog (F-424). A
-screen `Screen` does not recognize was read, so it counts as no dialog, as before.
+settled the same way, and a later read of the unknown row's pane finds its dialog (F-424). Nor
+is a screen `Screen` does not recognize, which may be a dialog a new release draws differently:
+a start whose pane shows one at its deadline answers `{:unknown, {:screen, {:unrecognized,
+release}}}`, and its row is `unknown` with reason `screen`, never `orphan`; a starting row a
+restart left on one is settled the same way (F-426). Only a read that recognized a screen with
+no dialog makes an orphan.
 
 Nothing answers a startup dialog on its own but the operator's rule below. The app may give
 `Sessions` a callback, `fn kind, options -> {:answer, label} | :ask end`, asked once per kind;
@@ -4006,7 +4011,11 @@ its release); `Break_Dialog_ReleaseUnnamed`, F-404's code (the reason `no_sessio
 breaks `Offered`. F-424's `Dialog_Viewer` adds a pane read that may fail (`ViewerFails`,
 `ViewerChanges` with no fairness): nothing is read while it fails, and a start whose deadline's
 read fails is `unknown`, reason `viewer`; `Break_Dialog_ViewerUnread` (a failed read taken as no
-dialog, so the row is an orphan) breaks `NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
+dialog, so the row is an orphan) breaks `NotEndedOnDialog`. F-426's `Dialog_Screen` adds dialogs
+`Screen` may not recognize (`ScreenStrange`, the set `strange` fixed at the start): such a
+dialog is never read, and a start whose deadline reads one is `unknown`, reason `screen`;
+`Break_Dialog_ScreenUnread` (an unrecognized screen taken as no dialog) breaks
+`NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
