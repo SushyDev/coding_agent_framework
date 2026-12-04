@@ -59,6 +59,47 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert b.transcript == nil
   end
 
+  # F-443: what a session waits on between its messages, itemized from its transcript's fold.
+  test "the tree itemizes each session's open background commands and subagents until it ends" do
+    m = Map.merge(@main, %{status: "running", session_id: "s0"})
+    shell = %{id: "b1", summary: "mix test", started_at: 5, until: 65}
+    waiting = %{id: nil, summary: "make", started_at: 9, until: nil}
+    open = %{agent_id: "g1", tool_use_id: "t1", description: "Look", state: :background}
+    open = Map.put(open, :started_at, "2026-12-04T09:00:00.000Z")
+    ended = %{open | agent_id: "g2", tool_use_id: "t2", state: :ended}
+
+    t = %{
+      account: "w",
+      session_id: "s0",
+      shells: %{"tu-9" => waiting, "tu-1" => shell},
+      subagents: %{"t1" => open, "t2" => ended}
+    }
+
+    view = fn row ->
+      %{
+        {"h", "agents"} => %{agents: [%{key: 1, row: row}]},
+        {"h", "transcripts"} => %{transcripts: [%{key: 1, row: t}]}
+      }
+    end
+
+    assert %{agents: [a]} = Tree.agents(view.(m))
+    assert a.background_open == [shell, waiting]
+
+    assert a.subagents_open == [
+             %{id: "g1", description: "Look", started_at: 1_796_374_800_000, until: nil}
+           ]
+
+    # A session that ended waits on nothing, whatever its transcript last said.
+    assert %{agents: [%{state: "gone"} = gone]} =
+             Tree.agents(view.(%{m | status: "declared"}))
+
+    assert {gone.background_open, gone.subagents_open} == {[], []}
+
+    # No transcript read yet: nothing to itemize.
+    assert %{agents: [%{background_open: [], subagents_open: []}]} =
+             Tree.agents(%{{"h", "agents"} => %{agents: [%{key: 1, row: m}]}})
+  end
+
   test "a delegate that ended keeps its place, as ended; a starting one says so" do
     m = Map.merge(@main, %{status: "declared", session_id: nil})
 

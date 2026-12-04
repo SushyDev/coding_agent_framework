@@ -40,7 +40,14 @@ defmodule CodingAgentFramework.Tracker.Tree do
     commands, `%{count, since, source, groups}` or `{:unknown, reason}`
     (`CodingAgentFramework.Tracker.Background`, F-259): a headless delegate's from its
     `Stream` row, an interactive session's from its newest `Stop` row and its session file.
-    `groups` is the host's read of its process groups, given as the `groups:` option. `partial` is true when its
+    `groups` is the host's read of its process groups, given as the `groups:` option.
+    `background_open` and `subagents_open` itemize what it waits on, from its transcript
+    (F-443; `Transcripts.Fold`'s `shells` and `subagents`), oldest first: each background
+    command not yet ended, `%{id, summary, started_at, until}`, and each subagent not yet
+    ended, `%{id, description, started_at, until}`. `id` is the task id or the subagent's
+    `agent_id` (nil until read), `started_at` ms, and `until` the end the call itself names (its
+    `timeout`, or a `--timeout` or `--wait` in its command), else nil; a subagent's is nil.
+    Both are empty once it is `ended` or `gone`. `partial` is true when its
     transcript's first read took only the file's last part (F-244): calls and subagents started
     before that part are absent, and a subagent the fold knows only from its file's meta has its
     `type` and `description` from the meta and no `started_at`.
@@ -163,11 +170,45 @@ defmodule CodingAgentFramework.Tracker.Tree do
       background: background(full, state, ev)
     })
     |> Map.merge(activity(full, state, ev))
+    |> Map.merge(open_work(ev.transcripts[key(full)], state))
   end
 
   # The path the transcripts' source read, never one built from the cwd: nil until it has one.
   defp transcript(%{path: path}) when is_binary(path), do: path
   defp transcript(_), do: nil
+
+  # What the session waits on, from its transcript (F-443): its background commands and
+  # subagents not yet ended, oldest first. A session that ended waits on nothing.
+  defp open_work(t, state) when state in ["ended", "gone"] or not is_map(t),
+    do: %{background_open: [], subagents_open: []}
+
+  defp open_work(t, _state) do
+    shells = if is_map(t[:shells]), do: Map.values(t.shells), else: []
+    agents = if is_map(t[:subagents]), do: Map.values(t.subagents), else: []
+
+    background =
+      for %{} = s <- shells, do: Map.take(s, [:id, :summary, :started_at, :until])
+
+    subagents =
+      for %{state: state} = a <- agents,
+          state in [:open, :background],
+          do: %{id: a[:agent_id], description: a[:description], started_at: ms(a[:started_at])}
+
+    %{
+      background_open: Enum.sort_by(background, &(&1[:started_at] || 0)),
+      subagents_open:
+        Enum.sort_by(Enum.map(subagents, &Map.put(&1, :until, nil)), &(&1.started_at || 0))
+    }
+  end
+
+  defp ms(stamp) when is_binary(stamp) do
+    case DateTime.from_iso8601(stamp) do
+      {:ok, at, _} -> DateTime.to_unix(at, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp ms(_), do: nil
 
   defp activity(row, state, ev) do
     t = ev.transcripts[key(row)] || %{}

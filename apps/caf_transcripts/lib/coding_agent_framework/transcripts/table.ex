@@ -36,7 +36,7 @@ defmodule CodingAgentFramework.Transcripts.Table do
   its agent id: `offset`, `size` (set when it was not read), `tool_use_id` (its parent's
   `Agent` call), `finished` (its meta's), `not_read` (`:finished` for one not read), `partial`
   and `problem` (F-237), and `partial`, true when the first read took only the file's last part
-  (F-244).
+  (F-244), and `shells`, the open background commands by their call's id (F-443).
   """
   @spec meta() :: Reader.meta()
   def meta do
@@ -155,7 +155,7 @@ defmodule CodingAgentFramework.Transcripts.Table do
     fold = load_fold(row.fold)
     files = Map.new(fold.files, fn {agent, f} -> {agent, Map.delete(f, :seam)} end)
     # A call's input and a refusal's are `refusals/2`'s, not every reader's (F-381).
-    kept = Map.drop(fold, [:seam, :message, :inputs, :refusals])
+    kept = Map.drop(fold, [:seam, :message, :inputs, :refusals, :stops])
     Map.merge(Map.delete(row, :fold), %{kept | files: files})
   end
 end

@@ -16,6 +16,10 @@ defmodule CodingAgentFramework.MCP.AgentView do
   - `last`, the age of the last thing it did (`"4m"`): whether it is quiet.
   - `bg`, its background commands while there is one (`count`, and `since` as an age, `groups`
     when read), or the reason no source can know, unless the state already says it.
+  - `bg_open` and `subagents_open`, what it waits on between its messages (F-443): each
+    background command and subagent its transcript shows open, oldest first, with its `id`,
+    its `summary` or `description`, `since` as an age, and `until`, the end its call names, as
+    a time left (`"in 4m"`) or past (`"over 2m"`), when it names one.
   - `partial: true` when its transcript's first read took only the file's end.
   - `subagents`, each with its set fields and its `tool` as `"Read 2s"`.
 
@@ -60,6 +64,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
         tool: call(a[:tool], now),
         last: ago(a[:last_event_at], now),
         bg: background(a[:background], a[:state], now),
+        bg_open: Enum.map(List.wrap(a[:background_open]), &open(&1, :summary, now)),
+        subagents_open: Enum.map(List.wrap(a[:subagents_open]), &open(&1, :description, now)),
         partial: a[:partial] == true,
         subagents: Enum.map(List.wrap(a[:subagents]), &subagent(&1, now))
       ],
@@ -98,6 +104,23 @@ defmodule CodingAgentFramework.MCP.AgentView do
   end
 
   defp background(other, _state, _now), do: other
+
+  # An open command or subagent as an agent reads it: its id and words, its age, and the end
+  # its call names as a time left (`"in 4m"`) or past (`"over 2m"`).
+  defp open(item, words, now) do
+    left =
+      case item[:until] do
+        at when is_integer(at) and at > now -> "in " <> ago(now, at)
+        at when is_integer(at) -> "over " <> ago(at, now)
+        _ -> nil
+      end
+
+    %{}
+    |> set(:id, item[:id])
+    |> set(words, item[words])
+    |> set(:since, ago(item[:started_at], now))
+    |> set(:until, left)
+  end
 
   defp stale(sources, now) do
     for {topic, age} <- sources,
