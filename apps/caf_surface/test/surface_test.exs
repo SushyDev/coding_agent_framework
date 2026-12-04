@@ -177,8 +177,18 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert pids(ctx) == {:ok, pids}
     assert hook_secret(ctx.home) == secret
 
-    # The rows came back with the start: a third delegate is past the parent's cap of two.
-    assert {:refused, {:cap, _}} =
+    # The rows came back with the start: a third delegate is past the parent's cap of two. Their
+    # reports are taken but never delivered to the declared main session, which runs no
+    # process, so each is still busy and holds its slot (F-437).
+    {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
+
+    {:ok, _} =
+      await(fn ->
+        rows = Delegates.Table.rows(ddb, "ws")
+        if length(rows) == 2 and Enum.all?(rows, &(&1.report == "taken")), do: {:ok, rows}
+      end)
+
+    assert {:refused, {:cap, 2}} =
              MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/three"))
   end
 

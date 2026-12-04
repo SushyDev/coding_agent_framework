@@ -30,7 +30,9 @@ defmodule CodingAgentFramework.MCP do
     notice too (F-196). An answer with `queued:` or `waiting:` comes before the delegate has
     a row in `Sessions` (F-331): `Sessions.put_meta/3` on it is refused `:no_session` until
     the lease is granted. To tag such a delegate, the operator's start passes its own `meta`,
-    which the row takes when it is written, or the app waits for the start's notice;
+    which the row takes when it is written, or the app waits for the start's notice. With
+    `keep: true` an interactive delegate never ends by itself once finished (F-437), and a
+    headless start that names it is refused `{:bad, :keep}`;
   - `run_delegate(project, branch, model, brief, timeout)`: as `start_delegate`, then the
     mailbox's `await/4` on the report, the answer to the brief's uuid, all within `timeout`
     (ms, at most the `:cap`, a day unless the app says, and under the client's tool timeout less the margin:
@@ -245,6 +247,10 @@ defmodule CodingAgentFramework.MCP do
          |> Map.put(:interactive, %{
            type: "boolean",
            description: "runs the terminal interface, so a person can attach and type"
+         })
+         |> Map.put(:keep, %{
+           type: "boolean",
+           description: "interactive only: never ends by itself once finished and quiet"
          })
   # `Services` checks a name's form; the tool only needs a string to call it.
   @name %{type: "string", description: "1 to 64 letters, digits, - or _"}
@@ -1654,7 +1660,8 @@ defmodule CodingAgentFramework.MCP do
                 Map.get(args, "options"),
                 Map.get(args, "interactive") == true,
                 meta,
-                Map.get(args, "effort")
+                Map.get(args, "effort"),
+                Map.get(args, "keep", false)
               ]}
   end
 
@@ -1691,7 +1698,7 @@ defmodule CodingAgentFramework.MCP do
 
   # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata.
   defp start_delegate(ctx, caller, start, timeout, wait) do
-    [parent, project, branch, model, brief, options, i, m, effort] = start
+    [parent, project, branch, model, brief, options, i, m, effort, keep] = start
     {mod, server} = ctx.delegates
 
     opts = [
@@ -1700,7 +1707,8 @@ defmodule CodingAgentFramework.MCP do
       interactive: i,
       meta: m,
       wait: wait,
-      effort: effort
+      effort: effort,
+      keep: keep
     ]
 
     with :ok <- Grants.may_start_delegate?(ctx.grants, caller, parent),

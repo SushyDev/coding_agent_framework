@@ -211,6 +211,28 @@
 (* nothing the framework writes starts them; the stale start lease may be  *)
 (* unreleased for a step when a new ask is granted (two held at once).     *)
 (* Left abstract: the parent's notice of a refused ask.                    *)
+(*                                                                         *)
+(* A finished delegate ends by itself (F-437). Once its report is          *)
+(* delivered, its process idles in an ended turn and nothing is due to it  *)
+(* (no row to it stored or written in, no turn running), Delegates reads  *)
+(* that state and, past the app's bound from that read (BoundPasses437,   *)
+(* in memory: a restart starts it again), ends it through the end a stop  *)
+(* takes. Any turn, a row stored to it, or a restart starts the bound     *)
+(* again, so a parent may still message it. One whose process is gone, or *)
+(* a failed one, ends at once, as before. FinishedEnds; EndsWithNothingDue *)
+(* is the stop's own guard (no row to it open), which a self end keeps.   *)
+(* NoSelfEnd leaves the end to a parent's stop that may never come;        *)
+(* EndsWithMessage ends it with a row in flight. A delegate the parent or  *)
+(* the operator kept (`keep`) never ends by itself: left abstract, its end *)
+(* is a stop's, as before. The end is one step here: the model does not   *)
+(* represent a stop that is refused or never answered; the code tries     *)
+(* such an end again while the delegate stays quiet. The cap counts a      *)
+(* delegate until its report is handed to Mailbox (Working), and one taken *)
+(* up again by a message or a turn while that lasts (Reused, in Active):   *)
+(* one whose report was taken holds no slot while it is quiet, ended or   *)
+(* not. So a reused delegate may bring the count over the cap after a     *)
+(* start the cap let in; CapHeld bounds the delegates at work, which only *)
+(* a start adds to.                                                        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -259,7 +281,9 @@ Breaks == {
     "NoClosing",             \* the seat frees on one read, the gate open in between
     "AskWhileFree",          \* a seat is asked for with the row still free
     "RefusedOpens",          \* a refused ask leaves the seat held, the gate open
-    "SeatInMemory"           \* the seat is kept in memory: a restart reads it held
+    "SeatInMemory",          \* the seat is kept in memory: a restart reads it held
+    "NoSelfEnd",             \* a finished delegate ends only by a parent's stop (F-437)
+    "EndsWithMessage"        \* its own end comes with a row to it in flight or a turn running
 }
 
 ASSUME Break \in Breaks
@@ -333,6 +357,9 @@ VARIABLES
     askGrant,     \* the Scheduler's table: d -> the current seat ask's lease was granted
     startRel,     \* the Scheduler's table: d -> the start's lease is released
     turnHeld,     \* the Scheduler's table: d -> seat asks' leases granted, not released
+    \* A finished delegate's own end (F-437)
+    bound,        \* in memory: d -> the bound passed since Delegates read it quiet
+    cut,          \* ghost: delegates ended while their live process had something due
     \* Delivery's, for the reports: row d is d's report
     row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong
 
@@ -346,7 +373,9 @@ policyVars == <<idles, overdue, told, keys, againStarts, woken, ownDone, ownTold
 leaseVars == <<sched, owed, atOnce, startTold>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong>>
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
-vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars>>
+endVars == <<bound, cut>>
+vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
+          endVars>>
 
 \* The parent's process Mailbox sees: one number per process.
 ParentProc == IF parentRuns THEN parentStops + 1 ELSE 0
@@ -369,9 +398,21 @@ D == INSTANCE Delivery WITH
        Shells <- {}, shell <- [a \in {Parent} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
-\* Delegates that count against the cap: started, or starting, and not yet ended.
-Active == {d \in Delegates :
-             status[d] \in {"starting", "running", "resuming", "finished", "failed"}}
+\* Delegates at work: started, or starting, and their report not yet handed to Mailbox.
+Working == {d \in Delegates :
+              \/ status[d] \in {"starting", "running", "resuming"}
+              \/ status[d] \in {"finished", "failed"} /\ row[d].st = "none"}
+
+\* F-437: a finished delegate whose report was taken, taken up again: its live process is not
+\* idle with its report delivered and nothing due to it (the code's `quiet_state` reads `busy`).
+Reused(d) ==
+    /\ status[d] = "finished" /\ row[d].st # "none" /\ proc[d] \notin {"none", "dead"}
+    /\ ~(row[d].st = "delivered" /\ proc[d] = "idle" /\ inbox[d] = 0 /\ mpipe[d] = 0
+         /\ pipe[d] = 0)
+
+\* Delegates that count against the cap at a start: those at work, and those taken up again.
+\* One whose report was taken holds no slot while it is quiet, ended or not.
+Active == Working \cup {d \in Delegates : Reused(d)}
 Counted == IF Break = "CapSkipsStarting"
              THEN {d \in Active : status[d] # "starting"} ELSE Active
 
@@ -462,6 +503,7 @@ Init ==
     /\ askedFor = [d \in Delegates |-> 0] /\ ask = [d \in Delegates |-> "none"]
     /\ waitAsk = [d \in Delegates |-> FALSE] /\ askGrant = [d \in Delegates |-> FALSE]
     /\ startRel = [d \in Delegates |-> FALSE] /\ turnHeld = [d \in Delegates |-> 0]
+    /\ bound = [d \in Delegates |-> FALSE] /\ cut = {}
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -966,10 +1008,25 @@ StartCleared(d) ==
     /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue, told,
                    keys, againStarts, woken, ownDone, ownTold, sched, atOnce, startTold, dvars>>
 
-\* The delegate ends, its process with it, only once its report is delivered.
+\* F-437: nothing due to a finished delegate: its process idles in an ended turn, and no row
+\* to it is stored or written in. What a stop's guard reads (no row to it open).
+Done(d) == proc[d] = "idle" /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
+
+\* Quiet for its own end: finished, its report delivered, nothing due to it.
+EndQuiet(d) ==
+    /\ status[d] = "finished" /\ Done(d)
+    /\ row[d].st = "delivered" \/ Break = "EndBeforeDelivery"
+
+\* The delegate ends, its process with it, only once its report is delivered: a failed one,
+\* or one whose process is gone, at once; a finished one whose process lives by itself, once
+\* its bound passed while it stayed quiet (F-437), through the end a stop takes. NoSelfEnd
+\* leaves that to a parent's stop, which may never come; EndsWithMessage ends it whatever is due.
 DelegateEnds(d) ==
     /\ up /\ status[d] \in {"finished", "failed"}
     /\ row[d].st = "delivered" \/ Break = "EndBeforeDelivery"
+    /\ \/ status[d] = "failed" \/ proc[d] = "dead"
+       \/ Break = "EndsWithMessage"
+       \/ Break # "NoSelfEnd" /\ EndQuiet(d) /\ bound[d]
     /\ status' = [status EXCEPT ![d] = "ended"]
     /\ proc' = [proc EXCEPT ![d] = "none"]
     /\ shell' = shell \ {d}
@@ -1157,18 +1214,40 @@ Steps ==
                             \/ Framework(d)
                             \/ Mailboxes(d)
 
+-----------------------------------------------------------------------------
+(* A finished delegate's own end (F-437) *)
+
+\* Delegates' wake at the app's bound, from when it first read the delegate quiet: kept in
+\* memory, so a restart starts it again.
+BoundPasses437(d) ==
+    /\ up /\ EndQuiet(d) /\ ~bound[d]
+    /\ bound' = [bound EXCEPT ![d] = TRUE]
+    /\ UNCHANGED <<oldVars, seatVars, cut>>
+
+\* Every other step: the bound holds only while the delegate stays quiet, so a turn or a row
+\* to it starts it again; the ghost notes an end that cut what was due to a live process.
+EndsKept ==
+    /\ bound' = [d \in Delegates |-> bound[d] /\ EndQuiet(d)']
+    /\ cut' = cut \cup {d \in Delegates :
+                          /\ status'[d] = "ended" /\ status[d] = "finished"
+                          /\ proc[d] \notin {"none", "dead"}
+                          /\ ~Done(d)}
+
 \* The steps before F-301 leave the seat's state as it is; a restart of the
 \* framework takes Delegates' memory of it too.
 Next ==
-    \/ FrameworkDies /\ SeatRestart
-    \/ Steps /\ UNCHANGED seatVars
-    \/ \E d \in Delegates : Seat(d)
+    \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE] /\ UNCHANGED cut
+    \/ Steps /\ UNCHANGED seatVars /\ EndsKept
+    \/ \E d \in Delegates : Seat(d) /\ EndsKept
+    \/ \E d \in Delegates : BoundPasses437(d)
 
 \* Sessions decides a call it took, and a delegate reads its stdin. A call
 \* that waits is taken or reaches its deadline. The agent's call and the
 \* handler's end need not happen. K is a step from before F-301, which leaves
-\* the seat's state as it is.
-K(A) == A /\ UNCHANGED seatVars
+\* the seat's state as it is; E is a seat's step. Each keeps F-437's bound as
+\* Next does.
+K(A) == A /\ UNCHANGED seatVars /\ EndsKept
+E(A) == A /\ EndsKept
 
 Fairness ==
     /\ WF_vars(K(FrameworkStarts)) /\ WF_vars(K(ParentRuns)) /\ WF_vars(K(TurnEnds))
@@ -1189,10 +1268,13 @@ Fairness ==
          /\ SF_vars(K(Mailbox(D!Handed(d)))) /\ SF_vars(K(Takes(d)))
          /\ SF_vars(K(RowSteps(d)))
          \* F-301: the seat's steps, Mailbox's marks and the Scheduler's answer and release.
-         /\ WF_vars(SeatCloses(d)) /\ WF_vars(SeatFrees(d)) /\ WF_vars(SeatAsked(d))
-         /\ WF_vars(SeatAskedAgain(d)) /\ WF_vars(SeatGranted(d) \/ SeatRefused(d))
-         /\ WF_vars(SeatTold(d)) /\ WF_vars(Release(d))
-         /\ WF_vars(MessageMarked(d)) /\ WF_vars(MessageTaken(d)) /\ WF_vars(MessageTurnEnds(d))
+         /\ WF_vars(E(SeatCloses(d))) /\ WF_vars(E(SeatFrees(d))) /\ WF_vars(E(SeatAsked(d)))
+         /\ WF_vars(E(SeatAskedAgain(d))) /\ WF_vars(E(SeatGranted(d) \/ SeatRefused(d)))
+         /\ WF_vars(E(SeatTold(d))) /\ WF_vars(E(Release(d)))
+         /\ WF_vars(E(MessageMarked(d))) /\ WF_vars(E(MessageTaken(d)))
+         /\ WF_vars(E(MessageTurnEnds(d)))
+         \* F-437: Delegates' wake at the bound.
+         /\ WF_vars(BoundPasses437(d))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1230,6 +1312,7 @@ TypeOK ==
                       \cup ({"start"} \X Delegates)
     /\ woken \in [Delegates -> Nat] /\ ownDone \subseteq Turns /\ ownTold \in [Turns -> Nat]
     /\ turn => parentRuns
+    /\ bound \in [Delegates -> BOOLEAN] /\ cut \subseteq Delegates
     /\ D!TypeOK
 
 \* Delivery's, on the reports: each in the parent's transcript once (but a
@@ -1253,7 +1336,7 @@ ResumedAtMostOnce == \A d \in Delegates : resumes[d] <= 1 /\ resumed[d] <= 1
 SecondKillNotRetried ==
     \A d \in Delegates : status[d] = "failed" => resumes[d] = 1 /\ proc[d] = "dead"
 
-CapHeld == Cardinality(Active) <= Cap
+CapHeld == Cardinality(Working) <= Cap
 
 \* An interactive delegate's report is the reply to its brief: never a
 \* later turn a person started in it.
@@ -1310,9 +1393,19 @@ ReportArrives ==
 ReportArrivesUnderCap ==
     \A d \in Delegates : (reply[d] # "none" \/ status[d] = "failed") ~> D!InTx(d)
 
-\* A delegate whose report is delivered ends.
-DeliveredDelegateEnds ==
-    \A d \in Delegates : row[d].st = "delivered" ~> status[d] = "ended"
+\* A delegate whose report is delivered ends by itself, with no stop (F-437), unless something
+\* is due to it or a turn runs: a row to it (which goes in first or, refused a seat, waits for
+\* the next one), or a turn of a message's, its own or a person's, which no step here need end.
+\* Once that passes it must end again.
+FinishedEnds ==
+    \A d \in Delegates :
+        row[d].st = "delivered" ~> \/ status[d] = "ended"
+                                   \/ inbox[d] > 0 \/ mpipe[d] > 0
+                                   \/ proc[d] \in {"own", "person", "msg"}
+
+\* F-437: the stop's own guard, which a delegate's own end keeps: no finished delegate is ended
+\* while its live process has a turn running or a row to it stored or written in.
+EndsWithNothingDue == cut = {}
 
 \* Every start and resume settles.
 CallSettles ==

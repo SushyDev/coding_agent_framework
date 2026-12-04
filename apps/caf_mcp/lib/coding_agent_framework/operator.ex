@@ -30,7 +30,8 @@ defmodule CodingAgentFramework.Operator do
   `parent`. `opts` are the tool's own options (F-170), so an app never names the tool:
   `interactive:` (a boolean), `meta:` (the app's map on the agent row), `options:` (the
   delegate's launch options, `ClaudeCLI.Options`), `effort:` (how hard the model thinks, one of
-  `ClaudeCLI.efforts/0`, which its resumes keep, F-200) and `wait:`. The
+  `ClaudeCLI.efforts/0`, which its resumes keep, F-200), `keep:` (an interactive delegate that
+  never ends by itself once finished, F-437) and `wait:`. The
   operator's start waits for a queued lease by default; with `wait: false` it answers `{:ok, %{delegate: name, queued:
   position}}` at once, and the start's outcome is told to `parent` later as a notice, once. Any
   other option is refused `{:bad, {:option, key}}`, with no call made.
@@ -44,7 +45,7 @@ defmodule CodingAgentFramework.Operator do
     args = %{"parent" => parent, "project" => project, "branch" => branch}
     args = Map.merge(args, %{"model" => model, "brief" => brief})
 
-    with {:ok, args} <- options(opts, args, ~w(effort interactive meta options wait)a),
+    with {:ok, args} <- options(opts, args, ~w(effort interactive keep meta options wait)a),
          do: MCP.operate(mcp, "start_delegate", args)
   end
 

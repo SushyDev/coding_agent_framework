@@ -128,6 +128,71 @@ defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldStop do
+  @moduledoc false
+  # Plays `Sessions` for an own end's stop (F-437): every call goes to the real `Sessions`, but
+  # the first stop is held and announced to the test, which answers it unknown when it says so.
+  use GenServer
+
+  def start_link({sessions, test}), do: GenServer.start_link(__MODULE__, {sessions, test})
+
+  def unknown(standin), do: GenServer.call(standin, :unknown)
+
+  @impl true
+  def init({sessions, test}), do: {:ok, %{sessions: sessions, test: test, held: nil, armed: true}}
+
+  @impl true
+  def handle_call(:unknown, _from, s) do
+    GenServer.reply(s.held, {:unknown, :stand_in})
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call({{:stop, name, _, _, _}, _steps}, from, %{armed: true} = s) do
+    send(s.test, {:stop_held, name})
+    {:noreply, %{s | held: from, armed: false}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+end
+
+defmodule CodingAgentFramework.DelegatesTest.OpenOnce do
+  @moduledoc false
+  # Plays `Mailbox` for an own end (F-437): every call goes to the real `Mailbox`, but once armed,
+  # the first `open_to` read from a process other than `Delegates` itself (the end's task, just
+  # before its stop) answers a row open, as a message queued in that moment would.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  def arm(standin, delegates), do: GenServer.call(standin, {:arm, delegates})
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, delegates: nil}}
+
+  @impl true
+  def handle_call({:arm, delegates}, _from, s), do: {:reply, :ok, %{s | delegates: delegates}}
+
+  def handle_call({:open_to, to, _status}, {pid, _}, %{delegates: d} = s)
+      when is_pid(d) and pid != d do
+    send(s.test, {:open_told, to})
+    {:reply, {:ok, [0]}, %{s | delegates: nil}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest do
   @moduledoc """
   `Delegates` with its brief and report in `Mailbox`, over a real `Sessions`, `Stream`,
@@ -1438,7 +1503,6 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix(current(ctx), "main", name, :stop, state)
 
     assert {:ok, :delivered} = settle(wait, :written)
-    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
 
     # A row to it still open refuses the stop too: it would be cut. The word goes in while a
     # turn the parent's message started waits on a permission, so the row stays due.
@@ -1480,6 +1544,132 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "ended"} = session_row(ctx, name)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:refused, _} = Delegates.fix(current(ctx), "main", name, :stop, state)
+  end
+
+  # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.
+  # The end is a stop's: its claim in Acts, then Sessions' stop, and the agent row `ended`.
+  test "a delegate whose report was taken ends by itself past its bound, with no stop", ctx do
+    acts = with_acts(ctx)
+    {id, name} = delivered(ctx)
+    since = quiet_seen(ctx, id)
+
+    # Its report was taken: it holds no slot of its parent's cap of one, before its end too.
+    hold(ctx)
+    assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
+    assert two != id
+
+    # Short of the bound nothing happens; past it, it ends.
+    tick(ctx, 600_000 - 1)
+    cue(ctx, current(ctx))
+    assert %{status: "running"} = session_row(ctx, name)
+    assert :sys.get_state(current(ctx)).quiet[id].since == since
+    tick(ctx, 1)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+
+    assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    assert [%{act: "stop", target: ^name, state: state}] = stops(acts)
+    assert %{"delegate" => ^id, "since" => ^since} = JSON.decode!(state)
+  end
+
+  # F-437: a message before the bound goes in as before, and its turn starts the bound again.
+  test "a message to a quiet finished delegate before its bound goes in, and it is not ended",
+       ctx do
+    {id, name} = delivered(ctx)
+    first = quiet_seen(ctx, id)
+    tick(ctx, 300_000)
+
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, id, &(&1.idle and &1.messages[mu].state == :delivered))
+    assert "message #{mu}" in HeadlessStandIn.taken(ctx.dir)
+
+    # The first read's bound has passed, not the new state's: it runs on.
+    {:ok, _} = await(fn -> if quiet_seen(ctx, id) > first, do: {:ok, 1} end)
+    tick(ctx, 300_000)
+    cue(ctx, current(ctx))
+    assert %{status: "running"} = session_row(ctx, name)
+
+    tick(ctx, 300_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+  end
+
+  # F-437, Delegate.tla's Active: the cap counts only the delegates still at work.
+  test "a parent with three finished delegates and one running starts another, under a cap of 3",
+       ctx do
+    projects = Keyword.fetch!(ctx.dopts, :projects)
+    restart(ctx, projects: Map.update!(projects, "app", &%{&1 | cap: 3}))
+    for b <- ~w(unit/a unit/b unit/c), do: delivered(ctx, b)
+    # Only an interactive delegate is kept past its report, and a keep is a boolean.
+    assert {:refused, {:bad, :keep}} = start_with(ctx, keep: true)
+    assert {:refused, {:bad, :keep}} = start_with(ctx, keep: "yes")
+    hold(ctx)
+    assert {:ok, %{id: one}} = start(ctx, "app", "unit/one")
+    assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
+    assert one != two
+    assert Agents.children(ctx.agents, "main") == 5
+  end
+
+  # F-437, Delegate.tla's Active: a finished delegate taken up again by a message counts again
+  # while its turn runs, and is left out once it is quiet.
+  test "a finished delegate a message takes up again holds its slot while its turn runs", ctx do
+    {id, name} = delivered(ctx)
+    hold(ctx)
+    {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
+    {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
+    stream_row(ctx, id, &(&1.requests["req-" <> mu] != nil))
+    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
+
+    File.rm!(Path.join(ctx.dir, "hold"))
+    allow(ctx, id, mu)
+    stream_row(ctx, id, &(&1.idle and &1.messages[mu].state == :delivered))
+    assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
+    assert two != id
+  end
+
+  # F-437: an own end's stop that does not answer ok is tried again while the delegate stays
+  # quiet; a parent's stop meanwhile answers that the end is under way, and stops nothing twice.
+  test "an own end whose stop answers unknown is tried again, and a parent's stop waits on it",
+       ctx do
+    standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+    restart(ctx, sessions: standin)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert_receive {:stop_held, ^name}, 10_000
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :ending} = Delegates.fix(current(ctx), "main", name, :stop, state)
+
+    # The stop answers unknown: the end's task tells it back, and its cue tries the end again.
+    :ok = __MODULE__.HeldStop.unknown(standin)
+    ended(ctx, name)
+    assert %{tries: 2} = retried(ctx, id)
+  end
+
+  # F-437: a row to the delegate open when the end's task reads `Mailbox`, just before its stop,
+  # holds the stop (Sessions refuses only a sending row); the end is tried again after.
+  test "an own end finds a row open to its delegate just before the stop, and stops nothing",
+       ctx do
+    standin = start_supervised!({__MODULE__.OpenOnce, {ctx.mailbox, self()}})
+    acts = acts(ctx)
+    restart(ctx, mailbox: standin, acts: acts.pid)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    :ok = __MODULE__.OpenOnce.arm(standin, current(ctx))
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert_receive {:open_told, ^name}, 10_000
+    ended(ctx, name)
+
+    # The first try's stop was not made: its claim failed with the row it found open, and the
+    # second's stopped it.
+    assert [first, second] = Enum.sort_by(stops(acts), & &1.id)
+    assert %{outcome: "failed", reason: reason} = first
+    assert reason =~ "open"
+    assert %{outcome: "verified"} = second
   end
 
   # F-344, `Team.tla`'s RowWalked, ReadInBound and Walked: on a live tree a parent's stop of its
@@ -1968,11 +2158,55 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   defp current(ctx), do: Process.get(:delegates, ctx.delegates)
 
+  # F-437: a delegate of `main` whose report was taken by a call and delivered. Answers its row's
+  # id and its name.
+  defp delivered(ctx, branch \\ "unit/one") do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", branch)
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    {id, name}
+  end
+
+  # Cues until Delegates has read row `id` quiet (F-437): its bound runs from that read, whose
+  # time it answers.
+  defp quiet_seen(ctx, id) do
+    {:ok, since} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        if entry = :sys.get_state(current(ctx)).quiet[id], do: {:ok, entry.since}
+      end)
+
+    since
+  end
+
+  # Waits for agent `name`'s row to be `ended`, with no cue from the test.
+  defp ended(ctx, name) do
+    {:ok, _} =
+      await(fn ->
+        case session_row(ctx, name) do
+          %{status: "ended"} = row -> {:ok, row}
+          _ -> :none
+        end
+      end)
+  end
+
+  # Delegates' own end of row `id` as it holds it now (F-437).
+  defp retried(ctx, id), do: :sys.get_state(current(ctx)).quiet[id]
+
+  defp stops(acts), do: Enum.filter(own_acts(acts), &(&1.act == "stop"))
+
   # An `Acts` in this test's directory, given to a Delegates started again with it.
   defp with_acts(ctx) do
+    acts = acts(ctx)
+    restart(ctx, acts: acts.pid)
+    acts
+  end
+
+  defp acts(ctx) do
     path = Path.join(ctx.dir, "acts.db")
     pid = start_supervised!({Acts, db: path, start_id: "s1", host: "test", instance: "t"})
-    restart(ctx, acts: pid)
     {:ok, db} = Acts.Table.open(path)
     %{pid: pid, db: db}
   end

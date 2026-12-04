@@ -508,6 +508,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
     assert {:ok, [_]} = told_after_read(ctx, path, 1)
+    # The read's last cue may still be queued: its settle is over before the count starts.
+    :sys.get_state(ctx.delegates)
 
     # Settled, with the transcript read to its end: count what a burst of cues costs now.
     :erlang.trace_pattern({CodingAgentFramework.Delegates, :settle, 1}, true, [:local])

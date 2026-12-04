@@ -2682,8 +2682,13 @@ is told at most once per idle state across restarts.
   reads it ("The worktree") with two more fields: `branches`, the pattern a delegate's branch
   must match, and `cap`, how many of one parent's delegates may hold it at once. There is no
   table of projects and no default cap. A delegate holds its parent's cap from its row's
-  start until it ends: starting, running, resuming, going_on, finished or failed, since a finished one
-  still holds its worktree and its report.
+  start (or its wait at a usage limit) until its report is taken: starting, running, resuming,
+  going_on, and finished or failed with its report still held. One whose report was taken
+  holds no slot while it is quiet, ended or not, so a parent is never refused for work that is
+  done (F-437, `Delegate.tla`'s `Active`); taken up again by a message (its report not yet
+  delivered, a turn running, a row to it open) it counts again until it is quiet. So a reused
+  delegate may bring the count over the cap after a start the cap let in. Its agent row stays
+  in the tree until it ends.
 - A delegate's life is its agent row in `Sessions`: whether its process may live, and whether
   it has `ended`, which `Sessions` writes when `Delegates` asks (`Sessions.ended/3`) once no
   process of it may live: a failed one at once, since it is never resumed again, one whose
@@ -2691,10 +2696,34 @@ is told at most once per idle state across restarts.
   stopped, as a headless start whose init never came; it has no report and no process, so a
   stop refuses it, and with its agent row left `stopped` its parent's `end_main` waited on it
   forever: F-153's new-7, `Team.tla`'s `RefusedEnds`), and a finished one once its report was
-  delivered, since only then is it stopped. Which rows hold
-  an agent, and so the cap, is one function there (`Sessions.Agents.holds?/1`, R9): a
-  delegate holds its parent's cap from its start (its call under way in `Delegates`, then its
-  agent row) until it has ended or its start was refused. `Delegates`' own row keeps the marks
+  delivered and its process stopped. Which rows hold
+  an agent is one function there (`Sessions.Agents.holds?/1`, R9): a
+  delegate holds its place in the tree from its start (its call under way in `Delegates`, then
+  its agent row) until it has ended or its start was refused; the cap counts those of them
+  whose report was not taken, and those taken up again.
+- **A finished delegate ends by itself** (F-437, `Delegate.tla`'s `FinishedEnds`). A main's
+  builder start was refused at its cap, again and again, by delegates squashed a week before
+  whose sessions no one ended; ending one took a stop a main's own permission gate refused, so
+  a person stopped each by hand. Now, once a finished delegate's report was delivered and
+  settled, its process idles in an ended turn, waiting on no person, with no row to it open in
+  `Mailbox`, and that state lasted `end_bound:` (10 minutes by default) from `Delegates`' first
+  read of it, `Delegates` ends it through the end a stop takes: a claim in `Acts` (actor
+  `delegates:<host>`, act `stop`, on that state), a headless one's log read again just before,
+  then, in one task, `Mailbox` read again for any row to it open (queued or sending: `Sessions`
+  refuses only a sending one, and an interactive delegate has no log to read) and
+  `Sessions.stop/3` only when none is, and its agent row `ended` at the next cue. A stop not
+  made, or one that did not answer ok, is tried again while the state lasts (the model takes
+  the end as one step); meanwhile a parent's stop answers `{:ok, :ending}`. The bound is in
+  memory, so a
+  restart starts it again; any event of the delegate, or a row stored to it, starts it again
+  too, so a message sent before the end goes in and its turn runs as before
+  (`EndsWithNothingDue`: the stop's own guard, no row to it open, holds for its own end). One
+  whose process is gone, or a failed one, ends at once, as before. An interactive delegate,
+  whose session lives on for a person after its report, ends the same way unless its start said
+  `keep: true` (the parent's `start_delegate` or `run_delegate` argument `keep`, or the
+  operator's `Operator.start_delegate/7` option; no keep by default, and a headless start that
+  names it is refused `{:bad, :keep}`): a kept one ends only by a stop.
+- `Delegates`' own row keeps the marks
   of its own calls (starting, resuming, going_on), the protocol's outcome (running, finished with a
   reply, failed with a notice, refused) and its own facts: branch, model, effort, brief uuid,
   resume uuid, resumes, and whether the report was taken. It reads `Sessions`' state only
