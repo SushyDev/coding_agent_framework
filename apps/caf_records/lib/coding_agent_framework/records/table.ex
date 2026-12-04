@@ -14,6 +14,12 @@ defmodule CodingAgentFramework.Records.Table do
   - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
+  - `record_marks` (F-430b): each request as it was first read, by its `source`
+    (`prompt:<host>:<intake id>` or `delivery:<uuid>`, `CodingAgentFramework.Records.Requests`),
+    with its `agent`, `account` (a prompt's), `session_id`, `text` and `at`; and its mark: the `record` it is filed to,
+    or `no_request` with the reason, `by` whom and when. Open while it has neither.
+  - `record_places` (F-430b): how far the request reader has read `Intake`'s prompts and
+    `Mailbox`'s rows (`intake`, `mailbox`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "records.db")
       iex> {:ok, db} = CodingAgentFramework.Records.Table.open(path)
@@ -41,6 +47,13 @@ defmodule CodingAgentFramework.Records.Table do
   CREATE TABLE IF NOT EXISTS record_aliases (
     alias TEXT PRIMARY KEY, record INTEGER NOT NULL, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS record_sequences (kind TEXT PRIMARY KEY, next INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS record_marks (
+    source TEXT PRIMARY KEY, agent TEXT NOT NULL, account TEXT, session_id TEXT, text TEXT,
+    at INTEGER NOT NULL,
+    record INTEGER, no_request TEXT, by TEXT, marked_at INTEGER);
+  CREATE INDEX IF NOT EXISTS record_marks_open ON record_marks (agent, at)
+    WHERE record IS NULL AND no_request IS NULL;
+  CREATE TABLE IF NOT EXISTS record_places (source TEXT PRIMARY KEY, place INTEGER NOT NULL);
   """
 
   @columns ~w(id kind number project title body status blocked_from priority meta created_by
@@ -189,5 +202,66 @@ defmodule CodingAgentFramework.Records.Table do
         Store.insert(db, "record_aliases", alias: name, record: id, at: at)
         :ok
     end
+  end
+
+  @doc "Keeps each request read, once: a request read again is left as it is."
+  @spec add_requests(db, [map]) :: :ok
+  def add_requests(db, requests) do
+    for r <- requests do
+      fields = [source: r.source, agent: r.agent, account: r.account, session_id: r.session_id]
+      fields = fields ++ [text: r.text, at: r.at]
+      Store.insert(db, "record_marks", fields, "ON CONFLICT (source) DO NOTHING")
+    end
+
+    :ok
+  end
+
+  @doc "The open requests of `agent` (of every agent, for nil), oldest first."
+  @spec open_requests(db, String.t() | nil) :: [map]
+  def open_requests(db, agent) do
+    cols = ~w(source agent account session_id text at)a
+    open = "record IS NULL AND no_request IS NULL"
+
+    if agent,
+      do:
+        Store.select(db, "record_marks", cols, "#{open} AND agent = ?1 ORDER BY at, source", [
+          agent
+        ]),
+      else: Store.select(db, "record_marks", cols, "#{open} ORDER BY at, source", [])
+  end
+
+  @doc "Marks an open request with `fields` (`record` or `no_request`, `by`, `marked_at`)."
+  @spec mark(db, String.t(), [{atom, term}]) :: :ok
+  def mark(db, source, fields) do
+    sets =
+      fields |> Enum.with_index(2) |> Enum.map_join(", ", fn {{k, _}, i} -> "#{k} = ?#{i}" end)
+
+    Store.query(db, "UPDATE record_marks SET #{sets} WHERE source = ?1", [
+      source | Keyword.values(fields)
+    ])
+
+    :ok
+  end
+
+  @doc "The place the request reader stored for `source` (`intake`, `mailbox`), or nil."
+  @spec place(db, String.t()) :: integer | nil
+  def place(db, source) do
+    case Store.query(db, "SELECT place FROM record_places WHERE source = ?1", [source]) do
+      [[place]] -> place
+      [] -> nil
+    end
+  end
+
+  @doc "Stores the request reader's place in `source`."
+  @spec put_place(db, String.t(), integer) :: :ok
+  def put_place(db, source, place) do
+    Store.query(
+      db,
+      "INSERT INTO record_places (source, place) VALUES (?1, ?2) " <>
+        "ON CONFLICT (source) DO UPDATE SET place = excluded.place",
+      [source, place]
+    )
+
+    :ok
   end
 end

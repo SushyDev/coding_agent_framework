@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.Interventions do
   agent's session (a main session, or a delegate started `interactive: true`), whose prompt
   carries no mark of a row `Mailbox` handed that agent. Every text the framework puts into a
   session carries its row's mark, `[delivery <uuid>]` (`Mailbox.Transport`): typed by the
-  `Inlet`, the prompt of a start, a waiter's text. A prompt that begins with
+  `Inlet`, the prompt of a start, a waiter's text; the wake line carries `[wake <uuid>]` (F-430b). A prompt that begins with
   `<task-notification>` is Claude Code's own turn, a background command's end or a waiter's
   text, and is never typed input (F-257). A headless delegate has no box a person types
   in, so its prompts are never read here. A row whose session no agent row names yet decides
@@ -53,6 +53,7 @@ defmodule CodingAgentFramework.Interventions do
   alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
+  alias CodingAgentFramework.Mailbox.Transport.Typed
 
   @acts ~w(typed interrupt)
   # Its name among the readers whose places `Intake` keeps.
@@ -261,7 +262,8 @@ defmodule CodingAgentFramework.Interventions do
             prompt = decode(row.data)["prompt"]
 
             framework =
-              notification?(prompt) or Enum.any?(marks(prompt), &handed?(s, &1, name))
+              notification?(prompt) or Enum.any?(Typed.wakes(prompt), &woke?(s, &1, name)) or
+                Enum.any?(marks(prompt), &handed?(s, &1, name))
 
             fact = if framework, do: [], else: [typed_fact(s, row, name, prompt)]
             {facts ++ fact, if(open, do: past, else: row.id), open}
@@ -290,6 +292,15 @@ defmodule CodingAgentFramework.Interventions do
 
   defp handed?(s, uuid, name),
     do: match?(%{to_agent: ^name}, MailboxTable.by_uuid(s.mailbox, uuid))
+
+  # A wake mark is the framework's only when it names a row to that agent whose wake line was
+  # typed (F-430b).
+  defp woke?(s, uuid, name) do
+    match?(
+      %{to_agent: ^name, woke_at: at} when is_integer(at),
+      MailboxTable.by_uuid(s.mailbox, uuid)
+    )
+  end
 
   # The interrupt lines of an interactive agent's transcript that no act of the framework's
   # explains.

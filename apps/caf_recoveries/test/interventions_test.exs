@@ -13,6 +13,7 @@ defmodule CodingAgentFramework.InterventionsTest do
   alias CodingAgentFramework.{Acts, Intake, Interventions, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
+  alias CodingAgentFramework.Mailbox.Transport
 
   doctest Interventions
 
@@ -158,6 +159,20 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     _waiter =
       prompt(ctx, "s1", "p5", "<task-notification>\n<summary>Stop hook feedback</summary>")
+
+    # The wake line Mailbox types in a refused row's place, its wake mark naming that row
+    # (F-430b).
+    woken =
+      MailboxTable.store(ctx.mailbox, %{
+        from: "operator",
+        to: "app-epic",
+        text: "x",
+        uuid: "u-2",
+        kind: "msg"
+      })
+
+    MailboxTable.update(ctx.mailbox, woken, woke_at: now(ctx))
+    _wake_line = prompt(ctx, "s1", "p6", Transport.Typed.wake("u-2"))
 
     typed = prompt(ctx, "s1", "p2", "also look at the tests")
     # A headless delegate has no box a person types in.

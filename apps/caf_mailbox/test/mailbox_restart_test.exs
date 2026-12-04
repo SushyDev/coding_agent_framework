@@ -16,8 +16,6 @@ defmodule CodingAgentFramework.MailboxRestartTest do
   alias CodingAgentFramework.{SessionsSetup, Stream, Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
-  @wake "[framework] a message is waiting for you."
-
   setup {SessionsSetup, :sessions}
 
   setup ctx do
@@ -77,7 +75,8 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
     # Refused: no home to write its file in. The wake line goes in its place, and the row stays
     # due, the one behind it too.
-    assert {:ok, [@wake]} = submitted(ctx, 1)
+    wake = wake(ctx, one)
+    assert {:ok, [^wake]} = submitted(ctx, 1)
 
     assert %{status: "queued", attempt: ~s(["too_long","no_home"]), woke_at: at} =
              Table.get(ctx.mtable, one)
@@ -98,7 +97,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
     %{uuid: u2} = Table.get(ctx.mtable, two)
     line2 = "From main (message): hi [delivery #{u2}]"
-    assert {:ok, [@wake, ^line2]} = submitted(ctx, 2)
+    assert {:ok, [^wake, ^line2]} = submitted(ctx, 2)
     user_line(d1, line2)
     assert {:ok, %{status: "delivered"}} = until(ctx, mailbox, two, &(&1.status == "delivered"))
     assert {:ok, []} = Mailbox.open_to(mailbox, "d1")
@@ -114,7 +113,8 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     {:ok, {:queued, one}} =
       Mailbox.message(mailbox, "main", "d1", String.duplicate("x", Transport.Typed.bound()))
 
-    assert {:ok, [@wake]} = submitted(ctx, 1)
+    wake = wake(ctx, one)
+    assert {:ok, [^wake]} = submitted(ctx, 1)
     %{woke_at: at} = Table.get(ctx.mtable, one)
     stop_supervised!(:before)
     stop_supervised!(:before_inlet)
@@ -124,7 +124,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     assert {:ok, %{status: "undelivered", woke_at: ^at}} =
              until(ctx, mailbox, one, &(&1.status == "undelivered"))
 
-    assert ScreenStandIn.submitted(ctx.dir) == [@wake]
+    assert ScreenStandIn.submitted(ctx.dir) == [wake]
   end
 
   # Wake, then the waiter (SettleSeen): the wake line's turn ends, its waiter comes, and the
@@ -140,10 +140,15 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     long = String.duplicate("x", Transport.Typed.bound())
     {:ok, {:queued, one}} = Mailbox.message(mailbox, "main", "d1", long)
     {:ok, {:queued, two}} = Mailbox.message(mailbox, "main", "d1", "hi")
-    assert {:ok, [@wake]} = submitted(ctx, 1)
+    wake = wake(ctx, one)
+    assert {:ok, [^wake]} = submitted(ctx, 1)
 
     # Claude Code takes the line, and the turn it starts ends: the Stop hook's waiter connects.
-    user_line(d1, @wake)
+    user_line(d1, wake)
+    # The wake line carries the row's uuid in a wake mark, never a delivery's: it settles nothing.
+    assert Transport.Typed.seen(File.read!(d1.transcript), Table.get(ctx.mtable, one).uuid) ==
+             :none
+
     turn = WaiterStandIn.turn_end(settings, d1.sid, d1.transcript, :idle)
     %{uuid: u1} = Table.get(ctx.mtable, one)
     assert {2, text} = Task.await(turn, 10_000)
@@ -153,9 +158,11 @@ defmodule CodingAgentFramework.MailboxRestartTest do
              until(ctx, mailbox, one, &(&1.status == "delivered"))
 
     %{uuid: u2} = Table.get(ctx.mtable, two)
-    assert {:ok, [@wake, "From main (message): hi [delivery " <> rest]} = submitted(ctx, 2)
+    assert {:ok, [^wake, "From main (message): hi [delivery " <> rest]} = submitted(ctx, 2)
     assert rest == "#{u2}]"
   end
+
+  defp wake(ctx, id), do: Transport.Typed.wake(Table.get(ctx.mtable, id).uuid)
 
   # An Intake behind Bandit, its cues to the Mailbox of the moment, and a Sessions that puts the
   # waiter hook into a session's overlay, as `MailboxWaiterTest` sets them up.

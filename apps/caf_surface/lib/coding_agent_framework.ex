@@ -1908,8 +1908,10 @@ defmodule CodingAgentFramework do
         # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
         # calls it when the app registers that extension. A hand move's mover is who the caller
         # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
+        # Its request rule (F-430b) reads `Intake`'s prompts and `Mailbox`'s rows, and keeps its
+        # place in the prompts with the host's `Intake`.
         {:records,
-         fn _ ->
+         fn pid ->
            role = fn name ->
              cond do
                name == Grants.operator(grants) -> "operator"
@@ -1918,7 +1920,15 @@ defmodule CodingAgentFramework do
              end
            end
 
-           {Records, db: db, notify: notify, role: role}
+           {Records,
+            db: db,
+            notify: notify,
+            role: role,
+            intake_db: db,
+            mailbox_db: db,
+            host: host,
+            agent: &Sessions.Agents.by_session(w.agents, &1, &2),
+            intake: fn -> pid.(:intake) end}
          end},
         # The app's extensions are made here, from the config's modules, each given the live
         # lookup of the parts.

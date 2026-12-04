@@ -146,7 +146,9 @@ defmodule CodingAgentFramework.MailboxTypedTest do
                scaled(5_000)
              )
 
-    assert {:ok, ["[framework] a message is waiting for you."]} = submitted(ctx, 1)
+    %{uuid: uuid} = Table.get(ctx.mtable, long)
+    assert {:ok, [wake]} = submitted(ctx, 1)
+    assert wake == Transport.Typed.wake(uuid)
     assert %{status: "queued"} = Table.get(ctx.mtable, long)
   end
 

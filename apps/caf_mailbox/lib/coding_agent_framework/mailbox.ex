@@ -57,8 +57,10 @@ defmodule CodingAgentFramework.Mailbox do
     `Inlet` refused (a control character other than newline and tab), or one too long with no
     `home:`, is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake` and
     `WaitBound`). With the session idle and no waiter held, the wake line, `[framework] a
-    message is waiting for you.`, is typed once in its place, its mark (`woke_at`) written
-    before its keys: that turn's end brings a waiter, which carries the row whole. `wait_bound:` ms (10 minutes by default) from the wake line's
+    message is waiting for you. [wake <uuid>]` (`Transport.Typed.wake/1`, the row's uuid in a
+    mark that is never a delivery's), is typed once in its place, its mark (`woke_at`) written
+    before its keys: that turn's end brings a waiter, which carries the row whole. `wait_bound:`
+    ms (10 minutes by default) from the wake line's
     mark with no waiter, the row is `undelivered`, `attempt` `["wait_bound", refusal]`, never
     sent, and its sender gets a notice, ``undelivered: message <id> to <agent>, after <n> s``.
     Rows go in order per addressee, one in flight, so the rows behind it wait as long and no
@@ -147,9 +149,6 @@ defmodule CodingAgentFramework.Mailbox do
   # How long a row the Inlet refused waits for a waiter (F-240): long enough for a person's turn
   # under way to end and start one. Not measured.
   @wait_bound 600_000
-  # The wake line (F-240): typed once in a stuck row's place, so a turn starts and its end
-  # brings a waiter. Short and fixed, well under any box.
-  @wake "[framework] a message is waiting for you."
   # A typed command's: its reads, its keys, and its result line (F-233).
   @reload 15_000
   # How long a reload waits, once it passed a waiter, for the turn and the screen to read idle
@@ -1832,7 +1831,12 @@ defmodule CodingAgentFramework.Mailbox do
     inlet = s.typed.inlet
     opts = [release: srow.release, turn: turn, buffer: "caf-wake-#{m.uuid}", timeout: @inlet]
     # Its answer writes nothing: the row stays queued, and the waiter or the bound settles it.
-    hand_on(s, m, fn -> Inlet.type(inlet, srow.name, @wake, opts) end, fn _s, _m, _ -> :ok end)
+    hand_on(
+      s,
+      m,
+      fn -> Inlet.type(inlet, srow.name, Transport.Typed.wake(m.uuid), opts) end,
+      fn _s, _m, _ -> :ok end
+    )
   end
 
   # The undelivered row's notice to its sender, under its key, as a process's end gives one.
