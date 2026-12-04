@@ -25,6 +25,14 @@
 (* back only to the status it was blocked from, or is dropped. `landed` is *)
 (* final; `dropped` is left only by hand, to `triage`.                     *)
 (*                                                                         *)
+(* The starts of delegates (F-431): a start is a row another part writes,  *)
+(* pending until it settles as started or never; a started one is tied to  *)
+(* a feature and a target by its start's meta. The reader reads the rows   *)
+(* past its place in order and the pending ones again, and keeps each      *)
+(* settled start, with its move, in one step. A restart may read from an   *)
+(* older place (a place lost), so a start may be read again: one kept is   *)
+(* never applied again (EventOnce).                                        *)
+(*                                                                         *)
 (* A request: a person's prompt opens a turn. The agent marks the prompt   *)
 (* with a feature in the turn (a new one, or one that is there). A Stop    *)
 (* that finds the prompt unmarked is blocked once; any pass of a Stop on   *)
@@ -58,7 +66,8 @@ CONSTANTS
     MaxLinks,     \* link and unlink calls
     MaxMoves,     \* status moves, by events and by hand
     MaxRestarts,  \* times the framework goes down
-    Break         \* "none", or the guard removed (see Breaks)
+    MaxStarts,    \* starts of delegates the other part writes
+    Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -70,7 +79,8 @@ Breaks == {
     "Jump",          \* an event moves a feature to its target from any status
     "NoReason",      \* a move by hand is written with no reason
     "NoRecord",      \* a Stop on an unmarked prompt passes with no record written
-    "NoSweep"        \* the part's start writes no record for a turn that ended while it was down
+    "NoSweep",       \* the part's start writes no record for a turn that ended while it was down
+    "NoKept"         \* a start read again is applied again, its kept outcome not checked
 }
 
 ASSUME Break \in Breaks
@@ -116,6 +126,10 @@ Movers == HandMovers \cup {"event", "records"}
 
 ASSUME EventEdges \subseteq Edges
 
+\* The statuses a start's role moves a feature to: research, builder, reviewer.
+StartTargets == {"research", "development", "review"}
+Starts == 1..MaxStarts
+
 VARIABLES
     next,         \* kind -> the next number of its sequence
     made,         \* keys written, tombstones included
@@ -135,10 +149,20 @@ VARIABLES
     cut,          \* request -> its turn ended with the framework down
     mark,         \* request -> the feature its prompt is marked with, or NoKey
     up,           \* the framework runs
-    restarts      \* times it went down
+    restarts,     \* times it went down
+    starts,       \* the starts written so far, numbered 1..starts
+    src,          \* start -> "pending", "started" or "never", as its row reads
+    tie,          \* start -> <<feature, target>>, its meta
+    place,        \* the reader's place: the newest start it read in order (durable)
+    done,         \* the starts kept with their outcome (durable)
+    pendq,        \* the starts kept pending, read again by id (durable)
+    applied       \* start -> how many moves it made (ghost)
+
+startVars == <<starts, src, tie, place, done, pendq, applied>>
 
 vars == <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, pending,
-          asks, moves, creates, rq, cut, mark, up, restarts>>
+          asks, moves, creates, rq, cut, mark, up, restarts, starts, src, tie, place, done,
+          pendq, applied>>
 
 Live == made \ gone
 
@@ -175,6 +199,13 @@ Init ==
     /\ mark = [r \in Requests |-> NoKey]
     /\ up = TRUE
     /\ restarts = 0
+    /\ starts = 0
+    /\ src = [s \in Starts |-> "none"]
+    /\ tie = [s \in Starts |-> NoKey]
+    /\ place = 0
+    /\ done = {}
+    /\ pendq = {}
+    /\ applied = [s \in Starts |-> 0]
 
 \* The number a create of kind k takes: the sequence's next, which only
 \* grows. Under ReuseKey, the lowest number no live record holds.
@@ -203,6 +234,7 @@ Write(k, by) ==
 
 \* A create by hand: an operator or a main session.
 Create(k, by) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ creates < MaxCreates
     /\ CanCreate(k)
@@ -213,6 +245,7 @@ Create(k, by) ==
 
 \* A delete leaves the record as a tombstone, its links kept.
 Delete(k) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ k \in Live
     /\ gone' = gone \cup {k}
@@ -224,6 +257,7 @@ Delete(k) ==
 
 \* An import adds an old key as an alias of a record.
 AddAlias(a, k) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ k \in made
     /\ k \notin alias[a]
@@ -235,6 +269,7 @@ AddAlias(a, k) ==
 \* A call asks for a link. Under CheckAtAsk the cycle check runs here, on
 \* the links written so far, and not in the write.
 LinkAsk(l) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ asks < MaxLinks
     /\ l[1] \in Live /\ l[2] \in Live
@@ -248,6 +283,7 @@ LinkAsk(l) ==
 \* The writer writes an asked link, or refuses it, in one transaction: both
 \* ends live and, for contains, no cycle with what is written.
 LinkWrite(l) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ l \in pending
     /\ pending' = pending \ {l}
@@ -261,6 +297,7 @@ LinkWrite(l) ==
 
 \* An unlink, broken links too. It counts as a link call.
 Unlink(l) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ asks < MaxLinks
     /\ l \in links
@@ -284,6 +321,7 @@ MoveTo(f, to, by, why) ==
 \* status it reads; from any other status it moves nothing. Under Jump it
 \* moves the feature to its target whatever the status.
 Event(f, to) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ moves < MaxMoves
     /\ f \in Live
@@ -295,6 +333,7 @@ Event(f, to) ==
 \* A move by hand, through the verb or the app, along any edge of the table;
 \* a blocked feature goes back only where it was blocked from, or is dropped.
 HandMove(f, to, by) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ moves < MaxMoves
     /\ f \in Live
@@ -305,6 +344,7 @@ HandMove(f, to, by) ==
 
 \* A person asks in a chat; the turn starts, whether or not the framework runs.
 Ask(r) ==
+    /\ UNCHANGED startVars
     /\ rq[r] = "idle"
     /\ rq' = [rq EXCEPT ![r] = "open"]
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
@@ -312,6 +352,7 @@ Ask(r) ==
 
 \* The agent marks its prompt with a feature that is there, or a new one.
 Record(r) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ rq[r] = "open"
     /\ mark[r] = NoKey
@@ -328,6 +369,7 @@ Record(r) ==
 \* before any pass of a Stop on an unmarked prompt (`Fallback`), and in its
 \* sweep after a start, for a turn that ended while it was down (`Sweep`).
 Kept(r) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ mark[r] = NoKey
     /\ CanCreate("feature")
@@ -343,6 +385,7 @@ Sweep(r) == Break # "NoSweep" /\ rq[r] = "ended" /\ Kept(r)
 \* The turn's Stop passes once its prompt is marked. Under NoRecord it
 \* passes unmarked.
 StopPass(r) ==
+    /\ UNCHANGED startVars
     /\ up
     /\ rq[r] = "open"
     /\ mark[r] # NoKey \/ Break = "NoRecord"
@@ -352,6 +395,7 @@ StopPass(r) ==
 
 \* The framework is down: a Stop hook's post fails and the turn ends.
 Cut(r) ==
+    /\ UNCHANGED startVars
     /\ ~up
     /\ rq[r] = "open"
     /\ rq' = [rq EXCEPT ![r] = "ended"]
@@ -361,6 +405,7 @@ Cut(r) ==
 
 \* The framework goes down; a call under way is lost, the rows stay.
 Crash ==
+    /\ UNCHANGED startVars
     /\ up
     /\ restarts < MaxRestarts
     /\ up' = FALSE
@@ -369,11 +414,67 @@ Crash ==
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, asks,
                    moves, creates, rq, cut, mark>>
 
+\* The framework comes back. Its place may read older than what it kept (a
+\* place lost, or read from the source's start), so it reads starts again.
 Restart ==
     /\ ~up
     /\ up' = TRUE
+    /\ place' \in 0..place
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
                    pending, asks, moves, creates, rq, cut, mark, restarts>>
+    /\ UNCHANGED <<starts, src, tie, done, pendq, applied>>
+
+\* The other part writes a start: pending (its call under way), started, or
+\* never (refused), tied by its meta to a feature and a target.
+Announce ==
+    /\ up
+    /\ starts < MaxStarts
+    /\ starts' = starts + 1
+    /\ \E state \in {"pending", "started", "never"}, f \in Features, to \in StartTargets :
+          /\ src' = [src EXCEPT ![starts + 1] = state]
+          /\ tie' = [tie EXCEPT ![starts + 1] = <<f, to>>]
+    /\ UNCHANGED <<place, done, pendq, applied>>
+    /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts>>
+
+\* A pending start settles, whether or not the framework runs.
+Settle(s) ==
+    /\ src[s] = "pending"
+    /\ \E state \in {"started", "never"} : src' = [src EXCEPT ![s] = state]
+    /\ UNCHANGED <<starts, tie, place, done, pendq, applied>>
+    /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts>>
+
+\* The reader reads start s, the next past its place or one kept pending, and
+\* keeps it with its move in one step. A start kept is passed over; under
+\* NoKept it is applied again. A started one moves its live feature along its
+\* edge, or nothing (event_not_moved).
+ReadStart(s) ==
+    /\ up
+    /\ moves < MaxMoves
+    /\ \/ s = place + 1 /\ s <= starts
+       \/ s \in pendq
+    /\ place' = IF s > place THEN s ELSE place
+    /\ UNCHANGED <<starts, src, tie>>
+    /\ IF s \in done /\ Break # "NoKept"
+       THEN /\ UNCHANGED <<done, pendq, applied, status, blockedFrom, last, moves>>
+            /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending, asks,
+                           creates, rq, cut, mark, up, restarts>>
+       ELSE IF src[s] = "pending"
+       THEN /\ pendq' = pendq \cup {s}
+            /\ UNCHANGED <<done, applied, status, blockedFrom, last, moves>>
+            /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending, asks,
+                           creates, rq, cut, mark, up, restarts>>
+       ELSE LET f == tie[s][1]
+                to == tie[s][2]
+            IN /\ done' = done \cup {s}
+               /\ pendq' = pendq \ {s}
+               /\ IF src[s] = "started" /\ f \in Live /\ <<status[f], to>> \in EventEdges
+                  THEN /\ MoveTo(f, to, "event", TRUE)
+                       /\ applied' = [applied EXCEPT ![s] = @ + 1]
+                  ELSE /\ UNCHANGED <<applied, status, blockedFrom, last, moves>>
+                       /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending,
+                                      asks, creates, rq, cut, mark, up, restarts>>
 
 Next ==
     \/ \E k \in Kinds, by \in HandMovers : Create(k, by)
@@ -386,6 +487,8 @@ Next ==
           \/ \E by \in HandMovers : HandMove(f, to, by)
     \/ \E r \in Requests :
           Ask(r) \/ Record(r) \/ Fallback(r) \/ Sweep(r) \/ StopPass(r) \/ Cut(r)
+    \/ Announce
+    \/ \E s \in Starts : Settle(s) \/ ReadStart(s)
     \/ Crash
     \/ Restart
 
@@ -440,6 +543,10 @@ RequestKept == \A r \in Requests : rq[r] = "ended" /\ ~cut[r] => mark[r] \in mad
 
 \* A prompt's mark names a feature that was written.
 MarkIsRecord == \A r \in Requests : mark[r] # NoKey => mark[r] \in made
+
+\* Each start of a delegate moves its feature at most once, however often its
+\* row is read: again after a restart from an older place, or while pending.
+EventOnce == \A s \in Starts : applied[s] <= 1
 
 \* Every request asked is a feature record in the end, a turn that ended
 \* while the framework was down included.

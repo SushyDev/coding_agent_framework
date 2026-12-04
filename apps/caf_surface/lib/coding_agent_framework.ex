@@ -1098,7 +1098,8 @@ defmodule CodingAgentFramework do
       interventions: Interventions.reads(),
       prompts: Prompts.reads(),
       refusals: Refusals.reads(),
-      ends: Ends.reads()
+      ends: Ends.reads(),
+      records: Records.reads()
     ]
   end
 
@@ -1909,7 +1910,8 @@ defmodule CodingAgentFramework do
         # calls it when the app registers that extension. A hand move's mover is who the caller
         # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
         # Its request rule (F-430b) reads `Intake`'s prompts and `Mailbox`'s rows, and keeps its
-        # place in the prompts with the host's `Intake`.
+        # place in the prompts with the host's `Intake`. Its moves by events (F-431) read the
+        # starts of `Delegates`' rows on their cues.
         {:records,
          fn pid ->
            role = fn name ->
@@ -1926,6 +1928,7 @@ defmodule CodingAgentFramework do
             role: role,
             intake_db: db,
             mailbox_db: db,
+            delegates_db: db,
             host: host,
             agent: &Sessions.Agents.by_session(w.agents, &1, &2),
             intake: fn -> pid.(:intake) end}

@@ -78,8 +78,9 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   **The app's metadata** (F-154): `meta` is a map of the embedding app's own keys as JSON
   (`meta_text/1`), given at a start (`Sessions.start/5`'s `meta:`) or set since
-  (`Sessions.put_meta/4`), NULL for none. The framework never reads it; the app reads it back
-  through `CodingAgentFramework.Sessions.Agents.meta/1`.
+  (`Sessions.put_meta/4`), NULL for none. The app reads it back through
+  `CodingAgentFramework.Sessions.Agents.meta/1`; the framework reads two keys alone, a
+  delegate's `feature` and `role`, whose start moves a feature record (`Records`, F-431).
 
   **Indexes.** Nothing is pruned (an ended delegate keeps its row), so each hot read has one:
   by name (the unique key), by status (each settle), by cwd (a start's check that no other

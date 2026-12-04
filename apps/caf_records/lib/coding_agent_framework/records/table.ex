@@ -19,7 +19,13 @@ defmodule CodingAgentFramework.Records.Table do
     with its `agent`, `account` (a prompt's), `session_id`, `text` and `at`; and its mark: the `record` it is filed to,
     or `no_request` with the reason, `by` whom and when. Open while it has neither.
   - `record_places` (F-430b): how far the request reader has read `Intake`'s prompts and
-    `Mailbox`'s rows (`intake`, `mailbox`).
+    `Mailbox`'s rows (`intake`, `mailbox`), and the event reader `Delegates`' rows
+    (`delegates`, F-431).
+  - `record_events` (F-431): each event read, once, by its `source` (`start:<host>:<id>`,
+    `CodingAgentFramework.Records.Events`), with what came of it (`outcome`: `pending`,
+    `never`, `stale`, `gone`, `untied`, `no_feature`, `moved` or `not_moved`), the `record` it
+    named and `at`.
+    An event kept here is never applied again.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "records.db")
       iex> {:ok, db} = CodingAgentFramework.Records.Table.open(path)
@@ -54,6 +60,10 @@ defmodule CodingAgentFramework.Records.Table do
   CREATE INDEX IF NOT EXISTS record_marks_open ON record_marks (agent, at)
     WHERE record IS NULL AND no_request IS NULL;
   CREATE TABLE IF NOT EXISTS record_places (source TEXT PRIMARY KEY, place INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS record_events (
+    source TEXT PRIMARY KEY, outcome TEXT NOT NULL, record INTEGER, at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS record_events_pending ON record_events (source)
+    WHERE outcome = 'pending';
   """
 
   @columns ~w(id kind number project title body status blocked_from priority meta created_by
@@ -263,5 +273,41 @@ defmodule CodingAgentFramework.Records.Table do
     )
 
     :ok
+  end
+
+  @doc "What came of the event `source`, or nil when it was never read."
+  @spec event(db, String.t()) :: String.t() | nil
+  def event(db, source) do
+    case Store.query(db, "SELECT outcome FROM record_events WHERE source = ?1", [source]) do
+      [[outcome]] -> outcome
+      [] -> nil
+    end
+  end
+
+  @doc "Keeps what came of the event `source`, over a `pending` one."
+  @spec put_event(db, String.t(), String.t(), integer | nil, integer) :: :ok
+  def put_event(db, source, outcome, record, at) do
+    Store.query(
+      db,
+      "INSERT INTO record_events (source, outcome, record, at) VALUES (?1, ?2, ?3, ?4) " <>
+        "ON CONFLICT (source) DO UPDATE SET outcome = excluded.outcome, " <>
+        "record = excluded.record, at = excluded.at",
+      [source, outcome, record, at]
+    )
+
+    :ok
+  end
+
+  @doc "The events read that are still `pending` whose source begins with `prefix`, oldest first."
+  @spec pending_events(db, String.t()) :: [String.t()]
+  def pending_events(db, prefix) do
+    for [source] <-
+          Store.query(
+            db,
+            "SELECT source FROM record_events WHERE outcome = 'pending' " <>
+              "AND substr(source, 1, length(?1)) = ?1 ORDER BY at, source",
+            [prefix]
+          ),
+        do: source
   end
 end

@@ -21,6 +21,15 @@ defmodule CodingAgentFramework.Records do
   (`StatusMovesLegal`). `role:` names who a caller is: `"operator"` and `"main"` move by hand;
   anyone else's move is refused.
 
+  **Moves by events** (F-431, mover `event`, only along the table's event edges): a delegate's
+  start whose agent row's `meta` names a `feature` and a `role` (`Records.Events`): a
+  `research` start moves it to `research`, a `builder` start to `development`, a `reviewer`
+  start to `review`; and a proof linked `proves` to it, in the link's own write, moves it to
+  `test`. An event from a status its edge does not leave moves nothing, and the history keeps
+  a fact `event_not_moved` with the status and the target, once: a start is read once, by its
+  key, kept in `record_events` with what came of it, so a read again after a restart applies
+  nothing twice and a refused move is never tried again.
+
   Every answer is `{:ok, _}`, `{:refused, reason}` or `{:unknown, reason}`. A record comes back
   as its row with `key` (`"FEAT-12"`) and, where its project has a prefix, `prefixed`.
 
@@ -36,7 +45,7 @@ defmodule CodingAgentFramework.Records do
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
-  alias CodingAgentFramework.Records.{Requests, Status, Table}
+  alias CodingAgentFramework.Records.{Events, Requests, Status, Table}
 
   @kinds %{"feature" => "FEAT", "knowledge" => "KB", "proof" => "PRF", "release" => "REL"}
   @words Map.new(@kinds, fn {k, w} -> {w, k} end)
@@ -65,7 +74,10 @@ defmodule CodingAgentFramework.Records do
   `host:`, `agent:` (`fun(account, session_id) -> name | nil`) and optionally `intake:` (a
   function answering the host's `Intake`, which keeps its place in the prompts, reader
   `records`). At each start it sweeps: a request whose turn ended with no hold to keep it is
-  filed then.
+  filed then. The moves by events read delegates' starts only when given `delegates_db:` (the
+  file of `Delegates`' and `Sessions`' tables) and `host:`; a first start reads from the
+  newest row, so no start before the part existed moves anything. Then it reads at its start
+  and at each cue of `reads/0`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -73,6 +85,14 @@ defmodule CodingAgentFramework.Records do
   @doc "The topics of the cues it writes (`CodingAgentFramework.Cues`): `records`."
   @spec writes() :: [String.t()]
   def writes, do: ~w(records)
+
+  @doc "What it reads, for `Cues`: `Delegates`' rows, whose starts move features (F-431)."
+  @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
+  def reads, do: %{topics: ~w(delegates), cue: &cue/2}
+
+  @doc "A cue of `reads/0`: it reads the starts past its place."
+  @spec cue(GenServer.server(), map) :: :ok
+  def cue(records, %{topic: _}), do: GenServer.cast(records, :events)
 
   @doc "The kinds, each to its key's word."
   @spec kinds() :: %{String.t() => String.t()}
@@ -213,7 +233,8 @@ defmodule CodingAgentFramework.Records do
   @impl true
   def init(opts) do
     with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
-         {:ok, requests} <- requests(opts) do
+         {:ok, requests} <- requests(opts),
+         {:ok, events} <- events(opts) do
       s = %{
         db: db,
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
@@ -221,6 +242,7 @@ defmodule CodingAgentFramework.Records do
         role: Keyword.get(opts, :role, fn _ -> "main" end),
         prefixes: Keyword.get(opts, :prefixes, %{}),
         requests: requests,
+        events: events,
         intake: Keyword.get(opts, :intake, fn -> nil end),
         # The place `Intake` last stored for this reader.
         given: nil
@@ -251,13 +273,20 @@ defmodule CodingAgentFramework.Records do
     end
   end
 
+  # The event reader's source, when the tree gives it: `Delegates`' and `Sessions`' file.
+  defp events(opts) do
+    if opts[:delegates_db],
+      do: Events.open(opts[:delegates_db], Keyword.fetch!(opts, :host)),
+      else: {:ok, nil}
+  end
+
   # The sweep after a start (`Records.tla`'s Sweep, F-429's new-5): each request whose turn
   # ended while no hold kept it (the framework was down at its `Stop`, or its hold was drained)
   # is filed now. A first start reads from the sources' ends, so no request asked before the
   # part existed is filed. It sweeps again once a day, when it gives its place to `Intake` again,
   # so its prune keeps every prompt not read yet and the place never goes stale while it runs.
   @impl true
-  def handle_continue(:sweep, %{requests: nil} = s), do: {:noreply, s}
+  def handle_continue(:sweep, %{requests: nil} = s), do: {:noreply, read_events(s)}
 
   def handle_continue(:sweep, s) do
     if Table.place(s.db, "intake") == nil do
@@ -268,8 +297,11 @@ defmodule CodingAgentFramework.Records do
 
     sweep(s)
     send(self(), :place)
-    {:noreply, s}
+    {:noreply, read_events(s)}
   end
+
+  @impl true
+  def handle_cast(:events, s), do: {:noreply, read_events(s)}
 
   @impl true
   def handle_info(:place, %{requests: nil} = s), do: {:noreply, s}
@@ -394,8 +426,14 @@ defmodule CodingAgentFramework.Records do
          {:ok, b} <- live(s, to),
          :ok <- acyclic(s, type, a, b) do
       case Table.link(s.db, a.id, b.id, type, by, s.clock.()) do
-        :written -> {{:ok, :written}, [a.id, b.id]}
-        :already -> {{:ok, :already}, []}
+        :written ->
+          if type == "proves" and a.kind == "proof" and b.kind == "feature",
+            do: event_move(s, b, "test", by, "#{a.key} proves it")
+
+          {{:ok, :written}, [a.id, b.id]}
+
+        :already ->
+          {{:ok, :already}, []}
       end
     end
     |> written()
@@ -490,6 +528,91 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp write(_s, {:mark, _by, _change}), do: {:refused, {:bad, :change}}
+
+  # The starts past the place and those still pending (`Records.tla`'s ReadStart). The rows
+  # are read first, outside the write's transaction, so the shared file is locked only for the
+  # writes: each start not kept yet, with its move, and the place, in one transaction. Only this
+  # process moves the place, so a read before the transaction reads what it then writes past.
+  # A full batch reads on at once.
+  defp read_events(%{events: nil} = s), do: s
+
+  defp read_events(s) do
+    place =
+      case Table.place(s.db, "delegates") do
+        nil -> Events.ends(s.events)
+        place -> place
+      end
+
+    pending = Enum.map(Table.pending_events(s.db, Events.prefix(s.events.host)), &Events.id/1)
+    {starts, moved} = Events.read(s.events, place, pending)
+
+    ids =
+      Table.transaction(s.db, fn ->
+        ids = for start <- starts, id = start_event(s, start), do: id
+        Table.put_place(s.db, "delegates", moved)
+        ids
+      end)
+
+    if ids != [], do: s.notify.(%{topic: "records", ids: Enum.uniq(ids)})
+    if moved - place >= Events.batch(), do: GenServer.cast(self(), :events)
+    s
+  end
+
+  # One start, unless it is kept already (`Records.tla`'s `done`): kept with what came of it,
+  # and the feature's id when it wrote to one.
+  defp start_event(s, start) do
+    done = Table.event(s.db, start.source)
+
+    cond do
+      done not in [nil, "pending"] ->
+        nil
+
+      start.state == :started ->
+        {outcome, id} = tied_event(s, start)
+        Table.put_event(s.db, start.source, outcome, id, s.clock.())
+        id
+
+      true ->
+        Table.put_event(s.db, start.source, Atom.to_string(start.state), nil, s.clock.())
+        nil
+    end
+  end
+
+  defp tied_event(s, start) do
+    with {:ok, key, to} <- Events.tie(start.meta),
+         {:ok, r} <- live(s, key),
+         true <- r.kind == "feature" do
+      reason = "#{start.meta["role"]} #{start.name} started (#{start.source})"
+      {event_move(s, r, to, start.name, reason), r.id}
+    else
+      :untied -> {"untied", nil}
+      _ -> {"no_feature", nil}
+    end
+  end
+
+  # An event's move of feature `r` to `to` (`Records.tla`'s Event): along its edge from the
+  # status it reads, or nothing, with a fact `event_not_moved` naming the status and the target.
+  defp event_move(s, r, to, by, reason) do
+    if Status.allowed?(r.status, to, r.blocked_from, "event") do
+      Table.update(s.db, r.id, status: to, blocked_from: nil, updated_at: s.clock.())
+
+      fact(s, r.id, by, "moved", "event",
+        from_status: r.status,
+        to_status: to,
+        reason: reason
+      )
+
+      "moved"
+    else
+      fact(s, r.id, by, "event_not_moved", "event",
+        from_status: r.status,
+        to_status: to,
+        reason: reason
+      )
+
+      "not_moved"
+    end
+  end
 
   # A request is marked with a live feature, or `none` with a reason.
   defp mark_fields(_s, "none", reason) do
