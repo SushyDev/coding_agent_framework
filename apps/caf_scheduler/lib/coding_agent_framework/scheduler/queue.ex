@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     (aging reorders only inside its class, so it never passes the next class); otherwise the
     modules take turns, from the one after the module served last, and one module's requests go
     in the order they first asked (`asked_at`, then the order they came; F-412).
+  - **A kept slot** (F-438). A request is checked by its `check` units when it has them, else
+    its `units`: a long run's add the long runs' share of a kept resource
+    (`Scheduler.Short`), so a short run may take a slot a long run may not.
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> landing = %{seq: 1, asked_at: 0, req: %{class: :landing, module: "m", units: %{"slot" => 1, "lock" => 1}}}
@@ -42,11 +45,11 @@ defmodule CodingAgentFramework.Scheduler.Queue do
           {:grant, entry, map} | :none
   def next(entries, rot, held, capacity, admitted?, now, age) do
     Enum.reduce_while(@classes, :none, fn class, :none ->
-      reserved = reserved(entries, class)
+      reserved = reserved(entries, class, held, capacity)
 
       fit =
         for %{req: %{class: ^class}} = e <- entries,
-            fits?(e.req.units, held, reserved, capacity),
+            fits?(checked(e.req), held, reserved, capacity),
             admitted?.(e),
             do: e
 
@@ -58,17 +61,40 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   end
 
   @doc """
-  The units the waiting requests of a class higher than `class` need.
+  The units the waiting requests of a class higher than `class` need, beside `held` within
+  `capacity`. A long request (F-438) holds no unit of a kept resource `r` while the long runs'
+  share, `{:long, r}`, has no room for it: it cannot take one then, and holding it would keep
+  the kept unit from the short runs (`ShortSlot.tla`'s `HoldLong`).
 
+      iex> alias CodingAgentFramework.Scheduler.Queue
       iex> e = %{req: %{class: :landing, units: %{"slot" => 1}}}
-      iex> CodingAgentFramework.Scheduler.Queue.reserved([e, e], :heavy)
+      iex> Queue.reserved([e, e], :heavy)
       %{"slot" => 2}
+      iex> long = %{req: %{class: :builder, units: %{"slot" => 1},
+      ...>   check: %{"slot" => 1, {:long, "slot"} => 1}}}
+      iex> Queue.reserved([long], :heavy, %{{:long, "slot"} => 2}, %{{:long, "slot"} => 2})
+      %{}
   """
-  @spec reserved([entry], atom) :: map
-  def reserved(entries, class) do
-    for %{req: req} <- entries, rank(req.class) < rank(class), {r, n} <- req.units, reduce: %{} do
-      acc -> Map.update(acc, r, n, &(&1 + n))
+  @spec reserved([entry], atom, map, map) :: map
+  def reserved(entries, class, held \\ %{}, capacity \\ %{}) do
+    for %{req: req} <- entries, rank(req.class) < rank(class), reduce: %{} do
+      acc ->
+        req
+        |> checked()
+        |> holding(held, acc, capacity)
+        |> Enum.reduce(acc, fn {r, n}, acc -> Map.update(acc, r, n, &(&1 + n)) end)
     end
+  end
+
+  # A long request's units less each kept resource whose long share has no room for it.
+  defp holding(units, held, acc, capacity) do
+    full =
+      for {{:long, r}, n} <- units,
+          Map.get(held, {:long, r}, 0) + Map.get(acc, {:long, r}, 0) + n >
+            Map.get(capacity, {:long, r}, 0),
+          do: r
+
+    Map.drop(units, full ++ Enum.map(full, &{:long, &1}))
   end
 
   @doc "Whether `units` fit beside `held` and `reserved` within `capacity`."
@@ -102,6 +128,10 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     |> Enum.find_index(&(&1.seq == entry.seq))
     |> Kernel.+(1)
   end
+
+  # The units a request is checked by: a long run's name the long runs' share of a kept
+  # resource too (F-438, `Scheduler.Short.check/2`).
+  defp checked(req), do: Map.get(req, :check, req.units)
 
   defp pick([], _last, _now, _age), do: nil
 

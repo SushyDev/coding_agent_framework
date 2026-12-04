@@ -15,7 +15,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
   `host`, the host it was granted on, `needs` (its run's, as JSON) and `lost_at` (ms, once its
   host expired; it holds its room on until it is released), `run`, the name of the run it is a
   grant of, or nil (F-399), and `copy`, the key of the copy its job holds, alone or not, or
-  nil (F-400, F-402). Its id is its fence.
+  nil (F-400, F-402). Its id is its fence. A lease asked with a history `key` (F-438) keeps
+  it, with `estimate` (ms, nil for none) and `short` (true when the estimate was under the
+  `short:` option's bound, nil when the request took no kept resource) read at its receipt,
+  and `overrun`, set at its release when its time passed its estimate.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -39,7 +42,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
-              waited reason retry_at released_at released_by host needs lost_at run copy)a
+              waited reason retry_at released_at released_by host needs lost_at run copy key
+              estimate short overrun)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -54,7 +58,17 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   # A pool lease's (F-370; its run's name, F-399; its copy's key, F-400), added to a file made
   # before.
-  @added ["host TEXT", "needs TEXT", "lost_at INTEGER", "run TEXT", "copy TEXT"]
+  @added [
+    "host TEXT",
+    "needs TEXT",
+    "lost_at INTEGER",
+    "run TEXT",
+    "copy TEXT",
+    "key TEXT",
+    "estimate INTEGER",
+    "short INTEGER",
+    "overrun INTEGER"
+  ]
   @needs [:os, :host, :whole, :cores, :mem_per_core]
 
   @type db :: Store.db()
@@ -100,12 +114,41 @@ defmodule CodingAgentFramework.Scheduler.Table do
     db |> Store.select("leases", @columns, where, [n]) |> Enum.map(&load/1)
   end
 
-  @doc "The units each resource's unreleased leases hold, as the rows say."
-  @spec held(db) :: %{String.t() => non_neg_integer}
-  def held(db) do
-    for lease <- unreleased(db), {resource, n} <- lease.units, reduce: %{} do
-      held -> Map.update(held, resource, n, &(&1 + n))
+  @doc """
+  The units each resource's unreleased leases hold, as the rows say. For each `{:long, r}` key
+  of `capacity` (F-438, `Scheduler.Short`), also the units of `r` the leases not taken as short
+  hold under that key: a lease with no estimate's `short` is long.
+  """
+  @spec held(db, map) :: %{(String.t() | {:long, String.t()}) => non_neg_integer}
+  def held(db, capacity \\ %{}) do
+    long = for {{:long, r}, _} <- capacity, do: r
+
+    for lease <- unreleased(db),
+        {resource, n} <- lease.units,
+        key <- [
+          resource
+          | if(resource in long and lease.short != true, do: [{:long, resource}], else: [])
+        ],
+        reduce: %{} do
+      held -> Map.update(held, key, n, &(&1 + n))
     end
+  end
+
+  @doc """
+  The granted leases of history `key`, newest first, at most `n`, whose request was estimated
+  (`short` set, F-438): what `Scheduler.Short.estimate/3` reads. Only real run times: a lease
+  still held, or one released by its holder's end as the monitor read it. The reclaimer reads
+  an end only after a restart, and `host_lost` reads none, so their times say nothing.
+  """
+  @spec times(db, String.t() | nil, pos_integer) :: [map]
+  def times(_db, nil, _n), do: []
+
+  def times(db, key, n) do
+    where =
+      "key = ?1 AND outcome = 'granted' AND short IS NOT NULL AND " <>
+        "(released_at IS NULL OR released_by = 'monitor') ORDER BY id DESC LIMIT ?2"
+
+    db |> Store.select("leases", @columns, where, [key, n]) |> Enum.map(&load/1)
   end
 
   @doc """
@@ -113,15 +156,17 @@ defmodule CodingAgentFramework.Scheduler.Table do
   inserts the lease only when each resource it needs fits beside them and beside `reserved`
   (the units waiting requests of a higher class need, which they hold). Answers `{:ok, lease}`
   or `{:full, resource}`, the first resource that does not fit. A resource with no capacity
-  never fits.
+  never fits. The units checked are the request's `check` when it has one (a long run's,
+  with `{:long, r}`, F-438), else its `units`; the row keeps its `units`.
   """
-  @spec grant(db, map, map, map, integer) :: {:ok, map} | {:full, String.t()}
+  @spec grant(db, map, map, map, integer) ::
+          {:ok, map} | {:full, String.t() | {:long, String.t()}}
   def grant(db, request, capacity, reserved, now) do
     Store.transaction(db, fn ->
-      held = held(db)
+      held = held(db, capacity)
 
       full =
-        request.units
+        checked(request)
         |> Enum.sort()
         |> Enum.find(fn {r, n} ->
           Map.get(held, r, 0) + Map.get(reserved, r, 0) + n > Map.get(capacity, r, 0)
@@ -145,10 +190,10 @@ defmodule CodingAgentFramework.Scheduler.Table do
           {:ok, map} | {:full, String.t() | :pool}
   def grant_pool(db, request, capacity, reserved, now, choose) do
     Store.transaction(db, fn ->
-      held = held(db)
+      held = held(db, capacity)
 
       full =
-        Enum.find(Enum.sort(request.units), fn {r, n} ->
+        Enum.find(Enum.sort(checked(request)), fn {r, n} ->
           Map.get(held, r, 0) + Map.get(reserved, r, 0) + n > Map.get(capacity, r, 0)
         end)
 
@@ -193,12 +238,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @doc """
   The release, a compare-and-set on the lease id: `:released` when this call released it,
   `:already` when it was released before (or there is no such lease). The monitor and the
-  reclaimer both release this way, so exactly one succeeds.
+  reclaimer both release this way, so exactly one succeeds. A lease with an estimate (F-438)
+  whose time passed it records by how much, `overrun` (ms); it was never ended for it.
   """
   @spec release(db, integer, String.t(), integer) :: :released | :already
   def release(db, id, by, now) do
     sql =
-      "UPDATE leases SET released_at = ?2, released_by = ?3 " <>
+      "UPDATE leases SET released_at = ?2, released_by = ?3, overrun = CASE WHEN " <>
+        "estimate IS NOT NULL AND ?2 - decided_at > estimate THEN ?2 - decided_at - estimate END " <>
         "WHERE id = ?1 AND outcome = 'granted' AND released_at IS NULL RETURNING id"
 
     case Store.query(db, sql, [id, now, by]) do
@@ -226,12 +273,21 @@ defmodule CodingAgentFramework.Scheduler.Table do
         units: Store.text(request.units),
         holder: holder(request[:holder]),
         asked_at: request.asked_at,
-        decided_at: now
+        decided_at: now,
+        # F-438: the history key, the estimate read at the receipt, and whether it was short.
+        key: request[:key],
+        estimate: request[:estimate],
+        short: flag(request[:short])
       ] ++ Enum.map(extra, fn {k, v} -> {k, Store.text(v)} end)
 
     [[id]] = Store.insert(db, "leases", fields, "RETURNING id")
     get(db, id)
   end
+
+  defp checked(request), do: Map.get(request, :check, request.units)
+
+  defp flag(nil), do: nil
+  defp flag(short), do: if(short, do: 1, else: 0)
 
   defp holder(nil), do: nil
   defp holder({kind, key}), do: Store.text([kind, key])
@@ -256,6 +312,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
            do: Map.new(@needs, &{&1, m[Atom.to_string(&1)]}),
            else: (_ -> nil)
 
-    %{row | units: units, holder: holder, needs: needs}
+    short = if is_integer(row.short), do: row.short == 1
+
+    %{row | units: units, holder: holder, needs: needs, short: short}
   end
 end

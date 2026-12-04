@@ -320,6 +320,15 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp chunked(%Plug.Conn{state: :chunked} = conn), do: conn
   defp chunked(conn), do: conn |> put_resp_content_type("text/plain") |> send_chunked(200)
 
+  defp history_key(%Runs{} = policy, command) when is_binary(command) do
+    case Runs.entry(policy, command) do
+      {:ok, %{key: key}} -> key
+      _ -> nil
+    end
+  end
+
+  defp history_key(_policy, _command), do: nil
+
   defp request(conn, opts, ask, units) do
     holder = {"run", ask.holder}
 
@@ -333,7 +342,9 @@ defmodule CodingAgentFramework.Runs.Plug do
       units: units,
       holder: holder,
       wait: ask.wait,
-      first: ask.first
+      first: ask.first,
+      # Its entry's history key: the `Scheduler` estimates it by the key's times (F-438).
+      key: history_key(opts.policy, ask.command)
     }
 
     req = if opts.host, do: Map.put(req, :where, %{host: opts.host}), else: req
