@@ -529,32 +529,37 @@ defmodule CodingAgentFramework.Records do
 
   defp write(_s, {:mark, _by, _change}), do: {:refused, {:bad, :change}}
 
-  # The starts past the place and those still pending, each read once by its key, in one
-  # transaction with the place (`Records.tla`'s Event). A full batch reads on at once.
+  # The starts past the place and those still pending (`Records.tla`'s ReadStart). The rows
+  # are read first, outside the write's transaction, so the shared file is locked only for the
+  # writes: each start not kept yet, with its move, and the place, in one transaction. Only this
+  # process moves the place, so a read before the transaction reads what it then writes past.
+  # A full batch reads on at once.
   defp read_events(%{events: nil} = s), do: s
 
   defp read_events(s) do
-    {ids, full} =
-      Table.transaction(s.db, fn ->
-        place =
-          case Table.place(s.db, "delegates") do
-            nil -> Events.ends(s.events)
-            place -> place
-          end
+    place =
+      case Table.place(s.db, "delegates") do
+        nil -> Events.ends(s.events)
+        place -> place
+      end
 
-        pending = Enum.map(Table.pending_events(s.db), &Events.id/1)
-        {starts, moved} = Events.read(s.events, place, pending)
+    pending = Enum.map(Table.pending_events(s.db, Events.prefix(s.events.host)), &Events.id/1)
+    {starts, moved} = Events.read(s.events, place, pending)
+
+    ids =
+      Table.transaction(s.db, fn ->
         ids = for start <- starts, id = start_event(s, start), do: id
         Table.put_place(s.db, "delegates", moved)
-        {ids, moved - place >= Events.batch()}
+        ids
       end)
 
     if ids != [], do: s.notify.(%{topic: "records", ids: Enum.uniq(ids)})
-    if full, do: GenServer.cast(self(), :events)
+    if moved - place >= Events.batch(), do: GenServer.cast(self(), :events)
     s
   end
 
-  # One start: kept with what came of it, the feature's id when it wrote to one.
+  # One start, unless it is kept already (`Records.tla`'s `done`): kept with what came of it,
+  # and the feature's id when it wrote to one.
   defp start_event(s, start) do
     done = Table.event(s.db, start.source)
 
@@ -562,18 +567,14 @@ defmodule CodingAgentFramework.Records do
       done not in [nil, "pending"] ->
         nil
 
-      start.state == :pending ->
-        Table.put_event(s.db, start.source, "pending", nil, s.clock.())
-        nil
-
-      start.state == :never ->
-        Table.put_event(s.db, start.source, "never", nil, s.clock.())
-        nil
-
-      true ->
+      start.state == :started ->
         {outcome, id} = tied_event(s, start)
         Table.put_event(s.db, start.source, outcome, id, s.clock.())
         id
+
+      true ->
+        Table.put_event(s.db, start.source, Atom.to_string(start.state), nil, s.clock.())
+        nil
     end
   end
 

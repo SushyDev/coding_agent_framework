@@ -23,7 +23,8 @@ defmodule CodingAgentFramework.Records.Table do
     (`delegates`, F-431).
   - `record_events` (F-431): each event read, once, by its `source` (`start:<host>:<id>`,
     `CodingAgentFramework.Records.Events`), with what came of it (`outcome`: `pending`,
-    `never`, `untied`, `no_feature`, `moved` or `not_moved`), the `record` it named and `at`.
+    `never`, `stale`, `gone`, `untied`, `no_feature`, `moved` or `not_moved`), the `record` it
+    named and `at`.
     An event kept here is never applied again.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "records.db")
@@ -297,14 +298,15 @@ defmodule CodingAgentFramework.Records.Table do
     :ok
   end
 
-  @doc "The events read that are still `pending`, oldest first."
-  @spec pending_events(db) :: [String.t()]
-  def pending_events(db) do
+  @doc "The events read that are still `pending` whose source begins with `prefix`, oldest first."
+  @spec pending_events(db, String.t()) :: [String.t()]
+  def pending_events(db, prefix) do
     for [source] <-
           Store.query(
             db,
-            "SELECT source FROM record_events WHERE outcome = 'pending' ORDER BY at, source",
-            []
+            "SELECT source FROM record_events WHERE outcome = 'pending' " <>
+              "AND substr(source, 1, length(?1)) = ?1 ORDER BY at, source",
+            [prefix]
           ),
         do: source
   end

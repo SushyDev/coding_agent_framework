@@ -12,6 +12,11 @@ defmodule CodingAgentFramework.Records.Events do
   and `role` (`research`, `builder` or `reviewer`). A start without both is not tied to a
   feature and moves nothing. Never a branch's name or a brief's text (Principle 6).
 
+  The agent row keeps one name's newest start, so its `meta` is read as this start's only when
+  that row was started at or after this start's call (`called_at`) and before the call of any
+  newer start of the name; otherwise the start is `stale` and moves nothing. A pending start
+  whose row is no longer there is `gone`. A `meta` set after the start was read moves nothing.
+
       iex> alias CodingAgentFramework.Records.Events
       iex> Events.tie(%{"feature" => "FEAT-3", "role" => "builder"})
       {:ok, "FEAT-3", "development"}
@@ -35,9 +40,16 @@ defmodule CodingAgentFramework.Records.Events do
 
   @typedoc """
   A start read: its `source` key, the delegate's row `id` and `name`, and what it is: `:started`
-  with the agent row's `meta`, `:pending`, or `:never` (refused).
+  with the agent row's `meta`, `:pending`, `:never` (refused), `:stale` (the agent row is
+  a newer start's) or `:gone` (a pending row no longer there).
   """
-  @type start :: %{source: String.t(), id: integer, name: String.t(), state: atom, meta: map}
+  @type start :: %{
+          source: String.t(),
+          id: integer,
+          name: String.t() | nil,
+          state: :started | :pending | :never | :stale | :gone,
+          meta: map
+        }
 
   @doc "Opens the reader on the file at `path`, `host`'s rows."
   @spec open(String.t(), String.t()) :: {:ok, t} | {:refused, term}
@@ -82,12 +94,19 @@ defmodule CodingAgentFramework.Records.Events do
     rows =
       Store.query(
         src.delegates,
-        "SELECT id, name, status FROM delegates WHERE host = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+        "SELECT id, name, status, called_at FROM delegates WHERE host = ?1 AND id > ?2 " <>
+          "ORDER BY id LIMIT ?3",
         [src.host, place, @batch]
       )
 
-    again = for id <- pending, row = DelegatesTable.get(src.delegates, id), do: row
-    new = for [id, name, status] <- rows, do: %{id: id, name: name, status: status}
+    new =
+      for [id, name, status, at] <- rows, do: %{id: id, name: name, status: status, called_at: at}
+
+    again =
+      for id <- pending do
+        DelegatesTable.get(src.delegates, id) || %{id: id, name: nil, status: :gone}
+      end
+
     place = Enum.reduce(new, place, &max(&1.id, &2))
     {Enum.map(again ++ new, &start(src, &1)), place}
   end
@@ -99,19 +118,46 @@ defmodule CodingAgentFramework.Records.Events do
   @spec id(String.t()) :: integer
   def id(source), do: source |> String.split(":") |> List.last() |> String.to_integer()
 
+  @doc "The prefix of every source key of `host`'s starts."
+  @spec prefix(String.t()) :: String.t()
+  def prefix(host), do: "start:#{host}:"
+
+  # What a row is: `:gone` (a pending row no longer there), `:pending`, `:never`, `:started`
+  # with its meta, or `:stale` when the agent row is not this start's.
   defp start(src, row) do
     state =
       cond do
+        row.status == :gone -> :gone
         row.status in @started -> :started
         row.status in @pending -> :pending
         true -> :never
       end
 
-    meta =
-      if state == :started,
-        do: Agents.meta(SessionsTable.get(src.sessions, src.host, row.name) || %{}),
-        else: %{}
-
+    {state, meta} = if state == :started, do: meta(src, row), else: {state, %{}}
     %{source: source(src.host, row.id), id: row.id, name: row.name, state: state, meta: meta}
+  end
+
+  # The agent row keeps one name's newest start, so its meta is this start's only while that
+  # row was started at or after this start's call and before the call of any newer start of
+  # the name. Otherwise the name started again and the meta is another start's.
+  defp meta(src, row) do
+    agent = SessionsTable.get(src.sessions, src.host, row.name)
+
+    newer =
+      Store.query(
+        src.delegates,
+        "SELECT called_at FROM delegates WHERE host = ?1 AND name = ?2 AND id > ?3 " <>
+          "ORDER BY id LIMIT 1",
+        [src.host, row.name, row.id]
+      )
+
+    own =
+      is_integer(row.called_at) and Agents.since?(agent, row.called_at) and
+        case newer do
+          [[next]] when is_integer(next) -> agent.started_at < next
+          _ -> true
+        end
+
+    if own, do: {:started, Agents.meta(agent)}, else: {:stale, %{}}
   end
 end

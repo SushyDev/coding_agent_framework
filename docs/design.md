@@ -4068,19 +4068,24 @@ files it. The reader keeps its place in `Intake`'s prompts with `Intake.place/5`
 batch past the place `delegates` in `record_places`; a first start reads from the newest row,
 so no start before the part existed moves anything. A row past its call of `Sessions`
 (`running`, `resuming`, `going_on`, `finished`, `failed`) started, a `refused` row never did,
-and a `waiting` or `starting` row is kept `pending` and read again by its id until it settles,
-so the place never waits on it. A started row's feature and role are its agent row's `meta`
-(`Sessions`), read once: `research` moves `triage → research`, `builder` moves to
+and a `waiting` or `starting` row is kept `pending` and read again by its id until it settles
+(`gone` when its row is no longer there), so the place never waits on it. A started row's
+feature and role are its agent row's `meta` (`Sessions`), read once, and only while that row
+is this start's: started at or after this start's call and before the call of any newer start
+of the name; otherwise the start is `stale` and moves nothing. A late `meta` moves nothing
+(decided, F-431's new-5). `research` moves `triage → research`, `builder` moves to
 `development` (from `triage`, `research`, `review`, `test`, `landing`), `reviewer` moves
 `development → review`. A `proves` link from a proof to a feature, in the link's own write,
 moves it to `test` (from `development` or `review`); the same link again is one link and moves
 nothing. Each start is kept in `record_events` with what came of it (`pending`, `never`,
-`untied`, `no_feature`, `moved`, `not_moved`), in one transaction with its move and the place,
-so a read again (a restart, a place lost) applies nothing twice and a refused move is recorded
-once and never tried again. A move's fact has mover `event`, `by` the delegate (or the link's
-caller), and a reason naming the role, the delegate and its start's key. The one writer takes
-the events and the hand moves in turn, each reading the status it moves from, so a race of
-the two leaves a history along the table.
+`stale`, `gone`, `untied`, `no_feature`, `moved`, `not_moved`), in one transaction with its
+move and the place; the rows are read before it, so the shared file is locked only for the
+writes. A read again (a restart, a place lost) applies nothing twice and a refused move is
+recorded once and never tried again (`Records.tla`'s `ReadStart`, `EventOnce`;
+`Break_Records_NoKept` applies a start kept again and fails it). A move's fact has mover
+`event`, `by` the delegate (or the link's caller), and a reason naming the role, the delegate
+and its start's key. The one writer takes the events and the hand moves in turn, each reading
+the status it moves from, so a race of the two leaves a history along the table.
 
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,

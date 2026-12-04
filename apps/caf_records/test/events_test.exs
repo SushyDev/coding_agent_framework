@@ -43,9 +43,9 @@ defmodule CodingAgentFramework.RecordsEventsTest do
   end
 
   # A delegate's start as `Delegates` and `Sessions` leave it: its agent row with `meta` (none
-  # for nil) and its row of `delegates` in `status`.
-  defp delegate(ctx, name, meta, status \\ "running") do
-    now = System.os_time(:millisecond)
+  # for nil), started at `at`, and its row of `delegates` in `status`, called at `at`.
+  defp delegate(ctx, name, meta, status \\ "running", at \\ nil) do
+    now = at || System.os_time(:millisecond)
 
     agent = [host: @host, name: name, kind: "delegate", socket: "s-#{name}", status: "running"]
     meta = if meta, do: [meta: JSON.encode!(meta)], else: []
@@ -54,7 +54,7 @@ defmodule CodingAgentFramework.RecordsEventsTest do
       ctx.sessions,
       "agents",
       agent ++ meta ++ [started_at: now, updated_at: now],
-      "ON CONFLICT (host, name) DO UPDATE SET meta = excluded.meta"
+      "ON CONFLICT (host, name) DO UPDATE SET meta = excluded.meta, started_at = excluded.started_at"
     )
 
     [[id]] =
@@ -150,6 +150,25 @@ defmodule CodingAgentFramework.RecordsEventsTest do
     {:ok, %{key: kb}} = Records.create(r, "app-main", %{kind: "knowledge", title: "notes"})
     assert {:ok, :written} = Records.link(r, "app-main", kb, "proves", g)
     assert status(r, g) == "triage"
+
+    # A proof on a triage feature: no edge, so recorded, not moved.
+    {:ok, %{key: p2}} = Records.create(r, "app-main", %{kind: "proof", title: "early"})
+    assert {:ok, :written} = Records.link(r, "app-main", p2, "proves", g)
+    assert status(r, g) == "triage"
+
+    assert [%{from_status: "triage", to_status: "test", mover: "event"}] =
+             facts(r, g, "event_not_moved")
+
+    # A refused link writes nothing: no move and no fact.
+    h = feature(r, "Built, proof deleted")
+    delegate(ctx, "app-build-h", tie(h, "builder"))
+    cue(r)
+    {:ok, %{key: p3}} = Records.create(r, "app-main", %{kind: "proof", title: "gone"})
+    {:ok, _} = Records.delete(r, "op", p3, "wrong run")
+    assert {:refused, {:deleted, ^p3}} = Records.link(r, "app-main", p3, "proves", h)
+    assert status(r, h) == "development"
+    assert length(facts(r, h, "moved")) == 1
+    assert facts(r, h, "event_not_moved") == []
   end
 
   test "a start not tied to a feature moves nothing", ctx do
@@ -161,14 +180,20 @@ defmodule CodingAgentFramework.RecordsEventsTest do
     delegate(ctx, "app-bad-role", tie(f, "lander"))
     delegate(ctx, "app-other", %{"system" => "app", "unit" => "f-1"})
     delegate(ctx, "app-gone", tie("FEAT-99", "builder"))
+    d = feature(r, "Deleted")
+    {:ok, _} = Records.delete(r, "op", d, "a duplicate")
+    delegate(ctx, "app-deleted", tie(d, "builder"))
+    {:ok, %{key: kb}} = Records.create(r, "app-main", %{kind: "knowledge", title: "notes"})
+    delegate(ctx, "app-kb", tie(kb, "builder"))
     cue(r)
 
     assert status(r, f) == "triage"
     {:ok, history} = Records.history(r, f)
     assert [%{fact: "created"}] = history
+    assert facts(r, d, "moved") == [] and facts(r, d, "event_not_moved") == []
 
-    outcomes = for id <- 1..5, do: Table.event(table(ctx), Events.source(@host, id))
-    assert outcomes == ~w(untied untied untied untied no_feature)
+    outcomes = for id <- 1..7, do: Table.event(table(ctx), Events.source(@host, id))
+    assert outcomes == ~w(untied untied untied untied no_feature no_feature no_feature)
   end
 
   test "a move the table refuses is recorded once and not applied", ctx do
@@ -184,6 +209,11 @@ defmodule CodingAgentFramework.RecordsEventsTest do
 
     assert [%{from_status: "blocked", to_status: "development", mover: "event", by: "app-build"}] =
              facts(r, f, "event_not_moved")
+
+    # Read again from the source's start: the start is kept, so nothing is recorded twice.
+    Table.put_place(table(ctx), "delegates", 0)
+    cue(r)
+    assert length(facts(r, f, "event_not_moved")) == 1
 
     # A dropped feature is never revived by its work.
     {:ok, _} = Records.move(r, "op", f, %{to: "dropped", reason: "not wanted"})
@@ -265,6 +295,53 @@ defmodule CodingAgentFramework.RecordsEventsTest do
 
       assert List.last(moves).to_status == "blocked"
     end
+  end
+
+  test "a start of a name that started again since is stale and moves nothing", ctx do
+    r = ctx.records
+    old = feature(r, "The first start's")
+    new = feature(r, "The second start's")
+    t0 = System.os_time(:millisecond)
+
+    # Both starts of one name are written before the part reads: the agent row is the newer's.
+    first = delegate(ctx, "app-unit", tie(old, "builder"), "finished", t0)
+    second = delegate(ctx, "app-unit", tie(new, "reviewer"), "running", t0 + 1_000)
+    cue(r)
+
+    assert status(r, old) == "triage"
+    assert Table.event(table(ctx), Events.source(@host, first)) == "stale"
+    # The newer start reads its own meta: a reviewer from triage has no edge.
+    assert Table.event(table(ctx), Events.source(@host, second)) == "not_moved"
+    assert status(r, new) == "triage"
+  end
+
+  test "a batch past its size reads on until every row is read", ctx do
+    r = ctx.records
+    f = feature(r, "At the end")
+    for i <- 1..(Events.batch() + 5), do: delegate(ctx, "app-n#{i}", nil)
+    delegate(ctx, "app-last", tie(f, "builder"))
+    cue(r)
+
+    assert status(r, f) == "development"
+    assert Table.place(table(ctx), "delegates") == Events.batch() + 6
+  end
+
+  test "a pending start that ends refused, or whose row is gone, moves nothing", ctx do
+    r = ctx.records
+    f = feature(r, "Never started")
+    refused = delegate(ctx, "app-refused", tie(f, "builder"), "waiting")
+    gone = delegate(ctx, "app-gone", tie(f, "builder"), "starting")
+    cue(r)
+    assert Table.event(table(ctx), Events.source(@host, refused)) == "pending"
+
+    settle(ctx, refused, "refused")
+    Store.query(ctx.delegates, "DELETE FROM delegates WHERE id = ?1", [gone])
+    cue(r)
+
+    assert status(r, f) == "triage"
+    assert Table.event(table(ctx), Events.source(@host, refused)) == "never"
+    assert Table.event(table(ctx), Events.source(@host, gone)) == "gone"
+    assert Table.pending_events(table(ctx), Events.prefix(@host)) == []
   end
 
   defp table(ctx) do
