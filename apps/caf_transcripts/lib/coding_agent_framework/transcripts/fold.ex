@@ -85,9 +85,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   `summary` (the call's `description`, else the command's first 80 characters), `started_at`
   (ms) and `until`. `until` is a hint read only from the call: its `timeout` (ms), or a
   `--timeout <s>` or `--wait <s>` (also `=<s>`) of whole seconds in its command, the nearest of
-  them, from `started_at`; else nil. A command closes on the `<task-notification>` naming its
-  task id (`<task-id>`) or its call (`<tool-use-id>`), on a `TaskStop` of that id whose result is not an error, or when its call's result
-  names no task. A `TaskStop` of a subagent's `agent_id` ends that subagent with status
+  them, from `started_at`; else nil. A foreground `Bash` call whose result names a task was
+  moved to the background, at its timeout or by a person: it opens then, from its call, and its
+  `until` comes from its command alone, since its `timeout` bounded only the foreground wait. A
+  command closes on the `<task-notification>` naming its task id (`<task-id>`) or its call
+  (`<tool-use-id>`), on a `TaskStop` of that id whose result is not an error, or when its call's
+  result names no task. A `TaskStop` of a subagent's `agent_id` ends that subagent with status
   `stopped`. At most 50 are kept, and 50 `TaskStop` calls waiting for their result (`stops`).
 
       iex> alias CodingAgentFramework.Transcripts.Fold
@@ -933,7 +936,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp read(fold, "user", %{"message" => %{"content" => content}} = e, at) do
     case user_kind(e, content) do
       {:results, results} ->
-        fold = fold |> ends(results, e) |> refused(results, e, nil) |> shell_results(results, e)
+        # A moved command opens from its kept input, read before `refused/4` drops it.
+        fold = fold |> ends(results, e) |> shell_results(results, e) |> refused(results, e, nil)
         Enum.reduce(results, fold, &result(&2, &1, e))
 
       :notice ->
@@ -1178,8 +1182,31 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp until(_input, _at), do: nil
 
+  # A moved command's `timeout` bounded only its wait in the foreground, which has passed, so
+  # its `until` comes from its command alone. A call the fold kept no input of opens with none.
+  defp moved(fold, id, task) do
+    case fold.inputs[id] do
+      %{name: "Bash", agent: nil, input: json, at: at} ->
+        input =
+          case is_binary(json) && JSON.decode(json) do
+            {:ok, %{} = input} -> input
+            _ -> %{}
+          end
+
+        at = if at > 0, do: at
+        shell = %{id: task, summary: summary(input), started_at: at}
+        shell = Map.put(shell, :until, until(Map.delete(input, "timeout"), at))
+        %{fold | shells: bounded(Map.put(fold.shells, id, shell), & &1.started_at)}
+
+      _ ->
+        fold
+    end
+  end
+
   # A background call's result names its task (`toolUseResult.backgroundTaskId`, 2.1.322); one
-  # without it did not start one. A `TaskStop` that did not fail stops its task.
+  # without it did not start one. A foreground `Bash` call whose result names one was moved to
+  # the background (at its timeout, or by a person): it opens from its call, read from the
+  # input kept for it. A `TaskStop` that did not fail stops its task.
   defp shell_results(fold, results, e) do
     task = if is_map(e["toolUseResult"]), do: e["toolUseResult"]["backgroundTaskId"]
 
@@ -1187,6 +1214,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       fold ->
         fold =
           case {fold.shells[id], task} do
+            {nil, task} when is_binary(task) -> moved(fold, id, task)
             {nil, _} -> fold
             {shell, task} when is_binary(task) -> put_in(fold.shells[id], %{shell | id: task})
             _ -> %{fold | shells: Map.delete(fold.shells, id)}

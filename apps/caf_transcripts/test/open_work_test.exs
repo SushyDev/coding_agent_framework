@@ -69,6 +69,23 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
     assert fold(bash("tu-1", "make") <> notice("b9", "tu-1")).shells == %{}
   end
 
+  # A foreground call that passes its timeout, or that a person backgrounds, runs on as a task.
+  test "a foreground Bash call moved to the background is open until its notification" do
+    call = %{"command" => "mix test --wait 300", "description" => "Tests", "timeout" => 120_000}
+    moved = use_line("tu-1", "Bash", call) <> started("tu-1", "b1")
+
+    assert %{"tu-1" => shell} = fold(moved).shells
+    # Its timeout bounded only the foreground wait; the command's own bound stays.
+    assert shell == %{id: "b1", summary: "Tests", started_at: @at0, until: @at0 + 300_000}
+
+    by_person = use_line("tu-2", "Bash", %{"command" => "make"}) <> started("tu-2", "b2")
+    assert %{"tu-2" => %{id: "b2", summary: "make", until: nil}} = fold(by_person).shells
+
+    assert fold(moved <> notice("b1", "tu-1")).shells == %{}
+    stop = use_line("tu-3", "TaskStop", %{"task_id" => "b2"}) <> result_line("tu-3", %{})
+    assert fold(by_person <> stop).shells == %{}
+  end
+
   test "a background command is closed by a TaskStop of its id that did not fail" do
     open = bash("tu-1", "tail -f build.log") <> started("tu-1", "b1")
     stop = use_line("tu-2", "TaskStop", %{"task_id" => "b1"})

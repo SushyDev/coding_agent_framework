@@ -787,7 +787,9 @@ decides nothing, since a group may be an MCP server (F-259's new-1).
 **What a session waits on, itemized** (F-443). Beside `background`, each agent in the tree has
 `background_open` and `subagents_open`, read from its transcript's fold (`Transcripts.Fold`'s
 `shells` and `subagents`), oldest first. A background command is a `Bash` call with
-`run_in_background: true`: `%{id, summary, started_at, until}`, its `id` the task id its
+`run_in_background: true`, or one whose result says it was moved to the background (at its
+timeout, or by a person; its `until` then comes from its command alone):
+`%{id, summary, started_at, until}`, its `id` the task id its
 result names (`toolUseResult.backgroundTaskId` on 2.1.322), its `summary` the call's
 `description` or its command's first 80 characters. A subagent is an `Agent` call not yet
 ended: `%{id, description, started_at, until}`, `id` its `agent_id`. `until` is a hint only
