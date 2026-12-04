@@ -653,28 +653,30 @@ defmodule CodingAgentFramework.PromptsTest do
   # F-186: the usage limit's two prompts are the agent row's step, answered once through
   # `Sessions`, its one writer.
   # F-416c (`Limit.tla`'s AnswerAccount): the mains of one account's pool are one prompt, both
-  # ticked; the answer is the mains to move, each row answered once, the others waiting.
+  # ticked; the answer is the mains to move, each row answered once, the others waiting. F-441:
+  # its deadline is the earliest of its mains'.
   test "the mains far from an account's reset are one prompt, answered with the ones to move",
        ctx do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
 
-    for name <- ~w(alpha beta) do
+    for {name, deadline} <- [{"alpha", 5_000}, {"beta", 4_000}] do
       row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
       id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
       Sessions.Table.update(table, id, status: "running")
 
       asked = %{"until" => 9, "step" => "prompt", "window" => "seven_day", "away" => 9}
-      fields = %{"move_to" => "spare", "pool" => "work:9", "why" => "far"}
+      fields = %{"move_to" => "spare", "pool" => "work:9", "why" => "far", "deadline" => deadline}
       assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, Map.merge(asked, fields))
     end
 
     Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
 
-    assert {:ok, [%{id: "limit:account:work:9" = id, deadline: nil} = prompt]} =
+    assert {:ok, [%{id: "limit:account:work:9" = id, deadline: 4_000} = prompt]} =
              Prompts.read(ctx.prompts, kind: "limit")
 
     assert %{options: ~w(alpha beta wait), ticked: ~w(alpha beta), agent: nil} = prompt
     assert prompt.text =~ "alpha to spare, beta to spare"
+    assert prompt.text =~ "unanswered by the deadline, each moves where an account has room"
     assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, ["gamma"], "sam")
 
     assert {:refused, {:bad, :choice}} =

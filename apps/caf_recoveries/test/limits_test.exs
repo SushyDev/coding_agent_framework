@@ -767,4 +767,109 @@ defmodule CodingAgentFramework.LimitsTest do
 
     assert %{"by" => "sam", "symptom" => ^state} = JSON.decode!(detail)
   end
+
+  # F-441: a `limit` prompt no one answers has a deadline (Limit.tla's AccountDeadline and
+  # PromptDeadline). A main far from its reset is asked in its account's prompt, a deadline
+  # `main_move_after:` from then; and every prompt goes on by itself at the reset plus the margin.
+  defp far_main!(ctx, extra \\ []) do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", until: far)
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx, Keyword.merge([main_move_after: 600_000], extra))
+
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert %{"pool" => _, "deadline" => 1_000_600_000} = limit(ctx, "app-epic")
+    {healer, far}
+  end
+
+  # NeverMovesMain (F-441): a main moves by an answer or by its prompt's deadline, and by nothing
+  # before it. Past it, with another account that has room, it moves once, its word held first.
+  test "a main far from its reset that no one answers moves at its prompt's deadline", ctx do
+    {healer, far} = far_main!(ctx)
+    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert left > 590_000 and left <= 600_000
+
+    :counters.put(ctx.time, 1, 1_000_600_000 - 1)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:move, _, _, _, _}
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "move"
+    key = "limit:app-epic:#{far}"
+    assert_received {:word, "app-epic", _, ^key}
+    assert_received {:move, "deadline", "app-epic", "spare", id}
+    refute_received {:move, _, _, _, _}
+    assert {:ok, %{act: "move", detail: detail}} = Acts.get(ctx.acts, id)
+    assert %{"by" => "deadline", "to" => "spare"} = JSON.decode!(detail)
+    refute Map.has_key?(limit(ctx, "app-epic"), "pool")
+  end
+
+  # NoAgentLeftLimited (F-441): with no account that has room at the deadline the main waits,
+  # and at the reset plus the margin it goes on by itself, one word, with no answer.
+  test "a main with no account to move to goes on at the reset with no answer", ctx do
+    {healer, far} = far_main!(ctx)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:none_usable, []}}))
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:move, _, _, _, _}
+
+    :counters.put(ctx.time, 1, far * 1000 + @margin)
+    assert settle(healer, ctx, "app-epic") == "word"
+    key = "limit:app-epic:#{far}"
+    assert_received {:word, "app-epic", _, ^key}
+    refute_received {:word, _, _, _}
+    refute_received {:move, _, _, _, _}
+  end
+
+  # An answer before the deadline wins: "leave" keeps the limit a person's past both deadlines.
+  test "a person's answer before the deadline wins over it", ctx do
+    {healer, far} = far_main!(ctx)
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "leave", "sam")
+
+    for at <- [1_000_600_000, far * 1000 + @margin] do
+      :counters.put(ctx.time, 1, at)
+      assert settle(healer, ctx, "app-epic") == "left"
+    end
+
+    refute_received {:move, _, _, _, _}
+    refute_received {:word, _, _, _}
+  end
+
+  # The case F-441 met: a main whose screen never places (its footer says a turn runs) is asked
+  # past `look_after`, near its reset; no one answers, and at the reset it goes on by itself.
+  test "a main asked from an unplaced screen goes on at the reset with no answer", ctx do
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1")
+    screen!(ctx, {:ok, %{state: :running}})
+    healer = healer!(ctx, look_after: 60_000)
+
+    assert settle(healer, ctx, "app-epic") == "look"
+    :counters.put(ctx.time, 1, 1_000_000_000 + 60_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert limit(ctx, "app-epic")["deadline"] == @until * 1000 + @margin
+
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-epic") == "word"
+    key = "limit:app-epic:#{@until}"
+    assert_received {:word, "app-epic", _, ^key}
+  end
+
+  # A prompt only a person may end has no deadline: the menu still shown after a press whose
+  # outcome is unknown is never typed into, at the reset or after it (MenuPressedOnce).
+  test "the menu after an unknown press stays a person's prompt past the reset", ctx do
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1")
+    Agent.update(ctx.world, &Map.put(&1, :press, {:unknown, {:not_selected, :menu}}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert limit(ctx, "app-epic")["deadline"] == nil
+
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:word, _, _, _}
+  end
 end

@@ -86,7 +86,17 @@
 (* in place of a prompt of its own), each ticked to move. Its answer is    *)
 (* the set of mains to move (AnswerAccount): each ticked one moves once,   *)
 (* as by its own "move", and the others wait as by "go on"; "wait" is the  *)
-(* empty set and the default, with no deadline. No main moves without it.  *)
+(* empty set. No main moves without it or its deadline (below).            *)
+(*                                                                         *)
+(* A limit prompt no one answers has a deadline (F-441, decided by the     *)
+(* operator: a main limited for days sat at its unanswered prompt). The    *)
+(* account's prompt, past `main_move_after`, moves each main it lists      *)
+(* while another account has room (AccountDeadline); with none, it waits.  *)
+(* At the reset plus the margin, a prompt no one answered goes on by       *)
+(* itself, the word as GoOn's (PromptDeadline): once per limit (`noted`),  *)
+(* never past Bound go-ons in a row, and never into a screen only a person *)
+(* may change (the menu after a press whose outcome is unknown, Claude     *)
+(* Code's own wait). An answer before the deadline wins.                   *)
 (*                                                                         *)
 (* Models Usage (the account's record: `limited_until`, read from any      *)
 (* agent's evidence), the Scheduler's gate on it, Sessions' turn state     *)
@@ -195,7 +205,8 @@ Breaks == {
     "WaitTurn",        \* a delegate moves only once its own turn hit the limit
     "MoveListed",      \* the account's prompt's answer moves every main it lists, ticked or not
     "AskTwice",        \* a main joins its account's prompt again for a limit it was asked for
-    "TwoPrompts"       \* a main past the bound gets its own prompt besides the account's
+    "TwoPrompts",      \* a main past the bound gets its own prompt besides the account's
+    "NoDeadline"       \* a limit prompt no one answers waits for good (the design before F-441)
 }
 
 ASSUME Break \in Breaks
@@ -278,7 +289,8 @@ VARIABLES
     held,       \* Mailbox: a -> the limit whose word to go on is stored and held for its move
     acct,       \* Sessions: a -> its row is limited by the account's record alone (F-416b)
     listed,     \* Prompts: the mains the account's one prompt lists, open while any (F-416c)
-    asked,      \* a -> a person's answer chose to move a, not yet acted on (a ghost)
+    asked,      \* a -> a person's answer, or its prompt's deadline, chose to move a, not yet
+                \* acted on (a ghost)
     amoves,     \* a -> k -> the account prompt's answers that moved a at limit k (a ghost)
     reported,   \* Delegates: a -> its report was taken (a headless delegate's)
     sr,         \* Delegates or Mains: the start's row (StartRows)
@@ -749,6 +761,47 @@ AnswerLimit(a) ==
     /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
                    pend, restarts, stored, ownGone, grants, wrong, moveVars, moves>>
 
+\* A prompt no one answered goes on by itself at the reset plus the margin (F-441): its limit
+\* passed, its record read, no word counted for this limit yet (so a word the framework sent
+\* and lost is still a person's), fewer than Bound go-ons in a row, and the screen one a word may
+\* go into later (an ended turn, or the process gone). The menu after a press whose outcome is
+\* unknown and Claude Code's own wait stay a person's: a word there may go into a turn that runs.
+GoesOnAt(a) ==
+    /\ Passed(lim[a]) /\ Current(a) /\ ~acct[a]
+    /\ noted[a] # lim[a] /\ goes[a] < Bound
+    /\ cc[a] \notin {"working", "done"}
+    /\ ~live[a] \/ screen[a] = "input"
+
+\* An agent's own limit prompt at its deadline: the row is `idle`, and GoOn sends the word.
+\* Under NoDeadline it waits for an answer for good.
+PromptDeadline(a) ==
+    /\ Break # "NoDeadline"
+    /\ step[a] = "prompt" /\ pp[a] /\ GoesOnAt(a)
+    /\ pp' = [pp EXCEPT ![a] = FALSE]
+    /\ step' = [step EXCEPT ![a] = "idle"]
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+                   due, wkey, req, pend, restarts, ghosts, moveVars>>
+
+\* The account's prompt at its deadline, for one main it lists (F-441): past `main_move_after`,
+\* while another account has room and the reset is ahead, the main moves as if ticked by an
+\* answer (`asked`, `amoves`); with no room, it waits, and at the reset plus the margin goes on
+\* as PromptDeadline does. Either way it leaves the prompt. Time is abstract here, so the move
+\* may come at once after the prompt opens: the code waits for `main_move_after`.
+AccountDeadline(a) ==
+    /\ Break # "NoDeadline"
+    /\ a \in listed /\ step[a] = "prompt"
+    /\ \/ /\ Others /\ room /\ ~Passed(lim[a]) /\ Current(a)
+          /\ step' = [step EXCEPT ![a] = "move"]
+          /\ mvBy' = [mvBy EXCEPT ![a] = TRUE]
+          /\ asked' = [asked EXCEPT ![a] = TRUE]
+          /\ amoves' = [amoves EXCEPT ![a][lim[a]] = @ + 1]
+       \/ /\ GoesOnAt(a)
+          /\ step' = [step EXCEPT ![a] = "idle"]
+          /\ UNCHANGED <<mvBy, asked, amoves>>
+    /\ listed' = listed \ {a}
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
+                   noted, due, wkey, req, pend, restarts, ghosts, far, room, where, mv, held>>
+
 \* A person answers the limit prompt "leave": the limit is theirs, and nothing acts on it until
 \* a turn runs (Continued) or a new record is read (Read).
 Leave(a) ==
@@ -1055,10 +1108,10 @@ Init ==
 Framework(a) ==
     \/ Look(a) \/ CreditsDefault(a) \/ CreditsGone(a) \/ Press(a) \/ Unsure(a)
     \/ Abandoned(a) \/ Overdue(a) \/ GoOn(a) \/ Send(a) \/ Sent(a) \/ Deliver(a) \/ Ended(a)
-    \/ Hold(a)
+    \/ Hold(a) \/ PromptDeadline(a)
 
 \* The steps that write the account's prompt (`listed`) or the ghosts of its answer.
-PoolSteps(a) == Continued(a) \/ Away(a) \/ LookBound(a) \/ AnswerMove(a)
+PoolSteps(a) == Continued(a) \/ Away(a) \/ LookBound(a) \/ AnswerMove(a) \/ AccountDeadline(a)
 
 \* The framework's steps that write `acct`.
 RowFramework(a) == Read(a) \/ Mark(a) \/ AcctEnds(a)
@@ -1095,6 +1148,7 @@ Fairness ==
           /\ WF_vars(KeptPool(Away(a))) /\ WF_vars(Kept(Hold(a))) /\ WF_vars(Base(MoveAct(a)))
           /\ WF_vars(KeptPool(LookBound(a))) /\ WF_vars(KeptRow(Mark(a)))
           /\ WF_vars(KeptRow(AcctEnds(a)))
+          /\ WF_vars(Kept(PromptDeadline(a))) /\ WF_vars(KeptPool(AccountDeadline(a)))
           \* A swept delegate's move is claimed at a check that finds room, however often the other
           \* account's room comes and goes: its look waits for that move, not the screen.
           /\ a \in Swept => SF_vars(KeptPool(Away(a)))
@@ -1161,7 +1215,7 @@ MenuPressedOnce == {"pressed twice", "pressed off the menu"} \cap wrong = {}
 BoundedRetries == \A a \in Agents : streak[a] <= Bound
 
 \* A main session is moved only by a person's answer of its limit prompt, or of its account's
-\* prompt that ticked it (F-416c).
+\* prompt that ticked it (F-416c), or by that prompt's deadline (F-441).
 NeverMovesMain == "moved a main unasked" \notin wrong
 
 \* The framework moves an agent at most once per limit; a refused, failed or unknown move
@@ -1176,10 +1230,16 @@ AccountMoveOnce == \A a \in Agents : \A k \in Limits : amoves[a][k] <= 1
 \* has no prompt of its own beside it (F-416c, a main past the bound folds in).
 OnePrompt == \A a \in listed : step[a] = "prompt" /\ ~pp[a]
 
-\* Liveness: every agent marked limited, once its limit's reset passed, goes on or is a
-\* person's prompt, or a person took it ("leave").
+\* What only a person may end (F-441): a screen the framework never types into (the menu after a
+\* press whose outcome is unknown, Claude Code's own wait gone stale), or the prompt past Bound
+\* go-ons in a row that each hit a limit again.
+PersonsOnly(a) == (live[a] /\ screen[a] \in {"menu", "wait"}) \/ (pp[a] /\ goes[a] >= Bound)
+
+\* Liveness: every agent marked limited is limited no more (it went on, or moved), or a person
+\* took it ("leave"), or only a person may end it. An open prompt is no escape (F-441): one no
+\* one answers moves or goes on by itself.
 NoAgentLeftLimited ==
-    \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ pp[a] \/ step[a] = "left" \/ a \in listed)
+    \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ step[a] = "left" \/ PersonsOnly(a))
 
 \* Liveness: a claimed move runs, or is a person's prompt: it never stops at its word (F-415).
 MoveEnds == \A a \in Agents : step[a] = "move" ~> step[a] # "move"
