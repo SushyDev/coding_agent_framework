@@ -3957,13 +3957,16 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   agent is not a prompt. `Break_Records_NoRecord` passes the Stop unmarked and fails
   `RequestKept`; `Break_Records_NoSweep` has no sweep and fails `RequestEventuallyKept`.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
-  does, and moves a feature only when the fact names it: a delegate started with `feature:` in
-  its `meta` (research, builder or reviewer by its role), a proof record linked `proves` to it,
-  the landing lease of a branch whose start named it, and that branch's merge. Never by a
-  branch's name or a brief's text (Principle 6). An event moves only along its edge from the
-  status it reads; from any other status it moves nothing, and the part records a fact
-  `event_not_moved` with the event and the status, so a feature blocked or dropped is never
-  moved on by its work.
+  does, and moves a feature only when the fact names it: a delegate started whose agent row's
+  `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
+  `reviewer`), which the app's start gives (decided, F-431's new-1); and a proof record linked
+  `proves` to it. A start without both keys moves nothing. Never by a branch's name or a
+  brief's text (Principle 6). The moves to `landing` and to `landed` stay by hand (`records(act:
+  move)`) until `Stacks` announces a branch's landing and its merge (decided, F-431's new-2 and
+  new-3): no part names the branch of a landing or a merge today. An event moves only along
+  its edge from the status it reads; from any other status it moves nothing, and the part
+  records a fact `event_not_moved` with the event and the status, so a feature blocked or
+  dropped is never moved on by its work.
 - **Who writes.** One process per instance writes every records table, so each write is one
   transaction and the cycle check, the next number and the alias check read what is written.
   Every write cues the topic `records`.
@@ -4060,11 +4063,31 @@ its session shows its end or its next prompt; before that, the next turn's `Stop
 files it. The reader keeps its place in `Intake`'s prompts with `Intake.place/5` as reader
 `records`, given again each day.
 
+**Built** (F-431): the moves by events. `Records.Events` reads `Delegates`' rows of the host
+(one per start, `start:<host>:<id>`) on the cues of `delegates` (`Records.reads/0`), at most a
+batch past the place `delegates` in `record_places`; a first start reads from the newest row,
+so no start before the part existed moves anything. A row past its call of `Sessions`
+(`running`, `resuming`, `going_on`, `finished`, `failed`) started, a `refused` row never did,
+and a `waiting` or `starting` row is kept `pending` and read again by its id until it settles,
+so the place never waits on it. A started row's feature and role are its agent row's `meta`
+(`Sessions`), read once: `research` moves `triage → research`, `builder` moves to
+`development` (from `triage`, `research`, `review`, `test`, `landing`), `reviewer` moves
+`development → review`. A `proves` link from a proof to a feature, in the link's own write,
+moves it to `test` (from `development` or `review`); the same link again is one link and moves
+nothing. Each start is kept in `record_events` with what came of it (`pending`, `never`,
+`untied`, `no_feature`, `moved`, `not_moved`), in one transaction with its move and the place,
+so a read again (a restart, a place lost) applies nothing twice and a refused move is recorded
+once and never tried again. A move's fact has mover `event`, `by` the delegate (or the link's
+caller), and a reason naming the role, the delegate and its start's key. The one writer takes
+the events and the hand moves in turn, each reading the status it moves from, so a race of
+the two leaves a history along the table.
+
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,
 `create`'s `asked: true`, `mark`), `Records.stop_rule/3` for the app's held `Stop`, and the
-sweep after a start. F-431 builds the moves by events. F-432 imports old keys as aliases, with
-their records.
+sweep after a start. F-431 builds the moves by events on starts and proofs. F-431b keeps the
+branches a landing merged (`Mains.landed/2`); the moves to `landing` and `landed` stay by hand
+until `Stacks` announces them. F-432 imports old keys as aliases, with their records.
 
 ## State that never lags or lies
 

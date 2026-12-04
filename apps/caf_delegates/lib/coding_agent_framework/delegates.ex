@@ -264,7 +264,8 @@ defmodule CodingAgentFramework.Delegates do
   and kept on the delegate's row, which its resume launches with again (F-200), and refused
   `{:effort, value}` for any other value, before any row, with none meaning no flag;
   `:meta`, a map of the app's own keys kept on the agent row
-  (`Sessions.start/5`; refused `{:bad, :meta}` when not a map), never read by the framework;
+  (`Sessions.start/5`; refused `{:bad, :meta}` when not a map), which the framework reads for
+  two keys alone (`Records`, F-431): `feature` and `role`, which tie the start to a feature;
   and `interactive: true` for the terminal interface, refused
   `:no_registry` by a `Delegates` given no `registry:`; with it, `keep: true` keeps the
   delegate past its report: it never ends by itself (F-437), only by a stop. `keep:` on a
