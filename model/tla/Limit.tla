@@ -61,7 +61,9 @@
 (* the row at `look`, read again on a timer; past `look_after` (5 min) the *)
 (* row's `limit` prompt opens from the record alone (LookBound), offering  *)
 (* the move where the reset is far and another account has room. A main    *)
-(* moves only by its answer, as from Away.                                 *)
+(* moves only by its answer, as from Away. In the code every interactive   *)
+(* agent's screen may go unplaced; a configuration names those it checks   *)
+(* so (Blindable, F-425).                                                  *)
 (*                                                                         *)
 (* Every delegate moves off a far-limited account (F-416b, decided by the  *)
 (* operator), its own turn at the limit or not. Usage's record of the      *)
@@ -161,7 +163,10 @@ CONSTANTS
     Swept,        \* delegates the account's record moves (F-416b; every delegate in the code)
     Pooled,       \* mains whose move is offered in their account's one prompt (F-416c; every main
                   \* in the code)
-    Others,       \* another account exists that a move may go to
+    Blindable,    \* interactive agents whose screen the reader may fail to place (F-416a; every
+                  \* interactive agent in the code; F-425 scoped it so a configuration may leave
+                  \* it out where another checks it)
+    Others,      \* another account exists that a move may go to
     CanSpend,     \* the account's record allows usage credits (`overageStatus`)
     MaxLimits,    \* the most times the account's window closes in one behavior
     Bound,        \* go-ons in a row that each hit a limit again, before a person's prompt
@@ -197,6 +202,7 @@ ASSUME Break \in Breaks
 ASSUME Finished \subseteq (Agents \ Headless) \ Mains
 ASSUME Swept \subseteq Agents \ Mains
 ASSUME Pooled \subseteq Mains
+ASSUME Blindable \subseteq Agents \ Headless
 ASSUME Headless \subseteq Agents /\ Mains \subseteq Agents /\ Others \in BOOLEAN
 ASSUME CanSpend \in BOOLEAN /\ Starts \in BOOLEAN
 ASSUME MaxLimits \in Nat \ {0} /\ Bound \in Nat \ {0} /\ AutoMax \in Nat
@@ -475,14 +481,16 @@ Exit(a) ==
 \* a footer that says a turn runs while its transcript shows no turn after the limit, a dialog
 \* of another kind (a limit menu whose labels it does not place among them), a read that fails.
 \* It may stay so for good, or be placed again later. Only Look reads it, so it changes only
-\* while the row is at `look`.
+\* while the row is at `look`. Only the agents a configuration names in Blindable go blind
+\* (F-425): each blind agent doubles its states at `look`, so a large configuration may leave it
+\* to another that checks it.
 Unplaced ==
     UNCHANGED <<n, win, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
                 rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars,
                 acct, poolVars>>
 
 Blind(a) ==
-    /\ a \in Interactive /\ live[a] /\ step[a] = "look" /\ ~blind[a]
+    /\ a \in Blindable /\ live[a] /\ step[a] = "look" /\ ~blind[a]
     /\ blind' = [blind EXCEPT ![a] = TRUE]
     /\ Unplaced
 
