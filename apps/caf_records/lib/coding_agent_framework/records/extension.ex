@@ -1,0 +1,214 @@
+defmodule CodingAgentFramework.Records.Extension do
+  @moduledoc """
+  The `records` verb (F-430; `docs/design.md`, "Records"), which the library ships as an
+  extension (`CodingAgentFramework.Extension`): one tool, `records`, its acts as `act`. The app
+  registers it in its config as `{CodingAgentFramework.Records.Extension, []}` and scopes it as
+  any other (option `scope:`); the tree starts the part it calls, `:records`.
+
+  **Token-light answers** (F-428): a record is one line, `[[FEAT-12]] Title (triage, p1)`, with
+  only the fields that are set; a list or a search is such lines, at most 50, and a last line
+  `<shown> of <count>; after: <cursor>` only when more match; a `get` is the record's line, who
+  made it and how long ago, and its links as lines grouped by type (`in` before a link to it,
+  `broken` on one whose end is deleted), its body only with `body: true`; a search's match is
+  one line of the body. No answer carries a linked record's body, a history or an id. A refusal
+  is the part's own, one line.
+
+      iex> alias CodingAgentFramework.Records.Extension
+      iex> Extension.line(%{key: "FEAT-3", title: "Dark mode", kind: "feature", status: "triage", priority: 1, deleted_at: nil})
+      "[[FEAT-3]] Dark mode (triage, p1)"
+      iex> Extension.line(%{key: "KB-2", title: "Themes", kind: "knowledge", status: nil, priority: nil, deleted_at: nil})
+      "[[KB-2]] Themes"
+  """
+
+  @behaviour CodingAgentFramework.Extension
+
+  alias CodingAgentFramework.Records
+
+  @acts ~w(create get list link unlink move search)
+
+  @description """
+  Records: features (FEAT-n), knowledge articles (KB-n), proofs (PRF-n), releases (REL-n), and \
+  typed links between them. Write a record in chat as [[KEY]], never its title. \
+  act: create (kind, title; body, project, priority) | get (key; body: true) | \
+  list (kind, status, project, linked {key, type, direction in|out}, after, limit) | \
+  link, unlink (from, type, to; type contains|proves|relates|blocks|supersedes|split_from) | \
+  move (key; status and reason, or priority) | search (text; kind, after).\
+  """
+
+  @impl true
+  def bundle(opts, part) do
+    tool = %{
+      name: "records",
+      description: @description,
+      schema: schema(),
+      call: fn caller, args -> call(part.(:records), caller, args) end
+    }
+
+    Map.merge(%{name: "records", tools: [tool]}, Map.new(Keyword.take(opts, [:scope])))
+  end
+
+  defp schema do
+    str = %{type: "string"}
+    int = %{type: "integer", minimum: 0}
+
+    %{
+      type: "object",
+      properties: %{
+        act: %{type: "string", enum: @acts},
+        kind: %{type: "string", enum: Map.keys(Records.kinds())},
+        title: str,
+        body: %{type: ["string", "boolean"]},
+        project: str,
+        priority: int,
+        key: str,
+        status: %{type: ["string", "array"], items: str},
+        reason: str,
+        from: str,
+        type: %{type: "string", enum: Records.types()},
+        to: str,
+        text: str,
+        linked: %{
+          type: "object",
+          properties: %{key: str, type: str, direction: %{type: "string", enum: ~w(out in)}}
+        },
+        after: int,
+        limit: %{type: "integer", minimum: 1, maximum: 50}
+      },
+      required: ["act"]
+    }
+  end
+
+  @doc """
+  Serves one call of the verb as `caller` on the part `records` (nil when it is not running):
+  `{:ok, text}`, or the part's refusal.
+  """
+  @spec call(pid | nil, String.t(), map) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def call(nil, _caller, _args), do: {:unknown, :no_records}
+
+  def call(records, caller, %{"act" => act} = a) when act in @acts,
+    do: act(records, caller, act, a)
+
+  def call(_records, _caller, _args), do: {:refused, {:bad, :act}}
+
+  defp act(r, by, "create", a) do
+    fields = %{
+      kind: a["kind"],
+      title: a["title"],
+      body: if(is_binary(a["body"]), do: a["body"]),
+      project: a["project"],
+      priority: a["priority"]
+    }
+
+    with {:ok, rec} <- Records.create(r, by, fields), do: {:ok, line(rec)}
+  end
+
+  defp act(r, _by, "get", a) do
+    with {:ok, %{record: rec, form: form, links: links, link_counts: counts}} <-
+           Records.get(r, a["key"] || "") do
+      head = line(rec) <> if(form == :alias, do: " (as #{a["key"]})", else: "")
+      made = "by #{rec.created_by}, #{age(rec.created_at)}" <> project(rec)
+
+      # Each type's links, then `<shown> of <count>` where more are linked than shown.
+      links =
+        links
+        |> Enum.group_by(&{&1.type, &1.direction})
+        |> Enum.sort_by(fn {{type, dir}, _} -> {type, dir == :in} end)
+        |> Enum.flat_map(fn {{t, d} = group, shown} ->
+          lines =
+            Enum.map(shown, fn %{record: o} ->
+              "#{if d == :in, do: "in "}#{t} #{line(o)}#{if o.deleted_at, do: " broken"}"
+            end)
+
+          more = counts[group] - length(shown)
+
+          lines ++
+            if(more > 0,
+              do: ["#{if d == :in, do: "in "}#{t}: #{length(shown)} of #{counts[group]}"],
+              else: []
+            )
+        end)
+
+      body = if a["body"] == true and rec.body, do: ["", rec.body], else: []
+      {:ok, Enum.join([head, made | links] ++ body, "\n")}
+    end
+  end
+
+  defp act(r, _by, "list", a) do
+    filter = %{
+      kind: a["kind"],
+      status: a["status"],
+      project: a["project"],
+      linked: linked(a["linked"]),
+      after: a["after"],
+      limit: a["limit"]
+    }
+
+    with {:ok, found} <- Records.list(r, filter), do: {:ok, lines(found, false)}
+  end
+
+  defp act(r, _by, "search", a) do
+    filter = %{kind: a["kind"], after: a["after"], limit: a["limit"]}
+    with {:ok, found} <- Records.search(r, a["text"], filter), do: {:ok, lines(found, true)}
+  end
+
+  defp act(r, by, "link", a) do
+    with {:ok, done} <- Records.link(r, by, a["from"] || "", a["type"], a["to"] || "") do
+      {:ok,
+       "[[#{a["from"]}]] #{a["type"]} [[#{a["to"]}]]#{if done == :already, do: " (already)"}"}
+    end
+  end
+
+  defp act(r, by, "unlink", a) do
+    with {:ok, done} <- Records.unlink(r, by, a["from"] || "", a["type"], a["to"] || ""),
+         do: {:ok, Atom.to_string(done)}
+  end
+
+  defp act(r, by, "move", a) do
+    change = %{to: a["status"], reason: a["reason"], priority: a["priority"]}
+    with {:ok, rec} <- Records.move(r, by, a["key"] || "", change), do: {:ok, line(rec)}
+  end
+
+  @doc "A record as one line: `[[KEY]] title`, and its status, priority or tombstone when set."
+  @spec line(map) :: String.t()
+  def line(rec) do
+    marks =
+      if rec.deleted_at,
+        do: ["deleted"],
+        else: Enum.reject([rec.status, rec.priority && "p#{rec.priority}"], &is_nil/1)
+
+    "[[#{rec.key}]] #{rec.title}" <> if(marks == [], do: "", else: " (#{Enum.join(marks, ", ")})")
+  end
+
+  defp lines(%{records: recs, count: count, cursor: cursor}, search?) do
+    rows =
+      Enum.flat_map(recs, fn rec ->
+        match = if search? and rec.match, do: ["  > " <> rec.match], else: []
+        [line(rec) | match]
+      end)
+
+    more = if cursor, do: ["#{length(recs)} of #{count}; after: #{cursor}"], else: []
+    Enum.join(rows ++ more, "\n")
+  end
+
+  defp linked(%{"key" => k, "type" => t} = l),
+    do: %{key: k, type: t, direction: Map.get(l, "direction", "out")}
+
+  defp linked(nil), do: nil
+  defp linked(_), do: :bad
+
+  defp project(%{project: nil}), do: ""
+  defp project(%{project: p}), do: ", project #{p}"
+
+  # An age, never an epoch (F-428).
+  defp age(ms) do
+    s = div(max(System.os_time(:millisecond) - ms, 0), 1000)
+
+    cond do
+      s < 60 -> "#{s}s ago"
+      s < 3600 -> "#{div(s, 60)}m ago"
+      s < 86_400 -> "#{div(s, 3600)}h ago"
+      true -> "#{div(s, 86_400)}d ago"
+    end
+  end
+end
