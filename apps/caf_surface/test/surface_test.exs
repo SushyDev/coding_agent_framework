@@ -1259,7 +1259,8 @@ defmodule CodingAgentFramework.SurfaceTest do
       :interventions,
       :refusals
     ],
-    "delegates" => [:mailbox, :scheduler, :prompts],
+    # A start tied to a feature moves it (F-431).
+    "delegates" => [:mailbox, :scheduler, :prompts, :records],
     # A remedy answered `act` stays in the inbox until its act's row ends (F-196).
     "acts" => [:prompts],
     # An account's record marks and moves its delegates (F-416b).
