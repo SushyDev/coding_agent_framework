@@ -294,7 +294,8 @@ defmodule CodingAgentFramework.Config do
     `queue_bound` and `max_wait` (a count, or a map with every class; `max_wait` is 240 000
     for every class by default, the `landing` class's included, and an app whose landing gates
     queue behind long runs raises the landing's), and `age` (or nil);
-    `logins` `max_age`; `mailbox` `take_bound`; `mains` `clone_timeout`; `delegates`
+    `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
+    F-430); `mailbox` `take_bound`; `mains` `clone_timeout`; `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent); `mover`
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after` and `look_after`;
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
@@ -825,6 +826,7 @@ defmodule CodingAgentFramework.Config do
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
     scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil],
     logins: [max_age: :ms],
+    records: [prefixes: :prefixes],
     mailbox: [take_bound: :ms, switch_wait: :ms, switch_read_back: :ms, switch_fresh: :ms],
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
@@ -892,6 +894,15 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:fd, v), do: is_integer(v) and v >= 0
   defp typed?(:path, v), do: path?(v)
   defp typed?(:name, v), do: is_binary(v) and String.trim(v) != ""
+
+  # A record key's prefix is uppercase letters and digits, so `CAT-FEAT-12` parses (F-430).
+  defp typed?(:prefixes, %{} = v),
+    do:
+      Enum.all?(v, fn {p, pre} ->
+        is_binary(p) and is_binary(pre) and pre =~ ~r/\A[A-Z][A-Z0-9]*\z/
+      end)
+
+  defp typed?(:prefixes, _v), do: false
   defp typed?(:ms_or_nil, v), do: v == nil or typed?(:ms, v)
 
   defp typed?(:by_class, %{} = v),

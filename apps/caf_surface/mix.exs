@@ -36,6 +36,7 @@ defmodule CafSurface.MixProject do
       {:caf_mcp, in_umbrella: true},
       {:caf_mover, in_umbrella: true},
       {:caf_recoveries, in_umbrella: true},
+      {:caf_records, in_umbrella: true},
       {:caf_runs, in_umbrella: true},
       {:caf_prompts, in_umbrella: true},
       {:caf_registry, in_umbrella: true},

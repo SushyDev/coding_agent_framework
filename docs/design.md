@@ -3942,9 +3942,32 @@ a message, a report) and draws a link titled from the record, resolved by the lo
 tombstone shows deleted, and a key that resolves to nothing shows as a broken link. The
 framework never rewrites chat text, and an agent that wants a title calls `get`.
 
+**Built so far** (F-430): `caf_records`, `CodingAgentFramework.Records`, the one writer, which
+the tree starts as the part `:records` before `MCP`, and `Records.Extension`, the verb, which
+the app registers as `{CodingAgentFramework.Records.Extension, []}` (option `scope:`). An
+extension's one verb is a tool named as its bundle, `records` (F-430 widened
+`Extension.check/3`'s rule, which asked for `<bundle>_<name>`). Beside the tables above: a
+feature's `priority` (an integer from 0, lower first; the backlog's order, set at `create` or
+by `move` with `priority`), `meta` (a JSON object the app keeps for fields of its own, so an
+import loses nothing; read back as written), `created_at` and `updated_at`, and
+`record_sequences` (each kind's next number, which only grows). A move's mover is who the caller
+is in the tree (`role:`): the operator, a main session, or a delegate, whose move is refused
+`{:not_a_mover, name}`. A project's prefix is the config's `parts: %{records: %{prefixes: %{"app"
+=> "CAT"}}}`. `get` answers who made the record and its age, never an epoch.
+
+**Which prompt is a request** (decided by the operator, 2026-12-04, over F-429's new-4): a
+person's typed prompt in a main session, and the operator's message to a main session through
+the app's panel; not a peer's message, a brief, a report or a notice. Every message reaches a
+pane as typed text, so `Intake`'s `UserPromptSubmit` row alone cannot tell them apart. The rule
+the request's mark reads: a prompt that carries a delivery mark (`[delivery <uuid>]`,
+`Mailbox.Transport.mark/1`) is a row `Mailbox` handed, and is a request only when that row's
+sender is the operator; a prompt with no mark was typed by a person, and is a request.
+
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
-links, status moves by hand, the verb and the request's mark with the Stop rule and the sweep.
-F-431 builds the moves by events. F-432 imports old keys as aliases, with their records.
+links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,
+`create`'s `asked: true`, `mark`), `Records.stop_rule/3` for the app's held `Stop`, and the
+sweep after a start. F-431 builds the moves by events. F-432 imports old keys as aliases, with
+their records.
 
 ## State that never lags or lies
 

@@ -98,6 +98,7 @@ defmodule CodingAgentFramework do
   }
 
   alias CodingAgentFramework.Logins
+  alias CodingAgentFramework.Records
 
   alias CodingAgentFramework.{
     Cues,
@@ -767,6 +768,7 @@ defmodule CodingAgentFramework do
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
   | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state |
+  | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
 
   An app's process that subscribes again whenever its tree comes back:
 
@@ -1125,7 +1127,8 @@ defmodule CodingAgentFramework do
       prompts: Prompts.writes(),
       refusals: Refusals.writes(),
       watch: Watch.writes(),
-      logins: Logins.writes()
+      logins: Logins.writes(),
+      records: Records.writes()
     ]
   end
 
@@ -1901,6 +1904,21 @@ defmodule CodingAgentFramework do
               acts: pid.(:acts),
               nice: Config.nice(c, nil)
             ] ++ notify_every}
+         end},
+        # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
+        # calls it when the app registers that extension. A hand move's mover is who the caller
+        # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
+        {:records,
+         fn _ ->
+           role = fn name ->
+             cond do
+               name == Grants.operator(grants) -> "operator"
+               Grants.parent(grants, name) == {:refused, :main_has_no_parent} -> "main"
+               true -> "delegate"
+             end
+           end
+
+           {Records, db: db, notify: notify, role: role}
          end},
         # The app's extensions are made here, from the config's modules, each given the live
         # lookup of the parts.

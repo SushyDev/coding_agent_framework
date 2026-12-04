@@ -30,8 +30,8 @@ defmodule CodingAgentFramework.Extension do
   its project (`CodingAgentFramework.Grants.may_call?/3`); the operator, which reaches every
   agent, may call every tool.
 
-  **A tool**: `name`, the bundle's name, `_`, then 1 or more lowercase letters, digits or `_`,
-  at most 64 in all; `description`, a non-empty string; `schema`, the JSON schema of its
+  **A tool**: `name`, the bundle's name alone (its one verb, F-430), or the bundle's name, `_`,
+  then 1 or more lowercase letters, digits or `_`, at most 64 in all; `description`, a non-empty string; `schema`, the JSON schema of its
   arguments, an object's (`type: "object"`), handed to the client as it is and not checked by
   the framework, so `call` checks what it is given; `call`, a function of the caller's name
   and the arguments (a JSON object) that answers `{:ok, result}`, `{:refused, reason}` or
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.Extension do
   defp tool(%{name: name} = t, ext, scope, max) when is_binary(name) do
     timeout = Map.get(t, :timeout)
 
-    with :ok <- form(name, ~r/\A#{ext}_[a-z0-9_]{1,#{63 - byte_size(ext)}}\z/, {:tool, name}),
+    with :ok <- form(name, ~r/\A#{ext}(_[a-z0-9_]{1,#{63 - byte_size(ext)}})?\z/, {:tool, name}),
          :ok <- keys(t, @tool_keys),
          true <- (is_binary(t[:description]) and t.description != "") or {:refused, :description},
          true <- object?(t[:schema]) or {:refused, {:schema, name}},

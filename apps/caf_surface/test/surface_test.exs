@@ -79,7 +79,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++
         ~w(prompts mains absent_mains limits stuck_backgrounds hooks_silent interventions)a ++
-        ~w(mcp mcp_http ends refusals)a
+        ~w(records mcp mcp_http ends refusals)a
 
     assert Enum.sort(Map.keys(parts)) ==
              Enum.sort(keys ++ [:registry, :transcripts])
@@ -942,11 +942,15 @@ defmodule CodingAgentFramework.SurfaceTest do
       Config.new(
         ctx.fields ++
           [
-            extensions: [{Board, board: "web"}],
+            extensions: [{Board, board: "web"}, {CodingAgentFramework.Records.Extension, []}],
             secret_file: secret,
             restarts: %{max_restarts: 1, max_seconds: 10},
             dialogs: %{trust: "Yes, I trust this folder"},
-            parts: %{sampler: %{interval: 100}, delegates: %{idle_bound: 600_000}}
+            parts: %{
+              sampler: %{interval: 100},
+              delegates: %{idle_bound: 600_000},
+              records: %{prefixes: %{"app" => "CAT"}}
+            }
           ]
       )
 
@@ -955,6 +959,15 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert {:ok, %{"caller" => "app-main", "board" => "web", "mailbox" => true}} =
              MCP.call(parts.mcp, "app-main", "board_cards", %{})
+
+    # The verb the library ships (F-430), on the part the tree started, with the prefix given.
+    create = %{"act" => "create", "kind" => "feature", "title" => "Dark mode", "project" => "app"}
+
+    assert {:ok, "[[FEAT-1]] Dark mode (triage)"} =
+             MCP.call(parts.mcp, "app-main", "records", create)
+
+    assert {:ok, %{form: :prefixed}} =
+             CodingAgentFramework.Records.lookup(parts.records, "CAT-FEAT-1")
 
     # The hooks post with the secret of the file the config names, and none is in the home.
     assert hook_secret(ctx.home) == File.read!(secret)
