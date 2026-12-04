@@ -9,12 +9,14 @@ defmodule CodingAgentFramework.Scheduler.Short do
   `{:long, resource}` with that capacity, which every long request's units name beside the
   resource itself (`check/2`), so the grant's one transaction checks both.
 
-  **The estimate** is read when the request is received: its own declared `bound:` (ms) if it
-  has one; else its `key:`'s times on this host, the median of the last 20, never under the
-  newest; else none, which is long. A time is a released lease's (its release less its grant),
-  or, for a lease still held that has passed its estimate, its time so far: an overrun counts
-  at once, so the next ask of its key is long while it runs (`ShortSlot.tla`'s `LearnsOverrun`).
-  A run is never ended for its overrun.
+  **The estimate** is read when the request is received, and again before each grant while it
+  waits taken as short: its `key:`'s times on this host, the median of the last 20, never
+  under the newest; its own declared `bound:` (ms) when larger, or when the key has no times;
+  else none, which is long. So a bound never hides the key's overrun. A time is a lease
+  released by its holder's end (`released_by` `monitor`: not the reclaimer's, which reads an
+  end late, nor `host_lost`), or, for a lease still held that has passed its estimate, its
+  time so far: an overrun counts at once, so the next ask of its key is long while it runs
+  (`ShortSlot.tla`'s `LearnsOverrun`). A run is never ended for its overrun.
 
       iex> alias CodingAgentFramework.Scheduler.Short
       iex> rows = [%{decided_at: 0, released_at: 600_000, estimate: nil},
@@ -23,7 +25,10 @@ defmodule CodingAgentFramework.Scheduler.Short do
       750_000
       iex> Short.estimate(nil, [], 0)
       nil
+      iex> # A bound under the key's times does not lower them.
       iex> Short.estimate(120_000, rows, 0)
+      750_000
+      iex> Short.estimate(120_000, [], 0)
       120_000
   """
 
@@ -88,8 +93,9 @@ defmodule CodingAgentFramework.Scheduler.Short do
   def short?(%{under: under}, estimate), do: is_integer(estimate) and estimate < under
 
   @doc """
-  The estimate, ms or nil (see the module's doc): `bound` when given, else from `rows`, the
-  key's leases newest first, each `%{decided_at, released_at, estimate}`.
+  The estimate, ms or nil (see the module's doc): from `rows`, the key's leases newest first,
+  each `%{decided_at, released_at, estimate}`, or `bound` when given and larger or the rows
+  give none.
 
       iex> # The newest took 40 minutes: the median of 10 is not enough.
       iex> rows = [%{decided_at: 0, released_at: 2_400_000, estimate: 600_000},
@@ -103,12 +109,18 @@ defmodule CodingAgentFramework.Scheduler.Short do
       3_000_000
   """
   @spec estimate(pos_integer | nil, [map], integer) :: non_neg_integer | nil
-  def estimate(bound, _rows, _now) when is_integer(bound), do: bound
+  def estimate(bound, rows, now) do
+    history =
+      case rows |> Enum.map(&time(&1, now)) |> Enum.reject(&is_nil/1) |> Enum.take(@keep) do
+        [] -> nil
+        [newest | _] = times -> max(median(times), newest)
+      end
 
-  def estimate(nil, rows, now) do
-    case rows |> Enum.map(&time(&1, now)) |> Enum.reject(&is_nil/1) |> Enum.take(@keep) do
-      [] -> nil
-      [newest | _] = times -> max(median(times), newest)
+    # A declared bound never lowers the key's times: an overrun would hide behind it.
+    cond do
+      is_integer(bound) and is_integer(history) -> max(bound, history)
+      is_integer(bound) -> bound
+      true -> history
     end
   end
 

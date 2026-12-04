@@ -1764,22 +1764,26 @@ any reply does (new-4).
     one-hour deadline. The `Scheduler`'s `short:` option (the config's `parts.scheduler.short`,
     per instance, none by default), `%{resource: "slot", reserve: 1, under: 1_800_000}`, keeps
     `reserve` units of this host's `resource` for short runs. A request that takes it is
-    estimated once, when it is received: its own declared `bound:` (ms) if it has one; else
+    estimated when it is received, and again before each grant while it waits taken as short:
     the times of its history `key:` (the heavy entry's, F-369; `Runs.Plug` and `Jobs` pass it)
-    on this host, the median of the last 20 and never under the newest; else none, which is
-    long. The times are the `Scheduler`'s own leases of that key (grant to release), since a
-    run on this host through the wrapper has no `run_history` row. A short run takes any free
-    unit; a long run one only while the long runs' leases hold fewer than the capacity less
-    `reserve`. A kept unit stays free while only long runs wait: that is the rule's price. On
+    on this host, the median of the last 20 and never under the newest; its own declared
+    `bound:` (ms) when larger or when the key has no times, so a bound never hides an overrun;
+    else none, which is long. The times are the `Scheduler`'s own leases of that key, from the
+    grant to a release by the holder's end (not the reclaimer's after a restart, nor
+    `host_lost`), since a run on this host through the wrapper has no `run_history` row. A
+    short run takes any free unit; a long run one only while the long runs' leases hold fewer
+    than the capacity less `reserve`. A waiting long request of a higher class holds no kept
+    unit while the long runs' share is full: it could not take it. A kept unit stays free while
+    only long runs wait: that is the rule's price. On
     the measured mix (three slots, runs of 6.5 to 7.6 hours and of 13 minutes), long runs go
     two at a time instead of three, so a third long run waits for one of the two to end, up to
     a third less long-run throughput while long runs queue, and nothing while they do not; a
     short run waits at most for another short run instead of hours. A run past its estimate
     is never ended: its lease's release writes `overrun`, the ms past it, and while it still
     runs past its estimate its time so far is one of its key's times, so the key's next ask
-    reads it. A run
-    wrongly taken as short holds the kept unit at most once before its key is long; its key is
-    short again only once its newest time is.
+    and its queued short ones read it. A key wrongly taken as short holds the kept unit at most
+    once in a row before it is long; it is short again only once its newest time is. The
+    overrunning run itself counts as short for as long as it runs.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A request `where: :pool` carries its run's
     `needs:` (F-369's shape) and its history `key:`, and no unit of a host's (its units, if
     any, are shared ones, such as a landing's lock). The grant comes first and the placement
@@ -4320,16 +4324,19 @@ and admits it can be granted now, whatever the other host holds or reads), and
 with no find of its host).
 
 `ShortSlot.tla` (F-438) models one heavy slot a long run cannot take: three slots, one kept,
-and six runs asked once, of four history keys (one long, one with no history, one short, and
-one whose history says short while its runs take long). The estimate is read at the ask: no
-history is long, and a key with a run overrunning now is long. A long run's end has no
-fairness, so it may hold its slot for ever (hours past a short run's wait). Invariants
-`CapacityHolds`, `LongLeavesReserved`, `NoHistoryIsLong` and `OverrunNotEnded`; action
-property `LearnsOverrun`; liveness `ShortRunsServed` (a short run that waits is granted, unless
-a run taken as short is overrunning in a slot, the once-per-key bound). Breaks: `NoReserve` (no
-slot is kept) and `LendReserved` (a long run takes the kept slot while no short run waits) fail
-`ShortRunsServed`; `Unlearned` (an estimate does not read its key's overrun) fails
-`LearnsOverrun`.
+and seven runs asked once, of four history keys (one long, one with no history, one short, and
+one whose history says short while its runs take long), one of them a long run of a higher
+class, with the class order and the hold. The estimate is read at the ask: no history is long,
+and a key with a run overrunning now is long; an overrun makes its key's queued short runs long
+too. A long run's end has no fairness, so it may hold its slot for ever (hours past a short
+run's wait). Invariants `CapacityHolds`, `LongLeavesReserved`, `NoHistoryIsLong`,
+`OverrunNotEnded` and `QueuedLearns`; action property `LearnsOverrun`; liveness
+`ShortRunsServed` (a short run that waits is granted, unless a run taken as short is
+overrunning in a slot, the once-per-key bound). Breaks: `NoReserve` (no slot is kept),
+`LendReserved` (a long run takes the kept slot while no short run waits) and `HoldLong` (a
+waiting higher long request holds a slot it cannot take) fail `ShortRunsServed`; `Unlearned`
+(an estimate does not read its key's overrun) fails `LearnsOverrun`; `KeepQueued` (a queued
+run keeps its first estimate) fails `QueuedLearns`.
 
 `RemoteRun.tla` (F-296) models a heavy command run on another host: two wrappers on one slot
 there, the job writing its log and exiting on the host whether or not it answers, the plug's

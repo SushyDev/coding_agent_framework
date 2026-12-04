@@ -116,6 +116,52 @@ defmodule CodingAgentFramework.ShortSlotTest do
     assert %{overrun: 3_000_000, short: true} = row(s, second.id)
   end
 
+  test "a waiting long builder holds no kept slot: a short heavy run behind it takes it", ctx do
+    s = start_supervised!({Scheduler, ctx.opts})
+    {:ok, _} = Scheduler.request(s, req("full-1", key: "full"))
+    {:ok, _} = Scheduler.request(s, req("full-2", key: "full"))
+
+    # A higher class, long: the long runs' share is full, so it waits.
+    assert {:queued, _} = Scheduler.request(s, req("builder", class: :builder, key: "full"))
+
+    # It cannot take the kept slot, so it does not hold it from a short heavy run.
+    assert {:ok, %{short: true}} =
+             Scheduler.request(s, req("land", key: "land", bound: 13 * @min))
+  end
+
+  test "queued asks of a key taken as short are long once one of its leases overruns", ctx do
+    s = start_supervised!({Scheduler, ctx.opts})
+    {:ok, first} = Scheduler.request(s, req("odd-1", key: "odd"))
+    at(ctx, 10 * @min)
+    ended(ctx, s, first)
+
+    {:ok, full1} = Scheduler.request(s, req("full-1", key: "full"))
+    {:ok, _} = Scheduler.request(s, req("full-2", key: "full"))
+    assert {:ok, %{short: true}} = Scheduler.request(s, req("odd-2", key: "odd"))
+    # Asked before odd-2 passed its estimate: short, and every slot is held.
+    assert {:queued, _} = Scheduler.request(s, req("odd-3", key: "odd"))
+
+    # odd-2 runs an hour past its 10 minutes; a long run ends, and odd-3 is served as long.
+    at(ctx, 70 * @min)
+    ended(ctx, s, full1)
+    assert_receive {:lease, "odd-3", {:ok, %{short: false, estimate: 3_600_000}}}
+  end
+
+  test "a time the reclaimer read after a restart is not a run time", ctx do
+    s = start_supervised!({Scheduler, ctx.opts})
+    {:ok, %{id: id}} = Scheduler.request(s, req("land-1", key: "land"))
+    stop_supervised!(Scheduler)
+
+    Agent.update(ctx.work, &Map.put(&1, "land-1", :ended))
+    at(ctx, 10 * @min)
+    s = start_supervised!({Scheduler, ctx.opts})
+    assert_receive {:cue, %{ids: [^id]}}
+    assert %{released_by: "reclaim"} = row(s, id)
+
+    assert {:ok, %{estimate: nil, short: false}} =
+             Scheduler.request(s, req("land-2", key: "land"))
+  end
+
   test "a short option out of shape, naming no resource, or keeping every slot stops it", ctx do
     Process.flag(:trap_exit, true)
 

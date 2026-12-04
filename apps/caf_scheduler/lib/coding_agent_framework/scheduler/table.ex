@@ -136,13 +136,18 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @doc """
   The granted leases of history `key`, newest first, at most `n`, whose request was estimated
-  (`short` set, F-438): what `Scheduler.Short.estimate/3` reads.
+  (`short` set, F-438): what `Scheduler.Short.estimate/3` reads. Only real run times: a lease
+  still held, or one released by its holder's end as the monitor read it. The reclaimer reads
+  an end only after a restart, and `host_lost` reads none, so their times say nothing.
   """
   @spec times(db, String.t() | nil, pos_integer) :: [map]
   def times(_db, nil, _n), do: []
 
   def times(db, key, n) do
-    where = "key = ?1 AND outcome = 'granted' AND short IS NOT NULL ORDER BY id DESC LIMIT ?2"
+    where =
+      "key = ?1 AND outcome = 'granted' AND short IS NOT NULL AND " <>
+        "(released_at IS NULL OR released_by = 'monitor') ORDER BY id DESC LIMIT ?2"
+
     db |> Store.select("leases", @columns, where, [key, n]) |> Enum.map(&load/1)
   end
 

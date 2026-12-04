@@ -90,13 +90,16 @@ defmodule CodingAgentFramework.Scheduler do
   %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
   `resource` are kept for short runs. A request may carry its history `key:` (a string; the
   heavy entry's, F-369) and its own declared `bound:` (ms). One that takes the resource is
-  estimated when it is received (`Scheduler.Short`): its bound, else its key's times on this
-  host, else none. Under `under` it is short and takes any free unit; otherwise it is long and
+  estimated when it is received, and again before each grant while it waits taken as short
+  (`Scheduler.Short`): its key's times on this host, or its bound when larger or the key has
+  none; else none. Under `under` it is short and takes any free unit; otherwise it is long and
   takes one only while the long runs' leases hold fewer than the capacity less `reserve`, so
-  a kept unit stays free while only long runs wait. The lease row keeps the `key`, the
-  `estimate` and `short`, and its release writes `overrun`, the ms its time passed its
-  estimate: the run is never ended for it, and the key's next ask reads that time, so a run
-  wrongly taken as short holds the kept unit at most once before its key is long.
+  a kept unit stays free while only long runs wait. A waiting long request of a higher class
+  holds no kept unit while the long runs' share is full (`Queue.reserved/4`). The lease row
+  keeps the `key`, the `estimate` and `short`, and its release writes `overrun`, the ms its
+  time passed its estimate: the run is never ended for it, and the key's next ask (and its
+  queued short ones) read that time, so a key wrongly taken as short holds the kept unit at
+  most once in a row before it is long.
 
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
@@ -607,6 +610,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp serve(s) do
     s = Enum.reduce(s.entries, s, &expire_spent/2)
     s = Enum.reduce(s.entries, s, &expire_gone/2)
+    s = reestimate(s)
     held = Table.held(s.db, s.capacity)
     t = now(s)
     beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
@@ -830,9 +834,9 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp checked(_req, _s), do: {:refused, {:bad, :request}}
 
-  # ShortSlot.tla's Ask: a request that takes the kept resource is estimated once, here, by its
-  # declared bound, else its key's times on this host, else none (long); a long one is checked
-  # by the long runs' share too (`Short.check/2`).
+  # ShortSlot.tla's Ask: a request that takes the kept resource is estimated here, by its key's
+  # times on this host and its declared bound (`Short.estimate/3`), else none (long); a long
+  # one is checked by the long runs' share too (`Short.check/2`).
   defp estimated(%{units: units} = req, %{short: %{resource: r} = short} = s)
        when is_map_key(units, r) do
     rows = Table.times(s.db, req[:key], Short.keep())
@@ -842,6 +846,22 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp estimated(req, _s), do: req
+
+  # ShortSlot.tla's Overrun reads the queue too: before each grant a queued request taken as
+  # short is estimated again, so once a lease of its key passed its estimate it waits as long,
+  # and several asks of a key that queued together are not each a wrong guess. Only short
+  # ones: a long request never turns short while it waits.
+  defp reestimate(%{short: nil} = s), do: s
+
+  defp reestimate(s) do
+    entries =
+      Enum.map(s.entries, fn
+        %{req: %{short: true}} = e -> %{e | req: estimated(e.req, s)}
+        e -> e
+      end)
+
+    %{s | entries: entries}
+  end
 
   # The kept slot (F-438): checked against the declared capacities.
   defp short(opts, capacity) do
