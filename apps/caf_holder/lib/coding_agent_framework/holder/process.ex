@@ -435,6 +435,41 @@ defmodule CodingAgentFramework.Holder.Process do
   end
 
   @doc """
+  The parent pid of each of `pids` that runs, with one `ps -o pid=,ppid=` on `host` (F-427b):
+  `{:ok, %{pid => parent}}`, a pid that does not run left out, or `{:unknown, outcome}` when
+  `ps` failed or answered something unreadable. Options as `liveness/3`'s.
+  """
+  @spec parents(Host.t(), [pos_integer], keyword) ::
+          {:ok, %{pos_integer => non_neg_integer}} | {:unknown, term}
+  def parents(_host, [], _opts), do: {:ok, %{}}
+
+  def parents(%Host{} = host, pids, opts) do
+    list = pids |> Enum.uniq() |> Enum.join(",")
+    args = ["LC_ALL=C", Keyword.fetch!(opts, :ps), "-o", "pid=,ppid=", "-p", list]
+
+    case Shell.run(host, Keyword.fetch!(opts, :env), args,
+           timeout: Keyword.fetch!(opts, :timeout)
+         ) do
+      {:ok, %{status: 0, output: out}} -> pairs(String.split(out, "\n", trim: true), %{})
+      # ps exits 1 with no output when none of the pids exists.
+      {:ok, %{status: 1, output: ""}} -> {:ok, %{}}
+      other -> {:unknown, other}
+    end
+  end
+
+  defp pairs([], acc), do: {:ok, acc}
+
+  defp pairs([line | rest], acc) do
+    with [pid, ppid] <- String.split(line),
+         {pid, ""} <- Integer.parse(pid),
+         {ppid, ""} <- Integer.parse(ppid) do
+      pairs(rest, Map.put(acc, pid, ppid))
+    else
+      _ -> {:unknown, {:unreadable, line}}
+    end
+  end
+
+  @doc """
   Whether `start` is a start in clock ticks since boot, all digits, as Claude Code 2.1.322
   writes a session file's `procStart` on Linux (F-246), and not the `ps` form.
 

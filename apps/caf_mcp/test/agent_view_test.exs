@@ -130,4 +130,18 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
 
     assert %{partial: true, bg: {:unknown, :no_stream}} = a
   end
+
+  # F-427b: Claude Code's name for the session shows only when it is not the agent's name.
+  test "the session's name shows only when it differs from the agent's" do
+    tree = %{
+      agents: [
+        agent("app-fix", %{session_name: "app-fix"}),
+        agent("main", %{kind: "main", parent: nil, session_name: "App - shop 2"})
+      ]
+    }
+
+    assert %{agents: [same, other]} = AgentView.tree(tree, @now)
+    refute Map.has_key?(same, :session_name)
+    assert other.session_name == "App - shop 2"
+  end
 end

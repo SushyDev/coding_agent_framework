@@ -23,6 +23,10 @@ defmodule CodingAgentFramework.Tracker.Tree do
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
     (`Sessions.Turn.interactive/3`), and `waits_on` names the dialog's kind and options (F-180).
+  - Each agent's `session_name` is the name Claude Code gave its running interactive session,
+    as `Sessions` read it from the session file (F-427b): the launch's `--name`, another when a
+    live session held that one, or a person's `/rename`; nil for a headless delegate, and
+    until a read finds the file. `name` stays the agent's address.
   - Each agent's `transcript` is the path its transcript row holds, nil while there is none, and
     its subagents (each with Claude Code's `agent_id`) are that transcript's. A subagent has its
     `agent_id` from its start, from its own file's meta (F-237), and its `tool`, the newest
@@ -153,6 +157,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     Map.merge(Map.take(entry, [:name, :kind, :project, :parent, :account, :session_id, :host]), %{
       state: state,
       waits_on: waits,
+      session_name: full[:session_name],
       transcript: transcript(ev.transcripts[key(full)]),
       subagents: subagents(ev.transcripts[key(full)]),
       background: background(full, state, ev)

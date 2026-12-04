@@ -32,6 +32,24 @@ defmodule CodingAgentFramework.SessionsTest do
     assert %{status: "running", resume: "earlier-1"} = Table.get(ctx.table, "test", "beta")
   end
 
+  # F-427b, `Start.tla`'s `ConfirmedIsOwn`: Claude Code yields a name only because another live
+  # session holds it, and that session's file carries the name. A start whose own file has not
+  # come takes neither it nor an earlier process of its agent left running by its name.
+  test "a start never takes the file of a live session that holds its title", ctx do
+    holder = hold_name(ctx, "App - one")
+    launch = Keyword.put(launch(ctx, :never), :title, "App - one")
+    assert {:unknown, :no_session_file} = unknown_start(ctx, "titled", launch)
+    assert %{status: "unknown", pid: nil} = Table.get(ctx.table, "test", "titled")
+    assert alive?(holder)
+  end
+
+  test "a start never takes the file of an earlier process of its agent left running", ctx do
+    earlier = hold_name(ctx, "again")
+    assert {:unknown, :no_session_file} = unknown_start(ctx, "again", launch(ctx, :never))
+    assert %{status: "unknown", pid: nil} = Table.get(ctx.table, "test", "again")
+    assert alive?(earlier)
+  end
+
   test "a start whose session file never comes answers unknown, and its row says so", ctx do
     assert {:unknown, :no_session_file} = unknown_start(ctx, "gamma", launch(ctx, :never))
 
@@ -420,21 +438,11 @@ defmodule CodingAgentFramework.SessionsTest do
              Sessions.start(ctx.sessions, "adopted", ctx.account, launch(ctx, :at_start))
 
     # As if each dtach had been killed hard: the rows name sockets that are not there, while
-    # the session files name the live processes.
+    # the session files name the live processes. A hard kill leaves the hold's record, which
+    # names the process the file names (F-427b): it goes with the socket's new name.
     Process.exit(ctx.sessions, :kill)
-    lost = [socket: "gone", pid: nil, proc_start: nil]
-
-    Table.update(
-      ctx.table,
-      Table.get(ctx.table, "test", "unheld").id,
-      [status: "unknown"] ++ lost
-    )
-
-    Table.update(
-      ctx.table,
-      Table.get(ctx.table, "test", "adopted").id,
-      [status: "starting"] ++ lost
-    )
+    lost(ctx, "unheld", "unknown")
+    lost(ctx, "adopted", "starting")
 
     advance(ctx)
     restart(ctx, nil)
@@ -447,6 +455,19 @@ defmodule CodingAgentFramework.SessionsTest do
 
     # Sessions never kills: both run on, for Recoveries.
     assert alive?(unknown) and alive?(starting)
+  end
+
+  defp lost(ctx, name, status) do
+    row = Table.get(ctx.table, "test", name)
+    record = fn socket -> Path.join(ctx.opts[:dir], socket <> ".pid") end
+    File.cp!(record.(row.socket), record.("gone-" <> name))
+
+    Table.update(ctx.table, row.id,
+      status: status,
+      socket: "gone-" <> name,
+      pid: nil,
+      proc_start: nil
+    )
   end
 
   # A stand-in held under a wrapper that outlives it, as dtach holds a socket a moment after its
@@ -482,6 +503,27 @@ defmodule CodingAgentFramework.SessionsTest do
     do: Task.async(fn -> Sessions.start(ctx.sessions, name, ctx.account, launch) end)
 
   # A start that waits for its file until the test's clock passes its deadline.
+  # A stand-in started outside any hold, as another session or an earlier process left running
+  # is, whose session file carries `name`: its pid, once the Registry reads the file.
+  defp hold_name(ctx, name) do
+    claude = ClaudeStandIn.write!(ctx.dir, :at_start)
+    env = [{~c"CLAUDE_CONFIG_DIR", String.to_charlist(ctx.account.config_dir)}]
+    Port.open({:spawn_executable, claude}, [:binary, args: ["--name", name], env: env])
+
+    {:ok, pid} =
+      await(fn ->
+        {:ok, _} = Registry.read(ctx.registry)
+        {:ok, %{rows: files}} = Registry.rows(ctx.registry, "work")
+
+        case Enum.find(files, &(&1.name == name and &1.alive == :live)) do
+          %{pid: pid} -> {:ok, pid}
+          nil -> :no_file
+        end
+      end)
+
+    pid
+  end
+
   defp unknown_start(ctx, name, launch) do
     task = start_task(ctx, name, launch)
     {:ok, _} = row_when(ctx, name, &(&1.viewer != nil))

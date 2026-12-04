@@ -68,12 +68,19 @@ defmodule CodingAgentFramework.ClaudeCLITest do
     assert Enum.slice(argv, 3, 2) == ["--name", "unit-7"]
     assert Enum.take(argv, -2) == ["--remote-control", "unit-7"]
 
-    for bad <- ["", "two\nlines", "-x", String.duplicate("a", 121), 7] do
+    for bad <- ["", "two\nlines", "-x", String.duplicate("a", 201), 7] do
       assert ClaudeCLI.title(bad) == {:refused, {:bad, :title}}
       assert ClaudeCLI.session(:parent, account(), opts(title: bad)) == {:refused, {:bad, :title}}
     end
 
-    assert {:ok, _} = ClaudeCLI.title(String.duplicate("a", 120))
+    assert {:ok, _} = ClaudeCLI.title(String.duplicate("é", 200))
+
+    # F-427b: 200 characters and 800 bytes; a line or paragraph separator breaks a line.
+    marks = "e" <> String.duplicate(<<0x301::utf8>>, 400)
+    separators = for c <- [0x2028, 0x2029], do: "a" <> <<c::utf8>> <> "b"
+
+    for bad <- [marks, <<0xFF, 0xFE>> | separators],
+        do: assert(ClaudeCLI.title(bad) == {:refused, {:bad, :title}})
 
     assert ClaudeCLI.session(:parent, account(), opts(kind: :delegate, title: title)) ==
              {:refused, {:bad, :title}}

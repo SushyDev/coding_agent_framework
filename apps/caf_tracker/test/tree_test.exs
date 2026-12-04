@@ -31,6 +31,16 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert s == %{"stream:h" => :unread}
   end
 
+  # F-427b: the name Claude Code gave the session, as `Sessions` read it, beside the address.
+  test "the tree shows each session's name as Claude Code gave it, nil before it is read" do
+    m = Map.merge(@main, %{status: "running", session_id: nil, session_name: "App - a 2"})
+    s = %{@main | id: 2, name: "n"} |> Map.merge(%{status: "running", session_id: nil})
+    view = %{{"h", "agents"} => %{agents: [%{key: 1, row: m}, %{key: 2, row: s}]}}
+
+    assert %{agents: [%{name: "m", session_name: "App - a 2"}, %{name: "n", session_name: nil}]} =
+             Tree.agents(view)
+  end
+
   test "the tree names each session's transcript, nil before it has one, and each subagent's id" do
     m = Map.merge(@main, %{status: "running", session_id: "s0"})
     s = %{id: 2, host: "h", name: "n", kind: "main", parent: nil, project: "b", account: "w"}
