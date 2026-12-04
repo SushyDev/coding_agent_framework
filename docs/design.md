@@ -788,18 +788,25 @@ decides nothing, since a group may be an MCP server (F-259's new-1).
 `background_open` and `subagents_open`, read from its transcript's fold (`Transcripts.Fold`'s
 `shells` and `subagents`), oldest first. A background command is a `Bash` call with
 `run_in_background: true`, or one whose result says it was moved to the background (at its
-timeout, or by a person; its `until` then comes from its command alone):
-`%{id, summary, started_at, until}`, its `id` the task id its
-result names (`toolUseResult.backgroundTaskId` on 2.1.322), its `summary` the call's
-`description` or its command's first 80 characters. A subagent is an `Agent` call not yet
-ended: `%{id, description, started_at, until}`, `id` its `agent_id`. `until` is a hint only
-when the call gives one: its `timeout` (ms), or a `--timeout <s>` or `--wait <s>` of whole
-seconds in its command, the nearest, from `started_at`; else nil, and always nil for a
-subagent. An item closes on the `<task-notification>` that names its task id or its call, on a
-`TaskStop` of its id whose result is not an error, or when the session is `ended` or `gone`.
-`count` stays as it was. This is a fold over a file, so a fold rebuilt from the transcript
-gives the same lists; closing depends on no timing, so there is no model. A fold whose first
-read was bounded (F-244) does not know commands started before its part.
+timeout, or by a person): `%{id, summary, started_at, until}`, its `id` the task id its result
+names (`toolUseResult.backgroundTaskId` on 2.1.322), its `summary` the call's `description` or
+its command's first 80 characters. A subagent is an `Agent` call not yet ended: `%{id,
+description, started_at, until}`, `id` its `agent_id`. `until` is a hint only when the call
+gives one: its own `timeout` (ms) from `started_at`, and nil for a moved command, whose
+`timeout` bounded only its foreground wait. A flag's unit depends on its program (`mix test
+--timeout` counts ms), so a flag counts only for a program the embedding app lists in its
+`Tracker`'s `open_work: [until_flags: [{program, flag}]]` (default `[]`): `flag <s>` or
+`flag=<s>` of whole seconds after a word whose base name is `program`, in the same simple
+command. The nearest bound wins; a subagent's `until` is always nil. An item closes on the
+`<task-notification>` that names its task id or its call, on a `TaskStop` of its id (or a
+subagent's name) whose result is not an error, or when the session is `ended` or `gone`. Claude
+Code ends a process's commands when it exits and writes no notification, so an item started
+before the agent row's newest start (`started_at`, which a resume writes) is left out; this
+reads the framework's own record of the start rather than a resume line in the transcript,
+which no unit has measured. `count` stays as it was. This is a fold over a file, so a fold
+rebuilt from the transcript gives the same lists; closing depends on no timing, so there is no
+model. A fold whose first read was bounded (F-244) does not know commands started before its
+part.
 
 Built in F-184: `stuck_background` (`StuckBackgrounds`, in `caf_recoveries`, one per host):
 a running headless delegate whose fold's turn ended with a result while Claude Code still

@@ -45,9 +45,12 @@ defmodule CodingAgentFramework.Tracker.Tree do
     (F-443; `Transcripts.Fold`'s `shells` and `subagents`), oldest first: each background
     command not yet ended, `%{id, summary, started_at, until}`, and each subagent not yet
     ended, `%{id, description, started_at, until}`. `id` is the task id or the subagent's
-    `agent_id` (nil until read), `started_at` ms, and `until` the end the call itself names (its
-    `timeout`, or a `--timeout` or `--wait` in its command), else nil; a subagent's is nil.
-    Both are empty once it is `ended` or `gone`. `partial` is true when its
+    `agent_id` (nil until read), `started_at` ms, and `until` the end the call names: its own
+    `timeout`, or the whole seconds of a flag of a program `agents/2`'s `open_work:` lists, the
+    nearest; else nil, and always nil for a subagent. An item started before the agent row's
+    newest start (`started_at`, which a resume writes too) was its earlier process's, which
+    Claude Code ended on exit with no notification, so it is left out. Both are empty once it
+    is `ended` or `gone`. `partial` is true when its
     transcript's first read took only the file's last part (F-244): calls and subagents started
     before that part are absent, and a subagent the fold knows only from its file's meta has its
     `type` and `description` from the meta and no `started_at`.
@@ -92,7 +95,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
   The tree in `view`: `%{agents: rows, sources: ages, problems: problems}`. Options: `all:`
   (false by default) keeps the delegates that ended, and `groups:`, a map of `{host, name}` to
   that agent's read of its process groups (`StuckBackgrounds.Groups.read/3`'s answer), for
-  the agents `records/1` names.
+  the agents `records/1` names, and `open_work: [until_flags: [{program, flag}]]` (the
+  `Tracker`'s own, default none): the programs, by base name, whose `flag` takes whole
+  seconds, so `flag 30` or `flag=30` after one gives a background command's `until`.
   """
   @spec agents(map, keyword) :: %{agents: [map], sources: map, problems: [map]}
   def agents(view, opts \\ []) when is_map(view) do
@@ -115,6 +120,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     ev = %{streams: streams, transcripts: transcripts, files: files, full: full}
     ev = Map.put(ev, :hooks, hooks(entries.(:events)))
     ev = Map.merge(ev, %{stops: stops(entries.(:events)), groups: opts[:groups] || %{}})
+    ev = Map.put(ev, :until_flags, until_flags(opts))
     shown = if opts[:all], do: good, else: Enum.reject(good, &Agents.ended?(&1.row))
     rows = Enum.map(Agents.tree(Enum.map(shown, & &1.row)), &row(&1, ev))
 
@@ -170,7 +176,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       background: background(full, state, ev)
     })
     |> Map.merge(activity(full, state, ev))
-    |> Map.merge(open_work(ev.transcripts[key(full)], state))
+    |> Map.merge(open_work(ev.transcripts[key(full)], state, full, ev.until_flags))
   end
 
   # The path the transcripts' source read, never one built from the cwd: nil until it has one.
@@ -178,16 +184,24 @@ defmodule CodingAgentFramework.Tracker.Tree do
   defp transcript(_), do: nil
 
   # What the session waits on, from its transcript (F-443): its background commands and
-  # subagents not yet ended, oldest first. A session that ended waits on nothing.
-  defp open_work(t, state) when state in ["ended", "gone"] or not is_map(t),
+  # subagents not yet ended, oldest first. A session that ended waits on nothing. Claude Code
+  # ends a process's commands when it exits and writes no notification of them, so an item
+  # started before the row's newest start (a resume is a start) belonged to an earlier
+  # process and is left out; the subagent's record in `subagents` stays.
+  defp open_work(t, state, _row, _flags) when state in ["ended", "gone"] or not is_map(t),
     do: %{background_open: [], subagents_open: []}
 
-  defp open_work(t, _state) do
+  defp open_work(t, _state, row, flags) do
     shells = if is_map(t[:shells]), do: Map.values(t.shells), else: []
     agents = if is_map(t[:subagents]), do: Map.values(t.subagents), else: []
 
+    current? =
+      &(not (is_integer(row[:started_at]) and is_integer(&1.started_at) and
+               &1.started_at < row.started_at))
+
     background =
-      for %{} = s <- shells, do: Map.take(s, [:id, :summary, :started_at, :until])
+      for %{} = s <- shells,
+          do: s |> Map.take([:id, :summary, :started_at]) |> Map.put(:until, until(s, flags))
 
     subagents =
       for %{state: state} = a <- agents,
@@ -195,10 +209,56 @@ defmodule CodingAgentFramework.Tracker.Tree do
           do: %{id: a[:agent_id], description: a[:description], started_at: ms(a[:started_at])}
 
     %{
-      background_open: Enum.sort_by(background, &(&1[:started_at] || 0)),
+      background_open: background |> Enum.filter(current?) |> Enum.sort_by(&(&1.started_at || 0)),
       subagents_open:
-        Enum.sort_by(Enum.map(subagents, &Map.put(&1, :until, nil)), &(&1.started_at || 0))
+        subagents
+        |> Enum.filter(current?)
+        |> Enum.map(&Map.put(&1, :until, nil))
+        |> Enum.sort_by(&(&1.started_at || 0))
     }
+  end
+
+  # The embedding app's `open_work: [until_flags: [{program, flag}]]`: a list of strings' pairs,
+  # else none.
+  defp until_flags(opts) do
+    case Keyword.get(List.wrap(opts[:open_work]), :until_flags, []) do
+      flags when is_list(flags) -> for {p, f} <- flags, is_binary(p) and is_binary(f), do: {p, f}
+      _ -> []
+    end
+  end
+
+  # The nearest of the call's own `timeout` (the fold's `until`) and the whole seconds a listed
+  # program's flag names, `flag <s>` or `flag=<s>`, in the same simple command as a word whose
+  # base name is the program (a part up to `;`, `&&`, `||`, `|` or a line's end).
+  defp until(shell, flags) do
+    bounds =
+      for part <- String.split(shell[:command] || "", ~r/;|&&|\|\||\||\n/),
+          words = String.split(part),
+          {program, flag} <- flags,
+          {word, i} <- Enum.with_index(words),
+          Path.basename(word) == program,
+          s <- seconds(Enum.drop(words, i + 1), flag),
+          is_integer(shell[:started_at]),
+          do: shell.started_at + s * 1_000
+
+    case Enum.reject([shell[:until] | bounds], &is_nil/1) do
+      [] -> nil
+      found -> Enum.min(found)
+    end
+  end
+
+  defp seconds(words, flag) do
+    for [word, next] <- Enum.chunk_every(words, 2, 1, [nil]),
+        value = if(word == flag, do: next, else: after_equals(word, flag)),
+        is_binary(value) and value =~ ~r/^\d+$/,
+        do: String.to_integer(value)
+  end
+
+  defp after_equals(word, flag) do
+    case String.split(word, "=", parts: 2) do
+      [^flag, value] -> value
+      _ -> nil
+    end
   end
 
   defp ms(stamp) when is_binary(stamp) do
