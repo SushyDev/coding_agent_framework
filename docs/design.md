@@ -3817,6 +3817,131 @@ section.
   SessionEnd hooks share a budget of 1.5 s unless a hook's own `timeout` raises it, so that hook
   sets 10 s.
 
+## Records
+
+Decided by the operator (F-429): the framework keeps **records** that agents and the operator
+create and link, so a request asked in any chat is a record the moment it is asked, and a chat
+that is compacted can no longer lose it; and so the app can draw features, their stories,
+knowledge and proofs. `Records.tla` models this section, before its code.
+
+- **Kinds and keys.** Four kinds: a feature, a knowledge article, a proof and a release. Each
+  kind has one sequence of numbers for the whole instance, and a key is the kind's word and its
+  number: `FEAT-n`, `KB-n`, `PRF-n`, `REL-n`. A key is never handed out twice: a delete leaves
+  the record as a tombstone (`deleted_at`), the sequence only grows, and the next number is read
+  in the transaction that writes the record (`KeysUnique`; `Break_Records_ReuseKey` takes the
+  lowest number no live record holds and fails it).
+- **A project's prefix is a field, not part of the key** (decided, F-429). A record may carry
+  its project, and a project its prefix (`CAT`, say). The key stays `FEAT-12`, and `CAT-FEAT-12`
+  is a written form of it, which resolves only while FEAT-12's project has the prefix `CAT`.
+  Why: a key then means one record in every chat, and main sessions of different projects
+  message each other; a record moved to another project keeps its key, so no link or alias
+  breaks; and keys stay short. A sequence per project would make `[[FEAT-12]]` ambiguous across
+  projects. The app shows the prefixed form where a record has a project.
+- **Aliases.** An imported key of any other form is an alias: one row that names one record, a
+  tombstone or not, and a second import of the alias for another record is refused
+  `{:refused, {:alias_taken, key}}` (`KeysUnique`; `Break_Records_AliasTaken`). A lookup takes a
+  key, a prefixed key or an alias, and answers the record and which form matched.
+- **A feature** has a title, a key and a status. The transition table, the one place the
+  statuses are listed:
+
+  | From | To, by an event | To, by hand only |
+  |---|---|---|
+  | `triage` | `research` (a research delegate starts), `development` (a builder starts) | `blocked`, `dropped` |
+  | `research` | `development` | `triage`, `blocked`, `dropped` |
+  | `development` | `review` (a reviewer starts), `test` (a proof is linked) | `research`, `blocked`, `dropped` |
+  | `review` | `test`, `development` (a builder starts again) | `blocked`, `dropped` |
+  | `test` | `landing` (the lander's gates run), `development` | `blocked`, `dropped` |
+  | `landing` | `landed` (the merge), `development` | `blocked`, `dropped` |
+  | `blocked` | none | the status it was blocked from, `dropped` |
+  | `dropped` | none | `triage` |
+  | `landed` | none | none |
+
+  A move by hand may also take any edge an event takes. `landed` is final (decided, F-429): a
+  release that contains a feature never contains one open again, and work after a landing is a
+  new feature linked `split_from` or `relates` to it. `dropped` is left only by hand, to
+  `triage`, so a request asked again keeps its one key. `blocked` and `dropped` are reached from
+  every status but `landed`, which the brief's "from any status" leaves open (F-429's
+  findings). Each move is a row of the records' history (`Store`'s `<table>_facts`, "The
+  boxes"), with the mover (`event`, `operator`, `main` or `records`) and a reason that is never
+  empty (`StatusMovesLegal`, an action property; Breaks `Jump` and `NoReason`).
+- **Links** are typed and directed, from a fixed set: `contains`, `proves`, `relates`,
+  `blocks`, `supersedes`, `split_from`. Any kind links to any kind, its own included, and no
+  link is required. A link to the same pair and type twice is one link. The one writer checks a
+  link in the transaction that writes it: both ends there and not deleted, and, for `contains`,
+  no cycle with the links written (`ContainsAcyclic`): nothing contains itself, however
+  indirectly. A check before the write is not enough: two calls that each close half of a cycle
+  both pass it (`Break_Records_CheckAtAsk`). A refused link answers `{:refused, {:cycle,
+  path}}`, the path as keys.
+- **A deleted record keeps its links** (`NoLostLink`; `Break_Records_DropLinks`). A link whose
+  end is a tombstone reads broken, with the tombstone's key and its last title, until someone
+  unlinks it; nothing removes it silently. Delete is the operator's, through the app; an agent
+  does not delete.
+- **A request is kept** (`RequestKept`, `RequestEventuallyKept`). A person's prompt in an
+  interactive session (a main session, an interactive delegate) is marked with a feature in the
+  turn it opens: the agent creates one, or names one that is there, through the verb, which
+  marks the session's newest unmarked prompt, or marks the prompt `no_request` (the agent
+  judges; a prompt that asks nothing, such as a thanks). The turn's held `Stop` reads the mark:
+  unmarked, it blocks once with the reason "record the request"; any pass on an unmarked prompt
+  (the second Stop, the hold's deadline, a crash of the callback) first writes a `triage`
+  feature titled from the prompt's first line, mover `records`, reason `unrecorded_request`,
+  marks the prompt with it, and then passes (row first). A turn that ends while the framework
+  is down has no hold: the part's start reads each interactive session's prompts since its place
+  (`Intake`'s `UserPromptSubmit` rows, and the transcript for a post that was lost) and writes
+  the same feature for each one unmarked. A message, a brief or a report the framework hands an
+  agent is not a prompt. `Break_Records_NoRecord` passes the Stop unmarked and fails
+  `RequestKept`; `Break_Records_NoSweep` has no sweep and fails `RequestEventuallyKept`.
+- **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
+  does, and moves a feature only when the fact names it: a delegate started with `feature:` in
+  its `meta` (research, builder or reviewer by its role), a proof record linked `proves` to it,
+  the landing lease of a branch whose start named it, and that branch's merge. Never by a
+  branch's name or a brief's text (Principle 6). An event moves only along its edge from the
+  status it reads; from any other status it moves nothing, and the part records a fact
+  `event_not_moved` with the event and the status, so a feature blocked or dropped is never
+  moved on by its work.
+- **Who writes.** One process per instance writes every records table, so each write is one
+  transaction and the cycle check, the next number and the alias check read what is written.
+  Every write cues the topic `records`.
+
+**The part to come** (F-430): `caf_records`, an app on `caf_store` and the `Ledger`, with the
+tables `records` (kind, number, project, title, body, status, `blocked_from`, `deleted_at`, who
+created it), `records_facts` (its history), `record_links` (from, to, type, who, when; unique on
+the three), `record_aliases` (unique on the alias) and `record_marks` (a prompt's key, the
+record or `no_request`). It is no eighth box: the library ships it as an extension
+(`CodingAgentFramework.Records.Extension`, "Extensions"), one verb with its acts as an option,
+which the app registers and scopes as any other, and whose part the app's supervisor starts. The
+verb `records(act:, …)`:
+
+| Act | Does |
+|---|---|
+| `create` | a record of a kind, with a title and, for an article or a proof, a body; for a feature, `asked: true` marks the session's newest unmarked prompt |
+| `get` | one record by key, prefixed key or alias, with its links |
+| `list` | records by kind, status, project, or link (`linked: {key, type, direction}`) |
+| `link`, `unlink` | a typed link, by keys |
+| `move` | a feature's status by hand, with a reason; refused off the table, naming the moves it allows |
+| `search` | keys and titles whose title or body match |
+| `mark` | the newest unmarked prompt as `no_request` |
+
+The app reads the same functions through `Records`, and alone deletes and imports.
+
+**Token-light answers.** An agent's context is the scarce thing, so the verb answers no more
+than the call needs: a record as `[[KEY]] title (status)`; a list and a search as such lines, at
+most 50, with a count and a cursor for the rest; a `get` as the record's line, its links as
+lines of their own grouped by type, broken ones marked, and its body only with `body: true`; a
+search's match as one line of the body. No answer carries a linked record's body, a history, or
+a field the call did not ask for, and a refusal is one line with its reason. The extension's
+skill teaches the verb; its context at a brief is a short pointer per record, never the record
+("Extensions").
+
+**`[[KEY]]` in chat.** Agents write a record as `[[KEY]]` (or `[[CAT-FEAT-12]]`, or an alias),
+never its title, which may change. The app reads the brackets in what it shows (a transcript,
+a message, a report) and draws a link titled from the record, resolved by the lookup above: a
+tombstone shows deleted, and a key that resolves to nothing shows as a broken link. The
+framework never rewrites chat text, and an agent that wants a title calls `get`.
+
+**Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
+links, status moves by hand, the verb and the request's mark with the Stop rule and the sweep.
+F-431 builds the moves by events. F-432 imports old keys as aliases, with their records.
+
 ## State that never lags or lies
 
 1. **Tables are the truth.** A PubSub message is a cue to re-read rows by id, never the data.
