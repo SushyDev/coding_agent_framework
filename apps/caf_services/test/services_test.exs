@@ -298,6 +298,16 @@ defmodule CodingAgentFramework.ServicesTest do
 
     assert {:ok, %{text: "", next: 1_000_010}} =
              Services.logs(c.services, "db", 1_000_010, max: 100)
+
+    # The log's end (F-436): its last bytes, and the offset they start at.
+    size = File.stat!(path).size
+
+    assert {:ok, %{text: "3456789", from: from, next: ^size}} =
+             Services.logs(c.services, "db", :last, max: 7)
+
+    assert from == size - 7
+    assert {:ok, %{from: 0, next: ^size}} = Services.logs(c.services, "db", :last, max: size + 1)
+    assert {:ok, %{text: ^text, from: 10}} = Services.logs(c.services, "db", 10)
   end
 
   test "EndedIsEnded: a program that ignores TERM is ended by KILL after the grace", c do

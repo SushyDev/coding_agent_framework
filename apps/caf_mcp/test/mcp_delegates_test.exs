@@ -586,28 +586,52 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   end
 
   test "agents() is the Tracker's tree, for two projects; transcript reads from an offset", ctx do
-    start(ctx, "main", "app", "unit/one")
-    start(ctx, "lmain", "lib", "unit/two")
-    {:ok, tree} = settle(ctx, 2, &(&1.state == "idle"))
+    # The two projects share one repository, so each delegate has a branch of its own.
+    for {main, project, branches} <- [
+          {"main", "app", ~w(one two)},
+          {"lmain", "lib", ~w(three four)}
+        ],
+        branch <- branches,
+        do: start(ctx, main, project, "unit/" <> branch)
 
-    answer = tool(ctx, "app-unit-one", "agents", %{})
-    # The same tree; only the sources' ages move between the two reads.
+    {:ok, tree} = settle(ctx, 4, &(&1.state == "idle"))
+
+    # `full: true` is the panel's map: the same tree; only the sources' ages move between reads.
+    full = tool(ctx, "app-unit-one", "agents", %{"full" => true})
+
     expected =
       MCP.json(%{tree | agents: Enum.map(tree.agents, &Map.drop(&1, [:session_id, :host]))})
 
-    assert Map.delete(answer["ok"], "sources") == Map.delete(expected, "sources")
-    assert Map.keys(answer["ok"]["sources"]) == Map.keys(expected["sources"])
+    assert Map.delete(full["ok"], "sources") == Map.delete(expected, "sources")
+    assert Map.keys(full["ok"]["sources"]) == Map.keys(expected["sources"])
+
+    # By default the agent's view (F-436): who each is, where and its state, then only what
+    # is set; no path, no empty list, no epoch time, and no fresh source.
+    [%{"text" => text}] = content(ctx, "app-unit-one", "agents", %{})
+    assert %{"ok" => %{"agents" => agents} = answer} = JSON.decode!(text)
+    # Only the sources not read are named: here the ones the tracker has had no cue for.
+    unread = for {topic, "unread"} <- full["ok"]["sources"], into: %{}, do: {topic, "unread"}
+    assert unread != %{} and Map.keys(full["ok"]["sources"]) -- Map.keys(unread) != []
+    assert answer == %{"agents" => agents, "stale" => unread}
 
     assert [
              %{"name" => "main", "kind" => "main", "project" => "app", "parent" => nil} = main,
              %{"name" => "app-unit-one", "kind" => "delegate", "parent" => "main"} = one,
+             %{"name" => "app-unit-two", "parent" => "main"},
              %{"name" => "lmain", "kind" => "main", "project" => "lib"},
-             %{"name" => "lib-unit-two", "project" => "lib", "parent" => "lmain"}
-           ] = answer["ok"]["agents"]
+             %{"name" => "lib-unit-four", "project" => "lib", "parent" => "lmain"},
+             %{"name" => "lib-unit-three", "project" => "lib", "parent" => "lmain"}
+           ] = agents
 
-    assert %{"account" => "work", "state" => "idle", "waits_on" => [], "subagents" => []} = one
+    always = ~w(account kind name parent project state)
+    assert Enum.all?(agents, &(always -- Map.keys(&1) == []))
+    assert Enum.all?(agents, &(Map.keys(&1) -- (always -- ~w(last bg)) == []))
+    assert %{"account" => "work", "state" => "idle"} = one
     # A main session's state is its session file's (R9 part 2); this one has no process.
-    assert %{"state" => "gone", "waits_on" => [], "subagents" => []} = main
+    assert %{"state" => "gone"} = main
+
+    report(:agents, byte_size(JSON.encode!(full)), byte_size(text))
+    assert byte_size(text) * 2 < byte_size(JSON.encode!(full))
 
     # The transcript, written as Claude Code would, with a last line not yet whole.
     {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
@@ -744,17 +768,29 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert %{"ok" => %{"state" => "idle", "requests" => [], "entries" => entries} = answer} =
              JSON.decode!(text)
 
-    assert Map.keys(answer) == ~w(entries requests state)
+    # The transcript's path is here, not in `agents` (F-436).
+    assert Map.keys(answer) == ~w(entries path requests state)
+    assert answer["path"] == path
     assert length(entries) in 2..10
     assert byte_size(JSON.encode!(entries)) <= 4_096
     assert List.last(entries) == %{"kind" => "assistant", "text" => "Listed dir 20."}
 
     assert %{"name" => "Bash", "input" => %{"command" => "ls dir20"}, "result" => cut} =
-             Enum.find(entries, &(&1["input"]["command"] == "ls dir20"))
+             call = Enum.find(entries, &(&1["input"]["command"] == "ls dir20"))
 
     assert String.starts_with?(cut, "file-20-1.txt\nfile-20-2.txt")
     assert cut =~ ~r/…\[\+\d+ chars\]\z/
     refute Enum.any?(entries, &Map.has_key?(&1, "uuid"))
+
+    # Only a cut entry has its `offset`, where its line starts: the raw read from there holds
+    # the call's line and its result's, whole (F-436).
+    assert [^call] = Enum.filter(entries, &Map.has_key?(&1, "offset"))
+    raw = %{"agent" => "app-unit-one", "from" => call["offset"], "raw" => true}
+    assert %{"ok" => %{"text" => lines}} = tool(ctx, "main", "transcript", raw)
+    [line, result | _] = String.split(lines, "\n")
+    assert %{"message" => %{"content" => [%{"id" => "tu-20"}]}} = JSON.decode!(line)
+    assert %{"toolUseResult" => %{"stdout" => whole}} = JSON.decode!(result)
+    assert String.ends_with?(whole, "file-20-300.txt")
 
     # `events: true` adds the event log's end, `raw: true` the transcript's last bytes: whole
     # lines, at most 16 KB, each its own text item.
@@ -817,9 +853,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     older_pages(ctx, args, p["older"], replies(es) ++ got)
   end
 
-  # The sizes the build note reports (F-435), printed only when asked for.
+  # The sizes the build notes report (F-435, F-436), printed only when asked for.
   defp report(what, before, now) do
-    if System.get_env("CAF_F435_SIZES"),
+    if System.get_env("CAF_F435_SIZES") || System.get_env("CAF_F436_SIZES"),
       do: IO.puts("#{what}: before #{before} bytes, now #{now} bytes")
   end
 

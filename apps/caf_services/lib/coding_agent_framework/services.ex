@@ -68,6 +68,15 @@ defmodule CodingAgentFramework.Services do
   [ -r "$1" ] || exit 1
   "$2" -c "+$3" "$1" 2>/dev/null | "$4" -c "$5"
   """
+  # The log's last bytes: its size and the bytes from where they start, read by one script, so
+  # the offset printed first is the one the bytes after it start at.
+  @last ~S"""
+  [ -r "$1" ] || exit 1
+  size=$("$6" -c < "$1")
+  start=$(( size > $5 ? size - $5 : 0 ))
+  echo "$start"
+  "$2" -c "+$((start + 1))" "$1" 2>/dev/null | "$4" -c "$5"
+  """
   # The grace before KILL when no call names one; and how long, after KILL, the end waits for
   # the socket to read dead.
   @grace 10_000
@@ -342,15 +351,18 @@ defmodule CodingAgentFramework.Services do
   end
 
   @doc """
-  Service `name`'s log from byte `offset`: `{:ok, %{text: text, next: offset}}`, where `next` is
-  the offset to read from next. The host's `tail | head` takes at most `:max` bytes, so a long
-  log does not move through `Shell` whole. Options: `:timeout` (ms, default 5 s), `:max`
-  (bytes, default 16 KiB).
+  Service `name`'s log from byte `offset`: `{:ok, %{text: text, from: offset, next: offset}}`,
+  where `next` is the offset to read from next. `:last` as the offset reads the log's last
+  `:max` bytes, and `from` says where they start (F-436). The host's `tail | head` takes at
+  most `:max` bytes, so a long log does not move through `Shell` whole. Options: `:timeout`
+  (ms, default 5 s), `:max` (bytes, default 16 KiB).
 
       Services.logs(services, "db", 3)
-      #=> {:ok, %{text: "in one\n", next: 10}}
+      #=> {:ok, %{text: "in one\n", from: 3, next: 10}}
+      Services.logs(services, "db", :last, max: 4)
+      #=> {:ok, %{text: "one\n", from: 6, next: 10}}
   """
-  @spec logs(GenServer.server(), String.t(), non_neg_integer, keyword) ::
+  @spec logs(GenServer.server(), String.t(), non_neg_integer | :last, keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def logs(services, name, offset, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, @call)
@@ -358,15 +370,30 @@ defmodule CodingAgentFramework.Services do
 
     with {:ok, row} <- row_of(services, name),
          {:ok, ctx} <- context(services, row, timeout),
-         {:ok, p} <- Programs.take(ctx.programs, [:sh, :tail, :head]) do
-      args = ["-c", @bounded, "sh", ctx.log, p.tail, "#{offset + 1}", p.head, "#{max}"]
+         {:ok, p} <- Programs.take(ctx.programs, [:sh, :tail, :head, :wc]) do
+      args =
+        if offset == :last,
+          do: ["-c", @last, "sh", ctx.log, p.tail, "", p.head, "#{max}", p.wc],
+          else: ["-c", @bounded, "sh", ctx.log, p.tail, "#{offset + 1}", p.head, "#{max}"]
 
       case Shell.run(ctx.programs.host, p.sh, args, timeout: timeout) do
-        {:ok, %{status: 0, output: text}} -> {:ok, %{text: text, next: offset + byte_size(text)}}
+        {:ok, %{status: 0, output: output}} -> logged(offset, output)
         other -> {:unknown, {:log, other}}
       end
     end
   end
+
+  defp logged(:last, output) do
+    with [start, text] <- :binary.split(output, "\n"),
+         {from, ""} <- Integer.parse(String.trim(start)) do
+      {:ok, %{text: text, from: from, next: from + byte_size(text)}}
+    else
+      _ -> {:unknown, {:log, :unreadable}}
+    end
+  end
+
+  defp logged(offset, text),
+    do: {:ok, %{text: text, from: offset, next: offset + byte_size(text)}}
 
   @doc """
   Sends `input` to running service `name`'s terminal, for `caller`, its owner or the owner's

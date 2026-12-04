@@ -91,8 +91,16 @@ defmodule CodingAgentFramework.MCPServicesTest do
       |> Plug.Conn.put_req_header("x-caf-token", c.tokens[agent])
 
     %{status: 200, resp_body: resp} = MCP.Plug.call(conn, MCP.Plug.init(mcp: c.mcp))
-    %{"result" => %{"content" => [%{"text" => text}]}} = JSON.decode!(resp)
-    JSON.decode!(text)
+    %{"result" => %{"content" => [%{"text" => text} | items]}} = JSON.decode!(resp)
+
+    # A log's lines come as their own text item, which the field names (F-436).
+    case JSON.decode!(text) do
+      %{"ok" => %{"text" => %{"text_item" => n}} = ok} ->
+        %{"ok" => %{ok | "text" => Enum.at(items, n - 2)["text"]}}
+
+      answer ->
+        answer
+    end
   end
 
   defp start(c, agent, args \\ %{}) do
@@ -168,6 +176,44 @@ defmodule CodingAgentFramework.MCPServicesTest do
     assert byte_size(more) == 16_384
   end
 
+  # F-436: with no `from` the log's end, from its first whole line; `match` keeps the lines
+  # holding its text, case kept, and `last` the newest of them.
+  test "service_logs reads the log's end and keeps the last and the matching lines", c do
+    assert %{"ok" => %{"state" => "running"}} = start(c, "app-fix")
+    assert %{"ok" => ["line", "up", 3]} = wait_line(c, "app-fix", "^up$")
+    [log] = Path.wildcard(Path.join(c.dir, "**/services/db.log"))
+    # About 50 bytes a line, every 100th an error: the 16 KB window holds about 330 lines.
+    line = &"line #{&1} #{String.duplicate(".", 40)}#{if rem(&1, 100) == 0, do: " Error"}\n"
+    File.write!(log, Enum.map(1..2_000, line), [:append])
+    size = File.stat!(log).size
+
+    logs = &tool(c, "app-fix", "service_logs", Map.put(&1, "name", "db"))
+    assert %{"ok" => %{"text" => text, "from" => from, "next" => ^size}} = logs.(%{})
+    assert byte_size(text) < 16_384 and from == size - byte_size(text)
+    assert String.ends_with?(text, line.(2_000))
+    # The window starts inside a line; the text starts at the next line.
+    assert binary_part(File.read!(log), from - 1, 6) == "\nline "
+
+    assert logs.(%{"last" => 2}) ==
+             %{"ok" => %{"text" => line.(1_999) <> line.(2_000), "from" => from, "next" => size}}
+
+    errors = Enum.map_join([1_700, 1_800, 1_900, 2_000], line)
+    assert %{"ok" => %{"text" => ^errors}} = logs.(%{"match" => "Error"})
+    assert %{"ok" => %{"text" => text}} = logs.(%{"match" => "Error", "last" => 1})
+    assert text == line.(2_000)
+    assert %{"ok" => %{"text" => ""}} = logs.(%{"match" => "error"})
+
+    # From an offset, the window from there; `from` is the caller's own and is not sent back.
+    # Lines 1 to 329 are whole in it, and line 330 only its start.
+    tens = "0 " <> String.duplicate(".", 40)
+
+    assert logs.(%{"from" => 0, "match" => tens, "last" => 1}) ==
+             %{"ok" => %{"text" => line.(320), "next" => 16_384}}
+
+    assert logs.(%{"from" => 0, "match" => "line 5 "}) ==
+             %{"ok" => %{"text" => line.(5), "next" => 16_384}}
+  end
+
   test "each fix is refused where the tools table says", c do
     assert %{"refused" => ["unknown_agent", "stray"]} = start(c, "stray")
     assert %{"ok" => %{"owner" => "app-fix"}} = start(c, "app-fix")
@@ -229,7 +275,6 @@ defmodule CodingAgentFramework.MCPServicesTest do
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => "x"}},
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"forward" => 0}}},
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"keep" => "yes"}}},
-          {"service_logs", %{"name" => "db", "from" => -1}},
           {"service_send", %{"name" => "db", "input" => 3}},
           {"service_wait", %{"name" => "db", "until" => %{"line" => 1}, "timeout" => 100}},
           {"service_wait", %{"name" => "db", "until" => "exit", "timeout" => 60_001}},
@@ -237,6 +282,17 @@ defmodule CodingAgentFramework.MCPServicesTest do
           {"service_stop", %{"name" => 7}}
         ] do
       assert tool(c, "app-fix", t, args) == bad, "#{t} #{inspect(args)}"
+    end
+
+    for {args, reason} <- [
+          {%{"from" => -1}, "from"},
+          {%{"last" => 0}, "last"},
+          {%{"last" => 1_001}, "last"},
+          {%{"match" => ""}, "match"},
+          {%{"match" => 5}, "match"}
+        ] do
+      assert tool(c, "app-fix", "service_logs", Map.put(args, "name", "db")) ==
+               %{"refused" => ["bad", reason]}
     end
 
     assert Services.list(c.services) == []

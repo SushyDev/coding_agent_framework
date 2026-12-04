@@ -68,23 +68,27 @@ defmodule CodingAgentFramework.MCP do
     at most the `:cap`, bounds the whole start), `service_send(name, input)` (`send/5`), `service_restart(name)` (`restart/4`),
     `service_stop(name)` (`stop/4`), `service_hand(name, to)` (`hand/4`). Those open to any
     agent take `Grants.may_use?/2` first: `services()` (`list/1`, each row's name, host,
-    owner, state, restarts and ports), `service_logs(name, from)` (`logs/4`), and
+    owner, state, restarts and ports), `service_logs(name, from, last, match)` (`logs/4`, at
+    most 16 KB from byte `from`, else the log's end from its first whole line with where it
+    starts as `from`; `match` keeps the lines holding its text as typed, then `last` the newest
+    n of them, F-436), and
     `service_wait(name, until, timeout)` (`wait/4`, `timeout` at most the `:cap`), where `until`
     is `{"line": pattern}` (from the current start's offset), `{"port": n}` or `"exit"`;
-  - `agents(all)`: `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its view
-    (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here; a
-    delegate that ended shows only with `all: true`;
+  - `agents(all, full)`: `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its
+    view (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here, as
+    an agent reads it (`CodingAgentFramework.MCP.AgentView`, F-436), or with `full: true` the
+    panel's map; a delegate that ended shows only with `all: true`;
   - `look(agent, events, raw)`, `transcript(agent, from, before, limit, raw)`:
     `Grants.may_read?/3`, then the agent in the tree. Both read the conversation as
     `Transcripts.conversation/3` folds it for the app (F-260, F-435), from the path the tree
     names: each entry its `kind` and what it says (a prompt's `text` and `images`, a reply's
     `text`, a call's `name`, `input`, `result`, `is_error`, `duration_ms`, `done: false` while
     it runs, a notice's `text` and `status`, an interrupt's `tool_use`, a system line's
-    `subtype`, `text` and `error`), with no time, uuid or offset, and a call's `id` only when
-    its call and its result come in different reads. A text is cut at a bound with how many
+    `subtype`, `text` and `error`), with no time or uuid, an `offset` only when a text was cut
+    (F-436), and a call's `id` only when its call and its result come in different reads. A text is cut at a bound with how many
     characters more it had (`…[+n chars]`); before the reader has read the file the entries
-    are `{:refused, :unknown_session}`. `look`: a delegate's state, held requests and its
-    newest entries, newest last: at most 10, each text cut at 500 characters, and as many as
+    are `{:refused, :unknown_session}`. `look`: a delegate's state, held requests, its
+    transcript's `path` once the reader has one, and its newest entries, newest last: at most 10, each text cut at 500 characters, and as many as
     fit in 4 KB of JSON, the newest always; Claude Code's own `queue` when it holds a text.
     `events: true` adds the last 16 KB of its event log (`Stream.log/4`) as `events`, `raw:
     true` the last 16 KB of its transcript (`Transcripts.text/4`) as `transcript`, each whole
@@ -184,13 +188,17 @@ defmodule CodingAgentFramework.MCP do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Extension, Grants}
-  alias CodingAgentFramework.MCP.Table
+  alias CodingAgentFramework.MCP.{AgentView, Table}
 
   @step 5_000
   # The most bytes of a log or a transcript one answer carries.
   @window 16_384
   # A read takes one byte past the window, so `lines/2` can tell a longer line from one that fits.
   @read_max @window + 1
+  # `service_logs`' `last` takes at most this many lines, and `match` a text of at most this many
+  # characters (F-436); both read within the window.
+  @logs_last 1_000
+  @logs_match 200
   # A look's conversation entries (F-435): at most this many, newest last, in at most this many
   # bytes of JSON (about 1k tokens), each text cut at this many characters. A page of
   # `transcript` holds `@page_entries` unless asked for up to `@page_max`, its texts cut at
@@ -345,11 +353,18 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "service_logs",
-      description: "A service's output from a byte offset; answers the text and the next offset.",
+      description:
+        "A service's output, at most 16 KB: from byte offset from, else the log's end. " <>
+          "match keeps the lines holding its text, last the newest n lines. Answers the text and the next offset.",
       inputSchema: %{
         type: "object",
-        properties: %{name: @name, from: %{type: "integer", minimum: 0}},
-        required: ["name", "from"]
+        properties: %{
+          name: @name,
+          from: %{type: "integer", minimum: 0},
+          last: %{type: "integer", minimum: 1, maximum: @logs_last},
+          match: %{type: "string", minLength: 1, maxLength: @logs_match}
+        },
+        required: ["name"]
       }
     },
     %{
@@ -411,16 +426,22 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "agents",
       description:
-        "The tree: each agent's name, kind, project, parent, account, state, waits, " <>
-          "transcript path (nil before it has one) and subagents (each with its agent_id). A delegate that ended shows only with all: true. " <>
+        "The tree: each agent's name, kind, project, parent, account, state, and only when set: " <>
+          "waits_on, dialog, tool (the call it runs, with its age), last (age of its last act), bg (background commands), " <>
+          "subagents (each with its agent_id). stale names sources not read for a minute. " <>
+          "A delegate that ended shows only with all: true; full: true answers the panel's whole map. " <>
           "An agent in state dialog waits on a startup dialog, and its dialog is that dialog's prompt in the inbox " <>
           "(id, kind, status, text, options). A person answers it, not an agent: tell the person its id and options.",
-      inputSchema: %{type: "object", properties: %{all: %{type: "boolean"}}}
+      inputSchema: %{
+        type: "object",
+        properties: %{all: %{type: "boolean"}, full: %{type: "boolean"}}
+      }
     },
     %{
       name: "look",
       description:
-        "An agent's state, open requests and newest conversation entries (at most 10, 4 KB). " <>
+        "An agent's state, open requests, transcript path and newest conversation entries (at most 10, 4 KB); " <>
+          "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes.",
       inputSchema: %{
         type: "object",
@@ -1032,13 +1053,16 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp act(ctx, caller, _id, "service_logs", %{"name" => name, "from" => from})
-       when is_integer(from) and from >= 0 do
+  defp act(ctx, caller, _id, "service_logs", %{"name" => name} = args) do
     {mod, server} = ctx.services
 
     with :ok <- service_ok(name),
+         {:ok, from, keep} <- logs_args(args),
          :ok <- Grants.may_use?(ctx.grants, caller),
-         do: mod.logs(server, name, from, max: @window)
+         {:ok, read} <- mod.logs(server, name, from, max: @window) do
+      read = if from == :last, do: whole_lines(read), else: Map.delete(read, :from)
+      {:ok, %{read | text: keep.(read.text)}}
+    end
   end
 
   defp act(ctx, caller, _id, "service_send", %{"name" => name, "input" => input})
@@ -1071,13 +1095,17 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # The agent's view by default (F-436), the panel's map with `full: true`.
   defp act(ctx, caller, _id, "agents", args) do
     {mod, server} = ctx.tracker
     all = is_map(args) and args["all"] == true
+    full = is_map(args) and args["full"] == true
 
     with :ok <- Grants.may_use?(ctx.grants, caller),
-         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: all),
-         do: {:ok, %{tree | agents: with_dialogs(ctx, tree.agents)}}
+         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: all) do
+      tree = %{tree | agents: with_dialogs(ctx, tree.agents)}
+      {:ok, if(full, do: tree, else: AgentView.tree(tree, System.os_time(:millisecond)))}
+    end
   end
 
   # F-310: a delegate on a startup dialog has no session yet, so the dialog is all there is to
@@ -1210,7 +1238,8 @@ defmodule CodingAgentFramework.MCP do
 
       answer =
         Map.merge(
-          %{state: a.state, requests: a.waits_on, entries: look_entries(read)},
+          %{state: a.state, requests: a.waits_on, entries: look_entries(read)}
+          |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )
 
@@ -1331,14 +1360,22 @@ defmodule CodingAgentFramework.MCP do
   # leaves empty or that only a reader of the file uses (its time, uuid and offset) left out,
   # and every text cut at `cap` characters, with how many more there were. A call's `id` is
   # kept only when its call and its result come in different reads, the one way to pair them.
+  # A cut entry keeps its `offset`, where its line starts, so `transcript(raw: true, from:
+  # offset)` reads it whole (F-436); a call's result is on a later line of that read.
   defp slim(%{kind: kind} = e, cap) do
     kept = Map.get(@entry_fields, kind, Map.keys(e) -- [:at, :uuid, :offset])
 
+    said =
+      e
+      |> Map.take([:kind, :agent | kept])
+      |> Map.reject(fn {k, v} -> v in [nil, false, ""] or {k, v} == {:images, 0} end)
+
+    slim = Map.new(said, fn {k, v} -> {k, cut(v, cap)} end)
+
     slim =
-      for {k, v} <- Map.take(e, [:kind, :agent | kept]),
-          v not in [nil, false, ""] and {k, v} != {:images, 0},
-          into: %{},
-          do: {k, cut(v, cap)}
+      if slim != said and is_integer(e[:offset]),
+        do: Map.put(slim, :offset, e.offset),
+        else: slim
 
     case e do
       %{kind: "tool_call", done: false} -> Map.merge(slim, %{id: e.id, done: false})
@@ -1457,6 +1494,52 @@ defmodule CodingAgentFramework.MCP do
 
   defp service_ok(name) do
     if is_binary(name), do: :ok, else: {:refused, {:bad, :args}}
+  end
+
+  # `service_logs`' read (from an offset, else the log's end) and the lines it keeps of it:
+  # those holding `match`, as typed, then the newest `last` of them (F-436).
+  defp logs_args(args) do
+    from = Map.get(args, "from", :last)
+    last = Map.get(args, "last")
+    match = Map.get(args, "match")
+
+    cond do
+      not (from == :last or (is_integer(from) and from >= 0)) ->
+        {:refused, {:bad, :from}}
+
+      not (last == nil or (is_integer(last) and last in 1..@logs_last)) ->
+        {:refused, {:bad, :last}}
+
+      not (match == nil or (is_binary(match) and String.length(match) in 1..@logs_match)) ->
+        {:refused, {:bad, :match}}
+
+      true ->
+        {:ok, from, &keep_lines(&1, match, last)}
+    end
+  end
+
+  defp keep_lines(text, nil, nil), do: text
+
+  defp keep_lines(text, match, last) do
+    lines = String.split(text, ~r/(?<=\n)/, trim: true)
+    lines = if match, do: Enum.filter(lines, &String.contains?(&1, match)), else: lines
+    lines = if last, do: Enum.take(lines, -last), else: lines
+    Enum.join(lines)
+  end
+
+  # The log's end starts where its window does, most often inside a line whose start is not in
+  # it, so the text starts at the next line, unless the window is one line. The byte before the
+  # window is not read, so a window that starts on a line's start drops that whole line too.
+  defp whole_lines(%{from: 0} = read), do: read
+
+  defp whole_lines(%{text: text, from: from} = read) do
+    case :binary.split(text, "\n") do
+      [cut, rest] when rest != "" ->
+        %{read | text: rest, from: from + byte_size(cut) + 1}
+
+      _one_line ->
+        read
+    end
   end
 
   # A line is looked for from the current start's offset: the tool takes no other.
