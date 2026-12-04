@@ -11,11 +11,11 @@ defmodule CodingAgentFramework.MCP.Plug do
   for another path, 405 for another method (there is no stream to `GET`). A request is one
   JSON-RPC message: `initialize`, `ping`, `tools/list` and `tools/call` get a JSON answer; a
   notification gets 202. A tool's outcome is its result's text, as JSON (`MCP.json/1`), with
-  `isError` unless it is `ok`; the raw lines of a `look` or a `transcript` (`events`,
-  `transcript`, `text`) follow it as their own text items, unescaped, each field naming its
-  item as `{"text_item": n}` (F-435). `reload`'s answer is an event stream that sends
-  `notifications/tools/list_changed` before the result, and `initialize` says the server sends
-  it (`listChanged`).
+  `isError` unless it is `ok`; the raw lines of a `look`, a `transcript` or a `service_logs`
+  (`events`, `transcript`, `text`) follow it as their own text items, unescaped, each field
+  naming its item as `{"text_item": n}` (F-435). `reload`'s answer is an event stream
+  that sends `notifications/tools/list_changed` before the result, and `initialize` says the
+  server sends it (`listChanged`).
 
       iex> plug = CodingAgentFramework.MCP.Plug
       iex> conn = Plug.Test.conn(:post, "/mcp", "{}") |> plug.call(plug.init(mcp: self()))
@@ -33,7 +33,11 @@ defmodule CodingAgentFramework.MCP.Plug do
   @max_body 8_000_000
   @protocol "2025-06-18"
   # The raw fields of an answer that go as their own text item (`content/2`).
-  @raw %{"look" => ["events", "transcript"], "transcript" => ["text"]}
+  @raw %{
+    "look" => ["events", "transcript"],
+    "transcript" => ["text"],
+    "service_logs" => ["text"]
+  }
 
   @impl true
   def init(opts), do: %{mcp: Keyword.fetch!(opts, :mcp)}
@@ -131,9 +135,9 @@ defmodule CodingAgentFramework.MCP.Plug do
     end
   end
 
-  # A look's or a transcript's raw lines go as their own text item, after the answer's JSON, so
-  # a JSONL line is not escaped a second time inside it (F-435): each `\n` and `"` of the
-  # lines would cost a byte more. The field holds `{"text_item": n}`, the item's place in
+  # A look's, a transcript's or a service log's raw lines go as their own text item, after the
+  # answer's JSON, so a line is not escaped a second time inside it (F-435, F-436): each `\n`
+  # and `"` of the lines would cost a byte more. The field holds `{"text_item": n}`, the item's place in
   # `content`, counted from 1, the JSON being the first. A text with no line, such as `events`'
   # `not followed (interactive)`, stays in place.
 
