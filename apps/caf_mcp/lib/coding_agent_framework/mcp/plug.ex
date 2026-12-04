@@ -11,7 +11,9 @@ defmodule CodingAgentFramework.MCP.Plug do
   for another path, 405 for another method (there is no stream to `GET`). A request is one
   JSON-RPC message: `initialize`, `ping`, `tools/list` and `tools/call` get a JSON answer; a
   notification gets 202. A tool's outcome is its result's text, as JSON (`MCP.json/1`), with
-  `isError` unless it is `ok`. `reload`'s answer is an event stream that sends
+  `isError` unless it is `ok`; the raw lines of a `look` or a `transcript` (`events`,
+  `transcript`, `text`) follow it as their own text items, unescaped, each field naming its
+  item as `{"text_item": n}` (F-435). `reload`'s answer is an event stream that sends
   `notifications/tools/list_changed` before the result, and `initialize` says the server sends
   it (`listChanged`).
 
@@ -30,6 +32,8 @@ defmodule CodingAgentFramework.MCP.Plug do
   @header "x-caf-token"
   @max_body 8_000_000
   @protocol "2025-06-18"
+  # The raw fields of an answer that go as their own text item (`content/2`).
+  @raw %{"look" => ["events", "transcript"], "transcript" => ["text"]}
 
   @impl true
   def init(opts), do: %{mcp: Keyword.fetch!(opts, :mcp)}
@@ -115,7 +119,7 @@ defmodule CodingAgentFramework.MCP.Plug do
 
   defp outcome(conn, id, tool, outcome) do
     result = %{
-      content: [%{type: "text", text: JSON.encode!(MCP.json(outcome))}],
+      content: content(MCP.json(outcome), Map.get(@raw, tool, [])),
       isError: elem(outcome, 0) != :ok
     }
 
@@ -126,6 +130,33 @@ defmodule CodingAgentFramework.MCP.Plug do
       reply(conn, id, result)
     end
   end
+
+  # A look's or a transcript's raw lines go as their own text item, after the answer's JSON, so
+  # a JSONL line is not escaped a second time inside it (F-435): each `\n` and `"` of the
+  # lines would cost a byte more. The field holds `{"text_item": n}`, the item's place in
+  # `content`, counted from 1, the JSON being the first. A text with no line, such as `events`'
+  # `not followed (interactive)`, stays in place.
+
+  defp content(%{"ok" => ok} = json, [_ | _] = keys) when is_map(ok) do
+    {ok, items} =
+      Enum.reduce(keys, {ok, []}, fn key, {ok, items} ->
+        case ok do
+          %{^key => text} when is_binary(text) ->
+            if String.contains?(text, "\n"),
+              do:
+                {Map.put(ok, key, %{"text_item" => length(items) + 2}),
+                 items ++ [%{type: "text", text: text}]},
+              else: {ok, items}
+
+          _ ->
+            {ok, items}
+        end
+      end)
+
+    [%{type: "text", text: JSON.encode!(%{json | "ok" => ok})} | items]
+  end
+
+  defp content(json, _keys), do: [%{type: "text", text: JSON.encode!(json)}]
 
   defp rpc(id, result), do: %{jsonrpc: "2.0", id: id, result: result}
   defp reply(conn, id, result), do: send_json(conn, rpc(id, result))
