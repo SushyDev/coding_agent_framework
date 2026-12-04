@@ -177,8 +177,17 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert pids(ctx) == {:ok, pids}
     assert hook_secret(ctx.home) == secret
 
-    # The rows came back with the start: a third delegate is past the parent's cap of two.
-    assert {:refused, {:cap, _}} =
+    # The rows came back with the start. Both reports are taken, so neither delegate holds a
+    # slot of the parent's cap of two (F-437), and a third starts.
+    {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
+
+    {:ok, _} =
+      await(fn ->
+        rows = Delegates.Table.rows(ddb, "ws")
+        if length(rows) == 2 and Enum.all?(rows, &(&1.report == "taken")), do: {:ok, rows}
+      end)
+
+    assert {:ok, %{delegate: "app-unit-three"}} =
              MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/three"))
   end
 
