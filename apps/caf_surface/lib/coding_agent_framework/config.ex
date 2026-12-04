@@ -97,6 +97,29 @@ defmodule CodingAgentFramework.Config do
     that runs agents too (F-203): `{:bad, :env}` without it;
     `tool_timeout` and `margin`, Claude Code's MCP tool timeout and what `run_delegate` keeps
     under it;
+  - `claude_settings`: the Claude Code settings every session the framework starts shares
+    (F-433), written into each account's settings files (`Accounts.prepare/3`'s `:settings`),
+    so a main session and every delegate start with them. `claude_settings/0` gives the
+    defaults; a key the config names replaces its default, and a key set to nil drops it,
+    leaving Claude Code's own default. A session's own launch options still go over them. A
+    key the framework writes itself, the ones `ClaudeCLI.Options` refuses an agent
+    (`autoContinueAtUsageLimit`, `hooks`, `statusLine`, `remoteControlAtStartup`,
+    `disableAllHooks`, `env`, and the `skillOverrides` entry `auto-mode-setup`), is refused by
+    name, `{:bad, :claude_settings, {:reserved, key}}`; so is an `autoCompactWindow` that is
+    not a whole number of at least 100 000 tokens, which Claude Code would drop without a word,
+    `{:bad, :claude_settings, {:autoCompactWindow, value}}`;
+
+        iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
+        ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me", claude_settings: %{"autoCompactWindow" => 400_000})
+        iex> c.claude_settings["autoCompactWindow"]
+        400000
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me",
+        ...>   claude_settings: %{"autoContinueAtUsageLimit" => false})
+        {:refused, {:bad, :claude_settings, {:reserved, "autoContinueAtUsageLimit"}}}
+
   - `user`: the OS user's name, which every launch passes as `USER` (the app gives it; no part
     reads it from the environment). Required on macOS, where Claude Code finds the login's
     Keychain item, whose account is the OS user, by `USER` alone: `{:refused, {:bad, :user}}`
@@ -411,7 +434,20 @@ defmodule CodingAgentFramework.Config do
   @agent_keys [:accounts, :ports, :claude]
   # What only an agent's part reads, so a config with `agents: false` that sets it is refused
   # (F-209): an app that sets `usable` there would believe a start is guarded.
-  @agent_only [:usable, :tool_hooks, :extensions, :dialogs, :permission_modes]
+  @agent_only [:usable, :tool_hooks, :extensions, :dialogs, :permission_modes, :claude_settings]
+  # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
+  # settings schema: compact at 300k tokens of context, not the model's own point; the word
+  # `ultracode` in a prompt starts no workflow; no session quality survey, whose digit keys a
+  # typed message could answer; and no recap of the session at a person's return, a request
+  # nobody reads.
+  @claude_settings %{
+    "autoCompactWindow" => 300_000,
+    "workflowKeywordTriggerEnabled" => false,
+    "feedbackSurveyRate" => 0,
+    "awaySummaryEnabled" => false
+  }
+  # Claude Code 2.1.322 takes no smaller window (its schema's floor, and the docs').
+  @least_window 100_000
   defstruct [
     :home,
     :instance,
@@ -420,6 +456,7 @@ defmodule CodingAgentFramework.Config do
     accounts: [],
     ports: nil,
     claude: nil,
+    claude_settings: @claude_settings,
     user: nil,
     workstation: "ws",
     scope: :none,
@@ -552,6 +589,9 @@ defmodule CodingAgentFramework.Config do
       not permission_modes?(Map.get(fields, :permission_modes, %{})) ->
         {:refused, {:bad, :permission_modes}}
 
+      (bad = bad_claude_settings(Map.get(fields, :claude_settings, %{}))) != nil ->
+        {:refused, {:bad, :claude_settings, bad}}
+
       not is_boolean(Map.get(fields, :agents, true)) ->
         {:refused, {:bad, :agents}}
 
@@ -624,6 +664,7 @@ defmodule CodingAgentFramework.Config do
 
       true ->
         fields = Map.update(fields, :nice, %{default: 10}, &Map.merge(%{default: 10}, &1))
+        fields = Map.update(fields, :claude_settings, @claude_settings, &shared_settings/1)
         c = struct!(__MODULE__, fields)
         c = if c.user && is_map(c.env), do: %{c | env: Map.put(c.env, :user, c.user)}, else: c
         c = %{c | secret_file: c.secret_file || path(c, "intake.secret")}
@@ -978,6 +1019,44 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp permission_modes?(_), do: false
+
+  @doc """
+  The shared Claude Code settings a config that names no `claude_settings` gives every session
+  (F-433): `autoCompactWindow` 300 000, `workflowKeywordTriggerEnabled` false,
+  `feedbackSurveyRate` 0 and `awaySummaryEnabled` false. `autoContinueAtUsageLimit` true is
+  not among them: `Accounts` writes it itself, whatever the config says ("Usage limits").
+
+      iex> CodingAgentFramework.Config.claude_settings()["autoCompactWindow"]
+      300000
+  """
+  @spec claude_settings() :: %{String.t() => term}
+  def claude_settings, do: @claude_settings
+
+  # The defaults with the config's keys over them; a key set to nil is dropped.
+  defp shared_settings(own) do
+    @claude_settings
+    |> Map.merge(own)
+    |> Map.reject(fn {_key, value} -> value == nil end)
+  end
+
+  # Why `claude_settings` is out of shape, or nil. The keys the framework writes are refused as
+  # an agent's own options refuse them, by the one list in `ClaudeCLI.Options`.
+  defp bad_claude_settings(settings) when is_map(settings) do
+    shared = shared_settings(settings)
+
+    with nil <- Enum.find_value(Map.keys(settings), &if(not is_binary(&1), do: {:bad_key, &1})),
+         {:ok, _} <- ClaudeCLI.Options.check(%{settings: shared}) do
+      case Map.fetch(shared, "autoCompactWindow") do
+        {:ok, n} when not is_integer(n) or n < @least_window -> {:autoCompactWindow, n}
+        _ -> nil
+      end
+    else
+      {:refused, {:bad_option, _key, why}} -> why
+      bad -> bad
+    end
+  end
+
+  defp bad_claude_settings(_settings), do: :not_a_map
 
   defp operator?(fields) do
     op = Map.get(fields, :operator, "operator")

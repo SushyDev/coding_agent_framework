@@ -4938,6 +4938,21 @@ without it.
   prompt the operator typed, and the operator then had to type the request again. The rule
   adds to the account's and the agent's own `allow` rules, and an account file written before
   F-298 still gets it.
+- Every session the framework starts shares one set of Claude Code settings, the config's
+  `claude_settings` (decided, F-433), written into each account's settings files under the
+  framework's own entries and under an agent's launch options. By default, from Claude Code
+  2.1.322's own settings schema: `autoCompactWindow` 300 000 (compact at about 300k tokens of
+  context, not the model's own point; the release takes at least 100 000 and caps it at the
+  model's window), `workflowKeywordTriggerEnabled` false (the word `ultracode` in a prompt
+  starts no multi-agent workflow), `feedbackSurveyRate` 0 (no quality survey, whose digit keys a
+  typed message could answer) and `awaySummaryEnabled` false (no recap at a person's return).
+  A config's key replaces its default and a nil drops it. A key the framework writes itself is
+  refused by name, as an agent's launch options refuse it: `autoContinueAtUsageLimit` (always
+  true, "Usage limits"), `hooks`, `statusLine`, `remoteControlAtStartup`, `disableAllHooks`,
+  `env` and the `auto-mode-setup` skill entry. The launch's `env -i` keeps out an inherited variable
+  that would override these (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `DISABLE_AUTO_COMPACT`).
+  In 2.1.322 `ultrareview` is no prompt keyword (only the `/ultrareview` command starts one);
+  `ultraplan` is, behind a server flag no setting turns off (F-433's findings).
 - Check against each pinned Claude Code release what the help leaves open: which settings a
   launch reads, whether `--append-system-prompt` has a file form, and how a tool pattern with a
   comma or a space inside its rule is split (F-110). Until the file form is confirmed, the
