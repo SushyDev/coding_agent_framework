@@ -100,8 +100,10 @@ defmodule CodingAgentFramework.ClaudeCLI do
   # whose init reads `"default"`: Claude Code asks before a tool runs.
   @permission_modes ~w(acceptEdits auto bypassPermissions manual dontAsk plan)
 
-  # A title's bound, in bytes: long enough for "<org> - <project>", short enough for a list.
-  @title_max 120
+  # A title's bound, in characters, as Claude Code caps a session's name (F-427b).
+  @title_max 200
+  # And a byte cap, so a few characters of many combining marks stay a short argv word.
+  @title_bytes 800
 
   # Set by the framework, not given by the caller, so no launch can leave it out.
   @fixed [{"DISABLE_AUTOUPDATER", "1"}]
@@ -204,8 +206,10 @@ defmodule CodingAgentFramework.ClaudeCLI do
   `--remote-control` (Remote Control's list and the screen show it). The agent name stays the
   address other agents message. A title is a word as the other launch words are, so spaces and
   a hyphen inside it are fine, but not a leading hyphen, a control character such as a newline,
-  or more than #{@title_max} bytes. It goes into the argv as one element, so no shell splits
-  it; over ssh `Shell` quotes it in single quotes as it quotes every word.
+  or more than #{@title_max} characters, Claude Code's own bound for a name (F-427b), or
+  #{@title_bytes} bytes. It goes
+  into the argv as one element, so no shell splits it; over ssh `Shell` quotes it in single
+  quotes as it quotes every word.
 
       iex> CodingAgentFramework.ClaudeCLI.title("Acme - shop")
       {:ok, "Acme - shop"}
@@ -214,8 +218,8 @@ defmodule CodingAgentFramework.ClaudeCLI do
   """
   @spec title(term) :: {:ok, String.t()} | {:refused, {:bad, :title}}
   def title(title) do
-    if is_binary(title) and byte_size(title) <= @title_max and String.valid?(title) and
-         word?(title),
+    if is_binary(title) and String.valid?(title) and String.length(title) <= @title_max and
+         byte_size(title) <= @title_bytes and word?(title),
        do: {:ok, title},
        else: {:refused, {:bad, :title}}
   end
@@ -476,7 +480,11 @@ defmodule CodingAgentFramework.ClaudeCLI do
   defp optional_word(opts, key),
     do: if(Keyword.has_key?(opts, key), do: word(opts, key), else: {:ok, nil})
 
-  defp word?(v), do: v != "" and not String.starts_with?(v, "-") and not (v =~ ~r/[[:cntrl:]]/)
+  # A line or paragraph separator breaks a line as a newline does; the match needs UTF-8.
+  defp word?(v),
+    do:
+      String.valid?(v) and v != "" and not String.starts_with?(v, "-") and
+        not (v =~ ~r/[[:cntrl:]\x{2028}\x{2029}]/u)
 
   defp prompt(role, opts, resume) do
     case Keyword.get(opts, :prompt) do

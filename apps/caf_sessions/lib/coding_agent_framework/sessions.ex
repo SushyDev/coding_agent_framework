@@ -339,8 +339,13 @@ defmodule CodingAgentFramework.Sessions do
   and a main session's `title:` (`ClaudeCLI.title/1`, refused `{:bad, :title}` before any row,
   and on a delegate), its display title in `--name` and `--remote-control` in place of `name`,
   kept on the row, and which any start or resume that names none keeps from the row, as
-  `meta:`. The name stays the agent's address, and the start is confirmed by the session file
-  that carries the title. A main session's `trusted: :checkout` says its `cwd:` is the checkout
+  `meta:`. The name stays the agent's address. The start is confirmed by the session file of the
+  process the hold's record names, whatever name Claude Code gave it (F-427b); with none, one
+  with the launch's name only when its process is the record's child and no other row's, never
+  the file of a session that holds the name; with no record read yet, none. At each `Registry`
+  cue the row takes that file's `name` and `nameSource` (`session_name`, `name_source`), and a
+  main session's title follows the name while `ClaudeCLI.title/1` takes it, so a resume launches
+  under the name Claude Code showed. A main session's `trusted: :checkout` says its `cwd:` is the checkout
   the app configured for it (F-286, the module doc's "A startup dialog"), kept on the row as
   `trust`, which a start or resume in the same folder that names none keeps; any other value,
   or one on a delegate or a worktree's start, is refused `{:bad, :trusted}` before any row. A
@@ -2690,10 +2695,11 @@ defmodule CodingAgentFramework.Sessions do
     :ok
   end
 
-  # The status line's effort (F-347): each running interactive row of `account` with no call
-  # under way takes the newest reading of its own session, the `Registry` row of its live
-  # process with its session id, when that names a level the framework knows. Only a change is
-  # written. A row with no reading keeps what its launch wrote.
+  # What Claude Code says of each running interactive row of `account` with no call under way,
+  # read from its own session's file, the `Registry` row of its live process with its session
+  # id: the status line's effort, when it names a level the framework knows (F-347), and the
+  # session's name (F-427b). Only a change is written. A row with no reading keeps what its
+  # launch wrote.
   defp take_lines(%{registry: nil}, _account), do: :ok
 
   defp take_lines(state, account) do
@@ -2704,12 +2710,41 @@ defmodule CodingAgentFramework.Sessions do
       for row <- rows,
           file = Enum.find(files, &(&1.session_id == row.session_id and &1.pid == row.pid)),
           file && file.alive == :live,
-          (effort = file.line_effort) in ClaudeCLI.efforts(),
-          {row.effort, row.effort_source} != {effort, "status_line"},
-          do: write(state, row, effort: effort, effort_source: "status_line")
+          fields = line_fields(row, file) ++ name_fields(row, file),
+          fields != [],
+          do: write(state, row, fields)
     end
 
     :ok
+  end
+
+  defp line_fields(row, file) do
+    effort = file.line_effort
+
+    if effort in ClaudeCLI.efforts() and
+         {row.effort, row.effort_source} != {effort, "status_line"},
+       do: [effort: effort, effort_source: "status_line"],
+       else: []
+  end
+
+  # The session's name as its file has it: the launch's `--name`, another when a live session
+  # held that one, or a person's `/rename`. A main session's title follows it, so a resume
+  # launches under it, while `ClaudeCLI.title/1` takes it (200 characters, as Claude Code caps a
+  # name, and no leading hyphen); a delegate has no title (`ClaudeCLI` refuses one).
+  defp name_fields(_row, %{name: nil}), do: []
+
+  defp name_fields(row, %{name: name} = file) do
+    named =
+      if {row[:session_name], row[:name_source]} != {name, file.name_source},
+        do: [session_name: name, name_source: file.name_source],
+        else: []
+
+    titled =
+      if row.kind == "main" and row[:title] != name and match?({:ok, _}, ClaudeCLI.title(name)),
+        do: [title: name],
+        else: []
+
+    named ++ titled
   end
 
   # A confirmed switch's fields (F-356): the operator's word for the model; the level, from the
@@ -2809,17 +2844,20 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  # Confirms: the session file of a live process with the session's name, while its socket is
-  # live. A dead socket while that file names a live process is `{:unheld, file}`: its dtach
-  # was killed hard and the process runs on. `{:dead, _}` only for a dead socket with no such
-  # file; any read that fails is `{:unknown, _}`.
+  # Confirms: the session file of this hold's live process (`own_files/4`), while its socket is
+  # live. Never a file by its name alone (F-427b, `Start.tla`'s `RecordFindsFile` and
+  # `ConfirmedIsOwn`): Claude Code gives the session another name than `--name` when a live
+  # session holds that one, and that session's file carries the name. A dead socket while the
+  # file names a live process is `{:unheld, file}`: its dtach was killed hard and the process
+  # runs on. `{:dead, _}` only for a dead socket with no such file; any read that fails is
+  # `{:unknown, _}`.
   defp confirm(state, row, read?) do
     with {:ok, socket} <- Holder.state(state.holder, row.socket),
+         {:ok, reading} <- held(state, row),
          {:ok, registry} <- registry(state),
          {:ok, _} <- if(read?, do: Registry.read(registry), else: {:ok, :cued}),
-         {:ok, %{rows: files}} <- Registry.rows(registry, row.account) do
-      # The file carries the name the launch gave `--name`: the title, else the agent name.
-      named = Enum.filter(files, &(&1.name == (row[:title] || row.name)))
+         {:ok, %{rows: files}} <- Registry.rows(registry, row.account),
+         {:ok, named} <- own_files(state, row, reading, files) do
       file = Enum.find(named, &(&1.alive == :live))
 
       cond do
@@ -2853,6 +2891,31 @@ defmodule CodingAgentFramework.Sessions do
     do: if(Holder.Process.dead?(reading), do: {:dead, dead}, else: {:unknown, {:held, reading}})
 
   defp no_init(reading), do: {:unknown, {:held, reading}}
+
+  # The files of this hold's process: the one whose pid the hold's record names. The wrapper
+  # writes the record before it runs the program, and a hold removes the last one's first, so
+  # the record is this hold's. With no such file, one that carries the launch's name, but only
+  # when its process is the record's child and no other row's: a program that runs Claude Code
+  # as a child, not by exec, leaves the record naming itself. A file by its name alone may be
+  # the session that holds the name, or an earlier process of this agent left unheld. With no
+  # record read yet, none: the start is not confirmed yet.
+  defp own_files(state, row, %{record: %{pid: pid}}, files) do
+    case Enum.filter(files, &(&1.pid == pid)) do
+      [] -> children(state, row, pid, files)
+      own -> {:ok, own}
+    end
+  end
+
+  defp own_files(_state, _row, _no_record_yet, _files), do: {:ok, []}
+
+  defp children(state, row, pid, files) do
+    others = for r <- Table.rows(state.db, state.host.name), r.id != row.id, r.pid, do: r.pid
+    named = Enum.filter(files, &(&1.name == (row[:title] || row.name) and &1.pid not in others))
+    opts = [env: state.ps.env, ps: state.ps.ps, timeout: 5_000]
+
+    with {:ok, parents} <- Holder.Process.parents(state.host, Enum.map(named, & &1.pid), opts),
+         do: {:ok, Enum.filter(named, &(parents[&1.pid] == pid))}
+  end
 
   defp file_of(row, record),
     do: %{pid: record.pid, proc_start: record.start, session_id: row.session_id}
@@ -3702,6 +3765,8 @@ defmodule CodingAgentFramework.Sessions do
 
     case Holder.Process.read(state.procs, [socket]) do
       {:ok, %{^socket => reading}} -> {:ok, reading}
+      # A reading that leaves this socket out names no record: never a find by name.
+      {:ok, _other} -> {:unknown, :no_reading}
       other -> other
     end
   end

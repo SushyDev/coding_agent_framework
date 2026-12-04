@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
 
   - `waits_on`, when it waits on something: what to answer, or tell a person to answer.
   - `dialog`, the startup dialog's prompt an agent in state `dialog` waits on (F-310).
+  - `session_name`, the name Claude Code shows for the session (F-427b), when it is not `name`:
+    a title, a name Claude Code chose when a live session held the launch's, or a `/rename`.
   - `tool`, the call it runs now, as its name and age (`"Bash 3s"`): whether it is stuck.
   - `last`, the age of the last thing it did (`"4m"`): whether it is quiet.
   - `bg`, its background commands while there is one (`count`, and `since` as an age, `groups`
@@ -54,6 +56,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       [
         waits_on: a[:waits_on],
         dialog: a[:dialog],
+        session_name: if(a[:session_name] != a[:name], do: a[:session_name]),
         tool: call(a[:tool], now),
         last: ago(a[:last_event_at], now),
         bg: background(a[:background], a[:state], now),

@@ -40,6 +40,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   after the start's call (F-424), or NULL for a launch that named none. `title`
   is a main session's display title, which its launch gives `--name` and `--remote-control` in
   the name's place, or NULL for none (the name then); the name stays its address (F-275).
+  `session_name` and `name_source` are the `name` and `nameSource` of the session file of the
+  row's running interactive process, as Claude Code wrote them (F-427b): the launch's `--name`,
+  another when a live session held that one (`collision`), or a person's `/rename` (`user`).
+  NULL until a read finds the file, and again at each start. A main session's `title` follows
+  `session_name`, so a resume launches under the name Claude Code shows.
   `trust` is the operator's rule that trusts the start's folder (F-286): `worktree` (a worktree
   the start made) or `checkout` (a main session's configured checkout), or NULL: the folder's
   trust dialog is then a person's.
@@ -100,7 +105,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
-              effort_source model_id claude)a
+              effort_source model_id claude session_name name_source)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -112,7 +117,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     move_from TEXT, move_to TEXT, move_act INTEGER, move_deadline INTEGER, dialog TEXT,
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
-    claude TEXT,
+    claude TEXT, session_name TEXT, name_source TEXT,
     UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -127,7 +132,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # metadata (F-154), a usage limit (F-185), a menu on a running screen (F-198), and a main
   # session's title (F-275), and the folder rule a start is trusted by (F-286), and the effort a
   # start launched (F-346), and where the effort came from (F-347), and the model id a switch
-  # confirmed (F-357), and the program a start launched (F-424).
+  # confirmed (F-357), and the program a start launched (F-424), and the
+  # name Claude Code gave the session (F-427b).
   @added [
     agents: [
       "release TEXT",
@@ -149,7 +155,9 @@ defmodule CodingAgentFramework.Sessions.Table do
       "effort TEXT",
       "effort_source TEXT",
       "model_id TEXT",
-      "claude TEXT"
+      "claude TEXT",
+      "session_name TEXT",
+      "name_source TEXT"
     ]
   ]
 
@@ -263,7 +271,9 @@ defmodule CodingAgentFramework.Sessions.Table do
                :effort,
                :effort_source,
                :model_id,
-               :claude
+               :claude,
+               :session_name,
+               :name_source
              ])
 
       Store.transaction(db, fn ->
@@ -311,7 +321,8 @@ defmodule CodingAgentFramework.Sessions.Table do
 
     reset =
       "reason = NULL, viewer = NULL, pid = NULL, proc_start = NULL, worktree = NULL, " <>
-        "dialog = NULL, answers = NULL, end_asked = NULL, ended_at = NULL"
+        "dialog = NULL, answers = NULL, end_asked = NULL, ended_at = NULL, " <>
+        "session_name = NULL, name_source = NULL"
 
     sets =
       Enum.map_join(keys -- [:host, :name], ",", &"#{&1} = excluded.#{&1}") <>

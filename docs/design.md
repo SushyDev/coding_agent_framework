@@ -2859,9 +2859,15 @@ or goes stale), so a settle that met a socket dtach had not removed yet is taken
 socket goes. A row whose start answered unknown is read again at each `Registry` read until it
 is running or gone, and is an orphan, as above, when its socket is dead while its file names a
 live process. A name whose row is unknown,
-orphan, starting or stopping is not free for a new start: its process may live. A start is confirmed by the session file's `name`, which
-`--name` sets; a check against each pinned Claude Code release confirms it, with the Remote
-Control check. `Start.tla` models the start and its adoption, for every session's start and
+orphan, starting or stopping is not free for a new start: its process may live. A start is confirmed by the session file of
+the process whose pid the hold's record names (F-427b), and by the file's `name` only when no
+file names that pid and the file's process is the record's child and no other row's (a program
+that runs Claude Code as a child, not by exec), never by the name alone, which would take the
+file of the session that holds the name (`ConfirmedIsOwn`): Claude Code
+writes the `--name` there, unless another live session on the host holds that name, when it
+gives the session another (`nameSource` `collision`), and a person's `/rename` changes it at
+any time (`Start.tla`'s `Yields`, `RecordFindsFile`). A check against each pinned Claude Code
+release confirms that the file carries `--name`, with the Remote Control check. `Start.tla` models the start and its adoption, for every session's start and
 resume, with its worktree and setup; `Delegate.tla` leaves the start abstract and relies on it.
 
 **The worktree** of a start (`Start.tla` with `Worktrees`; F-55's build note):
@@ -5007,7 +5013,19 @@ without it.
   `"<org> - <project>"`), which its launch passes to `--name` and `--remote-control`; with
   none, its agent name. The agent name stays the address other agents message. A resume that
   names no title keeps the row's, so the app changes a stopped main's title at its resume.
-  The start is confirmed by the session file that carries the title (F-275).
+  The start is confirmed by its process's session file, whatever name it carries (F-275,
+  F-427b).
+- **A session's name is Claude Code's** (F-427b). The name Claude Code shows for an
+  interactive session, in `/resume`, the status line's `session_name` and Remote Control, is the
+  session file's `name`: the launch's `--name`, another when a live session held that one, or a
+  person's `/rename` (2.1.322: `/rename` writes the session file's `name` and `nameSource`,
+  the transcript's `custom-title`, and the status line's `session_name`). At each `Registry`
+  cue `Sessions` copies the `name` and `nameSource` of a running interactive row's own file (its
+  pid and session id) onto the row as `session_name` and `name_source`, and a main session's
+  `title` with them when `ClaudeCLI.title/1` takes the name (200 characters, Claude
+  Code's own cap, and no leading hyphen or control character), so a resume launches under the name a person last saw. The
+  agent name stays the row's address; the tree (`agents`, the `Tracker`) shows `session_name`
+  beside it, nil for a headless delegate and before a read. A delegate keeps no title yet.
 - An interactive session in a new directory meets the workspace trust dialog first, and until it
   is trusted Claude Code runs no status line; a project whose `CLAUDE.md` imports a file outside
   its folder meets the imports dialog next. Neither sends a hook event, and no session file

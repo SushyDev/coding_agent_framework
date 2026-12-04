@@ -427,7 +427,7 @@ defmodule CodingAgentFramework.MCP do
       name: "agents",
       description:
         "The tree: each agent's name, kind, project, parent, account, state, and only when set: " <>
-          "waits_on, dialog, tool (the call it runs, with its age), last (age of its last act), bg (background commands), " <>
+          "waits_on, dialog, session_name (Claude Code's name for the session, when not its name), tool (the call it runs, with its age), last (age of its last act), bg (background commands), " <>
           "subagents (each with its agent_id). stale names sources not read for a minute. " <>
           "A delegate that ended shows only with all: true; full: true answers the panel's whole map. " <>
           "An agent in state dialog waits on a startup dialog, and its dialog is that dialog's prompt in the inbox " <>

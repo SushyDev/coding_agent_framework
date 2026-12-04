@@ -95,7 +95,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
   writes the file: `"/proc"` on Linux, or a test's own directory where it wrote that file. The file has 2.1.322's shape in the fields the framework reads (`pid`,
   `sessionId`, `cwd`, `startedAt`, `procStart`, `kind`, `name`, `status`, `updatedAt`, and
   `waitingFor` while a dialog is drawn) plus `version`. Written with `session_file: false`, it
-  writes none. It records its pid in `<dir>/pids/`, and exits after `idle` seconds with no key.
+  writes none. Written with `yield: suffix` (letters, digits, spaces and dashes), it plays a
+  start whose `--name` another live session holds: its name is the launch's with `suffix`, in
+  the file with `nameSource` `collision`, as 2.1.322 yields a held name (F-427b). It records its pid in `<dir>/pids/`, and exits after `idle` seconds with no key.
   """
 
   import CodingAgentFramework.TestHost, only: [program!: 1, stand_in_idle: 0]
@@ -317,12 +319,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
       end
 
     suffix = suffix <> if(status != "", do: "-line#{status}", else: "")
+
+    # A name a live session holds: Claude Code gives this one the name with a suffix (F-427b).
+    yield = Keyword.get(opts, :yield, "")
+    true = yield =~ ~r/\A[A-Za-z0-9 -]*\z/
+    suffix = suffix <> if(yield != "", do: "-yield" <> String.replace(yield, " ", "_"), else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once, status}}
+       {redraw, every, proc_start, stat_dir, marks, once, status, yield}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -459,7 +466,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once, status}} = flags
+     {redraw, every, proc_start, stat_dir, marks, once, status, yield}} = flags
 
     ~s"""
     #!#{program!(:bash)}
@@ -487,6 +494,12 @@ defmodule CodingAgentFramework.ScreenStandIn do
         *) shift ;;
       esac
     done
+    # With `yield`, the name a live session holds: the file gets it with the suffix, as
+    # `collision` (F-427b), and the rule above the box draws that one.
+    name_source=''
+    if [ -n '#{yield}' ] && [ -n "$name" ]; then
+      name="$name#{yield}" name_source=', "nameSource": "collision"'
+    fi
     # With `marks`, a folder `.claude.json` marks trusted by its real path shows no trust
     # dialog (F-255). Only then is the file read: a test VM may inherit a config dir that is
     # not its own.
@@ -533,8 +546,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
       [ "$1" = waiting ] && waiting=', "waitingFor": "dialog open"'
       #{program!(:mkdir)} -p "${file%/*}"
       wrote_at=$(ms)
-      printf '{"pid": %d, "sessionId": "%s", "cwd": "%s", "startedAt": %s, "procStart": "%s", "version": "%s", "kind": "interactive", "name": "%s", "status": "%s", "updatedAt": %s%s}' \\
-        $$ "${resume:-stand-in-$$}" "$(json "$PWD")" "$started" "$start" '#{release}' "$(json "$name")" "$1" "$wrote_at" "$waiting" > "$file.tmp"
+      printf '{"pid": %d, "sessionId": "%s", "cwd": "%s", "startedAt": %s, "procStart": "%s", "version": "%s", "kind": "interactive", "name": "%s", "status": "%s", "updatedAt": %s%s%s}' \\
+        $$ "${resume:-stand-in-$$}" "$(json "$PWD")" "$started" "$start" '#{release}' "$(json "$name")" "$1" "$wrote_at" "$waiting" "$name_source" > "$file.tmp"
       #{program!(:mv)} -f "$file.tmp" "$file"
     }
     # The rule above the box: the fixture's, or with --name the name in it, as 2.1.322 draws it.

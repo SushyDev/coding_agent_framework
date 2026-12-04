@@ -40,9 +40,9 @@
 (*             every hold has one (`pidFile`); a process's liveness by its *)
 (*             pid and start time; a signal sent only to the process with  *)
 (*             the record's pid and start time;                            *)
-(*   Registry  the session file, matched by the session's name, with its   *)
-(*             `status` (`busy` while a turn runs); its cue when the       *)
-(*             process a file names is gone;                               *)
+(*   Registry  the session file, matched by the pid the hold's record      *)
+(*             names (F-427b), with its `status` (`busy` while a turn      *)
+(*             runs); its cue when the process a file names is gone;       *)
 (*   TmuxSampler its cue when a held socket goes away (absent or stale);   *)
 (*   Recoveries the end of an orphan row's process and of one a stop's     *)
 (*             deadline passed with, by the row's record: TERM, then KILL, *)
@@ -167,6 +167,29 @@
 (* fails only while the name's clears are fewer than `MaxClears`, which    *)
 (* bounds the failures; with it 0 every KILL ends its process.             *)
 (*                                                                         *)
+(* A session's name (F-427b, `Yields`): Claude Code writes the name the     *)
+(* launch gave `--name` into the session file, unless another live session *)
+(* on the host holds it: then the file has another name (`nameSource`      *)
+(* `collision`). A person's `/rename` changes it at any time after. So a   *)
+(* file is found by the pid in the hold's record, which the wrapper wrote  *)
+(* before it ran the program: the record is this hold's (a hold removes    *)
+(* the last one's first), and a pid names one live process, so the file   *)
+(* that names the record's pid is this start's whatever its name           *)
+(* (RecordFindsFile). Only when no file names that pid does the code take *)
+(* one with the launch's name, for a program that runs Claude Code as a    *)
+(* child, not by exec, and then only a file whose process is the record's  *)
+(* child and no other row's. That guard matters: a name is yielded only    *)
+(* because another live session holds it (`names[s].holder`, a foreign    *)
+(* process), so an unguarded find by the name takes the holder's file and  *)
+(* the row runs with another session's process (TakenByName, the Break     *)
+(* NameUnguarded, fails ConfirmedIsOwn). Here every hold execs, so the     *)
+(* guarded fallback finds nothing the find by pid does not. `yielded` says *)
+(* the file's name is not the launch's. Sessions then copies the file's    *)
+(* name onto the row of that process at each Registry cue, and a main      *)
+(* session's title with it,                                                *)
+(* so a resume launches under it: a fact copied by the row's one writer,   *)
+(* newest, as the status line's effort is (F-347), left out here.          *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Start_<value>.cfg that TLC must fail.                       *)
 (*                                                                         *)
@@ -231,7 +254,8 @@ CONSTANTS
     MaxClears,    \* a person's clears of each name's ends; a KILL fails only while fewer
     SplitEnds,    \* Recoveries' claim and its end are two steps, so a restart may cut between
     Sweep,        \* rows end for good, and their trees are swept (F-311)
-    Break         \* "none", or the guard removed (see Breaks)
+    Yields,       \* a session file may name the session other than its launch did (F-427b)
+    Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -274,13 +298,16 @@ Breaks == {
     "CopyWhileKept",      \* the sweep removes the copy of a tree it kept
     "NoCopyRetry",        \* a sweep that finds the tree absent leaves its copy
     \* F-324: a removal act a restart cut or git did not answer
-    "CutClaimKept"        \* a sweep claims the cut act's own state, which Acts refuses
+    "CutClaimKept",       \* a sweep claims the cut act's own state, which Acts refuses
+    \* F-427b: a session file named other than the launch's --name
+    "ConfirmByName",      \* the file is found by the launch's name, not the record's pid
+    "NameUnguarded"       \* with no own file found, any file with the launch's name confirms
 }
 
 ASSUME Break \in Breaks
 ASSUME NPids \in Nat /\ MaxStarts \in Nat /\ MaxRestarts \in Nat /\ MaxForeign \in Nat
 ASSUME Worktrees \in BOOLEAN /\ Shared \in BOOLEAN /\ MaxOutside \in Nat /\ MaxHardKills \in Nat
-ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN
+ASSUME MaxClears \in Nat /\ SplitEnds \in BOOLEAN /\ Sweep \in BOOLEAN /\ Yields \in BOOLEAN
 ASSUME Before \subseteq {"none", "tree", "other"} /\ Before # {}
 
 Pids == 1..NPids
@@ -324,7 +351,10 @@ VARIABLES
     busy,        \* s -> the process's turn runs: its session file reads busy
     pidFile,     \* s -> the record the wrapper of s's last hold wrote, or NoProc
     cutTurns,    \* ghost: a SIGTERM reached a process in the middle of a turn
-    clears,      \* table (Acts): s -> a person's clears of s's ends so far
+    names,       \* s -> F-427b: `yielded`, the session file names s other than its launch's
+                 \*   --name; `holder`, another live session (a foreign process) whose file
+                 \*   carries s's launch name, or NoProc
+    clears,     \* table (Acts): s -> a person's clears of s's ends so far
     \* Recoveries' claims of an end, as Claim.tla's variables (RC); a state is
     \* the row's record and its clears
     claims,      \* table (Acts): the claims of an end
@@ -353,7 +383,7 @@ cutVars == <<rmAct, removing>>
 sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable, copyVars, cutVars>>
 socks == <<sock, cued, hardKills>>
 treeGhosts == <<touched, offTree, removedDirty, reusedDirty>>
-records == <<busy, pidFile, cutTurns>>
+records == <<busy, pidFile, cutTurns, names>>
 claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
 vars == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign, clock,
@@ -362,8 +392,13 @@ vars == <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, fo
 LiveProcs == ({proc[t] : t \in S} \ {NoProc}) \cup foreign
 FreePids == Pids \ {q.pid : q \in LiveProcs}
 Live(s) == proc[s] # NoProc
-\* Registry's reading: the file of the session's name names its live process.
-Named(s) == Live(s) /\ file[s] = proc[s]
+\* The file is found by the pid of the hold's record (F-427b), else by the
+\* launch's name; under ConfirmByName by the name alone, which a yielded file
+\* does not carry.
+Found(s) ==
+    IF Break = "ConfirmByName" THEN ~names[s].yielded ELSE file[s].pid = pidFile[s].pid \/ ~names[s].yielded
+\* Registry's reading: the session's file, so found, names its live process.
+Named(s) == Live(s) /\ file[s] = proc[s] /\ Found(s)
 \* A start is confirmed by that file while its socket is live.
 Confirms(s) == sock[s] /\ Named(s)
 \* Liveness by pid and start time (Registry.Liveness), or by pid alone.
@@ -431,6 +466,7 @@ Init ==
     /\ touched = FALSE /\ offTree = FALSE /\ removedDirty = FALSE /\ reusedDirty = FALSE
     /\ sock = [s \in S |-> FALSE] /\ cued = [s \in S |-> FALSE] /\ hardKills = 0
     /\ busy = [s \in S |-> FALSE] /\ pidFile = [s \in S |-> NoProc] /\ cutTurns = FALSE
+    /\ names = [s \in S |-> [yielded |-> FALSE, holder |-> NoProc]]
     /\ clears = [s \in S |-> 0]
     /\ claims = {} /\ acting = {} /\ done = {} /\ acted = {} /\ twice = FALSE /\ cutOff = {}
     /\ sweepCue = {} /\ sweeping = {} /\ removedOff = FALSE /\ sweptUsable = FALSE
@@ -548,7 +584,7 @@ ProcExits(s) ==
     /\ Cue(s, Named(s))
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills, pidFile,
-                   cutTurns, endVars>>
+                   cutTurns, names, endVars>>
 
 \* A turn starts in a running session (a message went in), and its session
 \* file reads busy; it ends, and the file reads idle.
@@ -557,13 +593,13 @@ TurnStarts(s) ==
     /\ busy' = [busy EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, late, onTime, ends, wrongKills, trees, treeGhosts, socks, pidFile,
-                   cutTurns, endVars>>
+                   cutTurns, names, endVars>>
 
 TurnEnds(s) ==
     /\ busy[s] /\ busy' = [busy EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, late, onTime, ends, wrongKills, trees, treeGhosts, socks, pidFile,
-                   cutTurns, endVars>>
+                   cutTurns, names, endVars>>
 
 \* dtach exits once its process has, and removes its socket; the sampler
 \* sees the socket go and cues.
@@ -592,13 +628,33 @@ ForeignStarts ==
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
-\* Claude Code writes its session file, with the session's name, perhaps late.
+\* Claude Code writes its session file, perhaps late, with the session's name,
+\* or with another when a live session holds that one (Yields).
 FileWritten(s) ==
     /\ Live(s) /\ file[s] # proc[s]
     /\ file' = [file EXCEPT ![s] = proc[s]]
     /\ onTime' = [onTime EXCEPT ![s] = ~past[s]]
+    /\ \E y \in IF Yields THEN BOOLEAN ELSE {FALSE} : names' = [names EXCEPT ![s].yielded = y]
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, foreign,
-                   clock, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
+                   clock, ends, wrongKills, trees, treeGhosts, socks, busy, pidFile, cutTurns,
+                   endVars>>
+
+\* A person's /rename, at any time once the file is written (Yields).
+Renamed(s) ==
+    /\ Yields /\ Live(s) /\ file[s] = proc[s] /\ ~names[s].yielded
+    /\ names' = [names EXCEPT ![s].yielded = TRUE]
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, busy,
+                   pidFile, cutTurns, endVars>>
+
+\* Another live session on the host carries s's launch name (Yields): its
+\* file, not s's, is the one with that name, so s's own is yielded.
+NameHeld(s) ==
+    /\ Yields /\ names[s].holder = NoProc
+    /\ \E q \in foreign : names' = [names EXCEPT ![s].holder = q]
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, busy,
+                   pidFile, cutTurns, endVars>>
 
 Tick(s) ==
     /\ row[s] = "starting" /\ ~past[s] /\ past' = [past EXCEPT ![s] = TRUE]
@@ -750,7 +806,7 @@ Held(s) ==
           /\ UNCHANGED <<proc, clock, offTree, sock>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, file, foreign, onTime,
                    wrongKills, trees, touched, removedDirty, reusedDirty, cued, hardKills, busy,
-                   cutTurns, endVars>>
+                   cutTurns, names, endVars>>
 
 \* The viewer opens, or fails and leaves the process running (Agent.tla).
 ViewerOpened(s) ==
@@ -812,6 +868,18 @@ ReRead(s) ==
     /\ UNCHANGED <<late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
                    onTime, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
+\* Under NameUnguarded only: a start, or an unknown row read again, that finds
+\* no file of its own takes the live file with its launch's name, the
+\* holder's: Sessions.confirm/3's fallback by name without its guards.
+TakenByName(s) ==
+    /\ Break = "NameUnguarded"
+    /\ up /\ call[s] \in {"wait", "none"} /\ row[s] \in {"starting", "unknown"}
+    /\ sock[s] /\ ~Named(s) /\ Alive(names[s].holder)
+    /\ SetRow(s, "running") /\ rowProc' = [rowProc EXCEPT ![s] = names[s].holder]
+    /\ call' = [call EXCEPT ![s] = "none"]
+    /\ UNCHANGED <<late, up, restarts, starts, resume, past, proc, file, foreign, clock, onTime,
+                   wrongKills, trees, treeGhosts, socks, records, endVars>>
+
 -----------------------------------------------------------------------------
 (* A stop *)
 
@@ -826,7 +894,7 @@ StopAsked(s) ==
     /\ call' = [call EXCEPT ![s] = "stop"]
     /\ late' = [late EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<up, restarts, rowProc, starts, resume, past, file, clock, onTime,
-                   ends, trees, treeGhosts, socks, pidFile, endVars>>
+                   ends, trees, treeGhosts, socks, pidFile, names, endVars>>
 
 \* A stopping row's process is gone by the row's pid and start time, and its
 \* socket is dead.
@@ -871,7 +939,7 @@ EndRuns(s) ==
     \/ /\ Signal(s, rowProc[s], "KillByPid", TRUE)
        /\ Cue(s, TRUE)
     \/ /\ clears[s] < MaxClears
-       /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns>>
+       /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
 
 \* Recoveries claims the end of a row it owes one, in Acts, once per state.
 \* With SplitEnds the end is its own later step (Kill), so a restart may cut
@@ -880,10 +948,10 @@ EndClaimed(s) ==
     /\ up /\ EndOwed(s)
     /\ IF SplitEnds
          THEN /\ RC!Take("recoveries", s, "end")
-              /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns>>
+              /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
          ELSE RC!TakeAndAct("recoveries", s, "end") /\ EndRuns(s)
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, file, clock,
-                   onTime, ends, trees, treeGhosts, sock, hardKills, pidFile, clears>>
+                   onTime, ends, trees, treeGhosts, sock, hardKills, pidFile, names, clears>>
 
 \* With SplitEnds: the end of a claim taken earlier. A claim whose state
 \* passed, or whose row no longer owes an end, is let go.
@@ -892,9 +960,9 @@ Kill(c) ==
     /\ up
     /\ \/ EndOwed(s) /\ RC!Act(c) /\ EndRuns(s)
        \/ /\ ~(EndOwed(s) /\ RC!Current(c)) /\ RC!LetGo(c)
-          /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns>>
+          /\ UNCHANGED <<proc, foreign, wrongKills, cued, busy, cutTurns, names>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, file, clock,
-                   onTime, ends, trees, treeGhosts, sock, hardKills, pidFile, clears>>
+                   onTime, ends, trees, treeGhosts, sock, hardKills, pidFile, names, clears>>
 
 \* A claim a restart cut off ends interrupted once the framework is up again
 \* (Acts closes the open rows of other starts), never acted on.
@@ -1098,6 +1166,7 @@ Before311 ==
     \/ \E p \in Paths : PathTaken(p) \/ TreeChanged(p) \/ LeftSetupEnds(p)
     \/ \E s \in S :
          \/ ProcExits(s)\/ DtachExits(s) \/ DtachKilled(s) \/ FileWritten(s) \/ Tick(s)
+         \/ Renamed(s) \/ NameHeld(s) \/ TakenByName(s)
          \/ TurnStarts(s) \/ TurnEnds(s)
          \/ RowWritten(s) \/ Checked(s) \/ Added(s) \/ SetupStarts(s) \/ SetupEnds(s)
          \/ Held(s) \/ ViewerOpened(s) \/ StartDecided(s)
@@ -1173,6 +1242,21 @@ NoHeldWithoutRow == \A s \in S : Live(s) \/ sock[s] => row[s] \notin Ended
 RunningOnlyIfLive ==
     [][\A s \in S : row'[s] = "running" /\ row[s] # "running" =>
                       Named(s)' /\ rowProc'[s] = proc'[s]]_vars
+
+\* F-427b: a running row's process is its own hold's, never that of another
+\* session whose file carries its launch's name.
+ConfirmedIsOwn == \A s \in S : row[s] = "running" => rowProc[s] = pidFile[s]
+
+\* F-427b: the hold's record names the pid of the file that names its live
+\* process, so a find by the record's pid misses no file, whatever its name.
+RecordFindsFile ==
+    \A s \in S : Live(s) /\ file[s] = proc[s] => file[s].pid = pidFile[s].pid
+
+\* F-427b: a start is decided unknown only while no session file names its
+\* live, held process, whatever name Claude Code gave it.
+UnknownOnlyWithoutFile ==
+    [][\A s \in S : row[s] = "starting" /\ row'[s] = "unknown" =>
+                      ~(sock[s] /\ Live(s) /\ file[s] = proc[s])]_vars
 
 \* A row ends at most once per start.
 RowEndsOnce == \A s \in S : ends[s] <= 1
