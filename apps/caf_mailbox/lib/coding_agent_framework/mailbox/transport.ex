@@ -305,6 +305,35 @@ defmodule CodingAgentFramework.Mailbox.Transport.Typed do
   def pointer(line, uuid), do: text(line, uuid)
 
   @doc """
+  The wake line (F-240), typed once in the place of a row the `Inlet` refused, so a turn starts
+  and its end brings a waiter. It carries `[wake <uuid>]`, the uuid of the row it wakes for
+  (F-430b), so a reader of the prompts knows it is the framework's and not a person's. It is
+  never `[delivery <uuid>]`: a wake delivers nothing, so `seen/2` never reads it as the row's
+  take.
+
+      iex> alias CodingAgentFramework.Mailbox.Transport.Typed
+      iex> Typed.wake("u1")
+      "[framework] a message is waiting for you. [wake u1]"
+      iex> line = ~s({"type":"user","message":{"content":"waiting for you. [wake u1]"}})
+      iex> Typed.seen(line, "u1")
+      :none
+  """
+  @spec wake(String.t()) :: String.t()
+  def wake(uuid), do: "[framework] a message is waiting for you. [wake " <> uuid <> "]"
+
+  @doc """
+  The uuids of the rows whose wake marks `text` carries.
+
+      iex> CodingAgentFramework.Mailbox.Transport.Typed.wakes("… for you. [wake u1]")
+      ["u1"]
+  """
+  @spec wakes(term) :: [String.t()]
+  def wakes(text) when is_binary(text),
+    do: for([_, uuid] <- Regex.scan(~r/\[wake ([^\]\s]+)\]/, text), do: uuid)
+
+  def wakes(_text), do: []
+
+  @doc """
   What the transcript `bytes` show of the row under `uuid`, as `Waiter.seen/2` reads them: a user
   line with its mark is `:taken`.
   """
