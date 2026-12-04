@@ -86,6 +86,18 @@ defmodule CodingAgentFramework.Scheduler do
   no other host it waits in the queue. No ssh: the grant reads the leases it already reads.
   Without `pool:` a pool request is refused `:no_pool`.
 
+  **A slot a long run cannot take** (F-438, `model/tla/ShortSlot.tla`). With `short:
+  %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
+  `resource` are kept for short runs. A request may carry its history `key:` (a string; the
+  heavy entry's, F-369) and its own declared `bound:` (ms). One that takes the resource is
+  estimated when it is received (`Scheduler.Short`): its bound, else its key's times on this
+  host, else none. Under `under` it is short and takes any free unit; otherwise it is long and
+  takes one only while the long runs' leases hold fewer than the capacity less `reserve`, so
+  a kept unit stays free while only long runs wait. The lease row keeps the `key`, the
+  `estimate` and `short`, and its release writes `overrun`, the ms its time passed its
+  estimate: the run is never ended for it, and the key's next ask reads that time, so a run
+  wrongly taken as short holds the kept unit at most once before its key is long.
+
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
@@ -125,7 +137,7 @@ defmodule CodingAgentFramework.Scheduler do
   use GenServer
 
   alias CodingAgentFramework.Pool.Place
-  alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Table}
+  alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Short, Table}
 
   @call 5_000
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
@@ -149,7 +161,9 @@ defmodule CodingAgentFramework.Scheduler do
   (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
   `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
   `history:` (a function of a key answering its `run_history` rows) and `lost:` (ms, one hour
-  by default); out of shape it stops `{:bad, :pool}`.
+  by default); out of shape it stops `{:bad, :pool}`. And `short:` (F-438, above; none by
+  default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
+  or keeping every unit of it.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -311,13 +325,15 @@ defmodule CodingAgentFramework.Scheduler do
 
     with {:ok, {capacity, per_host}} <- capacity(Keyword.fetch!(opts, :resources), host),
          {:ok, pool} <- pool(Keyword.get(opts, :pool)),
+         {:ok, short} <- short(Keyword.get(opts, :short), capacity),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
       s = %{
         db: db,
         host: host,
-        capacity: capacity,
+        capacity: Short.capacity(capacity, short),
+        short: short,
         per_host: per_host,
         hosts: hosts(Keyword.fetch!(opts, :resources), host),
         holders: Keyword.get(opts, :holders, %{}),
@@ -423,7 +439,9 @@ defmodule CodingAgentFramework.Scheduler do
 
   def handle_call(:waiting, _from, s) do
     waiting =
-      for e <- s.entries, {r, _} <- e.req.units, reduce: Map.new(s.capacity, &{elem(&1, 0), 0}) do
+      for e <- s.entries,
+          {r, _} <- e.req.units,
+          reduce: for({k, _} <- s.capacity, is_binary(k), into: %{}, do: {k, 0}) do
         acc -> Map.update(acc, r, 1, &(&1 + 1))
       end
 
@@ -589,7 +607,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp serve(s) do
     s = Enum.reduce(s.entries, s, &expire_spent/2)
     s = Enum.reduce(s.entries, s, &expire_gone/2)
-    held = Table.held(s.db)
+    held = Table.held(s.db, s.capacity)
     t = now(s)
     beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
     leases = if beats != [], do: Table.unreleased(s.db), else: []
@@ -794,17 +812,44 @@ defmodule CodingAgentFramework.Scheduler do
       not (req[:first] == nil or is_integer(req[:first])) ->
         {:refused, {:bad, :first}}
 
+      not (req[:key] == nil or is_binary(req[:key])) ->
+        {:refused, {:bad, :key}}
+
+      not (req[:bound] == nil or (is_integer(req[:bound]) and req[:bound] > 0)) ->
+        {:refused, {:bad, :bound}}
+
       true ->
         with {:ok, host} <- host_of(req, s),
              {:ok, units} <- resolve(units, host, s),
              {:ok, req} <- pool_fields(req, host) do
           req = req |> Map.put_new(:account, nil) |> Map.put_new(:wait, nil)
-          {:ok, %{req | units: units} |> Map.put(:host, host)}
+          {:ok, estimated(%{req | units: units} |> Map.put(:host, host), s)}
         end
     end
   end
 
   defp checked(_req, _s), do: {:refused, {:bad, :request}}
+
+  # ShortSlot.tla's Ask: a request that takes the kept resource is estimated once, here, by its
+  # declared bound, else its key's times on this host, else none (long); a long one is checked
+  # by the long runs' share too (`Short.check/2`).
+  defp estimated(%{units: units} = req, %{short: %{resource: r} = short} = s)
+       when is_map_key(units, r) do
+    rows = Table.times(s.db, req[:key], Short.keep())
+    estimate = Short.estimate(req[:bound], rows, now(s))
+    req = Map.merge(req, %{estimate: estimate, short: Short.short?(short, estimate)})
+    Map.put(req, :check, Short.check(req, short))
+  end
+
+  defp estimated(req, _s), do: req
+
+  # The kept slot (F-438): checked against the declared capacities.
+  defp short(opts, capacity) do
+    case Short.new(opts, capacity) do
+      :bad -> {:stop, {:bad, :short}}
+      ok -> ok
+    end
+  end
 
   # A pool host takes only pool requests, and the pool takes none of a named host's slots, so
   # the two never count one host twice (F-370).

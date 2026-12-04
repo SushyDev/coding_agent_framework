@@ -652,6 +652,8 @@ defmodule CodingAgentFramework.Jobs do
            holder: {"job", id},
            # Its slot is its own host's (HostSlots.tla, F-292).
            where: %{host: where.host},
+           # Its history key estimates it for a kept slot (F-438).
+           key: Keyword.get(opts, :history),
            # The caller waits this long for a queued lease: none is granted after (F-276).
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}

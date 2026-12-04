@@ -293,7 +293,9 @@ defmodule CodingAgentFramework.Config do
     `look` and `poll`; `recoveries` `max_age`, `window` and `end_grace`; `scheduler`
     `queue_bound` and `max_wait` (a count, or a map with every class; `max_wait` is 240 000
     for every class by default, the `landing` class's included, and an app whose landing gates
-    queue behind long runs raises the landing's), and `age` (or nil);
+    queue behind long runs raises the landing's), `age` (or nil), and `short` (F-438, none by
+    default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
+    the resource for runs estimated under `under` ms (`Scheduler.Short`);
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
     F-430); `mailbox` `take_bound`; `mains` `clone_timeout`; `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent); `mover`
@@ -426,7 +428,7 @@ defmodule CodingAgentFramework.Config do
   }
 
   alias CodingAgentFramework.Mains.Checkout
-  alias CodingAgentFramework.Scheduler.Queue
+  alias CodingAgentFramework.Scheduler.{Queue, Short}
   alias CodingAgentFramework.Sessions.Dialog
 
   @enforce_keys [:home, :instance, :programs, :env]
@@ -824,7 +826,7 @@ defmodule CodingAgentFramework.Config do
     ],
     sessions: [look: :ms, poll: :ms],
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
-    scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil],
+    scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil, short: :short],
     logins: [max_age: :ms],
     records: [prefixes: :prefixes],
     mailbox: [take_bound: :ms, switch_wait: :ms, switch_read_back: :ms, switch_fresh: :ms],
@@ -904,6 +906,7 @@ defmodule CodingAgentFramework.Config do
 
   defp typed?(:prefixes, _v), do: false
   defp typed?(:ms_or_nil, v), do: v == nil or typed?(:ms, v)
+  defp typed?(:short, v), do: Short.shape?(v)
 
   defp typed?(:by_class, %{} = v),
     do:

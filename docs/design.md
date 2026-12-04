@@ -1402,7 +1402,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Delegates` | the delegate protocol only: its checks, the cap, the account pick, resume once, report a second kill, a turn at a usage limit no report and its word's resume (F-187); it hands the report to `Mailbox` as the reply to the brief | `delegates`: branch, brief uuid, resumes, whether the report was taken |
 | `Mailbox` | every delivery: messages, replies, notices, reports, briefs, the words to go on and the app's word, stored, delivered once, in order per sender and addressee; one mark and settle, with the transport the target's kind chooses | `messages` |
 | `Acts` | one ledger of acts: an actor's act on a target's state, written before it acts, once per state, settled after, closed as interrupted when a restart cut it, with a cue. Fixes, the operator's acts, recoveries, kills, resumes, starts and raised errors are its rows, and the fault ledger is a query of it | `acts` |
-| `Scheduler` | one per instance, against `Schedule.tla`: every agent start, heavy run and landing asks it for a lease first ("A lease" below). A grant is one write transaction that checks each resource's capacity and inserts the row, with all of a landing's resources in one lease; a release is a compare-and-set on the lease id, so it happens once; a lease names the row of the work it admits, and is released only when that row's owner says the work ended (by its `Holder.Process` record; a row still starting is live), never because time passed. It reads pressure and each account's budget, never the load average | `leases`: id (the fencing token), request id, outcome (granted or refused), class, module, account, the units of each resource, the holder (the work's row), asked, decided and released times, and a refusal's reason and retry time |
+| `Scheduler` | one per instance, against `Schedule.tla`: every agent start, heavy run and landing asks it for a lease first ("A lease" below). A grant is one write transaction that checks each resource's capacity and inserts the row, with all of a landing's resources in one lease; a release is a compare-and-set on the lease id, so it happens once; a lease names the row of the work it admits, and is released only when that row's owner says the work ended (by its `Holder.Process` record; a row still starting is live), never because time passed. It reads pressure and each account's budget, never the load average | `leases`: id (the fencing token), request id, outcome (granted or refused), class, module, account, the units of each resource, the holder (the work's row), asked, decided and released times, a refusal's reason and retry time, and a request's history key, estimate, whether it was short and its overrun (F-438) |
 | `Stacks` | the worktrees and `gh stack` chains of a main session's work | — |
 | `Hosts` | one per instance, against `Host.tla` (F-280): what is known of each other host, `unknown`, `ready`, `away` or `lacking`. Each placement of new work there (a job's run, a service's start or restart) finds the host's programs over ssh within the placement's start timeout, with an rsync of 3.1.3 or later (the copy's times to the nanosecond), and keeps them for the reads of work already placed | no table: memory, found again after a restart |
 | `Copies` | a host's copy of each worktree, brought in step by rsync before each job or service, and removed with the worktree | `copies` |
@@ -1759,6 +1759,27 @@ any reply does (new-4).
     request, so it never queues and never holds a slot. A pool host (below) takes no such
     request: one that names it is refused `{:pool_host, name}`, so the slots and the pool never
     count one host twice (decided, F-370), until F-376 removes the slots.
+  - **A slot a long run cannot take** (decided, F-438, `ShortSlot.tla`). Full-suite runs of
+    seven hours held every heavy slot while a 13-minute landing suite was refused at its
+    one-hour deadline. The `Scheduler`'s `short:` option (the config's `parts.scheduler.short`,
+    per instance, none by default), `%{resource: "slot", reserve: 1, under: 1_800_000}`, keeps
+    `reserve` units of this host's `resource` for short runs. A request that takes it is
+    estimated once, when it is received: its own declared `bound:` (ms) if it has one; else
+    the times of its history `key:` (the heavy entry's, F-369; `Runs.Plug` and `Jobs` pass it)
+    on this host, the median of the last 20 and never under the newest; else none, which is
+    long. The times are the `Scheduler`'s own leases of that key (grant to release), since a
+    run on this host through the wrapper has no `run_history` row. A short run takes any free
+    unit; a long run one only while the long runs' leases hold fewer than the capacity less
+    `reserve`. A kept unit stays free while only long runs wait: that is the rule's price. On
+    the measured mix (three slots, runs of 6.5 to 7.6 hours and of 13 minutes), long runs go
+    two at a time instead of three, so a third long run waits for one of the two to end, up to
+    a third less long-run throughput while long runs queue, and nothing while they do not; a
+    short run waits at most for another short run instead of hours. A run past its estimate
+    is never ended: its lease's release writes `overrun`, the ms past it, and while it still
+    runs past its estimate its time so far is one of its key's times, so the key's next ask
+    reads it. A run
+    wrongly taken as short holds the kept unit at most once before its key is long; its key is
+    short again only once its newest time is.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A request `where: :pool` carries its run's
     `needs:` (F-369's shape) and its history `key:`, and no unit of a host's (its units, if
     any, are shared ones, such as a landing's lock). The grant comes first and the placement
@@ -4297,6 +4318,18 @@ and admits it can be granted now, whatever the other host holds or reads), and
 `OtherHostSlot` (a run on another host takes the workstation's slot, as before F-292),
 `SharedPressure` (every grant reads the workstation's pressure) and `NoPlace` (a run asked for
 with no find of its host).
+
+`ShortSlot.tla` (F-438) models one heavy slot a long run cannot take: three slots, one kept,
+and six runs asked once, of four history keys (one long, one with no history, one short, and
+one whose history says short while its runs take long). The estimate is read at the ask: no
+history is long, and a key with a run overrunning now is long. A long run's end has no
+fairness, so it may hold its slot for ever (hours past a short run's wait). Invariants
+`CapacityHolds`, `LongLeavesReserved`, `NoHistoryIsLong` and `OverrunNotEnded`; action
+property `LearnsOverrun`; liveness `ShortRunsServed` (a short run that waits is granted, unless
+a run taken as short is overrunning in a slot, the once-per-key bound). Breaks: `NoReserve` (no
+slot is kept) and `LendReserved` (a long run takes the kept slot while no short run waits) fail
+`ShortRunsServed`; `Unlearned` (an estimate does not read its key's overrun) fails
+`LearnsOverrun`.
 
 `RemoteRun.tla` (F-296) models a heavy command run on another host: two wrappers on one slot
 there, the job writing its log and exiting on the host whether or not it answers, the plug's

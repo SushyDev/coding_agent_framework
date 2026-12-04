@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     (aging reorders only inside its class, so it never passes the next class); otherwise the
     modules take turns, from the one after the module served last, and one module's requests go
     in the order they first asked (`asked_at`, then the order they came; F-412).
+  - **A kept slot** (F-438). A request is checked by its `check` units when it has them, else
+    its `units`: a long run's add the long runs' share of a kept resource
+    (`Scheduler.Short`), so a short run may take a slot a long run may not.
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> landing = %{seq: 1, asked_at: 0, req: %{class: :landing, module: "m", units: %{"slot" => 1, "lock" => 1}}}
@@ -46,7 +49,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
 
       fit =
         for %{req: %{class: ^class}} = e <- entries,
-            fits?(e.req.units, held, reserved, capacity),
+            fits?(checked(e.req), held, reserved, capacity),
             admitted?.(e),
             do: e
 
@@ -66,7 +69,10 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   """
   @spec reserved([entry], atom) :: map
   def reserved(entries, class) do
-    for %{req: req} <- entries, rank(req.class) < rank(class), {r, n} <- req.units, reduce: %{} do
+    for %{req: req} <- entries,
+        rank(req.class) < rank(class),
+        {r, n} <- checked(req),
+        reduce: %{} do
       acc -> Map.update(acc, r, n, &(&1 + n))
     end
   end
@@ -102,6 +108,10 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     |> Enum.find_index(&(&1.seq == entry.seq))
     |> Kernel.+(1)
   end
+
+  # The units a request is checked by: a long run's name the long runs' share of a kept
+  # resource too (F-438, `Scheduler.Short.check/2`).
+  defp checked(req), do: Map.get(req, :check, req.units)
 
   defp pick([], _last, _now, _age), do: nil
 
