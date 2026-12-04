@@ -74,10 +74,26 @@ defmodule CodingAgentFramework.MCP do
   - `agents(all)`: `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its view
     (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here; a
     delegate that ended shows only with `all: true`;
-  - `look(agent)`, `transcript(agent, from)`: `Grants.may_read?/3`, then the agent in the tree.
-    `look`: a delegate's state, held requests, and last lines of its event log (`Stream.log/4`)
-    and transcript (`Transcripts.text/4`), each with its own refusal; `transcript`: whole lines
-    from byte `from`, and the next offset. A main session is refused until `Screen` and `Mains`.
+  - `look(agent, events, raw)`, `transcript(agent, from, before, limit, raw)`:
+    `Grants.may_read?/3`, then the agent in the tree. Both read the conversation as
+    `Transcripts.conversation/3` folds it for the app (F-260, F-435), from the path the tree
+    names: each entry its `kind` and what it says (a prompt's `text` and `images`, a reply's
+    `text`, a call's `name`, `input`, `result`, `is_error`, `duration_ms`, `done: false` while
+    it runs, a notice's `text` and `status`, an interrupt's `tool_use`, a system line's
+    `subtype`, `text` and `error`), with no time, uuid or offset, and a call's `id` only when
+    its call and its result come in different reads. A text is cut at a bound with how many
+    characters more it had (`…[+n chars]`); before the reader has read the file the entries
+    are `{:refused, :unknown_session}`. `look`: a delegate's state, held requests and its
+    newest entries, newest last: at most 10, each text cut at 500 characters, and as many as
+    fit in 4 KB of JSON, the newest always; Claude Code's own `queue` when it holds a text.
+    `events: true` adds the last 16 KB of its event log (`Stream.log/4`) as `events`, `raw:
+    true` the last 16 KB of its transcript (`Transcripts.text/4`) as `transcript`, each whole
+    lines with its own refusal, as `look` answered before F-435. `transcript`: a page of
+    entries, 20 unless `limit` (at most 100) names another, texts cut at 2,000 characters, with
+    `next` (pass it as `from` for what came since) and `older` (pass it as `before` for what
+    came before; absent once the file's start was read); with no cursor, the newest page.
+    `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
+    as before. A main session is refused until `Screen` and `Mains`.
   - the fix tools, a parent's on its own delegate, or the operator's on any (`Grants.may_fix?/3`;
     no agent fixes a main session; the operator's resume of one claims `Mains.fix_state/3`'s
     state and calls `Mains.resume_main/3` with it, F-144, its answer of one's held permission
@@ -175,6 +191,26 @@ defmodule CodingAgentFramework.MCP do
   @window 16_384
   # A read takes one byte past the window, so `lines/2` can tell a longer line from one that fits.
   @read_max @window + 1
+  # A look's conversation entries (F-435): at most this many, newest last, in at most this many
+  # bytes of JSON (about 1k tokens), each text cut at this many characters. A page of
+  # `transcript` holds `@page_entries` unless asked for up to `@page_max`, its texts cut at
+  # `@page_cut`. Each reads at most `@conversation_bytes` of the file's end, or from its cursor.
+  @look_entries 10
+  @look_bytes 4_096
+  @look_cut 500
+  @page_entries 20
+  @page_max 100
+  @page_cut 2_000
+  @conversation_bytes 262_144
+  # What an entry of each kind says, as `Transcripts.Fold.entries/2` names it.
+  @entry_fields %{
+    "prompt" => [:text, :images],
+    "assistant" => [:text],
+    "tool_call" => [:id, :name, :input, :result, :is_error, :duration_ms],
+    "notice" => [:text, :status],
+    "interrupt" => [:tool_use],
+    "system" => [:subtype, :text, :error]
+  }
   # The default cap on a call's timeout: a wait the caller forgot still ends within a day.
   @day 86_400_000
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
@@ -384,18 +420,33 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "look",
       description:
-        "An agent's last event-log lines, its open requests and its last transcript lines. " <>
-          "For a delegate on a startup dialog before it has a session: its state, its requests and its dialog, as agents gives it.",
-      inputSchema: %{type: "object", properties: %{agent: %{type: "string"}}, required: ["agent"]}
+        "An agent's state, open requests and newest conversation entries (at most 10, 4 KB). " <>
+          "events: true adds its event log's end, raw: true its transcript's last bytes.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          agent: %{type: "string"},
+          events: %{type: "boolean"},
+          raw: %{type: "boolean"}
+        },
+        required: ["agent"]
+      }
     },
     %{
       name: "transcript",
       description:
-        "An agent's transcript from a byte offset; answers the text and the next offset.",
+        "An agent's conversation entries, newest page first; pass next as from (newer) or older as before. " <>
+          "raw: true reads bytes from byte offset from.",
       inputSchema: %{
         type: "object",
-        properties: %{agent: %{type: "string"}, from: %{type: "integer", minimum: 0}},
-        required: ["agent", "from"]
+        properties: %{
+          agent: %{type: "string"},
+          from: %{type: ["string", "integer"]},
+          before: %{type: "string"},
+          limit: %{type: "integer", minimum: 1, maximum: 100},
+          raw: %{type: "boolean"}
+        },
+        required: ["agent"]
       }
     },
     %{
@@ -1032,29 +1083,38 @@ defmodule CodingAgentFramework.MCP do
   # F-310: a delegate on a startup dialog has no session yet, so the dialog is all there is to
   # read of it, and its parent reads it here to tell the person what to answer. It is the
   # inbox's prompt as it is now: nothing new is read from the pane.
-  defp act(ctx, caller, _id, "look", %{"agent" => agent}) when is_binary(agent) do
-    case close(ctx, caller, agent, :no_screen, true) do
-      {:dialog, a} ->
-        [d] = with_dialogs(ctx, [a])
-        {:ok, %{state: d.state, requests: d.waits_on, dialog: d.dialog}}
+  defp act(ctx, caller, _id, "look", %{"agent" => agent} = args) when is_binary(agent) do
+    with {:ok, flags} <- look_flags(args) do
+      case close(ctx, caller, agent, :no_screen, true) do
+        {:dialog, a} ->
+          [d] = with_dialogs(ctx, [a])
+          {:ok, %{state: d.state, requests: d.waits_on, dialog: d.dialog}}
 
-      {:ok, a} ->
-        look(ctx, a)
+        {:ok, a} ->
+          look(ctx, a, flags)
 
-      other ->
-        other
+        other ->
+          other
+      end
     end
   end
 
-  defp act(ctx, caller, _id, "transcript", %{"agent" => agent, "from" => from})
-       when is_binary(agent) and is_integer(from) and from >= 0 do
-    with {:ok, a} <- close(ctx, caller, agent, :no_session),
-         {:ok, {mod, t}} <- transcripts(ctx, a),
-         do:
-           lines(
-             mod.text(t, a.account, a.session_id, from, timeout: ctx.step, max: @read_max),
-             false
-           )
+  # Entries by default (F-435), a page of them by cursor; the bytes from an offset with `raw`.
+  defp act(ctx, caller, _id, "transcript", %{"agent" => agent} = args) when is_binary(agent) do
+    with {:ok, read} <- page_args(args),
+         {:ok, a} <- close(ctx, caller, agent, :no_session),
+         {:ok, {mod, t}} <- transcripts(ctx, a) do
+      case read do
+        {:raw, from} ->
+          lines(
+            mod.text(t, a.account, a.session_id, from, timeout: ctx.step, max: @read_max),
+            false
+          )
+
+        opts ->
+          page(conversation(mod, t, a, opts ++ [timeout: ctx.step]))
+      end
+    end
   end
 
   # Team.tla's ClaimTaken, then FixActs or FixRefused (in `Delegates`, which reads the state
@@ -1135,25 +1195,168 @@ defmodule CodingAgentFramework.MCP do
 
   defp allow(_mod, _server, _caller, _tool, _args), do: {:refused, {:bad, :args}}
 
-  defp look(ctx, a) do
-    {mod, server} = ctx.stream
-
+  # A look answers what an agent reads to decide (F-435): the state, the open requests and the
+  # newest conversation entries. Its answer stays in the caller's context and is read again on
+  # every later turn, so the event log and the bytes, which hold the same messages in their
+  # line envelopes, come only when asked for.
+  defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
-      events = mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step)
+      read =
+        conversation(tmod, t, a,
+          limit: @look_entries,
+          max_bytes: @conversation_bytes,
+          timeout: ctx.step
+        )
 
-      transcript =
-        tmod.text(t, a.account, a.session_id, {:last, @window}, timeout: ctx.step, max: @read_max)
+      answer =
+        Map.merge(
+          %{state: a.state, requests: a.waits_on, entries: look_entries(read)},
+          queue(read)
+        )
 
-      [events, transcript] =
-        Enum.map([events, transcript], &with({:ok, l} <- lines(&1, true), do: l.text))
+      answer = if flags.events, do: Map.put(answer, :events, events(ctx, a)), else: answer
 
-      # Stream follows a headless session only: an interactive one has no event log (F-240).
-      events =
-        if events == {:refused, :not_followed}, do: "not followed (interactive)", else: events
+      answer =
+        if flags.raw do
+          bytes =
+            tmod.text(t, a.account, a.session_id, {:last, @window},
+              timeout: ctx.step,
+              max: @read_max
+            )
 
-      {:ok, %{state: a.state, requests: a.waits_on, events: events, transcript: transcript}}
+          Map.put(answer, :transcript, with({:ok, l} <- lines(bytes, true), do: l.text))
+        else
+          answer
+        end
+
+      {:ok, answer}
     end
   end
+
+  defp look_flags(args) do
+    flags = %{events: Map.get(args, "events", false), raw: Map.get(args, "raw", false)}
+
+    if is_boolean(flags.events) and is_boolean(flags.raw),
+      do: {:ok, flags},
+      else: {:refused, {:bad, :args}}
+  end
+
+  defp events(ctx, a) do
+    {mod, server} = ctx.stream
+    events = mod.log(server, a.session_id, {:last, @window}, timeout: ctx.step)
+
+    # Stream follows a headless session only: an interactive one has no event log (F-240).
+    case with({:ok, l} <- lines(events, true), do: l.text) do
+      {:refused, :not_followed} -> "not followed (interactive)"
+      text -> text
+    end
+  end
+
+  # The tree's agent names its transcript once the transcripts' reader has read it; before
+  # that there is no file to read, as the bytes' `unknown_session` said.
+  defp conversation(mod, t, %{transcript: path}, opts) when is_binary(path),
+    do: mod.conversation(t, path, opts)
+
+  defp conversation(_mod, _t, _a, _opts), do: {:refused, :unknown_session}
+
+  # The newest entries, newest last, each cut at `@look_cut` characters, and as many as fit in
+  # `@look_bytes` of JSON, the newest always.
+  defp look_entries({:ok, %{entries: entries}}) do
+    {kept, _bytes} =
+      entries
+      |> Enum.map(&slim(&1, @look_cut))
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], 0}, fn e, {kept, bytes} ->
+        size = byte_size(JSON.encode!(json(e))) + 1
+
+        if kept != [] and bytes + size > @look_bytes,
+          do: {:halt, {kept, bytes}},
+          else: {:cont, {[e | kept], bytes + size}}
+      end)
+
+    kept
+  end
+
+  defp look_entries(other), do: other
+
+  defp page({:ok, read}) do
+    answer = %{
+      entries: Enum.map(read.entries, &slim(&1, @page_cut)),
+      next: read[:next],
+      older: read[:older],
+      reset: read[:reset]
+    }
+
+    answer = for {k, v} <- answer, v != nil, into: %{}, do: {k, v}
+    {:ok, Map.merge(answer, queue({:ok, read}))}
+  end
+
+  defp page(other), do: other
+
+  # Claude Code's own queue after the lines read, its texts only, and only when it holds one.
+  defp queue({:ok, %{queue: [_ | _] = queue}}),
+    do: %{queue: Enum.map(queue, &cut(&1.text, @look_cut))}
+
+  defp queue(_read), do: %{}
+
+  defp page_args(%{"raw" => true} = args) do
+    case Map.get(args, "from", 0) do
+      from when is_integer(from) and from >= 0 -> {:ok, {:raw, from}}
+      _ -> {:refused, {:bad, :from}}
+    end
+  end
+
+  defp page_args(args) do
+    limit = Map.get(args, "limit", @page_entries)
+
+    cond do
+      Map.get(args, "raw", false) != false ->
+        {:refused, {:bad, :raw}}
+
+      not (is_integer(limit) and limit in 1..@page_max) ->
+        {:refused, {:bad, :limit}}
+
+      true ->
+        {:ok,
+         [limit: limit] ++
+           for(
+             k <- ~w(from before),
+             Map.has_key?(args, k),
+             do: {String.to_existing_atom(k), args[k]}
+           )}
+    end
+  end
+
+  # An entry as an agent reads it: its kind and what it says, the fields `Fold.entries/2`
+  # leaves empty or that only a reader of the file uses (its time, uuid and offset) left out,
+  # and every text cut at `cap` characters, with how many more there were. A call's `id` is
+  # kept only when its call and its result come in different reads, the one way to pair them.
+  defp slim(%{kind: kind} = e, cap) do
+    kept = Map.get(@entry_fields, kind, Map.keys(e) -- [:at, :uuid, :offset])
+
+    slim =
+      for {k, v} <- Map.take(e, [:kind, :agent | kept]),
+          v not in [nil, false, ""] and {k, v} != {:images, 0},
+          into: %{},
+          do: {k, cut(v, cap)}
+
+    case e do
+      %{kind: "tool_call", done: false} -> Map.merge(slim, %{id: e.id, done: false})
+      %{kind: "tool_call", input: nil} -> Map.put(slim, :id, e.id)
+      _ -> Map.delete(slim, :id)
+    end
+  end
+
+  defp cut(text, cap) when is_binary(text) do
+    case String.length(text) - cap do
+      more when more > 0 -> String.slice(text, 0, cap) <> "…[+#{more} chars]"
+      _ -> text
+    end
+  end
+
+  defp cut(map, cap) when is_map(map), do: Map.new(map, fn {k, v} -> {k, cut(v, cap)} end)
+  defp cut(list, cap) when is_list(list), do: Enum.map(list, &cut(&1, cap))
+  defp cut(other, _cap), do: other
 
   # The claim holds the state its fix was decided on, so a read with no answer claims nothing
   # (F-269's new-2): it is an act of its own, outcome unknown with the read's reason, so the

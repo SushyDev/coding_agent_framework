@@ -257,14 +257,14 @@ defmodule CodingAgentFramework.Example.Console do
     end
   end
 
-  @doc "What `agent` shows: its state, held requests, and its last transcript lines."
+  @doc "What `agent` shows: its state, held requests, and its newest conversation entries."
   @spec look(pid, String.t()) :: :ok
   def look(caf, agent) do
     case operate(caf, "look", %{"agent" => agent}) do
       {:ok, l} ->
         say("#{agent}: #{l.state}")
         for r <- List.wrap(l.requests), do: say("  waits on #{r[:tool]} (#{r[:request]})")
-        for line <- lines(l.transcript), do: say("  | " <> line)
+        for e <- entries(l[:entries]), do: say("  | " <> entry(e))
         :ok
 
       other ->
@@ -684,6 +684,13 @@ defmodule CodingAgentFramework.Example.Console do
   defp lines(nil), do: []
   defp lines(text) when is_binary(text), do: text |> String.split("\n") |> Enum.take(-20)
   defp lines(other), do: [inspect(other)]
+
+  # A look's entries, or its refusal as one line.
+  defp entries(list) when is_list(list), do: list
+  defp entries(other), do: [%{kind: "unread", text: inspect(other)}]
+
+  defp entry(%{kind: "tool_call"} = e), do: "#{e[:name]} #{inspect(e[:input])}"
+  defp entry(e), do: "#{e.kind}: #{e[:text] || inspect(Map.delete(e, :kind))}"
 
   defp operate(caf, tool, args), do: MCP.operate(mcp(caf), tool, args)
   defp mcp(caf), do: part(caf, :mcp)

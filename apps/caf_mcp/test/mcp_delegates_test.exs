@@ -137,10 +137,30 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     |> Plug.Conn.put_req_header("x-caf-token", ctx.tokens[agent])
   end
 
+  # The answer as the client reads it, each raw text item (F-435) put back in the field that
+  # names it.
   defp tool(ctx, agent, name, args) do
+    [%{"text" => text} | items] = content(ctx, agent, name, args)
+
+    case JSON.decode!(text) do
+      %{"ok" => ok} when is_map(ok) ->
+        %{
+          "ok" =>
+            Map.new(ok, fn
+              {k, %{"text_item" => n}} -> {k, Enum.at(items, n - 2)["text"]}
+              kv -> kv
+            end)
+        }
+
+      other ->
+        other
+    end
+  end
+
+  defp content(ctx, agent, name, args) do
     conn = request(ctx, agent, name, args) |> MCP.Plug.call(MCP.Plug.init(mcp: ctx.mcp))
-    %{"result" => %{"content" => [%{"text" => text}]}} = JSON.decode!(conn.resp_body)
-    JSON.decode!(text)
+    %{"result" => %{"content" => content}} = JSON.decode!(conn.resp_body)
+    content
   end
 
   defp start_args(branch),
@@ -597,7 +617,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, one <> two <> ~s({"type":"us))
     {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
-    {args, size} = {%{"agent" => "app-unit-one", "from" => 0}, byte_size(one <> two)}
+
+    {args, size} =
+      {%{"agent" => "app-unit-one", "from" => 0, "raw" => true}, byte_size(one <> two)}
 
     assert tool(ctx, "main", "transcript", args) ==
              %{"ok" => %{"text" => one <> two, "from" => 0, "next" => size}}
@@ -605,14 +627,200 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert tool(ctx, "main", "transcript", %{args | "from" => byte_size(one)}) ==
              %{"ok" => %{"text" => two, "from" => byte_size(one), "next" => size}}
 
+    # The bytes come as their own text item, unescaped, which the field names (F-435).
+    assert [%{"text" => json}, %{"type" => "text", "text" => ^two}] =
+             content(ctx, "main", "transcript", %{args | "from" => byte_size(one)})
+
+    assert %{"ok" => %{"text" => %{"text_item" => 2}}} = JSON.decode!(json)
+
     assert %{"ok" => %{"transcript" => text}} =
-             tool(ctx, "main", "look", %{"agent" => "app-unit-one"})
+             tool(ctx, "main", "look", %{"agent" => "app-unit-one", "raw" => true})
 
     assert text == one <> two
 
     assert tool(ctx, "lmain", "transcript", %{args | "agent" => "main"}) == %{
              "refused" => "no_session"
            }
+
+    assert tool(ctx, "main", "transcript", %{args | "from" => "x"}) == %{
+             "refused" => ["bad", "from"]
+           }
+
+    assert tool(ctx, "main", "transcript", %{"agent" => "app-unit-one", "limit" => 0}) ==
+             %{"refused" => ["bad", "limit"]}
+  end
+
+  # Lines in Claude Code's envelope, as `Transcripts.Fold`'s tests read it: from turn `first`
+  # to `last`, a Bash call, its result (`lines` lines of output) and a reply each.
+  defp claude_lines(sid, first, last, lines \\ fn _ -> 20 end) do
+    usage = %{"input_tokens" => 3, "output_tokens" => 120, "cache_read_input_tokens" => 40_211}
+
+    env = fn type, uuid, extra ->
+      Map.merge(
+        %{
+          "type" => type,
+          "uuid" => "#{uuid}-5b1c2e7a-9d3f-4c1e-8a6b-0f2d4e6a8c1b",
+          "parentUuid" => "p-#{uuid}-5b1c2e7a-9d3f-4c1e-8a6b-0f2d4e6a8c1b",
+          "sessionId" => sid,
+          "cwd" => "/home/user/work/app/.worktrees/unit-one",
+          "version" => "2.1.322",
+          "gitBranch" => "unit/one",
+          "userType" => "external",
+          "isSidechain" => false,
+          "timestamp" => "2026-12-04T10:00:00.000Z"
+        },
+        extra
+      )
+    end
+
+    message = fn id, stop, content ->
+      %{
+        "id" => "msg_#{id}",
+        "model" => "claude-opus",
+        "role" => "assistant",
+        "stop_reason" => stop,
+        "usage" => usage,
+        "content" => content
+      }
+    end
+
+    turns =
+      for i <- first..last do
+        out = Enum.map_join(1..lines.(i), "\n", &"file-#{i}-#{&1}.txt")
+        input = %{"command" => "ls dir#{i}", "description" => "List dir #{i}"}
+
+        [
+          env.("assistant", "a#{i}", %{
+            "requestId" => "req_#{i}",
+            "message" =>
+              message.("c#{i}", "tool_use", [
+                %{"type" => "tool_use", "id" => "tu-#{i}", "name" => "Bash", "input" => input}
+              ])
+          }),
+          env.("user", "r#{i}", %{
+            "toolUseResult" => %{"stdout" => out, "stderr" => "", "interrupted" => false},
+            "message" => %{
+              "role" => "user",
+              "content" => [
+                %{"type" => "tool_result", "tool_use_id" => "tu-#{i}", "content" => out}
+              ]
+            }
+          }),
+          env.("assistant", "t#{i}", %{
+            "requestId" => "req_t#{i}",
+            "message" =>
+              message.("t#{i}", "end_turn", [%{"type" => "text", "text" => "Listed dir #{i}."}])
+          })
+        ]
+      end
+
+    prompt =
+      if first == 1,
+        do: [env.("user", "u0", %{"message" => %{"role" => "user", "content" => "Go."}})],
+        else: []
+
+    Enum.map_join(prompt ++ List.flatten(turns), &(JSON.encode!(&1) <> "\n"))
+  end
+
+  defp replies(entries), do: for(%{"kind" => "assistant", "text" => t} <- entries, do: t)
+
+  test "look answers conversation entries, the event log and the bytes on request; transcript pages",
+       ctx do
+    start(ctx, "main", "app", "unit/one")
+    {:ok, tree} = settle(ctx, 1, &(&1.state == "idle"))
+    [%{session_id: sid}] = Enum.filter(tree.agents, &(&1.kind == "delegate"))
+    {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+    %{transcript: path} = Enum.find(rows, &(&1.session == sid))
+    File.mkdir_p!(Path.dirname(path))
+    # The last turn's output is long, so its result is cut.
+    File.write!(path, claude_lines(sid, 1, 20, &if(&1 == 20, do: 300, else: 20)))
+    {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
+    {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
+    look = %{"agent" => "app-unit-one"}
+
+    # By default: the state, the requests and the newest entries, newest last, within 4 KB.
+    [%{"text" => text}] = content(ctx, "main", "look", look)
+
+    assert %{"ok" => %{"state" => "idle", "requests" => [], "entries" => entries} = answer} =
+             JSON.decode!(text)
+
+    assert Map.keys(answer) == ~w(entries requests state)
+    assert length(entries) in 2..10
+    assert byte_size(JSON.encode!(entries)) <= 4_096
+    assert List.last(entries) == %{"kind" => "assistant", "text" => "Listed dir 20."}
+
+    assert %{"name" => "Bash", "input" => %{"command" => "ls dir20"}, "result" => cut} =
+             Enum.find(entries, &(&1["input"]["command"] == "ls dir20"))
+
+    assert String.starts_with?(cut, "file-20-1.txt\nfile-20-2.txt")
+    assert cut =~ ~r/…\[\+\d+ chars\]\z/
+    refute Enum.any?(entries, &Map.has_key?(&1, "uuid"))
+
+    # `events: true` adds the event log's end, `raw: true` the transcript's last bytes: whole
+    # lines, at most 16 KB, each its own text item.
+    assert %{"ok" => %{"events" => events} = with_events} =
+             tool(ctx, "main", "look", Map.put(look, "events", true))
+
+    assert events =~ ~s("type")
+    refute Map.has_key?(with_events, "transcript")
+
+    assert %{"ok" => %{"transcript" => bytes} = with_raw} =
+             tool(ctx, "main", "look", Map.put(look, "raw", true))
+
+    refute Map.has_key?(with_raw, "events")
+    assert byte_size(bytes) <= 16_384
+    assert String.ends_with?(File.read!(path), bytes)
+
+    # The answer before F-435 was the state, the requests, the event log and the bytes, as one
+    # JSON text.
+    old = tool(ctx, "main", "look", Map.merge(look, %{"events" => true, "raw" => true}))
+    before = byte_size(JSON.encode!(%{"ok" => Map.delete(old["ok"], "entries")}))
+    report(:look, before, byte_size(text))
+    assert byte_size(text) * 5 < before
+
+    # `transcript`: the newest page, then older ones by `before` until the file's start.
+    pages = %{"agent" => "app-unit-one"}
+    [%{"text" => text}] = content(ctx, "main", "transcript", pages)
+    assert %{"ok" => %{"entries" => page, "next" => next, "older" => older}} = JSON.decode!(text)
+    assert length(page) == 20
+    assert List.last(replies(page)) == "Listed dir 20."
+
+    raw =
+      tool(ctx, "main", "transcript", %{"agent" => "app-unit-one", "from" => 0, "raw" => true})
+
+    report(:transcript, byte_size(JSON.encode!(raw)), byte_size(text))
+    assert byte_size(text) * 2 < byte_size(JSON.encode!(raw))
+
+    assert older_pages(ctx, pages, older, replies(page)) ==
+             for(i <- 1..20, do: "Listed dir #{i}.")
+
+    # Forward from `next`: only what came since.
+    File.write!(path, claude_lines(sid, 21, 21), [:append])
+
+    assert %{"ok" => %{"entries" => later, "next" => _}} =
+             tool(ctx, "main", "transcript", Map.put(pages, "from", next))
+
+    assert [%{"kind" => "tool_call", "name" => "Bash", "result" => "file-21-1.txt" <> _}, reply] =
+             later
+
+    assert reply == %{"kind" => "assistant", "text" => "Listed dir 21."}
+  end
+
+  # The replies of every page before `cursor`, oldest first, ahead of `got`.
+  defp older_pages(_ctx, _args, nil, got), do: got
+
+  defp older_pages(ctx, args, cursor, got) do
+    assert %{"ok" => %{"entries" => es} = p} =
+             tool(ctx, "main", "transcript", Map.put(args, "before", cursor))
+
+    refute Map.has_key?(p, "next")
+    older_pages(ctx, args, p["older"], replies(es) ++ got)
+  end
+
+  # The sizes the build note reports (F-435), printed only when asked for.
+  defp report(what, before, now) do
+    if System.get_env("CAF_F435_SIZES"),
+      do: IO.puts("#{what}: before #{before} bytes, now #{now} bytes")
   end
 
   test "look shows a held request and the log's end; a close read is refused off the edges",
@@ -622,10 +830,17 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     start(ctx, "main", "app", "unit/one")
     {:ok, _} = settle(ctx, 1, &(&1.state == "waiting"))
 
-    assert %{"ok" => look} = tool(ctx, "main", "look", %{"agent" => "app-unit-one"})
+    args = %{"agent" => "app-unit-one", "events" => true, "raw" => true}
+    assert %{"ok" => look} = tool(ctx, "main", "look", args)
     assert %{"state" => "waiting", "requests" => [%{"request" => "req-" <> _}]} = look
     assert look["events"] =~ ~s("control_request")
     assert look["transcript"] == %{"refused" => "unknown_session"}
+    assert look["entries"] == %{"refused" => "unknown_session"}
+
+    assert tool(ctx, "main", "look", %{args | "events" => "yes"}) == %{
+             "refused" => ["bad", "args"]
+           }
+
     assert {:ok, _} = MCP.call(ctx.mcp, "app-unit-one", "look", %{"agent" => "app-unit-one"})
 
     refused = %{"refused" => "close_read_along_edges"}
