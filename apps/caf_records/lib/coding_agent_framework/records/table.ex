@@ -14,6 +14,11 @@ defmodule CodingAgentFramework.Records.Table do
   - `record_links`: `from_id`, `to_id`, `type`, `by`, `at`, unique on the first three.
   - `record_aliases`: `alias` (unique), `record`, `at`: an imported key of another form.
   - `record_sequences`: each kind's `next` number, which only grows.
+  - `record_marks` (F-430b): a request's mark, by its `source` (`prompt:<host>:<intake id>` or
+    `delivery:<uuid>`, `CodingAgentFramework.Records.Requests`): the `record` it is filed to, or
+    `no_request` with the reason, `by` whom, and `held_at`, when its turn's `Stop` was held once.
+  - `record_places` (F-430b): how far the request reader has read `Intake`'s prompts and
+    `Mailbox`'s rows (`intake`, `mailbox`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "records.db")
       iex> {:ok, db} = CodingAgentFramework.Records.Table.open(path)
@@ -41,6 +46,10 @@ defmodule CodingAgentFramework.Records.Table do
   CREATE TABLE IF NOT EXISTS record_aliases (
     alias TEXT PRIMARY KEY, record INTEGER NOT NULL, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS record_sequences (kind TEXT PRIMARY KEY, next INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS record_marks (
+    source TEXT PRIMARY KEY, agent TEXT NOT NULL, record INTEGER, no_request TEXT, by TEXT,
+    held_at INTEGER, marked_at INTEGER);
+  CREATE TABLE IF NOT EXISTS record_places (source TEXT PRIMARY KEY, place INTEGER NOT NULL);
   """
 
   @columns ~w(id kind number project title body status blocked_from priority meta created_by
@@ -189,5 +198,55 @@ defmodule CodingAgentFramework.Records.Table do
         Store.insert(db, "record_aliases", alias: name, record: id, at: at)
         :ok
     end
+  end
+
+  @doc "The marks of `sources`, each source to its row (`record`, `no_request`, `held_at`)."
+  @spec marks(db, [String.t()]) :: %{String.t() => map}
+  def marks(_db, []), do: %{}
+
+  def marks(db, sources) do
+    holes = Enum.map_join(1..length(sources), ",", &"?#{&1}")
+    cols = ~w(source agent record no_request by held_at marked_at)a
+
+    db
+    |> Store.select("record_marks", cols, "source IN (#{holes})", sources)
+    |> Map.new(&{&1.source, &1})
+  end
+
+  @doc "Writes a source's mark, or its hold: the fields given replace the row's."
+  @spec put_mark(db, String.t(), String.t(), [{atom, term}]) :: :ok
+  def put_mark(db, source, agent, fields) do
+    sets = Enum.map_join(fields, ", ", fn {k, _} -> "#{k} = excluded.#{k}" end)
+
+    Store.insert(
+      db,
+      "record_marks",
+      [source: source, agent: agent] ++ fields,
+      "ON CONFLICT (source) DO UPDATE SET #{sets}"
+    )
+
+    :ok
+  end
+
+  @doc "The place the request reader stored for `source` (`intake`, `mailbox`), or nil."
+  @spec place(db, String.t()) :: integer | nil
+  def place(db, source) do
+    case Store.query(db, "SELECT place FROM record_places WHERE source = ?1", [source]) do
+      [[place]] -> place
+      [] -> nil
+    end
+  end
+
+  @doc "Stores the request reader's place in `source`."
+  @spec put_place(db, String.t(), integer) :: :ok
+  def put_place(db, source, place) do
+    Store.query(
+      db,
+      "INSERT INTO record_places (source, place) VALUES (?1, ?2) " <>
+        "ON CONFLICT (source) DO UPDATE SET place = excluded.place",
+      [source, place]
+    )
+
+    :ok
   end
 end

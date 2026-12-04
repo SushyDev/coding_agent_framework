@@ -3239,7 +3239,9 @@ turn's end brings the next waiter, so no row waits for a person's prompt. A row 
 with no home to write its file in is refused, and waits for a waiter (F-240, `Delivery.tla`'s
 `Wake` and `WaitBound`). An idle session with no waiter starts none until a turn of it ends,
 and a restart cuts the one it had, so the `Inlet` types **the wake line** once in the row's
-place, with the session idle and no waiter held: `[framework] a message is waiting for you.`
+place, with the session idle and no waiter held: `[framework] a message is waiting for you.
+[wake <uuid>]`, the uuid of the row it wakes for in a mark that is never a delivery's, so a
+wake settles nothing and a reader of the prompts knows it as the framework's (F-430b).
 Its turn ends at once, the Stop hook's waiter connects, and the waiter carries the row whole,
 as any row. The wake line is its own act, once per row: its mark (`woke_at`) is written before
 its keys go, so a restart never types it again (`WakeOnce`, `Break_Delivery_WakeInMemory`).
@@ -3929,7 +3931,7 @@ verb `records(act:, …)`:
 | `link`, `unlink` | a typed link, by keys |
 | `move` | a feature's status by hand, with a reason; refused off the table, naming the moves it allows |
 | `search` | keys and titles whose title or body match |
-| `mark` | the newest unmarked prompt as `no_request` |
+| `mark` | the caller's newest open request as filed: to a feature (`key`), or `none` with a reason (F-430b) |
 
 The app reads the same functions through `Records`, and alone deletes and imports.
 
@@ -3964,10 +3966,37 @@ is in the tree (`role:`): the operator, a main session, or a delegate, whose mov
 **Which prompt is a request** (decided by the operator, 2026-12-04, over F-429's new-4): a
 person's typed prompt in a main session, and the operator's message to a main session through
 the app's panel; not a peer's message, a brief, a report or a notice. Every message reaches a
-pane as typed text, so `Intake`'s `UserPromptSubmit` row alone cannot tell them apart. The rule
-the request's mark reads: a prompt that carries a delivery mark (`[delivery <uuid>]`,
-`Mailbox.Transport.mark/1`) is a row `Mailbox` handed, and is a request only when that row's
-sender is the operator; a prompt with no mark was typed by a person, and is a request.
+pane as typed text, so `Intake`'s `UserPromptSubmit` row alone cannot tell them apart. So a
+request has two sources, each read once by its own key (`Records.Requests`, F-430b):
+
+- **A typed prompt** (`prompt:<host>:<intake id>`): a main session's `UserPromptSubmit` whose
+  prompt carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
+  every text `Mailbox` hands: typed, launched, or a waiter's) nor the wake mark (`[wake
+  <uuid>]`, on the wake line it types in a refused row's place, F-430b), and does not begin with
+  `<task-notification>` (Claude Code's own turn, F-257).
+- **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
+  operator to a main session, once `delivered`, titled from the row's own text. It is read from
+  the row, not from a prompt: a row queued into a running turn opens no prompt, a long one
+  reaches the pane as a line naming its file, and a wake and the waiter that carries the row
+  are one request. A prompt that carries its mark is not counted again.
+
+`Records.tla` leaves which prompt is a request abstract (every prompt in it is one), so this
+choice is the code's and the model is unchanged.
+
+**Built** (F-430b): `record_marks` (a source's mark: the feature it is filed to, or
+`no_request` with a reason, and when its `Stop` was held) and `record_places` (how far the
+reader has read each source; a first start reads from the newest rows, so nothing asked before
+the part existed is filed). `create`'s `asked: true` and the act `mark` (`key`: a feature, or
+`none` with a reason) mark the caller's newest open request. `Records.stop_rule/3` is a
+`ToolHooks.stop/3` as it stands: the app's own `stop/3` calls it first, and its block wins. A
+main session's open request is held once with a short reminder; at the next `Stop`, each one
+still open is filed as a `triage` feature (title its first line, body the whole text, `meta`
+naming the source, agent and session; mover `records`, reason `unrecorded_request`), row
+first, and the turn passes. The sweep at each start files each open request whose turn ended
+with no hold: a later `Stop` not held now, a later prompt, or the session's end in `Intake`. A
+turn cut by a restart posts no `Stop`, so the sweep files it once its session shows its end or
+its next prompt; before that, the next turn's `Stop` holds and files it. The reader keeps its
+place in `Intake`'s prompts with `Intake.place/5` as reader `records`, given again each day.
 
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,

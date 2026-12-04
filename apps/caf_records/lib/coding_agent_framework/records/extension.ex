@@ -24,15 +24,17 @@ defmodule CodingAgentFramework.Records.Extension do
 
   alias CodingAgentFramework.Records
 
-  @acts ~w(create get list link unlink move search)
+  @acts ~w(create get list link unlink move search mark)
 
   @description """
   Records: features (FEAT-n), knowledge articles (KB-n), proofs (PRF-n), releases (REL-n), and \
   typed links between them. Write a record in chat as [[KEY]], never its title. \
-  act: create (kind, title; body, project, priority) | get (key; body: true) | \
+  An operator's request is a feature: create one with asked: true, or mark it. \
+  act: create (kind, title; body, project, priority, asked) | get (key; body: true) | \
   list (kind, status, project, linked {key, type, direction in|out}, after, limit) | \
   link, unlink (from, type, to; type contains|proves|relates|blocks|supersedes|split_from) | \
-  move (key; status and reason, or priority) | search (text; kind, after).\
+  move (key; status and reason, or priority) | search (text; kind, after) | \
+  mark (key: a feature filed to, or none with a reason).\
   """
 
   @impl true
@@ -60,6 +62,7 @@ defmodule CodingAgentFramework.Records.Extension do
         body: %{type: ["string", "boolean"]},
         project: str,
         priority: int,
+        asked: %{type: "boolean"},
         key: str,
         status: %{type: ["string", "array"], items: str},
         reason: str,
@@ -97,10 +100,17 @@ defmodule CodingAgentFramework.Records.Extension do
       title: a["title"],
       body: if(is_binary(a["body"]), do: a["body"]),
       project: a["project"],
-      priority: a["priority"]
+      priority: a["priority"],
+      asked: a["asked"] == true
     }
 
-    with {:ok, rec} <- Records.create(r, by, fields), do: {:ok, line(rec)}
+    with {:ok, rec} <- Records.create(r, by, fields) do
+      marked =
+        if a["asked"] == true,
+          do: if(rec.marked, do: "; request marked", else: "; no open request")
+
+      {:ok, line(rec) <> (marked || "")}
+    end
   end
 
   defp act(r, _by, "get", a) do
@@ -167,6 +177,11 @@ defmodule CodingAgentFramework.Records.Extension do
   defp act(r, by, "move", a) do
     change = %{to: a["status"], reason: a["reason"], priority: a["priority"]}
     with {:ok, rec} <- Records.move(r, by, a["key"] || "", change), do: {:ok, line(rec)}
+  end
+
+  defp act(r, by, "mark", a) do
+    with {:ok, %{record: key}} <- Records.mark(r, by, %{key: a["key"], reason: a["reason"]}),
+         do: {:ok, "marked: #{key || "none"}"}
   end
 
   @doc "A record as one line: `[[KEY]] title`, and its status, priority or tombstone when set."

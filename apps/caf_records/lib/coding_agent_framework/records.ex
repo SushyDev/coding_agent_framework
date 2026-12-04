@@ -33,7 +33,10 @@ defmodule CodingAgentFramework.Records do
 
   use GenServer
 
-  alias CodingAgentFramework.Records.{Status, Table}
+  alias CodingAgentFramework.Intake
+  alias CodingAgentFramework.Intake.Table, as: IntakeTable
+  alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
+  alias CodingAgentFramework.Records.{Requests, Status, Table}
 
   @kinds %{"feature" => "FEAT", "knowledge" => "KB", "proof" => "PRF", "release" => "REL"}
   @words Map.new(@kinds, fn {k, w} -> {w, k} end)
@@ -43,12 +46,24 @@ defmodule CodingAgentFramework.Records do
   # The most a priority or a cursor may be: far inside SQLite's 64-bit integers.
   @max_int 1_000_000_000
   @timeout 5_000
+  # Its place in `Intake`'s prompts is given again this often, as `Interventions`' is (F-351).
+  @place_every 24 * 60 * 60 * 1000
+  # Its name among the readers whose places `Intake` keeps.
+  @reader "records"
+  @reminder "Record the request first: records(act: \"create\", kind: \"feature\", title: ..., " <>
+              "asked: true) for a new one, records(act: \"mark\", key: \"FEAT-n\") for one that " <>
+              "is there, or records(act: \"mark\", key: \"none\", reason: ...) when it asks nothing."
 
   @doc """
   Starts it. Options: `db:` (its SQLite path); optionally `notify:` (a function of one cue),
   `clock:` (a function answering ms), `role:` (a function of a caller's name answering
   `"operator"`, `"main"` or anything else; everyone is a `"main"` by default) and `prefixes:`
-  (each project's prefix, `%{"app" => "CAT"}`).
+  (each project's prefix, `%{"app" => "CAT"}`). The request rule (F-430b) reads requests only
+  when given `intake_db:` and `mailbox_db:` (the files of `Intake`'s and `Mailbox`'s tables),
+  `host:`, `agent:` (`fun(account, session_id) -> name | nil`) and optionally `intake:` (a
+  function answering the host's `Intake`, which keeps its place in the prompts, reader
+  `records`). At each start it sweeps: a request whose turn ended with no hold to keep it is
+  filed then.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -150,6 +165,41 @@ defmodule CodingAgentFramework.Records do
           {:ok, [map]} | {:refused, term} | {:unknown, term}
   def history(records, key), do: call(records, {:history, key})
 
+  @doc """
+  Marks `by`'s newest open request (`CodingAgentFramework.Records.Requests`) as filed: `change`
+  is `%{key: "FEAT-n"}`, a live feature it is filed to, or `%{key: "none", reason: text}` for a
+  prompt that asks nothing. Answers `{:ok, %{source: source, record: key | nil}}`,
+  `{:refused, :no_open_request}`, or `{:refused, :no_requests}` when the part reads no requests.
+  `create/3` with `asked: true` marks it with the feature it writes.
+  """
+  @spec mark(GenServer.server(), String.t(), map) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def mark(records, by, change), do: call(records, {:mark, by, change})
+
+  @doc """
+  The request rule for the app's held `Stop` (`Records.tla`'s StopPass, Fallback): a
+  `ToolHooks.stop/3` as it stands, so an app's own `stop/3` calls it first and its block wins.
+  A main session's turn with a request still open is blocked once with a short reminder to
+  record it; at its next `Stop`, each request still open is filed as a `triage` feature from its
+  text (title its first line, body the whole text, mover `records`, reason
+  `unrecorded_request`), and the turn passes. Any other turn passes, and so does every `Stop`
+  while the part is not running: its sweep at the next start files what that left.
+
+      def stop(event, opts, part) do
+        with :pass <- CodingAgentFramework.Records.stop_rule(event, opts, part),
+             do: App.Board.done?(part.(:mailbox), event.agent)
+      end
+  """
+  @spec stop_rule(map, term, (atom -> pid | nil)) :: :pass | {:block, String.t()}
+  def stop_rule(event, _opts, part) do
+    with pid when is_pid(pid) <- part.(:records),
+         {:block, reason} <- call(pid, {:stop, event}) do
+      {:block, reason}
+    else
+      _ -> :pass
+    end
+  end
+
   defp call(records, request) do
     GenServer.call(records, request, @timeout)
   catch
@@ -160,20 +210,70 @@ defmodule CodingAgentFramework.Records do
 
   @impl true
   def init(opts) do
-    case Table.open(Keyword.fetch!(opts, :db)) do
-      {:ok, db} ->
+    with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+         {:ok, requests} <- requests(opts) do
+      s = %{
+        db: db,
+        notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        role: Keyword.get(opts, :role, fn _ -> "main" end),
+        prefixes: Keyword.get(opts, :prefixes, %{}),
+        requests: requests,
+        intake: Keyword.get(opts, :intake, fn -> nil end),
+        # The place `Intake` last stored for this reader.
+        given: nil
+      }
+
+      {:ok, s, {:continue, :sweep}}
+    else
+      {:refused, reason} -> {:stop, reason}
+    end
+  end
+
+  # The request reader's sources, when the tree gives them: `Intake`'s and `Mailbox`'s files.
+  defp requests(opts) do
+    if opts[:intake_db] do
+      with {:ok, intake} <- IntakeTable.open(opts[:intake_db]),
+           {:ok, mailbox} <- MailboxTable.open(Keyword.fetch!(opts, :mailbox_db)) do
         {:ok,
          %{
-           db: db,
-           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
-           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-           role: Keyword.get(opts, :role, fn _ -> "main" end),
-           prefixes: Keyword.get(opts, :prefixes, %{})
+           intake: intake,
+           mailbox: mailbox,
+           host: Keyword.fetch!(opts, :host),
+           agent: Keyword.fetch!(opts, :agent),
+           role: Keyword.get(opts, :role, fn _ -> "main" end)
          }}
-
-      {:refused, reason} ->
-        {:stop, reason}
+      end
+    else
+      {:ok, nil}
     end
+  end
+
+  # The sweep after a start (`Records.tla`'s Sweep, F-429's new-5): each request whose turn
+  # ended while no hold kept it (the framework was down at its `Stop`, or its hold was drained)
+  # is filed now. A first start reads from the sources' ends, so no request asked before the
+  # part existed is filed. The place is given to `Intake` once a day too, so its prune keeps
+  # every prompt not read yet and the place never goes stale while this part runs.
+  @impl true
+  def handle_continue(:sweep, %{requests: nil} = s), do: {:noreply, s}
+
+  def handle_continue(:sweep, s) do
+    if Table.place(s.db, "intake") == nil do
+      ends = Requests.ends(s.requests)
+      Table.put_place(s.db, "intake", ends.intake)
+      Table.put_place(s.db, "mailbox", ends.mailbox)
+    end
+
+    ended = Enum.filter(open_requests(s, nil), &Requests.ended?(s.requests, &1))
+    file(s, ended)
+    send(self(), :place)
+    {:noreply, s}
+  end
+
+  @impl true
+  def handle_info(:place, s) do
+    Process.send_after(self(), :place, @place_every)
+    {:noreply, give_place(s)}
   end
 
   @impl true
@@ -229,6 +329,10 @@ defmodule CodingAgentFramework.Records do
     do: write_call(request, by, s)
 
   def handle_call({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
+  def handle_call({:mark, by, _} = request, _from, s), do: write_call(request, by, s)
+
+  def handle_call({:stop, event}, _from, s), do: {:reply, stop(s, event), s}
+
   def handle_call(_request, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
 
   # Who writes is a name, which the history keeps; then the write, in one transaction.
@@ -249,7 +353,10 @@ defmodule CodingAgentFramework.Records do
          :ok <- optional(f[:body], &is_binary/1, :body),
          :ok <- optional(f[:project], &(is_binary(&1) and &1 != ""), :project),
          {:ok, meta} <- meta(f[:meta]),
-         :ok <- priority(kind, f[:priority]) do
+         :ok <- priority(kind, f[:priority]),
+         true <-
+           f[:asked] in [nil, false] or (f[:asked] == true and kind == "feature") or
+             {:refused, {:bad, :asked}} do
       now = s.clock.()
       number = Table.next_number(s.db, kind)
       feature = kind == "feature"
@@ -270,7 +377,9 @@ defmodule CodingAgentFramework.Records do
         )
 
       fact(s, id, by, "created", nil, to_status: if(feature, do: "triage"))
-      {{:ok, view(s, Table.row(s.db, id))}, [id]}
+      # `asked: true` marks the caller's newest open request with it (`Records.tla`'s Record).
+      marked = if f[:asked] == true, do: mark_newest(s, by, record: id)
+      {{:ok, Map.put(view(s, Table.row(s.db, id)), :marked, marked)}, [id]}
     end
     |> written()
   end
@@ -361,6 +470,163 @@ defmodule CodingAgentFramework.Records do
       end
     end
     |> written()
+  end
+
+  defp write(%{requests: nil}, {:mark, _by, _change}), do: {:refused, :no_requests}
+
+  defp write(s, {:mark, by, %{key: key} = change}) do
+    with {:ok, fields, answer} <- mark_fields(s, key, change[:reason]),
+         source when is_binary(source) <- mark_newest(s, by, fields) do
+      {{:ok, %{source: source, record: answer}}, []}
+    else
+      nil -> {:refused, :no_open_request}
+      refused -> refused
+    end
+    |> written()
+  end
+
+  defp write(_s, {:mark, _by, _change}), do: {:refused, {:bad, :change}}
+
+  # A request is marked with a live feature, or `none` with a reason.
+  defp mark_fields(_s, "none", reason) do
+    if is_binary(reason) and String.trim(reason) != "",
+      do: {:ok, [no_request: reason], nil},
+      else: {:refused, {:no_reason, "none"}}
+  end
+
+  defp mark_fields(s, key, _reason) do
+    with {:ok, r} <- live(s, key),
+         true <- r.kind == "feature" or {:refused, {:not_a_feature, r.key}},
+         do: {:ok, [record: r.id], r.key}
+  end
+
+  # Marks `agent`'s newest open request with `fields`: its source, or nil when none is open.
+  defp mark_newest(%{requests: nil}, _agent, _fields), do: nil
+
+  defp mark_newest(s, agent, fields) do
+    case List.last(open_requests(s, agent)) do
+      nil ->
+        nil
+
+      r ->
+        Table.put_mark(s.db, r.source, agent, fields ++ [by: agent, marked_at: s.clock.()])
+        r.source
+    end
+  end
+
+  # The request rule a turn's held `Stop` asks (`Records.tla`'s StopPass and Fallback): a main
+  # session's requests still open are held once, with the reminder; at the next `Stop` each one
+  # still open is filed as a `triage` feature first, and then the turn passes.
+  defp stop(%{requests: nil}, _event), do: :pass
+
+  defp stop(s, %{agent: agent}) when is_binary(agent) do
+    open = if mover(s, agent) == "main", do: open_requests(s, agent), else: []
+    unheld = Enum.filter(open, &is_nil(&1.held_at))
+
+    cond do
+      open == [] ->
+        :pass
+
+      unheld != [] ->
+        now = s.clock.()
+
+        Table.transaction(s.db, fn ->
+          for r <- unheld, do: Table.put_mark(s.db, r.source, r.agent, held_at: now)
+        end)
+
+        {:block, @reminder}
+
+      true ->
+        file(s, open)
+        :pass
+    end
+  end
+
+  defp stop(_s, _event), do: :pass
+
+  # The requests of `agent` (or of every main session, for nil) not filed yet, oldest first,
+  # each with `held_at`. The places move past every source read and filed.
+  defp open_requests(s, agent) do
+    places = %{
+      intake: Table.place(s.db, "intake") || 0,
+      mailbox: Table.place(s.db, "mailbox") || 0
+    }
+
+    open? = fn source -> filed(s, source) == nil end
+    {found, moved} = Requests.read(s.requests, places, open?, s.clock.())
+    if moved.intake != places.intake, do: Table.put_place(s.db, "intake", moved.intake)
+    if moved.mailbox != places.mailbox, do: Table.put_place(s.db, "mailbox", moved.mailbox)
+    marks = Table.marks(s.db, Enum.map(found, & &1.source))
+
+    for r <- found,
+        agent == nil or r.agent == agent,
+        do: Map.put(r, :held_at, marks[r.source][:held_at])
+  end
+
+  defp filed(s, source) do
+    case Table.marks(s.db, [source])[source] do
+      %{record: nil, no_request: nil} -> nil
+      nil -> nil
+      mark -> mark
+    end
+  end
+
+  # Each request filed as a `triage` feature from its text, mover `records`, reason
+  # `unrecorded_request`, and marked with it, row first (`Records.tla`'s Kept).
+  defp file(_s, []), do: :ok
+
+  defp file(s, requests) do
+    ids = Table.transaction(s.db, fn -> Enum.map(requests, &file_one(s, &1)) end)
+    s.notify.(%{topic: "records", ids: ids})
+  end
+
+  defp file_one(s, r) do
+    now = s.clock.()
+    meta = %{"request" => r.source, "agent" => r.agent, "session_id" => r.session_id}
+
+    id =
+      Table.insert(s.db,
+        kind: "feature",
+        number: Table.next_number(s.db, "feature"),
+        title: title(r.text),
+        body: r.text,
+        status: "triage",
+        meta: JSON.encode!(meta),
+        created_by: "records",
+        created_at: now,
+        updated_at: now
+      )
+
+    fact(s, id, "records", "created", "records",
+      to_status: "triage",
+      reason: "unrecorded_request"
+    )
+
+    Table.put_mark(s.db, r.source, r.agent, record: id, by: "records", marked_at: now)
+    id
+  end
+
+  # A request's title: its first line that is not blank, at most 120 characters.
+  defp title(text) do
+    line =
+      (text || "")
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.find("", &(&1 != ""))
+
+    if line == "", do: "(an empty request)", else: String.slice(line, 0, 120)
+  end
+
+  defp give_place(%{requests: nil} = s), do: s
+
+  defp give_place(s) do
+    with pid when pid != nil <- s.intake.(),
+         place when is_integer(place) <- Table.place(s.db, "intake"),
+         {:ok, given} <- Intake.place(pid, @reader, "UserPromptSubmit", place) do
+      %{s | given: given}
+    else
+      _ -> s
+    end
   end
 
   defp written({_reply, ids} = done) when is_list(ids), do: done
