@@ -45,6 +45,9 @@ in
       # /etc/profiles/per-user/$USER on every user's PATH; the user's own ~/.bashrc names it.
       environment.etc."profiles/per-user/${user}".source = files.profile;
       environment.etc."caf-host/revision".text = "${toString cfg.revision}\n";
+      # What placement reads instead of finding them (F-375).
+      environment.etc."caf-host/programs".source = files.programsFile;
+      environment.etc."caf-host/locale".text = files.localeFile;
 
       # The user's own files, linked to the store as on NixOS. nix-darwin runs only its named
       # activation scripts; postActivation runs after the users are made.

@@ -74,6 +74,9 @@ in
       ];
 
       environment.etc."caf-host/revision".text = "${toString cfg.revision}\n";
+      # What placement reads instead of finding them (F-375).
+      environment.etc."caf-host/programs".source = files.programsFile;
+      environment.etc."caf-host/locale".text = files.localeFile;
     }
 
     (mkIf cfg.postgres.enable {

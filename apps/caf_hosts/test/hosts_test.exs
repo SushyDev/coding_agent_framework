@@ -4,14 +4,15 @@ defmodule CodingAgentFramework.HostsTest do
   # PATH, a directory of links the test adds to and removes from; while the test's `down` file
   # exists, it exits 255 as ssh does for a host it cannot reach, and while `hang` exists it
   # never answers, as a host asleep does. It writes each destination to `dests`, and its caf
-  # profile is the test's PATH: a host that runs the pool host module (F-380).
+  # profile is the test's PATH: a host that runs the pool host module (F-380). Its `/etc/caf-host`
+  # is the test's `caf-host` directory, which names each program in caf's profile (F-375).
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Hosts
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Host, Hosts}
+  alias CodingAgentFramework.{Host, Hosts, Programs}
 
   setup do
     dir = test_dir()
@@ -41,10 +42,25 @@ defmodule CodingAgentFramework.HostsTest do
     hosts =
       start_supervised!({Hosts, hosts: %{"mac" => %{host: mac, dir: "/caf"}}, retry: 60_000})
 
-    %{dir: dir, bin: bin, hosts: hosts}
+    facts = Path.join(dir, "caf-host")
+    File.mkdir_p!(facts)
+    names = Hosts.needs(Host.local("x", "/bin/kill"))
+    lines = for n <- names, do: "#{n}\t#{Host.caf_path()}/#{n}\n"
+    File.write!(Path.join(facts, "programs"), ["os\tLinux\n" | lines])
+    File.write!(Path.join(facts, "locale"), "C.UTF-8\n")
+
+    %{dir: dir, bin: bin, hosts: hosts, facts: facts}
   end
 
   defp link(bin, name, target), do: File.ln_s!(target, Path.join(bin, name))
+
+  defp ssh_count(c), do: c.dir |> Path.join("dests") |> File.read!() |> String.split() |> length()
+
+  # A part with pool hosts, its `/etc/caf-host` the test's stand-in.
+  defp pool(c, decls, id) do
+    opts = [hosts: decls, dir: Path.join(c.dir, "pool"), pool: %{revision: "r1"}, facts: c.facts]
+    start_supervised!(Supervisor.child_spec({Hosts, opts}, id: id))
+  end
 
   test "placed: a host with every program takes work, and a read of it costs no ssh", c do
     assert {:ok, %{programs: programs, dir: "/caf", env: [], ssh_env: []}} =
@@ -67,8 +83,7 @@ defmodule CodingAgentFramework.HostsTest do
       "plain" => %{host: mac, dir: "/caf"}
     }
 
-    opts = [hosts: decls, dir: Path.join(c.dir, "pool"), pool: %{revision: "r1"}]
-    hosts = start_supervised!(Supervisor.child_spec({Hosts, opts}, id: :pool))
+    hosts = pool(c, decls, :pool)
 
     assert {:ok, %{postgres: "/etc/caf-host/postgres"}} =
              Hosts.reach(hosts, "pool", :place, 5_000)
@@ -90,14 +105,14 @@ defmodule CodingAgentFramework.HostsTest do
       "plain" => %{host: mac, dir: "/caf"}
     }
 
-    opts = [hosts: decls, dir: Path.join(c.dir, "pool"), pool: %{revision: "r1"}]
-    hosts = start_supervised!(Supervisor.child_spec({Hosts, opts}, id: :pool))
+    hosts = pool(c, decls, :pool)
 
     assert {:ok, %{env: [{"PATH", "/etc/profiles/per-user/caf/bin"}]} = pool} =
              Hosts.reach(hosts, "pool", :place, 5_000)
 
     assert Host.caf?(pool.programs.host)
-    assert pool.programs.paths.dtach == Path.join(c.bin, "dtach")
+    # Read from what the module publishes, by its path in caf's profile (F-375).
+    assert pool.programs.paths.dtach == "/etc/profiles/per-user/caf/bin/dtach"
 
     assert {:ok, %{host: %{reach: {:ssh, _, "caf@mac"}}, path: "/etc/profiles/per-user/caf/bin"}} =
              Hosts.beat_of(hosts, "pool")
@@ -115,6 +130,85 @@ defmodule CodingAgentFramework.HostsTest do
     dests = c.dir |> Path.join("dests") |> File.read!() |> String.split()
     assert Enum.uniq(dests) -- ["caf@mac", "me@mac", "mac"] == []
     assert "caf@mac" in dests and "me@mac" in dests and "mac" in dests
+  end
+
+  test "a caf pool host's programs and locale are read from /etc/caf-host in one ssh (F-375)",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    me = Host.ssh("me", Path.join(c.dir, "ssh"), "me@mac", program!(:kill))
+    hosts = pool(c, %{"pool" => %{host: mac, dir: "/caf", pool: true}}, :read)
+
+    # Gone from the PATH, so a find would refuse it: the file still names it.
+    File.rm!(Path.join(c.bin, "dtach"))
+
+    assert {:ok, %{programs: programs}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert ssh_count(c) == 1
+    assert Programs.os(programs) == :linux and Programs.charmap(programs) == "UTF-8"
+    assert {:ok, "/etc/profiles/per-user/caf/bin/dtach"} = Programs.fetch(programs, :dtach)
+
+    # Each placement reads the files again, as a find did: one more ssh, and no rsync version.
+    assert {:ok, %{programs: ^programs}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert ssh_count(c) == 2
+
+    # A pool host reached as another user is not caf's: its programs are found as before.
+    named = pool(c, %{"me" => %{host: me, dir: "/caf", pool: true}}, :named)
+    assert {:refused, {:no_program, "me", [:dtach]}} = Hosts.reach(named, "me", :place, 5_000)
+  end
+
+  test "a caf pool host without the published files is refused by name, never found", c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    hosts = pool(c, %{"pool" => %{host: mac, dir: "/caf", pool: true}}, :facts)
+    File.rm!(Path.join(c.facts, "locale"))
+
+    assert {:refused, {:no_facts, "pool", [:locale]}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert %{"pool" => %{state: :lacking}} = Hosts.states(hosts)
+
+    File.rm!(Path.join(c.facts, "programs"))
+
+    assert {:refused, {:no_facts, "pool", [:programs, :locale]}} =
+             Hosts.reach(hosts, "pool", :place, 5_000)
+
+    # One ssh each: the read alone, no find after it.
+    assert ssh_count(c) == 2
+
+    # A file that lacks a program needed, or names another locale, is refused for it.
+    File.write!(Path.join(c.facts, "programs"), "os\tLinux\nsh\t/p/sh\n")
+    File.write!(Path.join(c.facts, "locale"), "en_US.UTF-8\n")
+
+    assert {:refused, {:other_locale, "pool", "C.UTF-8", "en_US.UTF-8"}} =
+             Hosts.reach(hosts, "pool", :place, 5_000)
+
+    File.write!(Path.join(c.facts, "locale"), "C.UTF-8\n")
+    assert {:refused, {:no_program, "pool", missing}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert :dtach in missing and :sh not in missing
+  end
+
+  test "a caf pool host's facts are read through CRLF and blanks, and an empty locale is none",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    hosts = pool(c, %{"pool" => %{host: mac, dir: "/caf", pool: true}}, :crlf)
+
+    # A locale file that exists with no line is no locale, never the locale "".
+    File.write!(Path.join(c.facts, "locale"), "")
+    assert {:refused, {:no_facts, "pool", [:locale]}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    File.write!(Path.join(c.facts, "locale"), " \r\n")
+    assert {:refused, {:no_facts, "pool", [:locale]}} = Hosts.reach(hosts, "pool", :place, 5_000)
+
+    # Written on a system whose lines end in CRLF: the same locale and paths.
+    File.write!(Path.join(c.facts, "locale"), "C.UTF-8\r\n")
+    crlf = c.facts |> Path.join("programs") |> File.read!() |> String.replace("\n", "\r\n")
+    File.write!(Path.join(c.facts, "programs"), crlf)
+
+    assert {:ok, %{programs: programs}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert {:ok, "/etc/profiles/per-user/caf/bin/dtach"} = Programs.fetch(programs, :dtach)
+    assert Programs.os(programs) == :linux
+
+    # A path left empty, or not absolute, is dropped as a line with no tab is.
+    lines = String.replace(crlf, "dtach\t/etc/profiles/per-user/caf/bin/dtach", "dtach\t \r")
+    File.write!(Path.join(c.facts, "programs"), String.replace(lines, "flock\t/", "flock /"))
+
+    assert {:refused, {:no_program, "pool", missing}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert Enum.sort(missing) == [:dtach, :flock]
   end
 
   test "NotPlacedAway: a ready host that stops answering refuses new work, then joins", c do

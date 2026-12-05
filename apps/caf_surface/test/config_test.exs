@@ -438,6 +438,26 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{}} = new(hosts: plain, heavy: [hd(heavy)])
   end
 
+  # F-375, F-380's new-5: caf writes only in its home, so a pool entry reached as caf keeps its
+  # dir there; an entry that names another user, or is no pool host, is not caf's.
+  test "a pool entry reached as caf is refused a dir outside caf's home" do
+    box = Host.ssh("box", "/usr/bin/ssh", "box", "/bin/kill")
+    me = Host.ssh("box", "/usr/bin/ssh", "me@box", "/bin/kill")
+    at = fn host, dir, pool -> [hosts: %{"box" => %{host: host, dir: dir, pool: pool}}] end
+    pool = [pool: %{revision: "abc"}]
+
+    for dir <- ["/srv/caf", "/var/lib/caf/../srv", "/var/lib/cafe"] do
+      assert new(at.(box, dir, true) ++ pool) ==
+               {:refused, {:bad, :hosts, {"box", {:dir_outside_caf_home, dir}}}}
+    end
+
+    for dir <- ["/var/lib/caf", "/var/lib/caf/caf", "/Users/caf/caf"],
+        do: assert({:ok, %Config{}} = new(at.(box, dir, true) ++ pool))
+
+    assert {:ok, %Config{}} = new(at.(me, "/srv/caf", true) ++ pool)
+    assert {:ok, %Config{}} = new(at.(box, "/srv/caf", false))
+  end
+
   test "agents and restart_wait: an agentless tree on request; a bounded wait" do
     assert {:ok, %Config{agents: true, restart_wait: 5_000}} = new([])
 

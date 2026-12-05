@@ -227,33 +227,59 @@ defmodule CodingAgentFramework.Programs do
 
     with [] <- names -- @names,
          {:ok, %{status: 0, output: out}} <- Shell.run(host, @sh, args, opts) do
-      lines = for l <- String.split(out, "\n", trim: true), do: String.split(l, "\t", parts: 2)
-      # A line that is not the os's is nil, so the read never takes another line (F-336).
-      os =
-        Enum.find_value(
-          lines,
-          :unknown,
-          &with(["os", os] <- &1, do: os_named(os), else: (_ -> nil))
-        )
-
-      charmap =
-        Enum.find_value(lines, :unknown, &with(["charmap", c] <- &1, do: c, else: (_ -> nil)))
-
-      found =
-        for [name, path] <- lines,
-            name not in ["os", "charmap"],
-            absolute?(path),
-            into: %{},
-            do: {String.to_existing_atom(String.replace(name, "-", "_")), path}
-
-      case Enum.reject(names, &Map.has_key?(found, &1)) do
-        [] -> {:ok, %__MODULE__{host: host, paths: found, os: os, charmap: charmap}}
-        missing -> {:refused, {:not_found, missing}}
-      end
+      read(host, out, names)
     else
       unknown_names when is_list(unknown_names) -> {:refused, {:unknown_names, unknown_names}}
       {:ok, %{status: status, output: out}} -> {:unknown, {:sh, status, out}}
       other -> other
+    end
+  end
+
+  @doc ~S"""
+  Reads `text`, lines as `find/3`'s shell prints them: `os` and what `uname -s` printed, each
+  program's command and its path, and optionally `charmap` and what `locale charmap` printed,
+  each pair split by a tab. The pool host module writes its `/etc/caf-host/programs` in this
+  shape (F-375), so a pool host's programs are read, not found. Every one of `names` must have
+  an absolute path; a name the framework does not know is skipped.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> text = "os\tLinux\ndtach\t/p/bin/dtach\nsystemd-run\t/p/bin/systemd-run\nzsh\t/p/bin/zsh\n"
+      iex> {:ok, programs} = CodingAgentFramework.Programs.read(host, text, [:dtach, :systemd_run])
+      iex> {CodingAgentFramework.Programs.os(programs), programs.paths.systemd_run}
+      {:linux, "/p/bin/systemd-run"}
+      iex> CodingAgentFramework.Programs.read(host, text, [:dtach, :tmux])
+      {:refused, {:not_found, [:tmux]}}
+  """
+  @spec read(Host.t(), String.t(), [name]) :: {:ok, t} | {:refused, {:not_found, [name]}}
+  def read(%Host{} = host, text, names) when is_binary(text) do
+    # Each word trimmed of blanks and a `\r`, so a path left empty is not absolute and is dropped.
+    lines =
+      for l <- String.split(text, "\n", trim: true),
+          do: l |> String.split("\t", parts: 2) |> Enum.map(&String.trim/1)
+
+    # A line that is not the os's is nil, so the read never takes another line (F-336).
+    os =
+      Enum.find_value(
+        lines,
+        :unknown,
+        &with(["os", os] <- &1, do: os_named(os), else: (_ -> nil))
+      )
+
+    charmap =
+      Enum.find_value(lines, :unknown, &with(["charmap", c] <- &1, do: c, else: (_ -> nil)))
+
+    known = Map.new(@names, &{command(&1), &1})
+
+    found =
+      for [command, path] <- lines,
+          Map.has_key?(known, command),
+          absolute?(path),
+          into: %{},
+          do: {known[command], path}
+
+    case Enum.reject(names, &Map.has_key?(found, &1)) do
+      [] -> {:ok, %__MODULE__{host: host, paths: found, os: os, charmap: charmap}}
+      missing -> {:refused, {:not_found, missing}}
     end
   end
 

@@ -55,7 +55,17 @@ defmodule CodingAgentFramework.Config do
     An entry with `pool: true` is a pool host (F-368): one `Hosts.Beat` reads its room, its
     pressure and its flake revision on the `pool`'s interval, into its row of `host_beats`.
     The `Scheduler` grants a `where: :pool` request from those rows (F-370), and a pool host
-    takes no request that names it by `where: %{host: name}`. An entry without it has no beat;
+    takes no request that names it by `where: %{host: name}`. An entry without it has no beat.
+    A pool entry reached as `caf` (`Hosts.declare/1`) keeps its `dir` in caf's home
+    (`Host.in_caf_home?/1`), or is refused `{:bad, :hosts, {name, {:dir_outside_caf_home,
+    dir}}}`: the module gives caf its home alone (F-375);
+
+        iex> mac = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false, pool: %{revision: "abc"},
+        ...>   hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf", pool: true}})
+        {:refused, {:bad, :hosts, {"mac", {:dir_outside_caf_home, "/Users/me/caf"}}}}
+
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
     pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
     and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory`, `level` and `lost`, each
@@ -1031,12 +1041,20 @@ defmodule CodingAgentFramework.Config do
 
       {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
       when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
-        nil
+        outside_caf_home(name, Hosts.declare(decl))
 
       {name, _} ->
         {:not_a_host, name}
     end)
   end
+
+  # F-380's new-5: the module gives caf its home alone, so such a `dir` would fail at the first
+  # placement; it is refused at the start instead.
+  defp outside_caf_home(name, %{pool: true, host: host, dir: dir}) do
+    if Host.caf?(host) and not Host.in_caf_home?(dir), do: {name, {:dir_outside_caf_home, dir}}
+  end
+
+  defp outside_caf_home(_name, _decl), do: nil
 
   # The beat's bounds are checked whenever they are given, and needed once a host is a pool
   # host (F-368); `Hosts.pool/1` says what each is.
