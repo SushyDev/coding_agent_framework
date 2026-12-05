@@ -14,6 +14,7 @@ defmodule CodingAgentFramework.Scheduler do
   `first`, the wall-clock ms (on the `clock:`) of its first ask, for a request asked again
   after a stop (F-412): it is taken as the time it asked, never later than now, so it keeps
   its place among its module's requests (which go in the order they first asked) and its age.
+  Optionally `place`, a key of 1 to 64 bytes (F-451, below), or `{:bad, :place}`.
   The answer comes at once:
 
     * `{:ok, lease}`: granted now, or granted before under this id (the lease is looked up
@@ -32,6 +33,20 @@ defmodule CodingAgentFramework.Scheduler do
       below). `retry_at` is wall-clock ms, or nil for `:stopping`, which has no time to give.
       The row's `reason` is the atom's name, or the pressure refusal as JSON,
       `["pressure","severe",{"at":…}]`.
+
+  **A place kept after a wait** (F-451, `Schedule.tla`'s shapes `Place` and `Chain`). A request
+  with a `place` key refused `:caller_gone` at its own `wait` keeps its first ask's time under
+  `{module, place}` for `place_grace:` ms, and its requester is told `{:lease, id, {:refused,
+  {:caller_gone, retry_at, %{place: key, until: ms}}}}`, the one refusal with three elements. A
+  new request of that module under that key within the grace takes that time when it is queued:
+  it goes before the requests first asked after it, and the place goes, so one ended wait's
+  place is kept once. Its own deadline runs from its ask. A chain of such asks keeps a place at
+  most `place_keeps:` times: a request whose time was kept that often keeps none when its wait
+  ends. A count, not an age, since waits run from seconds to an hour. A caller whose death the
+  `Scheduler` saw first keeps no place, but a dead caller seen only at its wait's end keeps one,
+  which is safe: nobody asks under its key, or its own caller asks again. One key holds one
+  place, so the later of two ended waits under it wins: a key names a run, not a kind of run.
+  The places are memory: a restart loses them, as it loses the queue.
 
   **A stop drains first** (F-340, `Schedule.tla`'s `DrainStarts`). `drain/2` refuses every
   queued request `{:stopping, nil}`, its row written and its requester told, so a wrapper
@@ -170,6 +185,11 @@ defmodule CodingAgentFramework.Scheduler do
   # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
   @unknown_bound 3_600_000
   @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping]
+  # F-451: how long an ended wait's place is kept, how many times a chain of asks keeps one, and
+  # the most places kept at once (the one that ends first goes when a new one would pass it).
+  @place_grace 120_000
+  @place_keeps 2
+  @places 256
 
   @doc """
   Starts the `Scheduler`. Options: `db:` (its file), `host:` (its own host, and its topic's),
@@ -191,7 +211,9 @@ defmodule CodingAgentFramework.Scheduler do
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
-  integer or nil.
+  integer or nil. And `place_grace:` (F-451, ms, 120 000 by default), which stops it
+  `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (2 by default),
+  which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps no place.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -355,6 +377,8 @@ defmodule CodingAgentFramework.Scheduler do
          {:ok, pool} <- pool(Keyword.get(opts, :pool)),
          {:ok, short} <- short(Keyword.get(opts, :short), capacity),
          {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
+         {:ok, place_grace} <- place_grace(Keyword.get(opts, :place_grace, @place_grace)),
+         {:ok, place_keeps} <- place_keeps(Keyword.get(opts, :place_keeps, @place_keeps)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -393,7 +417,12 @@ defmodule CodingAgentFramework.Scheduler do
         # A stop's drain has begun (F-340): nothing queues.
         draining: false,
         # After a restart every unreleased row is read again by the reclaimer.
-        reclaim: MapSet.new(Table.unreleased(db), & &1.id)
+        reclaim: MapSet.new(Table.unreleased(db), & &1.id),
+        # F-451: each `{module, place key}` whose wait ended, to its first ask's time, how many
+        # times that time was kept before, and the end of its grace.
+        places: %{},
+        place_grace: place_grace,
+        place_keeps: place_keeps
       }
 
       if s.source != :none, do: send(self(), :pressure)
@@ -571,6 +600,7 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:refused, refusal}, s}
 
       true ->
+        {req, s} = take_place(s, req)
         seq = s.seq + 1
         # The deadline is the class's, or the caller's own wait when that ends first.
         class_wait = by_class(s.max_wait, req.class)
@@ -610,6 +640,48 @@ defmodule CodingAgentFramework.Scheduler do
   defp asked_at(%{first: first}, s) when is_integer(first), do: min(first, now(s))
   defp asked_at(_req, s), do: now(s)
 
+  # F-451, `Schedule.tla`'s Ask in shape "Place": a new request under a place key its module's
+  # ended wait kept, within the grace, takes that wait's first ask time and its count, one more,
+  # and the place goes, so one ended wait's place is kept once (`PlaceOnce`). Its deadline
+  # still runs from this ask: the caller chose to wait again.
+  defp take_place(s, %{place: key} = req) when is_binary(key) do
+    at = {req.module, key}
+    t = now(s)
+
+    case s.places do
+      %{^at => %{until: until, first: first, kept: kept}} when until > t ->
+        req = %{req | asked_at: min(first, req.asked_at)} |> Map.put(:kept, kept + 1)
+        {req, %{s | places: Map.delete(s.places, at)}}
+
+      _ ->
+        {Map.put(req, :kept, 0), %{s | places: Map.delete(s.places, at)}}
+    end
+  end
+
+  defp take_place(s, req), do: {req, s}
+
+  # F-451, `Schedule.tla`'s Expire: a request under a place key refused `caller_gone` at its own
+  # wait keeps its first ask's time under the key for the grace, while its count is under
+  # `place_keeps` (`KeepsBounded`), and its requester is told until when. A caller seen dead
+  # first keeps none, but one that died unseen keeps one, as the model's Expire allows on any
+  # gone. Places past their grace go first, and at `@places` a new key evicts the one whose
+  # grace ends first, so the map stays bounded; a key that has a place replaces its own.
+  defp keep_place(s, e) do
+    t = now(s)
+    until = t + s.place_grace
+    live = Map.reject(s.places, fn {_at, place} -> place.until <= t end)
+
+    live =
+      if map_size(live) >= @places and not Map.has_key?(live, {e.req.module, e.req.place}),
+        do: Map.delete(live, live |> Enum.min_by(fn {_at, place} -> place.until end) |> elem(0)),
+        else: live
+
+    place = %{first: e.asked_at, kept: Map.get(e.req, :kept, 0), until: until}
+    tell(e, {:refused, {:caller_gone, t, %{place: e.req.place, until: until}}})
+    refused(s, e.req, :caller_gone, t)
+    drop(%{s | places: Map.put(live, {e.req.module, e.req.place}, place)}, e)
+  end
+
   # Pressure refuses nothing here: a request it bars queues and keeps its place (F-276).
   defp refusal(s, req) do
     waiting = Enum.count(s.entries, &(&1.req.class == req.class))
@@ -625,7 +697,11 @@ defmodule CodingAgentFramework.Scheduler do
 
   # A queued request at its deadline: the caller's is `caller_gone`; the class's names the
   # pressure that bars it then, so the caller can say why it waited, or else `deadline`.
-  defp expire(s, %{why: :caller_gone} = e), do: refuse_queued(s, e, :caller_gone, now(s))
+  defp expire(s, %{why: :caller_gone} = e) do
+    if is_binary(e.req[:place]) and Map.get(e.req, :kept, 0) < s.place_keeps,
+      do: keep_place(s, e),
+      else: refuse_queued(s, e, :caller_gone, now(s))
+  end
 
   defp expire(s, e) do
     if bars?(s, e.req),
@@ -892,6 +968,9 @@ defmodule CodingAgentFramework.Scheduler do
       not (req[:first] == nil or is_integer(req[:first])) ->
         {:refused, {:bad, :first}}
 
+      not (req[:place] == nil or (is_binary(req[:place]) and byte_size(req[:place]) in 1..64)) ->
+        {:refused, {:bad, :place}}
+
       not (req[:key] == nil or is_binary(req[:key])) ->
         {:refused, {:bad, :key}}
 
@@ -942,6 +1021,13 @@ defmodule CodingAgentFramework.Scheduler do
   defp unknown_bound(nil), do: {:ok, nil}
   defp unknown_bound(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
   defp unknown_bound(_bad), do: {:stop, {:bad, :unknown_bound}}
+
+  # A grace of 0 would keep a place nobody can take; `place_keeps: 0` turns keeping off.
+  defp place_grace(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
+  defp place_grace(_bad), do: {:stop, {:bad, :place_grace}}
+
+  defp place_keeps(n) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp place_keeps(_bad), do: {:stop, {:bad, :place_keeps}}
 
   # The kept slot (F-438): checked against the declared capacities.
   defp short(opts, capacity) do

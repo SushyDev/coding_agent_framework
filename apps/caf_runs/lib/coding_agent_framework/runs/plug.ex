@@ -29,6 +29,8 @@ defmodule CodingAgentFramework.Runs.Plug do
     * `refused <reason> <retry time>`: the `Scheduler`'s refusal, the time in UTC (ISO 8601);
       a pressure refusal goes on with its level and the reading that set it (F-276), `refused
       pressure <time> severe: memory full 2.00% over 1.00%`;
+      a `caller_gone` at the wait of a run with a place key (`--place`, F-451) goes on with
+      the place kept for it, `refused caller_gone <time> place <key> until <time>`;
       `used` when the id's lease is another process's or was released, `bad_<field>` for a
       request out of shape, a refusal of `units` by its first word, each with `-` for a time;
     * `retry <why> <first> <left> <deadline>` (F-412, below): not an end. `why` is `stopping`
@@ -343,6 +345,8 @@ defmodule CodingAgentFramework.Runs.Plug do
       holder: holder,
       wait: ask.wait,
       first: ask.first,
+      # The run's place key (F-451): a wait that ends keeps its place under it for the grace.
+      place: ask[:place_key],
       # Its entry's history key: the `Scheduler` estimates it by the key's times (F-438).
       key: history_key(opts.policy, ask.command)
     }
@@ -380,6 +384,10 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp line({:ok, lease}, w), do: granted(lease, w.holder)
   defp line({:refused, {:stopping, _}}, w), do: retry(:stopping, w)
   defp line({:refused, :no_scheduler}, w), do: retry(:scheduler_gone, w)
+
+  # F-451: a wait that ended under a place key keeps its place until `until`.
+  defp line({:refused, {:caller_gone, at, %{place: key, until: until}}}, _w),
+    do: refused(:caller_gone, at) <> " place #{key} until #{time(until)}"
 
   defp line({:refused, {reason, retry_at}}, _w) when is_integer(retry_at),
     do: refused(reason, retry_at)
