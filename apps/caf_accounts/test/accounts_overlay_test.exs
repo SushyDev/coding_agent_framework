@@ -137,6 +137,75 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
              {:refused, {:bad, {:permissions, ["x"]}}}
   end
 
+  # F-446: a kind's settings reach its own file only, over the shared ones, under the framework's.
+  test "a kind's settings go into its own file only; its rules add to the shared ones" do
+    home = Path.join(TestHost.test_dir(), "kinds-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    shared = %{"permissions" => %{"allow" => ["Read"]}, "theme" => "dark"}
+    stop = %{"permissions" => %{"allow" => ["mcp__caf__stop"]}, "theme" => "light"}
+    wait = %{"permissions" => %{"allow" => ["Bash(ci-wait *)"], "deny" => ["WebFetch"]}}
+
+    for {kind, own, other} <- [{:main, stop, :delegate}, {:delegate, wait, :main}] do
+      data = %{settings: shared, by_kind: %{kind => own}}
+      {:ok, account} = Accounts.prepare(accounts, "work", data)
+      file = fn kind -> JSON.decode!(File.read!(account.settings[role(kind)])) end
+      rules = Enum.uniq(["Read"] ++ own["permissions"]["allow"] ++ ["Artifact"])
+
+      assert %{"permissions" => %{"allow" => ^rules}, "autoContinueAtUsageLimit" => true} =
+               file.(kind)
+
+      assert file.(kind)["theme"] == Map.get(own, "theme", "dark")
+      assert file.(kind)["permissions"]["deny"] == own["permissions"]["deny"]
+
+      assert %{"permissions" => %{"allow" => ["Read", "Artifact"]}, "theme" => "dark"} =
+               file.(other)
+
+      refute Map.has_key?(file.(other)["permissions"], "deny")
+      assert file.(:main)["remoteControlAtStartup"] == true
+      assert file.(:delegate)["remoteControlAtStartup"] == false
+
+      # An agent's own file builds on its kind's file, so the kind's rule reaches it.
+      assert {:ok, path} = Accounts.overlay(account, role(kind), "a-1", %{})
+      assert JSON.decode!(File.read!(path))["permissions"]["allow"] == rules
+    end
+
+    # A shared key set to nil for delegates is dropped from their file alone.
+    off = %{settings: shared, by_kind: %{delegate: %{"theme" => nil}}}
+    {:ok, account} = Accounts.prepare(accounts, "work", off)
+    refute Map.has_key?(JSON.decode!(File.read!(account.settings.delegate)), "theme")
+    assert JSON.decode!(File.read!(account.settings.parent))["theme"] == "dark"
+
+    for bad <- [%{interactive: %{}}, %{main: []}, []] do
+      assert Accounts.prepare(accounts, "work", %{by_kind: bad}) ==
+               {:refused, {:bad, :by_kind}}
+    end
+  end
+
+  # F-446: without kind settings the files are byte for byte what `prepare/3` wrote before
+  # them (these texts were written by the module as it stood on main at c1fe118).
+  test "a prepare with no kind settings writes the same bytes as before them" do
+    home = Path.join(TestHost.test_dir(), "bytes-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    settings = %{"autoCompactWindow" => 300_000, "permissions" => %{"deny" => ["WebFetch"]}}
+
+    file = fn remote ->
+      ~s({"autoCompactWindow":300000,"autoContinueAtUsageLimit":true,) <>
+        ~s("permissions":{"allow":["Artifact"],"deny":["WebFetch"]},) <>
+        ~s("remoteControlAtStartup":#{remote},"skillOverrides":{"auto-mode-setup":"off"}})
+    end
+
+    for kinds <- [nil, %{}, %{main: %{}, delegate: %{}}] do
+      data = if kinds, do: %{settings: settings, by_kind: kinds}, else: %{settings: settings}
+      {:ok, account} = Accounts.prepare(accounts, "work", data)
+      assert File.read!(account.settings.parent) == file.(true)
+      assert File.read!(account.settings.delegate) == file.(false)
+      assert File.read!(account.mcp_config) == ~s({"mcpServers":{}})
+    end
+  end
+
+  defp role(:main), do: :parent
+  defp role(:delegate), do: :delegate
+
   test "an overlay's hooks add to the account's per event; they never replace them" do
     home = Path.join(TestHost.test_dir(), "overlay-#{System.unique_integer([:positive])}")
     {:ok, accounts} = Accounts.new(home, ["work"])

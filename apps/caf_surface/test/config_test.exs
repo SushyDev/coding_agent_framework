@@ -234,6 +234,9 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(claude_settings: %{"skillOverrides" => %{"auto-mode-setup" => "on"}}) ==
              {:refused, {:bad, :claude_settings, {:reserved_skill, "auto-mode-setup"}}}
 
+    assert new(claude_settings: %{"permissions" => %{allow: ["Read"]}}) ==
+             {:refused, {:bad, :claude_settings, {:bad_key, {"permissions", :allow}}}}
+
     for bad <- [99_999, "300000", 3.0e5] do
       assert new(claude_settings: %{"autoCompactWindow" => bad}) ==
                {:refused, {:bad, :claude_settings, {:autoCompactWindow, bad}}}
@@ -250,6 +253,69 @@ defmodule CodingAgentFramework.ConfigTest do
 
     assert Config.new(agentless ++ [agents: false, claude_settings: %{}]) ==
              {:refused, {:bad, :claude_settings}}
+  end
+
+  # F-446: settings for one kind of session, checked as the shared ones are, named with the kind.
+  test "claude_settings_by_kind: a kind's settings kept, a reserved key or another kind refused" do
+    assert {:ok, %Config{claude_settings_by_kind: none}} = new([])
+    assert none == %{}
+
+    main = %{"permissions" => %{"allow" => ["mcp__caf__stop"]}}
+
+    assert {:ok, %Config{claude_settings_by_kind: %{main: ^main}}} =
+             new(claude_settings_by_kind: %{main: main})
+
+    for kind <- [:main, :delegate],
+        key <- ~w(autoContinueAtUsageLimit hooks statusLine remoteControlAtStartup env) do
+      assert new(claude_settings_by_kind: %{kind => %{key => true}}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {kind, {:reserved, key}}}}
+    end
+
+    assert new(
+             claude_settings_by_kind: %{
+               delegate: %{"skillOverrides" => %{"auto-mode-setup" => "on"}}
+             }
+           ) ==
+             {:refused,
+              {:bad, :claude_settings_by_kind, {:delegate, {:reserved_skill, "auto-mode-setup"}}}}
+
+    # A reserved key is refused whatever its value, nil included.
+    for kind <- [:main, :delegate] do
+      assert new(claude_settings_by_kind: %{kind => %{"hooks" => nil}}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {kind, {:reserved, "hooks"}}}}
+
+      # A nil `permissions` would drop every shared deny rule for the kind.
+      assert new(claude_settings_by_kind: %{kind => %{"permissions" => nil}}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {kind, :nil_permissions}}}
+
+      assert new(claude_settings_by_kind: %{kind => %{"permissions" => %{allow: ["Read"]}}}) ==
+               {:refused,
+                {:bad, :claude_settings_by_kind, {kind, {:bad_key, {"permissions", :allow}}}}}
+    end
+
+    # A nil turns a shared key off for that kind, so it is not checked as a value.
+    off = %{delegate: %{"autoCompactWindow" => nil}}
+    assert {:ok, %Config{claude_settings_by_kind: ^off}} = new(claude_settings_by_kind: off)
+
+    assert new(claude_settings_by_kind: %{main: %{"autoCompactWindow" => 99_999}}) ==
+             {:refused, {:bad, :claude_settings_by_kind, {:main, {:autoCompactWindow, 99_999}}}}
+
+    assert new(claude_settings_by_kind: %{main: %{model: "opus"}}) ==
+             {:refused, {:bad, :claude_settings_by_kind, {:main, {:bad_key, :model}}}}
+
+    assert new(claude_settings_by_kind: %{interactive: %{}}) ==
+             {:refused, {:bad, :claude_settings_by_kind, {:kind, :interactive}}}
+
+    assert new(claude_settings_by_kind: %{main: []}) ==
+             {:refused, {:bad, :claude_settings_by_kind, {:main, :not_a_map}}}
+
+    assert new(claude_settings_by_kind: []) ==
+             {:refused, {:bad, :claude_settings_by_kind, :not_a_map}}
+
+    agentless = [home: "/srv/caf", instance: "a", programs: %{}, env: %{path: "/bin"}]
+
+    assert Config.new(agentless ++ [agents: false, claude_settings_by_kind: %{}]) ==
+             {:refused, {:bad, :claude_settings_by_kind}}
   end
 
   # F-207's new-1 of F-205: a home no service can start in is refused here, not at each start.
@@ -444,12 +510,14 @@ defmodule CodingAgentFramework.ConfigTest do
       :by_class => %{main: 1, landing: 2, builder: 3, heavy: 4},
       :fd => 0,
       :prefixes => %{"app" => "CAT"},
-      :short => %{resource: "slot", reserve: 1, under: 1_800_000}
+      :short => %{resource: "slot", reserve: 1, under: 1_800_000},
+      :open_work => [until_flags: [{"check", "--timeout"}]]
     }
 
     bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " ", :fd => -1}
     bad = Map.merge(bad, %{by_class: %{main: 1}, prefixes: %{"app" => "cat-1"}})
     bad = Map.put(bad, :short, %{resource: "slot", reserve: 0, under: 1})
+    bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
 
     for {part, options} <- Config.parts(), {option, type} <- options do
       {kind, value} =
@@ -474,5 +542,35 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(parts: %{intake: [beat: 1]}) == {:refused, {:bad, :parts, :intake}}
     assert new(parts: %{intake: %{db: "/x"}}) == {:refused, {:bad, :parts, {:intake, :db}}}
     assert new(parts: []) == {:refused, {:bad, :parts}}
+  end
+
+  # F-446: the tracker's open work, every shape the tracker reads and none other.
+  test "parts: the tracker's open_work names programs and flags as strings, or is refused" do
+    flags = [{"check", "--timeout"}, {"ci-wait", "--wait"}]
+    assert {:ok, c} = new(parts: %{tracker: %{open_work: [until_flags: flags]}})
+
+    assert Config.options(c, :tracker, sources: []) == [
+             sources: [],
+             open_work: [until_flags: flags]
+           ]
+
+    assert {:ok, _} = new(parts: %{tracker: %{open_work: []}})
+
+    for bad <- [
+          [until_flags: [{"check", :timeout}]],
+          [until_flags: [{"check", "--timeout", 1}]],
+          [until_flags: [{"", "--t"}]],
+          [until_flags: [{"check", ""}]],
+          [until_flags: {"check", "--timeout"}],
+          [until: [{"check", "--timeout"}]],
+          [{"check", "--timeout"}],
+          %{until_flags: []}
+        ] do
+      assert new(parts: %{tracker: %{open_work: bad}}) ==
+               {:refused, {:bad, :parts, {:tracker, :open_work}}}
+    end
+
+    assert new(parts: %{tracker: %{sources: []}}) ==
+             {:refused, {:bad, :parts, {:tracker, :sources}}}
   end
 end

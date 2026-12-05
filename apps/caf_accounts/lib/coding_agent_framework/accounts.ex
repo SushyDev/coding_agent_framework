@@ -17,7 +17,8 @@ defmodule CodingAgentFramework.Accounts do
   (`CodingAgentFramework.ClaudeCLI`) and never writes:
 
   - `parent.settings.json` and `delegate.settings.json`: the account's settings and hooks,
-    loaded with `--settings`. They differ only in `remoteControlAtStartup`: true for a main session
+    loaded with `--settings`. They differ in the caller's settings for one kind
+    (`prepare/3`'s `:by_kind`, F-446) and in `remoteControlAtStartup`: true for a main session
     and false for every delegate, headless or interactive (Remote Control follows the kind, not
     the role), since
     2.1.322 has a flag to turn Remote Control on but none to turn it off. Both set
@@ -125,7 +126,10 @@ defmodule CodingAgentFramework.Accounts do
 
   @doc """
   Creates the account's config directory and writes its framework files from `data`:
-  `:settings` (a map of Claude Code settings), `:hooks` (the settings' `hooks` map) and
+  `:settings` (a map of Claude Code settings), `:by_kind` (`%{main: settings, delegate:
+  settings}`, laid over `:settings` in the parent file or the delegate file only, with
+  `permissions` rule lists added as `overlay/5` adds them, and a key set to nil dropped from
+  that kind's file), `:hooks` (the settings' `hooks` map) and
   `:mcp_servers` (a map of server name to its config) and `:programs` (the host's `Programs`,
   for the status line command, which needs its sh and cat) and `:intake` (`%{port: port, secret:
   secret}`, and `tools:`, the tool callbacks the app gives `Intake`: the http hooks of
@@ -134,20 +138,21 @@ defmodule CodingAgentFramework.Accounts do
   `:programs`' sh and curl), each optional. A file is written whole to a temporary name and renamed, so a
   launch never reads half of one.
 
-  Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account or
-  data that is not JSON, or `{:unknown, {path, reason}}` when a write fails.
+  Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account,
+  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), or `{:unknown, {path, reason}}` when a write fails.
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
     settings = Map.get(data, :settings, %{})
 
-    with {:ok, hooks} <- intake_hooks(data, name),
-         settings = if(hooks, do: Map.put(settings, "hooks", hooks), else: settings),
+    with {:ok, kinds} <- by_kind(Map.get(data, :by_kind, %{})),
+         {:ok, hooks} <- intake_hooks(data, name),
          {:ok, dir} <- config_dir(accounts, name),
          account = Account.at(name, dir),
          {:ok, line} <- status_line(accounts, name, dir, Map.get(data, :programs)),
-         settings = Map.merge(settings, line.settings),
-         {:ok, files} <- encode(account, settings, Map.get(data, :mcp_servers, %{})),
+         own = if(hooks, do: Map.put(line.settings, "hooks", hooks), else: line.settings),
+         {:ok, files} <-
+           encode(account, settings, kinds, own, Map.get(data, :mcp_servers, %{})),
          :ok <- mkdir(Path.join(dir, "framework")),
          :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
          :ok <- write_all(line.files ++ files) do
@@ -391,13 +396,33 @@ defmodule CodingAgentFramework.Accounts do
     end
   end
 
-  defp encode(account, settings, mcp_servers) do
-    with {:ok, settings} <- own_entries(settings) do
-      settings
-      |> Map.put("autoContinueAtUsageLimit", true)
-      |> encode_files(account, mcp_servers)
+  # F-446: each file is the shared settings, its kind's over them (rule lists added), then the
+  # framework's own keys over both. A key the kind sets to nil is dropped from that file alone,
+  # so a shared setting can be turned off for one kind.
+  defp encode(account, shared, kinds, own, mcp_servers) do
+    file = fn kind ->
+      dropped = for {key, nil} <- kinds[kind], do: key
+
+      shared
+      |> Map.merge(kinds[kind], &merge/3)
+      |> Map.drop(dropped)
+      |> Map.merge(own)
+      |> own_entries()
+    end
+
+    with {:ok, parent} <- file.(:main),
+         {:ok, delegate} <- file.(:delegate) do
+      encode_files(parent, delegate, account, mcp_servers)
     end
   end
+
+  defp by_kind(%{} = kinds) do
+    if Enum.all?(kinds, fn {kind, settings} -> kind in [:main, :delegate] and is_map(settings) end),
+       do: {:ok, Map.merge(%{main: %{}, delegate: %{}}, kinds)},
+       else: {:refused, {:bad, :by_kind}}
+  end
+
+  defp by_kind(_kinds), do: {:refused, {:bad, :by_kind}}
 
   # The framework's entries go over the merged file's, so an account file written before F-285
   # or F-298, or a caller that skips `Options`, still has them.
@@ -428,10 +453,14 @@ defmodule CodingAgentFramework.Accounts do
     end
   end
 
-  defp encode_files(settings, account, mcp_servers) do
+  defp encode_files(parent, delegate, account, mcp_servers) do
+    framework = %{"autoContinueAtUsageLimit" => true}
+
     files = [
-      {account.settings.parent, Map.put(settings, "remoteControlAtStartup", true)},
-      {account.settings.delegate, Map.put(settings, "remoteControlAtStartup", false)},
+      {account.settings.parent,
+       Map.merge(parent, Map.put(framework, "remoteControlAtStartup", true))},
+      {account.settings.delegate,
+       Map.merge(delegate, Map.put(framework, "remoteControlAtStartup", false))},
       {account.mcp_config, %{"mcpServers" => mcp_servers}}
     ]
 
