@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Records
+  alias CodingAgentFramework.InjectedTurns
   alias CodingAgentFramework.Records.{Requests, Table}
   alias CodingAgentFramework.Records.Extension, as: Verb
 
@@ -163,13 +164,47 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     %{id: woke_id} = MailboxTable.by_uuid(ctx.mailbox, woke)
     MailboxTable.update(ctx.mailbox, woke_id, woke_at: Agent.get(ctx.clock, & &1))
     prompt(ctx, "s1", Transport.Typed.wake(woke))
-    prompt(ctx, "s1", "<task-notification>\n<status>completed</status>")
+    prompt(ctx, "s1", InjectedTurns.read("task_notification"))
     # A delegate's own prompt is not a main session's.
     prompt(ctx, "s2", "Typed into a delegate.")
 
     assert :pass = stop(ctx, ctx.records)
     assert :pass = stop(ctx, ctx.records, "s2")
     assert features(ctx.records) == []
+  end
+
+  test "Claude Code's own turns are never counted: each shape of the pinned release", ctx do
+    # Each shape of 2.1.322 (`caf_test`'s `priv/injected/SOURCES.md`).
+    for {name, text} <- InjectedTurns.all() do
+      refute Requests.person?(text, fn _kind, _uuid -> false end), name
+      prompt(ctx, "s1", text)
+    end
+
+    assert :pass = stop(ctx, ctx.records)
+    assert features(ctx.records) == []
+  end
+
+  test "a turn mixing a person's text and an injected block is a request of that text", ctx do
+    notification = InjectedTurns.read("task_notification")
+    peer = InjectedTurns.read("cross_session_message")
+    handback = InjectedTurns.read("subagent_handback")
+
+    # A person's text before a notification, and after a peer's frame and its guidance.
+    prompt(ctx, "s1", "Fix the footer too.\n" <> notification)
+    prompt(ctx, "s1", peer <> "\n\nAnd rename the button.")
+    prompt(ctx, "s1", "Add a changelog entry.\n<system-reminder>\nA note.\n</system-reminder>")
+    prompt(ctx, "s1", handback <> "\n\nThen ship it.")
+
+    assert {:block, _} = stop(ctx, ctx.records)
+    assert :pass = stop(ctx, ctx.records)
+
+    assert [
+             "Add a changelog entry.",
+             "And rename the button.",
+             "Fix the footer too.",
+             "Then ship it."
+           ] =
+             ctx.records |> features() |> Enum.map(& &1.body) |> Enum.sort()
   end
 
   test "the operator's message to a main is one request, titled from the row's text", ctx do

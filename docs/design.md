@@ -4075,13 +4075,34 @@ request has two sources, each read once by its own key (`Records.Requests`, F-43
   prompt carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
   every text `Mailbox` hands: typed, launched, or a waiter's) nor the wake mark (`[wake
   <uuid>]`, on the wake line it types in a refused row's place, F-430b) that names a row
-  handed to that agent (for a wake, one whose wake line was typed), and does not begin with
-  `<task-notification>` (Claude Code's own turn, F-257).
+  handed to that agent (for a wake, one whose wake line was typed), and holds a person's text
+  (below). The request is that text.
 - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
   operator to a main session, once `delivered`, titled from the row's own text. It is read from
   the row, not from a prompt: a row queued into a running turn opens no prompt, a long one
   reaches the pane as a line naming its file, and a wake and the waiter that carries the row
   are one request. A prompt that carries its mark is not counted again.
+
+**A person's text** (decided 2026-12-05, F-430c). Claude Code writes some turns itself, with
+no delivery mark: a task notification, a message from another session, a subagent's hand-back,
+a Stop hook's feedback. They are not requests. `Intake.Injected` removes each block the pinned
+release writes into a turn, and only the release's exact text (`Intake.Injected.Release`), so an
+operator's words are never lost. The blocks: an envelope of one of its tags
+(`<cross-session-message …>`, `<task-notification>`, `<system-reminder>` and the rest of its
+list) to its close, nested ones with it; after a notification, only the release's own check-in,
+a command's last output with its advice, or a cloud review's findings (to the turn's end); a
+peer's frame line (`Another Claude session sent a message:` and its forms) directly followed by
+an envelope or a hand-back, with the release's guidance paragraph when it follows word for word;
+and the `[Subagent hand-back]` frame line with the report it indents. Anything else is kept: an
+opening with no close, a lead line a person quotes, a hand-back line with no indented report, a
+paragraph that is not the release's. A prompt with text left is a person's, and that text is the
+request: a person's text in a turn with an injected block still counts. One cost is accepted: a
+closed envelope tag a person types in prose is removed from the filed text with what it
+encloses. A prompt over 256 KiB is taken whole as typed, so the read is linear and bounded. The
+release batches a queued prompt only with one of the same origin, so a typed prompt and an
+injected block share a turn only by a paste. The shapes belong to the pinned release, so a new
+release is checked against them when it is pinned. `Interventions` reads the same module, so
+none of these turns is recorded as a person's typing.
 
 `Records.tla` leaves which prompt is a request abstract (every prompt in it is one), so this
 choice is the code's and the model is unchanged.

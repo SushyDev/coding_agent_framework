@@ -9,9 +9,10 @@ defmodule CodingAgentFramework.Interventions do
   agent's session (a main session, or a delegate started `interactive: true`), whose prompt
   carries no mark of a row `Mailbox` handed that agent. Every text the framework puts into a
   session carries its row's mark, `[delivery <uuid>]` (`Mailbox.Transport`): typed by the
-  `Inlet`, the prompt of a start, a waiter's text; the wake line carries `[wake <uuid>]` (F-430b). A prompt that begins with
-  `<task-notification>` is Claude Code's own turn, a background command's end or a waiter's
-  text, and is never typed input (F-257). A headless delegate has no box a person types
+  `Inlet`, the prompt of a start, a waiter's text; the wake line carries `[wake <uuid>]` (F-430b). A prompt with nothing a person typed left once
+  `Intake.Injected` removes Claude Code's own blocks is Claude Code's own turn (a background
+  command's end, a waiter's text, a peer's message, a subagent's hand-back), and is never
+  typed input (F-257, F-430c). A headless delegate has no box a person types
   in, so its prompts are never read here. A row whose session no agent row names yet decides
   nothing until `settle:` ms (a minute by default) after it was written, then is passed by.
 
@@ -51,6 +52,7 @@ defmodule CodingAgentFramework.Interventions do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
+  alias CodingAgentFramework.Intake.Injected
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
   alias CodingAgentFramework.Mailbox.Transport.Typed
@@ -262,7 +264,7 @@ defmodule CodingAgentFramework.Interventions do
             prompt = decode(row.data)["prompt"]
 
             framework =
-              notification?(prompt) or Enum.any?(Typed.wakes(prompt), &woke?(s, &1, name)) or
+              injected?(prompt) or Enum.any?(Typed.wakes(prompt), &woke?(s, &1, name)) or
                 Enum.any?(marks(prompt), &handed?(s, &1, name))
 
             fact = if framework, do: [], else: [typed_fact(s, row, name, prompt)]
@@ -284,11 +286,9 @@ defmodule CodingAgentFramework.Interventions do
     }
   end
 
-  # Claude Code's own turn, never a person's (F-257): a background command's end, or the
-  # waiter's text, which 2.1.322 opens with "<task-notification>" and whose prompt may carry
-  # no mark.
-  defp notification?(prompt),
-    do: is_binary(prompt) and String.starts_with?(prompt, "<task-notification>")
+  # Claude Code's own turn, never a person's (F-257, F-430c): nothing typed is left once its
+  # blocks are removed (a notification, a waiter's text, a peer's message, a hand-back).
+  defp injected?(prompt), do: is_binary(prompt) and Injected.typed(prompt) == ""
 
   defp handed?(s, uuid, name),
     do: match?(%{to_agent: ^name}, MailboxTable.by_uuid(s.mailbox, uuid))

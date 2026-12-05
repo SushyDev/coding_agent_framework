@@ -1,0 +1,7 @@
+<task-notification>
+<task-id>b7q2x9</task-id>
+<tool-use-id>toolu_01AbCdEf</tool-use-id>
+<output-file>/tmp/claude/tasks/b7q2x9.output</output-file>
+<status>completed</status>
+<summary>Background command "mix test" completed (exit code 0)</summary>
+</task-notification>

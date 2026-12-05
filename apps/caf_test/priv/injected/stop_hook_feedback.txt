@@ -1,0 +1,6 @@
+<task-notification>
+<summary>Stop hook feedback</summary>
+</task-notification>
+<system-reminder>
+Stop hook blocking error from command "Stop": Add the test before you stop.
+</system-reminder>
