@@ -7,6 +7,8 @@
 let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
+  # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
+  user = "caf";
   # `systemd-run` is the host's own, the one the running systemd ships: it talks to that
   # manager. It needs no setuid wrapper, so `/run/wrappers/bin` stays off the user's PATH.
   files = import ./files.nix {
@@ -45,11 +47,11 @@ in
         }
       ];
 
-      users.groups.${cfg.user}.gid = cfg.gid;
-      users.users.${cfg.user} = {
+      users.groups.${user}.gid = cfg.gid;
+      users.users.${user} = {
         isSystemUser = true;
         uid = cfg.uid;
-        group = cfg.user;
+        group = user;
         home = cfg.home;
         createHome = true;
         # A path, not a package: a package shell joins environment.systemPackages.
@@ -62,10 +64,10 @@ in
       # The user's own files, owned by root and linked to the store, so the user cannot change
       # what its next activation would undo.
       systemd.tmpfiles.rules = [
-        "d ${cfg.home}/.config 0700 ${cfg.user} ${cfg.user} -"
-        "d ${cfg.home}/.config/git 0700 ${cfg.user} ${cfg.user} -"
+        "d ${cfg.home}/.config 0700 ${user} ${user} -"
+        "d ${cfg.home}/.config/git 0700 ${user} ${user} -"
         "L+ ${cfg.home}/.config/git/config - - - - ${files.gitconfig}"
-        "d ${cfg.home}/.config/environment.d 0700 ${cfg.user} ${cfg.user} -"
+        "d ${cfg.home}/.config/environment.d 0700 ${user} ${user} -"
         "L+ ${cfg.home}/.config/environment.d/99-caf-host.conf - - - - ${files.environmentd}"
         "L+ ${cfg.home}/.bashrc - - - - ${files.bashrc}"
         "L+ ${cfg.home}/.profile - - - - ${files.bashrc}"
@@ -85,8 +87,8 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "notify";
-          User = cfg.user;
-          Group = cfg.user;
+          User = user;
+          Group = user;
           ExecStart = "${postgres.start}";
           KillMode = "mixed";
           # A fast shutdown: open sessions are ended rather than waited for.

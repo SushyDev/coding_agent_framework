@@ -167,11 +167,11 @@ let
       (if setting "unix_socket_directories" == [ "unix_socket_directories = '${cfg.postgres.socketDir}'" ]
           && setting "unix_socket_permissions" == [ "unix_socket_permissions = '0700'" ]
        then null else "the socket's directory or mode")
-      (if lib.hasInfix "\nlocal all ${cfg.user} peer\n" pg.hba.text
+      (if lib.hasInfix "\nlocal all caf peer\n" pg.hba.text
           && lib.length (lib.filter (l: l != "" && !lib.hasPrefix "#" l) (lib.splitString "\n" pg.hba.text)) == 1
        then null else "an auth rule other than the user's peer rule")
       (if under cfg.postgres.dataDir && under cfg.postgres.socketDir then null else "a directory outside the home")
-      (if lib.hasInfix (plain "${pg.conf}") (plain pg.start.text) && lib.hasInfix "--username=${cfg.user}" (plain pg.start.text)
+      (if lib.hasInfix (plain "${pg.conf}") (plain pg.start.text) && lib.hasInfix "--username=caf" (plain pg.start.text)
        then null else "the start script runs another config or role")
       (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
       # F-372: what a job reads to reach the server, there exactly when the server is.
@@ -180,6 +180,23 @@ let
        then null else "the published socket file")
     ]
     ++ unitFacts;
+  # caf's git config holds a fixed identity and nothing else (F-380): every git and job the
+  # framework runs there reads it.
+  gitIdentity =
+    system: isDarwin:
+    let
+      inherit
+        (import ./module/files.nix {
+          inherit lib isDarwin;
+          fpkgs = nixpkgs.legacyPackages.${system.config.nixpkgs.hostPlatform.system};
+          cfg = system.config.services.caf-host;
+          systemPrograms = { };
+        })
+        gitconfig
+        ;
+      keys = lib.filter (l: l != "" && !(lib.hasPrefix "#" l)) (lib.splitString "\n" gitconfig.text);
+    in
+    keys == [ "[user]" "  name = caf" "  email = caf@localhost" ];
   checkPg = name: problems: holds name (problems == [ ]) (lib.concatStringsSep "; " problems);
 
   nixosPg =
@@ -219,6 +236,8 @@ in
     "the module added to environment.systemPackages";
   nixos-gains-only-its-own =
     let r = gainsOnly nixosOn nixosOff nixosDiff; in holds "nixos-gains-only-its-own" r.ok r.message;
+  git-identity = holds "git-identity" (gitIdentity nixosOn false && gitIdentity darwinOn true)
+    "caf's git config is not the fixed identity alone";
   nixos-key-paths =
     let missed = notRefused samples.nixos; in
     holds "nixos-key-paths" (missed == [ ] && nixosKeyless) "accepted ${builtins.toJSON missed}, or the config holds a key";

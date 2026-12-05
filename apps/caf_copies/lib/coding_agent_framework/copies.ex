@@ -34,8 +34,8 @@ defmodule CodingAgentFramework.Copies do
   and the reset's included (they read the version the last sync wrote). A write that fails
   refuses the sync `{:git_config, …}`; it takes no lock, so the turn goes back at once. A sync
   to this machine writes none, and neither does one to a host reached as `caf` (F-380): the pool
-  host module gives that user its own empty git config, so its gits run with `GIT_CONFIG_NOSYSTEM`
-  alone.
+  host module gives that user its own git config, a fixed identity, so its gits run with
+  `GIT_CONFIG_NOSYSTEM` alone.
 
   The copy's index is the worktree's (F-343), so what is staged reads the same there. When the
   worktree's index is not its head's tree, the sync writes it as a tree (from a copy of the
@@ -236,7 +236,7 @@ defmodule CodingAgentFramework.Copies do
   host reached over ssh, `GIT_CONFIG_GLOBAL` names the framework's file `<dir>/git/config` there,
   which each sync writes from this machine's config, and `GIT_CONFIG_NOSYSTEM` keeps the host's
   system file out, so the host user's own config never applies. On a host reached as `caf`
-  (`Host.caf?/1`, F-380), only `GIT_CONFIG_NOSYSTEM`: caf's own config is the module's, empty.
+  (`Host.caf?/1`, F-380), only `GIT_CONFIG_NOSYSTEM`: caf's own config is the module's identity.
   None on this machine, whose jobs already read its config.
 
       iex> host = CodingAgentFramework.Host.ssh("box", "/bin/ssh", "box", "/bin/kill")

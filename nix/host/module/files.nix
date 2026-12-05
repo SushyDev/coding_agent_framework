@@ -4,6 +4,8 @@
 { fpkgs, lib, cfg, isDarwin, systemPrograms }:
 
 let
+  # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
+  user = "caf";
   # Every program `Hosts.needs/1` lists (apps/caf_hosts/lib/coding_agent_framework/hosts.ex),
   # plus tmux and curl: the copy's sync (rsync, git, flock, mkdir, sh), the hold (dtach, env,
   # rm), the records (ps, kill, sleep), the logs (tail, head, wc), a service's port wait (nc),
@@ -49,7 +51,7 @@ let
     )
   );
 
-  profileDir = "/etc/profiles/per-user/${cfg.user}";
+  profileDir = "/etc/profiles/per-user/${user}";
 
   # The user's whole `PATH`, for its ssh commands and its own units alike: its profile and
   # nothing of the host's, so a program missing there is missing, never the host's version.
@@ -88,11 +90,15 @@ in
     PATH=${path}
   '';
 
-  # The user's own git config, so a git it runs reads nothing of another user's. The framework's
-  # jobs set GIT_CONFIG_GLOBAL to their own file (F-358); this is what any other git it runs reads.
-  # The copies are the user's own, so no safe.directory is needed.
+  # The user's own git config, so a git it runs reads nothing of another user's. Every git and job
+  # the framework runs here reads it (F-380). It holds a fixed identity alone, so a test that
+  # commits in a repository of its own succeeds: without one, git stops on a host whose name has
+  # no domain. The copies are the user's own, so no safe.directory is needed.
   gitconfig = fpkgs.writeText "caf-host-gitconfig" ''
-    # Written by the caf-host module: the caf user's git config, empty on purpose.
+    # Written by the caf-host module: the caf user's git config, an identity alone.
+    [user]
+      name = caf
+      email = caf@localhost
   '';
 
   # wg-quick's config for `caf0`. It names no key: PostUp sets the private key, and each

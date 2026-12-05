@@ -8,6 +8,8 @@
 let
   fpkgs = nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
   cfg = config.services.caf-host;
+  # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
+  user = "caf";
   # `sysctl` (the memory-pressure level) is part of macOS, so the profile links the OS's own.
   files = import ./files.nix {
     inherit fpkgs lib cfg;
@@ -17,7 +19,7 @@ let
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) escapeShellArg mkIf;
   home = escapeShellArg cfg.home;
-  owner = escapeShellArg "${cfg.user}:${cfg.user}";
+  owner = escapeShellArg "${user}:${user}";
 in
 {
   imports = [ (import ./common.nix { inherit fpkgs; isDarwin = true; }) ];
@@ -25,10 +27,10 @@ in
   config = mkIf cfg.enable (lib.mkMerge [
     {
       # nix-darwin creates and keeps only the users and groups named here.
-      users.knownGroups = [ cfg.user ];
-      users.knownUsers = [ cfg.user ];
-      users.groups.${cfg.user}.gid = cfg.gid;
-      users.users.${cfg.user} = {
+      users.knownGroups = [ user ];
+      users.knownUsers = [ user ];
+      users.groups.${user}.gid = cfg.gid;
+      users.users.${user} = {
         uid = cfg.uid;
         gid = cfg.gid;
         home = cfg.home;
@@ -41,14 +43,14 @@ in
 
       # The profile at the path NixOS gives it. users.users.<name>.packages would also put
       # /etc/profiles/per-user/$USER on every user's PATH; the user's own ~/.bashrc names it.
-      environment.etc."profiles/per-user/${cfg.user}".source = files.profile;
+      environment.etc."profiles/per-user/${user}".source = files.profile;
       environment.etc."caf-host/revision".text = "${toString cfg.revision}\n";
 
       # The user's own files, linked to the store as on NixOS. nix-darwin runs only its named
       # activation scripts; postActivation runs after the users are made.
       system.activationScripts.postActivation.text = ''
         echo "setting up the caf-host user's files..." >&2
-        install -d -m 0700 -o ${escapeShellArg cfg.user} -g ${escapeShellArg cfg.user} ${home}/.config ${home}/.config/git
+        install -d -m 0700 -o ${escapeShellArg user} -g ${escapeShellArg user} ${home}/.config ${home}/.config/git
         ln -sfn ${files.gitconfig} ${home}/.config/git/config
         ln -sfn ${files.bashrc} ${home}/.bashrc
         ln -sfn ${files.bashrc} ${home}/.profile
@@ -65,8 +67,8 @@ in
       launchd.daemons.caf-postgres.serviceConfig = {
         Label = "org.caf.postgres";
         ProgramArguments = [ "${postgres.start}" ];
-        UserName = cfg.user;
-        GroupName = cfg.user;
+        UserName = user;
+        GroupName = user;
         RunAtLoad = true;
         StandardOutPath = "${cfg.home}/caf-postgres.log";
         StandardErrorPath = "${cfg.home}/caf-postgres.log";

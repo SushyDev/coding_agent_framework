@@ -7,6 +7,8 @@
 { fpkgs, lib, cfg }:
 
 let
+  # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
+  user = "caf";
   pg = cfg.postgres;
 
   # What the module sets itself and the settings may not name: they would open TCP, move the
@@ -36,7 +38,7 @@ let
 
   hba = fpkgs.writeText "caf-postgres-hba.conf" ''
     # Written by the caf-host module: the user, over the Unix socket, by its uid. Nothing else.
-    local all ${cfg.user} peer
+    local all ${user} peer
   '';
 
   ident = fpkgs.writeText "caf-postgres-ident.conf" ''
@@ -83,7 +85,7 @@ in
         exit 1
       fi
       rm -rf "$data.initdb"
-      ${bin}/bin/initdb --pgdata="$data.initdb" --username=${lib.escapeShellArg cfg.user} \
+      ${bin}/bin/initdb --pgdata="$data.initdb" --username=${lib.escapeShellArg user} \
         --auth=peer --encoding=UTF8 --no-locale
       mv "$data.initdb" "$data"
     fi

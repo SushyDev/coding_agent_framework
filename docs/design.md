@@ -2131,9 +2131,9 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   it. Every job and service held there, and every git of the copy's sync there, runs with
   `GIT_CONFIG_GLOBAL` set to that file and `GIT_CONFIG_NOSYSTEM=1` (`Copies.git_env/1`), after
   the host entry's `env` and before the job's own. A workstation's job is unchanged; a host
-  reached as `caf` (F-380) gets no copy: the module gives caf its own git config, empty, so its
-  jobs and gits run with `GIT_CONFIG_NOSYSTEM=1` alone and read that, and no
-  `<dir>/git/config` is written there. An entry that names another user keeps the copy;
+  reached as `caf` (F-380) gets no copy: the module gives caf its own git config, a fixed identity
+  alone (`caf`, `caf@localhost`), so its jobs and gits run with `GIT_CONFIG_NOSYSTEM=1` alone and
+  read that, and no `<dir>/git/config` is written there. An entry that names another user keeps the copy;
 - a job or service runs in a copy of the worktree it names. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification

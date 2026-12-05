@@ -2,10 +2,10 @@
 
 A pool host runs the framework's jobs and services. It is set up by this flake: a NixOS or
 nix-darwin host imports `nixosModules.caf-host` or `darwinModules.caf-host`. The module makes a
-system user of the framework's own, `caf`, and everything the framework runs there runs as that
-user. The app marks the host `pool: true` in its `hosts:`, and the framework reaches it as `caf`
-with this profile as its `PATH`, unless the entry names another user. The module changes nothing
-of the host's other users and none of the services the host runs.
+system user of the framework's own, always named `caf`, and everything the framework runs there
+runs as that user. The app marks the host `pool: true` in its `hosts:`, and the framework reaches
+it as `caf` with this profile as its `PATH`, unless the entry names another user. The module
+changes nothing of the host's other users and none of the services the host runs.
 
 **Agents never apply it.** An agent may evaluate and build it (`bin/check-host-flake`); only the
 operator runs `nixos-rebuild` or `darwin-rebuild` on a host.
@@ -37,7 +37,6 @@ The options, all under `services.caf-host`:
 | Option | Default | What it is |
 |---|---|---|
 | `enable` | `false` | Sets up the host. |
-| `user` | `"caf"` | The user and group the framework runs as. |
 | `uid`, `gid` | `450` | Fixed: nix-darwin needs them, and the NixOS slice is named by the uid. |
 | `home` | `/var/lib/caf` (NixOS), `/Users/caf` (darwin) | The user's home: copies, sockets, logs. |
 | `authorizedKeyFile` | none, required | The framework's ssh public key, the one key that logs in as the user. |
@@ -74,7 +73,9 @@ The options, all under `services.caf-host`:
   `/run/wrappers/bin` is not on it. A `systemd-run --scope` runs in the caller's own
   environment, so a scope sees the ssh `PATH`. The system units that run as the user
   (`caf-postgres`) set their own `PATH` to store paths;
-- links `~/.config/git/config` (empty) to the store;
+- links `~/.config/git/config` to the store: a fixed identity alone, `user.name` `caf` and
+  `user.email` `caf@localhost`, so a test that commits in a repository of its own succeeds there;
+  every git and job the framework runs as the user reads it;
 - writes `/etc/caf-host/revision`;
 - with `wireguard.enable`, runs its own unit (systemd on NixOS, launchd on darwin) that brings
   `caf0` up and reads every key from its path when it does;
