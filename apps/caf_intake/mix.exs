@@ -23,6 +23,7 @@ defmodule CafIntake.MixProject do
   defp deps do
     [
       {:caf_store, in_umbrella: true},
+      {:caf_widgets, in_umbrella: true},
       {:plug, "~> 1.20"},
       {:caf_test, in_umbrella: true, only: :test},
       {:bandit, "~> 1.14", only: :test},

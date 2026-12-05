@@ -15,8 +15,10 @@ defmodule CafTranscripts.MixProject do
 
   defp deps do
     [
+      {:caf_intake, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
+      {:caf_widgets, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test},
       {:stream_data, "~> 1.4", only: :test}
     ]

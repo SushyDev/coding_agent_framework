@@ -135,7 +135,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
   alias CodingAgentFramework.Stream
-  alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts}
+  alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
   alias CodingAgentFramework.Sessions.{Agents, Turn}
   alias CodingAgentFramework.Mailbox.{Ask, Table, Transport}
   alias CodingAgentFramework.Stream.Fold
@@ -170,6 +170,10 @@ defmodule CodingAgentFramework.Mailbox do
   # The sender of a notice and of the words to go on; no agent has this name, as an agent's
   # name holds its project's.
   @framework "framework"
+  # A message's `ref` (F-449): a unit or record key, in the shape of an agent's name.
+  @ref ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
+  # The most uuids one `widgets/3` call reads.
+  @widgets_max 1_000
 
   @doc """
   Starts a `Mailbox`. Options: `db:`, `grants:`, `stream:` and `host:` (where the delegates
@@ -243,11 +247,32 @@ defmodule CodingAgentFramework.Mailbox do
   recipient: the same key to another agent, or from another sender, is another message, and it
   never meets a `notify/4` key.
 
+  Option `:ref`: the unit or record key the message is about, as its sender names it (at most
+  64 bytes: a letter or digit, then letters, digits, `_`, `.` or `-`), else `{:refused, {:bad,
+  :ref}}`. Option `:quiet`: a boolean, true for a message its sender marks quiet, such as a
+  progress report, else `{:refused, {:bad, :quiet}}`. Both are stored on the row and carried in
+  its widget (`widgets/3`); neither changes how it is delivered (F-449).
+
       Mailbox.message(mailbox, "app-fix", "app-main", "Done.", key: "done")
       #=> {:ok, {:queued, 6}}
+      Mailbox.message(mailbox, "app-fix", "app-main", "Tests pass.", ref: "F-12", quiet: true)
+      #=> {:ok, {:queued, 7}}
   """
-  def message(mailbox, from, to, text, opts \\ []),
-    do: call(mailbox, {:message, from, to, text, Keyword.get(opts, :key)}, opts)
+  def message(mailbox, from, to, text, opts \\ []) do
+    sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet]))
+    call(mailbox, {:message, from, to, text, sent}, opts)
+  end
+
+  @doc """
+  The widget of each delivered row stored under one of `uuids` (F-449;
+  `CodingAgentFramework.Widget.delivery/2`): `{:ok, %{uuid => widget}}`, a uuid no row has
+  left out. The sender's host and account are read from its agent row now; an answer adds its
+  ask's id and fields (`Widget.answer/3`). Bounded: at most 1,000 uuids, else `{:refused,
+  {:bad, :uuids}}`.
+
+      {:ok, %{"u1" => %{kind: "delivery.report"}}} = Mailbox.widgets(mailbox, ["u1"])
+  """
+  def widgets(mailbox, uuids, opts \\ []), do: call(mailbox, {:widgets, uuids}, opts)
 
   @doc """
   Stores `text` as a message from `framework` to agent `to`, delivered as any message is: the
@@ -778,12 +803,17 @@ defmodule CodingAgentFramework.Mailbox do
   def handle_cast({:cue, transcript?}, s), do: {:noreply, settle(s, transcript?)}
 
   @impl true
-  def handle_call({:message, from, to, text, key}, _from, s) do
+  def handle_call({:message, from, to, text, sent}, _from, s) do
+    {key, ref, quiet} = {sent[:key], sent[:ref], Map.get(sent, :quiet, false)}
+
     with true <-
            (Enum.all?([from, to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
+         true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
+         true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          :ok <- Grants.may_message?(s.grants, from, to) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
+      row = Map.merge(row, %{ref: ref, quiet: quiet})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
 
       case put(s, row) do
@@ -846,6 +876,15 @@ defmodule CodingAgentFramework.Mailbox do
       end
     else
       refused -> {:reply, refused, s}
+    end
+  end
+
+  def handle_call({:widgets, uuids}, _from, s) do
+    if is_list(uuids) and length(uuids) <= @widgets_max and Enum.all?(uuids, &is_binary/1) do
+      rows = Table.by_uuids(s.db, Enum.uniq(uuids))
+      {:reply, {:ok, Map.new(rows, &{&1.uuid, widget(s, &1)})}, s}
+    else
+      {:reply, {:refused, {:bad, :uuids}}, s}
     end
   end
 
@@ -1975,6 +2014,31 @@ defmodule CodingAgentFramework.Mailbox do
       _ -> {:refused, {:bad, :frame}}
     end
   end
+
+  # A row's widget (F-449): whose it is and its kind as its frame names them, with that agent's
+  # host and account. A message's `reply_to` holds its key, so only an answer's names a row.
+  defp widget(s, m) do
+    {from, frame} = sender_of(s, m)
+    kind = if frame == "message", do: "msg", else: frame
+    agent = Agents.get(s.agents, from) || %{}
+    reply_to = if m.kind in ["reply", "notice", "answer", "withdrawn"], do: m.reply_to
+    row = %{m | reply_to: reply_to, quiet: m.quiet == 1}
+    sender = %{from: from, kind: kind, host: agent[:host], account: agent[:account]}
+    answered(s, m, Widget.delivery(row, sender))
+  end
+
+  defp answered(s, %{kind: "answer", answer: answer, reply_to: ask}, widget)
+       when is_binary(answer) do
+    case Table.by_uuid(s.db, ask) do
+      %{kind: "ask"} = a ->
+        Widget.answer(widget, a.id, Enum.zip(JSON.decode!(a.text), JSON.decode!(answer)))
+
+      _ ->
+        widget
+    end
+  end
+
+  defp answered(_s, _m, widget), do: widget
 
   # Whose the row is: a reply's or a report's agent; for the framework's notice in a reply's
   # or a report's place, the agent whose row it answers.

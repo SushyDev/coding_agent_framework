@@ -98,6 +98,9 @@ defmodule CodingAgentFramework.MCP do
     entries, 20 unless `limit` (at most 100) names another, texts cut at 2,000 characters, with
     `next` (pass it as `from` for what came since) and `older` (pass it as `before` for what
     came before; absent once the file's start was read); with no cursor, the newest page.
+    A prompt that Claude Code wrote a block into has `typed` (what a person typed, maybe `""`)
+    and `injected`, a widget per block, and a notice its `injected`; a compact summary and a
+    delivered message's prompt have their `widget` (`Mailbox.widgets/3`, F-449).
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
     as before. A main session is refused `no_screen`: `screen` reads it.
   - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; the operator
@@ -230,10 +233,10 @@ defmodule CodingAgentFramework.MCP do
   @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
   # What an entry of each kind says, as `Transcripts.Fold.entries/2` names it.
   @entry_fields %{
-    "prompt" => [:text, :images],
+    "prompt" => [:text, :images, :typed, :injected, :widget],
     "assistant" => [:text],
     "tool_call" => [:id, :name, :input, :result, :is_error, :duration_ms],
-    "notice" => [:text, :status],
+    "notice" => [:text, :status, :injected],
     "interrupt" => [:tool_use],
     "system" => [:subtype, :text, :error]
   }
@@ -293,10 +296,19 @@ defmodule CodingAgentFramework.MCP do
         "Sends a message to an agent along an edge of the tree. Set `key` (at most 128 bytes) " <>
           "whenever you might send again after an `unknown` answer: a message sent again to " <>
           "the same agent with the same key is stored once and answers the first one's id. " <>
-          "A key is yours and per recipient: the same key to another agent is another message.",
+          "A key is yours and per recipient: the same key to another agent is another message. " <>
+          "Set `ref` to the unit or record key the message is about (at most 64 bytes: " <>
+          "letters, digits, `_`, `.`, `-`), and `quiet: true` on a progress report; a panel " <>
+          "groups and shows them by these.",
       inputSchema: %{
         type: "object",
-        properties: %{to: %{type: "string"}, text: %{type: "string"}, key: %{type: "string"}},
+        properties: %{
+          to: %{type: "string"},
+          text: %{type: "string"},
+          key: %{type: "string"},
+          ref: %{type: "string"},
+          quiet: %{type: "boolean"}
+        },
         required: ["to", "text"]
       }
     },
@@ -893,6 +905,9 @@ defmodule CodingAgentFramework.MCP do
          :ok <- Grants.may_message?(ctx.grants, caller, to) do
       # Mailbox scopes the key to the sender and recipient, apart from the framework's keys.
       opts = [timeout: ctx.step] ++ if(key, do: [key: key], else: [])
+      # `Mailbox` checks a `ref` and a `quiet` and refuses either by name (F-449).
+      opts =
+        opts ++ for k <- ~w(ref quiet), Map.has_key?(args, k), do: {String.to_atom(k), args[k]}
 
       case mod.message(server, caller, to, text, opts) do
         # Naming the key tells the agent that sending again with it stores no second copy.
@@ -1186,7 +1201,10 @@ defmodule CodingAgentFramework.MCP do
           )
 
         opts ->
-          page(conversation(mod, t, a, opts ++ [timeout: ctx.step]))
+          # A delivered message's prompt gets its row's widget (F-449).
+          {mailbox, server} = ctx.mailbox
+          widgets = &mailbox.widgets(server, &1, timeout: ctx.step)
+          page(conversation(mod, t, a, opts ++ [timeout: ctx.step, widgets: widgets]))
       end
     end
   end
@@ -1411,10 +1429,16 @@ defmodule CodingAgentFramework.MCP do
   defp slim(%{kind: kind} = e, cap) do
     kept = Map.get(@entry_fields, kind, Map.keys(e) -- [:at, :uuid, :offset])
 
+    # A prompt's `typed` and `injected` come only when Claude Code wrote a block into it: else
+    # `typed` is its `text` again (F-449).
+    kept = if e[:injected] == [], do: kept -- [:typed, :injected], else: kept
+
     said =
       e
       |> Map.take([:kind, :agent | kept])
-      |> Map.reject(fn {k, v} -> v in [nil, false, ""] or {k, v} == {:images, 0} end)
+      |> Map.reject(fn {k, v} ->
+        (v in [nil, false, ""] and k != :typed) or {k, v} == {:images, 0}
+      end)
 
     slim = Map.new(said, fn {k, v} -> {k, cut(v, cap)} end)
 

@@ -149,6 +149,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   `:rewritten` and the caller reads the file again from its start.
   """
 
+  alias CodingAgentFramework.Intake.Injected
+  alias CodingAgentFramework.Widget
+
   @seam 64
   @kept_problems 20
   @preview 500
@@ -494,13 +497,17 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   subagent whose file it is (nil for the session's own). By `kind`:
 
   - `"prompt"`: `text`, `images` and `message`, the uuid of a delivered message's
-    `[delivery <uuid>]` mark (nil without one);
+    `[delivery <uuid>]` mark (nil without one), and `typed` and `injected`, the text a person
+    typed and a widget per block Claude Code wrote (`Intake.Injected.split/1`, F-449). A
+    compact summary (its line's `isCompactSummary`) also has `widget`, a `compact.summary`
+    (`compact/2`), and nothing typed. A delivered message gets its `widget` from `join/2`;
   - `"assistant"`: `text`, one text block of a reply;
   - `"tool_call"`: `id`, `name`, `input`, `result` (its text, at most 20,000 characters),
     `is_error`, `duration_ms` and `done`. A call whose result is in a later read has `done:
     false` and `result` nil; that read gives the call again under the same `id`, done, its
     `input` nil, its `name` and `duration_ms` from `open:`;
-  - `"notice"`: `text`, a task's `<task-notification>`, with its `task_id` and `status`;
+  - `"notice"`: `text`, a task's `<task-notification>`, with its `task_id` and `status`, and
+    `typed` and `injected` as a prompt's;
   - `"interrupt"`: `tool_use`, true when the key ended a tool call;
   - `"system"`: `subtype` and `text`: a `system` line, or an API error's reply line
     (`subtype` `"api_error"`).
@@ -619,6 +626,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   defp of_line("user", %{"message" => %{"content" => content}} = e, base, none, acc) do
+    # A compact summary is no person's prompt: its widget is the summary (F-449).
+    summary? = e["isCompactSummary"] == true
+
     case user_kind(e, content) do
       {:results, results} ->
         Enum.reduce(results, none, &ended_call(&1, &2, base, acc))
@@ -628,6 +638,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
       :meta ->
         none
+
+      :prompt when summary? ->
+        entry = prompt_entry(content, base)
+        boundary = Enum.find(acc.entries, &(&1[:subtype] == "compact_boundary"))
+        widget = compact(entry.text, boundary && boundary.compact)
+        %{none | new: [Map.merge(entry, %{typed: "", injected: [], widget: widget})]}
 
       :prompt ->
         case Enum.find(prompt_texts(content), &(&1 in @interrupts)) do
@@ -686,7 +702,22 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp of_line("system", e, base, none, _acc) do
     text = if is_binary(e["content"]), do: e["content"], else: ""
-    %{none | new: [Map.merge(base, %{kind: "system", subtype: e["subtype"], text: text})]}
+    entry = Map.merge(base, %{kind: "system", subtype: e["subtype"], text: text})
+
+    # A compaction's boundary keeps its trigger and size for the summary after it (F-449).
+    entry =
+      case e do
+        %{"subtype" => "compact_boundary", "compactMetadata" => %{} = m} ->
+          Map.put(entry, :compact, %{trigger: m["trigger"], pre_tokens: m["preTokens"]})
+
+        %{"subtype" => "compact_boundary"} ->
+          Map.put(entry, :compact, nil)
+
+        _ ->
+          entry
+      end
+
+    %{none | new: [entry]}
   end
 
   defp of_line(_type, _e, _base, none, _acc), do: none
@@ -753,8 +784,102 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     images =
       if is_list(content), do: Enum.count(content, &match?(%{"type" => "image"}, &1)), else: 0
 
-    Map.merge(base, %{kind: "prompt", text: text, images: images, message: mark(text)})
+    entry = %{kind: "prompt", text: text, images: images, message: mark(text)}
+    base |> Map.merge(entry) |> Map.merge(split(text, base.at))
   end
+
+  # The typed text and a widget per injected block, each widget at its line's time.
+  defp split(text, at) do
+    split = Injected.split(text)
+    %{split | injected: Enum.map(split.injected, &%{&1 | at: at})}
+  end
+
+  @doc """
+  Gives each prompt entry whose `message` is a key of `widgets` that widget (F-449): the join
+  of a delivered message's prompt and its `messages` row (`Mailbox.widgets/3`). The transcript
+  is Claude Code's own file, so the join is made at read time and nothing is written into it.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> entries = [%{kind: "prompt", message: "d-1"}, %{kind: "prompt", message: nil}]
+      iex> Fold.join(entries, %{"d-1" => %{kind: "delivery.msg"}})
+      [%{kind: "prompt", message: "d-1", widget: %{kind: "delivery.msg"}},
+       %{kind: "prompt", message: nil}]
+  """
+  @spec join([map], %{String.t() => Widget.t()}) :: [map]
+  def join(entries, widgets) do
+    Enum.map(entries, fn
+      %{kind: "prompt", message: uuid} = e when is_map_key(widgets, uuid) ->
+        Map.put(e, :widget, widgets[uuid])
+
+      e ->
+        e
+    end)
+  end
+
+  # Compaction prompts' section titles in 2.1.322's bundle, in order: the whole and the recent
+  # summary's, and the summary of a part with its last two titles of its own.
+  @firsts [
+    "Primary Request and Intent",
+    "Key Technical Concepts",
+    "Files and Code Sections",
+    "Errors and fixes",
+    "Problem Solving",
+    "All user messages",
+    "Pending Tasks"
+  ]
+  @titles [
+    @firsts ++ ["Current Work", "Optional Next Step"],
+    @firsts ++ ["Work Completed", "Context for Continuing Work"]
+  ]
+  # What the release writes after the summary, each ending its last section.
+  @trailers ~r/\n\nIf you need specific details from before compaction \(like exact code snippets, error messages, or content you generated\), read the full transcript at: |\n\nNote: part of the earlier conversation was too large to include and is NOT covered by this summary|\n\nNote: (?:\d+ tool results? \(|The text of \d+ refused or stopped call)|\nContinue the conversation from where it left off without asking the user any further questions\.|\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim\./
+
+  @doc """
+  The `compact.summary` widget of a compact summary's `text`, with `compact`, the `trigger` and
+  `pre_tokens` of the compaction's boundary line before it (nil when this read did not hold
+  it). `sections` is `[%{title, text}]` when the summary, after the release's `Summary:` line,
+  has exactly the numbered headings (`1. <title>:` at a line's start) one of 2.1.322's
+  compaction prompts asks for, in its order; else nil, and a panel shows `text` whole. The
+  model writes the summary, so a near match is never split.
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> w = Fold.compact("Summary:\\n1. Primary Request and Intent:\\n  Ship it.", nil)
+      iex> {w.kind, w.data.trigger, w.data.sections}
+      {"compact.summary", nil, nil}
+  """
+  @spec compact(String.t(), map | nil) :: Widget.t()
+  def compact(text, compact) do
+    data = %{
+      text: text,
+      trigger: compact && compact.trigger,
+      pre_tokens: compact && compact.pre_tokens,
+      sections: sections(text)
+    }
+
+    Widget.new("compact.summary", nil, nil, data)
+  end
+
+  defp sections(text) do
+    with [_, body] <- String.split(text, "Summary:\n", parts: 2),
+         body = body |> String.split(@trailers, parts: 2) |> hd(),
+         heads = Regex.scan(~r/^(\d+)\. ([^\n:]+):/m, body, return: :index),
+         titles = Enum.map(heads, fn [_, _, {at, len}] -> binary_part(body, at, len) end),
+         true <- titles in @titles,
+         true <- Enum.with_index(heads, 1) |> Enum.all?(&numbered?(body, &1)) do
+      starts = Enum.map(heads, fn [{at, _} | _] -> at end) ++ [byte_size(body)]
+
+      heads
+      |> Enum.zip(tl(starts))
+      |> Enum.map(fn {[{at, len}, _, {tat, tlen}], next} ->
+        said = binary_part(body, at + len, next - at - len)
+        %{title: binary_part(body, tat, tlen), text: String.trim(said)}
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  defp numbered?(body, {[_, {at, len}, _], n}), do: binary_part(body, at, len) == "#{n}"
 
   # The uuid of a delivered message's `[delivery <uuid>]` mark, nil without one.
   defp mark(text) do
@@ -767,7 +892,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp notice(content, base) do
     text = if is_binary(content), do: content, else: Enum.join(block_texts(content), "\n")
     status = %{task_id: tag(text, "task-id"), status: tag(text, "status")}
-    Map.merge(base, Map.merge(status, %{kind: "notice", text: text}))
+
+    base
+    |> Map.merge(status)
+    |> Map.merge(%{kind: "notice", text: text})
+    |> Map.merge(split(text, base.at))
   end
 
   defp block_texts(blocks) when is_list(blocks),

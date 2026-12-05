@@ -94,4 +94,85 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
     assert byte_size(huge) > Injected.limit()
     assert Injected.typed(huge) == huge
   end
+
+  describe "split/1 (F-449)" do
+    test "a notification, a hand-back and a reminder are three widgets beside the typed text" do
+      prompt =
+        Enum.join(
+          [
+            InjectedTurns.read("task_notification"),
+            "Fix the footer too.",
+            InjectedTurns.read("subagent_handback"),
+            "<system-reminder>\nThe date changed.\n</system-reminder>"
+          ],
+          "\n"
+        )
+
+      %{typed: typed, injected: [note, handback, reminder]} = Injected.split(prompt)
+      assert typed == "Fix the footer too."
+      assert typed == Injected.typed(prompt)
+
+      assert %{v: 1, kind: "injected.task_notification", source: "framework", ref: nil} = note
+
+      assert note.data == %{
+               task_id: "b7q2x9",
+               status: "completed",
+               summary: ~s|Background command "mix test" completed (exit code 0)|,
+               usage: nil
+             }
+
+      assert %{kind: "injected.subagent_handback", data: data} = handback
+      assert {data.agent_id, data.description} == {"local:7f3a", "Explore"}
+      assert data.report =~ ~r/\AFound three call sites\.\nFix the third one next\./
+
+      assert %{kind: "injected.system_reminder", data: %{text: "The date changed."}} = reminder
+    end
+
+    test "a notification's usage, a bare hand-back and a hook's feedback" do
+      usage =
+        "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n" <>
+          "<summary>finished</summary>\n<usage>\n  <subagent_tokens>120</subagent_tokens>\n" <>
+          "  <tool_uses>3</tool_uses>\n  <duration_ms>900</duration_ms>\n</usage>\n" <>
+          "</task-notification>"
+
+      assert %{injected: [%{data: %{usage: counts}}]} = Injected.split(usage)
+
+      assert counts == %{subagent_tokens: 120, total_tokens: nil, tool_uses: 3, duration_ms: 900}
+
+      %{injected: [bare]} = Injected.split(InjectedTurns.read("subagent_handback_bare"))
+      assert %{kind: "injected.subagent_handback", data: %{agent_id: nil}} = bare
+
+      %{typed: "", injected: [note, hook]} =
+        Injected.split(InjectedTurns.read("stop_hook_feedback"))
+
+      assert note.data.summary == "Stop hook feedback"
+
+      assert hook == %{
+               v: 1,
+               kind: "injected.hook_feedback",
+               ref: nil,
+               at: nil,
+               source: "framework",
+               data: %{hook: "Stop", command: "Stop", text: "Add the test before you stop."}
+             }
+
+      fed = "<system-reminder>\nTaskCompleted hook feedback:\nRun the gate.\n</system-reminder>"
+      assert %{injected: [%{data: %{hook: "TaskCompleted", command: nil}}]} = Injected.split(fed)
+    end
+
+    test "an unknown block stays typed, and another envelope is a widget with its text" do
+      unknown = "<build-log>\nok\n</build-log>"
+      assert Injected.split(unknown) == %{typed: unknown, injected: []}
+
+      tick = "<tick>\n09:00\n</tick>"
+
+      assert %{typed: "", injected: [%{kind: "injected.tick", data: %{text: "09:00"}}]} =
+               Injected.split(tick)
+
+      peer = InjectedTurns.read("cross_session_message")
+
+      assert %{typed: "", injected: [%{kind: "injected.cross_session_message"}]} =
+               Injected.split(peer)
+    end
+  end
 end

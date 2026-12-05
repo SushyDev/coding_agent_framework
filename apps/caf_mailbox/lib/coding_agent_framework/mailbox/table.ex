@@ -24,7 +24,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
   `woke_at` is the wall-clock ms its wake line was marked, before its keys went (F-240): a row
   has one wake line at most, across restarts. A reply or a notice names the uuid of the
   row it answers in `reply_to` (the report is the reply to the brief's uuid), with a result's
-  `subtype` and `is_error`. `reply_to` and `uuid` are unique, so one row has one answer, and a
+  `subtype` and `is_error`. A message keeps the `ref` its sender gave (a unit or record key)
+  and `quiet`, 1 when its sender marked it quiet (F-449). `reply_to` and `uuid` are unique, so
+  one row has one answer, and a
   row stored twice under one uuid is stored once.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
@@ -37,7 +39,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at)a
+              delivered_at woke_at ref quiet)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -46,7 +48,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   """
 
-  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240), so each is
+  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449), so each is
   # added if missing.
   @added [
     "reply_to TEXT",
@@ -60,7 +62,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "from_byte INTEGER",
     "answer TEXT",
     "delivered_at INTEGER",
-    "woke_at INTEGER"
+    "woke_at INTEGER",
+    "ref TEXT",
+    "quiet INTEGER NOT NULL DEFAULT 0"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -84,8 +88,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc """
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
-  stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `status`,
-  `reply_to`, `again`, `answer` and a result's `subtype` and `is_error`.
+  stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
+  `quiet`, `status`, `reply_to`, `again`, `answer` and a result's `subtype` and `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
@@ -104,6 +108,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
       subtype: row[:subtype],
       is_error: error,
       again: if(row[:again], do: 1, else: 0),
+      ref: row[:ref],
+      quiet: if(row[:quiet], do: 1, else: 0),
       created_at: now,
       updated_at: now
     ]
@@ -164,6 +170,13 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @doc "The row stored under `uuid`, or nil."
   @spec by_uuid(db, String.t()) :: map | nil
   def by_uuid(db, uuid), do: List.first(select(db, "uuid = ?1", [uuid]))
+
+  @doc "The rows stored under `uuids`, oldest first."
+  @spec by_uuids(db, [String.t()]) :: [map]
+  def by_uuids(_db, []), do: []
+
+  def by_uuids(db, uuids),
+    do: select(db, "uuid IN (#{Store.marks(length(uuids), 1)}) ORDER BY id", uuids)
 
   @doc "Row `id`, or nil."
   @spec get(db, integer) :: map | nil

@@ -81,6 +81,9 @@ list.
 - **Ask**: an agent's question to a person through the `ask` verb. It opens a prompt, and the
   person's answer comes back to the agent as a delivery ("An ask" under "Agents working
   together").
+- **Widget**: how a panel shows a text no person typed: a delivery, a compact summary, or a
+  block Claude Code writes into a prompt, each as one envelope `%{v: 1, kind, ref, at, source,
+  data}` (`CodingAgentFramework.Widget`; "Widgets" under "Records").
 
 **Machines and work**
 
@@ -382,7 +385,7 @@ serves the decision, and the rest on request (`look`'s `events` and `raw`, F-435
 | Verb | Job | Options | Replaces today's tools |
 |---|---|---|---|
 | `delegate(brief, opts)` | hand off work and get the report | `project`, `branch`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`, as `claude --effort`; built, F-200), `interactive`, `wait` (seconds to hold the call for the report), `review: true` (decided: a fresh-context reviewer, read-only by its launch's settings, not by its brief, checks the work against the brief's objective and an acceptance list stored as data the builder cannot edit, runs the checks itself, and its verdict goes up with the report; a builder's "tests pass" is a claim, not a verdict), `variants: n` with `select:` (decided: `:review`, `:gates` or an app's check, and `take: :first_passing \| :compare`; refused `{:refused, :no_selector}` without one; all variants under one shared budget), `budget` and `steps` (decided: tokens, cost, time and a cap on tool calls; reaching one is told to the parent and counted, never a kill), `fresh` (decided: a context reset of the branch's delegate, whose new session's first prompt is the brief, the progress note the agent keeps in its worktree, the branch and its last results, all recorded in the `Ledger`; not a prose summary), `main: name` (a main session of a project, no report) | `start_delegate`, `run_delegate`, `start_main` |
-| `message(to, text, key)` | say something along an edge; a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
+| `message(to, text, key, ref, quiet)` | say something along an edge; a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
 | `ask(questions)` | ask a person; opens a prompt, and the answer comes as a message | as today | `ask` |
 | `look(target, opts)` | see the tree, an agent, a service | `what`: `tree`, `state`, `screen`, `transcript`, `diff`, `cost`, `leases`, `stuck`, `logs`, `services`; `from` or `before` a cursor (a transcript answers conversation entries, F-435), `events` and `raw` for the log and the bytes; `all` | `agents`, `look`, `screen`, `transcript`, `services`, `service_logs` |
 | `steer(target, act)` | act on its own subtree or its services | `act`: `interrupt` (a pause: the turn ends, and the agent waits for its next row), `fresh` (the same reset as `delegate`'s option, decided), `answer` (a child's open prompt by id and label, through `Prompts`), `resume`, `stop`, `move`, and for a service `send`, `restart`, `stop`, `hand` | `interrupt`, `answer`, `resume`, `stop`, `move`, `service_send`, `service_restart`, `service_stop`, `service_hand` |
@@ -3595,10 +3598,10 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | Tool | Who | What it does |
 |---|---|---|
 | `agents(all, full)` | any agent | the tree as an agent reads it (F-436, `MCP.AgentView`): each agent's `name`, `kind`, `project`, `parent`, `account` and `state`, then only what is set: `waits_on`, `dialog`, `tool` (the call it runs, as its name and age, `"Bash 3s"`), `last` (the age of its last act), `bg` (its background commands' count and the age of the oldest, or why no source can know, unless its state says it), `bg_open` and `subagents_open` (each background command and subagent its transcript shows open: id, summary or description, `since`, and `until` when its call names an end, F-443), `partial`, its `subagents`; and `stale`, only the sources unread or read more than a minute ago. An answer is read again on every later turn, so the panel's map is one flag away: `full: true` answers the tree as the `Tracker` reads it. The transcript's path is in `look`. The full tree: each agent's name, kind, project, parent, account, state (working, waiting, idle, stuck, gone; `starting` while a start or resume is under way, `unread` while nothing has read its session yet; a main session's and an interactive delegate's from its session file alone, the one its pid and start time name, F-153's new-6), what it waits on, its transcript's path (nil until the transcripts' source has read one, never built from the cwd), its subagents (each with Claude Code's `agent_id` from its start, from its file's meta, and the call it runs now, F-237), its background commands (`background`, a count with its `since` and `source`, or `{:unknown, reason}`, F-259), the tool call it runs now (`tool`) and when it last did anything (`last_event_at`), both from its transcript, never a hook (F-235; `Tracker.tool_calls/3` answers its recent calls, a subagent's under its `agent_id`, each with two times: `ms`, the transcript's result less its call, which for calls sent in one batch is the batch's wait, and `duration_ms`, the call's own time from the `PostToolUse` or `PostToolUseFailure` hook's row (F-253), nil for a call with no row or one swept after 7 days, never filled from `ms`), read from the `Tracker`'s view, never a copy (F-99). A delegate that ended keeps its place but shows only with `all: true` (F-129's new-5). An agent in state `dialog`, waiting on a startup dialog, also has `dialog`: that dialog's prompt as `Prompts` holds it (`id`, the dialog's `kind`, `status`, `text`, `options`), nil while the inbox lists none, or the inbox's refusal or unknown, read once per call and only when some agent waits on one (F-310). The main reads what a person must answer and tells the person; it does not answer it |
-| `message(to, text, key)` | along an edge | stores a message and delivers it to the target when its turn has ended; answers `queued{id}`, then the sender learns `delivered`. With a `key`, a send again from the same sender to the same target stores no second row and answers the first `queued{id}`; the key is per sender and recipient, so one key to another target, or from another sender, is another message (F-305); an `unknown` answer names the key. A key over 128 bytes, or empty, is refused `bad_key` |
+| `message(to, text, key, ref, quiet)` | along an edge | stores a message and delivers it to the target when its turn has ended; answers `queued{id}`, then the sender learns `delivered`. With a `key`, a send again from the same sender to the same target stores no second row and answers the first `queued{id}`; the key is per sender and recipient, so one key to another target, or from another sender, is another message (F-305); an `unknown` answer names the key. A key over 128 bytes, or empty, is refused `bad_key`. `ref` (a unit or record key, at most 64 bytes, a letter or digit then letters, digits, `_`, `.` or `-`) and `quiet` (a boolean, false when left out) are stored on the row and carried in its widget; a bad one is refused `bad, ref` or `bad, quiet` (F-449) |
 | `look(agent, events, raw)` | parent, child, main sessions | the agent's state, its open requests, its transcript's `path` and its newest conversation entries, as `Transcripts.conversation/3` folds them for the app (F-260): who spoke, the text, each tool call by name with its input, result, error and time, newest last, at most 10 in at most 4 KB of JSON (about 1k tokens), each text cut at 500 characters with how many more it had (F-435); a cut entry keeps its `offset`, where its line starts, so `transcript(raw: true, from: offset)` reads it whole (F-436). No time, uuid or usage: `events: true` adds the last 16 KB of a delegate's event log, `raw: true` the last 16 KB of its transcript, each its own text item, so every fact the bytes hold is one flag away. For a headless delegate the log and the bytes hold the same messages, each in its line envelope: about 9k tokens a call against the entries' 0.6k (F-428). A delegate on a startup dialog with no session yet answers its state, its waits and its `dialog`, as `agents` gives it, and nothing new is read from its pane; any other state with no session is refused `no_session` (F-310). A main session is refused `no_screen`: it is read with `screen` |
 | `screen(agent)` | parent, child, main sessions; a delegate only its own subtree | one capture of the agent's pane, a main session's as any other's, and nothing typed, sent or resized (F-447): its text with escapes dropped, the last 60 lines in at most 8 KB, the Claude Code release, `Screen.read/2`'s reading of it (its state, or `unknown{unrecognized, release}`) and when it was captured. An agent with no pane, a headless delegate's, is refused `no_pane`, a refusal of `Tmux` comes by its own name, and a capture not done within the step is `unknown`. It answers what a person at the pane would see when a typed delivery is refused `{:screen, :unrecognized}` |
-| `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from` |
+| `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from`. A prompt carries its `widget` when it is a delivered message or a compact summary, and `typed` and `injected` when Claude Code wrote a block into it ("Widgets", F-449) |
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, dialog, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
@@ -4256,6 +4259,39 @@ as a person's typing.
 
 `Records.tla` leaves which input is a request abstract (every input in it is one), so this
 choice is the code's and the model is unchanged.
+
+**Widgets** (decided 2026-12-05, F-449). Every automated text in a session is shown as a
+widget, one envelope from the framework and the app alike (`CodingAgentFramework.Widget`):
+`%{v: 1, kind, ref, at, source, data}`. `kind` is namespaced: `delivery.<kind>` for a delivered
+row (`msg`, `report`, `reply`, `notice`, `answer`, `prompt`, …), `compact.summary`, and
+`injected.<block>` for a block Claude Code writes into a prompt. The app's own widgets use
+`show.*`, which the framework never builds. `source` is `"framework"`; `ref` is a delivery's
+uuid, or the unit or record key its sender gave (`message`'s `ref`). A renderer that does not
+know a kind shows `data.text`. Every field is read from structure, never parsed from free text:
+
+- **A delivery**: the transcript is Claude Code's file, so nothing is written into it. A
+  prompt's `[delivery <uuid>]` mark names its `messages` row, and the read joins the two
+  (`Fold.join/2`, with `Mailbox.widgets/3` as `Transcripts.conversation/3`'s `widgets:`).
+  `data` is `from`, `host` and `account` (the sender's agent row, read then), `via`, `body`
+  (the row's own text, not its frame), `delivered_at` and `quiet`, and `reply_to` for a reply
+  or a notice, so a panel can thread them. An answer has `ask` (the ask's uuid), `ask_id`,
+  and per question its `header`, `picked` labels and `notes`.
+- **A compact summary** (its line's `isCompactSummary`): `text`, the `trigger` and
+  `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]` only when the
+  summary's numbered headings are exactly those one of the pinned version's compaction prompts
+  asks for, in its order; else nil, and the panel shows `text` whole.
+- **Injected blocks**: `Intake.Injected.split/1` answers the same `typed` text the request
+  rule reads and one widget per removed block (`injected.task_notification`,
+  `injected.subagent_handback`, `injected.hook_feedback`, `injected.system_reminder`, and
+  `injected.<tag>` for the version's other envelopes). Text that is no block of the version
+  stays in `typed`: nothing is hidden by a guess.
+
+The `transcript` tool's entries carry them: a prompt's `widget`, and its `typed` and
+`injected` when a block was written into it. A panel hides the typed text a widget replaces by
+the entry's uuid: the entry that has a `widget` shows the widget in its text's place, and one
+with `injected` shows `typed` beside its widgets. Grouping (by `ref`, or a sender's `quiet`
+reports) is the panel's. This is a join at read time and changes nothing over time, so no
+spec models it.
 
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a
