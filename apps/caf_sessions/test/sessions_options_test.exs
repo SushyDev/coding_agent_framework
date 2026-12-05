@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
   import CodingAgentFramework.SessionsSetup
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{HeadlessStandIn, Holder, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Accounts, HeadlessStandIn, Holder, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -73,6 +73,41 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     assert overlay["permissions"] == Map.put(deny["permissions"], "allow", ["Artifact"])
     refute Map.has_key?(overlay, "includeGitInstructions")
   end
+
+  # F-446: a session's own file is built on its kind's account file, so a main session's carries
+  # the main sessions' rule and an interactive delegate's carries the delegates' rule instead.
+  test "a main session's overlay and an interactive delegate's carry their own kind's rule",
+       ctx do
+    {:ok, accounts} =
+      Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+
+    kinds = %{main: allow("mcp__caf__stop"), delegate: allow("Bash(ci-wait *)")}
+    {:ok, _} = Accounts.prepare(accounts, "work", %{by_kind: kinds})
+    deny = %{"permissions" => %{"deny" => ["Bash(git push *)"]}}
+
+    written =
+      &JSON.decode!(
+        File.read!(Path.join(ctx.account.config_dir, "framework/agents/#{&1}.settings.json"))
+      )
+
+    main = launch(ctx, :at_start) ++ [options: %{settings: deny}]
+    assert {:ok, _} = Sessions.start(ctx.sessions, "m1", ctx.account, main)
+
+    interactive = Keyword.merge(launch(ctx, :at_start), kind: :delegate, parent: "m1")
+    assert {:ok, _} = Sessions.start(ctx.sessions, "i1", ctx.account, interactive)
+
+    assert %{"remoteControlAtStartup" => true, "permissions" => %{"allow" => main_allow}} =
+             written.("m1")
+
+    assert main_allow == ["mcp__caf__stop", "Artifact"]
+
+    assert %{"remoteControlAtStartup" => false, "permissions" => %{"allow" => delegate_allow}} =
+             written.("i1")
+
+    assert delegate_allow == ["Bash(ci-wait *)", "Artifact"]
+  end
+
+  defp allow(rule), do: %{"permissions" => %{"allow" => [rule]}}
 
   defp start(ctx, launch), do: Sessions.start(ctx.sessions, "o1", ctx.account, launch)
 end

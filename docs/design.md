@@ -5166,8 +5166,9 @@ without it.
   A setting for one kind of session only goes in `claude_settings_by_kind` (decided, F-446),
   `%{main: settings, delegate: settings}`, laid over `claude_settings` in the account's main
   session file or its delegate file alone. Its `permissions` rule lists add to the shared
-  ones, a key set to nil drops the shared key from that kind's file alone, and the same
-  reserved keys are refused, named with the kind. An allow rule for a tool
+  ones, a key set to nil drops the shared key from that kind's file alone (a nil
+  `permissions` is refused: it would drop every shared deny rule), and the same reserved
+  keys are refused, whatever their value, named with the kind. An allow rule for a tool
   only main sessions may call, such as `mcp__caf__stop`, goes under `main`.
   In 2.1.322 `ultrareview` is no prompt keyword (only the `/ultrareview` command starts one);
   `ultraplan` is, behind a server flag no setting turns off (F-433's findings).

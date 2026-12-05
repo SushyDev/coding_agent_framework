@@ -247,7 +247,9 @@ defmodule CodingAgentFramework.SurfaceTest do
   # its own kind's file.
   test "a main-only allow rule is in the main session's file, not a delegate's launch", ctx do
     stop = %{"permissions" => %{"allow" => ["mcp__caf__stop"]}}
-    kinds = %{main: stop, delegate: %{"theme" => "light"}}
+    # A shared default turned off for delegates alone (F-446's new-1).
+    off = %{"theme" => "light", "autoCompactWindow" => nil}
+    kinds = %{main: stop, delegate: off}
     {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude_settings_by_kind, kinds))
     parts = start(config)
     {:ok, accounts} = Accounts.new(ctx.home, ["work"])
@@ -258,6 +260,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     refute Map.has_key?(file.("parent"), "theme")
     assert file.("delegate")["permissions"]["allow"] == ["Artifact"]
     assert file.("delegate")["theme"] == "light"
+    assert file.("parent")["autoCompactWindow"] == 300_000
+    refute Map.has_key?(file.("delegate"), "autoCompactWindow")
 
     name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/kinds")))
 
@@ -273,6 +277,7 @@ defmodule CodingAgentFramework.SurfaceTest do
              JSON.decode!(File.read!(launched))
 
     refute "mcp__caf__stop" in allow
+    refute Map.has_key?(JSON.decode!(File.read!(launched)), "autoCompactWindow")
   end
 
   # F-446: the config's `parts.tracker.open_work` reaches the tree's `Tracker`, so a listed

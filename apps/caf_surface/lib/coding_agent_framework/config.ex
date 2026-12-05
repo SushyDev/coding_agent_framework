@@ -107,7 +107,8 @@ defmodule CodingAgentFramework.Config do
     `disableAllHooks`, `env`, and the `skillOverrides` entry `auto-mode-setup`), is refused by
     name, `{:bad, :claude_settings, {:reserved, key}}`; so is an `autoCompactWindow` that is
     not a whole number of at least 100 000 tokens, which Claude Code would drop without a word,
-    `{:bad, :claude_settings, {:autoCompactWindow, value}}`;
+    `{:bad, :claude_settings, {:autoCompactWindow, value}}`, and a key of `permissions` that is
+    not a string, `{:bad, :claude_settings, {:bad_key, {"permissions", key}}}`;
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
         ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
@@ -125,9 +126,11 @@ defmodule CodingAgentFramework.Config do
     `main`'s go into each account's main session file, `delegate`'s into its delegate file
     (`Accounts.prepare/3`'s `:by_kind`). Their `permissions` rule lists add to the shared
     ones; any other key replaces the shared one, and a key set to nil drops it from that
-    kind's file alone, leaving Claude Code's own default there. A reserved key is refused as under
-    `claude_settings`, named with its kind, `{:bad, :claude_settings_by_kind, {kind, why}}`,
-    and any other kind `{:bad, :claude_settings_by_kind, {:kind, kind}}`;
+    kind's file alone, leaving Claude Code's own default there. A reserved key, whatever its
+    value, and any value refused under `claude_settings` are refused named with the kind,
+    `{:bad, :claude_settings_by_kind, {kind, why}}`. So is a nil `permissions`, which would drop
+    every shared deny rule for the kind, `{kind, :nil_permissions}`; any other kind is
+    `{:bad, :claude_settings_by_kind, {:kind, kind}}`;
 
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
         ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
@@ -332,7 +335,7 @@ defmodule CodingAgentFramework.Config do
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
     16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
     call's `tool_input` (F-381); `tracker` `open_work`, `[until_flags: [{program, flag}]]`
-    (F-446, each a string; `Tracker.start_link/1`). Each is ms but for a count, a name, an fd
+    (F-446, each a string that is not empty; `Tracker.start_link/1`). Each is ms but for a count, a name, an fd
     and the shapes named above. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
@@ -937,12 +940,12 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:prefixes, _v), do: false
 
   # F-446: `Tracker`'s `open_work` holds only `until_flags`, each a program's base name and the
-  # flag that takes its whole seconds.
+  # flag that takes its whole seconds, neither empty.
   defp typed?(:open_work, v) when is_list(v) do
     flags = if Keyword.keyword?(v), do: Keyword.get(v, :until_flags, []), else: nil
 
     Keyword.keyword?(v) and Keyword.keys(v) -- [:until_flags] == [] and is_list(flags) and
-      Enum.all?(flags, &match?({program, flag} when is_binary(program) and is_binary(flag), &1))
+      Enum.all?(flags, &until_flag?/1)
   end
 
   defp typed?(:open_work, _v), do: false
@@ -956,6 +959,11 @@ defmodule CodingAgentFramework.Config do
 
   defp typed?(:by_class, v), do: typed?(:ms, v)
   defp typed?(nil, _v), do: false
+
+  defp until_flag?({program, flag}) when is_binary(program) and is_binary(flag),
+    do: program != "" and flag != ""
+
+  defp until_flag?(_flag), do: false
 
   # Why `tool_hooks` is out of shape, or nil: a `{module, opts}` whose module has a hook's
   # callback and whose options are data, as an extension's are.
@@ -1097,15 +1105,17 @@ defmodule CodingAgentFramework.Config do
   # Why `claude_settings` is out of shape, or nil. The keys the framework writes are refused as
   # an agent's own options refuse them, by the one list in `ClaudeCLI.Options`.
   defp bad_claude_settings(settings) when is_map(settings),
-    do: bad_settings(settings, shared_settings(settings))
+    do: bad_settings(settings, shared_settings(settings), shared_settings(settings))
 
   defp bad_claude_settings(_settings), do: :not_a_map
 
-  # Checks the config's own keys, and the settings they make as one file carries them.
-  defp bad_settings(own, settings) do
+  # Checks the config's own keys and every key of `settings`, the settings as given (a key set
+  # to nil included, so a reserved key is refused whatever its value), and the values `kept`.
+  defp bad_settings(own, settings, kept) do
     with nil <- Enum.find_value(Map.keys(own), &if(not is_binary(&1), do: {:bad_key, &1})),
-         {:ok, _} <- ClaudeCLI.Options.check(%{settings: settings}) do
-      case Map.fetch(settings, "autoCompactWindow") do
+         {:ok, _} <- ClaudeCLI.Options.check(%{settings: settings}),
+         nil <- permissions_key(settings) do
+      case Map.fetch(kept, "autoCompactWindow") do
         {:ok, n} when not is_integer(n) or n < @least_window -> {:autoCompactWindow, n}
         _ -> nil
       end
@@ -1129,10 +1139,24 @@ defmodule CodingAgentFramework.Config do
 
   defp bad_by_kind(_kinds), do: :not_a_map
 
-  # A kind's own keys only: the shared defaults are checked once, under `claude_settings`.
-  # A key set to nil drops the shared one from the kind's file, so it is checked as absent.
+  # `ClaudeCLI.Options` reads only the string rule keys, so an atom key would pass it unread.
+  defp permissions_key(%{"permissions" => %{} = permissions}) do
+    Enum.find_value(
+      Map.keys(permissions),
+      &if(not is_binary(&1), do: {:bad_key, {"permissions", &1}})
+    )
+  end
+
+  defp permissions_key(_settings), do: nil
+
+  # A kind's own keys only: the shared defaults are checked once, under `claude_settings`. A
+  # key set to nil drops the shared one from the kind's file, so its value is checked as
+  # absent. A nil `permissions` would drop every shared deny rule for the kind, so it is refused.
+  defp bad_kind_settings(%{"permissions" => nil}), do: :nil_permissions
+
   defp bad_kind_settings(settings) when is_map(settings),
-    do: bad_settings(settings, Map.reject(settings, fn {_key, value} -> value == nil end))
+    do:
+      bad_settings(settings, settings, Map.reject(settings, fn {_key, value} -> value == nil end))
 
   defp bad_kind_settings(_settings), do: :not_a_map
 

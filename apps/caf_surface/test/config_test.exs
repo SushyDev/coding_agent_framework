@@ -234,6 +234,9 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(claude_settings: %{"skillOverrides" => %{"auto-mode-setup" => "on"}}) ==
              {:refused, {:bad, :claude_settings, {:reserved_skill, "auto-mode-setup"}}}
 
+    assert new(claude_settings: %{"permissions" => %{allow: ["Read"]}}) ==
+             {:refused, {:bad, :claude_settings, {:bad_key, {"permissions", :allow}}}}
+
     for bad <- [99_999, "300000", 3.0e5] do
       assert new(claude_settings: %{"autoCompactWindow" => bad}) ==
                {:refused, {:bad, :claude_settings, {:autoCompactWindow, bad}}}
@@ -275,6 +278,20 @@ defmodule CodingAgentFramework.ConfigTest do
            ) ==
              {:refused,
               {:bad, :claude_settings_by_kind, {:delegate, {:reserved_skill, "auto-mode-setup"}}}}
+
+    # A reserved key is refused whatever its value, nil included.
+    for kind <- [:main, :delegate] do
+      assert new(claude_settings_by_kind: %{kind => %{"hooks" => nil}}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {kind, {:reserved, "hooks"}}}}
+
+      # A nil `permissions` would drop every shared deny rule for the kind.
+      assert new(claude_settings_by_kind: %{kind => %{"permissions" => nil}}) ==
+               {:refused, {:bad, :claude_settings_by_kind, {kind, :nil_permissions}}}
+
+      assert new(claude_settings_by_kind: %{kind => %{"permissions" => %{allow: ["Read"]}}}) ==
+               {:refused,
+                {:bad, :claude_settings_by_kind, {kind, {:bad_key, {"permissions", :allow}}}}}
+    end
 
     # A nil turns a shared key off for that kind, so it is not checked as a value.
     off = %{delegate: %{"autoCompactWindow" => nil}}
@@ -542,6 +559,8 @@ defmodule CodingAgentFramework.ConfigTest do
     for bad <- [
           [until_flags: [{"check", :timeout}]],
           [until_flags: [{"check", "--timeout", 1}]],
+          [until_flags: [{"", "--t"}]],
+          [until_flags: [{"check", ""}]],
           [until_flags: {"check", "--timeout"}],
           [until: [{"check", "--timeout"}]],
           [{"check", "--timeout"}],

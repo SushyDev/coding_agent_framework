@@ -181,6 +181,28 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     end
   end
 
+  # F-446: without kind settings the files are byte for byte what `prepare/3` wrote before
+  # them (these texts were written by the module as it stood on main at c1fe118).
+  test "a prepare with no kind settings writes the same bytes as before them" do
+    home = Path.join(TestHost.test_dir(), "bytes-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    settings = %{"autoCompactWindow" => 300_000, "permissions" => %{"deny" => ["WebFetch"]}}
+
+    file = fn remote ->
+      ~s({"autoCompactWindow":300000,"autoContinueAtUsageLimit":true,) <>
+        ~s("permissions":{"allow":["Artifact"],"deny":["WebFetch"]},) <>
+        ~s("remoteControlAtStartup":#{remote},"skillOverrides":{"auto-mode-setup":"off"}})
+    end
+
+    for kinds <- [nil, %{}, %{main: %{}, delegate: %{}}] do
+      data = if kinds, do: %{settings: settings, by_kind: kinds}, else: %{settings: settings}
+      {:ok, account} = Accounts.prepare(accounts, "work", data)
+      assert File.read!(account.settings.parent) == file.(true)
+      assert File.read!(account.settings.delegate) == file.(false)
+      assert File.read!(account.mcp_config) == ~s({"mcpServers":{}})
+    end
+  end
+
   defp role(:main), do: :parent
   defp role(:delegate), do: :delegate
 
