@@ -256,13 +256,57 @@ defmodule CodingAgentFramework.Accounts do
 
     with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
          path = Path.join(dir, name <> ".settings.json"),
-         {:ok, text} <- File.read(account.settings[role]),
-         {:ok, %{} = base} <- JSON.decode(text),
-         base = Map.merge(defaults, base),
+         {:ok, merged} <- build(account, role, settings, defaults),
          :ok <- mkdir(dir),
-         {:ok, merged} <- own_entries(Map.merge(base, settings, &merge/3)),
          :ok <- write_all([{path, JSON.encode!(merged)}]) do
       {:ok, path}
+    end
+  end
+
+  def overlay(_account, _role, _name, _settings, _defaults), do: {:refused, {:bad, :overlay}}
+
+  @doc """
+  Rebuilds agent `name`'s own settings file, written by an earlier start, as `overlay/5` would
+  build it now from the same arguments, and keeps what only the old file has (F-447). A key
+  the new build gives replaces the old one, but the `permissions` rule lists and each event's
+  `hooks` keep the old file's entries after the new ones (an interactive session's waiter hook
+  among them), and `skillOverrides` keep the old file's other entries. The file is written
+  whole to a temporary name and renamed, and only when it changes. Answers `{:ok, path}`,
+  `{:ok, :absent}` when the agent has no file (nothing is written), or `overlay/5`'s
+  refusals, and `{:refused, {:not_settings, path}}` for a file that is not a JSON object.
+
+      Accounts.refresh_overlay(account, :parent, "app-main", %{}, %{})
+      #=> {:ok, "/srv/caf/accounts/work/claude/framework/agents/app-main.settings.json"}
+  """
+  @spec refresh_overlay(Account.t(), :parent | :delegate, String.t(), map, map) ::
+          {:ok, String.t() | :absent} | {:refused, term} | {:unknown, term}
+  def refresh_overlay(%Account{} = account, role, name, settings, defaults)
+      when role in [:parent, :delegate] and is_map(settings) and is_map(defaults) do
+    with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
+         path = Path.join([account.config_dir, "framework", "agents", name <> ".settings.json"]),
+         {:ok, old} <- read_overlay(path),
+         {:ok, fresh} <- build(account, role, settings, defaults) do
+      kept = if old, do: Map.merge(old, fresh, &keep/3), else: nil
+
+      cond do
+        old == nil -> {:ok, :absent}
+        kept == old -> {:ok, path}
+        true -> with :ok <- write_all([{path, JSON.encode!(kept)}]), do: {:ok, path}
+      end
+    end
+  end
+
+  def refresh_overlay(_account, _role, _name, _settings, _defaults),
+    do: {:refused, {:bad, :overlay}}
+
+  # The account's `role` file with the defaults under it and `settings` over it, then the
+  # framework's entries: what a launch writes as the agent's own file.
+  defp build(account, role, settings, defaults) do
+    with {:ok, text} <- File.read(account.settings[role]),
+         {:ok, %{} = base} <- JSON.decode(text),
+         base = Map.merge(defaults, base),
+         {:ok, merged} <- own_entries(Map.merge(base, settings, &merge/3)) do
+      {:ok, merged}
     else
       {:error, :enoent} -> {:refused, {:not_prepared, account.name}}
       {outcome, _} = failed when outcome in [:refused, :unknown] -> failed
@@ -270,7 +314,27 @@ defmodule CodingAgentFramework.Accounts do
     end
   end
 
-  def overlay(_account, _role, _name, _settings, _defaults), do: {:refused, {:bad, :overlay}}
+  defp read_overlay(path) do
+    case File.read(path) do
+      {:ok, text} -> text |> JSON.decode() |> settings_object(path)
+      {:error, :enoent} -> {:ok, nil}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  # An old file's entries the new build lacks stay, after the new build's own.
+  defp keep("permissions", %{} = old, %{} = fresh) do
+    Map.merge(old, fresh, fn
+      key, a, b when key in @rules and is_list(a) and is_list(b) -> Enum.uniq(b ++ a)
+      _key, _a, b -> b
+    end)
+  end
+
+  defp keep("hooks", %{} = old, %{} = fresh),
+    do: Map.merge(old, fresh, fn _event, a, b -> Enum.uniq(List.wrap(b) ++ List.wrap(a)) end)
+
+  defp keep("skillOverrides", %{} = old, %{} = fresh), do: Map.merge(old, fresh)
+  defp keep(_key, _old, fresh), do: fresh
 
   defp merge("permissions", %{} = account, %{} = own) do
     Map.merge(account, own, fn

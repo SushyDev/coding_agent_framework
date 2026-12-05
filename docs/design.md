@@ -5275,7 +5275,11 @@ without it.
 - The settings files are written again at each tree start (F-447): `Accounts.prepare/3` writes
   each account's `parent.settings.json` and `delegate.settings.json`, then gives every agent's
   own file an earlier start wrote (`agents/<agent>.settings.json`) the framework's entries of
-  this build, its other entries kept. Each file is written whole to a temporary name in its
+  this build, its other entries kept. A running main reads its own file, not the account's,
+  so `Sessions.rebuild_settings/2` then rebuilds the file of every agent that has not ended as
+  its launch would build it now: the account's file of its kind, a delegate's defaults, its
+  own launch options' settings, then the framework's entries. What only the old file has stays:
+  its other keys, and its rule lists' and hooks' entries after the new ones (a waiter's hook). Each file is written whole to a temporary name in its
   directory and renamed, so a reader sees the old file or the new one, never a part. The tree
   takes the home's lock and prepares before any part starts, so no launch of the tree reads a
   file while it is written; a running session that reads one reads a whole file. Claude Code

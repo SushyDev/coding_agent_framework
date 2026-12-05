@@ -3202,6 +3202,45 @@ defmodule CodingAgentFramework.Sessions do
          do: {:ok, options, [options: options] ++ if(file, do: [settings: file], else: [])}
   end
 
+  @doc """
+  Rebuilds the own settings file of every agent in `agents` that has not ended, as its launch
+  builds it now (`own/7`): the account's file of its kind, a delegate's defaults under it, its
+  own launch options' settings over it, then the framework's entries, keeping what only the
+  old file has (`Accounts.refresh_overlay/5`, F-447). An agent with no file is left so. The
+  embedding app calls it at its tree's start, after `Accounts.prepare/3` and before any part
+  runs, so a running session's next read of its `--settings` file finds this build's rules.
+  Answers `:ok`, or the first refusal or unknown, naming the agent.
+
+      Sessions.rebuild_settings(agents, accounts)
+      #=> :ok
+  """
+  @spec rebuild_settings(Agents.t(), Accounts.t()) ::
+          :ok | {:refused, {String.t(), term}} | {:unknown, {String.t(), term}}
+  def rebuild_settings(agents, accounts) do
+    agents
+    |> Agents.rows()
+    |> Enum.reject(&(Agents.ended?(&1) or is_nil(&1.account)))
+    |> Enum.reduce_while(:ok, fn row, :ok ->
+      case rebuild(accounts, row) do
+        {:ok, _} -> {:cont, :ok}
+        {outcome, reason} -> {:halt, {outcome, {row.name, reason}}}
+      end
+    end)
+  end
+
+  defp rebuild(accounts, row) do
+    delegate? = (kind_of(row) || default_kind(role_atom(row.role))) == :delegate
+
+    with {:ok, account} <- Accounts.ready(accounts, row.account),
+         {:ok, options} <- Options.decode(row.options) do
+      {base, defaults} = if delegate?, do: {:delegate, @delegate_settings}, else: {:parent, %{}}
+      Accounts.refresh_overlay(account, base, row.name, options[:settings] || %{}, defaults)
+    end
+  end
+
+  defp role_atom("delegate"), do: :delegate
+  defp role_atom(_role), do: :parent
+
   defp with_hooks(settings, nil), do: settings
   defp with_hooks(settings, hooks), do: Map.put(settings || %{}, "hooks", hooks)
 

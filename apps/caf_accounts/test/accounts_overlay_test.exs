@@ -187,6 +187,40 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     assert {:refused, {:not_settings, ^old_path}} = Accounts.prepare(accounts, "work", %{})
   end
 
+  # F-447: an old agent file is rebuilt as `overlay/5` builds it now, keeping what only it has.
+  test "refresh_overlay rebuilds an agent's old file from its launch's settings" do
+    home = Path.join(TestHost.test_dir(), "rebuild-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    shared = %{"permissions" => %{"deny" => ["WebFetch"]}, "theme" => "dark"}
+    {:ok, account} = Accounts.prepare(accounts, "work", %{settings: shared})
+    path = Path.join(account.config_dir, "framework/agents/old-main.settings.json")
+    File.mkdir_p!(Path.dirname(path))
+    stop = [%{"hooks" => [%{"type" => "command", "command" => "waiter"}]}]
+    old = %{"hooks" => %{"Stop" => stop}, "model" => "opus", "theme" => "light"}
+    File.write!(path, JSON.encode!(old))
+    own = %{"permissions" => %{"allow" => ["Bash(mix test)"]}}
+
+    assert Accounts.refresh_overlay(account, :parent, "old-main", own, %{}) == {:ok, path}
+
+    assert %{
+             "permissions" => %{
+               "allow" => ["Artifact", "mcp__caf__screen", "Bash(mix test)"],
+               "deny" => ["WebFetch"]
+             },
+             "hooks" => %{"Stop" => ^stop},
+             "model" => "opus",
+             "theme" => "dark",
+             "remoteControlAtStartup" => true
+           } = JSON.decode!(File.read!(path))
+
+    # Again: nothing changes, nothing is written. An agent with no file gets none.
+    inode = File.stat!(path).inode
+    assert Accounts.refresh_overlay(account, :parent, "old-main", own, %{}) == {:ok, path}
+    assert File.stat!(path).inode == inode
+    assert Accounts.refresh_overlay(account, :delegate, "none", %{}, %{}) == {:ok, :absent}
+    refute File.exists?(Path.join(Path.dirname(path), "none.settings.json"))
+  end
+
   # F-446: a kind's settings reach its own file only, over the shared ones, under the framework's.
   test "a kind's settings go into its own file only; its rules add to the shared ones" do
     home = Path.join(TestHost.test_dir(), "kinds-#{System.unique_integer([:positive])}")
