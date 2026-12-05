@@ -95,7 +95,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
     its commands run in when it lacks `C.UTF-8`, and `slots`, the capacity of its `{"slot",
     name}` resource (1). A host may not take the workstation's name. A host with `"pool":
-    true` is a pool host (F-368), which a pool entry's run is granted (F-370), and `postgres`
+    true` is a pool host (F-368), which a pool entry's run is granted (F-370), reached as `caf`
+    with caf's `PATH` unless its `ssh` names a user (`Hosts.declare/1`, F-380), and `postgres`
     names the file that says where its PostgreSQL server is, an absolute path
     (`/etc/caf-host/postgres` on a pool host by default, F-387). A `pool` that is not a boolean
     is `{key, :not_a_boolean}`, and a `postgres` that is not absolute `{key, :not_absolute}`.

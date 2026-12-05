@@ -33,7 +33,9 @@ defmodule CodingAgentFramework.Copies do
   and every git, job and service the framework starts there runs with `git_env/1`, the push's
   and the reset's included (they read the version the last sync wrote). A write that fails
   refuses the sync `{:git_config, …}`; it takes no lock, so the turn goes back at once. A sync
-  to this machine writes none.
+  to this machine writes none, and neither does one to a host reached as `caf` (F-380): the pool
+  host module gives that user its own empty git config, so its gits run with `GIT_CONFIG_NOSYSTEM`
+  alone.
 
   The copy's index is the worktree's (F-343), so what is staged reads the same there. When the
   worktree's index is not its head's tree, the sync writes it as a tree (from a copy of the
@@ -233,29 +235,42 @@ defmodule CodingAgentFramework.Copies do
   The variables every job, service and copy-side git on `copy`'s host runs with (F-358): on a
   host reached over ssh, `GIT_CONFIG_GLOBAL` names the framework's file `<dir>/git/config` there,
   which each sync writes from this machine's config, and `GIT_CONFIG_NOSYSTEM` keeps the host's
-  system file out, so the host user's own config never applies. None on this machine, whose
-  jobs already read its config.
+  system file out, so the host user's own config never applies. On a host reached as `caf`
+  (`Host.caf?/1`, F-380), only `GIT_CONFIG_NOSYSTEM`: caf's own config is the module's, empty.
+  None on this machine, whose jobs already read its config.
 
       iex> host = CodingAgentFramework.Host.ssh("box", "/bin/ssh", "box", "/bin/kill")
       iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, %{})
       iex> CodingAgentFramework.Copies.git_env(%{programs: programs, dir: "/srv/caf"})
       [{"GIT_CONFIG_GLOBAL", "/srv/caf/git/config"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+      iex> {:ok, programs} = CodingAgentFramework.Programs.new(%{host | reach: {:ssh, "/bin/ssh", "caf@box"}}, %{})
+      iex> CodingAgentFramework.Copies.git_env(%{programs: programs, dir: "/srv/caf"})
+      [{"GIT_CONFIG_NOSYSTEM", "1"}]
   """
   @spec git_env(%{programs: Programs.t(), dir: String.t()}) :: [{String.t(), String.t()}]
   def git_env(%{programs: %{host: %Host{reach: :local}}}), do: []
 
-  def git_env(%{programs: %{host: %Host{}}, dir: dir}),
-    do: [{"GIT_CONFIG_GLOBAL", git_config_path(dir)}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+  def git_env(%{programs: %{host: %Host{} = host}, dir: dir}) do
+    if Host.caf?(host),
+      do: [{"GIT_CONFIG_NOSYSTEM", "1"}],
+      else: [{"GIT_CONFIG_GLOBAL", git_config_path(dir)}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+  end
 
   defp git_config_path(dir), do: Path.join([dir, "git", "config"])
 
   # This machine's config as the host's file, read before anything is sent: under `env` with
   # `Shell.git_env/1`, from Copies' own directory so no repository's conditional include
-  # applies. Without a `:git_config` the file names no keys. None for this machine.
-  defp git_config(%{programs: %{host: %Host{reach: :local}}}, _config), do: {:ok, nil}
-  defp git_config(_copy, %{git_config: nil}), do: GitConfig.flatten("", []) |> text()
+  # applies. Without a `:git_config` the file names no keys. None for this machine, and none for
+  # a host reached as `caf`, whose gits read caf's own config (F-380).
+  defp git_config(%{programs: %{host: host}} = copy, config) do
+    if host.reach == :local or Host.caf?(host),
+      do: {:ok, nil},
+      else: host_git_config(copy, config)
+  end
 
-  defp git_config(_copy, %{local: local, dir: dir, git_config: file, homes: homes}) do
+  defp host_git_config(_copy, %{git_config: nil}), do: GitConfig.flatten("", []) |> text()
+
+  defp host_git_config(_copy, %{local: local, dir: dir, git_config: file, homes: homes}) do
     set = [{"GIT_CONFIG_GLOBAL", file}, {"GIT_CONFIG_NOSYSTEM", "1"}]
     args = ["-C", dir, "config", "--global", "--list", "--includes", "-z"]
     words = Shell.git_env(set) ++ [local.paths.git | args]

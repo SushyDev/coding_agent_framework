@@ -285,7 +285,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
       "SELECT current_database() || ' ' || count(*) FROM pg_tables WHERE schemaname = 'public'"
 
     script = """
-    echo "$PGDATABASE $CAF_DB_PREFIX" > "#{c.dir}/env-z1"
+    echo "$PGDATABASE $CAF_DB_PREFIX $PGUSER" > "#{c.dir}/env-z1"
     #{program!(:psql)} -X -A -t -c "#{count}" > "#{c.dir}/seen-z1"
     """
 
@@ -295,7 +295,9 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     # No tables: made from template0, not from the worktree's migrations.
     assert seen(c, "z1") == job(c, "z1") <> " 0"
     env = c.dir |> Path.join("env-z1") |> File.read!() |> String.trim()
-    assert env == job(c, "z1") <> " " <> Database.prefix(c.inst, "z1")
+    # PGUSER is the user the run reaches the host as: the sshd's, this VM's (F-380).
+    user = System.get_env("USER") || System.fetch_env!("LOGNAME")
+    assert env == Enum.join([job(c, "z1"), Database.prefix(c.inst, "z1"), user], " ")
     refute File.exists?(Path.join(c.dir, "migrated"))
     assert templates(c) == []
 

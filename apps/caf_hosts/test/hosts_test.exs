@@ -3,7 +3,8 @@ defmodule CodingAgentFramework.HostsTest do
   # is a stand-in that drops ssh's own arguments and runs the command here with the host's own
   # PATH, a directory of links the test adds to and removes from; while the test's `down` file
   # exists, it exits 255 as ssh does for a host it cannot reach, and while `hang` exists it
-  # never answers, as a host asleep does.
+  # never answers, as a host asleep does. It writes each destination to `dests`, and its caf
+  # profile is the test's PATH: a host that runs the pool host module (F-380).
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Hosts
@@ -28,8 +29,10 @@ defmodule CodingAgentFramework.HostsTest do
     [ -e "#{dir}/down" ] && exit 255
     [ -e "#{dir}/hang" ] && exec #{program!(:sleep)} 30
     while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+    echo "$1" >> "#{dir}/dests"
     shift
-    PATH="#{bin}" exec #{program!(:sh)} -c "$*"
+    line="$*" caf="#{Host.caf_path()}"
+    PATH="#{bin}" exec #{program!(:sh)} -c "${line//"$caf"/#{bin}}"
     """)
 
     File.chmod!(Path.join(dir, "ssh"), 0o755)
@@ -73,6 +76,40 @@ defmodule CodingAgentFramework.HostsTest do
     assert {:ok, %{postgres: "/srv/pg"}} = Hosts.reach(hosts, "own", :place, 5_000)
     assert {:ok, plain} = Hosts.reach(hosts, "plain", :place, 5_000)
     refute Map.has_key?(plain, :postgres)
+  end
+
+  test "a pool host is reached as caf with caf's PATH, unless its entry names a user (F-380)",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    me = Host.ssh("me", Path.join(c.dir, "ssh"), "me@mac", program!(:kill))
+
+    decls = %{
+      "pool" => %{host: mac, dir: "/caf", pool: true},
+      "me" => %{host: me, dir: "/caf", pool: true, env: [{"PATH", c.bin}]},
+      "plain" => %{host: mac, dir: "/caf"}
+    }
+
+    opts = [hosts: decls, dir: Path.join(c.dir, "pool"), pool: %{revision: "r1"}]
+    hosts = start_supervised!(Supervisor.child_spec({Hosts, opts}, id: :pool))
+
+    assert {:ok, %{env: [{"PATH", "/etc/profiles/per-user/caf/bin"}]} = pool} =
+             Hosts.reach(hosts, "pool", :place, 5_000)
+
+    assert Host.caf?(pool.programs.host)
+    assert pool.programs.paths.dtach == Path.join(c.bin, "dtach")
+
+    assert {:ok, %{host: %{reach: {:ssh, _, "caf@mac"}}, path: "/etc/profiles/per-user/caf/bin"}} =
+             Hosts.beat_of(hosts, "pool")
+
+    assert {:ok, %{env: [{"PATH", bin}]} = own} = Hosts.reach(hosts, "me", :place, 5_000)
+    assert bin == c.bin
+    refute Host.caf?(own.programs.host)
+    assert {:ok, %{env: []} = plain} = Hosts.reach(hosts, "plain", :place, 5_000)
+    refute Host.caf?(plain.programs.host)
+
+    dests = c.dir |> Path.join("dests") |> File.read!() |> String.split()
+    assert Enum.uniq(dests) -- ["caf@mac", "me@mac", "mac"] == []
+    assert "caf@mac" in dests and "me@mac" in dests and "mac" in dests
   end
 
   test "NotPlacedAway: a ready host that stops answering refuses new work, then joins", c do

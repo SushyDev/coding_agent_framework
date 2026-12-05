@@ -1883,12 +1883,13 @@ any reply does (new-4).
     and its queued short ones read it. A key wrongly taken as short holds the kept capacity unit at
     most once in a row before it is long; it is short again only once its newest time is. The
     overrunning run itself counts as short for as long as it runs.
-  - **The pool** (F-370, `Pool.tla`'s `Grant`). A request `where: :pool` carries its run's
-    `needs:` (F-369's shape) and its history `key:`, and no capacity unit of a host's (its capacity
-    units, if any, are shared ones, such as a landing's lock). The grant comes first and the
-    placement after it, on the host the grant chose: the `Scheduler` reads the pool hosts' beat rows
-    on a connection of its own (only a fresh beat, before its `late_at`), then one transaction reads
-    the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the key's history, and
+  - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
+    its entry reaches it ("Hosts", F-380). A request `where: :pool` carries its run's
+    `needs:` (F-369's shape) and its history `key:`, and no capacity unit of a host's (its
+    capacity units, if any, are shared ones, such as a landing's lock). The grant comes first and
+    the placement after it, on the host the grant chose: the `Scheduler` reads the pool hosts'
+    beat rows on a connection of its own (only a fresh beat, before its `late_at`), then one
+    transaction reads the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the key's history, and
     writes the lease on the first with its `host` and `needs`; its id is the fence the job's
     result is later written under. Room is counted both ways the model asks: by the leases
     against what the host has (granted and not yet running included, lost ones included) and
@@ -1975,7 +1976,15 @@ every user, `/etc` file and systemd unit it adds is its own. The operator runs t
 compare, and `after-run` after a first run), and its VM test shows a join and a run leave such
 a user unchanged (F-379). A secret is named by its path on the host,
 never by its value, so none reaches the Nix store. The host's `/etc/caf-host/revision` holds the
-revision of the flake it runs, one line. Joining by a bare ssh connection to an account of the
+revision of the flake it runs, one line. The framework reaches a pool host as `caf` (F-380):
+an entry with `pool: true` whose ssh destination names no user is reached as
+`caf@<destination>` (`Hosts.declare/1`), with `PATH` set to caf's profile,
+`/etc/profiles/per-user/caf/bin`, first in its `env` unless that names a `PATH` of its own. An
+entry that names a user (`me@box`) is reached as that user, and an entry without `pool: true`
+as its destination says. Nothing is probed for it: `pool: true` is the app's word that the host
+runs the module, and the beat checks it, vetoing a host without `/etc/caf-host/revision`
+(below). A fallback from one user to another would hide which one a job ran as, so there is
+none. Joining by a bare ssh connection to an account of the
 host's own, with nothing set up there, is gone. Until the placement stops reading a host's
 programs and locale (F-375), it still reads them over ssh as the bullets below say, and finds
 them in the user's profile. What a job there reaches on the workstation (a database that
@@ -2032,7 +2041,10 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   and renamed into its name only then. It is never rebuilt in place: a new digest makes a new
   template. While one run builds it, another of that digest is refused `template_busy` at
   once, not waited for. The run's clone, `caf_<instance>_job_<id>`, is made from it before the
-  start is sent and named in the job's `PGHOST`, `PGPORT` and `PGDATABASE`, and dropped once
+  start is sent and named in the job's `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER` (the user the
+  run reaches the host as, read in the ssh that reads the server's file, so the server's peer
+  authentication takes it and no client falls back to a default user such as `postgres`; no
+  `PGPASSWORD`, since the server takes none; F-380), and dropped once
   the row holds the job's end. The job also gets `CAF_DB_PREFIX` (F-408),
   `caf_<instance>_x<hash>_` (23 bytes, the hash the first 8 hex digits of a SHA-256 of its
   id): it connects as the server's one role, its bootstrap superuser, and a database it makes
@@ -2070,8 +2082,10 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   already placed (a log, a settle, a service's end) takes the programs kept, and a host not
   ready is found again for such reads at most once each `retry` (30 s), since they run in a
   part's own process on its interval. The app declares a host in the tree's `hosts:` as
-  `%{host: host, dir: dir}`, with `env` and `ssh_env` when it needs them, and no programs: the
-  tree hands each part `Hosts` for it, never the entry, so a `programs` beside it is not read
+  `%{host: host, dir: dir}`, with `env` and `ssh_env` when it needs them, and `pool: true` for a
+  pool host, which `Hosts` then reaches as `caf` unless the destination names a user, and no
+  programs: the tree hands each part `Hosts` for it, never the entry, so a `programs` beside it
+  is not read
   (F-303). Only a part an app starts outside the tree with an entry of its own programs runs
   those programs as they are, and an empty set there is refused `{:no_program, names}`;
 - every program the framework starts on another host runs in a UTF-8 locale the framework sets
@@ -2116,7 +2130,10 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   `core.pager`) is copied as it is; the host is not checked for it, and a tool that runs it fails there as it would here without
   it. Every job and service held there, and every git of the copy's sync there, runs with
   `GIT_CONFIG_GLOBAL` set to that file and `GIT_CONFIG_NOSYSTEM=1` (`Copies.git_env/1`), after
-  the host entry's `env` and before the job's own. A workstation's job is unchanged;
+  the host entry's `env` and before the job's own. A workstation's job is unchanged; a host
+  reached as `caf` (F-380) gets no copy: the module gives caf its own git config, empty, so its
+  jobs and gits run with `GIT_CONFIG_NOSYSTEM=1` alone and read that, and no
+  `<dir>/git/config` is written there. An entry that names another user keeps the copy;
 - a job or service runs in a copy of the worktree it names. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification

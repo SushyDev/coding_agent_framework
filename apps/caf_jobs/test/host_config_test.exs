@@ -2,12 +2,14 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
   # F-358: a job on another host reads this machine's git config, never the host user's own.
   # The other host is a test sshd of this test's own (TestSshd), whose user's config is the
   # test's: the host entry's `HOME` holds a `.gitconfig` of `diff.external` and `user.name`.
-  # This machine's config is the test's file too, handed to `Copies` as `:git_config`.
+  # This machine's config is the test's file too, handed to `Copies` as `:git_config`. Host
+  # `caf` is the same sshd reached as `caf` (F-380): its ssh is a wrapper that logs in as this
+  # user, as the pool host module's user would be, and its own config is `HOME`'s.
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Jobs, Programs, TestSshd}
+  alias CodingAgentFramework.{Copies, Host, Jobs, Programs, TestSshd}
 
   setup do
     dir = test_dir()
@@ -54,6 +56,7 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
 
     sshd = TestSshd.start(Path.join(dir, "sshd"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
+    {:ok, caf} = Programs.new(as_caf(sshd.host, dir), programs().paths)
 
     copies =
       start_supervised!(
@@ -66,6 +69,7 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
 
     hosts = %{
       "box" => %{programs: remote, dir: Path.join(dir, "box"), env: [{"HOME", host_home}]},
+      "caf" => %{programs: caf, dir: Path.join(dir, "caf"), env: [{"HOME", host_home}]},
       "test" => %{programs: programs(), dir: Path.join(dir, "ws"), env: [{"HOME", host_home}]}
     }
 
@@ -77,6 +81,25 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
     ]
 
     %{dir: dir, wt: wt, work_home: work_home, jobs: start_supervised!({Jobs, opts})}
+  end
+
+  # The sshd's host reached as `caf`, through an ssh that logs in as this VM's user instead.
+  defp as_caf(%Host{reach: {:ssh, ssh, destination}} = host, dir) do
+    [user, at] = String.split(destination, "@")
+    wrapper = Path.join(dir, "caf-ssh")
+
+    File.write!(wrapper, """
+    #!#{program!(:bash)}
+    # `caf@host`, and rsync's `-l caf`, log in as this user.
+    words=()
+    for w in "$@"; do
+      case $w in caf) words+=("#{user}") ;; caf@*) words+=("#{user}@${w#caf@}") ;; *) words+=("$w") ;; esac
+    done
+    exec #{ssh} "${words[@]}"
+    """)
+
+    File.chmod!(wrapper, 0o755)
+    %{host | reach: {:ssh, wrapper, "caf@" <> at}}
   end
 
   # The job asks git for each key, and says which file `user.name` came from and what
@@ -98,6 +121,22 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
   defp run(c, id, host, script) do
     where = %{host: host, project: "p", name: "w"}
     Jobs.run(c.jobs, id, where, c.wt, [program!(:sh), "-c", script], timeout: 30_000)
+  end
+
+  test "a job on a host reached as caf reads caf's own config, and none is copied there (F-380)",
+       c do
+    assert {:ok, %{exit: 0, log: log}} = run(c, "c1", "caf")
+    host_file = Path.join(c.dir, "host-home/.gitconfig")
+
+    assert String.split(log, "\n", trim: true) == [
+             "host-user",
+             "false-tool",
+             "external: 0",
+             "file:#{host_file}\thost-user",
+             "global: unset"
+           ]
+
+    refute File.exists?(Path.join([c.dir, "caf", "git", "config"]))
   end
 
   test "a job on another host reads this machine's config, flattened, and not the host's", c do

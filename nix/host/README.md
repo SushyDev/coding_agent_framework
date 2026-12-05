@@ -3,7 +3,9 @@
 A pool host runs the framework's jobs and services. It is set up by this flake: a NixOS or
 nix-darwin host imports `nixosModules.caf-host` or `darwinModules.caf-host`. The module makes a
 system user of the framework's own, `caf`, and everything the framework runs there runs as that
-user. It changes nothing of the host's other users and none of the services the host runs.
+user. The app marks the host `pool: true` in its `hosts:`, and the framework reaches it as `caf`
+with this profile as its `PATH`, unless the entry names another user. The module changes nothing
+of the host's other users and none of the services the host runs.
 
 **Agents never apply it.** An agent may evaluate and build it (`bin/check-host-flake`); only the
 operator runs `nixos-rebuild` or `darwin-rebuild` on a host.

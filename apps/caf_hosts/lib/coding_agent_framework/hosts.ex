@@ -107,7 +107,7 @@ defmodule CodingAgentFramework.Hosts do
   optionally `env`, the environment every program held there runs in before its own, and
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
-  `pool: true` for a pool host;
+  `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`);
   `:retry` (ms). With a pool host: `:dir`, a directory of this machine of the part's own, and
   `:pool`, the beat's bounds (`pool/1`). A pool host without a valid `:pool` or `:dir` stops
   the start with the refusal.
@@ -202,7 +202,34 @@ defmodule CodingAgentFramework.Hosts do
   def pool(_opts), do: {:refused, {:pool, :revision}}
 
   @doc """
-  The pool hosts among `decls` (the entries `start_link/1` takes): each one with `pool: true`,
+  The entry `decl` as the part reaches its host (F-380). A pool host (`pool: true`) runs the
+  host module, so an entry whose ssh destination names no user reaches it as `caf`
+  (`CodingAgentFramework.Host.as_caf/1`). An entry reached as `caf` runs with `PATH` set to
+  caf's profile, before the rest of its `env`, unless its `env` names a `PATH`. Any other
+  entry stays as it is: one that names its own user, and a host without `pool: true`.
+
+      iex> alias CodingAgentFramework.{Host, Hosts}
+      iex> host = Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> decl = Hosts.declare(%{host: host, dir: "/var/lib/caf/caf", pool: true})
+      iex> {decl.host.reach, decl.env}
+      {{:ssh, "/run/bin/ssh", "caf@box"}, [{"PATH", "/etc/profiles/per-user/caf/bin"}]}
+      iex> Hosts.declare(%{host: host, dir: "/srv/caf"}).host.reach
+      {:ssh, "/run/bin/ssh", "box"}
+  """
+  @spec declare(map) :: map
+  def declare(%{pool: true, host: host} = decl) do
+    decl = %{decl | host: Host.as_caf(host)}
+    env = Map.get(decl, :env, [])
+
+    if Host.caf?(decl.host) and not List.keymember?(env, "PATH", 0),
+      do: Map.put(decl, :env, [{"PATH", Host.caf_path()} | env]),
+      else: decl
+  end
+
+  def declare(decl), do: decl
+
+  @doc """
+  The pool hosts among `decls`(the entries `start_link/1` takes): each one with `pool: true`,
   by name. The tree starts one `Hosts.Beat` for each.
 
       iex> CodingAgentFramework.Hosts.pool_hosts(%{"a" => %{pool: true}, "b" => %{}})
@@ -325,7 +352,7 @@ defmodule CodingAgentFramework.Hosts do
 
   @impl true
   def init(opts) do
-    decls = Keyword.fetch!(opts, :hosts)
+    decls = Map.new(Keyword.fetch!(opts, :hosts), fn {name, decl} -> {name, declare(decl)} end)
     s = %{decls: decls, retry: Keyword.get(opts, :retry, @retry), kept: %{}, pool: nil, db: nil}
 
     case pool_hosts(decls) do
