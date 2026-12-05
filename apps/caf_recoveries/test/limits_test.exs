@@ -790,7 +790,8 @@ defmodule CodingAgentFramework.LimitsTest do
   end
 
   # NeverMovesMain (F-441): a main moves by an answer or by its prompt's deadline, and by nothing
-  # before it. Past it, with another account that has room, it moves once, its word held first.
+  # before it. Past it, with another account that has room, it moves once, its word held first,
+  # as the framework's remedy `move` of kind `limit_far`.
   test "a main far from its reset that no one answers moves at its prompt's deadline", ctx do
     {healer, far} = far_main!(ctx)
     left = Process.read_timer(:sys.get_state(healer).timer)
@@ -806,8 +807,9 @@ defmodule CodingAgentFramework.LimitsTest do
     assert_received {:word, "app-epic", _, ^key}
     assert_received {:move, "deadline", "app-epic", "spare", id}
     refute_received {:move, _, _, _, _}
-    assert {:ok, %{act: "move", detail: detail}} = Acts.get(ctx.acts, id)
-    assert %{"by" => "deadline", "to" => "spare"} = JSON.decode!(detail)
+    assert {:ok, %{act: "move", actor: "limits:test", detail: detail}} = Acts.get(ctx.acts, id)
+    symptom = "limit_far:app-epic:#{far}"
+    assert %{"symptom" => ^symptom, "to" => "spare"} = JSON.decode!(detail)
     refute Map.has_key?(limit(ctx, "app-epic"), "pool")
   end
 
@@ -844,7 +846,8 @@ defmodule CodingAgentFramework.LimitsTest do
   end
 
   # The case F-441 met: a main whose screen never places (its footer says a turn runs) is asked
-  # past `look_after`, near its reset; no one answers, and at the reset it goes on by itself.
+  # past `look_after`, near its reset; no one answers, and at the reset it goes on by itself,
+  # since the transcript's witness holds: the limit record is its newest, no turn after it.
   test "a main asked from an unplaced screen goes on at the reset with no answer", ctx do
     agent!(ctx, "app-epic")
     hit!(ctx, "app-epic", "a1")
@@ -876,5 +879,175 @@ defmodule CodingAgentFramework.LimitsTest do
     past_reset!(ctx)
     assert settle(healer, ctx, "app-epic") == "prompt"
     refute_received {:word, _, _, _}
+  end
+
+  defp unplaced!(ctx) do
+    agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1")
+    screen!(ctx, {:ok, %{state: :running}})
+    healer = healer!(ctx, look_after: 60_000)
+    assert settle(healer, ctx, "app-epic") == "look"
+    :counters.put(ctx.time, 1, 1_000_000_000 + 60_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    healer
+  end
+
+  # GoOnOnce (F-441's review): an unplaced screen goes on only while the transcript's witness
+  # holds. A turn that ran after the limit record (Claude Code's own wait went on, say) keeps
+  # the prompt a person's, and no second turn is made.
+  test "an unplaced screen whose limit a turn followed does not go on", ctx do
+    healer = unplaced!(ctx)
+    hit!(ctx, "app-epic", "a1", followed: true)
+
+    past_reset!(ctx)
+    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+    refute_received {:word, _, _, _}
+    refute step(ctx, "app-epic") == "send"
+  end
+
+  # The witness is read again at the send: a turn that follows between the deadline's check and
+  # the send stops the word.
+  test "the witness is read again at the send", ctx do
+    healer = unplaced!(ctx)
+    past_reset!(ctx)
+    assert {:ok, _} = Limits.check(healer)
+    assert %{"step" => "idle", "witness" => true} = limit(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", followed: true)
+
+    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+    refute_received {:word, _, _, _}
+  end
+
+  # A word refused at the reset (F-441's review, Bound 2): the prompt's deadline is the next
+  # `look_after`, where the word goes again as one more go-on, under a new claim. Refused again,
+  # past the bound, it is a person's with no deadline, and `stuck_limit` shows it.
+  test "a refused word goes again at the prompt's deadline, then past the bound is stuck", ctx do
+    fields = [kind: "delegate", role: "delegate", status: "stopped", reason: "exited"]
+    agent!(ctx, "app-unit-b", fields)
+    record = %{"status" => "rejected", "resetsAt" => @until, "rateLimitType" => "five_hour"}
+    limit = %{api_error: "usage_limit_reached", user_message_uuids: ["b-1"]}
+    fold = %{session: "sid-app-unit-b", idle: true, last_result: limit, rate_limit: record}
+
+    Agent.update(ctx.world, fn w ->
+      w |> Map.put(:folds, [fold]) |> Map.put({:go_on, "app-unit-b"}, {:refused, :busy})
+    end)
+
+    healer = healer!(ctx, bound: 2, look_after: 60_000)
+    assert settle(healer, ctx, "app-unit-b") == "idle"
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-unit-b") == "prompt"
+    assert_received {:go_on, "app-unit-b", _, _}
+    first = @until * 1000 + @margin
+    assert %{"goes" => 1, "deadline" => deadline} = limit(ctx, "app-unit-b")
+    assert deadline == first + 60_000
+
+    :counters.put(ctx.time, 1, deadline - 1)
+    assert settle(healer, ctx, "app-unit-b") == "prompt"
+    refute_received {:go_on, _, _, _}
+
+    :counters.put(ctx.time, 1, deadline)
+    assert settle(healer, ctx, "app-unit-b") == "prompt"
+    assert_received {:go_on, "app-unit-b", _, _}
+    refute_received {:go_on, _, _, _}
+    assert %{"goes" => 2, "deadline" => nil} = limit(ctx, "app-unit-b")
+
+    assert {:ok, [%{status: "open", state: state}]} = Watch.read(ctx.watch, kind: "stuck_limit")
+    assert state == "stuck_limit:app-unit-b:#{@until}"
+
+    assert {:ok, claims} = Acts.rows(ctx.acts, act: "go_on")
+    assert length(claims) == 2
+
+    :counters.put(ctx.time, 1, deadline + 600_000)
+    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+    refute_received {:go_on, _, _, _}
+  end
+
+  # The deadline's move is the framework's remedy `move` of kind `limit_far` (F-441's review):
+  # off the allow-list, the main waits and goes on at the reset, never moved.
+  test "a deadline's move off the allow-list waits and goes on at the reset", ctx do
+    {:ok, _} = Watch.remedies(ctx.watch, {:revoke, "limit_far", "sam"})
+    {healer, far} = far_main!(ctx)
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    refute_received {:move, _, _, _, _}
+
+    :counters.put(ctx.time, 1, far * 1000 + @margin)
+    assert settle(healer, ctx, "app-epic") == "word"
+    refute_received {:move, _, _, _, _}
+  end
+
+  # Past the deadline with no account to move to, the healer looks again every `look_after:`
+  # until the reset, so an account that frees up is used (F-441's review).
+  test "past the deadline with no room, the healer looks again for room", ctx do
+    {healer, _far} = far_main!(ctx, look_after: 60_000)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:none_usable, []}}))
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert left > 0 and left <= 60_000
+
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    :counters.put(ctx.time, 1, 1_000_660_000)
+    assert settle(healer, ctx, "app-epic") == "move"
+    assert_received {:move, "deadline", "app-epic", "spare", _}
+  end
+
+  # Claim 3 (F-441's review): the account's prompt answered "wait" (the main's own answer
+  # `go_on`) waits for the reset past the deadline; answered "move", the person's move is the one.
+  test "the account's prompt answered wait is not moved at the deadline", ctx do
+    {healer, far} = far_main!(ctx)
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "go_on", "sam")
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "idle"
+    refute_received {:move, _, _, _, _}
+
+    :counters.put(ctx.time, 1, far * 1000 + @margin)
+    assert settle(healer, ctx, "app-epic") == "word"
+    refute_received {:move, _, _, _, _}
+  end
+
+  test "the account's prompt answered move moves once, as the person's", ctx do
+    {healer, _far} = far_main!(ctx)
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "move", "sam")
+
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "move"
+    assert_received {:move, "sam", "app-epic", "spare", _}
+    refute_received {:move, _, _, _, _}
+  end
+
+  # An answer that lands while the deadline's check runs wins: the healer's write is from the
+  # step it read, which the answer moved, so its claim is settled failed and nothing moves.
+  test "an answer landing while the deadline's check runs wins", ctx do
+    sessions = ctx.sessions
+    time = ctx.time
+
+    room = fn _row ->
+      if :counters.get(time, 1) >= 1_000_600_000,
+        do: {:ok, _} = Sessions.answer_limit(sessions, "app-epic", "limit", "go_on", "sam")
+
+      {:ok, "spare"}
+    end
+
+    {healer, _far} = far_main!(ctx, room: room)
+    :counters.put(ctx.time, 1, 1_000_600_000)
+    assert settle(healer, ctx, "app-epic") == "idle"
+    refute_received {:move, _, _, _, _}
+  end
+
+  # A prompt written before prompts had deadlines gets one, once, from when its row was last
+  # written (F-441's review).
+  test "a prompt with no deadline gets one from its row's last write", ctx do
+    {healer, _far} = far_main!(ctx)
+    l = Map.delete(limit(ctx, "app-epic"), "deadline")
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "app-epic", l, from: "prompt")
+    refute Map.has_key?(limit(ctx, "app-epic"), "deadline")
+    written = Sessions.Agents.get(ctx.agents, "app-epic").updated_at
+
+    assert {:ok, _} = Limits.check(healer)
+    assert limit(ctx, "app-epic")["deadline"] == written + 600_000
   end
 end

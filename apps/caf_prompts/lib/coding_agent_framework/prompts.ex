@@ -1488,7 +1488,8 @@ defmodule CodingAgentFramework.Prompts do
       text =
         "usage limit (#{first["window"] || "window"}) of account #{account} until " <>
           "#{first["until"]}: move each main ticked (#{to}), or wait for the reset; " <>
-          "unanswered by the deadline, each moves where an account has room"
+          "unanswered by the deadline, each moves where an account has room if the " <>
+          "framework's move (limit_far) is allowed, else waits and goes on at the reset"
 
       Map.merge(of(nil), %{
         id: "limit:account:#{pool}",

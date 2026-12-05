@@ -5315,22 +5315,36 @@ invariants `AccountMoveOnce` and `OnePrompt`, and the Breaks `MoveListed`, `AskT
 
 Built in F-441 (decided by the operator after a main sat four days at its account's unanswered
 prompt, its reset days away and another account with room): a `limit` prompt no one answers
-has a deadline, the row's `deadline`, which `Prompts` shows. The account's prompt moves each
-main it lists `main_move_after` after it joined (the config's `limits` option, 30 minutes by
-default: long enough for a person at the desk to answer, short beside a reset `move_after` or
-more away), where `Mover.room/2` finds an account with room, `by` `deadline`, once per limit as
-an answer's move; with no room it waits. At the reset plus the margin any `limit` prompt no
-one answered goes on by itself: the row is `idle`, so the word goes as at any reset. A prompt
-goes on by itself at most once per limit: not a second time for a limit whose word already
-went (`noted`; a word refused or lost stays a person's). Not past the bound either, where the
-prompt stays a person's and the healer records the symptom `stuck_limit`, shown only, so the
-operator sees it. And not while the screen shows the menu or Claude Code's own wait, where a
-word could go into a turn that runs. Such a prompt shows no deadline. A prompt that leaves
-`prompt` past its deadline closes as `{:framework, :default}`, as a start's does. `Limit.tla` gains
-AccountDeadline, PromptDeadline and GoesOnAt; `NoAgentLeftLimited` no longer counts an open
-prompt as an end, and `Break_Limit_NoDeadline` (the design before) fails it. Not built here: a
-row to a limited agent queued while the session file still reads `busy` after the reset
-(`Boxes.tla`, the unit after this one).
+has a deadline, the row's `deadline`, which `Prompts` shows.
+
+- The account's prompt moves each main it lists `main_move_after` after it joined (the
+  config's `limits` option, 30 minutes by default: long enough for a person at the desk to
+  answer, short beside a reset `move_after` or more away), where `Mover.room/2` finds an
+  account with room. The move is the framework's remedy `move` of kind `limit_far`, on the
+  allow-list and within its cap, as the framework's other moves are; never before the
+  deadline (`NeverMovesMain`, `Break_Limit_EarlyMove`). Off the list, capped or with no room,
+  the main waits, and the healer looks for room again every `look_after` until the reset.
+- At the reset plus the margin, an agent's own prompt no one answered goes on by itself. What
+  the healer read decides it: the process gone or headless, or the screen an ended turn, goes
+  on; the menu and Claude Code's own wait stay a person's, as a word there could go into a
+  turn that runs; a screen it could not place goes on only while the transcript's witness
+  holds (the newest record is the limit record, and no user or assistant record follows it),
+  read again at the send. `Mailbox`'s delivery after a limit (`Boxes.tla`, F-441b) reads the
+  same witness.
+- A word that failed (refused, unknown, or cut by a restart) is a prompt whose deadline is the
+  next `look_after`, where the word goes again as one more go-on, under a new claim, while the
+  go-ons stay below the bound. Past the bound the prompt is a person's, shows no deadline, and
+  the healer records the symptom `stuck_limit`, shown only, so the operator sees it. Each
+  deadline goes on at most once: going on leaves the prompt.
+- A prompt written before prompts had deadlines gets one, once, from its row's last write.
+- A prompt that leaves `prompt` past its deadline closes as `{:framework, :default}`, as a
+  start's does.
+
+`Limit.tla` gains AccountDeadline, PromptDeadline, Tick (the deadline's time, a ghost),
+WordFails, Witness and GoesOnAt; `NoAgentLeftLimited` no longer counts an open prompt as an
+end, and `Break_Limit_NoDeadline` (the design before) fails it. `Limit_Retry` checks Bound 2
+with a screen that may go unplaced. Until F-441b lands, `NoAgentLeftLimited` does not cover a
+word queued while the session file still reads `busy` after the reset.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

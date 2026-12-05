@@ -677,6 +677,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert %{options: ~w(alpha beta wait), ticked: ~w(alpha beta), agent: nil} = prompt
     assert prompt.text =~ "alpha to spare, beta to spare"
     assert prompt.text =~ "unanswered by the deadline, each moves where an account has room"
+    assert prompt.text =~ "is allowed, else waits and goes on at the reset"
     assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, ["gamma"], "sam")
 
     assert {:refused, {:bad, :choice}} =
