@@ -437,7 +437,9 @@ framework's hooks deciding:
   caller's deadline (F-276): the lease is waited for until the class's `max_wait` or this
   wait, whichever ends first, so a class that allows more keeps a wrapper's place as long as
   the wrapper says. At its own wait the request is refused `caller_gone` and the wrapper
-  exits 75, never runs without a lease: the plug holds the ask 2 s past the wait, so the
+  exits 75, never runs without a lease; with `--place <key>` its place is kept for an ask
+  again under that key (F-451, "A run asked again after its wait ran out keeps its place"
+  below): the plug holds the ask 2 s past the wait, so the
   `Scheduler`'s refusal is what the wrapper reads, and the plug's own `unknown no_answer`
   only says the `Scheduler` did not answer by then (decided, F-292, F-276's new-3). With no
   answer, or an `unknown` one (no `Scheduler`, as while the app restarts), it asks again once a
@@ -1696,6 +1698,27 @@ any reply does (new-4).
     the ended `Scheduler` may have written is held by that row and released, and the ask
     again is a new job id, so it is never handed back. `SchedulerEnds` takes any row `asked`,
     queued or not.
+  - **A run asked again after its wait ran out keeps its place** (F-451, `Schedule.tla`'s
+    shapes `Place` and `Chain`, `PlaceOnce`, `KeepsBounded`). A heavy run waits at most an
+    hour and then ends `caller_gone`; its caller usually asks again at once, and the new ask
+    went to the back of the queue, so a run that asked later took the next slot. A wrapper
+    given `caf-run --place <key>` or `CAF_RUN_PLACE` (the flag first; 1 to 64 bytes of letters,
+    digits, `_`, `.`, `:` and `-`, else `refused bad_place -`) sends the key, and only a run on
+    the workstation's slot does. A request with the key refused `caller_gone` at its own wait
+    keeps its first ask's time in the `Scheduler` under `{module, key}` for `place_grace:`
+    (120 s), and the plug answers `refused caller_gone <time> place <key> until <time>`, which
+    the wrapper prints as `caf-run: its place is kept until <time> for an ask with --place
+    <key>`. A new request of that module under that key within the grace takes that time when
+    it is queued, so it goes before the requests first asked after it, and the place goes:
+    one ended wait's place is kept once. Outside the grace, or under another key, the ask is
+    new. A chain of such asks keeps a place at most `place_keeps:` (2) times, so no key holds
+    an old time for ever. The bound is a count, not an age: waits run from seconds to an hour,
+    so one fixed age would cut one run's first ask again and let another ask many times. At
+    most 256 places are kept; past that, the one whose grace ends first goes. A caller that
+    died keeps none, and the places are the `Scheduler`'s memory, lost at a restart as the
+    queue is. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from the
+    first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the wait
+    ended and the caller chose to wait again.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. The class `builders` holds every delegate, with `review` or without.
     A class is served only when no waiting request of a higher class can
@@ -4505,7 +4528,13 @@ step, waiting or running, by an exit or a kill; the owner reads that end from th
 lease past the command's end). It instances neither `Claim` nor `Hold`: a lease is
 capacity units counted against a capacity for a process's life, not one act per state, and a queued
 request has no row, may be answered twice (queued, then once more) and is asked again after a
-restart rather than settled; the spec's header says so.
+restart rather than settled; the spec's header says so. Its `Place` shape (F-451: three heavy
+runs of one module on one slot, the first and third under one place key) adds the place kept
+after a wait ran out: `PlaceOnce` (one ended wait's place is taken once), `KeepsBounded` (a
+chain keeps a place at most `MaxKeeps` times), `PlaceFromGone` (the place's first request
+holds no lease) and `KeepsOrder`, with liveness in `slow/Schedule_PlaceLiveness`; its `Chain`
+shape (all three under the key, `slow/Schedule_Chain`) checks a chain of keeps, with Breaks
+`NoKeepBound` and `PlaceTwice`.
 
 `HostSlots.tla` (F-292) models heavy slots per host: the workstation's one and another host's
 two, five runs asked once, each host's pressure and whether the other host is away as the

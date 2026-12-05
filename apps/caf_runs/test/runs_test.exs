@@ -547,6 +547,59 @@ defmodule CodingAgentFramework.RunsTest do
       end
     end
 
+    # F-451: a run with a place key whose wait ends is told its place is kept; its caller asks
+    # again under the key (here from the environment) and goes before a run that asked after it.
+    test "a run asked again under its place key keeps its place before a later run", ctx do
+      s = serve(ctx, max_wait: 60_000)
+      gate = Path.join(ctx.dir, "gate")
+      {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+      held = ~s(echo held > '#{gate}.ran'; exec cat '#{gate}')
+      first = Task.async(fn -> wrapped(ctx.runs, "toolu_a", held) end)
+      {:ok, _} = read_when(gate <> ".ran", "held")
+
+      wrapper = Runs.wrapper(ctx.runs)
+      sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 20_000) end
+
+      ended =
+        Task.async(fn ->
+          sh.(~s('#{wrapper}' --place suite --wait 1 heavy toolu_p fix-1 -- 'echo p'))
+        end)
+
+      {:ok, _} =
+        await(fn -> if Scheduler.waiting(s) == %{"slot" => 1}, do: {:ok, 1}, else: {:no, 0} end)
+
+      err = Path.join(ctx.dir, "later.err")
+
+      later =
+        Task.async(fn -> sh.(~s('#{wrapper}' heavy toolu_l fix-1 -- 'echo l' 2> '#{err}')) end)
+
+      assert {:ok, _} = read_when(err, "caf-run: queued (position 2)\n")
+
+      assert {:ok, %{status: 75, output: out}} = Task.await(ended, 20_000)
+      assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
+      assert out =~ ~r/caf-run: its place is kept until \S+Z for an ask with --place suite\n/
+
+      again = Path.join(ctx.dir, "again.err")
+      cmd = ~s(CAF_RUN_PLACE=suite '#{wrapper}' heavy toolu_q fix-1 -- 'echo q' 2> '#{again}')
+      asked = Task.async(fn -> sh.(cmd) end)
+      assert {:ok, _} = read_when(again, "caf-run: queued (position 1)\n")
+
+      File.write!(gate, "go\n")
+      assert {:ok, %{status: 0}} = Task.await(first, 20_000)
+      assert {:ok, %{status: 0, output: "q\n"}} = Task.await(asked, 20_000)
+      assert {:ok, %{status: 0, output: "l\n"}} = Task.await(later, 20_000)
+
+      [q, l] =
+        for id <- ["run:toolu_q", "run:toolu_l"],
+            do: Enum.find(Scheduler.leases(s), &(&1.request_id == id and &1.outcome == "granted"))
+
+      assert q.id < l.id
+
+      # A key out of shape is refused by name, and nothing runs.
+      assert {:ok, %{status: 75, output: "caf-run: not run (bad_place)\n"}} =
+               sh.(~s('#{wrapper}' --place 'a b' heavy toolu_x fix-1 -- 'echo x'))
+    end
+
     # F-276: barred, the request waits in the queue and its line says why; at its deadline,
     # still barred, the refusal carries the level and the reading that set it.
     test "refused: one line with the whole reason and its time, exit 75, nothing run", ctx do

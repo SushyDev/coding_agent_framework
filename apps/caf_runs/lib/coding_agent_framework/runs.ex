@@ -53,6 +53,12 @@ defmodule CodingAgentFramework.Runs do
   default), over which it is refused `long_wait` at once. Without one, the plug's `:wait`
   is the wait. One ask's bound is its wait and 5 s.
 
+  **Its place** (F-451): `caf-run --place <key> <class> …`, or `CAF_RUN_PLACE=<key>` (the flag
+  wins), names the run's place key; out of shape it is refused `bad_place`. A run on another
+  host or the pool sends none. When its wait ends it prints, after the `caller_gone` line,
+  `caf-run: its place is kept until <time> for an ask with --place <key>`: an ask under the
+  same key before then goes before the runs that first asked after this one.
+
   With no answer (the framework down), or an `unknown` one (no `Scheduler`, as while the app
   restarts, or one that did not answer the plug in time), it asks again under the same id, once
   a second, until its no-answer bound has passed by the clock since the first such ask: its
@@ -186,6 +192,8 @@ defmodule CodingAgentFramework.Runs do
   @classes [:heavy, :builder, :landing]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
+  # A place key (F-451): the run's own name for its place, at most 64 bytes.
+  @place ~r/\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}\z/
   # How long the owner's `ps` may take.
   @ps_timeout 5_000
   # The plug's `:wait` by default, and how long past it one ask may run (F-218): the slack is for
@@ -215,10 +223,11 @@ defmodule CodingAgentFramework.Runs do
   # path of an ask nobody answered.
   @wrapper ~S"""
   exec 3>&1
-  w=${CAF_RUN_WAIT-} host= pool= fetch= unleased=${CAF_RUN_UNLEASED-}
+  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= unleased=${CAF_RUN_UNLEASED-}
   while [ "$#" -ge 2 ]; do
     case $1 in
       --wait) w=$2; shift 2 ;;
+      --place) place=$2; shift 2 ;;
       --host) host=$2; shift 2 ;;
       --pool) pool=1; shift ;;
       --fetch) fetch="$fetch$2
@@ -227,7 +236,7 @@ defmodule CodingAgentFramework.Runs do
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--host <host> | --pool] [--fetch <path>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -239,6 +248,8 @@ defmodule CodingAgentFramework.Runs do
   class=$1 id=$2 agent=$3 cmd=$5
   # F-388: a pool run is named by where its grant sends it, which only the stream says.
   on=$host; [ -z "$pool" ] || on=pool
+  # F-451: only a run on this host's slot keeps a place; a job's request carries none.
+  [ -z "$host$pool" ] || place=
   if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
@@ -288,7 +299,7 @@ defmodule CodingAgentFramework.Runs do
     last=$("$curl" -sN --max-time "$asked" -K "$cfg" --data-urlencode "class=$class" \
         --data-urlencode "id=$id" --data-urlencode "agent=$agent" --data-urlencode "pid=$$" \
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
-        --data-urlencode "first=$first" "$@" "$url" 2>/dev/null |
+        --data-urlencode "first=$first" --data-urlencode "place=$place" "$@" "$url" 2>/dev/null |
       { s=
         while IFS= read -r line; do
           case $line in
@@ -333,11 +344,16 @@ defmodule CodingAgentFramework.Runs do
         set -- $last
         why=$2 at=$3
         shift 3
+        # F-451: `place <key> until <time>`: the run's place is kept for an ask under its key.
+        kept=
+        [ "${1-}" != place ] || { kept="$2 $4"; set --; }
         [ "$#" -eq 0 ] || why="$why $*"
         # Only the `Scheduler`'s refusal gives a time, and `used` is the id's lease taken: those
         # name the lease. A forward, a busy copy or a bad host is not one (F-336).
         if [ "$at" != - ]; then
           printf 'caf-run: not run: the lease was refused (%s); try again after %s\n' "$why" "$at" >&2
+          [ -z "$kept" ] || printf 'caf-run: its place is kept until %s for an ask with --place %s\n' \
+            "${kept#* }" "${kept%% *}" >&2
         elif [ "$why" = used ]; then
           printf 'caf-run: not run: the lease was refused (%s)\n' "$why" >&2
         else
@@ -1019,10 +1035,13 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  first, host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  first, place_key, host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `first` is the
-  wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `host` is the one
+  wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `place_key` is the
+  key its `--place` names (F-451), or nil: at most 64 bytes of letters, digits, `_`, `.`, `:` and
+  `-`, first a letter or digit, and only for a run on the plug's own host, else `{:bad, :place}`.
+  `host` is the one
   its `--host` names (F-296), with the command (`cmd`), the wrapper's absolute directory
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
   worktree: an absolute one or one with `..` is `{:bad, :fetch}`. `pool` is true for a wrapper
@@ -1035,8 +1054,8 @@ defmodule CodingAgentFramework.Runs do
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
-        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, host: nil,
-        pool: false, command: nil, cwd: nil, fetch: nil}}
+        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, place_key: nil,
+        host: nil, pool: false, command: nil, cwd: nil, fetch: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -1063,6 +1082,14 @@ defmodule CodingAgentFramework.Runs do
 
       not ((fields["first"] || "") =~ ~r/\A([1-9][0-9]{0,15})?\z/) ->
         {:refused, {:bad, :first}}
+
+      not ((fields["place"] || "") == "" or fields["place"] =~ @place) ->
+        {:refused, {:bad, :place}}
+
+      # Only a run on the plug's own slot keeps a place (F-451): a job's request carries none.
+      fields["place"] not in [nil, ""] and
+          (fields["pool"] == "1" or fields["host"] not in [nil, ""]) ->
+        {:refused, {:bad, :place}}
 
       fields["pool"] not in [nil, "", "1"] or
           (fields["pool"] == "1" and fields["host"] not in [nil, ""]) ->
@@ -1129,7 +1156,8 @@ defmodule CodingAgentFramework.Runs do
       again: fields["again"] == "1",
       wait:
         if(fields["wait"] in [nil, ""], do: nil, else: String.to_integer(fields["wait"]) * 1000),
-      first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"]))
+      first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"])),
+      place_key: if(fields["place"] in [nil, ""], do: nil, else: fields["place"])
     }
   end
 end
