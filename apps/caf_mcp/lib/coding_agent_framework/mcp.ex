@@ -99,7 +99,17 @@ defmodule CodingAgentFramework.MCP do
     `next` (pass it as `from` for what came since) and `older` (pass it as `before` for what
     came before; absent once the file's start was read); with no cursor, the newest page.
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
-    as before. A main session is refused until `Screen` and `Mains`.
+    as before. A main session is refused `no_screen`: `screen` reads it.
+  - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; the operator
+    and a main session the tree holds read any screen; any other caller reads only its own
+    subtree (`{:refused, :own_subtree_only}`). A capture that raises or outlasts the step is
+    `{:unknown, …}`, and the MCP server lives on. One capture of the pane
+    tmux tags with the agent's name, a main session's as any other's, with nothing typed, sent
+    or resized: its `text`, escapes and the blank lines at its ends dropped, its last 60 lines in at most 8 KB; the agent's
+    `release`; `reading`, what `Screen.read/2` makes of the capture (the screen's state, or
+    `{:unknown, {:unrecognized, release}}`, or `{:refused, :no_release}`); and `captured_at`.
+    An agent with no pane is refused `:no_pane`, a refusal of `Tmux` comes by its own name, and
+    a capture not done within the step is `{:unknown, {:timeout, step}}`.
   - the fix tools, a parent's on its own delegate, or the operator's on any (`Grants.may_fix?/3`;
     no agent fixes a main session; the operator's resume of one claims `Mains.fix_state/3`'s
     state and calls `Mains.resume_main/3` with it, F-144, its answer of one's held permission
@@ -189,7 +199,7 @@ defmodule CodingAgentFramework.MCP do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, Extension, Grants}
+  alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
   alias CodingAgentFramework.MCP.{AgentView, Table}
 
   @step 5_000
@@ -212,6 +222,12 @@ defmodule CodingAgentFramework.MCP do
   @page_max 100
   @page_cut 2_000
   @conversation_bytes 262_144
+  # A screen's text (F-447): its last lines, at most this many and this many bytes. A pane is
+  # rarely taller, and the bytes keep one answer near a look's size.
+  @screen_lines 60
+  @screen_bytes 8_192
+  # The escapes `Screen` drops before it reads a line: CSI and OSC sequences.
+  @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
   # What an entry of each kind says, as `Transcripts.Fold.entries/2` names it.
   @entry_fields %{
     "prompt" => [:text, :images],
@@ -460,6 +476,14 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "screen",
+      description:
+        "An agent's terminal screen as text, main sessions included: one capture of its pane, " <>
+          "its last 60 lines (8 KB), the Claude Code release, how the framework reads the " <>
+          "screen, and when it was captured. It only reads: it never types or sends keys.",
+      inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
+    },
+    %{
       name: "transcript",
       description:
         "An agent's conversation entries, newest page first; pass next as from (newer) or older as before. " <>
@@ -682,7 +706,10 @@ defmodule CodingAgentFramework.MCP do
   `{CodingAgentFramework.Mains, pid}`, which `start_main` calls; without it that tool is refused
   `:no_mains`. `:refusals` (optional, F-385) is `{CodingAgentFramework.Refusals, pid}`, which
   `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
-  `:no_refusals`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
+  `:no_refusals`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
+  that `screen` captures from, and `:release` a function of an agent's name that answers the
+  Claude Code release its session runs, or nil; without `:tmux`, `screen` is refused
+  `:no_tmux`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
   queue. A host under load may give more; the library never scales it by load.
@@ -1133,6 +1160,19 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-447: a main is read as any agent is, since an idle main whose typed deliveries were refused
+  # had no other way to be seen. One capture, bounded by the step as a whole.
+  defp act(ctx, caller, _id, "screen", %{"agent" => agent}) when is_binary(agent) do
+    with {:ok, tmux} <- screen_tmux(ctx),
+         :ok <- Grants.may_read?(ctx.grants, caller, agent),
+         {mod, server} = ctx.tracker,
+         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: true),
+         :ok <- in_tree(tree.agents, agent),
+         :ok <- own_subtree(tree.agents, caller, agent, Grants.operator(ctx.grants)) do
+      bounded(ctx.step, fn -> capture(tmux, agent, ctx.release) end)
+    end
+  end
+
   # Entries by default (F-435), a page of them by cursor; the bytes from an offset with `raw`.
   defp act(ctx, caller, _id, "transcript", %{"agent" => agent} = args) when is_binary(agent) do
     with {:ok, read} <- page_args(args),
@@ -1573,6 +1613,129 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  defp screen_tmux(%{tmux: nil}), do: {:refused, :no_tmux}
+  defp screen_tmux(%{tmux: tmux}), do: {:ok, tmux}
+
+  defp in_tree(agents, agent) do
+    if Enum.any?(agents, &(&1.name == agent)),
+      do: :ok,
+      else: {:unknown, {:not_in_tree, agent}}
+  end
+
+  # `Grants.may_read?/3` lets a delegate read its main; its screen is the delegate's own subtree
+  # only (F-447), since a main's screen shows what a person typed there.
+  # The operator and a main session the tree holds read any screen; any other caller, a
+  # delegate or a name the tree does not hold, reads only its own subtree.
+  defp own_subtree(_agents, operator, _agent, operator), do: :ok
+
+  defp own_subtree(agents, caller, agent, _operator) do
+    by_name = Map.new(agents, &{&1.name, &1})
+
+    cond do
+      match?(%{kind: "main"}, by_name[caller]) -> :ok
+      is_map_key(by_name, caller) and caller in ancestry(by_name, agent, []) -> :ok
+      true -> {:refused, :own_subtree_only}
+    end
+  end
+
+  defp ancestry(_by_name, nil, seen), do: seen
+
+  defp ancestry(by_name, name, seen) do
+    if name in seen,
+      do: seen,
+      else: ancestry(by_name, by_name[name] && by_name[name][:parent], [name | seen])
+  end
+
+  # The pane its tag names, one capture of it, and the release's reading of that capture. The
+  # reading takes the escapes (the input box's dim runs tell a draft from a placeholder); the
+  # text answered drops them, and keeps the last lines that fit both bounds.
+  defp capture(tmux, agent, release_of) do
+    with {:ok, panes} <- Tmux.list_panes(tmux),
+         %{pane: pane} <- Enum.find(panes, &match?(%{tag: ^agent}, &1)) || {:refused, :no_pane},
+         {:ok, %{text: raw}} <- Tmux.capture(tmux, pane, agent) do
+      captured_at = DateTime.utc_now() |> DateTime.truncate(:millisecond) |> DateTime.to_iso8601()
+      release = release_of.(agent)
+
+      reading =
+        case release do
+          nil -> {:refused, :no_release}
+          release -> Screen.read(raw, release)
+        end
+
+      {:ok,
+       %{
+         text: screen_text(raw),
+         release: release,
+         reading: reading,
+         captured_at: captured_at
+       }}
+    end
+  end
+
+  defp screen_text(raw) do
+    raw
+    |> String.replace(@escape, "")
+    |> String.split("\n")
+    |> Enum.map(&String.trim_trailing/1)
+    |> Enum.reverse()
+    |> Enum.drop_while(&(&1 == ""))
+    |> Enum.take(@screen_lines)
+    |> Enum.reverse()
+    |> Enum.drop_while(&(&1 == ""))
+    |> Enum.reverse()
+    |> last_bytes(@screen_bytes, [])
+  end
+
+  # Newest line first in, so the text keeps whole lines from its end; a lone line longer than
+  # the bound keeps its last bytes.
+  defp last_bytes([], _left, kept), do: Enum.join(kept, "\n")
+
+  defp last_bytes([line | rest], left, kept) do
+    size = byte_size(line) + if(kept == [], do: 0, else: 1)
+
+    cond do
+      size <= left -> last_bytes(rest, left - size, [line | kept])
+      kept == [] -> line |> binary_part(byte_size(line) - left, left) |> valid_tail()
+      true -> Enum.join(kept, "\n")
+    end
+  end
+
+  # A cut inside a character drops its leading continuation bytes.
+  defp valid_tail(<<0b10::2, _::6, rest::binary>>), do: valid_tail(rest)
+  defp valid_tail(text), do: text
+
+  # A call into a part that has no bound of its own as a whole: its answer within `step`, or
+  # unknown, the work stopped.
+  # Unlinked, so a capture that raises answers `{:unknown, {:exit, reason}}` and never takes
+  # the MCP server down with it.
+  defp bounded(step, fun) do
+    caller = self()
+    ref = make_ref()
+    {pid, monitor} = spawn_monitor(fn -> send(caller, {ref, fun.()}) end)
+
+    receive do
+      {^ref, outcome} ->
+        Process.demonitor(monitor, [:flush])
+        outcome
+
+      # An exception and its stack are no data an agent can read: their text is.
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        {:unknown, {:exit, Exception.format_exit(reason)}}
+    after
+      step ->
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        # The answer may have come between the timeout and the kill.
+        receive do
+          {^ref, _late} -> :ok
+        after
+          0 -> :ok
+        end
+
+        {:unknown, {:timeout, step}}
+    end
+  end
+
   # The tree as a caller sees it: no session id or host, and each agent on a startup dialog with
   # that dialog's prompt as the inbox holds it (F-310), read once for the whole tree and only
   # when some agent waits on one. A startup dialog's prompt is known by its id's last part, never
@@ -1848,6 +2011,8 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
+      ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
+      ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}}
     else

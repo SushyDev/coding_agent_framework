@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.Accounts do
 
   alias CodingAgentFramework.Accounts.Account
   alias CodingAgentFramework.{Intake, Programs}
+  require Logger
 
   @enforce_keys [:home, :names]
   defstruct [:home, :names]
@@ -73,7 +74,9 @@ defmodule CodingAgentFramework.Accounts do
   @refresh 10
   # F-298: the operator's rule (ask 559). Auto mode's check refuses a publish asked for in a
   # message rather than a typed prompt, so every session the framework starts may use the tool.
-  @allowed_tools ["Artifact"]
+  # F-447: the operator's rule too. A capture of an agent's screen only reads, and every session
+  # may make one, as it may read the tree.
+  @allowed_tools ["Artifact", "mcp__caf__screen"]
 
   @doc """
   The accounts `names` under `home`, an absolute path. Nothing is written.
@@ -136,10 +139,17 @@ defmodule CodingAgentFramework.Accounts do
   `CodingAgentFramework.Intake.hooks/4`, after any `:hooks` of the same event, and with
   `:session_start` the command hook of `CodingAgentFramework.Intake.start_hook/4`, which needs
   `:programs`' sh and curl), each optional. A file is written whole to a temporary name and renamed, so a
-  launch never reads half of one.
+  launch never reads half of one. Each agent's own file an earlier start wrote
+  (`agents/<agent>.settings.json`, `overlay/5`) then gets the framework's entries of this build
+  (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
+  that already has them is not written, and one that cannot be read or written is skipped and
+  logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks;
+  a link there is skipped and logged. The embedding app prepares each account at its
+  tree's start, before any part runs, so no launch of the tree reads a file being written.
 
   Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account,
-  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), or `{:unknown, {path, reason}}` when a write fails.
+  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), an account `settings.json`
+  that is not a JSON object (`{:not_settings, path}`), or `{:unknown, {path, reason}}` when a write fails.
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
@@ -155,10 +165,157 @@ defmodule CodingAgentFramework.Accounts do
            encode(account, settings, kinds, own, Map.get(data, :mcp_servers, %{})),
          :ok <- mkdir(Path.join(dir, "framework")),
          :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
-         :ok <- write_all(line.files ++ files) do
+         :ok <- write_all(line.files ++ files),
+         :ok <- refresh_overlays(dir),
+         :ok <- user_rules(dir, settings) do
       {:ok, account}
     end
   end
+
+  # F-447: Claude Code 2.1.322 watches the account's own `settings.json` (its user settings) and
+  # never the `--settings` file, so this is the one file a running session reads again. The
+  # managed rules (`managed_rules/1`) missing from it are added; every other key and rule stays,
+  # and none is ever removed, so a rule a person added stays. The file keeps its mode. A link is
+  # never replaced by a file: it is skipped, and logged.
+  defp user_rules(dir, shared) do
+    path = Path.join(dir, "settings.json")
+
+    with {:ok, managed} <- managed_rules(shared),
+         :ok <- not_linked(path),
+         {:ok, settings, mode} <- read_user(path),
+         {:ok, permissions} <- user_permissions(settings, path) do
+      # An empty managed list adds no key: a new file holds only the entries.
+      added =
+        for {key, rules} <- managed, rules != [], into: %{} do
+          have = Map.get(permissions, key, [])
+          {key, have ++ (rules -- have)}
+        end
+
+      merged = Map.merge(permissions, added)
+
+      if merged == permissions,
+        do: :ok,
+        else: write_user(path, Map.put(settings, "permissions", merged), mode)
+    else
+      {:skip, reason} ->
+        Logger.warning("caf accounts: #{inspect(reason)} skipped")
+        :ok
+
+      failed ->
+        failed
+    end
+  end
+
+  defp not_linked(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :symlink}} -> {:skip, {:symlink, path}}
+      _ -> :ok
+    end
+  end
+
+  @doc """
+  The rules every account's own `settings.json` carries (F-447): the framework's
+  `allowed_tools/0` and the shared settings' `permissions` lists `allow`, `deny` and `ask`.
+  A rule only main sessions may use goes in a kind's settings instead (`prepare/3`'s
+  `:by_kind`), since the account's settings reach delegates too.
+
+      iex> CodingAgentFramework.Accounts.managed_rules(%{"permissions" => %{"deny" => ["WebFetch"]}})
+      {:ok, %{"allow" => ["Artifact", "mcp__caf__screen"], "deny" => ["WebFetch"], "ask" => []}}
+  """
+  @spec managed_rules(map) :: {:ok, %{String.t() => [String.t()]}} | {:refused, term}
+  def managed_rules(shared) when is_map(shared) do
+    with {:ok, permissions} <- own_permissions(shared),
+         lists = Map.new(~w(allow deny ask), &{&1, Map.get(permissions, &1, [])}),
+         true <-
+           Enum.all?(lists, fn {_, l} -> rules?(l) end) or
+             {:refused, {:bad, {:permissions, permissions}}} do
+      {:ok, Map.update!(lists, "allow", &Enum.uniq(&1 ++ @allowed_tools))}
+    end
+  end
+
+  defp rules?(list), do: is_list(list) and Enum.all?(list, &is_binary/1)
+
+  defp user_permissions(settings, path) do
+    case Map.get(settings, "permissions", %{}) do
+      %{} = p ->
+        if Enum.all?(~w(allow deny ask), &rules?(Map.get(p, &1, []))),
+          do: {:ok, p},
+          else: {:refused, {:not_settings, path}}
+
+      _ ->
+        {:refused, {:not_settings, path}}
+    end
+  end
+
+  defp read_user(path) do
+    with {:ok, text} <- read_or_new(path),
+         {:ok, settings} <- text |> JSON.decode() |> settings_object(path),
+         {:ok, mode} <- mode_of(path) do
+      {:ok, settings, mode}
+    end
+  end
+
+  defp read_or_new(path) do
+    case File.read(path) do
+      {:ok, text} -> {:ok, text}
+      {:error, :enoent} -> {:ok, "{}"}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  # Claude Code writes its settings with mode 0600; a new file is made so too.
+  defp mode_of(path) do
+    case File.lstat(path) do
+      {:ok, %{mode: mode}} -> {:ok, Bitwise.band(mode, 0o7777)}
+      {:error, :enoent} -> {:ok, 0o600}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  defp write_user(path, settings, mode) do
+    tmp = path <> ".framework.tmp"
+    _ = File.rm(tmp)
+
+    # Made 0600 while empty, so the rules are never readable by others, even for a moment.
+    with :ok <- File.write(tmp, ""),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- File.write(tmp, JSON.encode!(settings)),
+         :ok <- File.chmod(tmp, mode),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:unknown, {path, reason}}
+    end
+  end
+
+  # F-447: an agent's own file written by an earlier start gets the framework's entries of this
+  # build, its other entries kept, so a session that runs on it reads them at its next read.
+  # Each is written whole and renamed, so a read sees the old file or the new one. One file that
+  # cannot be read or written, such as an ended agent's leftover, never stops a start: it is
+  # skipped, and logged.
+  defp refresh_overlays(dir) do
+    [dir, "framework", "agents", "*.settings.json"]
+    |> Path.join()
+    |> Path.wildcard()
+    |> Enum.each(fn path ->
+      with {:ok, text} <- File.read(path) |> or_unknown(path),
+           {:ok, %{} = settings} <- JSON.decode(text) |> settings_object(path),
+           {:ok, merged} <- own_entries(settings),
+           :ok <- if(merged == settings, do: :ok, else: write_all([{path, JSON.encode!(merged)}])) do
+        :ok
+      else
+        failed -> Logger.warning("caf accounts: #{path} skipped: #{inspect(failed)}")
+      end
+    end)
+  end
+
+  defp or_unknown({:error, reason}, path), do: {:unknown, {path, reason}}
+  defp or_unknown(ok, _path), do: ok
+
+  defp settings_object({:ok, %{}} = decoded, _path), do: decoded
+  defp settings_object(_other, path), do: {:refused, {:not_settings, path}}
 
   @doc """
   The account, once `prepare/3` wrote its files: what `CodingAgentFramework.ClaudeCLI` launches
@@ -188,10 +345,11 @@ defmodule CodingAgentFramework.Accounts do
 
   @doc """
   The `permissions.allow` rules every settings file the framework writes carries, added to any
-  the caller gives: the `Artifact` tool, which publishes a private page (F-298).
+  the caller gives: the `Artifact` tool, which publishes a private page (F-298), and the
+  framework's `screen` tool, which reads an agent's screen (F-447).
 
       iex> CodingAgentFramework.Accounts.allowed_tools()
-      ["Artifact"]
+      ["Artifact", "mcp__caf__screen"]
   """
   @spec allowed_tools() :: [String.t()]
   def allowed_tools, do: @allowed_tools
@@ -220,13 +378,58 @@ defmodule CodingAgentFramework.Accounts do
 
     with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
          path = Path.join(dir, name <> ".settings.json"),
-         {:ok, text} <- File.read(account.settings[role]),
-         {:ok, %{} = base} <- JSON.decode(text),
-         base = Map.merge(defaults, base),
+         {:ok, merged} <- build(account, role, settings, defaults),
          :ok <- mkdir(dir),
-         {:ok, merged} <- own_entries(Map.merge(base, settings, &merge/3)),
          :ok <- write_all([{path, JSON.encode!(merged)}]) do
       {:ok, path}
+    end
+  end
+
+  def overlay(_account, _role, _name, _settings, _defaults), do: {:refused, {:bad, :overlay}}
+
+  @doc """
+  Rebuilds agent `name`'s own settings file, written by an earlier start, as `overlay/5` would
+  build it now from the same arguments, and keeps what only the old file has (F-447). A key
+  the new build gives replaces the old one, and `hooks` is the new build's alone, since an old
+  hook names an old port, secret or path; the `permissions` rule lists keep the old file's
+  entries after the new ones, and `skillOverrides` keep the old file's other entries. The file is written
+  whole to a temporary name and renamed, and only when it changes. Answers `{:ok, path}`,
+  `{:ok, :absent}` when the agent has no file (nothing is written), or `overlay/5`'s
+  refusals, and `{:refused, {:not_settings, path}}` for a file that is not a JSON object.
+
+      Accounts.refresh_overlay(account, :parent, "app-main", %{}, %{})
+      #=> {:ok, "/srv/caf/accounts/work/claude/framework/agents/app-main.settings.json"}
+  """
+  @spec refresh_overlay(Account.t(), :parent | :delegate, String.t(), map, map) ::
+          {:ok, String.t() | :absent} | {:refused, term} | {:unknown, term}
+  def refresh_overlay(%Account{} = account, role, name, settings, defaults)
+      when role in [:parent, :delegate] and is_map(settings) and is_map(defaults) do
+    with true <- (is_binary(name) and name =~ @agent) or {:refused, {:bad, :name}},
+         path = Path.join([account.config_dir, "framework", "agents", name <> ".settings.json"]),
+         {:ok, old} <- read_overlay(path),
+         {:ok, fresh} <- build(account, role, settings, defaults) do
+      # The hooks are the launch's own, whole: an old hook names an old port, secret or path.
+      kept = if old, do: old |> Map.delete("hooks") |> Map.merge(fresh, &keep/3), else: nil
+
+      cond do
+        old == nil -> {:ok, :absent}
+        kept == old -> {:ok, path}
+        true -> with :ok <- write_all([{path, JSON.encode!(kept)}]), do: {:ok, path}
+      end
+    end
+  end
+
+  def refresh_overlay(_account, _role, _name, _settings, _defaults),
+    do: {:refused, {:bad, :overlay}}
+
+  # The account's `role` file with the defaults under it and `settings` over it, then the
+  # framework's entries: what a launch writes as the agent's own file.
+  defp build(account, role, settings, defaults) do
+    with {:ok, text} <- File.read(account.settings[role]),
+         {:ok, %{} = base} <- JSON.decode(text),
+         base = Map.merge(defaults, base),
+         {:ok, merged} <- own_entries(Map.merge(base, settings, &merge/3)) do
+      {:ok, merged}
     else
       {:error, :enoent} -> {:refused, {:not_prepared, account.name}}
       {outcome, _} = failed when outcome in [:refused, :unknown] -> failed
@@ -234,7 +437,24 @@ defmodule CodingAgentFramework.Accounts do
     end
   end
 
-  def overlay(_account, _role, _name, _settings, _defaults), do: {:refused, {:bad, :overlay}}
+  defp read_overlay(path) do
+    case File.read(path) do
+      {:ok, text} -> text |> JSON.decode() |> settings_object(path)
+      {:error, :enoent} -> {:ok, nil}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  # An old file's entries the new build lacks stay, after the new build's own.
+  defp keep("permissions", %{} = old, %{} = fresh) do
+    Map.merge(old, fresh, fn
+      key, a, b when key in @rules and is_list(a) and is_list(b) -> Enum.uniq(b ++ a)
+      _key, _a, b -> b
+    end)
+  end
+
+  defp keep("skillOverrides", %{} = old, %{} = fresh), do: Map.merge(old, fresh)
+  defp keep(_key, _old, fresh), do: fresh
 
   defp merge("permissions", %{} = account, %{} = own) do
     Map.merge(account, own, fn

@@ -3202,6 +3202,71 @@ defmodule CodingAgentFramework.Sessions do
          do: {:ok, options, [options: options] ++ if(file, do: [settings: file], else: [])}
   end
 
+  @doc """
+  Rebuilds the own settings file of every agent in `agents` that has not ended, as its launch
+  builds it now (`own/7`): the account's file of its kind, a delegate's defaults under it, its
+  own launch options' settings over it with an interactive session's waiter hook in place of
+  their `hooks`, then the framework's entries (`Accounts.refresh_overlay/5`, F-447). `waiter`
+  is the `waiter:` option `start_link/1` takes, or nil, and `programs` gives the hook's sh and
+  curl. An agent with no file is left so. The embedding app calls it at its tree's start,
+  after `Accounts.prepare/3`, so the agent's session reads this build's rules at its next start
+  or resume. No agent stops a start: one whose account the config no longer names, whose
+  options or files cannot be read, or whose file cannot be written is skipped and logged.
+
+      Sessions.rebuild_settings(agents, accounts, programs, %{port: 4000, secret: "s"})
+      #=> {:ok, %{rebuilt: ["app-main"], skipped: [{"old-main", {:unknown_account, "gone"}}]}}
+  """
+  @spec rebuild_settings(Agents.t(), Accounts.t(), Programs.t() | nil, map | nil) ::
+          {:ok, %{rebuilt: [String.t()], skipped: [{String.t(), term}]}}
+  def rebuild_settings(agents, accounts, programs, waiter) do
+    {rebuilt, skipped} =
+      agents
+      |> Agents.rows()
+      |> Enum.reject(&(Agents.ended?(&1) or is_nil(&1.account)))
+      |> Enum.reduce({[], []}, fn row, {rebuilt, skipped} ->
+        case rebuild(accounts, programs, waiter, row) do
+          {:ok, :absent} ->
+            {rebuilt, skipped}
+
+          {:ok, _path} ->
+            {[row.name | rebuilt], skipped}
+
+          {_outcome, reason} ->
+            Logger.warning("caf sessions: #{row.name}'s settings not rebuilt: #{inspect(reason)}")
+            {rebuilt, [{row.name, reason} | skipped]}
+        end
+      end)
+
+    {:ok, %{rebuilt: Enum.reverse(rebuilt), skipped: Enum.reverse(skipped)}}
+  end
+
+  defp rebuild(accounts, programs, waiter, row) do
+    delegate? = (kind_of(row) || default_kind(role_atom(row.role))) == :delegate
+
+    with {:ok, account} <- Accounts.ready(accounts, row.account),
+         {:ok, options} <- Options.decode(row.options),
+         {:ok, hooks} <- rebuild_hooks(programs, waiter, row, account) do
+      {base, defaults} = if delegate?, do: {:delegate, @delegate_settings}, else: {:parent, %{}}
+      settings = with_hooks(options[:settings], hooks) || %{}
+      Accounts.refresh_overlay(account, base, row.name, settings, defaults)
+    end
+  end
+
+  # A headless delegate's launch has no waiter hook; an interactive session's has one.
+  defp rebuild_hooks(programs, waiter, row, account) do
+    with false <- Agents.headless?(row),
+         {:ok, w} when w != nil <- waiter(programs, waiter) do
+      waiter_hooks(%{waiter: w}, account)
+    else
+      true -> {:ok, nil}
+      {:ok, nil} -> {:ok, nil}
+      failed -> failed
+    end
+  end
+
+  defp role_atom("delegate"), do: :delegate
+  defp role_atom(_role), do: :parent
+
   defp with_hooks(settings, nil), do: settings
   defp with_hooks(settings, hooks), do: Map.put(settings || %{}, "hooks", hooks)
 

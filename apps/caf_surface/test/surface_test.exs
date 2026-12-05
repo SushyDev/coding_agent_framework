@@ -256,9 +256,14 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, dir} = Accounts.config_dir(accounts, "work")
     file = &JSON.decode!(File.read!(Path.join([dir, "framework", &1 <> ".settings.json"])))
 
-    assert file.("parent")["permissions"]["allow"] == ["mcp__caf__stop", "Artifact"]
+    assert file.("parent")["permissions"]["allow"] == [
+             "mcp__caf__stop",
+             "Artifact",
+             "mcp__caf__screen"
+           ]
+
     refute Map.has_key?(file.("parent"), "theme")
-    assert file.("delegate")["permissions"]["allow"] == ["Artifact"]
+    assert file.("delegate")["permissions"]["allow"] == ["Artifact", "mcp__caf__screen"]
     assert file.("delegate")["theme"] == "light"
     assert file.("parent")["autoCompactWindow"] == 300_000
     refute Map.has_key?(file.("delegate"), "autoCompactWindow")
@@ -278,6 +283,39 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     refute "mcp__caf__stop" in allow
     refute Map.has_key?(JSON.decode!(File.read!(launched)), "autoCompactWindow")
+  end
+
+  # F-447: a running main reads its own launch file, not the account's. A tree start rebuilds
+  # that file as the main's launch would now, so one an old build wrote with no permissions
+  # gets the framework's allow rules, keeps a key only it had, and has the launch's hooks alone.
+  test "a tree start rebuilds a live agent's own settings file, keeping its other keys", ctx do
+    start(ctx.config)
+    :ok = stop_supervised({CodingAgentFramework, ctx.i})
+    %{id: id} = Table.get(ctx.sessions, ctx.config.workstation, "app-main")
+    :ok = Table.update(ctx.sessions, id, account: "work")
+    {:ok, accounts} = Accounts.new(ctx.home, ["work"])
+    {:ok, dir} = Accounts.config_dir(accounts, "work")
+    path = Path.join([dir, "framework", "agents", "app-main.settings.json"])
+    File.mkdir_p!(Path.dirname(path))
+    stale = %{"hooks" => [%{"type" => "command", "command" => "stale"}]}
+    old = %{"hooks" => %{"Stop" => [stale]}, "theme" => "old", "autoCompactWindow" => 1}
+    File.write!(path, JSON.encode!(old))
+
+    start(ctx.config)
+    rebuilt = JSON.decode!(File.read!(path))
+
+    assert rebuilt["permissions"]["allow"] == ["Artifact", "mcp__caf__screen"]
+    assert rebuilt["theme"] == "old"
+    # A key the launch writes now is the launch's, and the main's kind is a main's.
+    assert rebuilt["autoCompactWindow"] == 300_000
+    assert rebuilt["remoteControlAtStartup"] == true
+    # The account's hooks first, as a launch puts them, then this start's waiter hook; the old
+    # file's hook is gone.
+    refute stale in rebuilt["hooks"]["Stop"]
+    assert %{"hooks" => [%{"command" => waiter}]} = List.last(rebuilt["hooks"]["Stop"])
+    assert waiter =~ "/waiter"
+    assert length(rebuilt["hooks"]["Stop"]) > 1
+    assert File.ls!(Path.dirname(path)) == ["app-main.settings.json"]
   end
 
   # F-446: the config's `parts.tracker.open_work` reaches the tree's `Tracker`, so a listed

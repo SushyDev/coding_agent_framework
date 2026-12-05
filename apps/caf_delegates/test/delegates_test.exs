@@ -1351,7 +1351,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{"includeGitInstructions" => false} = launch_settings(ctx, sid)
 
     assert launch_settings(ctx, sid)["permissions"] ==
-             Map.put(deny["permissions"], "allow", ["Artifact"])
+             Map.put(deny["permissions"], "allow", ["Artifact", "mcp__caf__screen"])
   end
 
   test "an app that wants a delegate's git instructions back sets true, which wins", ctx do

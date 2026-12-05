@@ -1,6 +1,8 @@
 defmodule CodingAgentFramework.AccountsOverlayTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias CodingAgentFramework.{Accounts, TestHost}
 
   test "an agent's rules add to the account's; its other settings replace them; bad is refused" do
@@ -18,7 +20,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     assert %{
              "permissions" => %{
                "deny" => ^deny,
-               "allow" => ["Read", "Artifact"],
+               "allow" => ["Read", "Artifact", "mcp__caf__screen"],
                "defaultMode" => "plan"
              }
            } =
@@ -104,8 +106,9 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
              {:refused, {:bad, {:skillOverrides, ["x"]}}}
   end
 
-  # F-298: every file allows the Artifact tool; the app's and the agent's own rules are kept.
-  test "every settings file allows the Artifact tool, added to the caller's own rules" do
+  # F-298, F-447: every file allows the Artifact and screen tools; the app's and the agent's own
+  # rules are kept.
+  test "every settings file allows the framework's tools, added to the caller's own rules" do
     home = Path.join(TestHost.test_dir(), "overlay-#{System.unique_integer([:positive])}")
     {:ok, accounts} = Accounts.new(home, ["work"])
     app = %{"allow" => ["Read", "Artifact"], "deny" => ["WebFetch"]}
@@ -116,7 +119,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
         do:
           assert(
             JSON.decode!(File.read!(file))["permissions"] ==
-              %{"allow" => ["Read", "Artifact"], "deny" => ["WebFetch"]}
+              %{"allow" => ["Read", "Artifact", "mcp__caf__screen"], "deny" => ["WebFetch"]}
           )
 
     own = %{"permissions" => %{"allow" => ["Bash(mix test)"]}}
@@ -125,16 +128,103 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
       assert {:ok, path} = Accounts.overlay(account, role, name, own)
 
       assert JSON.decode!(File.read!(path))["permissions"]["allow"] ==
-               ["Read", "Artifact", "Bash(mix test)"]
+               ["Read", "Artifact", "mcp__caf__screen", "Bash(mix test)"]
     end
 
     # An account file written before F-298 has no rule; its overlay gets one.
     File.write!(account.settings.delegate, JSON.encode!(%{"theme" => "dark"}))
     assert {:ok, path} = Accounts.overlay(account, :delegate, "d-2", %{})
-    assert JSON.decode!(File.read!(path))["permissions"] == %{"allow" => ["Artifact"]}
+    assert JSON.decode!(File.read!(path))["permissions"] == %{"allow" => Accounts.allowed_tools()}
 
     assert Accounts.prepare(accounts, "work", %{settings: %{"permissions" => ["x"]}}) ==
              {:refused, {:bad, {:permissions, ["x"]}}}
+  end
+
+  # F-447: a tree's start prepares each account again, and an agent's file an earlier build wrote
+  # gets this build's entries in place: renamed over whole, its other entries kept.
+  test "a prepare rewrites an agent's existing file with the framework's entries, atomically" do
+    home = Path.join(TestHost.test_dir(), "refresh-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    {:ok, account} = Accounts.prepare(accounts, "work", %{})
+    dir = Path.join(account.config_dir, "framework/agents")
+
+    # As a build before F-447 wrote it: the Artifact rule alone, beside the agent's own.
+    old = %{
+      "permissions" => %{"allow" => ["Bash(mix test)", "Artifact"], "deny" => ["WebFetch"]},
+      "hooks" => %{"Stop" => [%{"hooks" => [%{"type" => "command", "command" => "waiter"}]}]},
+      "model" => "opus",
+      "skillOverrides" => %{"notes" => "off"}
+    }
+
+    File.mkdir_p!(dir)
+    old_path = Path.join(dir, "d-1.settings.json")
+    File.write!(old_path, JSON.encode!(old))
+    before = File.stat!(old_path).inode
+
+    # One this build wrote already is left as it is.
+    {:ok, current_path} = Accounts.overlay(account, :delegate, "d-2", %{"model" => "m"})
+    current = File.read!(current_path)
+    current_inode = File.stat!(current_path).inode
+
+    assert {:ok, _} = Accounts.prepare(accounts, "work", %{})
+
+    assert JSON.decode!(File.read!(old_path)) == %{
+             old
+             | "permissions" => %{
+                 "allow" => ["Bash(mix test)", "Artifact", "mcp__caf__screen"],
+                 "deny" => ["WebFetch"]
+               },
+               "skillOverrides" => %{"notes" => "off", "auto-mode-setup" => "off"}
+           }
+
+    # Renamed over, so a launch reading it saw the old file or the new one, never a part.
+    assert File.stat!(old_path).inode != before
+    assert File.ls!(dir) |> Enum.sort() == ["d-1.settings.json", "d-2.settings.json"]
+    assert File.read!(current_path) == current
+    assert File.stat!(current_path).inode == current_inode
+
+    # A file that is not a settings object never stops a prepare: it is skipped, and logged.
+    File.write!(old_path, "[1]")
+    log = capture_log(fn -> assert {:ok, _} = Accounts.prepare(accounts, "work", %{}) end)
+    assert log =~ "#{old_path} skipped"
+    assert File.read!(old_path) == "[1]"
+  end
+
+  # F-447: an old agent file is rebuilt as `overlay/5` builds it now, keeping what only it has
+  # but its hooks.
+  test "refresh_overlay rebuilds an agent's old file from its launch's settings" do
+    home = Path.join(TestHost.test_dir(), "rebuild-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    shared = %{"permissions" => %{"deny" => ["WebFetch"]}, "theme" => "dark"}
+    {:ok, account} = Accounts.prepare(accounts, "work", %{settings: shared})
+    path = Path.join(account.config_dir, "framework/agents/old-main.settings.json")
+    File.mkdir_p!(Path.dirname(path))
+    stop = [%{"hooks" => [%{"type" => "command", "command" => "waiter"}]}]
+    old = %{"hooks" => %{"Stop" => stop}, "model" => "opus", "theme" => "light"}
+    File.write!(path, JSON.encode!(old))
+    own = %{"permissions" => %{"allow" => ["Bash(mix test)"]}}
+
+    assert Accounts.refresh_overlay(account, :parent, "old-main", own, %{}) == {:ok, path}
+
+    assert %{
+             "permissions" => %{
+               "allow" => ["Artifact", "mcp__caf__screen", "Bash(mix test)"],
+               "deny" => ["WebFetch"]
+             },
+             "model" => "opus",
+             "theme" => "dark",
+             "remoteControlAtStartup" => true
+           } = JSON.decode!(File.read!(path))
+
+    # The old hooks are gone: a launch now writes none here, and an old one names an old port.
+    refute Map.has_key?(JSON.decode!(File.read!(path)), "hooks")
+
+    # Again: nothing changes, nothing is written. An agent with no file gets none.
+    inode = File.stat!(path).inode
+    assert Accounts.refresh_overlay(account, :parent, "old-main", own, %{}) == {:ok, path}
+    assert File.stat!(path).inode == inode
+    assert Accounts.refresh_overlay(account, :delegate, "none", %{}, %{}) == {:ok, :absent}
+    refute File.exists?(Path.join(Path.dirname(path), "none.settings.json"))
   end
 
   # F-446: a kind's settings reach its own file only, over the shared ones, under the framework's.
@@ -149,7 +239,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
       data = %{settings: shared, by_kind: %{kind => own}}
       {:ok, account} = Accounts.prepare(accounts, "work", data)
       file = fn kind -> JSON.decode!(File.read!(account.settings[role(kind)])) end
-      rules = Enum.uniq(["Read"] ++ own["permissions"]["allow"] ++ ["Artifact"])
+      rules = Enum.uniq(["Read"] ++ own["permissions"]["allow"] ++ Accounts.allowed_tools())
 
       assert %{"permissions" => %{"allow" => ^rules}, "autoContinueAtUsageLimit" => true} =
                file.(kind)
@@ -157,7 +247,10 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
       assert file.(kind)["theme"] == Map.get(own, "theme", "dark")
       assert file.(kind)["permissions"]["deny"] == own["permissions"]["deny"]
 
-      assert %{"permissions" => %{"allow" => ["Read", "Artifact"]}, "theme" => "dark"} =
+      assert %{
+               "permissions" => %{"allow" => ["Read", "Artifact", "mcp__caf__screen"]},
+               "theme" => "dark"
+             } =
                file.(other)
 
       refute Map.has_key?(file.(other)["permissions"], "deny")
@@ -182,7 +275,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
   end
 
   # F-446: without kind settings the files are byte for byte what `prepare/3` wrote before
-  # them (these texts were written by the module as it stood on main at c1fe118).
+  # them (these texts were written by the module as it stood on main at c1fe118, with F-447's rule).
   test "a prepare with no kind settings writes the same bytes as before them" do
     home = Path.join(TestHost.test_dir(), "bytes-#{System.unique_integer([:positive])}")
     {:ok, accounts} = Accounts.new(home, ["work"])
@@ -190,7 +283,7 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
 
     file = fn remote ->
       ~s({"autoCompactWindow":300000,"autoContinueAtUsageLimit":true,) <>
-        ~s("permissions":{"allow":["Artifact"],"deny":["WebFetch"]},) <>
+        ~s("permissions":{"allow":["Artifact","mcp__caf__screen"],"deny":["WebFetch"]},) <>
         ~s("remoteControlAtStartup":#{remote},"skillOverrides":{"auto-mode-setup":"off"}})
     end
 

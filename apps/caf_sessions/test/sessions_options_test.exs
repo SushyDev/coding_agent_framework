@@ -23,7 +23,7 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     own = Path.join(ctx.account.config_dir, "framework/agents/o1.settings.json")
 
     assert JSON.decode!(File.read!(own))["permissions"] ==
-             Map.put(deny["permissions"], "allow", ["Artifact"])
+             Map.put(deny["permissions"], "allow", ["Artifact", "mcp__caf__screen"])
 
     flags = ["--settings", own, "--add-dir", "/srv/docs", "--append-system-prompt=Be brief."]
     assert Enum.chunk_every(HeadlessStandIn.argv(ctx.dir, id), 5, 1) |> Enum.member?(flags)
@@ -70,7 +70,10 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     main = launch(ctx, :at_start) ++ [options: %{settings: deny}]
     assert {:ok, _} = Sessions.start(ctx.sessions, "m1", ctx.account, main)
     overlay = written.(Path.join(ctx.account.config_dir, "framework/agents/m1.settings.json"))
-    assert overlay["permissions"] == Map.put(deny["permissions"], "allow", ["Artifact"])
+
+    assert overlay["permissions"] ==
+             Map.put(deny["permissions"], "allow", ["Artifact", "mcp__caf__screen"])
+
     refute Map.has_key?(overlay, "includeGitInstructions")
   end
 
@@ -99,12 +102,12 @@ defmodule CodingAgentFramework.SessionsOptionsTest do
     assert %{"remoteControlAtStartup" => true, "permissions" => %{"allow" => main_allow}} =
              written.("m1")
 
-    assert main_allow == ["mcp__caf__stop", "Artifact"]
+    assert main_allow == ["mcp__caf__stop", "Artifact", "mcp__caf__screen"]
 
     assert %{"remoteControlAtStartup" => false, "permissions" => %{"allow" => delegate_allow}} =
              written.("i1")
 
-    assert delegate_allow == ["Bash(ci-wait *)", "Artifact"]
+    assert delegate_allow == ["Bash(ci-wait *)", "Artifact", "mcp__caf__screen"]
   end
 
   defp allow(rule), do: %{"permissions" => %{"allow" => [rule]}}
