@@ -67,6 +67,8 @@ defmodule CodingAgentFramework.Host do
   # The pool host module's user and its profile (`nix/host`, F-367).
   @caf "caf"
   @caf_path "/etc/profiles/per-user/caf/bin"
+  # The module's default homes of `caf`: NixOS's, then nix-darwin's.
+  @caf_homes ["/var/lib/caf", "/Users/caf"]
 
   @doc "The scopes a host may name: `:none` and `:systemd_user`."
   @spec scopes() :: [scope]
@@ -189,6 +191,29 @@ defmodule CodingAgentFramework.Host do
   @doc "The `PATH` of the `caf` user on a pool host: its profile alone (`nix/host`)."
   @spec caf_path() :: String.t()
   def caf_path, do: @caf_path
+
+  @doc """
+  Whether `dir` is in the home of `caf`, the pool host module's user: `/var/lib/caf` on NixOS or
+  `/Users/caf` on darwin, the module's defaults, or a directory under one (F-375). Nothing of the
+  host is read, so its OS is not known and either home is taken. A `dir` with a `..` step is
+  judged by where the step leads.
+
+      iex> CodingAgentFramework.Host.in_caf_home?("/var/lib/caf/caf")
+      true
+      iex> CodingAgentFramework.Host.in_caf_home?("/Users/caf")
+      true
+      iex> CodingAgentFramework.Host.in_caf_home?("/var/lib/caf/../srv")
+      false
+      iex> CodingAgentFramework.Host.in_caf_home?("/var/lib/cafe/caf")
+      false
+  """
+  @spec in_caf_home?(String.t()) :: boolean
+  def in_caf_home?("/" <> _ = dir) do
+    dir = Path.expand(dir)
+    Enum.any?(@caf_homes, &(dir == &1 or String.starts_with?(dir, &1 <> "/")))
+  end
+
+  def in_caf_home?(_dir), do: false
 
   @doc "The words every ssh to `host` takes before its destination."
   @spec ssh_options(t) :: [String.t()]

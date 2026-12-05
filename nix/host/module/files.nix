@@ -1,6 +1,7 @@
-# The store files the two modules place: the user's profile, its shell init, its git config and
-# the WireGuard interface's wg-quick config. None holds a secret: keys are read from their paths
-# on the host when the interface starts.
+# The store files the two modules place: the user's profile, its shell init, its git config, the
+# programs and locale it publishes under /etc/caf-host, and the WireGuard interface's wg-quick
+# config. None holds a secret: keys are read from their paths on the host when the interface
+# starts.
 { fpkgs, lib, cfg, isDarwin, systemPrograms }:
 
 let
@@ -59,23 +60,52 @@ let
 
   # What the profile holds. A package the app also names in `packages` is listed once.
   paths = lib.unique (programs ++ cfg.packages);
-in
-{
-  inherit profileDir path paths;
 
   profile = fpkgs.buildEnv {
     name = "caf-host-profile";
     inherit paths;
   };
 
+  # The UTF-8 locale the user's programs run in, which glibc (2.35 and later) and macOS both have.
+  utf8Locale = "C.UTF-8";
+
+  # The programs the framework reads from /etc/caf-host/programs (F-375): every one
+  # `Hosts.needs/1` lists, systemd-run or sysctl, and the profile's other programs the framework
+  # knows (tmux, curl, cat, mkfifo, nice).
+  published = [
+    "sh" "mkdir" "rm" "flock" "rsync" "git" "dtach" "env" "ps" "kill" "sleep" "tail" "head"
+    "wc" "nc" "locale" "mv" "tmux" "curl" "cat" "mkfifo" "nice"
+  ]
+  ++ lib.attrNames systemPrograms;
+in
+{
+  inherit profileDir path paths profile utf8Locale;
+
   shell = "${fpkgs.bashInteractive}/bin/bash";
+
+  # `/etc/caf-host/programs`, in the lines `Programs.read/3` reads: the kernel as `uname -s`
+  # names it, then each program and its path in the profile, split by a tab. A path in the profile,
+  # not the store, so a later revision of the module moves none. The build fails on a program the
+  # profile lacks, so the file never names one that is not there.
+  programsFile = fpkgs.runCommand "caf-host-programs" { } (
+    "{\n"
+    + "printf 'os\\t%s\\n' ${if isDarwin then "Darwin" else "Linux"}\n"
+    + lib.concatMapStrings (n: ''
+      [ -L ${profile}/bin/${n} ] || { echo "caf-host: the profile has no ${n}" >&2; exit 1; }
+      printf '%s\t%s\n' ${n} ${path}/${n}
+    '') published
+    + "} > $out\n"
+  );
+
+  # `/etc/caf-host/locale`: the locale above, one line.
+  localeFile = "${utf8Locale}\n";
 
   # Read by the user's bash on every ssh command (nixpkgs' bash sources ~/.bashrc when sshd runs
   # it) and by a login shell through ~/.profile. The locale is F-332's; the framework still sets
   # it on each command itself. `PATH` replaces what the host's shell init set (F-383).
   bashrc = fpkgs.writeText "caf-host-bashrc" ''
     # Written by the caf-host module; edits are replaced on the next activation.
-    export LC_ALL=C.UTF-8 LANG=C.UTF-8
+    export LC_ALL=${utf8Locale} LANG=${utf8Locale}
     export PATH=${path}
   '';
 
@@ -85,8 +115,8 @@ in
   # NixOS's /etc/environment.d/50-systemd-path.conf sets the host's PATH: this one is 99-.
   environmentd = fpkgs.writeText "caf-host-environment.conf" ''
     # Written by the caf-host module; edits are replaced on the next activation.
-    LC_ALL=C.UTF-8
-    LANG=C.UTF-8
+    LC_ALL=${utf8Locale}
+    LANG=${utf8Locale}
     PATH=${path}
   '';
 

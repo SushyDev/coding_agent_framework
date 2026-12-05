@@ -51,7 +51,7 @@ let
     users = { added = [ "caf" ]; changed = [ ]; };
     groups = { added = [ "caf" ]; changed = [ ]; };
     etc = {
-      added = [ "caf-host/postgres" "caf-host/revision" "profiles/per-user/caf" "ssh/authorized_keys.d/caf" ];
+      added = [ "caf-host/locale" "caf-host/postgres" "caf-host/programs" "caf-host/revision" "profiles/per-user/caf" "ssh/authorized_keys.d/caf" ];
       # The directory of every unit (each is compared under `units`) and the directory of every
       # module's tmpfiles rules, which the caf user's lines join.
       changed = [ "systemd/system" "tmpfiles.d" ];
@@ -67,7 +67,7 @@ let
     users = { added = [ "caf" ]; changed = [ ]; };
     groups = { added = [ "caf" ]; changed = [ ]; };
     etc = {
-      added = [ "caf-host/postgres" "caf-host/revision" "profiles/per-user/caf" "ssh/nix_authorized_keys.d/caf" ];
+      added = [ "caf-host/locale" "caf-host/postgres" "caf-host/programs" "caf-host/revision" "profiles/per-user/caf" "ssh/nix_authorized_keys.d/caf" ];
       changed = [ ];
     };
     daemons = {
@@ -129,6 +129,10 @@ let
   );
 
   darwinRevision = darwinOn.config.environment.etc."caf-host/revision".text;
+
+  # F-375: the locale placement reads, the one the user's shell init sets.
+  localeHolds =
+    system: system.config.environment.etc."caf-host/locale".text == "C.UTF-8\n";
 
   # The PostgreSQL server: its unit comes only with its option, listens on nothing but its
   # socket, and keeps its directories under the home. Each entry is a reason it fails, or null.
@@ -230,6 +234,12 @@ in
     holds "darwin-key-paths" (missed == [ ] && darwinKeyless) "accepted ${builtins.toJSON missed}, or the config holds a key";
 
   darwin-postgres = checkPg "darwin-postgres" darwinPg;
+  # A Linux machine cannot build darwin's programs file; that it evaluates to a derivation, and
+  # the locale file's line, hold here.
+  darwin-facts = holds "darwin-facts"
+    (localeHolds darwinOn && lib.hasPrefix builtins.storeDir (builtins.unsafeDiscardStringContext
+      "${darwinOn.config.environment.etc."caf-host/programs".source}"))
+    "the locale file is not C.UTF-8, or the programs file does not evaluate";
 
   nixos-postgres = checkPg "nixos-postgres" nixosPg;
   nixos-system-packages = holds "nixos-system-packages" (sameSystemPackages nixosOn nixosOff)
@@ -251,6 +261,19 @@ in
         got=$(cat ${nixosOn.config.system.build.etc}/etc/caf-host/revision)
         [ "$got" = ${lib.escapeShellArg samples.revision} ] || { echo "revision file reads: $got" >&2; exit 1; }
         [ "$(wc -l < ${nixosOn.config.system.build.etc}/etc/caf-host/revision)" = 1 ]
+        touch $out
+      '';
+      # F-375: the programs and locale files the built system links into /etc, read back. Every
+      # program `Hosts.needs/1` lists and systemd-run is named by its path in the profile, and
+      # the build of the file checked each is there.
+      nixos-facts = pkgs.runCommand "caf-host-nixos-facts" { } ''
+        etc=${nixosOn.config.system.build.etc}/etc/caf-host
+        [ "$(cat $etc/locale)" = C.UTF-8 ] || { echo "locale file reads: $(cat $etc/locale)" >&2; exit 1; }
+        grep -qx "$(printf 'os\tLinux')" $etc/programs || { echo "no os line" >&2; exit 1; }
+        for n in sh mkdir rm flock rsync git dtach env ps kill sleep tail head wc nc locale mv systemd-run; do
+          grep -qx "$(printf '%s\t/etc/profiles/per-user/caf/bin/%s' $n $n)" $etc/programs \
+            || { echo "programs file lacks $n" >&2; exit 1; }
+        done
         touch $out
       '';
       # A Linux machine cannot build the darwin system; evaluating its derivation shows the

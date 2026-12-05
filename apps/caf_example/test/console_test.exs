@@ -228,7 +228,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     # A pool entry needs a pool host to grant it (F-398).
     data =
       Map.merge(ctx.data, %{
-        "hosts" => %{"mac" => %{"ssh" => "mac", "dir" => "/caf", "pool" => true}},
+        "hosts" => %{"mac" => %{"ssh" => "mac", "dir" => "/var/lib/caf/caf", "pool" => true}},
         "pool" => %{"revision" => "0a1b2c3d"},
         "scheduler" => %{"heavy" => [entry, %{"match" => "^mix x", "class" => "heavy"}]}
       })
@@ -275,7 +275,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
   # F-396: a pool host, its PostgreSQL file and the pool's beat, read into `Config.new/1`'s
   # `hosts` and `pool` (F-368, F-387).
   test "a pool host and the pool's beat read into Config's, each refusal named", ctx do
-    pi = %{"ssh" => "pi", "dir" => "/caf", "pool" => true, "postgres" => "/etc/pg/server"}
+    pi = %{
+      "ssh" => "pi",
+      "dir" => "/var/lib/caf/caf",
+      "pool" => true,
+      "postgres" => "/etc/pg/server"
+    }
+
     beat = %{"revision" => "0a1b2c3d", "interval" => 10_000, "cpu" => 20, "level" => 2}
 
     data =
@@ -288,7 +294,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       })
 
     assert {:ok, %Config{} = c} = ConfigFile.read(write!(ctx, data), ctx.env)
-    assert %{pool: true, postgres: "/etc/pg/server", dir: "/caf"} = c.hosts["pi"]
+    assert %{pool: true, postgres: "/etc/pg/server", dir: "/var/lib/caf/caf"} = c.hosts["pi"]
     assert %{pool: false, dir: "/caf"} = c.hosts["mac"]
     refute Map.has_key?(c.hosts["mac"], :postgres)
     assert c.pool == %{revision: "0a1b2c3d", interval: 10_000, cpu: 20, level: 2}

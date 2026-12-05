@@ -166,7 +166,14 @@ defmodule CodingAgentFramework.RemoteHostTest do
   end
 
   test "a pool host has its beat beside Hosts, and the panel shows its beat (F-368)", c do
-    entry = %{host: c.mac, dir: Path.join(c.dir, "mac"), pool: true}
+    # Its dir is the test's, outside caf's home, so it is reached as the test's own user (F-375).
+    {:ssh, ssh, "mac"} = c.mac.reach
+
+    entry = %{
+      host: %{c.mac | reach: {:ssh, ssh, "me@mac"}},
+      dir: Path.join(c.dir, "mac"),
+      pool: true
+    }
 
     fields = [
       home: Path.join(c.dir, "pool-home"),

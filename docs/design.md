@@ -1884,7 +1884,9 @@ any reply does (new-4).
     most once in a row before it is long; it is short again only once its newest time is. The
     overrunning run itself counts as short for as long as it runs.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
-    its entry reaches it ("Hosts", F-380). A request `where: :pool` carries its run's
+    its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
+    locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
+    (F-375). A request `where: :pool` carries its run's
     `needs:` (F-369's shape) and its history `key:`, and no capacity unit of a host's (its
     capacity units, if any, are shared ones, such as a landing's lock). The grant comes first and
     the placement after it, on the host the grant chose: the `Scheduler` reads the pool hosts'
@@ -1976,7 +1978,12 @@ every user, `/etc` file and systemd unit it adds is its own. The operator runs t
 compare, and `after-run` after a first run), and its VM test shows a join and a run leave such
 a user unchanged (F-379). A secret is named by its path on the host,
 never by its value, so none reaches the Nix store. The host's `/etc/caf-host/revision` holds the
-revision of the flake it runs, one line. The framework reaches a pool host as `caf` (F-380):
+revision of the flake it runs, one line. Beside it the module publishes what placement reads
+(F-375): `/etc/caf-host/programs`, the kernel as `uname -s` names it and each program the
+framework runs there by its path in caf's profile, in the lines `Programs.find/3`'s shell prints,
+and `/etc/caf-host/locale`, `C.UTF-8`, the locale caf's shell init sets. A path in the profile,
+not the store, so a new revision of the module moves none, and the file is built from the
+profile, so it names no program the profile lacks. The framework reaches a pool host as `caf` (F-380):
 an entry with `pool: true` whose ssh destination names no user is reached as
 `caf@<destination>` (`Hosts.declare/1`), with `PATH` set to caf's profile,
 `/etc/profiles/per-user/caf/bin`, first in its `env` unless that names a `PATH` of its own. An
@@ -1991,10 +1998,13 @@ that holds it, and its `dir` must be writable by the user that reaches it. An en
 being reached as `caf` (a `pool: true` entry whose destination names no user) cannot see work
 held there by another user, whose sockets and processes are that user's: such work reads
 unknown or lost after the app restarts. A `dir` outside caf's home fails on permissions. So such
-an entry is drained of held work before the change, and its `dir` is under caf's home. Joining
+an entry is drained of held work before the change, and its `dir` is under caf's home: `Config`
+refuses it `{:bad, :hosts, {name, {:dir_outside_caf_home, dir}}}` otherwise (F-375), caf's home
+being `/var/lib/caf` or `/Users/caf`, the module's defaults. Nothing is read from a host at the
+start, so its OS is not known there and either home is taken. Joining
 by a bare ssh connection to an account of the host's own, with nothing set up there, is gone.
-Until the placement stops reading a host's programs and locale (F-375), it still reads them over
-ssh as the bullets below say, and finds them in the user's profile. What a job there reaches on
+A pool host reached as `caf` is placed on from the two files the module publishes, in one ssh,
+never probed (the bullets below). What a job there reaches on
 the workstation (a database that listens only on a Unix socket here, a TCP port) still comes to
 it through the ssh connection, as the job's forwards (F-330), until those go (F-374).
 
@@ -2078,6 +2088,11 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   read at the tree's start (F-280, `Host.tla`). Each placement of new work there finds its
   programs over ssh with `Programs.find/3`, on the `PATH` the entry's `env` names when it names
   one (F-291), bounded by the placement's start timeout, and answers at once: placed;
+  `{:refused, {:no_facts, host, files}}`, a pool host reached as `caf` that lacks
+  `/etc/caf-host/programs` or `locale` (`files` names each), or `{:refused, {:other_locale,
+  host, locale, published}}`, one whose published locale is not its entry's (such a host is
+  read from those files in the same ssh instead, F-375, and is never found as a fallback; the
+  module refuses an rsync older than the copy needs, so its version is not asked);
   `{:refused, {:no_program, host, names}}`, naming every program missing;
   `{:refused, {:old_rsync, host, line}}`, an rsync older than 3.1.3 (`line` its `--version`'s
   first); `{:refused, {:no_locale, host, locale, charmap}}`, a host that lacks its locale (the
@@ -2108,7 +2123,9 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   and its input all start from one of these. Each placement reads the host's `locale charmap`
   in that locale beside its programs, in the same ssh: POSIX's `locale` prints `UTF-8` for a
   UTF-8 locale on every system, and the `C` locale's own map for one the host lacks, so a host
-  without it is refused at the placement, never run in `C`. The workstation is not changed: its
+  without it is refused at the placement, never run in `C`. A pool host reached as `caf` is not
+  asked: its module publishes the locale caf's programs run in, and a host that publishes
+  another than its entry's is refused `other_locale` (F-375). The workstation is not changed: its
   programs run in the VM's own locale, and an agent's in the `LANG` its launch sets;
 - the library reads no environment, but a program it starts inherits the VM's, and git reads
   some of it before its own flags and config (F-339): `GIT_DIR`, `GIT_WORK_TREE`,

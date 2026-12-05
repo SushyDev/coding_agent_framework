@@ -19,6 +19,18 @@ defmodule CodingAgentFramework.Hosts do
       never a run in the `C` locale;
     * no answer within the bound: `{:refused, {:host_away, host}}`.
 
+  **A pool host reached as `caf`** (`declare/1`) runs the host module, which publishes its
+  programs and locale under `/etc/caf-host` (F-375): each placement there reads the two files in
+  one ssh instead of finding the programs. `programs` holds `find/3`'s lines (its kernel and
+  each program's path in caf's profile, `CodingAgentFramework.Programs.read/3`), and `locale`
+  one line, the UTF-8 locale caf's programs run in. The module refuses an rsync older than the
+  copy needs, so no version is asked. Besides the answers above, such a host answers:
+
+    * a file missing: `{:refused, {:no_facts, host, files}}`, `files` naming each of
+      `:programs` and `:locale` it lacks; it is never found as a fallback;
+    * a published locale that is not its entry's: `{:refused, {:other_locale, host, locale,
+      published}}`.
+
   A host that was away or lacking is found again on its next placement, so it joins once it
   answers with every program, with no restart. A placement on a ready host finds it again too,
   since only a find tells that the host still answers: that is one ssh per placement, and one
@@ -72,6 +84,21 @@ defmodule CodingAgentFramework.Hosts do
     lost: 3_600_000
   }
 
+  # The directory the host module publishes its files in (F-367, F-375).
+  @facts "/etc/caf-host"
+  # Reads each named file there with the shell's builtins alone, so no program is needed before
+  # the programs are known: a line `<tag>\t<line>` for each of its lines, or `missing\t<tag>`.
+  @read_facts ~S"""
+  while [ $# -gt 1 ]; do
+    tag=$1 file=$2; shift 2
+    if [ -r "$file" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do printf '%s\t%s\n' "$tag" "$line"; done < "$file"
+    else
+      printf 'missing\t%s\n' "$tag"
+    fi
+  done
+  """
+
   # The file the host module writes for a pool host's PostgreSQL server (F-372): its socket's
   # directory, its port and its psql.
   @postgres "/etc/caf-host/postgres"
@@ -108,7 +135,9 @@ defmodule CodingAgentFramework.Hosts do
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
   `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`);
-  `:retry` (ms). With a pool host: `:dir`, a directory of this machine of the part's own, and
+  `:retry` (ms); `:facts`, the absolute directory on a pool host reached as `caf` its programs and
+  locale are read from (`/etc/caf-host` unless given; a test names a stand-in). With a pool
+  host: `:dir`, a directory of this machine of the part's own, and
   `:pool`, the beat's bounds (`pool/1`). A pool host without a valid `:pool` or `:dir` stops
   the start with the refusal.
   """
@@ -122,11 +151,11 @@ defmodule CodingAgentFramework.Hosts do
   @spec reach(GenServer.server(), String.t(), mode, pos_integer) ::
           {:ok, entry} | {:refused, term} | {:unknown, term}
   def reach(hosts, name, mode, timeout) when mode in [:place, :reach] do
-    with {:ok, %{decl: decl, kept: kept}} <- call(hosts, {:get, name}) do
+    with {:ok, %{decl: decl, kept: kept, facts: facts}} <- call(hosts, {:get, name}) do
       case {mode, kept} do
         {:reach, %{state: :ready, entry: entry}} -> {:ok, entry}
         {:reach, %{due: false} = kept} -> from_kept(name, kept)
-        _ -> find(hosts, name, decl, kept, timeout)
+        _ -> find(hosts, name, %{decl: decl, kept: kept, facts: facts}, timeout)
       end
     end
   end
@@ -284,19 +313,48 @@ defmodule CodingAgentFramework.Hosts do
   defp from_kept(name, %{state: :away}), do: {:unknown, {:host_away, name}}
   defp from_kept(_name, %{answer: answer}), do: answer
 
-  defp find(hosts, name, decl, kept, timeout) do
+  defp find(hosts, name, %{decl: decl} = got, timeout) do
     begun = mono()
 
     answer =
-      case Programs.find(decl.host, needs(decl.host), find_opts(decl, timeout)) do
-        {:ok, %{charmap: "UTF-8"} = programs} -> rsync(name, programs, decl, kept, timeout)
-        {:ok, %{charmap: charmap}} -> {:refused, {:no_locale, name, decl.host.locale, charmap}}
-        {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
-        _no_answer -> {:refused, {:host_away, name}}
-      end
+      if Map.get(decl, :pool) == true and Host.caf?(decl.host),
+        do: read_facts(name, decl, got.facts, timeout),
+        else: probe(name, decl, got.kept, timeout)
 
     GenServer.cast(hosts, {:found, name, begun, answer})
     answer
+  end
+
+  defp probe(name, decl, kept, timeout) do
+    case Programs.find(decl.host, needs(decl.host), find_opts(decl, timeout)) do
+      {:ok, %{charmap: "UTF-8"} = programs} -> rsync(name, programs, decl, kept, timeout)
+      {:ok, %{charmap: charmap}} -> {:refused, {:no_locale, name, decl.host.locale, charmap}}
+      {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
+      _no_answer -> {:refused, {:host_away, name}}
+    end
+  end
+
+  # F-375: a caf pool host's programs and locale, from the files its module publishes, in one
+  # ssh. The module's own check refuses an old rsync, so its version is not asked.
+  defp read_facts(name, decl, facts, timeout) do
+    files = ["programs", Path.join(facts, "programs"), "locale", Path.join(facts, "locale")]
+
+    with {:ok, %{status: 0, output: out}} <-
+           Shell.run(decl.host, "/bin/sh", ["-c", @read_facts, "sh" | files], timeout: timeout),
+         lines =
+           for(l <- String.split(out, "\n", trim: true), do: String.split(l, "\t", parts: 2)),
+         [] <- for(["missing", t] <- lines, t in ["programs", "locale"], do: String.to_atom(t)),
+         [locale | _] = for(["locale", l] <- lines, do: l) ++ [""],
+         true <- locale == decl.host.locale || {:other_locale, locale},
+         text = Enum.map_join(for(["programs", l] <- lines, do: l), &(&1 <> "\n")),
+         {:ok, programs} <- Programs.read(decl.host, text, needs(decl.host)) do
+      {:ok, entry(decl, %{programs | charmap: "UTF-8"})}
+    else
+      [_ | _] = missing -> {:refused, {:no_facts, name, missing}}
+      {:other_locale, locale} -> {:refused, {:other_locale, name, decl.host.locale, locale}}
+      {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
+      _no_answer -> {:refused, {:host_away, name}}
+    end
   end
 
   # The rsync a ready host was found with was checked then: only a new one is asked its version.
@@ -354,6 +412,7 @@ defmodule CodingAgentFramework.Hosts do
   def init(opts) do
     decls = Map.new(Keyword.fetch!(opts, :hosts), fn {name, decl} -> {name, declare(decl)} end)
     s = %{decls: decls, retry: Keyword.get(opts, :retry, @retry), kept: %{}, pool: nil, db: nil}
+    s = Map.put(s, :facts, Keyword.get(opts, :facts, @facts))
 
     case pool_hosts(decls) do
       [] -> {:ok, s}
@@ -389,7 +448,7 @@ defmodule CodingAgentFramework.Hosts do
           with %{at: at} = kept <- Map.get(s.kept, name, :none),
                do: Map.put(kept, :due, mono() >= at + s.retry)
 
-        {:reply, {:ok, %{decl: decl, kept: kept}}, s}
+        {:reply, {:ok, %{decl: decl, kept: kept, facts: s.facts}}, s}
 
       :error ->
         {:reply, {:refused, {:no_host, name}}, s}

@@ -38,7 +38,7 @@ The options, all under `services.caf-host`:
 |---|---|---|
 | `enable` | `false` | Sets up the host. |
 | `uid`, `gid` | `450` | Fixed: nix-darwin needs them, and the NixOS slice is named by the uid. |
-| `home` | `/var/lib/caf` (NixOS), `/Users/caf` (darwin) | The user's home: copies, sockets, logs. |
+| `home` | `/var/lib/caf` (NixOS), `/Users/caf` (darwin) | The user's home: copies, sockets, logs. The framework's `Config` takes a pool entry's `dir` only in one of these two defaults. |
 | `authorizedKeyFile` | none, required | The framework's ssh public key, the one key that logs in as the user. |
 | `packages` | `[ ]` | The app's toolchain, in the user's profile only. |
 | `revision` | none, required | The flake's revision, written to `/etc/caf-host/revision`. |
@@ -76,7 +76,16 @@ The options, all under `services.caf-host`:
 - links `~/.config/git/config` to the store: a fixed identity alone, `user.name` `caf` and
   `user.email` `caf@localhost`, so a test that commits in a repository of its own succeeds there;
   every git and job the framework runs as the user reads it;
-- writes `/etc/caf-host/revision`;
+- writes `/etc/caf-host/revision`, and what the framework reads to place work on the host
+  instead of probing it, in one ssh (F-375), both world-readable:
+  - `/etc/caf-host/programs`: a line `os` and the kernel's name (`Linux` or `Darwin`), then a
+    line for each program the framework runs there (sh, mkdir, rm, flock, rsync, git, dtach, env,
+    ps, kill, sleep, tail, head, wc, nc, locale, mv, tmux, curl, cat, mkfifo, nice, and
+    `systemd-run` on NixOS or `sysctl` on macOS) and its path in the profile,
+    `/etc/profiles/per-user/caf/bin/<name>`, separated by a tab. The file is built from the
+    profile, and its build fails on a program the profile lacks;
+  - `/etc/caf-host/locale`: `C.UTF-8`, the locale the user's shell init sets and every program
+    there runs in;
 - with `wireguard.enable`, runs its own unit (systemd on NixOS, launchd on darwin) that brings
   `caf0` up and reads every key from its path when it does;
 - with `postgres.enable`, runs the user's own PostgreSQL server: `caf-postgres.service` on NixOS

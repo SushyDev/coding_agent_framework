@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `interval`, `timeout`, `expiry` and `lost` (ms), `cpu` and `memory` (percent) and `level`
     (2 or 4), each with a default. Here `pi` takes the pool's runs:
 
-        "hosts": {"pi": {"ssh": "pi", "dir": "/caf", "pool": true,
+        "hosts": {"pi": {"ssh": "pi", "dir": "/var/lib/caf/caf", "pool": true,
                          "postgres": "/etc/caf-host/postgres"}},
         "pool": {"revision": "0a1b2c3d", "interval": 15000}
 
