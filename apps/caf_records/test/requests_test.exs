@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     %{id: woke_id} = MailboxTable.by_uuid(ctx.mailbox, woke)
     MailboxTable.update(ctx.mailbox, woke_id, woke_at: Agent.get(ctx.clock, & &1))
     prompt(ctx, "s1", Transport.Typed.wake(woke))
-    prompt(ctx, "s1", "<task-notification>\n<status>completed</status>")
+    prompt(ctx, "s1", InjectedTurns.read("task_notification"))
     # A delegate's own prompt is not a main session's.
     prompt(ctx, "s2", "Typed into a delegate.")
 

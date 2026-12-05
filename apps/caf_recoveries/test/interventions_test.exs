@@ -156,10 +156,10 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     _framework = prompt(ctx, "s1", "p1", "Review it. [delivery u-1]")
     # Claude Code's own turns (F-257): a background command's end, and the waiter's text.
-    _wake = prompt(ctx, "s1", "p4", "<task-notification>\n<status>completed</status>")
+    _wake = prompt(ctx, "s1", "p4", InjectedTurns.read("task_notification"))
 
     _waiter =
-      prompt(ctx, "s1", "p5", "<task-notification>\n<summary>Stop hook feedback</summary>")
+      prompt(ctx, "s1", "p5", InjectedTurns.read("stop_hook_feedback"))
 
     # A subagent's hand-back and a peer's message, as 2.1.322 writes them (F-430c).
     _handback = prompt(ctx, "s1", "p7", InjectedTurns.read("subagent_handback"))

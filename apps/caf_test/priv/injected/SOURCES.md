@@ -13,5 +13,6 @@ this repository before (F-430c's build note, new-1).
 | `subagent_handback.txt` | a subagent's final report handed back to its parent | the frame line, the envelope, the `[Subagent hand-back] …` frame with the report indented two spaces (a blank line as two spaces), and the guidance for an agent inside this session |
 | `subagent_handback_bare.txt` | the same with no envelope | as above; the incident of 2026-12-05 quotes the frame line and the hand-back frame only |
 | `task_notification.txt` | a background command's end | the `<task-notification>` fields the release writes (`task-id`, `tool-use-id`, `output-file`, `status`, `summary`) and its summary text `Background command "…" completed (exit code 0)` |
-| `task_notification_checkin.txt` | a background command's check-in | the same fields with the check-in text the release writes after the close tag |
+| `task_notification_checkin.txt` | a background command's check-in | the same fields with the whole check-in text the release writes after the close tag, its wait filled in |
 | `stop_hook_feedback.txt` | a waiting Stop hook's feedback | the notification `Stop hook feedback` and the `<system-reminder>` with `Stop hook blocking error from command "Stop": …`, as F-114 measured and `WaiterStandIn` writes |
+| `task_notification_stall.txt` | a background command waiting on input | the same fields, then `Last output:`, the output, and the advice the release writes for a command blocked on a prompt |

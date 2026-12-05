@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Records.Requests do
       false
       iex> Requests.person?("A mark of no row of mine: [wake u2]", handed)
       true
-      iex> Requests.person?("<task-notification>\\n<status>completed</status>", handed)
+      iex> Requests.person?("<task-notification>\\n<status>completed</status>\\n</task-notification>", handed)
       false
   """
 
