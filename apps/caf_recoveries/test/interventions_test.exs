@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.InterventionsTest do
 
   alias CodingAgentFramework.{Acts, Intake, Interventions, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
+  alias CodingAgentFramework.InjectedTurns
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
   alias CodingAgentFramework.Mailbox.Transport
 
@@ -159,6 +160,11 @@ defmodule CodingAgentFramework.InterventionsTest do
 
     _waiter =
       prompt(ctx, "s1", "p5", "<task-notification>\n<summary>Stop hook feedback</summary>")
+
+    # A subagent's hand-back and a peer's message, as 2.1.322 writes them (F-430c).
+    _handback = prompt(ctx, "s1", "p7", InjectedTurns.read("subagent_handback"))
+    _bare = prompt(ctx, "s1", "p8", InjectedTurns.read("subagent_handback_bare"))
+    _peer = prompt(ctx, "s1", "p9", InjectedTurns.read("cross_session_message"))
 
     # The wake line Mailbox types in a refused row's place, its wake mark naming that row
     # (F-430b).

@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.Records.Requests do
     session's whose prompt carries no mark of the framework's, neither `[delivery <uuid>]` nor
     `[wake <uuid>]` naming a row `Mailbox` handed that agent (a wake's row with its `woke_at`),
     and holds text once every block Claude Code writes into a turn is removed
-    (`CodingAgentFramework.Records.Injected`: a task notification, a peer's message, a
+    (`CodingAgentFramework.Intake.Injected`: a task notification, a peer's message, a
     subagent's hand-back, a Stop hook's feedback). The request is that text.
   - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
     operator to a main session, once `delivered`, whatever its transport: a row queued into a
@@ -34,7 +34,7 @@ defmodule CodingAgentFramework.Records.Requests do
   """
 
   alias CodingAgentFramework.Mailbox.Transport.{Typed, Waiter}
-  alias CodingAgentFramework.Records.Injected
+  alias CodingAgentFramework.Intake.Injected
   alias CodingAgentFramework.Store
 
   # A prompt whose session no agent row names yet is waited for this long, then passed by, as
@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.Records.Requests do
 
   @doc """
   Whether a prompt was typed by a person: it carries no mark of the framework's, and some text
-  is left once every block Claude Code writes into a turn is removed (`Records.Injected`).
+  is left once every block Claude Code writes into a turn is removed (`Intake.Injected`).
   `handed` is `fun(:delivery | :wake, uuid) -> boolean`: whether the mark names a row handed to
   the prompt's agent (for a wake, one whose wake line was typed).
   """

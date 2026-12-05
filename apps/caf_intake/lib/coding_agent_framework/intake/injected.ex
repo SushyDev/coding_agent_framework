@@ -1,7 +1,7 @@
-defmodule CodingAgentFramework.Records.Injected do
+defmodule CodingAgentFramework.Intake.Injected do
   @moduledoc """
   Finds the text a person typed in a prompt by removing every block Claude Code itself writes
-  into a user turn (F-430c; `docs/design.md`, "Which prompt is a request"). A pure module.
+  into a user turn (F-430c; `docs/design.md`, "Which prompt is a request"; read by `Records.Requests` and `Interventions`). A pure module.
 
   Each shape is read from the pinned release, 2.1.322:
 
@@ -24,7 +24,7 @@ defmodule CodingAgentFramework.Records.Injected do
 
   What is left, trimmed, is the person's. A prompt with nothing left is Claude Code's own turn.
 
-      iex> alias CodingAgentFramework.Records.Injected
+      iex> alias CodingAgentFramework.Intake.Injected
       iex> Injected.typed("Add dark mode.")
       "Add dark mode."
       iex> Injected.typed("<task-notification>\\n<status>completed</status>\\n</task-notification>")
@@ -67,7 +67,7 @@ defmodule CodingAgentFramework.Records.Injected do
   The prompt's text with every block Claude Code writes removed, trimmed: `""` when nothing a
   person typed is left.
 
-      iex> CodingAgentFramework.Records.Injected.typed("<task-notification>\\n<summary>done</summary>")
+      iex> CodingAgentFramework.Intake.Injected.typed("<task-notification>\\n<summary>done</summary>")
       ""
   """
   @spec typed(String.t()) :: String.t()
