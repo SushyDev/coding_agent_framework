@@ -121,8 +121,22 @@ defmodule CodingAgentFramework.Scheduler do
   function `holders:` gives for its kind) whether the work ended: `:live` (a row still starting
   is live), `:ended`, or `{:unknown, reason}`, which decides nothing. It asks for each lease it
   monitors at each cue (`reads/0`) and on its `interval:`, and for every unreleased row when it
-  starts (the reclaimer), never because time passed. Both release by a compare-and-set on the
-  lease id (`Scheduler.Table.release/4`), so one succeeds.
+  starts (the reclaimer). Both release by a compare-and-set on the lease id
+  (`Scheduler.Table.release/4`), so one succeeds.
+
+  **The sweep** (F-442, `Schedule.tla`'s `HolderGoneReleased`): the check at start and on each
+  `interval:` asks the owner about every unreleased row, so a holder that died with no cue is
+  read gone there (a run's pid with its start time on its host, `Runs.state/2`, so a reused pid
+  is another program's and its holder is gone; a job's end read on its host). An owner may
+  answer `{:unknown, reason}` for as long as it cannot read the work, as `ps` under load does,
+  and forever for work that ended. The `Scheduler` keeps, in memory, the time of the first of
+  an unbroken line of unknown answers about each lease: a `:live` or `:ended` answer ends the
+  line, and a restart starts it afresh. An unknown answer `unknown_bound:` ms after the line's
+  first counts the holder gone, and the lease is released `holder_gone`. A live run is
+  released so only when its owner answered nothing known about it for the whole bound: each
+  `:live` read starts the bound again, so a run that is only slow to answer, read once in the
+  bound, keeps its lease. The bound is set past the longest its owners stay unable to read live
+  work (`Schedule.tla`'s `Outage`); under that it never counts a live run gone.
 
   **Telemetry**: `[:coding_agent_framework, :scheduler, :grant]` with `%{wait: ms}`, and
   `[:coding_agent_framework, :scheduler, :refusal]` with `%{count: 1}`, each with the class,
@@ -146,6 +160,9 @@ defmodule CodingAgentFramework.Scheduler do
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
   # placeholder, which must pass every job's own timeout, since a job's wrapper ends it there.
   @lost 3_600_000
+  # The time an owner's answers about a lease stay unknown before its holder counts as gone
+  # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
+  @unknown_bound 3_600_000
   @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping]
 
   @doc """
@@ -166,7 +183,9 @@ defmodule CodingAgentFramework.Scheduler do
   `history:` (a function of a key answering its `run_history` rows) and `lost:` (ms, one hour
   by default); out of shape it stops `{:bad, :pool}`. And `short:` (F-438, above; none by
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
-  or keeping every unit of it.
+  or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
+  default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
+  integer or nil.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -329,6 +348,7 @@ defmodule CodingAgentFramework.Scheduler do
     with {:ok, {capacity, per_host}} <- capacity(Keyword.fetch!(opts, :resources), host),
          {:ok, pool} <- pool(Keyword.get(opts, :pool)),
          {:ok, short} <- short(Keyword.get(opts, :short), capacity),
+         {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -358,6 +378,9 @@ defmodule CodingAgentFramework.Scheduler do
         rot: %{},
         seq: 0,
         monitored: MapSet.new(),
+        # Each lease whose owner's answers are unknown, to the ms of the first in a row (F-442).
+        unknown: %{},
+        unknown_bound: unknown_bound,
         pool: pool,
         # Each pool host a placement found away, to the ms of that mark (F-394).
         away: %{},
@@ -779,7 +802,7 @@ defmodule CodingAgentFramework.Scheduler do
           %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
 
         {:unknown, _} ->
-          s
+          unknown(s, id)
       end
     else
       _no_owner -> s
@@ -788,11 +811,31 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp ask_owner(s, _id, _no_holder, _by), do: s
 
+  # `Schedule.tla`'s AskUnknown and GoneByBound (F-442): an unknown answer decides nothing until
+  # the line of them about this lease has lasted the bound; then its holder counts as gone.
+  defp unknown(s, id) do
+    t = now(s)
+    since = Map.get(s.unknown, id, t)
+
+    if s.unknown_bound != nil and t - since >= s.unknown_bound do
+      if Table.release(s.db, id, "holder_gone", t) == :released, do: announce(s, id)
+      forget(s, id)
+    else
+      %{s | unknown: Map.put(s.unknown, id, since)}
+    end
+  end
+
   defp known(:error, kind), do: {:unknown, {:no_owner, kind}}
   defp known(ok, _kind), do: ok
 
-  defp forget(s, id),
-    do: %{s | reclaim: MapSet.delete(s.reclaim, id), monitored: MapSet.delete(s.monitored, id)}
+  defp forget(s, id) do
+    %{
+      s
+      | reclaim: MapSet.delete(s.reclaim, id),
+        monitored: MapSet.delete(s.monitored, id),
+        unknown: Map.delete(s.unknown, id)
+    }
+  end
 
   # A request's own checks: a known class, units of declared resources, a holder; its units
   # then resolved on its host.
@@ -862,6 +905,10 @@ defmodule CodingAgentFramework.Scheduler do
 
     %{s | entries: entries}
   end
+
+  defp unknown_bound(nil), do: {:ok, nil}
+  defp unknown_bound(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
+  defp unknown_bound(_bad), do: {:stop, {:bad, :unknown_bound}}
 
   # The kept slot (F-438): checked against the declared capacities.
   defp short(opts, capacity) do

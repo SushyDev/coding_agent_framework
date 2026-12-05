@@ -583,6 +583,45 @@ defmodule CodingAgentFramework.RunsTest do
       assert Runs.state(ctx.runs, key) == :ended
     end
 
+    # F-442: the sweep reads a run's holder by its pid and its start time, so a pid another
+    # program has now is not taken for the holder: that holder is gone.
+    test "a pid reused by another program is not taken for the holder", ctx do
+      s = serve(ctx)
+      ran = Path.join(ctx.dir, "ran")
+      held = ~s(echo held > '#{ran}'; exec '#{program!(:sleep)}' 60)
+      run = Task.async(fn -> wrapped(ctx.runs, "toolu_r", held) end)
+      {:ok, _} = read_when(ran, "held")
+      {:held, %{holder: {"run", key}}} = released?(s, "toolu_r")
+      [pid, _start] = String.split(key, " ", parts: 2)
+      reused = pid <> " Thu Jan  1 00:00:00 1970"
+
+      assert Runs.state(ctx.runs, key) == :live
+      assert Runs.state(ctx.runs, reused) == :ended
+
+      {:ok, seats} =
+        Scheduler.start_link(
+          db: Path.join(ctx.dir, "seats.db"),
+          host: "ws",
+          resources: %{"seat" => 2},
+          holders: %{"run" => &Runs.state(ctx.runs, &1)},
+          interval: 50
+        )
+
+      lease = fn id, key ->
+        %{id: id, class: :heavy, module: "m", units: %{"seat" => 1}, holder: {"run", key}}
+      end
+
+      {:ok, _} = Scheduler.request(seats, lease.("run:own", key))
+      {:ok, _} = Scheduler.request(seats, lease.("run:reused", reused))
+
+      assert {:ok, %{released_by: "monitor"}} = await(fn -> released?(seats, "reused") end)
+      assert {:held, _} = released?(seats, "own")
+
+      {:ok, _} = kill(pid, "-KILL")
+      assert {:ok, %{released_by: "monitor"}} = await(fn -> released?(seats, "own") end)
+      Task.await(run, 20_000)
+    end
+
     # F-302: an unknown answer is no answer. The wrapper asks again until its bound, then
     # exits 75 and nothing ran, unless its caller set CAF_RUN_UNLEASED=1.
     test "with no Scheduler it asks again until its bound, then exits 75 and runs nothing", ctx do

@@ -10,8 +10,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   `[kind, key]`, whose owner says when its work ended), `asked_at` and `decided_at` (ms), and
   `waited` (ms in the queue). A refused row has `reason` and `retry_at` (ms; nil for a stop's
   `stopping`, F-340) and holds nothing.
-  A granted row has `released_at` and `released_by` (`monitor`, `reclaim`, or `host_lost` for a
-  pool lease whose host passed the bound, F-370) once released. A pool lease (F-370) also has
+  A granted row has `released_at` and `released_by` (`monitor`, `reclaim`, `host_lost` for a
+  pool lease whose host passed the bound, F-370, or `holder_gone` for a lease whose owner
+  answered unknown past the `Scheduler`'s `unknown_bound`, F-442) once released. A pool lease (F-370) also has
   `host`, the host it was granted on, `needs` (its run's, as JSON) and `lost_at` (ms, once its
   host expired; it holds its room on until it is released), `run`, the name of the run it is a
   grant of, or nil (F-399), and `copy`, the key of the copy its job holds, alone or not, or

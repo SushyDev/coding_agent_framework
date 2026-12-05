@@ -160,6 +160,22 @@
 (* The re-ask's deadline is the class's (MaxWait) here: the time the       *)
 (* wrapper has left is at most that, so every bound still holds.           *)
 (*                                                                         *)
+(* The sweep's bound (F-442, shape "Gone": one heavy run, one restart).    *)
+(* The owner may answer `unknown` (Runs.state when `ps` fails or takes     *)
+(* over its bound, as under load), and for work that ended it may answer   *)
+(* so forever (`reading` "unknown"). The Scheduler counts the answers in  *)
+(* a row that were unknown (`unknownFor`, in memory; a `live` answer       *)
+(* restarts it, a restart forgets it), and at the bound counts the holder  *)
+(* gone and releases its lease `holder_gone` (GoneByBound), so a dead     *)
+(* holder's lease is released however its owner answers                   *)
+(* (`HolderGoneReleased`; under NoUnknownBound it never is). The bound    *)
+(* is safe only past the owner's longest outage for live work: the owner  *)
+(* of live work answers unknown at most `Outage` times in a row, and       *)
+(* `Outage` < `UnknownBound`, so live work is never counted gone           *)
+(* (`ReleaseOnce`). Under LongOutage the owner of live work answers        *)
+(* unknown for as long as the bound, and a live run's lease is released.   *)
+(* The other shapes read every answer.                                     *)
+(*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
 (* is units of a resource counted against a capacity, held as long as a    *)
@@ -208,7 +224,7 @@ EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
-                      \* "Native", "Barred", "Drain" or "Restart"
+                      \* "Native", "Barred", "Drain", "Restart" or "Gone"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -241,11 +257,14 @@ Breaks == {
     "NoWatch",            \* the plug does not watch the Scheduler: after a restart it neither asks again nor answers
     "StopRefuses",        \* a stop and a lost Scheduler end a waiting wrapper (75), as before F-412
     "NewKey",             \* a wrapper asks again under a new id: its lease and its place are not looked for
-    "NoFirst"             \* a wrapper asks again with no first ask time: it is queued as the newest
+    "NoFirst",            \* a wrapper asks again with no first ask time: it is queued as the newest
+    "NoUnknownBound",     \* an owner's unknown answers are never counted: a dead holder's lease stays
+    "LongOutage"          \* the owner of live work answers unknown for as long as the bound
 }
 
 ASSUME Break \in Breaks
-ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart"}
+ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
+                  "Gone"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -282,6 +301,9 @@ Table ==
       [] Shape \in {"Barred", "Restart"} ->
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* One heavy run whose owner may not answer (F-442).
+      [] Shape = "Gone" ->
+           << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
 \* waits for the lock, and a heavy run must not take the slot it needs.
@@ -302,6 +324,12 @@ CallersGo == Shape \in {"Barred", "Restart"}
 Split == Shape = "Barred"
 \* Whether a request carries its first ask time (F-412, shape "Restart").
 Stamped == Shape = "Restart"
+\* Whether the owner may answer unknown (F-442, shape "Gone"). The bound is
+\* in the sweep's asks; the owner's outage for live work is shorter, but
+\* under LongOutage.
+Unread == Shape = "Gone"
+UnknownBound == 2
+Outage == 1
 Accounts == {Table[r].account : r \in Reqs}
 NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \in ms : k <= m
 
@@ -333,16 +361,20 @@ VARIABLES
     draining,   \* in memory: a stop's drain has begun (F-340)
     stops,      \* the stops so far
     cut,        \* ghost: r -> the Scheduler held it queued when the listener stopped
-    firstAsk    \* the requester's: r -> the stamp of its first ask, which its asks carry (F-412)
+    firstAsk,   \* the requester's: r -> the stamp of its first ask, which its asks carry (F-412)
+    reading,    \* environment: r -> whether its owner can read its work now: "known" or "unknown"
+    unknownFor  \* in memory: r -> the owner's answers in a row about r's lease that were unknown
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
-          crashes, caller, before, inbox, late, draining, stops, cut, firstAsk>>
+          crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
-\* changes the first ask time (Stamps).
+\* changes the first ask time (Stamps). Only the sweep's own steps, the
+\* environment's reading, a restart and a stop change the sweep's count (F-442).
 drainVars == <<draining, stops, cut>>
-Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk>>
-Stamps(A) == A /\ UNCHANGED drainVars
+goneVars == <<reading, unknownFor>>
+Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor>>
+Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -452,6 +484,17 @@ Init ==
     /\ stops = 0
     /\ cut = [r \in Reqs |-> FALSE]
     /\ firstAsk = [r \in Reqs |-> 0]
+    /\ reading = [r \in Reqs |-> "known"]
+    /\ unknownFor = [r \in Reqs |-> 0]
+
+\* The owner's answer about r's work (F-442): unknown while it cannot read it,
+\* which for live work lasts at most Outage answers in a row (but under
+\* LongOutage); else "ended", or "live" for work starting or live.
+Owner(r) ==
+    IF /\ reading[r] = "unknown"
+       /\ work[r] = "ended" \/ unknownFor[r] < Outage \/ Break = "LongOutage"
+    THEN "unknown"
+    ELSE IF work[r] = "ended" THEN "ended" ELSE "live"
 
 \* r's requester still waits for a lease: it asked, holds none, was not
 \* refused, and has not gone.
@@ -630,7 +673,7 @@ ReleaseRow(i) == leases' = [leases EXCEPT ![i].n = @ + 1]
 \* The monitor sees the owner settle the work's row ended, and releases its lease.
 Release(i) ==
     /\ i \in monitored /\ Unreleased(i)
-    /\ work[leases[i].req] = "ended"
+    /\ Owner(leases[i].req) = "ended"
     /\ ReleaseRow(i)
     /\ monitored' = monitored \ {i}
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
@@ -638,19 +681,57 @@ Release(i) ==
 \* After a restart, the reclaimer asks the owner about a row no monitor
 \* watches: released if its work ended, else monitored again; a row still
 \* starting is live. Under ReclaimByTime it is released whatever its work;
-\* under StartingIsEnded a starting row counts as ended.
+\* under StartingIsEnded a starting row counts as ended. An unknown answer
+\* decides nothing here (AskUnknown).
 Reclaim(i) ==
     LET w == work[leases[i].req]
     IN
     /\ Break # "NoReclaim"
     /\ i \in Ids /\ i \notin monitored /\ Unreleased(i)
+    /\ Owner(leases[i].req) # "unknown"
     /\ IF w = "ended" \/ Break = "ReclaimByTime" \/ (w = "starting" /\ Break = "StartingIsEnded")
        THEN ReleaseRow(i) /\ UNCHANGED monitored
        ELSE monitored' = monitored \cup {i} /\ UNCHANGED leases
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
-\* A restart: the queue, the timers, the answers owed, the monitors and the
-\* mailbox go; the leases, the requesters and the owners' rows stay.
+\* The sweep (F-442) asks the owner about an unreleased lease, monitored or
+\* not, and reads unknown: one more in a row, up to the bound.
+AskUnknown(i) ==
+    LET r == leases[i].req
+    IN
+    /\ Unread /\ ~Released(i)
+    /\ Owner(r) = "unknown" /\ unknownFor[r] < UnknownBound
+    /\ unknownFor' = [unknownFor EXCEPT ![r] = @ + 1]
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   reading>>
+
+\* A `live` answer restarts the count.
+ReadLive(i) ==
+    LET r == leases[i].req
+    IN
+    /\ Unread /\ ~Released(i)
+    /\ Owner(r) = "live" /\ unknownFor[r] > 0
+    /\ unknownFor' = [unknownFor EXCEPT ![r] = 0]
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   reading>>
+
+\* An unknown answer at the bound counts the holder gone: the lease is
+\* released `holder_gone`, by the compare-and-set. Never under NoUnknownBound.
+GoneByBound(i) ==
+    LET r == leases[i].req
+    IN
+    /\ Unread /\ Break # "NoUnknownBound" /\ Unreleased(i)
+    /\ Owner(r) = "unknown" /\ unknownFor[r] >= UnknownBound
+    /\ ReleaseRow(i)
+    /\ monitored' = monitored \ {i}
+    /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes,
+                   caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor>>
+
+\* A restart: the queue, the timers, the answers owed, the monitors, the
+\* sweep's count and the mailbox go; the leases, the requesters and the
+\* owners' rows stay.
 Crash ==
     /\ crashes < MaxCrashes /\ ~draining
     /\ crashes' = crashes + 1
@@ -660,7 +741,9 @@ Crash ==
     /\ pending' = [r \in Reqs |-> "none"]
     /\ monitored' = {}
     /\ inbox' = [r \in Reqs |-> "none"]
-    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late>>
+    /\ unknownFor' = [r \in Reqs |-> 0]
+    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
+                   stops, cut, firstAsk, reading>>
 
 -----------------------------------------------------------------------------
 (* The environment *)
@@ -741,6 +824,15 @@ Budget(a) ==
     /\ budgetOk' = [budgetOk EXCEPT ![a] = ~@]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, crashes, caller, before, inbox, late>>
 
+\* The owner's reader fails or comes back, at any step (shape "Gone"): `ps`
+\* failing or over its bound under load. It may fail and stay so forever.
+Reader(r) ==
+    /\ Unread
+    /\ reading' = [reading EXCEPT ![r] = IF @ = "known" THEN "unknown" ELSE "known"]
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   unknownFor>>
+
 -----------------------------------------------------------------------------
 (* The stop (F-340, shape "Drain") *)
 
@@ -759,7 +851,7 @@ DrainStarts ==
             /\ wait' = [r \in Reqs |-> 0]
             /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN StopAnswer ELSE pending[r]]
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
-                   caller, before, inbox, late, stops, cut, firstAsk>>
+                   caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor>>
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
@@ -767,8 +859,8 @@ DrainStarts ==
 \* is cut (`cut`). A wrapper it no longer holds (after a restart, before
 \* its plug asked again) is answered `retry scheduler_gone` by its plug,
 \* whose bound is under the listener's, and is cut only under NoWatch
-\* (F-350). The Scheduler's memory goes, as at a restart, and the drain
-\* with it; the rows, the owners' rows and the wrappers stay. A wrapper
+\* (F-350). The Scheduler's memory goes, as at a restart (the sweep's count
+\* too), and the drain with it; the rows, the owners' rows and the wrappers stay. A wrapper
 \* between its asks has no ask open to cut.
 Stops ==
     /\ draining
@@ -784,8 +876,9 @@ Stops ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ draining' = FALSE
     /\ stops' = stops + 1
+    /\ unknownFor' = [r \in Reqs |-> 0]
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
-                   firstAsk>>
+                   firstAsk, reading>>
 
 Next ==
     \/ Stamps(\E r \in Reqs : Ask(r) \/ Reask(r))
@@ -794,9 +887,11 @@ Next ==
                 \/ WrapperExits(r) \/ WrapperEnds(r) \/ CallerGone(r) \/ GiveUp(r)
             \/ Tick
             \/ \E i \in Ids : Release(i) \/ Reclaim(i)
-            \/ Crash
             \/ \E p \in {"ok", "high", "severe"} : Pressure(p)
             \/ \E a \in Accounts : Budget(a))
+    \/ Crash
+    \/ \E i \in Ids : AskUnknown(i) \/ ReadLive(i) \/ GoneByBound(i)
+    \/ \E r \in Reqs : Reader(r)
     \/ DrainStarts
     \/ Stops
 
@@ -810,6 +905,15 @@ Fairness ==
     /\ WF_vars(Kept(Tick))
     /\ WF_vars(Kept(\E i \in Ids : Release(i)))
     /\ WF_vars(Kept(\E i \in Ids : Reclaim(i)))
+    \* The sweep asks on its interval (F-442); the owner's reader is never fair.
+    \* One ask acts on whichever answer comes, so a reader that fails and comes
+    \* back for ever still meets an ask that releases: the ask is one step,
+    \* fair whatever its answer, not each answer's step alone.
+    /\ WF_vars(\E i \in Ids : AskUnknown(i))
+    /\ WF_vars(\E i \in Ids : ReadLive(i))
+    /\ WF_vars(\E i \in Ids : GoneByBound(i))
+    /\ WF_vars(\E i \in Ids : \/ Kept(Release(i)) \/ Kept(Reclaim(i)) \/ AskUnknown(i)
+                              \/ ReadLive(i) \/ GoneByBound(i))
     \* The owner of a native wrapper's lease is its process, read on the
     \* scheduler's interval: an end is read.
     /\ \A r \in Reqs : Native => WF_vars(Kept(WorkEnds(r)))
@@ -843,6 +947,8 @@ TypeOK ==
     /\ stops \in 0..1
     /\ cut \in [Reqs -> BOOLEAN]
     /\ firstAsk \in [Reqs -> 0..Len(Table)]
+    /\ reading \in [Reqs -> {"known", "unknown"}]
+    /\ unknownFor \in [Reqs -> 0..UnknownBound]
 
 \* For every resource, the units the unreleased rows hold never pass its capacity.
 CapacityHolds == \A x \in Resources : Held(x) <= Capacity[x]
@@ -937,6 +1043,15 @@ QueuedIsAnswered ==
 EndedIsReleased ==
     \A r \in Reqs : (\E i \in Ids : leases[i].req = r /\ ~Released(i) /\ work[r] = "ended")
                       ~> (\A i \in Ids : leases[i].req = r => Released(i))
+
+\* A lease whose holder is gone is released, though its owner may answer
+\* unknown forever (F-442, shape "Gone"): the sweep's bound counts it gone.
+\* The holder is gone once its work ended; each lease id is one request's.
+HolderGone(i) == work[leases[i].req] = "ended"
+
+HolderGoneReleased ==
+    \A i \in 1..Len(Table) : (i \in Ids /\ ~Released(i) /\ HolderGone(i))
+                               ~> (i \in Ids /\ Released(i))
 
 \* A native wrapper's process that ended, however it ended, holds no lease
 \* (shape "Native").
