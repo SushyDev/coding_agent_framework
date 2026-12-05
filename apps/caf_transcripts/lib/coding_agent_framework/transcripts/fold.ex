@@ -79,6 +79,37 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   `tool_use_id` and `problem`), and `file_meta/3` reads its `agent-<agent id>.meta.json`, whose
   `toolUseId` gives the parent's call its `agent_id` while the subagent runs.
 
+  **Open background commands** (F-443): `shells` keeps, by `tool_use_id`, each of the
+  session's own `Bash` calls with `run_in_background: true` that has not ended: `id` (the task
+  id its result names in `toolUseResult.backgroundTaskId`, nil until that result is read),
+  `summary` (the call's `description`, else the command's first 80 characters), `command` (the
+  whole command, nil past 4 KiB), `started_at` (ms) and `until`, the call's own `timeout` (ms)
+  from `started_at`, else nil. A command's flags are not read here: which programs' flags count
+  seconds is the embedding app's to say (`Tracker`'s `open_work:`). A foreground `Bash` call
+  whose result names a task was moved to the background, at its timeout or by a person: it
+  opens then, from its call, with no `until`, since its `timeout` bounded only the foreground
+  wait. A command closes on the `<task-notification>` naming its task id (`<task-id>`) or its
+  call (`<tool-use-id>`), on a `TaskStop` of that id whose result is not an error, or when its
+  call's result names no task. A `TaskStop` of a subagent's `agent_id`, or of the `name` its
+  `Agent` call gave, ends that subagent with status `stopped`; a later notification of it keeps
+  that end. At most 50 are kept, and 50 `TaskStop` calls waiting for their result (`stops`).
+
+      iex> alias CodingAgentFramework.Transcripts.Fold
+      iex> use = ~s({"type":"assistant","timestamp":"2026-11-21T09:00:00.000Z","message":{"id":"m1",) <>
+      ...>   ~s("content":[{"type":"tool_use","id":"tu-1","name":"Bash","input":) <>
+      ...>   ~s({"command":"mix test","timeout":600000,"run_in_background":true}}]}}\\n)
+      iex> res = ~s({"type":"user","toolUseResult":{"backgroundTaskId":"b1"},"message":) <>
+      ...>   ~s({"content":[{"type":"tool_result","tool_use_id":"tu-1"}]}}\\n)
+      iex> {:ok, fold} = Fold.take(Fold.new(), use <> res)
+      iex> %{"tu-1" => %{id: "b1", started_at: at, until: until}} = fold.shells
+      iex> until - at
+      600000
+      iex> done = ~s({"type":"user","message":{"content":) <>
+      ...>   ~s("<task-notification><task-id>b1</task-id><status>completed</status>"}}\\n)
+      iex> {:ok, fold} = Fold.take(Fold.new(), use <> res <> done)
+      iex> fold.shells
+      %{}
+
   **A refused call** (F-381): when Claude Code's permission check refuses a call, 2.1.322
   writes one user line whose only block is the call's `tool_result` with `is_error: true`, its
   `content` the text the agent reads, and the line's `toolDenialKind`: `permission-rule` (a
@@ -129,6 +160,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @kept_inputs 50
   @input_bound 65_536
   @reason_bound 4_000
+  # Open background commands and pending stops (F-443): at most this many of each are kept.
+  @kept_shells 50
+  @command_bound 4_096
 
   # Entry types Claude Code 2.1.322 writes (its table of types and how a resume treats each).
   # The fold reads the first five; the rest are known and skipped by name.
@@ -164,6 +198,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           files: %{String.t() => map},
           partial: boolean,
           problems: [map],
+          shells: %{String.t() => map},
+          stops: %{String.t() => {String.t(), integer}},
           problem_count: non_neg_integer
         }
 
@@ -190,6 +226,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       files: %{},
       partial: false,
       problems: [],
+      shells: %{},
+      stops: %{},
       problem_count: 0
     }
   end
@@ -880,6 +918,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     msg = %{id: id, texts: prev.texts ++ texts, usage: counts}
     fold = started(%{fold | message: msg, usage: usage, ends_with_reply: false}, content, e)
     fold = %{fold | tools: calls(fold.tools, content, e)} |> asked(content, e, nil)
+    fold = shells(fold, content, e)
 
     if m["stop_reason"] == "end_turn" and msg.texts != [] do
       reply = %{message_id: id, uuid: e["uuid"], at: e["timestamp"], offset: at}
@@ -899,7 +938,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp read(fold, "user", %{"message" => %{"content" => content}} = e, at) do
     case user_kind(e, content) do
       {:results, results} ->
-        fold = fold |> ends(results, e) |> refused(results, e, nil)
+        # A moved command opens from its kept input, read before `refused/4` drops it.
+        fold = fold |> ends(results, e) |> shell_results(results, e) |> refused(results, e, nil)
         Enum.reduce(results, fold, &result(&2, &1, e))
 
       :notice ->
@@ -1024,6 +1064,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
            agent_id: file_agent(fold, id),
            type: input["subagent_type"],
            description: input["description"],
+           name: text(input["name"]),
            state: :open,
            status: nil,
            tokens: nil,
@@ -1064,13 +1105,14 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp ended(fold, text, e) do
     {task, tool_use} = {tag(text, "task-id"), tag(text, "tool-use-id")}
     found = Enum.find(fold.subagents, fn {id, a} -> id == tool_use or a.agent_id == task end)
+    fold = close_shell(fold, task, tool_use)
 
     case {task, found} do
       {nil, _} ->
         fold
 
       {_, nil} ->
-        # A notification of a task that is not a subagent of this transcript, such as a shell.
+        # A notification of a task that is not a subagent of this transcript: a shell's end.
         fold
 
       {task, {id, agent}} ->
@@ -1080,8 +1122,131 @@ defmodule CodingAgentFramework.Transcripts.Fold do
             nil -> nil
           end
 
-        put_agent(fold, id, close(agent, tag(text, "status"), tokens, e, task))
+        case agent do
+          # A later notification, such as `killed` after a `TaskStop`, keeps the first end.
+          %{state: :ended, tokens: nil} -> put_agent(fold, id, %{agent | tokens: tokens})
+          %{state: :ended} -> fold
+          _ -> put_agent(fold, id, close(agent, tag(text, "status"), tokens, e, task))
+        end
     end
+  end
+
+  # A `Bash` call with `run_in_background: true` opens a command (F-443); a `TaskStop` call
+  # waits for its result to stop the task its input names (`task_id`, or the older `shell_id`).
+  defp shells(fold, content, e) do
+    at = ms(e["timestamp"])
+
+    for %{"type" => "tool_use", "id" => id, "name" => name} = b <- content,
+        is_binary(id),
+        input = if(is_map(b["input"]), do: b["input"], else: %{}),
+        reduce: fold do
+      fold ->
+        case {name, input} do
+          {"Bash", %{"run_in_background" => true}} ->
+            open_shell(fold, id, input, at, until(input, at))
+
+          {"TaskStop", input} ->
+            case input["task_id"] || input["shell_id"] do
+              task when is_binary(task) ->
+                stops = bounded(Map.put(fold.stops, id, {task, at || 0}), &elem(&1, 1))
+                %{fold | stops: stops}
+
+              _ ->
+                fold
+            end
+
+          _ ->
+            fold
+        end
+    end
+  end
+
+  defp open_shell(fold, id, input, at, until) do
+    shell = %{id: nil, summary: summary(input), command: command(input), started_at: at}
+    shell = Map.put(shell, :until, until)
+    %{fold | shells: bounded(Map.put(fold.shells, id, shell), & &1.started_at)}
+  end
+
+  defp bounded(map, at) when map_size(map) > @kept_shells,
+    do: Map.delete(map, map |> Enum.min_by(fn {_, v} -> at.(v) || 0 end) |> elem(0))
+
+  defp bounded(map, _at), do: map
+
+  defp summary(%{"description" => d}) when is_binary(d) and d != "", do: d
+  defp summary(%{"command" => c}) when is_binary(c), do: String.slice(c, 0, 80)
+  defp summary(_input), do: nil
+
+  # The command, for a reader that knows which programs' flags name an end
+  # (`Tracker.Tree`); one past the bound is not kept, as a cut one could misread a flag.
+  defp command(%{"command" => c}) when is_binary(c) and byte_size(c) <= @command_bound, do: c
+  defp command(_input), do: nil
+
+  # The hint of when a command ends from the call alone: its own `timeout` (ms).
+  defp until(%{"timeout" => ms}, at) when is_integer(at) and is_integer(ms) and ms > 0,
+    do: at + ms
+
+  defp until(_input, _at), do: nil
+
+  # A call moved to the background (at its timeout, or by a person) opens from its kept input.
+  # Its `timeout` bounded only its wait in the foreground, which has passed, so it has no
+  # `until` of its own. A call that asked for the background is never opened here: its item
+  # was opened at its call, and may already be closed by a notification naming the call.
+  defp moved(fold, id, task) do
+    with %{name: "Bash", agent: nil, input: json, at: at} <- fold.inputs[id],
+         {:ok, %{} = input} <- if(is_binary(json), do: JSON.decode(json), else: :none),
+         false <- input["run_in_background"] == true do
+      fold = open_shell(fold, id, input, if(at > 0, do: at), nil)
+      put_in(fold.shells[id].id, task)
+    else
+      _ -> fold
+    end
+  end
+
+  # A background call's result names its task (`toolUseResult.backgroundTaskId`, 2.1.322); one
+  # without it did not start one. A foreground `Bash` call whose result names one was moved to
+  # the background (at its timeout, or by a person): it opens from its call, read from the
+  # input kept for it. A `TaskStop` that did not fail stops its task.
+  defp shell_results(fold, results, e) do
+    task = if is_map(e["toolUseResult"]), do: e["toolUseResult"]["backgroundTaskId"]
+
+    for %{"tool_use_id" => id} = r <- results, is_binary(id), reduce: fold do
+      fold ->
+        fold =
+          case {fold.shells[id], task} do
+            {nil, task} when is_binary(task) -> moved(fold, id, task)
+            {nil, _} -> fold
+            {shell, task} when is_binary(task) -> put_in(fold.shells[id], %{shell | id: task})
+            _ -> %{fold | shells: Map.delete(fold.shells, id)}
+          end
+
+        case {fold.stops[id], r["is_error"]} do
+          {nil, _} -> fold
+          {_stop, true} -> %{fold | stops: Map.delete(fold.stops, id)}
+          {{task, _}, _} -> stop(%{fold | stops: Map.delete(fold.stops, id)}, task, e)
+        end
+    end
+  end
+
+  defp stop(fold, task, e) do
+    fold = close_shell(fold, task, nil)
+
+    # `TaskStop` takes a named background agent by its name too (2.1.322's input schema).
+    stopped? = fn {_, a} -> task in [a.agent_id, a[:name]] and a.state != :ended end
+
+    case Enum.find(fold.subagents, stopped?) do
+      {id, agent} -> put_agent(fold, id, close(agent, "stopped", nil, e, task))
+      nil -> fold
+    end
+  end
+
+  # A command closes by its task id, or by its call's id, which a notification also names.
+  defp close_shell(fold, task, tool_use) do
+    shells =
+      fold.shells
+      |> Map.delete(tool_use)
+      |> Map.reject(fn {_, s} -> task != nil and s.id == task end)
+
+    %{fold | shells: shells}
   end
 
   defp tag(text, name) do
@@ -1446,6 +1611,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       agent_id: agent,
       type: text(meta["agentType"]),
       description: text(meta["description"]),
+      name: nil,
       state: if(meta["finished"] == true, do: :ended, else: :open),
       status: nil,
       tokens: nil,

@@ -46,7 +46,10 @@ defmodule CodingAgentFramework.Tracker do
   Starts a `Tracker`. Options: `sources:` (a list of `{module, opts}`), and optionally
   `notify:` (a function of one cue), `clock:` (a function answering ms of wall time, default
   `System.os_time(:millisecond)`; ages and the once-a-second limit are measured by it) and
-  `timer: false` (no timer sends a held cue; the caller calls `flush/2`, as tests do), and
+  `timer: false` (no timer sends a held cue; the caller calls `flush/2`, as tests do),
+  `open_work: [until_flags: [{program, flag}]]` (F-443; default `[]`): the programs, by their
+  file's base name, whose `flag` takes whole seconds, so a background command of one names
+  its end (`Tree.agents/2`; a call's own `timeout` always does), and
   `name:`, a `GenServer` name the caller gives so an app finds it (a `:via` of the instance's
   own registry; never a global one).
   """
@@ -153,6 +156,7 @@ defmodule CodingAgentFramework.Tracker do
       notify: Keyword.get(opts, :notify, fn _ -> :ok end),
       clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
       timer: Keyword.get(opts, :timer, true),
+      open_work: Keyword.get(opts, :open_work, []),
       last: %{},
       held: %{},
       armed: MapSet.new()
@@ -198,6 +202,7 @@ defmodule CodingAgentFramework.Tracker do
   def handle_call({:tree, opts}, _from, state) do
     state = refresh(state)
     view = Fold.view(state.fold, state.clock.(), Tree.kinds())
+    opts = Keyword.put(opts, :open_work, state.open_work)
     {:reply, safe(fn -> {:ok, Tree.agents(view, opts)} end), state}
   end
 

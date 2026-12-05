@@ -144,4 +144,30 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     refute Map.has_key?(same, :session_name)
     assert other.session_name == "App - shop 2"
   end
+
+  # F-443: what a session waits on between its messages, as ages and a time left.
+  test "open background commands and subagents show with their ages and their until" do
+    bg = [
+      %{id: "b1", summary: "mix test", started_at: @now - 120_000, until: @now + 240_000},
+      %{id: "b2", summary: "tail -f log", started_at: @now - 5_000, until: nil},
+      %{id: "b3", summary: "gh run watch", started_at: @now - 600_000, until: @now - 120_000}
+    ]
+
+    sub = [%{id: "g1", description: "Look", started_at: @now - 60_000, until: nil}]
+    tree = %{agents: [agent("main", %{background_open: bg, subagents_open: sub})]}
+
+    assert %{agents: [a]} = AgentView.tree(tree, @now)
+
+    assert a.bg_open == [
+             %{id: "b1", summary: "mix test", since: "2m", until: "in 4m"},
+             %{id: "b2", summary: "tail -f log", since: "5s"},
+             %{id: "b3", summary: "gh run watch", since: "10m", until: "over 2m"}
+           ]
+
+    assert a.subagents_open == [%{id: "g1", description: "Look", since: "1m"}]
+
+    # Nothing open shows nothing.
+    assert %{agents: [quiet]} = AgentView.tree(%{agents: [agent("app-fix", %{})]}, @now)
+    refute Map.has_key?(quiet, :bg_open) or Map.has_key?(quiet, :subagents_open)
+  end
 end

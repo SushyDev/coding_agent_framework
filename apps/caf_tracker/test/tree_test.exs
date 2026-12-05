@@ -59,6 +59,105 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert b.transcript == nil
   end
 
+  # F-443: what a session waits on between its messages, itemized from its transcript's fold.
+  test "the tree itemizes each session's open background commands and subagents until it ends" do
+    m = Map.merge(@main, %{status: "running", session_id: "s0"})
+    shell = %{id: "b1", summary: "mix test", started_at: 5, until: 65}
+    waiting = %{id: nil, summary: "make", started_at: 9, until: nil}
+    open = %{agent_id: "g1", tool_use_id: "t1", description: "Look", state: :background}
+    open = Map.put(open, :started_at, "2026-12-04T09:00:00.000Z")
+    ended = %{open | agent_id: "g2", tool_use_id: "t2", state: :ended}
+
+    t = %{
+      account: "w",
+      session_id: "s0",
+      shells: %{"tu-9" => waiting, "tu-1" => shell},
+      subagents: %{"t1" => open, "t2" => ended}
+    }
+
+    view = fn row ->
+      %{
+        {"h", "agents"} => %{agents: [%{key: 1, row: row}]},
+        {"h", "transcripts"} => %{transcripts: [%{key: 1, row: t}]}
+      }
+    end
+
+    assert %{agents: [a]} = Tree.agents(view.(m))
+    assert a.background_open == [shell, waiting]
+
+    assert a.subagents_open == [
+             %{id: "g1", description: "Look", started_at: 1_796_374_800_000, until: nil}
+           ]
+
+    # A session that ended waits on nothing, whatever its transcript last said.
+    assert %{agents: [%{state: "gone"} = gone]} =
+             Tree.agents(view.(%{m | status: "declared"}))
+
+    assert {gone.background_open, gone.subagents_open} == {[], []}
+
+    # No transcript read yet: nothing to itemize.
+    assert %{agents: [%{background_open: [], subagents_open: []}]} =
+             Tree.agents(%{{"h", "agents"} => %{agents: [%{key: 1, row: m}]}})
+  end
+
+  # Claude Code ends a process's commands on exit and writes no notification of them, so after
+  # a resume (a start, which writes the row's `started_at`) the earlier process's items go.
+  test "items started before the row's newest start are an earlier process's and are left out" do
+    m = Map.merge(@main, %{status: "running", session_id: "s0", started_at: 1_000})
+    old = %{id: "b1", summary: "make", command: "make", started_at: 900, until: nil}
+    new = %{old | id: "b2", started_at: 1_100}
+    sub = %{agent_id: "g1", tool_use_id: "t1", description: "Look", state: :open}
+    sub = Map.put(sub, :started_at, "1970-01-01T00:00:00.900Z")
+    t = %{account: "w", session_id: "s0", shells: %{"tu-1" => old, "tu-2" => new}}
+    t = Map.put(t, :subagents, %{"t1" => sub})
+
+    view = %{
+      {"h", "agents"} => %{agents: [%{key: 1, row: m}]},
+      {"h", "transcripts"} => %{transcripts: [%{key: 1, row: t}]}
+    }
+
+    assert %{agents: [a]} = Tree.agents(view)
+    assert [%{id: "b2"}] = a.background_open
+    assert a.subagents_open == []
+    # The subagent's record stays.
+    assert [%{agent_id: "g1", state: :open}] = a.subagents
+  end
+
+  # `mix test --timeout` counts milliseconds, so no flag is read unless the app lists it.
+  test "until comes from a flag only of a program the tracker's open_work lists" do
+    m = Map.merge(@main, %{status: "running", session_id: "s0"})
+
+    shell = fn command, until ->
+      %{id: "b", summary: "x", command: command, started_at: 1_000, until: until}
+    end
+
+    shells = %{
+      "a" => shell.("mix test --timeout 30", nil),
+      "b" => shell.("cd app && bin/check --timeout 30 | tee log", nil),
+      "c" => shell.("ci-wait --wait=120; make --timeout 5", nil),
+      "d" => shell.("bin/check --timeout 30", 10_000),
+      "e" => shell.("bin/check --timeout 2h", nil),
+      "f" => shell.("echo bin/check; make --timeout 30", nil)
+    }
+
+    t = %{account: "w", session_id: "s0", shells: shells}
+
+    view = %{
+      {"h", "agents"} => %{agents: [%{key: 1, row: m}]},
+      {"h", "transcripts"} => %{transcripts: [%{key: 1, row: t}]}
+    }
+
+    ends_at = fn opts ->
+      %{agents: [a]} = Tree.agents(view, opts)
+      Enum.map(a.background_open, & &1.until)
+    end
+
+    assert ends_at.([]) == [nil, nil, nil, 10_000, nil, nil]
+
+    flags = [open_work: [until_flags: [{"check", "--timeout"}, {"ci-wait", "--wait"}]]]
+    assert ends_at.(flags) == [nil, 31_000, 121_000, 10_000, nil, nil]
+  end
+
   test "a delegate that ended keeps its place, as ended; a starting one says so" do
     m = Map.merge(@main, %{status: "declared", session_id: nil})
 
