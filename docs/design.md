@@ -3505,7 +3505,33 @@ itself; it needs a captured fixture first (F-240's new-1). `Intake` cues a
 session's waiter coming and going on a topic of its own (`intake:<host>:<account>:waiters`, with
 the session ids), and `Mailbox` tries a due row on that cue, not on a timer (F-123's new-3).
 The cue also settles a row `sending` by the last waiter: a turn's end starts the next waiter,
-so the transcript then holds the take. `Mailbox`'s one timer is the take bound's, per row.
+so the transcript then holds the take. `Mailbox`'s timers are the take bound's, per row, and
+the deliver bound's, one for the next queued row to reach it.
+
+**No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles`,
+`ToldOnlyIfNotIn`, `BoundSpec`). A row still `queued` past `Mailbox`'s `deliver_bound:` from its
+store (one hour, not measured) is `undelivered`, `attempt` `["deliver_bound", last]`, where
+`last` holds its status, transport and refusal then, a JSON refusal as its value. This holds
+whatever kept it: a running turn, a seat not held, a limit, no transport (`no_delivery`). A row
+`sending` shows a sign of going in and is never given up on: a launch row while its start's
+process lives, a stream row written to its process, a waiter's or typed row while the take
+bound runs or its `enqueue` line is there. Its transport makes it due again once the sign is
+gone, and the bound takes it in that same pass. So no sender is told of a row that went in. Each
+sender gets one notice per pass from `framework`, naming all its rows: ``undelivered after <n>
+s: message <id> to <agent>, …``. The notice has a key of its own and no `reply_to`, so a reply
+that comes later still lands under the row's uuid. A reply, a notice or an answer tells no one.
+A row past its bound that a hand-on holds is read again five minutes later, as `Limits`'
+`look_after:`. `BoundSpec` gives no step of a session fairness, and still no row stays open with
+no sign of going in; with no bound (`Break_Delivery_NoDeliverBound`) one does. A bound that gives
+up on any open row, as F-440's first build did, tells the sender of a row that went in
+(`Break_Delivery_ExpireWentIn`). The first pass after a start, the app's or a restart's, settles
+the briefs whose reports were stored, then expires every queued row already past its bound: each
+sender gets one notice for all of them. A brief's launch row is also delivered once `Delegates`
+stored the report under its uuid: its turn ended, whatever the window shows (`Delivery.tla`'s
+`took`). A live store showed a launch row's held offset past its transcript's end; why is not
+known (F-440's build note). Read only through such a window, the brief would be due again and
+sent twice (`Break_Delivery_WindowOnly`). A message's or a resume's launch row is still read
+only through its window.
 
 **Ending a session** is SIGTERM to its pid, by the row's pid and start time, once its session
 file says `idle` and no `Mailbox` row to the session is `sending`; once its row is `stopping`,
@@ -3827,6 +3853,7 @@ changed (R6).
 | `stream` | a headless session | the replay in `Stream`'s fold; at the exit, the transcript. Its first row to a new process is marked before the start and written right after the hold (F-152) | settled from the same evidence once read; undelivered is final, and the row is due again first, under its same uuid, to the resumed process; a start's first row with no line in the fold waits for the start's deadline |
 | `waiter` | an interactive session with a waiter | the transcript's lines carrying the row's uuid: the `queue-operation` `enqueue` (it reached Claude Code's queue), then its take, a `dequeue` and the user line `Stop hook blocking error …` into an ended turn, or a `remove` and a `queued_command` attachment into a running one; delivered at the take; due again once the take bound past its hand-on has passed with no line, or its process is gone with no take | settled from the same lines: delivered if the take is there, kept while only the `enqueue` is, due again if no line is there and the take bound has passed |
 | `typed` | an interactive session with no waiter | the `Inlet`'s answer, then the transcript's user line, its own or its pointer's, delivered at once whether its turn has ended or not: `Mailbox` settles at its cues, and an app's own answer to a waiter may start the next turn before any cue reads the last one ended (F-277, `Break_Delivery_SettleAtIdle`); due again as `waiter` | as `waiter`; an unknown write is never typed again |
+| (any but `call`) | every row `queued` | past the deliver bound, `undelivered` ("No row stays open for ever") | never given up on while it shows a sign of going in; due again by its transport once the sign is gone |
 | `launch` | the first row to an interactive session's new process | its start: the text is the start's prompt argument, read from a file into the last argument (`ClaudeCLI.prompted/5`, at most `ClaudeCLI.prompt_max/1` for the host's operating system; a longer row's text is written to the agent's due directory and the prompt is one line naming it, with the row's uuid, F-155); then the transcript's first user line whose text is the prompt, its mark last (the launch's own line, never a waiter's), delivered at it, read in the session the start made: from the mark's offset when it is the session the agent row named at the mark (a resume), else from the transcript's first byte (a new start, F-282, `Break_Delivery_OldWindow`); a start refused makes it due again; with no line, due again only once no process of the start runs: a startup dialog holds the first turn for as long as a person takes, so no take bound stands for it, and the row is handed to no other transport while its process lives (F-153's new-1, `Break_Delivery_LaunchBound`) | settled from the same evidence; with the start's answer lost, in the session the agent row names now, which the start wrote (F-282); with no agent row, it waits for the start's deadline, after which a brief is `ended` (`attempt` `no_start`: a later start stores its own) and any other row is due again (F-284, `NoStart`) |
 | `call` | a waiting `run_delegate` | the endpoint's write, and the calling process still running after it | due again, for the parent's waiter: the call it answered is gone |
 

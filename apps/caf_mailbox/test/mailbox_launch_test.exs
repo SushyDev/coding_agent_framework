@@ -290,6 +290,36 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     end
   end
 
+  # F-440, `Delivery.tla`'s `ToldOnlyIfNotIn`: a brief's launch row while its start's process
+  # lives is never given up on, however long its turn runs past the deliver bound and whatever
+  # its window shows. Its report settles it delivered and lands as the brief's reply.
+  test "a brief's launch row waits past the bound while its process lives", ctx do
+    bound = 2_000
+    m = restart(ctx.mopts ++ [deliver_bound: bound])
+    Process.put(:mailbox, m)
+    uuid = CodingAgentFramework.Stream.uuid()
+    {:ok, {:queued, id}} = Mailbox.brief(m, "main", "d1", "Review it.", uuid)
+    deadline = System.os_time(:millisecond) + 30_000
+    {:ok, %{id: ^id, text: text}} = Mailbox.launch(m, "d1", deadline)
+
+    launch = SessionsSetup.launch(ctx, :at_start)
+    launch = Keyword.merge(launch, claude: ScreenStandIn.write!(ctx.dir), prompt: text)
+    {:ok, started} = Sessions.start(ctx.sessions, "d1", ctx.account, launch)
+    {:ok, "sending"} = Mailbox.launched(m, id, {:ok, started})
+    # The held offset past the transcript's end, as the live store showed.
+    :ok = Table.update(ctx.mtable, id, from_byte: 1_000_000_000)
+    %{created_at: at} = Table.get(ctx.mtable, id)
+
+    {:ok, row} = until(ctx, id, fn _ -> System.os_time(:millisecond) > at + bound end)
+    assert %{status: "sending", via: "launch"} = row
+    {:ok, row} = until(ctx, id, & &1)
+    assert row.status == "sending"
+
+    {:ok, _} = Mailbox.report(m, "d1", "main", uuid, {:reply, "Done.", %{}})
+    assert {:ok, %{via: "launch"}} = until(ctx, id, &(&1.status == "delivered"))
+    assert %{kind: "reply", text: "Done."} = Table.answer(ctx.mtable, uuid)
+  end
+
   # A first session's launch, delivered: its session and transcript.
   defp delivered(ctx, m, text) do
     {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", text)

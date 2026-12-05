@@ -325,6 +325,45 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert ScreenStandIn.submitted(ctx.dir) == ["/reload-plugins"]
   end
 
+  # F-440, `Delivery.tla`'s `Expire`: a row to a session whose turn runs past the deliver bound
+  # is never typed into it, and is undelivered at the bound, its sender told with a notice of
+  # its own. The turn's end then types nothing.
+  test "a row held by a running turn past the deliver bound is undelivered", ctx do
+    main = main(ctx)
+    # The start prompt's turn ends first; then the turn reads running.
+    _ = since(ctx, main)
+    set_turn(ctx, main, "busy")
+    stop_supervised!(Mailbox)
+    spec = Supervisor.child_spec({Mailbox, ctx.mopts ++ [deliver_bound: 3_000]}, id: :bound)
+    mailbox = start_supervised!(spec)
+
+    {:ok, {:queued, one}} = Mailbox.message(mailbox, "d1", "main", "one")
+
+    assert {:ok, row} =
+             await(
+               fn ->
+                 cued(mailbox, %{topic: "sessions:test:work", ids: []})
+                 row = Table.get(ctx.mtable, one)
+                 if row.status == "undelivered", do: {:ok, row}, else: row
+               end,
+               scaled(15_000)
+             )
+
+    assert ["deliver_bound", %{"status" => "queued"}] = JSON.decode!(row.attempt)
+
+    assert [%{from_agent: "framework", to_agent: "d1", reply_to: nil, text: text}] =
+             Enum.filter(
+               Enum.map(1..10, &Table.get(ctx.mtable, &1)),
+               &(&1 && &1.kind == "notice")
+             )
+
+    assert text == "undelivered after 3 s: message #{one} to main"
+
+    set_turn(ctx, main, "idle")
+    cued(mailbox, %{topic: "sessions:test:work", ids: []})
+    assert ScreenStandIn.submitted(ctx.dir) == []
+  end
+
   defp main(ctx, stand_in \\ []) do
     claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), stand_in)
     launch = Keyword.put(SessionsSetup.launch(ctx, :at_start), :claude, claude)

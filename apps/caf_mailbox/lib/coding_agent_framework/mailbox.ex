@@ -76,7 +76,9 @@ defmodule CodingAgentFramework.Mailbox do
     the prompt is one line naming that file (`Transport.Launch.pointer/2`, F-155). A mark whose
     caller lost its answer is undone by that caller's next call (`launch_lost/4`); a mark is read
     by no evidence until the start's answer and no longer than the start's deadline, past which,
-    with no agent row, a brief ends and any other row is due again (F-284).
+    with no agent row, a brief ends and any other row is due again (F-284). A brief's launch row
+    is `delivered` once `Delegates` stored the report under its uuid, whatever the transcript's
+    window shows (F-440).
 
   Without `intake:` or `inlet:` a main session's rows stay `queued`, `attempt` `:no_delivery`,
   unless a call takes them.
@@ -96,6 +98,20 @@ defmodule CodingAgentFramework.Mailbox do
   row to it is marked either: its lease was released, and a row handed in would start a turn
   with none. The seat is read in the step that marks. Its rows stay `queued` until `Delegates`
   is granted a lease for its next turn.
+
+  **No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles` and
+  `ToldOnlyIfNotIn`). A row still `queued` `deliver_bound:` ms after it was stored (an hour by
+  default) is `undelivered`, whatever held it: a turn that never ends, a seat not held, a limit,
+  no transport. A row `sending` shows a sign of going in, so it is never given up on: a launch
+  row while its start's process lives, a stream row written to its process, a waiter's or a
+  typed row while the take bound runs or its `enqueue` line is there. Its transport makes it
+  `queued` again once that sign is gone, and the bound takes it then. An expired row's
+  `attempt` is `["deliver_bound", %{"status", "via", "attempt"}]`, the row as it was then. Each
+  sender gets one notice per pass from `"framework"`, with a key of its own and no `reply_to`,
+  naming its rows: ``undelivered after <n> s: message <id> to <agent>, …``. A reply that comes
+  later still lands. A reply, a notice or an answer tells no one. A row a hand-on holds waits
+  for that answer, and is read again five minutes later. The first pass after a start expires
+  every row past its bound, after settling the launch rows whose reports were stored.
 
   **Answers.** A delivered message's turn ends with a `result` that names its uuid; that
   result's text is stored as a reply from the delegate to the message's sender (to its parent,
@@ -149,6 +165,11 @@ defmodule CodingAgentFramework.Mailbox do
   # How long a row the Inlet refused waits for a waiter (F-240): long enough for a person's turn
   # under way to end and start one. Not measured.
   @wait_bound 600_000
+  # How long a row may stay `queued` (F-440): past it the row is `undelivered`. Long enough for
+  # a delegate's turn under way to end and take a row. Not measured.
+  @deliver_bound 3_600_000
+  # How soon a row past its bound that a hand-on holds is read again, as `Limits`' `look_after:`.
+  @held_again 300_000
   # A typed command's: its reads, its keys, and its result line (F-233).
   @reload 15_000
   # How long a reload waits, once it passed a waiter, for the turn and the screen to read idle
@@ -184,7 +205,8 @@ defmodule CodingAgentFramework.Mailbox do
   host's `Registry`), `transcripts:` and `accounts:`, and `home:`, the framework home `Sessions`
   was given, whose due directories carry a row too long to type or to launch with, and
   `wait_bound:` (ms, 600 000 by default: how long a row the `Inlet` refused waits for a
-  waiter); `os:`, the
+  waiter); `deliver_bound:` (ms, 3 600 000 by default: how long a row stays `queued`, F-440);
+  `os:`, the
   workstation's operating system (`Programs.os/1`, this VM's own by default), whose argument
   limit (`ClaudeCLI.prompt_max/1`) bounds a launch's prompt; `frame:`, a function that frames a
   row's text with its sender (`frame/1` by default, F-170); `acts:`, the instance's `Acts`,
@@ -766,6 +788,8 @@ defmodule CodingAgentFramework.Mailbox do
         })
 
       s = Map.put(s, :seated, Keyword.get(opts, :seated, fn _ -> true end))
+      bound = Keyword.get(opts, :deliver_bound, @deliver_bound)
+      s = Map.merge(s, %{deliver_bound: bound, expiry: nil})
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
     else
       {:refused, reason} -> {:stop, reason}
@@ -1454,10 +1478,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The pass's reads, applied. A raise in the task decided nothing.
   defp applied(s, %{now: _} = read) do
-    s = forced(s, read.forced)
+    s = s |> forced(read.forced) |> reported()
 
     if read.folds == nil do
-      take_waiting(s)
+      s |> expire() |> take_waiting()
     else
       s = %{
         s
@@ -1472,6 +1496,9 @@ defmodule CodingAgentFramework.Mailbox do
           do: settle_read(s, m, read)
 
       replies(s, read.folds)
+      # After the settles: a row its transport made due again, with no sign left of going in,
+      # is given up on in this pass, before it is marked again.
+      s = expire(s)
 
       Table.open_rows(s.db)
       |> Enum.group_by(& &1.to_agent)
@@ -1482,9 +1509,91 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  defp applied(s, _raised), do: take_waiting(s)
+  defp applied(s, _raised), do: s |> reported() |> expire() |> take_waiting()
 
   @read %{"waiter" => :waiter, "typed" => :typed, "launch" => :launch}
+
+  # A brief's launch row whose report `Delegates` took: the turn it started ended, so it went
+  # in, whatever its transcript's window shows (F-440, `Delivery.tla`'s `took`). A live store
+  # showed a window held past its file's end; why is not known. The report is stored under the
+  # brief's own uuid. A resume's launch row settles by its own window alone. Read from the table
+  # alone, so a pass whose reads failed settles it too.
+  defp reported(s) do
+    handing = handing(s)
+
+    for %{status: "sending", via: "launch", kind: "brief"} = m <- Table.open_rows(s.db),
+        not MapSet.member?(handing, m.id) and not launching?(s, m),
+        Table.answer(s.db, m.uuid) != nil,
+        do: settled(s, m, :delivered)
+
+    s
+  end
+
+  # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued`
+  # `deliver_bound:` ms after it was stored is `undelivered`, whatever its addressee does: a
+  # turn that never ends, a seat not held, a limit, no transport. A row `sending` has a sign of
+  # going in, and waits for its transport to settle it or make it due again. A row in a hand
+  # waits for that answer. The table is read as it is now, so a row its evidence settled is
+  # never also undelivered. Each sender is told once per pass, of all its rows.
+  defp expire(s) do
+    {handing, now} = {handing(s), now()}
+
+    expired =
+      for %{status: "queued"} = m <- Table.open_rows(s.db),
+          now >= m.created_at + s.deliver_bound,
+          not MapSet.member?(handing, m.id) do
+        last = %{status: m.status, via: m.via, attempt: decoded(m.attempt)}
+        write(s, m, status: "undelivered", attempt: {:deliver_bound, last})
+        m
+      end
+
+    expired
+    |> Enum.reject(&(&1.kind in ["reply", "notice", "answer"]))
+    |> Enum.group_by(&sender(s, &1))
+    |> Enum.each(fn {to, rows} -> tell_expired(s, to, rows) end)
+
+    expiry(s, handing, now)
+  end
+
+  # An attempt a refusal stored as JSON is kept as that value, not as a string of it, as the
+  # wait bound's `attempt` keeps it.
+  defp decoded(nil), do: nil
+
+  defp decoded(attempt) do
+    case JSON.decode(attempt) do
+      {:ok, value} -> value
+      {:error, _} -> attempt
+    end
+  end
+
+  # The notice to one sender of its rows the bound gave up on, with a key of its own: never in
+  # a row's `reply_to`, so a reply that comes later still lands (`Delivery.tla`'s
+  # `TellExpired`).
+  defp tell_expired(_s, nil, _rows), do: :ok
+
+  defp tell_expired(s, to, rows) do
+    named = Enum.map_join(rows, ", ", &"message #{&1.id} to #{&1.to_agent}")
+    text = "undelivered after #{div(s.deliver_bound, 1000)} s: #{named}"
+    row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
+    stored_quietly(s, put(s, row))
+  end
+
+  # One timer for the next queued row to reach the bound. A row past it that a hand-on holds is
+  # read again `@held_again` later.
+  defp expiry(s, handing, now) do
+    if s.expiry, do: Process.cancel_timer(s.expiry)
+
+    dues =
+      for %{status: "queued"} = m <- Table.open_rows(s.db) do
+        due = m.created_at + s.deliver_bound
+        if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
+      end
+
+    case dues do
+      [] -> %{s | expiry: nil}
+      _ -> %{s | expiry: Process.send_after(self(), :bound, max(Enum.min(dues) - now, 0) + 1)}
+    end
+  end
 
   # A row settled by its transcript only on the evidence read for it as it is now; one written
   # since (its answer, its start's answer) is read again by the pass that write asked for.
