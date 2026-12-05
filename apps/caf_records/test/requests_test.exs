@@ -12,10 +12,11 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
   alias CodingAgentFramework.Mailbox.Transport
   alias CodingAgentFramework.Records
-  alias CodingAgentFramework.Records.{Requests, Table}
+  alias CodingAgentFramework.Records.{Injected, Requests, Table}
   alias CodingAgentFramework.Records.Extension, as: Verb
 
   doctest Requests
+  doctest Injected
 
   @t0 1_795_251_600_000
   @roles %{"operator" => "operator", "app-main" => "main", "app-unit" => "delegate"}
@@ -170,6 +171,46 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     assert :pass = stop(ctx, ctx.records)
     assert :pass = stop(ctx, ctx.records, "s2")
     assert features(ctx.records) == []
+  end
+
+  # Claude Code's own turns, as 2.1.322 writes them (`test/fixtures/injected/SOURCES.md`).
+  @injected Path.wildcard(Path.join(__DIR__, "fixtures/injected/*.txt"))
+
+  test "Claude Code's own turns are never counted: each shape of the pinned release", ctx do
+    assert length(@injected) == 7
+
+    for path <- @injected do
+      text = File.read!(path)
+      assert Injected.typed(text) == "", path
+      refute Requests.person?(text, fn _kind, _uuid -> false end), path
+      prompt(ctx, "s1", text)
+    end
+
+    assert :pass = stop(ctx, ctx.records)
+    assert features(ctx.records) == []
+  end
+
+  test "a turn mixing a person's text and an injected block is a request of that text", ctx do
+    notification = File.read!(Path.join(__DIR__, "fixtures/injected/task_notification.txt"))
+    peer = File.read!(Path.join(__DIR__, "fixtures/injected/cross_session_message.txt"))
+    handback = File.read!(Path.join(__DIR__, "fixtures/injected/subagent_handback.txt"))
+
+    # A person's text before a notification, and after a peer's frame and its guidance.
+    prompt(ctx, "s1", "Fix the footer too.\n" <> notification)
+    prompt(ctx, "s1", peer <> "\n\nAnd rename the button.")
+    prompt(ctx, "s1", "Add a changelog entry.\n<system-reminder>\nA note.\n</system-reminder>")
+    prompt(ctx, "s1", handback <> "\n\nThen ship it.")
+
+    assert {:block, _} = stop(ctx, ctx.records)
+    assert :pass = stop(ctx, ctx.records)
+
+    assert [
+             "Add a changelog entry.",
+             "And rename the button.",
+             "Fix the footer too.",
+             "Then ship it."
+           ] =
+             ctx.records |> features() |> Enum.map(& &1.body) |> Enum.sort()
   end
 
   test "the operator's message to a main is one request, titled from the row's text", ctx do

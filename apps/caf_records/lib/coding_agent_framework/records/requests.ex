@@ -9,7 +9,9 @@ defmodule CodingAgentFramework.Records.Requests do
   - **A prompt a person typed** (`prompt:<host>:<intake id>`): a `UserPromptSubmit` of a main
     session's whose prompt carries no mark of the framework's, neither `[delivery <uuid>]` nor
     `[wake <uuid>]` naming a row `Mailbox` handed that agent (a wake's row with its `woke_at`),
-    and does not begin with `<task-notification>` (Claude Code's own turn, F-257).
+    and holds text once every block Claude Code writes into a turn is removed
+    (`CodingAgentFramework.Records.Injected`: a task notification, a peer's message, a
+    subagent's hand-back, a Stop hook's feedback). The request is that text.
   - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
     operator to a main session, once `delivered`, whatever its transport: a row queued into a
     running turn opens no prompt, and a long one reaches the pane as a line naming its file.
@@ -32,6 +34,7 @@ defmodule CodingAgentFramework.Records.Requests do
   """
 
   alias CodingAgentFramework.Mailbox.Transport.{Typed, Waiter}
+  alias CodingAgentFramework.Records.Injected
   alias CodingAgentFramework.Store
 
   # A prompt whose session no agent row names yet is waited for this long, then passed by, as
@@ -61,13 +64,14 @@ defmodule CodingAgentFramework.Records.Requests do
   def batch, do: @batch
 
   @doc """
-  Whether a prompt was typed by a person: it carries no mark of the framework's. `handed` is
-  `fun(:delivery | :wake, uuid) -> boolean`: whether the mark names a row handed to the
-  prompt's agent (for a wake, one whose wake line was typed).
+  Whether a prompt was typed by a person: it carries no mark of the framework's, and some text
+  is left once every block Claude Code writes into a turn is removed (`Records.Injected`).
+  `handed` is `fun(:delivery | :wake, uuid) -> boolean`: whether the mark names a row handed to
+  the prompt's agent (for a wake, one whose wake line was typed).
   """
   @spec person?(term, (atom, String.t() -> boolean)) :: boolean
   def person?(prompt, handed) when is_binary(prompt) do
-    not String.starts_with?(prompt, "<task-notification>") and
+    Injected.typed(prompt) != "" and
       not Enum.any?(Waiter.marks(prompt), &handed.(:delivery, &1)) and
       not Enum.any?(Typed.wakes(prompt), &handed.(:wake, &1))
   end
@@ -165,7 +169,13 @@ defmodule CodingAgentFramework.Records.Requests do
 
           agent != nil and src.role.(agent) == "main" and
               person?(text, &handed(src, agent, &1, &2)) ->
-            r = %{source: "prompt:#{src.host}:#{row.id}", agent: agent, text: text}
+            # A request is filed from the person's text alone, not from a block mixed into it.
+            r = %{
+              source: "prompt:#{src.host}:#{row.id}",
+              agent: agent,
+              text: Injected.typed(text)
+            }
+
             r = Map.merge(r, %{account: row.account, session_id: row.session_id})
             {[Map.put(r, :at, row.written_at) | found], stop}
 

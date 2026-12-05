@@ -4075,13 +4075,26 @@ request has two sources, each read once by its own key (`Records.Requests`, F-43
   prompt carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
   every text `Mailbox` hands: typed, launched, or a waiter's) nor the wake mark (`[wake
   <uuid>]`, on the wake line it types in a refused row's place, F-430b) that names a row
-  handed to that agent (for a wake, one whose wake line was typed), and does not begin with
-  `<task-notification>` (Claude Code's own turn, F-257).
+  handed to that agent (for a wake, one whose wake line was typed), and holds a person's text
+  (below). The request is that text.
 - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
   operator to a main session, once `delivered`, titled from the row's own text. It is read from
   the row, not from a prompt: a row queued into a running turn opens no prompt, a long one
   reaches the pane as a line naming its file, and a wake and the waiter that carries the row
   are one request. A prompt that carries its mark is not counted again.
+
+**A person's text** (decided 2026-12-05, F-430c). Claude Code writes some turns itself, with
+no delivery mark: a task notification, a message from another session, a subagent's hand-back,
+a Stop hook's feedback. They are not requests. `Records.Injected` removes every block the
+pinned release writes into a turn, each shape read from that release: its harness envelopes
+(`<cross-session-message …>`, `<system-reminder>` and the rest of its list), a
+`<task-notification>` with the text after its close, the frame line before a peer's message
+(`Another Claude session sent a message:` and its forms) with its envelope and the one
+paragraph of guidance after it, and the `[Subagent hand-back]` frame with the report it indents.
+A prompt with text left is a person's, and that text is the request: a person's text in a turn
+with an injected block still counts. The release batches a queued prompt only with one of the
+same origin, so a typed prompt and an injected block share a turn only by a paste. The shapes
+belong to the pinned release, so a new release is checked against them when it is pinned.
 
 `Records.tla` leaves which prompt is a request abstract (every prompt in it is one), so this
 choice is the code's and the model is unchanged.

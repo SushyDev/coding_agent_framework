@@ -1,0 +1,7 @@
+<task-notification>
+<task-id>b7q2x9</task-id>
+<tool-use-id>toolu_01AbCdEf</tool-use-id>
+<output-file>/tmp/claude/tasks/b7q2x9.output</output-file>
+<summary>Background command "mix test" is still running after 10m, with no new output for 5m</summary>
+</task-notification>
+This is a check-in, not a completion. The command may be working quietly, or it may be hung: waiting on a lock, on input, or on a process that will never exit.
