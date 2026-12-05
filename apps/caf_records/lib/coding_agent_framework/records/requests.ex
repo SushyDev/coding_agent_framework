@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Records.Requests do
   @moduledoc """
   Which of a main session's inputs are the operator's requests (F-430b; `docs/design.md`,
-  "Records", "Which prompt is a request"). Reads only: `Intake`'s rows and `Mailbox`'s rows, by
+  "Records", "Which input is a request"). Reads only: `Intake`'s rows and `Mailbox`'s rows, by
   their files, as `CodingAgentFramework.Interventions` does.
 
   A request has one of two sources, each read once by its own key:
