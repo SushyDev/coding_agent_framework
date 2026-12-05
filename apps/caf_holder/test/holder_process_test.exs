@@ -334,8 +334,11 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
     File.write!(Path.join([proc, "7", "stat"]), stat)
 
     assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:00 2025") == :live
+    # ps's own sum, or an NTP step since boot, may put the start a second off: still live.
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:01 2025") == :live
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 08:59:59 2025") == :live
     # A reused pid's start, or a start this sum does not give as ps does: ps judges it.
-    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:01 2025") == :unknown
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:02 2025") == :unknown
     assert Holder.Process.proc_liveness(proc, 8, "Fri Nov  7 09:00:00 2025") == :gone
     # No boot time (no /proc, as on macOS): nothing is read gone.
     assert Holder.Process.proc_liveness(Path.join(ctx.dir, "none"), 8, "x") == :unknown

@@ -129,8 +129,11 @@ defmodule CodingAgentFramework.Scheduler do
   read gone there (a run's pid with its start time on its host, `Runs.state/2`, so a reused pid
   is another program's and its holder is gone; a job's end read on its host). An owner may
   answer `{:unknown, reason}` for as long as it cannot read the work, as `ps` under load does,
-  and forever for work that ended. The row's `unknown_since` keeps the time of the first of an
-  unbroken line of unknown answers about its holder: a `:live` answer ends the line, and since
+  and forever for work that ended. Only a failed read counts (`:ps`, `:timeout`, `{:read, _}`
+  or `{:timeout, _}`): a fixed answer, as `{:not_mine, key}` after a host's name changed in the
+  config or `{:bad_key, key}`, would stay so while the work runs, so it decides nothing and is
+  logged once per lease. The row's `unknown_since` keeps the time of the first of an
+  unbroken line of failed reads about its holder: a `:live` answer ends the line, and since
   it is in the row a restart (as at every deploy) does not start it again. An unknown answer
   `unknown_bound:` ms after the line's first counts the holder gone, and the lease is released
   `holder_gone`. A live run is released so only when its owner answered nothing known about it
@@ -153,6 +156,8 @@ defmodule CodingAgentFramework.Scheduler do
   """
 
   use GenServer
+
+  require Logger
 
   alias CodingAgentFramework.Pool.Place
   alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Short, Table}
@@ -380,6 +385,8 @@ defmodule CodingAgentFramework.Scheduler do
         seq: 0,
         monitored: MapSet.new(),
         unknown_bound: unknown_bound,
+        # The leases whose owner's fixed answer was logged, so it is logged once (F-442).
+        fixed: MapSet.new(),
         pool: pool,
         # Each pool host a placement found away, to the ms of that mark (F-394).
         away: %{},
@@ -802,8 +809,10 @@ defmodule CodingAgentFramework.Scheduler do
           if row.unknown_since, do: Table.unknown(s.db, id, nil)
           %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
 
-        {:unknown, _} ->
-          unknown(s, id, row.unknown_since)
+        {:unknown, reason} ->
+          if failed_read?(reason),
+            do: unknown(s, id, row.unknown_since),
+            else: fixed(s, id, reason)
       end
     else
       _no_owner -> s
@@ -834,8 +843,31 @@ defmodule CodingAgentFramework.Scheduler do
   defp known(:error, kind), do: {:unknown, {:no_owner, kind}}
   defp known(ok, _kind), do: ok
 
+  # Only an owner's read that failed, which may succeed next time, counts toward the bound
+  # (F-442). A fixed answer, as a key of another host after its name changed in the config, or
+  # a key not in the owner's form, would stay unknown while the work runs: it decides nothing.
+  defp failed_read?(:ps), do: true
+  defp failed_read?(:timeout), do: true
+  defp failed_read?({:read, _}), do: true
+  defp failed_read?({:timeout, _}), do: true
+  defp failed_read?(_fixed), do: false
+
+  defp fixed(s, id, reason) do
+    if MapSet.member?(s.fixed, id) do
+      s
+    else
+      Logger.warning("caf: the scheduler keeps lease #{id}: its owner answers #{inspect(reason)}")
+      %{s | fixed: MapSet.put(s.fixed, id)}
+    end
+  end
+
   defp forget(s, id) do
-    %{s | reclaim: MapSet.delete(s.reclaim, id), monitored: MapSet.delete(s.monitored, id)}
+    %{
+      s
+      | reclaim: MapSet.delete(s.reclaim, id),
+        monitored: MapSet.delete(s.monitored, id),
+        fixed: MapSet.delete(s.fixed, id)
+    }
   end
 
   # A request's own checks: a known class, units of declared resources, a holder; its units

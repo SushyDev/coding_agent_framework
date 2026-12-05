@@ -173,6 +173,34 @@ defmodule CodingAgentFramework.SchedulerTest do
       assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
     end
 
+    test "a fixed answer counts toward no bound, and is logged once", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      # A key of another host, as after its name changed in the config: the work may still run.
+      answers(ctx, "a", {:unknown, {:not_mine, "old-host:12"}})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
+          at(ctx, 5_000)
+          assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
+        end)
+
+      assert [_once] = Regex.scan(~r/keeps lease #{a}: .*not_mine/, log)
+    end
+
+    test "Table.unknown leaves a released row alone", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      answers(ctx, "a", :ended)
+      assert %{released_by: "monitor"} = checked(s)[a]
+
+      {:ok, db} = Table.open(ctx.opts[:db])
+      assert Table.unknown(db, a, 1_000_000) == :already
+      assert %{unknown_since: nil} = checked(s)[a]
+    end
+
     test "a live run answering unknown under the bound keeps its lease", ctx do
       s = start(ctx.opts, unknown_bound: 1_000)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))

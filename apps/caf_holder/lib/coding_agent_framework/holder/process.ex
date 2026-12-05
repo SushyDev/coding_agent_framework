@@ -439,7 +439,9 @@ defmodule CodingAgentFramework.Holder.Process do
   machine) with no program run, so load cannot make it fail as it makes `ps` fail (F-442):
   `:gone` when `<proc>/<pid>` is not there, `:live` when its start time, the boot time in
   `<proc>/stat` plus its start in ticks at 100 a second (Linux's `USER_HZ`), is `start` in this
-  module's form, and `:unknown` for anything else: a read that failed, or a start that differs,
+  module's form within a second (`ps`'s own sum, or a clock that NTP stepped since boot, can
+  give a second apart), and `:unknown` for anything else: a read that failed, or a start that
+  differs more,
   which `ps` then judges (a reused pid, or a start this sum does not give as `ps` does). So
   this read alone never takes a live process for gone. For a process of this machine only.
 
@@ -451,7 +453,10 @@ defmodule CodingAgentFramework.Holder.Process do
     with {:ok, boot} <- boot_time(proc),
          {:ok, line} <- stat_line(proc, pid),
          {:ok, ticks} <- start_ticks(line) do
-      if lstart(boot + div(ticks, 100)) == normal(start), do: :live, else: :unknown
+      secs = boot + div(ticks, 100)
+      start = normal(start)
+      # procps' boot-time sum, and a clock stepped by NTP since boot, can give a second apart.
+      if Enum.any?(-1..1, &(lstart(secs + &1) == start)), do: :live, else: :unknown
     else
       :gone -> :gone
       _ -> :unknown

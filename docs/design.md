@@ -1745,8 +1745,10 @@ any reply does (new-4).
     read gone there: a run's pid with its start time on its own host, so a reused pid is
     another program's, and a job's end read on its host. An owner answers unknown while it
     cannot read the work (`ps` failing or over its bound under load), and may for ever once the
-    work ended. So the lease row keeps the time of the first of an unbroken line of unknown
-    answers about its holder (`unknown_since`): a `live` answer ends the line, and a restart,
+    work ended. Only such a failed read counts: a fixed answer, as a key of another host after
+    its name changed in the config, stays so while the work runs, so it decides nothing and is
+    logged once per lease. So the lease row keeps the time of the first of an unbroken line of
+    failed reads about its holder (`unknown_since`): a `live` answer ends the line, and a restart,
     as at every deploy, keeps it. An unknown answer `unknown_bound` (per instance) after the
     line's first counts the holder gone, and the lease is released `holder_gone`. A live run is
     never released so while its owner reads it once within the bound, since each `live` answer

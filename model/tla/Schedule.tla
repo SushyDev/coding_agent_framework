@@ -491,7 +491,9 @@ Init ==
 
 \* The owner's answer about r's work (F-442): unknown while it cannot read it,
 \* which for live work lasts at most Outage answers in a row (but under
-\* LongOutage); else "ended", or "live" for work starting or live.
+\* LongOutage); else "ended", or "live" for work starting or live. Only a
+\* failing read is this unknown: a fixed answer (a key not the owner's, as
+\* after a host's name changed) counts toward no bound, so it is not here.
 Owner(r) ==
     IF /\ reading[r] = "unknown"
        /\ work[r] = "ended" \/ unknownFor[r] < Outage \/ Break = "LongOutage"
