@@ -69,7 +69,8 @@ defmodule CodingAgentFramework.Limits do
     reset plus the margin, its mark clears. With no account to move to, its row says why;
 
   **On the one shape** (F-182), as `CodingAgentFramework.AbsentMains` is: each limit is the
-  symptom `limited`, shown only (state `limited:<agent>:<until>`), and each act's phase its own
+  symptom `limited`, shown only (state `limited:<agent>:<until>`), and past the go-ons' bound
+  also `stuck_limit`, shown only (F-441's new-1); each act's phase its own
   kind with state `<kind>:<agent>:<until>`, recorded in the `Watch` first; a kind off the list
   or past its cap is asked (`Watch.ask/4`), and the act waits; else it is claimed in `Acts`
   under this healer's actor, acts once, and its answer settles the claim. A press after a
@@ -472,6 +473,19 @@ defmodule CodingAgentFramework.Limits do
     })
   end
 
+  # The symptom `stuck_limit` (F-441's new-1), shown only: past the go-ons' bound the prompt has
+  # no deadline, so the operator sees the agent among the symptoms, not only in the inbox.
+  defp record_stuck(s, row, l, goes) do
+    Watch.record(s.watch, %{
+      kind: "stuck_limit",
+      target: row.name,
+      state: key("stuck_limit", row, l),
+      source: s.actor,
+      since: now(s),
+      evidence: %{account: row.account, window: l["window"], until: l["until"], goes: goes}
+    })
+  end
+
   # A delegate whose move is due is moved before its screen is read (F-416b, Limit.tla's Away
   # from `look`): the Mover's stop ends Claude Code's own wait or its menu. A move the `Watch`
   # does not let go leaves the screen to read.
@@ -542,6 +556,7 @@ defmodule CodingAgentFramework.Limits do
         away(s, list, row, l)
 
       goes >= s.bound ->
+        record_stuck(s, row, l, goes)
         ask(s, row, l, "#{goes} go-ons in a row each hit a limit again")
 
       true ->
@@ -1024,7 +1039,7 @@ defmodule CodingAgentFramework.Limits do
   defp pass(s, rows) do
     limited = for row <- rows, l = Agents.limit(row), do: {row, l}
 
-    for kind <- ~w(limited limit_menu limit_reset limit_far) do
+    for kind <- ~w(limited limit_menu limit_reset limit_far stuck_limit) do
       present = %{
         targets: Enum.map(limited, fn {row, _} -> row.name end),
         states: Enum.map(limited, fn {row, l} -> key(kind, row, l) end)

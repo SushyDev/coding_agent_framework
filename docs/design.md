@@ -5320,10 +5320,13 @@ main it lists `main_move_after` after it joined (the config's `limits` option, 3
 default: long enough for a person at the desk to answer, short beside a reset `move_after` or
 more away), where `Mover.room/2` finds an account with room, `by` `deadline`, once per limit as
 an answer's move; with no room it waits. At the reset plus the margin any `limit` prompt no
-one answered goes on by itself: the row is `idle`, so the word goes as at any reset. Not past
-the bound, not a second time for a limit whose word already went (`noted`; a word refused or
-lost stays a person's), and not while the screen shows the menu or Claude Code's own wait,
-where a word could go into a turn that runs; such a prompt shows no deadline. `Limit.tla` gains
+one answered goes on by itself: the row is `idle`, so the word goes as at any reset. A prompt
+goes on by itself at most once per limit: not a second time for a limit whose word already
+went (`noted`; a word refused or lost stays a person's). Not past the bound either, where the
+prompt stays a person's and the healer records the symptom `stuck_limit`, shown only, so the
+operator sees it. And not while the screen shows the menu or Claude Code's own wait, where a
+word could go into a turn that runs. Such a prompt shows no deadline. A prompt that leaves
+`prompt` past its deadline closes as `{:framework, :default}`, as a start's does. `Limit.tla` gains
 AccountDeadline, PromptDeadline and GoesOnAt; `NoAgentLeftLimited` no longer counts an open
 prompt as an end, and `Break_Limit_NoDeadline` (the design before) fails it. Not built here: a
 row to a limited agent queued while the session file still reads `busy` after the reset

@@ -350,6 +350,11 @@ defmodule CodingAgentFramework.LimitsTest do
     assert limit(ctx, "app-epic")["why"] =~ "3 go-ons"
     refute_received {:word, _, _, _}
 
+    # F-441's new-1: the bound's prompt has no deadline, and the operator sees `stuck_limit`.
+    assert limit(ctx, "app-epic")["deadline"] == nil
+    assert {:ok, [%{status: "open", state: stuck}]} = Watch.read(ctx.watch, kind: "stuck_limit")
+    assert stuck == "stuck_limit:app-epic:#{@until}"
+
     agent!(ctx, "app-api", status: "stopped", reason: "exited")
     hit!(ctx, "app-api", "b1")
     assert settle(healer, ctx, "app-api") == "word"

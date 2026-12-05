@@ -137,7 +137,7 @@ defmodule CodingAgentFramework.Prompts do
   | `login` | a check before a start or a resume finds the account logged in | `{:framework, :logged_in}` |
   | start's `limit` | its deadline passes: its owner takes the wait | `{:framework, :default}`, else `{:framework, :passed}` |
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
-  | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on | `{:framework, :passed}` |
+  | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on (F-441) | `{:framework, :default}` past its deadline, else `{:framework, :passed}` |
   | any with an agent | its agent row ended or stopped first | `{:framework, :ended}` |
 
   `{:framework, why}` names the framework's own close: `:expired` (a deadline passed, no

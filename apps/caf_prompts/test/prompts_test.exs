@@ -710,6 +710,38 @@ defmodule CodingAgentFramework.PromptsTest do
     assert steps == ["look", "look"]
   end
 
+  # F-441's new-5: an agent's `limit` prompt that leaves `prompt` past its deadline was closed by
+  # that deadline, `{:framework, :default}`, as a start's is; one that leaves before it passed.
+  test "a limit prompt closed by its deadline closes as the default", ctx do
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    future = System.os_time(:millisecond) + 3_600_000
+
+    for {name, deadline} <- [{"alpha", 77}, {"beta", future}] do
+      row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+      id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+      Sessions.Table.update(table, id, status: "running")
+      asked = %{"until" => 9, "step" => "prompt", "why" => "far", "deadline" => deadline}
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, asked)
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [_, _]} = Prompts.read(ctx.prompts, kind: "limit")
+
+    for name <- ~w(alpha beta) do
+      l = Sessions.Limit.of(Sessions.Table.get(table, "test", name))
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, %{l | "step" => "idle"})
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, []} = Prompts.read(ctx.prompts, kind: "limit")
+
+    assert {:ok, %{prompts: [%{status: "closed", by: {:framework, :default}}]}} =
+             Prompts.answered(ctx.prompts, agent: "alpha")
+
+    assert {:ok, %{prompts: [%{status: "closed", by: {:framework, :passed}}]}} =
+             Prompts.answered(ctx.prompts, agent: "beta")
+  end
+
   test "a usage limit's limit and usage_credits prompts, each answered once", ctx do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
     row = %{host: "test", name: "alpha", socket: "alpha", account: "work", cwd: ctx.dir}
