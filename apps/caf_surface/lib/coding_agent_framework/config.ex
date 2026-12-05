@@ -58,7 +58,7 @@ defmodule CodingAgentFramework.Config do
     takes no request that names it by `where: %{host: name}`. An entry without it has no beat.
     A pool entry reached as `caf` (`Hosts.declare/1`) keeps its `dir` in caf's home
     (`Host.in_caf_home?/1`), or is refused `{:bad, :hosts, {name, {:dir_outside_caf_home,
-    dir}}}`: caf cannot write elsewhere (F-375);
+    dir}}}`: the module gives caf its home alone (F-375);
 
         iex> mac = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
@@ -1048,7 +1048,7 @@ defmodule CodingAgentFramework.Config do
     end)
   end
 
-  # F-380's new-5: caf can write only in its home, so such a `dir` would fail at the first
+  # F-380's new-5: the module gives caf its home alone, so such a `dir` would fail at the first
   # placement; it is refused at the start instead.
   defp outside_caf_home(name, %{pool: true, host: host, dir: dir}) do
     if Host.caf?(host) and not Host.in_caf_home?(dir), do: {name, {:dir_outside_caf_home, dir}}

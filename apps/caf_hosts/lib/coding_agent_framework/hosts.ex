@@ -341,12 +341,12 @@ defmodule CodingAgentFramework.Hosts do
 
     with {:ok, %{status: 0, output: out}} <-
            Shell.run(decl.host, "/bin/sh", ["-c", @read_facts, "sh" | files], timeout: timeout),
-         lines =
-           for(l <- String.split(out, "\n", trim: true), do: String.split(l, "\t", parts: 2)),
-         [] <- for(["missing", t] <- lines, t in ["programs", "locale"], do: String.to_atom(t)),
-         [locale | _] = for(["locale", l] <- lines, do: l) ++ [""],
+         lines = facts_lines(out),
+         locales = for({"locale", l} <- lines, l != "", do: l),
+         [] <- missing_facts(lines, locales),
+         [locale | _] = locales,
          true <- locale == decl.host.locale || {:other_locale, locale},
-         text = Enum.map_join(for(["programs", l] <- lines, do: l), &(&1 <> "\n")),
+         text = Enum.map_join(for({"programs", l} <- lines, do: l), &(&1 <> "\n")),
          {:ok, programs} <- Programs.read(decl.host, text, needs(decl.host)) do
       {:ok, entry(decl, %{programs | charmap: "UTF-8"})}
     else
@@ -355,6 +355,21 @@ defmodule CodingAgentFramework.Hosts do
       {:refused, {:not_found, missing}} -> {:refused, {:no_program, name, missing}}
       _no_answer -> {:refused, {:host_away, name}}
     end
+  end
+
+  # Each line the read printed as its tag and its text, the text without the blanks or the `\r`
+  # an edit on another system may leave around it.
+  defp facts_lines(out) do
+    for line <- String.split(out, "\n", trim: true),
+        [tag, text] <- [String.split(line, "\t", parts: 2)],
+        do: {tag, String.trim(text)}
+  end
+
+  # The files missing, and a locale file with no line counts as missing too.
+  defp missing_facts(lines, locales) do
+    missing = for {"missing", t} <- lines, t in ["programs", "locale"], do: String.to_atom(t)
+
+    if locales == [] and :locale not in missing, do: missing ++ [:locale], else: missing
   end
 
   # The rsync a ready host was found with was checked then: only a new one is asked its version.

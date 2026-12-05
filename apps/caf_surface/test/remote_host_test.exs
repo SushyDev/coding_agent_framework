@@ -166,8 +166,15 @@ defmodule CodingAgentFramework.RemoteHostTest do
   end
 
   test "a pool host has its beat beside Hosts, and the panel shows its beat (F-368)", c do
-    # Its dir is the test's, outside caf's home, so it is reached as the test's own user (F-375).
+    # `mac`'s dir is the test's, outside caf's home, so it is reached as the test's own user;
+    # `box` is reached as caf, its dir in caf's home (F-375). Neither is placed on here.
     {:ssh, ssh, "mac"} = c.mac.reach
+
+    box = %{
+      host: Host.ssh("box", ssh, "box", program!(:kill)),
+      dir: "/var/lib/caf/caf",
+      pool: true
+    }
 
     entry = %{
       host: %{c.mac | reach: {:ssh, ssh, "me@mac"}},
@@ -181,7 +188,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       programs: c.config.programs,
       env: %{path: "/nonexistent"},
       agents: false,
-      hosts: %{"mac" => entry},
+      hosts: %{"mac" => entry, "box" => box},
       pool: %{revision: "abc"},
       resources: c.config.resources,
       pressure: c.config.pressure
@@ -194,12 +201,14 @@ defmodule CodingAgentFramework.RemoteHostTest do
     parts =
       CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}, id: :pool))
 
-    assert is_pid(parts[{:beat, "mac"}])
+    assert is_pid(parts[{:beat, "mac"}]) and is_pid(parts[{:beat, "box"}])
 
-    assert {:ok, %{hosts: %{"mac" => %{pool: pool}}}} =
+    assert {:ok, %{hosts: %{"mac" => %{pool: pool}, "box" => %{pool: caf_pool}}}} =
              CodingAgentFramework.holds(config.instance)
 
-    assert pool.state in [:none, :fresh]
+    assert pool.state in [:none, :fresh] and caf_pool.state in [:none, :fresh]
+    assert {:ok, %{host: %{reach: {:ssh, _, "caf@box"}}}} = Hosts.beat_of(parts[:hosts], "box")
+    assert {:ok, %{host: %{reach: {:ssh, _, "me@mac"}}}} = Hosts.beat_of(parts[:hosts], "mac")
 
     # The tree's Scheduler grants from the beats (F-370): the host has no revision file, so
     # its beat vetoes it and a pool request waits; a request naming the pool host is refused.

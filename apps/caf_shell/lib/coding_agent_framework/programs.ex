@@ -252,7 +252,11 @@ defmodule CodingAgentFramework.Programs do
   """
   @spec read(Host.t(), String.t(), [name]) :: {:ok, t} | {:refused, {:not_found, [name]}}
   def read(%Host{} = host, text, names) when is_binary(text) do
-    lines = for l <- String.split(text, "\n", trim: true), do: String.split(l, "\t", parts: 2)
+    # Each word trimmed of blanks and a `\r`, so a path left empty is not absolute and is dropped.
+    lines =
+      for l <- String.split(text, "\n", trim: true),
+          do: l |> String.split("\t", parts: 2) |> Enum.map(&String.trim/1)
+
     # A line that is not the os's is nil, so the read never takes another line (F-336).
     os =
       Enum.find_value(

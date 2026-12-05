@@ -183,6 +183,34 @@ defmodule CodingAgentFramework.HostsTest do
     assert :dtach in missing and :sh not in missing
   end
 
+  test "a caf pool host's facts are read through CRLF and blanks, and an empty locale is none",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    hosts = pool(c, %{"pool" => %{host: mac, dir: "/caf", pool: true}}, :crlf)
+
+    # A locale file that exists with no line is no locale, never the locale "".
+    File.write!(Path.join(c.facts, "locale"), "")
+    assert {:refused, {:no_facts, "pool", [:locale]}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    File.write!(Path.join(c.facts, "locale"), " \r\n")
+    assert {:refused, {:no_facts, "pool", [:locale]}} = Hosts.reach(hosts, "pool", :place, 5_000)
+
+    # Written on a system whose lines end in CRLF: the same locale and paths.
+    File.write!(Path.join(c.facts, "locale"), "C.UTF-8\r\n")
+    crlf = c.facts |> Path.join("programs") |> File.read!() |> String.replace("\n", "\r\n")
+    File.write!(Path.join(c.facts, "programs"), crlf)
+
+    assert {:ok, %{programs: programs}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert {:ok, "/etc/profiles/per-user/caf/bin/dtach"} = Programs.fetch(programs, :dtach)
+    assert Programs.os(programs) == :linux
+
+    # A path left empty, or not absolute, is dropped as a line with no tab is.
+    lines = String.replace(crlf, "dtach\t/etc/profiles/per-user/caf/bin/dtach", "dtach\t \r")
+    File.write!(Path.join(c.facts, "programs"), String.replace(lines, "flock\t/", "flock /"))
+
+    assert {:refused, {:no_program, "pool", missing}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert Enum.sort(missing) == [:dtach, :flock]
+  end
+
   test "NotPlacedAway: a ready host that stops answering refuses new work, then joins", c do
     assert {:ok, _} = Hosts.reach(c.hosts, "mac", :place, 5_000)
     File.write!(Path.join(c.dir, "down"), "")

@@ -2004,7 +2004,9 @@ being `/var/lib/caf` or `/Users/caf`, the module's defaults. Nothing is read fro
 start, so its OS is not known there and either home is taken. Joining
 by a bare ssh connection to an account of the host's own, with nothing set up there, is gone.
 A pool host reached as `caf` is placed on from the two files the module publishes, in one ssh,
-never probed (the bullets below). What a job there reaches on
+never probed (the bullets below). Its programs are the profile paths the file names, even when
+the entry's `env` names a `PATH` of its own: that `PATH` is not searched for them, though the
+held programs still run with it. Its entry's `locale` must be the published one, `C.UTF-8`. What a job there reaches on
 the workstation (a database that listens only on a Unix socket here, a TCP port) still comes to
 it through the ssh connection, as the job's forwards (F-330), until those go (F-374).
 
