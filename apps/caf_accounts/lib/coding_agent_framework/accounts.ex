@@ -128,7 +128,8 @@ defmodule CodingAgentFramework.Accounts do
   Creates the account's config directory and writes its framework files from `data`:
   `:settings` (a map of Claude Code settings), `:by_kind` (`%{main: settings, delegate:
   settings}`, laid over `:settings` in the parent file or the delegate file only, with
-  `permissions` rule lists added as `overlay/5` adds them), `:hooks` (the settings' `hooks` map) and
+  `permissions` rule lists added as `overlay/5` adds them, and a key set to nil dropped from
+  that kind's file), `:hooks` (the settings' `hooks` map) and
   `:mcp_servers` (a map of server name to its config) and `:programs` (the host's `Programs`,
   for the status line command, which needs its sh and cat) and `:intake` (`%{port: port, secret:
   secret}`, and `tools:`, the tool callbacks the app gives `Intake`: the http hooks of
@@ -396,11 +397,15 @@ defmodule CodingAgentFramework.Accounts do
   end
 
   # F-446: each file is the shared settings, its kind's over them (rule lists added), then the
-  # framework's own keys over both.
+  # framework's own keys over both. A key the kind sets to nil is dropped from that file alone,
+  # so a shared setting can be turned off for one kind.
   defp encode(account, shared, kinds, own, mcp_servers) do
     file = fn kind ->
+      dropped = for {key, nil} <- kinds[kind], do: key
+
       shared
       |> Map.merge(kinds[kind], &merge/3)
+      |> Map.drop(dropped)
       |> Map.merge(own)
       |> own_entries()
     end

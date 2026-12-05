@@ -276,6 +276,10 @@ defmodule CodingAgentFramework.ConfigTest do
              {:refused,
               {:bad, :claude_settings_by_kind, {:delegate, {:reserved_skill, "auto-mode-setup"}}}}
 
+    # A nil turns a shared key off for that kind, so it is not checked as a value.
+    off = %{delegate: %{"autoCompactWindow" => nil}}
+    assert {:ok, %Config{claude_settings_by_kind: ^off}} = new(claude_settings_by_kind: off)
+
     assert new(claude_settings_by_kind: %{main: %{"autoCompactWindow" => 99_999}}) ==
              {:refused, {:bad, :claude_settings_by_kind, {:main, {:autoCompactWindow, 99_999}}}}
 

@@ -169,6 +169,12 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
       assert JSON.decode!(File.read!(path))["permissions"]["allow"] == rules
     end
 
+    # A shared key set to nil for delegates is dropped from their file alone.
+    off = %{settings: shared, by_kind: %{delegate: %{"theme" => nil}}}
+    {:ok, account} = Accounts.prepare(accounts, "work", off)
+    refute Map.has_key?(JSON.decode!(File.read!(account.settings.delegate)), "theme")
+    assert JSON.decode!(File.read!(account.settings.parent))["theme"] == "dark"
+
     for bad <- [%{interactive: %{}}, %{main: []}, []] do
       assert Accounts.prepare(accounts, "work", %{by_kind: bad}) ==
                {:refused, {:bad, :by_kind}}

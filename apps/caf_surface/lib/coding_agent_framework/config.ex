@@ -124,7 +124,8 @@ defmodule CodingAgentFramework.Config do
     default), Claude Code settings for one kind of session only, laid over `claude_settings`:
     `main`'s go into each account's main session file, `delegate`'s into its delegate file
     (`Accounts.prepare/3`'s `:by_kind`). Their `permissions` rule lists add to the shared
-    ones; any other key replaces the shared one. A reserved key is refused as under
+    ones; any other key replaces the shared one, and a key set to nil drops it from that
+    kind's file alone, leaving Claude Code's own default there. A reserved key is refused as under
     `claude_settings`, named with its kind, `{:bad, :claude_settings_by_kind, {kind, why}}`,
     and any other kind `{:bad, :claude_settings_by_kind, {:kind, kind}}`;
 
@@ -1129,7 +1130,10 @@ defmodule CodingAgentFramework.Config do
   defp bad_by_kind(_kinds), do: :not_a_map
 
   # A kind's own keys only: the shared defaults are checked once, under `claude_settings`.
-  defp bad_kind_settings(settings) when is_map(settings), do: bad_settings(settings, settings)
+  # A key set to nil drops the shared one from the kind's file, so it is checked as absent.
+  defp bad_kind_settings(settings) when is_map(settings),
+    do: bad_settings(settings, Map.reject(settings, fn {_key, value} -> value == nil end))
+
   defp bad_kind_settings(_settings), do: :not_a_map
 
   defp operator?(fields) do
