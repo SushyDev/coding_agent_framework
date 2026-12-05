@@ -622,6 +622,40 @@ defmodule CodingAgentFramework.RunsTest do
       Task.await(run, 20_000)
     end
 
+    # F-442: on this machine /proc is read before ps, so a ps that fails, as under load, turns
+    # neither a live run whose start /proc gives nor a gone pid into unknown.
+    test "a failing ps hides neither a live run nor a gone one on this machine", ctx do
+      s = serve(ctx)
+      ran = Path.join(ctx.dir, "ran")
+      held = ~s(echo held > '#{ran}'; exec '#{program!(:sleep)}' 60)
+      run = Task.async(fn -> wrapped(ctx.runs, "toolu_q", held) end)
+      {:ok, _} = read_when(ran, "held")
+      {:held, %{holder: {"run", key}}} = released?(s, "toolu_q")
+      [pid, _start] = String.split(key, " ", parts: 2)
+      broken = %{ctx.runs | ps: Path.join(ctx.dir, "no-ps")}
+
+      case :os.type() do
+        {:unix, :linux} ->
+          assert Runs.state(broken, key) == :live
+          # A start /proc does not give is left to ps, which fails: unknown, never ended.
+          assert Runs.state(broken, pid <> " Thu Jan  1 00:00:00 1970") == {:unknown, :ps}
+
+        _ ->
+          assert Runs.state(broken, key) == {:unknown, :ps}
+      end
+
+      # Without /proc, ps alone: its failure is unknown.
+      assert Runs.state(%{broken | proc: nil}, key) == {:unknown, :ps}
+
+      {:ok, _} = kill(pid, "-KILL")
+      Task.await(run, 20_000)
+
+      if :os.type() == {:unix, :linux} do
+        gone = fn -> if Runs.state(broken, key) == :ended, do: {:ok, :ended} end
+        assert {:ok, :ended} = await(gone)
+      end
+    end
+
     # F-302: an unknown answer is no answer. The wrapper asks again until its bound, then
     # exits 75 and nothing ran, unless its caller set CAF_RUN_UNLEASED=1.
     test "with no Scheduler it asks again until its bound, then exits 75 and runs nothing", ctx do

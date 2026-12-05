@@ -129,14 +129,15 @@ defmodule CodingAgentFramework.Scheduler do
   read gone there (a run's pid with its start time on its host, `Runs.state/2`, so a reused pid
   is another program's and its holder is gone; a job's end read on its host). An owner may
   answer `{:unknown, reason}` for as long as it cannot read the work, as `ps` under load does,
-  and forever for work that ended. The `Scheduler` keeps, in memory, the time of the first of
-  an unbroken line of unknown answers about each lease: a `:live` or `:ended` answer ends the
-  line, and a restart starts it afresh. An unknown answer `unknown_bound:` ms after the line's
-  first counts the holder gone, and the lease is released `holder_gone`. A live run is
-  released so only when its owner answered nothing known about it for the whole bound: each
-  `:live` read starts the bound again, so a run that is only slow to answer, read once in the
-  bound, keeps its lease. The bound is set past the longest its owners stay unable to read live
-  work (`Schedule.tla`'s `Outage`); under that it never counts a live run gone.
+  and forever for work that ended. The row's `unknown_since` keeps the time of the first of an
+  unbroken line of unknown answers about its holder: a `:live` answer ends the line, and since
+  it is in the row a restart (as at every deploy) does not start it again. An unknown answer
+  `unknown_bound:` ms after the line's first counts the holder gone, and the lease is released
+  `holder_gone`. A live run is released so only when its owner answered nothing known about it
+  for the whole bound: each `:live` read starts the bound again, so a run that is only slow to
+  answer, read once in the bound, keeps its lease. The bound is set past the longest its owners
+  stay unable to read live work (`Schedule.tla`'s `Outage`); under that it never counts a live
+  run gone.
 
   **Telemetry**: `[:coding_agent_framework, :scheduler, :grant]` with `%{wait: ms}`, and
   `[:coding_agent_framework, :scheduler, :refusal]` with `%{count: 1}`, each with the class,
@@ -378,8 +379,6 @@ defmodule CodingAgentFramework.Scheduler do
         rot: %{},
         seq: 0,
         monitored: MapSet.new(),
-        # Each lease whose owner's answers are unknown, to the ms of the first in a row (F-442).
-        unknown: %{},
         unknown_bound: unknown_bound,
         pool: pool,
         # Each pool host a placement found away, to the ms of that mark (F-394).
@@ -791,7 +790,7 @@ defmodule CodingAgentFramework.Scheduler do
   # A row not among the unreleased ones was released: it is forgotten.
   defp ask_owner(s, id, nil, _by), do: forget(s, id)
 
-  defp ask_owner(s, id, %{holder: {kind, key}}, by) do
+  defp ask_owner(s, id, %{holder: {kind, key}} = row, by) do
     with {:ok, owner} <- Map.fetch(s.holders, kind) |> known(kind) do
       case owner.(key) do
         :ended ->
@@ -799,10 +798,12 @@ defmodule CodingAgentFramework.Scheduler do
           forget(s, id)
 
         :live ->
+          # `Schedule.tla`'s ReadLive: a known answer ends the line of unknown ones.
+          if row.unknown_since, do: Table.unknown(s.db, id, nil)
           %{forget(s, id) | monitored: MapSet.put(s.monitored, id)}
 
         {:unknown, _} ->
-          unknown(s, id)
+          unknown(s, id, row.unknown_since)
       end
     else
       _no_owner -> s
@@ -812,16 +813,21 @@ defmodule CodingAgentFramework.Scheduler do
   defp ask_owner(s, _id, _no_holder, _by), do: s
 
   # `Schedule.tla`'s AskUnknown and GoneByBound (F-442): an unknown answer decides nothing until
-  # the line of them about this lease has lasted the bound; then its holder counts as gone.
-  defp unknown(s, id) do
+  # the line of them about this lease has lasted the bound; then its holder counts as gone. The
+  # line's first time is in the row, so a restart, as at every deploy, does not start it again.
+  defp unknown(s, id, nil) do
+    Table.unknown(s.db, id, now(s))
+    s
+  end
+
+  defp unknown(s, id, since) do
     t = now(s)
-    since = Map.get(s.unknown, id, t)
 
     if s.unknown_bound != nil and t - since >= s.unknown_bound do
       if Table.release(s.db, id, "holder_gone", t) == :released, do: announce(s, id)
       forget(s, id)
     else
-      %{s | unknown: Map.put(s.unknown, id, since)}
+      s
     end
   end
 
@@ -829,12 +835,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp known(ok, _kind), do: ok
 
   defp forget(s, id) do
-    %{
-      s
-      | reclaim: MapSet.delete(s.reclaim, id),
-        monitored: MapSet.delete(s.monitored, id),
-        unknown: Map.delete(s.unknown, id)
-    }
+    %{s | reclaim: MapSet.delete(s.reclaim, id), monitored: MapSet.delete(s.monitored, id)}
   end
 
   # A request's own checks: a known class, units of declared resources, a holder; its units

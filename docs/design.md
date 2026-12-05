@@ -1745,13 +1745,19 @@ any reply does (new-4).
     read gone there: a run's pid with its start time on its own host, so a reused pid is
     another program's, and a job's end read on its host. An owner answers unknown while it
     cannot read the work (`ps` failing or over its bound under load), and may for ever once the
-    work ended. So the `Scheduler` keeps the time of the first of an unbroken line of unknown
-    answers about each lease, in memory: a known answer ends the line, and a restart starts it
-    again. An unknown answer `unknown_bound` (per instance) after the line's first counts the
-    holder gone, and the lease is released `holder_gone`. A live run is never released so while
-    its owner reads it once within the bound, since each `live` answer starts the bound again;
-    the bound is set past the longest an owner stays unable to read live work (the model's
-    `Outage`; its Break `LongOutage` shows a live run's lease released when it is not). Both
+    work ended. So the lease row keeps the time of the first of an unbroken line of unknown
+    answers about its holder (`unknown_since`): a `live` answer ends the line, and a restart,
+    as at every deploy, keeps it. An unknown answer `unknown_bound` (per instance) after the
+    line's first counts the holder gone, and the lease is released `holder_gone`. A live run is
+    never released so while its owner reads it once within the bound, since each `live` answer
+    starts the bound again; the bound is set past the longest an owner stays unable to read
+    live work (the model's `Outage`; its Break `LongOutage` shows a live run's lease released
+    when it is not). On its own host a run's owner reads `/proc` before `ps`, with no program
+    run: a pid not there is ended, and a start there that is the recorded one is live; any
+    other start is left to `ps`. So load turns neither a gone local run nor a live one into
+    unknown, and for local runs `Outage` is the time a `/proc` read fails, not `ps`'s; the
+    assumption then bears on a reused pid that `ps` cannot read, on another host's runs and on
+    jobs, whose ends are read there. Both
     release by `UPDATE … WHERE id = ? AND
     released_at IS NULL`, so exactly one succeeds. A resource the lease guards (a heavy slot's
     script, a lock file) carries the lease id and refuses a holder whose id is not current.

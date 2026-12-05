@@ -164,8 +164,10 @@
 (* The owner may answer `unknown` (Runs.state when `ps` fails or takes     *)
 (* over its bound, as under load), and for work that ended it may answer   *)
 (* so forever (`reading` "unknown"). The Scheduler counts the answers in  *)
-(* a row that were unknown (`unknownFor`, in memory; a `live` answer       *)
-(* restarts it, a restart forgets it), and at the bound counts the holder  *)
+(* a row that were unknown (`unknownFor`, durable: the lease row's        *)
+(* `unknown_since`; a `live` answer restarts it, and a restart or a stop   *)
+(* keeps it, since one comes at every deploy), and at the bound counts the *)
+(* holder                                                                  *)
 (* gone and releases its lease `holder_gone` (GoneByBound), so a dead     *)
 (* holder's lease is released however its owner answers                   *)
 (* (`HolderGoneReleased`; under NoUnknownBound it never is). The bound    *)
@@ -363,14 +365,14 @@ VARIABLES
     cut,        \* ghost: r -> the Scheduler held it queued when the listener stopped
     firstAsk,   \* the requester's: r -> the stamp of its first ask, which its asks carry (F-412)
     reading,    \* environment: r -> whether its owner can read its work now: "known" or "unknown"
-    unknownFor  \* in memory: r -> the owner's answers in a row about r's lease that were unknown
+    unknownFor  \* durable: r -> the owner's answers in a row about r's lease that were unknown
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
           crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
 \* changes the first ask time (Stamps). Only the sweep's own steps, the
-\* environment's reading, a restart and a stop change the sweep's count (F-442).
+\* environment's reading change the sweep's count (F-442).
 drainVars == <<draining, stops, cut>>
 goneVars == <<reading, unknownFor>>
 Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor>>
@@ -729,9 +731,9 @@ GoneByBound(i) ==
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes,
                    caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor>>
 
-\* A restart: the queue, the timers, the answers owed, the monitors, the
-\* sweep's count and the mailbox go; the leases, the requesters and the
-\* owners' rows stay.
+\* A restart: the queue, the timers, the answers owed, the monitors and the
+\* mailbox go; the leases (the sweep's count in them, F-442), the
+\* requesters and the owners' rows stay.
 Crash ==
     /\ crashes < MaxCrashes /\ ~draining
     /\ crashes' = crashes + 1
@@ -741,9 +743,8 @@ Crash ==
     /\ pending' = [r \in Reqs |-> "none"]
     /\ monitored' = {}
     /\ inbox' = [r \in Reqs |-> "none"]
-    /\ unknownFor' = [r \in Reqs |-> 0]
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
-                   stops, cut, firstAsk, reading>>
+                   stops, cut, firstAsk, reading, unknownFor>>
 
 -----------------------------------------------------------------------------
 (* The environment *)
@@ -859,8 +860,8 @@ DrainStarts ==
 \* is cut (`cut`). A wrapper it no longer holds (after a restart, before
 \* its plug asked again) is answered `retry scheduler_gone` by its plug,
 \* whose bound is under the listener's, and is cut only under NoWatch
-\* (F-350). The Scheduler's memory goes, as at a restart (the sweep's count
-\* too), and the drain with it; the rows, the owners' rows and the wrappers stay. A wrapper
+\* (F-350). The Scheduler's memory goes, as at a restart, and the drain
+\* with it; the rows (the sweep's count among them), the owners' rows and the wrappers stay. A wrapper
 \* between its asks has no ask open to cut.
 Stops ==
     /\ draining
@@ -876,9 +877,8 @@ Stops ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ draining' = FALSE
     /\ stops' = stops + 1
-    /\ unknownFor' = [r \in Reqs |-> 0]
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
-                   firstAsk, reading>>
+                   firstAsk, reading, unknownFor>>
 
 Next ==
     \/ Stamps(\E r \in Reqs : Ask(r) \/ Reask(r))

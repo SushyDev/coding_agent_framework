@@ -148,7 +148,9 @@ defmodule CodingAgentFramework.Runs do
   alias CodingAgentFramework.Pool.Place
 
   @enforce_keys [:home, :heavy, :host, :env, :ps]
-  defstruct [:home, :heavy, :host, :env, :ps]
+  # `proc` (F-442): the directory that stands for `/proc`, read by `state/2` before `ps` on a
+  # host of this machine; nil reads `ps` alone.
+  defstruct [:home, :heavy, :host, :env, :ps, proc: "/proc"]
 
   @type t :: %__MODULE__{}
   @type class :: :heavy | :builder | :landing
@@ -978,21 +980,40 @@ defmodule CodingAgentFramework.Runs do
   The owner's answer for a lease whose holder is `{"run", key}`, `key` the wrapper's `"<pid>
   <start time>"`: `:live` while that process runs, `:ended` once its pid is gone or another
   program's, `{:unknown, reason}` when `ps` cannot say. For the `Scheduler`'s `holders:`.
+
+  On a host of this machine it reads `/proc` first (`proc`, F-442;
+  `Holder.Process.proc_liveness/3`), which runs no program, so load cannot turn a gone pid, or
+  a live one whose start it reads, into unknown. A pid not there is `:ended`, a start that is
+  the recorded one `:live`; anything else is left to `ps`, so a start `/proc` does not give as
+  `ps` does costs one `ps`, never a live run taken for ended.
   """
   @spec state(t, String.t()) :: :live | :ended | {:unknown, term}
   def state(%__MODULE__{} = runs, key) do
     with [pid, start] <- String.split(key, " ", parts: 2),
          {pid, ""} when pid > 0 <- Integer.parse(pid),
          start when start != "" <- Holder.Process.normal(start) do
-      opts = [env: runs.env, ps: runs.ps, timeout: @ps_timeout]
-
-      case Holder.Process.liveness(runs.host, [{pid, start}], opts) do
-        %{{^pid, ^start} => :live} -> :live
-        %{{^pid, ^start} => gone} when gone in [:gone, :replaced] -> :ended
-        _ -> {:unknown, :ps}
+      case proc(runs, pid, start) do
+        :live -> :live
+        :gone -> :ended
+        :unknown -> by_ps(runs, pid, start)
       end
     else
       _ -> {:unknown, {:bad_key, key}}
+    end
+  end
+
+  defp proc(%{host: %{reach: :local}, proc: proc}, pid, start) when is_binary(proc),
+    do: Holder.Process.proc_liveness(proc, pid, start)
+
+  defp proc(_runs, _pid, _start), do: :unknown
+
+  defp by_ps(runs, pid, start) do
+    opts = [env: runs.env, ps: runs.ps, timeout: @ps_timeout]
+
+    case Holder.Process.liveness(runs.host, [{pid, start}], opts) do
+      %{{^pid, ^start} => :live} -> :live
+      %{{^pid, ^start} => gone} when gone in [:gone, :replaced] -> :ended
+      _ -> {:unknown, :ps}
     end
   end
 

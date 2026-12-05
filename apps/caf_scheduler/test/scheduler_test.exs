@@ -118,6 +118,8 @@ defmodule CodingAgentFramework.SchedulerTest do
     test "a holder that died with no cue is read gone on the interval", ctx do
       s = start(ctx.opts, interval: 20)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      # The grant's own cue; the next one for this lease is its release.
+      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
 
       answers(ctx, "a", :ended)
       assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
@@ -145,6 +147,30 @@ defmodule CodingAgentFramework.SchedulerTest do
       s = start(ctx.opts, unknown_bound: 1_000)
       assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
       refute_received {:cue, %{ids: [^a]}}
+    end
+
+    test "a restart keeps the line of unknown answers, which is in the row", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      answers(ctx, "a", {:unknown, :ps})
+      assert %{unknown_since: 1_000_000, released_at: nil} = checked(s)[a]
+
+      # A deploy's restart: the new Scheduler reads the line's first time from the row.
+      stop_supervised!(Scheduler)
+      at(ctx, 1_000)
+      s = start(ctx.opts, unknown_bound: 1_000)
+      assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
+    end
+
+    test "a live answer ends the line in the row", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      answers(ctx, "a", {:unknown, :ps})
+      assert %{unknown_since: 1_000_000} = checked(s)[a]
+      answers(ctx, "a", :live)
+      assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
     end
 
     test "a live run answering unknown under the bound keeps its lease", ctx do

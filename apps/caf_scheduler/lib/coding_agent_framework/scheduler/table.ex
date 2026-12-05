@@ -19,7 +19,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   nil (F-400, F-402). Its id is its fence. A lease asked with a history `key` (F-438) keeps
   it, with `estimate` (ms, nil for none) and `short` (true when the estimate was under the
   `short:` option's bound, nil when the request took no kept resource) read at its receipt,
-  and `overrun`, set at its release when its time passed its estimate.
+  and `overrun`, set at its release when its time passed its estimate. `unknown_since` (ms, or
+  nil; F-442) is the time of the first of an unbroken line of unknown answers its holder's
+  owner gave the `Scheduler`, kept in the row so a restart does not start the line again.
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -44,7 +46,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun)a
+              estimate short overrun unknown_since)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -68,7 +70,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
     "key TEXT",
     "estimate INTEGER",
     "short INTEGER",
-    "overrun INTEGER"
+    "overrun INTEGER",
+    # F-442: the first of an unbroken line of unknown answers about its holder.
+    "unknown_since INTEGER"
   ]
   @needs [:os, :host, :whole, :cores, :mem_per_core]
 
@@ -227,6 +231,22 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
     case Store.query(db, sql, [id, now]) do
       [[^id]] -> :lost
+      [] -> :already
+    end
+  end
+
+  @doc """
+  Sets unreleased lease `id`'s `unknown_since` to `since` (ms, or nil to end the line of
+  unknown answers, F-442): `:ok`, or `:already` when it is released or there is no such lease.
+  """
+  @spec unknown(db, integer, integer | nil) :: :ok | :already
+  def unknown(db, id, since) do
+    sql =
+      "UPDATE leases SET unknown_since = ?2 WHERE id = ?1 AND outcome = 'granted' " <>
+        "AND released_at IS NULL RETURNING id"
+
+    case Store.query(db, sql, [id, since]) do
+      [[^id]] -> :ok
       [] -> :already
     end
   end
