@@ -4138,26 +4138,27 @@ request has two sources, each read once by its own key (`Records.Requests`, F-43
   long one reaches the pane as a line naming its file, and a wake and the waiter that carries the
   row are one request. Typed input that carries its mark is not counted again.
 
-**A person's text** (decided 2026-12-05, F-430c). Claude Code writes some turns itself, with
-no delivery mark: a task notification, a message from another session, a subagent's hand-back,
-a Stop hook's feedback. They are not requests. `Intake.Injected` removes each block the pinned
-Claude Code version writes into a turn, and only that version's exact text (`Intake.Injected.Release`), so an
-operator's words are never lost. The blocks: an envelope of one of its tags
-(`<cross-session-message …>`, `<task-notification>`, `<system-reminder>` and the rest of its
-list) to its close, nested ones with it; after a notification, only the version's own check-in,
-a command's last output with its advice, or a cloud review's findings (to the turn's end); a
-peer's frame line (`Another Claude session sent a message:` and its forms) directly followed by
-an envelope or a hand-back, with the version's guidance paragraph when it follows word for word;
-and the `[Subagent hand-back]` frame line with the report it indents. Anything else is kept: an
-opening with no close, a lead line a person quotes, a hand-back line with no indented report, a
-paragraph that is not the version's. Typed input with text left is a person's, and that text is the
-request: a person's text in a turn with an injected block still counts. One cost is accepted: a
-closed envelope tag a person types in prose is removed from the filed text with what it
-encloses. Input over 256 KiB is taken whole as typed, so the read is linear and bounded. The
-version batches queued input only with one of the same origin, so typed input and an
-injected block share a turn only by a paste. The shapes belong to the pinned Claude Code version, so a new
-version is checked against them when it is pinned. `Interventions` reads the same module, so
-none of these turns is recorded as a person's typing.
+**A person's text** (decided 2026-12-05, F-430c). Claude Code writes some turns itself,
+with no delivery mark: a task notification, a message from another session, a subagent's
+hand-back, a Stop hook's feedback. They are not requests. `Intake.Injected` removes each
+block the pinned Claude Code version writes into a turn, and only that version's exact text
+(`Intake.Injected.Release`), so an operator's words are never lost. The blocks: an envelope
+of one of its tags (`<cross-session-message …>`, `<task-notification>`, `<system-reminder>`
+and the rest of its list) to its close, nested ones with it; after a notification, only the
+version's own check-in, a command's last output with its advice, or a cloud review's findings
+(to the turn's end); a peer's frame line (`Another Claude session sent a message:` and its
+forms) directly followed by an envelope or a hand-back, with the version's guidance paragraph
+when it follows word for word; and the `[Subagent hand-back]` frame line with the report
+it indents. Anything else is kept: an opening with no close, a lead line a person quotes,
+a hand-back line with no indented report, a paragraph that is not the version's. Typed input
+with text left is a person's, and that text is the request: a person's text in a turn with
+an injected block still counts. One cost is accepted: a closed envelope tag a person types in
+prose is removed from the filed text with what it encloses. Input over 256 KiB is taken whole
+as typed, so the read is linear and bounded. The version batches queued input only with one
+of the same origin, so typed input and an injected block share a turn only by a paste. The
+shapes belong to the pinned Claude Code version, so a new version is checked against them
+when it is pinned. `Interventions` reads the same module, so none of these turns is recorded
+as a person's typing.
 
 `Records.tla` leaves which input is a request abstract (every input in it is one), so this
 choice is the code's and the model is unchanged.
