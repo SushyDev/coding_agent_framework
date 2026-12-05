@@ -1704,7 +1704,10 @@ any reply does (new-4).
     went to the back of the queue, so a run that asked later took the next slot. A wrapper
     given `caf-run --place <key>` or `CAF_RUN_PLACE` (the flag first; 1 to 64 bytes of letters,
     digits, `_`, `.`, `:` and `-`, else `refused bad_place -`) sends the key, and only a run on
-    the workstation's slot does. A request with the key refused `caller_gone` at its own wait
+    the workstation's slot does, of any class it asks for, not only `heavy`. A key names one
+    run, such as `fix-1.run-42`, not a kind of run: one key holds one place, so of two queued
+    runs under one key the later ended wait's place replaces the earlier's. A request with the
+    key refused `caller_gone` at its own wait
     keeps its first ask's time in the `Scheduler` under `{module, key}` for `place_grace:`
     (120 s), and the plug answers `refused caller_gone <time> place <key> until <time>`, which
     the wrapper prints as `caf-run: its place is kept until <time> for an ask with --place
@@ -1714,8 +1717,11 @@ any reply does (new-4).
     new. A chain of such asks keeps a place at most `place_keeps:` (2) times, so no key holds
     an old time for ever. The bound is a count, not an age: waits run from seconds to an hour,
     so one fixed age would cut one run's first ask again and let another ask many times. At
-    most 256 places are kept; past that, the one whose grace ends first goes. A caller that
-    died keeps none, and the places are the `Scheduler`'s memory, lost at a restart as the
+    most 256 places are kept; past that, a new key evicts the one whose grace ends first.
+    `place_keeps: 0` turns keeping off, and a grace must be above 0. A caller whose death the
+    `Scheduler` saw first keeps none; one killed within the plug's last beat before its wait's
+    end is seen gone only then and keeps one, which is safe, as the model's `Expire` keeps on
+    any end of a caller. The places are the `Scheduler`'s memory, lost at a restart as the
     queue is. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from the
     first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the wait
     ended and the caller chose to wait again.

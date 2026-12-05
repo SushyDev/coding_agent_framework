@@ -54,8 +54,9 @@ defmodule CodingAgentFramework.Runs do
   is the wait. One ask's bound is its wait and 5 s.
 
   **Its place** (F-451): `caf-run --place <key> <class> …`, or `CAF_RUN_PLACE=<key>` (the flag
-  wins), names the run's place key; out of shape it is refused `bad_place`. A run on another
-  host or the pool sends none. When its wait ends it prints, after the `caller_gone` line,
+  wins), names the run's place key, one per run such as `fix-1.run-42`; out of shape it is
+  refused `bad_place`. A run of any class sends it; a run on another host or the pool sends
+  none. When its wait ends it prints, after the `caller_gone` line,
   `caf-run: its place is kept until <time> for an ask with --place <key>`: an ask under the
   same key before then goes before the runs that first asked after this one.
 

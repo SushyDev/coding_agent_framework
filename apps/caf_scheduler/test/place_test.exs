@@ -46,10 +46,13 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   # "a1" asks under the key and its wait ends; "b" asked after it, with no key.
   defp ended_wait(ctx, s) do
     {:ok, _} = Scheduler.request(s, req("held"))
-    {:queued, _} = Scheduler.request(s, req("a1", place: "suite", wait: 30))
+    {:queued, _} = Scheduler.request(s, req("a1", place: "fix-1.run-42", wait: 30))
     later(ctx, 10)
     {:queued, _} = Scheduler.request(s, req("b"))
-    assert_receive {:lease, "a1", {:refused, {:caller_gone, at, %{place: "suite", until: until}}}}
+
+    assert_receive {:lease, "a1",
+                    {:refused, {:caller_gone, at, %{place: "fix-1.run-42", until: until}}}}
+
     assert until == at + 120_000
   end
 
@@ -59,9 +62,9 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     ended_wait(ctx, s)
     later(ctx, 60_000)
 
-    assert {:queued, %{position: 1}} = Scheduler.request(s, req("a2", place: "suite"))
+    assert {:queued, %{position: 1}} = Scheduler.request(s, req("a2", place: "fix-1.run-42"))
     # The place is kept once: a third ask under the key is new.
-    assert {:queued, %{position: 3}} = Scheduler.request(s, req("a3", place: "suite"))
+    assert {:queued, %{position: 3}} = Scheduler.request(s, req("a3", place: "fix-1.run-42"))
 
     ended(ctx, s, "held")
     assert_receive {:lease, "a2", {:ok, _}}
@@ -73,7 +76,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     ended_wait(ctx, s)
     assert {:queued, %{position: 2}} = Scheduler.request(s, req("other", place: "lint"))
     later(ctx, 120_001)
-    assert {:queued, %{position: 3}} = Scheduler.request(s, req("a2", place: "suite"))
+    assert {:queued, %{position: 3}} = Scheduler.request(s, req("a2", place: "fix-1.run-42"))
 
     ended(ctx, s, "held")
     assert_receive {:lease, "b", {:ok, _}}
@@ -84,15 +87,45 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     ended_wait(ctx, s)
 
     # The kept place, its wait ending too: its time was kept once, so it keeps no place.
-    assert {:queued, %{position: 1}} = Scheduler.request(s, req("a2", place: "suite", wait: 30))
+    assert {:queued, %{position: 1}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: 30))
+
     assert_receive {:lease, "a2", {:refused, {:caller_gone, _}}}
-    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a3", place: "suite"))
+    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a3", place: "fix-1.run-42"))
   end
 
-  test "a caller that dies keeps no place", ctx do
+  test "a chain at the default place_keeps keeps a place twice, and the third re-ask is new",
+       ctx do
+    s = start(ctx)
+    ended_wait(ctx, s)
+
+    # a2 takes a1's place and keeps it again when its wait ends; a3 takes it a second time.
+    assert {:queued, %{position: 1}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", wait: 30))
+
+    assert_receive {:lease, "a2", {:refused, {:caller_gone, _, %{place: "fix-1.run-42"}}}}
+
+    assert {:queued, %{position: 1}} =
+             Scheduler.request(s, req("a3", place: "fix-1.run-42", wait: 30))
+
+    # Its time was kept twice, so its ended wait keeps none, and the next ask is new.
+    assert_receive {:lease, "a3", {:refused, {:caller_gone, _}}}
+    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a4", place: "fix-1.run-42"))
+  end
+
+  test "place_grace and place_keeps out of shape stop the Scheduler by name", ctx do
+    Process.flag(:trap_exit, true)
+
+    for {opt, bad} <- [place_grace: 0, place_grace: nil, place_keeps: -1, place_keeps: 1.5] do
+      assert {:error, {:bad, ^opt}} =
+               Scheduler.start_link(Keyword.put(ctx.opts, opt, bad))
+    end
+  end
+
+  test "a caller seen dead keeps no place", ctx do
     s = start(ctx)
     {:ok, _} = Scheduler.request(s, req("held"))
-    caller = Task.async(fn -> Scheduler.request(s, req("a1", place: "suite")) end)
+    caller = Task.async(fn -> Scheduler.request(s, req("a1", place: "fix-1.run-42")) end)
     {:queued, _} = Task.await(caller)
     later(ctx, 10)
     {:queued, _} = Scheduler.request(s, req("b"))
@@ -105,7 +138,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
         end
       end)
 
-    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a2", place: "suite"))
+    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a2", place: "fix-1.run-42"))
   end
 
   test "a place key out of shape is refused by name", ctx do

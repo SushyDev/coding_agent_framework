@@ -562,7 +562,7 @@ defmodule CodingAgentFramework.RunsTest do
 
       ended =
         Task.async(fn ->
-          sh.(~s('#{wrapper}' --place suite --wait 1 heavy toolu_p fix-1 -- 'echo p'))
+          sh.(~s('#{wrapper}' --place fix-1.run-42 --wait 5 heavy toolu_p fix-1 -- 'echo p'))
         end)
 
       {:ok, _} =
@@ -577,10 +577,15 @@ defmodule CodingAgentFramework.RunsTest do
 
       assert {:ok, %{status: 75, output: out}} = Task.await(ended, 20_000)
       assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
-      assert out =~ ~r/caf-run: its place is kept until \S+Z for an ask with --place suite\n/
+
+      assert out =~
+               ~r/caf-run: its place is kept until \S+Z for an ask with --place fix-1\.run-42\n/
 
       again = Path.join(ctx.dir, "again.err")
-      cmd = ~s(CAF_RUN_PLACE=suite '#{wrapper}' heavy toolu_q fix-1 -- 'echo q' 2> '#{again}')
+
+      cmd =
+        ~s(CAF_RUN_PLACE=fix-1.run-42 '#{wrapper}' heavy toolu_q fix-1 -- 'echo q' 2> '#{again}')
+
       asked = Task.async(fn -> sh.(cmd) end)
       assert {:ok, _} = read_when(again, "caf-run: queued (position 1)\n")
 
