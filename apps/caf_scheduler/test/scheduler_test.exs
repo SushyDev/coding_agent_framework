@@ -99,6 +99,142 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert %{released_by: "monitor"} = Enum.find(Scheduler.leases(s), &(&1.id == b))
   end
 
+  describe "the sweep (F-442)" do
+    setup ctx do
+      {:ok, clock} = Agent.start_link(fn -> 1_000_000 end)
+      opts = Keyword.merge(ctx.opts, clock: fn -> Agent.get(clock, & &1) end)
+      %{clock: clock, opts: opts}
+    end
+
+    defp at(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
+    defp answers(ctx, key, answer), do: Agent.update(ctx.work, &Map.put(&1, key, answer))
+
+    # A cue, then a call: the call is read after the check the cue started.
+    defp checked(s) do
+      Scheduler.cue(s, %{topic: "sessions:ws"})
+      Map.new(Scheduler.leases(s), &{&1.id, &1})
+    end
+
+    test "a holder that died with no cue is read gone on the interval", ctx do
+      s = start(ctx.opts, interval: 20)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      # The grant's own cue; the next one for this lease is its release.
+      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
+
+      answers(ctx, "a", :ended)
+      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
+      assert %{released_by: "monitor"} = Enum.find(Scheduler.leases(s), &(&1.id == a))
+    end
+
+    test "an owner answering unknown past the bound counts the holder gone, once", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      assert_receive {:cue, %{ids: [^a]}}
+
+      answers(ctx, "a", {:unknown, :ps})
+      assert %{released_at: nil} = checked(s)[a]
+      at(ctx, 999)
+      assert %{released_at: nil} = checked(s)[a]
+
+      at(ctx, 1)
+      assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
+      assert_received {:cue, %{ids: [^a]}}
+
+      # Released once: a later check, and a restart's reclaimer, find nothing to release.
+      at(ctx, 5_000)
+      assert %{released_at: 1_001_000} = checked(s)[a]
+      stop_supervised!(Scheduler)
+      s = start(ctx.opts, unknown_bound: 1_000)
+      assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
+      refute_received {:cue, %{ids: [^a]}}
+    end
+
+    test "a restart keeps the line of unknown answers, which is in the row", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      answers(ctx, "a", {:unknown, :ps})
+      assert %{unknown_since: 1_000_000, released_at: nil} = checked(s)[a]
+
+      # A deploy's restart: the new Scheduler reads the line's first time from the row.
+      stop_supervised!(Scheduler)
+      at(ctx, 1_000)
+      s = start(ctx.opts, unknown_bound: 1_000)
+      assert %{released_by: "holder_gone", released_at: 1_001_000} = checked(s)[a]
+    end
+
+    test "a live answer ends the line in the row", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      answers(ctx, "a", {:unknown, :ps})
+      assert %{unknown_since: 1_000_000} = checked(s)[a]
+      answers(ctx, "a", :live)
+      assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
+    end
+
+    test "a fixed answer counts toward no bound, and is logged once", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      # A key of another host, as after its name changed in the config: the work may still run.
+      answers(ctx, "a", {:unknown, {:not_mine, "old-host:12"}})
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
+          at(ctx, 5_000)
+          assert %{unknown_since: nil, released_at: nil} = checked(s)[a]
+        end)
+
+      assert [_once] = Regex.scan(~r/keeps lease #{a}: .*not_mine/, log)
+    end
+
+    test "Table.unknown leaves a released row alone", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      answers(ctx, "a", :ended)
+      assert %{released_by: "monitor"} = checked(s)[a]
+
+      {:ok, db} = Table.open(ctx.opts[:db])
+      assert Table.unknown(db, a, 1_000_000) == :already
+      assert %{unknown_since: nil} = checked(s)[a]
+    end
+
+    test "a live run answering unknown under the bound keeps its lease", ctx do
+      s = start(ctx.opts, unknown_bound: 1_000)
+      {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      answers(ctx, "a", {:unknown, :ps})
+      checked(s)
+      at(ctx, 900)
+      # One read in the bound says live: the line of unknown answers starts again after it.
+      answers(ctx, "a", :live)
+      checked(s)
+      answers(ctx, "a", {:unknown, :ps})
+      at(ctx, 200)
+      assert %{released_at: nil} = checked(s)[a]
+      at(ctx, 999)
+      assert %{released_at: nil} = checked(s)[a]
+
+      # With no bound an unknown answer never releases.
+      stop_supervised!(Scheduler)
+      s = start(ctx.opts, unknown_bound: nil)
+      checked(s)
+      at(ctx, 100_000_000)
+      assert %{released_at: nil} = checked(s)[a]
+    end
+
+    test "a bound that is not a positive integer or nil stops it", ctx do
+      Process.flag(:trap_exit, true)
+
+      for bad <- [0, -1, 1.5, :hour] do
+        assert {:error, {:bad, :unknown_bound}} =
+                 Scheduler.start_link(Keyword.put(ctx.opts, :unknown_bound, bad))
+      end
+    end
+  end
+
   test "a waiting landing holds the free slot; a higher class goes first", ctx do
     s = start(ctx.opts)
     {:ok, _} = Scheduler.request(s, req("l1", :landing, %{"slot" => 1, "lock" => 1}))

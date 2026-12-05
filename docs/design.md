@@ -1426,7 +1426,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Delegates` | the delegate protocol only: its checks, the cap, the account pick, resume once, report a second kill, a turn at a usage limit no report and its word's resume (F-187); it hands the report to `Mailbox` as the reply to the brief | `delegates`: branch, brief uuid, resumes, whether the report was taken |
 | `Mailbox` | every delivery: messages, replies, notices, reports, briefs, the words to go on and the app's word, stored, delivered once, in order per sender and addressee; one mark and settle, with the transport the target's kind chooses | `messages` |
 | `Acts` | one ledger of acts: an actor's act on a target's state, written before it acts, once per state, settled after, closed as interrupted when a restart cut it, with a cue. Fixes, the operator's acts, recoveries, kills, resumes, starts and raised errors are its rows, and the fault ledger is a query of it | `acts` |
-| `Scheduler` | one per instance, against `Schedule.tla`: every agent start, heavy run and landing asks it for a lease first ("A lease" below). A grant is one write transaction that checks each resource's capacity and inserts the row, with all of a landing's resources in one lease; a release is a compare-and-set on the lease id, so it happens once; a lease names the row of the work it admits, and is released only when that row's owner says the work ended (by its `Holder.Process` record; a row still starting is live), never because time passed. It reads pressure and each account's budget, never the load average | `leases`: id (the fencing token), request id, outcome (granted or refused), class, module, account, the units of each resource, the holder (the work's row), asked, decided and released times, a refusal's reason and retry time, and a request's history key, estimate, whether it was short and its overrun (F-438) |
+| `Scheduler` | one per instance, against `Schedule.tla`: every agent start, heavy run and landing asks it for a lease first ("A lease" below). A grant is one write transaction that checks each resource's capacity and inserts the row, with all of a landing's resources in one lease; a release is a compare-and-set on the lease id, so it happens once; a lease names the row of the work it admits, and is released only when that row's owner says the work ended (by its `Holder.Process` record; a row still starting is live), or when its owner answered unknown for the sweep's whole `unknown_bound` (F-442), never because the work ran long. It reads pressure and each account's budget, never the load average | `leases`: id (the fencing token), request id, outcome (granted or refused), class, module, account, the units of each resource, the holder (the work's row), asked, decided and released times, a refusal's reason and retry time, and a request's history key, estimate, whether it was short and its overrun (F-438) |
 | `Stacks` | the worktrees and `gh stack` chains of a main session's work | — |
 | `Hosts` | one per instance, against `Host.tla` (F-280): what is known of each other host, `unknown`, `ready`, `away` or `lacking`. Each placement of new work there (a job's run, a service's start or restart) finds the host's programs over ssh within the placement's start timeout, with an rsync of 3.1.3 or later (the copy's times to the nanosecond), and keeps them for the reads of work already placed | no table: memory, found again after a restart |
 | `Copies` | a host's copy of each worktree, brought in step by rsync before each job or service, and removed with the worktree | `copies` |
@@ -1739,8 +1739,28 @@ any reply does (new-4).
     (`NoTurnWithoutGrant` covers the turns a row starts). While it runs it monitors each lease it holds
     and asks at each cue of the owner's rows; one check answers every cue queued before it,
     since it asks each owner afresh (F-299); after a restart it asks about every unreleased
-    row, releases it if the work ended and monitors it again if not. Both release by
-    `UPDATE … WHERE id = ? AND
+    row, releases it if the work ended and monitors it again if not. **The sweep** (decided,
+    F-442; `Schedule.tla`'s `HolderGoneReleased`): that check runs at start and on the
+    `Scheduler`'s `interval`, over every unreleased row, so a holder that died with no cue is
+    read gone there: a run's pid with its start time on its own host, so a reused pid is
+    another program's, and a job's end read on its host. An owner answers unknown while it
+    cannot read the work (`ps` failing or over its bound under load), and may for ever once the
+    work ended. Only such a failed read counts: a fixed answer, as a key of another host after
+    its name changed in the config, stays so while the work runs, so it decides nothing and is
+    logged once per lease. So the lease row keeps the time of the first of an unbroken line of
+    failed reads about its holder (`unknown_since`): a `live` answer ends the line, and a restart,
+    as at every deploy, keeps it. An unknown answer `unknown_bound` (per instance) after the
+    line's first counts the holder gone, and the lease is released `holder_gone`. A live run is
+    never released so while its owner reads it once within the bound, since each `live` answer
+    starts the bound again; the bound is set past the longest an owner stays unable to read
+    live work (the model's `Outage`; its Break `LongOutage` shows a live run's lease released
+    when it is not). On its own host a run's owner reads `/proc` before `ps`, with no program
+    run: a pid not there is ended, and a start there that is the recorded one is live; any
+    other start is left to `ps`. So load turns neither a gone local run nor a live one into
+    unknown, and for local runs `Outage` is the time a `/proc` read fails, not `ps`'s; the
+    assumption then bears on a reused pid that `ps` cannot read, on another host's runs and on
+    jobs, whose ends are read there. Both
+    release by `UPDATE … WHERE id = ? AND
     released_at IS NULL`, so exactly one succeeds. A resource the lease guards (a heavy slot's
     script, a lock file) carries the lease id and refuses a holder whose id is not current.
     The first is a heavy run's slot (F-139): `Jobs` writes the lease id beside the job on its

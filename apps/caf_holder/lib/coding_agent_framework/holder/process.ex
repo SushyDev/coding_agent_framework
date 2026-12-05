@@ -435,6 +435,69 @@ defmodule CodingAgentFramework.Holder.Process do
   end
 
   @doc """
+  Whether `{pid, start}` runs, read from `proc` (the directory that stands for `/proc` on this
+  machine) with no program run, so load cannot make it fail as it makes `ps` fail (F-442):
+  `:gone` when `<proc>/<pid>` is not there, `:live` when its start time, the boot time in
+  `<proc>/stat` plus its start in ticks at 100 a second (Linux's `USER_HZ`), is `start` in this
+  module's form within a second (`ps`'s own sum, or a clock that NTP stepped since boot, can
+  give a second apart), and `:unknown` for anything else: a read that failed, or a start that
+  differs more,
+  which `ps` then judges (a reused pid, or a start this sum does not give as `ps` does). So
+  this read alone never takes a live process for gone. For a process of this machine only.
+
+      Holder.Process.proc_liveness("/proc", 4242, "Sat Nov 7 09:00:00 2026")
+      #=> :gone
+  """
+  @spec proc_liveness(String.t(), pos_integer, String.t()) :: :live | :gone | :unknown
+  def proc_liveness(proc, pid, start) do
+    with {:ok, boot} <- boot_time(proc),
+         {:ok, line} <- stat_line(proc, pid),
+         {:ok, ticks} <- start_ticks(line) do
+      secs = boot + div(ticks, 100)
+      start = normal(start)
+      # procps' boot-time sum, and a clock stepped by NTP since boot, can give a second apart.
+      if Enum.any?(-1..1, &(lstart(secs + &1) == start)), do: :live, else: :unknown
+    else
+      :gone -> :gone
+      _ -> :unknown
+    end
+  end
+
+  defp boot_time(proc) do
+    with {:ok, text} <- File.read(Path.join(proc, "stat")),
+         [_, secs] <- Regex.run(~r/^btime (\d+)$/m, text),
+         do: {:ok, String.to_integer(secs)},
+         else: (_ -> :unknown)
+  end
+
+  defp stat_line(proc, pid) do
+    case File.read(Path.join([proc, Integer.to_string(pid), "stat"])) do
+      {:ok, line} -> {:ok, line}
+      {:error, :enoent} -> :gone
+      _ -> :unknown
+    end
+  end
+
+  # The start is field 22; fields are counted from after the name's last `)`, as `judge_ticks/2`
+  # counts them.
+  defp start_ticks(line) do
+    with [_, rest] <- Regex.run(~r/\)([^)]*)\z/s, String.trim_trailing(line)),
+         fields when length(fields) >= 20 <- String.split(rest),
+         {ticks, ""} <- Integer.parse(Enum.at(fields, 19)),
+         do: {:ok, ticks},
+         else: (_ -> :unknown)
+  end
+
+  # `ps -o lstart=` under TZ=UTC, its runs of spaces made one.
+  defp lstart(secs) do
+    t = DateTime.from_unix!(secs)
+    day = ~w(Mon Tue Wed Thu Fri Sat Sun) |> Enum.at(Date.day_of_week(t) - 1)
+    month = ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec) |> Enum.at(t.month - 1)
+    clock = t |> DateTime.to_time() |> Time.to_string()
+    "#{day} #{month} #{t.day} #{clock} #{t.year}"
+  end
+
+  @doc """
   The parent pid of each of `pids` that runs, with one `ps -o pid=,ppid=` on `host` (F-427b):
   `{:ok, %{pid => parent}}`, a pid that does not run left out, or `{:unknown, outcome}` when
   `ps` failed or answered something unreadable. Options as `liveness/3`'s.

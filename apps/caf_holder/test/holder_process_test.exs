@@ -323,4 +323,24 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
     Holder.Process.normal(out)
   end
+
+  # F-442: a process of this machine read from /proc, with no program run. A start 100 ticks
+  # after a boot at 1_762_505_999 is 1_762_506_000, Fri Nov 7 09:00:00 2025 in UTC.
+  test "proc_liveness: gone, live by its start, and anything else left to ps", ctx do
+    proc = Path.join(ctx.dir, "proc")
+    File.mkdir_p!(Path.join(proc, "7"))
+    File.write!(Path.join(proc, "stat"), "cpu  1 2 3\nbtime 1762505999\nprocesses 9\n")
+    stat = "7 (a) (b c) S 1 7 7 0 -1 0 1 0 0 0 0 0 0 0 20 0 1 0 100 1 2 3\n"
+    File.write!(Path.join([proc, "7", "stat"]), stat)
+
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:00 2025") == :live
+    # ps's own sum, or an NTP step since boot, may put the start a second off: still live.
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:01 2025") == :live
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 08:59:59 2025") == :live
+    # A reused pid's start, or a start this sum does not give as ps does: ps judges it.
+    assert Holder.Process.proc_liveness(proc, 7, "Fri Nov  7 09:00:02 2025") == :unknown
+    assert Holder.Process.proc_liveness(proc, 8, "Fri Nov  7 09:00:00 2025") == :gone
+    # No boot time (no /proc, as on macOS): nothing is read gone.
+    assert Holder.Process.proc_liveness(Path.join(ctx.dir, "none"), 8, "x") == :unknown
+  end
 end
