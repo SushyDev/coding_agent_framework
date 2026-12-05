@@ -59,8 +59,9 @@ list.
   of its main session: it gets a brief and gives its reports.
 - **Builder** and **reviewer**: a builder is a delegate started with `review: true`, which does
   the work; the reviewer is a fresh delegate that checks it against the brief's acceptance list,
-  read-only by its launch ("The agent's surface", `delegate`'s `review`). A record's `role:`
-  names the same two ("Records").
+  read-only by its launch ("The agent's surface", `delegate`'s `review`). The `Scheduler`'s
+  class `builders` holds every delegate, with `review` or without ("Classes" under "A lease"),
+  and a record's `role: builder` means any delegate that builds the feature ("Records").
 - **Operator**: a person or the app acting on agents from outside the tree (from a view, say).
   It acts through the same checks and claims as a parent, as a parent of every main session and
   so of every agent, and every act names it as the actor.
@@ -98,17 +99,18 @@ list.
   framework reads; the `Scheduler` grants a pool run to whichever pool host has room ("Hosts",
   and "The pool" under "A lease").
 - **Resource** and **lease**: a resource is a thing with a capacity the `Scheduler` counts (an
-  agent's seat, a heavy slot, a lock). A lease is one grant of a resource's units to one holder,
+  agent's seat, a heavy slot, a lock). A lease is one grant of a resource's capacity units to one holder,
   asked before the work starts and released after ("A lease").
-- **Slot**: one unit of a host's capacity for heavy runs; each host's slots are counted apart
-  ("Slots per host" under "A lease"). A **seat** is one unit of the capacity for agents.
+- **Slot**: one capacity unit of a host for heavy runs; each host's slots are counted apart
+  ("Slots per host" under "A lease"). A **seat** is one capacity unit for agents.
 - **Heavy command**: an agent's `Bash` command that the app's list names as heavy; the framework
   rewrites it into a wrapper that takes a slot's lease before it runs ("Intercepted, not
   added").
 - **Landing**: the job that merges a stack into trunk, which the app runs; the main session pulls
   trunk after it.
 - **Gate**: one check a unit or a landing must pass, run as a heavy command or a job. The
-  `Scheduler`'s budget and pressure checks are also called gates ("Gates" under "A lease").
+  `Scheduler`'s own checks are the **budget check** and the **pressure check**, never gates
+  ("The pressure and budget checks" under "A lease").
 
 **Accounts**
 
@@ -140,7 +142,8 @@ list.
 - **Stack**: a chain of branches and pull requests (`gh stack`) that lands into trunk.
 - **Unit**: one build branch of work with its tests and docs, reviewed once and merged as one
   pull request ("Order of the first units"). A unit builds part of a feature; it is not a
-  record.
+  record. "Unit" alone means only this: a resource's share is a **capacity unit**, and a unit
+  systemd runs is a **systemd unit**, each written in full.
 
 **Records** ("Records")
 
@@ -150,7 +153,8 @@ list.
   `triage` to `landed`.
 - **Knowledge** (`KB-n`): an article that states something learned.
 - **Proof** (`PRF-n`): the evidence that a feature works, linked to it by `proves`.
-- **Release** (`REL-n`): a record that `contains` the features shipped together.
+- **Release** (`REL-n`): a record that `contains` the features shipped together. A version of
+  Claude Code is written "Claude Code version", never "release".
 
 **Holding and viewing**
 
@@ -198,10 +202,13 @@ list.
 - **Fact**: a recorded thing that happened, never changed: a row's status written, kept in its
   table's history by the row's writer, or an outside event, kept in the `Ledger`'s `facts`.
 - **Act**: the `Ledger`'s other kind of row: one fix, recovery, kill, resume or start by an
-  actor on a target, written before it acts and settled after ("An act").
+  actor on a target, written before it acts and settled after ("An act"). A verb's `act:`
+  option (`steer(target, act)`, an extension's `records(act: move)`) names the action the call
+  takes, and need not write an `Acts` row.
 - **Prompt**: anything waiting on a person or on an agent's parent, at any depth of the tree (a
   permission request, a question, a startup dialog, a plan to approve, a remedy not on the
-  allow-list), one row in `Prompts`, answered once from one place.
+  allow-list), one row in `Prompts`, answered once from one place. Text a person types into
+  Claude Code is **typed input**, not a prompt.
 - **Agent process**: the one BEAM process that owns one agent's row and life, under a dynamic
   supervisor; the agent itself, Claude Code, runs outside the BEAM under dtach.
 - **Subscription**: an agent's `wait_for` on an event, one row in `Mailbox`, fired once and
@@ -635,7 +642,7 @@ opened; the row's `claimed_at` is when it was answered. A person's intervention 
 actor `person` (or the name an app gives, `parts: %{interventions: %{person: …}}`), target the
 agent, written once per fact by `Interventions` (one per host, in `caf_recoveries`):
 
-- `typed`: a `UserPromptSubmit` of an interactive agent's session whose prompt carries no mark
+- `typed`: a `UserPromptSubmit` of an interactive agent's session whose typed input carries no mark
   of a row `Mailbox` handed that agent (every text the framework puts into a session carries
   `[delivery <uuid>]`);
 - `interrupt`: Claude Code's interrupt line in an interactive agent's transcript (`[Request
@@ -837,7 +844,7 @@ names (`toolUseResult.backgroundTaskId` on 2.1.322), its `summary` the call's `d
 its command's first 80 characters. A subagent is an `Agent` call not yet ended: `%{id,
 description, started_at, until}`, `id` its `agent_id`. `until` is a hint only when the call
 gives one: its own `timeout` (ms) from `started_at`, and nil for a moved command, whose
-`timeout` bounded only its foreground wait. A flag's unit depends on its program (`mix test
+`timeout` bounded only its foreground wait. A flag's unit of measure depends on its program (`mix test
 --timeout` counts ms), so a flag counts only for a program the embedding app lists in its
 `Tracker`'s `open_work: [until_flags: [{program, flag}]]` (default `[]`; the config's
 `parts: %{tracker: %{open_work: …}}`, which the tree passes to its start, F-446): `flag <s>` or
@@ -896,7 +903,8 @@ on what Claude Code already understands, so the agent is told enough every time 
 flooded:
 
 - **one verb at most**, its acts as an option (`issues(act: :comment, …)`), served by
-  `Team.operate/4` with the same checks, rows and timeouts as the seven;
+  `Team.operate/4` with the same checks, rows and timeouts as the seven. Its `act:` option
+  names the action the call takes, and need not write an `Acts` row ("Act" in "Concepts");
 - **a skill** that teaches it: Claude Code shows its one-line description always and reads the
   body when the work calls for it, so the bundle's long text costs nothing until it is needed;
   the framework writes it into the agent's launch, never copied into a repository;
@@ -953,15 +961,15 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   that a crash cut answers `{:unknown, :restarted}` to its caller.
 - **A held process leaves the app's cgroup where the host says so** (F-274). On Linux, an app run
   as a systemd user unit with `KillMode=control-group` keeps every process it starts in that
-  unit's cgroup, and each stop or restart of the unit sends them TERM, then KILL: every `dtach -n`
+  systemd unit's cgroup, and each stop or restart of the systemd unit sends them TERM, then KILL: every `dtach -n`
   holder, and so every agent and service, ended with the app. A host whose `scope` is
   `:systemd_user` (`Host`; the config's `scope` for the workstation) starts each holder through
   `systemd-run --user --scope --collect --expand-environment=no --unit=caf-<key>-<name>`, `<key>`
-  from the holder's directory so two instances never share a unit, and each tmux client that may
+  from the holder's directory so two instances never share a systemd unit, and each tmux client that may
   start the server through a scope of its own. A `systemd-run` that fails (no user bus, no
-  lingering, a unit of that name still running) refuses the start, `{:refused, {:scope,
+  lingering, a systemd unit of that name still running) refuses the start, `{:refused, {:scope,
   output}}`; it never starts the holder without a scope. `:none` is the default, and macOS has no
-  cgroup to leave. `KillMode=process` on the app's unit is not the fix: it leaves the app's own
+  cgroup to leave. `KillMode=process` on the app's systemd unit is not the fix: it leaves the app's own
   child watchers behind, and it is the app's choice, not the library's.
   - The scope changes nothing for a stop by the framework: `Holder.Process` still signals the
     held program's process group by its record, and the scope, empty, is collected.
@@ -1335,10 +1343,10 @@ readers out makes it wait, at most `busy_bound`, before `{:refused, {:sqlite, :b
 agent's row names its host; only the workstation has a `Transcripts`
 today, so a session on another host answers `{:unknown, {:host, {:no_reader, host}}}`. F-266
 added `holds/2`, an app's panel of what holds the machine: every unreleased lease and the last
-`ended:` released ones (at most 200), each with its class, module, holder, units, grant and
+`ended:` released ones (at most 200), each with its class, module, holder, capacity units, grant and
 release times, and for a job's lease the job's command, copy, log path (both on its host),
 state and exit code; the first 200 copies with their paths and turns; each resource's capacity,
-held units and waiting requests, `%{capacity, held, waiting}` (`Scheduler.waiting/2`, F-300);
+held capacity units and waiting requests, `%{capacity, held, waiting}` (`Scheduler.waiting/2`, F-300);
 and `Scheduler.pressure/2`. The leases, the jobs and the copies are read once
 each, read-only, from their parts' files, leases first, and the pressure from the running
 `Scheduler`. A job's row keeps its command (`argv`) from its ask. A heavy command's lease
@@ -1374,7 +1382,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `claude`, `env`, `user` | what every launch shares; the OS user (required on macOS) | required, `env` with its `path` for every tree (F-203); with `agents: false` only `env` (F-201) |
 | `tool_timeout`, `margin` | Claude Code's MCP tool timeout, and what `run_delegate` keeps under it | 1 h, 1 min |
 | `interval` | ms between the timed readers' reads | 2 s |
-| `resources`, `lease`, `job_lease` | the `Scheduler`'s capacities and the units each start asks for | seat 4, slot 2; another host's `{"slot", host}`, none by default (F-292) |
+| `resources`, `lease`, `job_lease` | the `Scheduler`'s capacities and the capacity units each start asks for | seat 4, slot 2; another host's `{"slot", host}`, none by default (F-292) |
 | `pressure` | how the workstation's pressure is read; another host's is taken as `ok` (F-292) | the host's own |
 | `tool_hooks` | the app's `pre_tool_use`, `post_tool_use`, `stop` and `session_start` (F-236) callbacks, as `{module, opts}` (`ToolHooks`, F-195) | none |
 | `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
@@ -1461,7 +1469,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Registry` | one per host, over every account the framework holds: reads Claude Code's `<config>/sessions/*.json`, and so each held agent's pid and its session file's `status`, each file live by its pid and its `procStart`, written as `ps -o lstart=` in UTC (macOS) or as a bare integer, the start in clock ticks (Linux, F-246); a start in ticks is turned into the `ps` form as it is read, the `ps` text taken between two reads of `/proc/<pid>/stat` that both hold those ticks, else the file is `replaced` and its row has no start (F-252), so every row's start is in the one form every check and signal compares; a `Reader` | `registry_sessions` |
 | `Transcripts` | one per host, over every account: a session's transcript tail, its chats, its subagents and its tool calls (a sidechain's under its agent id, F-235; on 2.1.322 read from each subagent's own file in `<session id>/subagents/`, found by listing it on each read; a file never read whose meta says the subagent finished is not read, and a running one's first read takes at most its last 1 MB, F-237; a main transcript with no stored fold is read the first time from its last 1 MB too, its fold `partial`, F-244), and whether a transcript holds a delivery's line; a `Reader`. Each session's offset is also in a table of the instance's own (ETS, no name, ending with its process), which `Transcripts.offset/4` reads in the caller's process, so it never waits behind the reader's file reads (F-405) | `transcripts_sessions` |
 | `Refusals` | one per host (F-381): each tool call Claude Code's permission check refused, from the transcripts' folds on their cue, one row written once, the framework's own deny kept `own` and never read; `refusals/2` reads them | `refusals` |
-| `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code release, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text | — |
+| `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code version, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text | — |
 | `Inlet` | the checked typed write into an interactive session with no waiter: `Screen`'s box check, then a paste into a buffer named for the write, under `Tmux`'s one-command check (F-279), one per host; and the typed commands a session's start or a tool needs (a startup dialog's checked press, `/mcp reconnect`, the interrupt key, and the operator's `/reload-plugins`, whose result line it reads outside its write's step, F-233), and a read of a pane for `Sessions`. It is one transport of `Mailbox` | no table |
 | `Stream` | a headless session's transport: a FIFO per process, a spool removed as the line's claim, the event log read from an offset, and its `can_use_tool` requests. Its fold of the log (each message's replay, each result) is evidence `Mailbox` and `Sessions` read; it keeps no delivery state of its own. A read that changes no row writes nothing, its time included: `stream_reads` holds the time of the first read or of the last that changed a row (F-322). It reads every log on its own `interval`; `Delegates` never asks for that read (F-360), so it refuses to start with a `Stream` that has none, as `{:bad, :stream_interval}` (F-393) | `stream_delegates` |
 | `Intake` | hook events in; one hold, of six kinds: `permission` (a person's or an agent's `answer`), `tool` (`PreToolUse`, the app's callback), `post_tool` (`PostToolUse`, the app's callback), `start` (`SessionStart`, the app's callback, from a command hook), `stop` (`Stop` held for the app's callback) and `waiter` (a main session's waiting Stop hook, answered with `Mailbox`'s due text) | `intake_events`, each read by an index: hold, session, event, time (F-314), session and time (F-318); a post-tool row's time and a `Stop`'s shell mark are columns written with the row, each read by its own index (F-321) |
@@ -1596,9 +1604,9 @@ any reply does (new-4).
   `{:unknown, reason}` is not, since its caller holds it and an act's row settles `unknown`.
 - **A lease** (F-134, `Schedule.tla`; built in F-135). Nothing starts an agent, a heavy run or a landing
   without a lease from the `Scheduler`; it reads the host's own signals, so work it did not
-  start still counts. A request names its request id, class, module, account and the units of
+  start still counts. A request names its request id, class, module, account and the capacity units of
   each resource it needs (an agent's seat, a heavy slot, a lock); every lockable thing is a
-  resource with a capacity. The account is read once, by the grant's budget gate
+  resource with a capacity. The account is read once, by the grant's budget check
   (`Schedule.tla`'s `NoStartWithoutBudget`): no part reads a running lease's account after it
   (what the leases hold is counted per resource, not per account), so a delegate that a resume
   or a move puts on another account keeps its start's lease, whose row names the account the
@@ -1688,9 +1696,10 @@ any reply does (new-4).
     again is a new job id, so it is never handed back. `SchedulerEnds` takes any row `asked`,
     queued or not.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
-    builders, heavy runs. A class is served only when no waiting request of a higher class can
-    be granted, a grant takes no unit a waiting request of a higher class needs (a waiting
-    landing holds the next free unit of each resource it needs, F-134's new-2), and no class
+    builders, heavy runs. The class `builders` holds every delegate, with `review` or without.
+    A class is served only when no waiting request of a higher class can
+    be granted, a grant takes no capacity unit a waiting request of a higher class needs (a waiting
+    landing holds the next free capacity unit of each resource it needs, F-134's new-2), and no class
     takes back another's lease. Inside a class the modules that ask take turns (an explicit
     rotation), and aging reorders only inside a class: a request that waited past the age goes
     first in its class, so it never passes the next. A landing takes all its resources as one
@@ -1707,7 +1716,7 @@ any reply does (new-4).
     pid stays the program's. Lowering needs no privilege; nothing is raised and nothing
     running is reniced, so a launcher already past the value keeps its own. The app's node is
     never changed.
-  - **Gates.** Pressure has three states, read from the host (pressure stall time where the
+  - **The pressure and budget checks.** Pressure has three states, read from the host (pressure stall time where the
     host has it, a memory-pressure level where it does not): `ok`; `high`, which admits no new
     heavy run; `severe`, which admits nothing new but a person's main session, which is always
     admitted (decided). Each account's budget is two fixed-reset windows, the five-hour and the
@@ -1736,13 +1745,13 @@ any reply does (new-4).
     `Scheduler.pressure/2` answers `%{level, reading, source, at, unread, shares, hosts}`
     (F-300). `shares` are the numbers behind the level at every level, `ok` included, from the
     last span the `Scheduler` already sampled (no read of its own, nil before a span): each line
-    the gate checks, `%{file, line, share, threshold, asks, at}`, memory `full` (`asks:
+    the pressure check reads, `%{file, line, share, threshold, asks, at}`, memory `full` (`asks:
     :severe`) then cpu, memory and io `some` (`asks: :high`). A share is the span's growth of
     `total`, the number its threshold is held to, not the kernel's `avg10`. On macOS they are
     the kernel's level alone, held to the `severe` and the `high` threshold. `hosts` has each
-    other host's entry in the same shape, `level: :ok` as the gates take it and `unread:
+    other host's entry in the same shape, `level: :ok` as the pressure check takes it and `unread:
     :not_sampled`, since its pressure is not read (below).
-    Gates stop new starts only: an admitted session is never shed. Thresholds, reserves and
+    The pressure and budget checks stop new starts only: an admitted session is never shed. Thresholds, reserves and
     the windows' figures are measured on the workstation, not modeled: each is an option with a
     default, a placeholder until it is measured (memory `full`'s is, F-273).
   - **The queue** is bounded per class and in memory (decided): a restart loses it, and a
@@ -1779,7 +1788,7 @@ any reply does (new-4).
     under a request id of that ask, queued or granted like a start's; granted, the seat is held
     and the row goes in; refused, the seat stays free, the row waits for a later one, and the
     parent is told once. A running, starting or waiting delegate holds its seat, and a main
-    session is never finished, so its lease is as before. Not gated: a turn the delegate's own
+    session is never finished, so its lease is as before. Not checked: a turn the delegate's own
     background command starts, and a person's turn in an interactive one
     (`NoTurnWithoutGrant` covers the turns a row starts). While it runs it monitors each lease it holds
     and asks at each cue of the owner's rows; one check answers every cue queued before it,
@@ -1835,12 +1844,12 @@ any reply does (new-4).
     (`{"slot", "mac"} => 2`); a name declared for any host is per host, and its plain name is
     the workstation's. A request names its host, `where: %{host: name}`, absent for the
     `Scheduler`'s own: `Jobs` names its job's, `Runs.Plug` its own. On another host it takes
-    that host's unit of each per-host resource it names and the shared ones as they are (a
+    that host's capacity unit of each per-host resource it names and the shared ones as they are (a
     landing there takes that host's slot and its project's one lock), and is refused at once
     `{:unknown_resource, {name, host}}` when the host has no such resource and `{:unknown_host,
     host}` when it would take nothing of the host's, so it never falls back on the
-    workstation's slot. A row names that host's units `"<name>@<host>"`. A host's slots are
-    independent: its grants, holds and queue never wait on another host's. Pressure gates
+    workstation's slot. A row names that host's capacity units `"<name>@<host>"`. A host's slots are
+    independent: its grants, holds and queue never wait on another host's. The pressure check covers
     only the workstation's requests; another host's runs are taken as unpressured and bounded
     by their slots alone (decided, F-292: the smaller rule; reading another host's pressure
     over ssh would put an ssh on every sample, and the static slot count is how a macOS host's
@@ -1852,7 +1861,7 @@ any reply does (new-4).
     seven hours held every heavy slot while a 13-minute landing suite was refused at its
     one-hour deadline. The `Scheduler`'s `short:` option (the config's `parts.scheduler.short`,
     per instance, none by default), `%{resource: "slot", reserve: 1, under: 1_800_000}`, keeps
-    `reserve` units of this host's `resource` for short runs. A request that takes it is
+    `reserve` capacity units of this host's `resource` for short runs. A request that takes it is
     estimated when it is received, and again before each grant while it waits taken as short:
     the times of its history `key:` (the heavy entry's, F-369; `Runs.Plug` and `Jobs` pass it)
     on this host, the median of the last 20 and never under the newest; its own declared
@@ -1860,9 +1869,9 @@ any reply does (new-4).
     else none, which is long. The times are the `Scheduler`'s own leases of that key, from the
     grant to a release by the holder's end (not the reclaimer's after a restart, nor
     `host_lost`), since a run on this host through the wrapper has no `run_history` row. A
-    short run takes any free unit; a long run one only while the long runs' leases hold fewer
-    than the capacity less `reserve`. A waiting long request of a higher class holds no kept
-    unit while the long runs' share is full: it could not take it. A kept unit stays free while
+    short run takes any free capacity unit; a long run one only while the long runs' leases hold fewer
+    than the capacity less `reserve`. A waiting long request of a higher class holds no kept capacity
+    unit while the long runs' share is full: it could not take it. A kept capacity unit stays free while
     only long runs wait: that is the rule's price. On
     the measured mix (three slots, runs of 6.5 to 7.6 hours and of 13 minutes), long runs go
     two at a time instead of three, so a third long run waits for one of the two to end, up to
@@ -1870,11 +1879,11 @@ any reply does (new-4).
     short run waits at most for another short run instead of hours. A run past its estimate
     is never ended: its lease's release writes `overrun`, the ms past it, and while it still
     runs past its estimate its time so far is one of its key's times, so the key's next ask
-    and its queued short ones read it. A key wrongly taken as short holds the kept unit at most
+    and its queued short ones read it. A key wrongly taken as short holds the kept capacity unit at most
     once in a row before it is long; it is short again only once its newest time is. The
     overrunning run itself counts as short for as long as it runs.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A request `where: :pool` carries its run's
-    `needs:` (F-369's shape) and its history `key:`, and no unit of a host's (its units, if
+    `needs:` (F-369's shape) and its history `key:`, and no capacity unit of a host's (its capacity units, if
     any, are shared ones, such as a landing's lock). The grant comes first and the placement
     after it, on the host the grant chose: the `Scheduler` reads the pool hosts' beat rows on a
     connection of its own (only a fresh beat, before its `late_at`), then one transaction reads
@@ -1887,7 +1896,7 @@ any reply does (new-4).
     With no host that takes it, the request waits in the queue like any other and is refused
     `deadline` at its class's `max_wait`. **Pressure is per host**: a pool grant is vetoed by
     its host's beat (its PSI or memory level, or a revision behind), never by the
-    workstation's pressure, which gates only the requests on the workstation, as before. A
+    workstation's pressure, which the pressure check reads only for requests on the workstation, as before. A
     lease on a pool host whose beat expired is marked `lost_at` and keeps its room: its job
     may still run there. Its holder's end, read as for any lease, releases it; a host that
     stays expired for the pool's `lost` bound (one hour by default, a placeholder that must
@@ -1960,7 +1969,7 @@ it is missing, never found at the host's version; the module links into it alone
 system must provide, `systemd-run` on NixOS and `sysctl` on macOS (F-383). The module changes nothing
 of the host's other users (their `PATH`, shell, git or editor config) and none of the services
 the host runs, and its checks show it: turning it on adds nothing to the system's packages, and
-every user, `/etc` file and unit it adds is its own. The operator runs the flake's
+every user, `/etc` file and systemd unit it adds is its own. The operator runs the flake's
 `caf-leak-check` as each of the host's own users around every apply (snapshot, apply, snapshot,
 compare, and `after-run` after a first run), and its VM test shows a join and a run leave such
 a user unchanged (F-379). A secret is named by its path on the host,
@@ -2008,7 +2017,7 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
 - a pool host's database is one PostgreSQL server of the `caf` user's own, which the module
   runs when its `postgres` options turn it on (F-378), at the major the app's flake picks. It
   is not the host's `services.postgresql`: a host runs one of those, and it stays the host's.
-  The server runs as `caf` (a system unit on NixOS, a launchd daemon on darwin), keeps its data
+  The server runs as `caf` (a systemd system unit on NixOS, a launchd daemon on darwin), keeps its data
   under the home, and listens on no TCP address, only on one socket in a directory under the
   home with mode `0700`; `caf` is its one role, by peer authentication. That directory is what
   a job's `PGHOST` names there. The module writes it, the port and the server's own `psql` to
@@ -2586,17 +2595,17 @@ a cue: not started, not idle, and not free, so the `Scheduler` counts its lease 
 shows why (`Sessions.Agents.dialog/1`). The start's deadline does not end it, and a restart
 leaves it waiting.
 
-The pane is read as the row's release draws it (`claude --version`, read before the row is
-written), so a start whose release read failed reads no dialog (F-404's new-1). Such a start
-reads its release again at each check while it waits, one read at a time in a task, and the
-dialog is offered once the release is read (F-410). A read may fail for good: a start whose
-release is still not read at its deadline answers `{:unknown, {:release, why}}`, and its row is
+The pane is read as the row's Claude Code version draws it (`claude --version`, read before the row is
+written), so a start whose version read failed reads no dialog (F-404's new-1). Such a start
+reads its version again at each check while it waits, one read at a time in a task, and the
+dialog is offered once the version is read (F-410). A read may fail for good: a start whose
+version is still not read at its deadline answers `{:unknown, {:release, why}}`, and its row is
 `unknown` with reason `release`, never `orphan`, since its pane may show a dialog no one read; a
 starting row a restart left is settled the same way. A read that answers after that is written
 on the row, and the next read of its pane finds the dialog. The start is not refused at a
 failed first read: nothing is held then, but a load spike that slows `claude --version` past
 its 5 s bound would refuse a main session's start and drop its brief. The row keeps the
-launch's `claude` path, so a release still not read once the call answered (a start confirmed
+launch's `claude` path, so a version still not read once the call answered (a start confirmed
 with no dialog, say) is read again at a settle of the row, running or unknown, after a restart
 too (F-424), and a running row's on each look interval as well, so a quiet one needs no cue
 (F-426); until then the `Inlet` types nothing to it.
@@ -2606,7 +2615,7 @@ through the row's viewer, which may not have opened or may be gone, and the `Inl
 answer. A start whose pane read at its deadline fails answers `{:unknown, {:viewer, why}}`, and
 its row is `unknown` with reason `viewer`, never `orphan`; a starting row a restart left is
 settled the same way, and a later read of the unknown row's pane finds its dialog (F-424). Nor
-is a screen `Screen` does not recognize, which may be a dialog a new release draws differently:
+is a screen `Screen` does not recognize, which may be a dialog a new Claude Code version draws differently:
 a start whose pane shows one at its deadline answers `{:unknown, {:screen, {:unrecognized,
 release}}}`, and its row is `unknown` with reason `screen`, never `orphan`; a starting row a
 restart left on one is settled the same way (F-426). Only a read that recognized a screen with
@@ -2843,7 +2852,7 @@ is told at most once per idle state across restarts.
   resume uuid, resumes, and whether the report was taken. It reads `Sessions`' state only
   through `Sessions.Agents`.
 - A delegate's start names how hard its model thinks, `effort`: optional, one of `low`,
-  `medium`, `high`, `xhigh` and `max`, the levels `claude --effort` lists on the pinned release
+  `medium`, `high`, `xhigh` and `max`, the levels `claude --effort` lists on the pinned Claude Code version
   (`ClaudeCLI.efforts/0` is the one list). `start_delegate` and `run_delegate` take it, and so
   does `Operator.start_delegate`; any other value is refused `{:effort, value}` before any
   row. It goes to the launch as `--effort <level>` and is kept on `Delegates`' row (a column
@@ -3010,7 +3019,7 @@ file of the session that holds the name (`ConfirmedIsOwn`): Claude Code
 writes the `--name` there, unless another live session on the host holds that name, when it
 gives the session another (`nameSource` `collision`), and a person's `/rename` changes it at
 any time (`Start.tla`'s `Yields`, `RecordFindsFile`). A check against each pinned Claude Code
-release confirms that the file carries `--name`, with the Remote Control check. `Start.tla` models the start and its adoption, for every session's start and
+version confirms that the file carries `--name`, with the Remote Control check. `Start.tla` models the start and its adoption, for every session's start and
 resume, with its worktree and setup; `Delegate.tla` leaves the start abstract and relies on it.
 
 **The worktree** of a start (`Start.tla` with `Worktrees`; F-55's build note):
@@ -3113,7 +3122,7 @@ carries goes as a pointer to its file (F-155, "The launch").
   ended a message of the turn whose user line holds the brief's mark (or, after a resume, the
   word to go on's), once that turn has ended: a later user entry began another turn, Claude
   Code's turn-end line (`system` `turn_duration`, written after the reply and the Stop hooks'
-  `stop_hook_summary`; checked against each pinned release) follows the reply, or its session
+  `stop_hook_summary`; checked against each pinned Claude Code version) follows the reply, or its session
   file reads its turn ended. A background command the turn started may run on after the turn,
   and the session file then reads `shell`, which `Delegates` reads as a turn not ended; the turn-end
   line ends the report's turn whatever runs, so a report is never held behind a hung command,
@@ -3143,7 +3152,7 @@ A delegate runs `claude -p --verbose --input-format stream-json --output-format 
 (without the prompt tool the pinned Claude Code denies what would prompt, `permission_denied`,
 and sends no `can_use_tool`, F-221), and a resume names
 `--resume <id>` in place of `--session-id`, which Claude Code refuses beside it (Claude Code
-2.1.322; each flag checked against each pinned release; without `--verbose` it exits at once;
+2.1.322; each flag checked against each pinned Claude Code version; without `--verbose` it exits at once;
 sources in `docs/build-notes/F-31.md`). `Stream.tla` models this section. This removes screen
 reading for delegates:
 
@@ -3253,7 +3262,7 @@ reading for delegates:
 - **Rate limits.** A `rate_limit_event` carries the account's windows, among them
   `seven_day.utilization` (0 to 1) and `resetsAt`, as the status line does. `Usage` reads the
   latest one of each delegate's log as it reads a status line. The field is marked internal, so
-  the check against each pinned release covers it.
+  the check against each pinned Claude Code version covers it.
 - **No trust dialog.** A headless session skips the workspace trust dialog.
 - **Its viewer** is a tmux pane that renders the event log as readable text, opened and
   reopened like any viewer, with the command `Sessions` answers for the row. It waits for a log
@@ -3261,12 +3270,12 @@ reading for delegates:
 - **A stop ends with the socket.** `ps` stops listing the process a moment before dtach removes
   its socket, so a stop is done only when the pid is gone and the socket has ended; a resume
   before that is refused, and the caller resumes after the stop's answer.
-- **Checked against each pinned release**, with the flags: whether `-p` writes a session file
+- **Checked against each pinned Claude Code version**, with the flags: whether `-p` writes a session file
   (which could stand in for `pid`), and the init's order: whether `system`/`init` comes before
   the first line is read. Claude Code 2.1.322 writes it only after it read its first line (the
   end-to-end run of 18 November: no event in 3 minutes with nothing on its stdin), so the start
   writes its first line through `Stream` right after the hold, before it waits for the init
-  ("The first line"); the tests' stand-in runs in that shape (`:on_message`), and a release
+  ("The first line"); the tests' stand-in runs in that shape (`:on_message`), and a Claude Code version
   that writes it at once needs no change. And the drop of a user line whose uuid the
   transcript holds, with a turn cut off at the exit: 2.1.322 may run such a line again
   (F-51's build note, new-4). The framework does not rely on the drop.
@@ -3294,7 +3303,7 @@ input box's line (`ESC[2m` up to the reset) is a prompt suggestion, never typed 
 holding only a suggestion is empty, so the pane is captured with its escapes
 (`capture-pane -e`). Only the screen sees a suggestion; what a person types and sends reaches
 the framework from `UserPromptSubmit` (F-194).
-Its fixtures are captured from a real session once per pinned Claude Code release by a script,
+Its fixtures are captured from a real session once per pinned Claude Code version by a script,
 run and reviewed, with names and paths scrubbed; no test runs the real Claude Code. They include
 a session launched as the framework launches a main session (`--name`, `--remote-control`),
 whose name 2.1.322 draws inside the rule above the box, at 120 and 400 columns. Nothing `Screen`
@@ -3319,7 +3328,7 @@ decider is `Mailbox`. When a row is due, `Mailbox` marks it sending by the waite
 was confirmed. The program writes a response that is not empty once whitespace is stripped to
 stderr and exits 2, and Claude Code starts a turn with it, even when the session is idle;
 anything else, a failed post included, exits 0. Each turn's end starts the next waiter, and
-the last turn's waiter still waits while a person's prompt runs a turn. The text carries the
+the last turn's waiter still waits while a person's typed input runs a turn. The text carries the
 row's uuid on a last line of its own (`[delivery <uuid>]`), which the transcript keeps, so
 the settle finds that row's lines and never a look-alike (F-125's new-4). Claude Code
 2.1.322 queues the text: within about a second a `queue-operation` line `enqueue` holds it;
@@ -3378,7 +3387,7 @@ Each interactive start of the agent passes that directory by `--add-dir`, so rea
 never asks permission, and it holds only the agent's due texts. The file stays after its row
 is delivered: the line is taken before the agent reads the file, in the turn it starts, and
 the framework keeps its data. The transcript's user line settles it as any typed row, and its
-turn's end brings the next waiter, so no row waits for a person's prompt. A row past the bound
+turn's end brings the next waiter, so no row waits for a person's typed input. A row past the bound
 with no home to write its file in is refused, and waits for a waiter (F-240, `Delivery.tla`'s
 `Wake` and `WaitBound`). An idle session with no waiter starts none until a turn of it ends,
 and a restart cuts the one it had, so the `Inlet` types **the wake line** once in the row's
@@ -3413,7 +3422,7 @@ replaces a typed `/exit`. Claude Code's shutdown keeps the transcript and
 fires SessionEnd with reason `other`, which `Sessions` and `Recoveries` read as that end. The
 session file's `status` (`busy`, `idle`, `waiting` with `waitingFor`, and `shell` while a
 background command runs after the turn ended) is not documented; its shape is checked against
-each pinned release, as the screen fixtures are, and with it which per-session files a
+each pinned Claude Code version, as the screen fixtures are, and with it which per-session files a
 `--resume` reads (2.1.322: the transcript, its directory and `session-env/<session id>`).
 
 ## Agents working together
@@ -3735,7 +3744,7 @@ by `launch` before the start (`Mailbox.launch/4`, by the part that starts it, by
 deadline), and the start's answer is told to `Mailbox` (`launched/3`). A caller whose `launch/4` call answered unknown (it timed out while `Mailbox` was busy, which may still make the mark) makes no start, and its next call is `Mailbox.launch_lost/4`, which undoes that mark as a refused start's: `Mailbox` takes one process's calls in the order sent, so the mark is made or never will be by then, and the caller's settle of a refused start (`Mailbox.ended/3`) comes after it (F-284, `Delivery.tla`'s `MarkLost`, `Break_Delivery_LostMark`). A mark is read by no evidence until the start's answer, and no longer than the start's deadline, past which `Sessions` takes no call of it. A delegate's new start ends any row still queued to its name before it stores its brief: it is an earlier start's that never ran, and the launch would carry it in the new brief's place. Every later row goes by
 the waiter, or by `typed` when no waiter is connected: a row within the paste's bound pasted
 whole, a longer one as a pointer to the file that holds it ("A session with no waiter",
-F-142), so no row waits for a person's prompt after a bare resume, a restart that cut the
+F-142), so no row waits for a person's typed input after a bare resume, a restart that cut the
 waiter, or the waiter's deadline (`Delivery.tla`'s `NoPointer`). An argument of about 900 000 bytes passed and one of 1
 100 000 did not on macOS (`getconf ARG_MAX` 1 048 576 for arguments and environment together),
 so a launch there carries at most 512 KiB. Linux refuses any one argument over 131 072 bytes
@@ -3756,7 +3765,7 @@ read it.`` (F-172; the typed pointer is the same line). With no home it is refus
 Claude Code has started the turn with it or never will. Between the hand-on and the transcript's
 line nothing the framework reads tells "not yet" from "never", so a `waiter` or `typed` row is
 due again only past it (`Delivery.tla`'s `wire`, `Break_Delivery_SettleEarly`). Its value is
-checked against each pinned Claude Code release, with the transcript line's text, as the screen
+checked against each pinned Claude Code version, with the transcript line's text, as the screen
 fixtures are. For the waiter it is `Mailbox`'s `take_bound:`, 10 s by default: Claude Code
 2.1.322 writes the `enqueue` line within about a second of the hook's exit, whether the session
 is idle or a turn runs (measured for F-127). The bound runs from the hand-on's wall-clock time,
@@ -3905,7 +3914,7 @@ section.
   overrides the 9th (measured, F-157), so `Intake` keeps each session's count in its table
   (`intake_stops`), written before a block goes out and reset by a `PostToolUse` post, which
   the `Stop` hold's settings add, and by a `Stop` it passes (at its deadline too): the turn
-  ends, and Claude Code gives the next turn, a person's prompt's or a wake's, the full 8 again
+  ends, and Claude Code gives the next turn, a person's typed input or a wake, the full 8 again
   (measured on 2.1.322, F-171; `Intake.tla`'s `NewTurn`). It may count more than Claude Code
   while a turn runs, never fewer: a post lost while the framework is down, or a turn that
   ended while it was down, leave it high. The 8th block in a row is not sent: the row waits on a person
@@ -4031,24 +4040,25 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   end is a tombstone reads broken, with the tombstone's key and its last title, until someone
   unlinks it; nothing removes it silently. Delete is the operator's, through the app; an agent
   does not delete.
-- **A request is kept** (`RequestKept`, `RequestEventuallyKept`). A person's prompt in an
+- **A request is kept** (`RequestKept`, `RequestEventuallyKept`). A person's typed input in an
   interactive session (a main session, an interactive delegate) is marked with a feature in the
   turn it opens: the agent creates one, or names one that is there, through the verb, which
-  marks the session's newest unmarked prompt, or marks the prompt `no_request` (the agent
-  judges; a prompt that asks nothing, such as a thanks). The turn's held `Stop` reads the mark:
-  unmarked, it blocks once with the reason "record the request"; any pass on an unmarked prompt
+  marks the session's newest unmarked typed input, or marks that input `no_request` (the agent
+  judges; typed input that asks nothing, such as a thanks). The turn's held `Stop` reads the mark:
+  unmarked, it blocks once with the reason "record the request"; any pass on unmarked typed input
   (the second Stop, the hold's deadline, a crash of the callback) first writes a `triage`
-  feature titled from the prompt's first line, mover `records`, reason `unrecorded_request`,
-  marks the prompt with it, and then passes (row first). A turn that ends while the framework
-  is down has no hold: the part's start reads each interactive session's prompts since its place
+  feature titled from the input's first line, mover `records`, reason `unrecorded_request`,
+  marks the input with it, and then passes (row first). A turn that ends while the framework
+  is down has no hold: the part's start reads each interactive session's typed input since its place
   (`Intake`'s `UserPromptSubmit` rows, and the transcript for a post that was lost) and writes
   the same feature for each one unmarked. A message, a brief or a report the framework hands an
-  agent is not a prompt. `Break_Records_NoRecord` passes the Stop unmarked and fails
+  agent is not typed input. `Break_Records_NoRecord` passes the Stop unmarked and fails
   `RequestKept`; `Break_Records_NoSweep` has no sweep and fails `RequestEventuallyKept`.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
-  `reviewer`), which the app's start gives (decided, F-431's new-1); and a proof record linked
+  `reviewer`; `builder` means any delegate that builds the feature, with `review` or without),
+  which the app's start gives (decided, F-431's new-1); and a proof record linked
   `proves` to it. A start without both keys moves nothing. Never by a branch's name or a
   brief's text (Principle 6). The moves to `landing` and to `landed` stay by hand (`records(act:
   move)`) until `Stacks` announces a branch's landing and its merge (decided, F-431's new-2 and
@@ -4109,46 +4119,46 @@ is in the tree (`role:`): the operator, a main session, or a delegate, whose mov
 `{:not_a_mover, name}`. A project's prefix is the config's `parts: %{records: %{prefixes: %{"app"
 => "CAT"}}}`. `get` answers who made the record and its age, never an epoch.
 
-**Which prompt is a request** (decided by the operator, 2026-12-04, over F-429's new-4): a
-person's typed prompt in a main session, and the operator's message to a main session through
+**Which input is a request** (decided by the operator, 2026-12-04, over F-429's new-4): a
+person's typed input in a main session, and the operator's message to a main session through
 the app's panel; not a peer's message, a brief, a report or a notice. Every message reaches a
 pane as typed text, so `Intake`'s `UserPromptSubmit` row alone cannot tell them apart. So a
 request has two sources, each read once by its own key (`Records.Requests`, F-430b):
 
-- **A typed prompt** (`prompt:<host>:<intake id>`): a main session's `UserPromptSubmit` whose
-  prompt carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
+- **Typed input** (`prompt:<host>:<intake id>`): a main session's `UserPromptSubmit` whose
+  text carries no mark of the framework's, neither a delivery mark (`[delivery <uuid>]`, on
   every text `Mailbox` hands: typed, launched, or a waiter's) nor the wake mark (`[wake
   <uuid>]`, on the wake line it types in a refused row's place, F-430b) that names a row
   handed to that agent (for a wake, one whose wake line was typed), and holds a person's text
   (below). The request is that text.
 - **The operator's message** (`delivery:<uuid>`): a `Mailbox` row of kind `msg` from the
   operator to a main session, once `delivered`, titled from the row's own text. It is read from
-  the row, not from a prompt: a row queued into a running turn opens no prompt, a long one
+  the row, not from typed input: a row queued into a running turn opens no `UserPromptSubmit`, a long one
   reaches the pane as a line naming its file, and a wake and the waiter that carries the row
-  are one request. A prompt that carries its mark is not counted again.
+  are one request. Typed input that carries its mark is not counted again.
 
 **A person's text** (decided 2026-12-05, F-430c). Claude Code writes some turns itself, with
 no delivery mark: a task notification, a message from another session, a subagent's hand-back,
 a Stop hook's feedback. They are not requests. `Intake.Injected` removes each block the pinned
-release writes into a turn, and only the release's exact text (`Intake.Injected.Release`), so an
+Claude Code version writes into a turn, and only that version's exact text (`Intake.Injected.Release`), so an
 operator's words are never lost. The blocks: an envelope of one of its tags
 (`<cross-session-message …>`, `<task-notification>`, `<system-reminder>` and the rest of its
-list) to its close, nested ones with it; after a notification, only the release's own check-in,
+list) to its close, nested ones with it; after a notification, only the version's own check-in,
 a command's last output with its advice, or a cloud review's findings (to the turn's end); a
 peer's frame line (`Another Claude session sent a message:` and its forms) directly followed by
-an envelope or a hand-back, with the release's guidance paragraph when it follows word for word;
+an envelope or a hand-back, with the version's guidance paragraph when it follows word for word;
 and the `[Subagent hand-back]` frame line with the report it indents. Anything else is kept: an
 opening with no close, a lead line a person quotes, a hand-back line with no indented report, a
-paragraph that is not the release's. A prompt with text left is a person's, and that text is the
+paragraph that is not the version's. Typed input with text left is a person's, and that text is the
 request: a person's text in a turn with an injected block still counts. One cost is accepted: a
 closed envelope tag a person types in prose is removed from the filed text with what it
-encloses. A prompt over 256 KiB is taken whole as typed, so the read is linear and bounded. The
-release batches a queued prompt only with one of the same origin, so a typed prompt and an
-injected block share a turn only by a paste. The shapes belong to the pinned release, so a new
-release is checked against them when it is pinned. `Interventions` reads the same module, so
+encloses. Input over 256 KiB is taken whole as typed, so the read is linear and bounded. The
+version batches queued input only with one of the same origin, so typed input and an
+injected block share a turn only by a paste. The shapes belong to the pinned Claude Code version, so a new
+version is checked against them when it is pinned. `Interventions` reads the same module, so
 none of these turns is recorded as a person's typing.
 
-`Records.tla` leaves which prompt is a request abstract (every prompt in it is one), so this
+`Records.tla` leaves which input is a request abstract (every input in it is one), so this
 choice is the code's and the model is unchanged.
 
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
@@ -4390,11 +4400,11 @@ and imports dialogs (`Rule`, `Trusted`, `RuleKinds`; the imports dialog by F-313
 liveness `RulePasses`; under `Break_Dialog_TrustAny` the rule presses another folder's trust
 dialog, and under `Break_Dialog_ImportsAny` its imports dialog, and `OnlyAsked` breaks.
 F-410's `Dialog_Release` (both dialogs; a restart in `slow/Dialog_ReleaseRestarts`) adds a
-release read that may fail (`ReleaseFails`): the pane is read only with a release, which the
+Claude Code version read that may fail (`ReleaseFails`): the pane is read only with a version, which the
 start reads again (`ReadRelease`, with no fairness, so it may never come), and the deadline,
 fair now, makes a start with none `unknown`, reason `release`. It checks the invariant
 `UnknownNamed` and the liveness `Offered` (a start whose pane shows a dialog offers it or names
-its release); `Break_Dialog_ReleaseUnnamed`, F-404's code (the reason `no_session_file`),
+its version); `Break_Dialog_ReleaseUnnamed`, F-404's code (the reason `no_session_file`),
 breaks `Offered`. F-424's `Dialog_Viewer` adds a pane read that may fail (`ViewerFails`,
 `ViewerChanges` with no fairness): nothing is read while it fails, and a start whose deadline's
 read fails is `unknown`, reason `viewer`; `Break_Dialog_ViewerUnread` (a failed read taken as no
@@ -4447,7 +4457,7 @@ step, waiting or running, by an exit or a kill; the owner reads that end from th
 `GoneIsReleased` (every end releases the lease) and `NoRunUnleased` hold, with Break
 `EndByPost` (an end read from the wrapper's own post, which a kill never sends, holds the
 lease past the command's end). It instances neither `Claim` nor `Hold`: a lease is
-units counted against a capacity for a process's life, not one act per state, and a queued
+capacity units counted against a capacity for a process's life, not one act per state, and a queued
 request has no row, may be answered twice (queued, then once more) and is asked again after a
 restart rather than settled; the spec's header says so.
 
@@ -4814,7 +4824,7 @@ event). A later reset or a newer record replaces it; each record is a fact in th
 `Usage` cues `usage:<host>:<account>` as before, which now reaches `Sessions` and `Mailbox`
 beside the `Scheduler`.
 
-**The account's state.** Limited until `limited_until`. The `Scheduler`'s budget gate already
+**The account's state.** Limited until `limited_until`. The `Scheduler`'s budget check already
 refuses a spent window at once with `retry_at` its reset ("A lease"); the record is that spent
 window, exact where the status line's reading may be hours old, so no start, resume or heavy
 lease is granted on the account until then, in any class, and a refusal is `{:refused,
@@ -4935,7 +4945,7 @@ reset is the same row. Then the `Mover`, which takes the healer's claim as its o
    what it reads; the `limit` and `usage_credits` prompts opened through `Prompts`.
 5. **`Mailbox`**: the word's kind `go_on` and its key, rows held from a `limited` agent until
    its reset, and the word handed by `launch` to a gone process under a lease.
-6. **The `Scheduler`**: `limited_until` read as a spent window by the budget gate.
+6. **The `Scheduler`**: `limited_until` read as a spent window by the budget check.
 7. **The `Watch`**: a symptom `limited`, each limit with its window, its agents, the time each
    waited and the remedy taken. Each remedy above is an instance of the healer ("Metrics and
    healing", F-182): the symptom `limited`, its remedies `press_stop`, `go_on` and `move` as
@@ -4943,7 +4953,7 @@ reset is the same row. Then the `Mover`, which takes the healer's claim as its o
 
 Built in F-181: the model of the move; `Usage`'s part of item 2 (the stream's `rate_limit_event`
 read, a limit record taken by `Usage.take/4`, `limited_until` on the reading) and item 6 (the
-gate reads `limited_until` through `Usage.Room`); picking and `Logins`.
+budget check reads `limited_until` through `Usage.Room`); picking and `Logins`.
 
 Built in F-185: item 1; item 2's readers (the transcript fold's `limit`, which `Usage` takes on
 each `transcripts:` cue; the stream's `result` keeps its `api_error`); item 3's two kinds, their
@@ -5206,7 +5216,7 @@ without it.
   account's `skillOverrides` entries are kept, with the framework's over its own for the same
   skill, as `autoContinueAtUsageLimit` is; an agent's launch options merge theirs one by one
   over the account's and are refused `{:reserved_skill, "auto-mode-setup"}` for the
-  framework's. The offer, if it ever shows (a managed setting over `--settings`, or a release
+  framework's. The offer, if it ever shows (a managed setting over `--settings`, or a Claude Code version
   that reads the entry otherwise), is a menu no
   rule names, read with its title, and a person answers it ("A menu on a running screen").
 - Every settings file the framework writes, a main's and a delegate's, also has `Artifact` in
@@ -5219,7 +5229,7 @@ without it.
   `claude_settings` (decided, F-433), written into each account's settings files under the
   framework's own entries and under an agent's launch options. By default, from Claude Code
   2.1.322's own settings schema: `autoCompactWindow` 300 000 (compact at about 300k tokens of
-  context, not the model's own point; the release takes at least 100 000 and caps it at the
+  context, not the model's own point; the Claude Code version takes at least 100 000 and caps it at the
   model's window), `workflowKeywordTriggerEnabled` false (the word `ultracode` in a prompt
   starts no multi-agent workflow), `feedbackSurveyRate` 0 (no quality survey, whose digit keys a
   typed message could answer) and `awaySummaryEnabled` false (no recap at a person's return).
@@ -5237,7 +5247,7 @@ without it.
   only main sessions may call, such as `mcp__caf__stop`, goes under `main`.
   In 2.1.322 `ultrareview` is no prompt keyword (only the `/ultrareview` command starts one);
   `ultraplan` is, behind a server flag no setting turns off (F-433's findings).
-- Check against each pinned Claude Code release what the help leaves open: which settings a
+- Check against each pinned Claude Code version what the help leaves open: which settings a
   launch reads, whether `--append-system-prompt` has a file form, and how a tool pattern with a
   comma or a space inside its rule is split (F-110). Until the file form is confirmed, the
   appended prompt goes as one argument, bounded in size.
@@ -5249,7 +5259,7 @@ without it.
   refused. What "from nothing" keeps out is what is inherited, not what the app gives.
 - A blocking `Stop` hook cannot deliver to an idle main session: it fires only as a turn ends
   (F-107). An `asyncRewake` one can: it runs in the background and its exit 2 starts a turn,
-  measured on 2.1.322 after 12 minutes idle (F-114). Each pinned release's check measures a
+  measured on 2.1.322 after 12 minutes idle (F-114). Each pinned Claude Code version's check measures a
   waiter through a long idle and a compaction.
 - Remote Control is for main sessions only, never for a delegate: it follows the kind, not the
   role (decided, F-275). A main session launches with `--remote-control` and the main
@@ -5259,7 +5269,7 @@ without it.
   delegate still runs in the main role, Claude Code's terminal interface, but it is not in a
   person's Remote Control list: a person looks at it, or steers it, through the app's panel.
   Remote Control starts only with an interactive session, and a check against each pinned
-  Claude Code release confirms a headless delegate starts with it off.
+  Claude Code version confirms a headless delegate starts with it off.
 - A main session shows under a title the app gives (`title:` at its start and resume, such as
   `"<org> - <project>"`), which its launch passes to `--name` and `--remote-control`; with
   none, its agent name. The agent name stays the address other agents message. A resume that
@@ -5328,7 +5338,7 @@ reads no credential and calls no API.
 - A check flags an account whose sessions have run past their first answer with no new reading.
 - Answer dialogs through the held `PermissionRequest` hook, not by typing keys. Confirm a typed
   answer by its label, never by its position in the menu.
-- Keep real screen fixtures for each Claude Code release, and fail with a named reason.
+- Keep real screen fixtures for each Claude Code version, and fail with a named reason.
 - Make every reader total over the shapes it reads: a prompt holding an image is a list, not a
   string.
 - Don't trust `background_tasks`: it listed shells as running a day after they ended.
@@ -5530,11 +5540,11 @@ new-2, F-113's new-2).
   the waiter's hook in a main session's start, and `Sessions`' idle read and delegate stop
   reading `Mailbox` (`open_to:`) in place of `stop/4`'s word.
 - **R8. `Inlet`**: `Control` with `Screen`'s box check, the checked write for a session with no
-  waiter, as the transport `typed`. It records the release each session runs, and never trusts
+  waiter, as the transport `typed`. It records the Claude Code version each session runs, and never trusts
   one read for a turn's end (F-113's new-2, new-4). About +200, −140. Built in F-132: `caf_control`
   became `caf_inlet`, whose `Inlet.type/4` is the transport `typed` in `Mailbox`
   (`Transport.Typed`); `Tmux.capture/3` reads a pane under the tag check; `Sessions` records an
-  interactive start's release (`claude --version`) on the agent row; the viewers' tmux use moved
+  interactive start's Claude Code version (`claude --version`) on the agent row; the viewers' tmux use moved
   to `Sessions` and `Recoveries`, and `Control`'s uncalled `interrupt`, `stop` and `respawn` went.
 - **R9. The agent row and the tree**: `Sessions`' row takes kind, parent and project; the tree,
   the statuses that hold an agent and each session's turn state are functions there; `Grants`,
@@ -5570,7 +5580,7 @@ new-2, F-113's new-2).
 - **After R12: `Scheduler`**, against `Schedule.tla` (modeled in F-134): the `leases` table
   on `Store`, the grant transaction, the compare-and-set release, the monitor and the
   reclaimer by the owner of the work's row, the queue with its classes, the hold, rotation,
-  aging and deadlines, the pressure and budget gates, and its telemetry (each grant's wait,
+  aging and deadlines, the pressure and budget checks, and its telemetry (each grant's wait,
   refusals per class and module), shipped together so the thresholds are set from the
   workstation's own readings. `Usage` reads the five-hour window beside the weekly one. Every
   start, heavy run and landing asks it first; item 14's admission is this unit. Built in
@@ -5622,8 +5632,8 @@ held for the app is a `Hold` kind and may go in beside them; it counts its block
 since Claude Code overrides a `Stop` hook's block past 8 in a row with no tool call between, and
 at the cap it hands the agent to a person as a `stop_cap` prompt in place of being overridden
 (decided); the override is an action of the environment in its spec, and whether the waiter's
-wakes count toward the cap is measured per release (F-162's new-11; on 2.1.322 a turn's end
-resets the count, whether a person's prompt or a wake starts the next, F-171). The `stop_cap` prompt is
+wakes count toward the cap is measured per Claude Code version (F-162's new-11; on 2.1.322 a turn's end
+resets the count, whether a person's typed input or a wake starts the next, F-171). The `stop_cap` prompt is
 the hold of the cap's last honored block: a person's "go on" is that block, and past it the
 hold passes and the turn ends, recorded `capped`; a person who wants more sends a message
 (F-167's new-1). Built in F-157 with a pause per agent and per project ("Intake"); until B6
@@ -5631,7 +5641,7 @@ the `stop_cap` row is `Intake`'s, answered by `Intake.answer/4`.
 
 Skipped, decided by the operator (F-162): forcing a model to be deterministic, debate between
 agents, outside record and replay libraries (the `Ledger`'s replay covers it), Claude Code's
-checkpoints for rollback (worktrees stay the unit), and post-mortems written by a model (the
+checkpoints for rollback (worktrees stay what is rolled back), and post-mortems written by a model (the
 `Ledger`'s facts instead). Each unit keeps
 every gate green. Sizes are changed lines apart from fixtures, estimated by F-162. B1 is the
 model before the code it describes (B4, B6, B8, B9, B11); B2 and B3 change no behavior.
@@ -5682,7 +5692,7 @@ model before the code it describes (B4, B6, B8, B9, B11); B2 and B3 change no be
   operator's request answer become the app's one `answer/3`; the `restarts` kind from B4. Then,
   one small unit each, the kinds that need a reading first: `plan`, `elicitation`, `limit` and
   `usage_credits` ("Usage limits", F-178), `login`, `exit` and onboarding, each checked against
-  the pinned release (F-162's new-10).
+  the pinned Claude Code version (F-162's new-10).
   About +600, −300, then +150 to +250 per kind.
 - **B7. Facts and metrics**: `Store` appends a status fact to the table's own history in the
   transaction of each status write; the `Watch`'s named folds, `metrics/2` and `digest/2`;
@@ -5724,7 +5734,7 @@ reviewer, read-only by its launch, is B11's `review`. The fourth is its own unit
 
 - **B13. Replay in the gates** (decided): a real run's `Ledger` (acts, facts and each table's
   history) recorded whole, scrubbed of paths and names as `Screen`'s fixtures are, and kept per
-  release; a gate replays each recorded run through the folds, the legal-acts table and the
+  Claude Code version; a gate replays each recorded run through the folds, the legal-acts table and the
   settle rules of new code, and fails on any act the run took that the code would now refuse or
   settle otherwise. It goes after B7, which makes the histories. About +500, plus fixtures.
 
@@ -5745,7 +5755,7 @@ without them.
     (`bin/caf-login`, built in F-146), and Keychain reads for held processes (`security` on the
     launch's `PATH`, and `USER`, the OS user's name the app gives: the Keychain item is named by
     `USER` alone, with no fallback to `LOGNAME` or the OS user name, F-146's new-3 as F-173 corrected it). Each
-    pinned release's check confirms both from a held session's login.
+    pinned Claude Code version's check confirms both from a held session's login.
 16. **What the app reads and drives**: structured reports with a schema and several per
     delegate; app metadata and names on agents (the metadata built in F-154: `meta:` at a
     start, `Sessions.put_meta/4` after, `Sessions.Agents.meta/1` to read); status with the
