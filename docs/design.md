@@ -5249,9 +5249,9 @@ without it.
 - The framework writes each account's settings, hooks and MCP servers into that account's
   directory itself, from data, so what an agent runs with is the framework's. It writes only
   files of its own that each launch names by flag, never a file Claude Code rewrites
-  (`settings.json`, `.claude.json`, credentials), with one exception: the trust mark of a
+  (`settings.json`, `.claude.json`, credentials), with two exceptions: the trust mark of a
   worktree it made ("Startup dialogs", F-255), one key of `.claude.json` written under Claude
-  Code's own lock. A checkout's trust is the rule's press, never a write there (F-286). An agent's settings are one file: its launch
+  Code's own lock, and the managed rules it adds to the account's `settings.json` (below). A checkout's trust is the rule's press, never a write there (F-286). An agent's settings are one file: its launch
   options' overlay merged over its account's settings, since `--settings` takes one value
   (F-110).
 - Every settings file the framework writes, a main's and a delegate's, carries
@@ -5286,6 +5286,23 @@ without it.
   2.1.322 does not watch the file `--settings` names: its settings watcher skips that source,
   so a running session takes the new rules at its next start or resume, and `caf_real`'s
   `settings_reread_test.exs` measures whether anything else makes it read the file again.
+- The account's own `settings.json` (its user settings, in `CLAUDE_CONFIG_DIR`) is the one file
+  the framework writes that a running session reads again (F-447). Claude Code 2.1.322 watches
+  every settings source but the `--settings` file: its sources are
+  `ci=["userSettings","projectSettings","localSettings","flagSettings","policySettings"]`, and
+  its watcher list starts `for(let se of ci){if(se==="flagSettings")continue;`. At each tree
+  start `Accounts.prepare/3` adds the managed rules missing from that file, for every account
+  the config names and for an account added later when it is first prepared. The managed rules
+  are `Accounts.managed_rules/1`: the framework's `allowed_tools/0`, and the `allow`, `deny` and
+  `ask` lists of the config's shared `claude_settings`. A rule is only added, never removed, so
+  a rule a person added stays, and every other key stays as it is. A missing file is made with
+  only the rules; a file that is not a JSON object refuses the start by its path. It is written
+  to a temporary name and renamed, never linked: Claude Code replaces the file when it writes
+  it, which would break a link, so the config is the one source and each account gets a copy.
+  The account's user settings reach delegates too, so a rule only main sessions may use goes in
+  `claude_settings_by_kind.main`, which reaches only the main's launch file. An import
+  (`Mains.Import`) replaces a file that holds only permission rules with the person's own, and
+  keeps those rules.
 - Every session the framework starts shares one set of Claude Code settings, the config's
   `claude_settings` (decided, F-433), written into each account's settings files under the
   framework's own entries and under an agent's launch options. By default, from Claude Code

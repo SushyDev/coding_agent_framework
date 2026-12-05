@@ -17,7 +17,9 @@ defmodule CodingAgentFramework.Mains.Import do
   - that directory's memory, `projects/<encoded old cwd>/memory/`, into the home's one memory
     folder of the checkout (`Sessions.Memory.dir/2`, F-155), file by file;
   - the person's settings: `settings.json`, `CLAUDE.md`, `agents/`, `commands/` and `skills/`,
-    each only when the account has none of its own. A setting of a copied `settings.json` that
+    each only when the account has none of its own. A `settings.json` holding only the
+    permission rules a prepare wrote is not the account's own: the copy replaces it and keeps
+    those rules. A setting of a copied `settings.json` that
     names an absolute path this host lacks (a hook's command, an additional directory) is kept
     as it is, never rewritten, and named in the report with its key (`missing_paths/2`, F-177).
 
@@ -472,10 +474,55 @@ defmodule CodingAgentFramework.Mains.Import do
   end
 
   defp setting({name, from, to}) do
-    if exists?(to) do
-      {:ok, "settings: #{name} kept: the account has its own"}
+    case {exists?(to), rules_only(name, to)} do
+      {true, {:ok, rules}} ->
+        with :ok <- copy_with_rules(from, to, rules),
+             do: {:ok, ["settings: #{name} copied, the framework's rules kept" | named_paths(to)]}
+
+      {true, :no} ->
+        {:ok, "settings: #{name} kept: the account has its own"}
+
+      {false, _} ->
+        with :ok <- copy_whole(from, to),
+             do: {:ok, ["settings: #{name} copied" | named_paths(to)]}
+    end
+  end
+
+  @rule_lists ~w(allow deny ask)
+
+  # A prepare makes an account's `settings.json` holding only permission rules (F-447). Such a
+  # file is not the person's own, so their copied file replaces it, its rules added.
+  defp rules_only("settings.json", to) do
+    with {:ok, text} <- File.read(to),
+         {:ok, %{"permissions" => %{} = permissions} = settings} <- JSON.decode(text),
+         [] <- Map.keys(settings) -- ["permissions"],
+         [] <- Map.keys(permissions) -- @rule_lists do
+      {:ok, permissions}
     else
-      with :ok <- copy_whole(from, to), do: {:ok, ["settings: #{name} copied" | named_paths(to)]}
+      _ -> :no
+    end
+  end
+
+  defp rules_only(_name, _to), do: :no
+
+  defp copy_with_rules(from, to, rules) do
+    with {:ok, text} <- File.read(from) |> named(from),
+         {:ok, %{} = settings} <- JSON.decode(text),
+         %{} = have <- Map.get(settings, "permissions", %{}) do
+      merged =
+        Enum.reduce(rules, have, fn {key, list}, acc ->
+          Map.update(acc, key, list, &(List.wrap(&1) ++ (list -- List.wrap(&1))))
+        end)
+
+      tmp = to <> ".importing"
+
+      with :ok <-
+             File.write(tmp, JSON.encode!(Map.put(settings, "permissions", merged))) |> named(tmp),
+           :ok <- File.chmod(tmp, 0o600) |> named(tmp),
+           do: File.rename(tmp, to) |> named(to)
+    else
+      {:unknown, _} = failed -> failed
+      _ -> {:refused, {:not_settings, from}}
     end
   end
 

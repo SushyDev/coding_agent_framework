@@ -1,17 +1,18 @@
 defmodule CodingAgentFramework.Real.SettingsRereadTest do
-  # F-447: does a running session read its `--settings` file again once it changed? The 2.1.322
-  # bundle's settings watcher skips that source (`flagSettings`), so nothing is known to make it.
-  # Here a deny rule for one marked command is renamed over every settings file the framework
-  # wrote for the account while its idle main runs, as a tree start rewrites them, and the main
-  # is asked to run that command. The answer, denied or run, goes to the records folder as
-  # `<project>-settings-reread.txt`; the test asserts only that the call was answered.
+  # F-447: which settings files does a running session read again once they changed? The 2.1.322
+  # bundle's settings watcher skips the `--settings` file (`flagSettings`) and watches the
+  # account's own `settings.json` (`userSettings`). While the idle main runs, a deny rule for one
+  # marked command is renamed over a file, as a tree start rewrites it, and the main is asked to
+  # run that command: first for every file under `framework/` (the `--settings` files), then for
+  # the account's `settings.json`. Each answer, denied or run, goes to the records folder as
+  # `<project>-settings-reread.txt`; the test asserts only that each call was answered.
   use CodingAgentFramework.RealCase, async: false
 
   alias CodingAgentFramework.{TestHost, Tmux}
 
   @model "haiku"
 
-  test "a running session's answer to a deny rule written into its settings file after its start" do
+  test "a running session's answer to a deny rule written into its settings files after its start" do
     ctx = start_tree!("real-settings-reread")
 
     start_main!(
@@ -21,20 +22,29 @@ defmodule CodingAgentFramework.Real.SettingsRereadTest do
       ~r/ready/i
     )
 
-    mark = "f447-#{System.unique_integer([:positive])}"
+    %{account: account} = row(ctx, ctx.main)
+    config = Path.join([ctx.home, "accounts", account, "claude"])
+
+    flag = measure(ctx, "flag", Path.wildcard(Path.join(config, "framework/**/*.settings.json")))
+    user = measure(ctx, "user", [Path.join(config, "settings.json")])
+
+    path = record(ctx, "settings-reread", flag <> user)
+    IO.puts("F-447 measurement in #{path}:\n#{flag <> user}")
+    end_main!(ctx)
+  end
+
+  # Writes a deny rule for a new marked command into `files`, asks the main to run it, and
+  # answers a note of what happened: `reread: true` when the call was denied.
+  defp measure(ctx, source, files) do
+    mark = "f447-#{source}-#{System.unique_integer([:positive])}"
     command = "echo #{mark}"
 
-    files =
-      step("the deny rule renamed over each settings file", fn ->
-        %{account: account} = row(ctx, ctx.main)
-        dir = Path.join([ctx.home, "accounts", account, "claude", "framework"])
-        files = Path.wildcard(Path.join(dir, "**/*.settings.json"))
-        assert files != []
-        Enum.each(files, &deny!(&1, "Bash(#{command})"))
-        files
-      end)
+    step("the #{source} deny rule renamed over its files", fn ->
+      assert files != []
+      Enum.each(files, &deny!(&1, "Bash(#{command})"))
+    end)
 
-    step("the main is asked to run the command", fn ->
+    step("the main is asked to run the #{source} command", fn ->
       {:ok, server} =
         Tmux.CLI.new(TestHost.programs(), {:socket, Path.join(ctx.home, "tmux.sock")})
 
@@ -46,7 +56,7 @@ defmodule CodingAgentFramework.Real.SettingsRereadTest do
     end)
 
     result =
-      step("the call is answered, denied or run", fn ->
+      step("the #{source} call is answered, denied or run", fn ->
         await!(
           ctx,
           "the Bash call's result",
@@ -63,19 +73,15 @@ defmodule CodingAgentFramework.Real.SettingsRereadTest do
         )
       end)
 
-    note =
-      "files: #{inspect(files)}\nresult: #{inspect(result)}\n" <>
-        "reread: #{result.is_error and not (result.text =~ mark)}\n"
-
-    path = record(ctx, "settings-reread", note)
-    IO.puts("F-447 measurement in #{path}:\n#{note}")
     await_state!(ctx, ctx.main, "idle", 120_000)
-    end_main!(ctx)
+
+    "#{source} files: #{inspect(files)}\n#{source} result: #{inspect(result)}\n" <>
+      "#{source} reread: #{result.is_error and not (result.text =~ mark)}\n"
   end
 
   # As the framework writes a file: whole, to a temporary name in its directory, then renamed.
   defp deny!(path, rule) do
-    settings = JSON.decode!(File.read!(path))
+    settings = if File.exists?(path), do: JSON.decode!(File.read!(path)), else: %{}
     permissions = Map.get(settings, "permissions", %{})
     permissions = Map.update(permissions, "deny", [rule], &(&1 ++ [rule]))
     File.write!(path <> ".tmp", JSON.encode!(Map.put(settings, "permissions", permissions)))

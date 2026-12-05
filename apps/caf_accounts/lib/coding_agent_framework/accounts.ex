@@ -163,8 +163,107 @@ defmodule CodingAgentFramework.Accounts do
          :ok <- mkdir(Path.join(dir, "framework")),
          :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
          :ok <- write_all(line.files ++ files),
-         :ok <- refresh_overlays(dir) do
+         :ok <- refresh_overlays(dir),
+         :ok <- user_rules(dir, settings) do
       {:ok, account}
+    end
+  end
+
+  # F-447: Claude Code 2.1.322 watches the account's own `settings.json` (its user settings) and
+  # never the `--settings` file, so this is the one file a running session reads again. The
+  # managed rules (`managed_rules/1`) missing from it are added; every other key and rule stays,
+  # and none is ever removed, so a rule a person added stays. The file keeps its mode.
+  defp user_rules(dir, shared) do
+    path = Path.join(dir, "settings.json")
+
+    with {:ok, managed} <- managed_rules(shared),
+         {:ok, settings, mode} <- read_user(path),
+         {:ok, permissions} <- user_permissions(settings, path) do
+      # An empty managed list adds no key: a new file holds only the entries.
+      added =
+        for {key, rules} <- managed, rules != [], into: %{} do
+          have = Map.get(permissions, key, [])
+          {key, have ++ (rules -- have)}
+        end
+
+      merged = Map.merge(permissions, added)
+
+      if merged == permissions,
+        do: :ok,
+        else: write_user(path, Map.put(settings, "permissions", merged), mode)
+    end
+  end
+
+  @doc """
+  The rules every account's own `settings.json` carries (F-447): the framework's
+  `allowed_tools/0` and the shared settings' `permissions` lists `allow`, `deny` and `ask`.
+  A rule only main sessions may use goes in a kind's settings instead (`prepare/3`'s
+  `:by_kind`), since the account's settings reach delegates too.
+
+      iex> CodingAgentFramework.Accounts.managed_rules(%{"permissions" => %{"deny" => ["WebFetch"]}})
+      {:ok, %{"allow" => ["Artifact", "mcp__caf__screen"], "deny" => ["WebFetch"], "ask" => []}}
+  """
+  @spec managed_rules(map) :: {:ok, %{String.t() => [String.t()]}} | {:refused, term}
+  def managed_rules(shared) when is_map(shared) do
+    with {:ok, permissions} <- own_permissions(shared),
+         lists = Map.new(~w(allow deny ask), &{&1, Map.get(permissions, &1, [])}),
+         true <-
+           Enum.all?(lists, fn {_, l} -> rules?(l) end) or
+             {:refused, {:bad, {:permissions, permissions}}} do
+      {:ok, Map.update!(lists, "allow", &Enum.uniq(&1 ++ @allowed_tools))}
+    end
+  end
+
+  defp rules?(list), do: is_list(list) and Enum.all?(list, &is_binary/1)
+
+  defp user_permissions(settings, path) do
+    case Map.get(settings, "permissions", %{}) do
+      %{} = p ->
+        if Enum.all?(~w(allow deny ask), &rules?(Map.get(p, &1, []))),
+          do: {:ok, p},
+          else: {:refused, {:not_settings, path}}
+
+      _ ->
+        {:refused, {:not_settings, path}}
+    end
+  end
+
+  defp read_user(path) do
+    with {:ok, text} <- read_or_new(path),
+         {:ok, settings} <- text |> JSON.decode() |> settings_object(path),
+         {:ok, mode} <- mode_of(path) do
+      {:ok, settings, mode}
+    end
+  end
+
+  defp read_or_new(path) do
+    case File.read(path) do
+      {:ok, text} -> {:ok, text}
+      {:error, :enoent} -> {:ok, "{}"}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  # Claude Code writes its settings with mode 0600; a new file is made so too.
+  defp mode_of(path) do
+    case File.stat(path) do
+      {:ok, %{mode: mode}} -> {:ok, Bitwise.band(mode, 0o7777)}
+      {:error, :enoent} -> {:ok, 0o600}
+      {:error, reason} -> {:unknown, {path, reason}}
+    end
+  end
+
+  defp write_user(path, settings, mode) do
+    tmp = path <> ".framework.tmp"
+
+    with :ok <- File.write(tmp, JSON.encode!(settings)),
+         :ok <- File.chmod(tmp, mode),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:unknown, {path, reason}}
     end
   end
 

@@ -43,7 +43,11 @@ defmodule CodingAgentFramework.AccountsTest do
              &(&1 in [ctx.fake_home, ctx.home] or String.starts_with?(&1, ctx.home <> "/"))
            )
 
-    for file <- ["settings.json", ".claude.json", ".credentials.json"],
+    # The account's own settings get only the managed rules (F-447); its login files are not made.
+    user = JSON.decode!(File.read!(Path.join(account.config_dir, "settings.json")))
+    assert user == %{"permissions" => %{"allow" => ["Artifact", "mcp__caf__screen"]}}
+
+    for file <- [".claude.json", ".credentials.json"],
         do: refute(File.exists?(Path.join(account.config_dir, file)))
 
     assert Accounts.ready(ctx.accounts, "work") == {:ok, account}

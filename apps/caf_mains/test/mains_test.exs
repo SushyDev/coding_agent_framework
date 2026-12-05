@@ -993,7 +993,8 @@ defmodule CodingAgentFramework.MainsTest do
       File.rm!(file)
     end
 
-    refute File.exists?(Path.join(config, "settings.json"))
+    # A prepare made the account's settings with only its rules (F-447): not the person's own.
+    assert %{"permissions" => _} = JSON.decode!(File.read!(Path.join(config, "settings.json")))
 
     assert {:ok, lines} = Import.run(run)
     assert Enum.any?(lines, &(&1 =~ "s-app: imported (main session app-epic"))
@@ -1008,7 +1009,10 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = Transcripts.path(config, web_checkout, "s-web") |> then(&exists/1)
     {:ok, memory} = Memory.dir(ctx.dir, ctx.checkout)
     assert File.read!(Path.join(memory, "MEMORY.md")) == "kept from before"
-    assert File.read!(Path.join(config, "settings.json")) == settings
+    # The person's settings, with the rules the prepare had written kept (F-447).
+    copied = JSON.decode!(File.read!(Path.join(config, "settings.json")))
+    assert %{"model" => "opus", "permissions" => %{"additionalDirectories" => _}} = copied
+    assert ["Artifact", "mcp__caf__screen"] -- copied["permissions"]["allow"] == []
     refute File.exists?(Path.join(config, ".credentials.json"))
 
     # A second run copies nothing, and says so.
