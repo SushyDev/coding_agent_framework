@@ -35,6 +35,10 @@ checks its stacks must pass. The framework holds no project's policy.
 ## Concepts
 
 Each word below names one thing, and the design, the code and the views use it only for that.
+Where a later section defines a term in full, the entry here says it in short and names that
+section. An embedding app may use other words for these things: a machine for a host, a builder
+for any delegate, a slot for a lease, a run for a job. It adopts these words by reading this
+list.
 
 **Agents**
 
@@ -53,6 +57,10 @@ Each word below names one thing, and the design, the code and the views use it o
   and type, and what the framework hands it goes in as a main session's does, but it never has
   Remote Control (F-275): a person looks at it through the app's panel. It acts like a subagent
   of its main session: it gets a brief and gives its reports.
+- **Builder** and **reviewer**: a builder is a delegate started with `review: true`, which does
+  the work; the reviewer is a fresh delegate that checks it against the brief's acceptance list,
+  read-only by its launch ("The agent's surface", `delegate`'s `review`). A record's `role:`
+  names the same two ("Records").
 - **Operator**: a person or the app acting on agents from outside the tree (from a view, say).
   It acts through the same checks and claims as a parent, as a parent of every main session and
   so of every agent, and every act names it as the actor.
@@ -64,6 +72,13 @@ Each word below names one thing, and the design, the code and the views use it o
   are its roots.
 - **Brief** and **report**: the first message a delegate is given, and its last reply, which
   goes to its parent.
+- **Message**: text one agent sends another along an edge of the tree with the `message` verb,
+  stored before it goes and delivered once ("Messages" under "Agents working together").
+- **Notice**: a delivery from the framework itself, sender `framework`, telling an agent about
+  another (a child idle with no report, a turn that ended with no result); no turn answers it.
+- **Ask**: an agent's question to a person through the `ask` verb. It opens a prompt, and the
+  person's answer comes back to the agent as a delivery ("An ask" under "Agents working
+  together").
 
 **Machines and work**
 
@@ -79,6 +94,21 @@ Each word below names one thing, and the design, the code and the views use it o
   starts: every file git does not ignore, edits not yet committed included, as a git checkout
   of the worktree's head with the worktree's index. Build outputs stay
   in the copy between runs. Nothing comes back from a copy but the paths a job names to fetch.
+- **Pool host**: a host set up by the `nix/host` flake and marked `pool: true`, whose beat the
+  framework reads; the `Scheduler` grants a pool run to whichever pool host has room ("Hosts",
+  and "The pool" under "A lease").
+- **Resource** and **lease**: a resource is a thing with a capacity the `Scheduler` counts (an
+  agent's seat, a heavy slot, a lock). A lease is one grant of a resource's units to one holder,
+  asked before the work starts and released after ("A lease").
+- **Slot**: one unit of a host's capacity for heavy runs; each host's slots are counted apart
+  ("Slots per host" under "A lease"). A **seat** is one unit of the capacity for agents.
+- **Heavy command**: an agent's `Bash` command that the app's list names as heavy; the framework
+  rewrites it into a wrapper that takes a slot's lease before it runs ("Intercepted, not
+  added").
+- **Landing**: the job that merges a stack into trunk, which the app runs; the main session pulls
+  trunk after it.
+- **Gate**: one check a unit or a landing must pass, run as a heavy command or a job. The
+  `Scheduler`'s budget and pressure checks are also called gates ("Gates" under "A lease").
 
 **Accounts**
 
@@ -108,6 +138,19 @@ Each word below names one thing, and the design, the code and the views use it o
 - **Worktree**: a git worktree of the project's checkout, on one branch, on the workstation,
   under the framework home; each delegate has its own.
 - **Stack**: a chain of branches and pull requests (`gh stack`) that lands into trunk.
+- **Unit**: one build branch of work with its tests and docs, reviewed once and merged as one
+  pull request ("Order of the first units"). A unit builds part of a feature; it is not a
+  record.
+
+**Records** ("Records")
+
+- **Record**: a numbered thing agents and the operator create and link, so a request is kept even
+  when a chat is compacted. It has one of four kinds, each with its own key.
+- **Feature** (`FEAT-n`): a piece of work a person asked for, with a status that moves from
+  `triage` to `landed`.
+- **Knowledge** (`KB-n`): an article that states something learned.
+- **Proof** (`PRF-n`): the evidence that a feature works, linked to it by `proves`.
+- **Release** (`REL-n`): a record that `contains` the features shipped together.
 
 **Holding and viewing**
 
@@ -153,8 +196,9 @@ Each word below names one thing, and the design, the code and the views use it o
   decision or `updatedInput`, `additionalContext`), so the agent goes on with the tool it
   already knows.
 - **Fact**: a recorded thing that happened, never changed: a row's status written, kept in its
-  table's history by the row's writer, or an outside event, kept in the `Ledger`'s `facts`. An
-  **act** is the `Ledger`'s other kind of row ("An act").
+  table's history by the row's writer, or an outside event, kept in the `Ledger`'s `facts`.
+- **Act**: the `Ledger`'s other kind of row: one fix, recovery, kill, resume or start by an
+  actor on a target, written before it acts and settled after ("An act").
 - **Prompt**: anything waiting on a person or on an agent's parent, at any depth of the tree (a
   permission request, a question, a startup dialog, a plan to approve, a remedy not on the
   allow-list), one row in `Prompts`, answered once from one place.
