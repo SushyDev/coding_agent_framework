@@ -147,6 +147,38 @@ defmodule CodingAgentFramework.RunsRestartTest do
     assert first < second
   end
 
+  # F-452, `Schedule.tla`'s shape "PlaceStop": a2 took a1's kept place, so it is queued before
+  # b, which first asked after a1. Through the stop its `retry` line carries the place's time
+  # and count, and it is granted first again.
+  test "a wrapper queued in a kept place keeps it through a stop of the node", ctx do
+    {s1, port} = up(ctx, 1)
+    {h, gate} = held(ctx)
+    order = Path.join(ctx.dir, "order")
+    place = "--place fix-1.run-42"
+    {a1, a1_err} = wrapper(ctx, "toolu_a1", "echo a1 >> #{order}", place <> " --wait 3")
+    {:ok, _} = read_when(a1_err, "caf-run: queued (position 1)\n")
+    {b, b_err} = wrapper(ctx, "toolu_b", "echo b >> #{order}")
+    {:ok, _} = read_when(b_err, "caf-run: queued (position 2)\n")
+    assert {:ok, %{status: 75}} = Task.await(a1, 40_000)
+    assert File.read!(a1_err) =~ "caf-run: its place is kept until "
+
+    {a2, a2_err} = wrapper(ctx, "toolu_a2", "echo a2 >> #{order}", place)
+    {:ok, _} = read_when(a2_err, "caf-run: queued (position 1)\n")
+
+    down(ctx, 1, s1, [b_err, a2_err])
+    {s2, ^port} = up(ctx, 2, port)
+    {:ok, 2} = waiting(s2, 2)
+
+    File.write!(gate, "go\n")
+    assert {:ok, %{status: 0}} = Task.await(h, 40_000)
+    assert {:ok, %{status: 0}} = Task.await(a2, 40_000)
+    assert {:ok, %{status: 0}} = Task.await(b, 40_000)
+    assert File.read!(order) == "a2\nb\n"
+    assert [%{id: first}] = granted(s2, "toolu_a2")
+    assert [%{id: second}] = granted(s2, "toolu_b")
+    assert first < second
+  end
+
   test "a wrapper whose wait passes while the node is down ends with its deadline's line",
        ctx do
     {s1, _port} = up(ctx, 1)

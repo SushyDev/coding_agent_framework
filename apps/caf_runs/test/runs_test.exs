@@ -606,6 +606,26 @@ defmodule CodingAgentFramework.RunsTest do
                sh.(~s('#{wrapper}' --place 'a b' heavy toolu_x fix-1 -- 'echo x'))
     end
 
+    # F-452: the kept place a `retry` line gave, both fields or neither, only under a key.
+    test "a taken place's fields are read together, and only under a place key" do
+      fields = %{"class" => "heavy", "id" => "t", "agent" => "fix-1", "pid" => "1"}
+      fields = Map.merge(fields, %{"start" => "x", "place" => "fix-1.run-42"})
+
+      assert {:ok, %{taken: %{at: 5_000, kept: 2}}} =
+               Runs.ask(Map.merge(fields, %{"at" => "5000", "kept" => "2"}))
+
+      assert {:ok, %{taken: nil}} = Runs.ask(Map.merge(fields, %{"at" => "", "kept" => ""}))
+
+      for more <- [
+            %{"at" => "5000"},
+            %{"at" => "5000", "kept" => "0"},
+            %{"at" => "x", "kept" => "1"},
+            %{"at" => "5000", "kept" => "1", "place" => ""}
+          ] do
+        assert {:refused, {:bad, :taken}} = Runs.ask(Map.merge(fields, more))
+      end
+    end
+
     # F-276: barred, the request waits in the queue and its line says why; at its deadline,
     # still barred, the refusal carries the level and the reading that set it.
     test "refused: one line with the whole reason and its time, exit 75, nothing run", ctx do

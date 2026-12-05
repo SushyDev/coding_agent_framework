@@ -1710,7 +1710,8 @@ any reply does (new-4).
     the workstation's slot does, of any class it asks for, not only `heavy`. A key names one
     run, such as `fix-1.run-42`, not a kind of run: one key holds one place, so of two queued
     runs under one key the later ended wait's place replaces the earlier's. A request with the
-    key refused `caller_gone` at its own wait
+    key refused `caller_gone` at its own wait, or `deadline` at its class's `max_wait` (F-452:
+    it is refused, final, and never runs, as a caller gone never does),
     keeps its first ask's time in the `Scheduler` under `{module, key}` for `place_grace:`
     (120 s), and the plug answers `refused caller_gone <time> place <key> until <time>`, which
     the wrapper prints as `caf-run: its place is kept until <time> for an ask with --place
@@ -1724,10 +1725,26 @@ any reply does (new-4).
     `place_keeps: 0` turns keeping off, and a grace must be above 0. A caller whose death the
     `Scheduler` saw first keeps none; one killed within the plug's last beat before its wait's
     end is seen gone only then and keeps one, which is safe, as the model's `Expire` keeps on
-    any end of a caller. The places are the `Scheduler`'s memory, lost at a restart as the
-    queue is. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from the
-    first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the wait
-    ended and the caller chose to wait again.
+    any end of a caller. A place not yet taken is the `Scheduler`'s memory, lost at a restart
+    as the queue is. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from
+    the first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the
+    wait ended and the caller chose to wait again.
+  - **A taken place survives a stop** (F-452, `Schedule.tla`'s shape `PlaceStop`, `Accepts`).
+    The app restarts often, once after each merge of it, so a run queued in a kept place must
+    keep it through the stop's `retry`. The queued answer is the call's reply, so the plug holds
+    the place from the moment the request is queued: the `Scheduler` answers `taken: %{at,
+    kept}`, the time it orders the request by and its count. The plug's `retry` line goes on
+    `place <at> <kept>`, and the wrapper sends both back, as `at` and `kept`, with each ask
+    again; the plug's own ask again after a restart (F-350) carries them too. The take is
+    durable: each row keeps its request's count (`kept`), and the take writes the ended wait's
+    row's `taken_by` once, a compare-and-set. The new `Scheduler` reads the row its id took and
+    takes the pair only when it is that row's time with its count plus one; else, after the
+    id's lease is looked up, the request is refused `place_unknown`. So a time earlier than the
+    place, a count reset (an ask again with no pair when the id took a place), or a place
+    another id took is refused by name, and a restart neither resets the count nor lets a place
+    be kept twice. A wrapper's own first ask with no place taken is trusted as F-412 trusts
+    it. Break `OwnFirst` (the wrapper sends its own first ask, as before) loses the order;
+    `TrustCarried` (any pair taken) lets a forged time go first.
   - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
     builders, heavy runs. The class `builders` holds every delegate, with `review` or without.
     A class is served only when no waiting request of a higher class can
@@ -4628,10 +4645,15 @@ request has no row, may be answered twice (queued, then once more) and is asked 
 restart rather than settled; the spec's header says so. Its `Place` shape (F-451: three heavy
 runs of one module on one slot, the first and third under one place key) adds the place kept
 after a wait ran out: `PlaceOnce` (one ended wait's place is taken once), `KeepsBounded` (a
-chain keeps a place at most `MaxKeeps` times), `PlaceFromGone` (the place's first request
-holds no lease) and `KeepsOrder`, with liveness in `slow/Schedule_PlaceLiveness`; its `Chain`
-shape (all three under the key, `slow/Schedule_Chain`) checks a chain of keeps, with Breaks
-`NoKeepBound` and `PlaceTwice`.
+chain keeps a place at most `MaxKeeps` times), `PlaceFromEnded` (the place's first request
+ended its wait, by its caller or its class's deadline, and holds no lease) and `KeepsOrder`,
+with liveness in `slow/Schedule_PlaceLiveness`; its `Chain` shape (all three under the key,
+`slow/Schedule_Chain`) checks a chain of keeps, with Breaks `NoKeepBound` and `PlaceTwice`.
+Its `PlaceStop` shape (F-452: `Place` with one stop) checks a taken place through the stop's
+`retry`: the wrapper carries the place's stamp and count, the new `Scheduler` takes them only
+as the durable take says (`Accepts`), and a wrapper there may send any forged pair, so
+`KeepsOrder`, `PlaceOnce` and `KeepsBounded` hold through the stop, with liveness in
+`slow/Schedule_PlaceStopLiveness` and Breaks `OwnFirst` and `TrustCarried`.
 
 `HostSlots.tla` (F-292) models heavy slots per host: the workstation's one and another host's
 two, five runs asked once, each host's pressure and whether the other host is away as the

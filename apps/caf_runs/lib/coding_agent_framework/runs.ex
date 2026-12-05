@@ -58,7 +58,8 @@ defmodule CodingAgentFramework.Runs do
   refused `bad_place`. A run of any class sends it; a run on another host or the pool sends
   none. When its wait ends it prints, after the `caller_gone` line,
   `caf-run: its place is kept until <time> for an ask with --place <key>`: an ask under the
-  same key before then goes before the runs that first asked after this one.
+  same key before then goes before the runs that first asked after this one. A wait that ends
+  at its class's bound, `deadline`, keeps one too (F-452).
 
   With no answer (the framework down), or an `unknown` one (no `Scheduler`, as while the app
   restarts, or one that did not answer the plug in time), it asks again under the same id, once
@@ -75,7 +76,9 @@ defmodule CodingAgentFramework.Runs do
   lost, answers `retry <why> <first> <left> <deadline>`, which is not an end: the wrapper
   prints `caf-run: not granted yet (stopping); asking again for up to <left> s` once and asks
   again under the same id, sending `first`, after a pause of 1 s, then 2, 4 and 8 s, while
-  `left` seconds last by its timer. Its answers then are as above; past `left` it prints
+  `left` seconds last by its timer. A `retry` line of a run queued in a kept place goes on
+  `place <at> <kept>` (F-452), and the wrapper sends `at` and `kept` with each ask again, so the
+  new `Scheduler` keeps the place. Its answers then are as above; past `left` it prints
   `caf-run: not run: the lease was refused (caller_gone); try again after <deadline>`, its
   deadline's line, and exits 75 with nothing run, never unleased.
 
@@ -265,7 +268,7 @@ defmodule CodingAgentFramework.Runs do
   # F-304: whether the paths `--fetch` named came back, once the end is read.
   fetched() { [ -z "$fetch" ] || printf 'caf-run: fetch %s\n' "$1" >&2; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
-  again=0 d= first= until= p=1
+  again=0 d= first= until= p=1 ordered= count=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
@@ -300,7 +303,8 @@ defmodule CodingAgentFramework.Runs do
     last=$("$curl" -sN --max-time "$asked" -K "$cfg" --data-urlencode "class=$class" \
         --data-urlencode "id=$id" --data-urlencode "agent=$agent" --data-urlencode "pid=$$" \
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
-        --data-urlencode "first=$first" --data-urlencode "place=$place" "$@" "$url" 2>/dev/null |
+        --data-urlencode "first=$first" --data-urlencode "place=$place" \
+        --data-urlencode "at=$ordered" --data-urlencode "kept=$count" "$@" "$url" 2>/dev/null |
       { s=
         while IFS= read -r line; do
           case $line in
@@ -367,7 +371,10 @@ defmodule CodingAgentFramework.Runs do
       retry*)
         r=${last#retry } why=${r%% *}
         r=${r#* } first=${r%% *}
-        r=${r#* } left=${r%% *} at=${r#* }
+        r=${r#* } left=${r%% *}
+        r=${r#* } at=${r%% *}
+        # F-452: `place <at> <kept>`: the kept place it was queued in, sent on each ask again.
+        case $r in "$at place "*) r=${r#* place } ordered=${r%% *} count=${r#* } ;; esac
         [ -n "$until" ] ||
           printf 'caf-run: not granted yet (%s); asking again for up to %s s\n' "$why" "$left" >&2
         until=$at
@@ -1042,6 +1049,8 @@ defmodule CodingAgentFramework.Runs do
   wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `place_key` is the
   key its `--place` names (F-451), or nil: at most 64 bytes of letters, digits, `_`, `.`, `:` and
   `-`, first a letter or digit, and only for a run on the plug's own host, else `{:bad, :place}`.
+  `taken` is the kept place a `retry` line gave it (F-452), `%{at: ms, kept: n}` from its `at`
+  and `kept` fields, both or neither and only with a place key, else `{:bad, :taken}`; or nil.
   `host` is the one
   its `--host` names (F-296), with the command (`cmd`), the wrapper's absolute directory
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
@@ -1056,7 +1065,7 @@ defmodule CodingAgentFramework.Runs do
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
         holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, place_key: nil,
-        host: nil, pool: false, command: nil, cwd: nil, fetch: nil}}
+        taken: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -1091,6 +1100,9 @@ defmodule CodingAgentFramework.Runs do
       fields["place"] not in [nil, ""] and
           (fields["pool"] == "1" or fields["host"] not in [nil, ""]) ->
         {:refused, {:bad, :place}}
+
+      not taken_fields?(fields) ->
+        {:refused, {:bad, :taken}}
 
       fields["pool"] not in [nil, "", "1"] or
           (fields["pool"] == "1" and fields["host"] not in [nil, ""]) ->
@@ -1158,7 +1170,25 @@ defmodule CodingAgentFramework.Runs do
       wait:
         if(fields["wait"] in [nil, ""], do: nil, else: String.to_integer(fields["wait"]) * 1000),
       first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"])),
-      place_key: if(fields["place"] in [nil, ""], do: nil, else: fields["place"])
+      place_key: if(fields["place"] in [nil, ""], do: nil, else: fields["place"]),
+      taken: taken(fields)
     }
   end
+
+  # F-452: a kept place's time and count, both or neither, and only with a place key.
+  defp taken_fields?(fields) do
+    case {fields["at"] || "", fields["kept"] || ""} do
+      {"", ""} ->
+        true
+
+      {at, kept} ->
+        fields["place"] not in [nil, ""] and at =~ ~r/\A[1-9][0-9]{0,15}\z/ and
+          kept =~ ~r/\A[1-9][0-9]{0,2}\z/
+    end
+  end
+
+  defp taken(%{"at" => at, "kept" => kept}) when at != "" and kept != "",
+    do: %{at: String.to_integer(at), kept: String.to_integer(kept)}
+
+  defp taken(_fields), do: nil
 end

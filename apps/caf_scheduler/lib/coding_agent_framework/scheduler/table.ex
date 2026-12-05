@@ -22,6 +22,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   and `overrun`, set at its release when its time passed its estimate. `unknown_since` (ms, or
   nil; F-442) is the time of the first of an unbroken line of unknown answers its holder's
   owner gave the `Scheduler`, kept in the row so a restart does not start the line again.
+  `kept` (F-452) is how many times its request's time was a kept place's, for a request under a
+  place key, and `taken_by` the id of the request that took the place this row's ended wait
+  kept, written once (`take/3`).
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -46,7 +49,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun unknown_since)a
+              estimate short overrun unknown_since kept taken_by)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -72,8 +75,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
     "short INTEGER",
     "overrun INTEGER",
     # F-442: the first of an unbroken line of unknown answers about its holder.
-    "unknown_since INTEGER"
+    "unknown_since INTEGER",
+    # F-452: a place key's count, and the request that took this ended wait's place.
+    "kept INTEGER",
+    "taken_by TEXT"
   ]
+  # A request asked again is looked up by the place it took (F-452).
+  @then "CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;"
   @needs [:os, :host, :whole, :cores, :mem_per_core]
 
   @type db :: Store.db()
@@ -94,14 +102,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
       group: "leases",
       kind: :leases,
       name: nil,
-      open: [added: [leases: @added]],
+      open: [added: [leases: @added], then: @then],
       load: &load/1
     }
   end
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema, added: [leases: @added])
+  def open(path), do: Store.open(path, @schema, added: [leases: @added], then: @then)
 
   @doc "The granted lease of `request_id`, released or not, or nil."
   @spec lease(db, String.t()) :: map | nil
@@ -251,6 +259,26 @@ defmodule CodingAgentFramework.Scheduler.Table do
     end
   end
 
+  @doc """
+  Writes that request `request_id` took the place refused row `id`'s ended wait kept (F-452),
+  once: `:taken`, or `:already` when that place was taken before or there is no such row.
+  """
+  @spec take(db, integer, String.t()) :: :taken | :already
+  def take(db, id, request_id) do
+    sql =
+      "UPDATE leases SET taken_by = ?2 WHERE id = ?1 AND outcome = 'refused' " <>
+        "AND taken_by IS NULL RETURNING id"
+
+    case Store.query(db, sql, [id, request_id]) do
+      [[^id]] -> :taken
+      [] -> :already
+    end
+  end
+
+  @doc "The refused row whose kept place request `request_id` took (F-452), or nil."
+  @spec taken(db, String.t()) :: map | nil
+  def taken(db, request_id), do: List.first(select(db, "taken_by = ?1", [request_id]))
+
   @doc "Records `request`'s refusal: it holds nothing. Answers the row."
   @spec refuse(db, map, term, integer | nil, integer) :: map
   def refuse(db, request, reason, retry_at, now),
@@ -298,7 +326,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
         # F-438: the history key, the estimate read at the receipt, and whether it was short.
         key: request[:key],
         estimate: request[:estimate],
-        short: flag(request[:short])
+        short: flag(request[:short]),
+        # F-452: a place key's count.
+        kept: request[:kept]
       ] ++ Enum.map(extra, fn {k, v} -> {k, Store.text(v)} end)
 
     [[id]] = Store.insert(db, "leases", fields, "RETURNING id")
