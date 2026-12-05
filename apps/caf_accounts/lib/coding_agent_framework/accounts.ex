@@ -73,7 +73,9 @@ defmodule CodingAgentFramework.Accounts do
   @refresh 10
   # F-298: the operator's rule (ask 559). Auto mode's check refuses a publish asked for in a
   # message rather than a typed prompt, so every session the framework starts may use the tool.
-  @allowed_tools ["Artifact"]
+  # F-447: the operator's rule too. A capture of an agent's screen only reads, and every session
+  # may make one, as it may read the tree.
+  @allowed_tools ["Artifact", "mcp__caf__screen"]
 
   @doc """
   The accounts `names` under `home`, an absolute path. Nothing is written.
@@ -136,10 +138,15 @@ defmodule CodingAgentFramework.Accounts do
   `CodingAgentFramework.Intake.hooks/4`, after any `:hooks` of the same event, and with
   `:session_start` the command hook of `CodingAgentFramework.Intake.start_hook/4`, which needs
   `:programs`' sh and curl), each optional. A file is written whole to a temporary name and renamed, so a
-  launch never reads half of one.
+  launch never reads half of one. Each agent's own file an earlier start wrote
+  (`agents/<agent>.settings.json`, `overlay/5`) then gets the framework's entries of this build
+  (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
+  that already has them is not written (F-447). The embedding app prepares each account at its
+  tree's start, before any part runs, so no launch of the tree reads a file being written.
 
   Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account,
-  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), or `{:unknown, {path, reason}}` when a write fails.
+  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), an agent's file that
+  is not a JSON object (`{:not_settings, path}`), or `{:unknown, {path, reason}}` when a write fails.
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
@@ -155,10 +162,38 @@ defmodule CodingAgentFramework.Accounts do
            encode(account, settings, kinds, own, Map.get(data, :mcp_servers, %{})),
          :ok <- mkdir(Path.join(dir, "framework")),
          :ok <- Enum.reduce_while(line.dirs, :ok, &halt_unless_ok(mkdir(&1), &2)),
-         :ok <- write_all(line.files ++ files) do
+         :ok <- write_all(line.files ++ files),
+         :ok <- refresh_overlays(dir) do
       {:ok, account}
     end
   end
+
+  # F-447: an agent's own file written by an earlier start gets the framework's entries of this
+  # build, its other entries kept, so a session that runs on it reads them at its next read.
+  # Each is written whole and renamed, so a read sees the old file or the new one.
+  defp refresh_overlays(dir) do
+    agents = Path.join([dir, "framework", "agents"])
+
+    agents
+    |> Path.join("*.settings.json")
+    |> Path.wildcard()
+    |> Enum.reduce_while(:ok, fn path, :ok ->
+      with {:ok, text} <- File.read(path),
+           {:ok, %{} = settings} <- JSON.decode(text) |> settings_object(path),
+           {:ok, merged} <- own_entries(settings) do
+        if merged == settings,
+          do: {:cont, :ok},
+          else: halt_unless_ok(write_all([{path, JSON.encode!(merged)}]), :ok)
+      else
+        {:refused, _} = refused -> {:halt, refused}
+        {:unknown, _} = unknown -> {:halt, unknown}
+        other -> {:halt, {:unknown, {path, other}}}
+      end
+    end)
+  end
+
+  defp settings_object({:ok, %{}} = decoded, _path), do: decoded
+  defp settings_object(_other, path), do: {:refused, {:not_settings, path}}
 
   @doc """
   The account, once `prepare/3` wrote its files: what `CodingAgentFramework.ClaudeCLI` launches
@@ -188,10 +223,11 @@ defmodule CodingAgentFramework.Accounts do
 
   @doc """
   The `permissions.allow` rules every settings file the framework writes carries, added to any
-  the caller gives: the `Artifact` tool, which publishes a private page (F-298).
+  the caller gives: the `Artifact` tool, which publishes a private page (F-298), and the
+  framework's `screen` tool, which reads an agent's screen (F-447).
 
       iex> CodingAgentFramework.Accounts.allowed_tools()
-      ["Artifact"]
+      ["Artifact", "mcp__caf__screen"]
   """
   @spec allowed_tools() :: [String.t()]
   def allowed_tools, do: @allowed_tools

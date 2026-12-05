@@ -30,7 +30,7 @@ defmodule CodingAgentFramework.AccountsTest do
                "remoteControlAtStartup" => true,
                "autoContinueAtUsageLimit" => true,
                "skillOverrides" => %{"auto-mode-setup" => "off"},
-               "permissions" => %{"allow" => ["Artifact"]}
+               "permissions" => %{"allow" => ["Artifact", "mcp__caf__screen"]}
              })
 
     assert delegate == %{parent | "remoteControlAtStartup" => false}

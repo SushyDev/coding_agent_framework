@@ -256,9 +256,14 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, dir} = Accounts.config_dir(accounts, "work")
     file = &JSON.decode!(File.read!(Path.join([dir, "framework", &1 <> ".settings.json"])))
 
-    assert file.("parent")["permissions"]["allow"] == ["mcp__caf__stop", "Artifact"]
+    assert file.("parent")["permissions"]["allow"] == [
+             "mcp__caf__stop",
+             "Artifact",
+             "mcp__caf__screen"
+           ]
+
     refute Map.has_key?(file.("parent"), "theme")
-    assert file.("delegate")["permissions"]["allow"] == ["Artifact"]
+    assert file.("delegate")["permissions"]["allow"] == ["Artifact", "mcp__caf__screen"]
     assert file.("delegate")["theme"] == "light"
     assert file.("parent")["autoCompactWindow"] == 300_000
     refute Map.has_key?(file.("delegate"), "autoCompactWindow")

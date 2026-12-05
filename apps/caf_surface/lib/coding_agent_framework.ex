@@ -1961,6 +1961,8 @@ defmodule CodingAgentFramework do
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
               refusals: {Refusals, pid.(:refusals)},
+              tmux: w.tmux,
+              release: &agent_release(w.agents, &1),
               extensions: extensions}
            end
          end},
@@ -2202,6 +2204,14 @@ defmodule CodingAgentFramework do
          {:ok, %{env: env_program}} <- Programs.take(w.programs, [:env]) do
       vars = Enum.map(env, fn {k, v} -> "#{k}=#{v}" end)
       Shell.run(w.programs.host, env_program, ["-i" | vars] ++ argv, timeout: 30_000)
+    end
+  end
+
+  # The release an agent's session runs, which `screen` reads its capture with (F-447).
+  defp agent_release(agents, name) do
+    case Sessions.Agents.get(agents, name) do
+      %{release: release} -> release
+      nil -> nil
     end
   end
 
