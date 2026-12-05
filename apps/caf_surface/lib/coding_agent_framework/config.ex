@@ -65,6 +65,7 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, agents: false, pool: %{revision: "abc"},
         ...>   hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf", pool: true}})
         {:refused, {:bad, :hosts, {"mac", {:dir_outside_caf_home, "/Users/me/caf"}}}}
+
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
     pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
     and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory`, `level` and `lost`, each
