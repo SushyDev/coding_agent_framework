@@ -81,12 +81,6 @@ in
   options.services.caf-host = {
     enable = lib.mkEnableOption "the coding agent framework's pool host, run as its own user";
 
-    user = mkOption {
-      type = types.strMatching "[a-z_][a-z0-9_-]*";
-      default = "caf";
-      description = "The system user and group every framework program on the host runs as.";
-    };
-
     uid = mkOption {
       type = types.int;
       default = 450;
@@ -104,7 +98,7 @@ in
 
     home = mkOption {
       type = types.strMatching "/.+";
-      default = if isDarwin then "/Users/${cfg.user}" else "/var/lib/${cfg.user}";
+      default = if isDarwin then "/Users/caf" else "/var/lib/caf";
       defaultText = lib.literalExpression ''"/var/lib/caf" on NixOS, "/Users/caf" on darwin'';
       description = "The user's home: the framework's copies, sockets, logs and config.";
     };

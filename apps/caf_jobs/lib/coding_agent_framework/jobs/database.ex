@@ -51,9 +51,10 @@ defmodule CodingAgentFramework.Jobs.Database do
       "caf_0a1b2c3d_xb4c05df0_"
       iex> Database.template_name("0a1b2c3d", "00ff00ff00ff00ff")
       "caf_0a1b2c3d_tpl_00ff00ff00ff00ff"
-      iex> Database.env(%{dir: "/run/pg", port: "5432"}, "caf_0a1b2c3d_job_r", "caf_0a1b2c3d_x454349e4_")
+      iex> Database.env(%{dir: "/run/pg", port: "5432", user: "caf"}, "caf_0a1b2c3d_job_r",
+      ...>   "caf_0a1b2c3d_x454349e4_")
       [{"PGHOST", "/run/pg"}, {"PGPORT", "5432"}, {"PGDATABASE", "caf_0a1b2c3d_job_r"},
-       {"CAF_DB_PREFIX", "caf_0a1b2c3d_x454349e4_"}]
+       {"PGUSER", "caf"}, {"CAF_DB_PREFIX", "caf_0a1b2c3d_x454349e4_"}]
   """
 
   alias CodingAgentFramework.Shell
@@ -63,11 +64,13 @@ defmodule CodingAgentFramework.Jobs.Database do
   @name_max 63
   @log_max 2_000
 
-  # $1 the file. One line, three fields by tabs; `none` when the host has no such file.
+  # $1 the file. The user the run reaches the host as, by its real uid, which is what the
+  # server's peer authentication checks (`id` is coreutils', on caf's `PATH`), then the file's
+  # one line, three fields by tabs; `none` when the host has no such file.
   @server ~S"""
   [ -e "$1" ] || { echo none; exit 0; }
   IFS= read -r l < "$1" || exit 1
-  printf 'line\t%s\n' "$l"
+  printf 'line\t%s\t%s\n' "$(id -un 2>/dev/null)" "$l"
   """
   # $1 psql, $2 the socket's directory, $3 the port; then each statement. Errors print only
   # their SQLSTATE, so the answer is read the same in every locale.
@@ -266,19 +269,23 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   @doc """
-  The variables of a database `name` on `server`: `PGHOST`, `PGPORT` and `PGDATABASE`, and for
-  a job's clone its `prefix` as `CAF_DB_PREFIX`.
+  The variables of a database `name` on `server`: `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER`,
+  the user the run reaches the host as (F-380), and for a job's clone its `prefix` as
+  `CAF_DB_PREFIX`. No `PGPASSWORD`: the module's server takes its user by peer authentication on
+  its socket. Every variable a client reads to connect is set, so none falls back to its default.
   """
   @spec env(map, String.t(), String.t() | nil) :: [{String.t(), String.t()}]
   def env(server, name, prefix \\ nil) do
     pg = [{"PGHOST", server.dir}, {"PGPORT", server.port}, {"PGDATABASE", name}]
+    pg = pg ++ [{"PGUSER", server.user}]
     if prefix, do: pg ++ [{"CAF_DB_PREFIX", prefix}], else: pg
   end
 
   @doc """
   The host's server, from the file the host module writes (`/etc/caf-host/postgres` unless
-  `file` names another): `{:ok, %{dir: dir, port: port, psql: psql}}`, `{:refused, {:db,
-  :no_server}}` when the file is not there, `{:refused, {:db, {:bad_server, line}}}`, or
+  `file` names another): `{:ok, %{dir: dir, port: port, psql: psql, user: user}}`, `user` the
+  user the run reaches the host as; `{:refused, {:db, :no_server}}` when the file is not there,
+  `{:refused, {:db, :no_user}}` when the host names no user, `{:refused, {:db, {:bad_server, line}}}`, or
   `{:unknown, {:db, reason}}` when the host did not answer.
   """
   @spec server(map, String.t() | nil, timeout) :: {:ok, map} | {:refused, term} | {:unknown, term}
@@ -287,10 +294,18 @@ defmodule CodingAgentFramework.Jobs.Database do
       {:ok, %{status: 0, output: "none\n"}} ->
         {:refused, {:db, :no_server}}
 
-      {:ok, %{status: 0, output: "line\t" <> line}} ->
-        case String.split(String.trim_trailing(line, "\n"), "\t") do
-          ["/" <> _ = dir, port, "/" <> _ = psql] -> {:ok, %{dir: dir, port: port, psql: psql}}
-          _ -> {:refused, {:db, {:bad_server, line}}}
+      {:ok, %{status: 0, output: "line\t" <> out}} ->
+        [user, line] = String.split(String.trim_trailing(out, "\n"), "\t", parts: 2)
+
+        case {user, String.split(line, "\t")} do
+          {"", _} ->
+            {:refused, {:db, :no_user}}
+
+          {_, ["/" <> _ = dir, port, "/" <> _ = psql]} ->
+            {:ok, %{dir: dir, port: port, psql: psql, user: user}}
+
+          _ ->
+            {:refused, {:db, {:bad_server, line}}}
         end
 
       other ->

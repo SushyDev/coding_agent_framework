@@ -3,7 +3,9 @@ defmodule CodingAgentFramework.TestSshd do
   A real sshd of the calling test's own, on `127.0.0.1` and a free port, run as this user with
   its own host key, its own authorized key and no config but its own (F-330). A stand-in ssh
   runs a command but cannot carry an `-R` forward; this one does. It logs in only this user,
-  so its "remote host" is this machine reached over a real ssh connection.
+  so its "remote host" is this machine reached over a real ssh connection. Its host's destination
+  names this user, as an entry that names its own user does, so a `pool: true` entry is not
+  reached as `caf` (F-380).
 
   The sshd runs under coreutils' `timeout` (`:bound`, 600 s by default), so a test VM that dies
   leaves it for at most that long; `stop/1`, which `start/1` registers with `on_exit`, ends it
@@ -83,7 +85,7 @@ defmodule CodingAgentFramework.TestSshd do
       Host.ssh(
         Keyword.get(opts, :name, "box"),
         TestHost.program!(:ssh),
-        "127.0.0.1",
+        user() <> "@127.0.0.1",
         TestHost.program!(:kill),
         options: options
       )
@@ -91,6 +93,10 @@ defmodule CodingAgentFramework.TestSshd do
     :ok = await_login(host, 100)
     Map.put(sshd, :host, host)
   end
+
+  # The user this VM runs as, whom the sshd logs in: sshd sets `USER` and `LOGNAME`, and so does a
+  # systemd unit.
+  defp user, do: System.get_env("USER") || System.fetch_env!("LOGNAME")
 
   @doc "Ends the sshd by the pid `start/1` started it with."
   def stop(%{pid: pid}) do

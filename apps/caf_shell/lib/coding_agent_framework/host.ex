@@ -64,6 +64,9 @@ defmodule CodingAgentFramework.Host do
 
   @scopes [:none, :systemd_user]
   @locale "C.UTF-8"
+  # The pool host module's user and its profile (`nix/host`, F-367).
+  @caf "caf"
+  @caf_path "/etc/profiles/per-user/caf/bin"
 
   @doc "The scopes a host may name: `:none` and `:systemd_user`."
   @spec scopes() :: [scope]
@@ -146,9 +149,52 @@ defmodule CodingAgentFramework.Host do
   def locale_env(%__MODULE__{locale: nil}), do: []
   def locale_env(%__MODULE__{locale: locale}), do: [{"LC_ALL", locale}, {"LANG", locale}]
 
+  @doc """
+  `host` reached as `caf`, the user the pool host module makes (F-380), when its ssh destination
+  names no user; a destination that names one, and a host on this machine, stay as they are.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> CodingAgentFramework.Host.as_caf(host).reach
+      {:ssh, "/run/bin/ssh", "caf@box"}
+      iex> CodingAgentFramework.Host.as_caf(%{host | reach: {:ssh, "/run/bin/ssh", "me@box"}}).reach
+      {:ssh, "/run/bin/ssh", "me@box"}
+  """
+  @spec as_caf(t) :: t
+  def as_caf(%__MODULE__{reach: {:ssh, ssh, destination}} = host) do
+    cond do
+      String.contains?(destination, "@") -> host
+      String.starts_with?(destination, "ssh://") -> %{host | reach: {:ssh, ssh, caf(destination)}}
+      true -> %{host | reach: {:ssh, ssh, @caf <> "@" <> destination}}
+    end
+  end
+
+  def as_caf(%__MODULE__{} = host), do: host
+
+  @doc """
+  Whether `host` is reached over ssh as `caf`, the pool host module's own user, whose `PATH` is
+  its profile and whose git config is its own (F-380).
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "caf@box", "/run/bin/kill")
+      iex> CodingAgentFramework.Host.caf?(host)
+      true
+      iex> CodingAgentFramework.Host.caf?(%{host | reach: {:ssh, "/run/bin/ssh", "me@box"}})
+      false
+  """
+  @spec caf?(t) :: boolean
+  def caf?(%__MODULE__{reach: {:ssh, _ssh, destination}}),
+    do: String.starts_with?(destination, [@caf <> "@", "ssh://" <> @caf <> "@"])
+
+  def caf?(%__MODULE__{}), do: false
+
+  @doc "The `PATH` of the `caf` user on a pool host: its profile alone (`nix/host`)."
+  @spec caf_path() :: String.t()
+  def caf_path, do: @caf_path
+
   @doc "The words every ssh to `host` takes before its destination."
   @spec ssh_options(t) :: [String.t()]
   def ssh_options(%__MODULE__{options: options}), do: options
+
+  defp caf("ssh://" <> rest), do: "ssh://" <> @caf <> "@" <> rest
 
   defp locale!(opts) do
     locale = Keyword.get(opts, :locale, @locale)
