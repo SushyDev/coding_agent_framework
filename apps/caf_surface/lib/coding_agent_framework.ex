@@ -1607,7 +1607,10 @@ defmodule CodingAgentFramework do
         {:tracker,
          fn _ ->
            {Tracker,
-            sources: sources(w), name: {:via, Elixir.Registry, {names(c.instance), :tracker}}}
+            Config.options(c, :tracker,
+              sources: sources(w),
+              name: {:via, Elixir.Registry, {names(c.instance), :tracker}}
+            )}
          end},
         # Before `Delegates` and `Jobs`, which ask it for a lease before each start. The owners'
         # answers and the allowance are read through connections of its own, never by a call.
@@ -2226,7 +2229,12 @@ defmodule CodingAgentFramework do
     tools = [:pre_tool_use | Config.hooks(c) -- [:pre_tool_use]]
     intake = %{port: c.ports.intake, secret: secret, tools: tools}
     # F-433: the shared settings go under the framework's own, which `Accounts` puts over them.
-    data = %{programs: programs, intake: intake, settings: c.claude_settings}
+    data = %{
+      programs: programs,
+      intake: intake,
+      settings: c.claude_settings,
+      by_kind: c.claude_settings_by_kind
+    }
 
     Enum.reduce_while(c.accounts, :ok, fn a, :ok ->
       case Accounts.prepare(accounts, a, data) do

@@ -120,6 +120,20 @@ defmodule CodingAgentFramework.Config do
         ...>   claude_settings: %{"autoContinueAtUsageLimit" => false})
         {:refused, {:bad, :claude_settings, {:reserved, "autoContinueAtUsageLimit"}}}
 
+  - `claude_settings_by_kind`: `%{main: settings, delegate: settings}` (F-446, none by
+    default), Claude Code settings for one kind of session only, laid over `claude_settings`:
+    `main`'s go into each account's main session file, `delegate`'s into its delegate file
+    (`Accounts.prepare/3`'s `:by_kind`). Their `permissions` rule lists add to the shared
+    ones; any other key replaces the shared one. A reserved key is refused as under
+    `claude_settings`, named with its kind, `{:bad, :claude_settings_by_kind, {kind, why}}`,
+    and any other kind `{:bad, :claude_settings_by_kind, {:kind, kind}}`;
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me",
+        ...>   claude_settings_by_kind: %{delegate: %{"hooks" => %{}}})
+        {:refused, {:bad, :claude_settings_by_kind, {:delegate, {:reserved, "hooks"}}}}
+
   - `user`: the OS user's name, which every launch passes as `USER` (the app gives it; no part
     reads it from the environment). Required on macOS, where Claude Code finds the login's
     Keychain item, whose account is the OS user, by `USER` alone: `{:refused, {:bad, :user}}`
@@ -316,7 +330,9 @@ defmodule CodingAgentFramework.Config do
     each followed stream's end (F-354); `prompts` `tool_input_bound`, the most
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
     16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
-    call's `tool_input` (F-381). Each is ms but for a count, a name and an fd. An option not named is the part's own
+    call's `tool_input` (F-381); `tracker` `open_work`, `[until_flags: [{program, flag}]]`
+    (F-446, each a string; `Tracker.start_link/1`). Each is ms but for a count, a name, an fd
+    and the shapes named above. An option not named is the part's own
     default. A part or option it does not know, or a value out of shape, is refused naming
     both, `{:refused, {:bad, :parts, {part, option}}}`.
 
@@ -437,7 +453,15 @@ defmodule CodingAgentFramework.Config do
   @agent_keys [:accounts, :ports, :claude]
   # What only an agent's part reads, so a config with `agents: false` that sets it is refused
   # (F-209): an app that sets `usable` there would believe a start is guarded.
-  @agent_only [:usable, :tool_hooks, :extensions, :dialogs, :permission_modes, :claude_settings]
+  @agent_only [
+    :usable,
+    :tool_hooks,
+    :extensions,
+    :dialogs,
+    :permission_modes,
+    :claude_settings,
+    :claude_settings_by_kind
+  ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
   # settings schema: compact at 300k tokens of context, not the model's own point; the word
   # `ultracode` in a prompt starts no workflow; no session quality survey, whose digit keys a
@@ -460,6 +484,7 @@ defmodule CodingAgentFramework.Config do
     ports: nil,
     claude: nil,
     claude_settings: @claude_settings,
+    claude_settings_by_kind: %{},
     user: nil,
     workstation: "ws",
     scope: :none,
@@ -594,6 +619,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_claude_settings(Map.get(fields, :claude_settings, %{}))) != nil ->
         {:refused, {:bad, :claude_settings, bad}}
+
+      (bad = bad_by_kind(Map.get(fields, :claude_settings_by_kind, %{}))) != nil ->
+        {:refused, {:bad, :claude_settings_by_kind, bad}}
 
       not is_boolean(Map.get(fields, :agents, true)) ->
         {:refused, {:bad, :agents}}
@@ -845,7 +873,8 @@ defmodule CodingAgentFramework.Config do
     mcp: [cap: :ms],
     intake_http: [shutdown_timeout: :ms, fd: :fd],
     intake_drain: [timeout: :ms],
-    mcp_http: [shutdown_timeout: :ms, fd: :fd]
+    mcp_http: [shutdown_timeout: :ms, fd: :fd],
+    tracker: [open_work: :open_work]
   }
 
   @doc """
@@ -905,6 +934,17 @@ defmodule CodingAgentFramework.Config do
       end)
 
   defp typed?(:prefixes, _v), do: false
+
+  # F-446: `Tracker`'s `open_work` holds only `until_flags`, each a program's base name and the
+  # flag that takes its whole seconds.
+  defp typed?(:open_work, v) when is_list(v) do
+    flags = if Keyword.keyword?(v), do: Keyword.get(v, :until_flags, []), else: nil
+
+    Keyword.keyword?(v) and Keyword.keys(v) -- [:until_flags] == [] and is_list(flags) and
+      Enum.all?(flags, &match?({program, flag} when is_binary(program) and is_binary(flag), &1))
+  end
+
+  defp typed?(:open_work, _v), do: false
   defp typed?(:ms_or_nil, v), do: v == nil or typed?(:ms, v)
   defp typed?(:short, v), do: Short.shape?(v)
 
@@ -1055,12 +1095,16 @@ defmodule CodingAgentFramework.Config do
 
   # Why `claude_settings` is out of shape, or nil. The keys the framework writes are refused as
   # an agent's own options refuse them, by the one list in `ClaudeCLI.Options`.
-  defp bad_claude_settings(settings) when is_map(settings) do
-    shared = shared_settings(settings)
+  defp bad_claude_settings(settings) when is_map(settings),
+    do: bad_settings(settings, shared_settings(settings))
 
-    with nil <- Enum.find_value(Map.keys(settings), &if(not is_binary(&1), do: {:bad_key, &1})),
-         {:ok, _} <- ClaudeCLI.Options.check(%{settings: shared}) do
-      case Map.fetch(shared, "autoCompactWindow") do
+  defp bad_claude_settings(_settings), do: :not_a_map
+
+  # Checks the config's own keys, and the settings they make as one file carries them.
+  defp bad_settings(own, settings) do
+    with nil <- Enum.find_value(Map.keys(own), &if(not is_binary(&1), do: {:bad_key, &1})),
+         {:ok, _} <- ClaudeCLI.Options.check(%{settings: settings}) do
+      case Map.fetch(settings, "autoCompactWindow") do
         {:ok, n} when not is_integer(n) or n < @least_window -> {:autoCompactWindow, n}
         _ -> nil
       end
@@ -1070,7 +1114,23 @@ defmodule CodingAgentFramework.Config do
     end
   end
 
-  defp bad_claude_settings(_settings), do: :not_a_map
+  # Why `claude_settings_by_kind` is out of shape, or nil: a kind other than `:main` or
+  # `:delegate`, or a kind's settings refused as `claude_settings` are, named with the kind.
+  defp bad_by_kind(kinds) when is_map(kinds) do
+    Enum.find_value(kinds, fn
+      {kind, settings} when kind in [:main, :delegate] ->
+        with why when why != nil <- bad_kind_settings(settings), do: {kind, why}
+
+      {kind, _settings} ->
+        {:kind, kind}
+    end)
+  end
+
+  defp bad_by_kind(_kinds), do: :not_a_map
+
+  # A kind's own keys only: the shared defaults are checked once, under `claude_settings`.
+  defp bad_kind_settings(settings) when is_map(settings), do: bad_settings(settings, settings)
+  defp bad_kind_settings(_settings), do: :not_a_map
 
   defp operator?(fields) do
     op = Map.get(fields, :operator, "operator")

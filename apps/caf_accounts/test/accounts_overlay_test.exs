@@ -137,6 +137,47 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
              {:refused, {:bad, {:permissions, ["x"]}}}
   end
 
+  # F-446: a kind's settings reach its own file only, over the shared ones, under the framework's.
+  test "a kind's settings go into its own file only; its rules add to the shared ones" do
+    home = Path.join(TestHost.test_dir(), "kinds-#{System.unique_integer([:positive])}")
+    {:ok, accounts} = Accounts.new(home, ["work"])
+    shared = %{"permissions" => %{"allow" => ["Read"]}, "theme" => "dark"}
+    stop = %{"permissions" => %{"allow" => ["mcp__caf__stop"]}, "theme" => "light"}
+    wait = %{"permissions" => %{"allow" => ["Bash(ci-wait *)"], "deny" => ["WebFetch"]}}
+
+    for {kind, own, other} <- [{:main, stop, :delegate}, {:delegate, wait, :main}] do
+      data = %{settings: shared, by_kind: %{kind => own}}
+      {:ok, account} = Accounts.prepare(accounts, "work", data)
+      file = fn kind -> JSON.decode!(File.read!(account.settings[role(kind)])) end
+      rules = Enum.uniq(["Read"] ++ own["permissions"]["allow"] ++ ["Artifact"])
+
+      assert %{"permissions" => %{"allow" => ^rules}, "autoContinueAtUsageLimit" => true} =
+               file.(kind)
+
+      assert file.(kind)["theme"] == Map.get(own, "theme", "dark")
+      assert file.(kind)["permissions"]["deny"] == own["permissions"]["deny"]
+
+      assert %{"permissions" => %{"allow" => ["Read", "Artifact"]}, "theme" => "dark"} =
+               file.(other)
+
+      refute Map.has_key?(file.(other)["permissions"], "deny")
+      assert file.(:main)["remoteControlAtStartup"] == true
+      assert file.(:delegate)["remoteControlAtStartup"] == false
+
+      # An agent's own file builds on its kind's file, so the kind's rule reaches it.
+      assert {:ok, path} = Accounts.overlay(account, role(kind), "a-1", %{})
+      assert JSON.decode!(File.read!(path))["permissions"]["allow"] == rules
+    end
+
+    for bad <- [%{interactive: %{}}, %{main: []}, []] do
+      assert Accounts.prepare(accounts, "work", %{by_kind: bad}) ==
+               {:refused, {:bad, :by_kind}}
+    end
+  end
+
+  defp role(:main), do: :parent
+  defp role(:delegate), do: :delegate
+
   test "an overlay's hooks add to the account's per event; they never replace them" do
     home = Path.join(TestHost.test_dir(), "overlay-#{System.unique_integer([:positive])}")
     {:ok, accounts} = Accounts.new(home, ["work"])

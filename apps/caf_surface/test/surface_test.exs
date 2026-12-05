@@ -243,6 +243,94 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
   end
 
+  # F-446: a kind's settings reach that kind's account file alone; a delegate's launch reads
+  # its own kind's file.
+  test "a main-only allow rule is in the main session's file, not a delegate's launch", ctx do
+    stop = %{"permissions" => %{"allow" => ["mcp__caf__stop"]}}
+    kinds = %{main: stop, delegate: %{"theme" => "light"}}
+    {:ok, config} = Config.new(Keyword.put(ctx.fields, :claude_settings_by_kind, kinds))
+    parts = start(config)
+    {:ok, accounts} = Accounts.new(ctx.home, ["work"])
+    {:ok, dir} = Accounts.config_dir(accounts, "work")
+    file = &JSON.decode!(File.read!(Path.join([dir, "framework", &1 <> ".settings.json"])))
+
+    assert file.("parent")["permissions"]["allow"] == ["mcp__caf__stop", "Artifact"]
+    refute Map.has_key?(file.("parent"), "theme")
+    assert file.("delegate")["permissions"]["allow"] == ["Artifact"]
+    assert file.("delegate")["theme"] == "light"
+
+    name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/kinds")))
+
+    {:ok, argv} =
+      await(fn ->
+        with %{session_id: sid} <- Table.get(ctx.sessions, "ws", name),
+             do: ok(HeadlessStandIn.argv(ctx.dir, sid))
+      end)
+
+    [launched | _] = Enum.drop_while(argv, &(&1 != "--settings")) |> tl()
+
+    assert %{"theme" => "light", "permissions" => %{"allow" => allow}} =
+             JSON.decode!(File.read!(launched))
+
+    refute "mcp__caf__stop" in allow
+  end
+
+  # F-446: the config's `parts.tracker.open_work` reaches the tree's `Tracker`, so a listed
+  # program's flag gives a background command its `until`.
+  test "a config's tracker open_work gives a listed program's background command its until",
+       ctx do
+    open_work = [until_flags: [{"check", "--timeout"}]]
+    fields = Keyword.put(ctx.fields, :parts, %{tracker: %{open_work: open_work}})
+    {:ok, config} = Config.new(fields)
+    parts = start(config)
+    name = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/open")))
+
+    {:ok, sid} =
+      await(fn ->
+        with %{session_id: sid, status: "running"} when is_binary(sid) <-
+               Table.get(ctx.sessions, "ws", name),
+             do: {:ok, sid}
+      end)
+
+    # A background `bin/check --timeout 30` in the session's transcript, started at `at`, after
+    # the session's own start: an item from before it belonged to an earlier process.
+    at = System.os_time(:millisecond)
+    stamp = at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+    input = %{"command" => "bin/check --timeout 30", "run_in_background" => true}
+    call = %{"type" => "tool_use", "id" => "tu-1", "name" => "Bash", "input" => input}
+    result = %{"type" => "tool_result", "tool_use_id" => "tu-1", "content" => "ok"}
+
+    lines = [
+      %{
+        "type" => "assistant",
+        "timestamp" => stamp,
+        "message" => %{"id" => "m-1", "content" => [call]}
+      },
+      %{
+        "type" => "user",
+        "timestamp" => stamp,
+        "toolUseResult" => %{"backgroundTaskId" => "b1"},
+        "message" => %{"content" => [result]}
+      }
+    ]
+
+    file = Path.join(ctx.dir, sid <> ".jsonl")
+    File.write!(file, Enum.map_join(lines, &(JSON.encode!(&1) <> "\n")))
+    {:ok, _} = CodingAgentFramework.Transcripts.read(parts.transcripts, [{"work", sid, file}])
+
+    assert {:ok, [%{id: "b1", until: until}]} =
+             await(
+               fn ->
+                 with {:ok, %{agents: agents}} <- Tracker.agents(parts.tracker),
+                      %{background_open: [_ | _] = open} <- Enum.find(agents, &(&1.name == name)),
+                      do: {:ok, open}
+               end,
+               20_000
+             )
+
+    assert until == at + 30_000
+  end
+
   # An app's landing runs through `Jobs` itself (F-171's new-3): no agent's tool runs a job.
   test "a job's late end is kept in its row, told, and cued on jobs", ctx do
     start(ctx.config)

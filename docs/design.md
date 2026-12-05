@@ -795,7 +795,8 @@ description, started_at, until}`, `id` its `agent_id`. `until` is a hint only wh
 gives one: its own `timeout` (ms) from `started_at`, and nil for a moved command, whose
 `timeout` bounded only its foreground wait. A flag's unit depends on its program (`mix test
 --timeout` counts ms), so a flag counts only for a program the embedding app lists in its
-`Tracker`'s `open_work: [until_flags: [{program, flag}]]` (default `[]`): `flag <s>` or
+`Tracker`'s `open_work: [until_flags: [{program, flag}]]` (default `[]`; the config's
+`parts: %{tracker: %{open_work: …}}`, which the tree passes to its start, F-446): `flag <s>` or
 `flag=<s>` of whole seconds after a word whose base name is `program`, in the same simple
 command. The nearest bound wins; a subagent's `until` is always nil. An item closes on the
 `<task-notification>` that names its task id or its call, on a `TaskStop` of its id (or a
@@ -5162,6 +5163,11 @@ without it.
   true, "Usage limits"), `hooks`, `statusLine`, `remoteControlAtStartup`, `disableAllHooks`,
   `env` and the `auto-mode-setup` skill entry. The launch's `env -i` keeps out an inherited variable
   that would override these (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `DISABLE_AUTO_COMPACT`).
+  A setting for one kind of session only goes in `claude_settings_by_kind` (decided, F-446),
+  `%{main: settings, delegate: settings}`, laid over `claude_settings` in the account's main
+  session file or its delegate file alone. Its `permissions` rule lists add to the shared
+  ones, and the same reserved keys are refused, named with the kind. An allow rule for a tool
+  only main sessions may call, such as `mcp__caf__stop`, goes under `main`.
   In 2.1.322 `ultrareview` is no prompt keyword (only the `/ultrareview` command starts one);
   `ultraplan` is, behind a server flag no setting turns off (F-433's findings).
 - Check against each pinned Claude Code release what the help leaves open: which settings a
