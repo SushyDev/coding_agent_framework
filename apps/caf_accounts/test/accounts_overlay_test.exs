@@ -1,6 +1,8 @@
 defmodule CodingAgentFramework.AccountsOverlayTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias CodingAgentFramework.{Accounts, TestHost}
 
   test "an agent's rules add to the account's; its other settings replace them; bad is refused" do
@@ -181,13 +183,15 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
     assert File.read!(current_path) == current
     assert File.stat!(current_path).inode == current_inode
 
-    # A file that is not a settings object stops the prepare by name; nothing else is written.
+    # A file that is not a settings object never stops a prepare: it is skipped, and logged.
     File.write!(old_path, "[1]")
-
-    assert {:refused, {:not_settings, ^old_path}} = Accounts.prepare(accounts, "work", %{})
+    log = capture_log(fn -> assert {:ok, _} = Accounts.prepare(accounts, "work", %{}) end)
+    assert log =~ "#{old_path} skipped"
+    assert File.read!(old_path) == "[1]"
   end
 
-  # F-447: an old agent file is rebuilt as `overlay/5` builds it now, keeping what only it has.
+  # F-447: an old agent file is rebuilt as `overlay/5` builds it now, keeping what only it has
+  # but its hooks.
   test "refresh_overlay rebuilds an agent's old file from its launch's settings" do
     home = Path.join(TestHost.test_dir(), "rebuild-#{System.unique_integer([:positive])}")
     {:ok, accounts} = Accounts.new(home, ["work"])
@@ -207,11 +211,13 @@ defmodule CodingAgentFramework.AccountsOverlayTest do
                "allow" => ["Artifact", "mcp__caf__screen", "Bash(mix test)"],
                "deny" => ["WebFetch"]
              },
-             "hooks" => %{"Stop" => ^stop},
              "model" => "opus",
              "theme" => "dark",
              "remoteControlAtStartup" => true
            } = JSON.decode!(File.read!(path))
+
+    # The old hooks are gone: a launch now writes none here, and an old one names an old port.
+    refute Map.has_key?(JSON.decode!(File.read!(path)), "hooks")
 
     # Again: nothing changes, nothing is written. An agent with no file gets none.
     inode = File.stat!(path).inode

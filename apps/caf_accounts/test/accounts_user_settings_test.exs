@@ -3,6 +3,8 @@ defmodule CodingAgentFramework.AccountsUserSettingsTest do
   # so a prepare adds the managed rules to it, keeps the rest, and never removes a rule.
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias CodingAgentFramework.{Accounts, TestHost}
 
   setup do
@@ -93,5 +95,19 @@ defmodule CodingAgentFramework.AccountsUserSettingsTest do
 
     write!(path, %{"permissions" => %{"allow" => "Read"}})
     assert Accounts.prepare(ctx.accounts, "work", %{}) == {:refused, {:not_settings, path}}
+  end
+
+  test "a linked user settings file is never replaced: it is skipped and logged", ctx do
+    path = user_path(ctx.accounts, "work")
+    target = Path.join(Path.dirname(Path.dirname(path)), "shared-settings.json")
+    write!(target, %{"theme" => "dark"})
+    File.mkdir_p!(Path.dirname(path))
+    File.ln_s!(target, path)
+
+    log = capture_log(fn -> assert {:ok, _} = Accounts.prepare(ctx.accounts, "work", %{}) end)
+
+    assert log =~ "{:symlink, #{inspect(path)}}"
+    assert {:ok, %{type: :symlink}} = File.lstat(path)
+    assert JSON.decode!(File.read!(target)) == %{"theme" => "dark"}
   end
 end

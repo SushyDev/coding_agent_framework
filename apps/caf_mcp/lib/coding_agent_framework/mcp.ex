@@ -100,8 +100,10 @@ defmodule CodingAgentFramework.MCP do
     came before; absent once the file's start was read); with no cursor, the newest page.
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
     as before. A main session is refused `no_screen`: `screen` reads it.
-  - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; a delegate
-    caller reads only its own subtree (`{:refused, :own_subtree_only}`). One capture of the pane
+  - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; the operator
+    and a main session the tree holds read any screen; any other caller reads only its own
+    subtree (`{:refused, :own_subtree_only}`). A capture that raises or outlasts the step is
+    `{:unknown, …}`, and the MCP server lives on. One capture of the pane
     tmux tags with the agent's name, a main session's as any other's, with nothing typed, sent
     or resized: its `text`, escapes and the blank lines at its ends dropped, its last 60 lines in at most 8 KB; the agent's
     `release`; `reading`, what `Screen.read/2` makes of the capture (the screen's state, or
@@ -1166,7 +1168,7 @@ defmodule CodingAgentFramework.MCP do
          {mod, server} = ctx.tracker,
          {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: true),
          :ok <- in_tree(tree.agents, agent),
-         :ok <- own_subtree(tree.agents, caller, agent) do
+         :ok <- own_subtree(tree.agents, caller, agent, Grants.operator(ctx.grants)) do
       bounded(ctx.step, fn -> capture(tmux, agent, ctx.release) end)
     end
   end
@@ -1622,17 +1624,17 @@ defmodule CodingAgentFramework.MCP do
 
   # `Grants.may_read?/3` lets a delegate read its main; its screen is the delegate's own subtree
   # only (F-447), since a main's screen shows what a person typed there.
-  defp own_subtree(agents, caller, agent) do
+  # The operator and a main session the tree holds read any screen; any other caller, a
+  # delegate or a name the tree does not hold, reads only its own subtree.
+  defp own_subtree(_agents, operator, _agent, operator), do: :ok
+
+  defp own_subtree(agents, caller, agent, _operator) do
     by_name = Map.new(agents, &{&1.name, &1})
 
-    case by_name[caller] do
-      %{kind: "delegate"} ->
-        if caller in ancestry(by_name, agent, []),
-          do: :ok,
-          else: {:refused, :own_subtree_only}
-
-      _main_or_operator ->
-        :ok
+    cond do
+      match?(%{kind: "main"}, by_name[caller]) -> :ok
+      is_map_key(by_name, caller) and caller in ancestry(by_name, agent, []) -> :ok
+      true -> {:refused, :own_subtree_only}
     end
   end
 
@@ -1704,13 +1706,33 @@ defmodule CodingAgentFramework.MCP do
 
   # A call into a part that has no bound of its own as a whole: its answer within `step`, or
   # unknown, the work stopped.
+  # Unlinked, so a capture that raises answers `{:unknown, {:exit, reason}}` and never takes
+  # the MCP server down with it.
   defp bounded(step, fun) do
-    task = Task.async(fun)
+    caller = self()
+    ref = make_ref()
+    {pid, monitor} = spawn_monitor(fn -> send(caller, {ref, fun.()}) end)
 
-    case Task.yield(task, step) || Task.shutdown(task, :brutal_kill) do
-      {:ok, outcome} -> outcome
-      {:exit, reason} -> {:unknown, {:exit, reason}}
-      nil -> {:unknown, {:timeout, step}}
+    receive do
+      {^ref, outcome} ->
+        Process.demonitor(monitor, [:flush])
+        outcome
+
+      # An exception and its stack are no data an agent can read: their text is.
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        {:unknown, {:exit, Exception.format_exit(reason)}}
+    after
+      step ->
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        # The answer may have come between the timeout and the kill.
+        receive do
+          {^ref, _late} -> :ok
+        after
+          0 -> :ok
+        end
+
+        {:unknown, {:timeout, step}}
     end
   end
 

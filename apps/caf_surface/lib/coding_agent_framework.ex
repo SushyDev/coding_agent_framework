@@ -255,7 +255,8 @@ defmodule CodingAgentFramework do
          {:ok, secret} <- Intake.secret(c.secret_file),
          :ok <- prepare(c, accounts, programs, secret),
          # F-447: every live agent's own file, rebuilt as its launch would build it now.
-         :ok <- Sessions.rebuild_settings(agents, accounts),
+         waiter = %{port: c.ports.intake, secret: secret},
+         {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
          :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)) do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret: secret}

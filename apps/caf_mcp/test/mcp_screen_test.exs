@@ -13,13 +13,15 @@ defmodule CodingAgentFramework.MCPScreenTest do
   @efforts ~w(low high)
 
   # The tree the `Tracker` would answer, and the one `Grants` checks: two main sessions of two
-  # projects, two interactive delegates of `main` and a headless one, which has no pane.
+  # projects, two interactive delegates of `main`, a headless one, which has no pane, and a
+  # delegate of `app-one`, which has none either.
   @tree [
     %{name: "main", kind: "main", project: "app", parent: nil},
     %{name: "lmain", kind: "main", project: "lib", parent: nil},
     %{name: "app-one", kind: "delegate", project: "app", parent: "main"},
     %{name: "app-plain", kind: "delegate", project: "app", parent: "main"},
-    %{name: "app-head", kind: "delegate", project: "app", parent: "main"}
+    %{name: "app-head", kind: "delegate", project: "app", parent: "main"},
+    %{name: "app-sub", kind: "delegate", project: "app", parent: "app-one"}
   ]
 
   defmodule Tree do
@@ -42,9 +44,8 @@ defmodule CodingAgentFramework.MCPScreenTest do
     {:ok, dir: dir, server: server, mcp: start(dir, server, 5_000)}
   end
 
-  defp start(dir, tmux, step) do
-    grants = Grants.new(fn -> @tree end, operator: "op")
-    release = fn name -> if name == "app-head", do: nil, else: @release end
+  defp start(dir, tmux, step, release \\ &release/1, granted \\ @tree) do
+    grants = Grants.new(fn -> granted end, operator: "op")
 
     start_supervised!(
       {MCP,
@@ -69,6 +70,9 @@ defmodule CodingAgentFramework.MCPScreenTest do
       id: make_ref()
     )
   end
+
+  defp release("app-head"), do: nil
+  defp release(_name), do: @release
 
   # A pane tagged with the agent's name, as `Sessions` starts a session, drawn once `ready?`.
   defp open(ctx, name, argv, ready?) do
@@ -135,6 +139,35 @@ defmodule CodingAgentFramework.MCPScreenTest do
              {:refused, :own_subtree_only}
 
     assert MCP.call(ctx.mcp, "main", "screen", %{"agent" => 7}) == {:refused, {:bad, :args}}
+
+    # A delegate's sibling is not its subtree, and the grants refuse it first.
+    assert MCP.call(ctx.mcp, "app-one", "screen", %{"agent" => "app-plain"}) ==
+             {:refused, :close_read_along_edges}
+
+    # `ghost` is a delegate of `app-one` to the grants, but not in the tree `screen` reads.
+    ghost = %{name: "ghost", kind: "delegate", project: "app", parent: "app-one"}
+    ghosted = start(ctx.dir, ctx.server, 5_000, &release/1, @tree ++ [ghost])
+
+    assert MCP.call(ghosted, "ghost", "screen", %{"agent" => "app-one"}) ==
+             {:refused, :own_subtree_only}
+  end
+
+  test "a delegate reads its own delegate's screen; a capture that raises is unknown", ctx do
+    {:ok, _} = open(ctx, "main", stand_in(ctx, []), &match?(%{text: _}, &1))
+
+    # Past the grants and the subtree: `app-sub` runs headless, so it has no pane.
+    assert MCP.call(ctx.mcp, "app-one", "screen", %{"agent" => "app-sub"}) ==
+             {:refused, :no_pane}
+
+    raising = start(ctx.dir, ctx.server, 5_000, fn _name -> raise "no release" end)
+
+    assert {:unknown, {:exit, "an exception was raised:" <> text}} =
+             MCP.call(raising, "main", "screen", %{"agent" => "main"})
+
+    assert text =~ "no release"
+
+    # The MCP server outlived the raise and still answers.
+    assert {:unknown, {:exit, _}} = MCP.call(raising, "main", "screen", %{"agent" => "main"})
   end
 
   test "an agent with no pane is refused by name, and a capture past the step is unknown", ctx do

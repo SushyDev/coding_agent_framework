@@ -5276,13 +5276,18 @@ without it.
   each account's `parent.settings.json` and `delegate.settings.json`, then gives every agent's
   own file an earlier start wrote (`agents/<agent>.settings.json`) the framework's entries of
   this build, its other entries kept. A running main reads its own file, not the account's,
-  so `Sessions.rebuild_settings/2` then rebuilds the file of every agent that has not ended as
+  so `Sessions.rebuild_settings/4` then rebuilds the file of every agent that has not ended as
   its launch would build it now: the account's file of its kind, a delegate's defaults, its
-  own launch options' settings, then the framework's entries. What only the old file has stays:
-  its other keys, and its rule lists' and hooks' entries after the new ones (a waiter's hook). Each file is written whole to a temporary name in its
-  directory and renamed, so a reader sees the old file or the new one, never a part. The tree
-  takes the home's lock and prepares before any part starts, so no launch of the tree reads a
-  file while it is written; a running session that reads one reads a whole file. Claude Code
+  own launch options' settings with an interactive session's waiter hook in place of their
+  `hooks`, then the framework's entries. The `hooks` key is the new build's alone, since an old
+  hook names an old port, secret or path. The old file's other keys stay, and its rule lists'
+  entries after the new ones. No agent stops a start: one whose account the config no longer
+  names, whose options or files cannot be read, or whose file cannot be written is skipped and
+  logged, and so is an agent file `prepare/3` cannot read. Each file is written whole to a
+  temporary name in its directory and renamed, so a reader sees the old file or the new one,
+  never a part. The tree takes the home's lock and prepares before any part starts, so no
+  launch of the tree reads a file while it is written; a running session that reads one reads
+  a whole file. Claude Code
   2.1.322 does not watch the file `--settings` names: its settings watcher skips that source,
   so a running session takes the new rules at its next start or resume, and `caf_real`'s
   `settings_reread_test.exs` measures whether anything else makes it read the file again.
@@ -5297,8 +5302,12 @@ without it.
   `ask` lists of the config's shared `claude_settings`. A rule is only added, never removed, so
   a rule a person added stays, and every other key stays as it is. A missing file is made with
   only the rules; a file that is not a JSON object refuses the start by its path. It is written
-  to a temporary name and renamed, never linked: Claude Code replaces the file when it writes
-  it, which would break a link, so the config is the one source and each account gets a copy.
+  to a temporary name made 0600 while empty, then renamed, never linked: Claude Code replaces
+  the file when it writes it, which would break a link, so the config is the one source and
+  each account gets a copy. A `settings.json` that is a link is never replaced: it is skipped
+  and logged as `{:symlink, path}`. The tree's other parts do not run yet, but a session that
+  outlived the last tree does: if it writes the file between the framework's read and its
+  rename, that write is lost, and the next start adds the rules again.
   The account's user settings reach delegates too, so a rule only main sessions may use goes in
   `claude_settings_by_kind.main`, which reaches only the main's launch file. An import
   (`Mains.Import`) replaces a file that holds only permission rules with the person's own, and

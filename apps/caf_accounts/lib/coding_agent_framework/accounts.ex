@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.Accounts do
 
   alias CodingAgentFramework.Accounts.Account
   alias CodingAgentFramework.{Intake, Programs}
+  require Logger
 
   @enforce_keys [:home, :names]
   defstruct [:home, :names]
@@ -141,12 +142,14 @@ defmodule CodingAgentFramework.Accounts do
   launch never reads half of one. Each agent's own file an earlier start wrote
   (`agents/<agent>.settings.json`, `overlay/5`) then gets the framework's entries of this build
   (`allowed_tools/0`, `skill_overrides/0`), its other entries kept, written the same way; one
-  that already has them is not written (F-447). The embedding app prepares each account at its
+  that already has them is not written, and one that cannot be read or written is skipped and
+  logged (F-447). The account's own `settings.json` gets the rules of `managed_rules/1` it lacks;
+  a link there is skipped and logged. The embedding app prepares each account at its
   tree's start, before any part runs, so no launch of the tree reads a file being written.
 
   Returns `{:ok, account}` (see `ready/2`), or `{:refused, reason}` for an unknown account,
-  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), an agent's file that
-  is not a JSON object (`{:not_settings, path}`), or `{:unknown, {path, reason}}` when a write fails.
+  data that is not JSON or a `:by_kind` out of shape (`{:bad, :by_kind}`), an account `settings.json`
+  that is not a JSON object (`{:not_settings, path}`), or `{:unknown, {path, reason}}` when a write fails.
   """
   @spec prepare(t, String.t(), map) :: {:ok, Account.t()} | {:refused, term} | {:unknown, term}
   def prepare(%__MODULE__{} = accounts, name, data) when is_map(data) do
@@ -172,11 +175,13 @@ defmodule CodingAgentFramework.Accounts do
   # F-447: Claude Code 2.1.322 watches the account's own `settings.json` (its user settings) and
   # never the `--settings` file, so this is the one file a running session reads again. The
   # managed rules (`managed_rules/1`) missing from it are added; every other key and rule stays,
-  # and none is ever removed, so a rule a person added stays. The file keeps its mode.
+  # and none is ever removed, so a rule a person added stays. The file keeps its mode. A link is
+  # never replaced by a file: it is skipped, and logged.
   defp user_rules(dir, shared) do
     path = Path.join(dir, "settings.json")
 
     with {:ok, managed} <- managed_rules(shared),
+         :ok <- not_linked(path),
          {:ok, settings, mode} <- read_user(path),
          {:ok, permissions} <- user_permissions(settings, path) do
       # An empty managed list adds no key: a new file holds only the entries.
@@ -191,6 +196,20 @@ defmodule CodingAgentFramework.Accounts do
       if merged == permissions,
         do: :ok,
         else: write_user(path, Map.put(settings, "permissions", merged), mode)
+    else
+      {:skip, reason} ->
+        Logger.warning("caf accounts: #{inspect(reason)} skipped")
+        :ok
+
+      failed ->
+        failed
+    end
+  end
+
+  defp not_linked(path) do
+    case File.lstat(path) do
+      {:ok, %{type: :symlink}} -> {:skip, {:symlink, path}}
+      _ -> :ok
     end
   end
 
@@ -246,7 +265,7 @@ defmodule CodingAgentFramework.Accounts do
 
   # Claude Code writes its settings with mode 0600; a new file is made so too.
   defp mode_of(path) do
-    case File.stat(path) do
+    case File.lstat(path) do
       {:ok, %{mode: mode}} -> {:ok, Bitwise.band(mode, 0o7777)}
       {:error, :enoent} -> {:ok, 0o600}
       {:error, reason} -> {:unknown, {path, reason}}
@@ -255,8 +274,12 @@ defmodule CodingAgentFramework.Accounts do
 
   defp write_user(path, settings, mode) do
     tmp = path <> ".framework.tmp"
+    _ = File.rm(tmp)
 
-    with :ok <- File.write(tmp, JSON.encode!(settings)),
+    # Made 0600 while empty, so the rules are never readable by others, even for a moment.
+    with :ok <- File.write(tmp, ""),
+         :ok <- File.chmod(tmp, 0o600),
+         :ok <- File.write(tmp, JSON.encode!(settings)),
          :ok <- File.chmod(tmp, mode),
          :ok <- File.rename(tmp, path) do
       :ok
@@ -269,27 +292,27 @@ defmodule CodingAgentFramework.Accounts do
 
   # F-447: an agent's own file written by an earlier start gets the framework's entries of this
   # build, its other entries kept, so a session that runs on it reads them at its next read.
-  # Each is written whole and renamed, so a read sees the old file or the new one.
+  # Each is written whole and renamed, so a read sees the old file or the new one. One file that
+  # cannot be read or written, such as an ended agent's leftover, never stops a start: it is
+  # skipped, and logged.
   defp refresh_overlays(dir) do
-    agents = Path.join([dir, "framework", "agents"])
-
-    agents
-    |> Path.join("*.settings.json")
+    [dir, "framework", "agents", "*.settings.json"]
+    |> Path.join()
     |> Path.wildcard()
-    |> Enum.reduce_while(:ok, fn path, :ok ->
-      with {:ok, text} <- File.read(path),
+    |> Enum.each(fn path ->
+      with {:ok, text} <- File.read(path) |> or_unknown(path),
            {:ok, %{} = settings} <- JSON.decode(text) |> settings_object(path),
-           {:ok, merged} <- own_entries(settings) do
-        if merged == settings,
-          do: {:cont, :ok},
-          else: halt_unless_ok(write_all([{path, JSON.encode!(merged)}]), :ok)
+           {:ok, merged} <- own_entries(settings),
+           :ok <- if(merged == settings, do: :ok, else: write_all([{path, JSON.encode!(merged)}])) do
+        :ok
       else
-        {:refused, _} = refused -> {:halt, refused}
-        {:unknown, _} = unknown -> {:halt, unknown}
-        other -> {:halt, {:unknown, {path, other}}}
+        failed -> Logger.warning("caf accounts: #{path} skipped: #{inspect(failed)}")
       end
     end)
   end
+
+  defp or_unknown({:error, reason}, path), do: {:unknown, {path, reason}}
+  defp or_unknown(ok, _path), do: ok
 
   defp settings_object({:ok, %{}} = decoded, _path), do: decoded
   defp settings_object(_other, path), do: {:refused, {:not_settings, path}}
@@ -367,9 +390,9 @@ defmodule CodingAgentFramework.Accounts do
   @doc """
   Rebuilds agent `name`'s own settings file, written by an earlier start, as `overlay/5` would
   build it now from the same arguments, and keeps what only the old file has (F-447). A key
-  the new build gives replaces the old one, but the `permissions` rule lists and each event's
-  `hooks` keep the old file's entries after the new ones (an interactive session's waiter hook
-  among them), and `skillOverrides` keep the old file's other entries. The file is written
+  the new build gives replaces the old one, and `hooks` is the new build's alone, since an old
+  hook names an old port, secret or path; the `permissions` rule lists keep the old file's
+  entries after the new ones, and `skillOverrides` keep the old file's other entries. The file is written
   whole to a temporary name and renamed, and only when it changes. Answers `{:ok, path}`,
   `{:ok, :absent}` when the agent has no file (nothing is written), or `overlay/5`'s
   refusals, and `{:refused, {:not_settings, path}}` for a file that is not a JSON object.
@@ -385,7 +408,8 @@ defmodule CodingAgentFramework.Accounts do
          path = Path.join([account.config_dir, "framework", "agents", name <> ".settings.json"]),
          {:ok, old} <- read_overlay(path),
          {:ok, fresh} <- build(account, role, settings, defaults) do
-      kept = if old, do: Map.merge(old, fresh, &keep/3), else: nil
+      # The hooks are the launch's own, whole: an old hook names an old port, secret or path.
+      kept = if old, do: old |> Map.delete("hooks") |> Map.merge(fresh, &keep/3), else: nil
 
       cond do
         old == nil -> {:ok, :absent}
@@ -428,9 +452,6 @@ defmodule CodingAgentFramework.Accounts do
       _key, _a, b -> b
     end)
   end
-
-  defp keep("hooks", %{} = old, %{} = fresh),
-    do: Map.merge(old, fresh, fn _event, a, b -> Enum.uniq(List.wrap(b) ++ List.wrap(a)) end)
 
   defp keep("skillOverrides", %{} = old, %{} = fresh), do: Map.merge(old, fresh)
   defp keep(_key, _old, fresh), do: fresh

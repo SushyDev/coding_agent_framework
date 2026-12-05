@@ -515,11 +515,20 @@ defmodule CodingAgentFramework.Mains.Import do
         end)
 
       tmp = to <> ".importing"
+      _ = File.rm_rf(tmp)
+      text = JSON.encode!(Map.put(settings, "permissions", merged))
 
-      with :ok <-
-             File.write(tmp, JSON.encode!(Map.put(settings, "permissions", merged))) |> named(tmp),
+      # Made 0600 while empty, so the person's settings are never readable by others.
+      with :ok <- File.write(tmp, "") |> named(tmp),
            :ok <- File.chmod(tmp, 0o600) |> named(tmp),
-           do: File.rename(tmp, to) |> named(to)
+           :ok <- File.write(tmp, text) |> named(tmp),
+           :ok <- File.rename(tmp, to) |> named(to) do
+        :ok
+      else
+        failed ->
+          _ = File.rm_rf(tmp)
+          failed
+      end
     else
       {:unknown, _} = failed -> failed
       _ -> {:refused, {:not_settings, from}}
@@ -579,8 +588,13 @@ defmodule CodingAgentFramework.Mains.Import do
 
     with :ok <- File.mkdir_p(Path.dirname(to)) |> named(to),
          {:ok, _} <- File.cp_r(from, tmp) |> named(tmp),
-         :ok <- File.rename(tmp, to) |> named(to),
-         do: :ok
+         :ok <- File.rename(tmp, to) |> named(to) do
+      :ok
+    else
+      failed ->
+        _ = File.rm_rf(tmp)
+        failed
+    end
   end
 
   defp write_whole(path, text) do
