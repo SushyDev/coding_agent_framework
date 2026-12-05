@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.HostsTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Hosts
+  doctest CodingAgentFramework.Host, only: [as_caf: 1, caf?: 1]
 
   import CodingAgentFramework.TestHost
 
