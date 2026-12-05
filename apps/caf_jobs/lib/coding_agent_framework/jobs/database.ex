@@ -64,12 +64,13 @@ defmodule CodingAgentFramework.Jobs.Database do
   @name_max 63
   @log_max 2_000
 
-  # $1 the file. The user the run reaches the host as (sshd sets `LOGNAME`), then the file's one
-  # line, three fields by tabs; `none` when the host has no such file.
+  # $1 the file. The user the run reaches the host as, by its real uid, which is what the
+  # server's peer authentication checks (`id` is coreutils', on caf's `PATH`), then the file's
+  # one line, three fields by tabs; `none` when the host has no such file.
   @server ~S"""
   [ -e "$1" ] || { echo none; exit 0; }
   IFS= read -r l < "$1" || exit 1
-  printf 'line\t%s\t%s\n' "${LOGNAME:-}" "$l"
+  printf 'line\t%s\t%s\n' "$(id -un 2>/dev/null)" "$l"
   """
   # $1 psql, $2 the socket's directory, $3 the port; then each statement. Errors print only
   # their SQLSTATE, so the answer is read the same in every locale.

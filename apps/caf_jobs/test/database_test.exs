@@ -8,7 +8,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Jobs, Programs, TestPostgres, TestSshd}
+  alias CodingAgentFramework.{Copies, Host, Jobs, Programs, TestPostgres, TestSshd}
   alias CodingAgentFramework.Jobs.Database
 
   setup do
@@ -384,5 +384,20 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     assert {:ok, %{exit: 0}} = Task.await(first, 30_000)
     assert {:ok, []} = dropped(c, "c17439")
     assert TestPostgres.databases(c.pg, prefix) == []
+  end
+
+  # F-380: the job's PGUSER is the user `id -un` answers on the host. A host where it answers
+  # nothing (here an `sh` whose PATH has no `id`) refuses the server, never a guessed user.
+  test "a host that names no user refuses the server no_user", c do
+    sh = Path.join(c.dir, "sh-without-id")
+    File.write!(sh, "#!#{program!(:sh)}\nPATH=/nonexistent exec #{program!(:sh)} \"$@\"\n")
+    File.chmod!(sh, 0o755)
+    host = Host.local("bare-id", program!(:kill))
+    {:ok, programs} = Programs.new(host, %{programs().paths | sh: sh})
+    ctx = %{programs: programs}
+
+    assert {:refused, {:db, :no_user}} = Database.server(ctx, c.pg.published, 10_000)
+    assert {:ok, %{user: user}} = Database.server(%{programs: programs()}, c.pg.published, 10_000)
+    assert user != ""
   end
 end

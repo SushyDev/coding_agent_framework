@@ -1984,12 +1984,19 @@ entry that names a user (`me@box`) is reached as that user, and an entry without
 as its destination says. Nothing is probed for it: `pool: true` is the app's word that the host
 runs the module, and the beat checks it, vetoing a host without `/etc/caf-host/revision`
 (below). A fallback from one user to another would hide which one a job ran as, so there is
-none. Joining by a bare ssh connection to an account of the
-host's own, with nothing set up there, is gone. Until the placement stops reading a host's
-programs and locale (F-375), it still reads them over ssh as the bullets below say, and finds
-them in the user's profile. What a job there reaches on the workstation (a database that
-listens only on a Unix socket here, a TCP port) still comes to it through the ssh connection,
-as the job's forwards (F-330), until those go (F-374).
+none. Only the destination is read for its user: a `User` that the entry's ssh options or an
+ssh config file sets is not consulted, and `caf@` in the destination wins over it, so an entry
+that means another user names it in the destination. Work held on a host belongs to the user
+that holds it, and its `dir` must be writable by the user that reaches it. An entry that starts
+being reached as `caf` (a `pool: true` entry whose destination names no user) cannot see work
+held there by another user, whose sockets and processes are that user's: such work reads
+unknown or lost after the app restarts. A `dir` outside caf's home fails on permissions. So such
+an entry is drained of held work before the change, and its `dir` is under caf's home. Joining
+by a bare ssh connection to an account of the host's own, with nothing set up there, is gone.
+Until the placement stops reading a host's programs and locale (F-375), it still reads them over
+ssh as the bullets below say, and finds them in the user's profile. What a job there reaches on
+the workstation (a database that listens only on a Unix socket here, a TCP port) still comes to
+it through the ssh connection, as the job's forwards (F-330), until those go (F-374).
 
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after

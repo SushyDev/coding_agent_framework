@@ -86,6 +86,7 @@ defmodule CodingAgentFramework.HostsTest do
     decls = %{
       "pool" => %{host: mac, dir: "/caf", pool: true},
       "me" => %{host: me, dir: "/caf", pool: true, env: [{"PATH", c.bin}]},
+      "path" => %{host: mac, dir: "/caf", pool: true, env: [{"PATH", c.bin}, {"A", "1"}]},
       "plain" => %{host: mac, dir: "/caf"}
     }
 
@@ -101,8 +102,12 @@ defmodule CodingAgentFramework.HostsTest do
     assert {:ok, %{host: %{reach: {:ssh, _, "caf@mac"}}, path: "/etc/profiles/per-user/caf/bin"}} =
              Hosts.beat_of(hosts, "pool")
 
-    assert {:ok, %{env: [{"PATH", bin}]} = own} = Hosts.reach(hosts, "me", :place, 5_000)
-    assert bin == c.bin
+    # Reached as caf, but its env names a PATH of its own: that one is kept, and none is added.
+    assert {:ok, %{env: [{"PATH", bin}, {"A", "1"}]} = path} =
+             Hosts.reach(hosts, "path", :place, 5_000)
+
+    assert bin == c.bin and Host.caf?(path.programs.host)
+    assert {:ok, %{env: [{"PATH", ^bin}]} = own} = Hosts.reach(hosts, "me", :place, 5_000)
     refute Host.caf?(own.programs.host)
     assert {:ok, %{env: []} = plain} = Hosts.reach(hosts, "plain", :place, 5_000)
     refute Host.caf?(plain.programs.host)
