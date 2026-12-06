@@ -266,6 +266,120 @@ defmodule CodingAgentFramework.ConversationTest do
     assert Enum.concat(later) == uuids(121..150)
   end
 
+  # Each page's entries, as `{agent, uuid}`, from the older cursor on, newest page first.
+  defp older_pages(_ctx, nil, _opts), do: []
+
+  defp older_pages(ctx, older, opts) do
+    {:ok, %{entries: entries, older: older}} =
+      Transcripts.conversation(ctx.t, ctx.path, [before: older] ++ opts)
+
+    [Enum.map(entries, &{&1.agent, &1.uuid}) | older_pages(ctx, older, opts)]
+  end
+
+  defp forward_pages(ctx, from, opts) do
+    case Transcripts.conversation(ctx.t, ctx.path, [from: from] ++ opts) do
+      {:ok, %{entries: [], next: ^from}} ->
+        []
+
+      {:ok, %{entries: entries, next: next}} ->
+        [Enum.map(entries, &{&1.agent, &1.uuid}) | forward_pages(ctx, next, opts)]
+    end
+  end
+
+  defp of(pages, agent), do: for(page <- pages, {^agent, uuid} <- page, do: uuid)
+
+  test "a first read reads each subagent from its end, and pages back and on with no gap or repeat",
+       ctx do
+    File.write!(ctx.path, Enum.map_join(1..30, &numbered/1))
+    subagents = Path.join([ctx.dir, "s1", "subagents"])
+    File.mkdir_p!(subagents)
+    a = Path.join(subagents, "agent-a.jsonl")
+    b = Path.join(subagents, "agent-b.jsonl")
+    File.write!(a, Enum.map_join(1..40, &numbered/1))
+    # The first read lists b while its 41st line is being written.
+    cut = numbered(41)
+    half = div(byte_size(cut), 2)
+    File.write!(b, Enum.map_join(1..40, &numbered/1) <> binary_part(cut, 0, half))
+    opts = [subagents: true, limit: 12, max_bytes: 1_500]
+
+    assert {:ok, %{entries: first, next: next, older: older}} =
+             Transcripts.conversation(ctx.t, ctx.path, opts)
+
+    # The session's newest entries, then a's newest within what is left: never a's start.
+    first = Enum.map(first, &{&1.agent, &1.uuid})
+    assert [{nil, _} | _] = first
+    assert [_ | _] = of([first], "a")
+    refute "p1" in of([first], "a")
+    assert of([first], "b") == []
+
+    File.write!(b, binary_part(cut, half, byte_size(cut) - half), [:append])
+    File.write!(a, Enum.map_join(41..45, &numbered/1), [:append])
+    later = Path.join(subagents, "agent-c.jsonl")
+    File.write!(later, Enum.map_join(1..3, &numbered/1))
+
+    back = Enum.reverse(older_pages(ctx, older, opts))
+    on = forward_pages(ctx, next, opts)
+    pages = back ++ [first] ++ on
+
+    assert of(pages, nil) == uuids(1..30)
+    assert of(pages, "a") == uuids(1..45)
+    assert of(pages, "b") == uuids(1..41)
+    # A subagent that began after the first read is all newer: read from its start.
+    assert of(on, "c") == uuids(1..3)
+  end
+
+  # A stand-in for the host's `name` that notes each start in `log`, then runs the real one.
+  defp counting(dir, name, log) do
+    path = Path.join(dir, Atom.to_string(name))
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    printf '#{name}\\n' >> "#{log}"
+    exec #{program!(name)} "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  test "a read of the session's own file alone lists and reads no subagent file", ctx do
+    log = Path.join(ctx.dir, "starts.log")
+    stand_ins = Map.new([:tail, :head, :wc], &{&1, counting(ctx.dir, &1, log)})
+    opts = Keyword.merge(ctx.opts, programs: programs(host(), stand_ins))
+    {:ok, t} = Transcripts.start_link(Keyword.put(opts, :db, Path.join(ctx.dir, "c.db")))
+
+    File.write!(ctx.path, prompt("u1", "go"))
+    subagents = Path.join([ctx.dir, "s1", "subagents"])
+    File.mkdir_p!(subagents)
+    for i <- 1..5, do: File.write!(Path.join(subagents, "agent-#{i}.jsonl"), prompt("g", "x"))
+
+    starts = fn ->
+      got = log |> File.read!() |> String.split() |> Enum.frequencies()
+      File.write!(log, "")
+      got
+    end
+
+    File.write!(log, "")
+    assert {:ok, %{entries: [%{uuid: "u1"}], next: next}} = Transcripts.conversation(t, ctx.path)
+    # The one wc is the session's own file's size, for its end.
+    assert starts.() == %{"wc" => 1, "tail" => 1, "head" => 1}
+
+    assert {:ok, %{entries: []}} = Transcripts.conversation(t, ctx.path, from: next)
+    assert starts.() == %{"tail" => 1, "head" => 1}
+  end
+
+  test "a read answers while the reader is busy, and within its timeout", ctx do
+    File.write!(ctx.path, prompt("u1", "go"))
+    # A reader held in a long read of its folds handles no message until it ends.
+    :ok = :sys.suspend(ctx.t)
+    assert {:ok, %{entries: [%{uuid: "u1"}]}} = Transcripts.conversation(ctx.t, ctx.path)
+    assert {:unknown, {:timeout, 0}} = Transcripts.conversation(ctx.t, ctx.path, timeout: 0)
+    :ok = :sys.resume(ctx.t)
+
+    :ok = GenServer.stop(ctx.t)
+    assert {:refused, :no_transcripts} = Transcripts.conversation(ctx.t, ctx.path)
+  end
+
   test "a first read of a long transcript reads only its end", ctx do
     # The host's head is a stand-in that notes the bytes each read takes at most: every
     # bounded read runs through it.

@@ -288,10 +288,22 @@ defmodule CodingAgentFramework.Transcripts do
   Bounded: a call reads at most `max_bytes:` of each file (default 1 MB), and one byte more,
   and answers at most `limit:` entries (default 100, at most 1000), never the whole file again.
   A line longer than `max_bytes` is not read: it is one `system` entry, `subtype`
-  `"unread_line"` (its `offset` nil when read backward), and the read goes on past it. With
-  `subagents: true` each subagent's own file (`<session id>/subagents/agent-<id>.jsonl`) is
-  read too, forward from its start, after the session's own and within the same `limit`, each
-  entry with its `agent`; a `before:` read reads only the session's own.
+  `"unread_line"` (its `offset` nil when read backward), and the read goes on past it.
+
+  With `subagents: true` each subagent's own file (`<session id>/subagents/agent-<id>.jsonl`)
+  is read too, after the session's own, in its id's order, within the same `limit`, each entry
+  with its `agent`. A first read reads each from its end, as the session's own (F-453): its
+  newest entries while `limit` has room, and for the rest only its size from the one listing,
+  so a later read answers only what came after. The `older` cursor pages back through the
+  session's own file and each subagent's together, one block of each a call. A subagent file
+  that appears after the first read is read forward from its start: all of it is newer. With
+  `subagents: false` (the default) no subagent file is listed or read.
+
+  The read runs in the caller's process, through the reader's host and programs, so it never
+  waits behind the reader's own reads of the folds: it reads files and no row (F-453). Option
+  `timeout:` (ms, default 60 s) bounds the whole call; past it the call answers `{:unknown,
+  {:timeout, ms}}`. `{:refused, :no_transcripts}` when `transcripts` is not a running
+  `Transcripts` on this node.
 
   With `widgets:`, a function of a list of delivery uuids that answers `{:ok, %{uuid =>
   widget}}` (`Mailbox.widgets/4`), each prompt of a delivered message gets its widget
@@ -316,8 +328,42 @@ defmodule CodingAgentFramework.Transcripts do
     with true <- widgets == nil or is_function(widgets, 1) or {:refused, {:bad, :widgets}},
          {:ok, read} <- conversation_opts(opts),
          {:ok, cursor} <- cursor(read),
-         {:ok, got} <- call(transcripts, {:conversation, path, cursor, read}, opts) do
+         {:ok, state} <- reader(transcripts, Keyword.get(opts, :timeout, 6 * @timeout)),
+         {:ok, got} <- read_conversation(state, path, cursor, read) do
       joined(got, widgets)
+    end
+  end
+
+  # The reader's host, programs and run timeout, which it never changes after its start, read
+  # from its table, with the call's deadline: what a conversation read needs, and nothing the
+  # reader's folds write.
+  defp reader(transcripts, timeout) do
+    with {:ok, table} <- offsets(transcripts) do
+      [{:reader, reader}] = :ets.lookup(table, :reader)
+      {:ok, Map.merge(reader, %{deadline: now() + timeout, total: timeout})}
+    end
+  rescue
+    # The reader ended between finding its table and reading it: the table ended with it.
+    ArgumentError -> {:refused, :no_transcripts}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  defp read_conversation(state, path, cursor, read) do
+    reply =
+      case cursor do
+        nil -> from_end(state, path, read, nil)
+        %{path: other} when other != path -> from_end(state, path, read, :new_file)
+        %{older: _} -> older(state, path, cursor, read)
+        %{main: main, files: files} -> newer(state, path, main, files, read)
+      end
+
+    case reply do
+      {:ok, answer} -> {:ok, answer}
+      :no_file -> {:refused, :no_file}
+      {:deadline, ms} -> {:unknown, {:timeout, ms}}
+      {:unknown, reason} -> {:unknown, {:host, reason}}
+      {:refused, reason} -> {:refused, {:host, reason}}
     end
   end
 
@@ -375,16 +421,23 @@ defmodule CodingAgentFramework.Transcripts do
        when is_binary(path) and is_map(files),
        do: Enum.all?([main | Map.values(files)], &position?/1)
 
-  defp cursor?(%{path: path, older: %{end: e, seam: s, skip: k}}, :before),
-    do: is_binary(path) and is_integer(e) and e > 0 and is_binary(s) and is_boolean(k)
+  defp cursor?(%{path: path, older: older, agents: agents}, :before)
+       when is_binary(path) and is_map(agents),
+       do: (older == nil or older?(older)) and Enum.all?(Map.values(agents), &older?/1)
 
   defp cursor?(_cursor, _key), do: false
+
+  defp older?(%{end: e, seam: s, skip: k}),
+    do: is_integer(e) and e > 0 and is_binary(s) and is_boolean(k)
+
+  defp older?(_), do: false
 
   defp position?(%{offset: o, seam: s, skip: k, open: open, queue: queue}),
     do:
       is_integer(o) and o >= 0 and is_binary(s) and is_boolean(k) and is_map(open) and
         is_list(queue)
 
+  defp position?(%{edge: edge}), do: is_integer(edge) and edge >= 0
   defp position?(_), do: false
 
   defp encode_cursor(cursor),
@@ -410,17 +463,18 @@ defmodule CodingAgentFramework.Transcripts do
       # with this process, and no caller trusts an offset a reader that died left behind.
       offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
       true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
+      reader = %{host: host, programs: paths, timeout: Keyword.get(opts, :timeout, @timeout)}
+      # What `conversation/3` reads with, in the caller's process (F-453): set once, here.
+      true = :ets.insert(offsets, {:reader, reader})
 
-      state = %{
-        host: host,
-        accounts: opts |> Keyword.fetch!(:accounts) |> Enum.sort(),
-        db: db,
-        folds: folds,
-        offsets: offsets,
-        programs: paths,
-        timeout: Keyword.get(opts, :timeout, @timeout),
-        first_read: Keyword.get(opts, :first_read, @first_read)
-      }
+      state =
+        Map.merge(reader, %{
+          accounts: opts |> Keyword.fetch!(:accounts) |> Enum.sort(),
+          db: db,
+          folds: folds,
+          offsets: offsets,
+          first_read: Keyword.get(opts, :first_read, @first_read)
+        })
 
       {:ok, Map.merge(state, Reader.loop(opts))}
     else
@@ -480,26 +534,6 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
-  def handle_call({:conversation, path, cursor, read}, _from, state) do
-    reply =
-      case cursor do
-        nil -> from_end(state, path, read, nil)
-        %{path: other} when other != path -> from_end(state, path, read, :new_file)
-        %{older: older} -> older(state, path, older, read)
-        %{main: main, files: files} -> newer(state, path, main, files, read)
-      end
-
-    reply =
-      case reply do
-        {:ok, answer} -> {:ok, answer}
-        :no_file -> {:refused, :no_file}
-        {:unknown, reason} -> {:unknown, {:host, reason}}
-        {:refused, reason} -> {:refused, {:host, reason}}
-      end
-
-    {:reply, reply, state}
-  end
-
   @impl true
   def handle_info(:tick, state), do: {:noreply, Reader.tick(state, &read_now(&1, :known))}
 
@@ -512,29 +546,71 @@ defmodule CodingAgentFramework.Transcripts do
 
   # A read with no place to go on from (F-267): the file's last `max_bytes`, of which the
   # newest entries within `limit`. Its `next` goes on from the last whole line, its `older`
-  # reads back from the oldest line it kept.
+  # reads back from the oldest line it kept; each subagent's file the same way (F-453).
   defp from_end(state, path, read, reset) do
     with {:ok, from, chunk} <- ending(state, path, read.max) do
-      back = back(chunk, from, false, read.limit)
+      back = back(chunk, from, false, read.limit, nil)
+      main = place(back, chunk, from)
 
-      main = %{
-        offset: back.offset,
-        seam: seam_before(chunk, back.offset - from),
-        skip: back.skip,
-        open: back.open,
-        queue: back.queue
-      }
-
-      with {:ok, files, more} <- read_subagents(state, path, %{}, read, length(back.entries)) do
+      with {:ok, files, agents, more} <-
+             subagents_from_end(state, path, read, length(back.entries)) do
         {:ok,
          %{
            entries: back.entries ++ more,
            next: encode_cursor(%{path: path, main: main, files: files}),
-           older: older_cursor(path, back.older),
+           older: older_cursor(path, back.older, agents),
            reset: reset,
            queue: main.queue
          }}
       end
+    end
+  end
+
+  # Where a newer read goes on from, after a backward read of `chunk` from byte `from`.
+  defp place(back, chunk, from) do
+    %{
+      offset: back.offset,
+      seam: seam_before(chunk, back.offset - from),
+      skip: back.skip,
+      open: back.open,
+      queue: back.queue
+    }
+  end
+
+  # Each subagent's file from its end, in its id's order, within what is left of `limit`. One
+  # with no room left is not read: its size from the listing is where a newer read goes on
+  # from (`edge`) and an older one reads back from.
+  defp subagents_from_end(_state, _path, %{subagents: false}, _count),
+    do: {:ok, %{}, %{}, []}
+
+  defp subagents_from_end(state, path, read, count) do
+    dir = Path.join(Path.rootname(path), "subagents")
+
+    with {:ok, listed} <- list(state, dir) do
+      Enum.reduce_while(Enum.sort(listed), {:ok, %{}, %{}, []}, fn {agent, size}, acc ->
+        {:ok, files, agents, got} = acc
+        left = read.limit - count - length(got)
+        file = Path.join(dir, "agent-#{agent}.jsonl")
+
+        case left > 0 and ending(state, file, read.max) do
+          false ->
+            edge = %{end: size, skip: false, seam: ""}
+            agents = if size > 0, do: Map.put(agents, agent, edge), else: agents
+            {:cont, {:ok, Map.put(files, agent, %{edge: size}), agents, got}}
+
+          {:ok, from, chunk} ->
+            back = back(chunk, from, false, left, agent)
+            files = Map.put(files, agent, place(back, chunk, from))
+            agents = if back.older, do: Map.put(agents, agent, back.older), else: agents
+            {:cont, {:ok, files, agents, got ++ back.entries}}
+
+          :no_file ->
+            {:cont, acc}
+
+          other ->
+            {:halt, other}
+        end
+      end)
     end
   end
 
@@ -556,27 +632,30 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  # The block of at most `max_bytes` before the cursor's line, and the cursor's own first bytes
-  # after it, which must be the ones it read; else the file was rewritten.
-  defp older(state, path, older, read) do
-    from = max(older.end - read.max - 1, 0)
-    size = older.end - from
-    seam = older.seam
+  # One block back from the session's own older place, then from each subagent's, in its id's
+  # order, within what is left of `limit`. A subagent's file that is gone or rewritten has no
+  # past left to read; one with no room left keeps its place for the next call.
+  defp older(state, path, cursor, read) do
+    main =
+      case cursor.older do
+        nil -> {:ok, %{entries: [], older: nil}}
+        older -> block(state, path, older, read, read.limit, nil)
+      end
 
-    case tail(state, path, from, size + byte_size(seam)) do
-      {:ok, <<chunk::binary-size(^size), ^seam::binary>>} ->
-        back = back(chunk, from, older.skip, read.limit)
+    case main do
+      {:ok, back} ->
+        with {:ok, agents, more} <- older_subagents(state, path, cursor.agents, read, back) do
+          {:ok,
+           %{
+             entries: back.entries ++ more,
+             next: nil,
+             older: older_cursor(path, back.older, agents),
+             reset: nil,
+             queue: nil
+           }}
+        end
 
-        {:ok,
-         %{
-           entries: back.entries,
-           next: nil,
-           older: older_cursor(path, back.older),
-           reset: nil,
-           queue: nil
-         }}
-
-      {:ok, _other} ->
+      :rewritten ->
         from_end(state, path, read, :rewritten)
 
       other ->
@@ -584,8 +663,57 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  defp older_cursor(_path, nil), do: nil
-  defp older_cursor(path, older), do: encode_cursor(%{path: path, older: older})
+  defp older_subagents(state, path, agents, read, main) do
+    dir = Path.join(Path.rootname(path), "subagents")
+
+    Enum.reduce_while(Enum.sort(agents), {:ok, agents, []}, fn {agent, older}, acc ->
+      {:ok, agents, got} = acc
+      left = read.limit - length(main.entries) - length(got)
+      file = Path.join(dir, "agent-#{agent}.jsonl")
+
+      case left > 0 and block(state, file, older, read, left, agent) do
+        false ->
+          {:cont, acc}
+
+        {:ok, %{older: nil} = back} ->
+          {:cont, {:ok, Map.delete(agents, agent), got ++ back.entries}}
+
+        {:ok, back} ->
+          {:cont, {:ok, Map.put(agents, agent, back.older), got ++ back.entries}}
+
+        gone when gone in [:rewritten, :no_file] ->
+          {:cont, {:ok, Map.delete(agents, agent), got}}
+
+        other ->
+          {:halt, other}
+      end
+    end)
+  end
+
+  # The block of at most `max_bytes` before an older place's line, and the place's own first
+  # bytes after it, which must be the ones it read; else the file was rewritten.
+  defp block(state, path, older, read, limit, agent) do
+    from = max(older.end - read.max - 1, 0)
+    size = older.end - from
+    seam = older.seam
+
+    case tail(state, path, from, size + byte_size(seam)) do
+      {:ok, <<chunk::binary-size(^size), ^seam::binary>>} ->
+        {:ok, back(chunk, from, older.skip, limit, agent)}
+
+      {:ok, _other} ->
+        :rewritten
+
+      other ->
+        other
+    end
+  end
+
+  defp older_cursor(path, older, agents) do
+    if older == nil and agents == %{},
+      do: nil,
+      else: encode_cursor(%{path: path, older: older, agents: agents})
+  end
 
   # Reads `chunk`, the bytes from `from` up to a line's start or the file's end, backward
   # (F-267). Unless `from` is 0 its first byte is the one before the first line it may keep, so
@@ -595,7 +723,7 @@ defmodule CodingAgentFramework.Transcripts do
   # read ends where the oldest line kept begins, so a line cut by the block's edge is read whole
   # by that read. Answers the entries, the older place (nil at the file's start), and the place
   # a newer read goes on from, with the calls open and Claude Code's queue there.
-  defp back(chunk, from, skip, limit) do
+  defp back(chunk, from, skip, limit, agent) do
     whole =
       case :binary.matches(chunk, "\n") do
         [] -> 0
@@ -619,7 +747,7 @@ defmodule CodingAgentFramework.Transcripts do
       whole == 0 ->
         %{
           none
-          | entries: if(skip, do: [], else: [unread_line()]),
+          | entries: if(skip, do: [], else: [unread_line(agent)]),
             older: %{end: from, skip: true, seam: seam_at(chunk, 0)},
             offset: from + byte_size(chunk),
             skip: true
@@ -629,7 +757,7 @@ defmodule CodingAgentFramework.Transcripts do
       first == whole and whole == byte_size(chunk) ->
         %{
           none
-          | entries: [unread_line()],
+          | entries: [unread_line(agent)],
             older: %{end: from, skip: true, seam: seam_at(chunk, 0)}
         }
 
@@ -641,14 +769,14 @@ defmodule CodingAgentFramework.Transcripts do
         start = from + first
         region = binary_part(chunk, first, whole - first)
         # Every line of the block is read: a line's entries are fewer than its bytes.
-        all = Fold.entries(region, limit: byte_size(region) + 1, at: start)
-        {cut, entries} = newest(region, start, all.entries, limit)
+        all = Fold.entries(region, limit: byte_size(region) + 1, at: start, agent: agent)
+        {cut, entries} = newest(region, start, all.entries, limit, agent)
         older = if cut > 0, do: %{end: cut, skip: false, seam: seam_at(chunk, cut - from)}
         %{none | entries: entries, older: older, open: all.open, queue: all.queue}
     end
   end
 
-  defp unread_line,
+  defp unread_line(agent),
     do: %{
       kind: "system",
       subtype: "unread_line",
@@ -656,17 +784,19 @@ defmodule CodingAgentFramework.Transcripts do
       at: nil,
       uuid: nil,
       offset: nil,
-      agent: nil
+      agent: agent
     }
 
   # The newest lines' entries within `limit`, a line's entries never split, and the byte the
   # oldest kept line begins at. Read again from there, so a call of a line not kept whose
   # result is kept comes as a newer read gives it: again under its id, with its name and start.
-  defp newest(region, start, entries, limit) do
+  defp newest(region, start, entries, limit, agent) do
     groups = Enum.chunk_by(entries, & &1.offset)
     {kept, dropped} = keep(Enum.reverse(groups), 0, limit, [])
 
-    if dropped == [], do: {start, entries}, else: from_cut(region, start, dropped, kept, limit)
+    if dropped == [],
+      do: {start, entries},
+      else: from_cut(region, start, dropped, kept, limit, agent)
   end
 
   defp keep([group | rest], count, limit, kept) when kept == [] or count + length(group) <= limit,
@@ -674,7 +804,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   defp keep(rest, _count, _limit, kept), do: {kept, Enum.reverse(rest)}
 
-  defp from_cut(region, start, dropped, [oldest | newer], limit) do
+  defp from_cut(region, start, dropped, [oldest | newer], limit, agent) do
     cut = hd(oldest).offset
 
     open =
@@ -683,10 +813,10 @@ defmodule CodingAgentFramework.Transcripts do
           do: {id, %{name: call.name, started_at: call.at}}
 
     bytes = binary_part(region, cut - start, byte_size(region) - (cut - start))
-    got = Fold.entries(bytes, limit: byte_size(bytes) + 1, at: cut, open: open)
+    got = Fold.entries(bytes, limit: byte_size(bytes) + 1, at: cut, open: open, agent: agent)
 
     if length(got.entries) > limit and newer != [],
-      do: from_cut(region, start, dropped ++ [oldest], newer, limit),
+      do: from_cut(region, start, dropped ++ [oldest], newer, limit, agent),
       else: {cut, got.entries}
   end
 
@@ -762,7 +892,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   # Each subagent's own file after the session's, in its id's order, within what is left of
   # `limit`. A file listed with no more bytes than were read is not read; one gone keeps its
-  # place, and a rewritten one is read again from its start.
+  # place; a rewritten one, or one the first read did not list, is read from its start.
   defp read_subagents(_state, _path, files, %{subagents: false}, _count), do: {:ok, files, []}
 
   defp read_subagents(state, path, files, read, count) do
@@ -775,7 +905,7 @@ defmodule CodingAgentFramework.Transcripts do
         pos = Map.get(files, agent, position())
 
         cond do
-          left <= 0 or pos.offset == size ->
+          left <= 0 or Map.get(pos, :offset, pos[:edge]) == size ->
             {:cont, {:ok, files, got}}
 
           true ->
@@ -796,11 +926,58 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  # A subagent's file is read forward from its start, and again from there when rewritten.
+  # A subagent's file is read forward from its place, and from its start when rewritten.
   defp subagent(state, file, pos, read, agent) do
-    case read_position(state, file, pos, read, agent) do
+    got =
+      case pos do
+        %{edge: edge} -> from_edge(state, file, edge, read, agent)
+        pos -> read_position(state, file, pos, read, agent)
+      end
+
+    case got do
       :rewritten -> read_position(state, file, position(), read, agent)
       other -> other
+    end
+  end
+
+  # Forward from the size a first read listed and did not read (F-453). The line that holds
+  # that byte, when the size fell inside one being written, is read whole here: the older read
+  # from that size keeps only whole lines. So the bytes before it are read too, at most
+  # `max_bytes`, to find that line's start; a line longer than that is passed over.
+  defp from_edge(state, file, edge, read, agent) do
+    from = max(edge - read.max - 1, 0)
+    size = edge - from
+
+    case tail(state, file, from, size + read.max) do
+      {:ok, <<before::binary-size(^size), _::binary>> = bytes} ->
+        case {:binary.matches(before, "\n"), from} do
+          {[], 0} ->
+            {pos, entries} = advance(position(), bytes, read, agent)
+            {:ok, pos, entries}
+
+          {[], _} ->
+            pos = %{position() | offset: edge, seam: seam_before(before, size), skip: true}
+
+            {pos, entries} =
+              advance(pos, binary_part(bytes, size, byte_size(bytes) - size), read, agent)
+
+            {:ok, pos, entries}
+
+          {found, _} ->
+            at = found |> List.last() |> elem(0) |> Kernel.+(1)
+            pos = %{position() | offset: from + at, seam: seam_before(before, at)}
+
+            {pos, entries} =
+              advance(pos, binary_part(bytes, at, byte_size(bytes) - at), read, agent)
+
+            {:ok, pos, entries}
+        end
+
+      {:ok, _shorter} ->
+        :rewritten
+
+      other ->
+        other
     end
   end
 
@@ -1011,9 +1188,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   # `%{agent_id => bytes}` of each `agent-<id>.jsonl` in `dir`; none without the directory.
   defp list(state, dir) do
-    case Shell.run(state.host, state.programs.sh, ["-c", @list, "sh", dir, state.programs.wc],
-           timeout: state.timeout
-         ) do
+    case run(state, ["-c", @list, "sh", dir, state.programs.wc]) do
       {:ok, %{status: 0, output: "none"}} ->
         {:ok, %{}}
 
@@ -1050,7 +1225,7 @@ defmodule CodingAgentFramework.Transcripts do
   defp from_end_run(state, script, args) do
     args = ["-c", script, "sh" | args]
 
-    case Shell.run(state.host, state.programs.sh, args, timeout: state.timeout) do
+    case run(state, args) do
       {:ok, %{status: 0, output: "nofile"}} ->
         :no_file
 
@@ -1083,7 +1258,7 @@ defmodule CodingAgentFramework.Transcripts do
       state.programs.head
     ]
 
-    case Shell.run(state.host, state.programs.sh, args, timeout: state.timeout) do
+    case run(state, args) do
       {:ok, %{status: 0, output: "nofile"}} ->
         :no_file
 
@@ -1097,4 +1272,19 @@ defmodule CodingAgentFramework.Transcripts do
         other
     end
   end
+
+  # One run of the host's sh. A conversation read, run in its caller, has a deadline for the
+  # whole call: each run gets what is left of it, and none starts once it has passed.
+  defp run(%{deadline: deadline} = state, args) do
+    case deadline - now() do
+      left when left > 0 ->
+        Shell.run(state.host, state.programs.sh, args, timeout: min(state.timeout, left))
+
+      _passed ->
+        {:deadline, state.total}
+    end
+  end
+
+  defp run(state, args),
+    do: Shell.run(state.host, state.programs.sh, args, timeout: state.timeout)
 end

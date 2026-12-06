@@ -385,7 +385,7 @@ defmodule CodingAgentFramework do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def conversation(instance, agent, opts \\ []) when is_binary(agent) do
     with {:ok, c} <- config(instance),
-         {:ok, row, queued} <- conversation_rows(c, agent),
+         {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
          {:ok, path} <- transcript_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
          {:ok, read} <- Transcripts.conversation(reader, path, opts) do
@@ -395,8 +395,9 @@ defmodule CodingAgentFramework do
   end
 
   # The agent's row on any host of the config (a name is unique on its host) and the rows
-  # queued to it, in one read of the store at one instant (F-267).
-  defp conversation_rows(c, agent) do
+  # queued to it, in one read of the store at one instant (F-267). The row names the transcript,
+  # so every read needs it; a `before:` read answers no queue, so it reads no message (F-453).
+  defp conversation_rows(c, agent, queued?) do
     hosts = [c.workstation | Map.keys(c.hosts)]
 
     read = fn db, tables ->
@@ -409,7 +410,7 @@ defmodule CodingAgentFramework do
             )
 
       queued =
-        if "messages" in tables,
+        if queued? and "messages" in tables,
           do: for(%{to_agent: ^agent} = m <- Mailbox.Table.open_rows(db), do: m),
           else: []
 
