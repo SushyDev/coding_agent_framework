@@ -294,7 +294,7 @@ defmodule CodingAgentFramework.Transcripts do
   entry with its `agent`; a `before:` read reads only the session's own.
 
   With `widgets:`, a function of a list of delivery uuids that answers `{:ok, %{uuid =>
-  widget}}` (`Mailbox.widgets/3`), each prompt of a delivered message gets its widget
+  widget}}` (`Mailbox.widgets/4`), each prompt of a delivered message gets its widget
   (`Fold.join/2`, F-449). The function runs in the caller, after the read, and its other
   answers are the call's.
 

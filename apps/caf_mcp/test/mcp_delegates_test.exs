@@ -872,34 +872,29 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert send.(%{"quiet" => "yes"}) == %{"refused" => ["bad", "quiet"]}
     assert %{"ok" => ["queued", id]} = send.(%{"ref" => "F-12", "quiet" => true})
     assert %{ref: "F-12", quiet: 1, uuid: uuid} = Mailbox.Table.get(ctx.mtable, id)
+    # A row to another agent: its mark in this agent's transcript gives no widget.
+    {:ok, {:queued, up}} = Mailbox.message(ctx.mailbox, "app-unit-one", "main", "Up.")
+    other = Mailbox.Table.get(ctx.mtable, up).uuid
 
-    # The delegate's transcript as Claude Code writes it: the delivered message, then a prompt
-    # with a reminder in it.
+    # The delegate's transcript as Claude Code writes it: the delivered message, a prompt with a
+    # reminder in it, and a prompt marked with the other row.
     {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
     %{transcript: path} = Enum.find(rows, &(&1.session == sid))
     File.mkdir_p!(Path.dirname(path))
 
     lines =
       for {u, text} <- [
-            {"u1", "From main (message): Go. [delivery #{uuid}]"},
-            {"u2", "Ship it.
-<system-reminder>
-A note.
-</system-reminder>"}
+            {"u1", "From main (message): Go.\n\n[delivery #{uuid}]"},
+            {"u2", "Ship it.\n<system-reminder>\nA note.\n</system-reminder>"},
+            {"u3", "Quoted.\n\n[delivery #{other}]"}
           ],
           do: JSON.encode!(%{type: "user", uuid: u, message: %{role: "user", content: text}})
 
-    File.write!(
-      path,
-      Enum.join(lines, "
-") <> "
-"
-    )
-
+    File.write!(path, Enum.map_join(lines, &(&1 <> "\n")))
     {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
     {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
 
-    assert %{"ok" => %{"entries" => [delivered, mixed]}} =
+    assert %{"ok" => %{"entries" => [delivered, mixed, quoted]}} =
              tool(ctx, "main", "transcript", %{"agent" => "app-unit-one"})
 
     assert %{"kind" => "prompt", "widget" => widget} = delivered
@@ -908,10 +903,13 @@ A note.
     assert %{"v" => 1, "kind" => "delivery.msg", "ref" => "F-12", "source" => "framework"} =
              widget
 
-    assert %{"from" => "main", "body" => "Go.", "quiet" => true} = widget["data"]
+    assert %{"uuid" => ^uuid, "from" => "main", "body" => "Go.", "quiet" => true} =
+             widget["data"]
 
     assert %{"typed" => "Ship it.", "injected" => [%{"kind" => "injected.system_reminder"}]} =
              mixed
+
+    refute Map.has_key?(quoted, "widget")
   end
 
   test "look shows a held request and the log's end; a close read is refused off the edges",

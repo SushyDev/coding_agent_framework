@@ -36,8 +36,9 @@ defmodule CodingAgentFramework.Widget do
   The widget of a delivered `messages` row (`Mailbox.Table`), its kind given by the sender's
   frame (`report` for the answer to a brief, else the row's kind). `sender` is `%{from, kind,
   host, account}`: whose the row is and that agent's host and account (nil when it has no
-  agent row). `data` is `from`, `host`, `account`, `via`, `body` (the row's own text, never the
-  frame), `delivered_at`, `quiet`, and `reply_to` (the uuid it replies to) when it has one. An
+  agent row). `data` is `uuid` (the row's, so a reply or an answer threads to it whatever its
+  `ref`), `from`, `host`, `account`, `via`, `body` (the row's own text, never the frame),
+  `delivered_at`, `quiet`, and `reply_to` (the uuid it replies to) when it has one. An
   answer has `ask` (the ask's uuid) in `reply_to`'s place, and `answer` adds its fields
   (`answer/3`). `ref` is the row's `ref` when its sender gave one, else its uuid.
 
@@ -45,12 +46,13 @@ defmodule CodingAgentFramework.Widget do
       ...>   delivered_at: 7, quiet: false, reply_to: nil}
       iex> w = CodingAgentFramework.Widget.delivery(row, %{from: "app-main", kind: "msg",
       ...>   host: "h1", account: "work"})
-      iex> {w.kind, w.ref, w.at, w.data.body, w.data.host}
-      {"delivery.msg", "u1", 7, "Rebase.", "h1"}
+      iex> {w.kind, w.ref, w.at, w.data.uuid, w.data.body, w.data.host}
+      {"delivery.msg", "u1", 7, "u1", "Rebase.", "h1"}
   """
   @spec delivery(map, map) :: t
   def delivery(row, sender) do
     data = %{
+      uuid: row.uuid,
       from: sender.from,
       host: sender.host,
       account: sender.account,

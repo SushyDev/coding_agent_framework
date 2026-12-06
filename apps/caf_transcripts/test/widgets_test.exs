@@ -71,6 +71,7 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
     {:ok, %{entries: [_boundary, entry]}} = Transcripts.conversation(ctx.t, ctx.path)
     assert %{kind: "prompt", typed: "", injected: [], widget: widget} = entry
     assert %{v: 1, kind: "compact.summary", source: "framework", data: data} = widget
+    assert widget.at == entry.at
     assert {data.trigger, data.pre_tokens, data.text} == {"auto", 167_000, entry.text}
     assert length(data.sections) == 9
     assert hd(data.sections) == %{title: "Primary Request and Intent", text: "S1."}
@@ -120,8 +121,22 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
     refute Map.has_key?(plain, :widget)
   end
 
+  test "a summary that quotes a delivered message keeps its own widget", ctx do
+    File.write!(ctx.path, summary(body(@titles) <> "\n   Done.\n\n[delivery d-1]"))
+    delivery = %{v: 1, kind: "delivery.report", ref: "d-1", at: 5, source: "framework", data: %{}}
+    widgets = fn uuids -> {:ok, Map.new(uuids, &{&1, delivery})} end
+
+    {:ok, %{entries: [entry]}} = Transcripts.conversation(ctx.t, ctx.path, widgets: widgets)
+    assert %{message: nil, widget: %{kind: "compact.summary"}} = entry
+    # A joined entry that has a widget keeps it, whatever its `message`.
+    kept = %{kind: "prompt", message: "d-1", widget: entry.widget}
+    assert Transcripts.Fold.join([kept], %{"d-1" => delivery}) == [kept]
+  end
+
   test "a delivered message's prompt gets its row's widget from the join", ctx do
-    File.write!(ctx.path, prompt("u1", "From app-api (report): Done. [delivery d-1]"))
+    # The mark is the text's own last line; a mark the body quotes is no mark.
+    text = "From app-api (report): Done, as [delivery d-0] asked.\n\n[delivery d-1]"
+    File.write!(ctx.path, prompt("u1", text) <> prompt("u2", "See [delivery d-0]."))
     widget = %{v: 1, kind: "delivery.report", ref: "d-1", at: 5, source: "framework", data: %{}}
     test = self()
 
@@ -130,8 +145,11 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
       {:ok, %{"d-1" => widget}}
     end
 
-    {:ok, %{entries: [entry]}} = Transcripts.conversation(ctx.t, ctx.path, widgets: widgets)
-    assert entry.widget == widget
+    {:ok, %{entries: [entry, quoted]}} =
+      Transcripts.conversation(ctx.t, ctx.path, widgets: widgets)
+
+    assert {entry.message, entry.widget} == {"d-1", widget}
+    assert {quoted.message, Map.has_key?(quoted, :widget)} == {nil, false}
     assert_received {:asked, ["d-1"]}
 
     # The lookup's own outcome is the read's, and a bad option is refused by name.

@@ -100,7 +100,7 @@ defmodule CodingAgentFramework.MCP do
     came before; absent once the file's start was read); with no cursor, the newest page.
     A prompt that Claude Code wrote a block into has `typed` (what a person typed, maybe `""`)
     and `injected`, a widget per block, and a notice its `injected`; a compact summary and a
-    delivered message's prompt have their `widget` (`Mailbox.widgets/3`, F-449).
+    delivered message's prompt have their `widget` (`Mailbox.widgets/4`, F-449).
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
     as before. A main session is refused `no_screen`: `screen` reads it.
   - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; the operator
@@ -1201,9 +1201,9 @@ defmodule CodingAgentFramework.MCP do
           )
 
         opts ->
-          # A delivered message's prompt gets its row's widget (F-449).
+          # A delivered message's prompt gets its row's widget, only a row to this agent (F-449).
           {mailbox, server} = ctx.mailbox
-          widgets = &mailbox.widgets(server, &1, timeout: ctx.step)
+          widgets = &mailbox.widgets(server, a.name, &1, timeout: ctx.step)
           page(conversation(mod, t, a, opts ++ [timeout: ctx.step, widgets: widgets]))
       end
     end

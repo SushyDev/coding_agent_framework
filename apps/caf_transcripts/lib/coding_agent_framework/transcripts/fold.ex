@@ -526,7 +526,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   byte `bytes` starts at) and `agent:`.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
-      iex> go = ~s({"type":"user","uuid":"u1","message":{"content":"Go. [delivery d-1]"}}\\n)
+      iex> go = ~s({"type":"user","uuid":"u1","message":{"content":"Go.\\\\n\\\\n[delivery d-1]"}}\\n)
       iex> use = ~s({"type":"assistant","uuid":"a1","message":{"id":"m1","content":) <>
       ...>   ~s([{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"ls"}}]}}\\n)
       iex> %{entries: [prompt, call], open: open} = Fold.entries(go <> use, limit: 10)
@@ -642,8 +642,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       :prompt when summary? ->
         entry = prompt_entry(content, base)
         boundary = Enum.find(acc.entries, &(&1[:subtype] == "compact_boundary"))
-        widget = compact(entry.text, boundary && boundary.compact)
-        %{none | new: [Map.merge(entry, %{typed: "", injected: [], widget: widget})]}
+        widget = %{compact(entry.text, boundary && boundary.compact) | at: base.at}
+        # The summary quotes earlier prompts, marks and all, so it names no delivery.
+        joined = %{message: nil, typed: "", injected: [], widget: widget}
+        %{none | new: [Map.merge(entry, joined)]}
 
       :prompt ->
         case Enum.find(prompt_texts(content), &(&1 in @interrupts)) do
@@ -796,8 +798,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   @doc """
   Gives each prompt entry whose `message` is a key of `widgets` that widget (F-449): the join
-  of a delivered message's prompt and its `messages` row (`Mailbox.widgets/3`). The transcript
+  of a delivered message's prompt and its `messages` row (`Mailbox.widgets/4`). The transcript
   is Claude Code's own file, so the join is made at read time and nothing is written into it.
+  An entry that has a widget already (a compact summary's) keeps it.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> entries = [%{kind: "prompt", message: "d-1"}, %{kind: "prompt", message: nil}]
@@ -808,7 +811,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @spec join([map], %{String.t() => Widget.t()}) :: [map]
   def join(entries, widgets) do
     Enum.map(entries, fn
-      %{kind: "prompt", message: uuid} = e when is_map_key(widgets, uuid) ->
+      %{kind: "prompt", message: uuid} = e
+      when is_map_key(widgets, uuid) and not is_map_key(e, :widget) ->
         Map.put(e, :widget, widgets[uuid])
 
       e ->
@@ -881,9 +885,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp numbered?(body, {[_, {at, len}, _], n}), do: binary_part(body, at, len) == "#{n}"
 
-  # The uuid of a delivered message's `[delivery <uuid>]` mark, nil without one.
+  # The uuid of a delivered message's `[delivery <uuid>]` mark, nil without one. `Transport`
+  # puts the mark on the text's last line of its own, so a mark the body quotes is no mark.
   defp mark(text) do
-    case Regex.run(~r/\[delivery ([^\]\s]+)\]/, text) do
+    case Regex.run(~r/\n\n\[delivery ([^\]\s]+)\]\z/, text) do
       [_, uuid] -> uuid
       nil -> nil
     end

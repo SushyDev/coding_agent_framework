@@ -174,5 +174,14 @@ defmodule CodingAgentFramework.IntakeInjectedTest do
       assert %{typed: "", injected: [%{kind: "injected.cross_session_message"}]} =
                Injected.split(peer)
     end
+
+    test "two blocks side by side, with nothing between them, are two widgets" do
+      two =
+        "<system-reminder>\nOne.\n</system-reminder><system-reminder>\nTwo.\n</system-reminder>"
+
+      assert %{typed: "Typed.", injected: [one, other]} = Injected.split(two <> "\nTyped.")
+      assert {one.data.text, other.data.text} == {"One.", "Two."}
+      assert Injected.typed(two <> "\nTyped.") == "Typed."
+    end
   end
 end

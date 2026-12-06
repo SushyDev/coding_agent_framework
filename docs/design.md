@@ -4270,16 +4270,19 @@ uuid, or the unit or record key its sender gave (`message`'s `ref`). A renderer 
 know a kind shows `data.text`. Every field is read from structure, never parsed from free text:
 
 - **A delivery**: the transcript is Claude Code's file, so nothing is written into it. A
-  prompt's `[delivery <uuid>]` mark names its `messages` row, and the read joins the two
-  (`Fold.join/2`, with `Mailbox.widgets/3` as `Transcripts.conversation/3`'s `widgets:`).
-  `data` is `from`, `host` and `account` (the sender's agent row, read then), `via`, `body`
-  (the row's own text, not its frame), `delivered_at` and `quiet`, and `reply_to` for a reply
-  or a notice, so a panel can thread them. An answer has `ask` (the ask's uuid), `ask_id`,
-  and per question its `header`, `picked` labels and `notes`.
-- **A compact summary** (its line's `isCompactSummary`): `text`, the `trigger` and
-  `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]` only when the
-  summary's numbered headings are exactly those one of the pinned version's compaction prompts
-  asks for, in its order; else nil, and the panel shows `text` whole.
+  prompt's `[delivery <uuid>]` mark, on the text's last line of its own as `Transport` puts
+  it, names its `messages` row, and the read joins the two (`Fold.join/2`, with
+  `Mailbox.widgets/4` as `Transcripts.conversation/3`'s `widgets:`). A mark the body quotes is
+  no mark, and only a row to the transcript's own agent is joined, so a quoted or copied mark
+  gives no widget. `data` is the row's `uuid` (whatever its `ref`, so a reply or an answer
+  threads to it), `from`, `host` and `account` (the sender's agent row, read then), `via`,
+  `body` (the row's own text, not its frame), `delivered_at` and `quiet`, and `reply_to` for a
+  reply or a notice, so a panel can thread them. An answer has `ask` (the ask's uuid),
+  `ask_id`, and per question its `header`, `picked` labels and `notes`.
+- **A compact summary** (its line's `isCompactSummary`): at its line's time, `text`, the
+  `trigger` and `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]`
+  only when the summary's numbered headings are exactly those one of the pinned version's
+  compaction prompts asks for, in its order; else nil, and the panel shows `text` whole.
 - **Injected blocks**: `Intake.Injected.split/1` answers the same `typed` text the request
   rule reads and one widget per removed block (`injected.task_notification`,
   `injected.subagent_handback`, `injected.hook_feedback`, `injected.system_reminder`, and
@@ -4290,8 +4293,12 @@ The `transcript` tool's entries carry them: a prompt's `widget`, and its `typed`
 `injected` when a block was written into it. A panel hides the typed text a widget replaces by
 the entry's uuid: the entry that has a `widget` shows the widget in its text's place, and one
 with `injected` shows `typed` beside its widgets. Grouping (by `ref`, or a sender's `quiet`
-reports) is the panel's. This is a join at read time and changes nothing over time, so no
-spec models it.
+reports) is the panel's. A summary quotes earlier prompts, marks and all, so it names no
+delivery and keeps its own widget. `look` shares the entry shape, so it carries `typed` and
+`injected` but not the join: a delivery's widget comes from `transcript`. A `transcript` read
+now also calls the `Mailbox`, once per page within the call's step: when it does not answer in
+time, the read answers its `{:unknown, …}`, as for any part past its step. This is a join at
+read time and changes nothing over time, so no spec models it.
 
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a

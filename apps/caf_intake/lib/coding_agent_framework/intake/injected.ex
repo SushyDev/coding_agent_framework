@@ -244,13 +244,14 @@ defmodule CodingAgentFramework.Intake.Injected do
     at + size <= byte_size(text) and binary_part(text, at, size) == prefix
   end
 
-  # Ranges in order of their start; one that starts inside another joins it. A merged range is
-  # its first block that is no frame: a frame always merges with the body after it.
+  # Ranges in order of their start; one that starts inside another joins it, and one that starts
+  # where another stops does not, so each of two blocks side by side keeps its widget. A merged
+  # range is its first block that is no frame: a frame always merges with the body after it.
   defp merge(ranges) do
     ranges
     |> Enum.sort_by(fn {start, stop, _} -> {start, stop} end)
     |> Enum.reduce([], fn
-      {start, stop, block}, [{s, e, b} | rest] when start <= e ->
+      {start, stop, block}, [{s, e, b} | rest] when start < e ->
         [{s, max(e, stop), if(b == :frame, do: block, else: b)} | rest]
 
       range, acc ->

@@ -44,8 +44,9 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     Table.get(ctx.mtable, id).uuid
   end
 
-  defp widget(ctx, uuid) do
-    {:ok, %{^uuid => widget}} = Mailbox.widgets(ctx.mailbox, [uuid])
+  # The widget of the row to agent `to` stored under `uuid`.
+  defp widget(ctx, to, uuid) do
+    {:ok, %{^uuid => widget}} = Mailbox.widgets(ctx.mailbox, to, [uuid])
     widget
   end
 
@@ -56,9 +57,10 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     uuid = delivered(ctx, report)
 
     assert %{v: 1, kind: "delivery.report", ref: ^uuid, source: "framework", data: data} =
-             widget(ctx, uuid)
+             widget(ctx, "main", uuid)
 
     assert data == %{
+             uuid: uuid,
              from: "d1",
              host: "test",
              account: "work",
@@ -74,8 +76,9 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
              Mailbox.message(m, "main", "d1", "Tests pass.", key: "k", ref: "F-12", quiet: true)
 
     sent_uuid = delivered(ctx, sent)
-    assert %{kind: "delivery.msg", ref: "F-12", data: data} = widget(ctx, sent_uuid)
-    assert {data.from, data.host, data.quiet} == {"main", nil, true}
+    assert %{kind: "delivery.msg", ref: "F-12", data: data} = widget(ctx, "d1", sent_uuid)
+    # The uuid is there whatever the ref, so a reply threads to it.
+    assert {data.uuid, data.from, data.host, data.quiet} == {sent_uuid, "main", nil, true}
     refute Map.has_key?(data, :reply_to)
     assert %{ref: "F-12", quiet: 1} = Table.get(ctx.mtable, sent)
 
@@ -87,19 +90,20 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     )
 
     assert %{kind: "delivery.reply", ref: "r1", data: %{reply_to: ^sent_uuid, body: "Yes."}} =
-             widget(ctx, "r1")
+             widget(ctx, "main", "r1")
 
     {:ok, {:queued, notice}} = Mailbox.notify(m, "d1", "Job 7 ended.", kind: :notice)
     notice_uuid = delivered(ctx, notice)
 
     assert %{kind: "delivery.notice", data: %{from: "framework", body: "Job 7 ended."}} =
-             widget(ctx, notice_uuid)
+             widget(ctx, "d1", notice_uuid)
 
-    # A uuid no row has is left out; a list too long is refused.
-    assert {:ok, found} = Mailbox.widgets(m, ["none", uuid])
+    # A uuid no row has, or a row to another agent, is left out; a list too long is refused.
+    assert {:ok, found} = Mailbox.widgets(m, "main", ["none", uuid, sent_uuid, notice_uuid])
     assert Map.keys(found) == [uuid]
+    assert {:ok, %{}} == Mailbox.widgets(m, "d1", [uuid])
     too_many = for n <- 1..1_001, do: "u#{n}"
-    assert {:refused, {:bad, :uuids}} = Mailbox.widgets(m, too_many)
+    assert {:refused, {:bad, :uuids}} = Mailbox.widgets(m, "main", too_many)
   end
 
   test "an answer carries its ask's id and fields", ctx do
@@ -119,7 +123,7 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     uuid = delivered(ctx, id)
     ask_uuid = Table.get(ctx.mtable, ask).uuid
 
-    assert %{kind: "delivery.answer", data: data} = widget(ctx, uuid)
+    assert %{kind: "delivery.answer", data: data} = widget(ctx, "d1", uuid)
     assert {data.ask, data.ask_id, data.header} == {ask_uuid, ask, "Base"}
     assert {data.picked, data.notes, data.from} == {["Rebase"], "Keep it short.", "operator"}
     assert data.answers == [%{header: "Base", picked: ["Rebase"], notes: "Keep it short."}]
@@ -141,6 +145,6 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     assert %{quiet: 0} = Table.get(ctx.mtable, id)
     {:ok, {:queued, plain}} = Mailbox.message(m, "main", "d1", "Hi again.")
     uuid = delivered(ctx, plain)
-    assert %{ref: ^uuid, data: %{quiet: false}} = widget(ctx, uuid)
+    assert %{ref: ^uuid, data: %{quiet: false}} = widget(ctx, "d1", uuid)
   end
 end
