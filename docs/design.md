@@ -2872,6 +2872,27 @@ does. The bound runs from when `Delegates` first read the state, in memory, so a
 it again; the notice is stored under the state's key, which `Mailbox` takes once, so the parent
 is told at most once per idle state across restarts.
 
+**A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
+and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
+A delegate that ends that turn with no reply text, waiting on a background command, and does
+its work in later turns or in replies to its parent's messages has no report, and never gets
+one by that turn. Its row stayed `running` with report `none`, and `stop` refused
+`{:report, "none"}` for ever, so the delegate held its place under its parent's cap until a
+person ended it. So a parent's stop of such a delegate ends it: while it is idle with no
+report (as above, read at the stop), and the turn its brief began (and its resume's word, if
+any) holds no reply the framework could still read as its report: a later turn (a message,
+a run's notice) closed it with no reply, read from the transcript, not from the session file
+alone, which may still read idle from before the prompt. The row is written `finished` with
+report `unreported` first, so a cue after the process ends does not resume it, and its agent
+row is ended once free (no report to wait for), which frees its place under the cap. A stop
+cut or refused after that write leaves the row so while its process runs; the parent's next
+stop ends it. A delegate whose report is still to be read, or
+whose turn runs, is refused as before. `force` is unchanged: it skips only the check for rows
+open to the delegate. Its replies to its parent were already delivered as replies, so nothing
+of its work is lost. A headless delegate's turn always ends with a result, its report, so
+this applies to interactive delegates only. Taking a later turn's reply as the report is a
+separate unit (F-454's findings).
+
 **What `Delegates` holds** (`Delegate.tla`; F-59's build note):
 
 - The embedding app hands `Delegates` its projects as data when it starts it, each as `Sessions`
