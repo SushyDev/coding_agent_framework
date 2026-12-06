@@ -218,7 +218,7 @@ defmodule CodingAgentFramework.UsageTest do
       "resetsAt" => @now + 600,
       "rateLimitType" => "five_hour",
       "overageStatus" => "rejected",
-      "unifiedWindows" => %{"five_hour" => %{"utilization" => 1, "resetsAt" => @now + 600}}
+      "unifiedWindows" => %{"five_hour" => %{"utilization" => 1, "resetsAt" => @now + 3600}}
     }
 
     Agent.update(rows, fn _ ->
@@ -235,7 +235,7 @@ defmodule CodingAgentFramework.UsageTest do
     # A status line written before the stream's reading does not replace it.
     {:ok, path} = Accounts.usage_file(accounts, "b")
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, JSON.encode!(week(5, @now + 86_400)))
+    File.write!(path, JSON.encode!(week(45, @now + 86_400)))
     File.touch!(path, @now - 60)
     assert {:ok, _} = Usage.read(usage)
 
@@ -247,8 +247,26 @@ defmodule CodingAgentFramework.UsageTest do
     assert {:ok, _} = Usage.read(usage)
 
     assert {:ok,
-            %{readings: %{"b" => %{used: 5.0, source: "status_line", limited_until: ^until}}}} =
+            %{readings: %{"b" => %{used: 45.0, source: "status_line", limited_until: ^until}}}} =
              Usage.readings(usage)
+  end
+
+  # F-455's rule, stated apart from the code: within one window (resets within 600 s) a lower
+  # figure is not taken, and a window with an earlier reset is not either.
+  defp kept(nil, reading), do: reading
+
+  defp kept(good, reading) do
+    Enum.reduce([{:used, :resets_at}, {:five_used, :five_resets_at}], reading, fn {u, r}, acc ->
+      old? =
+        is_number(good[u]) and is_number(reading[u]) and is_integer(good[r]) and
+          is_integer(reading[r]) and
+          if(abs(reading[r] - good[r]) <= 600,
+            do: reading[u] < good[u] - 1.0e-6,
+            else: reading[r] < good[r]
+          )
+
+      if old?, do: %{acc | u => good[u], r => good[r]}, else: acc
+    end)
   end
 
   defp file_gen do
@@ -298,10 +316,12 @@ defmodule CodingAgentFramework.UsageTest do
               {name, nil}
 
             {:ok, reading} ->
-              assert Map.take(readings[name], [:problem | @windows]) ==
-                       Map.put(reading, :problem, nil)
+              kept = kept(good[name], reading)
 
-              {name, reading}
+              assert Map.take(readings[name], [:problem | @windows]) ==
+                       Map.put(kept, :problem, nil)
+
+              {name, kept}
 
             {:malformed, _} ->
               assert Map.take(readings[name], @windows) ==
@@ -364,11 +384,11 @@ defmodule CodingAgentFramework.UsageTest do
     assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", fact)
 
     # A newer status line with only the weekly window: the weekly is its, the five-hour stays.
-    File.write!(path, JSON.encode!(week(19, @now + 86_400)))
+    File.write!(path, JSON.encode!(week(39, @now + 86_400)))
     File.touch!(path, @now + 60)
     assert {:ok, _} = Usage.read(usage)
 
-    assert %{used: 19.0, source: "status_line", five_used: 40.0, five_source: "stream"} =
+    assert %{used: 39.0, source: "status_line", five_used: 40.0, five_source: "stream"} =
              windows_of.()
 
     assert %{seen_at: 1_800_000_060_000, five_seen_at: 1_800_000_000_000} = windows_of.()
@@ -378,34 +398,34 @@ defmodule CodingAgentFramework.UsageTest do
 
     File.write!(
       path,
-      JSON.encode!(put_in(week(20, @now + 86_400), ["rate_limits", "five_hour"], five))
+      JSON.encode!(put_in(week(49, @now + 86_400), ["rate_limits", "five_hour"], five))
     )
 
     File.touch!(path, @now + 120)
     assert {:ok, _} = Usage.read(usage)
-    assert %{used: 20.0, five_used: 55.0, five_source: "status_line"} = windows_of.()
+    assert %{used: 49.0, five_used: 55.0, five_source: "status_line"} = windows_of.()
 
     # An older reading of it does not, and neither does an older weekly one.
     old = %{at: (@now + 90) * 1000, evidence: ev, windows: unified.(0.9, @now + 86_400)}
     assert {:ok, %{ids: []}} = Usage.take(usage, "a", old)
-    assert %{used: 20.0, five_used: 55.0, five_seen_at: 1_800_000_120_000} = windows_of.()
+    assert %{used: 49.0, five_used: 55.0, five_seen_at: 1_800_000_120_000} = windows_of.()
 
     # A newer reading of the five-hour window alone replaces only it.
     new = %{at: (@now + 180) * 1000, evidence: ev, windows: unified.(0.7, nil)}
     assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", new)
 
-    assert %{used: 20.0, source: "status_line", five_used: 70.0, five_source: "stream"} =
+    assert %{used: 49.0, source: "status_line", five_used: 70.0, five_source: "stream"} =
              windows_of.()
 
     # Past its reset the five-hour window is unread, in the readings and the Tracker's view, and
     # its room is whole; the stored row keeps it until a newer reading has it.
     Agent.update(clock, fn _ -> @now + 3600 end)
 
-    assert %{used: 20.0, five_used: nil, five_resets_at: nil, five_source: nil, five_seen_at: nil} =
+    assert %{used: 49.0, five_used: nil, five_resets_at: nil, five_source: nil, five_seen_at: nil} =
              windows_of.()
 
     {:ok, %{readings: readings}} = Usage.readings(usage)
-    assert Room.room(readings["a"], @now + 3600) == {:room, 80.0}
+    assert Room.room(readings["a"], @now + 3600) == {:room, 51.0}
     {:ok, conn} = Table.open(db)
     {:ok, %{rows: rows}} = Table.rows(conn)
     assert [%{five_used: 70.0}] = rows
@@ -500,5 +520,36 @@ defmodule CodingAgentFramework.UsageTest do
     assert {:ok, _} = Usage.read(usage)
     assert Store.query(db, "PRAGMA data_version", []) != version
     assert {:ok, %{rows: [%{used: 7.0}]}} = Table.rows(db)
+  end
+
+  # F-455: every session on the account rewrites the one status-line file with the figure of its
+  # own last answer, so a newer file may hold an older figure. Within one window it never falls.
+  test "a window's usage never falls within one reset; a later reset is taken, an earlier not" do
+    %{accounts: accounts, usage: usage, db: path} = start(["a"])
+    now = System.os_time(:second)
+    reset = now + 86_400
+    {:ok, file} = Accounts.usage_file(accounts, "a")
+    File.mkdir_p!(Path.dirname(file))
+    {:ok, db} = Table.open(path)
+
+    write = fn reading, at ->
+      File.write!(file, JSON.encode!(reading))
+      File.touch!(file, at)
+      assert {:ok, _} = Usage.read(usage)
+      {:ok, %{rows: [row]}} = Table.rows(db)
+      row
+    end
+
+    assert %{used: 40.0} = write.(week(40, reset), now)
+    # An idle session's older snapshot, written later: not taken.
+    assert %{used: 40.0} = write.(week(19, reset), now + 10)
+    # The same window rounded a few seconds apart is the same window.
+    assert %{used: 40.0} = write.(week(19, reset + 5), now + 20)
+    assert %{used: 44.0} = write.(week(44, reset), now + 30)
+    # The next window: a lower figure is taken, and a snapshot of the last window is not.
+    assert %{used: 2.0} = write.(week(2, reset + 7 * 86_400), now + 40)
+    assert %{used: 2.0} = write.(week(44, reset), now + 50)
+    # A reset past belief (a month ahead) is not a later window.
+    assert %{used: 2.0} = write.(week(90, now + 30 * 86_400), now + 60)
   end
 end
