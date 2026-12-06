@@ -207,7 +207,8 @@ Breaks == {
     "AskTwice",        \* a main joins its account's prompt again for a limit it was asked for
     "TwoPrompts",      \* a main past the bound gets its own prompt besides the account's
     "NoDeadline",      \* a limit prompt no one answers waits for good (the design before F-441)
-    "EarlyMove"        \* the account's prompt moves a main before its deadline came
+    "EarlyMove",       \* the account's prompt moves a main before its deadline came
+    "BlindGoesOn"      \* a screen the reader could not place goes on at its deadline by the witness
 }
 
 ASSUME Break \in Breaks
@@ -495,22 +496,23 @@ Exit(a) ==
 \* The screen reader cannot place what an interactive agent at its limit shows (F-415's new-1):
 \* a footer that says a turn runs while its transcript shows no turn after the limit, a dialog
 \* of another kind (a limit menu whose labels it does not place among them), a read that fails.
-\* It may stay so for good, or be placed again later. Only Look reads it, so it changes only
-\* while the row is at `look`. Only the agents a configuration names in Blindable go blind
-\* (F-425): each blind agent doubles its states at `look`, so a large configuration may leave it
-\* to another that checks it.
+\* It may stay so for good, or be placed again later. Look reads it, and a `limit` prompt's
+\* deadline reads it again every `look_after` (F-441c), so it changes only while the row is at
+\* `look` or `prompt`. Only the agents a configuration names in Blindable go blind (F-425): each
+\* blind agent doubles its states there, so a large configuration may leave it to another that
+\* checks it.
 Unplaced ==
     UNCHANGED <<n, win, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
                 rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars,
                 acct, poolVars>>
 
 Blind(a) ==
-    /\ a \in Blindable /\ live[a] /\ step[a] = "look" /\ ~blind[a]
+    /\ a \in Blindable /\ live[a] /\ step[a] \in {"look", "prompt"} /\ ~blind[a]
     /\ blind' = [blind EXCEPT ![a] = TRUE]
     /\ Unplaced
 
 Sees(a) ==
-    /\ blind[a] /\ step[a] = "look"
+    /\ blind[a] /\ step[a] \in {"look", "prompt"}
     /\ blind' = [blind EXCEPT ![a] = FALSE]
     /\ Unplaced
 
@@ -694,7 +696,7 @@ GoOn(a) ==
 \* Mailbox stores the word under a's key for the limit, then the agent row says it is on its
 \* way; a restart between the two sends it again, and the key stores nothing more. Under NoKey
 \* every send stores a row. The turn not running here (`cc`) is the transcript's witness
-\* (Witness), which the code reads again at the send for a screen it could not place (F-441).
+\* (Witness).
 Send(a) ==
     /\ step[a] = "send" /\ pend[a] = 0 /\ Current(a)
     /\ cc[a] \notin {"working", "done"}
@@ -784,8 +786,8 @@ AnswerLimit(a) ==
                    pend, restarts, stored, ownGone, grants, wrong, moveVars, moves>>
 
 \* The transcript's witness (F-441): the newest record of a is its limit record, and no user or
-\* assistant record follows it. Read at the word's send, it says no turn runs, whatever the
-\* screen shows; F-441b's Mailbox reads the same witness.
+\* assistant record follows it. It says no turn ran yet, whatever the screen shows, and only
+\* under BlindGoesOn does it go on alone; F-441b's Mailbox reads it at delivery.
 Witness(a) == cc[a] \in {"hit", "idle"}   \* the same as cc[a] \notin {"working", "done"}
 
 \* The margin past the reset (2 min): Claude Code's own wait that goes on went on within it (50 s
@@ -795,16 +797,19 @@ Margin(a) == ~(live[a] /\ screen[a] = "wait" /\ ~stale[a])
 
 \* A prompt no one answered goes on by itself at its deadline (F-441): its limit passed, its
 \* record read, fewer than Bound go-ons in a row, its turn not running, the margin passed, and,
-\* by what the reader saw: the process gone; or the screen placed as an ended turn; or, a screen
-\* it could not place (`blind`), only while the transcript's witness holds. A screen placed as
-\* the menu or Claude Code's own wait stays a person's: a word there may go into a turn that runs.
+\* by what the reader saw: the process gone, or the screen placed as an ended turn. A screen
+\* placed as the menu or Claude Code's own wait stays a person's: a word there may go into a turn
+\* that runs. So does a screen it could not place (`blind`), whatever the transcript's witness
+\* says (F-441c): the witness says no turn ran yet, never that none will, and the real screen
+\* may be the menu whose "wait" a person picks. F-441b's delivery read lifts this. Under
+\* BlindGoesOn the witness alone goes on.
 GoesOnAt(a) ==
     /\ Passed(lim[a]) /\ Current(a) /\ ~acct[a] /\ goes[a] < Bound
     /\ cc[a] \notin {"working", "done"}
     /\ Margin(a)
     /\ \/ ~live[a]
        \/ ~blind[a] /\ screen[a] = "input"
-       \/ blind[a] /\ Witness(a)
+       \/ blind[a] /\ Witness(a) /\ Break = "BlindGoesOn"
 
 \* An agent's own limit prompt at its deadline. With no word counted for this limit, the row is
 \* `idle`, and GoOn sends the word. After a word of this limit failed (refused, unknown or cut:
@@ -1298,8 +1303,12 @@ OnePrompt == \A a \in listed : step[a] = "prompt" /\ ~pp[a]
 
 \* What only a person may end (F-441): a screen the framework never types into (the menu after a
 \* press whose outcome is unknown, Claude Code's own wait gone stale), or the prompt past Bound
-\* go-ons in a row that each hit a limit again.
-PersonsOnly(a) == (live[a] /\ screen[a] \in {"menu", "wait"}) \/ (pp[a] /\ goes[a] >= Bound)
+\* go-ons in a row that each hit a limit again, or the prompt of a live screen the reader could
+\* not place (F-441c, until F-441b's delivery read).
+PersonsOnly(a) ==
+    \/ live[a] /\ screen[a] \in {"menu", "wait"}
+    \/ pp[a] /\ goes[a] >= Bound
+    \/ live[a] /\ blind[a] /\ step[a] = "prompt"
 
 \* Liveness: every agent marked limited is limited no more (it went on, or moved), or a person
 \* took it ("leave"), or only a person may end it. An open prompt is no escape (F-441): one no

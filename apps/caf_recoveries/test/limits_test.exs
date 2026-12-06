@@ -845,24 +845,34 @@ defmodule CodingAgentFramework.LimitsTest do
     refute_received {:word, _, _, _}
   end
 
-  # The case F-441 met: a main whose screen never places (its footer says a turn runs) is asked
-  # past `look_after`, near its reset; no one answers, and at the reset it goes on by itself,
-  # since the transcript's witness holds: the limit record is its newest, no turn after it.
-  test "a main asked from an unplaced screen goes on at the reset with no answer", ctx do
-    agent!(ctx, "app-epic")
-    hit!(ctx, "app-epic", "a1")
-    screen!(ctx, {:ok, %{state: :running}})
-    healer = healer!(ctx, look_after: 60_000)
-
-    assert settle(healer, ctx, "app-epic") == "look"
-    :counters.put(ctx.time, 1, 1_000_000_000 + 60_000)
-    assert settle(healer, ctx, "app-epic") == "prompt"
+  # The case F-441 met, under option B (F-441c, Limit.tla's PersonsOnly): a main whose screen
+  # never places (its footer says a turn runs) is asked past `look_after`. Its prompt shows the
+  # reset's deadline, but the framework does not go on there: the transcript's witness says no
+  # turn ran yet, never that none will. The prompt reads the screen again every `look_after`, a
+  # failed read too, and once it reads an ended turn it goes on.
+  test "a main asked from an unplaced screen stays a person's prompt past the reset", ctx do
+    healer = unplaced!(ctx)
     assert limit(ctx, "app-epic")["deadline"] == @until * 1000 + @margin
 
     past_reset!(ctx)
+
+    for screen <- [{:ok, %{state: :running}}, {:refused, :no_pane}] do
+      screen!(ctx, screen)
+      for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
+      assert step(ctx, "app-epic") == "prompt"
+      refute_received {:word, _, _, _}
+      left = Process.read_timer(:sys.get_state(healer).timer)
+      assert left > 0 and left <= 60_000
+    end
+
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "go_on")
+
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    :counters.put(ctx.time, 1, @until * 1000 + @margin + 60_000)
     assert settle(healer, ctx, "app-epic") == "word"
     key = "limit:app-epic:#{@until}"
     assert_received {:word, "app-epic", _, ^key}
+    refute_received {:word, _, _, _}
   end
 
   # A prompt only a person may end has no deadline: the menu still shown after a press whose
@@ -890,32 +900,6 @@ defmodule CodingAgentFramework.LimitsTest do
     :counters.put(ctx.time, 1, 1_000_000_000 + 60_000)
     assert settle(healer, ctx, "app-epic") == "prompt"
     healer
-  end
-
-  # GoOnOnce (F-441's review): an unplaced screen goes on only while the transcript's witness
-  # holds. A turn that ran after the limit record (Claude Code's own wait went on, say) keeps
-  # the prompt a person's, and no second turn is made.
-  test "an unplaced screen whose limit a turn followed does not go on", ctx do
-    healer = unplaced!(ctx)
-    hit!(ctx, "app-epic", "a1", followed: true)
-
-    past_reset!(ctx)
-    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
-    refute_received {:word, _, _, _}
-    refute step(ctx, "app-epic") == "send"
-  end
-
-  # The witness is read again at the send: a turn that follows between the deadline's check and
-  # the send stops the word.
-  test "the witness is read again at the send", ctx do
-    healer = unplaced!(ctx)
-    past_reset!(ctx)
-    assert {:ok, _} = Limits.check(healer)
-    assert %{"step" => "idle", "witness" => true} = limit(ctx, "app-epic")
-    hit!(ctx, "app-epic", "a1", followed: true)
-
-    for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
-    refute_received {:word, _, _, _}
   end
 
   # A word refused at the reset (F-441's review, Bound 2): the prompt's deadline is the next
@@ -963,14 +947,22 @@ defmodule CodingAgentFramework.LimitsTest do
   end
 
   # The deadline's move is the framework's remedy `move` of kind `limit_far` (F-441's review):
-  # off the allow-list, the main waits and goes on at the reset, never moved.
+  # off the allow-list, the main waits and goes on at the reset, never moved. The prompt looks
+  # again every `look_after:`, and each look finds the one ask it opened, not a new one.
   test "a deadline's move off the allow-list waits and goes on at the reset", ctx do
     {:ok, _} = Watch.remedies(ctx.watch, {:revoke, "limit_far", "sam"})
-    {healer, far} = far_main!(ctx)
+    {healer, far} = far_main!(ctx, look_after: 60_000)
 
-    :counters.put(ctx.time, 1, 1_000_600_000)
-    assert settle(healer, ctx, "app-epic") == "prompt"
+    for at <- [1_000_600_000, 1_000_660_000, 1_000_720_000] do
+      :counters.put(ctx.time, 1, at)
+      assert settle(healer, ctx, "app-epic") == "prompt"
+      left = Process.read_timer(:sys.get_state(healer).timer)
+      assert left > 0 and left <= 60_000
+    end
+
     refute_received {:move, _, _, _, _}
+    state = "limit_far:app-epic:#{far}"
+    assert {:ok, [%{status: "asked", state: ^state}]} = Watch.read(ctx.watch, kind: "limit_far")
 
     :counters.put(ctx.time, 1, far * 1000 + @margin)
     assert settle(healer, ctx, "app-epic") == "word"

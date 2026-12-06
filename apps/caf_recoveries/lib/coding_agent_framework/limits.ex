@@ -60,10 +60,11 @@ defmodule CodingAgentFramework.Limits do
     `move` of kind `limit_far` (its list and cap); with none, off the list or capped, it waits,
     and looks again every `look_after:` until the reset. At the reset plus the margin an
     agent's own prompt goes on by itself: the row is `idle`, so the word goes. The process gone,
-    or a screen read as an ended turn, goes on; the menu and Claude Code's own wait stay a
-    person's; a screen it could not place goes on only while the transcript's witness holds,
-    read again at the send. After a word of this limit failed, the deadline is the next
-    `look_after:`, and the word goes again as one more go-on. Past `bound:` go-ons in a row the
+    or a screen read as an ended turn, goes on; the menu, Claude Code's own wait and a screen it
+    could not place stay a person's (F-441c: the transcript says no turn ran yet, never that
+    none will), and a prompt past its deadline reads the screen again every `look_after:`.
+    After a word of this limit failed, the deadline is the next `look_after:`, and the word
+    goes again as one more go-on. Past `bound:` go-ons in a row the
     prompt is a person's, with the symptom `stuck_limit`. An answer before then wins.
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
     an account, from any agent's evidence, marks each running delegate on it with no limit of
@@ -838,16 +839,13 @@ defmodule CodingAgentFramework.Limits do
          do: {:go, actor}
   end
 
-  # Limit.tla's Send: the word stored once under its key, a gone process resumed with it.
-  # A row that went on from a screen the reading could not place (`witness`, F-441) sends only
-  # while the transcript's witness still holds, read now. A word sent again after one that
-  # failed (`retry`) is a new claim.
+  # Limit.tla's Send: the word stored once under its key, a gone process resumed with it. A
+  # word sent again after one that failed (`retry`) is a new claim.
   defp send_word(s, list, row, l) do
     state = key("limit_reset", row, l)
     claim = if is_integer(l["retry"]), do: "#{state}:retry-#{l["retry"]}", else: state
 
-    with true <- l["witness"] != true or witness?(s, row, l),
-         {:ok, sym, actor} <- symptom(s, "limit_reset", row, state, l),
+    with {:ok, sym, actor} <- symptom(s, "limit_reset", row, state, l),
          :go <- if(actor == s.actor, do: may_act(s, list, "limit_reset", sym), else: :go),
          {:ok, id} <-
            Acts.claim(
@@ -1015,18 +1013,17 @@ defmodule CodingAgentFramework.Limits do
 
   # Limit.tla's GoesOnAt, by what the reading saw: the fields that go on, or nil. Below the bound,
   # not a row limited by the account's record alone, and the process gone or headless, or the
-  # screen read as an ended turn; a screen read as the menu or Claude Code's own wait stays a
-  # person's; a screen it could not place goes on only while the transcript's witness holds, read
-  # now and again at the send. After a word of this limit failed (`noted`), its word again.
+  # screen read as an ended turn. The menu, Claude Code's own wait and a screen it could not
+  # place stay a person's (F-441c): the transcript's witness says no turn ran yet, never that
+  # none will, so only F-441b's read at delivery may lift it. After a word of this limit failed
+  # (`noted`), its word again.
   defp goes_on(s, row, l) do
     seen =
       cond do
         l["account"] == true or (l["goes"] || 0) >= s.bound -> :no
         Agents.headless?(row) or not Agents.running?(row) -> :ended
-        true -> seen(s, row, l)
+        true -> seen(s, row)
       end
-
-    fields = %{"witness" => seen == :witness}
 
     cond do
       seen == :no ->
@@ -1034,33 +1031,18 @@ defmodule CodingAgentFramework.Limits do
 
       l["noted"] == l["until"] ->
         send(self(), :check)
-        retry = (l["retry"] || 0) + 1
-        Map.merge(fields, %{"step" => "send", "goes" => (l["goes"] || 0) + 1, "retry" => retry})
+        %{"step" => "send", "goes" => (l["goes"] || 0) + 1, "retry" => (l["retry"] || 0) + 1}
 
       true ->
         send(self(), :check)
-        Map.put(fields, "step", "idle")
+        %{"step" => "idle"}
     end
   end
 
-  defp seen(s, row, l) do
+  defp seen(s, row) do
     case screen(s, row) do
       %{state: state} when state in [:idle, :exited] -> :ended
-      %{state: :usage_limit_wait} -> :no
-      shown -> if not menu?(shown) and witness?(s, row, l), do: :witness, else: :no
-    end
-  end
-
-  # The transcript's witness (Limit.tla's Witness, F-441): the newest limit record of the agent
-  # is the one on its row, and no user or assistant record follows it, read now. F-441b's
-  # Mailbox reads the same.
-  defp witness?(s, row, l) do
-    with {:ok, %{rows: rows}} <- s.transcripts.(row.account),
-         %{} = transcript <- Enum.find(rows, &(&1.session_id == row.session_id)),
-         %{rec: %{line: line}, after?: false} <- evidence(row, transcript) do
-      line == l["line"]
-    else
-      _unread_or_followed -> false
+      _menu_own_wait_or_unplaced -> :no
     end
   end
 
@@ -1146,14 +1128,13 @@ defmodule CodingAgentFramework.Limits do
   defp at(s, %{"step" => step} = l) when step in ["idle", "own"], do: l["until"] * 1000 + s.margin
   defp at(_s, %{"step" => "credits"} = l), do: l["deadline"]
   defp at(s, %{"step" => "look", "look_at" => at}) when is_integer(at), do: at + s.look_after
-  # A prompt wakes at its deadline and at the reset plus the margin; the account's prompt past
-  # its deadline with no account to move to looks again every `look_after:` until the reset, so
-  # room that frees up is used (F-441).
+  # A prompt wakes at its deadline and at the reset plus the margin. One past its deadline that
+  # is still a prompt (no room for its move, the move off the list or capped, a screen read as
+  # the menu, an own wait or not at all) looks again every `look_after:`, so room that frees up
+  # is used and a screen read later as an ended turn goes on (F-441, F-441c).
   defp at(s, %{"step" => "prompt"} = l) do
-    reset = l["until"] * 1000 + s.margin
     past? = is_integer(l["deadline"]) and now(s) >= l["deadline"]
-    again = if pooled?(l) and past? and now(s) < reset, do: now(s) + s.look_after
-    [l["deadline"], reset, again]
+    [l["deadline"], l["until"] * 1000 + s.margin, if(past?, do: now(s) + s.look_after)]
   end
 
   defp at(_s, _l), do: nil

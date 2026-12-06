@@ -5075,7 +5075,8 @@ a person answers. A delegate's resume that carries the word is not the resume af
 it does not count toward `Delegates`' one. After a reset every `limited` agent goes on, moves,
 or is left by a person, unless only a person may end it (`NoAgentLeftLimited`, F-441): the
 menu still shown after a press whose outcome is unknown, Claude Code's own wait still shown,
-or the prompt past three go-ons in a row. An open prompt alone is no such case.
+the prompt of a live screen the healer could not place (F-441c), or the prompt past three
+go-ons in a row. An open prompt alone is no such case.
 
 **What is a person's**: usage credits, only by the `usage_credits` prompt's answer and only
 where the account allows them; the `limit` prompt's answer (go on now, move to another account,
@@ -5327,21 +5328,27 @@ has a deadline, the row's `deadline`, which `Prompts` shows.
 - At the reset plus the margin, an agent's own prompt no one answered goes on by itself. What
   the healer read decides it: the process gone or headless, or the screen an ended turn, goes
   on; the menu and Claude Code's own wait stay a person's, as a word there could go into a
-  turn that runs; a screen it could not place goes on only while the transcript's witness
-  holds (the newest record is the limit record, and no user or assistant record follows it),
-  read again at the send. `Mailbox`'s delivery after a limit (`Boxes.tla`, F-441b) reads the
-  same witness.
+  turn that runs. So does a screen it could not place (F-441c, decided by framework-main): its
+  prompt shows the deadline, but the framework does not act there. The transcript's witness
+  (the newest record is the limit record, and no user or assistant record follows it) says no
+  turn ran yet, never that none will: the real screen may be the menu, whose "wait" a person
+  picks after the word is stored, and the word is then a second turn (`GoOnOnce`,
+  `Break_Limit_BlindGoesOn`). F-441b's delivery, which reads the witness when it hands the
+  word to the agent, lifts this. Past its deadline a prompt still open reads the screen again
+  every `look_after`, so a screen read later as an ended turn goes on.
 - A word that failed (refused, unknown, or cut by a restart) is a prompt whose deadline is the
   next `look_after`, where the word goes again as one more go-on, under a new claim, while the
   go-ons stay below the bound. Past the bound the prompt is a person's, shows no deadline, and
   the healer records the symptom `stuck_limit`, shown only, so the operator sees it. Each
   deadline goes on at most once: going on leaves the prompt.
 - A prompt written before prompts had deadlines gets one, once, from its row's last write.
-- A prompt that leaves `prompt` past its deadline closes as `{:framework, :default}`, as a
-  start's does.
+- A prompt closes as `{:framework, :default}` only where the healer acted at its deadline: a
+  go-on or a move claimed in `Acts` once the deadline came. A turn that cleared the limit, or a
+  deadline the healer did not act on, closes it as `passed`.
 
 `Limit.tla` gains AccountDeadline, PromptDeadline, Tick (the deadline's time, a ghost),
-WordFails, Witness and GoesOnAt; `NoAgentLeftLimited` no longer counts an open prompt as an
+WordFails, Witness and GoesOnAt; a blind row is `PersonsOnly`, and `Break_Limit_BlindGoesOn` shows
+that its go-on by the witness alone breaks `GoOnOnce`. `NoAgentLeftLimited` no longer counts an open prompt as an
 end, and `Break_Limit_NoDeadline` (the design before) fails it. `Limit_Retry` checks Bound 2
 with a screen that may go unplaced. Until F-441b lands, `NoAgentLeftLimited` does not cover a
 word queued while the session file still reads `busy` after the reset.
