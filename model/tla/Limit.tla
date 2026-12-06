@@ -676,7 +676,9 @@ Overdue(a) ==
 
 \* At the reset, the agent row says first that a word to go on is owed, and counts it once per
 \* limit; past Bound go-ons in a row, a person's prompt instead. Under IgnoreOwnWait a word goes
-\* while Claude Code's own wait shows; under NoBound the go-ons are not counted.
+\* while Claude Code's own wait shows; under NoBound the go-ons are not counted. A word
+\* sent again for a limit already counted (`noted`, a person's "go on" after its word failed) is
+\* not one more go-on in a row, in `goes` or in `streak` (F-441c).
 GoOn(a) ==
     /\ step[a] = "idle" \/ (Break = "IgnoreOwnWait" /\ step[a] = "own")
     /\ cc[a] \notin {"working", "done"} /\ ~acct[a]
@@ -688,7 +690,7 @@ GoOn(a) ==
        ELSE /\ step' = [step EXCEPT ![a] = "send"]
             /\ goes' = [goes EXCEPT ![a] = IF noted[a] # lim[a] THEN @ + 1 ELSE @]
             /\ noted' = [noted EXCEPT ![a] = lim[a]]
-            /\ streak' = [streak EXCEPT ![a] = @ + 1]
+            /\ streak' = [streak EXCEPT ![a] = IF noted[a] # lim[a] THEN @ + 1 ELSE @]
             /\ UNCHANGED pp
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, due, wkey,
                    req, pend, restarts, stored, ownGone, pressedOn, grants, wrong, moveVars, moves>>
