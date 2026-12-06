@@ -61,6 +61,10 @@ defmodule CodingAgentFramework.Usage do
     {:five_used, :five_resets_at, :five_seen_at, :five_source}
   ]
   @limit ~w(limited_until limit_window can_spend evidence)a
+  # Seconds within which two readings' resets are the same window (F-455).
+  @same_window 600
+  # Seconds past a reading's time beyond which its reset is not believed: 7 days and 1 (F-455).
+  @ahead 8 * 86_400
 
   @doc """
   The account new work goes to (a start, a resume that must leave its account; F-181, decided
@@ -345,17 +349,55 @@ defmodule CodingAgentFramework.Usage do
     Enum.reduce(@window_keys, row, fn {used, resets, seen, from}, row ->
       held = row[seen]
 
-      if is_number(reading[used]) and not (is_integer(held) and held > at),
-        do:
-          Map.merge(row, %{
-            used => reading[used],
-            resets => reading[resets],
-            seen => at,
-            from => source
-          }),
-        else: row
+      if is_number(reading[used]) and not (is_integer(held) and held > at) and
+           not falls?(row, reading, used, resets, div(at, 1000)),
+         do:
+           Map.merge(row, %{
+             used => reading[used],
+             resets => reading[resets],
+             seen => at,
+             from => source
+           }),
+         else: row
     end)
   end
+
+  # F-455: every session on an account rewrites its one status-line file with the figure of its
+  # own last answer, idle ones too, so the file often holds an older figure than the row. Within
+  # one window (the same reset) usage never falls: a reading that does is a stale snapshot and
+  # is not taken. A reading of a later window (a later reset) is taken whatever its figure; one
+  # of an earlier window never. Resets within @same_window seconds of each other are one window, as
+  # sessions may round the reset differently; windows are hours apart.
+  # A later reset is believed only up to @ahead past the reading's time (the weekly window plus
+  # slack): one wrong far-future reset would otherwise hold the row until it passed. Shares are
+  # compared to 1e-6, as a stream's fraction times 100 is not exact.
+  defp falls?(row, reading, used, resets, now) do
+    case {row[resets], reading[resets]} do
+      {held, new} when is_integer(held) and is_integer(new) ->
+        cond do
+          # The row's own reset past belief: any reading replaces it.
+          held > now + @ahead ->
+            false
+
+          abs(new - held) <= @same_window ->
+            is_number(row[used]) and lower?(reading[used], row[used])
+
+          new < held ->
+            true
+
+          new > now + @ahead ->
+            true
+
+          true ->
+            false
+        end
+
+      _no_reset ->
+        false
+    end
+  end
+
+  defp lower?(new, held), do: new < held - 1.0e-6
 
   defp kept(%{source: "stream"} = cached), do: %{cached | problem: nil}
   defp kept(%{five_source: "stream"} = cached), do: %{cached | problem: nil}
