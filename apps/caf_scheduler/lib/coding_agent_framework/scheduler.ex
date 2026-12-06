@@ -53,14 +53,16 @@ defmodule CodingAgentFramework.Scheduler do
   place, so the later of two ended waits under it wins: a key names a run, not a kind of run.
   A place not taken is memory: a restart loses it, as it loses the queue.
 
-  **A taken place through a restart** (F-452, `Schedule.tla`'s shape `PlaceStop`). Every row
-  keeps its request's count, `kept`, and the take is written in the ended wait's row, `taken_by`
-  (a compare-and-set, so one row's place is taken once). The queued answer's `taken` carries
-  the time and count to the requester, which sends them when it asks again after a stop. The
-  new `Scheduler` reads the row this id took: the request is ordered by `taken` only when it is
-  that row's time with its count plus one. A `taken` that is not, earlier, with a count reset,
-  or for a place another id took, is refused `{:place_unknown, nil}`, and so is a request asked
-  again with no `taken` when its id took a place. Asked again with neither, it is as before.
+  **A taken place through a restart** (F-452, `Schedule.tla`'s shapes `PlaceStop` and
+  `PlaceCrash`). Every row keeps its request's count, `kept`, and the take is written in the
+  ended wait's row, `taken_by` (a compare-and-set, so one row's place is taken once). The queued
+  answer's `taken` carries the time and count to the requester, which sends them when it asks
+  again after a stop. Each request under a place key is looked up by the row its id took. With
+  one, it is ordered by that row's time and count plus one, whether it carries `taken` or not:
+  only this id took that row, so an answer lost to a crash between the take and the reply
+  costs nothing. A `taken` that is not that row's, or one sent by an id that took no place, is
+  refused `{:place_unknown, nil}`. A request that took no place takes a kept one only when that
+  place's time is earlier than its own, so the time it takes is always its row's.
 
   **A stop drains first** (F-340, `Schedule.tla`'s `DrainStarts`). `drain/2` refuses every
   queued request `{:stopping, nil}`, its row written and its requester told, so a wrapper
@@ -597,6 +599,7 @@ defmodule CodingAgentFramework.Scheduler do
   # queue served, so a request that fits now is granted in the same step.
   defp receive_request(s, req, pid) do
     queued = Enum.find(s.entries, &(&1.req.id == req.id))
+    req = took(s, req)
 
     cond do
       lease = Table.lease(s.db, req.id) ->
@@ -609,7 +612,7 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:queued, queued(s, e)}, s}
 
       # F-452, `Schedule.tla`'s Accepts: after its lease is looked up, before anything else.
-      not taken?(s, req) ->
+      not taken?(req) ->
         refused(s, req, :place_unknown, nil)
         {:reply, {:refused, {:place_unknown, nil}}, s}
 
@@ -664,47 +667,58 @@ defmodule CodingAgentFramework.Scheduler do
   # ended wait kept, within the grace, takes that wait's first ask time and its count, one more,
   # and the place goes, so one ended wait's place is kept once (`PlaceOnce`). Its deadline
   # still runs from this ask: the caller chose to wait again.
-  # F-452: the take is written in the ended wait's row (`taken_by`), so a restart keeps it.
-  # A request asked again with the place it took (`taken/2` read it) keeps that and takes none.
-  defp take_place(s, %{taken: %{at: at, kept: kept}} = req),
+  # F-452, `Schedule.tla`'s Reask and Ordered: the take is written in the ended wait's row
+  # (`taken_by`), so a restart keeps it, and a request whose id took a place is ordered by that
+  # row, whether or not it carried `taken`. A request that took none takes a place only when
+  # its time is earlier than the request's own (TakenIsRow): a request asked again whose first
+  # ask came before the place's would else be ordered by a time that is not its row's.
+  defp take_place(s, %{took: %{at: at, kept: kept}} = req),
     do: {Map.merge(req, %{asked_at: at, kept: kept}), s}
 
   defp take_place(s, %{place: key} = req) when is_binary(key) do
     at = {req.module, key}
     t = now(s)
+    req = Map.put(req, :kept, 0)
 
-    with %{^at => %{until: until, first: first, kept: kept, row: row}} when until > t <- s.places,
-         # A row's place is taken once: one taken already is no place.
-         :taken <- Table.take(s.db, row, req.id) do
-      req = %{req | asked_at: min(first, req.asked_at)} |> Map.put(:kept, kept + 1)
-      {req, %{s | places: Map.delete(s.places, at)}}
-    else
-      _none -> {Map.put(req, :kept, 0), %{s | places: Map.delete(s.places, at)}}
+    case s.places do
+      %{^at => %{until: until}} when until <= t ->
+        {req, %{s | places: Map.delete(s.places, at)}}
+
+      %{^at => %{first: first, kept: kept, row: row}} when first < req.asked_at ->
+        # A row's place is taken once: one taken already is no place.
+        case Table.take(s.db, row, req.id) do
+          :taken ->
+            {%{req | asked_at: first, kept: kept + 1}, %{s | places: Map.delete(s.places, at)}}
+
+          :already ->
+            {req, %{s | places: Map.delete(s.places, at)}}
+        end
+
+      _later_or_none ->
+        {req, s}
     end
   end
 
   defp take_place(s, req), do: {req, s}
 
-  # F-452, `Schedule.tla`'s Accepts: a request under a place key asked again (`first` set) or
-  # carrying `taken` is checked against the row its id took. Its `taken` must be that row's
-  # time and count plus one, and with no such row it must carry none: so a forged or stale
-  # time, a count reset, or a place another id took is refused by name. A first ask, with
-  # neither, takes a kept place as before.
-  defp taken?(s, %{place: key} = req) when is_binary(key) do
-    if req[:taken] == nil and req[:first] == nil do
-      true
-    else
-      expected =
-        case Table.taken(s.db, req.id) do
-          nil -> nil
-          row -> %{at: row.asked_at, kept: (row.kept || 0) + 1}
-        end
+  # F-452: the place a request under a place key took, as its id's row says: that row's time
+  # and count plus one, or nil. Read once per request, the row is what it is ordered by.
+  defp took(s, %{place: key} = req) when is_binary(key) do
+    took =
+      case Table.taken(s.db, req.id) do
+        nil -> nil
+        row -> %{at: row.asked_at, kept: (row.kept || 0) + 1}
+      end
 
-      req[:taken] == expected
-    end
+    Map.put(req, :took, took)
   end
 
-  defp taken?(_s, req), do: req[:taken] == nil
+  defp took(_s, req), do: req
+
+  # `Schedule.tla`'s Accepts: a carried `taken` must be the row's place, so a forged or stale
+  # time, or a place another id took, is refused by name. Carrying none is accepted: the row
+  # orders the request (`take_place/2`). Only a request under a place key carries one.
+  defp taken?(req), do: req[:taken] == nil or req[:taken] == req[:took]
 
   # F-451, `Schedule.tla`'s Expire: a request under a place key refused `caller_gone` at its own
   # wait keeps its first ask's time under the key for the grace, while its count is under

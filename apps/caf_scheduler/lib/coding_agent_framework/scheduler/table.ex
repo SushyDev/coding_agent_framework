@@ -275,9 +275,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
     end
   end
 
-  @doc "The refused row whose kept place request `request_id` took (F-452), or nil."
+  @doc """
+  The refused row whose kept place request `request_id` took (F-452), or nil: the latest, by
+  id, should it ever have taken two.
+  """
   @spec taken(db, String.t()) :: map | nil
-  def taken(db, request_id), do: List.first(select(db, "taken_by = ?1", [request_id]))
+  def taken(db, request_id), do: List.last(select(db, "taken_by = ?1", [request_id]))
 
   @doc "Records `request`'s refusal: it holds nothing. Answers the row."
   @spec refuse(db, map, term, integer | nil, integer) :: map
