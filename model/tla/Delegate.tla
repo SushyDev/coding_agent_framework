@@ -256,6 +256,7 @@ CONSTANTS
 
 Breaks == {
     "none",
+    "StopUnread",            \* a parent's stop of a delegate with no report ignores a turn not yet read
     "EndBeforeDelivery",     \* a finished delegate is ended before its report is delivered
     "ResumeAgain",           \* every kill is resumed, the second too
     "HeldInMemory",          \* a report not yet stored is kept in memory, not in the table
@@ -360,6 +361,7 @@ VARIABLES
     \* A finished delegate's own end (F-437)
     bound,        \* in memory: d -> the bound passed since Delegates read it quiet
     cut,          \* ghost: delegates ended while their live process had something due
+    unrep,        \* ghost: delegates a parent's stop ended with no report (F-454)
     \* Delivery's, for the reports: row d is d's report
     row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong
 
@@ -373,7 +375,7 @@ policyVars == <<idles, overdue, told, keys, againStarts, woken, ownDone, ownTold
 leaseVars == <<sched, owed, atOnce, startTold>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong>>
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
-endVars == <<bound, cut>>
+endVars == <<bound, cut, unrep>>
 vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
           endVars>>
 
@@ -503,7 +505,7 @@ Init ==
     /\ askedFor = [d \in Delegates |-> 0] /\ ask = [d \in Delegates |-> "none"]
     /\ waitAsk = [d \in Delegates |-> FALSE] /\ askGrant = [d \in Delegates |-> FALSE]
     /\ startRel = [d \in Delegates |-> FALSE] /\ turnHeld = [d \in Delegates |-> 0]
-    /\ bound = [d \in Delegates |-> FALSE] /\ cut = {}
+    /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {}
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -1032,6 +1034,25 @@ DelegateEnds(d) ==
     /\ shell' = shell \ {d}
     /\ UNCHANGED <<others, held, resumes, reply, kills, persons, rsrc, callVars>>
 
+\* F-454: a parent's stop of a delegate that has no report. Its turn that the brief began
+\* ended with nothing the framework reads as a report (an interactive turn with no reply
+\* text), and its later work went to the parent as replies to messages, which are never a
+\* report. Without this step the row reads running for ever and holds its place under the
+\* cap. The stop ends it only while it is idle with nothing due to it, no report stored or
+\* held, and no turn ended that a report could still be read from (`reply` none, no Stop
+\* event held): never a turn's report not yet read. StopUnread drops that last guard, and
+\* the stop then drops a report the framework was about to read (NoReportLost). A parent's
+\* choice, so the step has no fairness.
+StopUnreported(d) ==
+    /\ up /\ status[d] = "running" /\ call[d] = "none"
+    /\ proc[d] \in {"idle", "stalled"} /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
+    /\ ~Stored(d) /\ d \notin held
+    /\ (reply[d] = "none" /\ d \notin stops) \/ Break = "StopUnread"
+    /\ status' = [status EXCEPT ![d] = "ended"]
+    /\ proc' = [proc EXCEPT ![d] = "none"]
+    /\ shell' = shell \ {d}
+    /\ UNCHANGED <<others, held, resumes, reply, kills, persons, rsrc, callVars>>
+
 -----------------------------------------------------------------------------
 (* A finished delegate's seat (F-301) *)
 
@@ -1211,6 +1232,7 @@ Steps ==
                             \/ TurnEndsBare(d) \/ DelegateKilled(d) \/ BackgroundEnds(d)
                             \/ RestartAgent(d) \/ OrphanEnded(d)
                             \/ OwnWakes(d) \/ OwnTurnEnds(d)
+                            \/ StopUnreported(d)
                             \/ Framework(d)
                             \/ Mailboxes(d)
 
@@ -1222,7 +1244,7 @@ Steps ==
 BoundPasses437(d) ==
     /\ up /\ EndQuiet(d) /\ ~bound[d]
     /\ bound' = [bound EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<oldVars, seatVars, cut>>
+    /\ UNCHANGED <<oldVars, seatVars, cut, unrep>>
 
 \* Every other step: the bound holds only while the delegate stays quiet, so a turn or a row
 \* to it starts it again; the ghost notes an end that cut what was due to a live process.
@@ -1232,11 +1254,13 @@ EndsKept ==
                           /\ status'[d] = "ended" /\ status[d] = "finished"
                           /\ proc[d] \notin {"none", "dead"}
                           /\ ~Done(d)}
+    /\ unrep' = unrep \cup {d \in Delegates : status'[d] = "ended" /\ status[d] = "running"}
 
 \* The steps before F-301 leave the seat's state as it is; a restart of the
 \* framework takes Delegates' memory of it too.
 Next ==
-    \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE] /\ UNCHANGED cut
+    \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
+       /\ UNCHANGED <<cut, unrep>>
     \/ Steps /\ UNCHANGED seatVars /\ EndsKept
     \/ \E d \in Delegates : Seat(d) /\ EndsKept
     \/ \E d \in Delegates : BoundPasses437(d)
@@ -1312,7 +1336,7 @@ TypeOK ==
                       \cup ({"start"} \X Delegates)
     /\ woken \in [Delegates -> Nat] /\ ownDone \subseteq Turns /\ ownTold \in [Turns -> Nat]
     /\ turn => parentRuns
-    /\ bound \in [Delegates -> BOOLEAN] /\ cut \subseteq Delegates
+    /\ bound \in [Delegates -> BOOLEAN] /\ cut \subseteq Delegates /\ unrep \subseteq Delegates
     /\ D!TypeOK
 
 \* Delivery's, on the reports: each in the parent's transcript once (but a
@@ -1323,12 +1347,18 @@ OnlyIntoEndedTurn == D!OnlyIntoEndedTurn
 DeliveredWasTaken == D!DeliveredWasTaken
 
 \* A delegate ends only after its report is delivered.
-EndsAfterDelivery == \A d \in Delegates : status[d] = "ended" => row[d].st = "delivered"
+EndsAfterDelivery ==
+    \A d \in Delegates : status[d] = "ended" => row[d].st = "delivered" \/ d \in unrep
 
 \* A finished or failed delegate's report is never dropped, by a restart
 \* or otherwise.
 ReportKept ==
     \A d \in Delegates : status[d] \in {"finished", "failed", "ended"} => Stored(d) \/ d \in held
+                                                                           \/ d \in unrep
+
+\* F-454: a parent's stop of a delegate with no report never drops a report: no turn of it
+\* had ended with a reply the framework could still read, and none is stored after.
+NoReportLost == \A d \in unrep : reply[d] = "none" /\ ~Stored(d)
 
 \* A killed delegate is resumed at most once, and a second kill is reported,
 \* not retried.

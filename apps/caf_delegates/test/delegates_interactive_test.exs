@@ -385,8 +385,11 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
 
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:refused, {:report, "none"}} = Delegates.fix_check(:stop, state)
-    assert {:refused, {:report, _}} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    # F-454: a running row passes the check; the act reads the reply not yet taken and refuses.
+    assert :ok = Delegates.fix_check(:stop, state)
+
+    assert {:refused, {:report, "none"}} =
+             Delegates.fix(ctx.delegates, "main", name, :stop, state)
 
     lines(path, [%{"type" => "system", "subtype" => "turn_duration", "durationMs" => 4_000}])
 
@@ -629,6 +632,60 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert notice =~ "Delegate #{name} is idle with no report"
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-454, `Delegate.tla`'s StopUnreported: the brief's turn ended with no reply text, so the
+  # delegate has no report and never will by that turn. Its parent's stop ends it, its row
+  # `finished` with report `unreported`, instead of refusing `{:report, "none"}` for ever.
+  test "a parent's stop ends an interactive delegate idle with no report", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert :ok = Delegates.fix_check(:stop, state)
+
+    # The session file reads idle, but no later turn has closed the brief's: its reply may
+    # still come, so the stop is refused as before.
+    assert {:refused, {:report, "none"}} =
+             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+
+    # Its work went on in a later turn (a message, a run's notice), which closed the brief's
+    # with no reply. Now the stop ends it.
+    lines(path, [user("Is it green?"), reply("m1", "Green.")])
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    assert {:ok, _} =
+             await(fn -> if not Agents.running?(Agents.get(ctx.agents, name)), do: {:ok, 1} end)
+
+    # Its process gone, a cue reads the row again: it is not resumed, and stays as it ended.
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+    assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
+
+    # Its agent row ends, so it no longer holds its parent's place under the cap.
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Agents.ended?(Agents.get(ctx.agents, name)), do: {:ok, true}
+      end)
   end
 
   # F-180: a builder waiting on a startup dialog that nothing answers is `dialog` by its turn,
