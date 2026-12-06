@@ -102,6 +102,14 @@ defmodule CodingAgentFramework.Intake.Injected.Release do
   # A cloud review's findings, after its notification: the findings run to the turn's end.
   @findings "\nThe cloud review produced the following findings:\n"
 
+  # A hook's feedback in a `<system-reminder>` (F-449): the release's `<event> hook feedback:`
+  # line for its four blocking events, and the waiting Stop hook's `Stop hook blocking error
+  # from command "<command>":` (F-114). Each captures the event, the command and the text.
+  @hook_feedback [
+    ~r/\A(Stop|TeammateIdle|TaskCreated|TaskCompleted) hook feedback:\n()([\s\S]*)\z/,
+    ~r/\A(Stop) hook blocking error from command "([^"\n]*)": ([\s\S]*)\z/
+  ]
+
   @doc "The tags of the release's envelopes."
   def envelopes, do: @envelopes
 
@@ -119,4 +127,7 @@ defmodule CodingAgentFramework.Intake.Injected.Release do
 
   @doc "A cloud review's findings lead."
   def findings, do: @findings
+
+  @doc "A hook's feedback in a system reminder: each form, capturing its event, command and text."
+  def hook_feedback, do: @hook_feedback
 end

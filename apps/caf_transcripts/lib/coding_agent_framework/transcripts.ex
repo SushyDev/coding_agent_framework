@@ -293,6 +293,11 @@ defmodule CodingAgentFramework.Transcripts do
   read too, forward from its start, after the session's own and within the same `limit`, each
   entry with its `agent`; a `before:` read reads only the session's own.
 
+  With `widgets:`, a function of a list of delivery uuids that answers `{:ok, %{uuid =>
+  widget}}` (`Mailbox.widgets/4`), each prompt of a delivered message gets its widget
+  (`Fold.join/2`, F-449). The function runs in the caller, after the read, and its other
+  answers are the call's.
+
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
   reason}}` when the host's shell fails or cannot be reached, `{:refused, {:host, reason}}`
@@ -306,9 +311,24 @@ defmodule CodingAgentFramework.Transcripts do
   @spec conversation(GenServer.server(), String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def conversation(transcripts, path, opts \\ []) do
-    with {:ok, read} <- conversation_opts(opts),
-         {:ok, cursor} <- cursor(read) do
-      call(transcripts, {:conversation, path, cursor, read}, opts)
+    widgets = Keyword.get(opts, :widgets)
+
+    with true <- widgets == nil or is_function(widgets, 1) or {:refused, {:bad, :widgets}},
+         {:ok, read} <- conversation_opts(opts),
+         {:ok, cursor} <- cursor(read),
+         {:ok, got} <- call(transcripts, {:conversation, path, cursor, read}, opts) do
+      joined(got, widgets)
+    end
+  end
+
+  defp joined(got, widgets) do
+    uuids = for %{kind: "prompt", message: u} <- got.entries, is_binary(u), uniq: true, do: u
+
+    if widgets == nil or uuids == [] do
+      {:ok, got}
+    else
+      with {:ok, found} <- widgets.(uuids),
+           do: {:ok, %{got | entries: Fold.join(got.entries, found)}}
     end
   end
 

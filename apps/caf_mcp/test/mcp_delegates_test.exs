@@ -42,6 +42,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     project = Map.merge(project, %{env: %{"HOME" => ctx.dir}, branches: ~r/\Aunit\//, cap: 2})
 
     {:ok, dtable} = Table.open(db)
+    {:ok, mtable} = Mailbox.Table.open(db)
 
     # The main sessions are agent rows, declared as the embedding app declares them until
     # `Mains`; `app-old` and `lib-old` stand for earlier delegates of `main` and `lmain`.
@@ -119,7 +120,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     %{mcp: mcp, tokens: tokens, delegates: delegates, dtable: dtable, mailbox: mailbox}
     |> Map.put(:table, ctx.table)
     |> Map.merge(%{tracker: tracker, transcripts: transcripts})
-    |> Map.put(:acts, acts)
+    |> Map.merge(%{acts: acts, mtable: mtable})
   end
 
   defmodule BrokenSocket do
@@ -857,6 +858,58 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   defp report(what, before, now) do
     if System.get_env("CAF_F435_SIZES") || System.get_env("CAF_F436_SIZES"),
       do: IO.puts("#{what}: before #{before} bytes, now #{now} bytes")
+  end
+
+  test "message stores a ref and quiet, refused by name; transcript shows the widgets", ctx do
+    start(ctx, "main", "app", "unit/one")
+    {:ok, tree} = settle(ctx, 1, &(&1.state == "idle"))
+    [%{session_id: sid}] = Enum.filter(tree.agents, &(&1.kind == "delegate"))
+
+    send =
+      &tool(ctx, "main", "message", Map.merge(%{"to" => "app-unit-one", "text" => "Go."}, &1))
+
+    assert send.(%{"ref" => "not a key"}) == %{"refused" => ["bad", "ref"]}
+    assert send.(%{"quiet" => "yes"}) == %{"refused" => ["bad", "quiet"]}
+    assert %{"ok" => ["queued", id]} = send.(%{"ref" => "F-12", "quiet" => true})
+    assert %{ref: "F-12", quiet: 1, uuid: uuid} = Mailbox.Table.get(ctx.mtable, id)
+    # A row to another agent: its mark in this agent's transcript gives no widget.
+    {:ok, {:queued, up}} = Mailbox.message(ctx.mailbox, "app-unit-one", "main", "Up.")
+    other = Mailbox.Table.get(ctx.mtable, up).uuid
+
+    # The delegate's transcript as Claude Code writes it: the delivered message, a prompt with a
+    # reminder in it, and a prompt marked with the other row.
+    {:ok, %{rows: rows}} = Stream.rows(ctx.stream)
+    %{transcript: path} = Enum.find(rows, &(&1.session == sid))
+    File.mkdir_p!(Path.dirname(path))
+
+    lines =
+      for {u, text} <- [
+            {"u1", "From main (message): Go.\n\n[delivery #{uuid}]"},
+            {"u2", "Ship it.\n<system-reminder>\nA note.\n</system-reminder>"},
+            {"u3", "Quoted.\n\n[delivery #{other}]"}
+          ],
+          do: JSON.encode!(%{type: "user", uuid: u, message: %{role: "user", content: text}})
+
+    File.write!(path, Enum.map_join(lines, &(&1 <> "\n")))
+    {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
+    {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
+
+    assert %{"ok" => %{"entries" => [delivered, mixed, quoted]}} =
+             tool(ctx, "main", "transcript", %{"agent" => "app-unit-one"})
+
+    assert %{"kind" => "prompt", "widget" => widget} = delivered
+    refute Map.has_key?(delivered, "typed")
+
+    assert %{"v" => 1, "kind" => "delivery.msg", "ref" => "F-12", "source" => "framework"} =
+             widget
+
+    assert %{"uuid" => ^uuid, "from" => "main", "body" => "Go.", "quiet" => true} =
+             widget["data"]
+
+    assert %{"typed" => "Ship it.", "injected" => [%{"kind" => "injected.system_reminder"}]} =
+             mixed
+
+    refute Map.has_key?(quoted, "widget")
   end
 
   test "look shows a held request and the log's end; a close read is refused off the edges",

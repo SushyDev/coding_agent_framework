@@ -27,6 +27,7 @@ defmodule CafMailbox.MixProject do
       {:caf_stream, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_transcripts, in_umbrella: true},
+      {:caf_widgets, in_umbrella: true},
       {:exqlite, "~> 0.43.0", only: :test},
       {:bandit, "~> 1.14", only: :test},
       {:caf_test, in_umbrella: true, only: :test}
