@@ -1699,9 +1699,12 @@ defmodule CodingAgentFramework do
          project = fn name -> Map.get(Sessions.Agents.get(w.agents, name) || %{}, :project) end
          # A steer row goes in with a tool call's answer (F-458). `Mailbox` starts later, so it
          # is looked up at each call.
-         steer = fn %{agent: name, session_id: sid, room: room, timeout: t} ->
-           Mailbox.steer(pid.(:mailbox), name, sid, room, timeout: t)
-         end
+         steer = %{
+           take: fn %{agent: name, session_id: sid, room: room, until: until, timeout: t} ->
+             Mailbox.steer(pid.(:mailbox), name, sid, room, until, timeout: t)
+           end,
+           settle: fn ids, outcome -> Mailbox.settle_steer(pid.(:mailbox), ids, outcome) end
+         }
 
          opts = [db: db, host: host, notify: notify, agent: agent, project: project]
          {Intake, opts ++ [steer: steer] ++ tools}

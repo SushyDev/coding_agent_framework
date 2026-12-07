@@ -14,8 +14,8 @@ defmodule CodingAgentFramework.MCP do
   refusal included. It answers `{:ok, value}`, `{:refused, reason}` or `{:unknown, reason}`:
 
   - `message(to, text)`: `Grants.may_message?/3`, then the mailbox's `message/5`, with its
-    optional `key`, `ref`, `quiet` and `mode` (`"queue"` or `"steer"`, F-458; any other value
-    is refused `{:bad, :mode}`);
+    optional `key`, `ref`, `quiet` and `mode` (`"queue"` or `"steer"`, F-458; null is the default,
+    and any other value is refused `{:bad, :mode}`);
   - `start_delegate(project, branch, model, brief)`: `Grants.may_start_delegate?/3`, then the
     delegates' `start_delegate/7` with the caller as parent (the operator names a main session
     as `parent`); answers `%{delegate: name}`, with `already: true` when the branch's delegate
@@ -367,7 +367,7 @@ defmodule CodingAgentFramework.MCP do
           "groups and shows them by these. `mode` is `queue` (the default: it goes in when the " <>
           "agent's turn has ended) or `steer`: it goes into the agent's running turn at its " <>
           "next tool call, or at the turn's end as a queued one when no tool call comes; to an " <>
-          "idle agent it goes as a queued one.",
+          "idle agent it goes as a queued one. A null `mode` is the default.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -1106,7 +1106,8 @@ defmodule CodingAgentFramework.MCP do
       opts =
         opts ++ for k <- ~w(ref quiet), Map.has_key?(args, k), do: {String.to_atom(k), args[k]}
 
-      opts = if Map.has_key?(args, "mode"), do: opts ++ [mode: mode(args["mode"])], else: opts
+      # A null `mode` takes the default, as a missing one does.
+      opts = if args["mode"] != nil, do: opts ++ [mode: mode(args["mode"])], else: opts
 
       case mod.message(server, caller, to, text, opts) do
         # Naming the key tells the agent that sending again with it stores no second copy.

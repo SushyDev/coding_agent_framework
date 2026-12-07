@@ -4254,18 +4254,28 @@ no process left, after such a claim. So a restart between the end and the operat
 leaves no row `sending`, and none is made due again by its process's end and then `ended`,
 which would say it never went in. Each of those settles is a row in `Acts` as the call's are.
 
-**A steer row** (F-458; `Delivery.tla`'s `Hooked`). The `message` tool takes `mode`: `queue`,
-the default, or `steer`; any other value is refused `{:bad, :mode}`. A steer row to a session
-whose turn runs goes in as the `additionalContext` of that turn's next held `PreToolUse`
-answer: `Intake` asks `Mailbox.steer/5` after the app's callback answers, inside the hook's
-deadline less a margin, with the room the answer's own context leaves. `Mailbox` takes the
-steer rows open to that session, in order, while no row to it is in flight, and marks them
-`delivered`, `via` `steer`, in one write before `Intake` writes the answer. So a row goes in at
-most once; an answer lost after that write loses its rows, which the model names as a loss,
-not a second send. A turn that ends with no tool call leaves them `queued`, and the next
-turn's transport takes them as any row; an idle session gets a steer row as any row. Order holds
-per sender and mode: a steer row may go before its sender's queued rows, which is what it is
-for.
+**A steer row** (F-458; `Delivery.tla`'s `SteerTake`, `SteerSettle`, `SteerPutBack` and
+`SteerOrphan`). The `message` tool takes `mode`: `queue`, the default, or `steer`; a null mode
+is the default, and any other value is refused `{:bad, :mode}`. A steer row to a session whose
+turn runs goes in as the `additionalContext` of that turn's next held `PreToolUse` answer.
+
+- **Take.** `Intake` asks `Mailbox.steer/6` after the app's callback answers a pass or an
+  allow, never an ask, a deny or a subagent's call (its body names `agent_id`). It asks with
+  the room the answer's own context leaves and an absolute `until`: the hold's stored deadline
+  less 500 ms. `Mailbox` takes nothing once `until` has passed. Otherwise it takes a non-empty
+  prefix, in id order, of the steer rows open to that session, while no row to the agent is in
+  flight, and marks them `sending`, `via` `steer`, in one write.
+- **Settle.** The plug's `written` settles them `delivered`. Only an answer lost after that
+  write loses its rows, which the model names as a loss, not a second send.
+- **Put back.** Every end where nothing was written puts them back `queued`: a release, the
+  deadline, a drain, the plug gone before `written`, and an answer that comes with no hold. A
+  start of `Mailbox` puts back the steer rows it finds `sending`. The next turn's transport
+  then takes them as any row.
+
+A turn that ends with no tool call leaves them `queued` as well, and an idle session gets a
+steer row as any row. A headless session's turn needs no other check: the hook's post is the
+evidence that its turn runs. Order holds per sender and mode: a steer row may go before its
+sender's queued rows, which is what it is for.
 
 The restart policy lives with the transport, as one module per transport in `Mailbox` beside
 the one mark and settle, and `Delivery.tla` models each transport's policy as its own choice.
@@ -4323,10 +4333,13 @@ section.
   Its `data`, the tool's input, stays empty until a decision is taken, since `Transcripts`
   holds the input (F-121's new-4).
   A second post of the key answers the row's decision, or an empty body.
-  With the app's `steer:` function (F-458), the same process then asks it for the steer rows
-  open to the session, while 500 ms of the deadline are left, and adds their text to the
-  answer's `additionalContext`, a blank line between; a pass that carries it stays a pass. A
-  refused answer, or one out of shape, carries none. `PreToolUse` is held with `steer:` alone.
+  With the app's `steer:` map (F-458), `take` and `settle`, the same process then takes the
+  steer rows open to the session, while 500 ms of the deadline are left, and adds their text to
+  the answer's `additionalContext`, a blank line between; a pass that carries it stays a pass.
+  Only a pass or an allow of the agent's own call carries rows. The hold keeps the ids it took:
+  `written` settles them `:delivered`, every other end `:put_back`. A take that raises or does
+  not answer `{:ok, _}` is the row's `problem`, `["steer", …]`, and the answer goes without
+  rows. `PreToolUse` is held with `steer:` alone.
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold
   of its own kind, asked as a `PreToolUse` is, under the same `tool_deadline` and 10 s timeout.
   The call has already run; the answer changes what the model reads of it. `{:replace,

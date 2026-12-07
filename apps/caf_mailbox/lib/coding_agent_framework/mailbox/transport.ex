@@ -27,6 +27,8 @@ defmodule CodingAgentFramework.Mailbox.Transport do
   def settle(%{via: "waiter"} = row, evidence), do: Waiter.settle(row, evidence.waiter)
   def settle(%{via: "typed"} = row, evidence), do: Typed.settle(row, evidence.typed)
   def settle(%{via: "launch"} = row, evidence), do: Launch.settle(row, evidence.launch)
+  # A steer row is settled by the hold that took it (`Mailbox.settle_steer/4`), never read.
+  def settle(%{via: "steer"}, _evidence), do: :keep
   def settle(row, evidence), do: Stream.settle(row, evidence.fold, evidence[:now])
 
   @doc """

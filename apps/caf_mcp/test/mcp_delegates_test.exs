@@ -910,6 +910,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert send.(%{"mode" => 1}) == %{"refused" => ["bad", "mode"]}
     assert %{"ok" => ["queued", steer]} = send.(%{"mode" => "steer", "text" => "Now."})
     assert %{mode: "steer"} = Mailbox.Table.get(ctx.mtable, steer)
+    # A null mode, as a client sends an unset argument, is the default.
+    assert %{"ok" => ["queued", null]} = send.(%{"mode" => nil, "text" => "Null."})
+    assert %{mode: "queue"} = Mailbox.Table.get(ctx.mtable, null)
     assert %{"ok" => ["queued", id]} = send.(%{"ref" => "F-12", "quiet" => true})
     assert %{ref: "F-12", quiet: 1, uuid: uuid, mode: "queue"} = Mailbox.Table.get(ctx.mtable, id)
     # A row to another agent: its mark in this agent's transcript gives no widget.

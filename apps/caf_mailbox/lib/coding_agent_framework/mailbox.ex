@@ -307,30 +307,58 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   Takes the steer rows queued to agent `to` for a tool call's hook in its session `session_id`
-  (F-458, `Delivery.tla`'s `Hooked`): `{:ok, %{text: text, ids: ids}}`, each row framed with
+  (F-458, `Delivery.tla`'s `SteerTake`): `{:ok, %{text: text, ids: ids}}`, each row framed with
   its sender and its uuid on a last line, as a waiter's is, joined by blank lines in the order
-  stored. They are marked `delivered`, `via` `steer`, in one write before this answers, so the
-  hook's answer carries them at most once: an answer lost on its way leaves them delivered.
-  `{:ok, :none}` when there is none to take: no steer row queued, `session_id` not the agent's
-  session now, a row to it in flight (so steer rows keep their order), or the agent's rows held
-  (a move, a limit, a seat not held, an end). Rows are taken in order while their text fits in
-  `room` characters; the first that does not fit, and every row after it, stay queued and go at
-  the turn's end as any row.
+  stored. They are marked `sending`, `via` `steer`, in one write before this answers, and stay
+  so until `settle_steer/4` settles them: `:delivered` once the hook's answer is written,
+  `:put_back` when nothing was.
 
-      Mailbox.steer(mailbox, "app-fix", "6f1c…", 10_000)
+  `until` is the time (`System.os_time(:millisecond)`) after which a take would come too late
+  for the hook's answer. From then on this takes nothing and writes nothing, so a caller whose
+  call timed out never leaves rows taken that it does not know of.
+
+  `{:ok, :none}` when there is none to take: `until` passed, no steer row queued, `session_id`
+  not the agent's session now, a row to it in flight (so steer rows keep their order), or the
+  agent's rows held (a move, a limit, a seat not held, an end). Rows are taken in order while
+  their text fits in `room` characters; the first that does not fit, and every row after it,
+  stay queued and go at the turn's end as any row.
+
+      Mailbox.steer(mailbox, "app-fix", "6f1c…", 10_000, System.os_time(:millisecond) + 4_500)
       #=> {:ok, %{text: "From app-main (message): Stop: the API changed.\\n…", ids: [8]}}
   """
-  @spec steer(GenServer.server(), String.t(), String.t(), non_neg_integer, keyword) ::
+  @spec steer(GenServer.server(), String.t(), String.t(), non_neg_integer, integer, keyword) ::
           {:ok, %{text: String.t(), ids: [integer]} | :none}
           | {:refused, term}
           | {:unknown, term}
-  def steer(mailbox, to, session_id, room, opts \\ [])
+  def steer(mailbox, to, session_id, room, until, opts \\ [])
 
-  def steer(mailbox, to, session_id, room, opts)
-      when is_binary(to) and is_binary(session_id) and is_integer(room) and room >= 0,
-      do: call(mailbox, {:steer, to, session_id, room}, opts)
+  def steer(mailbox, to, session_id, room, until, opts)
+      when is_binary(to) and is_binary(session_id) and is_integer(room) and room >= 0 and
+             is_integer(until),
+      do: call(mailbox, {:steer, to, session_id, room, until}, opts)
 
-  def steer(_mailbox, _to, _session_id, _room, _opts), do: {:refused, {:bad, :steer}}
+  def steer(_mailbox, _to, _session_id, _room, _until, _opts), do: {:refused, {:bad, :steer}}
+
+  @doc """
+  Settles the steer rows `ids` that `steer/6` took (F-458, `Delivery.tla`'s `SteerSettle` and
+  `SteerPutBack`): `:delivered` once the hook's answer that carried them is written, or
+  `:put_back` when nothing of it was (the hold released, its deadline passed, a drain, its plug
+  gone, an answer that came late). A put-back row is `queued` again, as it was, and the next
+  ended turn's transport takes it as any row. Only a row still `sending` `via` `steer` moves.
+  Answers `{:ok, ids}`, the rows it moved.
+
+      Mailbox.settle_steer(mailbox, [8], :delivered)
+      #=> {:ok, [8]}
+  """
+  @spec settle_steer(GenServer.server(), [integer], :delivered | :put_back, keyword) ::
+          {:ok, [integer]} | {:refused, term} | {:unknown, term}
+  def settle_steer(mailbox, ids, outcome, opts \\ [])
+
+  def settle_steer(mailbox, ids, outcome, opts)
+      when is_list(ids) and outcome in [:delivered, :put_back],
+      do: call(mailbox, {:settle_steer, ids, outcome}, opts)
+
+  def settle_steer(_mailbox, _ids, _outcome, _opts), do: {:refused, {:bad, :settle_steer}}
 
   @doc """
   The widget of each row to agent `to` stored under one of `uuids` (F-449;
@@ -893,6 +921,11 @@ defmodule CodingAgentFramework.Mailbox do
         is_integer(at),
         do: at_deadline(at)
 
+    # Delivery.tla's SteerOrphan: a steer row the last process left sending has no hold that
+    # will settle it here, so it is queued again for the next turn.
+    for %{via: "steer", status: "sending"} = m <- Table.open_rows(s.db),
+        do: steer_back(s, m, :restarted)
+
     # A row the Inlet refused waits for its wait bound, which runs from that refusal (F-240).
     for %{status: "queued"} = m <- Table.open_rows(s.db),
         Transport.Typed.text_refused?(m.attempt),
@@ -949,19 +982,21 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # Delivery.tla's Hooked: the steer rows queued to `to`, marked delivered in one write before
-  # the hook's answer carries them. Only to the session the agent row names now, and only
-  # while no row to it is in flight, so steer rows keep their order; `target/3`'s holds (a
-  # move, a limit, a seat, an end) keep them queued, as they keep any row.
-  def handle_call({:steer, to, session, room}, _from, s) do
+  # Delivery.tla's SteerTake: the steer rows queued to `to`, marked sending in one write before
+  # the hook's answer carries them; `settle_steer` settles them. Only before `until`, so a
+  # caller that gave up on this call finds nothing taken; only to the session the agent row
+  # names now, and only while no row to it is in flight, so steer rows keep their order.
+  # `target/3`'s holds (a move, a limit, a seat, an end) keep them queued, as they keep any row.
+  def handle_call({:steer, to, session, room, until}, _from, s) do
     rows = Enum.filter(Table.open_rows(s.db), &(&1.to_agent == to))
     handing = handing(s)
 
-    with false <- sending?(rows),
+    with true <- now() < until,
+         false <- sending?(rows),
          {_, %{session_id: ^session} = srow} <- steer_target(target(s, to, %{})),
          [_ | _] = taken <- steer_rows(s, rows, handing, room) do
-      fields = [status: "delivered", via: "steer", session_id: session, at: srow.pid]
-      fields = fields ++ [attempt: nil, sent_at: now(), delivered_at: now()]
+      fields = [status: "sending", via: "steer", session_id: session, at: srow.pid]
+      fields = fields ++ [attempt: nil, sent_at: now()]
       Store.transaction(s.db, fn -> for {m, _} <- taken, do: Table.update(s.db, m.id, fields) end)
       for {m, _} <- taken, do: announce(s, m.id)
       text = Enum.map_join(taken, "\n\n", &elem(&1, 1))
@@ -969,6 +1004,22 @@ defmodule CodingAgentFramework.Mailbox do
     else
       _ -> {:reply, {:ok, :none}, s}
     end
+  end
+
+  # Delivery.tla's SteerSettle and SteerPutBack: only a row the take left sending moves. A row
+  # put back is due as it was, not first, since nothing of it went in.
+  def handle_call({:settle_steer, ids, outcome}, _from, s) do
+    moved =
+      for id <- ids, m = Table.get(s.db, id), match?(%{status: "sending", via: "steer"}, m) do
+        case outcome do
+          :delivered -> write(s, m, status: "delivered", attempt: nil, delivered_at: now())
+          :put_back -> steer_back(s, m, :put_back)
+        end
+
+        id
+      end
+
+    {:reply, {:ok, moved}, s, {:continue, :settle}}
   end
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
@@ -2408,21 +2459,28 @@ defmodule CodingAgentFramework.Mailbox do
   defp sender_of(_row_of, m), do: {m.from_agent, m.kind}
 
   # The agent row a steer row may go into: a running interactive session's, or a headless one's.
+  # A headless session's turn is not read here: the hook's post is the evidence. Claude Code
+  # posts a PreToolUse only inside a turn, and the turn waits on the held hook, so it runs
+  # while the take does. The session the hook names must still be the agent row's.
   defp steer_target({:waiter, srow}),
     do: if(Agents.running?(srow) and is_integer(srow.pid), do: {:waiter, srow})
 
   defp steer_target({:stream, srow, _fold}), do: {:stream, srow}
   defp steer_target(_target), do: nil
 
+  # Due again for its next turn, as it was before the take: nothing of it went in.
+  defp steer_back(s, m, why),
+    do: write(s, m, status: "queued", via: nil, at: nil, sent_at: nil, attempt: why)
+
   # The steer rows to take, each with its text as a waiter's, in order while they fit in `room`
-  # with a blank line between: the first that does not fit, or whose frame is refused, stops
-  # the take, so none goes before a row stored earlier.
+  # with a blank line between: the first that does not fit, whose frame is refused, or that a
+  # hand-on holds, stops the take, so none goes before a row stored earlier.
   defp steer_rows(s, rows, handing, room) do
     rows
     |> Enum.filter(&(&1.status == "queued" and &1.mode == "steer" and &1.kind == "msg"))
-    |> Enum.reject(&MapSet.member?(handing, &1.id))
     |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
-      with {:ok, framed} <- framed(s, m),
+      with false <- MapSet.member?(handing, m.id),
+           {:ok, framed} <- framed(s, m),
            text = Transport.Waiter.text(framed, m.uuid),
            used = used + 2 + String.length(text),
            true <- used <= room do
