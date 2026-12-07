@@ -115,7 +115,9 @@ defmodule CodingAgentFramework.Scheduler do
   copy, running or not yet read ended, holds the copy, and a placement alone there would be
   refused `copy_busy` at once. It takes that host again once that lease is released, so with
   no other host it waits in the queue. No ssh: the grant reads the leases it already reads.
-  Without `pool:` a pool request is refused `:no_pool`.
+  Without `pool:` a pool request is refused `:no_pool`. A pool host the operator holds
+  (`hold_host/4`, F-465) is passed over by every grant until it is released; the hold is a
+  `host_holds` row, read in the grant's own transaction, so a restart keeps it.
 
   **A slot a long run cannot take** (F-438, `model/tla/ShortSlot.tla`). With `short:
   %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
@@ -313,6 +315,53 @@ defmodule CodingAgentFramework.Scheduler do
   def away(scheduler, id, opts \\ []), do: call(scheduler, {:away, id}, opts)
 
   @doc """
+  Holds pool host `host` for the operator (F-465, `Pool.tla`'s `Hold`, `NoGrantWhileHeld`):
+  no new grant of any class goes there until `release_host/3`. `why` is a non-empty string the
+  hosts' read shows. The hold is a row, so a restart keeps it. Work already granted there goes
+  on, unless `end: true`: then each unreleased lease on the host is marked to end (its row's
+  `end_asked`), and `Jobs` ends its job on the host at its next read of the lease, and answers
+  its caller `{:unknown, {:held, fence}}`. The lease is released once that end is read, as any.
+
+  Answers `{:ok, :held}`, `{:ok, :already_held}` (the first hold's row is kept, and nothing is
+  marked), `{:refused, {:unknown_host, host}}` for a host that is not one of the pool's, or
+  `{:refused, {:bad, :why}}`. Options: `end:` (a boolean, false by default) and `timeout:` (ms,
+  default 5 000).
+
+      Scheduler.hold_host(s, "laptop", "the operator works on it", end: true)
+      #=> {:ok, :held}
+  """
+  @spec hold_host(GenServer.server(), String.t(), String.t(), keyword) ::
+          {:ok, :held | :already_held} | {:refused, term} | {:unknown, term}
+  def hold_host(scheduler, host, why, opts \\ []) do
+    if is_binary(why) and why != "" and is_boolean(Keyword.get(opts, :end, false)),
+      do: call(scheduler, {:hold, host, why, Keyword.get(opts, :end, false)}, opts),
+      else: {:refused, {:bad, :why}}
+  end
+
+  @doc """
+  Releases `host`'s hold (F-465, `Pool.tla`'s `Release`): grants go there again. Answers
+  `{:ok, :released}` or `{:ok, :not_held}`. Option `timeout:` (ms, default 5 000).
+
+      Scheduler.release_host(s, "laptop")
+      #=> {:ok, :released}
+  """
+  @spec release_host(GenServer.server(), String.t(), keyword) ::
+          {:ok, :released | :not_held} | {:refused, term} | {:unknown, term}
+  def release_host(scheduler, host, opts \\ []), do: call(scheduler, {:release_host, host}, opts)
+
+  @doc """
+  The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work}]}`,
+  `since` in wall-clock ms on the `clock:`. Option `timeout:` (ms, default 5 000).
+
+      Scheduler.held_hosts(s)
+      #=> {:ok, [%{host: "laptop", why: "the operator works on it", since: 1_796_000_000_000,
+      #=>          end_work: true}]}
+  """
+  @spec held_hosts(GenServer.server(), keyword) ::
+          {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def held_hosts(scheduler, opts \\ []), do: call(scheduler, :held_hosts, opts)
+
+  @doc """
   The host's pressure now: `level` (`:ok`, `:high` or `:severe`, as the gates read it), the
   `reading` that set it (`Scheduler.Pressure`'s, nil at `ok`), its
   `source` (`:psi`, `:none`, or a `{:level, read}` source's `name:`), `at` (the wall-clock ms of
@@ -496,6 +545,33 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:refused, {:not_pool, id}}, s}
     end
   end
+
+  # Pool.tla's Hold: the row, and with `end` each lease's mark, in one transaction that the
+  # grant's own transaction is ordered with.
+  def handle_call({:hold, host, why, end_work}, _from, s) do
+    if s.pool != nil and host in s.pool.hosts do
+      case Table.hold(s.db, host, why, now(s), end_work) do
+        {:held, ids} ->
+          Enum.each(ids, &announce(s, &1))
+          {:reply, {:ok, :held}, s}
+
+        :already_held ->
+          {:reply, {:ok, :already_held}, s}
+      end
+    else
+      {:reply, {:refused, {:unknown_host, host}}, s}
+    end
+  end
+
+  # Pool.tla's Release: the queue is served at once, as a request may wait for the host.
+  def handle_call({:release_host, host}, _from, s) do
+    case Table.release_hold(s.db, host) do
+      :released -> {:reply, {:ok, :released}, serve(s)}
+      :not_held -> {:reply, {:ok, :not_held}, s}
+    end
+  end
+
+  def handle_call(:held_hosts, _from, s), do: {:reply, {:ok, Table.held_hosts(s.db)}, s}
 
   def handle_call(:pressure, _from, s) do
     source = with {:level, _} <- s.source, do: s.source_name
@@ -814,11 +890,13 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
-  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not marked away and
-  # holding no lease of the request's run (F-399) or, alone, its copy (F-400, F-402), or nil.
+  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not held (F-465, the
+  # rows read in the grant's transaction), not marked away and holding no lease of the
+  # request's run (F-399) or, alone, its copy (F-400, F-402), or nil.
   defp place(s, req, beats, leases, t) do
     own = Map.take(req, [:run, :copy, :alone])
-    hosts = Pool.hosts(beats, leases, s.pool.hosts, t, s.away, own)
+    open = s.pool.hosts -- Enum.map(Table.held_hosts(s.db), & &1.host)
+    hosts = Pool.hosts(beats, leases, open, t, s.away, own)
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] -> name

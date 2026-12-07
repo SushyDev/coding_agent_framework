@@ -23,6 +23,10 @@ defmodule CodingAgentFramework.Jobs do
     * `{:unknown, {:lost, fence}}`: a pool job's host stopped answering and the `Scheduler`
       marked its lease, `fence`, lost; the job may still run there, and its end comes later,
       as a late end (F-387, below);
+    * `{:unknown, {:held, fence}}`: an operator held a pool job's host and asked its work to
+      end (`Scheduler.hold_host/4`, F-465): at a slice of its wait the job read live and its
+      lease, `fence`, marked, so `Jobs` ends it on its host as `cancel/2` does, and the row is
+      owed its end, which releases its lease once read;
     * `{:refused, {:sync, reason}}`: the sync was cut, and nothing ran;
     * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below);
     * `{:refused, {:run_ended, job}}`: the lease came after the job's run already held its end,
@@ -424,6 +428,7 @@ defmodule CodingAgentFramework.Jobs do
       interval = Keyword.get(opts, :interval, 200)
 
       lost = lost_check(config.scheduler, lease)
+      ender = end_check(config.scheduler, lease)
 
       # dtach's held reply: the job is live. Its reply cut: the host is read until the deadline.
       read = fn
@@ -445,7 +450,7 @@ defmodule CodingAgentFramework.Jobs do
              held = Held.hold(ctx, @wrapper, args, argv, env, nice),
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
              slice = Keyword.get(opts, :lease_read, @lease_read),
-             {:ok, value} <- wait_end(ctx, bound, interval, lost && {lost, slice}),
+             {:ok, value} <- wait_end(ctx, bound, interval, lost && {lost, slice, ender}),
              :ok <- put_end(put, value) do
           fetch = fn -> fetch(ctx, worktree, record, opts) end
           answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
@@ -754,6 +759,20 @@ defmodule CodingAgentFramework.Jobs do
 
   defp lost_check(_scheduler, _lease), do: nil
 
+  # F-465, `Pool.tla`'s `Tell`: a hold that asked `end` marks the lease (`end_asked`), and the
+  # job, read live, is ended through it. A read that fails says nothing: the next slice reads
+  # again.
+  defp end_check(scheduler, %{id: id, host: host}) when is_binary(host) do
+    fn ->
+      case Scheduler.lease(scheduler, id) do
+        {:ok, %{end_asked: why}} when is_binary(why) -> {:end, id}
+        _unmarked_or_unread -> :go_on
+      end
+    end
+  end
+
+  defp end_check(_scheduler, _lease), do: nil
+
   defp await_lease(scheduler, request, opts) do
     ref = Process.monitor(scheduler)
 
@@ -1013,6 +1032,14 @@ defmodule CodingAgentFramework.Jobs do
   # So does one that ended on its lease lost (F-387): the job may still run on its host.
   defp owe({:unknown, :dropped} = dropped, jobs, id), do: owed(dropped, jobs, id)
   defp owe({:unknown, {:lost, _}} = lost, jobs, id), do: owed(lost, jobs, id)
+
+  # F-465: a hold that asked `end` marked its lease, so the job is ended on its host as a
+  # cancel ends it; the row is owed its end, read once the job is dead.
+  defp owe({:unknown, {:held, _}} = held, jobs, id) do
+    call(jobs, {:cancel, id})
+    held
+  end
+
   defp owe(answer, _jobs, _id), do: answer
 
   defp owed(answer, jobs, id) do
@@ -1070,7 +1097,8 @@ defmodule CodingAgentFramework.Jobs do
 
   # A pool job (F-387) waits in slices of at most `slice` ms, so a host that stops answering
   # is found within one, and its lease read (`lost_check/2`), however long the job's timeout.
-  defp wait_end(ctx, deadline, interval, {lost, slice}) do
+  # After each slice that reads the job live, its lease is read for a hold's mark (F-465).
+  defp wait_end(ctx, deadline, interval, {lost, slice, ender} = pool) do
     until = deadline + @grace
     read = fn -> read(ctx, :wait, min(max(until - mono(), 0), slice)) end
 
@@ -1079,9 +1107,11 @@ defmodule CodingAgentFramework.Jobs do
         {:ok, value}
 
       {:ok, :live} ->
-        if mono() >= until,
-          do: {:unknown, :dropped},
-          else: wait_end(ctx, deadline, interval, {lost, slice})
+        case {ender.(), mono() >= until} do
+          {{:end, fence}, _} -> {:unknown, {:held, fence}}
+          {:go_on, true} -> {:unknown, :dropped}
+          {:go_on, false} -> wait_end(ctx, deadline, interval, pool)
+        end
 
       other ->
         other

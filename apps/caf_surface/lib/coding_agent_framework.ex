@@ -1988,6 +1988,7 @@ defmodule CodingAgentFramework do
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
               refusals: {Refusals, pid.(:refusals)},
+              scheduler: {Scheduler, pid.(:scheduler)},
               tmux: w.tmux,
               release: &agent_release(w.agents, &1),
               extensions: extensions}

@@ -258,6 +258,36 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     File.write!(Path.join(c.dir, "go"), "")
   end
 
+  # F-465, `Pool.tla`'s Hold with `end` and Tell: the operator holds the job's host and asks its
+  # work to end. The job reads live at its next slice, its lease reads marked, and it is ended
+  # on its host as a cancel ends it; its lease is released once that end is read.
+  test "Tell: a hold that asks end ends a running job through its lease, and it answers held",
+       c do
+    me = self()
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    spawn_link(fn -> send(me, {:answer, run(c, "wait-h1", pool(lease_read: 300))}) end)
+    {:ok, _} = running(c, "wait-h1")
+    %{lease: fence} = row(c, "wait-h1")
+
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "the operator's", end: true)
+    assert_receive {:answer, {:unknown, {:held, ^fence}}}, 10_000
+
+    await(
+      fn ->
+        Jobs.cue(c.jobs, %{topic: "jobs"})
+        if row(c, "wait-h1").state == "canceled", do: {:ok, :ended}
+      end,
+      scaled(5_000)
+    )
+
+    assert {:ok, %{end_asked: "held"}} = released(c, "wait-h1")
+    refute ran?(c, "wait-h1")
+
+    # The host stays held: the next run waits in the queue and is refused at its wait, unplaced.
+    assert {:refused, {:lease, _}} = run(c, "h2", pool(lease_wait: 300))
+    refute ran?(c, "h2")
+  end
+
   # The caller's side of `PoolSpec`'s Refuse (F-388's plug): a refused placement asks again as
   # the next job of the run, at most `left` more times.
   defp ask(c, run, n, left, opts) do

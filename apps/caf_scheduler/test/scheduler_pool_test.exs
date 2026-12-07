@@ -306,4 +306,75 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     s = start(ctx, pool: nil)
     assert {:refused, :no_pool} = Scheduler.request(s, pool("r1", %{}))
   end
+
+  describe "an operator's hold of a pool host (F-465, Pool.tla's Hold and NoGrantWhileHeld)" do
+    test "a held host gets no grant while another host does, and a release lets grants go back",
+         ctx do
+      beat(ctx, "a", free_cores: 4)
+      beat(ctx, "b", free_cores: 1)
+      s = start(ctx)
+
+      assert {:ok, :held} = Scheduler.hold_host(s, "a", "the operator works on it")
+      assert {:ok, :already_held} = Scheduler.hold_host(s, "a", "again", end: true)
+
+      assert {:ok, [%{host: "a", why: "the operator works on it", end_work: false, since: since}]} =
+               Scheduler.held_hosts(s)
+
+      assert since == now(ctx)
+
+      # a ranks first by its free cores, but the hold passes it over: b takes the request.
+      assert {:ok, %{host: "b"}} = Scheduler.request(s, pool("r1", %{cores: 1}))
+      # b is full now; a is held, so the next waits, of any class.
+      assert {:queued, %{id: "r2"}} =
+               Scheduler.request(s, pool("r2", %{cores: 1}, class: :main))
+
+      # The release serves the queue at once: r2 goes to a.
+      assert {:ok, :released} = Scheduler.release_host(s, "a")
+      assert_receive {:lease, "r2", {:ok, %{host: "a"}}}
+      assert {:ok, :not_held} = Scheduler.release_host(s, "a")
+      assert {:ok, []} = Scheduler.held_hosts(s)
+    end
+
+    test "a hold survives a restart of the Scheduler", ctx do
+      beat(ctx, "a", free_cores: 4)
+      s = start(ctx)
+      assert {:ok, :held} = Scheduler.hold_host(s, "a", "too hot")
+      :ok = stop_supervised(Scheduler)
+
+      s = start(ctx)
+      assert {:ok, [%{host: "a", why: "too hot"}]} = Scheduler.held_hosts(s)
+      assert {:queued, %{id: "r1"}} = Scheduler.request(s, pool("r1", %{cores: 1}))
+      assert {:ok, :released} = Scheduler.release_host(s, "a")
+      assert_receive {:lease, "r1", {:ok, %{host: "a"}}}
+    end
+
+    test "a hold that keeps the work marks no lease; one that ends it marks each on the host",
+         ctx do
+      beat(ctx, "a", free_cores: 4)
+      beat(ctx, "b", free_cores: 4)
+      s = start(ctx)
+
+      assert {:ok, %{id: on_a, host: "a"}} = Scheduler.request(s, pool("r1", %{host: "a"}))
+      assert {:ok, %{id: on_b, host: "b"}} = Scheduler.request(s, pool("r2", %{host: "b"}))
+
+      assert {:ok, :held} = Scheduler.hold_host(s, "b", "keep")
+      assert %{end_asked: nil, released_at: nil} = row(s, on_b)
+
+      assert {:ok, :held} = Scheduler.hold_host(s, "a", "end", end: true)
+      assert_receive {:cue, %{ids: [^on_a]}}
+      # The lease stays held until its job's end is read: only its mark is new.
+      assert %{end_asked: "held", released_at: nil} = row(s, on_a)
+      assert %{end_asked: nil} = row(s, on_b)
+    end
+
+    test "a host that is not the pool's is refused, and so is a why out of shape", ctx do
+      s = start(ctx)
+      assert {:refused, {:unknown_host, "ws"}} = Scheduler.hold_host(s, "ws", "no")
+      assert {:refused, {:bad, :why}} = Scheduler.hold_host(s, "a", "")
+      assert {:refused, {:bad, :why}} = Scheduler.hold_host(s, "a", "x", end: :yes)
+      other = [pool: nil, db: Path.join(test_dir(), "other.db")]
+      s2 = start_supervised!({Scheduler, Keyword.merge(ctx.opts, other)}, id: :no_pool)
+      assert {:refused, {:unknown_host, "a"}} = Scheduler.hold_host(s2, "a", "no pool")
+    end
+  end
 end

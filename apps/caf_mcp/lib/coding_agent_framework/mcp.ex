@@ -170,6 +170,11 @@ defmodule CodingAgentFramework.MCP do
     session read the rule back and its one retry notice is stored, `{:unknown,
     :no_read_back}` with none, or the refusal that wrote nothing; `allowed_actions` answers
     `%{rules: rows}`. Refused `:no_refusals` without `refusals:`.
+  - `hold_host(host, why, end)` and `release_host(host)`: the operator's alone (F-465);
+    any other caller is refused `:operator_only`. `Scheduler.hold_host/4` and
+    `release_host/3`, as they answer: no new grant goes to the pool host until it is
+    released, and with `end: true` each job there is ended and its run ends `lost held`.
+    Refused `:no_scheduler` without `scheduler:`.
   - `end_main(name)`: the operator's alone (F-143); any other caller is refused
     `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
     (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
@@ -187,7 +192,8 @@ defmodule CodingAgentFramework.MCP do
   **The operator** calls the same tools through `operate/3`, which writes its row under the
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
   token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`,
-  `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`) are refused
+  `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`,
+  `release_host`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
@@ -287,7 +293,8 @@ defmodule CodingAgentFramework.MCP do
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
   @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action
-               remove_allowed allowed_actions)
+               remove_allowed allowed_actions hold_host release_host)
+  @holds ~w(hold_host release_host)
   @allow ~w(allow_action remove_allowed allowed_actions)
 
   @tools [
@@ -697,6 +704,31 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "hold_host",
+      description:
+        "The operator's: no new grant goes to this pool host until it is released. Work " <>
+          "already there goes on, unless `end` is true: then each job there is ended, and its " <>
+          "run ends lost, held.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          host: %{type: "string", description: "a pool host's name"},
+          why: %{type: "string", description: "why it is held, shown with the host"},
+          end: %{type: "boolean", description: "end the work running there; false by default"}
+        },
+        required: ["host", "why"]
+      }
+    },
+    %{
+      name: "release_host",
+      description: "The operator's: releases a pool host's hold, so grants go there again.",
+      inputSchema: %{
+        type: "object",
+        properties: %{host: %{type: "string", description: "a pool host's name"}},
+        required: ["host"]
+      }
+    },
+    %{
       name: "reload",
       description: "Reloads your own tools.",
       inputSchema: %{type: "object", properties: %{}}
@@ -723,7 +755,9 @@ defmodule CodingAgentFramework.MCP do
   `{CodingAgentFramework.Mains, pid}`, which `start_main` calls; without it that tool is refused
   `:no_mains`. `:refusals` (optional, F-385) is `{CodingAgentFramework.Refusals, pid}`, which
   `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
-  `:no_refusals`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
+  `:no_refusals`. `:scheduler` (optional, F-465) is `{CodingAgentFramework.Scheduler, pid}`,
+  which `hold_host` and `release_host` call; without it they are refused `:no_scheduler`.
+  `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code release its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
@@ -764,7 +798,7 @@ defmodule CodingAgentFramework.MCP do
   @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
-  `allow_action`, `remove_allowed`, `allowed_actions`,
+  `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
   which only the operator sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
@@ -1064,6 +1098,16 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-465: the operator's hold of a pool host and its release, through the `Scheduler`, whose
+  # rows keep the hold. Operator-only, as a forced stop is: no agent stops the pool's grants.
+  defp act(ctx, caller, _id, tool, args) when tool in @holds do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.scheduler != nil or {:refused, :no_scheduler} do
+      {mod, server} = ctx.scheduler
+      hold(mod, server, tool, args)
+    end
+  end
+
   defp act(ctx, caller, _id, "reload", _args) do
     with :ok <- Grants.may_use?(ctx.grants, caller),
          do: {:ok, %{tools: Enum.map(listed(ctx, caller), & &1.name)}}
@@ -1291,6 +1335,19 @@ defmodule CodingAgentFramework.MCP do
   end
 
   defp allow(_mod, _server, _caller, _tool, _args), do: {:refused, {:bad, :args}}
+
+  defp hold(mod, server, "hold_host", %{"host" => host, "why" => why} = args)
+       when is_binary(host) and is_binary(why) do
+    case Map.get(args, "end", false) do
+      end_work when is_boolean(end_work) -> mod.hold_host(server, host, why, end: end_work)
+      _ -> {:refused, {:bad, :args}}
+    end
+  end
+
+  defp hold(mod, server, "release_host", %{"host" => host}) when is_binary(host),
+    do: mod.release_host(server, host, [])
+
+  defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
 
   # A look answers what an agent reads to decide (F-435): the state, the open requests and the
   # newest conversation entries. Its answer stays in the caller's context and is read again on
@@ -2040,6 +2097,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
+      ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
