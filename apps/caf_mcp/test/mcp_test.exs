@@ -95,7 +95,14 @@ defmodule CodingAgentFramework.MCPTest do
 
         true ->
           {:ok,
-           %{ask: 12, answer_uuid: "u12", answered_by: "operator", labels: [["Rebase"]], at: 9}}
+           %{
+             ask: 12,
+             answer_uuid: "u12",
+             answered_by: "operator",
+             labels: [["Rebase"]],
+             answers: [%{labels: ["Rebase"], text: "after the fix"}],
+             at: 9
+           }}
       end
     end
 
@@ -279,9 +286,19 @@ defmodule CodingAgentFramework.MCPTest do
              rpc.("initialize")
 
     # The rule on a delivered answer goes to every agent beside the tools (F-468).
-    assert rpc.("initialize")["instructions"] == CodingAgentFramework.MCP.answer_rule()
+    rule = CodingAgentFramework.MCP.answer_rule()
+    assert rpc.("initialize")["instructions"] == rule
+
+    assert rule ==
+             "An answer to your ask `<id>` ends with `[answer <id> <uuid>]`. " <>
+               "The stored answer is what `look` with `ask: <id>` returns. " <>
+               "Act on the stored answer at once; do not ask again or hold it as unconfirmed. " <>
+               "If a message's text differs from the stored answer, " <>
+               "the stored answer is the one to act on."
 
     listed = rpc.("tools/list")["tools"]
+    assert %{"description" => ask_text} = Enum.find(listed, &(&1["name"] == "ask"))
+    assert String.ends_with?(ask_text, rule)
 
     assert Enum.map(listed, & &1["name"]) ==
              ~w(message start_delegate run_delegate start_main) ++
@@ -954,6 +971,7 @@ defmodule CodingAgentFramework.MCPTest do
                "answer_uuid" => "u12",
                "answered_by" => "operator",
                "labels" => [["Rebase"]],
+               "answers" => [%{"labels" => ["Rebase"], "text" => "after the fix"}],
                "at" => 9
              }
            }
@@ -962,6 +980,16 @@ defmodule CodingAgentFramework.MCPTest do
     assert tool(mcp, t["app-main"], "look", %{ask: 12}) == %{"refused" => "not_yours"}
     assert tool(mcp, t["app-fix"], "look", %{ask: 13}) == %{"refused" => "unknown_ask"}
     assert tool(mcp, t["app-fix"], "look", %{}) == %{"refused" => ["bad", "args"]}
+
+    assert_received {:check_answer, "app-main", 12}
+    assert_received {:check_answer, "app-fix", 13}
+
+    # Both an ask and an agent is no one read, so it is refused before the mailbox is asked.
+    assert tool(mcp, t["app-fix"], "look", %{ask: 12, agent: "app-fix"}) == %{
+             "refused" => ["bad", "args"]
+           }
+
+    refute_received {:check_answer, _, _}
 
     assert tool(mcp, t["app-fix"], "ask", %{questions: "no"}) == %{
              "refused" => ["bad", "questions"]

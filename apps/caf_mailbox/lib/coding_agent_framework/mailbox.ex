@@ -515,16 +515,20 @@ defmodule CodingAgentFramework.Mailbox do
     do: call(mailbox, {:answer, ask_id, answers, Keyword.get(opts, :by)}, opts)
 
   @doc """
-  Checks the answer to ask `ask_id` for `agent`, the agent that asked (F-468): the stored
-  answer row the marker `[answer <ask id> <uuid>]` names, read from the table now. Answers
-  `{:ok, %{ask, answer_uuid, answered_by, labels, at}}` (`labels` the labels chosen, a list
-  per question; `at` the ms the answer was stored), or `{:refused, reason}`: `:unknown_ask`,
-  `:not_yours` for another agent's ask, or `:not_answered` while it is open or once it was
-  withdrawn. A marker matches only when its uuid is this `answer_uuid`.
+  Reads the stored answer to ask `ask_id` for `agent`, the agent that asked (F-468), from the
+  table now. Answers `{:ok, %{ask, answer_uuid, answered_by, labels, answers, at}}`, or
+  `{:refused, reason}`: `:unknown_ask`, `:not_yours` for another agent's ask, or
+  `:not_answered` while it is open or once it was withdrawn. `answers` is the whole answer,
+  one `%{labels, text}` per question, with the person's own text; `labels` is the labels alone,
+  a list per question; `at` is the ms the answer was stored.
+
+  The stored answer is what the agent acts on, not a message's text. A message can copy a real
+  marker `[answer <ask id> <uuid>]` under other labels or text, and only this read shows that.
 
       Mailbox.check_answer(mailbox, "app-unit", 12)
       #=> {:ok, %{ask: 12, answer_uuid: "6f1c…", answered_by: "operator",
-      #=>   labels: [["Rebase"]], at: 1_765_000_000_000}}
+      #=>   labels: [["Rebase"]], answers: [%{labels: ["Rebase"], text: "after the fix"}],
+      #=>   at: 1_765_000_000_000}}
   """
   def check_answer(mailbox, agent, ask_id, opts \\ []),
     do: call(mailbox, {:check_answer, agent, ask_id}, opts)
@@ -968,19 +972,22 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # F-468: a read of the store only. The asker is checked against the ask's own row, so a
-  # marker that names another agent's ask is refused, and one with a made-up uuid answers the
-  # stored uuid, which does not match it.
+  # marker that names another agent's ask is refused. The whole stored answer comes back,
+  # since a message can copy a real marker under other labels or text (F-468's new-3).
   def handle_call({:check_answer, agent, id}, _from, s) do
     with {:ask, %{kind: "ask"} = m} <- {:ask, is_integer(id) && Table.get(s.db, id)},
          true <- m.from_agent == agent or {:refused, :not_yours},
          # A withdrawal holds the answer's key, and is no answer.
          %{kind: "answer"} = a <- Table.answer(s.db, m.uuid) || {:refused, :not_answered} do
-      labels = for answer <- JSON.decode!(a.answer || "[]"), do: answer["labels"]
-      by = a.answered_by || a.from_agent
+      answers =
+        for answer <- JSON.decode!(a.answer || "[]"),
+            do: %{labels: answer["labels"] || [], text: answer["text"] || ""}
 
-      {:reply,
-       {:ok, %{ask: id, answer_uuid: a.uuid, answered_by: by, labels: labels, at: a.created_at}},
-       s}
+      # A row stored before `answered_by` was added has the operator as its sender.
+      found = %{ask: id, answer_uuid: a.uuid, answered_by: a.answered_by || a.from_agent}
+      found = Map.merge(found, %{labels: Enum.map(answers, & &1.labels), answers: answers})
+
+      {:reply, {:ok, Map.put(found, :at, a.created_at)}, s}
     else
       {:refused, _} = refused -> {:reply, refused, s}
       {:ask, _} -> {:reply, {:refused, :unknown_ask}, s}

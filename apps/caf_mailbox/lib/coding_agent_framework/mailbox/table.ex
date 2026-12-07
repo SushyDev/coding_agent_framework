@@ -49,8 +49,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   """
 
-  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449, F-468), so each is
-  # added if missing.
+  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
+  # F-468), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -91,7 +91,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
-  `quiet`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's `subtype` and `is_error`.
+  `quiet`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's `subtype` and
+  `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
