@@ -18,17 +18,20 @@ defmodule Mix.Tasks.Caf.Move do
 
     * `--old-home`, `--new-home`: the framework home's old and new place;
     * `--tree OLD=NEW`: another tree, such as an account home (repeat it);
+    * `--private-tree OLD=NEW`: another tree the group may not read, such as the agents'
+      database's data directory, which keeps the owner's bits alone (`0700`) (repeat it);
     * `--rename FROM=TO`: a folder inside the home renamed on the way (repeat it);
     * `--user`, `--group`: who the trees go to;
     * `--config FILE`: the same as JSON, `{"home": {"old": …, "new": …}, "trees": [{"old": …,
-      "new": …}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
+      "new": …, "group_read": false}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
       "group": "caf"}`; a flag given too is refused;
     * `--apply`: run the steps; refused unless run as root;
     * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
       passed;
-    * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …).
+    * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …);
+      a name that is no step is refused, `{:unknown_step, name}`.
 
-  `git`, `id` and `ps` are found on `PATH`. The task compiles nothing: compile the project as
+  `git`, `id`, `ps`, `chown` and `sync` are found on `PATH`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
   """
 
@@ -40,6 +43,7 @@ defmodule Mix.Tasks.Caf.Move do
     old_home: :string,
     new_home: :string,
     tree: :keep,
+    private_tree: :keep,
     rename: :keep,
     user: :string,
     group: :string,
@@ -80,12 +84,16 @@ defmodule Mix.Tasks.Caf.Move do
   defp from_flags(opts) do
     [
       home: {opts[:old_home], opts[:new_home]},
-      trees: for(t <- Keyword.get_values(opts, :tree), do: pair(t)),
+      trees:
+        for(t <- Keyword.get_values(opts, :tree), do: pair(t)) ++
+          for(t <- Keyword.get_values(opts, :private_tree), do: private(pair(t))),
       renames: for(r <- Keyword.get_values(opts, :rename), do: pair(r)),
       user: opts[:user],
       group: opts[:group]
     ]
   end
+
+  defp private({old, new}), do: {old, new, group_read: false}
 
   defp pair(text) do
     case String.split(text, "=", parts: 2) do
@@ -100,7 +108,7 @@ defmodule Mix.Tasks.Caf.Move do
       {:ok,
        [
          home: {old, new},
-         trees: for(%{"old" => o, "new" => n} <- json["trees"] || [], do: {o, n}),
+         trees: for(%{"old" => o, "new" => n} = t <- json["trees"] || [], do: tree(o, n, t)),
          renames: for(%{"from" => f, "to" => t} <- json["renames"] || [], do: {f, t}),
          user: json["user"],
          group: json["group"]
@@ -110,9 +118,14 @@ defmodule Mix.Tasks.Caf.Move do
     end
   end
 
+  defp tree(old, new, %{"group_read" => false}), do: {old, new, group_read: false}
+  defp tree(old, new, _json), do: {old, new}
+
   defp programs do
     found =
-      for name <- [:git, :id, :ps], into: %{}, do: {name, System.find_executable(to_string(name))}
+      for name <- [:git, :id, :ps, :chown, :sync],
+          into: %{},
+          do: {name, System.find_executable(to_string(name))}
 
     case Enum.find(found, &is_nil(elem(&1, 1))) do
       nil -> {:ok, found}
@@ -148,6 +161,7 @@ defmodule Mix.Tasks.Caf.Move do
   def line({:move, old, new, how}), do: "move #{old} -> #{new} (#{how})"
   def line({:rename, from, to}), do: "rename #{from} -> #{to}"
   def line({:text, path, n}), do: "rewrite text #{path} (#{n} paths)"
+  def line({:text, path, n, :tracked}), do: "rewrite text #{path} (#{n} paths, tracked by git)"
   def line({:link, path, from, to}), do: "rewrite link #{path}: #{from} -> #{to}"
 
   def line({:sqlite, path, table, column, n}),
@@ -156,8 +170,14 @@ defmodule Mix.Tasks.Caf.Move do
   def line({:folder, from, to}), do: "rename folder #{from} -> #{to}"
   def line({:repair, repo, worktrees}), do: "repair #{repo} (#{length(worktrees)} worktrees)"
 
-  def line({:chown, tree, user, group, n}),
+  def line({:chown, tree, user, group, n, true}),
     do: "chown #{tree} to #{user}:#{group}, g+rX,g-w,o-rwx (#{n} entries)"
+
+  def line({:chown, tree, user, group, n, false}),
+    do: "chown #{tree} to #{user}:#{group}, g-rwx,o-rwx (#{n} entries)"
+
+  def line({:hardlinked, path}), do: "leave #{path} alone: another name links to it"
+  def line({:mount_skipped, path}), do: "skip #{path}: a mount point, not walked"
 
   def line({:chown_skipped, tree}), do: "chown #{tree} skipped"
   def line({:remove, old}), do: "remove #{old} (only with --remove-old, after a verify passed)"

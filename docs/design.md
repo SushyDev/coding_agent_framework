@@ -2205,17 +2205,30 @@ directory), the folders renamed inside the home (`checkouts` to `projects`), and
 group. Without `--apply` it is a dry run: it prints every move, rename, rewrite, repair, chown
 and removal with counts, and changes nothing. Its steps are idempotent, and each one's end is
 written to `caf-move.journal` in the new home after its work, so a run that dies is started
-again and goes on. At every start it checks that it runs as root, that the user exists with
-the group as its primary group, and that each home is drained: no tree holds `home.lock`, no
-agent or service of `caf.db` runs by pid and start time, and no job is open. Then it moves each
+again and goes on. A run holds both homes' `home.lock` from its check to its end, so no app
+starts under it; the old home's lock stays at the old place. At every start it checks that it
+runs as root, that the user exists with the group as its primary group, and that each home is
+drained: no tree holds `home.lock`, no agent or service of `caf.db` runs by pid and start time,
+and no job is open. Then it moves each
 tree (a rename, or across filesystems a copy compared before it is renamed into place), renames
 the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
 values, found by a scan of every text column and never by a list of columns; Claude Code's
-project folders are renamed by their encoded path. It runs `git worktree repair` in each
-checkout, gives the trees to the user with the group's read, and verifies: no old prefix left,
-no prunable worktree, and every agent row's `cwd` there. Only with `--remove-old`, after a
-verify passed, does it remove what is left at the old places. It refuses a move whose paths
-nest, and touches nothing outside its trees: a walk never follows a link.
+project folders are renamed when their name is exactly a moved folder's encoded path. It runs
+`git worktree repair` in each checkout, gives the trees to the user with the group's read (a
+tree marked `group_read: false`, such as the agents' database's data directory, keeps the
+owner's bits alone), and verifies: no old prefix left, no prunable worktree, and the `cwd` of
+every agent row not ended or failed there. A verify that cannot read `caf.db` or run git is
+unknown, never a pass. Only with `--remove-old` does it remove the old places: it verifies
+again, deletes only what its journal records (a copy's old place while it is as it was copied,
+and the old home's lock files), then removes each old place with `rmdir`; anything else there
+refuses the remove by name and stays. It refuses a move whose paths nest, and touches nothing
+outside its trees: a walk never follows a link nor leaves its root's device, the chown leaves a
+file another name links to alone, and no mode it writes keeps a setuid, setgid or sticky bit.
+
+A journal whose first line is not a plan is `journal_unreadable`. An empty journal is one the
+host lost while the run made it, before any step: the operator removes it and runs again. Any
+other is one edited by hand: the operator puts back its `plan` line, as the dry run of the same
+move would write it, and keeps its other lines.
 
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after
@@ -5110,12 +5123,16 @@ another run of its prefix holds one).
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place
 or not, moved by a rename or by a copy under a partial name then renamed; the rewrite done in
 part by a run that dies; the repair, the chown, the verify and the removal; runs that die
-anywhere, and the operator who starts the tree again between runs and stops it. Invariants
-`NoLoss` (each tree is whole at one place or the other), `JournalTrue` (the journal never holds
-a step not done), `ActsDrained` (no step works while the tree runs) and `CopyOnlyAcross`;
-properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place alone). Breaks:
-`JournalFirst` (a step's end journaled before its work), `RemoveUnverified` (the old place
-removed before a verify passed) and `CheckOnce` (the drain checked only at the first start).
+anywhere; the run's hold of the homes' locks, and the operator who starts the tree again at any
+time the hold allows and stops it; a write at an old place after its tree moved, which the
+operator deals with when the remove refuses it. Invariants `NoLoss` (each tree is whole at one
+place or the other), `JournalTrue` (the journal never holds a step not done), `ActsDrained` (no
+step works while the tree runs), `CopyOnlyAcross` and `NoLostWrite` (the remove never deletes
+such a write); properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place
+alone). Breaks: `JournalFirst` (a step's end journaled before its work), `RemoveUnverified` (the
+old place removed before a verify passed), `CheckOnce` (the drain checked only at the first
+start), `NoHold` (the lock checked and let go, not held) and `RemoveBlind` (the old place
+deleted whole).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

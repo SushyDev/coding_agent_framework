@@ -7,22 +7,33 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   **A mapping** is a list of `{old, new}` absolute paths, the longest old first, so a path inside
   a more specific old (`<old home>/checkouts`) takes that one's new. An old prefix counts only
-  where no letter, digit, `.`, `_` or `-` follows it, so `/a/b` never rewrites `/a/bc`.
+  where no letter, digit, `.`, `_`, `/` or `-` comes before it and no letter, digit, `.`, `_` or
+  `-` follows it, so `/a/b` never rewrites `/a/bc` or `/x/a/b`. A path written with JSON's `\\/`
+  for each `/` counts too, and is rewritten in the same form.
+
+  **The walk** stays on the device of the tree's root, as `find -xdev` does: a mount point under
+  it is neither visited nor entered, and `mounts/1` lists them. It never follows a link.
 
   **What is read.** A file whose first bytes are SQLite's header is read through SQL: every text
   value of every column of every table. Any other file is text when it holds no NUL byte and is
   valid UTF-8, and binary otherwise (git's objects, packs and index, compiled code), which is
-  neither read nor rewritten. A link's target is read, and never followed. A directory named
-  `objects` inside `.git` is not walked: it holds git's compressed objects alone.
+  neither read nor rewritten. A text file is read a megabyte at a time, cut after its last
+  newline, so a large one is never held whole. A link's target is read, and never followed. The
+  scan and the rewrite do not walk `.git/objects`, which holds git's compressed objects alone;
+  the digest, the chown and the counts do.
 
-  **What is written** is written whole: a text file to `<file>.caf-move-tmp`, synced, its mode
-  set, then renamed over the file; a link made anew beside it and renamed over it; a SQLite file
-  in one transaction. A run that dies leaves the old file or the new one, and at most a stray
+  **What is written** is written whole: a text file to `<file>.caf-move-tmp`, made new (never
+  opened if something is there), synced, its mode set, then renamed over the file; a link made
+  anew beside it and renamed over it; a SQLite file in one transaction, and only when no other
+  name links to it. A mode written is masked with `0o777`: no setuid, setgid or sticky bit is
+  ever copied or set. A run that dies leaves the old file or the new one, and at most a stray
   temporary file, which `remove_strays/1` removes.
 
       iex> alias CodingAgentFramework.HomeMove.Files
-      iex> Files.replace("cd /a/b/x; ls /a/bc", [{"/a/b", "/n"}])
-      "cd /n/x; ls /a/bc"
+      iex> Files.replace("cd /a/b/x; ls /a/bc /x/a/b", [{"/a/b", "/n"}])
+      "cd /n/x; ls /a/bc /x/a/b"
+      iex> Files.replace(~s({"cwd":"\\\\/a\\\\/b\\\\/x"}), [{"/a/b", "/n"}])
+      ~s({"cwd":"\\\\/n\\\\/x"})
       iex> Files.encode("/home/me/.local/agents")
       "-home-me--local-agents"
   """
@@ -34,12 +45,14 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @sqlite "SQLite format 3" <> <<0>>
   @tmp ".caf-move-tmp"
   @partial ".caf-move-partial"
+  @chunk 1_048_576
 
   @type mapping :: [{String.t(), String.t()}]
   @type found ::
           {:text, String.t(), pos_integer}
           | {:link, String.t(), String.t(), String.t()}
           | {:sqlite, String.t(), String.t(), String.t(), pos_integer}
+          | {:hardlinked, String.t()}
           | {:folder, String.t(), String.t()}
 
   @doc "The suffix of a text file or link being written whole."
@@ -54,17 +67,27 @@ defmodule CodingAgentFramework.HomeMove.Files do
   """
   @spec replace(String.t(), mapping) :: String.t()
   def replace(text, mapping) do
+    mapping = expand(mapping)
     news = Map.new(mapping)
     Regex.replace(regex(mapping), text, &Map.fetch!(news, &1))
   end
 
   @doc "How many old prefixes `text` holds, by `mapping`."
   @spec count(String.t(), mapping) :: non_neg_integer
-  def count(text, mapping), do: length(Regex.scan(regex(mapping), text))
+  def count(text, mapping), do: length(Regex.scan(regex(expand(mapping)), text))
+
+  # Each pair, and each pair as JSON may write it (`\/` for `/`), the longest old first.
+  defp expand(mapping) do
+    escaped =
+      for {old, new} <- mapping,
+          do: {String.replace(old, "/", "\\/"), String.replace(new, "/", "\\/")}
+
+    Enum.sort_by(Enum.uniq(mapping ++ escaped), &(-byte_size(elem(&1, 0))))
+  end
 
   defp regex(mapping) do
     olds = mapping |> Enum.map(&Regex.escape(elem(&1, 0))) |> Enum.join("|")
-    Regex.compile!("(?:#{olds})(?![A-Za-z0-9._-])")
+    Regex.compile!("(?<![A-Za-z0-9._/-])(?:#{olds})(?![A-Za-z0-9._-])")
   end
 
   @doc """
@@ -77,36 +100,100 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @doc """
   Calls `fun.(path, stat, acc)` for `root` and every entry under it, a directory before its
   entries, in name order, by `File.lstat/1`: a link is an entry, never followed. Answers the
-  last `acc`, or `acc` for a `root` that is not there. `skip` names paths not visited.
+  last `acc`, or `acc` for a `root` that is not there. Options: `skip`, paths not visited;
+  `objects: true` walks `.git/objects` too; `on_mount`, `fun.(path, acc)` for an entry on
+  another device than `root`, which is not visited.
   """
-  @spec walk(String.t(), acc, (String.t(), File.Stat.t(), acc -> acc), [String.t()]) :: acc
+  @spec walk(String.t(), acc, (String.t(), File.Stat.t(), acc -> acc), keyword) :: acc
         when acc: term
-  def walk(root, acc, fun, skip \\ []) do
+  def walk(root, acc, fun, opts \\ []) do
     case File.lstat(root) do
-      {:ok, stat} -> if root in skip, do: acc, else: entry(root, stat, acc, fun, skip)
-      {:error, :enoent} -> acc
-      {:error, reason} -> raise File.Error, reason: reason, action: "read", path: root
+      {:ok, stat} ->
+        walker = %{
+          fun: fun,
+          skip: Keyword.get(opts, :skip, []),
+          objects: Keyword.get(opts, :objects, false),
+          on_mount: Keyword.get(opts, :on_mount, fn _path, acc -> acc end),
+          device: device(stat)
+        }
+
+        if root in walker.skip, do: acc, else: entry(root, stat, acc, walker)
+
+      {:error, :enoent} ->
+        acc
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read", path: root
     end
   end
 
-  defp entry(path, %File.Stat{type: :directory} = stat, acc, fun, skip) do
-    acc = fun.(path, stat, acc)
+  defp entry(path, stat, acc, walker) do
+    cond do
+      device(stat) != walker.device -> walker.on_mount.(path, acc)
+      stat.type == :directory -> directory(path, stat, acc, walker)
+      true -> walker.fun.(path, stat, acc)
+    end
+  end
 
-    if Path.basename(path) == "objects" and Path.basename(Path.dirname(path)) == ".git" do
+  defp directory(path, stat, acc, walker) do
+    acc = walker.fun.(path, stat, acc)
+
+    if not walker.objects and Path.basename(path) == "objects" and
+         Path.basename(Path.dirname(path)) == ".git" do
       acc
     else
       path
       |> File.ls!()
       |> Enum.sort()
-      |> Enum.reduce(acc, &walk(Path.join(path, &1), &2, fun, skip))
+      |> Enum.reduce(acc, fn name, acc ->
+        child = Path.join(path, name)
+        if child in walker.skip, do: acc, else: entry(child, File.lstat!(child), acc, walker)
+      end)
     end
   end
 
-  defp entry(path, stat, acc, fun, _skip), do: fun.(path, stat, acc)
+  defp device(stat), do: {stat.major_device, stat.minor_device}
+
+  @doc "Every mount point under `roots` the walk does not enter, as `{:mount_skipped, path}`."
+  @spec mounts([String.t()]) :: [{:mount_skipped, String.t()}]
+  def mounts(roots) do
+    for root <- roots,
+        found <-
+          Enum.reverse(
+            walk(root, [], fn _path, _stat, acc -> acc end,
+              objects: true,
+              on_mount: &[{:mount_skipped, &1} | &2]
+            )
+          ),
+        do: found
+  end
 
   @doc """
-  What `path`, a regular file, is: `:sqlite`, `:text` or `:binary`, from its first 8 KiB; a
-  file that passes as text there is read whole by the caller, which checks the rest.
+  Every regular file under `roots` that another name links to (more than one link), as
+  `{:hardlinked, path}`: the chown leaves it alone, as its other name may lie outside the trees.
+  """
+  @spec hardlinked([String.t()]) :: [{:hardlinked, String.t()}]
+  def hardlinked(roots) do
+    for root <- roots,
+        found <-
+          Enum.reverse(
+            walk(
+              root,
+              [],
+              fn path, stat, acc ->
+                if stat.type == :regular and stat.links > 1,
+                  do: [{:hardlinked, path} | acc],
+                  else: acc
+              end,
+              objects: true
+            )
+          ),
+        do: found
+  end
+
+  @doc """
+  What `path`, a regular file, is from its first 8 KiB: `:sqlite`, `:binary` (a NUL byte), or
+  `:text`; a file that passes as text there is read whole by the caller, which checks the rest.
   """
   @spec kind(String.t()) :: :sqlite | :text | :binary
   def kind(path) do
@@ -122,11 +209,47 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp text?(content), do: String.valid?(content) and :binary.match(content, <<0>>) == :nomatch
 
+  # Folds `fun` over `path`'s text in pieces that end at a newline (or at the end), a megabyte
+  # read at a time. A newline never lies inside a UTF-8 sequence or an old prefix, so each piece
+  # is checked and matched alone. Answers `{:ok, acc}`, or `:binary` at the first piece that is
+  # not text.
+  defp fold_text(path, acc, fun) do
+    File.open!(path, [:read, :binary], &fold_text(&1, path, "", acc, fun))
+  end
+
+  defp fold_text(io, path, carry, acc, fun) do
+    case IO.binread(io, @chunk) do
+      :eof ->
+        if carry == "", do: {:ok, acc}, else: piece(carry, acc, fun)
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read", path: path
+
+      data ->
+        buffer = carry <> data
+
+        case :binary.matches(buffer, "\n") do
+          [] ->
+            fold_text(io, path, buffer, acc, fun)
+
+          newlines ->
+            {at, 1} = List.last(newlines)
+            {head, rest} = :erlang.split_binary(buffer, at + 1)
+
+            with {:ok, acc} <- piece(head, acc, fun),
+                 do: fold_text(io, path, rest, acc, fun)
+        end
+    end
+  end
+
+  defp piece(text, acc, fun), do: if(text?(text), do: {:ok, fun.(text, acc)}, else: :binary)
+
   @doc """
   Everything under `roots` that still holds an old prefix of `mapping`: text files (with how
   many), links (with their target and its rewrite), SQLite columns (with how many rows), and
   Claude Code's project folders (with their new name). Changes nothing; `skip` names paths not
-  read (the journal). Answers `{:ok, found}` or `{:unknown, {:sqlite, path, reason}}`.
+  read (the journal, the held locks). Answers `{:ok, found}` or `{:unknown, {:sqlite, path,
+  reason}}`.
   """
   @spec scan([String.t()], mapping, [String.t()]) ::
           {:ok, [found]} | {:unknown, {:sqlite, String.t(), term}}
@@ -134,7 +257,8 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   Rewrites what `scan/3` finds: each text file and link written whole with every old prefix
-  replaced, each SQLite file's values updated in one transaction, and each project folder
+  replaced, each SQLite file's values updated in one transaction (a file another name links to
+  is `{:hardlinked, path}` and left alone, so the verify finds it), and each project folder
   renamed (`rename_folders/2`, first). Answers `{:ok, done}`, `done` as `scan/3`'s, or
   `{:refused, {:target_exists, path}}` for a folder whose new name is taken, or `{:unknown,
   {:sqlite, path, reason}}`.
@@ -152,7 +276,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp over(roots, mapping, skip, mode) do
     found =
       for root <- roots, reduce: [] do
-        acc -> walk(root, acc, &visit(&1, &2, &3, mapping, mode), skip)
+        acc -> walk(root, acc, &visit(&1, &2, &3, mapping, mode), skip: skip)
       end
 
     case Enum.find(found, &match?({:unknown, _}, &1)) do
@@ -178,6 +302,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
     case kind(path) do
       :binary -> acc
       :text -> text(path, stat, acc, mapping, mode)
+      :sqlite when mode == :rewrite and stat.links > 1 -> [{:hardlinked, path} | acc]
       :sqlite -> sqlite(path, mapping, mode) ++ acc
     end
   end
@@ -185,11 +310,9 @@ defmodule CodingAgentFramework.HomeMove.Files do
   defp visit(_path, _stat, acc, _mapping, _mode), do: acc
 
   defp text(path, stat, acc, mapping, mode) do
-    content = File.read!(path)
-
-    case text?(content) and count(content, mapping) do
-      n when is_integer(n) and n > 0 ->
-        if mode == :rewrite, do: write_whole(path, replace(content, mapping), stat.mode)
+    case fold_text(path, 0, fn piece, n -> n + count(piece, mapping) end) do
+      {:ok, n} when n > 0 ->
+        if mode == :rewrite, do: write_whole(path, mapping, stat.mode)
         [{:text, path, n} | acc]
 
       _ ->
@@ -197,10 +320,22 @@ defmodule CodingAgentFramework.HomeMove.Files do
     end
   end
 
-  defp write_whole(path, content, mode) do
+  # A temporary file made new (`:exclusive`), so a link or file already at its name is never
+  # opened, let alone written through.
+  defp write_whole(path, mapping, mode) do
     tmp = path <> @tmp
-    File.write!(tmp, content, [:sync])
-    File.chmod!(tmp, mode &&& 0o7777)
+    out = File.open!(tmp, [:write, :binary, :exclusive])
+
+    try do
+      {:ok, :ok} =
+        fold_text(path, :ok, fn piece, :ok -> IO.binwrite(out, replace(piece, mapping)) end)
+
+      :ok = :file.sync(out)
+    after
+      File.close(out)
+    end
+
+    File.chmod!(tmp, mode &&& 0o777)
     File.rename!(tmp, path)
   end
 
@@ -286,7 +421,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   defp column(db, path, table, column, mapping, mode) do
     {t, c} = {quote_name(table), quote_name(column)}
-    olds = Enum.map(mapping, &elem(&1, 0))
+    olds = Enum.map(expand(mapping), &elem(&1, 0))
 
     any =
       olds
@@ -337,19 +472,42 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   The project folders of every Claude Code config folder under `roots` (one that holds a
-  `.claude.json`) whose name is an old prefix's encoding (`encode/1`), as `{:folder, path,
-  new_path}`.
+  `.claude.json`) whose name is exactly the encoding (`encode/1`) of a folder in the trees at its
+  old place, as `{:folder, path, new_path}`, `new_path` named by that folder's new place. A
+  folder's old place is its own path before the move, and its path mapped back after it. A name
+  is never matched by its beginning alone: `/o-x` and `/o/x` encode alike, and only a folder
+  that is there decides.
   """
   @spec folders([String.t()], mapping) :: [{:folder, String.t(), String.t()}]
   def folders(roots, mapping) do
+    names = encodings(roots, mapping)
+
     for root <- roots,
         dir <- config_dirs(root),
         projects = Path.join(dir, "projects"),
         File.dir?(projects),
         name <- Enum.sort(File.ls!(projects)),
-        new = renamed(name, mapping),
+        {:ok, new} <- [Map.fetch(names, name)],
         new != name,
         do: {:folder, Path.join(projects, name), Path.join(projects, new)}
+  end
+
+  defp encodings(roots, mapping) do
+    back = Enum.sort_by(for({old, new} <- mapping, do: {new, old}), &(-byte_size(elem(&1, 0))))
+
+    for root <- roots,
+        dir <- dirs(root),
+        old <- Enum.uniq([dir, replace(dir, back)]),
+        new = replace(old, mapping),
+        new != old,
+        into: %{},
+        do: {encode(old), encode(new)}
+  end
+
+  defp dirs(root) do
+    root
+    |> walk([], fn path, stat, acc -> if stat.type == :directory, do: [path | acc], else: acc end)
+    |> Enum.reverse()
   end
 
   defp config_dirs(root) do
@@ -360,24 +518,6 @@ defmodule CodingAgentFramework.HomeMove.Files do
         else: acc
     end)
     |> Enum.reverse()
-  end
-
-  # Two paths can encode alike (`/a/b-c` and `/a/b/c`); the longest old prefix wins, as in text.
-  defp renamed(name, mapping) do
-    Enum.find_value(mapping, name, fn {old, new} ->
-      prefix = encode(old)
-
-      cond do
-        name == prefix ->
-          encode(new)
-
-        String.starts_with?(name, prefix <> "-") ->
-          encode(new) <> String.replace_prefix(name, prefix, "")
-
-        true ->
-          nil
-      end
-    end)
   end
 
   @doc """
@@ -406,13 +546,18 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Moves `source` to `target`, idempotent, so a run that died is started again on it:
 
     * `source` there, `target` not: a rename, `{:ok, :renamed}`; across filesystems a copy
-      (`copy/2`), `{:ok, :copied}`;
+      (`copy/2`), `{:ok, :copied, print}`;
     * `source` gone, `target` there: an earlier run renamed it, `{:ok, :moved_before}`;
-    * both there: an earlier run copied it, `{:ok, :copied_before}` when the two compare equal
-      (`digest/1`), else `{:refused, {:copy_differs, target}}`;
+    * both there: an earlier run copied it, `{:ok, :copied_before, print}` when the two compare
+      equal (`digest/1`), else `{:refused, {:copy_differs, target}}`;
     * neither: `{:refused, {:missing, source}}`.
+
+  `print` is `fingerprint/1` of `source` as it was copied, for the remove to compare again.
   """
-  @spec move(String.t(), String.t()) :: {:ok, atom} | {:refused, term}
+  @spec move(String.t(), String.t()) ::
+          {:ok, :renamed | :moved_before}
+          | {:ok, :copied | :copied_before, String.t()}
+          | {:refused, term}
   def move(source, target) do
     case {exists?(source), exists?(target)} do
       {true, false} ->
@@ -435,8 +580,10 @@ defmodule CodingAgentFramework.HomeMove.Files do
         {:ok, :moved_before}
 
       {true, true} ->
-        if digest(source) == digest(target),
-          do: {:ok, :copied_before},
+        digest = digest(source)
+
+        if digest == digest(target),
+          do: {:ok, :copied_before, print(digest)},
           else: {:refused, {:copy_differs, target}}
 
       {false, false} ->
@@ -447,39 +594,43 @@ defmodule CodingAgentFramework.HomeMove.Files do
   @doc """
   Copies `source` to `target` across filesystems: into `<target>.caf-move-partial` (a partial
   copy an earlier run left removed first), compared with `source` (`digest/1`), then renamed to
-  `target`. Each directory and file keeps its mode, and each link its target. A socket, a pipe
-  or a device is not copied: the tree makes its sockets anew. Answers `{:ok, :copied}`, or
-  `{:refused, {:copy_differs, partial}}`.
+  `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
+  target. A socket, a pipe, a device or a mount point is not copied: the tree makes its sockets
+  anew. Answers `{:ok, :copied, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
-  @spec copy(String.t(), String.t()) :: {:ok, :copied} | {:refused, term}
+  @spec copy(String.t(), String.t()) :: {:ok, :copied, String.t()} | {:refused, term}
   def copy(source, target) do
     partial = target <> @partial
     File.rm_rf!(partial)
-    copy_entry(source, partial)
+    copy_entry(source, partial, device(File.lstat!(source)))
+    digest = digest(source)
 
-    if digest(source) == digest(partial) do
+    if digest == digest(partial) do
       File.rename!(partial, target)
-      {:ok, :copied}
+      {:ok, :copied, print(digest)}
     else
       {:refused, {:copy_differs, partial}}
     end
   end
 
-  defp copy_entry(source, target) do
+  defp copy_entry(source, target, device) do
     stat = File.lstat!(source)
+    if device(stat) == device, do: copy_kind(source, target, stat, device), else: :skipped
+  end
 
+  defp copy_kind(source, target, stat, device) do
     case stat.type do
       :directory ->
         File.mkdir!(target)
 
         for name <- File.ls!(source),
-            do: copy_entry(Path.join(source, name), Path.join(target, name))
+            do: copy_entry(Path.join(source, name), Path.join(target, name), device)
 
-        File.chmod!(target, stat.mode &&& 0o7777)
+        File.chmod!(target, stat.mode &&& 0o777)
 
       :regular ->
         File.copy!(source, target)
-        File.chmod!(target, stat.mode &&& 0o7777)
+        File.chmod!(target, stat.mode &&& 0o777)
 
       :symlink ->
         File.ln_s!(File.read_link!(source), target)
@@ -491,20 +642,39 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   @doc """
   A tree's contents, to compare a copy with its source: each directory, file and link by its
-  path inside the tree, with its type, its mode, and a file's SHA-256 or a link's target.
+  path inside the tree, with its type, its mode (masked with `0o777`, as a copy keeps it), and a
+  file's SHA-256 or a link's target. It walks everything on the root's device, `.git/objects`
+  included.
   """
   @spec digest(String.t()) :: %{String.t() => tuple}
   def digest(root) do
-    walk(root, %{}, fn path, stat, acc ->
-      key = Path.relative_to(path, root)
+    walk(
+      root,
+      %{},
+      fn path, stat, acc ->
+        key = Path.relative_to(path, root)
 
-      case stat.type do
-        :directory -> Map.put(acc, key, {:directory, stat.mode &&& 0o7777})
-        :regular -> Map.put(acc, key, {:regular, stat.mode &&& 0o7777, hash(path)})
-        :symlink -> Map.put(acc, key, {:symlink, File.read_link!(path)})
-        _other -> acc
-      end
-    end)
+        case stat.type do
+          :directory -> Map.put(acc, key, {:directory, stat.mode &&& 0o777})
+          :regular -> Map.put(acc, key, {:regular, stat.mode &&& 0o777, hash(path)})
+          :symlink -> Map.put(acc, key, {:symlink, File.read_link!(path)})
+          _other -> acc
+        end
+      end,
+      objects: true
+    )
+  end
+
+  @doc "A short text for a tree's `digest/1`, to keep in the journal and compare later."
+  @spec fingerprint(String.t()) :: String.t()
+  def fingerprint(root), do: print(digest(root))
+
+  defp print(digest) do
+    digest
+    |> Enum.sort()
+    |> :erlang.term_to_binary()
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
   end
 
   defp hash(path) do
@@ -515,43 +685,114 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   @doc """
-  Gives every entry under `root` but a link to `uid` and `gid`, with the mode F-467's
-  workstation role wants: the owner's bits kept, the group's read (and search, for a directory
-  or a program), and nothing for others (`chmod -R g+rX,g-w,o-rwx`). A link is left alone: its
-  own owner reaches nothing, and a chown through it would reach its target. Answers how many.
+  Gives every entry under `root` (`.git/objects` included) to `uid` and `gid`, with the mode
+  F-467's workstation role wants (`role_mode/2`). Options: `chown`, the `chown` program's path,
+  for the links; `group_read` (`true` unless given).
+
+  It never reaches through a link. A link is given with `chown -h`, which changes the link
+  alone. A regular file another name links to is left alone and listed, `{:hardlinked, path}`,
+  as that name may lie outside the tree. Each entry's device and inode are read again just
+  before its chown and chmod; one that changed since the walk read it is left alone and listed,
+  `{:changed, path}`. Answers `{:ok, %{owned: n, links: n, skipped: list}}` or `{:unknown,
+  {:chown, status, output}}`.
   """
-  @spec own(String.t(), non_neg_integer, non_neg_integer) :: non_neg_integer
-  def own(root, uid, gid) do
-    walk(root, 0, fn path, stat, n ->
-      if stat.type == :symlink do
-        n
-      else
-        File.chown!(path, uid)
-        File.chgrp!(path, gid)
-        File.chmod!(path, role_mode(stat))
-        n + 1
+  @spec own(String.t(), non_neg_integer, non_neg_integer, keyword) ::
+          {:ok, %{owned: non_neg_integer, links: non_neg_integer, skipped: list}}
+          | {:unknown, term}
+  def own(root, uid, gid, opts) do
+    group_read = Keyword.get(opts, :group_read, true)
+
+    {owned, links, skipped} =
+      walk(
+        root,
+        {0, [], []},
+        fn path, stat, {n, links, skipped} ->
+          cond do
+            stat.type == :symlink ->
+              {n, [path | links], skipped}
+
+            stat.type == :regular and stat.links > 1 ->
+              {n, links, [{:hardlinked, path} | skipped]}
+
+            not same?(path, stat) ->
+              {n, links, [{:changed, path} | skipped]}
+
+            true ->
+              File.chown!(path, uid)
+              File.chgrp!(path, gid)
+              File.chmod!(path, role_mode(stat, group_read))
+              {n + 1, links, skipped}
+          end
+        end,
+        objects: true
+      )
+
+    with :ok <- chown_links(Keyword.fetch!(opts, :chown), Enum.reverse(links), uid, gid) do
+      {:ok, %{owned: owned, links: length(links), skipped: Enum.reverse(skipped)}}
+    end
+  end
+
+  defp same?(path, stat) do
+    case File.lstat(path) do
+      {:ok, now} ->
+        now.type == stat.type and now.inode == stat.inode and device(now) == device(stat)
+
+      {:error, _} ->
+        false
+    end
+  end
+
+  defp chown_links(chown, links, uid, gid) do
+    links
+    |> Enum.chunk_every(200)
+    |> Enum.reduce_while(:ok, fn batch, :ok ->
+      case System.cmd(chown, ["-h", "#{uid}:#{gid}", "--" | batch], stderr_to_stdout: true) do
+        {_, 0} -> {:cont, :ok}
+        {out, status} -> {:halt, {:unknown, {:chown, status, out}}}
       end
     end)
   end
 
   @doc """
-  The mode `own/3` gives an entry: the owner's bits, the group's read, and the group's search
-  for a directory or a file anyone may run.
+  The mode `own/4` gives an entry: the owner's bits; with `group_read`, the group's read, and
+  the group's search for a directory or a file anyone may run; nothing for others, and no
+  setuid, setgid or sticky bit.
 
-      iex> CodingAgentFramework.HomeMove.Files.role_mode(%File.Stat{type: :regular, mode: 0o100664})
+      iex> CodingAgentFramework.HomeMove.Files.role_mode(%File.Stat{type: :regular, mode: 0o104664})
       0o640
       iex> CodingAgentFramework.HomeMove.Files.role_mode(%File.Stat{type: :directory, mode: 0o40777})
       0o750
+      iex> CodingAgentFramework.HomeMove.Files.role_mode(%File.Stat{type: :directory, mode: 0o40755}, false)
+      0o700
   """
-  @spec role_mode(File.Stat.t()) :: non_neg_integer
-  def role_mode(%File.Stat{type: type, mode: mode}) do
+  @spec role_mode(File.Stat.t(), boolean) :: non_neg_integer
+  def role_mode(%File.Stat{type: type, mode: mode}, group_read \\ true) do
     search = if type == :directory or (mode &&& 0o111) != 0, do: 0o010, else: 0
-    (mode &&& 0o700) ||| 0o040 ||| search
+    if group_read, do: (mode &&& 0o700) ||| 0o040 ||| search, else: mode &&& 0o700
   end
 
-  @doc "How many entries under `root`, links included."
+  @doc "How many entries under `root`, links and `.git/objects` included."
   @spec entries(String.t()) :: non_neg_integer
-  def entries(root), do: walk(root, 0, fn _path, _stat, n -> n + 1 end)
+  def entries(root), do: walk(root, 0, fn _path, _stat, n -> n + 1 end, objects: true)
+
+  @doc """
+  Syncs each directory in `dirs` with the `sync` program at `sync`, so the renames and the
+  files made in them last through a crash of the host. Answers `:ok` or `{:unknown, {:sync,
+  status, output}}`.
+  """
+  @spec sync_dirs(String.t(), [String.t()]) :: :ok | {:unknown, term}
+  def sync_dirs(sync, dirs) do
+    dirs
+    |> Enum.uniq()
+    |> Enum.filter(&File.dir?/1)
+    |> Enum.chunk_every(200)
+    |> Enum.reduce_while(:ok, fn batch, :ok ->
+      case System.cmd(sync, ["--" | batch], stderr_to_stdout: true) do
+        {_, 0} -> {:cont, :ok}
+        {out, status} -> {:halt, {:unknown, {:sync, status, out}}}
+      end
+    end)
+  end
 
   @doc """
   Every git checkout under `roots` (a directory with a `.git` directory) with the worktrees its
@@ -580,7 +821,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
     if File.dir?(dir) do
       for name <- Enum.sort(File.ls!(dir)),
           {:ok, gitdir} <- [File.read(Path.join([dir, name, "gitdir"]))],
-          do: gitdir |> String.trim() |> Path.dirname()
+          do: gitdir |> String.trim_trailing("\n") |> Path.dirname()
     else
       []
     end
