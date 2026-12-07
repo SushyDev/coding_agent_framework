@@ -24,7 +24,12 @@ defmodule CodingAgentFramework.Scheduler.Table do
   owner gave the `Scheduler`, kept in the row so a restart does not start the line again.
   `kept` (F-452) is how many times its request's time was a kept place's, for a request under a
   place key, and `taken_by` the id of the request that took the place this row's ended wait
-  kept, written once (`take/3`).
+  kept, written once (`take/3`). `end_asked` (F-465) is `"held"` once an operator's hold that
+  asked `end` marked the lease: its job is to end, and `Jobs` reads the mark on its lease.
+
+  `host_holds` (F-465, `Pool.tla`'s `held`): one row per pool host an operator holds, with its
+  `why`, `since` (ms) and `end_work` (1 when the hold asked its work to end). A row, so a
+  restart keeps the hold; the grant reads it in its own transaction (`held_hosts/1`).
 
   The `id` is the lease's fencing token: `AUTOINCREMENT` never hands an id out twice, so a
   later lease always has a greater id.
@@ -49,7 +54,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun unknown_since kept taken_by)a
+              estimate short overrun unknown_since kept taken_by end_asked)a
+  @holds ~w(host why since end_work)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS leases (
@@ -60,6 +66,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE UNIQUE INDEX IF NOT EXISTS leases_request ON leases (request_id)
     WHERE outcome = 'granted';
   CREATE INDEX IF NOT EXISTS leases_held ON leases (outcome, released_at);
+  CREATE TABLE IF NOT EXISTS host_holds (
+    host TEXT PRIMARY KEY, why TEXT NOT NULL, since INTEGER NOT NULL, end_work INTEGER NOT NULL);
   """
 
   # A pool lease's (F-370; its run's name, F-399; its copy's key, F-400), added to a file made
@@ -78,7 +86,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
     "unknown_since INTEGER",
     # F-452: a place key's count, and the request that took this ended wait's place.
     "kept INTEGER",
-    "taken_by TEXT"
+    "taken_by TEXT",
+    # F-465: why a hold asked this lease's work to end.
+    "end_asked TEXT"
   ]
   # A request asked again is looked up by the place it took (F-452).
   @then "CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;"
@@ -281,6 +291,67 @@ defmodule CodingAgentFramework.Scheduler.Table do
   """
   @spec taken(db, String.t()) :: map | nil
   def taken(db, request_id), do: List.last(select(db, "taken_by = ?1", [request_id]))
+
+  @doc """
+  Holds pool host `host` (F-465, `Pool.tla`'s `Hold`): one immediate transaction writes its row
+  and, when `end_work`, marks each unreleased lease on it `end_asked = "held"`. Answers
+  `{:held, ids}`, the ids marked, or `:already_held` when a row is there, which it leaves as it
+  is.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "holds.db")
+      iex> alias CodingAgentFramework.Scheduler.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> Table.hold(db, "a", "too hot", 5, false)
+      {:held, []}
+      iex> Table.hold(db, "a", "again", 6, true)
+      :already_held
+      iex> Table.held_hosts(db)
+      [%{host: "a", why: "too hot", since: 5, end_work: false}]
+      iex> Table.release_hold(db, "a")
+      :released
+      iex> Table.release_hold(db, "a")
+      :not_held
+  """
+  @spec hold(db, String.t(), String.t(), integer, boolean) :: {:held, [integer]} | :already_held
+  def hold(db, host, why, now, end_work) do
+    Store.transaction(db, fn ->
+      sql =
+        "INSERT INTO host_holds (host, why, since, end_work) VALUES (?1, ?2, ?3, ?4) " <>
+          "ON CONFLICT (host) DO NOTHING RETURNING host"
+
+      case Store.query(db, sql, [host, why, now, if(end_work, do: 1, else: 0)]) do
+        [] -> :already_held
+        [[^host]] -> {:held, if(end_work, do: end_asked(db, host), else: [])}
+      end
+    end)
+  end
+
+  defp end_asked(db, host) do
+    sql =
+      "UPDATE leases SET end_asked = 'held' WHERE host = ?1 AND outcome = 'granted' " <>
+        "AND released_at IS NULL RETURNING id"
+
+    db |> Store.query(sql, [host]) |> Enum.map(fn [id] -> id end) |> Enum.sort()
+  end
+
+  @doc "Takes `host`'s hold row away: `:released`, or `:not_held` when there was none."
+  @spec release_hold(db, String.t()) :: :released | :not_held
+  def release_hold(db, host) do
+    case Store.query(db, "DELETE FROM host_holds WHERE host = ?1 RETURNING host", [host]) do
+      [[^host]] -> :released
+      [] -> :not_held
+    end
+  end
+
+  @doc "Every hold row, by host: `%{host, why, since, end_work}`."
+  @spec held_hosts(db) :: [
+          %{host: String.t(), why: String.t(), since: integer, end_work: boolean}
+        ]
+  def held_hosts(db) do
+    db
+    |> Store.select("host_holds", @holds, "1 = 1 ORDER BY host", [])
+    |> Enum.map(&%{&1 | end_work: &1.end_work == 1})
+  end
 
   @doc "Records `request`'s refusal: it holds nothing. Answers the row."
   @spec refuse(db, map, term, integer | nil, integer) :: map

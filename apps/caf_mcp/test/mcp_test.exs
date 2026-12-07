@@ -148,6 +148,17 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, [%{rule_id: 3, rule: "Bash(mix test)", removed: nil}]}
     end
 
+    # A `Scheduler` that holds every host but "ws", which is not the pool's (F-465).
+    def hold_host(test, host, why, opts) do
+      send(test, {:hold_host, host, why, opts})
+      if host == "ws", do: {:refused, {:unknown_host, host}}, else: {:ok, :held}
+    end
+
+    def release_host(test, host, _opts) do
+      send(test, {:release_host, host})
+      {:ok, :released}
+    end
+
     # A `Mover` that begins every move at once.
     def move(test, actor, agent, opts) do
       send(test, {:move, actor, agent, opts})
@@ -768,6 +779,41 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:refused, :no_refusals} = MCP.operate(no_refusals(ctx), "allowed_actions", %{})
   end
 
+  # F-465: a hold of a pool host, and its release, are the operator's alone, as a forced stop is.
+  test "only the operator holds and releases a pool host", ctx do
+    operator = operating(ctx)
+    main = token(elem(MCP.issue(operator, "app-main"), 1))
+
+    for {name, args} <- [
+          {"hold_host", %{"host" => "a", "why" => "mine"}},
+          {"release_host", %{"host" => "a"}}
+        ] do
+      assert tool(operator, main, name, args) == %{"refused" => "operator_only"}
+    end
+
+    refute_received {:hold_host, _, _, _}
+    refute_received {:release_host, _}
+    refute "hold_host" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
+    assert "hold_host" in Enum.map(MCP.tools(operator, "op"), & &1.name)
+
+    assert {:ok, :held} = Operator.hold_host(operator, "a", "the operator works on it", end: true)
+    assert_received {:hold_host, "a", "the operator works on it", [end: true]}
+    assert {:ok, :held} = Operator.hold_host(operator, "a", "again")
+    assert_received {:hold_host, "a", "again", [end: false]}
+    assert {:refused, {:unknown_host, "ws"}} = Operator.hold_host(operator, "ws", "no")
+    assert {:refused, {:bad, {:option, :now}}} = Operator.hold_host(operator, "a", "x", now: 1)
+
+    assert {:refused, {:bad, :args}} =
+             MCP.operate(operator, "hold_host", %{"host" => "a", "why" => "x", "end" => "yes"})
+
+    assert {:ok, :released} = Operator.release_host(operator, "a")
+    assert_received {:release_host, "a"}
+
+    # Without `scheduler:` the tools are refused by name.
+    assert {:refused, :no_scheduler} =
+             MCP.operate(no_refusals(ctx), "release_host", %{"host" => "a"})
+  end
+
   defp no_refusals(ctx) do
     tree = fn -> [%{name: "app-main", parent: nil}] end
     dir = Path.join(ctx[:dir] || test_dir(), "no-refusals")
@@ -825,7 +871,7 @@ defmodule CodingAgentFramework.MCPTest do
     opts =
       [dir: dir, port: 4793, grants: Grants.new(tree, operator: "op"), acts: acts] ++
         Enum.map(
-          ~w(mailbox delegates services tracker stream mains prompts refusals)a,
+          ~w(mailbox delegates services tracker stream mains prompts refusals scheduler)a,
           &{&1, stand_in}
         ) ++
         [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++

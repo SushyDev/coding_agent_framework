@@ -47,6 +47,8 @@ defmodule CodingAgentFramework.Runs.Remote do
     * `{:unknown, {:lost, fence}}` (`Regrant`: the lease lost, its job's row owed, its end the
       row's own, stale once a newer grant holds the run's fence).
 
+  `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
+  ends the run `ended unknown lost held` (69), and it is not asked again.
   `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again, ends with
   the run's end as `Jobs.result/2` reads it, `ended exit <code> fetch not_fetched`. Past the
   caller's wait it ends `refused pool_deadline -` (75) when nothing of the run may run, and
@@ -410,6 +412,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       {:unknown, {:lost, _}} when pool != nil ->
         again(st, opts, {:lost, st.host})
+
+      # F-465: an operator's hold ended the job on its host; the run is not asked again.
+      {:unknown, {:held, _}} ->
+        last(st.conn, "ended unknown lost held")
 
       {:refused, {:run_ended, _}} when pool != nil ->
         result(st)

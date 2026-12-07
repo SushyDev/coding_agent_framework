@@ -129,7 +129,16 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     :ok = Runs.prepare(runs, programs(), port, @secret)
 
-    c = %{dir: dir, wt: wt, sshd: sshd, world: world, jobs: jobs, runs: runs}
+    c = %{
+      dir: dir,
+      wt: wt,
+      sshd: sshd,
+      world: world,
+      jobs: jobs,
+      runs: runs,
+      scheduler: scheduler
+    }
+
     for name <- ["a", "b"], do: beat(c, name)
     c
   end
@@ -281,6 +290,22 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert out =~ "caf-run: run-toolu_w1-1 lost on a; asking the pool again\n"
     assert out =~ "caf-run: started on b (job run-toolu_w1-2)\n"
     File.write!(Path.join(c.dir, "go"), "")
+  end
+
+  # F-465: the operator holds the run's host and asks its work to end. The wrapper hears the
+  # run's end as lost held, and the run is not asked again.
+  test "a run whose host is held with end ends lost held, not asked again", c do
+    no_beat(c, "b")
+    t = Task.async(fn -> wrapped(c, "toolu_h1", waits_on_a(c, "suite")) end)
+
+    assert {:ok, _} = await_row(c, "run-toolu_h1-1", &(&1.state == "running"))
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "the operator's", end: true)
+
+    assert {:ok, %{status: 69, output: out}} = Task.await(t, 60_000)
+    assert out =~ "(lost held)"
+    refute out =~ "asking the pool again"
+    assert {:ok, %{state: "canceled"}} = await_row(c, "run-toolu_h1-1", &(&1.state == "canceled"))
+    assert [_one] = Enum.filter(Jobs.rows(c.jobs), &(&1.run == "run-toolu_h1"))
   end
 
   test "a pool run with a database gets its clone on the granted host", c do

@@ -2001,7 +2001,22 @@ any reply does (new-4).
     beat of it written after the mark, as it passes a late one. A run asked again goes to
     another host, or waits for that beat; a refusal for its copy busy marks nothing. The mark
     is in the `Scheduler`'s memory: a restart forgets it, and the host is granted at most once
-    more before its next beat. **A run is not granted a host where its older job still holds
+    more before its next beat. **An operator can hold a pool host** (F-465, `Pool.tla`'s `Hold`,
+    `NoGrantWhileHeld`): a beat vetoes a host only for its revision or its own pressure, so the
+    operator, whose own machine may be a pool host, has `Scheduler.hold_host/4` and
+    `release_host/3`, through the operator's MCP tools of the same names (operator-only, as a
+    forced stop is). A held host gets no new grant of any class until it is released. The hold
+    is a `host_holds` row with its `why` and `since`, which the grant reads in its own
+    transaction, so a restart keeps it; `Scheduler.held_hosts/2` is the hosts' view's read.
+    Work already granted there goes on, unless the hold asks `end: true`: then each unreleased
+    lease on the host is marked (`end_asked`), and a pool job reads its lease at each slice of
+    its wait, so within one `lease_read` its job is ended on its host as `Jobs.cancel/2` ends
+    one, its call answers `{:unknown, {:held, fence}}`, and a heavy command's wrapper ends
+    `ended unknown lost held` (69), not asked again. A job whose call is gone (its waiter
+    ended, or a restart cut it) has its row owed, and each settle of that row reads its lease:
+    marked, the job is ended the same way. A job marked before its start is not started: its
+    lease is read once more just before, and its placement is refused `held`, so the run asks
+    the pool again. The lease is released once that end is read, as any (`RunningKeepsLease`). **A run is not granted a host where its older job still holds
     the copy** (F-399, `Pool.tla`'s `NoGrantBesideOwn`): the request carries the job's `run:`,
     written on its lease, and the grant passes over a host where an unreleased lease of the same
     run is (a lost one, its job not yet read ended), since one job per copy would refuse the
@@ -4879,7 +4894,14 @@ until it is beaten again. A lost lease of a host that never answers is released 
 has been expired for the pool's `lost` bound (`Gone`, `ReleaseLost`), the bound standing for
 the promise that every job sent there has ended by its own timeout; `RunningKeepsLease` (a
 lease whose job may still run is never released) is its rule, and `Break_Pool_ReleaseEarly`
-fails it.
+fails it. The shape `"held"` (F-465, `Pool_Held`, `slow/Pool_HeldLiveness`) asks run 1 alone,
+which fits either host, and lets the operator hold host a (`Hold`), keeping its work or ending
+it, release it (`Release`), and the `Scheduler` restart at any step (`Restart`, which reads the
+hold rows again). Action properties `NoGrantWhileHeld` (no grant goes to a held host, through a
+restart too), `KeptUnlessEnded` (a lease is marked to end only by a hold that asks it) and
+`LostOnlyByHold` (a waiter is told `lost held` only for a job a hold ended); liveness `StopEnds`
+(a job whose lease is marked to end does end) beside `QueuedIsAnswered`. Breaks:
+`GrantWhileHeld` (the grant does not read the hold) and `HoldInMemory` (a restart loses it).
 
 `Clone.tla` (F-372, F-386, F-408, F-411) models one `Jobs` instance's databases on a pool host
 (`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests or an empty

@@ -23,6 +23,11 @@ defmodule CodingAgentFramework.Jobs do
     * `{:unknown, {:lost, fence}}`: a pool job's host stopped answering and the `Scheduler`
       marked its lease, `fence`, lost; the job may still run there, and its end comes later,
       as a late end (F-387, below);
+    * `{:unknown, {:held, fence}}`: an operator held a pool job's host and asked its work to
+      end (`Scheduler.hold_host/4`, F-465): at a slice of its wait the job read live and its
+      lease, `fence`, marked, so `Jobs` ends it on its host as `cancel/2` does, and the row is
+      owed its end, which releases its lease once read. A job whose call is gone has its owed
+      row's lease read at each settle, and is ended the same way;
     * `{:refused, {:sync, reason}}`: the sync was cut, and nothing ran;
     * `{:refused, {:lease, why}}`: the lease was refused, and nothing ran (below);
     * `{:refused, {:run_ended, job}}`: the lease came after the job's run already held its end,
@@ -30,7 +35,8 @@ defmodule CodingAgentFramework.Jobs do
     * `{:refused, {:copy_busy, other}}`: with `alone: true`, the copy has job `other` not yet
       read ended, and nothing ran (below);
     * `{:refused, {:placement, reason}}`: a pool job's placement on its granted host was
-      refused (`:host_away`, `:copy_busy`, or the host's own refusal), and nothing ran (F-387,
+      refused (`:host_away`, `:copy_busy`, `:held` when a hold marked its lease before the
+      start (F-465), or the host's own refusal), and nothing ran (F-387,
       below).
 
   **A pool job** (F-387, `model/tla/RemotePlace.tla`'s `PoolSpec`). A lease `where: :pool`
@@ -423,12 +429,12 @@ defmodule CodingAgentFramework.Jobs do
       put = &put(jobs, id, &1)
       interval = Keyword.get(opts, :interval, 200)
 
-      lost = lost_check(config.scheduler, lease)
+      check = lease_check(config.scheduler, lease)
 
       # dtach's held reply: the job is live. Its reply cut: the host is read until the deadline.
       read = fn
         :reply -> {:ok, :live}
-        :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end, lost)
+        :cut -> retry(bound, interval, fn -> cut_read(ctx, lease, @call) end, check)
       end
 
       # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
@@ -441,11 +447,12 @@ defmodule CodingAgentFramework.Jobs do
 
       answer =
         with :ok <- still_up(jobs, ctx, id, fwd),
+             :ok <- not_held(jobs, ctx, id, check),
              :ok <- advance(jobs, ctx, id, starting),
              held = Held.hold(ctx, @wrapper, args, argv, env, nice),
              {:ok, :running} <- Held.settle(ctx, held, now + start, read, &started(put, &1)),
              slice = Keyword.get(opts, :lease_read, @lease_read),
-             {:ok, value} <- wait_end(ctx, bound, interval, lost && {lost, slice}),
+             {:ok, value} <- wait_end(ctx, bound, interval, check && {check, slice}),
              :ok <- put_end(put, value) do
           fetch = fn -> fetch(ctx, worktree, record, opts) end
           answer(ctx, ended(value), fetch, Keyword.get(opts, :log_bytes, 16_384))
@@ -740,19 +747,32 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  # While a pool job's host does not answer, its lease is read (F-373's new-4): once the
-  # `Scheduler` marked it lost, the call ends, and its caller may grant the run again. A read
-  # that fails says nothing: the job's reads go on.
-  defp lost_check(scheduler, %{id: id, host: host}) when is_binary(host) do
-    fn ->
-      case Scheduler.lease(scheduler, id) do
-        {:ok, %{lost_at: at}} when is_integer(at) -> {:lost, id}
-        _held_or_unread -> :held
-      end
-    end
+  # A pool job's lease, read in one call for both its marks. While its host does not answer
+  # (F-373's new-4): once the `Scheduler` marked it lost, the call ends, and its caller may
+  # grant the run again. Once its job reads live (F-465, `Pool.tla`'s `Tell`): a hold that
+  # asked `end` marked it (`end_asked`), and the job is ended through it. A read that fails
+  # says nothing: the job's reads go on.
+  defp lease_check(scheduler, %{id: id, host: host}) when is_binary(host) do
+    fn -> Scheduler.lease(scheduler, id) end
   end
 
-  defp lost_check(_scheduler, _lease), do: nil
+  defp lease_check(_scheduler, _lease), do: nil
+
+  # F-465's new-2: a hold that asked `end` after the grant and before the start refuses the
+  # placement `held`, so nothing starts on a held host. A read that fails says nothing.
+  defp not_held(_jobs, _ctx, _id, nil), do: :ok
+
+  defp not_held(jobs, ctx, id, check) do
+    case check.() do
+      {:ok, %{end_asked: why}} when is_binary(why) ->
+        put(jobs, id, %{state: "refused", reason: "held", retry_at: nil})
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        {:refused, {:placement, :held}}
+
+      _unmarked_or_unread ->
+        :ok
+    end
+  end
 
   defp await_lease(scheduler, request, opts) do
     ref = Process.monitor(scheduler)
@@ -1013,6 +1033,18 @@ defmodule CodingAgentFramework.Jobs do
   # So does one that ended on its lease lost (F-387): the job may still run on its host.
   defp owe({:unknown, :dropped} = dropped, jobs, id), do: owed(dropped, jobs, id)
   defp owe({:unknown, {:lost, _}} = lost, jobs, id), do: owed(lost, jobs, id)
+
+  # F-465: a hold that asked `end` marked its lease, so the job is ended on its host as a
+  # cancel ends it; the row is owed its end, read once the job is dead.
+  # A cancel `Jobs` did not take still leaves the row owed, so the row is read and its lease
+  # released.
+  defp owe({:unknown, {:held, _}} = held, jobs, id) do
+    case call(jobs, {:cancel, id}) do
+      {:ok, _asked_or_ended} -> held
+      _refused_or_unknown -> owed(held, jobs, id)
+    end
+  end
+
   defp owe(answer, _jobs, _id), do: answer
 
   defp owed(answer, jobs, id) do
@@ -1069,19 +1101,27 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # A pool job (F-387) waits in slices of at most `slice` ms, so a host that stops answering
-  # is found within one, and its lease read (`lost_check/2`), however long the job's timeout.
-  defp wait_end(ctx, deadline, interval, {lost, slice}) do
+  # is found within one, and its lease read (`lease_check/2`), however long the job's timeout.
+  # After each slice that reads the job live, its lease is read for a hold's mark (F-465).
+  defp wait_end(ctx, deadline, interval, {check, slice} = pool) do
     until = deadline + @grace
     read = fn -> read(ctx, :wait, min(max(until - mono(), 0), slice)) end
 
-    case retry(deadline, interval, read, lost) do
+    case retry(deadline, interval, read, check) do
       {:ok, {:end, value}} ->
         {:ok, value}
 
       {:ok, :live} ->
-        if mono() >= until,
-          do: {:unknown, :dropped},
-          else: wait_end(ctx, deadline, interval, {lost, slice})
+        case {check.(), mono() >= until} do
+          {{:ok, %{end_asked: why, id: fence}}, _} when is_binary(why) ->
+            {:unknown, {:held, fence}}
+
+          {_unmarked_or_unread, true} ->
+            {:unknown, :dropped}
+
+          {_unmarked_or_unread, false} ->
+            wait_end(ctx, deadline, interval, pool)
+        end
 
       other ->
         other
@@ -1096,11 +1136,12 @@ defmodule CodingAgentFramework.Jobs do
         ok
 
       _ ->
+        # A host that does not answer cannot end the job, so a hold's mark waits for it.
         case if(lost, do: lost.(), else: :held) do
-          {:lost, _} = gone ->
-            {:unknown, gone}
+          {:ok, %{lost_at: at, id: lease}} when is_integer(at) ->
+            {:unknown, {:lost, lease}}
 
-          :held ->
+          _held_marked_or_unread ->
             if mono() >= deadline do
               {:unknown, :dropped}
             else
@@ -1502,7 +1543,7 @@ defmodule CodingAgentFramework.Jobs do
 
       with {:ok, ctx} <- context_of(s.config, row.id, row, @settle_read, :reach) do
         settle_row(ctx, row, @settle_read, put)
-        end_canceled(ctx, Table.get(s.db, row.id), put)
+        end_canceled(ctx, held_end(s, Table.get(s.db, row.id)), put)
       end
 
       # An end already written, whose hand-on a crash cut.
@@ -1595,6 +1636,25 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp end_canceled(_ctx, _row, _put), do: :ok
+
+  # F-465, `Pool.tla`'s `End` for any marked lease: an owed row has no waiter to read its
+  # lease (its call gave up, or a restart cut it), so the settle reads it, and a lease a hold
+  # marked `end` has its job's cancel asked here. A read that fails says nothing: the next
+  # settle reads again.
+  defp held_end(%{config: %{scheduler: scheduler}} = s, %{state: "running", cancel: nil} = row)
+       when scheduler != nil and is_integer(row.lease) and is_binary(row.host) do
+    case Scheduler.lease(scheduler, row.lease, timeout: @settle_read) do
+      {:ok, %{end_asked: why}} when is_binary(why) ->
+        row = %{row | cancel: "asked"}
+        :ok = write(s, row)
+        row
+
+      _unmarked_or_unread ->
+        row
+    end
+  end
+
+  defp held_end(_s, row), do: row
 
   # One read for the wrapper's record, then the cancel, checked against it in one shell.
   defp cancel_on_host(ctx, timeout) do

@@ -250,6 +250,32 @@ defmodule CodingAgentFramework.Operator do
          do: MCP.operate(mcp, "allowed_actions", args)
   end
 
+  @doc """
+  Holds pool host `host` (F-465, `Scheduler.hold_host/4`): no new grant of any class goes there
+  until `release_host/2`, a restart too. `why` is shown with the host. With `end: true` each job
+  running there is ended on its host, and its run ends `lost held`; otherwise it goes on.
+  Answers `{:ok, :held}`, `{:ok, :already_held}`, or refused `{:unknown_host, host}`,
+  `:no_scheduler`, or `{:bad, {:option, key}}` for any other option, with no call made.
+
+      Operator.hold_host(mcp, "laptop", "the operator works on it", end: true)
+      #=> {:ok, :held}
+  """
+  @spec hold_host(GenServer.server(), String.t(), String.t(), keyword) :: answer
+  def hold_host(mcp, host, why, opts \\ []) do
+    with {:ok, args} <- options(opts, %{"host" => host, "why" => why}, [:end]),
+         do: MCP.operate(mcp, "hold_host", args)
+  end
+
+  @doc """
+  Releases pool host `host`'s hold (F-465): grants go there again. Answers `{:ok, :released}`
+  or `{:ok, :not_held}`.
+
+      Operator.release_host(mcp, "laptop")
+      #=> {:ok, :released}
+  """
+  @spec release_host(GenServer.server(), String.t()) :: answer
+  def release_host(mcp, host), do: MCP.operate(mcp, "release_host", %{"host" => host})
+
   @doc "Resumes `agent` whose process died, once per state, under a claim."
   @spec resume(GenServer.server(), String.t()) :: answer
   def resume(mcp, agent), do: fix(mcp, "resume", agent)
