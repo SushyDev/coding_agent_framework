@@ -661,7 +661,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert :ok = Delegates.fix_check(:stop, state)
 
     # The session file reads idle, but no later turn has closed the brief's: its reply may
-    # still come, so the stop is refused as before.
+    # still come, so the stop is refused as before. A refusal means it still runs (F-461).
     assert {:refused, {:report, "none"}} =
              Delegates.fix(ctx.delegates, "main", name, :stop, state)
 
@@ -673,7 +673,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
 
     assert {:ok, _} =
-             await(fn -> if not Agents.running?(Agents.get(ctx.agents, name)), do: {:ok, 1} end)
+             await(fn -> if Agents.free?(Agents.get(ctx.agents, name)), do: {:ok, 1} end)
+
+    # F-461: a second stop answers that it is already stopped, and writes nothing.
+    assert_already_stopped(ctx, id, name)
 
     # Its process gone, a cue reads the row again: it is not resumed, and stays as it ended.
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
@@ -686,6 +689,26 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
         if Agents.ended?(Agents.get(ctx.agents, name)), do: {:ok, true}
       end)
+
+    # F-461: a stop after it ended is answered the same way.
+    assert_already_stopped(ctx, id, name)
+  end
+
+  # F-461: a stop of a delegate already stopped answers ok and writes nothing. Until its agent
+  # row has ended, the first stop's own cue may still end it, so only an ended one is compared
+  # whole; before, the delegate row keeps its status and report.
+  defp assert_already_stopped(ctx, id, name) do
+    {row, agent} = {Table.get(ctx.dtable, id), Agents.get(ctx.agents, name)}
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert {:ok, :already_stopped} = Delegates.fix_check(:stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    after_stop = {Table.get(ctx.dtable, id), Agents.get(ctx.agents, name)}
+
+    if Agents.ended?(agent),
+      do: assert(after_stop == {row, agent}),
+      else: assert(%{status: "finished", report: "unreported"} = elem(after_stop, 0))
+
+    assert Agents.free?(elem(after_stop, 1))
   end
 
   # F-180: a builder waiting on a startup dialog that nothing answers is `dialog` by its turn,

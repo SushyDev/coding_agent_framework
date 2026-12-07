@@ -432,6 +432,17 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
               %{target: "app-unit-one", outcome: "verified"}
             ]} = Acts.rows(ctx.acts)
 
+    # F-461: a stop is idempotent. Stopped once, the delegate's next stop answers ok, and takes
+    # no claim.
+    {:ok, rows} = Acts.rows(ctx.acts)
+    one = %{"agent" => "app-unit-one"}
+    assert tool(ctx, "main", "stop", one) == %{"ok" => "already_stopped"}
+    assert Acts.rows(ctx.acts) == {:ok, rows}
+
+    # The operator's forced stop answers the same, with no claim and no rows settled.
+    assert Operator.stop(ctx.mcp, "app-unit-one", force: true) == {:ok, :already_stopped}
+    assert Acts.rows(ctx.acts) == {:ok, rows}
+
     assert "interrupt" in HeadlessStandIn.taken(ctx.dir)
     assert "end" in HeadlessStandIn.taken(ctx.dir)
   end
