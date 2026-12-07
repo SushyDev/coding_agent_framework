@@ -151,8 +151,11 @@ defmodule CodingAgentFramework.Config do
   - `user`: the OS user's name, which every launch passes as `USER` (the app gives it; no part
     reads it from the environment). Required on macOS, where Claude Code finds the login's
     Keychain item, whose account is the OS user, by `USER` alone: `{:refused, {:bad, :user}}`
-    when it is missing there. Optional elsewhere, and for a tree with `agents: false`. It is
-    added to `env` as `:user`;
+    when it is missing there. Optional to `new/1` elsewhere, and for a tree with `agents: false`.
+    It is added to `env` as `:user`. Every tree's start needs it: the tree runs only as this
+    user, on a home it owns, and `CodingAgentFramework.start_link/1` refuses any other start
+    `{:not_caf_user, facts}` (F-467, `CodingAgentFramework.Home.Owner`). The `programs` then
+    name `id`, which reads the running user;
   - `interval`: ms between the reads of the readers that read on a timer.
   - `resources`: each resource the `Scheduler` leases, name to capacity; by default
     `%{"seat" => 4, "slot" => 2}`, an agent's seat and a heavy run's slot. Placeholders until

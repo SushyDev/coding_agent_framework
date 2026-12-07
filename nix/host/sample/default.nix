@@ -59,6 +59,39 @@ in
       ];
     };
 
+  # A workstation (F-467): the framework and its agents run here as `caf`, and the operator's
+  # own user reads through the group. The app's command is a placeholder path.
+  workstation =
+    change:
+    nixpkgs.lib.nixosSystem {
+      modules = [
+        nixosModule
+        {
+          nixpkgs.hostPlatform = "x86_64-linux";
+          boot.isContainer = true;
+          networking.hostName = "workstation-sample";
+          system.stateVersion = "26.05";
+          users.users.operator.isNormalUser = true;
+          services.caf-host = {
+            enable = true;
+            role = "workstation";
+            inherit revision;
+            postgres = postgres nixpkgs.legacyPackages.x86_64-linux;
+            workstation = {
+              operator = "operator";
+              app = {
+                enable = true;
+                execStart = "/var/lib/caf/app/bin/app start";
+                environment.APP_ENV = "prod";
+                serviceConfig.Restart = "on-failure";
+              };
+            };
+          };
+        }
+        change
+      ];
+    };
+
   darwin =
     change:
     nix-darwin.lib.darwinSystem {

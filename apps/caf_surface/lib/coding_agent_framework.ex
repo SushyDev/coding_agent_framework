@@ -200,10 +200,19 @@ defmodule CodingAgentFramework do
   `restart_wait`. A tree that ended in a VM that lives on, whatever of it was killed, has given
   its home back by the time its end is announced, so another start made then takes the home
   (F-423).
+
+  **A tree runs as its declared user** (F-467, `CodingAgentFramework.Home.Owner`). Before the
+  home is taken, the start reads the user it runs as, with the config's `programs`' `id`, and
+  the owner of the home. Unless both are the config's `user` (a home not made yet has no owner,
+  and is made as that user), the start is refused `{:refused, {:not_caf_user, %{running_as:
+  name, expected: user, home_owner: owner}}}`, having made and written nothing. There is no
+  fallback to the user that started the VM, so a config with no `user` is refused the same way.
   """
   @spec start_link(Config.t()) :: Supervisor.on_start() | {:refused, term} | {:unknown, term}
   def start_link(%Config{} = c) do
     with :ok <- unique(c),
+         # Before the home is made or written, so a start as another user leaves nothing (F-467).
+         :ok <- Home.Owner.check(c),
          # Before anything is opened or written under the home (F-215).
          {:ok, lock} <- Home.Lock.take(c) do
       case start_tree(c, lock) do

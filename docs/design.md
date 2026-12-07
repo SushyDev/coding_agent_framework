@@ -1410,7 +1410,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `permission_modes` | each role's `--permission-mode` (`main`, `interactive`, `headless`), pinned, not the account's own default; `manual` asks before a tool runs, so the request reaches the inbox (F-227) | `auto`, `auto`, `manual` |
 | `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused | required, unless `agents: false` |
 | `git` | the author agents commit as, and each project's override | no author |
-| `claude`, `env`, `user` | what every launch shares; the OS user (required on macOS) | required, `env` with its `path` for every tree (F-203); with `agents: false` only `env` (F-201) |
+| `claude`, `env`, `user` | what every launch shares; the OS user (required on macOS), the one the tree runs as and its home's owner, or every start is refused `not_caf_user` (F-467) | required, `env` with its `path` for every tree (F-203); with `agents: false` only `env` (F-201) |
 | `tool_timeout`, `margin` | Claude Code's MCP tool timeout, and what `run_delegate` keeps under it | 1 h, 1 min |
 | `interval` | ms between the timed readers' reads | 2 s |
 | `resources`, `lease`, `job_lease` | the `Scheduler`'s capacities and the capacity units each start asks for | seat 4, slot 2; another host's `{"slot", host}`, none by default (F-292) |
@@ -2090,6 +2090,30 @@ the entry's `env` names a `PATH` of its own: that `PATH` is not searched for the
 held programs still run with it. Its entry's `locale` must be the published one, `C.UTF-8`. What a job there reaches on
 the workstation (a database that listens only on a Unix socket here, a TCP port) still comes to
 it through the ssh connection, as the job's forwards (F-330), until those go (F-374).
+
+The workstation runs as `caf` too (F-467). All of the framework's data there belongs to that
+user: the Claude account homes, the checkouts and every worktree, `caf.db`, the agents'
+database and the app with its tmux and dtach sockets. The same module sets it up, with `role =
+"workstation"` (NixOS only): it makes `caf`, its home `0750`, and the `caf` group, and puts the
+operator's own user, which it names, in that group. It runs the embedding app's service,
+`caf-app.service`, and the agents' database, `caf-postgres.service`, as `caf`. The app's unit
+is the app's: the module takes its command, environment and the rest of its `[Service]`
+section as options and names no app. It sets the user, the mask `0027` (files the group reads
+and does not write), caf's profile as the whole `PATH`, and caf's own systemd manager. So the
+operator's user reads every file and reaches a socket opened to the group, and only `caf`
+writes. A socket is opened to the group by the program that makes it: tmux makes its socket
+`0600`, keeps a mode set on it after, and admits only a user `server-access` names; dtach
+makes its own `0600` and sets it again at each attach.
+
+It is enforced. A tree starts only as its config's `user`, on a home that user owns
+(`CodingAgentFramework.Home.Owner`). Before the home is taken, the start reads the user it runs
+as with the config's `programs`' `id`, and the owner of the home from its file status. Any other
+start is refused `{:refused, {:not_caf_user, %{running_as: name, expected: user, home_owner:
+owner}}}`, having made and written nothing. A config with no `user` is refused so too: there is
+no fallback to the user that started the VM. A home that does not exist yet has no owner, and
+the start makes it as the declared user. The test VM runs as its own user with a config naming
+that user. Moving a workstation's existing data to `caf` is a step of its own, done once, with
+the tree stopped.
 
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after

@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       ports: %{intake: free_port(), mcp: free_port()},
       claude: HeadlessStandIn.write!(dir, :on_message),
       env: %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"},
-      user: "tester",
+      user: user(),
       interval: 200,
       undeclared_cues: :raise,
       # The host's own stall times would bar leases on a loaded host (F-331).
@@ -421,7 +421,15 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "a tree with agents: false starts the lease parts alone, and a job takes its lease",
        ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
-    fields = [home: ctx.home, instance: ctx.i, programs: programs, env: %{path: "/nonexistent"}]
+
+    fields = [
+      home: ctx.home,
+      instance: ctx.i,
+      programs: programs,
+      env: %{path: "/nonexistent"},
+      user: user()
+    ]
+
     {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     assert Enum.sort(Map.keys(parts)) == Enum.sort([:home_keeper, :home | Config.agentless()])
@@ -465,7 +473,14 @@ defmodule CodingAgentFramework.SurfaceTest do
     for f <- ~w(cpu memory io), do: File.write!(Path.join(dir, f), "some total=0\nfull total=0\n")
     pressure = [source: :psi, dir: dir, full: 0.05]
 
-    fields = [home: ctx.home, instance: ctx.i, programs: programs, env: %{path: "/nonexistent"}]
+    fields = [
+      home: ctx.home,
+      instance: ctx.i,
+      programs: programs,
+      env: %{path: "/nonexistent"},
+      user: user()
+    ]
+
     {:ok, config} = Config.new(fields ++ [agents: false, pressure: pressure])
     sup = start_supervised!({CodingAgentFramework, config})
     parts = CodingAgentFramework.parts(sup)
@@ -500,7 +515,15 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-266: an app's panel of what holds the machine, read through the facade.
   test "holds reads two leases with their jobs, the copies and the pressure", ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
-    fields = [home: ctx.home, instance: ctx.i, programs: programs, env: %{path: "/nonexistent"}]
+
+    fields = [
+      home: ctx.home,
+      instance: ctx.i,
+      programs: programs,
+      env: %{path: "/nonexistent"},
+      user: user()
+    ]
+
     {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     {:ok, units} = CodingAgentFramework.job_units(config, :heavy, "app")

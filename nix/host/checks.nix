@@ -203,6 +203,58 @@ let
     keys == [ "[user]" "  name = caf" "  email = caf@localhost" ];
   checkPg = name: problems: holds name (problems == [ ]) (lib.concatStringsSep "; " problems);
 
+  # The workstation role (F-467): what it adds, its app's unit, and what it refuses. Each entry
+  # of `wsProblems` is a reason it fails, or null.
+  wsOn = samples.workstation { };
+  wsOff = samples.workstation off;
+  wsDiff = {
+    # The operator's user changes by one group, `caf`, and by nothing else of its own.
+    users = { added = [ "caf" ]; changed = [ "operator" ]; };
+    groups = { added = [ "caf" ]; changed = [ ]; };
+    etc = {
+      added = [ "caf-host/locale" "caf-host/postgres" "caf-host/programs" "caf-host/revision" "profiles/per-user/caf" ];
+      changed = [ "systemd/system" "tmpfiles.d" ];
+    };
+    units = {
+      added = [ "caf-app.service" "caf-postgres.service" ];
+      changed = [ "linger-users.service" "systemd-tmpfiles-resetup.service" ];
+    };
+  };
+  wsChanges = {
+    noOperator.services.caf-host.workstation.operator = lib.mkForce null;
+    cafOperator.services.caf-host.workstation.operator = lib.mkForce "caf";
+    undeclaredOperator.services.caf-host.workstation.operator = lib.mkForce "nobody-declared";
+    noCommand.services.caf-host.workstation.app.execStart = lib.mkForce null;
+    otherUser.services.caf-host.workstation.app.serviceConfig.User = "root";
+    otherMask.services.caf-host.workstation.app.serviceConfig.UMask = "0002";
+    otherGroups.services.caf-host.workstation.app.serviceConfig.SupplementaryGroups = [ "wheel" ];
+    otherPath.services.caf-host.workstation.app.environment.PATH = "/run/current-system/sw/bin";
+  };
+  wsProblems =
+    let
+      s = wsOn.config.systemd.services.caf-app;
+      sc = s.serviceConfig;
+      users = wsOn.config.users.users;
+      accepted = lib.attrNames (lib.filterAttrs (_: change: !refused samples.workstation change) wsChanges);
+      tmpfiles = wsOn.config.systemd.tmpfiles.rules;
+    in
+    lib.filter (p: p != null) [
+      (if sc.User == "caf" && sc.Group == "caf" && sc.UMask == "0027" && sc.WorkingDirectory == "/var/lib/caf"
+       then null else "the app's unit is not caf's, or its mask lets the group write")
+      (if s.environment.PATH == "/etc/profiles/per-user/caf/bin" && s.environment.XDG_RUNTIME_DIR == "/run/user/450"
+       then null else "the app's PATH is not caf's profile, or it has no user manager")
+      (if lib.elem "user@450.service" s.after && lib.elem "caf-postgres.service" s.after
+       then null else "the app does not start after caf's manager and server")
+      (if users.caf.homeMode == "750" && lib.elem "d /var/lib/caf/.config 0750 caf caf -" tmpfiles
+       then null else "caf's home or config is not the group's to read")
+      (if users.operator.extraGroups == [ "caf" ] then null else "the operator is not in the caf group")
+      (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
+      (if !(nixosOn.config.systemd.units ? "caf-app.service") && nixosOn.config.users.users.caf.homeMode == "700"
+       then null else "a pool host has the workstation's app or home mode")
+      (if refused samples.darwin { services.caf-host.role = lib.mkForce "workstation"; }
+       then null else "darwin accepted the workstation role")
+    ];
+
   nixosPg =
     let
       s = nixosOn.config.systemd.services.caf-postgres.serviceConfig;
@@ -251,11 +303,16 @@ in
   nixos-key-paths =
     let missed = notRefused samples.nixos; in
     holds "nixos-key-paths" (missed == [ ] && nixosKeyless) "accepted ${builtins.toJSON missed}, or the config holds a key";
+
+  workstation-gains-only-its-own =
+    let r = gainsOnly wsOn wsOff wsDiff; in holds "workstation-gains-only-its-own" r.ok r.message;
+  workstation-role = checkPg "workstation-role" wsProblems;
 }
 // (
   if linux then
     {
       nixos-sample = nixosOn.config.system.build.toplevel;
+      workstation-sample = wsOn.config.system.build.toplevel;
       # The file the built system links into /etc, read back.
       nixos-revision = pkgs.runCommand "caf-host-nixos-revision" { } ''
         got=$(cat ${nixosOn.config.system.build.etc}/etc/caf-host/revision)

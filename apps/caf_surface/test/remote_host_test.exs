@@ -65,6 +65,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         instance: "remote-#{System.unique_integer([:positive])}",
         programs: programs,
         env: %{path: "/nonexistent"},
+        user: user(),
         agents: false,
         hosts: %{"mac" => entry},
         # The workstation's one heavy slot, and two on the other host (F-292).
@@ -187,6 +188,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       instance: "pool-#{System.unique_integer([:positive])}",
       programs: c.config.programs,
       env: %{path: "/nonexistent"},
+      user: user(),
       agents: false,
       hosts: %{"mac" => entry, "box" => box},
       pool: %{revision: "abc"},

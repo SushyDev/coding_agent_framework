@@ -1,4 +1,4 @@
-# The pool host on NixOS: the `caf` system user with its own profile, home files, linger, slice
+# The pool host and the workstation on NixOS: the `caf` system user with its own profile, home files, linger, slice
 # limits, and an optional WireGuard interface and PostgreSQL server. It changes nothing of any other user or of any
 # service the host runs, and adds nothing to environment.systemPackages.
 { nixpkgs }:
@@ -18,9 +18,14 @@ let
   };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) mkIf mkOption types;
+  # On a workstation the operator's user reads every file of caf's through the group (F-467).
+  dirMode = if cfg.role == "workstation" then "0750" else "0700";
 in
 {
-  imports = [ (import ./common.nix { inherit fpkgs; isDarwin = false; }) ];
+  imports = [
+    (import ./common.nix { inherit fpkgs; isDarwin = false; })
+    (import ./workstation.nix { inherit files; })
+  ];
 
   options.services.caf-host.limits = {
     cpuWeight = mkOption {
@@ -42,7 +47,7 @@ in
         {
           # The framework reaches the user only over ssh. The module does not start sshd: a
           # host that runs none has not joined.
-          assertion = config.services.openssh.enable;
+          assertion = cfg.role == "pool" -> config.services.openssh.enable;
           message = "services.caf-host needs the host's sshd (services.openssh.enable).";
         }
       ];
@@ -64,10 +69,10 @@ in
       # The user's own files, owned by root and linked to the store, so the user cannot change
       # what its next activation would undo.
       systemd.tmpfiles.rules = [
-        "d ${cfg.home}/.config 0700 ${user} ${user} -"
-        "d ${cfg.home}/.config/git 0700 ${user} ${user} -"
+        "d ${cfg.home}/.config ${dirMode} ${user} ${user} -"
+        "d ${cfg.home}/.config/git ${dirMode} ${user} ${user} -"
         "L+ ${cfg.home}/.config/git/config - - - - ${files.gitconfig}"
-        "d ${cfg.home}/.config/environment.d 0700 ${user} ${user} -"
+        "d ${cfg.home}/.config/environment.d ${dirMode} ${user} ${user} -"
         "L+ ${cfg.home}/.config/environment.d/99-caf-host.conf - - - - ${files.environmentd}"
         "L+ ${cfg.home}/.bashrc - - - - ${files.bashrc}"
         "L+ ${cfg.home}/.profile - - - - ${files.bashrc}"

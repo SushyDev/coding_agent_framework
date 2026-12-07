@@ -166,13 +166,25 @@ defmodule CodingAgentFramework.TestHost do
           :mkdir,
           :mkfifo,
           :sysctl,
-          :nice
+          :nice,
+          :id
         ],
         &{&1, program!(&1)}
       )
 
     {:ok, programs} = Programs.new(host, Map.merge(paths, overrides))
     programs
+  end
+
+  @doc """
+  The name of the user this VM runs as, from devenv's `id`. A tree starts only as the config's
+  `user` (F-467, `CodingAgentFramework.Home.Owner`), so a test that starts one names this.
+
+      user() #=> "me"
+  """
+  def user do
+    {name, 0} = System.cmd(program!(:id), ["-un"])
+    String.trim(name)
   end
 
   # The programs devenv exports as CAF_<NAME> (devenv.nix) that the tests run.

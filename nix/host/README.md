@@ -39,9 +39,9 @@ The options, all under `services.caf-host`:
 | `enable` | `false` | Sets up the host. |
 | `uid`, `gid` | `450` | Fixed: nix-darwin needs them, and the NixOS slice is named by the uid. |
 | `home` | `/var/lib/caf` (NixOS), `/Users/caf` (darwin) | The user's home: copies, sockets, logs. The framework's `Config` takes a pool entry's `dir` only in one of these two defaults. |
-| `authorizedKeyFile` | none, required | The framework's ssh public key, the one key that logs in as the user. |
+| `authorizedKeyFile` | none, required on a pool host | The framework's ssh public key, the one key that logs in as the user. |
 | `packages` | `[ ]` | The app's toolchain, in the user's profile only. |
-| `revision` | none, required | The flake's revision, written to `/etc/caf-host/revision`. |
+| `revision` | none, required on a pool host | The flake's revision, written to `/etc/caf-host/revision`. |
 | `postgres.enable` | `false` | The user's own PostgreSQL server, on a Unix socket only. |
 | `postgres.package` | none, required when enabled | The server, e.g. `pkgs.postgresql_17`: the app picks the major. |
 | `postgres.dataDir` | `<home>/postgres/data` | Its data directory, under the home; initdb makes it on the first start. |
@@ -104,8 +104,55 @@ that is not an absolute path is refused when the configuration is evaluated, and
 takes a key's value. The public key in `authorizedKeyFile` is read into the store, as a public
 key may be.
 
-The host must run sshd (on NixOS, `services.openssh.enable`; on macOS, Remote Login). The module
+A pool host must run sshd (on NixOS, `services.openssh.enable`; on macOS, Remote Login). The module
 does not turn it on.
+
+
+## The workstation role
+
+The workstation, the host the framework and its agents run on, runs as `caf` too. NixOS only:
+the darwin module refuses the role. The app's flake sets it:
+
+```nix
+services.caf-host = {
+  enable = true;
+  role = "workstation";
+  postgres = { enable = true; package = pkgs.postgresql_17; };
+  workstation = {
+    operator = "alice";
+    app = {
+      enable = true;
+      execStart = "${app}/bin/app start";
+      environment.APP_ENV = "prod";
+      serviceConfig.Restart = "on-failure";
+    };
+  };
+};
+```
+
+| Option | Default | What it is |
+|---|---|---|
+| `role` | `"pool"` | `"workstation"` turns this role on. A workstation needs no sshd, `authorizedKeyFile` or `revision`. |
+| `workstation.operator` | none, required | The operator's own user, a normal user the host declares. It joins the `caf` group. |
+| `workstation.app.enable` | `false` | The embedding app's service, `caf-app.service`. |
+| `workstation.app.execStart` | none, required when enabled | The app's command. |
+| `workstation.app.environment` | `{ }` | The app's environment. `PATH`, `HOME`, `USER`, `LOGNAME`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are refused: the module sets them. |
+| `workstation.app.serviceConfig` | `{ }` | The rest of its `[Service]` section. `User`, `Group`, `DynamicUser`, `UMask`, `SupplementaryGroups` and `ExecStart` are refused. |
+
+With the role on, beside what it does on a pool host, the module:
+
+- makes caf's home `0750`, and its `~/.config` directories `0750`, so the `caf` group reads them;
+- puts the operator's user in the `caf` group, and changes nothing else of it;
+- runs `caf-app.service` as `caf`, in caf's home, after caf's own systemd manager and
+  `caf-postgres.service`, with mask `0027`: the files it writes are `0640` and its directories
+  `0750`, the group's to read and never to write. Its `PATH` is caf's profile alone, its locale
+  `C.UTF-8`, and `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` name caf's manager, which
+  `systemd-run --user` reaches;
+- runs the agents' database as `caf`: `postgres.enable` here is the same server as on a pool host.
+
+A socket is opened to the group by the program that makes it. tmux makes its socket `0600`,
+keeps a mode set on it after, and admits only the users its `server-access` names. The framework's tree refuses to start as any user
+but its config's `user`, or on a home that user does not own (`CodingAgentFramework.Home.Owner`).
 
 ## The leak check
 
@@ -175,3 +222,18 @@ with its key read from its path; and that alice's service ran through it all wit
 `bin/check-leak-break` runs the break, the same VM with two configurations that each leak (a
 package in `environment.systemPackages`, a line in `/etc/profile`): it passes when `compare`
 fails on both and names the leak. It is not one of the flake's checks.
+
+The workstation role has three checks (F-467). `workstation-sample` builds a sample workstation.
+`workstation-gains-only-its-own` shows the role adds only its own users, `/etc` files and units,
+and changes one other user, the operator's, by its group. `workstation-role` shows the app's unit
+runs as `caf` with mask `0027`, caf's profile as its `PATH` and caf's manager, after that manager
+and the server. It shows the home and `~/.config` are `0750`, a pool host has neither, and a
+missing or undeclared operator, `caf` as the operator, a missing command, a `User`, `UMask`,
+`SupplementaryGroups` or `PATH` of the app's own, and the role on darwin are each refused.
+`workstation` (Linux, with KVM) is a NixOS VM test. Its host has the operator's user, alice,
+and another, bob. It snapshots both, switches the VM to the same configuration with the role
+on, and snapshots again: bob is unchanged, and alice gained the `caf` group alone. A stand-in
+app runs as `caf`: it writes a file, starts a tmux server that admits alice, and opens its socket to the group.
+The test shows the app and the server run as `caf`, the home is `caf:caf 750`, the file `640`
+and the socket the group's to read and write. Alice lists, reads and attaches, and cannot make,
+change or remove a file there; bob can do none of it.

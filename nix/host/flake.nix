@@ -63,6 +63,7 @@
       darwinModules.default = darwinModule;
 
       nixosConfigurations.sample = samples.nixos { };
+      nixosConfigurations.workstation-sample = samples.workstation { };
       darwinConfigurations.sample = samples.darwin { };
 
       checks = {
@@ -75,6 +76,14 @@
         // {
           # A NixOS VM, so it needs KVM: a join and a run leave a user of the host unchanged.
           leak = leakTest nixpkgs.legacyPackages.x86_64-linux false;
+          # A NixOS VM too: the workstation role runs the app as caf, and the operator reads and
+          # attaches through the group but writes nothing (F-467).
+          workstation = import ./leak-check/workstation-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit (nixpkgs) lib;
+            inherit nixosModule;
+            leakCheck = leakCheck nixpkgs.legacyPackages.x86_64-linux;
+          };
         };
         # On a Mac the darwin sample builds; the NixOS one would need a Linux builder.
         aarch64-darwin = import ./checks.nix {
