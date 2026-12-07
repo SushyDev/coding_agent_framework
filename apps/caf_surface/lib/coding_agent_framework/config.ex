@@ -232,6 +232,15 @@ defmodule CodingAgentFramework.Config do
         Config.new(..., usable: fn account -> account != "side" end)
         #=> {:refused, {:bad, :usable, {:not_usable, #Function<…>}}}
 
+  - `merge_check`: whether a main session's `merge` of a pull request may happen (F-481), as
+    data, `{module, opts}`: the module implements `CodingAgentFramework.Merge`'s
+    `merge_check/3`, given the caller, its project, the repository, the pull request's number
+    and the head read, `opts` and the live `part` lookup, and answers `:ok` or `{:refused,
+    reason}`. The app checks there what its own records hold: the unit's proofs, its review, a
+    person's approval. None by default: every merge is then refused `:no_merge_check`. A
+    function in its place, or a module without `merge_check/3`, is refused `{:refused, {:bad,
+    :merge_check, {:not_merge_check, value}}}`; its options as `usable`'s are;
+
   - `heavy`: the app's heavy commands (F-171), each `%{match: regex_or_string, class: class}`
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
@@ -475,6 +484,7 @@ defmodule CodingAgentFramework.Config do
     Hosts,
     Mains,
     MCP,
+    Merge,
     Runs,
     Services,
     ToolHooks,
@@ -497,6 +507,7 @@ defmodule CodingAgentFramework.Config do
     :usable,
     :tool_hooks,
     :extensions,
+    :merge_check,
     :dialogs,
     :widget_rules,
     :permission_modes,
@@ -548,6 +559,7 @@ defmodule CodingAgentFramework.Config do
     pressure: nil,
     tool_hooks: nil,
     usable: nil,
+    merge_check: nil,
     heavy: [],
     extensions: [],
     dialogs: %{},
@@ -656,6 +668,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_usable(Map.get(fields, :usable))) != nil ->
         {:refused, {:bad, :usable, bad}}
+
+      (bad = bad_merge_check(Map.get(fields, :merge_check))) != nil ->
+        {:refused, {:bad, :merge_check, bad}}
 
       not permission_modes?(Map.get(fields, :permission_modes, %{})) ->
         {:refused, {:bad, :permission_modes}}
@@ -1050,6 +1065,20 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_widget_rules(other), do: {:not_widget_rules, other}
+
+  # Why `merge_check` is out of shape, or nil: a `{module, opts}` whose module has
+  # `merge_check/3` and whose options are data, as `usable`'s are.
+  defp bad_merge_check(nil), do: nil
+
+  defp bad_merge_check({module, opts} = entry) when is_atom(module) do
+    cond do
+      not Merge.implemented?(module) -> {:not_merge_check, entry}
+      (bad = not_data(opts)) != nil -> bad_data(module, bad)
+      true -> nil
+    end
+  end
+
+  defp bad_merge_check(other), do: {:not_merge_check, other}
 
   # The longest home a tree's sockets fit in: a tree that runs agents runs `Services` too.
   defp max_home(true), do: min(@max_home, @socket - @services_around)

@@ -223,6 +223,29 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(usable: bad) == {:refused, {:bad, :usable, why}})
   end
 
+  defmodule Reviewed do
+    @behaviour CodingAgentFramework.Merge
+
+    @impl true
+    def merge_check(%{pr: pr}, opts, _part),
+      do: if(pr in opts[:approved], do: :ok, else: {:refused, :not_approved})
+  end
+
+  test "merge_check: a module's check with plain options; none by default; the rest refused" do
+    assert {:ok, %Config{merge_check: {Reviewed, [approved: [7]]}}} =
+             new(merge_check: {Reviewed, approved: [7]})
+
+    assert {:ok, %Config{merge_check: nil}} = new([])
+    fun = fn _args -> :ok end
+
+    for {bad, why} <- [
+          {fun, {:not_merge_check, fun}},
+          {{Enum, []}, {:not_merge_check, {Enum, []}}},
+          {{Reviewed, to: self()}, {:not_data, Reviewed}}
+        ],
+        do: assert(new(merge_check: bad) == {:refused, {:bad, :merge_check, why}})
+  end
+
   # F-433: the shared Claude Code settings, the decided defaults with the config's keys over
   # them, and never a key the framework writes.
   test "claude_settings: defaults, a value overridden or dropped, a framework key refused" do

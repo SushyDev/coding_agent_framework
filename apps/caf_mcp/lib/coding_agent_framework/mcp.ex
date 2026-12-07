@@ -188,6 +188,13 @@ defmodule CodingAgentFramework.MCP do
     `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
     (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
     the app ends what it owns. Answers `Mains`' answer.
+  - `merge(pr)` (F-481, `CodingAgentFramework.Merge`): a main session's alone, on its own
+    project (`Grants.main_project/2`); any other caller is refused `:not_main` and sees no
+    such tool. The merger's `merge/4` with that project, so no other repository is named:
+    `{:ok, %{sha: sha, pr: n}}`, `{:ok, :already_merged}`, the app's check's refusal,
+    `{:not_trunk, base}`, `:fork`, `:not_mergeable`, `:head_moved`, or `{:unknown, reason}`
+    when GitHub's answer was lost.
+    Without `merge:` it is refused `:no_merge_check`.
 
   **The app's tools** (F-154, `extensions:`) are served beside these, each under its bundle's
   name, and each call is a row as any other's. A start's `meta` (the app's own metadata on
@@ -758,6 +765,17 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "merge",
+      description:
+        "Squash-merges pull request `pr` of your project's repository into its trunk once the " <>
+          "app's check passes, then deletes its branch. Main sessions only.",
+      inputSchema: %{
+        type: "object",
+        properties: %{pr: %{type: "integer", minimum: 1}},
+        required: ["pr"]
+      }
+    },
+    %{
       name: "reload",
       description: "Reloads your own tools.",
       inputSchema: %{type: "object", properties: %{}}
@@ -786,6 +804,8 @@ defmodule CodingAgentFramework.MCP do
   `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
   `:no_refusals`. `:scheduler` (optional, F-465) is `{CodingAgentFramework.Scheduler, pid}`,
   which `hold_host` and `release_host` call; without it they are refused `:no_scheduler`.
+  `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
+  without it that tool is refused `:no_merge_check`.
   `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code release its session runs, or nil; without `:tmux`, `screen` is refused
@@ -842,7 +862,7 @@ defmodule CodingAgentFramework.MCP do
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
   `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
-  which only the operator sees), then the app's
+  which only the operator sees, and `merge`, which only a main session sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
 
@@ -860,6 +880,9 @@ defmodule CodingAgentFramework.MCP do
         do: ctx.tools,
         else: Enum.reject(ctx.tools, &(&1.name in @operator))
 
+    # `merge` is a main session's alone (F-481): no delegate or operator sees it.
+    main? = match?({:ok, _}, Grants.main_project(ctx.grants, agent))
+    own = if main?, do: own, else: Enum.reject(own, &(&1.name == "merge"))
     own ++ app_tools(ctx, agent)
   end
 
@@ -1148,6 +1171,15 @@ defmodule CodingAgentFramework.MCP do
          true <- ctx.scheduler != nil or {:refused, :no_scheduler} do
       {mod, server} = ctx.scheduler
       hold(mod, server, tool, args)
+    end
+  end
+
+  defp act(ctx, caller, _id, "merge", %{"pr" => pr}) when is_integer(pr) and pr > 0 do
+    with {:ok, project} <- Grants.main_project(ctx.grants, caller) do
+      case ctx.merge do
+        nil -> {:refused, :no_merge_check}
+        {mod, merge} -> mod.merge(merge, caller, project, pr)
+      end
     end
   end
 
@@ -2166,6 +2198,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :mover, Keyword.get(opts, :mover))
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
+      ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))

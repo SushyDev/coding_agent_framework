@@ -909,6 +909,7 @@ flowchart BT
     grants[caf_grants]
     mailbox[caf_mailbox]
     mcp[caf_mcp]
+    merge[caf_merge]
     records[caf_records]
   end
   subgraph inbox["Prompts"]
@@ -937,6 +938,7 @@ flowchart BT
   mailbox --> accounts & acts & cli & grants & inlet & intake & registry & sessions & shell & stream & store & transcripts & widgets
   mains --> accounts & acts & cli & inlet & intake & mailbox & registry & scheduler & sessions & shell & store & stream & transcripts & usage
   mcp --> acts & grants & screen & store & tmux
+  merge --> acts & shell
   mover --> accounts & acts & mailbox & sessions & transcripts & usage
   prompts --> acts & store & intake & mailbox & logins & sessions & watch & stream & delegates & mains
   records --> delegates & grants & intake & mailbox & sessions & store

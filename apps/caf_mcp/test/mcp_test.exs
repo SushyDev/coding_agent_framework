@@ -1016,7 +1016,7 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents look screen transcript) ++
-                   ~w(interrupt answer resume stop move ask reload)
+                   ~w(interrupt answer resume stop move ask merge reload)
              }
            }
 

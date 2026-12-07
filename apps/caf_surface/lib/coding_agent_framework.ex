@@ -108,6 +108,7 @@ defmodule CodingAgentFramework do
     Mailbox,
     Mains,
     MCP,
+    Merge,
     Mover,
     Programs,
     Prompts,
@@ -2025,7 +2026,8 @@ defmodule CodingAgentFramework do
         # lookup of the parts.
         {:mcp,
          fn pid ->
-           with {:ok, extensions} <- Config.extensions(c, pid) do
+           with {:ok, extensions} <- Config.extensions(c, pid),
+                {:ok, merge} <- merger(c, p, pid) do
              {MCP,
               dir: Config.path(c, "parts/mcp"),
               port: c.ports.mcp,
@@ -2050,7 +2052,8 @@ defmodule CodingAgentFramework do
               tmux: w.tmux,
               release: &agent_release(w.agents, &1),
               extensions: extensions,
-              widget_rules: c.widget_rules}
+              widget_rules: c.widget_rules,
+              merge: merge}
            end
          end},
         {:mcp_http,
@@ -2352,6 +2355,25 @@ defmodule CodingAgentFramework do
         other -> {:halt, other}
       end
     end)
+  end
+
+  # F-481: the merger `merge` calls, with the home's gh login and each project's `origin` and
+  # `trunk`, made only when the app names a check: without one `MCP` refuses every merge itself.
+  defp merger(%Config{merge_check: nil}, _programs, _pid), do: {:ok, nil}
+
+  defp merger(%Config{merge_check: {module, opts}} = c, programs, pid) do
+    with {:ok, merge} <-
+           Merge.new(
+             programs: programs,
+             env: c.env.tools,
+             acts: pid.(:acts),
+             projects:
+               Map.new(c.projects, fn {name, project} ->
+                 {name, %{origin: project[:origin], trunk: project[:trunk]}}
+               end),
+             check: &module.merge_check(&1, opts, pid)
+           ),
+         do: {:ok, {Merge, merge}}
   end
 
   # Every tool's state lives in the home (F-155): its git config with the author and signing,

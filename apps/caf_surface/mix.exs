@@ -34,6 +34,7 @@ defmodule CafSurface.MixProject do
       {:caf_mailbox, in_umbrella: true},
       {:caf_mains, in_umbrella: true},
       {:caf_mcp, in_umbrella: true},
+      {:caf_merge, in_umbrella: true},
       {:caf_mover, in_umbrella: true},
       {:caf_recoveries, in_umbrella: true},
       {:caf_records, in_umbrella: true},
