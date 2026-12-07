@@ -243,6 +243,43 @@ defmodule CodingAgentFramework.Grants do
   end
 
   @doc """
+  The main session at the root of agent `name`'s tree, with that main session's project (the
+  agent's own when the root has no entry): `{:ok, %{main: main, project: project}}`. A main
+  session is its own root. The operator is no agent, `{:refused, {:not_an_agent, name}}`, and a
+  tree whose parents loop is `{:refused, {:cycle, name}}`.
+
+      iex> tree = fn -> [%{name: "app-main", project: "app", parent: nil},
+      ...>   %{name: "app-fix", project: "app", parent: "app-main"},
+      ...>   %{name: "app-fix-sub", project: "app", parent: "app-fix"}] end
+      iex> grants = CodingAgentFramework.Grants.new(tree)
+      iex> CodingAgentFramework.Grants.main_of(grants, "app-fix-sub")
+      {:ok, %{main: "app-main", project: "app"}}
+      iex> CodingAgentFramework.Grants.main_of(grants, "app-main")
+      {:ok, %{main: "app-main", project: "app"}}
+  """
+  @spec main_of(t, String.t()) :: {:ok, %{main: String.t(), project: term}} | {:refused, term}
+  def main_of(grants, name) do
+    check(grants, [name], fn tree ->
+      if operator?(tree, name),
+        do: {:refused, {:not_an_agent, name}},
+        else: root(tree, name, name, map_size(tree.parents))
+    end)
+  end
+
+  # Each step goes one edge up; more steps than entries means the parents loop.
+  defp root(_tree, name, _at, steps) when steps < 0, do: {:refused, {:cycle, name}}
+
+  defp root(tree, name, at, steps) do
+    case Map.get(tree.parents, at) do
+      parent when is_binary(parent) ->
+        root(tree, name, parent, steps - 1)
+
+      nil ->
+        {:ok, %{main: at, project: tree.projects[at] || tree.projects[name]}}
+    end
+  end
+
+  @doc """
   May `caller` restart, stop or send to a service `owner` owns? As the owner, its parent, or the
   operator.
   """

@@ -359,7 +359,9 @@ defmodule CodingAgentFramework.Config do
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
     the resource for runs estimated under `under` ms (`Scheduler.Short`);
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
-    F-430); `mailbox` `take_bound`; `mains` `clone_timeout`; `delegates`
+    F-430); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
+    its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
+    `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent); `mover`
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after` and `look_after`;
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
@@ -379,10 +381,10 @@ defmodule CodingAgentFramework.Config do
     bytes of a held permission's input as JSON its prompt's `tool_input` carries (a count,
     16 384 by default, F-345); `refusals` `tool_input_bound`, the same bound of a refused
     call's `tool_input` (F-381); `tracker` `open_work`, `[until_flags: [{program, flag}]]`
-    (F-446, each a string that is not empty; `Tracker.start_link/1`). Each is ms but for a count, a name, an fd
-    and the shapes named above. An option not named is the part's own
-    default. A part or option it does not know, or a value out of shape, is refused naming
-    both, `{:refused, {:bad, :parts, {part, option}}}`.
+    (F-446, each a string that is not empty; `Tracker.start_link/1`). Each is ms but for a
+    count, a boolean, a name, an fd and the shapes named above. An option not named is the
+    part's own default. A part or option it does not know, or a value out of shape, is refused
+    naming both, `{:refused, {:bad, :parts, {part, option}}}`.
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
         ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
@@ -921,7 +923,13 @@ defmodule CodingAgentFramework.Config do
     scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil, short: :short],
     logins: [max_age: :ms],
     records: [prefixes: :prefixes],
-    mailbox: [take_bound: :ms, switch_wait: :ms, switch_read_back: :ms, switch_fresh: :ms],
+    mailbox: [
+      take_bound: :ms,
+      switch_wait: :ms,
+      switch_read_back: :ms,
+      switch_fresh: :ms,
+      notify_asks: :boolean
+    ],
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
     mains: [clone_timeout: :ms],
@@ -985,6 +993,7 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:ms, v), do: is_integer(v) and v > 0
   defp typed?({:ms, below}, v), do: typed?(:ms, v) and v < below
   defp typed?(:count, v), do: is_integer(v) and v > 0
+  defp typed?(:boolean, v), do: is_boolean(v)
   # `:gen_tcp` reads a negative fd as none and opens a socket of its own (F-413).
   defp typed?(:fd, v), do: is_integer(v) and v >= 0
   defp typed?(:path, v), do: path?(v)

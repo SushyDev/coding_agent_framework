@@ -13,10 +13,12 @@ defmodule CodingAgentFramework.MCP.Plug do
   notification gets 202. A tool's outcome is its result's text, as JSON (`MCP.json/1`), with
   `isError` unless it is `ok`; the raw lines of a `look`, a `transcript` or a `service_logs`
   (`events`, `transcript`, `text`) follow it as their own text items, unescaped, each field
-  naming its item as `{"text_item": n}` (F-435). `reload`'s answer is an event stream
-  that sends `notifications/tools/list_changed` before the result, and `initialize` says the
-  server sends it (`listChanged`). `initialize` also sends `instructions`, the rule on a
-  delivered answer (`MCP.answer_rule/0`, F-468).
+  naming its item as `{"text_item": n}` (F-435). A main session's `ask` answer ends with the
+  line that has it push the ask to the operator's phone, as its own text item (F-483).
+  `reload`'s answer is an event stream that sends `notifications/tools/list_changed` before
+  the result, and `initialize` says the server sends it (`listChanged`). `initialize` also
+  sends `instructions`, the agents' rules (`MCP.instructions/0`): the rule on a delivered
+  answer (F-468), then the rule on a push (F-483).
 
       iex> plug = CodingAgentFramework.MCP.Plug
       iex> conn = Plug.Test.conn(:post, "/mcp", "{}") |> plug.call(plug.init(mcp: self()))
@@ -76,8 +78,8 @@ defmodule CodingAgentFramework.MCP.Plug do
       protocolVersion: get_in(msg, ["params", "protocolVersion"]) || @protocol,
       capabilities: %{tools: %{listChanged: true}},
       serverInfo: %{name: "caf", version: "0.1.0"},
-      # Claude Code shows a server's instructions to the agent beside its tools (F-468).
-      instructions: MCP.answer_rule()
+      # Claude Code shows a server's instructions to the agent beside its tools (F-468, F-483).
+      instructions: MCP.instructions()
     }
 
     reply(conn, id, result)
@@ -125,8 +127,10 @@ defmodule CodingAgentFramework.MCP.Plug do
   end
 
   defp outcome(conn, id, tool, outcome) do
+    {json, line} = pushed(MCP.json(outcome))
+
     result = %{
-      content: content(MCP.json(outcome), Map.get(@raw, tool, [])),
+      content: content(json, Map.get(@raw, tool, [])) ++ line,
       isError: elem(outcome, 0) != :ok
     }
 
@@ -164,6 +168,13 @@ defmodule CodingAgentFramework.MCP.Plug do
   end
 
   defp content(json, _keys), do: [%{type: "text", text: JSON.encode!(json)}]
+
+  # F-483: a main session's ask answer carries the line to push it, as its own last item, so the
+  # agent reads it as written, never inside escaped JSON.
+  defp pushed(%{"ok" => %{"push" => line} = ok} = json) when is_binary(line),
+    do: {%{json | "ok" => Map.delete(ok, "push")}, [%{type: "text", text: line}]}
+
+  defp pushed(json), do: {json, []}
 
   defp rpc(id, result), do: %{jsonrpc: "2.0", id: id, result: result}
   defp reply(conn, id, result), do: send_json(conn, rpc(id, result))
