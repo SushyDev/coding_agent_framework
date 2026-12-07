@@ -2198,6 +2198,25 @@ as the declared user, and checks its owner again once the home's lock has made i
 that user. Moving a workstation's existing data to `caf` is a step of its own, done once, with
 the tree stopped.
 
+The move is `mix caf.move` (F-470, `CodingAgentFramework.HomeMove`, `HomeMove.tla`), which the
+operator runs as root; an agent never does. It names the old and new framework home, each
+other tree as an old and a new place (the account homes, the agents' database's data
+directory), the folders renamed inside the home (`checkouts` to `projects`), and the user and
+group. Without `--apply` it is a dry run: it prints every move, rename, rewrite, repair, chown
+and removal with counts, and changes nothing. Its steps are idempotent, and each one's end is
+written to `caf-move.journal` in the new home after its work, so a run that dies is started
+again and goes on. At every start it checks that it runs as root, that the user exists with
+the group as its primary group, and that each home is drained: no tree holds `home.lock`, no
+agent or service of `caf.db` runs by pid and start time, and no job is open. Then it moves each
+tree (a rename, or across filesystems a copy compared before it is renamed into place), renames
+the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
+values, found by a scan of every text column and never by a list of columns; Claude Code's
+project folders are renamed by their encoded path. It runs `git worktree repair` in each
+checkout, gives the trees to the user with the group's read, and verifies: no old prefix left,
+no prunable worktree, and every agent row's `cwd` there. Only with `--remove-old`, after a
+verify passed, does it remove what is left at the old places. It refuses a move whose paths
+nest, and touches nothing outside its trees: a walk never follows a link.
+
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after
 `Hosts`. The framework pulls the beat: no listener runs on the host. Each `pool.interval` the
@@ -5086,6 +5105,17 @@ drop takes a running job's extras), `CloneFromTemplate`, `DropAfterEnd` and
 dropped while its job may run), `RetireAnytime` (a template retired away from a start),
 `CloneOnly` (the drop and the sweep take the clone alone) and `PrefixTaken` (a clone made while
 another run of its prefix holds one).
+
+`HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
+`HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place
+or not, moved by a rename or by a copy under a partial name then renamed; the rewrite done in
+part by a run that dies; the repair, the chown, the verify and the removal; runs that die
+anywhere, and the operator who starts the tree again between runs and stops it. Invariants
+`NoLoss` (each tree is whole at one place or the other), `JournalTrue` (the journal never holds
+a step not done), `ActsDrained` (no step works while the tree runs) and `CopyOnlyAcross`;
+properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place alone). Breaks:
+`JournalFirst` (a step's end journaled before its work), `RemoveUnverified` (the old place
+removed before a verify passed) and `CheckOnce` (the drain checked only at the first start).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

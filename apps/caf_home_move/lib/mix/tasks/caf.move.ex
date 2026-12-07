@@ -1,0 +1,172 @@
+defmodule Mix.Tasks.Caf.Move do
+  @shortdoc "Moves a workstation's framework data to the caf user (dry run by default)"
+
+  @moduledoc """
+  Moves the framework home, the Claude account homes and the other trees it names to their new
+  places under the `caf` user, and rewrites every stored path (`CodingAgentFramework.HomeMove`).
+  The operator runs it as root, once, with the tree and every agent stopped. Without `--apply`
+  it is a dry run: it runs the check and prints every move, rename, rewrite, repair, chown and
+  removal with counts, and changes nothing.
+
+      mix caf.move --old-home /home/me/agents --new-home /var/lib/caf/agents \\
+        --tree /home/me/.claude-a=/var/lib/caf/accounts/a --rename checkouts=projects \\
+        --user caf --group caf
+      mix caf.move --config move.json --apply
+      mix caf.move --config move.json --apply --remove-old
+
+  Options:
+
+    * `--old-home`, `--new-home`: the framework home's old and new place;
+    * `--tree OLD=NEW`: another tree, such as an account home (repeat it);
+    * `--rename FROM=TO`: a folder inside the home renamed on the way (repeat it);
+    * `--user`, `--group`: who the trees go to;
+    * `--config FILE`: the same as JSON, `{"home": {"old": …, "new": …}, "trees": [{"old": …,
+      "new": …}], "renames": [{"from": "checkouts", "to": "projects"}], "user": "caf",
+      "group": "caf"}`; a flag given too is refused;
+    * `--apply`: run the steps; refused unless run as root;
+    * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
+      passed;
+    * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …).
+
+  `git`, `id` and `ps` are found on `PATH`. The task compiles nothing: compile the project as
+  its own user first, so the build stays that user's.
+  """
+
+  use Mix.Task
+
+  alias CodingAgentFramework.HomeMove
+
+  @switches [
+    old_home: :string,
+    new_home: :string,
+    tree: :keep,
+    rename: :keep,
+    user: :string,
+    group: :string,
+    config: :string,
+    apply: :boolean,
+    remove_old: :boolean,
+    until: :string
+  ]
+
+  @impl Mix.Task
+  def run(args) do
+    {opts, rest, invalid} = OptionParser.parse(args, strict: @switches)
+
+    if rest != [] or invalid != [],
+      do: Mix.raise("caf.move: unknown arguments #{inspect(rest ++ invalid)}")
+
+    if opts[:remove_old] && !opts[:apply], do: Mix.raise("caf.move: --remove-old needs --apply")
+
+    with {:ok, fields} <- fields(opts),
+         {:ok, programs} <- programs(),
+         {:ok, move} <- HomeMove.new(fields ++ [programs: programs]) do
+      if opts[:apply], do: apply_move(move, opts), else: dry_run(move)
+    else
+      other -> Mix.raise("caf.move: #{inspect(other)}")
+    end
+  end
+
+  defp fields(opts) do
+    flags = Keyword.drop(opts, [:config, :apply, :remove_old, :until])
+
+    case opts[:config] do
+      nil -> {:ok, from_flags(opts)}
+      _ when flags != [] -> {:refused, {:config_and_flags, Keyword.keys(flags)}}
+      file -> from_file(file)
+    end
+  end
+
+  defp from_flags(opts) do
+    [
+      home: {opts[:old_home], opts[:new_home]},
+      trees: for(t <- Keyword.get_values(opts, :tree), do: pair(t)),
+      renames: for(r <- Keyword.get_values(opts, :rename), do: pair(r)),
+      user: opts[:user],
+      group: opts[:group]
+    ]
+  end
+
+  defp pair(text) do
+    case String.split(text, "=", parts: 2) do
+      [a, b] -> {a, b}
+      _ -> Mix.raise("caf.move: #{inspect(text)} is not OLD=NEW")
+    end
+  end
+
+  defp from_file(file) do
+    with {:ok, text} <- File.read(file),
+         {:ok, %{"home" => %{"old" => old, "new" => new}} = json} <- JSON.decode(text) do
+      {:ok,
+       [
+         home: {old, new},
+         trees: for(%{"old" => o, "new" => n} <- json["trees"] || [], do: {o, n}),
+         renames: for(%{"from" => f, "to" => t} <- json["renames"] || [], do: {f, t}),
+         user: json["user"],
+         group: json["group"]
+       ]}
+    else
+      other -> {:refused, {:config, file, other}}
+    end
+  end
+
+  defp programs do
+    found =
+      for name <- [:git, :id, :ps], into: %{}, do: {name, System.find_executable(to_string(name))}
+
+    case Enum.find(found, &is_nil(elem(&1, 1))) do
+      nil -> {:ok, found}
+      {name, nil} -> {:refused, {:no_program, name}}
+    end
+  end
+
+  defp dry_run(move) do
+    case HomeMove.plan(move) do
+      {:ok, %{check: check, actions: actions}} ->
+        Enum.each(actions, &Mix.shell().info(line(&1)))
+        Mix.shell().info("")
+        Mix.shell().info("counts: " <> counts(actions))
+        Mix.shell().info("check: " <> inspect(check))
+        Mix.shell().info("dry run: nothing changed; --apply runs it")
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
+    end
+  end
+
+  defp apply_move(move, opts) do
+    case HomeMove.run(move, remove_old: opts[:remove_old] || false, until: opts[:until]) do
+      {:ok, steps} ->
+        Enum.each(steps, fn {step, what} -> Mix.shell().info("#{step}: #{inspect(what)}") end)
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other, limit: 1_000)}")
+    end
+  end
+
+  @doc false
+  def line({:move, old, new, how}), do: "move #{old} -> #{new} (#{how})"
+  def line({:rename, from, to}), do: "rename #{from} -> #{to}"
+  def line({:text, path, n}), do: "rewrite text #{path} (#{n} paths)"
+  def line({:link, path, from, to}), do: "rewrite link #{path}: #{from} -> #{to}"
+
+  def line({:sqlite, path, table, column, n}),
+    do: "rewrite sqlite #{path} #{table}.#{column} (#{n} rows)"
+
+  def line({:folder, from, to}), do: "rename folder #{from} -> #{to}"
+  def line({:repair, repo, worktrees}), do: "repair #{repo} (#{length(worktrees)} worktrees)"
+
+  def line({:chown, tree, user, group, n}),
+    do: "chown #{tree} to #{user}:#{group}, g+rX,g-w,o-rwx (#{n} entries)"
+
+  def line({:chown_skipped, tree}), do: "chown #{tree} skipped"
+  def line({:remove, old}), do: "remove #{old} (only with --remove-old, after a verify passed)"
+
+  @doc false
+  def counts(actions) do
+    actions
+    |> Enum.frequencies_by(&elem(&1, 0))
+    |> Enum.sort()
+    |> Enum.map_join(", ", fn {kind, n} -> "#{n} #{kind}" end)
+  end
+end

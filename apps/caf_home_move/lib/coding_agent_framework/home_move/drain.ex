@@ -1,0 +1,154 @@
+defmodule CodingAgentFramework.HomeMove.Drain do
+  @moduledoc """
+  Whether a framework home is drained, so its move may start (`model/tla/HomeMove.tla`'s
+  `Check`): no tree holds it, and no agent, service or job of its `caf.db` runs.
+
+    * **The tree.** `<home>/home.lock`'s write lock is taken and given back at once
+      (`CodingAgentFramework.Store.hold/1`); held, it is `{:home_held, lock}`.
+    * **Agents and services**, by pid and start time: each `agents` row with a `pid` and its
+      `proc_start`, and each `services` row with a `pid` and its `started`, is judged with one
+      `ps` on this machine (`CodingAgentFramework.Holder.Process.judge/2`). A process that runs
+      is `{:agent, name, pid}` or `{:service, name, pid}`; one `ps` cannot judge (no start time,
+      a failed read) is the same with `:unknown` added, as it may run. A pid another program
+      took since is not the row's.
+    * **Jobs**, by their row: a job `asked`, `starting` or `running` is `{:job, id, state}`. A
+      job's row names no pid, and it may run on another host.
+
+      CodingAgentFramework.HomeMove.Drain.check("/home/me/agents", "/run/current-system/sw/bin/ps")
+      #=> :ok, or {:refused, {:not_drained, [{:agent, "builder", 4242}]}}
+  """
+
+  alias CodingAgentFramework.Holder.Process, as: Held
+  alias CodingAgentFramework.Store
+  alias Exqlite.Sqlite3
+
+  @open_jobs ~w(asked starting running)
+
+  @doc """
+  Checks `home` with `ps`, the path of the `ps` program. Answers `:ok`, `{:refused,
+  {:not_drained, running}}` naming each one that runs, or `{:unknown, reason}` when the lock or
+  `caf.db` cannot be read.
+  """
+  @spec check(String.t(), String.t()) :: :ok | {:refused, term} | {:unknown, term}
+  def check(home, ps) do
+    with {:ok, held} <- lock(Path.join(home, "home.lock")),
+         {:ok, rows} <- rows(Path.join(home, "caf.db")) do
+      case held ++ judged(rows, ps) do
+        [] -> :ok
+        running -> {:refused, {:not_drained, running}}
+      end
+    end
+  end
+
+  defp lock(path) do
+    if File.exists?(path) do
+      case Store.hold(path) do
+        {:ok, db} ->
+          Sqlite3.execute(db, "ROLLBACK")
+          Sqlite3.close(db)
+          {:ok, []}
+
+        {:refused, :held} ->
+          {:ok, [{:home_held, path}]}
+
+        {:refused, reason} ->
+          {:unknown, {:home_lock, path, reason}}
+      end
+    else
+      {:ok, []}
+    end
+  end
+
+  defp rows(path) do
+    if File.exists?(path) do
+      case Sqlite3.open(path, mode: :readonly) do
+        {:ok, db} ->
+          try do
+            read(db)
+          after
+            Sqlite3.close(db)
+          end
+
+        {:error, reason} ->
+          {:unknown, {:sqlite, path, reason}}
+      end
+    else
+      {:ok, %{agents: [], services: [], jobs: []}}
+    end
+  end
+
+  defp read(db) do
+    with {:ok, agents} <-
+           select(
+             db,
+             "agents",
+             "SELECT name, pid, proc_start FROM agents WHERE pid IS NOT NULL",
+             []
+           ),
+         {:ok, services} <-
+           select(
+             db,
+             "services",
+             "SELECT name, pid, started FROM services WHERE pid IS NOT NULL",
+             []
+           ),
+         {:ok, jobs} <-
+           select(
+             db,
+             "jobs",
+             "SELECT id, state FROM jobs WHERE state IN (?1, ?2, ?3)",
+             @open_jobs
+           ) do
+      {:ok, %{agents: agents, services: services, jobs: jobs}}
+    else
+      {:error, reason} -> {:unknown, {:sqlite, reason}}
+    end
+  end
+
+  # A table an older file lacks holds nothing that runs.
+  defp select(db, table, sql, args) do
+    with {:ok, [[n]]} <-
+           query(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [
+             table
+           ]) do
+      if n == 0, do: {:ok, []}, else: query(db, sql, args)
+    end
+  end
+
+  defp query(db, sql, args) do
+    with {:ok, stmt} <- Sqlite3.prepare(db, sql) do
+      try do
+        with :ok <- Sqlite3.bind(stmt, args), do: Sqlite3.fetch_all(db, stmt)
+      after
+        Sqlite3.release(db, stmt)
+      end
+    end
+  end
+
+  defp judged(%{agents: agents, services: services, jobs: jobs}, ps) do
+    held = for [name, pid, start] <- agents, do: {:agent, name, pid, start}
+    held = held ++ for [name, pid, start] <- services, do: {:service, name, pid, start}
+    procs = Enum.map(held, fn {_, _, pid, start} -> {pid, start} end)
+    liveness = liveness(procs, ps)
+
+    running =
+      for {kind, name, pid, start} <- held,
+          state = Map.fetch!(liveness, {pid, start}),
+          state in [:live, :unknown],
+          do: if(state == :live, do: {kind, name, pid}, else: {kind, name, pid, :unknown})
+
+    running ++ for [id, state] <- jobs, do: {:job, id, state}
+  end
+
+  defp liveness([], _ps), do: %{}
+
+  defp liveness(procs, ps) do
+    pids = procs |> Enum.map(&Integer.to_string(elem(&1, 0))) |> Enum.uniq() |> Enum.join(",")
+    env = [{"LC_ALL", "C"}, {"TZ", "UTC"}]
+
+    {out, status} =
+      System.cmd(ps, ["-o", "pid=,lstart=", "-p", pids], env: env, stderr_to_stdout: true)
+
+    Held.judge({:ok, %{status: status, output: out}}, procs)
+  end
+end
