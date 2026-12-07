@@ -19,6 +19,7 @@ defmodule CafTranscripts.MixProject do
       {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_widgets, in_umbrella: true},
+      {:caf_app_widgets, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},
       {:stream_data, "~> 1.4", only: :test}
     ]

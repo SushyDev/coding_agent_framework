@@ -85,7 +85,8 @@ defmodule CodingAgentFramework do
 
   use Supervisor
 
-  alias CodingAgentFramework.{AbsentMains, Accounts, Acts, ClaudeCLI, Copies, Delegates, Grants}
+  alias CodingAgentFramework.{AbsentMains, Accounts, Acts, AppWidgets, ClaudeCLI, Copies}
+  alias CodingAgentFramework.{Delegates, Grants}
 
   alias CodingAgentFramework.{
     Holder,
@@ -359,6 +360,34 @@ defmodule CodingAgentFramework do
   end
 
   @doc """
+  Posts an app widget into agent `agent`'s conversation in the running instance named
+  `instance` (F-479), for an event its transcript does not hold: a run ending, a proof
+  attached, a landing. `widget` is `%{at, kind, data, ref}` (`AppWidgets.post/3` gives each
+  field's shape); `ref` is optional, and a post again with the same `ref` is the same widget.
+
+  The widget shows in `conversation/3`, among the agent's entries by its `at`. Nothing is
+  delivered to the agent and nothing is written into its transcript, so it costs no tokens.
+  It is kept as long as the agent's row.
+
+  Answers `{:ok, :posted}`, `{:ok, :already}`, `{:refused, {:bad, field}}`,
+  `{:refused, :unknown_agent}` for a name with no agent row, `{:refused, :no_instance}`, or the
+  store's own refusal or unknown.
+
+      {:ok, :posted} =
+        CodingAgentFramework.post_widget("a", "app-unit",
+          %{at: System.os_time(:millisecond), kind: "show.run_ended", data: %{run: 7}, ref: "run-7"})
+  """
+  @spec post_widget(String.t(), String.t(), map) ::
+          {:ok, :posted | :already} | {:refused, term} | {:unknown, term}
+  def post_widget(instance, agent, widget) when is_binary(agent) do
+    with {:ok, c} <- config(instance),
+         {:ok, _row, _queued} <- conversation_rows(c, agent, false),
+         do: AppWidgets.post(Config.path(c, "caf.db"), agent, widget)
+  end
+
+  def post_widget(_instance, _agent, _widget), do: {:refused, {:bad, :agent}}
+
+  @doc """
   Agent `agent`'s conversation in the running instance named `instance` (F-260): its prompts,
   its replies, its tool calls with their input and result, and the messages still queued for
   it, as structured entries, so an app parses no transcript of its own.
@@ -385,6 +414,10 @@ defmodule CodingAgentFramework do
   uuid as the second's `message`. The rows are read
   before the transcript, so a row delivered between the two reads is in both, never in neither.
   A `before:` read answers `queued: nil`: it reads the past, and `next` the present.
+
+  The widgets the app posted to the agent (`post_widget/3`) are entries too, `kind: "widget"`,
+  merged with the session's own entries by time, at most `limit` of them a page
+  (`Transcripts.AppPages` says how the cursors page them with no gap or repeat).
 
   The agent's row and the queued rows are one read-only read of the store, at one instant. A
   reader of the store's WAL file never waits for the tree's writers, and a statement that meets
@@ -418,8 +451,13 @@ defmodule CodingAgentFramework do
          {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
          {:ok, path} <- transcript_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
+         app = &AppWidgets.read(Config.path(c, "caf.db"), agent, &1),
          {:ok, read} <-
-           Transcripts.conversation(reader, path, opts ++ widget_opts(c, row, opts)) do
+           Transcripts.conversation(
+             reader,
+             path,
+             [app_widgets: app] ++ opts ++ widget_opts(c, row, opts)
+           ) do
       {queue, read} = Map.pop(read, :queue)
       {:ok, Map.put(read, :queued, queue && queued ++ queue)}
     end
