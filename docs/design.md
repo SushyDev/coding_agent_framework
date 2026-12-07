@@ -513,16 +513,21 @@ framework's hooks deciding:
     worktree's copy, the one an agent working there has. Any other folder is refused
     `no_worktree`. The copy is the git worktree the directory is in, its own top level, the
     folder `git rev-parse --show-toplevel` names (F-460): a folder below a root, the directory
-    included, that is itself a git work tree root (a `.git` file, as Claude Code's
-    `<checkout>/.claude/worktrees/<name>` has, or a `.git` directory) is its own copy, never the
-    root's, the nearest one above the directory taken. Its name is the root's copy's name and the
+    included, that is itself a git work tree root is its own copy, never the root's, the
+    nearest one above the directory taken. A root is what git takes for one: a `.git` file that
+    starts `gitdir: `, as Claude Code's `<checkout>/.claude/worktrees/<name>` has, or a `.git`
+    directory that holds `HEAD`; any other `.git` is passed over. Its name is the root's copy's name and the
     folders from the root to it, joined by `+` (`+checkout+.claude+worktrees+w1`), so it too is
     one no agent can have; a folder on the way whose own name holds a `+` is refused, so no two
-    share a name. The embedding app can so send a run, and take a landing lease, from any git
+    share a name, and a name past 250 bytes is refused `name_too_long`, since it is one folder
+    on the host and its lock adds `.lock`. The embedding app can so send a run, and take a landing lease, from any git
     worktree inside a known checkout or worktree. The directory is matched as written,
     `..` taken out, against each root as written and as resolved once by the tree
     (`Runs.known/3`), and is refused if, resolved, it is not under the copy's top level
-    resolved, or that is not under the root resolved, so a symlink in it cannot lead outside.
+    resolved, or that is not under the root resolved, so a symlink in it cannot lead outside,
+    or if a work tree root lies between the top level resolved and it resolved, so a symlink
+    cannot place one tree's run in another's copy. Taking `..` out by text is sound since the
+    directory is the shell's `$PWD`, which holds no `.` or `..` part.
     Every path the framework resolves goes through one resolver, `PhysicalPath.resolve/1`
     (`caf_shell`): each symlink followed as the kernel does, `..` taken out against the physical
     folder reached, and a link loop `{:error, :loop}`. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
@@ -2277,7 +2282,12 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   its sync's (`Copy.tla`, StartsOnCheckout). An index git cannot write as a tree, as in a merge
   with conflicts, refuses the sync (`{:index, status, output}`).
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
-  worktree");
+  worktree"), and so are the copies of the git worktrees nested in it, `<name>+…` (F-460). A
+  copy nested in a checkout, `+checkout+…`, has no sweep of its own, since Claude Code removes
+  its worktrees itself: each sweep that removes copies of a project also removes those of its
+  nested checkout copies whose folder is no longer on the workstation. Each removal takes the
+  copy's turn, so one is refused while a run holds the copy, and a copy removed is made again
+  by its next sync, so no removal loses work (`Copy.tla` needs no change);
 - a host that restarts ends every held job, sync and lock on it; a job it ended has no exit
   file, so its end is unknown (`{:unknown, :no_exit}`), never an exit code;
 - a job is held by dtach on its host, so a dropped ssh connection does not end it; its output

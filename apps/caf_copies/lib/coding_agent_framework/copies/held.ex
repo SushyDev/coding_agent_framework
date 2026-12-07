@@ -117,27 +117,56 @@ defmodule CodingAgentFramework.Copies.Held do
 
   @doc """
   The copies of agent `name`'s worktree of `project` that `Copies` knows, on every host, for a
-  sweep that removed the tree (F-323, `Start.tla`'s CopyRemoved). Each is `%{host: host, path:
-  path, remove: remove}`: `path` is the copy's folder on the host, from the entry's `dir` with
-  no ssh (nil when `config` names no `dir` for the host), and `remove` a function of no
-  arguments that reaches the host (`host/4`, `:reach`) and removes the copy
-  (`CodingAgentFramework.Copies.remove/3`), each within `timeout` ms. Nothing is reached or
-  removed until `remove` is called. Answers `{:unknown, reason}` when `Copies` does not answer.
+  sweep that removed the tree (F-323, `Start.tla`'s CopyRemoved): the tree's own copy, `name`,
+  and the copy of each git worktree nested in it, `name+<folder>+…` (F-460), since they go
+  with it. Each is `%{host: host, name: copy, path: path, remove: remove}`: `copy` the copy's
+  name, `path` its folder on the host, from the entry's `dir` with no ssh (nil when `config`
+  names no `dir` for the host), and `remove` a function of no arguments that reaches the host
+  (`host/4`, `:reach`) and removes the copy (`CodingAgentFramework.Copies.remove/3`), each
+  within `timeout` ms. Nothing is reached or removed until `remove` is called. Answers
+  `{:unknown, reason}` when `Copies` does not answer.
 
-      {:ok, [%{host: "mac", path: "/srv/caf/copies/app/app-fix", remove: remove}]} =
+      {:ok, [%{host: "mac", name: "app-fix", path: "/srv/caf/copies/app/app-fix", remove: remove}]} =
         Held.of_worktree(%{hosts: hosts, copies: copies}, "app", "app-fix", 30_000)
       {:ok, :removed} = remove.()
   """
   @spec of_worktree(map, String.t(), String.t(), pos_integer) ::
-          {:ok, [%{host: String.t(), path: String.t() | nil, remove: (-> term)}]}
+          {:ok,
+           [%{host: String.t(), name: String.t(), path: String.t() | nil, remove: (-> term)}]}
           | {:unknown, term}
-  def of_worktree(%{hosts: hosts, copies: copies}, project, name, timeout) do
+  def of_worktree(config, project, name, timeout),
+    do: listed(config, project, timeout, &(&1 == name or String.starts_with?(&1, name <> "+")))
+
+  @doc """
+  The copies of the git worktrees nested in `project`'s checkout, `+checkout+<folder>+…`
+  (F-460), whose folder under `checkout` is no longer a folder on the workstation, in the
+  shape `of_worktree/4` answers. A sweep that removes copies of `project` removes these too:
+  nothing else ends such a tree for the framework, as Claude Code removes its own worktrees.
+  A copy taken again later is made again by its next sync, so a removal never loses work: it
+  takes the copy's turn, as every removal does, and is refused while a run holds it.
+
+      {:ok, [%{name: "+checkout+.claude+worktrees+w1"}]} =
+        Held.gone_nested(%{hosts: hosts, copies: copies}, "app", "/srv/app", 30_000)
+  """
+  @spec gone_nested(map, String.t(), String.t(), pos_integer) ::
+          {:ok,
+           [%{host: String.t(), name: String.t(), path: String.t() | nil, remove: (-> term)}]}
+          | {:unknown, term}
+  def gone_nested(config, project, checkout, timeout) do
+    listed(config, project, timeout, fn
+      "+checkout+" <> folders -> not File.dir?(Path.join([checkout | String.split(folders, "+")]))
+      _name -> false
+    end)
+  end
+
+  defp listed(%{hosts: hosts, copies: copies}, project, timeout, take?) do
     case Copies.turns(copies) do
       rows when is_list(rows) ->
         {:ok,
-         for %{project: ^project, name: ^name, host: host} <- rows do
+         for %{project: ^project, name: name, host: host} <- rows, take?.(name) do
            %{
              host: host,
+             name: name,
              path: copy_path(hosts, host, project, name),
              remove: fn -> remove(hosts, copies, host, project, name, timeout) end
            }

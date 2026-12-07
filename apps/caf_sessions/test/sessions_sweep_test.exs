@@ -209,14 +209,51 @@ defmodule CodingAgentFramework.SessionsSweepTest do
         copies: copies
       }
 
-      of = &Copies.Held.of_worktree(config, &1.project, &1.name, 10_000)
+      # As the surface lists them: the tree's own copies, and its project's nested checkout
+      # copies whose folder is gone (F-460).
+      checkout = Path.join(ctx.dir, "checkout")
+
+      of = fn row ->
+        {:ok, own} = Copies.Held.of_worktree(config, row.project, row.name, 10_000)
+        {:ok, gone} = Copies.Held.gone_nested(config, row.project, checkout, 10_000)
+        {:ok, own ++ gone}
+      end
 
       spec =
         {Sessions,
          Keyword.merge(ctx.opts, acts: ctx.acts, uses: fn _ -> {:ok, []} end, copies: of)}
 
       copier = start_supervised!(Supervisor.child_spec(spec, id: :copier, restart: :temporary))
-      {:ok, copier: copier, copies: copies, mac: mac}
+      {:ok, copier: copier, copies: copies, mac: mac, checkout: checkout}
+    end
+
+    test "the sweep removes the tree's nested copies and the checkout's gone ones (F-460)", ctx do
+      {path, copy} = copied!(ctx, "c5", "unit/c5")
+      File.mkdir_p!(Path.join(ctx.checkout, ".claude/worktrees/kept"))
+
+      [own, vendor, gone, kept] =
+        for name <- [
+              "c5",
+              "c5+vendor",
+              "+checkout+.claude+worktrees+gone",
+              "+checkout+.claude+worktrees+kept"
+            ] do
+          nested = %{copy | name: name}
+          if name != "c5", do: synced!(ctx, nested, path)
+          {:ok, {folder, _lock}} = Copies.place(nested)
+          assert File.exists?(Path.join(folder, ".gitignore"))
+          folder
+        end
+
+      assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c5"])
+      assert {:ok, [%{outcome: "verified"}]} = settled(ctx, 1)
+      # One act per copy, each keyed by the copy's own name, though all are on one host.
+      assert {:ok, acts} = settled(ctx, 3, "remove_copy")
+      assert Enum.all?(acts, &(&1.outcome == "verified"))
+      assert 3 == acts |> Enum.map(& &1.state) |> Enum.uniq() |> length()
+      for folder <- [own, vendor, gone], do: refute(File.exists?(folder))
+      assert File.exists?(kept)
+      assert [%{name: "+checkout+.claude+worktrees+kept"}] = Copies.turns(ctx.copies)
     end
 
     test "the sweep removes the tree, then its copy on the other host, each an act", ctx do
@@ -280,6 +317,15 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert {:ok, [%{outcome: "verified"}]} = tree_acts(ctx, "c4", 1)
       assert {:ok, [_, _]} = tree_acts(ctx, "c3", 2)
       refute File.exists?(other)
+    end
+
+    defp synced!(ctx, copy, path) do
+      assert {:ok, :taken} = Copies.take(ctx.copies, copy, "job")
+
+      assert {:ok, _} =
+               Copies.sync(ctx.copies, copy, "job", path, timeout: 10_000, lock_wait: 5_000)
+
+      assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job")
     end
 
     # A delegate's tree with a copy on the other host, synced while it ran, then ended for good.

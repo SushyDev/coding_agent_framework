@@ -745,8 +745,9 @@ defmodule CodingAgentFramework.Sessions do
   Once the tree is gone, removed now or absent already (not listed, nothing at the path), each
   copy of it that the app's `copies:` lists is removed, as an act of its own (F-323, actor
   `framework`, act `remove_copy`, detail: the host, the copy's path there and the worktree).
-  `copies:` is `fn %{project, name, path} -> {:ok, [%{host, path, remove}]} end`, `remove` a
-  function of no arguments that answers the removal (`Copies.Held.of_worktree/4`). The act
+  `copies:` is `fn %{project, name, path} -> {:ok, [%{host, name, path, remove}]} end`, `name`
+  the copy's own (the row's when left out; its act's state names it), `remove` a function of
+  no arguments that answers the removal (`Copies.Held.of_worktree/4`). The act
   settles by that answer: `verified`, `failed` when the host refused (the copy stays), or
   `unknown` when it did not answer. Each sweep is a new attempt, so the next one tries a copy
   left. Without `copies:` the copies are not touched.
@@ -3667,8 +3668,9 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  defp remove_copy({acts, healer}, row, %{host: host, path: path, remove: remove}, at) do
-    state = "#{host}:#{row.project}/#{row.name}@#{at}"
+  # A copy's own name keys its act, as one sweep may remove several copies on one host.
+  defp remove_copy({acts, healer}, row, %{host: host, path: path, remove: remove} = copy, at) do
+    state = "#{host}:#{row.project}/#{Map.get(copy, :name, row.name)}@#{at}"
     detail = %{host: host, path: path, worktree: row.cwd}
     opts = [detail: detail, healer: healer]
 

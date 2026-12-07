@@ -206,6 +206,10 @@ defmodule CodingAgentFramework.Runs do
   @ask_slack 5_000
   @max_wait 3_600_000
   @remote_timeout 3_600_000
+
+  # The longest copy name `folder/2` answers: a host folder name is at most 255 bytes, and the
+  # copy's lock adds `.lock` to it.
+  @name_bytes 250
   # How long past its wait and its job's timeout one ask for a run on another host may run: the
   # copy's sync and lock wait, the start, the host's own end and the log's last lines.
   @remote_slack 300_000
@@ -741,17 +745,22 @@ defmodule CodingAgentFramework.Runs do
 
   The copy is the git worktree the `cwd` is in, its own top level, the folder `git rev-parse
   --show-toplevel` names (F-460). A folder below the copy's root that is itself a git work tree
-  root (a `.git` file, as a linked worktree has, or a `.git` directory) is its own copy, never
-  the root's: the nearest one at or above the `cwd` is `worktree`, and its name is the root's
-  copy's name and the folders from the root to it, joined by `+`, as
+  root is its own copy, never the root's. A root is what git takes for one: a `.git` file that
+  starts `gitdir: `, as a linked worktree has, or a `.git` directory that holds `HEAD`; any
+  other `.git` is passed over. The nearest root at or above the `cwd` is `worktree`, and its
+  name is the root's copy's name and the folders from the root to it, joined by `+`, as
   `+checkout+.claude+worktrees+w1`. No agent's name holds a `+`, so the name is one no agent can
   have; a folder on the way whose own name holds a `+` would make two folders one name, so it is
-  refused.
+  refused `no_worktree`. A name past 250 bytes is refused `{:name_too_long, name}`: it is one
+  folder on the host, and its lock's name adds `.lock`.
 
-  The `cwd` is matched as written, `..` taken out, against each root as written and as
-  resolved, and `worktree` is in the form the root matched. The `cwd` resolved must stay under
+  The `cwd` is matched as written, `..` taken out by its text, against each root as written and
+  as resolved, and `worktree` is in the form the root matched. Taking `..` out by text is sound
+  here because the wrapper sends its shell's `$PWD`, which POSIX keeps free of `.` and `..`
+  parts; it may hold symlinks, which the checks below follow. The `cwd` resolved must stay under
   the copy's top level resolved, and that under the root resolved, so a symlink cannot lead
-  outside (F-307).
+  outside (F-307). No work tree root may lie between the top level resolved and the `cwd`
+  resolved, so a symlink cannot place a run of one tree in another's copy.
 
       iex> known = %{checkouts: %{"/srv/caf/checkouts/app" => "app"},
       ...>   worktrees: "/srv/caf/worktrees", projects: ["app"]}
@@ -760,7 +769,8 @@ defmodule CodingAgentFramework.Runs do
       iex> CodingAgentFramework.Runs.folder(known, "/srv/caf/checkouts/app/../../etc")
       {:refused, :no_worktree}
   """
-  @spec folder(map, String.t()) :: {:ok, map} | {:refused, :no_worktree}
+  @spec folder(map, String.t()) ::
+          {:ok, map} | {:refused, :no_worktree | {:name_too_long, String.t()}}
   def folder(%{checkouts: checkouts, worktrees: root, projects: projects} = known, cwd)
       when is_binary(cwd) do
     cwd = Path.expand(cwd)
@@ -792,9 +802,11 @@ defmodule CodingAgentFramework.Runs do
          {:ok, top_real} <- PhysicalPath.resolve(top),
          true <- within?(top_real, real),
          {:ok, physical} <- PhysicalPath.resolve(cwd),
-         true <- within?(physical, top_real) do
+         true <- within?(physical, top_real),
+         nil <- nested_root(top_real, physical) do
       {:ok, Map.put(place, :worktree, top)}
     else
+      {:refused, {:name_too_long, _}} = refused -> refused
       _ -> {:refused, :no_worktree}
     end
   end
@@ -814,27 +826,50 @@ defmodule CodingAgentFramework.Runs do
     end
   end
 
-  # The git worktree the `cwd` is in: the nearest folder at or above it, below `dir`, that holds
-  # a `.git` file or directory, else `dir` itself. Only the local filesystem is read, as git
-  # reads it to find its top level, so no git command runs per run.
+  # The git worktree the `cwd` is in: the nearest work tree root at or above it, below `dir`,
+  # else `dir` itself. A copy's name is one folder on its host, and its lock's name is that
+  # name and `.lock`, so a name past 250 bytes could not be made there.
   defp top_level(place, dir, cwd) do
-    parts = cwd |> Path.relative_to(dir) |> Path.split() |> Enum.reject(&(&1 == "."))
+    case nested_root(dir, cwd) do
+      nil -> {:ok, place, dir}
+      nested -> nested_place(place, dir, nested, Enum.join([place.name | nested], "+"))
+    end
+  end
 
-    nested =
-      1..length(parts)//1
-      |> Enum.map(&Enum.take(parts, &1))
-      |> Enum.filter(&File.exists?(Path.join([dir | &1] ++ [".git"])))
-      |> List.last()
+  defp nested_place(place, dir, nested, name) do
+    cond do
+      Enum.any?(nested, &String.contains?(&1, "+")) -> :plus_in_name
+      byte_size(name) > @name_bytes -> {:refused, {:name_too_long, name}}
+      true -> {:ok, %{place | name: name}, Path.join([dir | nested])}
+    end
+  end
+
+  # The folders from `dir` to the nearest work tree root at or above `path`, below `dir`, or
+  # nil. Only the local filesystem is read, as git reads it to find its top level, so no git
+  # command runs per run.
+  defp nested_root(dir, path) do
+    parts = path |> Path.relative_to(dir) |> Path.split() |> Enum.reject(&(&1 == "."))
+
+    1..length(parts)//1
+    |> Enum.map(&Enum.take(parts, &1))
+    |> Enum.filter(&work_tree_root?(Path.join([dir | &1])))
+    |> List.last()
+  end
+
+  # As git tells one when it walks up: a `.git` file that starts `gitdir: `, as a linked
+  # worktree has, or a `.git` directory that holds `HEAD`. Any other `.git` is passed over.
+  defp work_tree_root?(folder) do
+    git = Path.join(folder, ".git")
 
     cond do
-      nested == nil ->
-        {:ok, place, dir}
+      File.dir?(git) ->
+        File.regular?(Path.join(git, "HEAD"))
 
-      Enum.any?(nested, &String.contains?(&1, "+")) ->
-        :plus_in_name
+      File.regular?(git) ->
+        File.open(git, [:read, :binary], &IO.binread(&1, 8)) == {:ok, "gitdir: "}
 
       true ->
-        {:ok, %{place | name: Enum.join([place.name | nested], "+")}, Path.join([dir | nested])}
+        false
     end
   end
 

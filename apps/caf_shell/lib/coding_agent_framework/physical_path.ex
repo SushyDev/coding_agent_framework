@@ -14,7 +14,8 @@ defmodule CodingAgentFramework.PhysicalPath do
   Answers `path`, made absolute against the working directory, with every symlink in it
   followed. Each `..` is taken out against the physical folder reached so far, never against
   the path as written, so `link/..` is the folder that holds the link's target. A part that does
-  not exist is kept as written. A link loop, or more than 40 links on the way, answers
+  not exist is kept as written. A `..` after a regular file answers that file's folder, where
+  the kernel would answer `ENOTDIR`. A link loop, or more than 40 links on the way, answers
   `{:error, :loop}`, never a path resolved only in part.
 
       iex> CodingAgentFramework.PhysicalPath.resolve("/no/such/../folder")
