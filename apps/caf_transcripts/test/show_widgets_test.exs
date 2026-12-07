@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.Transcripts
+  alias CodingAgentFramework.{AppWidgets, Transcripts}
 
   doctest CodingAgentFramework.Transcripts.Shows
   doctest CodingAgentFramework.WidgetRules
@@ -452,6 +452,42 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     assert [%{ref: "tu-7:0", data: %{path: "7.png"}}] = shows(last.entries)
     {:ok, none} = read(ctx, from: last.next)
     assert none.entries == []
+  end
+
+  # Both kinds of widget in one read (F-478 and F-479): a show widget on its call, an app widget
+  # merged by time between the call's entry and the next prompt, and the forward read after a
+  # late post shows only the new app widget, the call's answer kept.
+  test "a read holds a show widget and an app widget, in time order", ctx do
+    db = Path.join(Path.dirname(ctx.path), "caf.db")
+    app = &AppWidgets.read(db, "app-unit", &1)
+
+    File.write!(
+      ctx.path,
+      prompt("u1", "Show it.", 0) <>
+        call("tu-1", @tool, %{path: "a.png"}, 1) <>
+        result("tu-1", "shown", 3) <> prompt("u2", "Next.", 6)
+    )
+
+    run = %{at: ms(4), kind: "show.run_ended", data: %{run: 7}, ref: "run-7"}
+    assert {:ok, :posted} = AppWidgets.post(db, "app-unit", run)
+
+    {:ok, got} = read(ctx, app_widgets: app)
+
+    assert [
+             %{kind: "prompt", uuid: "u1"},
+             %{kind: "tool_call", id: "tu-1", widgets: [%{kind: "show.image", ref: "tu-1:0"}]},
+             %{kind: "widget", at: at, widget: %{kind: "show.run_ended", source: "app"}},
+             %{kind: "prompt", uuid: "u2"}
+           ] = got.entries
+
+    assert at == ms(4)
+
+    # A widget posted late, with a time inside the page already read, shows on the next forward
+    # read; the show widget's call is not read again.
+    late = %{at: ms(2), kind: "show.proof", data: %{proof: 3}, ref: "proof-3"}
+    assert {:ok, :posted} = AppWidgets.post(db, "app-unit", late)
+    {:ok, on} = read(ctx, from: got.next, app_widgets: app)
+    assert [%{kind: "widget", widget: %{kind: "show.proof", ref: "proof-3"}}] = on.entries
   end
 
   defp pages(_ctx, %{older: nil}, got), do: got

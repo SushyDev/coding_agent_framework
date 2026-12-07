@@ -40,12 +40,8 @@ defmodule CodingAgentFramework.AppWidgets do
   CREATE INDEX IF NOT EXISTS app_widgets_at ON app_widgets (agent, at, id);
   """
 
-  # The most bytes of JSON a widget's `data` may take: a few KB, so a page stays small. The
-  # same bound as an app's show tool's widget (F-478).
-  @max_data 4_096
   @max_ref 128
-  # A kind is a short dotted name; `at` is ms since the epoch, within SQLite's integer.
-  @max_kind 64
+  # `at` is ms since the epoch, within SQLite's integer.
   @max_at 9_223_372_036_854_775_807
 
   @columns [:id, :ref, :at, :kind, :data]
@@ -55,9 +51,8 @@ defmodule CodingAgentFramework.AppWidgets do
   kind, data}` and an optional `ref`:
 
   - `at`: the event's time in ms, an integer of 0 or more;
-  - `kind`: `"show.<name>"`, the app's own namespace;
-  - `data`: a map of JSON values (string or atom keys; strings, numbers, booleans, nil, and
-    lists and maps of them), at most 4,096 bytes as JSON;
+  - `kind`: `"show.<name>"`, the app's own namespace (`Widget.show_kind?/1`);
+  - `data`: a map of JSON values, at most 4,096 bytes as JSON (`Widget.show_data/1`);
   - `ref`: the app's own name for the event (a proof id, a run id), at most 128 bytes, or nil.
 
   Answers `{:ok, :posted}`; `{:ok, :already}` when `agent` has a widget of that `ref`, which
@@ -90,7 +85,7 @@ defmodule CodingAgentFramework.AppWidgets do
     ref = Map.get(widget, :ref)
 
     cond do
-      not (is_binary(kind) and byte_size(kind) <= @max_kind and kind =~ ~r/\Ashow\.[a-z0-9_.]+\z/) ->
+      not Widget.show_kind?(kind) ->
         {:refused, {:bad, :kind}}
 
       not (is_integer(at) and at in 0..@max_at) ->
@@ -109,34 +104,12 @@ defmodule CodingAgentFramework.AppWidgets do
 
   defp check(_agent, _widget), do: {:refused, {:bad, :widget}}
 
-  defp data(data) when is_map(data) and not is_struct(data) do
-    with true <- json?(data),
-         {:ok, text} <- encode(data),
-         true <- byte_size(text) <= @max_data do
-      {:ok, text}
-    else
-      _ -> {:refused, {:bad, :data}}
+  # The same check as an app's show tool's widget (F-478), refused here by the field's name.
+  defp data(data) do
+    case Widget.show_data(data) do
+      {:ok, json} -> {:ok, json}
+      {:refused, _why} -> {:refused, {:bad, :data}}
     end
-  end
-
-  defp data(_data), do: {:refused, {:bad, :data}}
-
-  # A struct is a map to `is_map/1` but no JSON value: a date inside one is refused here, not
-  # shown as whatever an encoder makes of it.
-  defp json?(v) when is_struct(v), do: false
-
-  defp json?(v) when is_map(v),
-    do: Enum.all?(v, fn {k, x} -> (is_binary(k) or is_atom(k)) and json?(x) end)
-
-  defp json?(v) when is_list(v), do: Enum.all?(v, &json?/1)
-  defp json?(v) when is_binary(v), do: String.valid?(v)
-  defp json?(v) when is_number(v) or is_boolean(v) or is_nil(v), do: true
-  defp json?(_v), do: false
-
-  defp encode(data) do
-    {:ok, JSON.encode!(data)}
-  rescue
-    _ -> :error
   end
 
   @doc """

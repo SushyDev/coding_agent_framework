@@ -71,7 +71,7 @@ defmodule CodingAgentFramework.Widget do
   end
 
   defp kind(%{kind: kind}) when is_binary(kind) do
-    if byte_size(kind) <= @max_kind and Regex.match?(@show_kind, kind),
+    if show_kind?(kind),
       do: {:ok, kind},
       else: {:refused, {:bad_kind, cut(kind, @max_kind)}}
   end
@@ -79,18 +79,50 @@ defmodule CodingAgentFramework.Widget do
   defp kind(spec) when is_map(spec), do: {:refused, {:bad_spec, :no_kind}}
   defp kind(_spec), do: {:refused, {:bad_spec, :not_map}}
 
-  defp data(%{data: data}) when is_map(data) do
+  defp data(%{data: data}) do
+    with {:ok, _json} <- show_data(data), do: {:ok, data}
+  end
+
+  defp data(_spec), do: {:refused, {:bad_data, :not_map}}
+
+  @doc """
+  Whether `kind` is an app's kind: `show.` and `[a-z0-9_.]+`, at most 64 bytes. `show/3` and
+  an app's posted widget (`CodingAgentFramework.AppWidgets`) both check it here.
+
+      iex> CodingAgentFramework.Widget.show_kind?("show.run")
+      true
+      iex> CodingAgentFramework.Widget.show_kind?("delivery.msg")
+      false
+  """
+  @spec show_kind?(term) :: boolean
+  def show_kind?(kind),
+    do: is_binary(kind) and byte_size(kind) <= @max_kind and Regex.match?(@show_kind, kind)
+
+  @doc """
+  Checks an app widget's `data` and answers its JSON text: `{:ok, json}` for a map of JSON
+  values (string or atom keys; strings, numbers, booleans, nil, lists and maps of them) of at
+  most 4,096 bytes as JSON. Otherwise `{:refused, {:bad_data, why}}`, `why` as `show/3` names
+  it. `show/3` and an app's posted widget (`CodingAgentFramework.AppWidgets`) both check it
+  here.
+
+      iex> CodingAgentFramework.Widget.show_data(%{run: 7})
+      {:ok, ~s({"run":7})}
+      iex> CodingAgentFramework.Widget.show_data(%{at: ~D[2026-12-07]})
+      {:refused, {:bad_data, :not_json}}
+  """
+  @spec show_data(term) :: {:ok, String.t()} | {:refused, {:bad_data, term}}
+  def show_data(data) when is_map(data) do
     with true <- json?(data),
          {:ok, text} <- encode(data) do
       if byte_size(text) <= @show_data,
-        do: {:ok, data},
+        do: {:ok, text},
         else: {:refused, {:bad_data, {:too_big, byte_size(text)}}}
     else
       _ -> {:refused, {:bad_data, :not_json}}
     end
   end
 
-  defp data(_spec), do: {:refused, {:bad_data, :not_map}}
+  def show_data(_data), do: {:refused, {:bad_data, :not_map}}
 
   # A struct is a map to `is_map/1` but no JSON value: a date or a tuple inside one is refused
   # here, not sent to a panel as whatever its encoder makes of it.
