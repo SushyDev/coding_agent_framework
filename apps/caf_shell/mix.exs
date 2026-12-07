@@ -1,7 +1,8 @@
 defmodule CafShell.MixProject do
   use Mix.Project
 
-  # The host layer's base: Host, Shell, Shell.Reaper and Programs. It uses no other app.
+  # The host layer's base: Host, Shell, Shell.Reaper, Programs and PhysicalPath. It uses no
+  # other app.
   def project do
     [
       app: :caf_shell,

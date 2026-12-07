@@ -82,6 +82,20 @@ defmodule CodingAgentFramework.ToolHomeTest do
     assert git!(ctx, ["-C", other, "log", "-1", "--format=%an"]) == "App Bot\n"
   end
 
+  test "a checkout reached through a link loop is refused, not written half resolved", ctx do
+    author = %{
+      name: "App Bot",
+      email: "bot@example.com",
+      signing_key: ToolHome.signing_key(ctx.home)
+    }
+
+    File.ln_s!("loop", Path.join(ctx.dir, "loop"))
+    project = %{checkout: Path.join(ctx.dir, "loop/demo")}
+
+    assert {:refused, {:bad, {:checkout, "demo"}}} =
+             prepare(ctx.home, author, %{"demo" => project})
+  end
+
   test "ssh reads the home's known hosts as one file, its space and all", ctx do
     assert :ok = prepare(ctx.home, nil, %{})
     args = ["-G" | ToolHome.ssh_options(ctx.home)] ++ ["box"]

@@ -864,7 +864,7 @@ defmodule CodingAgentFramework.RunsTest do
       checkout = Path.join(dir, "checkout")
       worktrees = Path.join(dir, "worktrees")
       tree = Path.join([worktrees, "app", "fix-2"])
-      for d <- [checkout, tree], do: File.mkdir_p!(Path.join(d, ".git"))
+      for d <- [checkout, tree], do: git_dir!(d)
       known = Runs.known(%{checkout => "app"}, worktrees, ["app"])
       {:ok, dir: dir, checkout: checkout, tree: tree, known: known}
     end
@@ -882,20 +882,54 @@ defmodule CodingAgentFramework.RunsTest do
       assert tree == c.tree
     end
 
-    test "a worktree nested in the checkout or in a worktree is refused no_worktree", c do
+    test "a worktree nested in the checkout or in a worktree is its own folder (F-460)", c do
       nested = Path.join(c.checkout, ".claude/worktrees/agent-1")
-      inner = Path.join(c.tree, "vendor/lib")
+      vendor = Path.join(c.tree, "vendor")
       File.mkdir_p!(Path.join(nested, "lib"))
-      File.mkdir_p!(Path.join(inner, ".git"))
+      git_dir!(Path.join(vendor, "lib"))
       File.write!(Path.join(nested, ".git"), "gitdir: #{c.checkout}/.git/worktrees/agent-1\n")
 
-      for cwd <- [nested, Path.join(nested, "lib"), inner] do
-        assert {:refused, :no_worktree} == Runs.folder(c.known, cwd)
-      end
+      # The git top level of each, as `git rev-parse --show-toplevel` names it, never the
+      # checkout or worktree that holds it.
+      own = %{project: "app", name: "+checkout+.claude+worktrees+agent-1", worktree: nested}
+
+      for cwd <- [nested, Path.join(nested, "lib")],
+          do: assert({:ok, own} == Runs.folder(c.known, cwd))
+
+      inner = Path.join(vendor, "lib")
+
+      assert {:ok, %{project: "app", name: "fix-2+vendor+lib", worktree: inner}} ==
+               Runs.folder(c.known, inner)
 
       # The folders above the nested ones are still the copies they are in.
       assert {:ok, %{name: "+checkout"}} = Runs.folder(c.known, Path.join(c.checkout, ".claude"))
-      assert {:ok, %{name: "fix-2"}} = Runs.folder(c.known, Path.join(c.tree, "vendor"))
+      assert {:ok, %{name: "fix-2"}} = Runs.folder(c.known, vendor)
+    end
+
+    test "a nested worktree whose folders hold a + is refused, so no two share a name", c do
+      # `a+b/c` and `a/b+c` would both be named `+checkout+a+b+c`.
+      for nested <- ["a+b/c", "a/b+c"] do
+        dir = Path.join(c.checkout, nested)
+        git_dir!(dir)
+        assert {:refused, :no_worktree} == Runs.folder(c.known, dir)
+      end
+    end
+
+    test "a nested worktree reached through a symlink in the checkout is its own folder", c do
+      nested = Path.join(c.checkout, ".claude/worktrees/w1")
+      git_dir!(nested)
+      File.ln_s!(".claude/worktrees", Path.join(c.checkout, "wt"))
+
+      written = Path.join(c.checkout, "wt/w1")
+
+      assert {:ok, %{name: "+checkout+wt+w1", worktree: ^written}} =
+               Runs.folder(c.known, written)
+
+      # One whose top level leads outside the root is refused.
+      outside = Path.join(c.dir, "elsewhere")
+      git_dir!(outside)
+      File.ln_s!(outside, Path.join(c.checkout, "away"))
+      assert {:refused, :no_worktree} == Runs.folder(c.known, Path.join(c.checkout, "away"))
     end
 
     test "a root reached through a symlink accepts the physical cwd", c do
@@ -935,6 +969,62 @@ defmodule CodingAgentFramework.RunsTest do
       File.ln_s!(c.checkout, Path.join(outside, "back"))
       assert {:refused, :no_worktree} == Runs.folder(c.known, Path.join(outside, "back"))
     end
+
+    test "a symlink cannot place a run of a nested worktree in the checkout's copy", c do
+      # `<checkout>/s` leads into the nested tree w1. As written, no `.git` is on the way to
+      # `s`, but its physical folder is in w1, so the checkout's copy is the wrong tree.
+      nested = Path.join(c.checkout, ".claude/worktrees/w1")
+      git_dir!(nested)
+      File.mkdir_p!(Path.join(nested, "lib"))
+      File.ln_s!(Path.join(nested, "lib"), Path.join(c.checkout, "s"))
+
+      assert {:refused, :no_worktree} == Runs.folder(c.known, Path.join(c.checkout, "s"))
+
+      # The same folder as the kernel reaches it is w1's own copy.
+      assert {:ok, %{name: "+checkout+.claude+worktrees+w1"}} =
+               Runs.folder(c.known, Path.join(nested, "lib"))
+    end
+
+    test "a .git that is not a repository is passed over, as git passes it over", c do
+      # A `.git` folder with no HEAD, and a `.git` file that names no gitdir.
+      fake_dir = Path.join(c.checkout, "fixtures/dir")
+      fake_file = Path.join(c.checkout, "fixtures/file")
+      File.mkdir_p!(Path.join(fake_dir, ".git/objects"))
+      File.mkdir_p!(fake_file)
+      File.write!(Path.join(fake_file, ".git"), "not a repository\n")
+
+      for cwd <- [fake_dir, fake_file] do
+        assert {:ok, %{project: "app", name: "+checkout", worktree: c.checkout}} ==
+                 Runs.folder(c.known, cwd)
+      end
+
+      # Below a fake one, a real nested worktree is still found.
+      inner = Path.join(fake_dir, "inner")
+      File.mkdir_p!(inner)
+      File.write!(Path.join(inner, ".git"), "gitdir: #{c.checkout}/.git/worktrees/inner\n")
+
+      assert {:ok, %{name: "+checkout+fixtures+dir+inner", worktree: ^inner}} =
+               Runs.folder(c.known, inner)
+    end
+
+    test "a nested copy's name past 250 bytes is refused by name", c do
+      # `+checkout+` and a folder of 240 bytes is 250, the most; one byte more is refused.
+      fits = Path.join(c.checkout, String.duplicate("a", 240))
+      long = Path.join(c.checkout, String.duplicate("b", 241))
+      for d <- [fits, long], do: git_dir!(d)
+
+      assert {:ok, %{name: name}} = Runs.folder(c.known, fits)
+      assert byte_size(name) == 250
+
+      name = "+checkout+" <> String.duplicate("b", 241)
+      assert {:refused, {:name_too_long, ^name}} = Runs.folder(c.known, long)
+    end
+  end
+
+  # A git directory as git reads one: a `.git` folder that holds `HEAD`.
+  defp git_dir!(dir) do
+    File.mkdir_p!(Path.join(dir, ".git"))
+    File.write!(Path.join(dir, ".git/HEAD"), "ref: refs/heads/main\n")
   end
 
   # A stand-in intake that accepts each connection, tells the test when, and never answers or

@@ -58,17 +58,19 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
   # The stat files are read from the directory named, so a host with no `/proc` reads its own.
   # F-427b: a start's confirm takes a file by its name only from the record's child.
-  # Linux ps only: BSD ps refuses pid 999_999 as too large, with status 1.
-  @tag :linux_proc
+  # The pid that does not run is a finished shell's own, a real pid that every `ps` accepts and
+  # reports gone, where a made-up one past BSD's limit makes BSD `ps` fail (F-457's new-1).
   test "parents names the parent of each pid that runs, and leaves out one that does not" do
-    {:ok, paths} = CodingAgentFramework.Programs.take(programs(), [:env, :ps])
+    {:ok, paths} = CodingAgentFramework.Programs.take(programs(), [:env, :ps, :sh])
     me = String.to_integer(System.pid())
     {out, 0} = System.cmd(paths.ps, ["-o", "ppid=", "-p", "#{me}"])
     parent = out |> String.trim() |> String.to_integer()
+    {gone, 0} = System.cmd(paths.sh, ["-c", "echo $$"])
+    gone = gone |> String.trim() |> String.to_integer()
     opts = [env: paths.env, ps: paths.ps, timeout: 10_000]
 
-    assert Holder.Process.parents(host(), [me, 999_999], opts) == {:ok, %{me => parent}}
-    assert Holder.Process.parents(host(), [999_999], opts) == {:ok, %{}}
+    assert Holder.Process.parents(host(), [me, gone], opts) == {:ok, %{me => parent}}
+    assert Holder.Process.parents(host(), [gone], opts) == {:ok, %{}}
   end
 
   test "from_ticks reads a stat directory of its own and the pid's ps start", %{dir: dir} do

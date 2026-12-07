@@ -173,6 +173,46 @@ defmodule CodingAgentFramework.Copies.HeldTest do
     assert {:ok, [_one]} = File.ls(Path.join(c.dir, "pids"))
   end
 
+  test "a worktree's copies are its own and its nested trees', never another name's (F-460)",
+       c do
+    for name <- ["w", "w+vendor", "w+vendor+lib", "w2", "x+w", "+checkout+w"] do
+      copy = %{programs: programs(), dir: Path.join(c.dir, "ws"), project: "p", name: name}
+      assert {:ok, :taken} = Copies.take(c.copies, copy, "run")
+      assert {:ok, :given} = Copies.give_back(c.copies, copy, "run")
+    end
+
+    assert {:ok, found} = Held.of_worktree(c.config, "p", "w", 2_000)
+    assert ["w", "w+vendor", "w+vendor+lib"] == found |> Enum.map(& &1.name) |> Enum.sort()
+    assert {:ok, []} = Held.of_worktree(c.config, "other", "w", 2_000)
+  end
+
+  test "a checkout's nested copy is listed once its folder is gone from the workstation", c do
+    checkout = Path.join(c.dir, "checkout")
+    File.mkdir_p!(Path.join(checkout, ".claude/worktrees/kept"))
+
+    for name <- [
+          "+checkout",
+          "+checkout+.claude+worktrees+kept",
+          "+checkout+.claude+worktrees+gone"
+        ] do
+      copy = %{programs: programs(), dir: Path.join(c.dir, "ws"), project: "p", name: name}
+      assert {:ok, :taken} = Copies.take(c.copies, copy, "run")
+      assert {:ok, :given} = Copies.give_back(c.copies, copy, "run")
+    end
+
+    assert {:ok, [%{host: "test", name: "+checkout+.claude+worktrees+gone", path: path}]} =
+             Held.gone_nested(c.config, "p", checkout, 2_000)
+
+    assert path == Path.join([c.dir, "ws", "copies", "p", "+checkout+.claude+worktrees+gone"])
+
+    # The checkout's own copy is never listed, even with the checkout gone.
+    File.rm_rf!(checkout)
+    assert {:ok, gone} = Held.gone_nested(c.config, "p", checkout, 2_000)
+
+    assert ["+checkout+.claude+worktrees+gone", "+checkout+.claude+worktrees+kept"] ==
+             gone |> Enum.map(& &1.name) |> Enum.sort()
+  end
+
   test "StartsOnSyncedCopy: a refused sync is handed to the caller, and nothing is held", c do
     ctx = context(c, "box", "s5")
     File.write!(Path.join(c.dir, "down"), "")

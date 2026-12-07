@@ -1021,6 +1021,17 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert %{class: "landing", units: %{"slot" => 1, "land:app" => 1}, module: "run-lander"} =
              lease(parts, "run:toolu_l1")
 
+    # From a worktree nested in that one, as Claude Code makes its own: granted, its project
+    # from the folder that holds it (F-460).
+    nested = Path.join(tree, ".claude/worktrees/w1")
+    File.mkdir_p!(nested)
+    File.write!(Path.join(nested, ".git"), "gitdir: #{tree}/.git/worktrees/w1\n")
+    assert {:ok, %{status: 0}} = land(ctx, "toolu_l5", "run-lander", listed.("l5"), nested)
+    assert File.exists?(marker.("l5"))
+
+    assert %{class: "landing", units: %{"slot" => 1, "land:app" => 1}, module: "run-lander"} =
+             lease(parts, "run:toolu_l5")
+
     # The same from a folder the framework does not know: the folder's reason, nothing ran.
     assert {:ok, %{status: 75, output: out}} =
              land(ctx, "toolu_l2", "run-lander", listed.("l2"), ctx.dir)

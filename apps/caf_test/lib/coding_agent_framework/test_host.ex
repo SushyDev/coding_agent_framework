@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.TestHost do
   bounded wait on an announced event.
   """
 
-  alias CodingAgentFramework.{Host, Programs, Shell}
+  alias CodingAgentFramework.{Host, PhysicalPath, Programs, Shell}
 
   @doc """
   This VM's own directory, named with its OS pid. `test_helper.exs` makes and removes it.
@@ -13,21 +13,19 @@ defmodule CodingAgentFramework.TestHost do
   working directory that way, so a test's paths match what its stand-ins report on a host whose
   temporary directory is a symlink.
   """
-  def vm_dir, do: Path.join(physical(System.tmp_dir!()), "caf-#{System.pid()}")
+  def vm_dir, do: Path.join(physical!(System.tmp_dir!()), "caf-#{System.pid()}")
 
-  # `path` with each symlink among its parts followed, as `pwd -P` reads it, 40 hops at most.
-  defp physical(path),
-    do: path |> Path.expand() |> Path.split() |> Enum.reduce(&follow(&2, &1, 40))
+  @doc """
+  `path` in its physical form, each symlink followed, through `PhysicalPath.resolve/1`. A test
+  aid, so a link loop raises.
 
-  defp follow(at, part, hops) do
-    next = Path.join(at, part)
-
-    case File.read_link(next) do
-      {:ok, target} when hops > 0 ->
-        target |> Path.expand(at) |> Path.split() |> Enum.reduce(&follow(&2, &1, hops - 1))
-
-      _ ->
-        next
+      iex> CodingAgentFramework.TestHost.physical!("/no/such/../folder")
+      "/no/folder"
+  """
+  def physical!(path) do
+    case PhysicalPath.resolve(path) do
+      {:ok, physical} -> physical
+      {:error, reason} -> raise "#{path} does not resolve: #{reason}"
     end
   end
 

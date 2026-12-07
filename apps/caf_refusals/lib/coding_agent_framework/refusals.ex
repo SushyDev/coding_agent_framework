@@ -56,7 +56,7 @@ defmodule CodingAgentFramework.Refusals do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, Intake, Runs, Transcripts}
+  alias CodingAgentFramework.{Acts, Intake, PhysicalPath, Transcripts}
   alias CodingAgentFramework.Refusals.{Rule, Settings, Table}
   alias CodingAgentFramework.Sessions.Agents
 
@@ -544,7 +544,10 @@ defmodule CodingAgentFramework.Refusals do
          since = if(kind == :allow, do: row.at, else: row.removed_at),
          {:ok, posts} <-
            Intake.Table.config_changes(s.idb, s.host, row.account, row.session_id, since, 200),
-         %{at: read} <- Enum.find(posts, &same_file?(&1.file_path, row.file_path)) do
+         physical = is_binary(row.file_path) and PhysicalPath.resolve(row.file_path),
+         resolved = resolve_posted(posts, physical),
+         %{at: read} <-
+           Enum.find(posts, &same_file?(&1.file_path, row.file_path, physical, resolved)) do
       read_back(s, key, row, read)
     else
       _ -> s
@@ -584,18 +587,25 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   # A session names its local settings by its own working directory, which is physical, and the
-  # row by the one its agent records, which may go through a symlink (F-457). Both are compared
-  # in their resolved form, as `Runs.folder/2` takes a physical cwd under a symlinked root.
-  defp same_file?(path, path), do: true
+  # row by the one its agent records, which may go through a symlink (F-457). A post matches
+  # when it names the recorded path as written, or the same physical path. The recorded path and
+  # each distinct posted path are resolved once per look, as a look reads up to 200 posts (F-460).
+  defp same_file?(path, path, _physical, _resolved), do: true
 
-  defp same_file?(posted, recorded) when is_binary(posted) do
-    case {Runs.resolve(posted), Runs.resolve(recorded)} do
-      {{:ok, resolved}, {:ok, resolved}} -> true
-      _ -> false
-    end
+  defp same_file?(posted, _recorded, {:ok, physical}, resolved),
+    do: Map.get(resolved, posted) == {:ok, physical}
+
+  defp same_file?(_posted, _recorded, _physical, _resolved), do: false
+
+  defp resolve_posted(posts, {:ok, _physical}) do
+    posts
+    |> Enum.map(& &1.file_path)
+    |> Enum.filter(&is_binary/1)
+    |> Enum.uniq()
+    |> Map.new(&{&1, PhysicalPath.resolve(&1)})
   end
 
-  defp same_file?(_, _), do: false
+  defp resolve_posted(_posts, _physical), do: %{}
 
   # Allow.tla's AllowExpire and RemoveExpire: no read-back by the deadline, and no notice.
   defp expire(s, {kind, id} = key) do

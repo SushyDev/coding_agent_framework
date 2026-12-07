@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.TestSshd do
   """
   def start(dir, opts \\ []) do
     File.mkdir_p!(dir)
-    bin = Path.dirname(Path.expand(resolve(TestHost.program!(:ssh))))
+    bin = Path.dirname(Path.expand(TestHost.physical!(TestHost.program!(:ssh))))
     keygen = TestHost.program!(:ssh_keygen)
 
     for k <- ~w(hk ck),
@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.TestSshd do
     KbdInteractiveAuthentication no
     """)
 
-    timeout = Path.join(Path.dirname(resolve(TestHost.program!(:sleep))), "timeout")
+    timeout = Path.join(Path.dirname(TestHost.physical!(TestHost.program!(:sleep))), "timeout")
     bound = Integer.to_string(Keyword.get(opts, :bound, 600))
     args = [bound, Path.join(bin, "sshd"), "-D", "-e", "-f", Path.join(dir, "sshd_config")]
     log = Path.join(dir, "sshd.log")
@@ -105,13 +105,6 @@ defmodule CodingAgentFramework.TestSshd do
     )
 
     :ok
-  end
-
-  defp resolve(path) do
-    case File.read_link(path) do
-      {:ok, target} -> resolve(Path.expand(target, Path.dirname(path)))
-      {:error, _} -> path
-    end
   end
 
   # An announced event: a login that runs `true`. Each try is bounded by ssh's own timeout.

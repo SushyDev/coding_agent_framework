@@ -32,8 +32,9 @@ defmodule CodingAgentFramework.ToolHome do
   - a project's override (author, key, or both) in `<home>/git/projects/<project>.config`,
     included for every repository whose git directory is under the project's checkout
     (`includeIf "gitdir:<checkout>/"`), which holds each of its worktrees' git directories. The
-    checkout's path is written with its symlinks resolved, as far as it exists: git matches the
-    git directory it found, whose path is physical.
+    checkout's path is written with its symlinks resolved by `PhysicalPath.resolve/1`, as far
+    as it exists: git matches the git directory it found, whose path is physical. A checkout
+    whose path holds a link loop is refused `{:bad, {:checkout, project}}`.
 
   `<home>/ssh/config` and `<home>/ssh/known_hosts` are made empty when missing and never
   written again: a person names a host's user and key there.
@@ -45,7 +46,7 @@ defmodule CodingAgentFramework.ToolHome do
       {"GIT_SSH_COMMAND", ~s('/run/bin/ssh' '-F' '/srv/caf/ssh/config' '-o' 'UserKnownHostsFile="/srv/caf/ssh/known_hosts"')}
   """
 
-  alias CodingAgentFramework.Shell
+  alias CodingAgentFramework.{PhysicalPath, Shell}
 
   @type author :: %{name: String.t(), email: String.t(), signing_key: Path.t()}
   @type project :: %{
@@ -183,8 +184,9 @@ defmodule CodingAgentFramework.ToolHome do
            %{checkout: "/" <> _ = checkout} <- p,
            true <- key?(checkout) or {:refused, {:bad, {:checkout, name}}},
            own = Map.take(p, [:name, :email, :signing_key]),
-           {:ok, merged} <- author(Map.merge(author || %{}, own)) do
-        {:cont, {:ok, Map.put(acc, name, Map.put(merged, :checkout, physical(checkout)))}}
+           {:ok, merged} <- author(Map.merge(author || %{}, own)),
+           {:ok, physical} <- PhysicalPath.resolve(checkout) do
+        {:cont, {:ok, Map.put(acc, name, Map.put(merged, :checkout, physical))}}
       else
         {:refused, _} = refused -> {:halt, refused}
         _ -> {:halt, {:refused, {:bad, {:checkout, name}}}}
@@ -290,24 +292,6 @@ defmodule CodingAgentFramework.ToolHome do
       :ok
     else
       {:error, why} -> {:refused, {:file, path, why}}
-    end
-  end
-
-  # `path` with each symlink among the parts that exist resolved, the rest kept as given.
-  defp physical(path), do: path |> Path.split() |> Enum.reduce(&resolve(&2, &1, 0))
-
-  defp resolve(at, part, depth) do
-    next = Path.join(at, part)
-
-    case File.read_link(next) do
-      {:ok, target} when depth < 40 ->
-        target
-        |> Path.expand(at)
-        |> Path.split()
-        |> Enum.reduce(&resolve(&2, &1, depth + 1))
-
-      _ ->
-        next
     end
   end
 
