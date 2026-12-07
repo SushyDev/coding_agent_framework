@@ -1118,11 +1118,15 @@ defmodule CodingAgentFramework.MainsTest do
     # its dialogs pressed by the rule (F-313) its call waits to its deadline: it runs aside.
     resume = Task.async(fn -> Mains.resume_main(mains, "app-epic") end)
     {:ok, copy} = Transcripts.path(spare.config_dir, ctx.checkout, "s-epic")
+    subagent = Path.join([Path.rootname(copy), "subagents", "a.jsonl"])
 
+    # The copy writes the session's file and its subagents' files in turn, so wait for both:
+    # the session's file can match before the subagent's file is there (F-477).
     starting = fn ->
       case List.last(Starts.rows(ctx.starts, "test")) do
         %{status: "starting", account: "spare", resume: "s-epic"} = row ->
-          if File.read(copy) == File.read(transcript), do: {:ok, row}
+          if File.read(copy) == File.read(transcript) and File.exists?(subagent),
+            do: {:ok, row}
 
         _ ->
           nil
@@ -1131,7 +1135,7 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert {:ok, _} = await(starting)
     assert File.read!(copy) == File.read!(transcript)
-    assert File.exists?(Path.join([Path.rootname(copy), "subagents", "a.jsonl"]))
+    assert File.exists?(subagent)
 
     assert [%{outcome: "failed"}, %{outcome: "verified"}] =
              for(%{act: "copy"} = row <- elem(Acts.rows(acts), 1), do: row)
