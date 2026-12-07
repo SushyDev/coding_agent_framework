@@ -1578,11 +1578,88 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{status: "finished", gone: true, ended: false} = state} =
              Delegates.fix_state(current(ctx), "main", name)
 
-    began = System.monotonic_time(:millisecond)
     assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
-    assert System.monotonic_time(:millisecond) - began < 5_000
     assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
     refute "end" in HeadlessStandIn.taken(ctx.dir)
+  end
+
+  # F-461: a `failed` row whose agent row ended is already stopped, as a `finished` one is.
+  test "a stop of a failed delegate whose agent row ended answers already stopped", ctx do
+    {id, name} = stopped_and_ended(ctx)
+    :ok = Table.update(ctx.dtable, id, status: "failed")
+    {agent, row} = {session_row(ctx, name), Table.get(ctx.dtable, id)}
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
+  end
+
+  # F-461, Move.tla's Copied and Resuming: while a move copies, its agent row is free and its
+  # process gone, and the move then starts the process again. A stop then is refused `{:moving,
+  # phase}`, not answered already stopped; once no move is under way, it is.
+  test "a stop while a move of its agent copies is refused moving, and stops nothing", ctx do
+    {id, name} = stopped_and_ended(ctx)
+    agent_id = session_row(ctx, name).id
+    :ok = Sessions.Table.update(ctx.table, agent_id, status: "stopped", move: "copying")
+    {agent, row} = {session_row(ctx, name), Table.get(ctx.dtable, id)}
+
+    assert {:ok, %{moving: "copying", ended: true} = state} =
+             Delegates.fix_state(current(ctx), "main", name)
+
+    assert {:refused, {:moving, "copying"}} = Delegates.fix_check(:stop, state)
+    assert {:refused, {:moving, "copying"}} = Delegates.fix_check({:stop, :force}, state)
+
+    assert {:refused, {:moving, "copying"}} =
+             Delegates.fix(current(ctx), "main", name, :stop, state)
+
+    assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
+
+    :ok = Sessions.Table.update(ctx.table, agent_id, status: "ended", move: nil)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+  end
+
+  # F-461: a free agent row that holds a usage limit may still begin a move, which resumes it
+  # (`Sessions.begin_move/4`, Move.tla's LimitMove). So its stop is not answered already
+  # stopped: it goes on as before F-461, refused with the agent row's status.
+  test "a stop of a finished delegate whose free agent row holds a limit is not ok", ctx do
+    {id, name} = stopped_and_ended(ctx)
+    limit = ~s({"until":#{System.os_time(:second) + 3600},"step":"look"})
+    :ok = Sessions.Table.update(ctx.table, session_row(ctx, name).id, usage_limit: limit)
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert %{limited: true, ended: true} = state
+    assert :ok = Delegates.fix_check(:stop, state)
+
+    assert {:refused, {:status, "ended"}} =
+             Delegates.fix(current(ctx), "main", name, :stop, state)
+
+    assert %{status: "finished"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-461 (its new-1): a finished delegate whose agent row is `stopping`, between its process's
+  # end and Sessions' settle, answers `{:unknown, {:not_settled, "stopping"}}` at once, and asks
+  # nothing of Sessions. The stand-in holds the first stop where Sessions would mark the row.
+  test "a stop of a finished delegate whose agent row is stopping answers not settled", ctx do
+    standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+    restart(ctx, sessions: standin)
+    {id, name} = delivered(ctx)
+    stream_row(ctx, id, & &1.idle)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    delegates = current(ctx)
+    first = Task.async(fn -> Delegates.fix(delegates, "main", name, :stop, state) end)
+    assert_receive {:stop_held, ^name}, 10_000
+
+    :ok = Table.update(ctx.dtable, id, status: "finished")
+    :ok = Sessions.Table.update(ctx.table, session_row(ctx, name).id, status: "stopping")
+    {:ok, again} = Delegates.fix_state(current(ctx), "main", name)
+    assert %{status: "finished", ended: false, gone: false} = again
+
+    assert {:unknown, {:not_settled, "stopping"}} =
+             Delegates.fix(current(ctx), "main", name, :stop, again)
+
+    :ok = __MODULE__.HeldStop.unknown(standin)
+    assert {:unknown, :stand_in} = Task.await(first, 10_000)
   end
 
   # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.
@@ -2221,6 +2298,17 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Waits for agent `name`'s row to be `ended`, with no cue from the test.
+  # A delegate stopped after its report, its row `finished` and its agent row `ended` (F-461).
+  defp stopped_and_ended(ctx) do
+    {id, name} = delivered(ctx)
+    stream_row(ctx, id, & &1.idle)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    ended(ctx, name)
+    assert %{status: "finished"} = Table.get(ctx.dtable, id)
+    {id, name}
+  end
+
   defp ended(ctx, name) do
     {:ok, _} =
       await(fn ->

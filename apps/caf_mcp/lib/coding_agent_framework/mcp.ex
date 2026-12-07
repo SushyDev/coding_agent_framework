@@ -540,7 +540,10 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "stop",
       description:
-        "Ends your delegate once its report is delivered, under a claim. One already stopped answers ok{already_stopped}.",
+        "Ends your delegate once its report is delivered, under a claim. One already stopped " <>
+          "answers ok{already_stopped}; one refused moving waits for its move. Ask an " <>
+          "unknown{not_settled} again after the next cue; a stop that stays unsettled is the " <>
+          "operator's.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force},

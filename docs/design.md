@@ -2933,16 +2933,26 @@ separate unit (F-454's findings).
 
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
 `{:ok, :already_stopped}`, and the MCP `stop` tool `ok{already_stopped}`, with nothing written
-and no claim taken. Already stopped means its row is `finished` or `failed` and its agent row
-is free (`stopped` or `ended`), or, for a headless delegate, `Stream` saw its process exit
-before `Sessions` settled its agent row. So a parent's stop after a landing, and a second stop,
-succeed. `Delegates.fix_check/2` answers it from the state read, before the claim. A finished
-or failed delegate whose agent row is neither running nor free answers `{:unknown,
-{:not_settled, status}}` at once, with nothing asked of `Sessions`. A refusal means the
-delegate still runs: a report not delivered, a row open to it, a turn that moved, its brief's
-turn still open. The model does not change: `Team.tla`'s `Needed` takes no claim for a stop of
-an agent that is not idle, and `Delegate.tla` has no step for an ended delegate, so the stop
-is a stutter and only its answer is new.
+and no claim taken. Already stopped means its row is `finished` or `failed`, its agent row is
+free (`stopped` or `ended`) or, for a headless delegate, `Stream` saw its process exit before
+`Sessions` settled its agent row, with no move under way and no usage limit on
+its agent row. A move holds the agent row free while it copies and then
+resumes it (`Move.tla`'s Copied and Resuming), and a move may begin from a free row only when
+it holds a usage limit (`LimitMove`, `Sessions.begin_move/4`). So a stop while a move is under
+way is refused `{:moving, phase}`, and a stop of a limited free row goes on as before. A parent's
+stop after a landing, and a second stop, succeed. `Delegates.fix_check/2` answers it from the
+state read, before the claim, and a stop whose state moved after its claim to such a state
+answers it too. A finished or failed delegate whose agent row is `stopping` or `orphan` answers
+`{:unknown, {:not_settled, status}}` at once, with nothing asked of `Sessions`: the caller asks
+again after the next cue, and a stop that stays unsettled is the operator's, whose forced stop
+goes on to `Sessions`. A refusal means the delegate may still run: a report not delivered, a
+row open to it, a turn that moved, its brief's turn still open, a move under way. A `running`
+row whose agent row ended is the resume path's and is refused `{:status, "ended"}`. The model
+does not change: `Team.tla`'s `Needed` takes no claim for a stop of an agent that is not idle,
+`Delegate.tla` has no step for an ended delegate, and `Sessions.begin_move/4` begins no move from a free row
+without a limit, so the stop is a stutter and only its answer is new. One gap stays open: a
+headless delegate whose process exited keeps a `running` agent row until `Sessions` settles it,
+and a move may begin from that row in the meantime (F-461's new-3).
 
 **What `Delegates` holds** (`Delegate.tla`; F-59's build note):
 
