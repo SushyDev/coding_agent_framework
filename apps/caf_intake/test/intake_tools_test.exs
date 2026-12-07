@@ -460,4 +460,45 @@ defmodule CodingAgentFramework.IntakeToolsTest do
              "duration_ms" => 7
            }
   end
+
+  # F-458: the app's `steer:` is asked after the callback, with the room its context leaves,
+  # and its text joins the answer's context. A refused steer leaves the answer as it was.
+  test "a steer's text joins the callback's answer", %{start: start} do
+    me = self()
+
+    steer = fn ask ->
+      send(me, {:steer, ask})
+      if ask.session_id == "s1", do: {:ok, %{text: "Stop.", ids: [1]}}, else: {:ok, :none}
+    end
+
+    answers = %{
+      "t1" => {:allow, additional_context: "Ten chars."},
+      "t2" => {:deny, "not here"},
+      "t3" => :pass
+    }
+
+    agent = fn "work", _ -> "builder-1" end
+    intake = start.(pre_tool_use: &answers[&1.tool_use_id], steer: steer, agent: agent)
+
+    assert %{"permissionDecision" => "allow", "additionalContext" => "Ten chars.\n\nStop."} =
+             decision(post(intake, tool("PreToolUse", "t1")))
+
+    assert_received {:steer, %{agent: "builder-1", session_id: "s1", room: 9_988, timeout: t}}
+    assert t > 0
+
+    assert %{"permissionDecisionReason" => "not here", "additionalContext" => "Stop."} =
+             decision(post(intake, tool("PreToolUse", "t2")))
+
+    # A pass carries the text and leaves the decision to Claude Code.
+    assert %{"additionalContext" => "Stop."} =
+             pass = decision(post(intake, tool("PreToolUse", "t3")))
+
+    refute Map.has_key?(pass, "permissionDecision")
+
+    # Another session's tool call: nothing to take, so the pass stays empty.
+    other = %{"session_id" => "s2", "tool_use_id" => "t4", "tool_name" => "Bash"}
+    body = body("PreToolUse", Map.put(other, "tool_input", %{}))
+
+    assert %{status: 200, resp_body: ""} = post(intake, body)
+  end
 end

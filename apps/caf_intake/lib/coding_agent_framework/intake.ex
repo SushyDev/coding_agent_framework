@@ -49,7 +49,12 @@ defmodule CodingAgentFramework.Intake do
     updated_input: map, additional_context: text}` corrects the call and leaves the decision to
     Claude Code's own permission rules, as a pass does (measured on 2.1.322, F-180). The context is
     added to what the agent reads next, at most 10,000 characters, and is best written as facts
-    ("`land` runs the gates"), not orders. A correction is a decision as any other: its row has
+    ("`land` runs the gates"), not orders. With `steer:` (F-458), once the callback answered,
+    the steer rows queued to the agent go in the same answer's context, after the callback's
+    own and within the same 10,000 characters: a pass carries them as a pass with a context.
+    They are asked for only while at least 500 ms of the deadline is left, and are marked
+    delivered before the answer goes, so they go in at most once; an answer out of shape
+    carries none. A correction is a decision as any other: its row has
     the response it sent, the input included. An answer out of shape (a longer context, an
     input that is not a map, a key it does not know, or a value that does not encode as JSON:
     an input holding a tuple or a pid, a text that is not UTF-8, F-201) is a pass, never a
@@ -168,6 +173,9 @@ defmodule CodingAgentFramework.Intake do
   @tools %{pre_tool_use: "PreToolUse", post_tool_use: "PostToolUse", stop: "PostToolUse"}
   # Claude Code 2.1.322 reads a hook's `additionalContext` up to this many characters.
   @context_max 10_000
+  # How much of a PreToolUse hold's deadline a steer row's ask must leave: the answer still
+  # goes back to this process and out to the plug (F-458). Not measured.
+  @steer_margin 500
 
   @typedoc """
   A tool call, as a callback gets it: the agent (`nil` when the `agent:` lookup knows none), its
@@ -229,6 +237,10 @@ defmodule CodingAgentFramework.Intake do
   `post_tool_use:` (`fun(tool_event) -> :pass | {:replace, response} | {:context, text} |
   {:replace, response, context: text}`, `response` a map of the tool's response shape),
   `session_start:` (`fun(start_event) -> :pass | {:context, text}`),
+  `steer:` (`fun(%{agent, account, session_id, room, timeout}) -> {:ok, %{text: text}} | other`:
+  the steer rows for a tool call, at most `room` characters, asked within `timeout` ms, such
+  as `CodingAgentFramework.Mailbox.steer/5`; it makes each `PreToolUse` a hold, with or
+  without `pre_tool_use:`, F-458),
   `tool_deadline:` (ms each of the three is waited for, under 8.5 s),
   `waiter_deadline:` (ms a waiter is held, under the waiter hook's
   `timeout`; 7,080,000 by default, under `waiter_hook/5`'s 7,200 s), `beat:` (ms between a
@@ -717,6 +729,7 @@ defmodule CodingAgentFramework.Intake do
           # {account, session_id} -> the key of the session's waiter
           waiters: %{},
           pre_tool_use: Keyword.get(opts, :pre_tool_use),
+          steer: Keyword.get(opts, :steer),
           post_tool_use: Keyword.get(opts, :post_tool_use),
           session_start: Keyword.get(opts, :session_start),
           stop: Keyword.get(opts, :stop),
@@ -756,7 +769,7 @@ defmodule CodingAgentFramework.Intake do
 
   defp handle_request({:post, account, body}, from, state) do
     case Event.parse(body) do
-      %{event: "PreToolUse"} when state.pre_tool_use == nil ->
+      %{event: "PreToolUse"} when state.pre_tool_use == nil and state.steer == nil ->
         {:reply, {:ok, :not_read}, state}
 
       %{event: "PostToolUse"} = row ->
@@ -1027,7 +1040,7 @@ defmodule CodingAgentFramework.Intake do
           case kind do
             # F-335: during a stop's drain no decider is asked; the hold is passed below.
             _ when state.draining -> hold
-            :tool -> ask(state, id, hold, state.pre_tool_use, &tool_event(row, &1, &2))
+            :tool -> ask(state, id, hold, tool_decider(state), &tool_event(row, &1, &2))
             :post_tool -> ask(state, id, hold, state.post_tool_use, &tool_event(row, &1, &2))
             :start -> ask(state, id, hold, state.session_start, &start_event(row, &1, &2))
             :stop -> who(state, id, hold, row)
@@ -1078,6 +1091,68 @@ defmodule CodingAgentFramework.Intake do
     ask = fn -> send(me, {:tool_answer, id, callback.(event.(hold.account, agent))}) end
     {_, wmon} = spawn_monitor(ask)
     Map.put(hold, :wmon, wmon)
+  end
+
+  # A PreToolUse's decider: the app's callback (a pass without one), then, with `steer:`, the
+  # steer rows for the session, added to the answer's context (F-458, `Delivery.tla`'s Hooked).
+  # Both run in the callback's own process. The rows are asked for only while the hold's
+  # deadline leaves `@steer_margin`, and their ask is bounded by what is left less that margin,
+  # so the answer that carries them comes before the deadline and is not dropped.
+  defp tool_decider(state) do
+    callback = state.pre_tool_use || fn _event -> :pass end
+    {steer, until} = {state.steer, now() + state.deadlines.tool}
+
+    if steer,
+      do: fn event -> steered(steer, callback.(event), event, until) end,
+      else: callback
+  end
+
+  defp steered(steer, answer, event, until) do
+    left = until - now() - @steer_margin
+
+    with true <- left > 0 and is_binary(event.agent),
+         {:ok, room} <- steer_room(tool_response(answer)),
+         ask = %{agent: event.agent, account: event.account, session_id: event.session_id},
+         {:ok, %{text: text}} when is_binary(text) and text != "" <-
+           steer.(Map.merge(ask, %{room: room, timeout: left})) do
+      with_steer(tool_response(answer), answer, text)
+    else
+      _ -> answer
+    end
+  rescue
+    _ -> answer
+  end
+
+  # The characters left for the steer rows beside the answer's own context, with a blank line
+  # between. An answer out of shape carries none: it is a pass whose row names why.
+  defp steer_room(:pass), do: {:ok, @context_max}
+
+  defp steer_room({:decision, body}) do
+    case JSON.decode!(body)["hookSpecificOutput"]["additionalContext"] do
+      nil -> {:ok, @context_max}
+      context -> {:ok, max(@context_max - String.length(context) - 2, 0)}
+    end
+  end
+
+  defp steer_room(_refused), do: :refused
+
+  # The answer with the steer rows' text added to its context. A pass becomes a pass that
+  # carries the text, which leaves the decision to Claude Code's own rules as a pass does.
+  defp with_steer(:pass, _answer, text), do: {:pass, additional_context: text}
+  defp with_steer(_decision, :allow, text), do: {:allow, additional_context: text}
+  defp with_steer(_decision, :ask, text), do: {:ask, additional_context: text}
+  defp with_steer(_decision, {:deny, reason}, text), do: {:deny, reason, additional_context: text}
+
+  defp with_steer(_decision, {:deny, reason, opts}, text),
+    do: {:deny, reason, steer_context(opts, text)}
+
+  defp with_steer(_decision, {decision, opts}, text), do: {decision, steer_context(opts, text)}
+
+  defp steer_context(opts, text) do
+    case Keyword.get(opts, :additional_context) do
+      nil -> opts ++ [additional_context: text]
+      context -> Keyword.put(opts, :additional_context, context <> "\n\n" <> text)
+    end
   end
 
   # Hold's Asked: the row says deciding, with the response it carries, before the response is

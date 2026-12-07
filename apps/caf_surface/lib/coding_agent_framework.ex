@@ -1697,7 +1697,14 @@ defmodule CodingAgentFramework do
          agent = &Sessions.Agents.by_session(w.agents, &1, &2)
          # A pause per project reads the agent row's project.
          project = fn name -> Map.get(Sessions.Agents.get(w.agents, name) || %{}, :project) end
-         {Intake, [db: db, host: host, notify: notify, agent: agent, project: project] ++ tools}
+         # A steer row goes in with a tool call's answer (F-458). `Mailbox` starts later, so it
+         # is looked up at each call.
+         steer = fn %{agent: name, session_id: sid, room: room, timeout: t} ->
+           Mailbox.steer(pid.(:mailbox), name, sid, room, timeout: t)
+         end
+
+         opts = [db: db, host: host, notify: notify, agent: agent, project: project]
+         {Intake, opts ++ [steer: steer] ++ tools}
        end},
       # The hooks, and the heavy commands' wrapper, which asks the `Scheduler` started later:
       # it is looked up at each request.

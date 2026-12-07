@@ -28,7 +28,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
   has one wake line at most, across restarts. A reply or a notice names the uuid of the
   row it answers in `reply_to` (the report is the reply to the brief's uuid), with a result's
   `subtype` and `is_error`. A message keeps the `ref` its sender gave (a unit or record key)
-  and `quiet`, 1 when its sender marked it quiet (F-449). `reply_to` and `uuid` are unique, so
+  and `quiet`, 1 when its sender marked it quiet (F-449), and its `mode`, `queue` or `steer`
+  (F-458): a steer row may go into a running turn by its next tool call's hook, and is then
+  `delivered` with `via` `steer`. `reply_to` and `uuid` are unique, so
   one row has one answer, and a
   row stored twice under one uuid is stored once.
 
@@ -42,7 +44,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at ref quiet answered_by)a
+              delivered_at woke_at ref quiet answered_by mode)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -52,7 +54,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   """
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-468), so each is added if missing.
+  # F-458, F-468), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -68,7 +70,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "woke_at INTEGER",
     "ref TEXT",
     "quiet INTEGER NOT NULL DEFAULT 0",
-    "answered_by TEXT"
+    "answered_by TEXT",
+    "mode TEXT NOT NULL DEFAULT 'queue'"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -93,8 +96,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
-  `quiet`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's `subtype` and
-  `is_error`.
+  `quiet`, `mode`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's
+  `subtype` and `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
@@ -116,6 +119,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       again: if(row[:again], do: 1, else: 0),
       ref: row[:ref],
       quiet: if(row[:quiet], do: 1, else: 0),
+      mode: row[:mode] || "queue",
       created_at: now,
       updated_at: now
     ]

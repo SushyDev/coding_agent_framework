@@ -905,8 +905,13 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     assert send.(%{"ref" => "not a key"}) == %{"refused" => ["bad", "ref"]}
     assert send.(%{"quiet" => "yes"}) == %{"refused" => ["bad", "quiet"]}
+    # F-458: a mode other than queue or steer is refused by name, and no row is stored.
+    assert send.(%{"mode" => "later"}) == %{"refused" => ["bad", "mode"]}
+    assert send.(%{"mode" => 1}) == %{"refused" => ["bad", "mode"]}
+    assert %{"ok" => ["queued", steer]} = send.(%{"mode" => "steer", "text" => "Now."})
+    assert %{mode: "steer"} = Mailbox.Table.get(ctx.mtable, steer)
     assert %{"ok" => ["queued", id]} = send.(%{"ref" => "F-12", "quiet" => true})
-    assert %{ref: "F-12", quiet: 1, uuid: uuid} = Mailbox.Table.get(ctx.mtable, id)
+    assert %{ref: "F-12", quiet: 1, uuid: uuid, mode: "queue"} = Mailbox.Table.get(ctx.mtable, id)
     # A row to another agent: its mark in this agent's transcript gives no widget.
     {:ok, {:queued, up}} = Mailbox.message(ctx.mailbox, "app-unit-one", "main", "Up.")
     other = Mailbox.Table.get(ctx.mtable, up).uuid
