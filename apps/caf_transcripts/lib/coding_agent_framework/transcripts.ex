@@ -301,14 +301,16 @@ defmodule CodingAgentFramework.Transcripts do
 
   The read runs in the caller's process, through the reader's host and programs, so it never
   waits behind the reader's own reads of the folds: it reads files and no row (F-453). Option
-  `timeout:` (ms, default 60 s) bounds the whole call; past it the call answers `{:unknown,
-  {:timeout, ms}}`. `{:refused, :no_transcripts}` when `transcripts` is not a running
-  `Transcripts` on this node.
+  `timeout:` (ms, an integer of 0 or more, default 60 s) bounds the read: no run of the host's
+  shell starts once it has passed, and a run it ends answers as it does. Past it the call
+  answers `{:unknown, {:timeout, ms}}`. A run the deadline ends may take the shell's own close
+  grace past it (`Shell.run/4`). `{:refused, :no_transcripts}` when `transcripts` is not a
+  running `Transcripts` on this node.
 
   With `widgets:`, a function of a list of delivery uuids that answers `{:ok, %{uuid =>
   widget}}` (`Mailbox.widgets/4`), each prompt of a delivered message gets its widget
-  (`Fold.join/2`, F-449). The function runs in the caller, after the read, and its other
-  answers are the call's.
+  (`Fold.join/2`, F-449). The function runs in the caller, after the read and outside its
+  `timeout:`, and its other answers are the call's.
 
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
@@ -328,7 +330,7 @@ defmodule CodingAgentFramework.Transcripts do
     with true <- widgets == nil or is_function(widgets, 1) or {:refused, {:bad, :widgets}},
          {:ok, read} <- conversation_opts(opts),
          {:ok, cursor} <- cursor(read),
-         {:ok, state} <- reader(transcripts, Keyword.get(opts, :timeout, 6 * @timeout)),
+         {:ok, state} <- reader(transcripts, read.timeout),
          {:ok, got} <- read_conversation(state, path, cursor, read) do
       joined(got, widgets)
     end
@@ -338,9 +340,12 @@ defmodule CodingAgentFramework.Transcripts do
   # from its table, with the call's deadline: what a conversation read needs, and nothing the
   # reader's folds write.
   defp reader(transcripts, timeout) do
-    with {:ok, table} <- offsets(transcripts) do
-      [{:reader, reader}] = :ets.lookup(table, :reader)
+    with {:ok, table} <- offsets(transcripts),
+         [{:reader, reader}] <- :ets.lookup(table, :reader) do
       {:ok, Map.merge(reader, %{deadline: now() + timeout, total: timeout})}
+    else
+      [] -> {:refused, :no_transcripts}
+      refused -> refused
     end
   rescue
     # The reader ended between finding its table and reading it: the table ended with it.
@@ -358,12 +363,27 @@ defmodule CodingAgentFramework.Transcripts do
         %{main: main, files: files} -> newer(state, path, main, files, read)
       end
 
+    passed = state.deadline <= now()
+
     case reply do
-      {:ok, answer} -> {:ok, answer}
-      :no_file -> {:refused, :no_file}
-      {:deadline, ms} -> {:unknown, {:timeout, ms}}
-      {:unknown, reason} -> {:unknown, {:host, reason}}
-      {:refused, reason} -> {:refused, {:host, reason}}
+      {:ok, answer} ->
+        {:ok, answer}
+
+      :no_file ->
+        {:refused, :no_file}
+
+      {:deadline, ms} ->
+        {:unknown, {:timeout, ms}}
+
+      # A run the call's deadline cut short is the call's timeout, not the host's.
+      {:unknown, {:timeout, _}} when passed ->
+        {:unknown, {:timeout, state.total}}
+
+      {:unknown, reason} ->
+        {:unknown, {:host, reason}}
+
+      {:refused, reason} ->
+        {:refused, {:host, reason}}
     end
   end
 
@@ -386,11 +406,13 @@ defmodule CodingAgentFramework.Transcripts do
       before: Keyword.get(opts, :before),
       limit: Keyword.get(opts, :limit, 100),
       max: Keyword.get(opts, :max_bytes, @first_read),
-      subagents: Keyword.get(opts, :subagents, false)
+      subagents: Keyword.get(opts, :subagents, false),
+      timeout: Keyword.get(opts, :timeout, 6 * @timeout)
     }
 
     cond do
       read.from != nil and read.before != nil -> {:refused, {:bad, :before}}
+      not (is_integer(read.timeout) and read.timeout >= 0) -> {:refused, {:bad, :timeout}}
       not (is_integer(read.limit) and read.limit in 1..@max_limit) -> {:refused, {:bad, :limit}}
       not (is_integer(read.max) and read.max > 0) -> {:refused, {:bad, :max_bytes}}
       not is_boolean(read.subagents) -> {:refused, {:bad, :subagents}}

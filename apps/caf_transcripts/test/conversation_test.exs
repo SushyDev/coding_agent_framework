@@ -374,10 +374,34 @@ defmodule CodingAgentFramework.ConversationTest do
     :ok = :sys.suspend(ctx.t)
     assert {:ok, %{entries: [%{uuid: "u1"}]}} = Transcripts.conversation(ctx.t, ctx.path)
     assert {:unknown, {:timeout, 0}} = Transcripts.conversation(ctx.t, ctx.path, timeout: 0)
+
+    for bad <- [:infinity, -1, "60000", 1.5] do
+      assert {:refused, {:bad, :timeout}} =
+               Transcripts.conversation(ctx.t, ctx.path, timeout: bad)
+    end
+
     :ok = :sys.resume(ctx.t)
 
     :ok = GenServer.stop(ctx.t)
     assert {:refused, :no_transcripts} = Transcripts.conversation(ctx.t, ctx.path)
+  end
+
+  test "a run the call's deadline cuts short answers the call's timeout", ctx do
+    # The host's sh is a stand-in that takes far longer than the call may: the deadline ends
+    # the run, and the call answers its own timeout, not the host's.
+    sh = Path.join(ctx.dir, "slow-sh")
+
+    File.write!(sh, """
+    #!#{program!(:sh)}
+    #{program!(:sleep)} 30
+    exec #{program!(:sh)} "$@"
+    """)
+
+    File.chmod!(sh, 0o755)
+    opts = Keyword.merge(ctx.opts, programs: programs(host(), %{sh: sh}))
+    {:ok, t} = Transcripts.start_link(Keyword.put(opts, :db, Path.join(ctx.dir, "slow.db")))
+
+    assert {:unknown, {:timeout, 300}} = Transcripts.conversation(t, ctx.path, timeout: 300)
   end
 
   test "a first read of a long transcript reads only its end", ctx do
