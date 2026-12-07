@@ -608,7 +608,8 @@ defmodule CodingAgentFramework.LimitsTest do
 
     assert settle(healer, ctx, "app-epic") == "look"
     assert %{"look_at" => 1_000_000_000} = limit(ctx, "app-epic")
-    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert {:ok, left} = Limits.next_check(healer)
+    assert is_integer(left)
     assert left > 290_000 and left <= 300_000
 
     :counters.put(ctx.time, 1, 1_000_000_000 + 299_999)
@@ -794,7 +795,8 @@ defmodule CodingAgentFramework.LimitsTest do
   # as the framework's remedy `move` of kind `limit_far`.
   test "a main far from its reset that no one answers moves at its prompt's deadline", ctx do
     {healer, far} = far_main!(ctx)
-    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert {:ok, left} = Limits.next_check(healer)
+    assert is_integer(left)
     assert left > 590_000 and left <= 600_000
 
     :counters.put(ctx.time, 1, 1_000_600_000 - 1)
@@ -804,6 +806,7 @@ defmodule CodingAgentFramework.LimitsTest do
     :counters.put(ctx.time, 1, 1_000_600_000)
     assert settle(healer, ctx, "app-epic") == "move"
     key = "limit:app-epic:#{far}"
+    assert %{"deadline_went" => ^far} = limit(ctx, "app-epic")
     assert_received {:word, "app-epic", _, ^key}
     assert_received {:move, "deadline", "app-epic", "spare", id}
     refute_received {:move, _, _, _, _}
@@ -861,10 +864,12 @@ defmodule CodingAgentFramework.LimitsTest do
       for _ <- 1..3, do: assert({:ok, _} = Limits.check(healer))
       assert step(ctx, "app-epic") == "prompt"
       refute_received {:word, _, _, _}
-      left = Process.read_timer(:sys.get_state(healer).timer)
+      assert {:ok, left} = Limits.next_check(healer)
+      assert is_integer(left)
       assert left > 0 and left <= 60_000
     end
 
+    refute limit(ctx, "app-epic")["deadline_went"]
     assert {:ok, []} = Acts.rows(ctx.acts, act: "go_on")
 
     screen!(ctx, {:ok, %{state: :idle, box: :empty}})
@@ -933,7 +938,7 @@ defmodule CodingAgentFramework.LimitsTest do
     assert settle(healer, ctx, "app-unit-b") == "prompt"
     assert_received {:go_on, "app-unit-b", _, _}
     refute_received {:go_on, _, _, _}
-    assert %{"goes" => 2, "deadline" => nil} = limit(ctx, "app-unit-b")
+    assert %{"goes" => 2, "deadline" => nil, "deadline_went" => nil} = limit(ctx, "app-unit-b")
 
     assert {:ok, [%{status: "open", state: state}]} = Watch.read(ctx.watch, kind: "stuck_limit")
     assert state == "stuck_limit:app-unit-b:#{@until}"
@@ -956,7 +961,8 @@ defmodule CodingAgentFramework.LimitsTest do
     for at <- [1_000_600_000, 1_000_660_000, 1_000_720_000] do
       :counters.put(ctx.time, 1, at)
       assert settle(healer, ctx, "app-epic") == "prompt"
-      left = Process.read_timer(:sys.get_state(healer).timer)
+      assert {:ok, left} = Limits.next_check(healer)
+      assert is_integer(left)
       assert left > 0 and left <= 60_000
     end
 
@@ -977,7 +983,8 @@ defmodule CodingAgentFramework.LimitsTest do
 
     :counters.put(ctx.time, 1, 1_000_600_000)
     assert settle(healer, ctx, "app-epic") == "prompt"
-    left = Process.read_timer(:sys.get_state(healer).timer)
+    assert {:ok, left} = Limits.next_check(healer)
+    assert is_integer(left)
     assert left > 0 and left <= 60_000
 
     Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))

@@ -156,6 +156,17 @@ defmodule CodingAgentFramework.Limits do
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 
+  @doc """
+  The ms left until its next check on its own timer: `{:ok, ms}`, or `{:ok, nil}` with no timer
+  set. A wait the timer holds, as `Limit.tla`'s deadlines and resets need it.
+  """
+  @spec next_check(GenServer.server()) :: {:ok, non_neg_integer | nil} | {:unknown, term}
+  def next_check(healer) do
+    GenServer.call(healer, :next_check, @timeout)
+  catch
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
+  end
+
   @doc "Asks for a check without waiting for it. Answers `:ok` at once."
   @spec cue(pid, map) :: :ok
   def cue(healer, _cue \\ %{}) do
@@ -287,6 +298,11 @@ defmodule CodingAgentFramework.Limits do
   def handle_call(:check, _from, s) do
     {reply, s} = check_now(s)
     {:reply, reply, s}
+  end
+
+  def handle_call(:next_check, _from, s) do
+    left = if s.timer, do: Process.read_timer(s.timer)
+    {:reply, {:ok, if(is_integer(left), do: left)}, s}
   end
 
   @impl true
@@ -671,6 +687,8 @@ defmodule CodingAgentFramework.Limits do
   # answer is the `limit` prompt, never a second move.
   defp claimed_move(s, id, row, l, by) do
     l = Map.merge(l, %{"step" => "move", "act" => id})
+    # The deadline's move is marked in the same write, so `Prompts` closes it as the default.
+    l = if by == "deadline", do: Map.put(l, "deadline_went", l["until"]), else: l
 
     with {:ok, _} <-
            Sessions.put_limit(s.sessions, row.name, l, from: Limit.step(Agents.limit(row))),
@@ -1016,8 +1034,11 @@ defmodule CodingAgentFramework.Limits do
   # screen read as an ended turn. The menu, Claude Code's own wait and a screen it could not
   # place stay a person's (F-441c): the transcript's witness says no turn ran yet, never that
   # none will, so only F-441b's read at delivery may lift it. After a word of this limit failed
-  # (`noted`), its word again.
+  # (`noted`), its word again. The same write marks the row `deadline_went`, this limit's
+  # `until`, so `Prompts` closes the prompt as the default (F-441c).
   defp goes_on(s, row, l) do
+    went = %{"deadline_went" => l["until"]}
+
     seen =
       cond do
         l["account"] == true or (l["goes"] || 0) >= s.bound -> :no
@@ -1031,11 +1052,12 @@ defmodule CodingAgentFramework.Limits do
 
       l["noted"] == l["until"] ->
         send(self(), :check)
-        %{"step" => "send", "goes" => (l["goes"] || 0) + 1, "retry" => (l["retry"] || 0) + 1}
+        retry = (l["retry"] || 0) + 1
+        Map.merge(went, %{"step" => "send", "goes" => (l["goes"] || 0) + 1, "retry" => retry})
 
       true ->
         send(self(), :check)
-        %{"step" => "idle"}
+        Map.put(went, "step", "idle")
     end
   end
 
@@ -1060,7 +1082,10 @@ defmodule CodingAgentFramework.Limits do
     if asked["account"] != true and (asked["goes"] || 0) >= s.bound,
       do: record_stuck(s, row, asked, asked["goes"])
 
-    fields = Map.merge(%{"step" => "prompt", "why" => why, "deadline" => deadline}, fields)
+    # A new prompt has no deadline acted on yet: a mark from an earlier prompt of this limit
+    # (its word failed after the deadline sent it) is not this one's.
+    opened = %{"step" => "prompt", "why" => why, "deadline" => deadline, "deadline_went" => nil}
+    fields = Map.merge(opened, fields)
     put(s, row.name, l, fields)
   end
 

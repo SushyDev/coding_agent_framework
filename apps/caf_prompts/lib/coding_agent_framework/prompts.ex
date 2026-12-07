@@ -1029,9 +1029,10 @@ defmodule CodingAgentFramework.Prompts do
   defp owned(s, %{kind: "limit", id: "limit:start:" <> _} = p), do: due_or(s, p, :passed)
 
   # An agent's or an account's `limit` prompt (F-441): the default only where the healer acted
-  # at its deadline, a go-on or a move claimed in `Acts` once it came. A turn that cleared the
-  # limit, a person's late answer on the pane, or a deadline the healer did not act on (a
-  # screen it could not place, F-441c) is `passed`, theirs.
+  # at its deadline: its row marked `deadline_went` with this limit, written by the same write
+  # that took the row out of `prompt` (`Limits`). A turn that cleared the limit, a person's
+  # late answer on the pane, or a deadline the healer did not act on (a screen it could not
+  # place, F-441c) is `passed`, theirs.
   defp owned(s, %{kind: "limit"} = p) do
     case ended_or(s, p, :passed) do
       {:framework, :ended} = ended -> ended
@@ -1058,28 +1059,22 @@ defmodule CodingAgentFramework.Prompts do
       else: {:framework, why}
   end
 
-  # The healer's go-on (`limit_reset`, a retry's too) or move (`limit_far`) of this prompt's
-  # agent, or of a main its account's prompt ticked, claimed at or after the prompt's deadline.
-  defp deadline_acted?(s, %{deadline: deadline} = p) when is_integer(deadline) do
-    with [_, _ | _] = parts <- String.split(p.id, ":"),
-         until when is_binary(until) <- List.last(parts),
-         [_ | _] = agents <- Map.get(p, :ticked) || List.wrap(p.agent) do
-      marks = Enum.map(agents, fn _ -> "?" end) |> Enum.join(", ")
-      where = "claimed_at >= ?1 AND act IN ('go_on', 'move') AND target IN (#{marks})"
+  # The row of this prompt's agent, or of a main its account's prompt ticked, marked by the
+  # healer as gone on or moved at this prompt's deadline: `deadline_went` is the limit's `until`,
+  # the last part of the prompt's id. The mark is read from the row as stored, so a close found
+  # after the limit cleared still reads it (`Sessions.Limit.cleared/1` keeps it).
+  defp deadline_acted?(s, p) do
+    until = p.id |> String.split(":") |> List.last()
 
-      s.adb
-      |> Acts.Table.select(where, [deadline | agents])
-      |> Enum.any?(fn row ->
-        Enum.any?(~w(limit_reset limit_far), fn kind ->
-          String.starts_with?(row.state || "", "#{kind}:#{row.target}:#{until}")
-        end)
-      end)
-    else
-      _ -> false
-    end
+    Enum.any?(Map.get(p, :ticked) || List.wrap(p.agent), fn name ->
+      with %{usage_limit: text} when is_binary(text) <- Agents.get(s.agents, name),
+           {:ok, %{"deadline_went" => went}} when is_integer(went) <- JSON.decode(text) do
+        Integer.to_string(went) == until
+      else
+        _ -> false
+      end
+    end)
   end
-
-  defp deadline_acted?(_s, _p), do: false
 
   @closers ~w(expired default ended withdrawn passed unknown logged_in)a
 
@@ -1528,7 +1523,8 @@ defmodule CodingAgentFramework.Prompts do
         "usage limit (#{first["window"] || "window"}) of account #{account} until " <>
           "#{first["until"]}: move each main ticked (#{to}), or wait for the reset; " <>
           "unanswered by the deadline, each moves where an account has room if the " <>
-          "framework's move (limit_far) is allowed, else waits and goes on at the reset; " <>
+          "framework's move (limit_far) is allowed, else waits, and at the reset goes on if " <>
+          "its screen reads as an ended turn or its process is gone, else it waits for you; " <>
           "the deadline shown is the earliest of its mains', each main's own on its row"
 
       Map.merge(of(nil), %{
