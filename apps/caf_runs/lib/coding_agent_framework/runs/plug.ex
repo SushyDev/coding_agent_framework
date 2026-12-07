@@ -29,15 +29,19 @@ defmodule CodingAgentFramework.Runs.Plug do
     * `refused <reason> <retry time>`: the `Scheduler`'s refusal, the time in UTC (ISO 8601);
       a pressure refusal goes on with its level and the reading that set it (F-276), `refused
       pressure <time> severe: memory full 2.00% over 1.00%`;
-      a `caller_gone` at the wait of a run with a place key (`--place`, F-451) goes on with
-      the place kept for it, `refused caller_gone <time> place <key> until <time>`;
+      a `caller_gone` at the wait of a run with a place key (`--place`, F-451), or a
+      `deadline` at its class's (F-452), goes on with the place kept for it, `refused
+      caller_gone <time> place <key> until <time>`; `place_unknown` when the place a run asked
+      again with is not the one its id took (F-452);
       `used` when the id's lease is another process's or was released, `bad_<field>` for a
       request out of shape, a refusal of `units` by its first word, each with `-` for a time;
     * `retry <why> <first> <left> <deadline>` (F-412, below): not an end. `why` is `stopping`
       when a stop's drain refused the request, queued or new (F-340, `Scheduler.drain/2`), or
       `scheduler_gone` when the `Scheduler` ended as it was asked, or while it held the queued
       request and no new one came within `rejoin:` (F-350); `first` is the wall-clock ms of the
-      first ask, `left` the whole seconds left of the wait, `deadline` its end in UTC;
+      first ask, `left` the whole seconds left of the wait, `deadline` its end in UTC; for a
+      request queued in a kept place (F-452) it goes on `place <at> <kept>`, the time the
+      `Scheduler` orders it by and its count, which the wrapper sends back as `at` and `kept`;
     * `unknown <reason>`: no answer from the `Scheduler` (gone, or past its deadline).
 
   **Through a stop** (F-412, `Schedule.tla`'s shape `Restart`). The app restarts its node, so
@@ -347,12 +351,14 @@ defmodule CodingAgentFramework.Runs.Plug do
       first: ask.first,
       # The run's place key (F-451): a wait that ends keeps its place under it for the grace.
       place: ask[:place_key],
+      # The kept place it took, asked again after a stop (F-452).
+      taken: ask[:taken],
       # Its entry's history key: the `Scheduler` estimates it by the key's times (F-438).
       key: history_key(opts.policy, ask.command)
     }
 
     req = if opts.host, do: Map.put(req, :where, %{host: opts.host}), else: req
-    w = %{req: req, holder: holder, first: ask.first, total: ask.total}
+    w = %{req: req, holder: holder, first: ask.first, total: ask.total, taken: req.taken}
 
     scheduler = opts.scheduler.()
 
@@ -361,6 +367,9 @@ defmodule CodingAgentFramework.Runs.Plug do
         conn = chunked(conn)
         line = "queued (position #{n}#{why_queued(queued[:barred])})\n"
         w = watch(Map.put(w, :until, mono() + ask.wait + @slack), scheduler)
+        # F-452: the kept place's time and count, for every ask again: the plug's own after a
+        # restart, and the wrapper's after a `retry` line.
+        w = %{w | req: %{req | taken: queued[:taken]}, taken: queued[:taken]}
 
         case if(ask.again, do: {:ok, conn}, else: chunk(conn, line)) do
           {:ok, conn} ->
@@ -385,9 +394,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp line({:refused, {:stopping, _}}, w), do: retry(:stopping, w)
   defp line({:refused, :no_scheduler}, w), do: retry(:scheduler_gone, w)
 
-  # F-451: a wait that ended under a place key keeps its place until `until`.
-  defp line({:refused, {:caller_gone, at, %{place: key, until: until}}}, _w),
-    do: refused(:caller_gone, at) <> " place #{key} until #{time(until)}"
+  # F-451, F-452: a wait that ended under a place key keeps its place until `until`.
+  defp line({:refused, {reason, at, %{place: key, until: until}}}, _w),
+    do: refused(reason, at) <> " place #{key} until #{time(until)}"
 
   defp line({:refused, {reason, retry_at}}, _w) when is_integer(retry_at),
     do: refused(reason, retry_at)
@@ -401,14 +410,20 @@ defmodule CodingAgentFramework.Runs.Plug do
   # passed is that refusal now. `Runs.Remote` answers a run on another host or the pool so at a
   # stop (F-414).
   @doc false
-  def retry(why, %{first: first, total: total}) do
+  def retry(why, %{first: first, total: total} = w) do
     now = wall()
     left = first + total - now
 
     if left > 0,
-      do: "retry #{word(why)} #{first} #{div(left + 999, 1000)} #{time(first + total)}",
+      do:
+        "retry #{word(why)} #{first} #{div(left + 999, 1000)} #{time(first + total)}" <>
+          taken(w[:taken]),
       else: refused(:caller_gone, now)
   end
+
+  # F-452: the kept place a queued request took, which the wrapper sends when it asks again.
+  defp taken(%{at: at, kept: kept}), do: " place #{at} #{kept}"
+  defp taken(_none), do: ""
 
   # A lease the id already has is this wrapper's only while it holds it and it is not released:
   # a second process under one id never shares a slot.

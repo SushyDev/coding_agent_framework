@@ -14,30 +14,35 @@ defmodule CodingAgentFramework.Scheduler do
   `first`, the wall-clock ms (on the `clock:`) of its first ask, for a request asked again
   after a stop (F-412): it is taken as the time it asked, never later than now, so it keeps
   its place among its module's requests (which go in the order they first asked) and its age.
-  Optionally `place`, a key of 1 to 64 bytes (F-451, below), or `{:bad, :place}`.
+  Optionally `place`, a key of 1 to 64 bytes (F-451, below), or `{:bad, :place}`, and with
+  it `taken`, `%{at: ms, kept: n}`, the place this id took as its queued answer gave it
+  (F-452, below), or `{:bad, :taken}`.
   The answer comes at once:
 
     * `{:ok, lease}`: granted now, or granted before under this id (the lease is looked up
       before any refusal is decided);
-    * `{:queued, %{id: id, position: n, barred: barred}}`: exactly one more answer follows, as
-      a message to the requester's process, `{:lease, id, {:ok, lease}}` or `{:lease, id,
-      {:refused, {reason, retry_at}}}`, and no position updates. `barred` is nil, or
-      `{:pressure, level, reading}` when pressure bars the class now, so a caller can show why
-      it waits;
+    * `{:queued, %{id: id, position: n, barred: barred, taken: taken}}`: exactly one more
+      answer follows, as a message to the requester's process, `{:lease, id, {:ok, lease}}` or
+      `{:lease, id, {:refused, {reason, retry_at}}}`, and no position updates. `barred` is nil,
+      or `{:pressure, level, reading}` when pressure bars the class now, so a caller can show
+      why it waits. `taken` is nil, or `%{at: ms, kept: n}` when the request took a kept place
+      (F-452): the time it is ordered by and its count, which it sends when it asks again;
     * `{:refused, {reason, retry_at}}`, final for the request, holding nothing, never a failed
       run: `:allowance` (the account's five-hour or weekly window has no room; `retry_at` is its
       reset), `:queue_full`, `:deadline` (a queued request waited its class's `max_wait`),
       `{:pressure, level, reading}` (it waited its class's `max_wait` and pressure bars the
       class still: the level and the reading that set it, `Scheduler.Pressure`'s), or
-      `:caller_gone` (its caller died, or its `wait` passed), or `:stopping` (a stop's drain,
-      below). `retry_at` is wall-clock ms, or nil for `:stopping`, which has no time to give.
+      `:caller_gone` (its caller died, or its `wait` passed), `:stopping` (a stop's drain,
+      below), or `:place_unknown` (its `taken` is not the place the rows say this id took,
+      F-452). `retry_at` is wall-clock ms, or nil for `:stopping` and `:place_unknown`.
       The row's `reason` is the atom's name, or the pressure refusal as JSON,
       `["pressure","severe",{"at":…}]`.
 
   **A place kept after a wait** (F-451, `Schedule.tla`'s shapes `Place` and `Chain`). A request
-  with a `place` key refused `:caller_gone` at its own `wait` keeps its first ask's time under
-  `{module, place}` for `place_grace:` ms, and its requester is told `{:lease, id, {:refused,
-  {:caller_gone, retry_at, %{place: key, until: ms}}}}`, the one refusal with three elements. A
+  with a `place` key refused `:caller_gone` at its own `wait`, or `:deadline` at its class's
+  `max_wait` (F-452), keeps its first ask's time under `{module, place}` for `place_grace:` ms,
+  and its requester is told `{:lease, id, {:refused, {reason, retry_at, %{place: key, until:
+  ms}}}}`, the one refusal with three elements. A
   new request of that module under that key within the grace takes that time when it is queued:
   it goes before the requests first asked after it, and the place goes, so one ended wait's
   place is kept once. Its own deadline runs from its ask. A chain of such asks keeps a place at
@@ -46,7 +51,18 @@ defmodule CodingAgentFramework.Scheduler do
   `Scheduler` saw first keeps no place, but a dead caller seen only at its wait's end keeps one,
   which is safe: nobody asks under its key, or its own caller asks again. One key holds one
   place, so the later of two ended waits under it wins: a key names a run, not a kind of run.
-  The places are memory: a restart loses them, as it loses the queue.
+  A place not taken is memory: a restart loses it, as it loses the queue.
+
+  **A taken place through a restart** (F-452, `Schedule.tla`'s shapes `PlaceStop` and
+  `PlaceCrash`). Every row keeps its request's count, `kept`, and the take is written in the
+  ended wait's row, `taken_by` (a compare-and-set, so one row's place is taken once). The queued
+  answer's `taken` carries the time and count to the requester, which sends them when it asks
+  again after a stop. Each request under a place key is looked up by the row its id took. With
+  one, it is ordered by that row's time and count plus one, whether it carries `taken` or not:
+  only this id took that row, so an answer lost to a crash between the take and the reply
+  costs nothing. A `taken` that is not that row's, or one sent by an id that took no place, is
+  refused `{:place_unknown, nil}`. A request that took no place takes a kept one only when that
+  place's time is earlier than its own, so the time it takes is always its row's.
 
   **A stop drains first** (F-340, `Schedule.tla`'s `DrainStarts`). `drain/2` refuses every
   queued request `{:stopping, nil}`, its row written and its requester told, so a wrapper
@@ -184,7 +200,7 @@ defmodule CodingAgentFramework.Scheduler do
   # The time an owner's answers about a lease stay unknown before its holder counts as gone
   # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
   @unknown_bound 3_600_000
-  @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping]
+  @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping, :place_unknown]
   # F-451: how long an ended wait's place is kept, how many times a chain of asks keeps one, and
   # the most places kept at once (the one that ends first goes when a new one would pass it).
   @place_grace 120_000
@@ -583,6 +599,7 @@ defmodule CodingAgentFramework.Scheduler do
   # queue served, so a request that fits now is granted in the same step.
   defp receive_request(s, req, pid) do
     queued = Enum.find(s.entries, &(&1.req.id == req.id))
+    req = took(s, req)
 
     cond do
       lease = Table.lease(s.db, req.id) ->
@@ -593,6 +610,11 @@ defmodule CodingAgentFramework.Scheduler do
         e = %{queued | pid: pid, ref: Process.monitor(pid)}
         s = %{s | entries: Enum.map(s.entries, &if(&1.seq == e.seq, do: e, else: &1))}
         {:reply, {:queued, queued(s, e)}, s}
+
+      # F-452, `Schedule.tla`'s Accepts: after its lease is looked up, before anything else.
+      not taken?(req) ->
+        refused(s, req, :place_unknown, nil)
+        {:reply, {:refused, {:place_unknown, nil}}, s}
 
       refusal = refusal(s, req) ->
         {reason, retry_at} = refusal
@@ -631,7 +653,8 @@ defmodule CodingAgentFramework.Scheduler do
   # A queued answer says why it waits when pressure bars its class, so a caller can show it.
   defp queued(s, e) do
     barred = if bars?(s, e.req), do: barred(s)
-    %{id: e.req.id, position: position(s, e), barred: barred}
+    taken = if Map.get(e.req, :kept, 0) > 0, do: %{at: e.asked_at, kept: e.req.kept}
+    %{id: e.req.id, position: position(s, e), barred: barred, taken: taken}
   end
 
   # F-412, `Schedule.tla`'s `Place`: a request asked again after a stop carries its first
@@ -644,21 +667,58 @@ defmodule CodingAgentFramework.Scheduler do
   # ended wait kept, within the grace, takes that wait's first ask time and its count, one more,
   # and the place goes, so one ended wait's place is kept once (`PlaceOnce`). Its deadline
   # still runs from this ask: the caller chose to wait again.
+  # F-452, `Schedule.tla`'s Reask and Ordered: the take is written in the ended wait's row
+  # (`taken_by`), so a restart keeps it, and a request whose id took a place is ordered by that
+  # row, whether or not it carried `taken`. A request that took none takes a place only when
+  # its time is earlier than the request's own (TakenIsRow): a request asked again whose first
+  # ask came before the place's would else be ordered by a time that is not its row's.
+  defp take_place(s, %{took: %{at: at, kept: kept}} = req),
+    do: {Map.merge(req, %{asked_at: at, kept: kept}), s}
+
   defp take_place(s, %{place: key} = req) when is_binary(key) do
     at = {req.module, key}
     t = now(s)
+    req = Map.put(req, :kept, 0)
 
     case s.places do
-      %{^at => %{until: until, first: first, kept: kept}} when until > t ->
-        req = %{req | asked_at: min(first, req.asked_at)} |> Map.put(:kept, kept + 1)
+      %{^at => %{until: until}} when until <= t ->
         {req, %{s | places: Map.delete(s.places, at)}}
 
-      _ ->
-        {Map.put(req, :kept, 0), %{s | places: Map.delete(s.places, at)}}
+      %{^at => %{first: first, kept: kept, row: row}} when first < req.asked_at ->
+        # A row's place is taken once: one taken already is no place.
+        case Table.take(s.db, row, req.id) do
+          :taken ->
+            {%{req | asked_at: first, kept: kept + 1}, %{s | places: Map.delete(s.places, at)}}
+
+          :already ->
+            {req, %{s | places: Map.delete(s.places, at)}}
+        end
+
+      _later_or_none ->
+        {req, s}
     end
   end
 
   defp take_place(s, req), do: {req, s}
+
+  # F-452: the place a request under a place key took, as its id's row says: that row's time
+  # and count plus one, or nil. Read once per request, the row is what it is ordered by.
+  defp took(s, %{place: key} = req) when is_binary(key) do
+    took =
+      case Table.taken(s.db, req.id) do
+        nil -> nil
+        row -> %{at: row.asked_at, kept: (row.kept || 0) + 1}
+      end
+
+    Map.put(req, :took, took)
+  end
+
+  defp took(_s, req), do: req
+
+  # `Schedule.tla`'s Accepts: a carried `taken` must be the row's place, so a forged or stale
+  # time, or a place another id took, is refused by name. Carrying none is accepted: the row
+  # orders the request (`take_place/2`). Only a request under a place key carries one.
+  defp taken?(req), do: req[:taken] == nil or req[:taken] == req[:took]
 
   # F-451, `Schedule.tla`'s Expire: a request under a place key refused `caller_gone` at its own
   # wait keeps its first ask's time under the key for the grace, while its count is under
@@ -666,7 +726,7 @@ defmodule CodingAgentFramework.Scheduler do
   # first keeps none, but one that died unseen keeps one, as the model's Expire allows on any
   # gone. Places past their grace go first, and at `@places` a new key evicts the one whose
   # grace ends first, so the map stays bounded; a key that has a place replaces its own.
-  defp keep_place(s, e) do
+  defp keep_place(s, e, reason) do
     t = now(s)
     until = t + s.place_grace
     live = Map.reject(s.places, fn {_at, place} -> place.until <= t end)
@@ -676,9 +736,9 @@ defmodule CodingAgentFramework.Scheduler do
         do: Map.delete(live, live |> Enum.min_by(fn {_at, place} -> place.until end) |> elem(0)),
         else: live
 
-    place = %{first: e.asked_at, kept: Map.get(e.req, :kept, 0), until: until}
-    tell(e, {:refused, {:caller_gone, t, %{place: e.req.place, until: until}}})
-    refused(s, e.req, :caller_gone, t)
+    tell(e, {:refused, {reason, t, %{place: e.req.place, until: until}}})
+    row = refused(s, e.req, reason, t)
+    place = %{first: e.asked_at, kept: Map.get(e.req, :kept, 0), until: until, row: row.id}
     drop(%{s | places: Map.put(live, {e.req.module, e.req.place}, place)}, e)
   end
 
@@ -697,17 +757,23 @@ defmodule CodingAgentFramework.Scheduler do
 
   # A queued request at its deadline: the caller's is `caller_gone`; the class's names the
   # pressure that bars it then, so the caller can say why it waited, or else `deadline`.
+  # A request under a place key whose wait ends, its caller's or its class's, keeps its place
+  # (F-451, F-452) while its count is under `place_keeps`.
   defp expire(s, %{why: :caller_gone} = e) do
-    if is_binary(e.req[:place]) and Map.get(e.req, :kept, 0) < s.place_keeps,
-      do: keep_place(s, e),
+    if keeps?(s, e),
+      do: keep_place(s, e, :caller_gone),
       else: refuse_queued(s, e, :caller_gone, now(s))
   end
 
   defp expire(s, e) do
-    if bars?(s, e.req),
-      do: refuse_queued(s, e, barred(s), now(s) + window(s)),
-      else: refuse_queued(s, e, :deadline, now(s))
+    cond do
+      bars?(s, e.req) -> refuse_queued(s, e, barred(s), now(s) + window(s))
+      keeps?(s, e) -> keep_place(s, e, :deadline)
+      true -> refuse_queued(s, e, :deadline, now(s))
+    end
   end
+
+  defp keeps?(s, e), do: is_binary(e.req[:place]) and Map.get(e.req, :kept, 0) < s.place_keeps
 
   # Grants while the queue's next request fits; first refuses a queued request whose account
   # has no room left, whose deadline has passed, or whose caller has died, though its timer or
@@ -842,6 +908,7 @@ defmodule CodingAgentFramework.Scheduler do
     meta = %{class: req.class, module: req.module, account: req[:account], reason: kind(reason)}
     :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
     announce(s, row.id)
+    row
   end
 
   defp drop(s, e) do
@@ -971,6 +1038,9 @@ defmodule CodingAgentFramework.Scheduler do
       not (req[:place] == nil or (is_binary(req[:place]) and byte_size(req[:place]) in 1..64)) ->
         {:refused, {:bad, :place}}
 
+      not taken_shape?(req) ->
+        {:refused, {:bad, :taken}}
+
       not (req[:key] == nil or is_binary(req[:key])) ->
         {:refused, {:bad, :key}}
 
@@ -988,6 +1058,16 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp checked(_req, _s), do: {:refused, {:bad, :request}}
+
+  # A place taken (F-452) is a time and a count of at least 1, and only under a place key.
+  defp taken_shape?(%{taken: nil}), do: true
+  defp taken_shape?(req) when not is_map_key(req, :taken), do: true
+
+  defp taken_shape?(%{taken: %{at: at, kept: kept}, place: key})
+       when is_integer(at) and is_integer(kept) and kept > 0 and is_binary(key),
+       do: true
+
+  defp taken_shape?(_req), do: false
 
   # ShortSlot.tla's Ask: a request that takes the kept resource is estimated here, by its key's
   # times on this host and its declared bound (`Short.estimate/3`), else none (long); a long

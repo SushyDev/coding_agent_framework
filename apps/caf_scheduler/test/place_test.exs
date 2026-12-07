@@ -1,9 +1,11 @@
 defmodule CodingAgentFramework.Scheduler.PlaceTest do
   @moduledoc """
   A place kept after a wait ran out (F-451, `Schedule.tla`'s shapes `Place` and `Chain`): a
-  request under a place key refused `caller_gone` at its own wait keeps its first ask's time for
-  the grace, and a new request under that key takes it once. The clock is the test's, so the
-  grace passes when the test says; the waits are real timers of a few ms.
+  request under a place key refused `caller_gone` at its own wait, or `deadline` at its class's
+  (F-452), keeps its first ask's time for the grace, and a new request under that key takes it
+  once. A taken place survives a stop and a lost answer (F-452, shapes `PlaceStop` and
+  `PlaceCrash`). The clock is the test's, so
+  the grace passes when the test says; the waits are real timers of a few ms.
   """
   use ExUnit.Case, async: true
 
@@ -147,5 +149,126 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     for key <- ["", String.duplicate("k", 65), 7] do
       assert {:refused, {:bad, :place}} = Scheduler.request(s, req("x", place: key))
     end
+  end
+
+  # F-452, `Schedule.tla`'s shape "PlaceStop": a2 took a1's place and is queued in it when the
+  # node stops. Answers the new Scheduler, b and a2 asked again in that order.
+  defp through_stop(ctx, more \\ []) do
+    s = start(ctx, more)
+    ended_wait(ctx, s)
+    later(ctx, 60_000)
+    first = Agent.get(ctx.clock, & &1)
+
+    assert {:queued, %{position: 1, taken: %{at: 1_000_000, kept: 1} = taken}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", first: first))
+
+    assert {:ok, %{refused: 2}} = Scheduler.drain(s)
+    stop_supervised!(Scheduler)
+    s = start(ctx, more)
+
+    assert {:queued, %{position: 1, taken: nil}} =
+             Scheduler.request(s, req("b", first: 1_000_010))
+
+    %{s: s, first: first, taken: taken}
+  end
+
+  test "a request queued in a kept place keeps it through a stop, before a later first ask",
+       ctx do
+    %{s: s, first: first, taken: taken} = through_stop(ctx)
+    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken)
+
+    assert {:queued, %{position: 1, taken: ^taken}} = Scheduler.request(s, a2)
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "a2", {:ok, _}}
+    refute_received {:lease, "b", {:ok, _}}
+  end
+
+  test "a kept place's count is not reset by a stop", ctx do
+    %{s: s, first: first, taken: taken} = through_stop(ctx, place_keeps: 1)
+    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken, wait: 30)
+
+    assert {:queued, %{position: 1}} = Scheduler.request(s, a2)
+
+    # Its time was kept once, so at place_keeps 1 its ended wait keeps none.
+    assert_receive {:lease, "a2", {:refused, {:caller_gone, _}}}
+    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a3", place: "fix-1.run-42"))
+  end
+
+  test "a taken place that is not the rows' is refused place_unknown", ctx do
+    %{s: s, first: first, taken: taken} = through_stop(ctx)
+    a2 = req("a2", place: "fix-1.run-42", first: first, taken: taken)
+
+    for bad <- [
+          # Earlier than the place it kept, or with another count.
+          %{a2 | taken: %{taken | at: taken.at - 1}},
+          %{a2 | taken: %{taken | kept: 2}},
+          # The place another id took.
+          %{a2 | id: "x", holder: {"work", "x"}}
+        ] do
+      assert {:refused, {:place_unknown, nil}} = Scheduler.request(s, bad)
+    end
+
+    assert %{reason: "place_unknown", retry_at: nil} =
+             Enum.find(Scheduler.leases(s), &(&1.request_id == "x"))
+
+    # Those refusals' rows took nothing, so the honest pair is still the id's place.
+    assert {:queued, %{position: 1, taken: ^taken}} = Scheduler.request(s, a2)
+  end
+
+  # `Schedule.tla`'s shape "PlaceCrash": the Scheduler ended after the take and before its
+  # reply, so the plug asks again with no pair. The row its id took orders it.
+  test "a request that carries no pair is ordered by the place its id took", ctx do
+    %{s: s, first: first, taken: taken} = through_stop(ctx)
+
+    assert {:queued, %{position: 1, taken: ^taken}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42", first: first))
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "a2", {:ok, _}}
+    refute_received {:lease, "b", {:ok, _}}
+  end
+
+  # `Schedule.tla`'s TakenIsRow: a request asked again whose first ask came before the place
+  # would be ordered by its own time, not the row's; the place stays for a later first ask.
+  test "a request takes no place first asked after its own first ask", ctx do
+    s = start(ctx)
+    ended_wait(ctx, s)
+    later(ctx, 60_000)
+
+    assert {:queued, %{position: 1, taken: nil}} =
+             Scheduler.request(s, req("w", place: "fix-1.run-42", first: 999_000))
+
+    assert {:queued, %{taken: %{at: 1_000_000, kept: 1}}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+  end
+
+  test "a taken place out of shape is refused by name", ctx do
+    s = start(ctx)
+
+    for {taken, more} <- [
+          {%{at: 1, kept: 1}, []},
+          {%{at: 1, kept: 0}, [place: "k"]},
+          {%{at: "1", kept: 1}, [place: "k"]},
+          {1, [place: "k"]}
+        ] do
+      assert {:refused, {:bad, :taken}} = Scheduler.request(s, req("x", [taken: taken] ++ more))
+    end
+  end
+
+  test "a wait that ends at its class's deadline keeps its place too", ctx do
+    s = start(ctx, max_wait: 30)
+    {:ok, _} = Scheduler.request(s, req("held"))
+    {:queued, _} = Scheduler.request(s, req("a1", place: "fix-1.run-42"))
+    later(ctx, 10)
+
+    assert_receive {:lease, "a1",
+                    {:refused, {:deadline, at, %{place: "fix-1.run-42", until: until}}}}
+
+    assert until == at + 120_000
+
+    # Every heavy request waits 30 ms here, so the taken place shows in the answer itself.
+    assert {:queued, %{taken: %{at: 1_000_000, kept: 1}}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42"))
   end
 end
