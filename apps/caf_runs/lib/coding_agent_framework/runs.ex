@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.Runs do
       Scheduler.start_link(..., holders: %{"run" => &Runs.state(runs, &1)})
   """
 
-  alias CodingAgentFramework.{Holder, Programs}
+  alias CodingAgentFramework.{Holder, PhysicalPath, Programs}
   alias CodingAgentFramework.Jobs.{Database, Forwards}
   alias CodingAgentFramework.Pool.Place
 
@@ -711,9 +711,9 @@ defmodule CodingAgentFramework.Runs do
   @doc """
   The folders the framework knows, as `folder/2` reads them: `checkouts`, each configured
   project's checkout path to its project, `worktrees`, the framework's worktrees directory, and
-  `projects`, the configured projects' names, with each root also `resolve/1`d (F-307). The
-  tree builds it once, so a root reached through a symlink (macOS `/tmp`) also matches a `cwd`
-  written as its physical path.
+  `projects`, the configured projects' names, with each root also resolved by
+  `PhysicalPath.resolve/1` (F-307). The tree builds it once, so a root reached through a
+  symlink (macOS `/tmp`) also matches a `cwd` written as its physical path.
 
       iex> known = CodingAgentFramework.Runs.known(%{"/srv/caf/checkouts/app" => "app"},
       ...>   "/srv/caf/worktrees", ["app"])
@@ -724,7 +724,10 @@ defmodule CodingAgentFramework.Runs do
   def known(checkouts, worktrees, projects) do
     roots = Enum.map(Map.keys(checkouts), &Path.expand/1)
     roots = if worktrees, do: [Path.expand(worktrees) | roots], else: roots
-    resolved = for root <- roots, {:ok, path} <- [resolve(root)], into: %{}, do: {root, path}
+
+    resolved =
+      for root <- roots, {:ok, path} <- [PhysicalPath.resolve(root)], into: %{}, do: {root, path}
+
     %{checkouts: checkouts, worktrees: worktrees, projects: projects, resolved: resolved}
   end
 
@@ -736,11 +739,19 @@ defmodule CodingAgentFramework.Runs do
   `<worktrees>/<project>/<name>`, a directory there, `{:ok, %{project, name, worktree}}`, the
   copy an agent working there has. Any other folder is `{:refused, :no_worktree}`.
 
+  The copy is the git worktree the `cwd` is in, its own top level, the folder `git rev-parse
+  --show-toplevel` names (F-460). A folder below the copy's root that is itself a git work tree
+  root (a `.git` file, as a linked worktree has, or a `.git` directory) is its own copy, never
+  the root's: the nearest one at or above the `cwd` is `worktree`, and its name is the root's
+  copy's name and the folders from the root to it, joined by `+`, as
+  `+checkout+.claude+worktrees+w1`. No agent's name holds a `+`, so the name is one no agent can
+  have; a folder on the way whose own name holds a `+` would make two folders one name, so it is
+  refused.
+
   The `cwd` is matched as written, `..` taken out, against each root as written and as
-  resolved, and `worktree` is the root in the form it matched. Two rules refuse it too (F-307):
-  a folder below the copy's root, the `cwd` included, that is itself a git work tree root (a
-  `.git` file or directory) is a worktree the framework did not make; and the `cwd` resolved
-  must stay under the copy's root resolved, so a symlink in it cannot lead outside.
+  resolved, and `worktree` is in the form the root matched. The `cwd` resolved must stay under
+  the copy's top level resolved, and that under the root resolved, so a symlink cannot lead
+  outside (F-307).
 
       iex> known = %{checkouts: %{"/srv/caf/checkouts/app" => "app"},
       ...>   worktrees: "/srv/caf/worktrees", projects: ["app"]}
@@ -777,10 +788,12 @@ defmodule CodingAgentFramework.Runs do
       end
 
     with {place, dir, real} <- place,
-         false <- nested?(dir, cwd),
-         {:ok, physical} <- resolve(cwd),
-         true <- within?(physical, real) do
-      {:ok, Map.put(place, :worktree, dir)}
+         {:ok, place, top} <- top_level(place, dir, cwd),
+         {:ok, top_real} <- PhysicalPath.resolve(top),
+         true <- within?(top_real, real),
+         {:ok, physical} <- PhysicalPath.resolve(cwd),
+         true <- within?(physical, top_real) do
+      {:ok, Map.put(place, :worktree, top)}
     else
       _ -> {:refused, :no_worktree}
     end
@@ -801,46 +814,27 @@ defmodule CodingAgentFramework.Runs do
     end
   end
 
-  # Whether a folder below `dir` down to `cwd`, the `cwd` included, is a git work tree root.
-  # Only the local filesystem is read: a `.git` file (a linked worktree) or directory.
-  defp nested?(dir, cwd) do
-    cwd
-    |> Path.relative_to(dir)
-    |> Path.split()
-    |> Enum.reject(&(&1 == "."))
-    |> Enum.scan(dir, &Path.join(&2, &1))
-    |> Enum.any?(&File.exists?(Path.join(&1, ".git")))
-  end
+  # The git worktree the `cwd` is in: the nearest folder at or above it, below `dir`, that holds
+  # a `.git` file or directory, else `dir` itself. Only the local filesystem is read, as git
+  # reads it to find its top level, so no git command runs per run.
+  defp top_level(place, dir, cwd) do
+    parts = cwd |> Path.relative_to(dir) |> Path.split() |> Enum.reject(&(&1 == "."))
 
-  @doc """
-  `path`, made absolute, with every symlink in it followed and `..` taken out, as the kernel
-  reaches it; a part that does not exist is kept as written. `{:error, :loop}` past 40 links.
+    nested =
+      1..length(parts)//1
+      |> Enum.map(&Enum.take(parts, &1))
+      |> Enum.filter(&File.exists?(Path.join([dir | &1] ++ [".git"])))
+      |> List.last()
 
-      iex> CodingAgentFramework.Runs.resolve("/no/such/../folder")
-      {:ok, "/no/folder"}
-  """
-  @spec resolve(String.t()) :: {:ok, String.t()} | {:error, :loop}
-  def resolve(path) do
-    ["/" | parts] = Path.split(Path.expand(path))
-    follow(parts, "/", 40)
-  end
+    cond do
+      nested == nil ->
+        {:ok, place, dir}
 
-  defp follow([], at, _hops), do: {:ok, at}
+      Enum.any?(nested, &String.contains?(&1, "+")) ->
+        :plus_in_name
 
-  defp follow([part | rest], at, hops) do
-    next = Path.join(at, part)
-
-    case :file.read_link(next) do
-      {:ok, _} when hops == 0 ->
-        {:error, :loop}
-
-      # `at` holds no symlink, so `..` in the target is taken out against it as the kernel does.
-      {:ok, target} ->
-        ["/" | parts] = Path.split(Path.expand(to_string(target), at))
-        follow(parts ++ rest, "/", hops - 1)
-
-      {:error, _} ->
-        follow(rest, next, hops)
+      true ->
+        {:ok, %{place | name: Enum.join([place.name | nested], "+")}, Path.join([dir | nested])}
     end
   end
 

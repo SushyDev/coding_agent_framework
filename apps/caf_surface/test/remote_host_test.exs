@@ -653,17 +653,25 @@ defmodule CodingAgentFramework.RemoteHostTest do
       assert Scheduler.leases(c.scheduler) == []
     end
 
-    test "from a worktree nested in the checkout it is refused no_worktree, with no job", c do
-      # A worktree as Claude Code makes its own: a `.git` file, inside the checkout's tree.
+    test "from a worktree nested in the checkout it runs in that worktree's own copy", c do
+      # A worktree as Claude Code makes its own: a linked worktree inside the checkout's tree.
+      git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+
+      in_repo = fn args ->
+        {_, 0} = System.cmd(program!(:git), ["-C", c.repo | args], env: git)
+      end
+
+      in_repo.(["add", "a.txt"])
+      in_repo.(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"])
       nested = Path.join(c.repo, ".claude/worktrees/agent-1")
-      File.mkdir_p!(nested)
-      File.write!(Path.join(nested, ".git"), "gitdir: #{c.repo}/.git/worktrees/agent-1\n")
+      in_repo.(["worktree", "add", "-q", "--detach", nested])
       File.write!(Path.join(nested, "a.txt"), "nested\n")
 
-      assert {75, "", err} = own(c, "o9", "make; #{program!(:cat)} a.txt", nested)
-      assert err =~ "caf-run: not run (no_worktree)"
-      assert Jobs.rows(c.jobs) == []
-      assert Scheduler.leases(c.scheduler) == []
+      # The nested tree's own file, not the checkout's `one`: its copy, never `+checkout`.
+      assert {0, "nested\n", _} =
+               own(c, "o9", "make -v >/dev/null 2>&1; #{program!(:cat)} a.txt", nested)
+
+      assert [%{id: "run-o9", state: "exited", code: 0}] = Jobs.rows(c.jobs)
     end
 
     test "an entry [mac, ws] with mac held away runs on the workstation, with no find of mac",

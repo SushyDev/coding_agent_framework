@@ -511,12 +511,21 @@ framework's hooks deciding:
     (`Runs.folder/2`): at or under a configured project's checkout, the copy `+checkout` of that
     project, a name no agent can have; at or under `<home>/worktrees/<project>/<name>`, that
     worktree's copy, the one an agent working there has. Any other folder is refused
-    `no_worktree`, and so is one under a copy's root where a folder below the root, the
-    directory included, is itself a git work tree root (a `.git` file or directory): a worktree
-    the framework did not make and has no copy for (F-307). The directory is matched as written,
+    `no_worktree`. The copy is the git worktree the directory is in, its own top level, the
+    folder `git rev-parse --show-toplevel` names (F-460): a folder below a root, the directory
+    included, that is itself a git work tree root (a `.git` file, as Claude Code's
+    `<checkout>/.claude/worktrees/<name>` has, or a `.git` directory) is its own copy, never the
+    root's, the nearest one above the directory taken. Its name is the root's copy's name and the
+    folders from the root to it, joined by `+` (`+checkout+.claude+worktrees+w1`), so it too is
+    one no agent can have; a folder on the way whose own name holds a `+` is refused, so no two
+    share a name. The embedding app can so send a run, and take a landing lease, from any git
+    worktree inside a known checkout or worktree. The directory is matched as written,
     `..` taken out, against each root as written and as resolved once by the tree
-    (`Runs.known/3`), and is refused if, resolved, it is not under the copy's root resolved, so
-    a symlink in it cannot lead outside. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
+    (`Runs.known/3`), and is refused if, resolved, it is not under the copy's top level
+    resolved, or that is not under the root resolved, so a symlink in it cannot lead outside.
+    Every path the framework resolves goes through one resolver, `PhysicalPath.resolve/1`
+    (`caf_shell`): each symlink followed as the kernel does, `..` taken out against the physical
+    folder reached, and a link loop `{:error, :loop}`. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
     but only a process that reads the secret asks, and the plug syncs the known folder, never
     the one named, so a caller cannot make it copy any other. The command runs
     as `sh -c` at the wrapper's directory relative to the worktree, with the host's

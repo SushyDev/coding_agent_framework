@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.TestPostgres do
     {_, 0} = System.cmd(TestHost.program!(:initdb), initdb, stderr_to_stdout: true)
 
     sleep = TestHost.program!(:sleep)
-    timeout = Path.join(Path.dirname(resolve(sleep)), "timeout")
+    timeout = Path.join(Path.dirname(TestHost.physical!(sleep)), "timeout")
     settings = ~w(listen_addresses= fsync=off unix_socket_permissions=0700)
     server = [TestHost.program!(:postgres), "-D", data, "-k", run, "-p", @port]
     args = ["600" | server] ++ Enum.flat_map(settings, &["-c", &1])
@@ -74,12 +74,5 @@ defmodule CodingAgentFramework.TestPostgres do
     pidfile = Path.join(data, "postmaster.pid")
     TestHost.await(fn -> if File.exists?(pidfile), do: :running, else: {:ok, :gone} end, 10_000)
     :ok
-  end
-
-  defp resolve(path) do
-    case File.read_link(path) do
-      {:ok, target} -> resolve(Path.expand(target, Path.dirname(path)))
-      {:error, _} -> path
-    end
   end
 end

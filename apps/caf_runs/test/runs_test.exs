@@ -882,20 +882,54 @@ defmodule CodingAgentFramework.RunsTest do
       assert tree == c.tree
     end
 
-    test "a worktree nested in the checkout or in a worktree is refused no_worktree", c do
+    test "a worktree nested in the checkout or in a worktree is its own folder (F-460)", c do
       nested = Path.join(c.checkout, ".claude/worktrees/agent-1")
-      inner = Path.join(c.tree, "vendor/lib")
+      vendor = Path.join(c.tree, "vendor")
       File.mkdir_p!(Path.join(nested, "lib"))
-      File.mkdir_p!(Path.join(inner, ".git"))
+      File.mkdir_p!(Path.join(vendor, "lib/.git"))
       File.write!(Path.join(nested, ".git"), "gitdir: #{c.checkout}/.git/worktrees/agent-1\n")
 
-      for cwd <- [nested, Path.join(nested, "lib"), inner] do
-        assert {:refused, :no_worktree} == Runs.folder(c.known, cwd)
-      end
+      # The git top level of each, as `git rev-parse --show-toplevel` names it, never the
+      # checkout or worktree that holds it.
+      own = %{project: "app", name: "+checkout+.claude+worktrees+agent-1", worktree: nested}
+
+      for cwd <- [nested, Path.join(nested, "lib")],
+          do: assert({:ok, own} == Runs.folder(c.known, cwd))
+
+      inner = Path.join(vendor, "lib")
+
+      assert {:ok, %{project: "app", name: "fix-2+vendor+lib", worktree: inner}} ==
+               Runs.folder(c.known, inner)
 
       # The folders above the nested ones are still the copies they are in.
       assert {:ok, %{name: "+checkout"}} = Runs.folder(c.known, Path.join(c.checkout, ".claude"))
-      assert {:ok, %{name: "fix-2"}} = Runs.folder(c.known, Path.join(c.tree, "vendor"))
+      assert {:ok, %{name: "fix-2"}} = Runs.folder(c.known, vendor)
+    end
+
+    test "a nested worktree whose folders hold a + is refused, so no two share a name", c do
+      # `a+b/c` and `a/b+c` would both be named `+checkout+a+b+c`.
+      for nested <- ["a+b/c", "a/b+c"] do
+        dir = Path.join(c.checkout, nested)
+        File.mkdir_p!(Path.join(dir, ".git"))
+        assert {:refused, :no_worktree} == Runs.folder(c.known, dir)
+      end
+    end
+
+    test "a nested worktree reached through a symlink in the checkout is its own folder", c do
+      nested = Path.join(c.checkout, ".claude/worktrees/w1")
+      File.mkdir_p!(Path.join(nested, ".git"))
+      File.ln_s!(".claude/worktrees", Path.join(c.checkout, "wt"))
+
+      written = Path.join(c.checkout, "wt/w1")
+
+      assert {:ok, %{name: "+checkout+wt+w1", worktree: ^written}} =
+               Runs.folder(c.known, written)
+
+      # One whose top level leads outside the root is refused.
+      outside = Path.join(c.dir, "elsewhere")
+      File.mkdir_p!(Path.join(outside, ".git"))
+      File.ln_s!(outside, Path.join(c.checkout, "away"))
+      assert {:refused, :no_worktree} == Runs.folder(c.known, Path.join(c.checkout, "away"))
     end
 
     test "a root reached through a symlink accepts the physical cwd", c do

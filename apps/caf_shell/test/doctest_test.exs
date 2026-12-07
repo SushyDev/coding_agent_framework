@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.ShellDoctestTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.Host
+  doctest CodingAgentFramework.PhysicalPath
   doctest CodingAgentFramework.Programs
   doctest CodingAgentFramework.Shell
 end
