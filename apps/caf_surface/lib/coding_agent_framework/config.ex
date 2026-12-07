@@ -282,6 +282,22 @@ defmodule CodingAgentFramework.Config do
         Config.new(..., extensions: [{App.Board, board: fn -> "web" end}])
         #=> {:refused, {:bad, :extensions, {:not_data, App.Board}}}
 
+  - `widget_rules`: the app's widget rules as data, `{module, opts}` (F-478,
+    `CodingAgentFramework.WidgetRules`), called at read time for every call whose result a
+    read holds (`Transcripts.Shows`). The module's `rules(pair, context, opts)` takes `pair`,
+    `%{tool, input, result, is_error, tool_use_id, at}`, and `context`, `%{agent, session,
+    project, cwd, rules_version}`, and answers `{:ok, specs}`, each `%{kind: "show." <> _,
+    data: map}`, or `{:refused, reason}`. The call's entry in `conversation/3`, `look` and
+    `transcript` then has those `widgets`, and its `widget_problems` by name. Nothing is
+    written. Its `version(opts)` answers the rules' version, any term: an answer is kept by
+    the call's id and that version, so rules that answer a new version are asked again. A
+    function in its place is refused, `{:refused, {:bad, :widget_rules, {:not_widget_rules,
+    value}}}`, as is a module without both callbacks; options that are not data as
+    `tool_hooks`' are. None by default;
+
+        Config.new(..., widget_rules: {App.Shows, version: 2})
+        #=> {:ok, %Config{widget_rules: {App.Shows, [version: 2]}}}
+
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind
     (`:trust`, `:imports`) to the label of the option to press; a kind not named, or a label
     the dialog does not show, waits on a person (the `dialog` prompt). None by default: every
@@ -462,7 +478,8 @@ defmodule CodingAgentFramework.Config do
     Services,
     ToolHooks,
     Usable,
-    Watch
+    Watch,
+    WidgetRules
   }
 
   alias CodingAgentFramework.Mains.Checkout
@@ -480,6 +497,7 @@ defmodule CodingAgentFramework.Config do
     :tool_hooks,
     :extensions,
     :dialogs,
+    :widget_rules,
     :permission_modes,
     :claude_settings,
     :claude_settings_by_kind
@@ -532,6 +550,7 @@ defmodule CodingAgentFramework.Config do
     heavy: [],
     extensions: [],
     dialogs: %{},
+    widget_rules: nil,
     secret_file: nil,
     restarts: %{max_restarts: 3, max_seconds: 5},
     parts: %{},
@@ -706,6 +725,9 @@ defmodule CodingAgentFramework.Config do
 
       not dialogs?(Map.get(fields, :dialogs, %{})) ->
         {:refused, {:bad, :dialogs}}
+
+      (bad = bad_widget_rules(Map.get(fields, :widget_rules))) != nil ->
+        {:refused, {:bad, :widget_rules, bad}}
 
       not secret_file?(Map.get(fields, :secret_file)) ->
         {:refused, {:bad, :secret_file}}
@@ -1014,6 +1036,19 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_usable(other), do: {:not_usable, other}
+
+  # Why `widget_rules` is out of shape, or nil, as `usable` is (F-478).
+  defp bad_widget_rules(nil), do: nil
+
+  defp bad_widget_rules({module, opts} = entry) when is_atom(module) do
+    cond do
+      not WidgetRules.implemented?(module) -> {:not_widget_rules, entry}
+      (bad = not_data(opts)) != nil -> bad_data(module, bad)
+      true -> nil
+    end
+  end
+
+  defp bad_widget_rules(other), do: {:not_widget_rules, other}
 
   # The longest home a tree's sockets fit in: a tree that runs agents runs `Services` too.
   defp max_home(true), do: min(@max_home, @socket - @services_around)

@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.Widget do
     app's own widgets use `show.*`; the framework never builds those.
   - `ref` is a delivery's uuid, or the record key its sender gave; nil when there is none.
   - `at` is a time in ms, or nil.
-  - `source` is `"framework"`.
+  - `source` is `"framework"`, or `"app"` for an app's `show.*` widget (`show/3`).
   - `data` is the kind's fields, each read from structure, never parsed from free text. A
     renderer that does not know a kind shows `data.text` when there is one.
 
@@ -31,6 +31,67 @@ defmodule CodingAgentFramework.Widget do
   @spec new(String.t(), String.t() | nil, integer | nil, map) :: t
   def new(kind, ref, at, data) when is_binary(kind) and is_map(data),
     do: %{v: 1, kind: kind, ref: ref, at: at, source: "framework", data: data}
+
+  # The most bytes of JSON an app's widget's `data` may take (F-478): a few KB, so a page of
+  # entries stays small.
+  @show_data 4_096
+
+  @doc """
+  The widget of one spec an app's rules gave a tool call (F-478): `%{kind: "show." <> _,
+  data: map}` gives `{:ok, widget}`, with `ref` as the caller names it, `at` the call's
+  result's time and `source` `"app"`. Any other spec is refused by name: `{:not_show, kind}`
+  for a kind outside `show.*`, `{:bad_data, :not_json}` for `data` that is not a map of JSON
+  values (string or atom keys; strings, numbers, booleans, nil, lists and maps of them),
+  `{:bad_data, {:too_big, bytes}}` past 4,096 bytes of JSON, and `{:bad_spec, spec}` for any
+  other shape.
+
+      iex> alias CodingAgentFramework.Widget
+      iex> {:ok, w} = Widget.show(%{kind: "show.image", data: %{path: "a.png"}}, "tu-1:0", 9)
+      iex> {w.kind, w.ref, w.at, w.source, w.data}
+      {"show.image", "tu-1:0", 9, "app", %{path: "a.png"}}
+      iex> Widget.show(%{kind: "delivery.msg", data: %{}}, "tu-1:0", 9)
+      {:refused, {:not_show, "delivery.msg"}}
+  """
+  @spec show(term, String.t(), integer | nil) :: {:ok, t} | {:refused, term}
+  def show(%{kind: "show." <> _ = kind, data: data}, ref, at) when is_map(data) do
+    with :ok <- json_safe(data) do
+      {:ok, %{new(kind, ref, at, data) | source: "app"}}
+    end
+  end
+
+  def show(%{kind: kind, data: _}, _ref, _at) when is_binary(kind),
+    do: {:refused, {:not_show, kind}}
+
+  def show(spec, _ref, _at), do: {:refused, {:bad_spec, spec}}
+
+  defp json_safe(data) do
+    with true <- json?(data),
+         {:ok, text} <- encode(data) do
+      if byte_size(text) <= @show_data,
+        do: :ok,
+        else: {:refused, {:bad_data, {:too_big, byte_size(text)}}}
+    else
+      _ -> {:refused, {:bad_data, :not_json}}
+    end
+  end
+
+  # A struct is a map to `is_map/1` but no JSON value: a date or a tuple inside one is refused
+  # here, not sent to a panel as whatever its encoder makes of it.
+  defp json?(v) when is_struct(v), do: false
+
+  defp json?(v) when is_map(v),
+    do: Enum.all?(v, fn {k, x} -> (is_binary(k) or is_atom(k)) and json?(x) end)
+
+  defp json?(v) when is_list(v), do: Enum.all?(v, &json?/1)
+  defp json?(v) when is_binary(v), do: String.valid?(v)
+  defp json?(v) when is_number(v) or is_boolean(v) or is_nil(v), do: true
+  defp json?(_v), do: false
+
+  defp encode(data) do
+    {:ok, JSON.encode!(data)}
+  rescue
+    _ -> :error
+  end
 
   @doc """
   The widget of a delivered `messages` row (`Mailbox.Table`), its kind given by the sender's

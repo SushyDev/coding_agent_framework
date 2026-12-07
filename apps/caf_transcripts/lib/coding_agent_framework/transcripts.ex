@@ -53,11 +53,12 @@ defmodule CodingAgentFramework.Transcripts do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
-  alias CodingAgentFramework.Transcripts.{Fold, Table}
+  alias CodingAgentFramework.Transcripts.{Fold, Shows, Table}
 
   @timeout 10_000
   # The label of each reader's table of offsets (`offset/4`); not a registered name.
   @offsets CodingAgentFramework.Transcripts.Offsets
+  @memo CodingAgentFramework.Transcripts.Memo
   @first_read 1_048_576
   # `$2` is the host's tail, by its path from `Programs`; `-c +N` prints from byte N (POSIX).
   # With a bound (`$4`, bytes, and `$5`, the host's head) only that many bytes are read; a pipe
@@ -313,6 +314,17 @@ defmodule CodingAgentFramework.Transcripts do
   (`Fold.join/2`, F-449). The function runs in the caller, after the read and outside its
   `timeout:`, and its other answers are the call's.
 
+  With `widget_rules:`, the app's rules as `{module, opts}` (`CodingAgentFramework.WidgetRules`),
+  every call whose result the read holds gets the app's `show.*` widgets, or its problems
+  (`Transcripts.Shows`, F-478). `widget_context:` is the context, `%{agent, session, project,
+  cwd, rules_version}`; an answer is kept by the call's id and `rules_version` while the
+  reader runs, so a read again asks only for calls it has not answered. The rules run in the
+  caller, after the read and outside its `timeout:`, each within `widget_bound:` (ms, default
+  500) and all within `widget_budget:` (ms, default 2,000). A call whose result comes in a
+  later read than the call is handed the call's input when it was at most 8 KiB of JSON
+  (`Fold.opened/4`), else nil. A call whose result is in a newer `before:` block than its
+  call, across the blocks' edge, gives no widget.
+
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
   reason}}` when the host's shell fails or cannot be reached, `{:refused, {:host, reason}}`
@@ -333,7 +345,7 @@ defmodule CodingAgentFramework.Transcripts do
          {:ok, cursor} <- cursor(read),
          {:ok, state} <- reader(transcripts, read.timeout),
          {:ok, got} <- read_conversation(state, path, cursor, read) do
-      joined(got, widgets)
+      joined(shown(got, read, state.memo), widgets)
     end
   end
 
@@ -388,6 +400,13 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
+  defp shown(got, %{rules: nil}, _memo), do: got
+
+  defp shown(got, read, memo) do
+    bounds = %{bound: read.bound, budget: read.budget, memo: memo}
+    %{got | entries: Shows.shown(got.entries, read.rules, read.context, bounds)}
+  end
+
   defp joined(got, widgets) do
     uuids = for %{kind: "prompt", message: u} <- got.entries, is_binary(u), uniq: true, do: u
 
@@ -408,16 +427,45 @@ defmodule CodingAgentFramework.Transcripts do
       limit: Keyword.get(opts, :limit, 100),
       max: Keyword.get(opts, :max_bytes, @first_read),
       subagents: Keyword.get(opts, :subagents, false),
-      timeout: Keyword.get(opts, :timeout, 6 * @timeout)
+      timeout: Keyword.get(opts, :timeout, 6 * @timeout),
+      rules: Keyword.get(opts, :widget_rules),
+      context: Keyword.get(opts, :widget_context, %{}),
+      bound: Keyword.get(opts, :widget_bound, 500),
+      budget: Keyword.get(opts, :widget_budget, 2_000)
     }
 
+    read = Map.put(read, :inputs, read.rules != nil)
+
     cond do
-      read.from != nil and read.before != nil -> {:refused, {:bad, :before}}
-      not (is_integer(read.timeout) and read.timeout >= 0) -> {:refused, {:bad, :timeout}}
-      not (is_integer(read.limit) and read.limit in 1..@max_limit) -> {:refused, {:bad, :limit}}
-      not (is_integer(read.max) and read.max > 0) -> {:refused, {:bad, :max_bytes}}
-      not is_boolean(read.subagents) -> {:refused, {:bad, :subagents}}
-      true -> {:ok, read}
+      read.from != nil and read.before != nil ->
+        {:refused, {:bad, :before}}
+
+      not (is_integer(read.timeout) and read.timeout >= 0) ->
+        {:refused, {:bad, :timeout}}
+
+      not (is_integer(read.limit) and read.limit in 1..@max_limit) ->
+        {:refused, {:bad, :limit}}
+
+      not (is_integer(read.max) and read.max > 0) ->
+        {:refused, {:bad, :max_bytes}}
+
+      not is_boolean(read.subagents) ->
+        {:refused, {:bad, :subagents}}
+
+      not match?(nil, read.rules) and not match?({m, _} when is_atom(m), read.rules) ->
+        {:refused, {:bad, :widget_rules}}
+
+      not is_map(read.context) ->
+        {:refused, {:bad, :widget_context}}
+
+      not (is_integer(read.bound) and read.bound > 0) ->
+        {:refused, {:bad, :widget_bound}}
+
+      not (is_integer(read.budget) and read.budget > 0) ->
+        {:refused, {:bad, :widget_budget}}
+
+      true ->
+        {:ok, read}
     end
   end
 
@@ -486,7 +534,17 @@ defmodule CodingAgentFramework.Transcripts do
       # with this process, and no caller trusts an offset a reader that died left behind.
       offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
       true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
-      reader = %{host: host, programs: paths, timeout: Keyword.get(opts, :timeout, @timeout)}
+      # Public: each `conversation/3` caller keeps the answers of the app's widget rules here
+      # (F-478, `Shows`). It ends with this process, as the offsets do.
+      memo = :ets.new(@memo, [:set, :public, read_concurrency: true])
+
+      reader = %{
+        host: host,
+        programs: paths,
+        timeout: Keyword.get(opts, :timeout, @timeout),
+        memo: memo
+      }
+
       # What `conversation/3` reads with, in the caller's process (F-453): set once, here.
       true = :ets.insert(offsets, {:reader, reader})
 
@@ -576,7 +634,7 @@ defmodule CodingAgentFramework.Transcripts do
   # reads back from the oldest line it kept; each subagent's file the same way (F-453).
   defp from_end(state, path, read, reset) do
     with {:ok, from, chunk} <- ending(state, path, read.max) do
-      back = back(chunk, from, false, read.limit, nil)
+      back = back(chunk, from, false, read.limit, nil, read.inputs)
       main = place(back, chunk, from)
 
       with {:ok, files, agents, more} <-
@@ -626,7 +684,7 @@ defmodule CodingAgentFramework.Transcripts do
             {:cont, {:ok, Map.put(files, agent, %{edge: size}), agents, got}}
 
           {:ok, from, chunk} ->
-            back = back(chunk, from, false, left, agent)
+            back = back(chunk, from, false, left, agent, read.inputs)
             files = Map.put(files, agent, place(back, chunk, from))
             agents = if back.older, do: Map.put(agents, agent, back.older), else: agents
             {:cont, {:ok, files, agents, got ++ back.entries}}
@@ -726,7 +784,7 @@ defmodule CodingAgentFramework.Transcripts do
 
     case tail(state, path, from, size + byte_size(seam)) do
       {:ok, <<chunk::binary-size(^size), ^seam::binary>>} ->
-        {:ok, back(chunk, from, older.skip, limit, agent)}
+        {:ok, back(chunk, from, older.skip, limit, agent, read.inputs)}
 
       {:ok, _other} ->
         :rewritten
@@ -750,7 +808,7 @@ defmodule CodingAgentFramework.Transcripts do
   # read ends where the oldest line kept begins, so a line cut by the block's edge is read whole
   # by that read. Answers the entries, the older place (nil at the file's start), and the place
   # a newer read goes on from, with the calls open and Claude Code's queue there.
-  defp back(chunk, from, skip, limit, agent) do
+  defp back(chunk, from, skip, limit, agent, inputs) do
     whole =
       case :binary.matches(chunk, "\n") do
         [] -> 0
@@ -796,8 +854,15 @@ defmodule CodingAgentFramework.Transcripts do
         start = from + first
         region = binary_part(chunk, first, whole - first)
         # Every line of the block is read: a line's entries are fewer than its bytes.
-        all = Fold.entries(region, limit: byte_size(region) + 1, at: start, agent: agent)
-        {cut, entries} = newest(region, start, all.entries, limit, agent)
+        all =
+          Fold.entries(region,
+            limit: byte_size(region) + 1,
+            at: start,
+            agent: agent,
+            inputs: inputs
+          )
+
+        {cut, entries} = newest(region, start, all.entries, limit, agent, inputs)
         older = if cut > 0, do: %{end: cut, skip: false, seam: seam_at(chunk, cut - from)}
         %{none | entries: entries, older: older, open: all.open, queue: all.queue}
     end
@@ -817,13 +882,13 @@ defmodule CodingAgentFramework.Transcripts do
   # The newest lines' entries within `limit`, a line's entries never split, and the byte the
   # oldest kept line begins at. Read again from there, so a call of a line not kept whose
   # result is kept comes as a newer read gives it: again under its id, with its name and start.
-  defp newest(region, start, entries, limit, agent) do
+  defp newest(region, start, entries, limit, agent, inputs) do
     groups = Enum.chunk_by(entries, & &1.offset)
     {kept, dropped} = keep(Enum.reverse(groups), 0, limit, [])
 
     if dropped == [],
       do: {start, entries},
-      else: from_cut(region, start, dropped, kept, limit, agent)
+      else: from_cut(region, start, dropped, kept, limit, agent, inputs)
   end
 
   defp keep([group | rest], count, limit, kept) when kept == [] or count + length(group) <= limit,
@@ -831,19 +896,27 @@ defmodule CodingAgentFramework.Transcripts do
 
   defp keep(rest, _count, _limit, kept), do: {kept, Enum.reverse(rest)}
 
-  defp from_cut(region, start, dropped, [oldest | newer], limit, agent) do
+  defp from_cut(region, start, dropped, [oldest | newer], limit, agent, inputs) do
     cut = hd(oldest).offset
 
     open =
       for %{kind: "tool_call", id: id} = call <- List.flatten(dropped),
           into: %{},
-          do: {id, %{name: call.name, started_at: call.at}}
+          do: {id, Fold.opened(call.name, call.at, call.input, inputs)}
 
     bytes = binary_part(region, cut - start, byte_size(region) - (cut - start))
-    got = Fold.entries(bytes, limit: byte_size(bytes) + 1, at: cut, open: open, agent: agent)
+
+    got =
+      Fold.entries(bytes,
+        limit: byte_size(bytes) + 1,
+        at: cut,
+        open: open,
+        agent: agent,
+        inputs: inputs
+      )
 
     if length(got.entries) > limit and newer != [],
-      do: from_cut(region, start, dropped ++ [oldest], newer, limit, agent),
+      do: from_cut(region, start, dropped ++ [oldest], newer, limit, agent, inputs),
       else: {cut, got.entries}
   end
 
@@ -886,7 +959,8 @@ defmodule CodingAgentFramework.Transcripts do
         open: pos.open,
         queue: pos.queue,
         at: start,
-        agent: agent
+        agent: agent,
+        inputs: read.inputs
       )
 
     {used, entries, skip} =

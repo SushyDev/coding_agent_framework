@@ -392,7 +392,10 @@ defmodule CodingAgentFramework do
 
   Options: `from:` or `before:` (a cursor), `limit:` (entries at most, default 100),
   `subagents:` (each subagent's entries too, default false) and `max_bytes:` (each file's read
-  at most, 1 MB).
+  at most, 1 MB). With the config's `widget_rules`, a call whose result is read has the
+  app's `show.*` `widgets` and its `widget_problems` (F-478, `Transcripts.conversation/3`),
+  the context the agent's row: its name, session, project and cwd. `rules_version:` is the
+  rules' version for this read, else the rules' `version/1` answers it.
 
   `{:refused, :no_instance}`; `{:refused, :unknown_agent}` for a name with no agent row;
   `{:refused, {:no_session, status}}` before its session is known; `{:refused, :no_file}`;
@@ -412,10 +415,32 @@ defmodule CodingAgentFramework do
          {:ok, row, queued} <- conversation_rows(c, agent, Keyword.get(opts, :before) == nil),
          {:ok, path} <- transcript_path(c, row),
          {:ok, reader} <- transcript_reader(instance, c, row.host),
-         {:ok, read} <- Transcripts.conversation(reader, path, opts) do
+         {:ok, read} <-
+           Transcripts.conversation(reader, path, opts ++ widget_opts(c, row, opts)) do
       {queue, read} = Map.pop(read, :queue)
       {:ok, Map.put(read, :queued, queue && queued ++ queue)}
     end
+  end
+
+  # The config's widget rules and the context they read (F-478).
+  defp widget_opts(%{widget_rules: nil}, _row, _opts), do: []
+
+  defp widget_opts(c, row, opts) do
+    version =
+      case {Keyword.fetch(opts, :rules_version), c.widget_rules} do
+        {{:ok, version}, _} -> version
+        {:error, {module, rules_opts}} -> module.version(rules_opts)
+      end
+
+    context = %{
+      agent: row.name,
+      session: row[:session_id],
+      project: row[:project],
+      cwd: row[:cwd],
+      rules_version: version
+    }
+
+    [widget_rules: c.widget_rules, widget_context: context]
   end
 
   # The agent's row on any host of the config (a name is unique on its host) and the rows
@@ -2021,7 +2046,8 @@ defmodule CodingAgentFramework do
               scheduler: {Scheduler, pid.(:scheduler)},
               tmux: w.tmux,
               release: &agent_release(w.agents, &1),
-              extensions: extensions}
+              extensions: extensions,
+              widget_rules: c.widget_rules}
            end
          end},
         {:mcp_http,

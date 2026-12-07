@@ -26,7 +26,8 @@ defmodule CodingAgentFramework.Tracker.Tree do
   - Each agent's `session_name` is the name Claude Code gave its running interactive session,
     as `Sessions` read it from the session file (F-427b): the launch's `--name`, another when a
     live session held that one, or a person's `/rename`; nil for a headless delegate, and
-    until a read finds the file. `name` stays the agent's address.
+    until a read finds the file. `name` stays the agent's address. `cwd` is its row's working
+    directory, nil when it has none (F-478: the context of the app's widget rules).
   - Each agent's `transcript` is the path its transcript row holds, nil while there is none, and
     its subagents (each with Claude Code's `agent_id`) are that transcript's. A subagent has its
     `agent_id` from its start, from its own file's meta (F-237), and its `tool`, the newest
@@ -171,6 +172,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       state: state,
       waits_on: waits,
       session_name: full[:session_name],
+      cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
       subagents: subagents(ev.transcripts[key(full)]),
       background: background(full, state, ev)
