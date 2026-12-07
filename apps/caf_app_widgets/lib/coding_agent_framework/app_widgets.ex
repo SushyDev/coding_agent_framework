@@ -3,7 +3,8 @@ defmodule CodingAgentFramework.AppWidgets do
   Keeps the widgets an app posts into an agent's conversation for events outside its
   transcript (F-479; `docs/design.md`, "Widgets"): a run ending, a proof attached, a landing.
   A pure module over one table of `caf.db`, `app_widgets`: it starts no process and keeps no
-  connection (`Store.write/3`, `Store.read_only/4`).
+  connection (`Store.write/3`, `Store.snapshot/2`). Ids are in commit order because every
+  insert takes the write lock first and no insert names its own id.
 
   A posted widget is shown in the agent's conversation (`Transcripts.conversation/3`'s
   `app_widgets:`), merged with its entries by time. Nothing is delivered to the agent and
@@ -43,6 +44,9 @@ defmodule CodingAgentFramework.AppWidgets do
   # same bound as an app's show tool's widget (F-478).
   @max_data 4_096
   @max_ref 128
+  # A kind is a short dotted name; `at` is ms since the epoch, within SQLite's integer.
+  @max_kind 64
+  @max_at 9_223_372_036_854_775_807
 
   @columns [:id, :ref, :at, :kind, :data]
 
@@ -86,10 +90,10 @@ defmodule CodingAgentFramework.AppWidgets do
     ref = Map.get(widget, :ref)
 
     cond do
-      not match?("show." <> name when name != "", kind) or not String.valid?(kind) ->
+      not (is_binary(kind) and byte_size(kind) <= @max_kind and kind =~ ~r/\Ashow\.[a-z0-9_.]+\z/) ->
         {:refused, {:bad, :kind}}
 
-      not (is_integer(at) and at >= 0) ->
+      not (is_integer(at) and at in 0..@max_at) ->
         {:refused, {:bad, :at}}
 
       not (ref == nil or (is_binary(ref) and String.valid?(ref) and byte_size(ref) in 1..@max_ref)) ->
