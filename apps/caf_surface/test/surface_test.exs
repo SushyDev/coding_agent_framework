@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
-    keys = keys ++ ~w(services logins intake_drain scheduler_drain runs_drain)a
+    keys = keys ++ ~w(services logins intake_drain scheduler_drain runs_follow runs_drain)a
 
     keys =
       keys ++
@@ -1858,9 +1858,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     at = Enum.find_index(order, &(&1 == :scheduler))
     assert Enum.slice(order, at, 2) == [:scheduler, :scheduler_drain]
     assert Enum.find_index(order, &(&1 == :intake_http)) < at
-    # F-354: the remote runs' drain right after `Jobs`, so a stop ends it before `Jobs` too.
+    # F-354, F-456: the remote runs' follow and drain right after `Jobs`, so a stop ends them
+    # before `Jobs` too.
     jobs = Enum.find_index(order, &(&1 == :jobs))
-    assert Enum.slice(order, jobs, 2) == [:jobs, :runs_drain]
+    assert Enum.slice(order, jobs, 3) == [:jobs, :runs_follow, :runs_drain]
 
     wrapper = Path.join(ctx.home, "bin/caf-run")
     sh = fn cmd -> Shell.run(host(), program!(:sh), ["-c", cmd], timeout: 40_000) end
@@ -1919,6 +1920,63 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert [%{outcome: "refused", reason: "stopping"}, %{outcome: "granted"}] =
              Enum.filter(Scheduler.leases(parts.scheduler), &(&1.request_id == "run:toolu_q"))
+  end
+
+  # F-456: the tree follows each run on another host through its restart. Its wrapper, cut by
+  # the stop, reads its run's row from the new tree, which adopts the job's end from its host.
+  test "a tree restarted while a sent job runs ends that run with the job's exit", ctx do
+    sshd = CodingAgentFramework.TestSshd.start(Path.join(ctx.dir, "sshd"))
+    # The host's programs on the PATH its entry names, as an embedding app declares it (F-303).
+    bin = Path.join(ctx.dir, "box-bin")
+    File.mkdir_p!(bin)
+    local = CodingAgentFramework.Host.local("x", program!(:kill))
+
+    for name <- CodingAgentFramework.Hosts.needs(local),
+        do: File.ln_s!(program!(name), Path.join(bin, Atom.to_string(name)))
+
+    File.ln_s!(Path.join(Path.dirname(program!(:kill)), "uname"), Path.join(bin, "uname"))
+    entry = %{host: sshd.host, dir: Path.join(ctx.dir, "box"), env: [{"PATH", bin}]}
+    hosts = %{"box" => entry}
+    heavy = [%{match: "^: mix test", class: :heavy, host: "box"}]
+    resources = %{"seat" => 4, "slot" => 1, {"slot", "box"} => 1}
+    parts = %{intake_http: %{shutdown_timeout: 20_000}, mcp_http: %{shutdown_timeout: 500}}
+    fields = Keyword.merge(ctx.fields, hosts: hosts, heavy: heavy, resources: resources)
+    {:ok, config} = Config.new(Keyword.put(fields, :parts, parts))
+
+    # A worktree under the home: the place of a run no agent asks for (F-304).
+    wt = Path.join([ctx.home, "worktrees", "app", "fix-1"])
+    git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    File.mkdir_p!(wt)
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: git)
+    File.write!(Path.join(wt, "a.txt"), "one\n")
+
+    start_supervised!({CodingAgentFramework, config})
+    gate = Path.join(ctx.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    err = Path.join(ctx.dir, "follow.err")
+    wrapper = Path.join(ctx.home, "bin/caf-run")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
+
+    line =
+      ~s(cd '#{wt}' && '#{wrapper}' --host box --fetch out.txt heavy toolu_s nobody -- ) <>
+        ~s("#{command}" 2> '#{err}')
+
+    run = Task.async(fn -> Shell.run(host(), program!(:sh), ["-c", line], timeout: 90_000) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    started = "caf-run: started on box (job run-toolu_s)\n"
+    {:ok, _} = read_when(err, started, 10_000)
+
+    :ok = stop_supervised(CodingAgentFramework.child_spec(config).id)
+    following = "caf-run: following run-toolu_s on box to its end\n"
+    {:ok, _} = read_when(err, started <> following, 10_000)
+    start_supervised!({CodingAgentFramework, config})
+    File.write!(gate, "go\n")
+
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 90_000)
+    assert File.read!(Path.join(wt, "out.txt")) == "result\n"
+    assert File.read!(err) == started <> following <> "caf-run: fetch done\n"
   end
 
   # The test's held row, once a cue of `intake` names it.

@@ -5,8 +5,8 @@ defmodule CodingAgentFramework.Runs.Table do
   `reruns`, `told` and `dl`, durable).
 
   `state` is `queued` (asked, nothing sent), `sent` (a job of it may run on its host), then
-  `ended`, `lost` or `refused`. `line` is the end the wrapper reads once the row ends, as
-  `Runs.Remote` streams it (`ended exit 0 fetch done`, `ended unknown lost`, `refused deadline
+  `ended`, `lost`, `refused` or `unknown` (its host did not answer by its deadline). `line` is
+  the end the wrapper reads once the row ends, as `Runs.Remote` streams it (`ended exit 0 fetch done`, `ended unknown lost`, `refused deadline
   -`). `agent` is the waiter, `first_at` the first ask (wall-clock ms) and `deadline_at` when
   the framework checks the host. `job` is the id of the run's current job, and `fence` its
   lease id once read started. `key` is the heavy entry's key, which its declared bound and its
@@ -50,6 +50,11 @@ defmodule CodingAgentFramework.Runs.Table do
   @spec open_rows(db) :: [map]
   def open_rows(db),
     do: Store.select(db, "runs", @columns, "state IN ('queued', 'sent')", [])
+
+  @doc "The rows ended whose waiter was not told yet: `told` is 0."
+  @spec untold(db) :: [map]
+  def untold(db),
+    do: Store.select(db, "runs", @columns, "state NOT IN ('queued', 'sent') AND told = 0", [])
 
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok

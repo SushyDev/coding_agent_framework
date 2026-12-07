@@ -118,8 +118,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   the app's `Runs.Follow`, or nil) a run on another host is a durable row from its first ask
   (`Runs.Remote`). An ask whose `follow` field is `run-<id>` reads that row, waiting at most
   `follow_wait:` ms (20 s by default) for it to end: its end line once it ended (`ended exit 0
-  fetch done`, `ended unknown lost`, `refused deadline -`), else `follow` (ask again), `ended
-  unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
+  fetch done`, `ended unknown lost`, `refused deadline -`, `ended unknown no_answer read`),
+  else `follow` (ask again), `ended unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
   `refused bad_follow -` for a malformed id.
 
       iex> plug = CodingAgentFramework.Runs.Plug
@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.Runs.Plug do
     with true <- run =~ @run_id or :bad,
          follow when is_pid(follow) <- follow_of(opts) do
       case Runs.Follow.wait(follow, run, opts.follow_wait) do
-        {:ok, %{state: state, line: line}} when state in ~w(ended lost refused) ->
+        {:ok, %{state: state, line: line}} when state in ~w(ended lost refused unknown) ->
           answer(conn, line)
 
         {:ok, _open} ->

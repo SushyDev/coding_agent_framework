@@ -396,6 +396,32 @@ defmodule CodingAgentFramework.JobsTest do
     no_second(jobs)
   end
 
+  test "JobSettles: an exit file read empty reads unknown, never raises, and is read again",
+       c do
+    task = Task.async(fn -> run(c, "je", "box", ["wait"]) end)
+    {:ok, _} = pid(c, 1)
+
+    {:ok, _} =
+      await(
+        fn -> if Enum.any?(Jobs.rows(c.jobs), &(&1.state == "running")), do: {:ok, 1} end,
+        scaled(5_000)
+      )
+
+    stop_supervised!(Jobs)
+    Task.shutdown(task, :brutal_kill)
+    exit = Path.join(c.dir, "box/jobs/je.exit")
+    File.write!(Path.join(c.dir, "fifo"), "6\n")
+    {:ok, _} = read_when(exit, "6\n", scaled(5_000))
+    # The wrapper moves a whole file into place; an empty one stands in for a cut write.
+    File.write!(exit, "")
+    jobs = start_supervised!({Jobs, c.opts})
+
+    assert {:unknown, _} = Jobs.settle(jobs, "je")
+    assert %{state: "running"} = Enum.find(Jobs.rows(jobs), &(&1.id == "je"))
+    File.write!(exit, "6\n")
+    assert {:ok, %{state: "exited", code: 6}} = Jobs.settle(jobs, "je")
+  end
+
   test "JobSettles: a late end the app could not store stays owed, and is handed again at a cue",
        c do
     task = Task.async(fn -> run(c, "jk", "box", ["wait"]) end)

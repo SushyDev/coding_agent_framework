@@ -52,20 +52,21 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   defp start_tree(c, port) do
     find = &part(c.tab, &1)
 
-    plug = [
-      scheduler: fn -> find.(:scheduler) end,
-      units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-      secret: @secret,
-      host: "ws",
-      policy: c.runs,
-      jobs: fn -> find.(:jobs) end,
-      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
-      drain: fn -> find.(:drain) end,
-      follow: fn -> find.(:follow) end,
-      follow_wait: 1_000,
-      poll: 50,
-      beat: 200
-    ]
+    plug =
+      [
+        scheduler: fn -> find.(:scheduler) end,
+        units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+        secret: @secret,
+        host: "ws",
+        policy: c.runs,
+        jobs: fn -> find.(:jobs) end,
+        where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
+        drain: fn -> find.(:drain) end,
+        follow: fn -> find.(:follow) end,
+        follow_wait: 1_000,
+        poll: 50,
+        beat: 200
+      ] ++ Map.get(c, :plug, [])
 
     listener =
       {Bandit,
@@ -292,5 +293,96 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     assert later > first
     File.write!(gate, "go\n")
     assert {:ok, %{status: 0}} = Task.await(run, 60_000)
+  end
+
+  test "a rerun is never sent while a start of the run may still land: the run is lost", c do
+    # A second host that never answers holds a start of the run, written as `Jobs` would.
+    far = TestSshd.start(Path.join(c.dir, "far"))
+    {:ok, far_programs} = Programs.new(far.host, programs().paths)
+    TestSshd.stop(far)
+    hosts = Map.put(c.hosts, "far", %{programs: far_programs, dir: Path.join(c.dir, "far-box")})
+    safe = [safe: fn _class, cmd -> cmd =~ ~r/^: mix test/ end]
+    c = %{c | hosts: hosts, follow: c.follow ++ safe}
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f6.err")
+    command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; kill -KILL 0)
+    run = Task.async(fn -> wrapped(c, "toolu_f6", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+
+    {:ok, db} = Jobs.Table.open(Path.join([c.dir, "jobs", "jobs.db"]))
+    job = Jobs.Table.get(db, "run-toolu_f6")
+    later = System.os_time(:millisecond) + 600_000
+    other = Path.join(c.dir, "other")
+    pending = %{job | id: "run-toolu_f6-9", host: "far", state: "starting", run: "run-toolu_f6"}
+    :ok = Jobs.Table.put(db, %{pending | worktree: other, start_until: later, deadline: later})
+    File.write!(gate, "go\n")
+
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert_receive {:told, %{run: "run-toolu_f6", what: :lost, line: "ended unknown lost"}}
+    refute_received {:told, %{what: :rerun}}
+    assert {:refused, {:no_job, _}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f6-10")
+
+    assert {:ok, %{reruns: 0, state: "lost"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f6")
+  end
+
+  test "a tell that failed is told again at the next read of the rows", c do
+    tries = :counters.new(1, [])
+    me = self()
+
+    tell = fn told ->
+      :counters.add(tries, 1, 1)
+
+      if :counters.get(tries, 1) == 1 do
+        {:unknown, :busy}
+      else
+        send(me, {:told, told})
+        :ok
+      end
+    end
+
+    c = %{c | follow: Keyword.put(c.follow, :tell, tell)}
+    first_tree(c)
+    err = Path.join(c.dir, "f7.err")
+
+    assert {:ok, %{status: 0}} = wrapped(c, "toolu_f7", ": mix test; echo ok > out.txt", err)
+    assert_receive {:told, %{run: "run-toolu_f7", what: :ended}}, 5_000
+    assert :counters.get(tries, 1) == 2
+    follow = part(c.tab, :follow)
+
+    assert {:ok, %{told: 1}} =
+             await(
+               fn ->
+                 case Runs.Follow.row(follow, "run-toolu_f7") do
+                   {:ok, %{told: 1} = row} -> {:ok, row}
+                   other -> {:untold, other}
+                 end
+               end,
+               5_000
+             )
+  end
+
+  test "a host that never answers again ends the run unknown at its deadline", c do
+    sshd = TestSshd.start(Path.join(c.dir, "sshd-away"))
+    {:ok, remote} = Programs.new(sshd.host, programs().paths)
+    hosts = %{"box" => %{programs: remote, dir: Path.join(c.dir, "box-away")}}
+    c = %{c | hosts: hosts, follow: c.follow ++ [floor: 300]}
+    c = Map.put(c, :plug, away: 500)
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f8.err")
+    command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; exit 0)
+    run = Task.async(fn -> wrapped(c, "toolu_f8", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(err, started("toolu_f8"), 10_000)
+    TestSshd.stop(sshd)
+
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
+    assert_receive {:told, %{run: "run-toolu_f8", what: :unknown, line: line}}
+    assert "ended unknown no_answer " <> _ = line
+
+    assert {:ok, %{state: "unknown"}} = Runs.Follow.row(part(c.tab, :follow), "run-toolu_f8")
+    File.write!(gate, "go\n")
   end
 end

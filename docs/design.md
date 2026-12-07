@@ -583,11 +583,15 @@ framework's hooks deciding:
     waits). The app's `Runs.Follow`, a child right after `Jobs`, owns the `runs` table: one
     durable row per run, written before each act. The row holds the waiter agent, the first
     ask's time, the current job id and its fence (the lease id), the state (`queued`, `sent`,
-    `ended`, `lost` or `refused`) and `deadline_at`. `Runs.Remote` writes it `queued` at the
+    `ended`, `lost`, `refused` or `unknown`) and `deadline_at`. `Runs.Remote` writes it `queued` at the
     first ask, names each job it sends, marks it `sent` once the job reads started, and writes
-    the end it streams. Pull, not push: at every start, before it answers a call, and on its
-    interval, the follow reads each open row nobody streams from `Jobs`, which reads the job's
-    status file on its host (the wrapper's exit file, by job id, under its lease's fence). An
+    the end it streams. Pull, not push: at every start and on its interval, the follow reads
+    each open row nobody streams from `Jobs`, each in a process of its own, so calls are
+    answered meanwhile: a new request is a new run, and an ask again for a run with a job sent
+    starts nothing. `Jobs` reads the job's status file on its host (the wrapper's exit file, by
+    job id, under its lease's fence, written to a temporary file and moved into place; an empty
+    or unreadable one reads unknown). `Jobs`' `lost`, `refused` and `interrupted` rows are
+    trusted as no record, since `Jobs` took the job's fence for each. An
     end is adopted, and the run's paths are fetched against the record the sync kept on the
     job's row (`Jobs.fetch/3`); a job still running is followed on; no record (no live pid and
     no status file) decides only once it lasted the grace. `caf-run` is then a thin client: told
@@ -598,12 +602,17 @@ framework's hooks deciding:
     whose host has no record of its job is run again once, under a new job id and so a new
     fence, only when its kind is safe to repeat (a bare `mix test …` or `bin/e2e …`; a landing,
     or anything that pushes, never) and the host proves that no job of the run is live (every
-    job of it reads no record once settled); a passed deadline alone is no proof. The waiter is
-    told (`:tell`) of the rerun, and again at its end, `lost` included. **The deadline:**
+    job of it reads no record once settled); a passed deadline alone is no proof. The rerun
+    runs linked to the follow, with a deadline of its own, the run's bound from now, and its
+    stored options are data only. The waiter is told (`:tell`, the app's `Mailbox` notice) of
+    the rerun, and again at its end, `lost` included; a tell that fails is told again at the
+    next read of the rows. **The deadline:**
     `deadline_at` is the first ask plus the largest of the kind's declared bound (`:bounds`, by
     the heavy entry's key), twice the 95th percentile of its past times (`run_history`), and
-    the floor. Past it the host is read: a job alive moves the deadline on, and only no record
-    decides `lost`. A `queued` row nobody asks for any more is refused at its deadline. Steps 2
+    the floor. Past it the host is read: a job alive moves the deadline on, only no record
+    decides `lost`, and a host that does not answer ends the row `unknown`, `ended unknown
+    no_answer <reason>`. A run a stream follows is only read there (its job's row), never
+    settled nor fetched. A `queued` row nobody asks for any more is refused at its deadline. Steps 2
     to 5 of durable waits (a wakes table and its sweep, a Stop gate, a durable `Scheduler`
     queue, boot reconciliation) build on this row;
   - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a

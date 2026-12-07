@@ -189,23 +189,26 @@ defmodule CodingAgentFramework.Jobs do
   @log_max 16_384
   # How long past the call's deadline a read waits for the host to end the job itself.
   @grace 5_000
-  # $1..$8: the copy, the log, the exit file, the timeout in seconds, kill, sleep, mkdir, the
-  # lease id (empty with no lease); then the job's argv. Under a lease, `mkdir` of
+  # $1..$9: the copy, the log, the exit file, the timeout in seconds, kill, sleep, mkdir, mv,
+  # the lease id (empty with no lease); then the job's argv. Under a lease, `mkdir` of
   # `<exit>.fence` picks who decides the start: this wrapper, which then runs only with its own
   # id, or `Jobs`, which settles it never run. `mkdir` of `<exit>.won` picks the one writer of
-  # the exit file.
+  # the exit file. It is written to `<exit>.tmp` and moved into place, so no reader sees it
+  # half written (F-456).
   @wrapper ~S"""
-  c=$1 l=$2 e=$3 t=$4 k=$5 s=$6 m=$7 f=$8; shift 8
+  c=$1 l=$2 e=$3 t=$4 k=$5 s=$6 m=$7 v=$8 f=$9; shift 9
   if [ -n "$f" ]; then
     "$m" "$e.fence" 2>/dev/null || exit 0
     read -r x < "$e.lease" && [ "$x" = "$f" ] || exit 0
   fi
-  ( "$s" "$t"; "$m" "$e.won" 2>/dev/null || exit 0; echo timeout > "$e"; "$k" -KILL -- "-$$" ) \
+  ( "$s" "$t"; "$m" "$e.won" 2>/dev/null || exit 0
+    echo timeout > "$e.tmp"; "$v" -f "$e.tmp" "$e"; "$k" -KILL -- "-$$" ) \
     </dev/null >/dev/null 2>&1 &
   ( cd "$c" && exec "$@" ) </dev/null >>"$l" 2>&1
   x=$?
   "$m" "$e.won" 2>/dev/null || { wait; exit 0; }
-  echo "$x" > "$e"
+  echo "$x" > "$e.tmp"
+  "$v" -f "$e.tmp" "$e"
   "$k" -KILL -- "-$$"
   exit "$x"
   """
@@ -425,8 +428,8 @@ defmodule CodingAgentFramework.Jobs do
       # which outlives a restart (F-218).
       bound = mono() + start + timeout
       secs = :erlang.float_to_binary(timeout / 1000, decimals: 3)
-      %{kill: k, sleep: s, mkdir: m} = ctx.programs.paths
-      args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, lease_id(lease)]
+      %{kill: k, sleep: s, mkdir: m, mv: v} = ctx.programs.paths
+      args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, v, lease_id(lease)]
       put = &put(jobs, id, &1)
       interval = Keyword.get(opts, :interval, 200)
 
@@ -1225,8 +1228,19 @@ defmodule CodingAgentFramework.Jobs do
     args = ["-c", @exit, "caf-exit", ctx.exit]
 
     case Shell.run(ctx.programs.host, ctx.programs.paths.sh, args, timeout: @call) do
-      {:ok, %{status: 0, output: "end " <> value}} -> {:ok, {:end, String.trim(value)}}
+      {:ok, %{status: 0, output: "end " <> value}} -> end_value(String.trim(value))
       other -> {:unknown, {:read, other}}
+    end
+  end
+
+  # An exit file read empty or out of shape (a full disk, a write cut) is not an end: it reads
+  # unknown and is read again later, never raised on.
+  defp end_value(value) when value in ~w(timeout canceled none), do: {:ok, {:end, value}}
+
+  defp end_value(value) do
+    case Integer.parse(value) do
+      {_code, ""} -> {:ok, {:end, value}}
+      _ -> {:unknown, {:read, {:exit_file, value}}}
     end
   end
 

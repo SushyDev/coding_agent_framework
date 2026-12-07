@@ -26,12 +26,13 @@ defmodule CodingAgentFramework do
   settles its row `passed` before the listener goes (F-335). `Scheduler.Drain` starts right
   after the `Scheduler`, which starts after that listener, so a stop ends it before both: it
   refuses each queued lease request `stopping`, and a heavy command's wrapper queued on the
-  listener reads `refused stopping -` before the listener goes (F-340). `Runs.Drain` starts
-  right after `Jobs`, so a stop ends it before `Jobs` and the listener: it ends each run on
-  another host's stream `ended unknown stopping`, the job left running as a restart leaves it,
-  and the wrapper exits 69 before the listener goes (F-354). A stop so ends, in order, `ends`,
-  `mcp_http`, `mcp`, `services`, `runs_drain`, `jobs`, …, `scheduler_drain`, `scheduler`, …,
-  `intake_drain`, `intake_http`.
+  listener reads `refused stopping -` before the listener goes (F-340). `Runs.Follow` starts
+  right after `Jobs`, and `Runs.Drain` right after it, so a stop ends both before `Jobs` and the
+  listener. The drain ends each run on another host's stream `follow`, the job left running as
+  a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
+  follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
+  `ends`, `mcp_http`, `mcp`, `services`, `runs_drain`, `runs_follow`, `jobs`, …,
+  `scheduler_drain`, `scheduler`, …, `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
   with each reading part's own declaration (`reads/0`) and the topics each writing part
@@ -1351,6 +1352,24 @@ defmodule CodingAgentFramework do
 
   # A pool run's job, with `Jobs`' 5 s start bound, fits within the pool's `lost`, so it is not
   # refused `too_long_for_pool` (F-388): the plug's remote timeout, or less on a short `lost`.
+  # A run's waiter told of its rerun or its end (F-456), once per run and event. An agent the
+  # tree does not hold any more is never told, so its refusal ends the telling too.
+  defp tell_run(mailbox, %{run: run, agent: agent, what: what, line: line})
+       when is_binary(agent) do
+    text = "caf-run #{run}: #{what}, #{line}"
+
+    case Mailbox.notify(mailbox.(), agent, text, key: "run:#{run}:#{what}", kind: :notice) do
+      {:ok, _} -> :ok
+      {:refused, _} -> :ok
+      other -> other
+    end
+  catch
+    :exit, reason -> {:unknown, {:exit, reason}}
+  end
+
+  # A run no agent asks for (the app's own) has no waiter to tell.
+  defp tell_run(_mailbox, _event), do: :ok
+
   defp runs_pool(%{beats: nil}), do: []
 
   defp runs_pool(%{c: c}) do
@@ -1548,7 +1567,9 @@ defmodule CodingAgentFramework do
              where: &run_place(w, known, &1, &2),
              held: &Hosts.held(pid.(:hosts), &1),
              # Started after it, so looked up at each run (F-354).
-             drain: fn -> pid.(:runs_drain) end
+             drain: fn -> pid.(:runs_drain) end,
+             # Each run on another host is a row it follows through restarts (F-456).
+             follow: fn -> pid.(:runs_follow) end
            ] ++ runs_pool(w)
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]
@@ -1918,7 +1939,16 @@ defmodule CodingAgentFramework do
               acts: pid.(:acts)
             ] ++ jobs_pool(w) ++ notify_every}
          end},
-        # Right after `Jobs`, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
+        # Right after `Jobs`, whose rows it reads (F-456): at its start it follows every run on
+        # another host still open, and tells each run's waiter its end through `Mailbox`.
+        {:runs_follow,
+         fn pid ->
+           {Runs.Follow,
+            dir: Config.path(c, "parts/runs"),
+            jobs: pid.(:jobs),
+            tell: &tell_run(fn -> pid.(:mailbox) end, &1)}
+         end},
+        # Right after `Jobs` and its follow, so `rest_for_one` stops it before `Jobs` and the hooks' listener:
         # its stop ends each run on another host's stream `ended unknown stopping`, the job left
         # running as a restart leaves it, before the listener would cut it (F-354).
         {:runs_drain, fn _ -> {Runs.Drain, timeout: drain_timeout(c)} end},
