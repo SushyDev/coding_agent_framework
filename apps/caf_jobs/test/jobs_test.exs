@@ -239,6 +239,7 @@ defmodule CodingAgentFramework.JobsTest do
 
   # F-312: a job starts at its lease's class's niceness, here and through the ssh host, else at
   # the default; the VM keeps its own.
+  @tag :linux_proc
   test "a job runs at its class's niceness, or the default with none", c do
     vm = niceness(System.pid())
     stop_supervised!(Jobs)

@@ -146,6 +146,7 @@ defmodule CodingAgentFramework.ServicesTest do
 
   # F-312: a service starts at the niceness `Services` is given, here and through the ssh
   # host; the VM keeps its own.
+  @tag :linux_proc
   test "a service runs at its niceness, under the pid its row records", c do
     vm = niceness(System.pid())
     stop_supervised!(Services)

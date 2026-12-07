@@ -18,7 +18,9 @@ IO.puts(
 # ExUnit's 100 ms default to arrive. A wait still ends on the message, not on the timeout.
 # The test that stops a transient user unit runs only where the host's user systemd starts a
 # scope (`CodingAgentFramework.SystemdUser.available?/0`): a Linux host with a user systemd.
-exclude = if CodingAgentFramework.SystemdUser.available?(), do: [], else: [:systemd_user]
+systemd = if CodingAgentFramework.SystemdUser.available?(), do: [], else: [:systemd_user]
+# A test that reads `/proc` or needs Linux `ps` runs only where `/proc/self/stat` is.
+exclude = systemd ++ CodingAgentFramework.TestHost.linux_proc_excludes()
 # Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),

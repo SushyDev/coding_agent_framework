@@ -97,6 +97,17 @@ defmodule CodingAgentFramework.TestHost do
   end
 
   @doc """
+  The tags a test VM excludes on a host without `stat`, `/proc/self/stat` unless named:
+  `[:linux_proc]`, else none. A test tagged `:linux_proc` reads `/proc/<pid>/stat` or needs
+  Linux `ps`, so a host with BSD `ps` and no `/proc` cannot run it.
+
+      linux_proc_excludes() #=> [] on Linux
+      linux_proc_excludes("/missing/stat") #=> [:linux_proc]
+  """
+  def linux_proc_excludes(stat \\ "/proc/self/stat"),
+    do: if(File.exists?(stat), do: [], else: [:linux_proc])
+
+  @doc """
   The niceness a program launched at niceness `n` runs at here (F-312): `n`, or this VM's own
   when it is higher, since a launch only lowers. A test VM run under `nice -n 19` reads 19.
   """

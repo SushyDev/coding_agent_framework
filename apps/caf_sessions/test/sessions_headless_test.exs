@@ -68,6 +68,7 @@ defmodule CodingAgentFramework.SessionsHeadlessTest do
 
   # F-312: the stand-in runs at the delegate's niceness under the pid the row records; the VM
   # keeps its own.
+  @tag :linux_proc
   test "a delegate starts at its kind's niceness, and its row's pid is that process", ctx do
     vm = niceness(System.pid())
     Process.exit(ctx.sessions, :kill)
