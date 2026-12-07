@@ -5342,16 +5342,26 @@ has a deadline, the row's `deadline`, which `Prompts` shows.
   the healer records the symptom `stuck_limit`, shown only, so the operator sees it. Each
   deadline goes on at most once: going on leaves the prompt.
 - A prompt written before prompts had deadlines gets one, once, from its row's last write.
-- A prompt closes as `{:framework, :default}` only where the healer acted at its deadline: a
-  go-on or a move claimed in `Acts` once the deadline came. A turn that cleared the limit, or a
-  deadline the healer did not act on, closes it as `passed`.
+- A prompt closes as `{:framework, :default}` only where the healer acted at its deadline. The
+  write that takes the row out of `prompt` at the deadline, a go-on or a move, also marks it
+  `deadline_went`, the limit's `until`. A new prompt clears the mark, and a cleared limit keeps
+  it, so `Prompts` reads it on the row even when it finds the close late. A row that left with
+  no mark, or with another limit's, closes as `passed`: a turn that cleared the limit, or a
+  person's answer.
+- `Limits.next_check/1` answers the ms left on the healer's own timer, so a test reads the wait
+  a deadline or a reset needs without reaching into the process.
 
 `Limit.tla` gains AccountDeadline, PromptDeadline, Tick (the deadline's time, a ghost),
-WordFails, Witness and GoesOnAt; a blind row is `PersonsOnly`, and `Break_Limit_BlindGoesOn` shows
-that its go-on by the witness alone breaks `GoOnOnce`. `NoAgentLeftLimited` no longer counts an open prompt as an
-end, and `Break_Limit_NoDeadline` (the design before) fails it. `Limit_Retry` checks Bound 2
-with a screen that may go unplaced. Until F-441b lands, `NoAgentLeftLimited` does not cover a
-word queued while the session file still reads `busy` after the reset.
+WordFails, Witness and GoesOnAt. A blind row's prompt is no person's for good: it ends
+`NoAgentLeftLimited` only as `BlindForGood`, a live, unplaced screen at its prompt for ever.
+`PromptDeadline` and `AccountDeadline` are strongly fair, as the healer reads a prompt past its
+deadline again every `look_after`, so a screen placed again later goes on.
+`Break_Limit_NoWakeAgain` reads it once and fails `NoAgentLeftLimited`, and
+`Break_Limit_BlindGoesOn` shows that a go-on by the witness alone breaks `GoOnOnce`.
+`NoAgentLeftLimited` no longer counts an open prompt as an end, and `Break_Limit_NoDeadline`
+(the design before) fails it. `Limit_Retry` checks Bound 2 with a screen that may go unplaced.
+Until F-441b lands, `NoAgentLeftLimited` does not cover a word queued while the session file
+still reads `busy` after the reset.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
