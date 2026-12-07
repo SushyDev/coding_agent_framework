@@ -577,7 +577,44 @@ framework's hooks deciding:
     row, none read within its bound, or a pool run one of whose jobs was lost, keeps the 69.
     The wait is bound by the config's `intake_drain` `timeout`. A run asked once the drain is
     gone, or before it starts, is told `retry stopping …` too, with nothing run. A local run is
-    not followed: its wrapper `exec`'d its command;
+    not followed: its wrapper `exec`'d its command. With a `Runs.Follow` (below) the stream of
+    a job that may still run ends `follow` instead, never 69;
+  - **a run followed through restarts** (F-456, `model/tla/RunFollow.tla`; step 1 of durable
+    waits). The app's `Runs.Follow`, a child right after `Jobs`, owns the `runs` table: one
+    durable row per run, written before each act. The row holds the waiter agent, the first
+    ask's time, the current job id and its fence (the lease id), the state (`queued`, `sent`,
+    `ended`, `lost`, `refused` or `unknown`) and `deadline_at`. `Runs.Remote` writes it `queued` at the
+    first ask, names each job it sends, marks it `sent` once the job reads started, and writes
+    the end it streams. Pull, not push: at every start and on its interval, the follow reads
+    each open row nobody streams from `Jobs`, each in a process of its own, so calls are
+    answered meanwhile: a new request is a new run, and an ask again for a run with a job sent
+    starts nothing. `Jobs` reads the job's status file on its host (the wrapper's exit file, by
+    job id, under its lease's fence, written to a temporary file and moved into place; an empty
+    or unreadable one reads unknown). `Jobs`' `lost`, `refused` and `interrupted` rows are
+    trusted as no record, since `Jobs` took the job's fence for each. An
+    end is adopted, and the run's paths are fetched against the record the sync kept on the
+    job's row (`Jobs.fetch/3`); a job still running is followed on; no record (no live pid and
+    no status file) decides only once it lasted the grace. `caf-run` is then a thin client: told
+    `follow` (a stop, a cut after its `followed` line, or any `ended unknown` while a follow
+    runs), it reads its run's row by run id, `follow=run-<id>`, until the row ends, within its
+    own wait, through any restart. Past that wait it prints `caf-run: run on mac not followed
+    to its end (<why>); job run-<id> may still be running` and exits 69. **The rerun:** a run
+    whose host has no record of its job is run again once, under a new job id and so a new
+    fence, only when its kind is safe to repeat (a bare `mix test …` or `bin/e2e …`; a landing,
+    or anything that pushes, never) and the host proves that no job of the run is live (every
+    job of it reads no record once settled); a passed deadline alone is no proof. The rerun
+    runs linked to the follow, with a deadline of its own, the run's bound from now, and its
+    stored options are data only. The waiter is told (`:tell`, the app's `Mailbox` notice) of
+    the rerun, and again at its end, `lost` included; a tell that fails is told again at the
+    next read of the rows. **The deadline:**
+    `deadline_at` is the first ask plus the largest of the kind's declared bound (`:bounds`, by
+    the heavy entry's key), twice the 95th percentile of its past times (`run_history`), and
+    the floor. Past it the host is read: a job alive moves the deadline on, only no record
+    decides `lost`, and a host that does not answer ends the row `unknown`, `ended unknown
+    no_answer <reason>`. A run a stream follows is only read there (its job's row), never
+    settled nor fetched. A `queued` row nobody asks for any more is refused at its deadline. Steps 2
+    to 5 of durable waits (a wakes table and its sweep, a Stop gate, a durable `Scheduler`
+    queue, boot reconciliation) build on this row;
   - **one job per copy** (F-308, `OneJobPerCopy`): the run asks `Jobs` with `alone: true`, so a
     rerun into a copy whose job is not yet read ended (still running, or being canceled) is
     refused `copy_busy` before its row and its lease, and the wrapper exits 75. Refused, not
@@ -4856,6 +4893,19 @@ Invariant `ResultIsNewest` (as `Pool.tla`'s, in every configuration); `SlotFreed
 hold with a host that never comes back; action property `RunEndKept` (the run's end and its
 fetch, once written, are never replaced). Breaks `StaleEnd` (the old fence's end is written as
 the run's) and `GrantAfterEnd` (a run is granted again after it holds its end).
+
+`RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
+apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,
+whether its waiter was told, its deadline and the host's status files; volatile: the follow, the
+stream and the timers. `Crash` resets only the volatile ones, with no fairness, at most
+`MaxCrashes` times; `Recover` is weakly fair. `RunFollow_Wait` (one run, no SYMMETRY) checks
+`RunWaitEnds` (every asked run ends in a row its waiter reads) with no fairness on the waiter's
+steps; `RunFollow_NotSafe` checks it for a kind not safe to repeat; `RunFollow_Design` (two
+runs) checks the invariants `NoSecondStart` (no two jobs of a run live at once), `RerunSafe`,
+`LostIsGone` (a run is lost only when its host has no record of its job), `EndIsHosts` and the
+bounded `RunBoundHolds`. Breaks: `PushOnly` (only the stream writes the end, so a crash loses
+it), `FollowNewJob` (the boot sends a new job instead of reading the sent one), `RerunUnsafe`
+and `DeadlineIsLost` (a passed deadline alone marks the run lost).
 
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a

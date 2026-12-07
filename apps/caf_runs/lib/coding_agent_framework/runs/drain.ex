@@ -20,6 +20,10 @@ defmodule CodingAgentFramework.Runs.Drain do
   to answer, end, or leave, at most `timeout:` ms (2,000 by default), and logs those it did not
   hear from. The supervisor's `shutdown` for it must be above `timeout:`.
 
+  With a `Runs.Follow` (F-456) a follower whose job may still run writes `follow` instead of
+  `ended unknown stopping`: the wrapper reads its run's row through the restart, and exits 69
+  only past its own wait.
+
   Once drained, or while it is not started, there is nothing to follow: the plug answers a new
   run on another host `retry stopping …` (F-414), and nothing runs.
 

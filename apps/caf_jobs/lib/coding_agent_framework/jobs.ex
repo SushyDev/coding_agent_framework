@@ -189,23 +189,26 @@ defmodule CodingAgentFramework.Jobs do
   @log_max 16_384
   # How long past the call's deadline a read waits for the host to end the job itself.
   @grace 5_000
-  # $1..$8: the copy, the log, the exit file, the timeout in seconds, kill, sleep, mkdir, the
-  # lease id (empty with no lease); then the job's argv. Under a lease, `mkdir` of
+  # $1..$9: the copy, the log, the exit file, the timeout in seconds, kill, sleep, mkdir, mv,
+  # the lease id (empty with no lease); then the job's argv. Under a lease, `mkdir` of
   # `<exit>.fence` picks who decides the start: this wrapper, which then runs only with its own
   # id, or `Jobs`, which settles it never run. `mkdir` of `<exit>.won` picks the one writer of
-  # the exit file.
+  # the exit file. It is written to `<exit>.tmp` and moved into place, so no reader sees it
+  # half written (F-456).
   @wrapper ~S"""
-  c=$1 l=$2 e=$3 t=$4 k=$5 s=$6 m=$7 f=$8; shift 8
+  c=$1 l=$2 e=$3 t=$4 k=$5 s=$6 m=$7 v=$8 f=$9; shift 9
   if [ -n "$f" ]; then
     "$m" "$e.fence" 2>/dev/null || exit 0
     read -r x < "$e.lease" && [ "$x" = "$f" ] || exit 0
   fi
-  ( "$s" "$t"; "$m" "$e.won" 2>/dev/null || exit 0; echo timeout > "$e"; "$k" -KILL -- "-$$" ) \
+  ( "$s" "$t"; "$m" "$e.won" 2>/dev/null || exit 0
+    echo timeout > "$e.tmp"; "$v" -f "$e.tmp" "$e"; "$k" -KILL -- "-$$" ) \
     </dev/null >/dev/null 2>&1 &
   ( cd "$c" && exec "$@" ) </dev/null >>"$l" 2>&1
   x=$?
   "$m" "$e.won" 2>/dev/null || { wait; exit 0; }
-  echo "$x" > "$e"
+  echo "$x" > "$e.tmp"
+  "$v" -f "$e.tmp" "$e"
   "$k" -KILL -- "-$$"
   exit "$x"
   """
@@ -415,6 +418,7 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
+         :ok <- keep_record(jobs, id, record),
          {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
          :ok <- fence(jobs, ctx, id, lease),
          {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
@@ -424,8 +428,8 @@ defmodule CodingAgentFramework.Jobs do
       # which outlives a restart (F-218).
       bound = mono() + start + timeout
       secs = :erlang.float_to_binary(timeout / 1000, decimals: 3)
-      %{kill: k, sleep: s, mkdir: m} = ctx.programs.paths
-      args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, lease_id(lease)]
+      %{kill: k, sleep: s, mkdir: m, mv: v} = ctx.programs.paths
+      args = ["caf-job", ctx.path, ctx.log, ctx.exit, secs, k, s, m, v, lease_id(lease)]
       put = &put(jobs, id, &1)
       interval = Keyword.get(opts, :interval, 200)
 
@@ -557,6 +561,39 @@ defmodule CodingAgentFramework.Jobs do
   @spec result(GenServer.server(), String.t()) ::
           {:ok, map | :none} | {:refused, term} | {:unknown, term}
   def result(jobs, run), do: call(jobs, {:result, run})
+
+  @doc """
+  Fetches the paths of job `id`'s run once its end was read late, after a restart or a call
+  that gave up (F-456, `Runs.Follow`'s adopted end). Only a row that holds its own end, `exited`
+  or `timedout` and not stale, is fetched, against the record its sync kept on the row, as the
+  call would have. The paths are the ones its run named (`run/6`'s `:fetch`), which the
+  record holds. Options: `:sync_timeout` and `:lock_wait` (ms). Answers `{:ok, fetch}`, `fetch` as `run/6`'s (`:done`, `:none`,
+  `{:conflict, paths}` or `{:unknown, reason}`), `{:refused, {:no_end, id}}` for a row with no
+  such end, `{:refused, {:no_record, id}}` for one whose sync kept no record, `{:refused,
+  {:no_job, id}}`, or `{:unknown, reason}`.
+
+      Jobs.fetch(jobs, "run-toolu_7", sync_timeout: 60_000)
+      #=> {:ok, :done}
+  """
+  @spec fetch(GenServer.server(), String.t(), keyword) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def fetch(jobs, id, opts) do
+    with {:ok, row} <- row_of(jobs, id),
+         true <-
+           (row.state in ~w(exited timedout) and is_nil(row.stale)) or {:refused, {:no_end, id}},
+         {:ok, record} <- record(row),
+         {:ok, ctx} <- context(jobs, id, row, @call) do
+      {:ok, fetch(ctx, row.worktree, record, opts)}
+    end
+  end
+
+  defp record(%{record: text, id: id}) when is_binary(text) do
+    {:ok, :erlang.binary_to_term(Base.decode64!(text), [:safe])}
+  rescue
+    _ -> {:refused, {:no_record, id}}
+  end
+
+  defp record(%{id: id}), do: {:refused, {:no_record, id}}
 
   @doc """
   Every job row of run `run` (F-414): the run's own row (`id` `run`, no `:run`) and each job
@@ -1016,6 +1053,15 @@ defmodule CodingAgentFramework.Jobs do
 
   defp inside?(_), do: false
 
+  # F-456: the sync's record goes on the row, so an end read late, after a restart, is fetched
+  # against it as the call would have.
+  defp keep_record(jobs, id, record) do
+    case put(jobs, id, %{record: Base.encode64(:erlang.term_to_binary(record))}) do
+      :ok -> :ok
+      other -> other
+    end
+  end
+
   defp fetch(_ctx, _worktree, record, _opts) when map_size(record) == 0, do: :none
 
   defp fetch(ctx, worktree, record, opts),
@@ -1182,8 +1228,19 @@ defmodule CodingAgentFramework.Jobs do
     args = ["-c", @exit, "caf-exit", ctx.exit]
 
     case Shell.run(ctx.programs.host, ctx.programs.paths.sh, args, timeout: @call) do
-      {:ok, %{status: 0, output: "end " <> value}} -> {:ok, {:end, String.trim(value)}}
+      {:ok, %{status: 0, output: "end " <> value}} -> end_value(String.trim(value))
       other -> {:unknown, {:read, other}}
+    end
+  end
+
+  # An exit file read empty or out of shape (a full disk, a write cut) is not an end: it reads
+  # unknown and is read again later, never raised on.
+  defp end_value(value) when value in ~w(timeout canceled none), do: {:ok, {:end, value}}
+
+  defp end_value(value) do
+    case Integer.parse(value) do
+      {_code, ""} -> {:ok, {:end, value}}
+      _ -> {:unknown, {:read, {:exit_file, value}}}
     end
   end
 

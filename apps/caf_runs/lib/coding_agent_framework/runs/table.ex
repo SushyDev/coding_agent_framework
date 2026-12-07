@@ -1,0 +1,62 @@
+defmodule CodingAgentFramework.Runs.Table do
+  @moduledoc """
+  `runs`: one row per run on another host, keyed by its run id (`run-<ask id>`), which
+  `CodingAgentFramework.Runs.Follow` alone writes (`model/tla/RunFollow.tla`'s `row`, `fence`,
+  `reruns`, `told` and `dl`, durable).
+
+  `state` is `queued` (asked, nothing sent), `sent` (a job of it may run on its host), then
+  `ended`, `lost`, `refused` or `unknown` (its host did not answer by its deadline). `line` is
+  the end the wrapper reads once the row ends, as `Runs.Remote` streams it (`ended exit 0 fetch done`, `ended unknown lost`, `refused deadline
+  -`). `agent` is the waiter, `first_at` the first ask (wall-clock ms) and `deadline_at` when
+  the framework checks the host. `job` is the id of the run's current job, and `fence` its
+  lease id once read started. `key` is the heavy entry's key, which its declared bound and its
+  past times go by, and `safe` is 1 when the run's kind may be run again. `spec` is how its job
+  is sent again (Erlang terms, Base64). `reruns` counts the times it was run again,
+  `missing_at` is when the host first had no record of its job, and `told` is 1 once its waiter
+  was told its end.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
+      iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)
+      iex> CodingAgentFramework.Runs.Table.get(db, "run-toolu_1")
+      nil
+  """
+
+  alias CodingAgentFramework.Store
+
+  @columns ~w(id agent first_at deadline_at state line job fence key safe spec reruns missing_at
+              told)a
+  @schema """
+  CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY, agent TEXT, first_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
+    state TEXT NOT NULL, line TEXT, job TEXT, fence INTEGER, key TEXT, safe INTEGER NOT NULL,
+    spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL);
+  """
+
+  @type db :: Store.db()
+
+  @doc "Opens (and creates) the file at `path`, with the table."
+  @spec open(String.t()) :: {:ok, db} | {:refused, term}
+  def open(path), do: Store.open(path, @schema)
+
+  @doc "The row of run `id`, or nil."
+  @spec get(db, String.t()) :: map | nil
+  def get(db, id), do: List.first(Store.select(db, "runs", @columns, "id=?1", [id]))
+
+  @doc "Every row."
+  @spec all(db) :: [map]
+  def all(db), do: Store.select(db, "runs", @columns, "1 = 1", [])
+
+  @doc "The rows not yet ended: `queued` or `sent`."
+  @spec open_rows(db) :: [map]
+  def open_rows(db),
+    do: Store.select(db, "runs", @columns, "state IN ('queued', 'sent')", [])
+
+  @doc "The rows ended whose waiter was not told yet: `told` is 0."
+  @spec untold(db) :: [map]
+  def untold(db),
+    do: Store.select(db, "runs", @columns, "state NOT IN ('queued', 'sent') AND told = 0", [])
+
+  @doc "Writes the row (a map with every column)."
+  @spec put(db, map) :: :ok
+  def put(db, row), do: Store.upsert(db, "runs", Enum.map(@columns, &{&1, Map.get(row, &1)}))
+end

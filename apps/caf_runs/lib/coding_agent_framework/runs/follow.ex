@@ -1,0 +1,659 @@
+defmodule CodingAgentFramework.Runs.Follow do
+  @moduledoc """
+  Follows every run on another host to its end, through restarts of the framework (F-456,
+  `model/tla/RunFollow.tla`; step 1 of durable waits in `docs/design.md`). One process with no
+  name, started by the embedding app right after `Jobs`, which owns the `runs` table
+  (`CodingAgentFramework.Runs.Table`).
+
+  **The row first.** `Runs.Remote` writes a run's row before it acts: `queued` at the first
+  ask (`ask/2`), the job it sends (`job/4`), `sent` once the job's row reads it started, with
+  the fence of its lease (`sent/4`), and the end it streamed (`ended/4`). A request that
+  streams the run attaches to it (`attach/3`): while it lives, this process leaves the run to
+  it.
+
+  **Pull, not push.** At its start and every `:interval` ms it reads each open row nobody
+  attached to from `Jobs`, which reads the job's status file on its host (`Jobs.settle/2`).
+  Each row is read in a process of its own, so this process answers calls while the reads
+  go on: a new run's row is written meanwhile, and an ask again for a run already sent starts
+  nothing (`Runs.Remote`), so no read waits on a new request. What a read finds:
+
+    * an end, `exited` or `timedout`, is adopted: the run's paths are fetched
+      (`Jobs.fetch/3`), and the row ends with the line the stream would have given;
+    * a job still running is followed on;
+    * a host that does not answer decides nothing, until the deadline (below);
+    * no record of the job (no live pid and no status file: `lost`, `refused` or
+      `interrupted`, or no row) decides only once it lasted `:grace` ms (`RunFollow.tla`'s
+      `miss`).
+
+  The job rows `lost`, `refused` and `interrupted` are trusted as no record: `Jobs` writes them
+  only once it took the job's fence, so that job never starts after.
+
+  A row `queued` whose jobs were never sent waits for its wrapper's ask again (F-414), and is
+  refused at its deadline, `refused deadline -`.
+
+  **The rerun.** A run the host has no record of is run again once, under a new job id and so
+  a new fence, only when its kind is safe to repeat (`safe?/2`) and the host proves that no
+  job of it is live: every job of the run reads no record. The rerun runs in a process linked
+  to this one, with a deadline of its own, now plus the run's bound. The waiter is told
+  (`:tell`), and told again at a final `lost`. Otherwise the run ends `lost`, `ended unknown
+  lost`.
+
+  **The deadline.** `deadline_at` is the first ask's time plus the larger of the run's kind's
+  declared bound (`:bounds`, by heavy entry key), twice the 95th percentile of that kind's past
+  times (`Jobs.history/2`), and the `:floor`. Once it passes, the host is read: a job still
+  alive moves the deadline on by the same bound, and only no record decides `lost`. A host
+  that does not answer then ends the row `unknown`, `ended unknown no_answer <reason>`. A run a
+  stream still follows is only read at its deadline (its job's row), never settled nor
+  fetched: the stream owns those.
+
+  **The waiter.** `caf-run` reads its run's row by run id (`wait/3`, through `Runs.Plug`) until
+  the row ends, within its own wait. `:tell`, a function of one map, is handed `%{run: id,
+  agent: agent, what: :rerun | :ended | :lost | :refused | :unknown, line: line}`; the row is
+  marked told once it answers `:ok` for an end, or once a waiter read the end. An end not told
+  is told again at each read of the rows.
+
+      {:ok, follow} = Runs.Follow.start_link(dir: dir, jobs: jobs, bounds: %{"suite" => 900_000},
+        tell: &MyApp.tell_agent/1)
+  """
+
+  use GenServer
+
+  alias CodingAgentFramework.Jobs
+  alias CodingAgentFramework.Runs.Table
+
+  @interval 5_000
+  @grace 60_000
+  @floor 600_000
+  @call 5_000
+  @final ~w(ended lost refused unknown)
+  @what %{"ended" => :ended, "lost" => :lost, "refused" => :refused, "unknown" => :unknown}
+  # The job rows whose job the host has no record of: never sent, or dead with no status file.
+  @no_record ~w(lost refused interrupted)
+  @open_jobs ~w(asked starting running)
+  # A bare `mix test …` or `bin/e2e …`: one line, one command, no chaining, redirection or
+  # substitution. Only a space or a tab separates words: `\s` would take a newline, and the
+  # shell runs the line after it as a second command.
+  @safe ~r/\A(mix test|bin\/e2e)([ \t]+[^;&|`$()<>\n\r\\]*)?\z/
+
+  @doc """
+  Starts the part. Options: `:dir`, a directory of this machine of its own (the table); `:jobs`,
+  the instance's `Jobs`; optionally `:interval` (ms between reads of the open rows, 5 000),
+  `:grace` (ms the host must have no record of a job before it decides, 60 000), `:floor` (ms,
+  the least deadline, 600 000), `:bounds` (a heavy entry's key to its declared bound in ms),
+  `:tell` (above), `:safe`, a function of a run's class and command that says whether its kind
+  is safe to repeat (`safe?/2` by default), and `:notify`, a function of one cue: after each write of a row it gets
+  `%{topic: "runs", ids: [id]}`. One out of shape stops the start with `{:bad, option}`.
+  """
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc ~S"""
+  Whether a run of `class` running `command` may be run again when its host lost it: a bare
+  `mix test …` or `bin/e2e …` on one line, never a landing, and never a second command after
+  a newline, `;`, `&&`, `||` or `|`.
+
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test --seed 0")
+      true
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test\tapps/caf_runs")
+      true
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test && git push")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test\ngit push")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test \r\ngit push")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test; git push")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "mix test || git push")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:heavy, "bin/e2e | sh")
+      false
+      iex> CodingAgentFramework.Runs.Follow.safe?(:landing, "mix test")
+      false
+  """
+  @spec safe?(atom, String.t()) :: boolean
+  def safe?(:landing, _command), do: false
+  def safe?(_class, command) when is_binary(command), do: command =~ @safe
+  def safe?(_class, _command), do: false
+
+  @doc """
+  Writes run `run.id`'s row `queued` unless it has one: `run` is `%{id, agent, key, class,
+  command}` and optionally `first` (wall-clock ms of its first ask). Answers `{:ok, row}`, the
+  row as it is now.
+  """
+  @spec ask(GenServer.server(), map) :: {:ok, map} | {:unknown, term}
+  def ask(follow, run), do: call(follow, {:ask, run})
+
+  @doc """
+  Run `id`'s current job and how to send it again: `spec` is `%{where, worktree, argv, opts}`.
+  Only data is stored: an option whose value is a function, a pid, a port or a reference is
+  dropped, and so is `lease_wait`, which a rerun takes anew from the run's bound.
+  """
+  @spec job(GenServer.server(), String.t(), String.t(), map) :: :ok | {:unknown, term}
+  def job(follow, id, job, spec), do: call(follow, {:job, id, job, spec})
+
+  @doc "Run `id`'s job `job` read started on its host, under lease `fence`: the row is `sent`."
+  @spec sent(GenServer.server(), String.t(), String.t(), integer | nil) :: :ok | {:unknown, term}
+  def sent(follow, id, job, fence), do: call(follow, {:sent, id, job, fence})
+
+  @doc """
+  Ends run `id`'s row: `state` is `ended`, `lost` or `refused`, and `line` the wrapper's end
+  line. A row that already holds an end keeps it.
+  """
+  @spec ended(GenServer.server(), String.t(), String.t(), String.t()) :: :ok | {:unknown, term}
+  def ended(follow, id, state, line) when state in @final,
+    do: call(follow, {:ended, id, state, line})
+
+  @doc "Process `pid` streams run `id`: the run is left to it while it lives, or until `detach/2`."
+  @spec attach(GenServer.server(), String.t(), pid) :: :ok | {:unknown, term}
+  def attach(follow, id, pid), do: call(follow, {:attach, id, pid})
+
+  @doc "The stream of run `id` ended: this process follows the run from now, if it is open."
+  @spec detach(GenServer.server(), String.t()) :: :ok | {:unknown, term}
+  def detach(follow, id), do: call(follow, {:detach, id})
+
+  @doc """
+  Run `id`'s row once it ends, or as it is after `ms`: `{:ok, row}`, `{:refused, {:no_run,
+  id}}`, or `{:unknown, reason}` when this process does not answer.
+  """
+  @spec wait(GenServer.server(), String.t(), pos_integer) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def wait(follow, id, ms), do: call(follow, {:wait, id, ms}, ms + @call)
+
+  @doc "Run `id`'s row: `{:ok, row}` or `{:refused, {:no_run, id}}`."
+  @spec row(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def row(follow, id), do: call(follow, {:row, id})
+
+  @doc "Reads every open row nobody attached to now, as each tick does. Answers `:ok` at once."
+  @spec check(GenServer.server()) :: :ok
+  def check(follow), do: GenServer.cast(follow, :check)
+
+  defp call(follow, request, timeout \\ @call) do
+    GenServer.call(follow, request, timeout)
+  catch
+    :exit, reason -> {:unknown, {:exit, reason}}
+  end
+
+  @impl true
+  def init(opts) do
+    with {:ok, dir} <- fetch(opts, :dir, &is_binary/1),
+         {:ok, jobs} <- fetch(opts, :jobs, &(&1 != nil)),
+         {:ok, interval} <- option(opts, :interval, @interval, &pos_int?/1),
+         {:ok, grace} <- option(opts, :grace, @grace, &pos_int?/1),
+         {:ok, floor} <- option(opts, :floor, @floor, &pos_int?/1),
+         {:ok, bounds} <- option(opts, :bounds, %{}, &is_map/1),
+         {:ok, tell} <- option(opts, :tell, nil, &(is_nil(&1) or is_function(&1, 1))),
+         {:ok, notify} <- option(opts, :notify, nil, &(is_nil(&1) or is_function(&1, 1))),
+         {:ok, safe} <- option(opts, :safe, &safe?/2, &is_function(&1, 2)),
+         :ok <- File.mkdir_p(dir),
+         {:ok, db} <- Table.open(Path.join(dir, "runs.db")) do
+      s = %{db: db, jobs: jobs, interval: interval, grace: grace, floor: floor, bounds: bounds}
+
+      s =
+        Map.merge(s, %{
+          tell: tell,
+          notify: notify,
+          safe: safe,
+          attached: %{},
+          busy: %{},
+          waiters: %{}
+        })
+
+      {:ok, s, {:continue, :boot}}
+    else
+      {:bad, what} -> {:stop, {:bad, what}}
+      {:error, reason} -> {:stop, {:unknown, reason}}
+      {:refused, reason} -> {:stop, reason}
+    end
+  end
+
+  defp fetch(opts, key, ok?) do
+    case Keyword.fetch(opts, key) do
+      {:ok, value} -> if ok?.(value), do: {:ok, value}, else: {:bad, key}
+      :error -> {:bad, key}
+    end
+  end
+
+  defp option(opts, key, default, ok?) do
+    value = Keyword.get(opts, key, default)
+    if ok?.(value), do: {:ok, value}, else: {:bad, key}
+  end
+
+  defp pos_int?(n), do: is_integer(n) and n > 0
+
+  # Before any call: every open row is read from its host (`RunFollow.tla`'s `Recover`).
+  @impl true
+  def handle_continue(:boot, s) do
+    Process.send_after(self(), :tick, s.interval)
+    {:noreply, check_all(s)}
+  end
+
+  @impl true
+  def handle_cast(:check, s), do: {:noreply, check_all(s)}
+
+  @impl true
+  def handle_info(:tick, s) do
+    Process.send_after(self(), :tick, s.interval)
+    {:noreply, check_all(s)}
+  end
+
+  def handle_info({:checked, id, seen}, s) do
+    {ref, busy} = Map.pop(s.busy, id)
+    if ref, do: Process.demonitor(ref, [:flush])
+    s = %{s | busy: busy}
+
+    case Table.get(s.db, id) do
+      %{state: state} = row when state in ~w(queued sent) ->
+        {:noreply, if(attached?(s, id), do: extend(s, row, seen), else: seen(s, row, seen))}
+
+      _ ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_info({:rerun, id, job, answer}, s) do
+    s = drop_attached(s, id)
+
+    case {Table.get(s.db, id), answer} do
+      {%{state: "sent", job: ^job} = row, answer} -> {:noreply, rerun_answer(s, row, answer)}
+      _ -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:waited, id, from}, s) do
+    {:noreply, reply_waiter(s, id, from)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
+    case Enum.find(s.attached, fn {_id, {_pid, r}} -> r == ref end) do
+      {id, _} ->
+        {:noreply, %{s | attached: Map.delete(s.attached, id)}}
+
+      nil ->
+        busy = s.busy |> Enum.reject(fn {_id, r} -> r == ref end) |> Map.new()
+        {:noreply, %{s | busy: busy}}
+    end
+  end
+
+  @impl true
+  def handle_call({:ask, run}, _from, s) do
+    case Table.get(s.db, run.id) do
+      %{} = row ->
+        {:reply, {:ok, row}, s}
+
+      nil ->
+        first = Map.get(run, :first) || now()
+        safe = if s.safe.(run.class, run.command), do: 1, else: 0
+        row = %{id: run.id, agent: run.agent, first_at: first, state: "queued", key: run.key}
+        row = Map.merge(row, %{deadline_at: first + bound(s, run.key), safe: safe})
+        row = Map.merge(row, %{reruns: 0, told: 0})
+        {:reply, {:ok, row}, put(s, row)}
+    end
+  end
+
+  def handle_call({:job, id, job, spec}, _from, s) do
+    spec = %{spec | opts: data(spec.opts)}
+
+    with_row(s, id, fn row ->
+      %{row | job: job, spec: Base.encode64(:erlang.term_to_binary(spec))}
+    end)
+  end
+
+  def handle_call({:sent, id, job, fence}, _from, s) do
+    with_row(s, id, fn row ->
+      %{row | state: "sent", job: job, fence: fence, missing_at: nil}
+    end)
+  end
+
+  def handle_call({:ended, id, state, line}, _from, s) do
+    case Table.get(s.db, id) do
+      %{state: open} = row when open in ~w(queued sent) ->
+        {:reply, :ok, finish(s, row, state, line)}
+
+      _ ->
+        {:reply, :ok, s}
+    end
+  end
+
+  def handle_call({:attach, id, pid}, _from, s) do
+    s = drop_attached(s, id)
+    {:reply, :ok, %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid)})}}
+  end
+
+  def handle_call({:detach, id}, _from, s), do: {:reply, :ok, drop_attached(s, id)}
+
+  def handle_call({:row, id}, _from, s) do
+    case Table.get(s.db, id) do
+      nil -> {:reply, {:refused, {:no_run, id}}, s}
+      row -> {:reply, {:ok, row}, s}
+    end
+  end
+
+  def handle_call({:wait, id, ms}, from, s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_run, id}}, s}
+
+      %{state: state} = row when state in @final ->
+        {:reply, {:ok, row}, read_end(s, row)}
+
+      _open ->
+        timer = Process.send_after(self(), {:waited, id, from}, ms)
+        waiters = Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])
+        {:noreply, %{s | waiters: waiters}}
+    end
+  end
+
+  defp with_row(s, id, change) do
+    case Table.get(s.db, id) do
+      %{state: state} = row when state in ~w(queued sent) -> {:reply, :ok, put(s, change.(row))}
+      %{} -> {:reply, :ok, s}
+      nil -> {:reply, {:refused, {:no_run, id}}, s}
+    end
+  end
+
+  defp attached?(s, id), do: is_map_key(s.attached, id)
+
+  defp drop_attached(s, id) do
+    case Map.pop(s.attached, id) do
+      {{_pid, ref}, attached} ->
+        Process.demonitor(ref, [:flush])
+        %{s | attached: attached}
+
+      {nil, _} ->
+        s
+    end
+  end
+
+  # The options a rerun may send again: data only (`job/4`).
+  defp data(opts) when is_list(opts) do
+    opts
+    |> Keyword.delete(:lease_wait)
+    |> Enum.reject(fn {_key, value} ->
+      is_function(value) or is_pid(value) or is_port(value) or is_reference(value)
+    end)
+  end
+
+  # Each open row nobody follows is read in a process of its own, so a slow host holds no call.
+  # A row a stream follows is read only past its deadline, and then only its job's row: the
+  # stream settles and fetches its job itself. An end its waiter was not told is told again
+  # (`RunFollow.tla`'s weakly fair `Tell`).
+  defp check_all(s) do
+    s = tell_untold(s)
+
+    s.db
+    |> Table.open_rows()
+    |> Enum.reject(
+      &(is_map_key(s.busy, &1.id) or (attached?(s, &1.id) and now() < &1.deadline_at))
+    )
+    |> Enum.reduce(s, fn row, s ->
+      {me, jobs, attached} = {self(), s.jobs, attached?(s, row.id)}
+      read = if attached, do: fn -> peek(jobs, row) end, else: fn -> look(jobs, row) end
+      {_pid, ref} = spawn_monitor(fn -> send(me, {:checked, row.id, read.()}) end)
+      %{s | busy: Map.put(s.busy, row.id, ref)}
+    end)
+  end
+
+  defp tell_untold(%{tell: nil} = s), do: s
+
+  defp tell_untold(s) do
+    s.db
+    |> Table.untold()
+    |> Enum.reduce(s, fn row, s ->
+      if tell(s, row, Map.fetch!(@what, row.state), row.line) == :ok, do: told(s, row), else: s
+    end)
+  end
+
+  # A run its stream follows, past its deadline: its job's row only, no settle and no fetch.
+  defp peek(_jobs, %{job: nil}), do: {:unknown, :no_job}
+
+  defp peek(jobs, row) do
+    case Jobs.row(jobs, row.job) do
+      {:ok, %{state: state} = job} when state in ~w(starting running) -> {:live, job}
+      other -> {:unknown, other}
+    end
+  end
+
+  # What the host says of the run (`RunFollow.tla`'s `Probe`): its end, a job live, no record
+  # of any (with whether every job of the run reads none, the rerun's proof), or nothing known.
+  defp look(jobs, row) do
+    with rows when is_list(rows) <- Jobs.of_run(jobs, row.id) do
+      case Jobs.result(jobs, row.id) do
+        {:ok, %{state: state} = job} when state in ~w(exited timedout canceled) ->
+          {:end, job, if(state == "canceled", do: nil, else: Jobs.fetch(jobs, job.id, []))}
+
+        _none ->
+          current(jobs, row, rows)
+      end
+    end
+  end
+
+  defp current(jobs, row, rows) do
+    sent = Enum.reject(rows, &(&1.state in ~w(asked interrupted refused)))
+
+    case {row.state, newest(row.id, sent), newest(row.id, rows)} do
+      {"queued", nil, _} ->
+        :queued
+
+      {_, job, newest} ->
+        id = row.job || (job && job.id) || (newest && newest.id)
+        settled = if id, do: Jobs.settle(jobs, id), else: {:refused, {:no_job, row.id}}
+        read(jobs, row, rows, settled)
+    end
+  end
+
+  defp read(_jobs, _row, _rows, {:ok, %{state: state} = job}) when state in ~w(starting running),
+    do: {:live, job}
+
+  defp read(jobs, row, rows, {:ok, %{state: state}}) when state in @no_record or state == "asked",
+    do: none(jobs, row, rows)
+
+  defp read(jobs, row, rows, {:refused, {:no_job, _}}), do: none(jobs, row, rows)
+
+  # The current job's end, read by the settle: the run's, unless a newer fence holds its run.
+  defp read(jobs, _row, _rows, {:ok, %{state: state, stale: nil} = job})
+       when state in ~w(exited timedout),
+       do: {:end, job, Jobs.fetch(jobs, job.id, [])}
+
+  # A job canceled (the agent's interrupt, or its host away, F-308) is its run's end: it never
+  # runs again, and its run is not run again.
+  defp read(_jobs, _row, _rows, {:ok, %{state: "canceled"}}), do: :canceled
+
+  defp read(_jobs, _row, _rows, other), do: {:unknown, other}
+
+  # The host's proof that nothing of the run is live: every job of it reads no record once
+  # settled now, so none may still start or run.
+  defp none(jobs, row, rows) do
+    proof =
+      Enum.all?(rows, fn job ->
+        job.state in @no_record or
+          (job.state in @open_jobs and
+             match?({:ok, %{state: s}} when s in @no_record, Jobs.settle(jobs, job.id)))
+      end)
+
+    next = rows |> Enum.map(&nth(row.id, &1.id)) |> Enum.max(fn -> 0 end)
+    {:none, proof, "#{row.id}-#{next + 1}"}
+  end
+
+  defp newest(_run, []), do: nil
+  defp newest(run, rows), do: Enum.max_by(rows, &nth(run, &1.id))
+
+  defp nth(run, run), do: 1
+
+  defp nth(run, id) do
+    case Integer.parse(String.replace_prefix(id, run <> "-", "")) do
+      {n, ""} -> n
+      _ -> 1
+    end
+  end
+
+  # A run its stream follows is read only at its deadline, and only to move the deadline on.
+  defp extend(s, row, {:live, _job} = live), do: seen(s, row, live)
+  defp extend(s, _row, _seen), do: s
+
+  # A host that does not answer decides nothing before the deadline. At it, the run ends
+  # unknown with the reason, so its waiter is never left with no end (`RunBoundHolds`).
+  defp seen(s, row, {:unknown, why}) do
+    if now() >= row.deadline_at,
+      do: finish(s, row, "unknown", "ended unknown no_answer #{reason(why)}"),
+      else: s
+  end
+
+  defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(job, fetch))
+  defp seen(s, row, :canceled), do: finish(s, row, "ended", "ended unknown canceled")
+
+  defp seen(s, row, {:live, job}) do
+    row = %{row | state: "sent", job: job.id, fence: job.lease, missing_at: nil}
+    # A passed deadline with the job alive moves on (`RunFollow.tla`'s `Sweep`).
+    now = now()
+    row = if now >= row.deadline_at, do: %{row | deadline_at: now + bound(s, row.key)}, else: row
+    put(s, row)
+  end
+
+  defp seen(s, row, :queued) do
+    if now() >= row.deadline_at,
+      do: finish(s, row, "refused", "refused deadline -"),
+      else: s
+  end
+
+  defp seen(s, %{state: "queued"} = row, {:none, _proof, _next}), do: seen(s, row, :queued)
+
+  defp seen(s, %{missing_at: nil} = row, {:none, _proof, _next}),
+    do: put(s, %{row | missing_at: now()})
+
+  defp seen(s, row, {:none, proof, next}) do
+    cond do
+      now() - row.missing_at < s.grace -> s
+      row.safe == 1 and row.reruns == 0 and proof and is_binary(row.spec) -> rerun(s, row, next)
+      true -> finish(s, row, "lost", "ended unknown lost")
+    end
+  end
+
+  # Run again once, under a new job id and so a new fence, the waiter told. The rerun has a
+  # deadline and a lease wait of its own, the run's bound from now, and runs linked to this
+  # process, so it never outlives the follow that reads its answer.
+  defp rerun(s, row, job) do
+    %{where: where, worktree: worktree, argv: argv, opts: opts} = spec(row.spec)
+    wait = bound(s, row.key)
+    # Its own run in `Jobs`: the lost job's row is that run's end there (F-371), and a grant
+    # under it would be refused `run_ended`. This row names the job it follows.
+    opts = opts |> Keyword.delete(:run) |> Keyword.put(:lease_wait, wait)
+    {me, jobs, id} = {self(), s.jobs, row.id}
+
+    pid =
+      spawn_link(fn ->
+        send(me, {:rerun, id, job, Jobs.run(jobs, job, where, worktree, argv, opts)})
+      end)
+
+    row = %{row | job: job, fence: nil, missing_at: nil, reruns: row.reruns + 1, state: "sent"}
+    row = %{row | deadline_at: now() + wait}
+    s = put(s, row)
+    tell(s, row, :rerun, "rerun #{job}")
+    %{s | attached: Map.put(s.attached, id, {pid, Process.monitor(pid)})}
+  end
+
+  defp rerun_answer(s, row, {:ok, %{exit: code} = e}),
+    do: finish(s, row, "ended", "ended exit #{code}#{fetched(e)}")
+
+  defp rerun_answer(s, row, {:unknown, {:timeout, e}}),
+    do: finish(s, row, "ended", "ended timeout#{fetched(e)}")
+
+  # Nothing ran: the one rerun is spent, so the run is lost.
+  defp rerun_answer(s, row, {:refused, _why}), do: finish(s, row, "lost", "ended unknown lost")
+
+  # An end not read yet: the host is read again at the next tick.
+  defp rerun_answer(s, _row, _unknown), do: s
+
+  defp spec(text), do: :erlang.binary_to_term(Base.decode64!(text), [:safe])
+
+  defp end_line(%{state: "exited", code: code}, fetch),
+    do: "ended exit #{code}#{fetch_word(fetch)}"
+
+  defp end_line(%{state: "timedout"}, fetch), do: "ended timeout#{fetch_word(fetch)}"
+  defp end_line(%{state: state}, _fetch), do: "ended unknown #{state}"
+
+  defp fetch_word({:ok, fetch}), do: fetched(%{fetch: fetch})
+  defp fetch_word(_), do: " fetch not_fetched unknown"
+
+  defp fetched(%{fetch: :done}), do: " fetch done"
+  defp fetched(%{fetch: :none}), do: " fetch none"
+  defp fetched(%{fetch: {:conflict, _}}), do: " fetch not_fetched conflict"
+  defp fetched(_), do: " fetch not_fetched unknown"
+
+  defp finish(s, row, state, line) do
+    row = %{row | state: state, line: line}
+    s = put(s, row)
+    s = if tell(s, row, Map.fetch!(@what, state), line) == :ok, do: told(s, row), else: s
+    waiters = Map.get(s.waiters, row.id, [])
+
+    Enum.each(waiters, fn {from, timer} ->
+      Process.cancel_timer(timer)
+      GenServer.reply(from, {:ok, row})
+    end)
+
+    s = %{s | waiters: Map.delete(s.waiters, row.id)}
+    if waiters == [], do: s, else: told(s, row)
+  end
+
+  defp reply_waiter(s, id, from) do
+    {mine, rest} = s.waiters |> Map.get(id, []) |> Enum.split_with(fn {f, _} -> f == from end)
+
+    if mine != [] do
+      case Table.get(s.db, id) do
+        nil -> GenServer.reply(from, {:refused, {:no_run, id}})
+        row -> GenServer.reply(from, {:ok, row})
+      end
+    end
+
+    %{s | waiters: Map.put(s.waiters, id, rest)}
+  end
+
+  defp read_end(s, %{told: 1}), do: s
+  defp read_end(s, row), do: told(s, row)
+
+  defp told(s, row) do
+    case Table.get(s.db, row.id) do
+      %{told: 0} = now -> put(s, %{now | told: 1})
+      _ -> s
+    end
+  end
+
+  defp reason({:unknown, why}), do: reason(why)
+  defp reason(why), do: CodingAgentFramework.Runs.Plug.word(why)
+
+  defp tell(%{tell: nil}, _row, _what, _line), do: :none
+
+  defp tell(s, row, what, line) do
+    s.tell.(%{run: row.id, agent: row.agent, what: what, line: line})
+  rescue
+    _ -> {:unknown, :raised}
+  end
+
+  # The run's kind's deadline from its first ask: its declared bound, twice its past times' 95th
+  # percentile, or the floor, whichever is largest.
+  defp bound(s, key) do
+    declared = Map.get(s.bounds, key, 0)
+    max(max(declared, 2 * p95(s.jobs, key)), s.floor)
+  end
+
+  defp p95(_jobs, nil), do: 0
+
+  defp p95(jobs, key) do
+    case Jobs.history(jobs, key) do
+      [_ | _] = rows ->
+        times = rows |> Enum.map(& &1.duration) |> Enum.sort()
+        Enum.at(times, max(ceil(length(times) * 0.95) - 1, 0))
+
+      _ ->
+        0
+    end
+  end
+
+  defp put(s, row) do
+    :ok = Table.put(s.db, row)
+    if s.notify, do: s.notify.(%{topic: "runs", ids: [row.id]})
+    s
+  end
+
+  defp now, do: System.os_time(:millisecond)
+end
