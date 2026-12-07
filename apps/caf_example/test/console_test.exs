@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
           "env" => %{"HOME" => dir}
         }
       },
-      "launch" => %{"claude" => HeadlessStandIn.write!(dir), "home" => dir},
+      "launch" => %{"claude" => HeadlessStandIn.write!(dir), "home" => dir, "user" => user()},
       "interval" => 200
     }
 
@@ -51,28 +51,36 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
   end
 
   # F-173: the OS user, which Claude Code's Keychain lookup needs on macOS.
-  test "the launch's user is the environment's USER, or the file's; none on macOS is refused",
-       ctx do
+  # F-467: the file names it, never the environment's USER.
+  test "the launch's user is the file's, required, whatever the environment's USER", ctx do
     env = Map.put(ctx.env, "USER", "someone")
+    data = put_in(ctx.data, ["launch", "user"], "other")
 
-    assert {:ok, %Config{user: "someone", env: %{user: "someone"}}} =
-             ConfigFile.read(write!(ctx, ctx.data), env)
+    assert {:ok, %Config{user: "other", env: %{user: "other"}}} =
+             ConfigFile.read(write!(ctx, data), env)
 
-    data = Map.put(ctx.data, "launch", %{"user" => "other"})
-    assert {:ok, %Config{user: "other"}} = ConfigFile.read(write!(ctx, data), env)
-
-    data = Map.put(ctx.data, "launch", %{"user" => 1})
+    data = put_in(ctx.data, ["launch", "user"], 1)
     assert ConfigFile.read(write!(ctx, data), env) == {:refused, {"launch.user", :not_a_string}}
 
-    case :os.type() do
-      {:unix, :darwin} ->
-        assert ConfigFile.read(write!(ctx, ctx.data), Map.delete(env, "USER")) ==
-                 {:refused, {:bad, :user}}
+    data = update_in(ctx.data, ["launch"], &Map.delete(&1, "user"))
+    assert ConfigFile.read(write!(ctx, data), env) == {:refused, {"launch.user", :missing}}
+  end
 
-      _ ->
-        assert {:ok, %Config{user: nil}} =
-                 ConfigFile.read(write!(ctx, ctx.data), Map.delete(env, "USER"))
-    end
+  test "the operator's user is the file's operator_user, none by default", ctx do
+    assert {:ok, %Config{operator_user: nil}} = ConfigFile.read(write!(ctx, ctx.data), ctx.env)
+
+    data = Map.put(ctx.data, "operator_user", "alice")
+    assert {:ok, %Config{operator_user: "alice"}} = ConfigFile.read(write!(ctx, data), ctx.env)
+
+    data = Map.put(ctx.data, "operator_user", 1)
+
+    assert ConfigFile.read(write!(ctx, data), ctx.env) ==
+             {:refused, {"operator_user", :not_a_string}}
+
+    data = Map.put(ctx.data, "operator_user", user())
+
+    assert ConfigFile.read(write!(ctx, data), ctx.env) ==
+             {:refused, {:bad, :operator_user}}
   end
 
   test "a config file is read whole into the example app's config", ctx do

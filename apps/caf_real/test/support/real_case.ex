@@ -80,7 +80,8 @@ defmodule CodingAgentFramework.RealCase do
           "branches" => "^unit/",
           "cap" => 4
         }
-      }
+      },
+      "launch" => %{"user" => TestHost.user()}
     }
 
     {:ok, c} = ConfigFile.parse(JSON.encode!(config), System.get_env())

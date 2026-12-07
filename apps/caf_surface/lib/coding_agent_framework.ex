@@ -207,6 +207,9 @@ defmodule CodingAgentFramework do
   and is made as that user), the start is refused `{:refused, {:not_caf_user, %{running_as:
   name, expected: user, home_owner: owner}}}`, having made and written nothing. There is no
   fallback to the user that started the VM, so a config with no `user` is refused the same way.
+  A home that is a symbolic link, or a missing one under a parent others can write, is refused
+  too. Once the lock has made the home, the start checks its owner again and gives the home
+  back on a refusal.
   """
   @spec start_link(Config.t()) :: Supervisor.on_start() | {:refused, term} | {:unknown, term}
   def start_link(%Config{} = c) do
@@ -215,7 +218,7 @@ defmodule CodingAgentFramework do
          :ok <- Home.Owner.check(c),
          # Before anything is opened or written under the home (F-215).
          {:ok, lock} <- Home.Lock.take(c) do
-      case start_tree(c, lock) do
+      case start_made(c, lock) do
         {:ok, sup} ->
           {:ok, sup}
 
@@ -224,6 +227,11 @@ defmodule CodingAgentFramework do
           other
       end
     end
+  end
+
+  # The lock made the home if it was missing: its owner is checked again before the tree writes.
+  defp start_made(c, lock) do
+    with :ok <- Home.Owner.check_made(c), do: start_tree(c, lock)
   end
 
   defp start_tree(c, lock) do
@@ -275,11 +283,17 @@ defmodule CodingAgentFramework do
     end
   end
 
-  @doc "The framework's own tmux server: a socket in the home."
+  @doc """
+  The framework's own tmux server: a socket in the home, which admits the config's
+  `operator_user` when it names one.
+  """
   @spec server(Config.t()) :: {:ok, Tmux.t()} | {:refused, term}
   def server(%Config{} = c) do
     with {:ok, programs} <- programs(c),
-         do: Tmux.CLI.new(programs, {:socket, Config.path(c, "tmux.sock")})
+         do:
+           Tmux.CLI.new(programs, {:socket, Config.path(c, "tmux.sock")},
+             operator: c.operator_user
+           )
   end
 
   @doc """

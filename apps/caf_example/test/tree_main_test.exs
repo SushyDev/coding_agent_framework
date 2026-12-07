@@ -35,7 +35,8 @@ defmodule CodingAgentFramework.Example.TreeMainTest do
       # The start's brief is delivered once its transcript shows it, as 2.1.322 writes it.
       "launch" => %{
         "claude" => ScreenStandIn.write!(dir, "2.1.322", stand_in_idle(), transcript: true),
-        "home" => dir
+        "home" => dir,
+        "user" => user()
       },
       "interval" => 200
     }

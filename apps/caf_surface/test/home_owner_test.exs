@@ -45,6 +45,12 @@ defmodule CodingAgentFramework.Home.OwnerTest do
                %{running_as: user(), expected: "not-#{user()}", home_owner: user()}}}
 
     assert files(home) == []
+
+    # The refusal left nothing held: the same instance, as the declared user, starts.
+    c = %{c | user: user()}
+    start_supervised!({CodingAgentFramework, c})
+    assert File.exists?(Path.join(home, "caf.db"))
+    stop_supervised!({CodingAgentFramework, c.instance})
   end
 
   test "a home another user owns is refused", ctx do
@@ -55,6 +61,31 @@ defmodule CodingAgentFramework.Home.OwnerTest do
 
     assert CodingAgentFramework.start_link(c) == {:refused, {:not_caf_user, owned_by_root()}}
     assert File.ls!(ctx.dir) == ["calm-psi"]
+  end
+
+  test "a home that is a symbolic link is refused, even to the user's own directory", ctx do
+    target = Path.join(ctx.dir, "target")
+    File.mkdir_p!(target)
+    home = Path.join(ctx.dir, "home")
+    File.ln_s!(target, home)
+    c = config(ctx.dir, home, [])
+
+    assert CodingAgentFramework.start_link(c) == {:refused, {:home_is_link, home}}
+    assert files(target) == []
+  end
+
+  test "a missing home under a parent others can write is refused", ctx do
+    parent = Path.join(ctx.dir, "open")
+    File.mkdir_p!(parent)
+    File.chmod!(parent, 0o777)
+    home = Path.join([parent, "not-made", "home"])
+    c = config(ctx.dir, home, [])
+
+    assert CodingAgentFramework.start_link(c) ==
+             {:refused,
+              {:home_parent_open, %{parent: parent, owner: File.stat!(ctx.dir).uid, mode: 0o777}}}
+
+    assert files(parent) == []
   end
 
   test "a config with no user is refused, with no fallback to the running one", ctx do

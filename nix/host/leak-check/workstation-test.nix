@@ -3,8 +3,9 @@
 # configuration with the workstation role on (as an operator's apply does), and snapshots again:
 # bob is unchanged, and alice changed by the `caf` group alone. A stand-in for the embedding
 # app's service runs as caf: it writes a file and starts a tmux server whose socket the group
-# reaches, as the framework's would. Alice reads the file and attaches to the server, and writes
-# nothing; bob does neither.
+# reaches, as the framework's does with `operator_user`. Alice reads the file, attaches to the
+# server and types into the session, and writes no file of caf's; bob does none of these. The
+# app's secret comes from its secrets file, and the unit in the store does not hold it.
 { pkgs, lib, nixosModule, leakCheck }:
 
 let
@@ -15,12 +16,14 @@ let
   # The stand-in app: what the framework's tree does at its start, in the smallest form. Its
   # unit's mask makes the file 0640 and the directory 0750. tmux makes its socket 0600 whatever
   # the mask, keeps a mode set on it after, and lets in only the users `server-access` names: the
-  # app opens it to the group.
+  # app opens it to the group, as `Tmux.CLI` with `operator:` does. The session runs `cat`, so
+  # what alice types shows in its pane.
   app = pkgs.writeShellScript "caf-app-stand-in" ''
     set -eu
     mkdir -p "$HOME/framework"
     echo "a row" > "$HOME/framework/caf.db"
-    tmux -S ${sock} new-session -d -s agent "sleep 3600"
+    printf '%s\n' "''${APP_SECRET:-none}" > "$HOME/framework/secret-seen"
+    tmux -S ${sock} new-session -d -s agent cat
     tmux -S ${sock} server-access -a alice
     chmod g+rw ${sock}
     touch "$HOME/framework/ready"
@@ -41,6 +44,7 @@ let
         app = {
           enable = true;
           execStart = "${app}";
+          secretsFile = "/run/caf-test/app.env";
         };
       };
     };
@@ -92,6 +96,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"/run/booted-system/specialisation/{to}/bin/switch-to-configuration test")
 
     machine.wait_for_unit("multi-user.target")
+    machine.succeed(
+        "mkdir -p /run/caf-test && (umask 077 && echo APP_SECRET=s3cret > /run/caf-test/app.env)"
+    )
     for user in ["alice", "bob"]:
         as_user(user, f"mkdir -p /tmp/leak-{user}")
     switch("off")
@@ -128,11 +135,23 @@ pkgs.testers.runNixOSTest {
         server = machine.succeed("pgrep -u caf -f 'tmux -S ${sock}' | head -n 1").strip()
         assert server, "no tmux server of caf's"
 
+    with subtest("the app's secret comes from its secrets file, not from the store"):
+        machine.succeed("[ \"$(cat /var/lib/caf/framework/secret-seen)\" = s3cret ]")
+        unit = machine.succeed("systemctl show -p FragmentPath --value caf-app.service").strip()
+        machine.succeed(f"grep -q /run/caf-test/app.env {unit}")
+        machine.fail(f"grep -q s3cret $(readlink -f {unit})")
+
     with subtest("alice reads every file and attaches to the session"):
         as_user("alice", "ls /var/lib/caf/framework")
         assert as_user("alice", "cat /var/lib/caf/framework/caf.db").strip() == "a row"
         assert "agent:" in as_user("alice", "${tmux} -S ${sock} list-sessions")
         as_user("alice", "${tmux} -S ${sock} capture-pane -p -t agent")
+
+    with subtest("alice types into the session"):
+        as_user("alice", "${tmux} -S ${sock} send-keys -t agent 'typed by alice' Enter")
+        machine.wait_until_succeeds(
+            "su -l alice -c '${tmux} -S ${sock} capture-pane -p -t agent' | grep -q 'typed by alice'"
+        )
 
     with subtest("alice writes nothing of caf's"):
         fails_as("alice", "touch /var/lib/caf/framework/new")

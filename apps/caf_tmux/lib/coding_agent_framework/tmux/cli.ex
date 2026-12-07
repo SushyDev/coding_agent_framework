@@ -24,6 +24,16 @@ defmodule CodingAgentFramework.Tmux.CLI do
   that holds the server outlives the session it started with. A `systemd-run` that fails refuses
   the start, `{:refused, {:scope, output}}`.
 
+  With `operator: user`, the server admits that other OS user to attach and type (F-467). After each
+  `new_session/4` it runs `server-access -a <user>`, a user tmux already admits included, and
+  adds the group's read and write to the socket's mode. tmux makes its socket `0600` whatever the mask,
+  and lets in only its owner, root and the users `server-access` names; each new session
+  repeats both, so a server started again admits the user again. It needs a socket on this
+  machine, `{:socket, path}` on a local host: `new/3` refuses another as
+  `{:refused, {:operator, :needs_local_socket}}`. A refused `server-access` answers
+  `{:unknown, {:server_access, output}}` and a mode that cannot be set `{:unknown, {:socket_mode,
+  reason}}`, the session made.
+
   A write is one tmux command:
 
       if-shell -F -t %3 '#{&&:#{==:#{pane_id},%3},#{==:#{@tag},alpha}}'
@@ -53,6 +63,7 @@ defmodule CodingAgentFramework.Tmux.CLI do
     :sh,
     :head,
     systemd_run: nil,
+    operator: nil,
     tag: "@caf_session",
     config: "/dev/null",
     timeout: 5_000
@@ -66,6 +77,7 @@ defmodule CodingAgentFramework.Tmux.CLI do
           sh: String.t(),
           head: String.t(),
           systemd_run: String.t() | nil,
+          operator: String.t() | nil,
           tag: String.t(),
           config: String.t(),
           timeout: pos_integer
@@ -75,15 +87,21 @@ defmodule CodingAgentFramework.Tmux.CLI do
   A server handle on the host of `programs`, which must name its tmux and rm (`kill_server/1`
   removes the socket file with it), sh and head (a paste's load reads its text from stdin), and its systemd_run on a host whose `scope` is
   `:systemd_user`. Nothing runs until a call. Options: `:tag`, `:config`,
-  `:timeout`.
+  `:timeout`, `:operator`.
   """
   @spec new(Programs.t(), {:name, String.t()} | {:socket, String.t()}, keyword) ::
-          {:ok, t} | {:refused, {:no_program, list}}
+          {:ok, t} | {:refused, {:no_program, list} | {:operator, :needs_local_socket}}
   def new(%Programs{host: host} = programs, server, opts \\ []) do
-    with {:ok, paths} <- Programs.take(programs, [:tmux, :rm, :sh, :head | scoped(host)]),
+    with :ok <- operator(host, server, Keyword.get(opts, :operator)),
+         {:ok, paths} <- Programs.take(programs, [:tmux, :rm, :sh, :head | scoped(host)]),
          do:
            {:ok, struct!(__MODULE__, [host: host, server: server] ++ Map.to_list(paths) ++ opts)}
   end
+
+  # The socket's mode is set with `File.chmod/2`, so the socket is on this machine.
+  defp operator(_host, _server, nil), do: :ok
+  defp operator(%Host{reach: :local}, {:socket, _}, _user), do: :ok
+  defp operator(_host, _server, _user), do: {:refused, {:operator, :needs_local_socket}}
 
   defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run]
   defp scoped(%Host{scope: :none}), do: []
@@ -111,7 +129,7 @@ defmodule CodingAgentFramework.Tmux.CLI do
     case run(s, args, scope(s)) do
       {:ok, %{status: 0, output: out}} ->
         case String.split(out, "\n", trim: true) do
-          [pane] -> {:ok, pane}
+          [pane] -> with :ok <- admit(s), do: {:ok, pane}
           _ -> {:unknown, {:tmux_output, out}}
         end
 
@@ -123,6 +141,33 @@ defmodule CodingAgentFramework.Tmux.CLI do
 
       other ->
         failure(other)
+    end
+  end
+
+  # tmux refuses to add a user twice, so a user it already admits is the same as one added now.
+  defp admit(%__MODULE__{operator: nil}), do: :ok
+
+  defp admit(%__MODULE__{operator: user} = s) do
+    case run(s, ["server-access", "-a", user]) do
+      {:ok, %{status: 0}} -> open_socket(s)
+      {:ok, %{status: 1, output: "user " <> _ = out}} -> already(s, user, out)
+      other -> failure(other)
+    end
+  end
+
+  defp already(s, user, out) do
+    if String.trim(out) == "user #{user} is already added",
+      do: open_socket(s),
+      else: {:unknown, {:server_access, out}}
+  end
+
+  # tmux keeps a mode set on its socket and changes only the execute bits itself.
+  defp open_socket(%__MODULE__{server: {:socket, path}}) do
+    with {:ok, %File.Stat{mode: mode}} <- File.stat(path),
+         :ok <- File.chmod(path, Bitwise.bor(Bitwise.band(mode, 0o7777), 0o060)) do
+      :ok
+    else
+      {:error, reason} -> {:unknown, {:socket_mode, reason}}
     end
   end
 

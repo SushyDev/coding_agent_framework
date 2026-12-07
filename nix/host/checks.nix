@@ -229,6 +229,15 @@ let
     otherMask.services.caf-host.workstation.app.serviceConfig.UMask = "0002";
     otherGroups.services.caf-host.workstation.app.serviceConfig.SupplementaryGroups = [ "wheel" ];
     otherPath.services.caf-host.workstation.app.environment.PATH = "/run/current-system/sw/bin";
+    otherLocale.services.caf-host.workstation.app.environment.LC_ALL = "C";
+    otherLang.services.caf-host.workstation.app.environment.LANG = "C";
+    otherDir.services.caf-host.workstation.app.serviceConfig.WorkingDirectory = "/";
+    rootPre.services.caf-host.workstation.app.serviceConfig.ExecStartPre = "+/bin/sh -c true";
+    capabilities.services.caf-host.workstation.app.serviceConfig.AmbientCapabilities = "CAP_SYS_ADMIN";
+    envInUnit.services.caf-host.workstation.app.serviceConfig.Environment = "TOKEN=x";
+    envFile.services.caf-host.workstation.app.serviceConfig.EnvironmentFile = "/etc/caf.env";
+    dirMode.services.caf-host.workstation.app.serviceConfig.StateDirectoryMode = "0777";
+    storeSecrets.services.caf-host.workstation.app.secretsFile = "/nix/store/caf-app.env";
   };
   wsProblems =
     let
@@ -248,6 +257,10 @@ let
       (if users.caf.homeMode == "750" && lib.elem "d /var/lib/caf/.config 0750 caf caf -" tmpfiles
        then null else "caf's home or config is not the group's to read")
       (if users.operator.extraGroups == [ "caf" ] then null else "the operator is not in the caf group")
+      (if (samples.workstation { services.caf-host.workstation.app.secretsFile = "/run/secrets/caf-app.env"; })
+          .config.systemd.services.caf-app.serviceConfig.EnvironmentFile == "/run/secrets/caf-app.env"
+          && !(sc ? EnvironmentFile)
+       then null else "the app's secrets file is not its EnvironmentFile alone")
       (if accepted == [ ] then null else "accepted ${builtins.toJSON accepted}")
       (if !(nixosOn.config.systemd.units ? "caf-app.service") && nixosOn.config.users.users.caf.homeMode == "700"
        then null else "a pool host has the workstation's app or home mode")
