@@ -2012,8 +2012,11 @@ any reply does (new-4).
     lease on the host is marked (`end_asked`), and a pool job reads its lease at each slice of
     its wait, so within one `lease_read` its job is ended on its host as `Jobs.cancel/2` ends
     one, its call answers `{:unknown, {:held, fence}}`, and a heavy command's wrapper ends
-    `ended unknown lost held` (69), not asked again. The lease is released once that end is
-    read, as any (`RunningKeepsLease`). **A run is not granted a host where its older job still holds
+    `ended unknown lost held` (69), not asked again. A job whose call is gone (its waiter
+    ended, or a restart cut it) has its row owed, and each settle of that row reads its lease:
+    marked, the job is ended the same way. A job marked before its start is not started: its
+    lease is read once more just before, and its placement is refused `held`, so the run asks
+    the pool again. The lease is released once that end is read, as any (`RunningKeepsLease`). **A run is not granted a host where its older job still holds
     the copy** (F-399, `Pool.tla`'s `NoGrantBesideOwn`): the request carries the job's `run:`,
     written on its lease, and the grant passes over a host where an unreleased lease of the same
     run is (a lost one, its job not yet read ended), since one job per copy would refuse the

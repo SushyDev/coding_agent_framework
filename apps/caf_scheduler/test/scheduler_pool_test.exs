@@ -371,7 +371,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       s = start(ctx)
       assert {:refused, {:unknown_host, "ws"}} = Scheduler.hold_host(s, "ws", "no")
       assert {:refused, {:bad, :why}} = Scheduler.hold_host(s, "a", "")
-      assert {:refused, {:bad, :why}} = Scheduler.hold_host(s, "a", "x", end: :yes)
+      assert {:refused, {:bad, :end}} = Scheduler.hold_host(s, "a", "x", end: :yes)
       other = [pool: nil, db: Path.join(test_dir(), "other.db")]
       s2 = start_supervised!({Scheduler, Keyword.merge(ctx.opts, other)}, id: :no_pool)
       assert {:refused, {:unknown_host, "a"}} = Scheduler.hold_host(s2, "a", "no pool")

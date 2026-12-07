@@ -128,13 +128,18 @@
 (* restart of the Scheduler reads it again (`seen`, what the grant reads,  *)
 (* is rebuilt from `held`, the rows). A hold keeps the work already        *)
 (* granted there (`KeptUnlessEnded`), unless it asks `end`: then every     *)
-(* lease on the host is marked to end (`stop`), the job of each is ended   *)
-(* on its host (`End`, fair for such a lease: Jobs reads the mark on its   *)
-(* lease at each slice of its wait and cancels the job, `StopEnds`), and   *)
-(* the run's waiter is told `lost held` (`Tell`, state "lost"). The lease  *)
-(* is released only once that end is read, as any lease's                  *)
-(* (`RunningKeepsLease`). The shape "held" asks only run 1, which fits     *)
-(* either host, and only host a is held, which keeps it small.             *)
+(* lease on the host not yet released is marked to end (`stop`; `leases`   *)
+(* holds only those, as the code marks each granted lease with no          *)
+(* release). A marked lease not yet placed is refused (`Place` reads the   *)
+(* mark: Jobs reads the lease just before the start, and refuses the       *)
+(* placement `held`, Refuse's "other"). The job of a marked lease that     *)
+(* runs is ended on its host (`End`, fair for such a lease: Jobs reads     *)
+(* the mark at each slice of the job's wait, and, once its waiter is gone  *)
+(* or a restart cut it, at each settle of its owed row, and cancels the    *)
+(* job; `StopEnds`), and the run's waiter is told `lost held` (`Tell`,     *)
+(* state "lost"). The lease is released only once that end is read, as     *)
+(* any lease's (`RunningKeepsLease`). The shape "held" asks only run 1,    *)
+(* which fits either host, and only host a is held, which keeps it small.  *)
 (*                                                                         *)
 (* Fairness: a run that can be granted is granted, and a queued run is     *)
 (* refused at its caller's deadline (a deadline always comes). A job       *)
@@ -392,12 +397,14 @@ Grant(r, h) ==
     /\ meas' = [meas EXCEPT ![h] = @ - NeedCores[r]]
     /\ UNCHANGED <<held, seen, waits, result, hs, age, veto, away, tried>>
 
-\* The placement on the granted host, sent once the host answers while it is live.
+\* The placement on the granted host, sent once the host answers while it is live and its
+\* lease is not marked to end (F-465: Jobs reads the mark just before the start).
 Place(l) ==
     /\ l \in leases
     /\ l.st = "granted"
     /\ rq[l.r] = "granted"
     /\ hs[l.h] = "live"
+    /\ ~l.stop
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "running"]}
     /\ rq' = [rq EXCEPT ![l.r] = "sent"]
     /\ UNCHANGED <<held, seen, waits, fence, result, next, hs, age, meas, veto, away, tried>>
@@ -465,7 +472,8 @@ Leave(r) ==
     /\ UNCHANGED <<held, seen, rq, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The operator holds host a (F-465): one write of its row, read by every grant after it.
-\* `how` "end" also marks every lease on the host to end; "keep" changes no lease.
+\* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
+\* holds); "keep" changes no lease.
 Hold(h, how) ==
     /\ HeldShape /\ h = "a"
     /\ held[h] = "no"

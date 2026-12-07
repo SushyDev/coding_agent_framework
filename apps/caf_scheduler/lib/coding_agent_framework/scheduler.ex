@@ -324,7 +324,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   Answers `{:ok, :held}`, `{:ok, :already_held}` (the first hold's row is kept, and nothing is
   marked), `{:refused, {:unknown_host, host}}` for a host that is not one of the pool's, or
-  `{:refused, {:bad, :why}}`. Options: `end:` (a boolean, false by default) and `timeout:` (ms,
+  `{:refused, {:bad, :why}}`, or `{:refused, {:bad, :end}}`. Options: `end:` (a boolean, false by default) and `timeout:` (ms,
   default 5 000).
 
       Scheduler.hold_host(s, "laptop", "the operator works on it", end: true)
@@ -333,9 +333,13 @@ defmodule CodingAgentFramework.Scheduler do
   @spec hold_host(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, :held | :already_held} | {:refused, term} | {:unknown, term}
   def hold_host(scheduler, host, why, opts \\ []) do
-    if is_binary(why) and why != "" and is_boolean(Keyword.get(opts, :end, false)),
-      do: call(scheduler, {:hold, host, why, Keyword.get(opts, :end, false)}, opts),
-      else: {:refused, {:bad, :why}}
+    end_work = Keyword.get(opts, :end, false)
+
+    cond do
+      not (is_binary(why) and why != "") -> {:refused, {:bad, :why}}
+      not is_boolean(end_work) -> {:refused, {:bad, :end}}
+      true -> call(scheduler, {:hold, host, why, end_work}, opts)
+    end
   end
 
   @doc """
@@ -862,7 +866,9 @@ defmodule CodingAgentFramework.Scheduler do
     t = now(s)
     beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
     leases = if beats != [], do: Table.unreleased(s.db), else: []
-    admitted? = &admitted?(s, &1.req, beats, leases, t)
+    # Read once for every request this pass weighs; the grant's transaction reads it again.
+    holds = if beats != [], do: held_names(s), else: []
+    admitted? = &admitted?(s, &1.req, {beats, leases, holds}, t)
 
     case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age) do
       :none ->
@@ -878,24 +884,27 @@ defmodule CodingAgentFramework.Scheduler do
 
   # A pool request is vetoed by its host's own beat, inside `place/5`, never by this host's
   # pressure (F-370): it is admitted while some fresh pool host takes it.
-  defp admitted?(s, %{host: :pool} = req, beats, leases, t),
-    do: place(s, req, beats, leases, t) != nil
+  defp admitted?(s, %{host: :pool} = req, {beats, leases, holds}, t),
+    do: place(s, req, beats, {leases, holds}, t) != nil
 
-  defp admitted?(s, req, _beats, _leases, _t), do: not bars?(s, req)
+  defp admitted?(s, req, _read, _t), do: not bars?(s, req)
 
   # Pool.tla's Grant: the beats read just before, then one transaction that reads the leases,
   # ranks the hosts and writes the lease on the first, with its host; its id is the fence.
   defp grant(s, %{host: :pool} = req, reserved, beats, t),
-    do: Table.grant_pool(s.db, req, s.capacity, reserved, t, &place(s, req, beats, &1, t))
+    do:
+      Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases ->
+        place(s, req, beats, {leases, held_names(s)}, t)
+      end)
 
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
   # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not held (F-465, the
   # rows read in the grant's transaction), not marked away and holding no lease of the
   # request's run (F-399) or, alone, its copy (F-400, F-402), or nil.
-  defp place(s, req, beats, leases, t) do
+  defp place(s, req, beats, {leases, holds}, t) do
     own = Map.take(req, [:run, :copy, :alone])
-    open = s.pool.hosts -- Enum.map(Table.held_hosts(s.db), & &1.host)
+    open = s.pool.hosts -- holds
     hosts = Pool.hosts(beats, leases, open, t, s.away, own)
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
@@ -903,6 +912,8 @@ defmodule CodingAgentFramework.Scheduler do
       [] -> nil
     end
   end
+
+  defp held_names(s), do: Enum.map(Table.held_hosts(s.db), & &1.host)
 
   # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate.
   defp beats(s), do: with(rows when is_list(rows) <- s.pool.beats.(), do: rows, else: (_ -> []))
