@@ -208,7 +208,8 @@ Breaks == {
     "TwoPrompts",      \* a main past the bound gets its own prompt besides the account's
     "NoDeadline",      \* a limit prompt no one answers waits for good (the design before F-441)
     "EarlyMove",       \* the account's prompt moves a main before its deadline came
-    "BlindGoesOn"      \* a screen the reader could not place goes on at its deadline by the witness
+    "BlindGoesOn",     \* a screen the reader could not place goes on at its deadline by the witness
+    "NoWakeAgain"      \* a prompt past its deadline is not read again: a screen placed later waits
 }
 
 ASSUME Break \in Breaks
@@ -1219,7 +1220,12 @@ Fairness ==
           /\ WF_vars(KeptPool(Away(a))) /\ WF_vars(Kept(Hold(a))) /\ WF_vars(Base(MoveAct(a)))
           /\ WF_vars(KeptPool(LookBound(a))) /\ WF_vars(KeptRow(Mark(a)))
           /\ WF_vars(KeptRow(AcctEnds(a)))
-          /\ WF_vars(Kept(PromptDeadline(a))) /\ WF_vars(KeptPool(AccountDeadline(a)))
+          \* A prompt past its deadline is read again every `look_after` (F-441c), so a deadline
+          \* enabled again and again, as its screen is placed again, is taken. Under NoWakeAgain
+          \* it is read once, and only a deadline that stays enabled is taken.
+          /\ IF Break = "NoWakeAgain"
+             THEN WF_vars(Kept(PromptDeadline(a))) /\ WF_vars(KeptPool(AccountDeadline(a)))
+             ELSE SF_vars(Kept(PromptDeadline(a))) /\ SF_vars(KeptPool(AccountDeadline(a)))
           /\ WF_vars(KeptPool(Tick(a)))
           \* A swept delegate's move is claimed at a check that finds room, however often the other
           \* account's room comes and goes: its look waits for that move, not the screen.
@@ -1305,18 +1311,20 @@ OnePrompt == \A a \in listed : step[a] = "prompt" /\ ~pp[a]
 
 \* What only a person may end (F-441): a screen the framework never types into (the menu after a
 \* press whose outcome is unknown, Claude Code's own wait gone stale), or the prompt past Bound
-\* go-ons in a row that each hit a limit again, or the prompt of a live screen the reader could
-\* not place (F-441c, until F-441b's delivery read).
-PersonsOnly(a) ==
-    \/ live[a] /\ screen[a] \in {"menu", "wait"}
-    \/ pp[a] /\ goes[a] >= Bound
-    \/ live[a] /\ blind[a] /\ step[a] = "prompt"
+\* go-ons in a row that each hit a limit again.
+PersonsOnly(a) == (live[a] /\ screen[a] \in {"menu", "wait"}) \/ (pp[a] /\ goes[a] >= Bound)
+
+\* The prompt of a live screen the reader could not place, for good (F-441c, until F-441b's
+\* delivery read). It must last: a screen placed again later is read again past the deadline,
+\* and goes on. Under NoWakeAgain it is not, and the row is left at its prompt.
+BlindForGood(a) == [](live[a] /\ blind[a] /\ step[a] = "prompt")
 
 \* Liveness: every agent marked limited is limited no more (it went on, or moved), or a person
 \* took it ("leave"), or only a person may end it. An open prompt is no escape (F-441): one no
-\* one answers moves or goes on by itself.
+\* one answers moves or goes on by itself, unless its screen stays unplaced (F-441c).
 NoAgentLeftLimited ==
-    \A a \in Agents : lim[a] > 0 ~> (lim[a] = 0 \/ step[a] = "left" \/ PersonsOnly(a))
+    \A a \in Agents :
+        lim[a] > 0 ~> (lim[a] = 0 \/ step[a] = "left" \/ PersonsOnly(a) \/ BlindForGood(a))
 
 \* Liveness: a claimed move runs, or is a person's prompt: it never stops at its word (F-415).
 MoveEnds == \A a \in Agents : step[a] = "move" ~> step[a] # "move"
