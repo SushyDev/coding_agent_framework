@@ -290,10 +290,11 @@ defmodule CodingAgentFramework.Config do
     data: map}`, or `{:refused, reason}`. The call's entry in `conversation/3`, `look` and
     `transcript` then has those `widgets`, and its `widget_problems` by name. Nothing is
     written. Its `version(opts)` answers the rules' version, any term: an answer is kept by
-    the call's id and that version, so rules that answer a new version are asked again. A
-    function in its place is refused, `{:refused, {:bad, :widget_rules, {:not_widget_rules,
-    value}}}`, as is a module without both callbacks; options that are not data as
-    `tool_hooks`' are. None by default;
+    the call's id, the module, its options and that version, so rules that answer a new
+    version are asked again. A version that raises or runs past the bound is each call's
+    problem, `{:version, why}`. A function in its place is refused, `{:refused, {:bad,
+    :widget_rules, {:not_widget_rules, value}}}`, as is a module without both callbacks;
+    options that are not data as `tool_hooks`' are. None by default;
 
         Config.new(..., widget_rules: {App.Shows, version: 2})
         #=> {:ok, %Config{widget_rules: {App.Shows, [version: 2]}}}

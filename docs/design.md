@@ -4519,14 +4519,19 @@ know a kind shows `data.text`. Every field is read from structure, never parsed 
   past its bound, or a call the read's budget had no time for gives no widget and the entry's
   `widget_problems` by name. The rules are the app's data and may change, so the same
   transcript may show other widgets after an edit: widgets are a view derived at read time,
-  and nothing is written. Each answer is kept, while the reader runs, by the call's id and
-  `rules_version`: the module's `version/1` answers it, or an app's own read passes
-  `rules_version:`. A read again asks only for calls not yet answered. Each call runs within
-  `widget_bound` and a read's calls within `widget_budget`; past the budget the rest show no
-  widget and the read still answers. `transcript` and `look` carry them. A call whose result
-  comes in a later read is handed the input the read before kept (at most 8 KiB of JSON, in
-  the cursor), else nil. A call whose result lies in a newer `before:` block than its call
-  gives no widget, as that block has no name for the call.
+  and nothing is written. Each answer is kept, while the reader runs, by the call's id, the
+  module, its options and `rules_version`: the module's `version/1` answers it within the
+  bound, or an app's own read passes `rules_version:`. A version that raises or runs past the
+  bound is each call's problem, `{:version, why}`, and no widget. A read again asks only for
+  calls not yet answered. Each call runs within `widget_bound` and a read's calls within
+  `widget_budget`; past the budget the rest show no widget and the read still answers. A rule
+  that runs on is killed when its reader's caller dies. `transcript` and `look` carry them.
+  A call's name and input come only from its tool_use line as the reader read it, never from
+  a cursor, which the agent holds and may change. The reader keeps the inputs it read,
+  bounded, the oldest dropped first; a call whose result comes in a later read after its
+  input was dropped gets `:input_gone`, and the rules are not asked. A call whose result lies
+  in a newer `before:` block than its call gives no widget, as that block has no name for the
+  call.
 
 The `transcript` tool's entries carry them: a prompt's `widget`, and its `typed` and
 `injected` when a block was written into it. A panel hides the typed text a widget replaces by

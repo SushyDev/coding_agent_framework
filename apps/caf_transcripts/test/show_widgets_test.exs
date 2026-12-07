@@ -144,7 +144,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
              {"show.after", "tu-1:2"}
            ]
 
-    assert entry.widget_problems == [{1, {:not_show, "delivery.msg"}}]
+    assert entry.widget_problems == [{1, {:bad_kind, "delivery.msg"}}]
   end
 
   test "an error result the rules give nothing gives no widget and no problem", ctx do
@@ -163,12 +163,29 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     File.write!(ctx.path, call("tu-1", @tool, %{path: "a.png"}, 1) <> result("tu-1", "shown", 2))
     spec = &{:ok, [%{kind: "show.image", data: &1}]}
 
+    long = String.duplicate("x", 1_000)
+    kind = &{:ok, [%{kind: &1, data: %{}}]}
+
+    # Each problem is the reader's shape, never the app's whole term.
     cases = [
-      {fn _, _ -> {:ok, [%{kind: "delivery.msg", data: %{}}]} end,
-       [{0, {:not_show, "delivery.msg"}}]},
-      {fn _, _ -> {:ok, [%{kind: "show.image"}]} end, [{0, {:bad_spec, %{kind: "show.image"}}}]},
-      {fn _, _ -> :shown end, [{:bad_answer, :shown}]},
+      {fn _, _ -> kind.("delivery.msg") end, [{0, {:bad_kind, "delivery.msg"}}]},
+      {fn _, _ -> kind.("show.Image") end, [{0, {:bad_kind, "show.Image"}}]},
+      {fn _, _ -> kind.("show.") end, [{0, {:bad_kind, "show."}}]},
+      {fn _, _ -> kind.("show." <> long) end,
+       [{0, {:bad_kind, binary_part("show." <> long, 0, 64)}}]},
+      {fn _, _ -> {:ok, [%{kind: "show.image"}]} end, [{0, {:bad_data, :not_map}}]},
+      {fn _, _ -> {:ok, [%{data: %{}}]} end, [{0, {:bad_spec, :no_kind}}]},
+      {fn _, _ -> {:ok, [{:show, long}]} end, [{0, {:bad_spec, :not_map}}]},
+      {fn _, _ -> {:ok, [%{kind: "show.image", data: %{}} | :tail]} end,
+       [{:bad_answer, :not_list}]},
+      {fn _, _ -> {:ok, long} end, [{:bad_answer, :not_list}]},
+      {fn _, _ -> {:shown, long} end, [{:bad_answer, :not_ok}]},
       {fn _, _ -> {:refused, :no_image} end, [{:refused, :no_image}]},
+      {fn _, _ -> {:refused, long} end, [{:refused, String.duplicate("x", 256)}]},
+      {fn _, _ -> {:refused, {:big, List.duplicate(1, 500)}} end,
+       [{:refused, inspect({:big, List.duplicate(1, 500)}, limit: 20)}]},
+      {fn _, _ -> spec.(%{list: [1 | 2]}) end, [{0, {:bad_data, :not_json}}]},
+      {fn _, _ -> raise long end, [{:raised, String.duplicate("x", 256)}]},
       {fn _, _ -> {:ok, List.duplicate(%{kind: "show.image", data: %{}}, 9)} end,
        [{:too_many, 9}]},
       {fn _, _ -> spec.(%{at: {1, 2}}) end, [{0, {:bad_data, :not_json}}]},
@@ -225,14 +242,18 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
 
     assert_received {:running, first}
     assert_received {:running, second}
-    refute Process.alive?(first) or Process.alive?(second)
+    # Each worker dies by its link once its watcher is killed at the bound.
+    for rule <- [first, second] do
+      watched = Process.monitor(rule)
+      assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, 5_000
+    end
 
     # Neither is kept: a read with time for them asks again, and the fast ones answer.
     {:ok, %{entries: entries}} = read(ctx, widget_rules: {Fun, &image/2})
     assert Enum.map(shows(entries), & &1.ref) == ~w(tu-1:0 tu-2:0 tu-3:0 tu-4:0)
   end
 
-  test "an answer is kept by call and rules version; a new version asks again", ctx do
+  test "an answer is kept by call, rules and version; a new version asks again", ctx do
     File.write!(ctx.path, call("tu-1", @tool, %{path: "a.png"}, 1) <> result("tu-1", "shown", 2))
     test = self()
 
@@ -246,6 +267,16 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     assert first.widgets == again.widgets
     assert_received {:asked, 1}
     refute_received {:asked, _}
+
+    # Other options of the same module are other rules: asked again at the same version.
+    other = fn pair, context ->
+      send(test, {:asked, :other})
+      rules.(pair, context)
+    end
+
+    {:ok, %{entries: [_entry]}} = read(ctx, widget_rules: {Fun, other})
+    assert_received {:asked, :other}
+    assert_received {:asked, 1}
 
     # An edit of the rules is a new version: the same call shows what the new rules say.
     edited = fn _pair, context ->
@@ -270,9 +301,128 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     File.write!(ctx.path, result("tu-1", "shown", 2), [:append])
     {:ok, %{entries: [ended]}} = read(ctx, from: next)
 
-    # The call came in the earlier read, so its input is nil, and the rules still had it.
+    # The call came in the earlier read, so its input is nil, and the reader still had it.
     assert %{done: true, input: nil, widgets: [%{ref: "tu-1:0", data: %{path: "a.png"}}]} = ended
-    refute Map.has_key?(ended, :kept_input)
+  end
+
+  test "a cursor carries no input, and a forged one never changes what the rules see", ctx do
+    File.write!(ctx.path, call("tu-1", "Bash", %{command: "rm x"}, 1))
+    {:ok, %{next: next}} = read(ctx)
+    cursor = next |> Base.url_decode64!(padding: false) |> :erlang.binary_to_term()
+    assert %{open: %{"tu-1" => open}} = cursor.main
+    assert Map.keys(open) == [:name, :started_at]
+
+    # The agent holds the cursor: it names the call a show call under the real id.
+    forged =
+      put_in(cursor, [:main, :open, "tu-1", :name], @tool)
+      |> :erlang.term_to_binary()
+      |> Base.url_encode64(padding: false)
+
+    test = self()
+
+    rules = fn pair, context ->
+      send(test, {:asked, pair.tool, pair.input})
+      image(pair, context)
+    end
+
+    File.write!(ctx.path, result("tu-1", "done", 2), [:append])
+    {:ok, %{entries: [ended]}} = read(ctx, from: forged, widget_rules: {Fun, rules})
+    assert_received {:asked, "Bash", %{"command" => "rm x"}}
+    refute Map.has_key?(ended, :widgets)
+  end
+
+  test "a result whose call this reader never read gets :input_gone, the rules unasked", ctx do
+    File.write!(ctx.path, call("tu-1", @tool, %{path: "a.png"}, 1))
+    {:ok, %{next: next}} = read(ctx)
+    File.write!(ctx.path, result("tu-1", "shown", 2), [:append])
+
+    # Another reader holds no input for the call: only the cursor names it.
+    opts = [programs: programs(), accounts: ["a"], db: Path.join(test_dir(), "other.db")]
+    {:ok, other} = Transcripts.start_link(opts)
+    test = self()
+    rules = fn pair, _context -> send(test, {:asked, pair.tool_use_id}) end
+    widget = [widget_rules: {Fun, rules}, widget_context: @context, from: next]
+    {:ok, %{entries: [ended]}} = Transcripts.conversation(other, ctx.path, widget)
+
+    assert ended.widget_problems == [:input_gone]
+    refute Map.has_key?(ended, :widgets)
+    refute_received {:asked, _}
+  end
+
+  test "the reader keeps at most 2,000 inputs and drops the oldest first" do
+    alias CodingAgentFramework.Transcripts.Shows
+
+    tables = Shows.tables()
+    bounds = %{bound: 500, budget: 2_000, path: "s.jsonl", tables: tables}
+    open = &%{kind: "tool_call", id: "tu-#{&1}", name: @tool, input: %{"n" => &1}, done: false}
+    Shows.shown(Enum.map(1..2_001, open), {Fun, &image/2}, @context, bounds)
+
+    ended =
+      &(%{open.(&1) | input: nil, done: true}
+        |> Map.merge(%{result: "shown", is_error: false, ended_at: 9, agent: nil}))
+
+    [oldest, newest] = Shows.shown([ended.(1), ended.(2_001)], {Fun, &image/2}, @context, bounds)
+    assert oldest.widget_problems == [:input_gone]
+    assert [%{ref: "tu-2001:0"}] = newest.widgets
+    assert :ets.lookup_element(tables.inputs, :count, 2) == 2_000
+  end
+
+  defmodule Versioned do
+    # Rules whose `version/1` is the test's: options `{rules, version}`, each a function.
+    @behaviour CodingAgentFramework.WidgetRules
+    def rules(pair, context, {rules, _version}), do: rules.(pair, context)
+    def version({_rules, version}), do: version.()
+  end
+
+  test "a version that raises or hangs is each call's problem, never a version", ctx do
+    File.write!(ctx.path, call("tu-1", @tool, %{path: "a.png"}, 1) <> result("tu-1", "shown", 2))
+    context = Map.delete(@context, :rules_version)
+    hang = fn -> Process.sleep(60_000) end
+    long = String.duplicate("x", 1_000)
+
+    for {version, problem} <- [
+          {fn -> raise long end, {:version, {:raised, String.duplicate("x", 256)}}},
+          {hang, {:version, :timeout}}
+        ] do
+      rules = {Versioned, {&image/2, version}}
+      opts = [widget_rules: rules, widget_context: context, widget_bound: 100]
+      {:ok, %{entries: [entry]}} = read(ctx, opts)
+      assert entry.widget_problems == [problem]
+      refute Map.has_key?(entry, :widgets)
+    end
+
+    # A version that answers is the context's for the rules.
+    test = self()
+
+    rules = fn pair, c ->
+      send(test, {:version, c.rules_version})
+      image(pair, c)
+    end
+
+    opts = [widget_rules: {Versioned, {rules, fn -> 7 end}}, widget_context: context]
+    {:ok, %{entries: [entry]}} = read(ctx, opts)
+    assert [%{ref: "tu-1:0"}] = entry.widgets
+    assert_received {:version, 7}
+  end
+
+  test "a rule still running dies with the read's caller", ctx do
+    File.write!(ctx.path, call("tu-1", @tool, %{path: "a.png"}, 1) <> result("tu-1", "shown", 2))
+    test = self()
+
+    hang = fn _pair, _context ->
+      send(test, {:running, self()})
+      Process.sleep(60_000)
+    end
+
+    caller =
+      spawn(fn ->
+        read(ctx, widget_rules: {Fun, hang}, widget_bound: 60_000, widget_budget: 60_000)
+      end)
+
+    assert_receive {:running, rule}, 5_000
+    watched = Process.monitor(rule)
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^watched, :process, ^rule, _reason}, 5_000
   end
 
   test "paging back and on never doubles or drops a show widget", ctx do

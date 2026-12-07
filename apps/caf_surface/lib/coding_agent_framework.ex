@@ -395,7 +395,9 @@ defmodule CodingAgentFramework do
   at most, 1 MB). With the config's `widget_rules`, a call whose result is read has the
   app's `show.*` `widgets` and its `widget_problems` (F-478, `Transcripts.conversation/3`),
   the context the agent's row: its name, session, project and cwd. `rules_version:` is the
-  rules' version for this read, else the rules' `version/1` answers it.
+  rules' version for this read, else the rules' `version/1` answers it within the rules'
+  bound. When it raises or runs past the bound, each call whose result is read has
+  `widget_problems: [{:version, why}]` and no widgets.
 
   `{:refused, :no_instance}`; `{:refused, :unknown_agent}` for a name with no agent row;
   `{:refused, {:no_session, status}}` before its session is known; `{:refused, :no_file}`;
@@ -425,20 +427,21 @@ defmodule CodingAgentFramework do
   # The config's widget rules and the context they read (F-478).
   defp widget_opts(%{widget_rules: nil}, _row, _opts), do: []
 
+  # With no `rules_version:`, `Transcripts.Shows` asks the rules' `version/1`, within its bound,
+  # and a version that fails is each call's problem, never a version.
   defp widget_opts(c, row, opts) do
-    version =
-      case {Keyword.fetch(opts, :rules_version), c.widget_rules} do
-        {{:ok, version}, _} -> version
-        {:error, {module, rules_opts}} -> module.version(rules_opts)
-      end
-
     context = %{
       agent: row.name,
       session: row[:session_id],
       project: row[:project],
-      cwd: row[:cwd],
-      rules_version: version
+      cwd: row[:cwd]
     }
+
+    context =
+      case Keyword.fetch(opts, :rules_version) do
+        {:ok, version} -> Map.put(context, :rules_version, version)
+        :error -> context
+      end
 
     [widget_rules: c.widget_rules, widget_context: context]
   end

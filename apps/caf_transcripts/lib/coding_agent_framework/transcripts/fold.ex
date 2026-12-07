@@ -161,8 +161,6 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @refused ~w(permission-rule automode-blocked automode-unavailable automode-parsing-error)
   @kept_refusals 50
   @kept_inputs 50
-  # An open call's input kept for the app's widget rules (F-478, `opened/4`), in bytes of JSON.
-  @kept_input 8_192
   @input_bound 65_536
   @reason_bound 4_000
   # Open background commands and pending stops (F-443): at most this many of each are kept.
@@ -506,9 +504,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   - `"assistant"`: `text`, one text block of a reply;
   - `"tool_call"`: `id`, `name`, `input`, `result` (its text, at most 20,000 characters),
     `is_error`, `duration_ms`, `done`, and once done `ended_at`, its result's time (F-478). A
-    call whose result is in a later read has `done: false` and `result` nil; that read gives the call again under the same `id`, done, its
-    `input` nil, its `name` and `duration_ms` from `open:`, and `kept_input` when `open:` kept
-    the call's input (`opened/4`, F-478);
+    call whose result is in a later read has `done: false` and `result` nil; that read gives
+    the call again under the same `id`, done, its `input` nil, its `name` and `duration_ms`
+    from `open:`;
   - `"notice"`: `text`, a task's `<task-notification>`, with its `task_id` and `status`, and
     `typed` and `injected` as a prompt's;
   - `"interrupt"`: `tool_use`, true when the key ended a tool call;
@@ -526,8 +524,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   Options: `limit:` (entries at most; a line's entries are never split, so a first line with
   more than `limit` is answered whole), `open:` and `queue:` (from the last read), `at:` (the
-  byte `bytes` starts at), `agent:`, and `inputs:`, true when `open` keeps each call's input
-  (`opened/4`).
+  byte `bytes` starts at) and `agent:`.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> go = ~s({"type":"user","uuid":"u1","message":{"content":"Go.\\\\n\\\\n[delivery d-1]"}}\\n)
@@ -553,8 +550,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       queue: Keyword.get(opts, :queue, []),
       limit: Keyword.fetch!(opts, :limit),
       at: Keyword.get(opts, :at, 0),
-      agent: Keyword.get(opts, :agent),
-      inputs: Keyword.get(opts, :inputs, false)
+      agent: Keyword.get(opts, :agent)
     }
 
     acc = entry_lines(acc, bytes)
@@ -677,7 +673,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     %{none | new: [Map.put(entry, :error, e["apiError"])]}
   end
 
-  defp of_line("assistant", %{"message" => %{"content" => content}}, base, none, acc)
+  defp of_line("assistant", %{"message" => %{"content" => content}}, base, none, _acc)
        when is_list(content) do
     Enum.reduce(content, none, fn
       %{"type" => "text", "text" => t}, got when is_binary(t) ->
@@ -698,7 +694,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
             done: false
           })
 
-        open = Map.put(got.open, id, opened(name, base.at, b["input"], acc.inputs))
+        open = Map.put(got.open, id, %{name: name, started_at: base.at})
         open = if map_size(open) > @kept_open, do: Map.delete(open, oldest(open)), else: open
         %{got | new: got.new ++ [call], open: open}
 
@@ -750,26 +746,6 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp queued(queue, _op, _e, _base), do: queue
 
-  @doc """
-  An open call as `entries/2`'s `open:` keeps it: its `name` and `started_at`, and with
-  `inputs` true its `input` when that is at most 8 KiB of JSON (F-478), so a read that ends
-  the call can hand the app's widget rules the input the call came with.
-
-      iex> alias CodingAgentFramework.Transcripts.Fold
-      iex> Fold.opened("show_proof", 5, %{"claim" => "c"}, true)
-      %{name: "show_proof", started_at: 5, input: %{"claim" => "c"}}
-      iex> Fold.opened("Bash", 5, %{"command" => "ls"}, false)
-      %{name: "Bash", started_at: 5}
-  """
-  @spec opened(String.t() | nil, integer | nil, term, boolean) :: map
-  def opened(name, started_at, input, inputs) do
-    open = %{name: name, started_at: started_at}
-
-    if inputs and byte_size(JSON.encode!(input)) <= @kept_input,
-      do: Map.put(open, :input, input),
-      else: open
-  end
-
   defp oldest(open),
     do: open |> Enum.min_by(fn {_, c} -> c.started_at || 0 end) |> elem(0)
 
@@ -788,12 +764,6 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       nil ->
         started = Map.get(got.open, id, %{name: nil, started_at: nil})
         call = Map.merge(base, %{kind: "tool_call", id: id, name: started.name, input: nil})
-        # The input `opened/4` kept for the app's widget rules; `input` stays nil, as it says
-        # the call came in an earlier read.
-        call =
-          if is_map_key(started, :input),
-            do: Map.put(call, :kept_input, started.input),
-            else: call
 
         %{
           got

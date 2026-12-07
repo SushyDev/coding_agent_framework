@@ -806,7 +806,7 @@ defmodule CodingAgentFramework.MCP do
   within its `timeout`, or `:tool_timeout` less `:margin`. `:widget_rules` (optional, F-478)
   is the app's widget rules, as `Transcripts.conversation/3` takes them, for `look` and
   `transcript`, `{module, opts}` (`CodingAgentFramework.WidgetRules`); their version is
-  `module.version(opts)`, read within the step.
+  `module.version(opts)`, asked within the rules' bound at each read.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1466,20 +1466,13 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # The app's widget rules and the context they read (F-478): the agent, its session and
-  # project, and the rules' version, read once per read within the step.
+  # The app's widget rules and the context they read (F-478): the agent, its session, project
+  # and cwd. The rules' version is `Transcripts.Shows`' to ask, within its bound: a version that
+  # fails is each call's problem, never a version.
   defp widget_opts(%{widget_rules: nil}, _a), do: []
 
-  defp widget_opts(%{widget_rules: {module, opts}} = ctx, a) do
-    version = bounded(ctx.step, fn -> module.version(opts) end)
-
-    context = %{
-      agent: a.name,
-      session: a[:session_id],
-      project: a[:project],
-      cwd: a[:cwd],
-      rules_version: version
-    }
+  defp widget_opts(ctx, a) do
+    context = %{agent: a.name, session: a[:session_id], project: a[:project], cwd: a[:cwd]}
 
     [widget_rules: ctx.widget_rules, widget_context: context]
   end

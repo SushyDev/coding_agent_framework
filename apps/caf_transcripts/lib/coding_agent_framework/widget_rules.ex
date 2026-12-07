@@ -8,7 +8,9 @@ defmodule CodingAgentFramework.WidgetRules do
     and `opts`. It answers `{:ok, specs}`, each `%{kind: "show." <> _, data: map}`
     (`CodingAgentFramework.Widget.show/3` checks it), or `{:refused, reason}`.
   - `version/1` takes `opts` and answers the rules' version, any term. An answer is kept by
-    the call's id and that version, so rules that answer a new version are asked again.
+    the call's id, the module, its options and that version, so rules that answer a new
+    version are asked again. A version that raises or runs past the bound is each call's
+    problem, `{:version, why}`, and no call gets a widget.
 
       defmodule App.Shows do
         @behaviour CodingAgentFramework.WidgetRules
