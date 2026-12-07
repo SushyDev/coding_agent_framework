@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
-  alias CodingAgentFramework.Transcripts.{Fold, Table}
+  alias CodingAgentFramework.Transcripts.{Fold, Shows, Table}
 
   @timeout 10_000
   # The label of each reader's table of offsets (`offset/4`); not a registered name.
@@ -313,6 +313,18 @@ defmodule CodingAgentFramework.Transcripts do
   (`Fold.join/2`, F-449). The function runs in the caller, after the read and outside its
   `timeout:`, and its other answers are the call's.
 
+  With `widget_rules:`, the app's rules as `{module, opts}` (`CodingAgentFramework.WidgetRules`),
+  every call whose result the read holds gets the app's `show.*` widgets, or its problems
+  (`Transcripts.Shows`, F-478). `widget_context:` is the context, `%{agent, session, project,
+  cwd, rules_version}`; with no `rules_version`, the rules' `version/1` answers it. An answer
+  is kept while the reader runs, so a read again asks only for calls it has not answered. The
+  rules run in the caller, after the read and outside its `timeout:`, each within
+  `widget_bound:` (ms, default 500) and all within `widget_budget:` (ms, default 2,000). A
+  call's name and input come only from its tool_use line, as a read of this reader read it:
+  never from a cursor. A call whose result comes in a later read than its call gets
+  `:input_gone` when the reader no longer holds that input. A call whose result is in a newer
+  `before:` block than its call, across the blocks' edge, gives no widget.
+
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
   reason}}` when the host's shell fails or cannot be reached, `{:refused, {:host, reason}}`
@@ -333,7 +345,7 @@ defmodule CodingAgentFramework.Transcripts do
          {:ok, cursor} <- cursor(read),
          {:ok, state} <- reader(transcripts, read.timeout),
          {:ok, got} <- read_conversation(state, path, cursor, read) do
-      joined(got, widgets)
+      joined(shown(got, read, path, state.shows), widgets)
     end
   end
 
@@ -388,6 +400,13 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
+  defp shown(got, %{rules: nil}, _path, _tables), do: got
+
+  defp shown(got, read, path, tables) do
+    bounds = %{bound: read.bound, budget: read.budget, path: path, tables: tables}
+    %{got | entries: Shows.shown(got.entries, read.rules, read.context, bounds)}
+  end
+
   defp joined(got, widgets) do
     uuids = for %{kind: "prompt", message: u} <- got.entries, is_binary(u), uniq: true, do: u
 
@@ -408,16 +427,43 @@ defmodule CodingAgentFramework.Transcripts do
       limit: Keyword.get(opts, :limit, 100),
       max: Keyword.get(opts, :max_bytes, @first_read),
       subagents: Keyword.get(opts, :subagents, false),
-      timeout: Keyword.get(opts, :timeout, 6 * @timeout)
+      timeout: Keyword.get(opts, :timeout, 6 * @timeout),
+      rules: Keyword.get(opts, :widget_rules),
+      context: Keyword.get(opts, :widget_context, %{}),
+      bound: Keyword.get(opts, :widget_bound, 500),
+      budget: Keyword.get(opts, :widget_budget, 2_000)
     }
 
     cond do
-      read.from != nil and read.before != nil -> {:refused, {:bad, :before}}
-      not (is_integer(read.timeout) and read.timeout >= 0) -> {:refused, {:bad, :timeout}}
-      not (is_integer(read.limit) and read.limit in 1..@max_limit) -> {:refused, {:bad, :limit}}
-      not (is_integer(read.max) and read.max > 0) -> {:refused, {:bad, :max_bytes}}
-      not is_boolean(read.subagents) -> {:refused, {:bad, :subagents}}
-      true -> {:ok, read}
+      read.from != nil and read.before != nil ->
+        {:refused, {:bad, :before}}
+
+      not (is_integer(read.timeout) and read.timeout >= 0) ->
+        {:refused, {:bad, :timeout}}
+
+      not (is_integer(read.limit) and read.limit in 1..@max_limit) ->
+        {:refused, {:bad, :limit}}
+
+      not (is_integer(read.max) and read.max > 0) ->
+        {:refused, {:bad, :max_bytes}}
+
+      not is_boolean(read.subagents) ->
+        {:refused, {:bad, :subagents}}
+
+      not match?(nil, read.rules) and not match?({m, _} when is_atom(m), read.rules) ->
+        {:refused, {:bad, :widget_rules}}
+
+      not is_map(read.context) ->
+        {:refused, {:bad, :widget_context}}
+
+      not (is_integer(read.bound) and read.bound > 0) ->
+        {:refused, {:bad, :widget_bound}}
+
+      not (is_integer(read.budget) and read.budget > 0) ->
+        {:refused, {:bad, :widget_budget}}
+
+      true ->
+        {:ok, read}
     end
   end
 
@@ -486,7 +532,17 @@ defmodule CodingAgentFramework.Transcripts do
       # with this process, and no caller trusts an offset a reader that died left behind.
       offsets = :ets.new(@offsets, [:set, :protected, read_concurrency: true])
       true = :ets.insert(offsets, for({key, s} <- folds, do: {key, s.fold.offset}))
-      reader = %{host: host, programs: paths, timeout: Keyword.get(opts, :timeout, @timeout)}
+      # Each `conversation/3` caller keeps the app's widget rules' answers and the calls'
+      # inputs here (F-478, `Shows`). The tables end with this process, as the offsets do.
+      shows = Shows.tables()
+
+      reader = %{
+        host: host,
+        programs: paths,
+        timeout: Keyword.get(opts, :timeout, @timeout),
+        shows: shows
+      }
+
       # What `conversation/3` reads with, in the caller's process (F-453): set once, here.
       true = :ets.insert(offsets, {:reader, reader})
 

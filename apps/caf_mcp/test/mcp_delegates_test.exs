@@ -108,7 +108,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
          place: fn _ -> {:refused, :none} end,
          tool_timeout: 600_000,
          margin: 60_000,
-         efforts: @efforts}
+         efforts: @efforts,
+         widget_rules: {__MODULE__, version: 1}}
       )
 
     tokens =
@@ -871,6 +872,18 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
       do: IO.puts("#{what}: before #{before} bytes, now #{now} bytes")
   end
 
+  # The app's show tool (F-478): its call is shown as an image.
+  # The app's widget rules (`CodingAgentFramework.WidgetRules`): an image per show call, with
+  # the context the rules read.
+  def version(opts), do: opts[:version]
+
+  def rules(%{tool: "mcp__app__show_image", input: input}, context, _opts) do
+    seen = Map.take(context, [:agent, :project, :cwd, :rules_version])
+    {:ok, [%{kind: "show.image", data: Map.put(seen, :path, input["path"])}]}
+  end
+
+  def rules(_pair, _context, _opts), do: {:ok, []}
+
   test "message stores a ref and quiet, refused by name; transcript shows the widgets", ctx do
     start(ctx, "main", "app", "unit/one")
     {:ok, tree} = settle(ctx, 1, &(&1.state == "idle"))
@@ -901,12 +914,37 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
           ],
           do: JSON.encode!(%{type: "user", uuid: u, message: %{role: "user", content: text}})
 
+    # And a call of the app's show tool with its result.
+    use = %{type: "tool_use", id: "tu-1", name: "mcp__app__show_image", input: %{path: "a.png"}}
+    done = %{type: "tool_result", tool_use_id: "tu-1", content: "shown"}
+
+    lines =
+      lines ++
+        [
+          JSON.encode!(%{type: "assistant", uuid: "a1", message: %{id: "m1", content: [use]}}),
+          JSON.encode!(%{type: "user", uuid: "r1", message: %{content: [done]}})
+        ]
+
     File.write!(path, Enum.map_join(lines, &(&1 <> "\n")))
     {:ok, %{failed: []}} = Transcripts.read(ctx.transcripts, [{"work", sid, path}])
     {:ok, _} = settle(ctx, 1, &is_binary(&1.transcript))
 
-    assert %{"ok" => %{"entries" => [delivered, mixed, quoted]}} =
+    assert %{"ok" => %{"entries" => [delivered, mixed, quoted, shown]}} =
              tool(ctx, "main", "transcript", %{"agent" => "app-unit-one"})
+
+    image = %{"kind" => "show.image", "ref" => "tu-1:0", "source" => "app"}
+    assert %{"kind" => "tool_call", "widgets" => [w]} = shown
+    assert Map.take(w, Map.keys(image)) == image
+
+    # The rules read the agent's row as their context, and the rules' version.
+    assert %{"path" => "a.png", "agent" => "app-unit-one", "project" => "app"} = w["data"]
+    assert {is_binary(w["data"]["cwd"]), w["data"]["rules_version"]} == {true, 1}
+
+    # `look` carries it as it carries the other widgets.
+    assert %{"ok" => %{"entries" => looked}} =
+             tool(ctx, "main", "look", %{"agent" => "app-unit-one"})
+
+    assert %{"widgets" => [^w]} = List.last(looked)
 
     assert %{"kind" => "prompt", "widget" => widget} = delivered
     refute Map.has_key?(delivered, "typed")

@@ -503,9 +503,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     (`compact/2`), and nothing typed. A delivered message gets its `widget` from `join/2`;
   - `"assistant"`: `text`, one text block of a reply;
   - `"tool_call"`: `id`, `name`, `input`, `result` (its text, at most 20,000 characters),
-    `is_error`, `duration_ms` and `done`. A call whose result is in a later read has `done:
-    false` and `result` nil; that read gives the call again under the same `id`, done, its
-    `input` nil, its `name` and `duration_ms` from `open:`;
+    `is_error`, `duration_ms`, `done`, and once done `ended_at`, its result's time (F-478). A
+    call whose result is in a later read has `done: false` and `result` nil; that read gives
+    the call again under the same `id`, done, its `input` nil, its `name` and `duration_ms`
+    from `open:`;
   - `"notice"`: `text`, a task's `<task-notification>`, with its `task_id` and `status`, and
     `typed` and `injected` as a prompt's;
   - `"interrupt"`: `tool_use`, true when the key ended a tool call;
@@ -776,7 +777,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   defp finish(call, started, text, is_error, ended_at) do
     duration = if is_integer(started) and is_integer(ended_at), do: max(ended_at - started, 0)
-    Map.merge(call, %{result: text, is_error: is_error, duration_ms: duration, done: true})
+    ended = %{result: text, is_error: is_error, duration_ms: duration, done: true}
+    Map.merge(call, Map.put(ended, :ended_at, ended_at))
   end
 
   defp prompt_entry(content, base) do

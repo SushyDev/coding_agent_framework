@@ -100,7 +100,9 @@ defmodule CodingAgentFramework.MCP do
     came before; absent once the file's start was read); with no cursor, the newest page.
     A prompt that Claude Code wrote a block into has `typed` (what a person typed, maybe `""`)
     and `injected`, a widget per block, and a notice its `injected`; a compact summary and a
-    delivered message's prompt have their `widget` (`Mailbox.widgets/4`, F-449).
+    delivered message's prompt have their `widget` (`Mailbox.widgets/4`, F-449). In both
+    `look` and `transcript`, a call whose result is read has the app's `show.*` `widgets`,
+    and its `widget_problems`, as its `:widget_rules` give them (F-478).
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
     as before. A main session is refused `no_screen`: `screen` reads it.
   - `look(ask)` (F-468): the stored answer to the caller's ask, which its marker
@@ -250,7 +252,16 @@ defmodule CodingAgentFramework.MCP do
   @entry_fields %{
     "prompt" => [:text, :images, :typed, :injected, :widget],
     "assistant" => [:text],
-    "tool_call" => [:id, :name, :input, :result, :is_error, :duration_ms],
+    "tool_call" => [
+      :id,
+      :name,
+      :input,
+      :result,
+      :is_error,
+      :duration_ms,
+      :widgets,
+      :widget_problems
+    ],
     "notice" => [:text, :status, :injected],
     "interrupt" => [:tool_use],
     "system" => [:subtype, :text, :error]
@@ -792,7 +803,10 @@ defmodule CodingAgentFramework.MCP do
   bundles (`CodingAgentFramework.Extension`), checked whole at start, which stops with the
   first refusal: their tools are served beside the framework's, each listed and called only
   where its scope holds the caller (`Grants.may_call?/3`), and called as `Extension.run/4`
-  within its `timeout`, or `:tool_timeout` less `:margin`.
+  within its `timeout`, or `:tool_timeout` less `:margin`. `:widget_rules` (optional, F-478)
+  is the app's widget rules, as `Transcripts.conversation/3` takes them, for `look` and
+  `transcript`, `{module, opts}` (`CodingAgentFramework.WidgetRules`); their version is
+  `module.version(opts)`, asked within the rules' bound at each read.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -1292,7 +1306,8 @@ defmodule CodingAgentFramework.MCP do
           # A delivered message's prompt gets its row's widget, only a row to this agent (F-449).
           {mailbox, server} = ctx.mailbox
           widgets = &mailbox.widgets(server, a.name, &1, timeout: ctx.step)
-          page(conversation(mod, t, a, opts ++ [timeout: ctx.step, widgets: widgets]))
+          read = [timeout: ctx.step, widgets: widgets] ++ widget_opts(ctx, a)
+          page(conversation(mod, t, a, opts ++ read))
       end
     end
   end
@@ -1395,10 +1410,15 @@ defmodule CodingAgentFramework.MCP do
   defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
       read =
-        conversation(tmod, t, a,
-          limit: @look_entries,
-          max_bytes: @conversation_bytes,
-          timeout: ctx.step
+        conversation(
+          tmod,
+          t,
+          a,
+          [
+            limit: @look_entries,
+            max_bytes: @conversation_bytes,
+            timeout: ctx.step
+          ] ++ widget_opts(ctx, a)
         )
 
       answer =
@@ -1444,6 +1464,17 @@ defmodule CodingAgentFramework.MCP do
       {:refused, :not_followed} -> "not followed (interactive)"
       text -> text
     end
+  end
+
+  # The app's widget rules and the context they read (F-478): the agent, its session, project
+  # and cwd. The rules' version is `Transcripts.Shows`' to ask, within its bound: a version that
+  # fails is each call's problem, never a version.
+  defp widget_opts(%{widget_rules: nil}, _a), do: []
+
+  defp widget_opts(ctx, a) do
+    context = %{agent: a.name, session: a[:session_id], project: a[:project], cwd: a[:cwd]}
+
+    [widget_rules: ctx.widget_rules, widget_context: context]
   end
 
   # The tree's agent names its transcript once the transcripts' reader has read it; before
@@ -2138,6 +2169,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
+      ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
       {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}}

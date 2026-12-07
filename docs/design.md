@@ -4505,6 +4505,33 @@ know a kind shows `data.text`. Every field is read from structure, never parsed 
   `injected.subagent_handback`, `injected.hook_feedback`, `injected.system_reminder`, and
   `injected.<tag>` for the version's other envelopes). Text that is no block of the version
   stays in `typed`: nothing is hidden by a guess.
+- **An app's widget rules** (F-478, decided 2026-12-07): an agent posts a proof, an image, a
+  file or a video into the chat on purpose, through one of the app's MCP tools. The config's
+  `widget_rules` is data, `{module, opts}`, as the app's other callbacks are
+  (`CodingAgentFramework.WidgetRules`). The module's `rules/3` takes a call's `pair`,
+  `%{tool, input, result, is_error, tool_use_id, at}` (`at` the result's time), a `context`,
+  `%{agent, session, project, cwd, rules_version}`, and `opts`. It is called for every call
+  whose result a read holds, and answers `{:ok, specs}`, zero or more (at most 8) `%{kind:
+  "show." <> _, data: map}`, or `{:refused, reason}`. The call's `tool_call` entry then has
+  `widgets`, each `ref` `"<tool_use_id>:<n>"` and `source` `"app"` (`Transcripts.Shows`,
+  `Widget.show/3`). A call with no result yet has none. `data` is the app's: a map of JSON
+  values, at most 4,096 bytes of JSON. A spec out of shape, any other answer, a raise, a rule
+  past its bound, or a call the read's budget had no time for gives no widget and the entry's
+  `widget_problems` by name. The rules are the app's data and may change, so the same
+  transcript may show other widgets after an edit: widgets are a view derived at read time,
+  and nothing is written. Each answer is kept, while the reader runs, by the call's id, the
+  module, its options and `rules_version`: the module's `version/1` answers it within the
+  bound, or an app's own read passes `rules_version:`. A version that raises or runs past the
+  bound is each call's problem, `{:version, why}`, and no widget. A read again asks only for
+  calls not yet answered. Each call runs within `widget_bound` and a read's calls within
+  `widget_budget`; past the budget the rest show no widget and the read still answers. A rule
+  that runs on is killed when its reader's caller dies. `transcript` and `look` carry them.
+  A call's name and input come only from its tool_use line as the reader read it, never from
+  a cursor, which the agent holds and may change. The reader keeps the inputs it read,
+  bounded, the oldest dropped first; a call whose result comes in a later read after its
+  input was dropped gets `:input_gone`, and the rules are not asked. A call whose result lies
+  in a newer `before:` block than its call gives no widget, as that block has no name for the
+  call.
 
 The `transcript` tool's entries carry them: a prompt's `widget`, and its `typed` and
 `injected` when a block was written into it. A panel hides the typed text a widget replaces by
@@ -4515,7 +4542,7 @@ delivery and keeps its own widget. `look` shares the entry shape, so it carries 
 `injected` but not the join: a delivery's widget comes from `transcript`. A `transcript` read
 now also calls the `Mailbox`, once per page within the call's step: when it does not answer in
 time, the read answers its `{:unknown, …}`, as for any part past its step. This is a join at
-read time and changes nothing over time, so no spec models it.
+read time and changes nothing over time, as a show call's widget is, so no spec models either.
 
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a

@@ -103,6 +103,32 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(dialogs: bad) == {:refused, {:bad, :dialogs}})
   end
 
+  # F-478: the app's widget rules, data as `usable` is: a module with both callbacks, and opts.
+  defmodule Shows do
+    @behaviour CodingAgentFramework.WidgetRules
+    def rules(_pair, _context, _opts), do: {:ok, []}
+    def version(opts), do: opts[:version]
+  end
+
+  test "widget_rules names a module with the rules' callbacks and data options, or none" do
+    assert {:ok, %Config{widget_rules: nil}} = new([])
+
+    assert {:ok, %Config{widget_rules: {Shows, [version: 2]}}} =
+             new(widget_rules: {Shows, version: 2})
+
+    rules = fn _pair, _context -> {:ok, []} end
+
+    for bad <- [rules, {Enum, []}, {NoSuchModule, []}, %{}] do
+      assert new(widget_rules: bad) == {:refused, {:bad, :widget_rules, {:not_widget_rules, bad}}}
+    end
+
+    assert new(widget_rules: {Shows, version: rules}) ==
+             {:refused, {:bad, :widget_rules, {:not_data, Shows}}}
+
+    # The version is the module's, so no key names it apart.
+    assert new(widget_rules_version: fn -> 1 end) == {:refused, {:bad, :widget_rules_version}}
+  end
+
   # F-227: each role's permission mode, any of the pinned release's; a role left out keeps its
   # default (which `Sessions` holds).
   test "permission_modes names roles and the modes the pinned Claude Code takes" do
