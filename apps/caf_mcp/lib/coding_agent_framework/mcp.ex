@@ -122,7 +122,8 @@ defmodule CodingAgentFramework.MCP do
     is the open request's id: a headless delegate's `can_use_tool` request, or the
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
     `label` `allow` or `deny`), `resume(agent)` (a delegate whose
-    process died) and `stop(agent)` (once its report is delivered). Each reads the delegate's
+    process died) and `stop(agent)` (once its report is delivered; a delegate already stopped
+    answers `ok{already_stopped}` with no claim, F-461). Each reads the delegate's
     state (`Delegates.fix_state/3`), checks an answer's `dialog` against that state's `held`
     (an id it does not hold is refused `{:not_held, id}` with no claim, F-148, so the next
     answer, with the right id, is taken), checks what the fix needs of that state
@@ -538,7 +539,8 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "stop",
-      description: "Ends your delegate once its report is delivered, under a claim.",
+      description:
+        "Ends your delegate once its report is delivered, under a claim. One already stopped answers ok{already_stopped}.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force},

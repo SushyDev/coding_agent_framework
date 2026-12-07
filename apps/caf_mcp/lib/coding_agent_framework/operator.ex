@@ -258,6 +258,7 @@ defmodule CodingAgentFramework.Operator do
   Ends `agent` once its report is delivered, under a claim. With `force: true` (F-170) the stop
   does not wait for the rows to it, and each row still `sending` to it settles `unknown`, as a
   forced `end_main/3`'s do; its answer then names them (`unknown: ids`).
+  A delegate already stopped answers `{:ok, :already_stopped}` with no claim (F-461).
   """
   @spec stop(GenServer.server(), String.t(), keyword) :: answer
   def stop(mcp, agent, opts \\ []),

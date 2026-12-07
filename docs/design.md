@@ -2931,6 +2931,19 @@ of its work is lost. A headless delegate's turn always ends with a result, its r
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
 
+**A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
+`{:ok, :already_stopped}`, and the MCP `stop` tool `ok{already_stopped}`, with nothing written
+and no claim taken. Already stopped means its row is `finished` or `failed` and its agent row
+is free (`stopped` or `ended`), or, for a headless delegate, `Stream` saw its process exit
+before `Sessions` settled its agent row. So a parent's stop after a landing, and a second stop,
+succeed. `Delegates.fix_check/2` answers it from the state read, before the claim. A finished
+or failed delegate whose agent row is neither running nor free answers `{:unknown,
+{:not_settled, status}}` at once, with nothing asked of `Sessions`. A refusal means the
+delegate still runs: a report not delivered, a row open to it, a turn that moved, its brief's
+turn still open. The model does not change: `Team.tla`'s `Needed` takes no claim for a stop of
+an agent that is not idle, and `Delegate.tla` has no step for an ended delegate, so the stop
+is a stutter and only its answer is new.
+
 **What `Delegates` holds** (`Delegate.tla`; F-59's build note):
 
 - The embedding app hands `Delegates` its projects as data when it starts it, each as `Sessions`

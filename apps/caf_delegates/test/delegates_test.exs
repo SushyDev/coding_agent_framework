@@ -1539,11 +1539,50 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: two}} = start(ctx, "app", "unit/two")
     assert two != id
 
-    # A later cue does not move an ended agent, and a second stop is refused.
+    # A later cue does not move an ended agent. A stop after it ended answers that it is already
+    # stopped, and writes nothing (F-461).
     cue(ctx, current(ctx))
-    assert %{status: "ended"} = session_row(ctx, name)
+    assert %{status: "ended"} = agent = session_row(ctx, name)
+    row = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:refused, _} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
+  end
+
+  # F-461: a stop is idempotent. A second stop, made before the first stop's own cue ends the
+  # agent row, answers ok as the first did, and ends nothing a second time.
+  test "a second stop answers already stopped, and ends nothing twice", ctx do
+    {id, name} = delivered(ctx)
+    stream_row(ctx, id, & &1.idle)
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+
+    {:ok, again} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, :already_stopped} = Delegates.fix_check(:stop, again)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, again)
+    assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    ended(ctx, name)
+    assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "end")) == 1
+  end
+
+  # F-461: a finished delegate whose process exited, before Sessions has settled its agent row
+  # (still `running`), was refused `:gone`, though nothing of it was left to stop. The
+  # rows and Stream's exit say it ended: the stop answers ok at once, and writes nothing.
+  test "a stop of a finished delegate whose process is gone answers already stopped", ctx do
+    {id, name} = delivered(ctx)
+    stream_row(ctx, id, & &1.idle)
+    kill_delegate(ctx, id, [])
+    assert %{status: "running"} = agent = session_row(ctx, name)
+    row = Table.get(ctx.dtable, id)
+
+    assert {:ok, %{status: "finished", gone: true, ended: false} = state} =
+             Delegates.fix_state(current(ctx), "main", name)
+
+    began = System.monotonic_time(:millisecond)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert System.monotonic_time(:millisecond) - began < 5_000
+    assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
+    refute "end" in HeadlessStandIn.taken(ctx.dir)
   end
 
   # F-437, Delegate.tla's BoundPasses437 and DelegateEnds: FinishedEnds, with no stop called.

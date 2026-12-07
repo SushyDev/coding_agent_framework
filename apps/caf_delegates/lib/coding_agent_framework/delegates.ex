@@ -370,7 +370,12 @@ defmodule CodingAgentFramework.Delegates do
     An interactive delegate idle with no report, whose brief's turn holds no reply to read, is
     stopped too, its row `finished` with report `unreported` (F-454).
     While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
-    nothing a second time.
+    nothing a second time. A stop is idempotent (F-461): a delegate already stopped, its row
+    `finished` or `failed` and its agent row free (`stopped` or `ended`), or a headless one
+    whose process `Stream` saw exit, answers `{:ok, :already_stopped}` with nothing written, a
+    second stop too. A finished or failed delegate whose agent row is neither running nor free
+    (an end Sessions has not settled yet) answers `{:unknown, {:not_settled, status}}` at once,
+    with nothing asked of Sessions. A refusal means the delegate still runs.
     Of a row still `starting` (F-152): `Sessions.stop/3` ends its held program by SIGTERM to
     its record, `{:ok, :stopped}` once it is gone, and the start settles refused. Any other fix
     of such a row is `{:refused, {:not_started, "starting"}}`.
@@ -392,11 +397,14 @@ defmodule CodingAgentFramework.Delegates do
   refuses it: `:resumed_once`, `:live` (its process not gone), `{:status, status}` and
   `:session_running` (its agent row not free); a `:stop` `{:report, report}` while its report is
   not handed to `Mailbox` and its row not `running` (a running row's may be unreported, F-454);
-  an `:interrupt` `:gone` once its process is. What only the act meets
+  an `:interrupt` `:gone` once its process is. A `:stop` of a delegate already stopped answers
+  `{:ok, :already_stopped}` here (F-461), so its caller takes no claim. What only the act meets
   is checked then: a stop's report not yet delivered, an interactive turn not on the screen.
 
       Delegates.fix_check(:resume, %{resumes: 0, gone: false, status: "running", ended: false})
       #=> {:refused, :live}
+      Delegates.fix_check(:stop, %{status: "finished", report: "taken", ended: true})
+      #=> {:ok, :already_stopped}
   """
   def fix_check(:resume, state) do
     cond do
@@ -409,12 +417,22 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   def fix_check({:stop, :force}, state), do: fix_check(:stop, state)
-  def fix_check(:stop, %{report: report}) when report in ["taken", "unreported"], do: :ok
-  # F-454: only an interactive running row may be stopped unreported; the act reads its turn.
-  def fix_check(:stop, %{report: "none", status: "running", interactive: true}), do: :ok
-  def fix_check(:stop, %{report: report}), do: {:refused, {:report, report}}
+  # F-461: a stop is idempotent. A finished or failed delegate whose agent row is free, or a
+  # headless one whose process Stream saw exit, has nothing left to stop: no claim, no write.
+  def fix_check(:stop, %{status: status} = state) when status in ~w(finished failed) do
+    if state.ended or (state.gone and not state.interactive),
+      do: {:ok, :already_stopped},
+      else: fix_stop(state)
+  end
+
+  def fix_check(:stop, state), do: fix_stop(state)
   def fix_check(:interrupt, %{gone: true}), do: {:refused, :gone}
   def fix_check(_fix, _state), do: :ok
+
+  defp fix_stop(%{report: report}) when report in ["taken", "unreported"], do: :ok
+  # F-454: only an interactive running row may be stopped unreported; the act reads its turn.
+  defp fix_stop(%{report: "none", status: "running", interactive: true}), do: :ok
+  defp fix_stop(%{report: report}), do: {:refused, {:report, report}}
 
   @doc "Hands it a reader's cue: every row is read again. Answers `:ok` at once."
   def cue(delegates, %{topic: _}), do: GenServer.cast(delegates, :cue)
@@ -2549,6 +2567,7 @@ defmodule CodingAgentFramework.Delegates do
     # F-437: a delegate whose own end is under way is not stopped a second time.
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
+         :ok <- settled(row, agent),
          :ok <- unmoved(s, row, agent, fold, {:stop, force}),
          {:ok, %{status: "delivered"}} <- report(s, row) |> unreported(s, row, agent),
          {:ok, []} <-
@@ -2569,6 +2588,16 @@ defmodule CodingAgentFramework.Delegates do
       other -> {:reply, other, s}
     end
   end
+
+  # F-461: a finished or failed delegate whose agent row neither runs nor is free (`stopping`,
+  # `unknown`, `orphan`) is between its process's end and Sessions' settle of it. Whether it
+  # stopped cannot be told from the rows, and Sessions would refuse it `not_running`: unknown,
+  # with nothing asked of Sessions. A free one never comes here (`fix_check/2`).
+  defp settled(%{status: status}, agent) when status in ~w(finished failed) do
+    if Agents.running?(agent), do: :ok, else: {:unknown, {:not_settled, agent.status}}
+  end
+
+  defp settled(_row, _agent), do: :ok
 
   # F-355 (its new-2): the claimed state is `Stream`'s row as `Stream` last folded it, up to
   # one interval old, and `end_session` cuts a turn that runs. So just before a headless stop
