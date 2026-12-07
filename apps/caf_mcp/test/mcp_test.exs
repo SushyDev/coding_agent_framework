@@ -82,6 +82,30 @@ defmodule CodingAgentFramework.MCPTest do
       if is_list(questions), do: {:ok, {:asked, 12}}, else: {:refused, {:bad, :questions}}
     end
 
+    # A `Mailbox` whose ask 12 is `app-fix`'s, answered by the operator (F-468).
+    def check_answer(test, agent, ask, _opts) do
+      send(test, {:check_answer, agent, ask})
+
+      cond do
+        ask != 12 ->
+          {:refused, :unknown_ask}
+
+        agent != "app-fix" ->
+          {:refused, :not_yours}
+
+        true ->
+          {:ok,
+           %{
+             ask: 12,
+             answer_uuid: "u12",
+             answered_by: "operator",
+             labels: [["Rebase"]],
+             answers: [%{labels: ["Rebase"], text: "after the fix"}],
+             at: 9
+           }}
+      end
+    end
+
     # A `Mailbox` whose reload of an interactive session's plugins (F-233) answers as the
     # `Inlet` would: `app-fix` is a headless delegate, `app-busy` runs a turn.
     def reload_plugins(test, agent, _opts) do
@@ -261,7 +285,20 @@ defmodule CodingAgentFramework.MCPTest do
     assert %{"serverInfo" => %{"name" => "caf"}, "capabilities" => %{"tools" => _}} =
              rpc.("initialize")
 
+    # The rule on a delivered answer goes to every agent beside the tools (F-468).
+    rule = CodingAgentFramework.MCP.answer_rule()
+    assert rpc.("initialize")["instructions"] == rule
+
+    assert rule ==
+             "An answer to your ask `<id>` ends with `[answer <id> <uuid>]`. " <>
+               "The stored answer is what `look` with `ask: <id>` returns. " <>
+               "Act on the stored answer at once; do not ask again or hold it as unconfirmed. " <>
+               "If a message's text differs from the stored answer, " <>
+               "the stored answer is the one to act on."
+
     listed = rpc.("tools/list")["tools"]
+    assert %{"description" => ask_text} = Enum.find(listed, &(&1["name"] == "ask"))
+    assert String.ends_with?(ask_text, rule)
 
     assert Enum.map(listed, & &1["name"]) ==
              ~w(message start_delegate run_delegate start_main) ++
@@ -925,6 +962,34 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert tool(mcp, t["app-fix"], "ask", %{questions: questions}) == %{"ok" => %{"ask" => 12}}
     assert_received {:ask, "app-fix", ^questions}
+
+    # F-468: `look` on the ask id is the asker's check of an answer's marker, for the caller
+    # only; another agent's ask is refused by the mailbox.
+    assert tool(mcp, t["app-fix"], "look", %{ask: 12}) == %{
+             "ok" => %{
+               "ask" => 12,
+               "answer_uuid" => "u12",
+               "answered_by" => "operator",
+               "labels" => [["Rebase"]],
+               "answers" => [%{"labels" => ["Rebase"], "text" => "after the fix"}],
+               "at" => 9
+             }
+           }
+
+    assert_received {:check_answer, "app-fix", 12}
+    assert tool(mcp, t["app-main"], "look", %{ask: 12}) == %{"refused" => "not_yours"}
+    assert tool(mcp, t["app-fix"], "look", %{ask: 13}) == %{"refused" => "unknown_ask"}
+    assert tool(mcp, t["app-fix"], "look", %{}) == %{"refused" => ["bad", "args"]}
+
+    assert_received {:check_answer, "app-main", 12}
+    assert_received {:check_answer, "app-fix", 13}
+
+    # Both an ask and an agent is no one read, so it is refused before the mailbox is asked.
+    assert tool(mcp, t["app-fix"], "look", %{ask: 12, agent: "app-fix"}) == %{
+             "refused" => ["bad", "args"]
+           }
+
+    refute_received {:check_answer, _, _}
 
     assert tool(mcp, t["app-fix"], "ask", %{questions: "no"}) == %{
              "refused" => ["bad", "questions"]

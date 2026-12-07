@@ -997,6 +997,10 @@ defmodule CodingAgentFramework.PromptsTest do
     before = System.os_time(:millisecond)
     assert {:ok, :sent} = Prompts.answer(ctx.prompts, dialog, @trust, "sam")
     assert {:ok, _} = Prompts.answer(ctx.prompts, "ask:#{one}", @rebase, "d1-parent")
+    # Who answered goes on the answer row, and the asker's check names them (F-468).
+    assert {:ok, %{answered_by: "d1-parent", labels: [["Rebase"]]}} =
+             Mailbox.check_answer(ctx.mailbox, "d1", one)
+
     withdraw = {:withdraw, "Dismissed."}
     assert {:ok, _} = Prompts.answer(ctx.prompts, "ask:#{two}", withdraw, "kim")
     after_all = System.os_time(:millisecond)

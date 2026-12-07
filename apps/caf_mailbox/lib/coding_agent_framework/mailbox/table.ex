@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   `kind` is `msg` (a message, or the app's word), `brief`, `resume` (a resumed delegate's word to
   go on with its brief), `reply`, `notice`, `ask` (an agent's questions to the operator, as
   JSON, kept for the app), `answer` (the operator's answer to an ask, `reply_to` its uuid, and
-  the answers themselves, labels and text, as JSON in `answer`, F-138's new-3) or `withdrawn`
+  the answers themselves, labels and text, as JSON in `answer`, F-138's new-3, and who
+  answered in `answered_by`, F-468) or `withdrawn`
   (the ask withdrawn in its answer's place, with the reason in its text, F-172). `status` is
   `queued` (due), `sending` (marked
   before it goes, with its transport `via`, `stream`, `waiter` or `call`, the `session_id` and
@@ -39,7 +40,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at ref quiet)a
+              delivered_at woke_at ref quiet answered_by)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -48,8 +49,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   """
 
-  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449), so each is
-  # added if missing.
+  # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
+  # F-468), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -64,7 +65,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "delivered_at INTEGER",
     "woke_at INTEGER",
     "ref TEXT",
-    "quiet INTEGER NOT NULL DEFAULT 0"
+    "quiet INTEGER NOT NULL DEFAULT 0",
+    "answered_by TEXT"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -89,7 +91,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
-  `quiet`, `status`, `reply_to`, `again`, `answer` and a result's `subtype` and `is_error`.
+  `quiet`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's `subtype` and
+  `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
@@ -105,6 +108,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       status: row[:status] || "queued",
       reply_to: row[:reply_to],
       answer: row[:answer],
+      answered_by: row[:answered_by],
       subtype: row[:subtype],
       is_error: error,
       again: if(row[:again], do: 1, else: 0),

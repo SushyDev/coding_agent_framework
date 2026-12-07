@@ -127,6 +127,10 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
     assert {data.ask, data.ask_id, data.header} == {ask_uuid, ask, "Base"}
     assert {data.picked, data.notes, data.from} == {["Rebase"], "Keep it short.", "operator"}
     assert data.answers == [%{header: "Base", picked: ["Rebase"], notes: "Keep it short."}]
+    # Who answered and when: with `ask_id` and `uuid`, what the marker names (F-468).
+    assert {data.answered_by, data.answered_at} ==
+             {"operator", Table.get(ctx.mtable, id).created_at}
+
     refute Map.has_key?(data, :reply_to)
   end
 

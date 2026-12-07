@@ -290,7 +290,7 @@ defmodule CodingAgentFramework.Mailbox do
   `CodingAgentFramework.Widget.delivery/2`): `{:ok, %{uuid => widget}}`. A uuid no row to `to`
   has is left out, so a mark another agent's transcript quotes gives no widget. The senders'
   host and account are read from their agent rows now; an answer adds its ask's id and fields
-  (`Widget.answer/3`). One read of the rows, one of the rows they answer and one of the agents,
+  (`Widget.answer/4`). One read of the rows, one of the rows they answer and one of the agents,
   however many uuids. Bounded: at most 1,000 uuids, else `{:refused, {:bad, :uuids}}`.
 
       {:ok, %{"u1" => %{kind: "delivery.report"}}} = Mailbox.widgets(mailbox, "app-main", ["u1"])
@@ -500,16 +500,38 @@ defmodule CodingAgentFramework.Mailbox do
   The person's answer to ask `ask_id` (`Team.tla`'s `Answers`): one entry per question, in
   order, each `%{"labels" => [label], "text" => text}` as `Mailbox.Ask.answers/2` checks it. It
   is stored as a row from the operator to the agent that asked, under the ask's uuid, and
-  delivered as any row is, one line per question, so an idle agent wakes to it; to an agent that
-  ended first it is stored and settled `ended`. The ask settles once: the table's unique key
-  refuses a second answer, or an answer after a withdrawal (`withdraw/4`). Answers `{:ok,
-  {:queued, id}}`, or `{:refused, reason}`: `:no_ask`, `:settled`, or `{:bad, :answers}`.
+  delivered as any row is, one line per question and then its marker `[answer <ask id> <row
+  uuid>]` on a line of its own (`Mailbox.Ask.marker/2`, F-468), so an idle agent wakes to it; to
+  an agent that ended first it is stored and settled `ended`. Option `by:` names who answered
+  (a person, or a delegate's parent), kept as the row's `answered_by`; the operator's name when
+  it is not given. The ask settles once: the table's unique key refuses a second answer, or an
+  answer after a withdrawal (`withdraw/4`). Answers `{:ok, {:queued, id}}`, or `{:refused,
+  reason}`: `:no_ask`, `:settled`, `{:bad, :answers}` or `{:bad, :by}`.
 
       Mailbox.answer(mailbox, 12, [%{"labels" => ["Rebase"], "text" => ""}])
       #=> {:ok, {:queued, 13}}
   """
   def answer(mailbox, ask_id, answers, opts \\ []),
-    do: call(mailbox, {:answer, ask_id, answers}, opts)
+    do: call(mailbox, {:answer, ask_id, answers, Keyword.get(opts, :by)}, opts)
+
+  @doc """
+  Reads the stored answer to ask `ask_id` for `agent`, the agent that asked (F-468), from the
+  table now. Answers `{:ok, %{ask, answer_uuid, answered_by, labels, answers, at}}`, or
+  `{:refused, reason}`: `:unknown_ask`, `:not_yours` for another agent's ask, or
+  `:not_answered` while it is open or once it was withdrawn. `answers` is the whole answer,
+  one `%{labels, text}` per question, with the person's own text; `labels` is the labels alone,
+  a list per question; `at` is the ms the answer was stored.
+
+  The stored answer is what the agent acts on, not a message's text. A message can copy a real
+  marker `[answer <ask id> <uuid>]` under other labels or text, and only this read shows that.
+
+      Mailbox.check_answer(mailbox, "app-unit", 12)
+      #=> {:ok, %{ask: 12, answer_uuid: "6f1c…", answered_by: "operator",
+      #=>   labels: [["Rebase"]], answers: [%{labels: ["Rebase"], text: "after the fix"}],
+      #=>   at: 1_765_000_000_000}}
+  """
+  def check_answer(mailbox, agent, ask_id, opts \\ []),
+    do: call(mailbox, {:check_answer, agent, ask_id}, opts)
 
   @doc """
   Withdraws open ask `ask_id` (F-172, `Prompt.tla`'s `WithdrawNow`): the person dismissed it in
@@ -929,12 +951,16 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The answer's row is keyed by the ask's uuid in `reply_to`, whose unique index lets in the
   # first answer only, across restarts (`Team.tla`'s AnswerOnce).
-  def handle_call({:answer, id, answers}, _from, s) do
-    with %{kind: "ask"} = m <- Table.get(s.db, id) || {:refused, :no_ask},
+  def handle_call({:answer, id, answers, by}, _from, s) do
+    with true <- by == nil or (is_binary(by) and String.trim(by) != "") or {:refused, {:bad, :by}},
+         %{kind: "ask"} = m <- Table.get(s.db, id) || {:refused, :no_ask},
          questions = JSON.decode!(m.text),
          {:ok, answers} <- Ask.answers(questions, answers) do
-      row = %{from: m.to_agent, to: m.from_agent, text: Ask.text(id, questions, answers)}
-      row = Map.merge(row, %{uuid: Stream.uuid(), kind: "answer", reply_to: m.uuid})
+      # The marker names the row's own uuid, so `check_answer` finds this row and no other.
+      uuid = Stream.uuid()
+      text = Ask.text(id, questions, answers) <> "\n" <> Ask.marker(id, uuid)
+      row = %{from: m.to_agent, to: m.from_agent, text: text, answered_by: by || m.to_agent}
+      row = Map.merge(row, %{uuid: uuid, kind: "answer", reply_to: m.uuid})
       # The labels as the app gave them, beside the agent's text (F-138's new-3).
       row = Map.put(row, :answer, JSON.encode!(answers))
 
@@ -942,6 +968,30 @@ defmodule CodingAgentFramework.Mailbox do
     else
       %{} -> {:reply, {:refused, :no_ask}, s}
       refused -> {:reply, refused, s}
+    end
+  end
+
+  # F-468: a read of the store only. The asker is checked against the ask's own row, so a
+  # marker that names another agent's ask is refused. The whole stored answer comes back,
+  # since a message can copy a real marker under other labels or text (F-468's new-3).
+  def handle_call({:check_answer, agent, id}, _from, s) do
+    with {:ask, %{kind: "ask"} = m} <- {:ask, is_integer(id) && Table.get(s.db, id)},
+         true <- m.from_agent == agent or {:refused, :not_yours},
+         # A withdrawal holds the answer's key, and is no answer.
+         %{kind: "answer"} = a <- Table.answer(s.db, m.uuid) || {:refused, :not_answered} do
+      answers =
+        for answer <- JSON.decode!(a.answer || "[]"),
+            do: %{labels: answer["labels"] || [], text: answer["text"] || ""}
+
+      # A row stored before `answered_by` was added has the operator as its sender.
+      found = %{ask: id, answer_uuid: a.uuid, answered_by: a.answered_by || a.from_agent}
+      found = Map.merge(found, %{labels: Enum.map(answers, & &1.labels), answers: answers})
+
+      {:reply, {:ok, Map.put(found, :at, a.created_at)}, s}
+    else
+      {:refused, _} = refused -> {:reply, refused, s}
+      {:ask, _} -> {:reply, {:refused, :unknown_ask}, s}
+      %{kind: "withdrawn"} -> {:reply, {:refused, :not_answered}, s}
     end
   end
 
@@ -2142,11 +2192,13 @@ defmodule CodingAgentFramework.Mailbox do
     answered(answered, m, Widget.delivery(row, sender))
   end
 
-  defp answered(answered, %{kind: "answer", answer: answer, reply_to: ask}, widget)
+  defp answered(answered, %{kind: "answer", answer: answer, reply_to: ask} = m, widget)
        when is_binary(answer) do
     case answered[ask] do
       %{kind: "ask"} = a ->
-        Widget.answer(widget, a.id, Enum.zip(JSON.decode!(a.text), JSON.decode!(answer)))
+        pairs = Enum.zip(JSON.decode!(a.text), JSON.decode!(answer))
+        answered = %{by: m.answered_by || m.from_agent, at: m.created_at}
+        Widget.answer(widget, a.id, pairs, answered)
 
       _ ->
         widget

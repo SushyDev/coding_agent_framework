@@ -74,18 +74,20 @@ defmodule CodingAgentFramework.Widget do
 
   @doc """
   Adds an answer's own fields to its `delivery.answer` widget: `ask_id` (the ask's row id),
-  and per question, in order, `answers: [%{header, picked, notes}]` (`picked` the labels
+  `answered_by` and `answered_at` (who answered and the ms it was stored, F-468: with `ask_id`
+  and the row's `uuid`, what its marker `[answer <ask id> <uuid>]` names), and per question, in order, `answers: [%{header, picked, notes}]` (`picked` the labels
   chosen, `notes` the person's own text, nil when empty). `header`, `picked` and `notes` of
   the first question are also at the top, the one-question ask's whole answer.
 
       iex> alias CodingAgentFramework.Widget
       iex> w = Widget.new("delivery.answer", "u2", nil, %{})
-      iex> w = Widget.answer(w, 7, [{%{"header" => "Base"}, %{"labels" => ["Rebase"], "text" => ""}}])
-      iex> {w.data.ask_id, w.data.header, w.data.picked, w.data.notes}
-      {7, "Base", ["Rebase"], nil}
+      iex> pairs = [{%{"header" => "Base"}, %{"labels" => ["Rebase"], "text" => ""}}]
+      iex> w = Widget.answer(w, 7, pairs, %{by: "operator", at: 9})
+      iex> {w.data.ask_id, w.data.answered_by, w.data.answered_at, w.data.picked, w.data.notes}
+      {7, "operator", 9, ["Rebase"], nil}
   """
-  @spec answer(t, integer, [{map, map}]) :: t
-  def answer(widget, ask_id, pairs) do
+  @spec answer(t, integer, [{map, map}], %{by: String.t(), at: integer}) :: t
+  def answer(widget, ask_id, pairs, answered) do
     answers =
       for {question, answer} <- pairs do
         notes = answer["text"]
@@ -98,7 +100,15 @@ defmodule CodingAgentFramework.Widget do
       end
 
     first = List.first(answers, %{header: nil, picked: [], notes: nil})
-    extra = Map.merge(%{ask_id: ask_id, answers: answers}, first)
+
+    extra = %{
+      ask_id: ask_id,
+      answers: answers,
+      answered_by: answered.by,
+      answered_at: answered.at
+    }
+
+    extra = Map.merge(extra, first)
     %{widget | data: Map.merge(widget.data, extra)}
   end
 end
