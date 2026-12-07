@@ -1345,7 +1345,18 @@ and `queued` adds Claude Code's own queue (its `queue-operation` lines enqueued 
 taken, read by the one parser `Fold.queue_operation/1`), each entry with its `source`. The
 agent's row and the rows queued for it are one `Store.snapshot/2`: a read-only reader of the
 WAL file reads the last commit while a writer holds the lock, and only a lock that shuts
-readers out makes it wait, at most `busy_bound`, before `{:refused, {:sqlite, :busy}}`. The
+readers out makes it wait, at most `busy_bound`, before `{:refused, {:sqlite, :busy}}`. F-453
+made a first read with `subagents: true` read each subagent's file from its end, as the session's
+own: its newest entries while `limit` has room, and for the rest only the size the one listing
+gave, where a newer read goes on and an older one reads back from. This is the only behavior, not
+an option: a read from a subagent's start answered its oldest entries, and an app that read on
+until nothing was new read every subagent's whole file, call after call. The `older` cursor pages
+back through the session's file and each subagent's together; a subagent file that appears after
+the first read is read from its start, since all of it is newer. A read with `subagents: false`
+lists no subagent file. The read runs in the caller's process, through the reader's host and
+programs, which the reader sets once at its start in its table: it reads files and no row, so it
+never waits behind the reader's reads of the folds, and `timeout:` bounds the whole call. A
+`before:` read reads no message row, since it answers no queue. The
 agent's row names its host; only the workstation has a `Transcripts`
 today, so a session on another host answers `{:unknown, {:host, {:no_reader, host}}}`. F-266
 added `holds/2`, an app's panel of what holds the machine: every unreleased lease and the last

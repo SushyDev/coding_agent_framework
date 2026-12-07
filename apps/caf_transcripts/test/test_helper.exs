@@ -17,4 +17,9 @@ IO.puts(
 # A message a test waits for is announced, but under a heavy load it can take longer than
 # ExUnit's 100 ms default to arrive. A wait still ends on the message, not on the timeout.
 # Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
-ExUnit.start(timeout: CodingAgentFramework.TestHost.test_timeout(), assert_receive_timeout: 5_000)
+# A measure (`:measure`) runs only when asked, with `--only measure`.
+ExUnit.start(
+  timeout: CodingAgentFramework.TestHost.test_timeout(),
+  assert_receive_timeout: 5_000,
+  exclude: [:measure]
+)
