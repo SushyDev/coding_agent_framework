@@ -26,7 +26,7 @@ defmodule CodingAgentFramework.SubscribeTest do
         ports: %{intake: free_port(), mcp: free_port()},
         claude: HeadlessStandIn.write!(dir, :on_message),
         env: %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"},
-        user: "tester",
+        user: user(),
         interval: 200,
         undeclared_cues: :raise,
         pressure: calm_pressure(dir)

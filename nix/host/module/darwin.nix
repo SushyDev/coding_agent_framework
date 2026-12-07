@@ -26,6 +26,13 @@ in
 
   config = mkIf cfg.enable (lib.mkMerge [
     {
+      assertions = [
+        {
+          assertion = cfg.role == "pool";
+          message = "services.caf-host.role = \"workstation\" is NixOS only.";
+        }
+      ];
+
       # nix-darwin creates and keeps only the users and groups named here.
       users.knownGroups = [ user ];
       users.knownUsers = [ user ];

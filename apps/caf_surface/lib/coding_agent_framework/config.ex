@@ -151,8 +151,16 @@ defmodule CodingAgentFramework.Config do
   - `user`: the OS user's name, which every launch passes as `USER` (the app gives it; no part
     reads it from the environment). Required on macOS, where Claude Code finds the login's
     Keychain item, whose account is the OS user, by `USER` alone: `{:refused, {:bad, :user}}`
-    when it is missing there. Optional elsewhere, and for a tree with `agents: false`. It is
-    added to `env` as `:user`;
+    when it is missing there. Optional to `new/1` elsewhere, and for a tree with `agents: false`.
+    It is added to `env` as `:user`. Every tree's start needs it: the tree runs only as this
+    user, on a home it owns, and `CodingAgentFramework.start_link/1` refuses any other start
+    `{:not_caf_user, facts}` (F-467, `CodingAgentFramework.Home.Owner`). The `programs` then
+    name `id`, which reads the running user;
+  - `operator_user`: the operator's own OS user, which the tree's tmux server lets attach and type
+    (F-467). Each new session runs `server-access -a` for it and opens the server's socket to
+    its group (`CodingAgentFramework.Tmux.CLI`), so on a workstation the operator reaches
+    every agent through that server. Its dtach sockets stay the tree's alone. `nil` by default:
+    no other user is admitted. A name other than `user`, else `{:refused, {:bad, :operator_user}}`;
   - `interval`: ms between the reads of the readers that read on a timer.
   - `resources`: each resource the `Scheduler` leases, name to capacity; by default
     `%{"seat" => 4, "slot" => 2}`, an agent's seat and a heavy run's slot. Placeholders until
@@ -500,6 +508,7 @@ defmodule CodingAgentFramework.Config do
     claude_settings: @claude_settings,
     claude_settings_by_kind: %{},
     user: nil,
+    operator_user: nil,
     workstation: "ws",
     scope: :none,
     hosts: %{},
@@ -645,6 +654,9 @@ defmodule CodingAgentFramework.Config do
 
       not user?(fields, agents?) ->
         {:refused, {:bad, :user}}
+
+      not operator_user?(fields) ->
+        {:refused, {:bad, :operator_user}}
 
       # F-348, F-349: each heavy refusal names its entry, so it passes through as it is.
       not match?({:ok, _}, heavy = Runs.heavy(Map.get(fields, :heavy, []))) ->
@@ -1086,6 +1098,14 @@ defmodule CodingAgentFramework.Config do
     case Map.get(fields, :user) do
       nil -> not agents? or :os.type() != {:unix, :darwin}
       name -> is_binary(name) and name != "" and not (name =~ ~r/[[:cntrl:]]/)
+    end
+  end
+
+  # Another user than the tree's own: tmux refuses `server-access` for its owner.
+  defp operator_user?(fields) do
+    case Map.get(fields, :operator_user) do
+      nil -> true
+      name -> is_binary(name) and name =~ ~r/\A[a-z_][a-z0-9_.-]*\z/ and name != fields[:user]
     end
   end
 

@@ -16,7 +16,14 @@ defmodule CodingAgentFramework.HomeLockTest do
   defp config(home) do
     programs = Map.drop(programs().paths, [:gh, :ssh, :ssh_keygen])
     name = "lock-#{System.unique_integer([:positive])}"
-    fields = [home: home, instance: name, programs: programs, env: %{path: "/nonexistent"}]
+
+    fields = [
+      home: home,
+      instance: name,
+      programs: programs,
+      env: %{path: "/nonexistent"},
+      user: user()
+    ]
 
     {:ok, c} =
       Config.new(

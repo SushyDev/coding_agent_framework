@@ -81,6 +81,17 @@ in
   options.services.caf-host = {
     enable = lib.mkEnableOption "the coding agent framework's pool host, run as its own user";
 
+    role = mkOption {
+      type = types.enum [ "pool" "workstation" ];
+      default = "pool";
+      description = ''
+        What the host is to the framework. `pool`: a host the framework reaches over ssh, as
+        `caf`, to run jobs and services. `workstation` (NixOS only): the host the framework and
+        its agents run on, as `caf`, with the operator's own user reading through the `caf`
+        group (`workstation.nix`, F-467).
+      '';
+    };
+
     uid = mkOption {
       type = types.int;
       default = 450;
@@ -210,11 +221,11 @@ in
   config = lib.mkIf cfg.enable {
     assertions = postgresAssertions ++ [
       {
-        assertion = cfg.authorizedKeyFile != null;
+        assertion = cfg.role == "pool" -> cfg.authorizedKeyFile != null;
         message = "services.caf-host.authorizedKeyFile must name the framework's public key.";
       }
       {
-        assertion = cfg.revision != null;
+        assertion = cfg.role == "pool" -> cfg.revision != null;
         message = "services.caf-host.revision must be set by the composing flake (self.rev).";
       }
       {

@@ -19,6 +19,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
           }
         },
         "scheduler": {"resources": {"seat": 4, "slot": 2}},
+        "launch": {"user": "me"},
         "git": {"name": "Demo Bot", "email": "1234+me@users.noreply.github.com"}
       }
 
@@ -118,9 +119,13 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `model` (a main session's, `opus`), and its environment, `home` (`HOME`), `path` (devenv's
     programs' directories, then `/usr/bin:/bin:/usr/sbin:/sbin`, so a session's tools are
     devenv's and Claude Code still finds macOS's `security` for its Keychain),
-    `term` (`xterm-256color`), `lang` (`en_US.UTF-8`) and `user` (the OS user's name, `USER` from
-    the environment the caller hands in; every launch passes it as `USER`, which on macOS names
-    the Keychain item holding a login, the one `bin/caf-login` makes).
+    `term` (`xterm-256color`) and `lang` (`en_US.UTF-8`). `user`, the OS user's name, has no
+    default and is required (`{"launch.user", :missing}`): the tree runs only as this user
+    (`CodingAgentFramework.Home.Owner`), and the file names it rather than the environment's
+    `USER`. Every launch passes it as `USER`, which on macOS names the Keychain item holding a
+    login, the one `bin/caf-login` makes.
+  - `operator_user`: the operator's own OS user, which the tree's tmux server admits (`Config`'s
+    `operator_user`). None by default.
   - `instance` (`example`), `operator` (`operator`) and `interval` (ms, 2 000).
 
   Every other program is devenv's, from its `CAF_<NAME>` variable in `env`, the environment the
@@ -140,8 +145,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       {:refused, {"accounts", :empty}}
       iex> ConfigFile.parse(~s({"home": "/caf", "accounts": ["one"], "ports": {"intake": 1, "mcp": 1}}), env)
       {:refused, {"ports", :same}}
+      iex> ConfigFile.parse(~s({"home": "/caf", "accounts": ["one"], "ports": {"intake": 1, "mcp": 2}}), env)
+      {:refused, {"launch.user", :missing}}
       iex> ConfigFile.parse(~s({"home": "/caf", "accounts": ["one"], "ports": {"intake": 1, "mcp": 2},
-      ...>   "hosts": {"ws": {"ssh": "ws", "dir": "/caf"}}}), env)
+      ...>   "launch": {"user": "me"}, "hosts": {"ws": {"ssh": "ws", "dir": "/caf"}}}), env)
       {:refused, {"hosts.ws", :workstation}}
       iex> ConfigFile.parse("{", env)
       {:refused, {:json, {:unexpected_end, 1}}}
@@ -151,7 +158,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   alias CodingAgentFramework.{Host, Programs, ToolHome}
 
   @top ~w(home instance accounts ports projects scheduler launch operator interval git
-           workstation hosts pool)
+           workstation hosts pool operator_user)
   @project ~w(origin trunk mains branches cap setup setup_timeout env git dir)
   @git ~w(name email signing_key)
   @launch ~w(claude model home path term lang user)
@@ -209,6 +216,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, pool} <- pool_beat(Map.get(data, "pool")),
          {:ok, instance} <- name(data, "instance", "example", @short),
          {:ok, operator} <- name(data, "operator", "operator", @agent),
+         {:ok, operator_user} <- operator_user(data["operator_user"]),
          {:ok, interval} <- positive(data, "interval", 2_000),
          {:ok, projects} <- projects(Map.get(data, "projects", %{}), env, home),
          {:ok, mains} <- mains(projects, operator),
@@ -232,6 +240,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         mains: mains,
         git: git,
         operator: operator,
+        operator_user: operator_user,
         interval: interval,
         workstation: workstation,
         hosts: Map.new(hosts, fn {n, h} -> {n, host(n, h, home, programs)} end),
@@ -298,8 +307,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       "home" => env["HOME"],
       "path" => devenv_path(env, ~w(/usr/bin /bin /usr/sbin /sbin)),
       "term" => "xterm-256color",
-      "lang" => "en_US.UTF-8",
-      "user" => env["USER"]
+      "lang" => "en_US.UTF-8"
     }
 
     with :ok <- known(launch, @launch, "launch."),
@@ -309,7 +317,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       user = launch["user"]
 
       case Enum.find(~w(model path term lang), &(not text?(launch[&1]))) do
-        nil when not (is_binary(user) or is_nil(user)) ->
+        nil when is_nil(user) ->
+          {:refused, {"launch.user", :missing}}
+
+        nil when not is_binary(user) ->
           {:refused, {"launch.user", :not_a_string}}
 
         nil ->
@@ -329,6 +340,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       end
     end
   end
+
+  defp operator_user(nil), do: {:ok, nil}
+  defp operator_user(name) when is_binary(name), do: {:ok, name}
+  defp operator_user(_), do: {:refused, {"operator_user", :not_a_string}}
 
   defp scheduler(s, known) do
     default = %{"seat" => 4, "slot" => 2}
