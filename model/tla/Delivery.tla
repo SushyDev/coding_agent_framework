@@ -202,6 +202,33 @@
 (* Delivery alone checks the pass; an instancing spec settles in one step  *)
 (* (SettleReplay, SettleExit, SettleSeen), a refinement of Read then Apply *)
 (* with nothing between them.                                              *)
+(*                                                                         *)
+(* The deliver bound (F-440). No row stays open for ever with no sign of   *)
+(* going in, whatever its addressee does: a turn that never ends, a seat   *)
+(* never held, no transport. Past `deliver_bound:` (Expire) a row still    *)
+(* due, or sending by a waiter or a typed write with no text on its way   *)
+(* and none in its transcript, is undelivered, final. Its sender gets an   *)
+(* `expired` notice under a key of its own, so a reply that comes later    *)
+(* still lands. A row with a sign of going in waits for its evidence: a    *)
+(* launch row while its start's process lives, a stream row written to its *)
+(* process, a row in a hand or taken by a call. BoundSpec drops every      *)
+(* fairness of the sessions' steps, a turn's end among them; OpenSettles   *)
+(* and ToldOnlyIfNotIn hold there. NoDeliverBound has no bound: a row      *)
+(* waits for a turn's end, for ever. ExpireWentIn gives up on any open     *)
+(* row, as the first build did, and tells the sender of a row that went    *)
+(* in.                                                                     *)
+(*                                                                         *)
+(* A launch's window (F-440). A launch row's settle reads the transcript   *)
+(* from the offset its mark held, and a live store showed a held offset    *)
+(* past the file's end, so the line was never read and the row stayed      *)
+(* sending. Those rows were briefs. Why is not shown; Read may read a      *)
+(* brief's launch row so (`stale`, Reported). The turn it started is       *)
+(* evidence too, read apart from the window (`took`): its end, by a result *)
+(* or its process's end. In the code that is the report stored under the   *)
+(* brief's key. A message's or a resume's launch row is read through its   *)
+(* window as before (F-440's findings). WindowOnly reads the window alone: *)
+(* a stale read after the process is gone makes the row due again, and it  *)
+(* is sent twice.                                                          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -262,7 +289,10 @@ Breaks == {
     "LostMark",              \* a start that lost its mark's answer tells Mailbox nothing (F-284)
     "ReadInMailbox",         \* a settle's read is a step of Mailbox: a call waits through it (F-289)
     "StaleEvidence",         \* a read is applied to a row written since it was read (F-289)
-    "ShellRunning"           \* the delivery reads a turn ended with a command running as running (F-406)
+    "ShellRunning",          \* the delivery reads a turn ended with a command running as running (F-406)
+    "NoDeliverBound",        \* an open row has no bound: it waits for its turn for ever (F-440)
+    "WindowOnly",            \* a launch row is read through its window alone, not its session's fold (F-440)
+    "ExpireWentIn"           \* the deliver bound gives up on a row that went in or is on its way (F-440)
 }
 
 ASSUME Break \in Breaks
@@ -622,6 +652,42 @@ WaitBound(i) ==
                 ELSE r
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
+\* The table r with row i's sender told that the deliver bound gave up on
+\* it: an `expired` notice naming i (src), when the table has room for one.
+\* It is stored under a key of its own, never in i's answer slot, so a
+\* reply that comes later still lands (Answered counts no expired row).
+TellExpired(i, r) ==
+    LET to == row[i].from IN
+    IF NextId \in Ids /\ row[i].kind \in {"msg", "brief", "resume"}
+      THEN [r EXCEPT ![NextId] =
+              [NoRow EXCEPT !.from = Framework, !.to = to, !.kind = "expired", !.re = row[i].re,
+                            !.src = i, !.st = IF to \in Addrs THEN "due" ELSE "kept"]]
+      ELSE r
+
+\* Whether row i shows no sign of going in: no text of it on its way and
+\* none in its transcript. Code reads a waiter's or a typed row's `enqueue`
+\* line and its take; a text that shows neither past the take bound is
+\* taken as never sent, as the take bound already does.
+NoSign(i) == wire[i] = 0 /\ ~InTx(i)
+
+\* The deliver bound (F-440): time is abstract, so it passes at any step a
+\* row is still due, or still sending by a waiter or a typed write with no
+\* sign of going in, whatever its addressee's turn, seat or transport. A row
+\* in a hand waits for that answer. A row a call took waits for that call
+\* (its deadline, its handler's end, a restart). A launch row waits while
+\* its start's process lives, and once it is gone its row is due again
+\* first. A stream row written to its process waits for that process. The
+\* row is undelivered, final, and its sender is told. NoDeliverBound has no
+\* bound; ExpireWentIn gives up on any open row, as the first build did.
+Expire(i) ==
+    /\ up /\ Break # "NoDeliverBound" /\ i \notin hand
+    /\ \/ row[i].st = "due"
+       \/ row[i].st = "sending" /\ row[i].via \in {"waiter", "typed"} /\ NoSign(i)
+       \/ Break = "ExpireWentIn" /\ row[i].st = "sending" /\ row[i].via # "call"
+    /\ row' = TellExpired(i, [row EXCEPT ![i].st = "undelivered"])
+    /\ claimed' = claimed \ {i}
+    /\ UNCHANGED <<hand, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
 -----------------------------------------------------------------------------
 (* The call transport: a run_delegate that waits on a row *)
 
@@ -731,7 +797,8 @@ Result(a) ==
 
 \* a's process ends: a turn it ran has no result, and never will; its
 \* waiter's connection closes with it. A stop's SIGTERM (`term`) that cuts
-\* a turn a row started has cut a delivery.
+\* a turn a row started has cut a delivery, but for a row the deliver bound
+\* gave up on: its sender was told it is undelivered (F-440).
 Exited(a, term) ==
     /\ fold' = [i \in Ids |-> IF i \in InTurn(a) THEN "exited" ELSE fold[i]]
     /\ waiter' = [waiter EXCEPT ![a] = 0]
@@ -810,22 +877,30 @@ ForceSettled(i) ==
 -----------------------------------------------------------------------------
 (* Alone: the settle pass (F-289) *)
 
+\* A launch row of a brief: `Delegates` reads the turn it started and stores
+\* its report under the brief's key. A resume settles by its window alone.
+Reported(i) == row[i].via = "launch" /\ row[i].kind = "brief"
+
 NoEv == [read |-> FALSE, r |-> NoRow, has |-> FALSE, gone |-> FALSE, quiet |-> FALSE,
-         ended |-> FALSE]
+         ended |-> FALSE, took |-> FALSE]
 
 \* The pass's reader reads i's evidence: whether its line is in the
 \* transcript, whether the process it went to is gone, whether nothing of
 \* it is on its way to a turn (the take bound passed), and whether its
 \* addressee's end was forced and is over (Acts, Sessions). Under
 \* ReadInMailbox the read is Mailbox's own step, so a call waiting then
-\* waits through it.
+\* waits through it. A launch row's window may miss its line (`stale`,
+\* F-440); its turn, read apart from the window, does not (`took`).
 Read(i) ==
     LET a == row[i].to IN
     /\ up /\ row[i].st = "sending" /\ row[i].via \in {"stream", "waiter", "typed", "launch"}
     /\ i \notin hand /\ ~ev[i].read
-    /\ ev' = [ev EXCEPT ![i] = [read |-> TRUE, r |-> row[i], has |-> InTx(i),
-                                gone |-> pr[a] # row[i].at, quiet |-> wire[i] = 0,
-                                ended |-> a \in forced /\ over[a]]]
+    /\ \E stale \in IF Reported(i) THEN BOOLEAN ELSE {FALSE} :
+          ev' = [ev EXCEPT ![i] = [read |-> TRUE, r |-> row[i], has |-> InTx(i) /\ ~stale,
+                                   gone |-> pr[a] # row[i].at, quiet |-> wire[i] = 0,
+                                   ended |-> a \in forced /\ over[a],
+                                   took |-> fold[i] \in {"result", "exited"}
+                                            /\ Reported(i) /\ Break # "WindowOnly"]]
     /\ late' = (late \/ (asks /\ Break = "ReadInMailbox"))
     /\ UNCHANGED <<avars, dvars, alone, asks>>
 
@@ -835,7 +910,10 @@ Read(i) ==
 Decision(i, e, ended) ==
     LET a == e.r.to
         blind == Break = "OldWindow" /\ e.r.via = "launch"
-        has == e.has /\ ~blind
+        has == (e.has \/ (e.r.via = "launch" /\ e.took)) /\ ~blind
+        \* A brief's launch row a process took may be read through a stale
+        \* window: quiet is no evidence that it never went in (F-440).
+        stale == e.r.via = "launch" /\ e.r.kind = "brief" /\ e.r.at # 0
     IN
     IF e.r.via = "stream"
       THEN IF ~e.gone THEN IF e.has THEN "delivered" ELSE "keep"
@@ -843,7 +921,7 @@ Decision(i, e, ended) ==
     ELSE IF ended THEN "keep"
     ELSE IF has /\ (Break # "SettleAtIdle" \/ idle[a] \/ e.gone \/ e.r.via # "typed")
       THEN "delivered"
-    ELSE IF ~has /\ ((e.quiet /\ ~blind) \/ e.gone \/ Break = "SettleEarly"
+    ELSE IF ~has /\ ((e.quiet /\ ~blind /\ ~stale) \/ e.gone \/ Break = "SettleEarly"
                      \/ (Break = "LaunchBound" /\ e.r.via = "launch"))
       THEN "again"
     ELSE "keep"
@@ -1146,6 +1224,26 @@ Fairness ==
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
+\* The deliver bound's spec (F-440): no fairness for any step of a session,
+\* its turn's end, its take, a waiter's connect, a resume or a stop. Only
+\* the framework's own steps: its start again, each hand's answer (one
+\* fairness for its three, since a prompt may take one from the other) and
+\* settle, and the bound, strongly fair, as time passes for a row that a
+\* mark and a refusal may take back and forth.
+BoundFairness ==
+    /\ WF_vars(Kept(FrameworkStarts))
+    /\ \A i \in Ids : /\ WF_vars(RowSteps(i))
+                     /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i)) \/ Launches(i)))
+                     /\ WF_vars(Read(i)) /\ WF_vars(Apply(i))
+                     /\ SF_vars(Kept(Mailbox(Expire(i))))
+
+\* The bound is a step of BoundSpec alone: the design configurations check
+\* delivery with no row given up on, at their old cost, and BoundSpec checks
+\* every invariant with it.
+NextBound == Next \/ \E i \in Ids : Kept(Mailbox(Expire(i)))
+
+BoundSpec == Init /\ [][NextBound]_vars /\ BoundFairness
+
 -----------------------------------------------------------------------------
 (* What must hold *)
 
@@ -1155,7 +1253,7 @@ TypeOK ==
                       /\ row[i].wakes \in 0..2
                       /\ row[i].via \in Transports \cup {"none"}
                       /\ row[i].kind \in {"none", "msg", "brief", "resume", "reply", "notice",
-                                         "ask", "answer"}
+                                         "ask", "answer", "expired"}
     /\ hand \subseteq Ids /\ claimed \subseteq Ids /\ unsure \subseteq Ids
     /\ wire \in [Ids -> 0..2]
     /\ call \in [Ids -> {"none", "waiting", "timedout", "writing", "wrote", "failed", "gone",
@@ -1224,6 +1322,22 @@ ForcedSettles ==
 \* reader's step, never Mailbox's. ReadInMailbox breaks it.
 CallInBound == ~late
 
+\* No row stays open for ever with no sign of going in, whatever its
+\* addressee does (F-440): checked under BoundSpec, with no fairness for a
+\* session's step. A row that went in, or whose text is on its way, waits
+\* for its evidence, as its sender would. NoDeliverBound breaks it.
+OpenSettles ==
+    \A i \in Ids : []<>~(row[i].st \in {"due", "sending"} /\ NoSign(i))
+
+\* The sender of a row that went in, or whose text is on its way, is never
+\* told it is undelivered (F-440). ExpireWentIn breaks it.
+ToldOnlyIfNotIn ==
+    \A i \in Ids : row[i].st = "undelivered" => NoSign(i)
+
+\* A delivered row stays delivered: the bound never gives up on a row its
+\* evidence settled (F-440).
+DeliveredStays == [][\A i \in Ids : row[i].st = "delivered" => row'[i].st = "delivered"]_row
+
 \* A row in flight settles.
 SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 
@@ -1231,9 +1345,10 @@ SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 \* waits for a person's prompt: a long row is typed as a pointer (F-142).
 \* NoPointer breaks it. A row in flight at the operator's forced end of its
 \* session is settled unknown instead (F-170), and a row too wide to type
-\* that no waiter took within the wait bound is undelivered (F-240), and
-\* only then. WaitForever breaks it: that row, and every row behind it,
-\* waits for ever.
+\* that no waiter took within the wait bound is undelivered (F-240).
+\* WaitForever breaks it: that row, and every row behind it, waits for
+\* ever. Spec has no deliver bound: there a row is undelivered only by the
+\* wait bound, so only a wide one. BoundSpec checks OpenSettles.
 Settled(i) ==
     \/ row[i].st \in {"delivered", "ended"}
     \/ row[i].st = "unknown" /\ row[i].to \in forced
@@ -1249,17 +1364,22 @@ IntoShell ==
                     /\ shell[row[i].to])
                      ~> Settled(i)
 
-\* A row is unknown only by a forced end, and undelivered only by the wait
-\* bound (F-240).
+\* A row is unknown only by a forced end, and under Spec undelivered only
+\* by the wait bound, so only a wide row (F-240).
 UnknownWhy ==
     \A i \in Ids : /\ row[i].st = "unknown" => row[i].to \in forced
                    /\ row[i].st = "undelivered" => i \in Wide
 
-\* An undelivered row's sender is told, by a notice under its key (when the
-\* table had room for one).
+\* Under BoundSpec the deliver bound may give up on any row (F-440).
+UnknownWhyBound == \A i \in Ids : row[i].st = "unknown" => row[i].to \in forced
+
+\* An undelivered row's sender is told (when the table had room): by a
+\* notice under its key at the wait bound, by an expired notice naming it at
+\* the deliver bound.
 UndeliveredTold ==
     \A i \in Ids : row[i].st = "undelivered" /\ Cardinality(Stored) < Cardinality(Ids)
-                     => \E j \in Answered(row[i].re) : row[j].kind = "notice"
+                     => \/ \E j \in Answered(row[i].re) : row[j].kind = "notice"
+                        \/ \E j \in Ids : row[j].kind = "expired" /\ row[j].src = i
 
 \* The wake line is typed at most once per row, whatever restarts come
 \* between (F-240). WakeInMemory breaks it.
