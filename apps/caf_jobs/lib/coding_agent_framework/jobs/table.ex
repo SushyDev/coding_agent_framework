@@ -22,6 +22,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   (F-371; else the job is its own run), and `stale` the run's current fence when the job's end
   was read under an older one: the end is the row's own, never the run's. `late` is then
   `stale`: the end is not handed on.
+  `record` is what the sync recorded of the paths the run fetches (F-456): the fetch of an end
+  read late, `Jobs.fetch/3`, checks the worktree against it.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -33,7 +35,7 @@ defmodule CodingAgentFramework.Jobs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
-              retry_at argv cancel history began clone run stale)a
+              retry_at argv cancel history began clone run stale record)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -46,7 +48,8 @@ defmodule CodingAgentFramework.Jobs.Table do
     "began INTEGER",
     "clone TEXT",
     "run TEXT",
-    "stale INTEGER"
+    "stale INTEGER",
+    "record TEXT"
   ]
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (

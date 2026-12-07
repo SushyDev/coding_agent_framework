@@ -12,6 +12,8 @@ defmodule CodingAgentFramework.RunsTest do
 
   doctest Runs
   doctest Runs.Plug
+  doctest Runs.Follow
+  doctest Runs.Table
 
   @secret "s3cret"
 

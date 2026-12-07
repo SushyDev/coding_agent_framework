@@ -22,6 +22,7 @@ defmodule CafRuns.MixProject do
       {:caf_holder, in_umbrella: true},
       {:caf_scheduler, in_umbrella: true},
       {:caf_jobs, in_umbrella: true},
+      {:caf_store, in_umbrella: true},
       {:plug, "~> 1.20"},
       {:caf_test, in_umbrella: true, only: :test},
       {:caf_copies, in_umbrella: true, only: :test},

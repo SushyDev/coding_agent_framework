@@ -104,7 +104,11 @@ defmodule CodingAgentFramework.Runs do
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
   next start reads its end. A run whose job was still waiting for its lease, so nothing was
   sent, is told `retry stopping …` instead (F-359, F-414) and asks again through the stop, as
-  above; its job is then `run-<id>-<n>`, the run's next. A wrapper that
+  above; its job is then `run-<id>-<n>`, the run's next. With a `Runs.Follow` (F-456) a job
+  that may still run is followed instead: the wrapper, told `follow` (at a stop, or at a cut
+  once told `followed`), prints `caf-run: following run-<id> on mac to its end` and asks
+  `follow=run-<id>` again until its run's row ends, then ends as that row's line says; only
+  past its own wait does it print the not-followed line and exit 69. A wrapper that
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 
@@ -272,7 +276,7 @@ defmodule CodingAgentFramework.Runs do
   # F-304: whether the paths `--fetch` named came back, once the end is read.
   fetched() { [ -z "$fetch" ] || printf 'caf-run: fetch %s\n' "$1" >&2; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
-  again=0 d= first= until= p=1 ordered= count=
+  again=0 d= first= until= p=1 ordered= count= following=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }
   # F-312: the command starts at its class's niceness. `nice -n` adds to the wrapper's own (the
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
@@ -289,6 +293,13 @@ defmodule CodingAgentFramework.Runs do
   }
   # F-302: past the no-answer bound, nothing runs unless the caller asked for it.
   closed() {
+    # F-456: a run followed past its own wait: its job may still run, and its row ends later.
+    if [ -n "$following" ]; then
+      printf 'caf-run: run on %s not followed to its end (%s); job run-%s may still be running\n' \
+        "$on" "$1" "$id" >&2
+      fetched not_fetched
+      exit 69
+    fi
     # F-412: told to ask again, its own wait passed first: the line its deadline gives.
     if [ -n "$until" ]; then
       printf 'caf-run: not run: the lease was refused (caller_gone); try again after %s\n' "$until" >&2
@@ -309,7 +320,7 @@ defmodule CodingAgentFramework.Runs do
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
         --data-urlencode "first=$first" --data-urlencode "place=$place" \
         --data-urlencode "at=$ordered" --data-urlencode "kept=$count" "$@" "$url" 2>/dev/null |
-      { s=
+      { s= f=
         while IFS= read -r line; do
           case $line in
             queued*) printf 'caf-run: %s\n' "$line" >&2 ;;
@@ -317,10 +328,11 @@ defmodule CodingAgentFramework.Runs do
             'o '*) printf '%s\n' "${line#o }" >&3 ;;
             'p '*) printf '%s' "${line#p }" >&3 ;;
             started*) s=1; printf 'caf-run: %s\n' "$line" >&2 ;;
-            granted*|refused*|unknown*|ended*|retry*) printf '%s\n' "$line"; exit 0 ;;
+            followed) f=1 ;;
+            granted*|refused*|unknown*|ended*|retry*|follow) printf '%s\n' "$line"; exit 0 ;;
           esac
         done
-        [ -z "$s" ] || echo cut; })
+        [ -z "$s" ] || { [ -z "$f" ] && echo cut || echo follow; }; })
     case $last in
       granted*) run ;;
       ended*)
@@ -385,6 +397,17 @@ defmodule CodingAgentFramework.Runs do
         ! timer || kill "$d" 2>/dev/null
         "$sleep" "$left" </dev/null >/dev/null 2>&1 3>&- & d=$!
         [ -n "$host$pool" ] || asked=$((left + 5)) ;;
+      # F-456: `follow`, its stream ended before its run (a stop, or a cut once told `followed`):
+      # it reads its run's row by run id until the row ends, within its own wait from here.
+      follow)
+        if [ -z "$following" ]; then
+          printf 'caf-run: following run-%s on %s to its end\n' "$id" "$on" >&2
+          following=1
+          ! timer || kill "$d" 2>/dev/null
+          "$sleep" "$asked" </dev/null >/dev/null 2>&1 3>&- & d=$!
+          set -- --data-urlencode "follow=run-$id"
+        fi
+        why='no end within its wait' p=1 ;;
       unknown*) why=${last#unknown } ;;
       *) why='the framework did not answer' ;;
     esac

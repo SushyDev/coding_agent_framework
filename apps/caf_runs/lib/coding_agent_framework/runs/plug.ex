@@ -114,6 +114,14 @@ defmodule CodingAgentFramework.Runs.Plug do
   one line before the run's own, `note mac away; running on ws`; on the workstation the run
   is then a local one, `granted <lease id>` or queued under the workstation's slot.
 
+  **A run followed** (F-456, `model/tla/RunFollow.tla`). With `follow:` (a function answering
+  the app's `Runs.Follow`, or nil) a run on another host is a durable row from its first ask
+  (`Runs.Remote`). An ask whose `follow` field is `run-<id>` reads that row, waiting at most
+  `follow_wait:` ms (20 s by default) for it to end: its end line once it ended (`ended exit 0
+  fetch done`, `ended unknown lost`, `refused deadline -`), else `follow` (ask again), `ended
+  unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
+  `refused bad_follow -` for a malformed id.
+
       iex> plug = CodingAgentFramework.Runs.Plug
       iex> opts = plug.init(scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end,
       ...>   secret: "s")
@@ -141,6 +149,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   # the wrapper reads `scheduler_gone` before the listener would cut it. Looked for each 50 ms.
   @rejoin 2_000
   @find_every 50
+  # How long one follow ask waits for its run's end before it answers `follow` again (F-456).
+  @follow_wait 20_000
+  @run_id ~r/\Arun-[A-Za-z0-9_-]{1,128}\z/
 
   @impl true
   def init(opts) do
@@ -170,7 +181,11 @@ defmodule CodingAgentFramework.Runs.Plug do
       poll: Keyword.get(opts, :poll, Runs.Remote.poll()),
       # The stop's drain of the runs on another host (F-354, `Runs.Drain`), looked up at each
       # run; nil when the app runs none, and then nothing follows them.
-      drain: Keyword.get(opts, :drain)
+      drain: Keyword.get(opts, :drain),
+      # F-456: the app's `Runs.Follow`, looked up at each run and each follow ask; nil when
+      # it runs none. A follow ask is held up to `follow_wait:` ms for the row's end.
+      follow: Keyword.get(opts, :follow),
+      follow_wait: Keyword.get(opts, :follow_wait, @follow_wait)
     }
   end
 
@@ -184,9 +199,12 @@ defmodule CodingAgentFramework.Runs.Plug do
          {:from, {127, 0, 0, 1}} <- {:from, conn.remote_ip},
          {:secret, true} <- {:secret, secret?(given, opts.secret.())},
          {:ok, body, conn} <- read_body(conn, length: @max_body) do
-      case Runs.ask(URI.decode_query(body)) do
-        {:ok, ask} -> lease(conn, opts, ask)
-        {:refused, {:bad, field}} -> answer(conn, "refused bad_#{field} -")
+      fields = URI.decode_query(body)
+
+      case {fields["follow"], Runs.ask(fields)} do
+        {run, _ask} when run not in [nil, ""] -> followed(conn, opts, run)
+        {_, {:ok, ask}} -> lease(conn, opts, ask)
+        {_, {:refused, {:bad, field}}} -> answer(conn, "refused bad_#{field} -")
       end
     else
       {:path, _} -> send_resp(conn, 404, "")
@@ -200,6 +218,35 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   defp secret?([given], secret), do: Plug.Crypto.secure_compare(given, secret)
   defp secret?(_, _), do: false
+
+  # F-456, `RunFollow.tla`'s `Tell`: a wrapper whose stream ended before its run did reads its
+  # run's row by run id. An ended row answers its end line; an open one `follow`, after up to
+  # `follow_wait` ms, and the wrapper asks again; no follow (the node starting) `unknown`, and the
+  # wrapper asks again while its own wait lasts.
+  defp followed(conn, opts, run) do
+    with true <- run =~ @run_id or :bad,
+         follow when is_pid(follow) <- follow_of(opts) do
+      case Runs.Follow.wait(follow, run, opts.follow_wait) do
+        {:ok, %{state: state, line: line}} when state in ~w(ended lost refused) ->
+          answer(conn, line)
+
+        {:ok, _open} ->
+          answer(conn, "follow")
+
+        {:refused, {:no_run, _}} ->
+          answer(conn, "ended unknown no_run")
+
+        {:unknown, why} ->
+          answer(conn, "unknown #{word(why)}")
+      end
+    else
+      :bad -> answer(conn, "refused bad_follow -")
+      nil -> answer(conn, "unknown no_follow")
+    end
+  end
+
+  defp follow_of(%{follow: nil}), do: nil
+  defp follow_of(%{follow: find}), do: find.()
 
   defp lease(conn, opts, ask) do
     total = ask.wait || opts.wait

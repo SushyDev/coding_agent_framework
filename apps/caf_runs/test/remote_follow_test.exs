@@ -1,0 +1,296 @@
+defmodule CodingAgentFramework.Runs.RemoteFollowTest do
+  # F-456, `RunFollow.tla`: a run on another host is a durable row that `Runs.Follow` follows
+  # after every start. A stop while its job runs no longer ends its wrapper 69: the wrapper reads
+  # its run's row by run id through the restart, and ends with the job's exit and its fetched
+  # files, whether the job ended after the restart or during it. A job its host has no record of
+  # is run again once, under a new fence, only when its kind is safe to repeat; otherwise the run
+  # is lost, its waiter told. A passed deadline with the job alive moves the deadline on. The
+  # host is a test sshd of this test's own (TestSshd); the tree is the app's, in its order, with
+  # the follow right after `Jobs`, started again on the same port.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Scheduler, Shell, TestSshd}
+
+  @secret "s3cret"
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    wt = Path.join(dir, "wt")
+    git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    File.mkdir_p!(wt)
+    {_, 0} = System.cmd(program!(:git), ["-C", wt, "init", "-q"], env: git)
+    File.write!(Path.join(wt, "a.txt"), "one\n")
+
+    sshd = TestSshd.start(Path.join(dir, "sshd"))
+    {:ok, remote} = Programs.new(sshd.host, programs().paths)
+    heavy = [%{match: ~r/^: mix test\b/, class: :heavy, host: "box"}]
+    {:ok, runs} = Runs.new(Path.join(dir, "runs"), programs(), heavy)
+    {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
+    tab = :ets.new(:parts, [:public])
+    hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
+    me = self()
+
+    tell = fn told ->
+      send(me, {:told, told})
+      :ok
+    end
+
+    follow = [interval: 100, grace: 300, tell: tell]
+    %{dir: dir, wt: wt, runs: runs, work: work, tab: tab, hosts: hosts, follow: follow}
+  end
+
+  defp part(tab, key) do
+    case :ets.lookup(tab, key) do
+      [{^key, pid}] -> pid
+      [] -> nil
+    end
+  end
+
+  defp start_tree(c, port) do
+    find = &part(c.tab, &1)
+
+    plug = [
+      scheduler: fn -> find.(:scheduler) end,
+      units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+      secret: @secret,
+      host: "ws",
+      policy: c.runs,
+      jobs: fn -> find.(:jobs) end,
+      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
+      drain: fn -> find.(:drain) end,
+      follow: fn -> find.(:follow) end,
+      follow_wait: 1_000,
+      poll: 50,
+      beat: 200
+    ]
+
+    listener =
+      {Bandit,
+       plug: {Runs.Plug, plug},
+       ip: {127, 0, 0, 1},
+       port: port,
+       startup_log: false,
+       thousand_island_options: [shutdown_timeout: 20_000]}
+
+    scheduler = [
+      db: Path.join(c.dir, "leases.db"),
+      host: "ws",
+      resources: %{"slot" => 1, {"slot", "box"} => 1},
+      holders: %{"job" => &Jobs.Work.state(c.work, &1)},
+      interval: 50
+    ]
+
+    jobs = fn ->
+      {Jobs,
+       dir: Path.join(c.dir, "jobs"),
+       copies: find.(:copies),
+       hosts: c.hosts,
+       on_late_end: fn _late -> :ok end,
+       scheduler: find.(:scheduler),
+       notify: &Scheduler.cue(find.(:scheduler), &1),
+       interval: 100}
+    end
+
+    copies = fn -> {Copies, dir: Path.join(c.dir, "copies"), programs: programs()} end
+
+    follow = fn ->
+      {Runs.Follow, [dir: Path.join(c.dir, "follow"), jobs: find.(:jobs)] ++ c.follow}
+    end
+
+    children = [
+      child(c.tab, :listener, fn -> listener end, 25_000),
+      child(c.tab, :scheduler, fn -> {Scheduler, scheduler} end),
+      child(c.tab, :copies, copies),
+      child(c.tab, :jobs, jobs),
+      child(c.tab, :follow, follow),
+      child(c.tab, :drain, fn -> {Runs.Drain, timeout: 2_000} end, 8_000)
+    ]
+
+    start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
+    start_supervised(%{id: :tree, type: :supervisor, start: start})
+  end
+
+  # The node again on its port, once the old listener's socket is closed.
+  defp tree(c, port), do: {:ok, _sup} = await(fn -> start_tree(c, port) end, 10_000)
+
+  # A port below the kernel's ephemeral range, so no outgoing connection takes it while the
+  # node is down; the wrapper is written for it.
+  defp first_tree(c, tries \\ 10) do
+    port = 20_000 + :rand.uniform(12_000)
+
+    case start_tree(c, port) do
+      {:ok, _sup} ->
+        :ok = Runs.prepare(c.runs, programs(), port, @secret)
+        port
+
+      {:error, _} when tries > 1 ->
+        first_tree(c, tries - 1)
+    end
+  end
+
+  defp child(tab, key, build, shutdown \\ 5_000),
+    do: %{id: key, start: {__MODULE__, :start_part, [tab, key, build]}, shutdown: shutdown}
+
+  @doc false
+  def start_part(tab, key, build) do
+    {module, opts} = build.()
+
+    with {:ok, pid} <- module.start_link(opts) do
+      :ets.insert(tab, {key, pid})
+      {:ok, pid}
+    end
+  end
+
+  # The call as Claude Code runs it once the policy rewrote it, with `--fetch out.txt`, in the
+  # agent's worktree, its errors to `err`.
+  defp wrapped(c, id, command, err) do
+    pre = Runs.pre_tool_use(c.runs, nil)
+    event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: id}
+
+    {:allow, updated_input: %{"command" => line}} =
+      pre.(Map.put(event, :tool_input, %{"command" => command}))
+
+    line = String.replace(line, " --host ", " --fetch out.txt --host ", global: false)
+    sh = "cd '#{c.wt}' && #{line} 2> '#{err}'"
+    Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
+  end
+
+  defp gate(c) do
+    gate = Path.join(c.dir, "gate")
+    {:ok, _} = Shell.run(host(), program!(:mkfifo), [gate], timeout: 5_000)
+    gate
+  end
+
+  defp started(id), do: "caf-run: started on box (job run-#{id})\n"
+  defp following(id), do: "caf-run: following run-#{id} on box to its end\n"
+
+  test "a restart while a sent job runs: the wrapper ends with the job's exit and fetched files",
+       c do
+    port = first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f1.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
+
+    run = Task.async(fn -> wrapped(c, "toolu_f1", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(err, started("toolu_f1"), 10_000)
+
+    :ok = stop_supervised(:tree)
+    # The drain ends the stream `follow`, never 69: the wrapper reads its run's row.
+    {:ok, _} = read_when(err, started("toolu_f1") <> following("toolu_f1"), 10_000)
+    tree(c, port)
+    File.write!(gate, "go\n")
+
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 90_000)
+    assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
+
+    assert File.read!(err) ==
+             started("toolu_f1") <> following("toolu_f1") <> "caf-run: fetch done\n"
+
+    assert {:ok, %{state: "ended", line: "ended exit 3 fetch done"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f1")
+  end
+
+  test "a restart after the job ended: the end is adopted at boot", c do
+    port = first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f2.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; ) <>
+        ~s(echo ended > '#{gate}.done'; exit 4)
+
+    run = Task.async(fn -> wrapped(c, "toolu_f2", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    {:ok, _} = read_when(err, started("toolu_f2"), 10_000)
+
+    :ok = stop_supervised(:tree)
+    # The job ends on its host while the framework is down.
+    File.write!(gate, "go\n")
+    {:ok, _} = read_when(gate <> ".done", "ended\n", 10_000)
+    tree(c, port)
+
+    assert {:ok, %{status: 4, output: ""}} = Task.await(run, 90_000)
+    assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
+    assert_receive {:told, %{run: "run-toolu_f2", what: :ended, line: "ended exit 4 fetch done"}}
+  end
+
+  test "a job its host has no record of, of a kind safe to repeat, is run again once under a new fence",
+       c do
+    c = %{c | follow: c.follow ++ [safe: fn _class, cmd -> cmd =~ ~r/^: mix test/ end]}
+    first_tree(c)
+    once = Path.join(c.dir, "once")
+    err = Path.join(c.dir, "f3.err")
+
+    # The first job ends its own process group, its wrapper included: no pid, no status file.
+    command =
+      ~s(: mix test; if [ -e '#{once}' ]; then echo second > out.txt; exit 0; fi; ) <>
+        ~s(echo > '#{once}'; kill -KILL 0)
+
+    assert {:ok, %{status: 0, output: ""}} = wrapped(c, "toolu_f3", command, err)
+    assert File.read!(Path.join(c.wt, "out.txt")) == "second\n"
+    assert_receive {:told, %{run: "run-toolu_f3", what: :rerun, line: "rerun run-toolu_f3-2"}}
+    assert_receive {:told, %{run: "run-toolu_f3", what: :ended, line: "ended exit 0 fetch done"}}
+
+    jobs = part(c.tab, :jobs)
+    assert {:ok, %{state: "lost", lease: first}} = Jobs.row(jobs, "run-toolu_f3")
+    assert {:ok, %{state: "exited", code: 0, lease: second}} = Jobs.row(jobs, "run-toolu_f3-2")
+    assert is_integer(first) and is_integer(second) and second != first
+
+    assert {:ok, %{reruns: 1, job: "run-toolu_f3-2", state: "ended"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f3")
+  end
+
+  test "a run of a kind not safe to repeat is never run again: it is lost, its waiter told", c do
+    first_tree(c)
+    err = Path.join(c.dir, "f4.err")
+    command = ~s(: mix test; kill -KILL 0)
+
+    assert {:ok, %{status: 69, output: ""}} = wrapped(c, "toolu_f4", command, err)
+
+    assert File.read!(err) ==
+             started("toolu_f4") <>
+               following("toolu_f4") <>
+               "caf-run: the run on box has no end (lost); its job may still run there\n" <>
+               "caf-run: fetch not_fetched\n"
+
+    assert_receive {:told, %{run: "run-toolu_f4", what: :lost, line: "ended unknown lost"}}
+    refute_received {:told, %{what: :rerun}}
+    assert {:refused, {:no_job, _}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f4-2")
+
+    assert {:ok, %{reruns: 0, state: "lost"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f4")
+  end
+
+  test "a passed deadline with the job alive moves the deadline on", c do
+    c = %{c | follow: c.follow ++ [floor: 300]}
+    first_tree(c)
+    gate = gate(c)
+    err = Path.join(c.dir, "f5.err")
+    command = ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; exit 0)
+    run = Task.async(fn -> wrapped(c, "toolu_f5", command, err) end)
+    {:ok, _} = read_when(gate <> ".ran", "held\n", 30_000)
+    follow = part(c.tab, :follow)
+    {:ok, %{deadline_at: first}} = Runs.Follow.row(follow, "run-toolu_f5")
+
+    assert {:ok, %{state: "sent", deadline_at: later}} =
+             await(
+               fn ->
+                 case Runs.Follow.row(follow, "run-toolu_f5") do
+                   {:ok, %{deadline_at: at} = row} when at > first -> {:ok, row}
+                   other -> {:same, other}
+                 end
+               end,
+               10_000
+             )
+
+    assert later > first
+    File.write!(gate, "go\n")
+    assert {:ok, %{status: 0}} = Task.await(run, 60_000)
+  end
+end

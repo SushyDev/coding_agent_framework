@@ -27,6 +27,12 @@ defmodule CodingAgentFramework.Runs.Remote do
       (`stopping` at a stop, below), or a
       refusal, `refused <reason> <time | ->`, when nothing ran.
 
+  **Followed** (F-456, `model/tla/RunFollow.tla`). With the plug's `follow:` the run is a
+  durable row in `Runs.Follow` from its first ask: queued, its job named, sent once started
+  (and `followed` is streamed after `started`), and its end written as streamed. Then an end
+  not known (a stop, an `ended unknown`) is streamed `follow`, never as the run's end: the
+  wrapper reads the row, which the follow ends from the host's status file.
+
   **The host away.** Once the job started, a log read that fails is not yet an end: the reads
   go on, and only once they have failed for `away:` ms in a row (30 s by default) does the run
   end `ended unknown host_away`. Its process is ended then, and the job canceled (below): the
@@ -117,7 +123,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   import Plug.Conn
 
   alias CodingAgentFramework.{Jobs, Runs}
-  alias CodingAgentFramework.Runs.Drain
+  alias CodingAgentFramework.Runs.{Drain, Follow}
 
   @away 30_000
   @poll 1_000
@@ -162,10 +168,12 @@ defmodule CodingAgentFramework.Runs.Remote do
       st = %{conn: conn, jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil}
       st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
       st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait, ask: ask})
+      st = Map.put(st, :follow, follower(opts))
 
       conn =
         case next(st) do
           {:ok, n} ->
+            :ok = register(st, ask)
             st = begin(st, ask, n, opts)
             conn = loop(st, opts)
             leave(st)
@@ -214,7 +222,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       [_ | _] = rows ->
         if Enum.all?(rows, &(&1.state in ~w(interrupted refused))),
           do: {:ok, Enum.max(Enum.map(rows, &nth(st.run, &1.id))) + 1},
-          else: {:end, end_line(st.jobs, st.run, "ended unknown job_exists")}
+          else: {:end, end_line(st.jobs, st.run, exists(st))}
 
       {:unknown, why} ->
         {:end, "unknown #{Runs.Plug.word(why)}"}
@@ -252,6 +260,8 @@ defmodule CodingAgentFramework.Runs.Remote do
       end
 
     run_opts = run_opts ++ st.job.opts
+    spec = %{where: where, worktree: worktree, argv: argv, opts: run_opts}
+    if st.follow, do: Follow.job(st.follow, st.run, id, spec)
     me = self()
 
     # Linked, so a crash of either ends both; every other end of this request ends it too.
@@ -289,9 +299,14 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # The stream ended by itself: the drain stops following it, and a stop it sent meanwhile is
   # dropped, since the drain takes the leave as that answer.
-  defp leave(%{ref: nil}), do: :ok
+  defp leave(st) do
+    if st.follow, do: Follow.detach(st.follow, st.run)
+    unfollow(st)
+  end
 
-  defp leave(%{drain: drain, ref: ref}) do
+  defp unfollow(%{ref: nil}), do: :ok
+
+  defp unfollow(%{drain: drain, ref: ref}) do
     Drain.leave(drain, ref)
 
     receive do
@@ -310,7 +325,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       # and its slot held, as a restart leaves them; the wrapper reads its end unknown, or that
       # nothing ran when its job was never sent (F-359).
       {:caf_runs_stop, ref, from} when ref == st.ref ->
-        conn = last(st.conn, stopped(st))
+        conn = done(st, stopped(st))
         send(from, {:caf_runs_stopped, ref})
         conn
     after
@@ -321,7 +336,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
           {:away, st} ->
             stop(st)
-            last(st.conn, "ended unknown host_away")
+            done(st, "ended unknown host_away")
 
           {:gone, st} ->
             stop(st)
@@ -347,7 +362,11 @@ defmodule CodingAgentFramework.Runs.Remote do
       # A pool job's host is its grant's, on its row (F-388).
       {:ok, %{state: state} = row} when state in @started ->
         host = if st.pool, do: row.host, else: st.host
-        send_text(%{st | started: true, host: host}, "started on #{host} (job #{st.id})\n")
+        if st.follow, do: Follow.sent(st.follow, st.run, st.id, row.lease)
+        # F-456: a wrapper told `followed` reads its run's row once its stream is cut.
+        followed = if st.follow, do: "followed\n", else: ""
+        text = "started on #{host} (job #{st.id})\n" <> followed
+        send_text(%{st | started: true, host: host}, text)
 
       _ ->
         {:ok, st}
@@ -422,7 +441,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       # Once a job of the run may still run, nothing refused now says that nothing ran.
       {:refused, _} when pool != nil and pool.lost != nil ->
-        last(st.conn, "ended unknown lost")
+        done(st, "ended unknown lost")
 
       {:ok, %{exit: code} = e} ->
         drained(st, opts, "ended exit #{code}#{fetched(e)}")
@@ -431,7 +450,7 @@ defmodule CodingAgentFramework.Runs.Remote do
         drained(st, opts, "ended timeout#{fetched(e)}")
 
       {:unknown, :dropped} ->
-        last(st.conn, "ended unknown dropped")
+        done(st, "ended unknown dropped")
 
       {:unknown, why} ->
         drained(st, opts, "ended unknown #{Runs.Plug.word(why)}")
@@ -440,7 +459,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       # its lease, before any drain came (`rest_for_one` stops the drain after it). Nothing was
       # sent and the row is `refused`, so the wrapper is told to ask again, as a slot run is.
       {:refused, {:lease, {:scheduler_ended, _at}}} ->
-        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
+        done(st, Runs.Plug.retry(:scheduler_gone, st.ask))
 
       # F-419: the `Scheduler` ended before the request was queued. It was already gone when
       # asked (`no_scheduler`: `Jobs` holds its pid until `rest_for_one` restarts `Jobs`), or it
@@ -449,29 +468,29 @@ defmodule CodingAgentFramework.Runs.Remote do
       # the grant's holder is this row, now `refused`, so it is released at the holder check,
       # and the ask again is a new job id, never handed that grant.
       {:refused, {:lease, {:no_scheduler, _at}}} ->
-        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
+        done(st, Runs.Plug.retry(:scheduler_gone, st.ask))
 
       {:refused, {:lease, {{:unknown, {:exit, _}}, _at}}} ->
-        last(st.conn, Runs.Plug.retry(:scheduler_gone, st.ask))
+        done(st, Runs.Plug.retry(:scheduler_gone, st.ask))
 
       {:refused, {:lease, {reason, at}}} ->
-        last(st.conn, Runs.Plug.refused(reason, at))
+        done(st, Runs.Plug.refused(reason, at))
 
       {:refused, {:job_exists, _}} ->
-        last(st.conn, "ended unknown job_exists")
+        done(st, "ended unknown job_exists")
 
       {:refused, {:host_away, _} = why} ->
         away(st, why)
 
       # F-334: a forward that did not come up, or forwards out of shape; nothing ran.
       {:refused, {:forward, why}} ->
-        last(st.conn, "refused forward_#{Runs.Plug.word(why)} -")
+        done(st, "refused forward_#{Runs.Plug.word(why)} -")
 
       {:refused, {:bad, :forwards}} ->
-        last(st.conn, "refused bad_forwards -")
+        done(st, "refused bad_forwards -")
 
       {:refused, why} ->
-        last(st.conn, "refused #{Runs.Plug.word(why)} -")
+        done(st, "refused #{Runs.Plug.word(why)} -")
     end
   end
 
@@ -490,7 +509,7 @@ defmodule CodingAgentFramework.Runs.Remote do
         result(st)
 
       now() >= st.deadline ->
-        last(st.conn, if(lost, do: "ended unknown lost", else: "refused pool_deadline -"))
+        done(st, if(lost, do: "ended unknown lost", else: "refused pool_deadline -"))
 
       true ->
         pool = %{st.pool | n: st.pool.n + 1, lost: lost}
@@ -504,7 +523,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
   # so nothing is fetched.
-  defp result(st), do: last(st.conn, end_line(st.jobs, st.pool.run, "ended unknown no_result"))
+  defp result(st), do: done(st, end_line(st.jobs, st.pool.run, "ended unknown no_result"))
 
   defp end_line(jobs, run, none) do
     case Jobs.result(jobs, run) do
@@ -533,15 +552,15 @@ defmodule CodingAgentFramework.Runs.Remote do
         next.(st.conn)
 
       _ ->
-        last(st.conn, "refused #{Runs.Plug.word(why)} -")
+        done(st, "refused #{Runs.Plug.word(why)} -")
     end
   end
 
   defp drained(st, opts, line) do
     case drain(%{st | started: true}, opts) do
-      {:ok, %{rest: ""} = st} -> last(st.conn, line)
-      {:ok, st} -> last(st.conn, "p " <> st.rest <> "\n" <> line)
-      {:away, st} -> last(st.conn, "ended unknown log_cut")
+      {:ok, %{rest: ""} = st} -> done(st, line)
+      {:ok, st} -> done(st, "p " <> st.rest <> "\n" <> line)
+      {:away, st} -> done(st, "ended unknown log_cut")
       {:gone, st} -> st.conn
     end
   end
@@ -581,12 +600,12 @@ defmodule CodingAgentFramework.Runs.Remote do
   # run: unknown.
   defp stopped(%{started: true} = st) do
     abandon(st)
-    "ended unknown stopping"
+    stopping(st)
   end
 
   defp stopped(%{pool: %{lost: lost}} = st) when lost != nil do
     abandon(st)
-    "ended unknown stopping"
+    stopping(st)
   end
 
   defp stopped(st) do
@@ -601,7 +620,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     after
       @dead ->
         Process.demonitor(dead, [:flush])
-        "ended unknown stopping"
+        stopping(st)
     end
   end
 
@@ -609,7 +628,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     do: Runs.Plug.retry(:stopping, st.ask)
 
   defp unsent(st, {:refused, {:no_job, _}}), do: Runs.Plug.retry(:stopping, st.ask)
-  defp unsent(_st, _row), do: "ended unknown stopping"
+  defp unsent(st, _row), do: stopping(st)
 
   # The run's process is ended; an answer it sent first is dropped. `Jobs` reads the end of the
   # call's process: a row still `asked` is interrupted, one running owed its end.
@@ -625,6 +644,60 @@ defmodule CodingAgentFramework.Runs.Remote do
     after
       0 -> :ok
     end
+  end
+
+  # F-456: the app's `Runs.Follow`, looked up at each run; nil when it runs none.
+  defp follower(opts) do
+    case Map.get(opts, :follow) do
+      nil -> nil
+      find -> find.()
+    end
+  end
+
+  # The run's row is written before anything is sent, and this request follows it while it
+  # streams (`RunFollow.tla`'s `Ask`).
+  defp register(%{follow: nil}, _ask), do: :ok
+
+  defp register(st, ask) do
+    run = %{id: st.run, agent: ask.agent, key: ask[:history], class: ask.class}
+    run = Map.merge(run, %{command: ask.command, first: ask[:first]})
+
+    with {:ok, _row} <- Follow.ask(st.follow, run),
+         :ok <- Follow.attach(st.follow, st.run, self()) do
+      :ok
+    else
+      # A follow that does not answer leaves the run to this stream alone, as with none.
+      _ -> :ok
+    end
+  end
+
+  # A run with a job sent and no end yet: its wrapper follows its row (F-456).
+  defp exists(%{follow: nil}), do: "ended unknown job_exists"
+  defp exists(_st), do: "follow"
+
+  # The stop leaves a job that may run on: its wrapper follows its row through the restart
+  # (F-456), or, with no follow, reads its end unknown (F-354).
+  defp stopping(%{follow: nil}), do: "ended unknown stopping"
+  defp stopping(_st), do: "follow"
+
+  # The wrapper's end line; one that ends the run is its row's too (`RunFollow.tla`'s row end).
+  # F-456: with a follow, an end not known is not the run's end: the job may still run, or be
+  # run again, so the wrapper reads the run's row instead (`RunFollow.tla`'s `Tell`).
+  defp unknown(%{follow: nil}, line), do: line
+  defp unknown(_st, "ended unknown " <> _), do: "follow"
+  defp unknown(_st, line), do: line
+
+  defp done(st, line) do
+    if st.follow do
+      case line |> String.split("\n") |> List.last() do
+        "ended exit " <> _ = last -> Follow.ended(st.follow, st.run, "ended", last)
+        "ended timeout" <> _ = last -> Follow.ended(st.follow, st.run, "ended", last)
+        "refused " <> _ = last -> Follow.ended(st.follow, st.run, "refused", last)
+        _ -> :ok
+      end
+    end
+
+    last(st.conn, unknown(st, line))
   end
 
   defp last(conn, line) do

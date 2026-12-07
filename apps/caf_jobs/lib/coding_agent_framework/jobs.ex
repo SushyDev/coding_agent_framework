@@ -415,6 +415,7 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
+         :ok <- keep_record(jobs, id, record),
          {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
          :ok <- fence(jobs, ctx, id, lease),
          {:ok, fwd} <- forward(jobs, ctx, id, forwards, start, opts) do
@@ -557,6 +558,39 @@ defmodule CodingAgentFramework.Jobs do
   @spec result(GenServer.server(), String.t()) ::
           {:ok, map | :none} | {:refused, term} | {:unknown, term}
   def result(jobs, run), do: call(jobs, {:result, run})
+
+  @doc """
+  Fetches the paths of job `id`'s run once its end was read late, after a restart or a call
+  that gave up (F-456, `Runs.Follow`'s adopted end). Only a row that holds its own end, `exited`
+  or `timedout` and not stale, is fetched, against the record its sync kept on the row, as the
+  call would have. The paths are the ones its run named (`run/6`'s `:fetch`), which the
+  record holds. Options: `:sync_timeout` and `:lock_wait` (ms). Answers `{:ok, fetch}`, `fetch` as `run/6`'s (`:done`, `:none`,
+  `{:conflict, paths}` or `{:unknown, reason}`), `{:refused, {:no_end, id}}` for a row with no
+  such end, `{:refused, {:no_record, id}}` for one whose sync kept no record, `{:refused,
+  {:no_job, id}}`, or `{:unknown, reason}`.
+
+      Jobs.fetch(jobs, "run-toolu_7", sync_timeout: 60_000)
+      #=> {:ok, :done}
+  """
+  @spec fetch(GenServer.server(), String.t(), keyword) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def fetch(jobs, id, opts) do
+    with {:ok, row} <- row_of(jobs, id),
+         true <-
+           (row.state in ~w(exited timedout) and is_nil(row.stale)) or {:refused, {:no_end, id}},
+         {:ok, record} <- record(row),
+         {:ok, ctx} <- context(jobs, id, row, @call) do
+      {:ok, fetch(ctx, row.worktree, record, opts)}
+    end
+  end
+
+  defp record(%{record: text, id: id}) when is_binary(text) do
+    {:ok, :erlang.binary_to_term(Base.decode64!(text), [:safe])}
+  rescue
+    _ -> {:refused, {:no_record, id}}
+  end
+
+  defp record(%{id: id}), do: {:refused, {:no_record, id}}
 
   @doc """
   Every job row of run `run` (F-414): the run's own row (`id` `run`, no `:run`) and each job
@@ -1015,6 +1049,15 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   defp inside?(_), do: false
+
+  # F-456: the sync's record goes on the row, so an end read late, after a restart, is fetched
+  # against it as the call would have.
+  defp keep_record(jobs, id, record) do
+    case put(jobs, id, %{record: Base.encode64(:erlang.term_to_binary(record))}) do
+      :ok -> :ok
+      other -> other
+    end
+  end
 
   defp fetch(_ctx, _worktree, record, _opts) when map_size(record) == 0, do: :none
 
