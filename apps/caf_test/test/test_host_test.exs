@@ -76,4 +76,16 @@ defmodule CodingAgentFramework.TestHostTest do
     assert timeout == test_timeout() and timeout == scaled(60_000)
     assert is_integer(timeout) and timeout >= 60_000
   end
+
+  # F-457: a host without `/proc` (BSD `ps`) skips the tests tagged `:linux_proc`; Linux runs them.
+  test "the :linux_proc tag is excluded only where the stat file is absent" do
+    stat = Path.join(test_dir(), "stat")
+    assert linux_proc_excludes(stat) == [:linux_proc]
+
+    File.write!(stat, "1 (init) S 0\n")
+    assert linux_proc_excludes(stat) == []
+
+    assert linux_proc_excludes() ==
+             if(File.exists?("/proc/self/stat"), do: [], else: [:linux_proc])
+  end
 end

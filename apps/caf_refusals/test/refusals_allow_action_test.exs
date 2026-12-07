@@ -482,4 +482,46 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert {:ok, []} = Acts.rows(c.acts, act: "allow_action")
     refute_received {:notice, _, _, _}
   end
+
+  # F-457: the agent's row records its worktree through a symlink, made in the test's own
+  # directory. The session runs in the physical directory, as a process's working directory
+  # is, so its ConfigChange names the physical path; the allow still reads back.
+  test "an allow reads back when the ConfigChange names the physical path of a symlinked file",
+       c do
+    work = checkout(c, "work")
+    link = Path.join(c.dir, "link")
+    File.ln_s!(work, link)
+    agent(c, "app-link", link, "s1")
+
+    path = HeadlessStandIn.write!(c.dir, :on_message, stand_in_idle(), local_settings: true)
+
+    claude =
+      Port.open({:spawn_executable, path}, [
+        :binary,
+        {:line, 65_536},
+        args: ["-p", "--session-id", "s1", "--settings", c.settings],
+        cd: work
+      ])
+
+    say(claude, "u1", "bash mix test")
+    until(claude, ~s("uuid":"r-u1"))
+    first = refusal(c, "app-link", "s1", command: "mix test")
+
+    assert {:ok, %{rule_id: one, rule: "Bash(mix test)"}} =
+             Refusals.allow_action(c.refusals, "op", "app-link", first, wait: scaled(15_000))
+
+    assert_received {:notice, "app-link", _, key}
+    assert key == "allow:#{one}"
+    assert {:ok, [%{state: "ok"}]} = Refusals.allowed(c.refusals, agent: "app-link")
+    assert allow_file(Settings.path(work)) == ["Bash(mix test)"]
+
+    # The session names the physical file, which is not the path the row records.
+    {:ok, reader} = Intake.Table.open(Path.join(c.dir, "caf.db"))
+
+    assert {:ok, [%{file_path: posted}]} =
+             Intake.Table.config_changes(reader, "h", "work", "s1", 0)
+
+    assert posted == Settings.path(work) and posted != Settings.path(link)
+    Port.close(claude)
+  end
 end

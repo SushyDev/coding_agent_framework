@@ -6,8 +6,30 @@ defmodule CodingAgentFramework.TestHost do
 
   alias CodingAgentFramework.{Host, Programs, Shell}
 
-  @doc "This VM's own directory, named with its OS pid. `test_helper.exs` makes and removes it."
-  def vm_dir, do: Path.join(System.tmp_dir!(), "caf-#{System.pid()}")
+  @doc """
+  This VM's own directory, named with its OS pid. `test_helper.exs` makes and removes it.
+
+  It is in its physical form, each symlink on the way followed (F-457). A process reports its
+  working directory that way, so a test's paths match what its stand-ins report on a host whose
+  temporary directory is a symlink.
+  """
+  def vm_dir, do: Path.join(physical(System.tmp_dir!()), "caf-#{System.pid()}")
+
+  # `path` with each symlink among its parts followed, as `pwd -P` reads it, 40 hops at most.
+  defp physical(path),
+    do: path |> Path.expand() |> Path.split() |> Enum.reduce(&follow(&2, &1, 40))
+
+  defp follow(at, part, hops) do
+    next = Path.join(at, part)
+
+    case File.read_link(next) do
+      {:ok, target} when hops > 0 ->
+        target |> Path.expand(at) |> Path.split() |> Enum.reduce(&follow(&2, &1, hops - 1))
+
+      _ ->
+        next
+    end
+  end
 
   @doc "A new directory of the calling test's own, inside `vm_dir/0`."
   def test_dir do
@@ -95,6 +117,17 @@ defmodule CodingAgentFramework.TestHost do
     # Field 3 is the first after the name, so field 19 is the 17th of the rest.
     rest |> String.split(" ") |> Enum.at(16) |> String.to_integer()
   end
+
+  @doc """
+  The tags a test VM excludes on a host without `stat`, `/proc/self/stat` unless named:
+  `[:linux_proc]`, else none. A test tagged `:linux_proc` reads `/proc/<pid>/stat` or needs
+  Linux `ps`, so a host with BSD `ps` and no `/proc` cannot run it.
+
+      linux_proc_excludes() #=> [] on Linux
+      linux_proc_excludes("/missing/stat") #=> [:linux_proc]
+  """
+  def linux_proc_excludes(stat \\ "/proc/self/stat"),
+    do: if(File.exists?(stat), do: [], else: [:linux_proc])
 
   @doc """
   The niceness a program launched at niceness `n` runs at here (F-312): `n`, or this VM's own

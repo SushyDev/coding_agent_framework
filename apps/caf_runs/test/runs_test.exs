@@ -356,6 +356,7 @@ defmodule CodingAgentFramework.RunsTest do
     end
 
     # F-312: a granted command runs at its class's niceness, and the VM keeps its own.
+    @tag :linux_proc
     test "a granted command runs at its class's niceness", ctx do
       vm = niceness(System.pid())
       serve(ctx, prepare: [nice: %{heavy: 14, builder: 3}])

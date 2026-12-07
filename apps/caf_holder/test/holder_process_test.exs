@@ -58,6 +58,8 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
 
   # The stat files are read from the directory named, so a host with no `/proc` reads its own.
   # F-427b: a start's confirm takes a file by its name only from the record's child.
+  # Linux ps only: BSD ps refuses pid 999_999 as too large, with status 1.
+  @tag :linux_proc
   test "parents names the parent of each pid that runs, and leaves out one that does not" do
     {:ok, paths} = CodingAgentFramework.Programs.take(programs(), [:env, :ps])
     me = String.to_integer(System.pid())
@@ -101,6 +103,7 @@ defmodule CodingAgentFramework.Holder.ProcessTest do
   end
 
   # F-312: the program starts at the niceness asked for, and the record is still its pid.
+  @tag :linux_proc
   test "a hold with nice: runs the program at that niceness under the recorded pid",
        %{p: p} = ctx do
     vm = niceness(System.pid())
