@@ -10,7 +10,18 @@ defmodule CodingAgentFramework.PromptsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Logins, Mailbox, Prompts}
+  alias CodingAgentFramework.{
+    Accounts,
+    Acts,
+    Grants,
+    Inlet,
+    Intake,
+    Limits,
+    Logins,
+    Mailbox,
+    Prompts
+  }
+
   alias CodingAgentFramework.{Delegates, ScreenStandIn, Sessions, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
   alias CodingAgentFramework.PromptsTest.{HeldAsks, SlowSettle}
@@ -653,28 +664,32 @@ defmodule CodingAgentFramework.PromptsTest do
   # F-186: the usage limit's two prompts are the agent row's step, answered once through
   # `Sessions`, its one writer.
   # F-416c (`Limit.tla`'s AnswerAccount): the mains of one account's pool are one prompt, both
-  # ticked; the answer is the mains to move, each row answered once, the others waiting.
+  # ticked; the answer is the mains to move, each row answered once, the others waiting. F-441:
+  # its deadline is the earliest of its mains'.
   test "the mains far from an account's reset are one prompt, answered with the ones to move",
        ctx do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
 
-    for name <- ~w(alpha beta) do
+    for {name, deadline} <- [{"alpha", 5_000}, {"beta", 4_000}] do
       row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
       id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
       Sessions.Table.update(table, id, status: "running")
 
       asked = %{"until" => 9, "step" => "prompt", "window" => "seven_day", "away" => 9}
-      fields = %{"move_to" => "spare", "pool" => "work:9", "why" => "far"}
+      fields = %{"move_to" => "spare", "pool" => "work:9", "why" => "far", "deadline" => deadline}
       assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, Map.merge(asked, fields))
     end
 
     Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
 
-    assert {:ok, [%{id: "limit:account:work:9" = id, deadline: nil} = prompt]} =
+    assert {:ok, [%{id: "limit:account:work:9" = id, deadline: 4_000} = prompt]} =
              Prompts.read(ctx.prompts, kind: "limit")
 
     assert %{options: ~w(alpha beta wait), ticked: ~w(alpha beta), agent: nil} = prompt
     assert prompt.text =~ "alpha to spare, beta to spare"
+    assert prompt.text =~ "unanswered by the deadline, each moves where an account has room"
+    assert prompt.text =~ "is allowed, else waits, and at the reset goes on if its screen reads"
+    assert prompt.text =~ "the deadline shown is the earliest of its mains'"
     assert {:refused, {:bad, :choice}} = Prompts.answer(ctx.prompts, id, ["gamma"], "sam")
 
     assert {:refused, {:bad, :choice}} =
@@ -707,6 +722,122 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert steps == ["look", "look"]
   end
+
+  # F-441's new-5 and F-441c: a `limit` prompt closes as `{:framework, :default}` only where the
+  # healer acted at its deadline, marked on the row (`deadline_went`, this limit's `until`) by
+  # the write that took it out of `prompt`. A row that left with no mark (a turn cleared it, a
+  # person typed), or with the mark of another limit, closes as `passed`.
+  test "a limit prompt closes as the default only when the healer acted at its deadline", ctx do
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    agents = [alpha: "idle", beta: "idle", gamma: "move", delta: "idle"]
+
+    for {name, _} <- agents do
+      name = Atom.to_string(name)
+      row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+      id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+      Sessions.Table.update(table, id, status: "running")
+      asked = %{"until" => 9, "step" => "prompt", "why" => "far", "deadline" => 77}
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, asked)
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [_, _, _, _]} = Prompts.read(ctx.prompts, kind: "limit")
+    marks = %{alpha: 9, beta: nil, gamma: 9, delta: 8}
+
+    for {name, step} <- agents do
+      l = Sessions.Limit.of(Sessions.Table.get(table, "test", Atom.to_string(name)))
+      l = Map.merge(l, %{"step" => step, "deadline_went" => marks[name]})
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, Atom.to_string(name), l)
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, []} = Prompts.read(ctx.prompts, kind: "limit")
+
+    for {name, by} <- [alpha: :default, beta: :passed, gamma: :default, delta: :passed] do
+      assert {:ok, %{prompts: [%{status: "closed", by: {:framework, ^by}}]}} =
+               Prompts.answered(ctx.prompts, agent: Atom.to_string(name))
+    end
+  end
+
+  # F-441c's review: a deadline run through `Limits` and `Prompts` together. At its deadline the
+  # healer goes on from a screen read as an ended turn, and the prompt closes as the default by
+  # the row's mark alone, whether or not the word was claimed yet. A screen it could not place
+  # stays a person's prompt; a turn that then clears the limit closes it as `passed`.
+  test "a deadline through Limits closes its prompt as the default, an unplaced one as passed",
+       ctx do
+    {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))
+    {:ok, agents} = Sessions.Agents.open(Path.join(ctx.dir, "caf.db"), "test")
+    until = div(System.os_time(:millisecond), 1000) - 600
+
+    for name <- ~w(alpha beta) do
+      row = %{host: "test", name: name, socket: name, account: "work", cwd: ctx.dir}
+      id = Sessions.Table.starting(table, Map.merge(row, %{role: "parent", resume: nil}))
+      Sessions.Table.update(table, id, status: "running", session_id: "sid-" <> name)
+      deadline = until * 1000 + 1_000
+      asked = %{"until" => until, "step" => "prompt", "why" => "seen", "deadline" => deadline}
+      asked = Map.put(asked, "line", "line-" <> name)
+      assert {:ok, _} = Sessions.put_limit(ctx.sessions, name, asked)
+    end
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [_, _]} = Prompts.read(ctx.prompts, kind: "limit")
+    me = self()
+
+    # Each transcript's last line is the row's own limit record, with no turn after it, so the
+    # healer steps the row's `prompt` rather than reading a new limit or clearing it.
+    record = %{"status" => "rejected", "resetsAt" => until, "rateLimitType" => "five_hour"}
+
+    transcripts =
+      for name <- ~w(alpha beta) do
+        line = %{record: record, uuid: "line-" <> name, followed: false}
+        %{session_id: "sid-" <> name, limit: line, ends_with_reply: false}
+      end
+
+    {:ok, healer} =
+      Limits.start_link(
+        agents: agents,
+        sessions: ctx.sessions,
+        acts: ctx.acts,
+        watch: ctx.watch,
+        host: "test",
+        margin: 1_000,
+        transcripts: fn _account -> {:ok, %{rows: transcripts}} end,
+        folds: fn -> {:ok, %{rows: []}} end,
+        look: fn
+          %{name: "alpha"} -> {:ok, %{state: :idle, box: :empty}}
+          _unplaced -> {:ok, %{state: :running}}
+        end,
+        word: fn name, _text, key ->
+          send(me, {:word, name, key})
+          {:ok, {:queued, 1}}
+        end
+      )
+
+    # The healer checks again on its own at once, so the row may be at `idle` or past it.
+    assert {:ok, _} = Limits.check(healer)
+    assert %{"step" => step, "deadline_went" => ^until} = limit_of(agents, "alpha")
+    assert step in ~w(idle send)
+
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+    assert {:ok, [%{agent: "beta"}]} = Prompts.read(ctx.prompts, kind: "limit")
+
+    assert {:ok, %{prompts: [%{status: "closed", by: {:framework, :default}}]}} =
+             Prompts.answered(ctx.prompts, agent: "alpha")
+
+    assert {:ok, _} = Limits.check(healer)
+    key = "limit:alpha:#{until}"
+    assert_received {:word, "alpha", ^key}
+    refute_received {:word, "beta", _}
+    assert %{"step" => "prompt"} = limit_of(agents, "beta")
+
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "beta", nil)
+    Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+
+    assert {:ok, %{prompts: [%{status: "closed", by: {:framework, :passed}}]}} =
+             Prompts.answered(ctx.prompts, agent: "beta")
+  end
+
+  defp limit_of(agents, name), do: Sessions.Agents.limit(Sessions.Agents.get(agents, name))
 
   test "a usage limit's limit and usage_credits prompts, each answered once", ctx do
     {:ok, table} = Sessions.Table.open(Path.join(ctx.dir, "caf.db"))

@@ -5067,18 +5067,21 @@ Every action below is decided on the newest record and the screen read before it
 | the menu, the account able to spend | opens a `usage_credits` prompt: "stop and wait" or "use credits"; its default at its deadline is the stop; the answer is pressed as above | credits only by a person's answer (`NeverSpends`) |
 | a headless turn ended | nothing until the reset; a delegate's limited result is not its report, and its exit is not a kill (F-187) | — |
 | a delegate on an account whose record (any agent's evidence) has its reset more than `move_after` away (default 2 hours, the config's), its own turn at the limit or not, another usable account with room (F-416b) | one move through the `Mover` ("The move" below) | once per limit, its claim in `Acts` first (`MoveOnce`); refused, failed or unknown, a `limit` prompt |
-| a screen the reading cannot place (a footer that says a turn runs, a dialog of another kind, a look that fails) | reads it again on a timer; past `look_after` (default 5 minutes, the config's) the `limit` prompt from the record alone, offering the move where the reset is far and another account has room (F-416a) | never waits on the screen past the bound (`LookEnds`); a main moves only by its answer |
+| a screen the reading cannot place (a footer that says a turn runs, a dialog of another kind, a look that fails) | reads it again on a timer; past `look_after` (default 5 minutes, the config's) the `limit` prompt from the record alone, offering the move where the reset is far and another account has room (F-416a) | never waits on the screen past the bound (`LookEnds`); a main moves only by its answer or its prompt's deadline |
 | at the reset, for each `limited` agent whose own wait did not go on | writes on its row that a word is owed, then stores one word to go on in `Mailbox` under the key `limit:<agent>:<resets_at>`; `Mailbox` hands it into an ended turn, or by `launch` as the prompt of a resume when the process is gone, under a lease the gate grants | at most one word per agent per limit, none to an agent whose own wait went on (`GoOnOnce`); past three go-ons in a row that each hit a limit again, a `limit` prompt in place of the fourth (`BoundedRetries`) |
 
 The go-ons in a row are counted on the agent row and start again when a turn ends by itself or
 a person answers. A delegate's resume that carries the word is not the resume after a kill:
-it does not count toward `Delegates`' one. After a reset every `limited` agent goes on or is a
-person's prompt (`NoAgentLeftLimited`).
+it does not count toward `Delegates`' one. After a reset every `limited` agent goes on, moves,
+or is left by a person, unless only a person may end it (`NoAgentLeftLimited`, F-441): the
+menu still shown after a press whose outcome is unknown, Claude Code's own wait still shown,
+the prompt of a live screen the healer could not place (F-441c), or the prompt past three
+go-ons in a row. An open prompt alone is no such case.
 
 **What is a person's**: usage credits, only by the `usage_credits` prompt's answer and only
 where the account allows them; the `limit` prompt's answer (go on now, move to another account,
-or leave it), opened on the agent row by the healer (`Limits`) with no deadline, so it
-waits for a person; and anything a
+or leave it), opened on the agent row by the healer (`Limits`), which an answer before its
+deadline decides (F-441, below); and anything a
 person does at the viewer first (an Esc, a menu's option, a prompt typed), which the next screen
 read takes as it finds it and which withdraws the prompt it answered. The `limit` prompt of a
 start refused at a limit, its owner's row (F-196), keeps its deadline and its default, the
@@ -5093,12 +5096,14 @@ limited on its own account, waiting, with a `limit` prompt; one whose outcome is
 whose claim a restart cut, is that prompt too, never a second move. An account able to spend
 credits is never counted as having room by its credits. A main session never moves on its
 own: its account's one `limit` prompt (F-416c, decided by the operator) lists every main
-whose move is due, each ticked to move to the account with room, and only its answer moves
-one (`NeverMovesMain`). A main joins it at `idle` or `own`, or at `look` past its bound
-(F-416a), never with a prompt of its own beside it (`OnePrompt`). The answer is the set of mains
-to move: each moves once through the `Mover` (`AccountMoveOnce`), and the others wait as by "go
-on"; `wait`, the default with no deadline, moves none. The move is a remedy on the healer's allow-list (`move`), as `press_stop`
-and `go_on` are.
+whose move is due, each ticked to move to the account with room, and only its answer or its
+deadline moves one (`NeverMovesMain`). A main joins it at `idle` or `own`, or at `look` past
+its bound (F-416a), never with a prompt of its own beside it (`OnePrompt`). The answer is the set
+of mains to move: each moves once through the `Mover` (`AccountMoveOnce`), and the others wait
+as by "go on"; `wait` moves none. Unanswered `main_move_after` (30 minutes) after a main joined
+it, each such main moves while another account has room; with none, it waits and goes on at
+the reset (F-441). The move is a remedy on the healer's allow-list (`move`), as `press_stop` and
+`go_on` are.
 
 Every delegate moves, not only one whose own turn hit the limit (F-416b, decided by the
 operator). `Usage`'s record of an account, from any agent's evidence, marks each running
@@ -5308,6 +5313,55 @@ framework has no view of prompts: an app shows `ticked` as checkboxes. `Limit.tl
 `Pooled` (the mains asked this way; every main in the code), `listed`, AnswerAccount, the
 invariants `AccountMoveOnce` and `OnePrompt`, and the Breaks `MoveListed`, `AskTwice` and
 `TwoPrompts`.
+
+Built in F-441 (decided by the operator after a main sat four days at its account's unanswered
+prompt, its reset days away and another account with room): a `limit` prompt no one answers
+has a deadline, the row's `deadline`, which `Prompts` shows.
+
+- The account's prompt moves each main it lists `main_move_after` after it joined (the
+  config's `limits` option, 30 minutes by default: long enough for a person at the desk to
+  answer, short beside a reset `move_after` or more away), where `Mover.room/2` finds an
+  account with room. The move is the framework's remedy `move` of kind `limit_far`, on the
+  allow-list and within its cap, as the framework's other moves are; never before the
+  deadline (`NeverMovesMain`, `Break_Limit_EarlyMove`). Off the list, capped or with no room,
+  the main waits, and the healer looks for room again every `look_after` until the reset.
+- At the reset plus the margin, an agent's own prompt no one answered goes on by itself. What
+  the healer read decides it: the process gone or headless, or the screen an ended turn, goes
+  on; the menu and Claude Code's own wait stay a person's, as a word there could go into a
+  turn that runs. So does a screen it could not place (F-441c, decided by framework-main): its
+  prompt shows the deadline, but the framework does not act there. The transcript's witness
+  (the newest record is the limit record, and no user or assistant record follows it) says no
+  turn ran yet, never that none will: the real screen may be the menu, whose "wait" a person
+  picks after the word is stored, and the word is then a second turn (`GoOnOnce`,
+  `Break_Limit_BlindGoesOn`). F-441b's delivery, which reads the witness when it hands the
+  word to the agent, lifts this. Past its deadline a prompt still open reads the screen again
+  every `look_after`, so a screen read later as an ended turn goes on.
+- A word that failed (refused, unknown, or cut by a restart) is a prompt whose deadline is the
+  next `look_after`, where the word goes again as one more go-on, under a new claim, while the
+  go-ons stay below the bound. Past the bound the prompt is a person's, shows no deadline, and
+  the healer records the symptom `stuck_limit`, shown only, so the operator sees it. Each
+  deadline goes on at most once: going on leaves the prompt.
+- A prompt written before prompts had deadlines gets one, once, from its row's last write.
+- A prompt closes as `{:framework, :default}` only where the healer acted at its deadline. The
+  write that takes the row out of `prompt` at the deadline, a go-on or a move, also marks it
+  `deadline_went`, the limit's `until`. A new prompt clears the mark, and a cleared limit keeps
+  it, so `Prompts` reads it on the row even when it finds the close late. A row that left with
+  no mark, or with another limit's, closes as `passed`: a turn that cleared the limit, or a
+  person's answer.
+- `Limits.next_check/1` answers the ms left on the healer's own timer, so a test reads the wait
+  a deadline or a reset needs without reaching into the process.
+
+`Limit.tla` gains AccountDeadline, PromptDeadline, Tick (the deadline's time, a ghost),
+WordFails, Witness and GoesOnAt. A blind row's prompt is no person's for good: it ends
+`NoAgentLeftLimited` only as `BlindForGood`, a live, unplaced screen at its prompt for ever.
+`PromptDeadline` and `AccountDeadline` are strongly fair, as the healer reads a prompt past its
+deadline again every `look_after`, so a screen placed again later goes on.
+`Break_Limit_NoWakeAgain` reads it once and fails `NoAgentLeftLimited`, and
+`Break_Limit_BlindGoesOn` shows that a go-on by the witness alone breaks `GoOnOnce`.
+`NoAgentLeftLimited` no longer counts an open prompt as an end, and `Break_Limit_NoDeadline`
+(the design before) fails it. `Limit_Retry` checks Bound 2 with a screen that may go unplaced.
+Until F-441b lands, `NoAgentLeftLimited` does not cover a word queued while the session file
+still reads `busy` after the reset.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

@@ -151,15 +151,17 @@ defmodule CodingAgentFramework.Sessions.Limit do
     do: Map.merge(l, %{"step" => "press", "label" => label, "by" => by})
 
   @doc """
-  What the row keeps once its limit clears (`Limit.tla`'s `Continued`): the counts, and no
-  `until`, so `Sessions.Agents.limit/1` reads no limit. Nil when there is nothing to keep.
+  What the row keeps once its limit clears (`Limit.tla`'s `Continued`): the counts, and the
+  `until` whose deadline the healer acted on (`deadline_went`), which `Prompts` reads for a
+  close found late; no `until`, so `Sessions.Agents.limit/1` reads no limit. Nil when there
+  are no counts to keep.
 
       iex> CodingAgentFramework.Sessions.Limit.cleared(%{"until" => 9, "step" => "word", "goes" => 1, "noted" => 9})
       %{"goes" => 1, "noted" => 9}
   """
   @spec cleared(map | nil) :: map | nil
   def cleared(limit) do
-    kept = Map.take(limit || %{}, ~w(goes noted))
+    kept = Map.take(limit || %{}, ~w(goes noted deadline_went))
     if kept["goes"] in [nil, 0], do: nil, else: kept
   end
 end

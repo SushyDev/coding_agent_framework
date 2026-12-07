@@ -48,9 +48,16 @@ defmodule CodingAgentFramework.Prompts do
   waits on the stream for its answer); `hidden` nil, or `%{by, at}` for a prompt a person set
   aside (`hide/3`). An account's `limit` prompt also has `ticked`, the mains it lists, each
   ticked to move, and `agent` nil. A `usage_credits` prompt has the deadline the
-  healer set, whose default is the stop, the healer's (`CodingAgentFramework.Limits`); an
-  agent's `limit` prompt has none, and a start's has its row's: the reset plus the margin, at
-  which its owner takes the default, the wait, and picks its account again.
+  healer set, whose default is the stop, the healer's (`CodingAgentFramework.Limits`). An
+  agent's `limit` prompt has the healer's too (F-441): the reset plus the margin, at which it
+  goes on by itself where its screen reads as an ended turn or its process is gone (a screen
+  the healer could not place stays a person's, F-441c), or none where only a person may end
+  it (the menu after a press whose outcome is unknown, Claude Code's own wait, the go-ons'
+  bound). An account's has the earliest of its mains': past it the healer moves each main to
+  an account with room. A `limit` prompt closes as `{:framework, :default}` only where the
+  healer acted at its deadline. A
+  start's has its row's: the reset plus the margin, at which its owner takes the default, the
+  wait, and picks its account again.
 
   **A permission's tool** (F-345). A permission prompt's `text` is `<tool> <input>`, its input
   cut at 300 characters (a `command` or `file_path` alone, else the input as JSON), for a
@@ -133,7 +140,7 @@ defmodule CodingAgentFramework.Prompts do
   | `login` | a check before a start or a resume finds the account logged in | `{:framework, :logged_in}` |
   | start's `limit` | its deadline passes: its owner takes the wait | `{:framework, :default}`, else `{:framework, :passed}` |
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
-  | `limit` (an agent's) | the limit leaves its row (a reset, a turn after it) | `{:framework, :passed}` |
+  | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on (F-441) | `{:framework, :default}` past its deadline, else `{:framework, :passed}` |
   | any with an agent | its agent row ended or stopped first | `{:framework, :ended}` |
 
   `{:framework, why}` names the framework's own close: `:expired` (a deadline passed, no
@@ -229,7 +236,8 @@ defmodule CodingAgentFramework.Prompts do
   `Logins`) with `logins_db:` (its file), `stream:` (the host's `Stream`) with `stream_db:` (its
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
   usage limit, F-196), `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
-  `notify:` (a function of one cue), `tool_input_bound:` (the most bytes of a permission's input
+  `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
+  a deadline), `tool_input_bound:` (the most bytes of a permission's input
   its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
   embedding app's tree; the library looks up no name).
   """
@@ -539,6 +547,7 @@ defmodule CodingAgentFramework.Prompts do
         # A dialog's press waits `Sessions`' own bound, which it asks of `Sessions` (F-245).
         owners: Map.merge(owners, %{logins: opts[:logins], stream: opts[:stream]}),
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         tool_input_bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
         # id -> status, as the last read found them: what the next cue says moved.
         shown: %{},
@@ -856,7 +865,7 @@ defmodule CodingAgentFramework.Prompts do
   defp opened(s, all) do
     for p <- all, not MapSet.member?(s.opened, p.id), reduce: s do
       s ->
-        at = p.opened_at || System.os_time(:millisecond)
+        at = p.opened_at || s.clock.()
         # What was asked, so a closed prompt reads from this fact alone (F-254), and its
         # deadline, by which a close found late is named (F-270).
         asked =
@@ -1019,6 +1028,18 @@ defmodule CodingAgentFramework.Prompts do
   # A start's wait: at its deadline its owner takes the wait, the kind's default.
   defp owned(s, %{kind: "limit", id: "limit:start:" <> _} = p), do: due_or(s, p, :passed)
 
+  # An agent's or an account's `limit` prompt (F-441): the default only where the healer acted
+  # at its deadline: its row marked `deadline_went` with this limit, written by the same write
+  # that took the row out of `prompt` (`Limits`). A turn that cleared the limit, a person's
+  # late answer on the pane, or a deadline the healer did not act on (a screen it could not
+  # place, F-441c) is `passed`, theirs.
+  defp owned(s, %{kind: "limit"} = p) do
+    case ended_or(s, p, :passed) do
+      {:framework, :ended} = ended -> ended
+      _passed -> if deadline_acted?(s, p), do: {:framework, :default}, else: {:framework, :passed}
+    end
+  end
+
   defp owned(s, p), do: ended_or(s, p, :passed)
 
   # Its agent ended (or its process is gone), else its deadline passed, else `why`.
@@ -1032,10 +1053,27 @@ defmodule CodingAgentFramework.Prompts do
 
   # Past its deadline: its kind's default taken (a start's wait, the usage limit menu's stop),
   # or, for a kind with none, expired.
-  defp due_or(_s, p, why) do
-    if is_integer(p[:deadline]) and System.os_time(:millisecond) >= p.deadline,
+  defp due_or(s, p, why) do
+    if is_integer(p[:deadline]) and s.clock.() >= p.deadline,
       do: {:framework, if(p.kind in ["limit", "usage_credits"], do: :default, else: :expired)},
       else: {:framework, why}
+  end
+
+  # The row of this prompt's agent, or of a main its account's prompt ticked, marked by the
+  # healer as gone on or moved at this prompt's deadline: `deadline_went` is the limit's `until`,
+  # the last part of the prompt's id. The mark is read from the row as stored, so a close found
+  # after the limit cleared still reads it (`Sessions.Limit.cleared/1` keeps it).
+  defp deadline_acted?(s, p) do
+    until = p.id |> String.split(":") |> List.last()
+
+    Enum.any?(Map.get(p, :ticked) || List.wrap(p.agent), fn name ->
+      with %{usage_limit: text} when is_binary(text) <- Agents.get(s.agents, name),
+           {:ok, %{"deadline_went" => went}} when is_integer(went) <- JSON.decode(text) do
+        Integer.to_string(went) == until
+      else
+        _ -> false
+      end
+    end)
   end
 
   @closers ~w(expired default ended withdrawn passed unknown logged_in)a
@@ -1454,7 +1492,7 @@ defmodule CodingAgentFramework.Prompts do
           text: limit_text(kind, l),
           options: Limit.options(l),
           opened_at: row.updated_at,
-          deadline: if(kind == "usage_credits", do: l["deadline"])
+          deadline: l["deadline"]
         }
 
         Map.merge(of(row), fields)
@@ -1465,7 +1503,8 @@ defmodule CodingAgentFramework.Prompts do
 
   # One prompt per account and limit (F-416c, `Limit.tla`'s AnswerAccount): every main whose
   # move to another account is asked, by its row's `pool`, each ticked to move. Its answer is
-  # the mains to move, a list of `options`, or "wait", which moves none. No deadline.
+  # the mains to move, a list of `options`, or "wait", which moves none. Its deadline is the
+  # earliest of its mains': past it the healer moves each where an account has room (F-441).
   defp pools(rows) do
     pooled =
       for row <- rows,
@@ -1482,7 +1521,11 @@ defmodule CodingAgentFramework.Prompts do
 
       text =
         "usage limit (#{first["window"] || "window"}) of account #{account} until " <>
-          "#{first["until"]}: move each main ticked (#{to}), or wait for the reset"
+          "#{first["until"]}: move each main ticked (#{to}), or wait for the reset; " <>
+          "unanswered by the deadline, each moves where an account has room if the " <>
+          "framework's move (limit_far) is allowed, else waits, and at the reset goes on if " <>
+          "its screen reads as an ended turn or its process is gone, else it waits for you; " <>
+          "the deadline shown is the earliest of its mains', each main's own on its row"
 
       Map.merge(of(nil), %{
         id: "limit:account:#{pool}",
@@ -1493,7 +1536,7 @@ defmodule CodingAgentFramework.Prompts do
         options: names ++ ["wait"],
         ticked: names,
         opened_at: members |> Enum.map(fn {row, _} -> row.updated_at end) |> Enum.min(),
-        deadline: nil
+        deadline: members |> Enum.map(fn {_, l} -> l["deadline"] end) |> Enum.min()
       })
     end
   end
@@ -1502,9 +1545,18 @@ defmodule CodingAgentFramework.Prompts do
     text =
       "usage limit (#{l["window"] || "window"}) until #{l["until"]}: #{l["why"] || "left to you"}"
 
-    # F-191: a main's limit far from its reset offers the move beside the wait.
-    if is_binary(l["move_to"]),
-      do: text <> "; go_on waits for the reset, move moves it to #{l["move_to"]}",
+    # F-191: a main's limit far from its reset offers the move beside the wait. F-441: one no
+    # one answers goes on by itself at its deadline.
+    text =
+      if is_binary(l["move_to"]),
+        do: text <> "; go_on waits for the reset, move moves it to #{l["move_to"]}",
+        else: text
+
+    if is_integer(l["deadline"]),
+      do:
+        text <>
+          "; unanswered, it goes on at the deadline if its screen reads as an ended turn " <>
+          "or its process is gone, else it waits for you",
       else: text
   end
 

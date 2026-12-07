@@ -50,10 +50,22 @@ defmodule CodingAgentFramework.Limits do
     or `word:`), then `move:`, the `Mover`'s one move, which takes the claim as its own. A
     main's is its account's one `limit` prompt (F-416c: the row's `pool`, `<account>:<until>`,
     which `Prompts` lists as `limit:account:<account>:<until>` with every main of it ticked;
-    a main past `look_after:` with its move offered joins it too); only that answer moves it,
-    a claim of its own. The move's row in `Acts`, read once
-    the row no longer moves, makes the step `moved`; refused, failed, unknown or cut by a
+    a main past `look_after:` with its move offered joins it too); only that answer, or its
+    deadline (`prompt` below), moves it, a claim of its own. The move's row in `Acts`, read
+    once the row no longer moves, makes the step `moved`; refused, failed, unknown or cut by a
     restart, it is the `limit` prompt, never a second move; the word then goes at the reset.
+  - `prompt` (F-441, `Limit.tla`'s PromptDeadline and AccountDeadline): a `limit` prompt no one
+    answered has a deadline. The account's prompt, `main_move_after:` after it opened, moves
+    each main it lists while `room:` finds an account with room, as the framework's remedy
+    `move` of kind `limit_far` (its list and cap); with none, off the list or capped, it waits,
+    and looks again every `look_after:` until the reset. At the reset plus the margin an
+    agent's own prompt goes on by itself: the row is `idle`, so the word goes. The process gone,
+    or a screen read as an ended turn, goes on; the menu, Claude Code's own wait and a screen it
+    could not place stay a person's (F-441c: the transcript says no turn ran yet, never that
+    none will), and a prompt past its deadline reads the screen again every `look_after:`.
+    After a word of this limit failed, the deadline is the next `look_after:`, and the word
+    goes again as one more go-on. Past `bound:` go-ons in a row the
+    prompt is a person's, with the symptom `stuck_limit`. An answer before then wins.
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
     an account, from any agent's evidence, marks each running delegate on it with no limit of
     its own `limited` until that reset (`account`, no line), its step `idle`; once its turn
@@ -62,7 +74,8 @@ defmodule CodingAgentFramework.Limits do
     reset plus the margin, its mark clears. With no account to move to, its row says why;
 
   **On the one shape** (F-182), as `CodingAgentFramework.AbsentMains` is: each limit is the
-  symptom `limited`, shown only (state `limited:<agent>:<until>`), and each act's phase its own
+  symptom `limited`, shown only (state `limited:<agent>:<until>`), and past the go-ons' bound
+  also `stuck_limit`, shown only (F-441's new-1); each act's phase its own
   kind with state `<kind>:<agent>:<until>`, recorded in the `Watch` first; a kind off the list
   or past its cap is asked (`Watch.ask/4`), and the act waits; else it is claimed in `Acts`
   under this healer's actor, acts once, and its answer settles the claim. A press after a
@@ -89,6 +102,9 @@ defmodule CodingAgentFramework.Limits do
   @bound 3
   @move_after 7_200_000
   @look_after 300_000
+  # Long enough for a person at the desk to answer; short against a reset `move_after` or more
+  # away, so a main the deadline moves loses at most this much of its work time (F-441).
+  @main_move_after 1_800_000
   @timeout 60_000
   @limit_api "usage_limit_reached"
   # One text for every agent (F-187's new-3): true whether it moved or waited for the reset.
@@ -119,7 +135,9 @@ defmodule CodingAgentFramework.Limits do
   after it, F-181), `credits:` (the `usage_credits` prompt's deadline, ms, default 10 min),
   `bound:` (go-ons in a row, default 3), `move_after:` (ms: a reset further away than this is
   moved from, default 2 h), `look_after:` (ms: how long a screen the reading cannot place keeps
-  a row at `look` before its `limit` prompt opens, default 5 min) and `clock:` (ms).
+  a row at `look` before its `limit` prompt opens, default 5 min), `main_move_after:` (ms: how
+  long the account's prompt waits for an answer before it moves each main it lists to an
+  account with room, default 30 min) and `clock:` (ms).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -135,6 +153,17 @@ defmodule CodingAgentFramework.Limits do
   catch
     :exit, {:noproc, _} -> {:refused, :no_healer}
     :exit, {:timeout, _} -> {:unknown, {:timeout, Keyword.get(opts, :timeout, @timeout)}}
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
+  end
+
+  @doc """
+  The ms left until its next check on its own timer: `{:ok, ms}`, or `{:ok, nil}` with no timer
+  set. A wait the timer holds, as `Limit.tla`'s deadlines and resets need it.
+  """
+  @spec next_check(GenServer.server()) :: {:ok, non_neg_integer | nil} | {:unknown, term}
+  def next_check(healer) do
+    GenServer.call(healer, :next_check, @timeout)
+  catch
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 
@@ -223,6 +252,7 @@ defmodule CodingAgentFramework.Limits do
       usage: Keyword.get(opts, :usage, fn -> :unread end),
       move_after: Keyword.get(opts, :move_after, @move_after),
       look_after: Keyword.get(opts, :look_after, @look_after),
+      main_move_after: Keyword.get(opts, :main_move_after, @main_move_after),
       actor: "limits:#{Keyword.fetch!(opts, :host)}",
       margin: Keyword.get(opts, :margin, @margin),
       credits: Keyword.get(opts, :credits, @credits),
@@ -252,11 +282,11 @@ defmodule CodingAgentFramework.Limits do
           put(s, name, l, %{"step" => "unknown"})
 
         "go_on" ->
-          put(s, name, l, %{"step" => "prompt", "why" => "its word was cut by a restart"})
+          ask(s, row, l, "its word was cut by a restart")
 
         # A move claimed and never begun (`Limit.tla`'s Restart): a person's, never a second.
         "move" ->
-          put(s, name, l, %{"step" => "prompt", "why" => "its move was cut by a restart"})
+          ask(s, row, l, "its move was cut by a restart")
 
         _ ->
           nil
@@ -268,6 +298,11 @@ defmodule CodingAgentFramework.Limits do
   def handle_call(:check, _from, s) do
     {reply, s} = check_now(s)
     {:reply, reply, s}
+  end
+
+  def handle_call(:next_check, _from, s) do
+    left = if s.timer, do: Process.read_timer(s.timer)
+    {:reply, {:ok, if(is_integer(left), do: left)}, s}
   end
 
   @impl true
@@ -459,6 +494,20 @@ defmodule CodingAgentFramework.Limits do
     })
   end
 
+  # The symptom `stuck_limit` (F-441's new-1), shown only, from `ask/5`: past the go-ons' bound
+  # the prompt has no deadline, so the operator sees the agent among the symptoms, not only in the
+  # inbox.
+  defp record_stuck(s, row, l, goes) do
+    Watch.record(s.watch, %{
+      kind: "stuck_limit",
+      target: row.name,
+      state: key("stuck_limit", row, l),
+      source: s.actor,
+      since: now(s),
+      evidence: %{account: row.account, window: l["window"], until: l["until"], goes: goes}
+    })
+  end
+
   # A delegate whose move is due is moved before its screen is read (F-416b, Limit.tla's Away
   # from `look`): the Mover's stop ends Claude Code's own wait or its menu. A move the `Watch`
   # does not let go leaves the screen to read.
@@ -492,7 +541,10 @@ defmodule CodingAgentFramework.Limits do
 
       shown ->
         if menu?(shown),
-          do: ask(s, row, l, "a press whose outcome is unknown, and the menu still shown"),
+          do:
+            ask(s, row, l, "a press whose outcome is unknown, and the menu still shown", %{
+              "deadline" => nil
+            }),
           else: put(s, row.name, l, %{"step" => "look"})
     end
   end
@@ -501,7 +553,10 @@ defmodule CodingAgentFramework.Limits do
     case screen(s, row) do
       %{state: :usage_limit_wait} ->
         if due?(s, l),
-          do: ask(s, row, l, "Claude Code's own wait still shown past the reset"),
+          do:
+            ask(s, row, l, "Claude Code's own wait still shown past the reset", %{
+              "deadline" => nil
+            }),
           else: away(s, list, row, l)
 
       %{state: :running} ->
@@ -533,13 +588,14 @@ defmodule CodingAgentFramework.Limits do
 
   defp step(s, list, row, %{"step" => "send"} = l), do: send_word(s, list, row, l)
   defp step(s, _list, row, %{"step" => "move"} = l), do: move(s, row, l)
+  defp step(s, list, row, %{"step" => "prompt"} = l), do: deadline(s, list, row, l)
   defp step(_s, _list, _row, _waits), do: nil
 
   # Limit.tla's Away, before the reset: a reset more than `move_after:` away and another
   # account with room (`room:`), once per limit (the row's `away`). A delegate moves on its
   # own: the remedy `move` of kind `limit_far`, on the list and within its cap, claimed first.
-  # A main never does: its `limit` prompt opens, offering the move beside the wait. A delegate
-  # with no account to move to says why on its row (F-416b), and waits for the reset.
+  # A main never does on its own: its `limit` prompt opens, offering the move beside the wait.
+  # A delegate with no account to move to says why on its row (F-416b), and waits for the reset.
   defp away(s, list, row, l) do
     case move_to(s, row, l) do
       {:ok, to} when row.kind == "main" ->
@@ -569,7 +625,7 @@ defmodule CodingAgentFramework.Limits do
     end
   end
 
-  defp own_move(s, list, row, l, to) do
+  defp own_move(s, list, row, l, to, by \\ nil) do
     state = key("limit_far", row, l)
 
     # The healer's own, or a person's `act` on a state asked for its bound (F-190), as in
@@ -586,7 +642,7 @@ defmodule CodingAgentFramework.Limits do
              [detail: %{to: to, symptom: state}] ++ healer(s, actor)
            ) do
       l = Map.merge(l, %{"away" => l["until"], "move_to" => to})
-      claimed_move(s, id, row, l, if(actor == s.actor, do: "framework", else: actor))
+      claimed_move(s, id, row, l, by || if(actor == s.actor, do: "framework", else: actor))
     else
       _shown_asked_or_claimed -> nil
     end
@@ -631,6 +687,8 @@ defmodule CodingAgentFramework.Limits do
   # answer is the `limit` prompt, never a second move.
   defp claimed_move(s, id, row, l, by) do
     l = Map.merge(l, %{"step" => "move", "act" => id})
+    # The deadline's move is marked in the same write, so `Prompts` closes it as the default.
+    l = if by == "deadline", do: Map.put(l, "deadline_went", l["until"]), else: l
 
     with {:ok, _} <-
            Sessions.put_limit(s.sessions, row.name, l, from: Limit.step(Agents.limit(row))),
@@ -799,9 +857,11 @@ defmodule CodingAgentFramework.Limits do
          do: {:go, actor}
   end
 
-  # Limit.tla's Send: the word stored once under its key, a gone process resumed with it.
+  # Limit.tla's Send: the word stored once under its key, a gone process resumed with it. A
+  # word sent again after one that failed (`retry`) is a new claim.
   defp send_word(s, list, row, l) do
     state = key("limit_reset", row, l)
+    claim = if is_integer(l["retry"]), do: "#{state}:retry-#{l["retry"]}", else: state
 
     with {:ok, sym, actor} <- symptom(s, "limit_reset", row, state, l),
          :go <- if(actor == s.actor, do: may_act(s, list, "limit_reset", sym), else: :go),
@@ -810,7 +870,7 @@ defmodule CodingAgentFramework.Limits do
              s.acts,
              actor,
              row.name,
-             state,
+             claim,
              :go_on,
              [detail: %{symptom: state}] ++ healer(s, actor)
            ) do
@@ -921,9 +981,125 @@ defmodule CodingAgentFramework.Limits do
     :asked
   end
 
-  # The `limit` prompt on the row: a person's, with no deadline.
-  defp ask(s, row, l, why, fields \\ %{}),
-    do: put(s, row.name, l, Map.merge(%{"step" => "prompt", "why" => why}, fields))
+  # Limit.tla's AccountDeadline and PromptDeadline (F-441): a `limit` prompt no one answered.
+  # The account's prompt past its deadline moves the main where an account has room, as the
+  # framework's remedy `move` of kind `limit_far`, on its list and within its cap (`by`
+  # `deadline`); refused or capped, the main waits. At the reset plus the margin, and at its own
+  # deadline, a prompt goes on by itself where `goes_on?/3` lets it: from `idle`, or, after a
+  # word of this limit failed, its word sent again as one more go-on (`retry`). A prompt written
+  # before prompts had deadlines gets one, once, from when its row was last written. A check
+  # that acted checks again, so the next phase goes at once.
+  defp deadline(s, list, row, l) do
+    past? = is_integer(l["deadline"]) and now(s) >= l["deadline"]
+
+    cond do
+      not Map.has_key?(l, "deadline") ->
+        put(s, row.name, l, %{
+          "deadline" => deadline_for(s, l, Map.get(row, :updated_at) || now(s))
+        })
+
+        send(self(), :check)
+
+      pooled?(l) and not due?(s, l) ->
+        if past?, do: deadline_move(s, list, row, l)
+
+      due?(s, l) and (past? or pooled?(l)) ->
+        case goes_on(s, row, l) do
+          nil -> nil
+          fields -> put(s, row.name, l, fields)
+        end
+
+      true ->
+        nil
+    end
+
+    nil
+  end
+
+  defp deadline_move(s, list, row, l) do
+    case s.room.(row) do
+      {:ok, to} ->
+        l = Map.drop(l, ["pool", "act"])
+        if own_move(s, list, row, l, to, "deadline"), do: send(self(), :check)
+
+      _no_room ->
+        nil
+    end
+  end
+
+  defp pooled?(l), do: is_binary(l["pool"]) and is_binary(l["move_to"])
+
+  # Limit.tla's GoesOnAt, by what the reading saw: the fields that go on, or nil. Below the bound,
+  # not a row limited by the account's record alone, and the process gone or headless, or the
+  # screen read as an ended turn. The menu, Claude Code's own wait and a screen it could not
+  # place stay a person's (F-441c): the transcript's witness says no turn ran yet, never that
+  # none will, so only F-441b's read at delivery may lift it. After a word of this limit failed
+  # (`noted`), its word again. The same write marks the row `deadline_went`, this limit's
+  # `until`, so `Prompts` closes the prompt as the default (F-441c).
+  defp goes_on(s, row, l) do
+    went = %{"deadline_went" => l["until"]}
+
+    seen =
+      cond do
+        l["account"] == true or (l["goes"] || 0) >= s.bound -> :no
+        Agents.headless?(row) or not Agents.running?(row) -> :ended
+        true -> seen(s, row)
+      end
+
+    cond do
+      seen == :no ->
+        nil
+
+      l["noted"] == l["until"] ->
+        send(self(), :check)
+        retry = (l["retry"] || 0) + 1
+        Map.merge(went, %{"step" => "send", "goes" => (l["goes"] || 0) + 1, "retry" => retry})
+
+      true ->
+        send(self(), :check)
+        Map.put(went, "step", "idle")
+    end
+  end
+
+  defp seen(s, row) do
+    case screen(s, row) do
+      %{state: state} when state in [:idle, :exited] -> :ended
+      _menu_own_wait_or_unplaced -> :no
+    end
+  end
+
+  # The `limit` prompt on the row, with its deadline (`deadline_for/3`, F-441), unless a caller
+  # names one (nil for a screen only a person may end). Past the go-ons' bound the prompt is a
+  # person's, and the operator sees it as the symptom `stuck_limit`.
+  defp ask(s, row, l, why, fields \\ %{}) do
+    asked = Map.merge(l, fields)
+
+    deadline =
+      if Map.has_key?(fields, "deadline"),
+        do: fields["deadline"],
+        else: deadline_for(s, asked, now(s))
+
+    if asked["account"] != true and (asked["goes"] || 0) >= s.bound,
+      do: record_stuck(s, row, asked, asked["goes"])
+
+    # A new prompt has no deadline acted on yet: a mark from an earlier prompt of this limit
+    # (its word failed after the deadline sent it) is not this one's.
+    opened = %{"step" => "prompt", "why" => why, "deadline" => deadline, "deadline_went" => nil}
+    fields = Map.merge(opened, fields)
+    put(s, row.name, l, fields)
+  end
+
+  # A prompt's deadline, asked at `from` (ms): the account's prompt `main_move_after:` later;
+  # none past the go-ons' bound or for a row limited by the account's record alone; after a
+  # word of this limit failed, the next `look_after:`; else the reset plus the margin.
+  defp deadline_for(s, l, from) do
+    cond do
+      pooled?(l) -> from + s.main_move_after
+      l["account"] == true or (l["goes"] || 0) >= s.bound -> nil
+      l["noted"] == l["until"] -> from + s.look_after
+      true -> l["until"] * 1000 + s.margin
+    end
+  end
 
   # A phase written from the step this check read; a person's answer meanwhile wins. A row that
   # leaves `look` drops the time it began there, so its next `look` is bounded afresh. A write
@@ -948,7 +1124,7 @@ defmodule CodingAgentFramework.Limits do
   defp pass(s, rows) do
     limited = for row <- rows, l = Agents.limit(row), do: {row, l}
 
-    for kind <- ~w(limited limit_menu limit_reset limit_far) do
+    for kind <- ~w(limited limit_menu limit_reset limit_far stuck_limit) do
       present = %{
         targets: Enum.map(limited, fn {row, _} -> row.name end),
         states: Enum.map(limited, fn {row, l} -> key(kind, row, l) end)
@@ -966,8 +1142,8 @@ defmodule CodingAgentFramework.Limits do
     times =
       for row <- rows,
           l = Agents.limit(row),
-          at = at(s, l),
-          at > now,
+          at <- List.wrap(at(s, l)),
+          is_integer(at) and at > now,
           do: at
 
     timer = if times != [], do: Process.send_after(self(), :check, Enum.min(times) - now)
@@ -977,6 +1153,15 @@ defmodule CodingAgentFramework.Limits do
   defp at(s, %{"step" => step} = l) when step in ["idle", "own"], do: l["until"] * 1000 + s.margin
   defp at(_s, %{"step" => "credits"} = l), do: l["deadline"]
   defp at(s, %{"step" => "look", "look_at" => at}) when is_integer(at), do: at + s.look_after
+  # A prompt wakes at its deadline and at the reset plus the margin. One past its deadline that
+  # is still a prompt (no room for its move, the move off the list or capped, a screen read as
+  # the menu, an own wait or not at all) looks again every `look_after:`, so room that frees up
+  # is used and a screen read later as an ended turn goes on (F-441, F-441c).
+  defp at(s, %{"step" => "prompt"} = l) do
+    past? = is_integer(l["deadline"]) and now(s) >= l["deadline"]
+    [l["deadline"], l["until"] * 1000 + s.margin, if(past?, do: now(s) + s.look_after)]
+  end
+
   defp at(_s, _l), do: nil
 
   defp due?(s, l), do: now(s) >= l["until"] * 1000 + s.margin
