@@ -55,6 +55,7 @@ defmodule CodingAgentFramework.Watch do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Store
   alias CodingAgentFramework.Watch.{Limited, Table}
 
@@ -329,7 +330,10 @@ defmodule CodingAgentFramework.Watch do
   end
 
   @impl true
-  def handle_call({:record, sym}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:record, sym}, _from, s) do
     reply =
       if Map.has_key?(s.remedies, sym.kind) do
         fields = [
@@ -364,7 +368,7 @@ defmodule CodingAgentFramework.Watch do
     {:reply, reply, s}
   end
 
-  def handle_call({:ask, key, reason}, _from, s) do
+  defp handle_request({:ask, key, reason}, _from, s) do
     reply =
       case {find(s, key), s.remedies[key[:kind]]} do
         {nil, _} ->
@@ -384,7 +388,7 @@ defmodule CodingAgentFramework.Watch do
     {:reply, reply, s}
   end
 
-  def handle_call({:pass, source, kind, targets, states}, _from, s) do
+  defp handle_request({:pass, source, kind, targets, states}, _from, s) do
     where =
       "source = ?1 AND kind = ?2 AND " <>
         "(status IN ('open', 'asked') OR (status = 'answered' AND answer = 'act'))"
@@ -405,7 +409,7 @@ defmodule CodingAgentFramework.Watch do
     {:reply, {:ok, ids}, s}
   end
 
-  def handle_call({:read, filter}, _from, s) do
+  defp handle_request({:read, filter}, _from, s) do
     {where, args} =
       Enum.reduce(filter, {["1 = 1"], []}, fn {k, v}, {clauses, args} ->
         values = List.wrap(v)
@@ -417,21 +421,21 @@ defmodule CodingAgentFramework.Watch do
     {:reply, {:ok, Table.select(s.db, Enum.join(where, " AND "), args)}, s}
   end
 
-  def handle_call(:limited, _from, s) do
+  defp handle_request(:limited, _from, s) do
     rows = Table.select(s.db, "kind = 'limited' AND status = 'open'", [])
     {:reply, {:ok, Limited.digest(rows, now(s))}, s}
   end
 
-  def handle_call({:remedies, :list}, _from, s), do: {:reply, {:ok, list(s)}, s}
+  defp handle_request({:remedies, :list}, _from, s), do: {:reply, {:ok, list(s)}, s}
 
-  def handle_call({:remedies, {act, kind, why}}, _from, s)
-      when act in [:drop, :revoke, :approve] do
+  defp handle_request({:remedies, {act, kind, why}}, _from, s)
+       when act in [:drop, :revoke, :approve] do
     {:reply, act_on_list(s, act, kind, why), s}
   end
 
-  def handle_call({:remedies, _}, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
+  defp handle_request({:remedies, _}, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
 
-  def handle_call({:answer, id, choice, by}, _from, s) do
+  defp handle_request({:answer, id, choice, by}, _from, s) do
     reply =
       case Table.select(s.db, "id = ?1", [id]) do
         [] ->

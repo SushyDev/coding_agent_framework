@@ -1394,6 +1394,46 @@ defmodule CodingAgentFramework.PromptsTest do
     :sys.get_state(prompts)
     refute_received {:asks, ^front}
   end
+
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`. The inbox writes
+    # only through `Acts`, whose call answers `{:unknown, :store_busy}`: the read lists the
+    # prompt, leaves its open fact unwritten, and the next read writes it.
+    test "a read under a held lock lives on, and the next read writes the open fact", ctx do
+      q = %{
+        "header" => "Base",
+        "question" => "Rebase?",
+        "multiSelect" => false,
+        "options" => [
+          %{"label" => "Rebase", "description" => "a straight history"},
+          %{"label" => "Merge", "description" => "keeps the merge"}
+        ]
+      }
+
+      {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [q])
+      assert_receive {:cue, %{topic: "mailbox" <> _} = cue}, 5_000
+      flush_cues()
+      pid = ctx.prompts
+
+      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+      Prompts.cue(pid, cue)
+      assert_receive {:prompts, %{topic: "prompts", ids: ["ask:" <> _]}}, 10_000
+      assert %{opened: opened} = :sys.get_state(pid, 10_000)
+      assert MapSet.size(opened) == 0
+      assert {:ok, []} = Acts.rows(ctx.acts, act: "opened")
+
+      answer = [%{"labels" => ["Rebase"], "text" => ""}]
+
+      assert Prompts.answer(pid, "ask:#{id}", answer, "sam", timeout: 10_000) ==
+               {:unknown, :store_busy}
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Prompts.cue(pid, cue)
+      :sys.get_state(pid)
+      assert {:ok, [%{act: "opened"}]} = Acts.rows(ctx.acts, act: "opened")
+      assert Process.alive?(pid)
+    end
+  end
 end
 
 defmodule CodingAgentFramework.PromptsTest.HeldAsks do

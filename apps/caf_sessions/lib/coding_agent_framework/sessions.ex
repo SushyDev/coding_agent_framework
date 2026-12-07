@@ -202,6 +202,8 @@ defmodule CodingAgentFramework.Sessions do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
+
   require Logger
 
   alias CodingAgentFramework.{ClaudeCLI, Holder, Programs, Registry, Shell, Stream, Tmux}
@@ -974,39 +976,52 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   @impl true
+  # A cue that meets a busy store is skipped (F-469): the next cue or look settles again.
   def handle_cast({:cue, "registry:" <> rest}, state) do
-    case String.split(rest, ":", parts: 2) do
-      [host, account] when host == state.host.name ->
-        settle(state, {:account, account}, false)
-        take_lines(state, account)
+    state =
+      case String.split(rest, ":", parts: 2) do
+        [host, account] when host == state.host.name ->
+          Skip.tick(__MODULE__, state, fn state ->
+            settle(state, {:account, account}, false)
+            take_lines(state, account)
+            state
+          end)
 
-      _ ->
-        :ok
-    end
+        _ ->
+          state
+      end
 
     # A row the settle made running has its pane read for a menu on the interval.
     {:noreply, look_later(state)}
   end
 
   def handle_cast({:cue, "stream:" <> host}, state) do
-    if host == state.host.name, do: settle(state, :delegates, false)
-    {:noreply, state}
+    if host == state.host.name,
+      do: {:noreply, Skip.tick(__MODULE__, state, &settled(&1, :delegates))},
+      else: {:noreply, state}
   end
 
   # The sampler's: a held socket went away or went stale, among other changes of its rows.
   def handle_cast({:cue, "tmux:" <> rest}, state) do
     case String.split(rest, ":", parts: 2) do
-      [host, _server] when host == state.host.name -> settle(state, :all, false)
-      _ -> :ok
-    end
+      [host, _server] when host == state.host.name ->
+        {:noreply, Skip.tick(__MODULE__, state, &settled(&1, :all))}
 
-    {:noreply, state}
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_cast({:cue, _topic}, state), do: {:noreply, state}
 
+  # A call that meets a busy store answers `{:unknown, :store_busy}` (F-469). A start's own
+  # first write is its row, so the acts claim and the files it wrote before stay; once its
+  # process is held, a busy write no longer ends the call (`hold_and_view/3`).
   @impl true
-  def handle_call({{:start, name, account, launch, resume, by}, timeout}, from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({{:start, name, account, launch, resume, by}, timeout}, from, state) do
     with :ok <- in_time(state, name, by),
          launch = model(state, name, resume, launch),
          launch = title(state, name, launch),
@@ -1067,9 +1082,10 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  def handle_call(:press_call, _from, state), do: {:reply, {:ok, press_allowance(state)}, state}
+  defp handle_request(:press_call, _from, state),
+    do: {:reply, {:ok, press_allowance(state)}, state}
 
-  def handle_call({:sweep, names}, _from, state) do
+  defp handle_request({:sweep, names}, _from, state) do
     with true <- state.uses != nil or {:refused, :no_uses},
          true <- state.acts != nil or {:refused, :no_acts},
          {:ok, _root} <- state.worktrees,
@@ -1088,7 +1104,7 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The press goes in a task: its answer replies to the caller once it comes back.
-  def handle_call({:answer_dialog, name, kind, label, by, at}, from, state) do
+  defp handle_request({:answer_dialog, name, kind, label, by, at}, from, state) do
     with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
          "dialog" <- row.status,
          :ok <- Dialog.check(row, kind, label, at),
@@ -1102,7 +1118,7 @@ defmodule CodingAgentFramework.Sessions do
 
   # Menu.tla's Take: checked against the row's menu, its act claimed, marked pressing, then the
   # press in a task, whose answer replies to the caller once it comes back.
-  def handle_call({:answer_menu, name, at, choice, by}, from, state) do
+  defp handle_request({:answer_menu, name, at, choice, by}, from, state) do
     with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
          true <- Agents.running?(row) or {:refused, {:not_running, row.status}},
          field = Agents.menu(row),
@@ -1135,7 +1151,7 @@ defmodule CodingAgentFramework.Sessions do
 
   # Dialog.tla's Clear: a press a restart cut, cleared by a person once the pane, read now,
   # still shows that dialog with its first option selected, so no key of it moved or landed.
-  def handle_call({:clear_dialog, name, kind}, _from, state) do
+  defp handle_request({:clear_dialog, name, kind}, _from, state) do
     reply =
       with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
            "dialog" <- row.status,
@@ -1153,7 +1169,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call(:ends_owed, _from, state) do
+  defp handle_request(:ends_owed, _from, state) do
     rows =
       Table.with_status(state.db, state.host.name, "orphan") ++
         for(
@@ -1175,7 +1191,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, {:ok, owed}, state}
   end
 
-  def handle_call({:declare, name, project}, _from, state) do
+  defp handle_request({:declare, name, project}, _from, state) do
     reply =
       with true <- (Worktree.name?(name) and is_binary(project)) or {:refused, {:bad, :name}},
            row = Table.get(state.db, state.host.name, name),
@@ -1188,7 +1204,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:import_main, name, entry}, _from, state) do
+  defp handle_request({:import_main, name, entry}, _from, state) do
     reply =
       with :ok <- imported_entry(name, entry),
            {:ok, meta} <- if(entry[:meta], do: Table.meta_text(entry.meta), else: {:ok, nil}) do
@@ -1212,7 +1228,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:put_meta, name, meta}, _from, state) do
+  defp handle_request({:put_meta, name, meta}, _from, state) do
     reply =
       with {:ok, text} <- Table.meta_text(meta),
            %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session} do
@@ -1224,7 +1240,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:switched, name, pid, change}, _from, state) do
+  defp handle_request({:switched, name, pid, change}, _from, state) do
     reply =
       with {:ok, fields} <- switch_fields(change),
            %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
@@ -1238,7 +1254,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:put_limit, name, limit, from}, _from, state) do
+  defp handle_request({:put_limit, name, limit, from}, _from, state) do
     reply =
       with {:ok, text} <- limit_text(limit),
            %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
@@ -1251,7 +1267,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:answer_limit, name, kind, choice, by}, _from, state) do
+  defp handle_request({:answer_limit, name, kind, choice, by}, _from, state) do
     reply =
       with true <- (is_binary(by) and by != "") or {:refused, {:bad, :by}},
            %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
@@ -1266,7 +1282,7 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The press goes in a task, as a dialog's: its answer replies to the caller once it is back.
-  def handle_call({:press_limit, name, label}, from, state) do
+  defp handle_request({:press_limit, name, label}, from, state) do
     with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
          true <- Agents.running?(row) or {:refused, {:not_running, row.status}},
          false <- Agents.headless?(row) and {:refused, :headless},
@@ -1294,7 +1310,7 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  def handle_call({:ended, name}, _from, state) do
+  defp handle_request({:ended, name}, _from, state) do
     reply =
       case Table.get(state.db, state.host.name, name) do
         nil ->
@@ -1322,7 +1338,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:adopt_tree, entries}, _from, state) do
+  defp handle_request({:adopt_tree, entries}, _from, state) do
     taken =
       for %{name: name, parent: parent} = e <- entries,
           is_binary(parent),
@@ -1334,7 +1350,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, {:ok, length(taken)}, state}
   end
 
-  def handle_call({:viewer_argv, name}, _from, state) do
+  defp handle_request({:viewer_argv, name}, _from, state) do
     reply =
       case Table.get(state.db, state.host.name, name) do
         nil -> {:refused, :no_session}
@@ -1344,7 +1360,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:begin_move, name, move}, _from, state) do
+  defp handle_request({:begin_move, name, move}, _from, state) do
     reply =
       case Table.get(state.db, state.host.name, name) do
         nil ->
@@ -1377,7 +1393,7 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
-  def handle_call({:move_phase, name, phase, fields}, _from, state) do
+  defp handle_request({:move_phase, name, phase, fields}, _from, state) do
     reply =
       case Table.get(state.db, state.host.name, name) do
         nil ->
@@ -1405,7 +1421,7 @@ defmodule CodingAgentFramework.Sessions do
 
   # Team.tla's MainEnds: the delegates checked and the row moved in one step of this process,
   # so no delegate starts under it after the check (`agent/6` refuses an ended parent).
-  def handle_call({{:end_main, name, force, within}, timeout}, from, state) do
+  defp handle_request({{:end_main, name, force, within}, timeout}, from, state) do
     row = Table.get(state.db, state.host.name, name)
 
     case row && end_check(state, row) do
@@ -1427,7 +1443,7 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
-  def handle_call({{:stop, name, how, force, within}, timeout}, from, state) do
+  defp handle_request({{:stop, name, how, force, within}, timeout}, from, state) do
     now = state.clock.()
     cap = within && now + within
     steps_end = now + timeout
@@ -1756,17 +1772,10 @@ defmodule CodingAgentFramework.Sessions do
 
   # The rows that wait on a person: each pane read again, and each row settled. A running row
   # whose release was never read reads it again here too (F-426), so a quiet one needs no cue.
+  # A look that meets a busy store is skipped (F-469), and the next one is armed as usual.
   def handle_info(:look, state) do
-    state = %{state | looking: false}
-    for row <- settling(state, :all, "dialog"), do: settle_row(state, row, false)
-
-    for row <- settling(state, :all, "unknown"),
-        row.role == "parent",
-        do: settle_row(state, row, false)
-
-    for row <- settling(state, :all, "running"), do: reread_later(state, row)
-
-    {:noreply, state |> read_menus() |> look_later()}
+    state = Skip.tick(__MODULE__, %{state | looking: false}, &look/1)
+    {:noreply, look_later(state)}
   end
 
   # A running row's pane, read for a menu (F-198): it is the row's only while the row is still
@@ -1933,7 +1942,16 @@ defmodule CodingAgentFramework.Sessions do
 
       :held ->
         written = write_first(state, pending.way)
-        write(state, row, viewer: open_viewer(state, name, pending.viewer))
+        viewer = open_viewer(state, name, pending.viewer)
+
+        # The process runs now: a busy store skips only the viewer's write, and the start
+        # goes on to its check, so the held process is never left without its pending start.
+        state =
+          case Skip.write(__MODULE__, state, fn -> write(state, row, viewer: viewer) end) do
+            {:ok, _} -> state
+            {:busy, state} -> state
+          end
+
         send(self(), {:check, name})
         put_in(state.pending[name], Map.put(pending, :first, written))
     end
@@ -2463,6 +2481,24 @@ defmodule CodingAgentFramework.Sessions do
 
   # One read of the waiting rows' panes `look` ms from now, while any row waits on a person or
   # runs interactive, its pane read for a menu, or its release read again (F-426).
+  # A look's work: each row that waits on a person settled, each running one read again.
+  defp look(state) do
+    for row <- settling(state, :all, "dialog"), do: settle_row(state, row, false)
+
+    for row <- settling(state, :all, "unknown"),
+        row.role == "parent",
+        do: settle_row(state, row, false)
+
+    for row <- settling(state, :all, "running"), do: reread_later(state, row)
+
+    read_menus(state)
+  end
+
+  defp settled(state, which) do
+    settle(state, which, false)
+    state
+  end
+
   defp look_later(%{looking: true} = state), do: state
 
   defp look_later(state) do

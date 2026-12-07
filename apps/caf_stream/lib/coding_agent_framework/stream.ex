@@ -20,6 +20,7 @@ defmodule CodingAgentFramework.Stream do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Holder, Programs, Reader, Shell}
   alias CodingAgentFramework.Stream.{Fold, Line, Table}
 
@@ -244,7 +245,10 @@ defmodule CodingAgentFramework.Stream do
   end
 
   @impl true
-  def handle_call({:follow, session, socket, transcript}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:follow, session, socket, transcript}, _from, s) do
     d = dir(s.home, session)
 
     # The old process is gone before the log's last line is ended: no one else writes it.
@@ -259,14 +263,14 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
-  def handle_call({:held, session}, _from, s) do
+  defp handle_request({:held, session}, _from, s) do
     case fetch(s, session) do
       {:ok, d} -> {:reply, {:ok, :seen}, save(s, session, %{d | fold: Fold.held(d.fold)})}
       refused -> {:reply, refused, s}
     end
   end
 
-  def handle_call({:write, session, term, deadline}, _from, s) do
+  defp handle_request({:write, session, term, deadline}, _from, s) do
     ends = System.monotonic_time(:millisecond) + deadline
 
     with {:ok, d} <- fetch(s, session),
@@ -284,16 +288,16 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
-  def handle_call(:read, _from, s) do
+  defp handle_request(:read, _from, s) do
     {reply, s} = read_now(s)
     {:reply, reply, s}
   end
 
-  def handle_call(:rows, _from, s), do: {:reply, Table.rows(s.db, s.host.name), s}
+  defp handle_request(:rows, _from, s), do: {:reply, Table.rows(s.db, s.host.name), s}
 
-  def handle_call(:interval, _from, s), do: {:reply, {:ok, s.interval}, s}
+  defp handle_request(:interval, _from, s), do: {:reply, {:ok, s.interval}, s}
 
-  def handle_call({:read_session, session, ends}, _from, s) do
+  defp handle_request({:read_session, session, ends}, _from, s) do
     case s.delegates[session] do
       nil ->
         {:reply, {:refused, :not_followed}, s}
@@ -316,7 +320,7 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
-  def handle_call({:log, session, from}, _from, s) do
+  defp handle_request({:log, session, from}, _from, s) do
     with %{fold: fold} <- s.delegates[session] || {:refused, :not_followed},
          at = with({:last, n} <- from, do: max(fold.offset - n, 0)),
          {:ok, bytes} <- tail(s, Path.join(dir(s.home, session), "events.jsonl"), at) do
@@ -327,7 +331,7 @@ defmodule CodingAgentFramework.Stream do
   end
 
   @impl true
-  def handle_info(:tick, s), do: {:noreply, Reader.tick(s, &read_now/1)}
+  def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &read_now/1)}
 
   defp read_now(s) do
     {s, ids, failed} =
@@ -353,8 +357,9 @@ defmodule CodingAgentFramework.Stream do
 
     s = %{s | delegates: Map.merge(s.delegates, Map.new(ids)), read?: true}
     if written != [], do: s.notify.(%{topic: topic(s), ids: written})
-    # Claim again what a restart left marked or spooled, for a live delegate only.
-    s = Enum.reduce(Map.keys(s.delegates), s, &reclaim(&2, &1))
+    # Claim again what a restart left marked or spooled, for a live delegate only. Each line's
+    # claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
+    {_ok_or_busy, s} = Skip.steps(__MODULE__, s, reclaims(s), &reclaim(&2, &1))
     {{:ok, %{ids: written, failed: Enum.reverse(failed)}}, s}
   end
 
@@ -405,14 +410,16 @@ defmodule CodingAgentFramework.Stream do
     end
   end
 
-  defp reclaim(s, session) do
-    d = s.delegates[session]
-    ends = System.monotonic_time(:millisecond) + s.timeout
-
-    if d.fold.lines == %{} or d.fold.gone or live(s, d) != :ok,
-      do: s,
-      else: Enum.reduce(Map.keys(d.fold.lines), s, &elem(claim(&2, session, &1, ends), 1))
+  # Each line to claim again, with its session's one deadline, read before the first claim.
+  defp reclaims(s) do
+    for {session, d} <- s.delegates,
+        d.fold.lines != %{} and not d.fold.gone and live(s, d) == :ok,
+        ends = System.monotonic_time(:millisecond) + s.timeout,
+        id <- Map.keys(d.fold.lines),
+        do: {session, id, ends}
   end
+
+  defp reclaim(s, {session, id, ends}), do: elem(claim(s, session, id, ends), 1)
 
   # Claim: spool the line (again, whole, if no claim can have taken it), then run the claim
   # command, which removes the spool before it writes. Answers the outcome and the state.

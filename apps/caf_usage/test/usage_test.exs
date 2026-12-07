@@ -552,4 +552,74 @@ defmodule CodingAgentFramework.UsageTest do
     # A reset past belief (a month ahead) is not a later window.
     assert %{used: 2.0} = write.(week(90, now + 30 * 86_400), now + 60)
   end
+
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`: the tick is
+    # skipped and counted, the part lives on, and the next tick reads and writes as usual.
+    test "a tick is skipped, a call answers store_busy, and the next tick runs" do
+      %{accounts: accounts, usage: usage, db: db} = start(["a"], interval: 60_000)
+      assert_receive %{topic: "usage:h:a"}, 10_000
+      now = System.os_time(:second)
+      {:ok, file} = Accounts.usage_file(accounts, "a")
+      File.mkdir_p!(Path.dirname(file))
+      File.write!(file, JSON.encode!(week(5, now + 86_400)))
+
+      {:ok, held} = Store.hold(db)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(usage, :tick)
+          send(usage, :tick)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(usage, 10_000)
+        end)
+
+      assert length(String.split(log, "Usage skipped a tick")) == 2
+      assert Usage.read(usage) == {:unknown, :store_busy}
+      refute_received %{topic: "usage:h:a"}
+
+      :ok = Store.let_go(held)
+      send(usage, :tick)
+      assert_receive %{topic: "usage:h:a", ids: [_]}, 10_000
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(usage)
+      assert {:ok, %{readings: %{"a" => %{used: 5.0}}}} = Usage.readings(usage)
+    end
+
+    test "a stream cue is skipped, and the next cue takes the stream" do
+      {:ok, rows} = Agent.start_link(fn -> [] end)
+
+      %{accounts: accounts, usage: usage, db: db} =
+        start(~w(a b), stream: {FakeStream, rows}, clock: fn -> @now end)
+
+      rejected = %{
+        "status" => "rejected",
+        "resetsAt" => @now + 600,
+        "rateLimitType" => "five_hour"
+      }
+
+      {:ok, dir} = Accounts.config_dir(accounts, "b")
+      transcript = Path.join([dir, "projects", "-work", "s1.jsonl"])
+
+      row = %{
+        session: "s1",
+        transcript: transcript,
+        written_at: @now * 1000,
+        rate_limit: rejected
+      }
+
+      Agent.update(rows, fn _ -> [row] end)
+
+      {:ok, held} = Store.hold(db)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
+        assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(usage, 10_000)
+      end)
+
+      refute_received %{topic: "usage:h:b"}
+      :ok = Store.let_go(held)
+      :ok = Usage.cue(usage, %{topic: "stream:h", ids: [1]})
+      assert_receive %{topic: "usage:h:b", ids: [_]}, 10_000
+      assert %{busy: %{streak: 0}} = :sys.get_state(usage)
+    end
+  end
 end

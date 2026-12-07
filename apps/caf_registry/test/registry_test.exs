@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.RegistryTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias CodingAgentFramework.{Registry, SessionFiles, Shell, TestHost}
+  alias CodingAgentFramework.{Registry, SessionFiles, Shell, Store, TestHost}
   alias CodingAgentFramework.Registry.{SessionFile, Table}
 
   doctest CodingAgentFramework.Registry
@@ -351,4 +351,37 @@ defmodule CodingAgentFramework.RegistryTest do
   end
 
   defp version(db), do: CodingAgentFramework.Store.query(db, "PRAGMA data_version", [])
+
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`, as a long
+    # transaction under load did: the tick is skipped and counted, the part lives on, and the
+    # next tick reads and writes as usual.
+    test "a tick is skipped, a call answers store_busy, and the next tick runs" do
+      dir = TestHost.test_dir()
+      db = Path.join(dir, "registry.db")
+      reg = start(dir, db: db, interval: 60_000)
+      assert_receive {:cue, %{topic: "registry:test:a", ids: []}}, 10_000
+      put(dir, "1.json", JSON.encode!(%{pid: 1, sessionId: "s1"}))
+
+      {:ok, held} = Store.hold(db)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(reg, :tick)
+          send(reg, :tick)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(reg, 10_000)
+        end)
+
+      assert length(String.split(log, "Registry skipped a tick")) == 2
+      assert log =~ "its write lock was held for"
+      assert Registry.read(reg) == {:unknown, :store_busy}
+      refute_received {:cue, _}
+
+      :ok = Store.let_go(held)
+      send(reg, :tick)
+      assert_receive {:cue, %{topic: "registry:test:a", ids: [_]}}, 10_000
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(reg)
+      assert %{"1.json" => %{session_id: "s1"}} = by_file(reg)
+    end
+  end
 end

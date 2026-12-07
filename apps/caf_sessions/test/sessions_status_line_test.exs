@@ -68,6 +68,43 @@ defmodule CodingAgentFramework.SessionsStatusLineTest do
     assert %{status: "running", effort: "max", effort_source: "launch"} = row(ctx, "m-res")
   end
 
+  # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. A
+  # Registry cue that would write the reading is skipped and counted, Sessions lives on, a start
+  # answers store_busy, and the next cue writes the reading.
+  describe "a busy store (F-469)" do
+    test "a cue is skipped, a call answers store_busy, and the next cue writes", ctx do
+      {_, launch} = own_dir(ctx, "m-busy")
+      assert {:ok, _} = Sessions.start(ctx.sessions, "m-busy", ctx.account, launch)
+      %{session_id: sid} = row(ctx, "m-busy")
+      draw(ctx, input(sid, "max"))
+      assert {:ok, _} = Registry.read(ctx.registry)
+      {:ok, held} = CodingAgentFramework.Store.hold(Path.join(ctx.dir, "caf.db"))
+      cue = %{topic: "registry:test:work", ids: []}
+
+      log =
+        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          Sessions.cue(ctx.sessions, cue)
+          Sessions.cue(ctx.sessions, cue)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.sessions, 10_000)
+          {_, other} = own_dir(ctx, "m-other")
+
+          assert Sessions.start(ctx.sessions, "m-other", ctx.account, other) ==
+                   {:unknown, :store_busy}
+        end)
+
+      from = "pid=#{:erlang.pid_to_list(ctx.sessions)}"
+      lines = String.split(log, "\n")
+      assert Enum.count(lines, &(&1 =~ from and &1 =~ "Sessions skipped a tick")) == 1
+      assert %{effort: nil, effort_source: nil} = row(ctx, "m-busy")
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Sessions.cue(ctx.sessions, cue)
+      assert {:ok, _} = Sessions.press_call(ctx.sessions)
+      assert %{effort: "max", effort_source: "status_line"} = row(ctx, "m-busy")
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.sessions)
+    end
+  end
+
   # The status line command as Claude Code runs it: the input on its stdin.
   defp draw(ctx, input) do
     path = Path.join(ctx.dir, "input-#{System.unique_integer([:positive])}.json")

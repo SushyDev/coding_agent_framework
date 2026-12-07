@@ -170,6 +170,7 @@ defmodule CodingAgentFramework.Prompts do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Sessions, Stream}
   alias CodingAgentFramework.{Store, Watch}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
@@ -594,7 +595,7 @@ defmodule CodingAgentFramework.Prompts do
   # queued checks are by one check (F-261): it reads the tables afresh, so it sees all they cued.
   def handle_cast(:read, s) do
     drain_reads()
-    {:noreply, reread(s)}
+    {:noreply, Skip.tick(__MODULE__, s, &reread/1)}
   end
 
   # An answer's row settled (F-295): its caller cues the prompt itself. A prompt no read listed
@@ -603,7 +604,10 @@ defmodule CodingAgentFramework.Prompts do
     do: {:noreply, reread(%{s | seen: Map.put_new(s.seen, id, prompt)}, [id])}
 
   @impl true
-  def handle_call({:read, filter}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:read, filter}, _from, s) do
     reply =
       with {:ok, all} <- list(s), do: {:ok, filtered(all, filter, Agents.rows(s.agents))}
 
@@ -612,7 +616,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # The read before an answer records each open too (F-254), so every prompt answered here has
   # its `opened` fact, which `answered/3` reads.
-  def handle_call({:get, id}, _from, s) do
+  defp handle_request({:get, id}, _from, s) do
     case list(s) do
       {:ok, all} ->
         reply =
@@ -628,10 +632,10 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  def handle_call(_closed_or_mark, _from, %{adb: nil} = s),
+  defp handle_request(_closed_or_mark, _from, %{adb: nil} = s),
     do: {:reply, {:refused, :no_ledger}, s}
 
-  def handle_call({:answered, {limit, before, agent}}, _from, s) do
+  defp handle_request({:answered, {limit, before, agent}}, _from, s) do
     reply =
       with {:ok, all} <- list(s) do
         open = MapSet.new(all, & &1.id)
@@ -661,7 +665,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # One step in this process, so two marks of one prompt are taken in turn and each checks the
   # one before it. Its write cues `acts`, and the read again here cues `prompts` at once.
-  def handle_call({:mark, id, who, act}, _from, s) do
+  defp handle_request({:mark, id, who, act}, _from, s) do
     with {:ok, all} <- list(s),
          {:ok, prompt} <- shown(s, all, id),
          :ok <- markable(prompt.hidden, act),

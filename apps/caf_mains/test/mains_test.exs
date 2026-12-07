@@ -1319,6 +1319,47 @@ defmodule CodingAgentFramework.MainsTest do
     end
   end
 
+  # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. Mains'
+  # reads every 100 ms meet it; Mains lives on, and the
+  # read after the hold writes its reading as usual.
+  describe "a busy store (F-469)" do
+    test "a read under a held store skips, Mains lives, and the next read writes", ctx do
+      mains = mains(ctx)
+      assert {:ok, %{read_at: before}} = level(ctx, mains)
+      ref = Process.monitor(mains)
+      {:ok, held} = CodingAgentFramework.Store.hold(ctx.mailbox_db)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(mains, :read)
+
+        # The read's write comes with its task's answer, after the `:read` itself.
+        assert {:ok, _} =
+                 await(
+                   fn ->
+                     case :sys.get_state(mains, 10_000) do
+                       %{busy: %{streak: streak}} when streak >= 1 -> {:ok, streak}
+                       other -> {:not_yet, Map.get(other, :busy)}
+                     end
+                   end,
+                   20_000
+                 )
+      end)
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      refute_received {:DOWN, ^ref, _, _, _}
+
+      assert {:ok, _} =
+               await(fn ->
+                 case Mains.checkout(mains, "app") do
+                   {:ok, %{read_at: at}} when at > before -> {:ok, at}
+                   other -> {:not_yet, other}
+                 end
+               end)
+
+      assert %{busy: %{streak: 0}} = :sys.get_state(mains)
+    end
+  end
+
   # The cues the app's `Cues` would hand on: `Mains` settles its starts by the agent rows.
   defp settled(ctx, mains) do
     Mains.cue(mains, %{topic: "sessions:test", ids: []})

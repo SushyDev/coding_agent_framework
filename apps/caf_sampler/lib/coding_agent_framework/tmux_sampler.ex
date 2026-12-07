@@ -43,6 +43,7 @@ defmodule CodingAgentFramework.TmuxSampler do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Holder, Reader, Tmux}
   alias CodingAgentFramework.TmuxSampler.{Join, Table}
 
@@ -126,12 +127,15 @@ defmodule CodingAgentFramework.TmuxSampler do
   defp same_host(a, b), do: {:refused, {:host_mismatch, a, b}}
 
   @impl true
-  def handle_call(:sample, _from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:sample, _from, state) do
     {reply, state} = sample_now(state)
     {:reply, reply, state}
   end
 
-  def handle_call(:rows, _from, state) do
+  defp handle_request(:rows, _from, state) do
     reply =
       with {:ok, read} <- Table.rows(state.db, state.host, state.name),
            do: {:ok, Map.put(read, :age, max(state.clock.() - read.read_at, 0))}
@@ -140,7 +144,7 @@ defmodule CodingAgentFramework.TmuxSampler do
   end
 
   @impl true
-  def handle_info(:tick, state), do: {:noreply, Reader.tick(state, &sample_now/1)}
+  def handle_info(:tick, state), do: {:noreply, Reader.tick(__MODULE__, state, &sample_now/1)}
 
   defp sample_now(state) do
     # Stamped before the reads: a sample stamped after an act was read after it (`Recoveries`).

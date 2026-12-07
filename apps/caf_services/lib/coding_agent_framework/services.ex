@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.Services do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Grants, Holder, Host, Programs, Reader, Shell}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Services.Table
@@ -1070,10 +1071,10 @@ defmodule CodingAgentFramework.Services do
   def handle_continue(:settle, s), do: {:noreply, settle(s)}
 
   @impl true
-  def handle_cast(:cue, s), do: {:noreply, settle(s)}
+  def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
 
   @impl true
-  def handle_info(:tick, s), do: {:noreply, Reader.tick(s, &{:ok, settle(&1)})}
+  def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &{:ok, settle(&1)})}
 
   # Every write of a row after the start: the row, then its cue.
   defp written(s, row) do
@@ -1083,11 +1084,22 @@ defmodule CodingAgentFramework.Services do
   end
 
   @impl true
-  def handle_call(:config, _from, s), do: {:reply, {:ok, s.config}, s}
-  def handle_call(:rows, _from, s), do: {:reply, Table.all(s.db), s}
-  def handle_call({:get, name}, _from, s), do: {:reply, Table.get(s.db, name), s}
+  def handle_call(request, from, state) do
+    # A read takes no write lock, so its answer never says the store is busy.
+    if read?(request),
+      do: handle_request(request, from, state),
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
 
-  def handle_call({:ask, %{name: name} = row}, _from, s) do
+  defp read?(:rows), do: true
+  defp read?({:get, _name}), do: true
+  defp read?(_request), do: false
+
+  defp handle_request(:config, _from, s), do: {:reply, {:ok, s.config}, s}
+  defp handle_request(:rows, _from, s), do: {:reply, Table.all(s.db), s}
+  defp handle_request({:get, name}, _from, s), do: {:reply, Table.get(s.db, name), s}
+
+  defp handle_request({:ask, %{name: name} = row}, _from, s) do
     case Table.get(s.db, name) do
       %{state: state} when state not in ~w(ended refused) ->
         {:reply, {:refused, {:service_exists, name}}, s}
@@ -1100,13 +1112,13 @@ defmodule CodingAgentFramework.Services do
     end
   end
 
-  def handle_call({:put, name, fields, expect}, _from, s),
+  defp handle_request({:put, name, fields, expect}, _from, s),
     do: {:reply, put_row(s, name, fields, expect), s}
 
-  def handle_call({:started, name, seen, fwd_until}, _from, s),
+  defp handle_request({:started, name, seen, fwd_until}, _from, s),
     do: {:reply, started_row(s, name, seen, fwd_until), s}
 
-  def handle_call({:hold_forward, name, expect, fields, dead_first}, _from, s),
+  defp handle_request({:hold_forward, name, expect, fields, dead_first}, _from, s),
     do: {:reply, hold_forward(s, name, expect, fields, dead_first), s}
 
   # The live service whose forward holds the local port the new row asks for.

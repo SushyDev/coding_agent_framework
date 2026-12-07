@@ -190,6 +190,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
+
   require Logger
 
   alias CodingAgentFramework.Pool.Place
@@ -504,7 +506,18 @@ defmodule CodingAgentFramework.Scheduler do
   def handle_continue(:check, s), do: {:noreply, check(s)}
 
   @impl true
-  def handle_call({:request, req, pid, by}, _from, s) do
+  def handle_call(request, from, state) do
+    # A read takes no write lock, so its answer never says the store is busy.
+    if read?(request),
+      do: handle_request(request, from, state),
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
+
+  defp read?(request) when request in [:leases, :held_hosts, :pressure, :waiting], do: true
+  defp read?({:lease, _id}), do: true
+  defp read?(_request), do: false
+
+  defp handle_request({:request, req, pid, by}, _from, s) do
     case checked(req, s) do
       {:ok, req} ->
         if caller_gone?(pid, by),
@@ -518,18 +531,21 @@ defmodule CodingAgentFramework.Scheduler do
 
   # `Schedule.tla`'s DrainStarts: one step refuses every queued request, so none is left for
   # the listener's stop to cut.
-  def handle_call(:drain, _from, s) do
+  defp handle_request(:drain, _from, s) do
     queued = s.entries
-    s = Enum.reduce(queued, %{s | draining: true}, &refuse_queued(&2, &1, :stopping, nil))
-    {:reply, {:ok, %{refused: length(queued)}}, s}
+    # Each refusal is told once its row is written, so a busy store keeps those already made.
+    case steps(%{s | draining: true}, queued, &refuse_queued(&2, &1, :stopping, nil)) do
+      {:ok, s} -> {:reply, {:ok, %{refused: length(queued)}}, s}
+      {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+    end
   end
 
-  def handle_call(:reopen, _from, s), do: {:reply, {:ok, :open}, %{s | draining: false}}
+  defp handle_request(:reopen, _from, s), do: {:reply, {:ok, :open}, %{s | draining: false}}
 
-  def handle_call(:leases, _from, s),
+  defp handle_request(:leases, _from, s),
     do: {:reply, Table.all(s.db), s}
 
-  def handle_call({:lease, id}, _from, s) do
+  defp handle_request({:lease, id}, _from, s) do
     case Table.get(s.db, id) do
       nil -> {:reply, {:refused, {:no_lease, id}}, s}
       row -> {:reply, {:ok, row}, s}
@@ -537,7 +553,7 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # Pool.tla's Refuse with `why` away: the mark is read by the next grant (`place/5`).
-  def handle_call({:away, id}, _from, s) do
+  defp handle_request({:away, id}, _from, s) do
     case Table.get(s.db, id) do
       nil ->
         {:reply, {:refused, {:no_lease, id}}, s}
@@ -552,7 +568,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   # Pool.tla's Hold: the row, and with `end` each lease's mark, in one transaction that the
   # grant's own transaction is ordered with.
-  def handle_call({:hold, host, why, end_work}, _from, s) do
+  defp handle_request({:hold, host, why, end_work}, _from, s) do
     if s.pool != nil and host in s.pool.hosts do
       case Table.hold(s.db, host, why, now(s), end_work) do
         {:held, ids} ->
@@ -568,16 +584,16 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # Pool.tla's Release: the queue is served at once, as a request may wait for the host.
-  def handle_call({:release_host, host}, _from, s) do
+  defp handle_request({:release_host, host}, _from, s) do
     case Table.release_hold(s.db, host) do
       :released -> {:reply, {:ok, :released}, serve(s)}
       :not_held -> {:reply, {:ok, :not_held}, s}
     end
   end
 
-  def handle_call(:held_hosts, _from, s), do: {:reply, {:ok, Table.held_hosts(s.db)}, s}
+  defp handle_request(:held_hosts, _from, s), do: {:reply, {:ok, Table.held_hosts(s.db)}, s}
 
-  def handle_call(:pressure, _from, s) do
+  defp handle_request(:pressure, _from, s) do
     source = with {:level, _} <- s.source, do: s.source_name
     reply = %{level: s.pressure.level, reading: s.pressure.reading, source: source}
 
@@ -594,7 +610,7 @@ defmodule CodingAgentFramework.Scheduler do
      }), s}
   end
 
-  def handle_call(:waiting, _from, s) do
+  defp handle_request(:waiting, _from, s) do
     waiting =
       for e <- s.entries,
           {r, _} <- e.req.units,
@@ -608,13 +624,13 @@ defmodule CodingAgentFramework.Scheduler do
   @impl true
   def handle_cast(:check, s) do
     drain_checks()
-    {:noreply, check(s)}
+    {:noreply, Skip.tick(__MODULE__, s, &check/1)}
   end
 
   @impl true
   def handle_info(:tick, s) do
     Process.send_after(self(), :tick, s.interval)
-    {:noreply, check(s)}
+    {:noreply, Skip.tick(__MODULE__, s, &check/1)}
   end
 
   def handle_info(:pressure, s) do
@@ -636,7 +652,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     if s.pressure.level != before do
       s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level})
-      {:noreply, serve(s)}
+      {:noreply, Skip.tick(__MODULE__, s, &serve/1)}
     else
       {:noreply, s}
     end
@@ -816,8 +832,8 @@ defmodule CodingAgentFramework.Scheduler do
         do: Map.delete(live, live |> Enum.min_by(fn {_at, place} -> place.until end) |> elem(0)),
         else: live
 
-    tell(e, {:refused, {reason, t, %{place: e.req.place, until: until}}})
     row = refused(s, e.req, reason, t)
+    tell(e, {:refused, {reason, t, %{place: e.req.place, until: until}}})
     place = %{first: e.asked_at, kept: Map.get(e.req, :kept, 0), until: until, row: row.id}
     drop(%{s | places: Map.put(live, {e.req.module, e.req.place}, place)}, e)
   end
@@ -858,10 +874,18 @@ defmodule CodingAgentFramework.Scheduler do
   # Grants while the queue's next request fits; first refuses a queued request whose account
   # has no room left, whose deadline has passed, or whose caller has died, though its timer or
   # monitor has not been read yet: none of them is ever granted.
+  # Each grant and refusal is a step whose write comes before its tell (F-469): a busy store
+  # stops the serve there and keeps every step before it, so a told entry is never queued again.
   defp serve(s) do
-    s = Enum.reduce(s.entries, s, &expire_spent/2)
-    s = Enum.reduce(s.entries, s, &expire_gone/2)
-    s = reestimate(s)
+    with {:ok, s} <- steps(s, s.entries, &expire_spent/2),
+         {:ok, s} <- steps(s, s.entries, &expire_gone/2) do
+      serve_next(reestimate(s))
+    else
+      {:busy, s} -> s
+    end
+  end
+
+  defp serve_next(s) do
     held = Table.held(s.db, s.capacity)
     t = now(s)
     beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
@@ -875,9 +899,10 @@ defmodule CodingAgentFramework.Scheduler do
         s
 
       {:grant, e, reserved} ->
-        case grant(s, e.req, reserved, beats, t) do
-          {:ok, lease} -> serve(granted(s, e, lease))
-          {:full, _} -> s
+        case Skip.write(__MODULE__, s, fn -> grant(s, e.req, reserved, beats, t) end) do
+          {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
+          {:ok, {:full, _}} -> s
+          {:busy, s} -> s
         end
     end
   end
@@ -926,23 +951,29 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's Expire and ReleaseLost: a lease on a pool host whose beat expired is marked lost
   # and keeps its room; once the host has been expired for the pool's `lost` bound it is
   # released `host_lost`. Its holder's end, read as for any lease, releases it before that.
-  defp lose(%{pool: nil} = s), do: s
+  defp lose(%{pool: nil} = s), do: {:ok, s}
 
   defp lose(s) do
     t = now(s)
 
     case Enum.filter(Table.unreleased(s.db), & &1.host) do
       [] ->
-        s
+        {:ok, s}
 
       pool ->
         {lose, release} = Pool.lost(beats(s), pool, t, s.pool.lost)
-        for l <- lose, Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
 
-        Enum.reduce(release, s, fn l, s ->
-          if Table.release(s.db, l.id, "host_lost", t) == :released, do: announce(s, l.id)
-          forget(s, l.id)
-        end)
+        lost = fn l, s ->
+          if Table.lose(s.db, l.id, t) == :lost, do: announce(s, l.id)
+          s
+        end
+
+        with {:ok, s} <- steps(s, lose, lost) do
+          steps(s, release, fn l, s ->
+            if Table.release(s.db, l.id, "host_lost", t) == :released, do: announce(s, l.id)
+            forget(s, l.id)
+          end)
+        end
     end
   end
 
@@ -982,8 +1013,8 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp refuse_queued(s, e, reason, retry_at) do
-    tell(e, {:refused, {reason, retry_at}})
     refused(s, e.req, reason, retry_at)
+    tell(e, {:refused, {reason, retry_at}})
     drop(s, e)
   end
 
@@ -999,6 +1030,8 @@ defmodule CodingAgentFramework.Scheduler do
     announce(s, row.id)
     row
   end
+
+  defp steps(s, items, step), do: Skip.steps(__MODULE__, s, items, step)
 
   defp drop(s, e) do
     if e.ref, do: Process.demonitor(e.ref, [:flush])
@@ -1021,9 +1054,15 @@ defmodule CodingAgentFramework.Scheduler do
   # The unreleased rows are read once for the whole check, not once per lease (F-299).
   defp check(s) do
     rows = Map.new(Table.unreleased(s.db), &{&1.id, &1})
-    s = Enum.reduce(s.reclaim, s, &ask_owner(&2, &1, rows[&1], "reclaim"))
-    s = Enum.reduce(s.monitored, s, &ask_owner(&2, &1, rows[&1], "monitor"))
-    serve(lose(s))
+
+    # Each lease is a step: a busy store stops the check and keeps the leases asked before it.
+    with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
+         {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
+         {:ok, s} <- lose(s) do
+      serve(s)
+    else
+      {:busy, s} -> s
+    end
   end
 
   # A row not among the unreleased ones was released: it is forgotten.

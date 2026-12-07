@@ -181,6 +181,7 @@ defmodule CodingAgentFramework.Jobs do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Copies, Holder, Programs, Reader, Scheduler, Shell, Store}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Jobs.{Database, Forwards, History, Table}
@@ -1391,10 +1392,10 @@ defmodule CodingAgentFramework.Jobs do
   def handle_continue({:drop, id}, s), do: {:noreply, drop_clones(s, &(&1.id == id))}
 
   @impl true
-  def handle_cast(:cue, s), do: {:noreply, settle_owed(s)}
+  def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1)}
 
   @impl true
-  def handle_info(:tick, s), do: {:noreply, Reader.tick(s, &{:ok, settle_owed(&1)})}
+  def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})}
 
   # The caller's process ended with its run under way: a row still `asked` sent nothing and is
   # interrupted, as after a restart; one starting or running is owed its end. Either way its
@@ -1418,14 +1419,25 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   @impl true
-  def handle_call(:config, _from, s), do: {:reply, {:ok, s.config}, s}
-  def handle_call(:rows, _from, s), do: {:reply, Table.all(s.db), s}
-  def handle_call({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
-  def handle_call({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
-  def handle_call({:of_run, run}, _from, s), do: {:reply, Table.of_run(s.db, run), s}
+  def handle_call(request, from, state) do
+    # A read takes no write lock, so its answer never says the store is busy.
+    if read?(request),
+      do: handle_request(request, from, state),
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
+
+  defp read?(request) when request in [:config, :rows], do: true
+  defp read?({kind, _key}) when kind in [:get, :history], do: true
+  defp read?(_request), do: false
+
+  defp handle_request(:config, _from, s), do: {:reply, {:ok, s.config}, s}
+  defp handle_request(:rows, _from, s), do: {:reply, Table.all(s.db), s}
+  defp handle_request({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
+  defp handle_request({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
+  defp handle_request({:of_run, run}, _from, s), do: {:reply, Table.of_run(s.db, run), s}
 
   # The copy's check and the row's write are one step here, so two runs `alone` never share it.
-  def handle_call({:ask, %{id: id} = row, caller, alone}, _from, s) do
+  defp handle_request({:ask, %{id: id} = row, caller, alone}, _from, s) do
     other = if alone, do: busy(s.db, row)
 
     cond do
@@ -1446,7 +1458,7 @@ defmodule CodingAgentFramework.Jobs do
   # A clone's name is written only while no other row that names a clone has its prefix (two ids
   # whose hashes are alike, F-408): one run's drop never takes another's databases
   # (Clone.tla's ExtrasKeptWhileRunning).
-  def handle_call({:put, id, fields}, _from, s) do
+  defp handle_request({:put, id, fields}, _from, s) do
     case {Table.get(s.db, id), prefix_taken(s, id, fields)} do
       {nil, _} ->
         {:reply, {:refused, {:no_job, id}}, s}
@@ -1474,7 +1486,7 @@ defmodule CodingAgentFramework.Jobs do
   # the row is refused, so its lease is released and nothing is sent.
   # F-387: a pool grant's host is written with it, and with `alone` its copy is checked there
   # in the same step: a copy busy on that host is a placement refused (F-373's new-5).
-  def handle_call({:lease, id, lease, place}, _from, s) do
+  defp handle_request({:lease, id, lease, place}, _from, s) do
     case Table.get(s.db, id) do
       nil ->
         {:reply, {:refused, {:no_job, id}}, s}
@@ -1510,7 +1522,7 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  def handle_call({:result, run}, _from, s) do
+  defp handle_request({:result, run}, _from, s) do
     case Table.of_run(s.db, run) do
       [] -> {:reply, {:refused, {:no_run, run}}, s}
       rows -> {:reply, {:ok, Enum.find(rows, :none, &run_end?/1)}, s}
@@ -1519,7 +1531,7 @@ defmodule CodingAgentFramework.Jobs do
 
   # Nothing of an `asked` row reached the host: it is interrupted, as at its caller's end. A row
   # under way is owed, its cancel asked, and settled at once.
-  def handle_call({:cancel, id}, _from, s) do
+  defp handle_request({:cancel, id}, _from, s) do
     case Table.get(s.db, id) do
       nil ->
         {:reply, {:refused, {:no_job, id}}, s}
@@ -1538,7 +1550,7 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  def handle_call({:advance, id, from, fields}, _from, s) do
+  defp handle_request({:advance, id, from, fields}, _from, s) do
     case Table.get(s.db, id) do
       %{state: ^from} = row -> {:reply, write(s, Map.merge(row, fields)), s}
       %{state: state} -> {:reply, {:refused, {:row, state}}, s}
@@ -1546,7 +1558,7 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  def handle_call({:owe, id}, _from, s) do
+  defp handle_request({:owe, id}, _from, s) do
     case Table.get(s.db, id) do
       nil -> {:reply, {:refused, {:no_job, id}}, s}
       row -> {:reply, write(s, %{row | late: "owed"}), s}
@@ -1766,7 +1778,10 @@ defmodule CodingAgentFramework.Jobs do
 
   defp run_end?(row), do: row.state in @host_ends and is_nil(row.stale)
 
-  # Every write of a row goes here: an owed row that has ended is handed on, then marked told.
+  # Every write of a row goes here: an owed row that has ended is written, handed on, then
+  # marked told. The end is written before the hand-on, so a busy store that skips the write
+  # skips the hand-on too (F-469). One whose told mark meets a busy store stays owed and is
+  # handed on again, as after a crash between the two.
   # One whose end is stale (F-371) is not the run's: it is not handed on, and is marked stale.
   # The hand-on answers `:ok` (the end is stored: told) or `{:unknown, reason}` (not stored: the
   # row stays owed, and the next cue hands it again). Any other answer is the app's bug: it raises.
@@ -1774,11 +1789,12 @@ defmodule CodingAgentFramework.Jobs do
     do: put_row(s, %{row | late: "stale"})
 
   defp write(s, %{late: "owed", state: state} = row) when state in @ended do
+    put_row(s, row)
     late = %{job: row.id, run: row[:run] || row.id, end: late_end(row), fetch: :not_fetched}
 
     case s.on_late_end.(late) do
       :ok -> put_row(s, %{row | late: "told"})
-      {:unknown, _reason} -> put_row(s, row)
+      {:unknown, _reason} -> :ok
     end
   end
 

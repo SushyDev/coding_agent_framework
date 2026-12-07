@@ -89,6 +89,8 @@ defmodule CodingAgentFramework.Mains do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
+
   alias CodingAgentFramework.{
     Accounts,
     Acts,
@@ -565,10 +567,13 @@ defmodule CodingAgentFramework.Mains do
   end
 
   @impl true
-  def handle_cast(:settle, s), do: {:noreply, settle(s)}
+  def handle_cast(:settle, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
 
   @impl true
-  def handle_call({:landed, project}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:landed, project}, _from, s) do
     if Map.has_key?(s.projects, project) do
       s = put_in(s.checkouts[project].owed, true)
       {:reply, :ok, step(s, project)}
@@ -577,7 +582,7 @@ defmodule CodingAgentFramework.Mains do
     end
   end
 
-  def handle_call({:checkout, project}, _from, s) do
+  defp handle_request({:checkout, project}, _from, s) do
     reply =
       case Map.has_key?(s.projects, project) && Table.get(s.db, s.host, project) do
         false -> {:refused, {:unknown_project, project}}
@@ -588,11 +593,11 @@ defmodule CodingAgentFramework.Mains do
     {:reply, reply, s}
   end
 
-  def handle_call(
-        {:start_main, project, name, brief, from_name, {model, effort}, meta, title},
-        from,
-        s
-      ) do
+  defp handle_request(
+         {:start_main, project, name, brief, from_name, {model, effort}, meta, title},
+         from,
+         s
+       ) do
     with :ok <- name_ok(s, name),
          {:ok, p} <- Map.fetch(s.projects, project) |> known(project),
          :ok <- made(s, project),
@@ -621,7 +626,7 @@ defmodule CodingAgentFramework.Mains do
 
   # F-141's new-5: a resume is new work, so it asks for a lease of its own, as a start does.
   # A fix's resume acts only on the state its claim holds (Team.tla's CanAct).
-  def handle_call({:resume_main, name, {model, effort}, claimed, title}, from, s) do
+  defp handle_request({:resume_main, name, {model, effort}, claimed, title}, from, s) do
     agent = Agents.get(s.agents, name)
 
     with :ok <- resumable(s, agent),
@@ -653,7 +658,7 @@ defmodule CodingAgentFramework.Mains do
     end
   end
 
-  def handle_call({:answer_wait, id, choice, who}, _from, s) do
+  defp handle_request({:answer_wait, id, choice, who}, _from, s) do
     reply =
       case Starts.get(s.starts, id) do
         %{host: host, status: "waiting"} = row when host == s.host ->
@@ -669,13 +674,13 @@ defmodule CodingAgentFramework.Mains do
     {:reply, reply, s}
   end
 
-  def handle_call({:fix_state, name, fix}, _from, s) do
+  defp handle_request({:fix_state, name, fix}, _from, s) do
     {:reply, with({:ok, agent} <- main_agent(s, name), do: fix_state_of(s, agent, fix)), s}
   end
 
   # Team.tla's CanAct: the answer goes out only on the state its claim holds. The hold's one
   # response is Intake's (Hold.tla), as for an interactive delegate's request.
-  def handle_call({:answer, name, request, label, claimed}, _from, s) do
+  defp handle_request({:answer, name, request, label, claimed}, _from, s) do
     reply =
       with true <- label in ~w(allow deny) or {:refused, {:bad, :label}},
            true <- s.intake != nil or {:refused, :no_intake},
@@ -692,7 +697,7 @@ defmodule CodingAgentFramework.Mains do
 
   # Team.tla's CanAct, as for an answer. Only the check is made here: the press is the
   # caller's, so a turn that takes the Inlet's bound to end holds no other call of Mains.
-  def handle_call({:interrupt, name, claimed}, _from, s) do
+  defp handle_request({:interrupt, name, claimed}, _from, s) do
     reply =
       with true <- s.inlet != nil or {:refused, :no_inlet},
            {:ok, agent} <- main_agent(s, name),
@@ -708,14 +713,14 @@ defmodule CodingAgentFramework.Mains do
   # (`Dialog.tla`'s AskEnd, F-231): its row then settles refused, `ended`.
   # F-248: the end's own wait, derived from `Sessions`' stop (its steps and, on a dialog, its
   # exit press) and the slack, so no caller waits a number set apart from it.
-  def handle_call(:end_wait, _from, s) do
+  defp handle_request(:end_wait, _from, s) do
     case Sessions.press_call(s.sessions) do
       {:ok, press} -> {:reply, {:ok, Sessions.stop_bound(@call, press) + @slack}, s}
       other -> {:reply, other, s}
     end
   end
 
-  def handle_call({:end_main, name, force, within}, from, s) do
+  defp handle_request({:end_main, name, force, within}, from, s) do
     cond do
       Enum.any?(Starts.starting_rows(s.starts, s.host), &(&1.name == name)) and
           not on_dialog?(s, name) ->
@@ -878,9 +883,7 @@ defmodule CodingAgentFramework.Mains do
   defp waits(s) do
     now = s.clock.()
 
-    Starts.with_status(s.starts, s.host, "waiting")
-    |> Enum.filter(&(&1.deadline <= now))
-    |> Enum.reduce(s, &repick(&2, &1))
+    Enum.filter(Starts.with_status(s.starts, s.host, "waiting"), &(&1.deadline <= now))
   end
 
   defp repick(s, row) do
@@ -994,7 +997,13 @@ defmodule CodingAgentFramework.Mains do
   @impl true
   def handle_info(:read, s) do
     Process.send_after(self(), :read, s.interval)
-    {:noreply, Enum.reduce(Map.keys(s.projects), s, &step(&2, &1))}
+
+    # Each project is a step (F-469): a busy store stops the read at the project it met and
+    # keeps the tasks the projects before it started.
+    {:noreply,
+     Skip.tick(__MODULE__, s, fn s ->
+       __MODULE__ |> Skip.steps(s, Map.keys(s.projects), &step(&2, &1)) |> elem(1)
+     end)}
   end
 
   def handle_info(:deadline, s), do: {:noreply, settle(s)}
@@ -1049,7 +1058,10 @@ defmodule CodingAgentFramework.Mains do
         {:noreply, reply_to(from, answer, %{s | ends: ends})}
 
       project = Enum.find_value(s.checkouts, fn {p, c} -> if c.task == ref, do: p end) ->
-        {:noreply, checked(s, project, answer)}
+        # A read whose write meets a busy store is skipped (F-469): its task is done either
+        # way, so the next `:read` starts another.
+        s = put_in(s.checkouts[project].task, nil)
+        {:noreply, Skip.tick(__MODULE__, s, &checked(&1, project, answer))}
 
       true ->
         {:noreply, s}
@@ -1704,8 +1716,16 @@ defmodule CodingAgentFramework.Mains do
 
   # A start with no call under way here, read again: by the agent row of its call once that row
   # is settled; with none by its deadline, the call never reached Sessions.
+  # Each due wait is a step (F-469): a busy store stops the settle there and keeps the starts
+  # the waits before it began. The rows' own writes change no state here.
   defp settle(s) do
-    s = waits(s)
+    case Skip.steps(__MODULE__, s, waits(s), &repick(&2, &1)) do
+      {:ok, s} -> __MODULE__ |> Skip.write(s, fn -> settle_rows(s) end) |> elem(1)
+      {:busy, s} -> s
+    end
+  end
+
+  defp settle_rows(s) do
     busy = MapSet.new(Map.values(s.calls) ++ Map.values(s.waiting), & &1.id)
 
     for row <- Starts.starting_rows(s.starts, s.host), not MapSet.member?(busy, row.id) do

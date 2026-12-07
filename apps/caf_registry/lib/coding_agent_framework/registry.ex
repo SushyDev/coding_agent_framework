@@ -66,6 +66,7 @@ defmodule CodingAgentFramework.Registry do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Holder, Programs, Reader, Shell, Store}
   alias CodingAgentFramework.Registry.{SessionFile, Table}
 
@@ -247,12 +248,15 @@ defmodule CodingAgentFramework.Registry do
   end
 
   @impl true
-  def handle_call(:read, _from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:read, _from, state) do
     {reply, state} = read_now(state)
     {:reply, reply, schedule(state, false)}
   end
 
-  def handle_call({:rows, account}, _from, state),
+  defp handle_request({:rows, account}, _from, state),
     do: {:reply, Table.rows(state.db, state.host.name, account), state}
 
   @impl true
@@ -262,8 +266,9 @@ defmodule CodingAgentFramework.Registry do
   def handle_info({:tick, ref}, %{timer: {_, ref, _}} = state), do: {:noreply, tick(state)}
   def handle_info({:tick, _replaced}, state), do: {:noreply, state}
 
+  # A busy store skips the read, never the next tick (F-469).
   defp tick(state) do
-    {_, state} = read_now(%{state | timer: nil})
+    state = Skip.tick(__MODULE__, %{state | timer: nil}, &elem(read_now(&1), 1))
     schedule(state, true)
   end
 

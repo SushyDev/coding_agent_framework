@@ -26,6 +26,7 @@ defmodule CafRecoveries.MixProject do
       {:caf_mailbox, in_umbrella: true},
       {:caf_mains, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
+      {:caf_store, in_umbrella: true},
       {:caf_sampler, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
       {:caf_tmux, in_umbrella: true},

@@ -117,6 +117,8 @@ defmodule CodingAgentFramework.Intake do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
+
   require Logger
 
   alias CodingAgentFramework.Intake.{Event, Table}
@@ -740,7 +742,10 @@ defmodule CodingAgentFramework.Intake do
   end
 
   @impl true
-  def handle_call({:post, account, body}, from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:post, account, body}, from, state) do
     case Event.parse(body) do
       %{event: "PreToolUse"} when state.pre_tool_use == nil ->
         {:reply, {:ok, :not_read}, state}
@@ -773,7 +778,7 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:answer, id, decision, by}, from, state) do
+  defp handle_request({:answer, id, decision, by}, from, state) do
     case state.holds[id] do
       %{kind: :stop, cap: true} = hold
       when decision in [:go_on, :end] and not is_map_key(hold, :deciding) ->
@@ -793,8 +798,8 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:pause, {scope, name} = key, how, by}, _from, state)
-      when scope in [:agent, :project] and is_binary(name) and is_binary(by) do
+  defp handle_request({:pause, {scope, name} = key, how, by}, _from, state)
+       when scope in [:agent, :project] and is_binary(name) and is_binary(by) do
     case pause_row(how) do
       {:ok, row} ->
         Table.put_pause(
@@ -811,10 +816,11 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:pause, scope, _how, _by}, _from, state),
+  defp handle_request({:pause, scope, _how, _by}, _from, state),
     do: {:reply, {:refused, {:bad_scope, scope}}, state}
 
-  def handle_call({:lift, {scope, name} = key}, _from, state) when scope in [:agent, :project] do
+  defp handle_request({:lift, {scope, name} = key}, _from, state)
+       when scope in [:agent, :project] do
     if Table.delete_pause(state.db, state.host, scope, name) do
       {:reply, {:ok, :lifted}, unpaused(%{state | pauses: Map.delete(state.pauses, key)})}
     else
@@ -822,10 +828,10 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:lift, scope}, _from, state),
+  defp handle_request({:lift, scope}, _from, state),
     do: {:reply, {:refused, {:bad_scope, scope}}, state}
 
-  def handle_call({:wait, account, body}, {pid, _}, state) do
+  defp handle_request({:wait, account, body}, {pid, _}, state) do
     case JSON.decode(body) do
       {:ok, %{"session_id" => session}} when is_binary(session) and session != "" ->
         # Spec action WaiterHeld (Hold's Held): no row; the session's waiter if it has none.
@@ -869,7 +875,7 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:deliver, account, session, text}, from, state) do
+  defp handle_request({:deliver, account, session, text}, from, state) do
     key = state.waiters[{account, session}]
 
     cond do
@@ -886,7 +892,7 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:pass_waiter, account, session}, _from, state) do
+  defp handle_request({:pass_waiter, account, session}, _from, state) do
     key = state.waiters[{account, session}]
 
     case key && state.holds[key] do
@@ -896,16 +902,16 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  def handle_call({:waiter?, account, session}, _from, state) do
+  defp handle_request({:waiter?, account, session}, _from, state) do
     {:reply, {:ok, Map.has_key?(state.waiters, {account, session})}, state}
   end
 
-  def handle_call({:drain, _bound}, _from, %{drain: %{}} = state),
+  defp handle_request({:drain, _bound}, _from, %{drain: %{}} = state),
     do: {:reply, {:refused, :draining}, state}
 
   # Spec actions DrainStarts and Drains (F-335): each held request gets a pass; one whose
   # decision is in flight is left to its own end. The reply waits on the plug's writes.
-  def handle_call({:drain, bound}, from, state) do
+  defp handle_request({:drain, bound}, from, state) do
     state = %{state | draining: true, drain: %{from: from, timer: nil, passed: 0, lost: 0}}
 
     state =
@@ -917,9 +923,10 @@ defmodule CodingAgentFramework.Intake do
     {:noreply, drain_done(state)}
   end
 
-  def handle_call(:reopen, _from, state), do: {:reply, {:ok, :open}, %{state | draining: false}}
+  defp handle_request(:reopen, _from, state),
+    do: {:reply, {:ok, :open}, %{state | draining: false}}
 
-  def handle_call({:place, reader, event, place}, _from, state) do
+  defp handle_request({:place, reader, event, place}, _from, state) do
     Table.put_place(state.db, state.host, reader, event, place, now())
     {:reply, {:ok, Table.place(state.db, state.host, reader)}, state}
   end
@@ -1242,10 +1249,7 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  @impl true
-  # One bounded batch per tick, in this process, which owns the table: a batch is one statement,
-  # so a post waits at most that long (F-341's build note times it).
-  def handle_info(:prune, state) do
+  defp prune(state) do
     at = now()
     %{keep: keep, tool_keep: tool_keep, stale: bound, batch: batch} = state.prune
     before = %{rows: at - keep, tool_rows: at - tool_keep, places: at - bound}
@@ -1255,6 +1259,14 @@ defmodule CodingAgentFramework.Intake do
     for {account, ids} <- Enum.group_by(pruned, &elem(&1, 1), &elem(&1, 0)),
         do: cue(state, account, ids)
 
+    state
+  end
+
+  @impl true
+  # One bounded batch per tick, in this process, which owns the table: a batch is one statement,
+  # so a post waits at most that long (F-341's build note times it).
+  def handle_info(:prune, state) do
+    state = Skip.tick(__MODULE__, state, &prune/1)
     Process.send_after(self(), :prune, state.prune.every)
     {:noreply, state}
   end

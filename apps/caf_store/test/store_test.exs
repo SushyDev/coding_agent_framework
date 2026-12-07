@@ -3,7 +3,11 @@ defmodule CodingAgentFramework.StoreTest do
 
   alias CodingAgentFramework.{Store, TestHost}
 
+  # Store.Skip's doctest logs its skipped tick.
+  @moduletag :capture_log
+
   doctest Store
+  doctest Store.Skip
 
   @columns [:id, :host, :a]
   @schema "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, host TEXT NOT NULL, a TEXT);"

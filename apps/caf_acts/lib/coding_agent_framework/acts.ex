@@ -46,6 +46,7 @@ defmodule CodingAgentFramework.Acts do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Acts.Table
   alias CodingAgentFramework.Store
 
@@ -339,7 +340,10 @@ defmodule CodingAgentFramework.Acts do
   end
 
   @impl true
-  def handle_call({:claim, row}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:claim, row}, _from, s) do
     taken =
       "actor = excluded.actor, act = excluded.act, start_id = excluded.start_id, " <>
         "status = 'claimed', reason = NULL, claimed_at = excluded.claimed_at"
@@ -347,10 +351,10 @@ defmodule CodingAgentFramework.Acts do
     {:reply, insert(s, row, "claimed", nil, taken), s}
   end
 
-  def handle_call({:skip, row, reason}, _from, s),
+  defp handle_request({:skip, row, reason}, _from, s),
     do: {:reply, insert(s, row, "skipped", reason, "reason = excluded.reason"), s}
 
-  def handle_call({:acted, id, fields}, _from, s) do
+  defp handle_request({:acted, id, fields}, _from, s) do
     reply =
       case fetch(s.db, id) do
         nil ->
@@ -368,7 +372,7 @@ defmodule CodingAgentFramework.Acts do
     {:reply, reply, s}
   end
 
-  def handle_call({:settle, id, outcome, fields, acted, free}, _from, s) do
+  defp handle_request({:settle, id, outcome, fields, acted, free}, _from, s) do
     reply =
       case fetch(s.db, id) do
         nil ->
@@ -389,7 +393,7 @@ defmodule CodingAgentFramework.Acts do
     {:reply, reply, s}
   end
 
-  def handle_call({:record, row, outcome, fields}, _from, s) do
+  defp handle_request({:record, row, outcome, fields}, _from, s) do
     at = now(s)
 
     base = [
@@ -420,7 +424,7 @@ defmodule CodingAgentFramework.Acts do
     end
   end
 
-  def handle_call({:interrupt, actor}, _from, s) do
+  defp handle_request({:interrupt, actor}, _from, s) do
     ids =
       for [id] <-
             Store.query(
@@ -437,9 +441,9 @@ defmodule CodingAgentFramework.Acts do
     {:reply, {:ok, Enum.sort(ids)}, s}
   end
 
-  def handle_call({:clear, [], _at}, _from, s), do: {:reply, {:ok, []}, s}
+  defp handle_request({:clear, [], _at}, _from, s), do: {:reply, {:ok, []}, s}
 
-  def handle_call({:clear, ids, at}, _from, s) do
+  defp handle_request({:clear, ids, at}, _from, s) do
     ids =
       for [id] <-
             Store.query(
@@ -455,11 +459,11 @@ defmodule CodingAgentFramework.Acts do
     {:reply, {:ok, Enum.sort(ids)}, s}
   end
 
-  def handle_call({:get, id}, _from, s) do
+  defp handle_request({:get, id}, _from, s) do
     {:reply, if(row = fetch(s.db, id), do: {:ok, row}, else: {:refused, :unknown_act}), s}
   end
 
-  def handle_call({:rows, filter, faults}, _from, s) do
+  defp handle_request({:rows, filter, faults}, _from, s) do
     reply =
       case Keyword.keys(filter) -- [:since | Table.columns()] do
         [] ->
