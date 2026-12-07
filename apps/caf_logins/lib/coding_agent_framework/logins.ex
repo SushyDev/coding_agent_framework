@@ -18,33 +18,67 @@ defmodule CodingAgentFramework.Logins do
   and answers it `check`, which is `recheck/3`. Every write that changes a row's state cues
   `logins:<host>`.
 
-  The caller's supervision tree starts one per instance, with no name.
+  **A login from the panel** (F-482, `model/tla/Login.tla`). The operator logs an account in
+  without a terminal: `start_login/3` runs `claude auth login` in a window of the instance's
+  own tmux server (`CodingAgentFramework.Logins.Window`), `screen/3` reads that window, and
+  `send/4` types one line into it, the code the browser shows. One login runs per account at a
+  time. Each running login's window is read every `tick:` ms. Once the program exits, or its
+  window is gone, a check of `claude auth status` decides: logged in is `done`, anything else
+  `failed` with the check's answer as its reason. A login still running after `login_max:` ms
+  is `failed` with reason `:expired`. An ended login's window is killed by its pane id, again
+  at each tick until tmux answers it gone. Each change of a login is a cue `%{topic:
+  "logins:<host>", login: {:login, id, :screen | :done | :failed}}`. Only the operator starts
+  or drives a login: the app's surface and the operator's MCP tools call it. Claude Code's
+  onboarding screens at the account's first start are left to that start.
+
+  Every check of `claude auth status` runs in a process of its own, which this one monitors,
+  so a read or a send never waits behind one. Each login window's session and pane id are
+  stored (`Logins.Table`) from before tmux is asked to open it until tmux answers it gone, and
+  a start kills each stored one by its own pane id: a restart leaves no window. A window's text
+  and URL, and a code on its way, are held in a `Logins.Secret`, which inspect never shows: no
+  crash report or `:sys.get_status/1` holds them.
+
+  The caller's supervision tree starts one per instance, named, if at all, in the instance's
+  own registry (`name:`).
 
       {:ok, logins} = Logins.start_link(accounts: accounts, host: "laptop", db: db, run: run)
       Logins.check(logins, "work")
       #=> :ok
       Logins.check(logins, "home")
       #=> {:refused, {:login, :logged_out}}
+      {:ok, id} = Logins.start_login(logins, "home")
+      Logins.screen(logins, id)
+      #=> {:ok, %{id: id, account: "home", state: :running, url: "https://…", text: "…"}}
+      Logins.send(logins, id, "the-code-from-the-browser")
+      #=> {:ok, :sent}
   """
 
   use GenServer
 
+  alias CodingAgentFramework.{Accounts, Tmux}
+  alias CodingAgentFramework.Logins.{Secret, Status, Table, Window}
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.Accounts
-  alias CodingAgentFramework.Logins.{Status, Table}
 
   @max_age 10 * 60 * 1000
   # A check runs Claude Code once; its own run is bounded by the app's `run`.
   @call 60_000
+  @login_max 15 * 60 * 1000
+  @tick 1_000
 
   @doc """
   Starts it. Options: `accounts:` (an `Accounts`), `host:` (for the topic), `db:` (its SQLite
   path), `run:` (a function of an account's name, answering `{:ok, %{status: status, output:
   output}}`, `{:refused, reason}` or `{:unknown, reason}`), and optionally `max_age:` (ms),
   `notify:` (a function of one cue) and `clock:` (a function answering ms).
+
+  A login from the panel also needs `tmux:` (the instance's `Tmux` server), `sh:` (the host's
+  shell's path) and `login:` (a function of an account's name answering `{:ok, argv}`, the
+  `claude auth login` command with the launch's environment, or a refusal); without them
+  `start_login/2` is refused `:no_login`. `login_max:` (ms, default 15 minutes) bounds a
+  login, and `tick:` (ms, default 1 000) is how often a running login's window is read.
   """
   @spec start_link(keyword) :: GenServer.on_start()
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
   @doc "The topics of the cues it writes (`CodingAgentFramework.Cues`): `logins:<host>`."
   @spec writes() :: [String.t()]
@@ -78,6 +112,42 @@ defmodule CodingAgentFramework.Logins do
          do: {:ok, account}
   end
 
+  @doc """
+  Starts `claude auth login` on `account` in a window of its own, the account's config
+  directory made first when it is missing. Answers `{:ok, login_id}`, or `{:refused, reason}`:
+  `:unknown_account`, `:login_running` (one runs on the account), `:already_logged_in` (a check
+  now reads it logged in), `:no_login` (no `tmux:`, `sh:` or `login:`), or the login command's
+  or tmux's refusal. When tmux's answer to the window's start is unknown, the login is kept
+  running all the same and answers `{:unknown, {:login, id, reason}}`: its next read finds the
+  window by its session's tag, or ends the login when there is none. Option `:timeout` (ms).
+  """
+  @spec start_login(GenServer.server(), String.t(), keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def start_login(logins, account, opts \\ []),
+    do: call(logins, {:start_login, account}, opts)
+
+  @doc """
+  Login `id` as its window last showed: `{:ok, %{id, account, state, text, url, reason}}`, with
+  `state` `:running`, `:done` or `:failed`, `url` the login link the screen shows (nil when
+  none), and `reason` why a login failed (nil otherwise). The newest login of each account is
+  kept after it ends. `{:refused, :unknown_login}` for any other id.
+  """
+  @spec screen(GenServer.server(), String.t(), keyword) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def screen(logins, id, opts \\ []), do: call(logins, {:screen, id}, opts)
+
+  @doc """
+  Types `text` into login `id`'s window, then Enter: the code the browser shows. Refused when
+  the login is not running (`:not_running`, `:unknown_login`), its window is not found yet
+  (`:no_window`), or the text is not one short
+  line (`Window.line/1`: no control character, at most 2 048 bytes). Answers `{:ok, :sent}`
+  or tmux's answer.
+  """
+  @spec send(GenServer.server(), String.t(), term, keyword) ::
+          {:ok, :sent} | {:refused, term} | {:unknown, term}
+  def send(logins, id, text, opts \\ []),
+    do: call(logins, {:send, id, %Secret{value: text}}, opts)
+
   defp call(logins, request, opts) do
     timeout = Keyword.get(opts, :timeout, @call)
     GenServer.call(logins, request, timeout)
@@ -90,41 +160,386 @@ defmodule CodingAgentFramework.Logins do
   @impl true
   def init(opts) do
     with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
-      {:ok,
-       %{
-         accounts: Keyword.fetch!(opts, :accounts),
-         host: Keyword.fetch!(opts, :host),
-         run: Keyword.fetch!(opts, :run),
-         max_age: Keyword.get(opts, :max_age, @max_age),
-         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
-         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
-         db: db
-       }}
+      tmux = Keyword.get(opts, :tmux)
+
+      s = %{
+        accounts: Keyword.fetch!(opts, :accounts),
+        host: Keyword.fetch!(opts, :host),
+        run: Keyword.fetch!(opts, :run),
+        max_age: Keyword.get(opts, :max_age, @max_age),
+        notify: Keyword.get(opts, :notify, fn _ -> :ok end),
+        clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+        db: db,
+        tmux: tmux,
+        sh: Keyword.get(opts, :sh),
+        login: Keyword.get(opts, :login),
+        login_max: Keyword.get(opts, :login_max, @login_max),
+        tick: Keyword.get(opts, :tick, @tick),
+        ticking: false,
+        logins: %{},
+        # The status checks running off this process: each monitor's ref, its account, when it
+        # began, and what its answer is for.
+        checks: %{},
+        # The accounts whose start waits on its status check: a second start is refused.
+        starting: MapSet.new(),
+        # The windows of ended logins whose kill tmux has not confirmed, by session: pane or nil.
+        kills: %{}
+      }
+
+      # The windows a run before this one left (its stored rows): each is killed by its own pane
+      # id, then forgotten, so one login per account holds across a restart.
+      s = if tmux, do: %{s | kills: Table.windows(db)}, else: s
+      {:ok, s |> kill_pending() |> ticking()}
     else
       {:refused, reason} -> {:stop, reason}
     end
   end
 
   @impl true
+  # Every call makes no write after it acts outside the process: a kept check's read, a
+  # status check's start, a screen or a send. Their writes happen when a check answers.
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
-  defp handle_request({:check, account, again}, _from, s) do
+  defp handle_request({:check, account, again}, from, s) do
+    if account in s.accounts.names do
+      # One clock read per check: the kept row's age and the check's start share it, so a
+      # refusal's time is the time of the check that refused (F-205).
+      now = s.clock.()
+
+      case kept(s, account, again, now) do
+        nil -> {:noreply, checking(s, account, {:reply, from}, now)}
+        outcome -> {:reply, outcome, s}
+      end
+    else
+      {:reply, {:refused, {:unknown_account, account}}, s}
+    end
+  end
+
+  defp handle_request({:start_login, account}, from, s) do
+    with true <- account in s.accounts.names or {:refused, :unknown_account},
+         true <-
+           (running(s, account) == [] and account not in s.starting) or
+             {:refused, :login_running},
+         true <- (s.tmux && s.sh && s.login && true) || {:refused, :no_login} do
+      s = %{s | starting: MapSet.put(s.starting, account)}
+      {:noreply, checking(s, account, {:start, from})}
+    else
+      refused -> {:reply, refused, s}
+    end
+  end
+
+  defp handle_request({:screen, id}, _from, s) do
+    case s.logins[id] do
+      nil ->
+        {:reply, {:refused, :unknown_login}, s}
+
+      login ->
+        {:reply,
+         {:ok, Map.merge(Map.take(login, ~w(id account state reason)a), login.screen.value)}, s}
+    end
+  end
+
+  defp handle_request({:send, id, %Secret{value: text}}, _from, s) do
     reply =
-      if account in s.accounts.names,
-        do: check_now(s, account, again),
-        else: {:refused, {:unknown_account, account}}
+      case s.logins[id] do
+        nil -> {:refused, :unknown_login}
+        %{state: :running, pane: nil} -> {:refused, :no_window}
+        %{state: :running} = l -> with(:ok <- Window.line(text), do: type(s, l, text))
+        _ended -> {:refused, :not_running}
+      end
 
     {:reply, reply, s}
   end
 
-  defp check_now(s, account, again) do
-    now = s.clock.()
-    row = Table.rows(s.db)[account]
+  @impl true
+  def handle_info(:tick, s) do
+    # Each write in a tick is a step of its own (`write/3`), so a busy store never undoes a kill
+    # or a cue; `Skip.tick/3` keeps the count of skipped writes.
+    s =
+      Skip.tick(__MODULE__, %{s | ticking: false}, fn s ->
+        s = kill_pending(s)
+        Enum.reduce(running(s), s, fn l, s -> if l.checking, do: s, else: read_login(s, l) end)
+      end)
 
-    if not again and fresh?(row, now, s.max_age),
-      do: outcome(row),
-      else: run(s, account, row, now)
+    {:noreply, ticking(s)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, exit}, s) do
+    case Map.pop(s.checks, ref) do
+      {nil, _} ->
+        {:noreply, s}
+
+      {{account, at, purpose}, checks} ->
+        result =
+          case exit do
+            {:checked, result} -> result
+            other -> {:unknown, {:exit, other}}
+          end
+
+        s = %{s | checks: checks}
+
+        s =
+          case Skip.write(__MODULE__, s, fn -> record(s, account, result, at) end) do
+            {:ok, outcome} -> checked(s, account, outcome, purpose)
+            {:busy, s} -> unchecked(s, account, purpose)
+          end
+
+        {:noreply, ticking(s)}
+    end
+  end
+
+  # What a status check's answer is for: a caller's reply, a start, or a login's end.
+  defp checked(s, _account, outcome, {:reply, from}) do
+    GenServer.reply(from, outcome)
+    s
+  end
+
+  defp checked(s, account, outcome, {:start, from}) do
+    s = %{s | starting: MapSet.delete(s.starting, account)}
+
+    {reply, s} =
+      if outcome == :ok,
+        do: {{:refused, :already_logged_in}, s},
+        else: open_login(s, account)
+
+    GenServer.reply(from, reply)
+    s
+  end
+
+  defp checked(s, _account, outcome, {:settle, id}) do
+    case s.logins[id] do
+      %{state: :running} = login when outcome == :ok -> ended(s, login, :done, nil)
+      %{state: :running} = login -> ended(s, login, :failed, outcome)
+      _gone -> s
+    end
+  end
+
+  # A check whose answer met a busy store is not kept: a caller hears so, and a login is read and
+  # checked again at the next tick, inside its bound.
+  defp unchecked(s, _account, {:reply, from}) do
+    GenServer.reply(from, {:unknown, :store_busy})
+    s
+  end
+
+  defp unchecked(s, account, {:start, from}) do
+    GenServer.reply(from, {:unknown, :store_busy})
+    %{s | starting: MapSet.delete(s.starting, account)}
+  end
+
+  defp unchecked(s, _account, {:settle, id}) do
+    case s.logins[id] do
+      %{state: :running} = login -> put(s, %{login | checking: false})
+      _gone -> s
+    end
+  end
+
+  # The window's session is stored before tmux is asked, so a restart finds a window whose start
+  # answered unknown. An unknown start keeps the login running with no pane: the next read finds
+  # the pane by the session's tag, or settles the login when there is none.
+  defp open_login(s, account) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, account),
+         :ok <- mkdir(dir),
+         {:ok, argv} <- s.login.(account) do
+      id = "#{account}-#{System.unique_integer([:positive])}"
+      session = "login-" <> id
+
+      case Skip.write(__MODULE__, s, fn -> Table.put_window(s.db, session, nil) end) do
+        {:ok, _} -> open_window(s, account, id, session, argv)
+        {:busy, s} -> {{:unknown, :store_busy}, s}
+      end
+    else
+      refused -> {refused, s}
+    end
+  end
+
+  defp open_window(s, account, id, session, argv) do
+    login = %{
+      id: id,
+      account: account,
+      session: session,
+      pane: nil,
+      started_at: s.clock.(),
+      state: :running,
+      checking: false,
+      screen: %Secret{value: %{text: "", url: nil}},
+      reason: nil
+    }
+
+    case Tmux.new_session(s.tmux, session, Window.argv(s.sh, argv), size: Window.size()) do
+      {:ok, pane} ->
+        s = stored(s, fn -> Table.put_window(s.db, session, pane) end)
+        {{:ok, id}, add(s, %{login | pane: pane})}
+
+      {:unknown, reason} ->
+        {{:unknown, {:login, id, reason}}, add(s, login)}
+
+      # A row a busy store kept is forgotten by the kill list, which finds no window by its tag.
+      refused ->
+        case Skip.write(__MODULE__, s, fn -> Table.forget_window(s.db, session) end) do
+          {:ok, _} -> {refused, s}
+          {:busy, s} -> {refused, %{s | kills: Map.put(s.kills, session, nil)}}
+        end
+    end
+  end
+
+  # A window's pane that a busy store did not keep leaves its row with no pane: a restart finds
+  # the pane by the session's tag, as it does after a start that answered unknown.
+  defp stored(s, write) do
+    case Skip.write(__MODULE__, s, write) do
+      {:ok, _} -> s
+      {:busy, s} -> s
+    end
+  end
+
+  defp add(s, login),
+    do: %{s | logins: Map.put(drop_ended(s.logins, login.account), login.id, login)}
+
+  defp mkdir(dir) do
+    case File.mkdir_p(dir) do
+      :ok -> :ok
+      {:error, reason} -> {:unknown, {:mkdir, reason}}
+    end
+  end
+
+  defp type(s, login, text) do
+    Tmux.write(s.tmux, login.pane, login.session, {:line, text})
+  end
+
+  # The newest login of an account is kept once it ended, for its last screen; an older one goes.
+  defp drop_ended(logins, account),
+    do: Map.reject(logins, fn {_, l} -> l.account == account and l.state != :running end)
+
+  defp running(s), do: for({_, %{state: :running} = l} <- s.logins, do: l)
+  defp running(s, account), do: for(%{account: ^account} = l <- running(s), do: l)
+
+  defp ticking(%{ticking: false} = s) do
+    if running(s) != [] or s.kills != %{} do
+      Process.send_after(self(), :tick, s.tick)
+      %{s | ticking: true}
+    else
+      s
+    end
+  end
+
+  defp ticking(s), do: s
+
+  # One read of a running login (`Login.tla`): expired past its bound, else its window read, and
+  # once the program ended (its marker shows, or its window is gone) the status check decides.
+  defp read_login(s, login) do
+    cond do
+      s.clock.() - login.started_at >= s.login_max -> ended(s, login, :failed, :expired)
+      login.pane == nil -> find_window(s, login)
+      true -> capture(s, login)
+    end
+  end
+
+  defp find_window(s, login) do
+    case pane_of(s, login.session) do
+      {:ok, nil} ->
+        settle(s, login)
+
+      {:ok, pane} ->
+        s = stored(s, fn -> Table.put_window(s.db, login.session, pane) end)
+        login = %{login | pane: pane}
+        capture(put(s, login), login)
+
+      # A list that failed is tried again at the next tick, and the bound still holds.
+      _unknown ->
+        s
+    end
+  end
+
+  defp capture(s, login) do
+    case Tmux.capture(s.tmux, login.pane, login.session) do
+      {:ok, %{text: screen}} ->
+        read = Window.read(screen)
+        was = login.screen.value
+        login = %{login | screen: %Secret{value: %{text: read.text, url: read.url || was.url}}}
+        s = if read.text != was.text, do: cue(s, login, :screen), else: s
+        if read.ended, do: settle(s, login), else: put(s, login)
+
+      {:refused, why} when why in [:no_pane, :no_server] ->
+        settle(s, login)
+
+      # A read that failed otherwise is tried again at the next tick, and the bound still holds.
+      _unknown ->
+        s
+    end
+  end
+
+  defp settle(s, login) do
+    s = put(s, %{login | checking: true})
+    checking(s, login.account, {:settle, login.id})
+  end
+
+  # The window goes on the kill list, killed now and again at each tick until tmux confirms it.
+  defp ended(s, login, state, reason) do
+    login = %{login | state: state, reason: reason, checking: false}
+    s = kill(%{s | kills: Map.put(s.kills, login.session, login.pane)}, login.session)
+    cue(put(s, login), login, state)
+  end
+
+  defp kill_pending(s), do: Enum.reduce(Map.keys(s.kills), s, &kill(&2, &1))
+
+  defp kill(s, session) do
+    case kill_answer(s, session, s.kills[session]) do
+      # A row a busy store kept stays on the kill list, and the next tick forgets it.
+      :gone ->
+        case Skip.write(__MODULE__, s, fn -> Table.forget_window(s.db, session) end) do
+          {:ok, _} -> %{s | kills: Map.delete(s.kills, session)}
+          {:busy, s} -> s
+        end
+
+      :unknown ->
+        s
+    end
+  end
+
+  # Gone once tmux answers the pane killed, or no longer there under this session's tag. A
+  # window with no known pane is looked up by its session's tag first, never by a pattern.
+  defp kill_answer(s, session, nil) do
+    case pane_of(s, session) do
+      {:ok, nil} -> :gone
+      {:ok, pane} -> kill_answer(s, session, pane)
+      _unknown -> :unknown
+    end
+  end
+
+  defp kill_answer(s, session, pane) do
+    case Tmux.kill_pane(s.tmux, pane, session) do
+      {:ok, :killed} -> :gone
+      {:refused, why} when why in [:no_pane, :no_server, :untagged] -> :gone
+      {:refused, {:tagged_for, _other}} -> :gone
+      _unknown -> :unknown
+    end
+  end
+
+  # The pane tagged with `session` on the instance's server, nil when none is.
+  defp pane_of(s, session) do
+    case Tmux.list_panes(s.tmux) do
+      {:ok, panes} ->
+        {:ok, Enum.find_value(panes, &(is_map(&1) and &1.tag == session and &1.pane))}
+
+      {:refused, :no_server} ->
+        {:ok, nil}
+
+      other ->
+        other
+    end
+  end
+
+  defp put(s, login), do: %{s | logins: Map.put(s.logins, login.id, login)}
+
+  defp cue(s, login, event) do
+    s.notify.(%{topic: "logins:#{s.host}", login: {:login, login.id, event}})
+    put(s, login)
+  end
+
+  # The kept outcome of `account`'s last check, or nil when a check must run.
+  defp kept(s, account, again, now) do
+    row = Table.rows(s.db)[account]
+    if not again and fresh?(row, now, s.max_age), do: outcome(row)
   end
 
   defp fresh?(%{state: state, checked_at: at}, now, max_age) when state != "unknown",
@@ -132,9 +547,20 @@ defmodule CodingAgentFramework.Logins do
 
   defp fresh?(_row, _now, _max_age), do: false
 
-  defp run(s, account, row, now) do
+  # `claude auth status` runs in a process of its own, so a screen or a send never waits behind
+  # it; its answer comes back as that process's exit, which this process monitors.
+  defp checking(s, account, purpose, now \\ nil) do
+    run = s.run
+    {_pid, ref} = spawn_monitor(fn -> exit({:checked, run.(account)}) end)
+    %{s | checks: Map.put(s.checks, ref, {account, now || s.clock.(), purpose})}
+  end
+
+  # Writes a check's answer, begun at `now`, to `account`'s row; answers its outcome.
+  defp record(s, account, result, now) do
+    row = Table.rows(s.db)[account]
+
     fields =
-      case s.run.(account) do
+      case result do
         {:ok, %{status: status, output: output}} ->
           case Status.parse(status, output, now) do
             {:ok, %{method: method, expires_at: at}} ->
