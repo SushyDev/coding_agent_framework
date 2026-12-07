@@ -216,6 +216,7 @@ defmodule CodingAgentFramework.MCP do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
   alias CodingAgentFramework.MCP.{AgentView, Table}
 
@@ -2147,11 +2148,14 @@ defmodule CodingAgentFramework.MCP do
   end
 
   @impl true
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
   # No token ever calls as the operator.
-  def handle_call({:issue, agent}, _from, s) when agent == s.ctx.grants.operator,
+  defp handle_request({:issue, agent}, _from, s) when agent == s.ctx.grants.operator,
     do: {:reply, {:refused, {:reserved, agent}}, s}
 
-  def handle_call({:issue, agent}, _from, s) do
+  defp handle_request({:issue, agent}, _from, s) do
     token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
     path = Path.join([s.dir, "agents", agent <> ".json"])
 
@@ -2175,29 +2179,29 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  def handle_call({:who, token}, _from, s) when is_binary(token) do
+  defp handle_request({:who, token}, _from, s) when is_binary(token) do
     case Table.agent(s.db, token) do
       nil -> {:reply, {:refused, :unknown_token}, s}
       agent -> {:reply, {:ok, agent}, s}
     end
   end
 
-  def handle_call({:who, _}, _from, s), do: {:reply, {:refused, :unknown_token}, s}
+  defp handle_request({:who, _}, _from, s), do: {:reply, {:refused, :unknown_token}, s}
 
   # The operator's name is `Grants`', so its row names it as any agent's row names its agent.
-  def handle_call({:called, :operator, tool, args}, from, s) do
+  defp handle_request({:called, :operator, tool, args}, from, s) do
     case Grants.operator(s.ctx.grants) do
       nil -> {:reply, {:refused, :no_operator}, s}
       name -> handle_call({:called, name, tool, args}, from, s)
     end
   end
 
-  def handle_call({:called, agent, tool, args}, _from, s),
+  defp handle_request({:called, agent, tool, args}, _from, s),
     do: {:reply, {:ok, Table.called(s.db, agent, tool, args), s.ctx, agent}, s}
 
-  def handle_call({:answered, id, outcome}, _from, s),
+  defp handle_request({:answered, id, outcome}, _from, s),
     do: {:reply, Table.answered(s.db, id, outcome), s}
 
-  def handle_call(:calls, _from, s), do: {:reply, Table.calls(s.db), s}
-  def handle_call(:ctx, _from, s), do: {:reply, {:ok, s.ctx}, s}
+  defp handle_request(:calls, _from, s), do: {:reply, Table.calls(s.db), s}
+  defp handle_request(:ctx, _from, s), do: {:reply, {:ok, s.ctx}, s}
 end

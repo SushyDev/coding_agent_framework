@@ -145,6 +145,31 @@ defmodule CodingAgentFramework.InterventionsTest do
   defp now(ctx), do: Agent.get(ctx.clock, & &1)
   defp at(ctx, ms), do: Agent.update(ctx.clock, fn _ -> ms end)
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`. The reader writes
+    # only through `Acts` and `Intake`, whose calls answer `{:unknown, :store_busy}`: its check
+    # answers that and keeps its place, its ticks live on, and the next check records.
+    test "a check, a tick and a place under a held lock live on, and the next check records",
+         ctx do
+      alias CodingAgentFramework.Store
+      typed = prompt(ctx, "s1", "p1", "also look at the tests")
+      reader = ctx.reader
+      {:ok, held} = Store.hold(Path.join(Path.dirname(ctx.path), "caf.db"))
+
+      assert Interventions.check(reader) == {:unknown, :store_busy}
+      send(reader, :check)
+      send(reader, :place)
+      assert %{past: 0, stored: nil} = :sys.get_state(reader, 20_000)
+      assert {:ok, []} = Acts.rows(ctx.acts, act: "typed")
+
+      :ok = Store.let_go(held)
+      state = "typed:test:#{typed}"
+      assert {:ok, %{recorded: [^state]}} = Interventions.check(reader)
+      assert %{past: ^typed, stored: ^typed} = :sys.get_state(reader)
+      assert IntakeTable.place(ctx.intake, "test", "interventions") == typed
+    end
+  end
+
   test "a prompt with no mark of a row the framework handed is a person's typed input", ctx do
     MailboxTable.store(ctx.mailbox, %{
       from: "operator",

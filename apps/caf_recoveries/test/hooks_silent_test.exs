@@ -78,6 +78,29 @@ defmodule CodingAgentFramework.HooksSilentTest do
 
   defp tick(ctx, ms), do: Agent.update(ctx.clock, &(&1 + ms))
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the `Watch`'s write lock past `Store.busy_bound/0`. The detector
+    # writes only through the `Watch`, whose call answers `{:unknown, :store_busy}`: its check
+    # answers that, its tick lives on, and the next check records the symptom.
+    test "a check and a tick under a held lock live on, and the next check records", ctx do
+      alias CodingAgentFramework.Store
+      call(ctx, "tu-1", @t0)
+      tick(ctx, @bound)
+      pid = ctx.detector
+      {:ok, held} = Store.hold(Path.join(Path.dirname(ctx.path), "w.db"))
+
+      assert HooksSilent.check(pid) == {:unknown, :store_busy}
+      send(pid, :tick)
+      assert %{busy: %{skipped: 0}} = :sys.get_state(pid, 10_000)
+      assert {:ok, []} = Watch.read(ctx.watch, kind: "hooks_silent")
+
+      :ok = Store.let_go(held)
+      state = "hooks_silent:app-epic:tu-1"
+      assert {:ok, %{silent: [^state]}} = HooksSilent.check(pid)
+      assert {:ok, [%{status: "open"}]} = Watch.read(ctx.watch, kind: "hooks_silent")
+    end
+  end
+
   test "a tool call with no hook row past the bound is shown, never asked, and passes", ctx do
     call(ctx, "tu-1", @t0)
     assert {:ok, %{silent: []}} = HooksSilent.check(ctx.detector)

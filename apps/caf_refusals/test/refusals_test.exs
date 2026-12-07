@@ -178,4 +178,35 @@ defmodule CodingAgentFramework.RefusalsTest do
     assert {:refused, {:bad, :kind}} = Refusals.read(refusals, kind: "x")
     assert {:ok, []} = Refusals.read(refusals, agent: "app-other")
   end
+
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`: the transcripts
+    # cue is skipped and counted, the part lives on, and the next cue writes the refusal.
+    test "a transcripts cue is skipped, and the next cue writes the refusal", c do
+      alias CodingAgentFramework.Store
+      refusals = c.start.([])
+      rule = ScreenStandIn.refuse(c.transcript, :rule, session: "s1", input: %{"command" => "x"})
+      {:ok, %{ids: [_]}} = Transcripts.read(c.transcripts, [{"work", "s1", c.transcript}])
+      assert_receive %{topic: "transcripts:" <> _} = cue
+
+      {:ok, held} = Store.hold(Path.join(Path.dirname(c.transcript), "caf.db"))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Refusals.cue(refusals, cue)
+          Refusals.cue(refusals, cue)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(refusals, 10_000)
+        end)
+
+      assert length(String.split(log, "Refusals skipped a tick")) == 2
+      assert {:ok, []} = Refusals.read(refusals)
+      refute_received {:refusals, _}
+
+      :ok = Store.let_go(held)
+      Refusals.cue(refusals, cue)
+      assert_receive {:refusals, %{ids: [id]}}, 10_000
+      assert id == "refusal:work:s1:#{rule}"
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(refusals)
+    end
+  end
 end

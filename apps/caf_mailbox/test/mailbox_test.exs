@@ -45,6 +45,99 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:ok, %{status: "queued", attempt: "no_delivery"}} = until(ctx, id, & &1.attempt)
   end
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`: a send answers
+    # `{:unknown, :store_busy}`, a cue's pass lives on, and once the lock is free the row settles.
+    test "a send answers store_busy, a cue lives on, and the next pass settles", ctx do
+      alias CodingAgentFramework.Store
+      m = ctx.mailbox
+      assert {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", "report")
+      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+
+      assert Mailbox.message(m, "d1", "main", "again", timeout: 10_000) ==
+               {:unknown, :store_busy}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
+          :sys.get_state(m, 10_000)
+          :ok = Mailbox.cue(m, %{topic: "stream:test", ids: []})
+          :sys.get_state(m, 10_000)
+        end)
+
+      assert Process.alive?(m), log
+      :ok = Store.let_go(held)
+      assert {:ok, %{status: "queued", attempt: "no_delivery"}} = until(ctx, id, & &1.attempt)
+      assert Process.alive?(m)
+    end
+
+    # The first recipient's mark commits and its hand-on starts; the lock is taken before the
+    # second's mark. The pass stops there and keeps the first hand: its task's answer is taken,
+    # its message goes in once, and the second is delivered by a later pass.
+    test "a busy mark stops the pass and keeps the hand-ons before it", ctx do
+      alias CodingAgentFramework.Store
+      {sid1, _} = started(ctx, "d1")
+      {sid2, _} = started(ctx, "d2")
+      {:ok, _} = await(fn -> if fold(ctx, sid1).idle and fold(ctx, sid2).idle, do: {:ok, 1} end)
+
+      test = self()
+      {:ok, arm} = Agent.start_link(fn -> :off end)
+
+      # Called in the Mailbox after each write: the first mark takes the lock.
+      notify = fn %{ids: [id]} ->
+        if match?(%{status: "sending", kind: "msg"}, Table.get(ctx.mtable, id)) and
+             Agent.get_and_update(arm, &{&1, :done}) == :armed do
+          {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+          send(test, {:held, id, held})
+        end
+      end
+
+      # Both rows are stored with no Mailbox running, so the first pass of the one started
+      # after them marks both.
+      :ok = GenServer.stop(ctx.mailbox)
+      row = &%{from: "main", to: &1, text: &2, uuid: Stream.uuid(), kind: "msg"}
+      one = Table.store(ctx.mtable, row.("d1", "first"))
+      two = Table.store(ctx.mtable, row.("d2", "second"))
+      Agent.update(arm, fn _ -> :armed end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        m = restart(Keyword.put(ctx.mopts, :notify, notify))
+        Process.put(:mailbox, m)
+        assert_receive {:held, first, held}, 10_000
+        second = if first == one, do: two, else: one
+        # The hand-on's answer is taken: no hand is left, and the Mailbox lives on. Its write
+        # (the answer's attempt: `Stream` could not mark under the lock either) is skipped too,
+        # as is any pass that answer asks for, and the row stays `sending` for its transport.
+        {:ok, state} =
+          await(
+            fn ->
+              with %{pass: nil, hands: h} = s when h == %{} <- :sys.get_state(m), do: {:ok, s}
+            end,
+            10_000
+          )
+
+        assert %{busy: %{skipped: skipped}} = state
+        assert skipped >= 2
+        assert %{status: "sending"} = Table.get(ctx.mtable, first)
+        assert %{status: "queued"} = Table.get(ctx.mtable, second)
+        send(test, {:taken, m, held})
+      end)
+
+      assert_received {:taken, m, held}
+      Process.put(:mailbox, m)
+      :ok = Store.let_go(held)
+      assert {:ok, _} = until(ctx, one, &(&1.status == "delivered"))
+      assert {:ok, _} = until(ctx, two, &(&1.status == "delivered"))
+
+      taken = HeadlessStandIn.taken(ctx.dir)
+
+      for id <- [one, two] do
+        %{uuid: uuid} = Table.get(ctx.mtable, id)
+        assert Enum.count(taken, &(&1 == "message #{uuid}")) == 1
+      end
+    end
+  end
+
   test "a message sent again under its key stores no second row and answers the first id", ctx do
     m = ctx.mailbox
     assert {:ok, {:queued, id}} = Mailbox.message(m, "d1", "main", "report", key: "done")

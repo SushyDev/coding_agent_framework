@@ -149,6 +149,8 @@ defmodule CodingAgentFramework.Delegates do
   """
 
   use GenServer
+
+  alias CodingAgentFramework.Store.Skip
   require Logger
 
   alias CodingAgentFramework.{Accounts, Acts, Inlet, Intake, Mailbox, Registry}
@@ -633,7 +635,7 @@ defmodule CodingAgentFramework.Delegates do
   @impl true
   def handle_cast(:cue, s) do
     drain_cues()
-    {:noreply, settle(s)}
+    {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
   end
 
   # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
@@ -676,11 +678,15 @@ defmodule CodingAgentFramework.Delegates do
     do: if(effort in ClaudeCLI.efforts(), do: :ok, else: {:refused, {:effort, effort}})
 
   @impl true
-  def handle_call(
-        {:start, parent, project, branch, model, brief, {options, meta, wait, effort, keep}, how},
-        from,
-        s
-      ) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(
+         {:start, parent, project, branch, model, brief, {options, meta, wait, effort, keep},
+          how},
+         from,
+         s
+       ) do
     with true <-
            Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")) or
              {:refused, {:bad, :start}},
@@ -734,7 +740,7 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  def handle_call({:answer_wait, id, choice, who}, _from, s) do
+  defp handle_request({:answer_wait, id, choice, who}, _from, s) do
     reply =
       case Table.get(s.db, id) do
         %{host: host, status: "waiting"} = row when host == s.host ->
@@ -750,7 +756,7 @@ defmodule CodingAgentFramework.Delegates do
     {:reply, reply, s}
   end
 
-  def handle_call({:launch, name}, _from, s) do
+  defp handle_request({:launch, name}, _from, s) do
     reply =
       with %{} = row <- Enum.find(Table.latest(s.db, s.host), &(&1.name == name)),
            %{project: project} <- agent(s, row),
@@ -764,7 +770,7 @@ defmodule CodingAgentFramework.Delegates do
     {:reply, reply, s}
   end
 
-  def handle_call({:go_on, name, text, key, resume?}, from, s) do
+  defp handle_request({:go_on, name, text, key, resume?}, from, s) do
     row = Enum.find(Table.latest(s.db, s.host), &(&1.name == name))
     agent = row && agent(s, row)
 
@@ -779,7 +785,7 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  def handle_call({:fix_state, parent, name, fix, ends}, _from, s) do
+  defp handle_request({:fix_state, parent, name, fix, ends}, _from, s) do
     reply =
       case child(%{s | ends: ends}, parent, name) do
         {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold, fix)
@@ -793,7 +799,7 @@ defmodule CodingAgentFramework.Delegates do
   # The act only while the claimed state is the delegate's, read again in this step, and needs
   # the fix, for a caller that did not check it before its claim (F-149). A row still starting
   # takes only a stop (F-152). The read takes what is left of `ends`; the act its own bounds.
-  def handle_call({:fix, parent, name, fix, state, ends}, from, s) do
+  defp handle_request({:fix, parent, name, fix, state, ends}, from, s) do
     read = %{s | ends: ends}
 
     case child(read, parent, name) do
@@ -1181,16 +1187,27 @@ defmodule CodingAgentFramework.Delegates do
   # running ones idle with no report, one row a step too. A fix's call that came meanwhile is
   # served after each row of either pass (`serve_fixes/1`), so it waits for one row, not the
   # whole settle; and a row's step is bounded in all by `row_budget:` (`budgeted/4`).
+  # Each due wait and each row walked is a step (F-469): a busy store stops the settle at the
+  # step it met and keeps the starts, marks and calls of the steps before it. Within one row's
+  # step, a write after an outside act still goes back to the state before that row.
   defp settle(s) do
-    s = waits(s)
-    {rows, done} = movable(s)
-    s = forget(s, done)
-    s = Enum.reduce(rows, s, &serve_fixes(walk_row(&2, &1)))
-    # The rows read for the own turns are this settle's alone.
-    s = Map.delete(s, :rows)
-    s = idle(s, Enum.filter(open_rows(s), &(&1.status == "running")))
-    tell_starts(s)
+    settled =
+      with {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
+           {rows, done} = movable(s),
+           s = forget(s, done),
+           {:ok, s} <- steps(s, rows, &serve_fixes(walk_row(&2, &1))) do
+        # The rows read for the own turns are this settle's alone.
+        s = Map.delete(s, :rows)
+        s = idle(s, Enum.filter(open_rows(s), &(&1.status == "running")))
+        Skip.write(__MODULE__, s, fn -> tell_starts(s) end)
+      end
+
+    # The rows read for the own turns are this settle's alone, a stopped one's too.
+    {_ok_or_busy, s} = settled
+    Map.delete(s, :rows)
   end
+
+  defp steps(s, items, step), do: Skip.steps(__MODULE__, s, items, step)
 
   # F-344: a settle walks every row that may move, and each row's reads are bounded at a step
   # each, so on a busy host with many finished delegates one settle ran past the 15 s a fix's
@@ -1276,10 +1293,7 @@ defmodule CodingAgentFramework.Delegates do
   # A pick refused otherwise refuses the row; one that read no reading decides nothing.
   defp waits(s) do
     now = s.clock.()
-
-    Table.with_status(s.db, s.host, ["waiting"])
-    |> Enum.filter(&(&1.deadline <= now))
-    |> Enum.reduce(s, &repick(&2, &1))
+    Enum.filter(Table.with_status(s.db, s.host, ["waiting"]), &(&1.deadline <= now))
   end
 
   defp repick(s, row) do

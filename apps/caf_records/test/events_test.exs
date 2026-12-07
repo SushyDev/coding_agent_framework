@@ -344,8 +344,45 @@ defmodule CodingAgentFramework.RecordsEventsTest do
     assert Table.pending_events(table(ctx), Events.prefix(@host)) == []
   end
 
+  # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The
+  # read is skipped and counted, Records lives on, a call answers store_busy, and the next cue
+  # reads as usual.
+  describe "a busy store (F-469)" do
+    test "a cue's read is skipped, a call answers store_busy, and the next cue reads", ctx do
+      r = ctx.records
+      a = feature(r, "Researched")
+      delegate(ctx, "app-research", tie(a, "research"))
+      {:ok, held} = Store.hold(ctx.db)
+
+      log =
+        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          Records.cue(r, %{topic: "delegates:#{@host}"})
+          Records.cue(r, %{topic: "delegates:#{@host}"})
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(r, 10_000)
+        end)
+
+      assert skips(log, r, "Records") == 1
+
+      assert Records.create(r, "app-main", %{kind: "feature", title: "B"}) ==
+               {:unknown, :store_busy}
+
+      assert Process.alive?(r)
+
+      :ok = Store.let_go(held)
+      cue(r)
+      assert status(r, a) == "research"
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(r)
+    end
+  end
+
   defp table(ctx) do
     {:ok, db} = Table.open(ctx.db)
     db
+  end
+
+  # The lines of `part`'s skip warning that `pid` logged (F-469): one per streak.
+  defp skips(log, pid, part) do
+    from = "pid=#{:erlang.pid_to_list(pid)}"
+    log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ "#{part} skipped a tick"))
   end
 end

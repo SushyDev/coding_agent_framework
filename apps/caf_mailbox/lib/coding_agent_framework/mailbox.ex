@@ -149,6 +149,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   use GenServer
 
+  require Logger
+
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Registry, Sessions, Store}
   alias CodingAgentFramework.Stream
   alias CodingAgentFramework.{ClaudeCLI, Programs, Transcripts, Widget}
@@ -847,10 +850,24 @@ defmodule CodingAgentFramework.Mailbox do
   def handle_continue(:settle, s), do: {:noreply, settle(s)}
 
   @impl true
-  def handle_cast({:cue, transcript?}, s), do: {:noreply, settle(s, transcript?)}
+  def handle_cast({:cue, transcript?}, s),
+    do: {:noreply, Skip.tick(__MODULE__, s, &settle(&1, transcript?))}
 
   @impl true
-  def handle_call({:message, from, to, text, sent}, _from, s) do
+  def handle_call(request, from, state) do
+    # A read takes no write lock, so its answer never says the store is busy.
+    if read?(request),
+      do: handle_request(request, from, state),
+      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+  end
+
+  @read_calls [:check_answer, :asked, :reply, :open_to, :awaited, :widgets]
+
+  defp read?(request) when request in [:open_asks, :switch_bounds], do: true
+  defp read?(request) when is_tuple(request), do: elem(request, 0) in @read_calls
+  defp read?(_request), do: false
+
+  defp handle_request({:message, from, to, text, sent}, _from, s) do
     {key, ref, quiet} = {sent[:key], sent[:ref], Map.get(sent, :quiet, false)}
 
     with true <-
@@ -878,7 +895,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
-  def handle_call({:notify, to, text, key, kind, from}, _from, s) do
+  defp handle_request({:notify, to, text, key, kind, from}, _from, s) do
     with true <- kind in [:msg, :notice, :prompt] or {:refused, {:bad, :kind}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
@@ -903,7 +920,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:ask, from, questions}, _from, s) do
+  defp handle_request({:ask, from, questions}, _from, s) do
     operator = Grants.operator(s.grants)
 
     with {:ok, questions} <- Ask.questions(questions),
@@ -926,7 +943,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:widgets, to, uuids}, _from, s) do
+  defp handle_request({:widgets, to, uuids}, _from, s) do
     if is_binary(to) and is_list(uuids) and length(uuids) <= @widgets_max and
          Enum.all?(uuids, &is_binary/1) do
       rows = s.db |> Table.by_uuids(Enum.uniq(uuids)) |> Enum.filter(&(&1.to_agent == to))
@@ -939,10 +956,10 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call(:open_asks, _from, s),
+  defp handle_request(:open_asks, _from, s),
     do: {:reply, {:ok, Enum.map(Table.open_asks(s.db), &shown_ask(s, &1))}, s}
 
-  def handle_call({:asked, id}, _from, s) do
+  defp handle_request({:asked, id}, _from, s) do
     case Table.get(s.db, id) do
       %{kind: "ask"} = m -> {:reply, {:ok, shown_ask(s, m)}, s}
       _ -> {:reply, {:refused, :no_ask}, s}
@@ -951,7 +968,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The answer's row is keyed by the ask's uuid in `reply_to`, whose unique index lets in the
   # first answer only, across restarts (`Team.tla`'s AnswerOnce).
-  def handle_call({:answer, id, answers, by}, _from, s) do
+  defp handle_request({:answer, id, answers, by}, _from, s) do
     with true <- by == nil or (is_binary(by) and String.trim(by) != "") or {:refused, {:bad, :by}},
          %{kind: "ask"} = m <- Table.get(s.db, id) || {:refused, :no_ask},
          questions = JSON.decode!(m.text),
@@ -974,7 +991,7 @@ defmodule CodingAgentFramework.Mailbox do
   # F-468: a read of the store only. The asker is checked against the ask's own row, so a
   # marker that names another agent's ask is refused. The whole stored answer comes back,
   # since a message can copy a real marker under other labels or text (F-468's new-3).
-  def handle_call({:check_answer, agent, id}, _from, s) do
+  defp handle_request({:check_answer, agent, id}, _from, s) do
     with {:ask, %{kind: "ask"} = m} <- {:ask, is_integer(id) && Table.get(s.db, id)},
          true <- m.from_agent == agent or {:refused, :not_yours},
          # A withdrawal holds the answer's key, and is no answer.
@@ -996,7 +1013,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The withdrawal takes the same key as an answer, so the first of the two is the one settle.
-  def handle_call({:withdraw, id, reason}, _from, s) do
+  defp handle_request({:withdraw, id, reason}, _from, s) do
     with %{kind: "ask"} = m <- Table.get(s.db, id) || {:refused, :no_ask},
          true <- (is_binary(reason) and String.trim(reason) != "") or {:refused, {:bad, :reason}} do
       text = "Ask #{id} was withdrawn: " <> (reason |> String.split() |> Enum.join(" "))
@@ -1008,7 +1025,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:store, row}, _from, s) do
+  defp handle_request({:store, row}, _from, s) do
     if Enum.all?([row.from, row.to, row.text, row.uuid], &(is_binary(&1) and &1 != "")),
       do: stored(s, put(s, row)),
       else: {:reply, {:refused, {:bad, :message}}, s}
@@ -1017,7 +1034,7 @@ defmodule CodingAgentFramework.Mailbox do
   # The mark before a start: one row in flight per addressee, the first due, for the process
   # the start makes; its transcript's offset now bounds what its settle reads. The row is in
   # `launching` until the start's answer: no evidence settles it before.
-  def handle_call({:launch, to, deadline, via}, caller, s) do
+  defp handle_request({:launch, to, deadline, via}, caller, s) do
     rows = for %{to_agent: ^to} = m <- Table.open_rows(s.db), do: m
 
     case {Enum.filter(rows, &(&1.status == "sending")), rows} do
@@ -1065,7 +1082,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:launched, id, answer}, _from, s) do
+  defp handle_request({:launched, id, answer}, _from, s) do
     s = %{s | launching: MapSet.delete(s.launching, id)}
 
     case {Table.get(s.db, id), answer} do
@@ -1114,39 +1131,45 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # Delivery.tla's MarkLost: the mark's caller never got its answer and starts nothing.
-  def handle_call({:launch_lost, to, deadline}, _from, s) do
+  defp handle_request({:launch_lost, to, deadline}, _from, s) do
     rows =
       for %{to_agent: ^to, status: "sending", sent_at: ^deadline} = m <- Table.open_rows(s.db),
           m.via in ["launch", "stream"] and MapSet.member?(s.launching, m.id),
           do: m
 
-    for m <- rows,
-        do: write(s, m, status: "queued", via: nil, at: nil, sent_at: nil, attempt: :launch_lost)
+    lost = fn m, s ->
+      write(s, m, status: "queued", via: nil, at: nil, sent_at: nil, attempt: :launch_lost)
+      %{s | launching: MapSet.delete(s.launching, m.id)}
+    end
 
-    ids = Enum.map(rows, & &1.id)
-    s = %{s | launching: MapSet.difference(s.launching, MapSet.new(ids))}
-    {:reply, {:ok, ids}, s}
+    case steps(s, rows, lost) do
+      {:ok, s} -> {:reply, {:ok, Enum.map(rows, & &1.id)}, s}
+      {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+    end
   end
 
-  def handle_call({:ended, to}, _from, s) do
+  defp handle_request({:ended, to}, _from, s) do
     ids = for %{to_agent: ^to, status: "queued"} = m <- Table.open_rows(s.db), do: m.id
     for id <- ids, do: write(s, %{id: id}, status: "ended")
     {:reply, {:ok, ids}, s}
   end
 
-  def handle_call({:ended_while_sending, to}, _from, s) do
+  defp handle_request({:ended_while_sending, to}, _from, s) do
     srow = Agents.get(s.agents, to)
 
     if srow != nil and Agents.free?(srow) do
       rows = for %{to_agent: ^to, status: "sending"} = m <- Table.open_rows(s.db), do: m
-      {ids, s} = unknown(s, rows)
-      {:reply, {:ok, ids}, s}
+
+      case unknown(s, rows) do
+        {:ok, s} -> {:reply, {:ok, Enum.map(rows, & &1.id)}, s}
+        {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
+      end
     else
       {:reply, {:refused, {:not_free, srow && srow.status}}, s}
     end
   end
 
-  def handle_call({:settle_row, uuid}, _from, s) do
+  defp handle_request({:settle_row, uuid}, _from, s) do
     reply =
       case Table.by_uuid(s.db, uuid) do
         nil ->
@@ -1166,7 +1189,7 @@ defmodule CodingAgentFramework.Mailbox do
     {:reply, reply, s}
   end
 
-  def handle_call({:await, to, key, deadline}, from, s) do
+  defp handle_request({:await, to, key, deadline}, from, s) do
     m = Table.answer(s.db, key)
 
     cond do
@@ -1196,7 +1219,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:told, id, written}, _from, s) do
+  defp handle_request({:told, id, written}, _from, s) do
     case Table.get(s.db, id) do
       %{status: "sending", via: "call"} = m ->
         s = unwatch(s, id)
@@ -1217,10 +1240,10 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:status, id}, _from, s),
+  defp handle_request({:status, id}, _from, s),
     do: {:reply, shown(Table.get(s.db, id) || {:refused, :no_message}), s}
 
-  def handle_call({:answered, from, uuid, answer}, _from, s) do
+  defp handle_request({:answered, from, uuid, answer}, _from, s) do
     m = Table.by_uuid(s.db, uuid)
 
     cond do
@@ -1232,12 +1255,12 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:answer_to, key}, _from, s),
+  defp handle_request({:answer_to, key}, _from, s),
     do: {:reply, shown(Table.answer(s.db, key) || {:refused, :no_answer}), s}
 
   # The reload's checks read here, its write in a task that answers the caller itself: the
   # turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
-  def handle_call({:reload_plugins, name, hold, timeout}, from, s) do
+  defp handle_request({:reload_plugins, name, hold, timeout}, from, s) do
     row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
 
     cond do
@@ -1274,7 +1297,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The switch's checks of the row read here; its wait, keys and read-back in a task that
   # answers the caller itself, each pass back in this process's step (`switch_pass`).
-  def handle_call({:switch, name, change, bounds}, from, s) do
+  defp handle_request({:switch, name, change, bounds}, from, s) do
     row = s.agents |> Agents.get(name) |> Agents.unheld(div(now(), 1000))
 
     cond do
@@ -1308,10 +1331,12 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:switch_pass, name, pid}, _from, s), do: {:reply, switch_pass(s, name, pid), s}
-  def handle_call(:switch_bounds, _from, s), do: {:reply, {:ok, s.switch}, s}
+  defp handle_request({:switch_pass, name, pid}, _from, s),
+    do: {:reply, switch_pass(s, name, pid), s}
 
-  def handle_call({:reply, id}, _from, s) do
+  defp handle_request(:switch_bounds, _from, s), do: {:reply, {:ok, s.switch}, s}
+
+  defp handle_request({:reply, id}, _from, s) do
     case Table.get(s.db, id) do
       %{uuid: uuid} ->
         case Table.answer(s.db, uuid) do
@@ -1324,7 +1349,7 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  def handle_call({:open_to, to, which}, _from, s) do
+  defp handle_request({:open_to, to, which}, _from, s) do
     ids =
       for %{to_agent: ^to} = m <- Table.open_rows(s.db),
           which == :open or m.status == "sending",
@@ -1333,7 +1358,7 @@ defmodule CodingAgentFramework.Mailbox do
     {:reply, {:ok, ids}, s}
   end
 
-  def handle_call({:awaited, to}, _from, s),
+  defp handle_request({:awaited, to}, _from, s),
     do: {:reply, {:ok, for({key, %{to: ^to}} <- s.waits, do: key)}, s}
 
   # A waiter's row reached its take bound: settled now, by the transcript as it is.
@@ -1345,16 +1370,28 @@ defmodule CodingAgentFramework.Mailbox do
   # An answer that kept the mark is settled at once: evidence that came in meanwhile was left.
   # A refusal waits for the next cue, as the row did before its mark.
   # A pass's reads: applied here, then the pass a cue asked for meanwhile, if any.
+  # A pass's writes are a cue's settle: a busy store stops them at the step it met (F-469),
+  # and the next cue or bound reads again.
   def handle_info({ref, read}, %{pass: ref} = s) do
     Process.demonitor(ref, [:flush])
-    s = %{applied(s, read) | pass: nil}
-    {:noreply, if(s.again == nil, do: s, else: settle(%{s | again: nil}, s.again))}
+    s = %{Skip.tick(__MODULE__, s, &applied(&1, read)) | pass: nil}
+    again = s.again
+
+    {:noreply,
+     if(again == nil, do: s, else: Skip.tick(__MODULE__, %{s | again: nil}, &settle(&1, again)))}
   end
 
   def handle_info({ref, answer}, %{hands: hands} = s) when is_map_key(hands, ref) do
     Process.demonitor(ref, [:flush])
     s = handed(s, ref, answer)
     if match?({:refused, _}, answer), do: {:noreply, s}, else: {:noreply, s, {:continue, :settle}}
+  end
+
+  # A task's answer that no pass or hand-on holds: never a crash of the Mailbox (F-469).
+  def handle_info({ref, answer}, s) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    Logger.warning("Mailbox took an answer no step holds: #{inspect(answer, limit: 5)}")
+    {:noreply, s}
   end
 
   def handle_info({:waited, key, ref}, s) do
@@ -1526,40 +1563,61 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # The pass's reads, applied. A raise in the task decided nothing.
+  # The pass's reads, applied. A raise in the task decided nothing. Each step makes its writes
+  # before it acts outside the process: a busy store stops the pass at the step it met and
+  # keeps the steps before it, with the hands, marks and calls they made (F-469).
   defp applied(s, %{now: _} = read) do
-    s = s |> forced(read.forced) |> reported()
+    applied =
+      with {:ok, s} <- forced(s, read.forced),
+           {:ok, s} <- step(s, &reported/1) do
+        if read.folds == nil, do: expired(s), else: delivered(s, read)
+      end
 
-    if read.folds == nil do
-      s |> expire() |> take_waiting()
-    else
-      s = %{
-        s
-        | launching:
-            MapSet.filter(s.launching, &match?(%{status: "sending"}, Table.get(s.db, &1)))
-      }
+    passed(applied)
+  end
 
-      handing = handing(s)
+  defp applied(s, _raised), do: s |> step(&reported/1) |> passed(&expired/1) |> passed()
 
-      for %{status: "sending"} = m <- Table.open_rows(s.db),
-          not MapSet.member?(handing, m.id) and not launching?(s, m),
-          do: settle_read(s, m, read)
-
-      replies(s, read.folds)
-      # After the settles: a row its transport made due again, with no sign left of going in,
-      # is given up on in this pass, before it is marked again.
-      s = expire(s)
-
-      Table.open_rows(s.db)
-      |> Enum.group_by(& &1.to_agent)
-      |> Enum.reduce(s, fn {to, rows}, s ->
-        deliver(s, rows, looked(target(s, to, read.folds), read.looks))
-      end)
-      |> take_waiting()
+  defp delivered(s, read) do
+    with {:ok, s} <- step(s, &settle_reads(&1, read)),
+         # After the settles: a row its transport made due again, with no sign left of going
+         # in, is given up on in this pass, before it is marked again.
+         {:ok, s} <- step(s, &expire/1),
+         groups = Enum.group_by(Table.open_rows(s.db), & &1.to_agent),
+         {:ok, s} <-
+           steps(s, groups, fn {to, rows}, s ->
+             deliver(s, rows, looked(target(s, to, read.folds), read.looks))
+           end) do
+      {:ok, take_waiting(s)}
     end
   end
 
-  defp applied(s, _raised), do: s |> reported() |> expire() |> take_waiting()
+  defp settle_reads(s, read) do
+    s = %{
+      s
+      | launching: MapSet.filter(s.launching, &match?(%{status: "sending"}, Table.get(s.db, &1)))
+    }
+
+    handing = handing(s)
+
+    for %{status: "sending"} = m <- Table.open_rows(s.db),
+        not MapSet.member?(handing, m.id) and not launching?(s, m),
+        do: settle_read(s, m, read)
+
+    replies(s, read.folds)
+    s
+  end
+
+  defp expired(s) do
+    with {:ok, s} <- step(s, &expire/1), do: {:ok, take_waiting(s)}
+  end
+
+  defp passed({_ok_or_busy, s}), do: s
+  defp passed({:ok, s}, next), do: next.(s)
+  defp passed(busy, _next), do: busy
+
+  defp step(s, work), do: Skip.write(__MODULE__, s, fn -> work.(s) end)
+  defp steps(s, items, step), do: Skip.steps(__MODULE__, s, items, step)
 
   @read %{"waiter" => :waiter, "typed" => :typed, "launch" => :launch}
 
@@ -1674,11 +1732,13 @@ defmodule CodingAgentFramework.Mailbox do
 
   # Rows still `sending` at a forced end settle unknown, never resent, never delivered
   # (`Delivery.tla`'s ForceSettled, ForcedSettles; F-170, F-172).
-  defp unknown(s, rows) do
-    for m <- rows, do: write(s, m, status: "unknown", attempt: :ended_while_sending)
-    ids = Enum.map(rows, & &1.id)
-    s = Enum.reduce(ids, s, &unwatch(&2, &1))
-    {ids, %{s | launching: MapSet.difference(s.launching, MapSet.new(ids))}}
+  # Each row's write, then what it changes here: a busy store stops at the row it met (F-469).
+  defp unknown(s, rows), do: steps(s, rows, &unknown_one(&2, &1))
+
+  defp unknown_one(s, m) do
+    write(s, m, status: "unknown", attempt: :ended_while_sending)
+    s = unwatch(s, m.id)
+    %{s | launching: MapSet.delete(s.launching, m.id)}
   end
 
   # Mailbox's own ForceSettled, before any transport reads its evidence: a row `sending` to an
@@ -1686,30 +1746,25 @@ defmodule CodingAgentFramework.Mailbox do
   # end's claim in `Acts`, `detail` `force`, made before that end). Each settle is a row of
   # `Acts`, as the operator's call writes it. A read of `Acts` that fails decides nothing. The
   # pass reads `Acts` (`found`, by agent); an agent row ends for good, so it is read here again.
-  defp forced(s, found) when map_size(found) == 0, do: s
+  defp forced(s, found) when map_size(found) == 0, do: {:ok, s}
 
   defp forced(s, found) do
-    Table.open_rows(s.db)
-    |> Enum.filter(&(&1.status == "sending"))
-    |> Enum.group_by(& &1.to_agent)
-    |> Enum.reduce(s, fn {to, rows}, s ->
-      srow = Agents.get(s.agents, to)
+    rows =
+      for %{status: "sending", to_agent: to} = m <- Table.open_rows(s.db),
+          srow = Agents.get(s.agents, to),
+          srow != nil and Agents.ended?(srow) and Agents.free?(srow),
+          %{actor: actor} <- [found[to]],
+          do: {m, actor}
 
-      with true <- srow != nil and Agents.ended?(srow) and Agents.free?(srow),
-           %{actor: actor} <- found[to] do
-        {ids, s} = unknown(s, rows)
+    steps(s, rows, fn {m, actor}, s ->
+      s = unknown_one(s, m)
 
-        for id <- ids do
-          Acts.record(s.acts, actor, to, "settle", :unknown,
-            reason: :ended_while_sending,
-            detail: %{row: id}
-          )
-        end
+      Acts.record(s.acts, actor, m.to_agent, "settle", :unknown,
+        reason: :ended_while_sending,
+        detail: %{row: m.id}
+      )
 
-        s
-      else
-        _ -> s
-      end
+      s
     end)
   end
 
@@ -1741,12 +1796,22 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handing(s), do: MapSet.new(Map.values(s.hands), fn {m, _} -> m.id end)
 
-  # A row settled while its hand-on ran (`ended_while_sending/3`) takes no answer of it.
+  # A row settled while its hand-on ran (`ended_while_sending/3`) takes no answer of it. An
+  # answer whose write meets a busy store is counted and left, as a restart leaves it: the
+  # row stays `sending`, and its transport settles it (F-469).
   defp handed(s, ref, answer) do
     {{m, after_hand}, hands} = Map.pop(s.hands, ref)
     s = %{s | hands: hands}
-    if match?(%{status: "sending"}, Table.get(s.db, m.id)), do: after_hand.(s, m, answer)
-    s
+
+    taken =
+      Skip.write(__MODULE__, s, fn ->
+        if match?(%{status: "sending"}, Table.get(s.db, m.id)), do: after_hand.(s, m, answer)
+      end)
+
+    case taken do
+      {:ok, _} -> s
+      {:busy, s} -> s
+    end
   end
 
   # The hand-on, in a task: `hand_on` runs there, and `after_hand` writes its answer here. The
@@ -2667,15 +2732,20 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The call transport's take: each waiting call whose row is due, first among its addressee's
   # rows from its sender, with none to it in flight, takes it now, before its deadline.
+  # Each take is a step: a busy store leaves its wait parked, with its timer (F-469).
   defp take_waiting(s) do
-    Enum.reduce(s.waits, s, fn {key, w}, s ->
-      with %{status: "queued", to_agent: to} = m <- Table.answer(s.db, key),
-           true <- to == w.to and first?(s, m) do
-        take(s, key, w, m)
-      else
-        _ -> s
-      end
-    end)
+    s.waits
+    |> then(
+      &steps(s, &1, fn {key, w}, s ->
+        with %{status: "queued", to_agent: to} = m <- Table.answer(s.db, key),
+             true <- to == w.to and first?(s, m) do
+          take(s, key, w, m)
+        else
+          _ -> s
+        end
+      end)
+    )
+    |> elem(1)
   end
 
   defp first?(s, m) do
@@ -2689,11 +2759,12 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp take(s, key, w, m) do
+    taken? = System.monotonic_time(:millisecond) < w.deadline
+    if taken?, do: write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
     Process.cancel_timer(w.timer)
     s = %{s | waits: Map.delete(s.waits, key)}
 
-    if System.monotonic_time(:millisecond) < w.deadline do
-      write(s, m, status: "sending", via: "call", at: nil, attempt: nil)
+    if taken? do
       {pid, _tag} = w.from
       GenServer.reply(w.from, {:ok, %{id: m.id, from: m.from_agent, kind: m.kind, text: m.text}})
       put_in(s.calls[m.id], Process.monitor(pid))

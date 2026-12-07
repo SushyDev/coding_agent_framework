@@ -181,4 +181,48 @@ defmodule CodingAgentFramework.ReaderTest do
     assert [%{first: false}] = Reader.write(@meta, db, [{opts("b"), [], [read_at: 6]}])
     assert {:ok, %{read_at: 6}} = Reader.last_read(@meta, db, opts("b"))
   end
+
+  # F-469: a tick whose write meets a busy store is skipped, never a crash, and the next tick
+  # is armed as usual. Every reader on `Reader.tick/2` (`Jobs`, `Services`, `Stream`,
+  # `Transcripts`, `Usage`, `TmuxSampler`) ticks this way.
+  test "a tick that meets a busy store is skipped, and the next one comes and writes" do
+    path = Path.join(TestHost.test_dir(), "busy.db")
+    {:ok, db} = Reader.open(@meta, path)
+
+    read = fn state ->
+      changes = Reader.diff(%{}, %{"f" => %{v: "1"}})
+      Reader.write(@meta, db, [{[host: "h", account: "a"], changes, [read_at: 7]}])
+      {:ok, Map.update!(state, :reads, &(&1 + 1))}
+    end
+
+    {:ok, held} = Store.hold(path)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        state = Reader.tick(__MODULE__, %{interval: 1, reads: 0}, read)
+        assert %{reads: 0, busy: %{skipped: 1, streak: 1}} = state
+        assert_receive :tick, 5_000
+        state = Reader.tick(__MODULE__, state, read)
+        assert %{reads: 0, busy: %{skipped: 2, streak: 2}} = state
+        assert_receive :tick, 5_000
+        send(self(), {:state, state})
+      end)
+
+    assert log =~ "skipped a tick: database is busy: its write lock was held for"
+    # Only this part's lines: an async doctest logs a skip of its own.
+    assert length(String.split(log, "#{inspect(__MODULE__)} skipped a tick")) == 2
+    assert Reader.rows(@meta, db, opts("a")) == :unread
+
+    :ok = Store.let_go(held)
+    assert_received {:state, state}
+    assert %{reads: 1, busy: %{skipped: 2, streak: 0}} = Reader.tick(__MODULE__, state, read)
+    assert_receive :tick, 5_000
+    assert {:ok, %{read_at: 7, rows: [%{file: "f", v: "1"}]}} = Reader.rows(@meta, db, opts("a"))
+  end
+
+  test "a tick that meets any other error still raises" do
+    assert_raise RuntimeError, fn ->
+      Reader.tick(__MODULE__, %{interval: 1}, fn _ -> raise "broken" end)
+    end
+  end
 end

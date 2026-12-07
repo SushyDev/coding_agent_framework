@@ -51,6 +51,7 @@ defmodule CodingAgentFramework.Usage do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Accounts, Reader, Store, Transcripts}
   alias CodingAgentFramework.Usage.{Limit, Reading, Room, Table}
 
@@ -237,12 +238,15 @@ defmodule CodingAgentFramework.Usage do
   end
 
   @impl true
-  def handle_call(:read, _from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:read, _from, state) do
     {reply, state} = read_now(state)
     {:reply, reply, state}
   end
 
-  def handle_call({:take, account, fact}, _from, state) do
+  defp handle_request({:take, account, fact}, _from, state) do
     with true <- account in state.accounts.names or {:refused, {:unknown_account, account}},
          {:ok, row} <- taken(state.cache[account], fact, state.clock.()) do
       {ids, state} = write(state, %{account => row}, false)
@@ -252,7 +256,7 @@ defmodule CodingAgentFramework.Usage do
     end
   end
 
-  def handle_call(:readings, _from, state) do
+  defp handle_request(:readings, _from, state) do
     now = state.clock.()
 
     reply =
@@ -271,7 +275,7 @@ defmodule CodingAgentFramework.Usage do
   def handle_cast({:transcripts, account}, state) do
     with true <- account in state.accounts.names,
          {:ok, %{rows: rows}} <- Transcripts.Table.rows(state.transcripts, state.host, account) do
-      {:noreply, take_lines(state, account, rows)}
+      {:noreply, Skip.tick(__MODULE__, state, &take_lines(&1, account, rows))}
     else
       _ -> {:noreply, state}
     end
@@ -283,13 +287,13 @@ defmodule CodingAgentFramework.Usage do
     {module, stream} = state.stream
 
     case module.rows(stream, timeout: 5_000) do
-      {:ok, %{rows: rows}} -> {:noreply, take_stream(state, rows)}
+      {:ok, %{rows: rows}} -> {:noreply, Skip.tick(__MODULE__, state, &take_stream(&1, rows))}
       _ -> {:noreply, state}
     end
   end
 
   @impl true
-  def handle_info(:tick, state), do: {:noreply, Reader.tick(state, &read_now/1)}
+  def handle_info(:tick, state), do: {:noreply, Reader.tick(__MODULE__, state, &read_now/1)}
 
   defp read_now(state) do
     rows =

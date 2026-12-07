@@ -51,6 +51,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
   alias CodingAgentFramework.Transcripts.{Fold, Table}
 
@@ -505,15 +506,18 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @impl true
-  def handle_call({:read, sessions}, _from, state) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:read, sessions}, _from, state) do
     {reply, state} = read_now(state, sessions)
     {:reply, reply, state}
   end
 
-  def handle_call({:rows, account}, _from, state),
+  defp handle_request({:rows, account}, _from, state),
     do: {:reply, Table.rows(state.db, state.host.name, account), state}
 
-  def handle_call({:session, {account, sid}}, _from, state) do
+  defp handle_request({:session, {account, sid}}, _from, state) do
     reply =
       with {:ok, %{rows: rows}} <- Table.rows(state.db, state.host.name, account),
            %{} = row <- Enum.find(rows, &(&1.session_id == sid)) do
@@ -525,7 +529,7 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
-  def handle_call({:contains, key, mark, text, offset}, _from, state) do
+  defp handle_request({:contains, key, mark, text, offset}, _from, state) do
     reply =
       case state.folds[key] do
         nil ->
@@ -542,7 +546,7 @@ defmodule CodingAgentFramework.Transcripts do
     {:reply, reply, state}
   end
 
-  def handle_call({:text, key, from, max}, _from, state) do
+  defp handle_request({:text, key, from, max}, _from, state) do
     reply =
       with %{path: path, fold: fold} <- state.folds[key] || {:refused, :unknown_session},
            at = with({:last, n} <- from, do: max(fold.offset - n, 0)),
@@ -557,7 +561,8 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @impl true
-  def handle_info(:tick, state), do: {:noreply, Reader.tick(state, &read_now(&1, :known))}
+  def handle_info(:tick, state),
+    do: {:noreply, Reader.tick(__MODULE__, state, &read_now(&1, :known))}
 
   # A file's place in a newer read: the whole lines read, the bytes before them as a fold's
   # seam, whether a line too long to read is being passed over, the calls open, and Claude

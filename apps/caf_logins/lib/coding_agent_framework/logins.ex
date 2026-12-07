@@ -29,6 +29,7 @@ defmodule CodingAgentFramework.Logins do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Accounts
   alias CodingAgentFramework.Logins.{Status, Table}
 
@@ -105,7 +106,10 @@ defmodule CodingAgentFramework.Logins do
   end
 
   @impl true
-  def handle_call({:check, account, again}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:check, account, again}, _from, s) do
     reply =
       if account in s.accounts.names,
         do: check_now(s, account, again),

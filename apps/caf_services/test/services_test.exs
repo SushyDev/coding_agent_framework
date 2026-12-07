@@ -632,4 +632,42 @@ defmodule CodingAgentFramework.ServicesTest do
     assert {:ok, %{fwd: "open", opens: 1}} = Services.restart(c.services, "web-a", "db")
     assert {:refused, {:changed, _}} = Services.reopen(c.services, "db", %{claim | opens: 1})
   end
+
+  describe "a busy store (F-469)" do
+    # Another connection holds the services file's write lock past `Store.busy_bound/0`: a cue's
+    # settle and an interval's tick are skipped and counted, `Services` lives on, a call answers
+    # `store_busy`, and the next cue settles as usual.
+    test "a cue's settle and a tick are skipped, a call answers store_busy, the next cue settles",
+         c do
+      stop_supervised!(Services)
+      c = %{c | services: start_supervised!({Services, c.opts ++ [interval: 60_000]})}
+      pid = c.services
+      # An end the connection cut: the row stays `ending`, which a settle writes ended.
+      assert {:ok, %{pid: service}} = start(c, "web-a", "db", "box")
+      File.write!(Path.join(c.dir, "down"), "")
+      assert {:unknown, {:end, _}} = Services.stop(c.services, "web-a", "db", timeout: 500)
+      File.rm!(Path.join(c.dir, "down"))
+
+      {:ok, held} =
+        CodingAgentFramework.Store.hold(Path.join(c.opts[:dir], "services.db"))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Services.cue(pid, %{topic: :host})
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(pid, 30_000)
+          send(pid, :tick)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(pid, 30_000)
+        end)
+
+      assert length(String.split(log, "Services skipped a tick")) == 2
+      assert {:unknown, :store_busy} = start(c, "web-a", "cache", "test")
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Services.cue(pid, %{topic: :host})
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(pid, 30_000)
+      assert Process.alive?(pid)
+      assert %{state: "ended"} = row(c, "db")
+      assert {:ok, :gone} = gone(service)
+    end
+  end
 end

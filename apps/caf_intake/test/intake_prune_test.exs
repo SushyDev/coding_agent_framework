@@ -191,6 +191,38 @@ defmodule CodingAgentFramework.IntakePruneTest do
         do: assert(step =~ "USING COVERING INDEX intake_events_", inspect(plan))
   end
 
+  # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The
+  # prune is skipped and counted, Intake lives on, a call answers store_busy, and the next
+  # tick prunes as usual.
+  describe "a busy store (F-469)" do
+    test "a prune is skipped, a call answers store_busy, and the next tick prunes", %{
+      start: start,
+      table: db,
+      db: path,
+      old: old
+    } do
+      intake = start.(prune_every: 3_600_000)
+      note = add(db, "Notification", nil, old)
+      {:ok, held} = Store.hold(path)
+
+      log =
+        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          send(intake, :prune)
+          send(intake, :prune)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(intake, 10_000)
+        end)
+
+      assert skips(log, intake, "Intake") == 1
+      assert Intake.place(intake, "interventions", nil, 0) == {:unknown, :store_busy}
+      refute_received %{topic: "intake:h:work"}
+      assert Process.alive?(intake)
+
+      :ok = Store.let_go(held)
+      assert tick(intake) == [note]
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(intake)
+    end
+  end
+
   # One tick, by the message the timer sends, then a call that answers once it is handled: the
   # ids it pruned are those its cue named, or none.
   defp tick(intake) do
@@ -220,5 +252,11 @@ defmodule CodingAgentFramework.IntakePruneTest do
       do: true = Table.move(db, id, "held", opts[:hold], nil, at)
 
     id
+  end
+
+  # The lines of `part`'s skip warning that `pid` logged (F-469): one per streak.
+  defp skips(log, pid, part) do
+    from = "pid=#{:erlang.pid_to_list(pid)}"
+    log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ "#{part} skipped a tick"))
   end
 end

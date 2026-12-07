@@ -56,6 +56,7 @@ defmodule CodingAgentFramework.Refusals do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Intake, PhysicalPath, Transcripts}
   alias CodingAgentFramework.Refusals.{Rule, Settings, Table}
   alias CodingAgentFramework.Sessions.Agents
@@ -281,20 +282,30 @@ defmodule CodingAgentFramework.Refusals do
     ids = if is_list(ids), do: ids, else: :all
 
     case String.split(topic, ":") do
-      ["transcripts", host, _account] when host == s.host -> {:noreply, take(s, ids)}
-      ["intake", host, account] when host == s.host -> {:noreply, look(s, account)}
-      ["sessions", host] when host == s.host -> {:noreply, ended(s, ids)}
-      _ -> {:noreply, s}
+      ["transcripts", host, _account] when host == s.host ->
+        {:noreply, Skip.tick(__MODULE__, s, &take(&1, ids))}
+
+      ["intake", host, account] when host == s.host ->
+        {:noreply, Skip.tick(__MODULE__, s, &look(&1, account))}
+
+      ["sessions", host] when host == s.host ->
+        {:noreply, Skip.tick(__MODULE__, s, &ended(&1, ids))}
+
+      _ ->
+        {:noreply, s}
     end
   end
 
   def handle_cast({:cue, _cue}, s), do: {:noreply, s}
 
   @impl true
-  def handle_call({:read, limit, nil}, _from, s),
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:read, limit, nil}, _from, s),
     do: {:reply, {:ok, Table.newest(s.db, s.host, limit, nil)}, s}
 
-  def handle_call({:read, limit, name}, _from, s) do
+  defp handle_request({:read, limit, name}, _from, s) do
     agent =
       case Agents.get(s.agents, name) do
         %{} = row -> {name, row.account, row.session_id}
@@ -304,12 +315,12 @@ defmodule CodingAgentFramework.Refusals do
     {:reply, {:ok, Table.newest(s.db, s.host, limit, agent)}, s}
   end
 
-  def handle_call({:allowed, limit, agent}, _from, s),
+  defp handle_request({:allowed, limit, agent}, _from, s),
     do: {:reply, {:ok, Enum.map(Table.allowed_rows(s.db, s.host, limit, agent), &listed/1)}, s}
 
   # Allow.tla's Allow: every refusal first, with nothing written; then the act's row, the
   # rule's row and the write, in this one step of the rules' one writer.
-  def handle_call({:allow, by, agent, refusal_id, wait}, from, s) do
+  defp handle_request({:allow, by, agent, refusal_id, wait}, from, s) do
     with :ok <- parts(s),
          {:ok, refusal} <- refusal(s, agent, refusal_id),
          {:ok, row} <- live(s, agent, refusal),
@@ -363,7 +374,7 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  def handle_call({:remove, by, id, wait}, from, s) do
+  defp handle_request({:remove, by, id, wait}, from, s) do
     with :ok <- parts(s),
          %{} = row <- Table.allowed(s.db, s.host, id) || {:refused, :not_found},
          true <- is_nil(row.removed_at) or {:refused, :removed},
@@ -528,13 +539,16 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   # On an intake cue of `account`: each act waiting on a session of it looks for its read-back.
+  # Each key is a step (F-469): its write comes before its answer, so a busy store stops the
+  # look there and keeps the acts answered before it.
   defp look(s, account) do
-    Enum.reduce(Map.keys(s.waits), s, fn {_, id} = key, s ->
+    Skip.steps(__MODULE__, s, Map.keys(s.waits), fn {_, id} = key, s ->
       case Table.allowed(s.db, s.host, id) do
         %{account: ^account} -> look_one(s, key)
         _ -> s
       end
     end)
+    |> elem(1)
   end
 
   # Allow.tla's ReadsBack: a ConfigChange of the session, naming the file, after the act wrote.
@@ -646,19 +660,20 @@ defmodule CodingAgentFramework.Refusals do
     if MapSet.size(names) == 0 do
       s
     else
-      for row <- Table.allowed_rows(s.db, s.host, nil, nil),
-          MapSet.member?(names, row.agent),
-          reduce: s do
-        s ->
-          s = s |> expire({:allow, row.id}) |> expire({:remove, row.id})
+      # Each expiry and each removal is a step (F-469): a busy store stops there and keeps the
+      # acts answered and the waits armed before it.
+      acts =
+        for row <- Table.allowed_rows(s.db, s.host, nil, nil),
+            MapSet.member?(names, row.agent),
+            act <-
+              [{:allow, row.id}, {:remove, row.id}] ++ if(row.removed_at, do: [], else: [row]),
+            do: act
 
-          if is_nil(row.removed_at) do
-            {_answer, s} = remove(s, Table.allowed(s.db, s.host, row.id), @framework, 0, nil)
-            s
-          else
-            s
-          end
-      end
+      Skip.steps(__MODULE__, s, acts, fn
+        {_kind, _id} = key, s -> expire(s, key)
+        row, s -> elem(remove(s, Table.allowed(s.db, s.host, row.id), @framework, 0, nil), 1)
+      end)
+      |> elem(1)
     end
   end
 

@@ -88,10 +88,15 @@ defmodule CodingAgentFramework.Reader do
     %{notify: Keyword.get(opts, :notify, fn _ -> :ok end), interval: interval}
   end
 
-  @doc "A tick: reads with `read`, a function of the state, and asks for the next tick."
-  @spec tick(state, (state -> {term, state})) :: state when state: %{interval: pos_integer}
-  def tick(state, read) do
-    {_, state} = read.(state)
+  @doc """
+  A tick: reads with `read`, a function of the state, and asks for the next tick. A read that
+  meets a busy store is a skipped tick of `part` (`Store.Skip.tick/3`), and the next tick comes as
+  usual.
+  """
+  @spec tick(module, state, (state -> {term, state})) :: state
+        when state: %{interval: pos_integer}
+  def tick(part, state, read) do
+    state = Store.Skip.tick(part, state, &elem(read.(&1), 1))
     Process.send_after(self(), :tick, state.interval)
     state
   end

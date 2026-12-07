@@ -671,6 +671,49 @@ defmodule CodingAgentFramework.JobsTest do
     end
   end
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the jobs file's write lock past `Store.busy_bound/0`: a cue's
+    # settle and an interval's tick are skipped and counted, `Jobs` lives on, a call answers
+    # `store_busy`, and the next cue hands the late end on and writes it told.
+    test "a cue's settle and a tick are skipped, a call answers store_busy, the next cue settles",
+         c do
+      stop_supervised!(Jobs)
+      path = Path.join(c.opts[:dir], "jobs.db")
+      {:ok, db} = Jobs.Table.open(path)
+      # An end already written, whose hand-on a crash cut: the settle hands it on and writes it.
+      row = %{id: "jl", host: "test", project: "p", name: "w", worktree: c.wt, start_until: 0}
+      :ok = Jobs.Table.put(db, Map.merge(row, %{state: "lost", late: "owed"}))
+      Exqlite.Sqlite3.close(db)
+      # The start's own settle hands it on; it is owed again for the cue under the hold.
+      jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
+      assert_receive {:late, %{job: "jl"}}, 10_000
+      :sys.get_state(jobs)
+      {:ok, db} = Jobs.Table.open(path)
+      :ok = Jobs.Table.put(db, %{Jobs.Table.get(db, "jl") | late: "owed"})
+      Exqlite.Sqlite3.close(db)
+
+      {:ok, held} = CodingAgentFramework.Store.hold(path)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Jobs.cue(jobs, %{topic: :host})
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(jobs, 30_000)
+          send(jobs, :tick)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(jobs, 30_000)
+        end)
+
+      assert length(String.split(log, "Jobs skipped a tick")) == 2
+      assert {:unknown, :store_busy} = run(%{c | jobs: jobs}, "jx", "test", ~w(exit 0))
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      # Each skipped settle told the app before its write met the lock: a late end is handed on
+      # at least once, as after a crash.
+      Jobs.cue(jobs, %{topic: :host})
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(jobs, 30_000)
+      assert %{late: "told"} = row(%{c | jobs: jobs}, "jl")
+    end
+  end
+
   describe "a run's fence (F-371, RemoteRun.tla's ResultIsNewest)" do
     # The run's first grant on box (fence 1) waits on the fifo; box stops answering; the run is
     # granted again on the workstation's host (fence 2) and its job there ends; then box

@@ -897,6 +897,99 @@ defmodule CodingAgentFramework.SchedulerTest do
   def handle_event(event, measurements, meta, test),
     do: send(test, {:telemetry, event, measurements, meta})
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the leases file's write lock past `Store.busy_bound/0`: the
+    # pressure's serve, the interval's check and a cue's check are each skipped and counted, the
+    # Scheduler lives on, a refusal's call answers `store_busy`, a request whose grant is
+    # skipped queues, and the next check grants as usual.
+    test "the pressure's serve and each check are skipped, and the next check grants", ctx do
+      {s, set} = leveled(ctx, interval: 60_000)
+      set.(4)
+      req = req("b", :builder, %{"seat" => 1})
+
+      assert {:queued, %{position: 1, barred: {:pressure, :severe, _}}} =
+               Scheduler.request(s, req)
+
+      {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          # The level falls: the pressure's serve would grant "b", and meets the held lock.
+          Agent.update(ctx.gates, &%{&1 | level: 0})
+          assert_receive {:cue, %{topic: "scheduler:ws", pressure: :ok}}, 10_000
+          assert %{busy: %{skipped: 1, streak: 1}} = :sys.get_state(s, 30_000)
+          send(s, :tick)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(s, 30_000)
+          Scheduler.cue(s, %{topic: "sessions:ws"})
+          assert %{busy: %{skipped: 3, streak: 3}} = :sys.get_state(s, 30_000)
+        end)
+
+      assert length(String.split(log, "Scheduler skipped a tick")) == 2
+      refute_received {:lease, "b", _}
+
+      # The refusal's row is the call's one write: the caller is told the store was busy.
+      Agent.update(ctx.gates, &put_in(&1, [:spent, "x"], {:spent, 99}))
+
+      assert {:unknown, :store_busy} =
+               Scheduler.request(s, req("x", :builder, %{"seat" => 1}, account: "x"))
+
+      # The queue's serve meets the held lock after the request queued: it waits as queued.
+      assert {:queued, %{id: "main"}} = Scheduler.request(s, req("main", :main, %{"lock" => 1}))
+      assert %{busy: %{skipped: 4, streak: 4}} = :sys.get_state(s, 30_000)
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Scheduler.cue(s, %{topic: "sessions:ws"})
+      assert_receive {:lease, "b", {:ok, %{id: _}}}, 10_000
+      assert_receive {:lease, "main", {:ok, %{id: _}}}, 10_000
+      assert %{busy: %{skipped: 4, streak: 0}} = :sys.get_state(s)
+    end
+
+    # The first grant commits, is told and monitored; the lock is taken before the second
+    # grant's write. The serve stops there and keeps the first grant: it is never queued
+    # again, and the second is granted at the next serve.
+    test "a busy grant stops the serve and keeps the grants before it", ctx do
+      test = self()
+      {:ok, arm} = Agent.start_link(fn -> :off end)
+
+      notify = fn cue ->
+        # Called in the Scheduler as the first grant is announced, after its write.
+        if Map.has_key?(cue, :ids) and Agent.get_and_update(arm, &{&1, :done}) == :armed do
+          {:ok, held} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+          send(test, {:held, held})
+        end
+
+        send(test, {:cue, cue})
+      end
+
+      {s, set} = leveled(ctx, interval: 60_000, notify: notify)
+      set.(4)
+
+      assert {:queued, _} = Scheduler.request(s, req("r1", :builder, %{"slot" => 1}))
+      assert {:queued, _} = Scheduler.request(s, req("r2", :builder, %{"slot" => 1}))
+      Agent.update(arm, fn _ -> :armed end)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        Agent.update(ctx.gates, &%{&1 | level: 0})
+        assert_receive {:held, held}, 10_000
+        assert_receive {:lease, first, {:ok, %{id: id}}}, 10_000
+        state = :sys.get_state(s, 30_000)
+        assert %{busy: %{skipped: 1, streak: 1}} = state
+        assert MapSet.member?(state.monitored, id)
+        assert [%{req: %{id: second}}] = state.entries
+        assert Enum.sort([first, second]) == ["r1", "r2"]
+        refute_received {:lease, ^second, _}
+        send(test, {:taken, held, first, second})
+      end)
+
+      assert_received {:taken, held, first, second}
+      :ok = CodingAgentFramework.Store.let_go(held)
+      Scheduler.cue(s, %{topic: "sessions:ws"})
+      assert_receive {:lease, ^second, {:ok, %{id: _}}}, 10_000
+      assert %{entries: [], busy: %{streak: 0}} = :sys.get_state(s)
+      refute_received {:lease, ^first, _}
+    end
+  end
+
   defp flush_reads do
     receive do
       :read -> flush_reads()

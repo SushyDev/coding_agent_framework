@@ -1390,6 +1390,45 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{r}"]
   end
 
+  describe "a busy store (F-469)" do
+    # Another connection holds the file's write lock past `Store.busy_bound/0`: a cue's settle is
+    # skipped and counted, the part lives on, and the next cue settles the row.
+    test "a cue is skipped, a start answers store_busy, and the next cue settles", ctx do
+      alias CodingAgentFramework.Store
+      delegates = ctx.delegates
+
+      lost =
+        Table.starting(ctx.dtable, %{
+          host: "test",
+          branch: "unit/lost",
+          name: "app-unit-lost",
+          model: "opus",
+          brief_uuid: "x",
+          deadline: Agent.get(ctx.clock, & &1)
+        })
+
+      {:ok, held} = Store.hold(Path.join(ctx.dir, "caf.db"))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
+          Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
+          assert %{busy: %{skipped: n, streak: n}} = :sys.get_state(delegates, 10_000)
+          assert n >= 1
+        end)
+
+      assert length(String.split(log, "Delegates skipped a tick")) == 2
+      assert %{status: "starting"} = Table.get(ctx.dtable, lost)
+      assert start(ctx, "app", "unit/one") == {:unknown, :store_busy}
+
+      :ok = Store.let_go(held)
+      Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
+      assert {:ok, %{reason: "interrupted"}} = row_when(ctx, lost, &(&1.status == "refused"))
+      assert %{busy: %{streak: 0}} = :sys.get_state(delegates)
+      assert Process.alive?(delegates)
+    end
+  end
+
   test "a kill after the last reply is a finish, read from the transcript", ctx do
     # TranscriptRead: no result in the log, and the transcript ends with the reply.
     hold(ctx)

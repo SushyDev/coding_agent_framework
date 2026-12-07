@@ -29,6 +29,7 @@ defmodule CodingAgentFramework.HooksSilent do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Sessions, Transcripts, Watch}
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Transcripts.Fold
@@ -107,7 +108,10 @@ defmodule CodingAgentFramework.HooksSilent do
   end
 
   @impl true
-  def handle_call(:check, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:check, _from, s) do
     {reply, s} = check_now(s)
     {:reply, reply, s}
   end
@@ -115,12 +119,12 @@ defmodule CodingAgentFramework.HooksSilent do
   @impl true
   def handle_info(:check, s) do
     drain_checks()
-    {_, s} = check_now(s)
+    s = Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))
     {:noreply, s}
   end
 
   def handle_info(:tick, s) do
-    {_, s} = check_now(s)
+    s = Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))
     if s.interval, do: Process.send_after(self(), :tick, s.interval)
     {:noreply, s}
   end

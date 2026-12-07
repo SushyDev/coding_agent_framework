@@ -51,6 +51,7 @@ defmodule CodingAgentFramework.Interventions do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Intake, Sessions, Transcripts}
   alias CodingAgentFramework.Intake.Injected
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
@@ -166,7 +167,10 @@ defmodule CodingAgentFramework.Interventions do
   end
 
   @impl true
-  def handle_call(:check, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:check, _from, s) do
     {reply, s} = check_now(s)
     {:reply, reply, s}
   end
@@ -174,7 +178,7 @@ defmodule CodingAgentFramework.Interventions do
   @impl true
   def handle_info(:check, s) do
     drain_checks()
-    {:noreply, elem(check_now(s), 1)}
+    {:noreply, Skip.tick(__MODULE__, s, &elem(check_now(&1), 1))}
   end
 
   # F-351: the place is given again each `place_every:`, moved or not, so its row's time says
@@ -183,7 +187,7 @@ defmodule CodingAgentFramework.Interventions do
   # `Intake` does not take stays unstored and goes at the next read or tick.
   def handle_info(:place, s) do
     Process.send_after(self(), :place, s.place_every)
-    {:noreply, store(%{s | stored: nil})}
+    {:noreply, Skip.tick(__MODULE__, %{s | stored: nil}, &store/1)}
   end
 
   # F-261: on a busy host cues come faster than a read ends; one read answers every cue queued

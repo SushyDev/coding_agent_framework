@@ -66,6 +66,7 @@ defmodule CodingAgentFramework.Copies do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Programs, Shell}
   alias CodingAgentFramework.Copies.{GitConfig, Table}
 
@@ -703,12 +704,15 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @impl true
-  def handle_call(:config, _from, s),
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request(:config, _from, s),
     do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes])}, s}
 
-  def handle_call(:turns, _from, s), do: {:reply, Table.all(s.db), s}
+  defp handle_request(:turns, _from, s), do: {:reply, Table.all(s.db), s}
 
-  def handle_call({:take, key, run}, _from, s) do
+  defp handle_request({:take, key, run}, _from, s) do
     row = Table.get(s.db, key)
 
     if free?(row) do
@@ -719,7 +723,7 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  def handle_call({:begin, key, run, until, current}, _from, s) do
+  defp handle_request({:begin, key, run, until, current}, _from, s) do
     with_turn(s, key, run, ["taken"], fn row ->
       previous = String.split(row.sent, <<0>>, trim: true)
       sent = Enum.join(Enum.uniq(previous ++ current), <<0>>)
@@ -728,7 +732,7 @@ defmodule CodingAgentFramework.Copies do
     end)
   end
 
-  def handle_call({:finish, key, run, how, current}, _from, s) do
+  defp handle_request({:finish, key, run, how, current}, _from, s) do
     with_turn(s, key, run, ["syncing"], fn row ->
       case how do
         :synced -> put(s, key, %{row | state: "synced", sent: Enum.join(current, <<0>>)})
@@ -738,17 +742,17 @@ defmodule CodingAgentFramework.Copies do
     end)
   end
 
-  def handle_call({:starting, key, run}, _from, s),
+  defp handle_request({:starting, key, run}, _from, s),
     do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting"}))
 
-  def handle_call({:give_back, key, run}, _from, s) do
+  defp handle_request({:give_back, key, run}, _from, s) do
     with_turn(s, key, run, ~w(taken synced starting), fn row ->
       put(s, key, %{row | state: "free", holder: nil, until: nil})
       {:ok, :given}
     end)
   end
 
-  def handle_call({:delete, key}, _from, s) do
+  defp handle_request({:delete, key}, _from, s) do
     with_turn(s, key, @removal, ["taken"], fn _ ->
       delete(s, key)
       {:ok, :removed}

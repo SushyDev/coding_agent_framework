@@ -60,6 +60,7 @@ defmodule CodingAgentFramework.Hosts do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Hosts.Beats, Hosts.Measure, Programs, Shell}
 
   @call 5_000
@@ -456,7 +457,10 @@ defmodule CodingAgentFramework.Hosts do
   defp dir(_), do: {:refused, {:pool, :dir}}
 
   @impl true
-  def handle_call({:get, name}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:get, name}, _from, s) do
     case Map.fetch(s.decls, name) do
       {:ok, decl} ->
         kept =
@@ -470,7 +474,7 @@ defmodule CodingAgentFramework.Hosts do
     end
   end
 
-  def handle_call({:beat_of, name}, _from, s) do
+  defp handle_request({:beat_of, name}, _from, s) do
     case Map.fetch(s.decls, name) do
       {:ok, %{pool: true} = decl} ->
         path = with {"PATH", path} <- List.keyfind(Map.get(decl, :env, []), "PATH", 0), do: path
@@ -485,7 +489,7 @@ defmodule CodingAgentFramework.Hosts do
     end
   end
 
-  def handle_call({:beat, name, measured}, _from, s) do
+  defp handle_request({:beat, name, measured}, _from, s) do
     case Map.fetch(s.decls, name) do
       {:ok, %{pool: true}} ->
         p = s.pool
@@ -502,9 +506,9 @@ defmodule CodingAgentFramework.Hosts do
     end
   end
 
-  def handle_call({:states, _now}, _from, %{db: nil} = s), do: {:reply, s.kept, s}
+  defp handle_request({:states, _now}, _from, %{db: nil} = s), do: {:reply, s.kept, s}
 
-  def handle_call({:states, now}, _from, s) do
+  defp handle_request({:states, now}, _from, s) do
     rows = Map.new(Beats.all(s.db), &{&1.host, &1})
 
     states =

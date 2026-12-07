@@ -42,6 +42,7 @@ defmodule CodingAgentFramework.Records do
 
   use GenServer
 
+  alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
@@ -301,27 +302,36 @@ defmodule CodingAgentFramework.Records do
   end
 
   @impl true
-  def handle_cast(:events, s), do: {:noreply, read_events(s)}
+  def handle_cast(:events, s), do: {:noreply, Skip.tick(__MODULE__, s, &read_events/1)}
 
   @impl true
   def handle_info(:place, %{requests: nil} = s), do: {:noreply, s}
 
   def handle_info(:place, s) do
     Process.send_after(self(), :place, @place_every)
-    sweep(s)
-    {:noreply, give_place(s)}
+
+    s =
+      Skip.tick(__MODULE__, s, fn s ->
+        sweep(s)
+        give_place(s)
+      end)
+
+    {:noreply, s}
   end
 
   @impl true
-  def handle_call({:history, key}, _from, s) do
+  def handle_call(request, from, state),
+    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+
+  defp handle_request({:history, key}, _from, s) do
     {:reply, with({:ok, r, _} <- find(s, key), do: {:ok, Table.facts(s.db, r.id)}), s}
   end
 
-  def handle_call({:lookup, key}, _from, s) do
+  defp handle_request({:lookup, key}, _from, s) do
     {:reply, with({:ok, r, form} <- find(s, key), do: {:ok, %{record: r, form: form}}), s}
   end
 
-  def handle_call({:get, key}, _from, s) do
+  defp handle_request({:get, key}, _from, s) do
     reply =
       with {:ok, r, form} <- find(s, key) do
         # At most `@max_list` links of each type and direction, with how many there are.
@@ -345,9 +355,9 @@ defmodule CodingAgentFramework.Records do
     {:reply, reply, s}
   end
 
-  def handle_call({:list, filter}, _from, s), do: {:reply, select(s, filter, nil), s}
+  defp handle_request({:list, filter}, _from, s), do: {:reply, select(s, filter, nil), s}
 
-  def handle_call({:search, text, filter}, _from, s) do
+  defp handle_request({:search, text, filter}, _from, s) do
     reply =
       if is_binary(text) and String.trim(text) != "",
         do: select(s, filter, text),
@@ -356,20 +366,20 @@ defmodule CodingAgentFramework.Records do
     {:reply, reply, s}
   end
 
-  def handle_call({:create, by, _} = request, _from, s), do: write_call(request, by, s)
+  defp handle_request({:create, by, _} = request, _from, s), do: write_call(request, by, s)
 
-  def handle_call({kind, by, _, _} = request, _from, s) when kind in [:move, :delete],
+  defp handle_request({kind, by, _, _} = request, _from, s) when kind in [:move, :delete],
     do: write_call(request, by, s)
 
-  def handle_call({kind, by, _, _, _} = request, _from, s) when kind in [:link, :unlink],
+  defp handle_request({kind, by, _, _, _} = request, _from, s) when kind in [:link, :unlink],
     do: write_call(request, by, s)
 
-  def handle_call({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
-  def handle_call({:mark, by, _} = request, _from, s), do: write_call(request, by, s)
+  defp handle_request({:alias, _, _} = request, _from, s), do: write_call(request, "app", s)
+  defp handle_request({:mark, by, _} = request, _from, s), do: write_call(request, by, s)
 
-  def handle_call({:stop, event}, _from, s), do: {:reply, stop(s, event), s}
+  defp handle_request({:stop, event}, _from, s), do: {:reply, stop(s, event), s}
 
-  def handle_call(_request, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
+  defp handle_request(_request, _from, s), do: {:reply, {:refused, {:bad, :request}}, s}
 
   # Who writes is a name, which the history keeps; then the write, in one transaction.
   defp write_call(_request, by, s) when not is_binary(by) or by == "",

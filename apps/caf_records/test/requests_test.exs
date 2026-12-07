@@ -238,6 +238,33 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     assert [_, %{title: "And the signup page."}] = features(records)
   end
 
+  # F-469: another connection holds the file's write lock past `Store.busy_bound/0`. The
+  # daily sweep is skipped and counted, Records lives on, and its next tick files the request.
+  describe "a busy store (F-469)" do
+    test "a sweep is skipped, a call answers store_busy, and the next tick files", ctx do
+      prompt(ctx, "s1", "Fix the login page.")
+      event(ctx, "s1", "SessionEnd", %{"reason" => "other"})
+      {:ok, held} = CodingAgentFramework.Store.hold(ctx.db)
+
+      log =
+        ExUnit.CaptureLog.capture_log([format: "$metadata$message\n", metadata: [:pid]], fn ->
+          send(ctx.records, :place)
+          send(ctx.records, :place)
+          assert %{busy: %{skipped: 2, streak: 2}} = :sys.get_state(ctx.records, 10_000)
+        end)
+
+      assert skips(log, ctx.records, "Records") == 1
+
+      assert Records.create(ctx.records, "app-main", %{kind: "feature", title: "B"}) ==
+               {:unknown, :store_busy}
+
+      :ok = CodingAgentFramework.Store.let_go(held)
+      send(ctx.records, :place)
+      assert [%{title: "Fix the login page.", status: "triage"}] = features(ctx.records)
+      assert %{busy: %{skipped: 2, streak: 0}} = :sys.get_state(ctx.records)
+    end
+  end
+
   test "requests asked before the part first started are not filed", ctx do
     stop_supervised!(:first)
     db = Path.join(test_dir(), "caf.db")
@@ -327,5 +354,11 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
 
     assert source == "prompt:test:#{asked}"
     assert Table.place(table, "intake") == asked
+  end
+
+  # The lines of `part`'s skip warning that `pid` logged (F-469): one per streak.
+  defp skips(log, pid, part) do
+    from = "pid=#{:erlang.pid_to_list(pid)}"
+    log |> String.split("\n") |> Enum.count(&(&1 =~ from and &1 =~ "#{part} skipped a tick"))
   end
 end
