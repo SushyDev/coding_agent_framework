@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.MCP.Plug do
   (`events`, `transcript`, `text`) follow it as their own text items, unescaped, each field
   naming its item as `{"text_item": n}` (F-435). `reload`'s answer is an event stream
   that sends `notifications/tools/list_changed` before the result, and `initialize` says the
-  server sends it (`listChanged`).
+  server sends it (`listChanged`). `initialize` also sends `instructions`, the rule on a
+  delivered answer (`MCP.answer_rule/0`, F-468).
 
       iex> plug = CodingAgentFramework.MCP.Plug
       iex> conn = Plug.Test.conn(:post, "/mcp", "{}") |> plug.call(plug.init(mcp: self()))
@@ -74,7 +75,9 @@ defmodule CodingAgentFramework.MCP.Plug do
     result = %{
       protocolVersion: get_in(msg, ["params", "protocolVersion"]) || @protocol,
       capabilities: %{tools: %{listChanged: true}},
-      serverInfo: %{name: "caf", version: "0.1.0"}
+      serverInfo: %{name: "caf", version: "0.1.0"},
+      # Claude Code shows a server's instructions to the agent beside its tools (F-468).
+      instructions: MCP.answer_rule()
     }
 
     reply(conn, id, result)

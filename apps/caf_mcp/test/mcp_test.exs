@@ -82,6 +82,23 @@ defmodule CodingAgentFramework.MCPTest do
       if is_list(questions), do: {:ok, {:asked, 12}}, else: {:refused, {:bad, :questions}}
     end
 
+    # A `Mailbox` whose ask 12 is `app-fix`'s, answered by the operator (F-468).
+    def check_answer(test, agent, ask, _opts) do
+      send(test, {:check_answer, agent, ask})
+
+      cond do
+        ask != 12 ->
+          {:refused, :unknown_ask}
+
+        agent != "app-fix" ->
+          {:refused, :not_yours}
+
+        true ->
+          {:ok,
+           %{ask: 12, answer_uuid: "u12", answered_by: "operator", labels: [["Rebase"]], at: 9}}
+      end
+    end
+
     # A `Mailbox` whose reload of an interactive session's plugins (F-233) answers as the
     # `Inlet` would: `app-fix` is a headless delegate, `app-busy` runs a turn.
     def reload_plugins(test, agent, _opts) do
@@ -260,6 +277,9 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert %{"serverInfo" => %{"name" => "caf"}, "capabilities" => %{"tools" => _}} =
              rpc.("initialize")
+
+    # The rule on a delivered answer goes to every agent beside the tools (F-468).
+    assert rpc.("initialize")["instructions"] == CodingAgentFramework.MCP.answer_rule()
 
     listed = rpc.("tools/list")["tools"]
 
@@ -925,6 +945,23 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert tool(mcp, t["app-fix"], "ask", %{questions: questions}) == %{"ok" => %{"ask" => 12}}
     assert_received {:ask, "app-fix", ^questions}
+
+    # F-468: `look` on the ask id is the asker's check of an answer's marker, for the caller
+    # only; another agent's ask is refused by the mailbox.
+    assert tool(mcp, t["app-fix"], "look", %{ask: 12}) == %{
+             "ok" => %{
+               "ask" => 12,
+               "answer_uuid" => "u12",
+               "answered_by" => "operator",
+               "labels" => [["Rebase"]],
+               "at" => 9
+             }
+           }
+
+    assert_received {:check_answer, "app-fix", 12}
+    assert tool(mcp, t["app-main"], "look", %{ask: 12}) == %{"refused" => "not_yours"}
+    assert tool(mcp, t["app-fix"], "look", %{ask: 13}) == %{"refused" => "unknown_ask"}
+    assert tool(mcp, t["app-fix"], "look", %{}) == %{"refused" => ["bad", "args"]}
 
     assert tool(mcp, t["app-fix"], "ask", %{questions: "no"}) == %{
              "refused" => ["bad", "questions"]

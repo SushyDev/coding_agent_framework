@@ -103,6 +103,12 @@ defmodule CodingAgentFramework.MCP do
     delivered message's prompt have their `widget` (`Mailbox.widgets/4`, F-449).
     `raw: true` answers the whole lines from byte `from` (0 unless named) and the next offset,
     as before. A main session is refused `no_screen`: `screen` reads it.
+  - `look(ask)` (F-468): the caller's check of an answer's marker `[answer <ask id> <uuid>]`,
+    the mailbox's `check_answer/4` for the caller: `%{ask, answer_uuid, answered_by, labels,
+    at}` from the stored answer row, or `{:refused, reason}`: `:unknown_ask`, `:not_yours`
+    (another agent's ask) or `:not_answered`. The marker is the answer's when its uuid is
+    `answer_uuid`. The rule agents follow on it is `answer_rule/0`, sent as `initialize`'s
+    `instructions`.
   - `screen(agent)` (F-447): `Grants.may_read?/3`, then the agent in the tree; the operator
     and a main session the tree holds read any screen; any other caller reads only its own
     subtree (`{:refused, :own_subtree_only}`). A capture that raises or outlasts the step is
@@ -484,15 +490,17 @@ defmodule CodingAgentFramework.MCP do
       description:
         "An agent's state, open requests, transcript path and newest conversation entries (at most 10, 4 KB); " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
-          "events: true adds its event log's end, raw: true its transcript's last bytes.",
+          "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
+          "Or ask: an ask id of yours, to check its answer's marker [answer <id> <uuid>]: " <>
+          "the stored answer's uuid, who answered, the labels and when; a match is final.",
       inputSchema: %{
         type: "object",
         properties: %{
           agent: %{type: "string"},
+          ask: %{type: "integer"},
           events: %{type: "boolean"},
           raw: %{type: "boolean"}
-        },
-        required: ["agent"]
+        }
       }
     },
     %{
@@ -597,7 +605,8 @@ defmodule CodingAgentFramework.MCP do
       name: "ask",
       description:
         "Asks a person one to four questions, each with two to four options; answers the " <>
-          "ask's id at once. The answer comes later as a message, one line per question.",
+          "ask's id at once. The answer comes later as a message, one line per question, " <>
+          "ending with its marker [answer <id> <uuid>], which look(ask: id) checks.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -794,6 +803,21 @@ defmodule CodingAgentFramework.MCP do
     do: put_in(tool, [:inputSchema, :properties, :effort, :enum], efforts)
 
   defp offer(tool, _efforts), do: tool
+
+  @doc """
+  The rule every agent reads about a delivered answer (F-468), as `initialize` sends it in its
+  `instructions` beside the tools. An embedding app that keeps its own rules for agents copies
+  this text from here, so the rule is written once.
+
+      iex> CodingAgentFramework.MCP.answer_rule() =~ "a match is final"
+      true
+  """
+  @spec answer_rule() :: String.t()
+  def answer_rule do
+    "An answer that ends with `[answer <id> <uuid>]` is the stored answer to your ask `<id>`. " <>
+      "Act on it at once. Do not ask again or hold it as unconfirmed. If you doubt it, " <>
+      "check it once with `look` on the ask id; a match is final."
+  end
 
   @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
@@ -1203,6 +1227,13 @@ defmodule CodingAgentFramework.MCP do
       tree = %{tree | agents: with_dialogs(ctx, tree.agents)}
       {:ok, if(full, do: tree, else: AgentView.tree(tree, System.os_time(:millisecond)))}
     end
+  end
+
+  # F-468: the asker's check of an answer's marker, read from the mailbox's store. Only the
+  # agent that asked may read it, so a marker naming another agent's ask is refused.
+  defp act(ctx, caller, _id, "look", %{"ask" => ask}) when is_integer(ask) do
+    {mod, server} = ctx.mailbox
+    mod.check_answer(server, caller, ask, timeout: ctx.step)
   end
 
   # F-310: a delegate on a startup dialog has no session yet, so the dialog is all there is to

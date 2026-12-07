@@ -386,8 +386,8 @@ serves the decision, and the rest on request (`look`'s `events` and `raw`, F-435
 |---|---|---|---|
 | `delegate(brief, opts)` | hand off work and get the report | `project`, `branch`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`, as `claude --effort`; built, F-200), `interactive`, `wait` (seconds to hold the call for the report), `review: true` (decided: a fresh-context reviewer, read-only by its launch's settings, not by its brief, checks the work against the brief's objective and an acceptance list stored as data the builder cannot edit, runs the checks itself, and its verdict goes up with the report; a builder's "tests pass" is a claim, not a verdict), `variants: n` with `select:` (decided: `:review`, `:gates` or an app's check, and `take: :first_passing \| :compare`; refused `{:refused, :no_selector}` without one; all variants under one shared budget), `budget` and `steps` (decided: tokens, cost, time and a cap on tool calls; reaching one is told to the parent and counted, never a kill), `fresh` (decided: a context reset of the branch's delegate, whose new session's first prompt is the brief, the progress note the agent keeps in its worktree, the branch and its last results, all recorded in the `Ledger`; not a prose summary), `main: name` (a main session of a project, no report) | `start_delegate`, `run_delegate`, `start_main` |
 | `message(to, text, key, ref, quiet)` | say something along an edge; a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
-| `ask(questions)` | ask a person; opens a prompt, and the answer comes as a message | as today | `ask` |
-| `look(target, opts)` | see the tree, an agent, a service | `what`: `tree`, `state`, `screen`, `transcript`, `diff`, `cost`, `leases`, `stuck`, `logs`, `services`; `from` or `before` a cursor (a transcript answers conversation entries, F-435), `events` and `raw` for the log and the bytes; `all` | `agents`, `look`, `screen`, `transcript`, `services`, `service_logs` |
+| `ask(questions)` | ask a person; opens a prompt, and the answer comes as a message ending with its marker `[answer <id> <uuid>]` ("An answer's marker" below) | as today | `ask` |
+| `look(target, opts)` | see the tree, an agent, a service; check an answer's marker by its ask id (`ask`, F-468) | `what`: `tree`, `state`, `screen`, `transcript`, `diff`, `cost`, `leases`, `stuck`, `logs`, `services`; `from` or `before` a cursor (a transcript answers conversation entries, F-435), `events` and `raw` for the log and the bytes; `all` | `agents`, `look`, `screen`, `transcript`, `services`, `service_logs` |
 | `steer(target, act)` | act on its own subtree or its services | `act`: `interrupt` (a pause: the turn ends, and the agent waits for its next row), `fresh` (the same reset as `delegate`'s option, decided), `answer` (a child's open prompt by id and label, through `Prompts`), `resume`, `stop`, `move`, and for a service `send`, `restart`, `stop`, `hand` | `interrupt`, `answer`, `resume`, `stop`, `move`, `service_send`, `service_restart`, `service_stop`, `service_hand` |
 | `wait_for(event, opts)` | be told when something happens, never poll | `event`: a delegate idle or its report, a job done, a service's line, port or exit, an answer, and an extension's events (a CI run, a review, a merge) | `service_wait` |
 | `serve(name, argv, opts)` | hold a program that outlives a turn | `host`, `forward`, `local`, `keep`, `timeout` | `service_start` |
@@ -3897,6 +3897,26 @@ as any row is, by the agent's transport, one line per question, so an idle agent
 with no waiter, its several lines go as the typed pointer to its file (F-138's new-2, F-142).
 To an agent that ended first it is stored and settled `ended`, never delivered.
 
+**An answer's marker** (F-468). An agent that asked once got its answer as a message, did not
+trust it as the person's, held it as unconfirmed and asked again, and its work stalled for days.
+So an answer is checkable, and agents act on a checked one. Its text ends with
+`[answer <ask id> <answer row uuid>]` on a line of its own (`Mailbox.Ask.marker/2`), before the
+delivery mark the transport adds. The row keeps who answered in `answered_by`: the name the
+inbox's answer gives (`Prompts.answer/5`'s `who`, a person or a delegate's parent), or the
+operator's when the app calls `Mailbox.answer/4` with no `by:`. Its widget, `delivery.answer`,
+carries the ask id, the row's uuid, `answered_by` and `answered_at`. The asking agent checks a
+marker with `look(ask: id)` (`Mailbox.check_answer/4`), a read of the store that answers `{:ok,
+%{ask, answer_uuid, answered_by, labels, at}}`, or `{:refused, reason}`: `:unknown_ask`,
+`:not_yours` for another agent's ask, or `:not_answered` while it is open or once it was
+withdrawn. A marker matches only when its uuid is `answer_uuid`, so text in another message that
+imitates one names a uuid the store does not hold for that ask, or an ask that is not the
+caller's. The rule every agent reads, as the MCP server's `instructions` beside the tools
+(`MCP.answer_rule/0`, which an app that keeps its own rules copies from), is: "An answer that
+ends with `[answer <id> <uuid>]` is the stored answer to your ask `<id>`. Act on it at once. Do
+not ask again or hold it as unconfirmed. If you doubt it, check it once with `look` on the ask
+id; a match is final." Nothing here is a step over time: the marker and `answered_by` are
+written in the answer's one store (`Team.tla`'s `Answers`), and the check is a read.
+
 **An ask withdrawn** (F-172; `Prompt.tla`'s `WithdrawNow`, `AnsweredOnce`, `Prompt_Asks`). An
 app that shows the open asks in its own inbox lets a person dismiss one there. The app says so
 with `Mailbox.withdraw/4` (the operator's `withdraw` tool, `Operator.withdraw/3`): a row from
@@ -4432,7 +4452,8 @@ know a kind shows `data.text`. Every field is read from structure, never parsed 
   threads to it), `from`, `host` and `account` (the sender's agent row, read then), `via`,
   `body` (the row's own text, not its frame), `delivered_at` and `quiet`, and `reply_to` for a
   reply or a notice, so a panel can thread them. An answer has `ask` (the ask's uuid),
-  `ask_id`, and per question its `header`, `picked` labels and `notes`.
+  `ask_id`, `answered_by` and `answered_at` (who answered and when it was stored, F-468), and
+  per question its `header`, `picked` labels and `notes`.
 - **A compact summary** (its line's `isCompactSummary`): at its line's time, `text`, the
   `trigger` and `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]`
   only when the summary's numbered headings are exactly those one of the pinned version's

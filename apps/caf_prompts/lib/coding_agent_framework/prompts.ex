@@ -1730,8 +1730,9 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  defp hand(owners, %{kind: "ask", id: "ask:" <> n}, {:answer, answers}, _who),
-    do: Mailbox.answer(owners.mailbox, int(n), answers)
+  # Who answered goes on the answer row, which the asker's check reads back (F-468).
+  defp hand(owners, %{kind: "ask", id: "ask:" <> n}, {:answer, answers}, who),
+    do: Mailbox.answer(owners.mailbox, int(n), answers, by: who)
 
   defp hand(owners, %{kind: "ask", id: "ask:" <> n}, {:withdraw, reason}, _who),
     do: Mailbox.withdraw(owners.mailbox, int(n), reason)

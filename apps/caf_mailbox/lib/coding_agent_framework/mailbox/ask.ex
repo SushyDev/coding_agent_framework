@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.Mailbox.Ask do
 
   An answer is one entry per question, in order: the `labels` the person chose (at most one
   when the question is not multi-select, each one of the question's) and the person's own
-  `text`, at least one of the two. It goes to the asking agent as one line per question.
+  `text`, at least one of the two. It goes to the asking agent as one line per question, then
+  its marker (`marker/2`) on a line of its own.
 
       iex> alias CodingAgentFramework.Mailbox.Ask
       iex> q = %{"header" => "Base", "question" => "Rebase or merge?", "multiSelect" => false,
@@ -127,6 +128,18 @@ defmodule CodingAgentFramework.Mailbox.Ask do
     end)
     |> Enum.join("\n")
   end
+
+  @doc """
+  The marker a delivered answer ends with, on its own last line (F-468): ask `id` and the uuid
+  of the answer's stored row. An agent checks it with `look` on the ask id, which answers that
+  row from the store, so a marker copied into another text names a uuid the check does not
+  answer, or an ask that is not the agent's own.
+
+      iex> CodingAgentFramework.Mailbox.Ask.marker(7, "u2")
+      "[answer 7 u2]"
+  """
+  @spec marker(integer, String.t()) :: String.t()
+  def marker(id, uuid), do: "[answer #{id} #{uuid}]"
 
   defp one_line(text), do: text |> String.split() |> Enum.join(" ")
 
