@@ -868,9 +868,9 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
 - the `Watch` holds `caf_tracker`, `caf_recoveries` and `caf_watch` (the symptom record and
   the allow-list, F-182).
 
-`caf_shell`, `caf_holder`, `caf_store`, `caf_tool_home`, `caf_widgets` and the `Ledger`'s
-`caf_acts` and `caf_cues` are the base under every box. A call into a box from outside it goes
-only through the box's own module.
+`caf_shell`, `caf_holder`, `caf_store`, `caf_tool_home`, `caf_widgets`, `caf_app_widgets` (an
+app's own widgets, F-479) and the `Ledger`'s `caf_acts` and `caf_cues` are the base under every
+box. A call into a box from outside it goes only through the box's own module.
 
 ```mermaid
 flowchart BT
@@ -882,6 +882,7 @@ flowchart BT
     cues[caf_cues]
     tool_home[caf_tool_home]
     widgets[caf_widgets]
+    app_widgets[caf_app_widgets]
   end
   subgraph io["Readers and writers"]
     registry[caf_registry]
@@ -926,6 +927,7 @@ flowchart BT
 
   accounts --> intake & shell
   acts --> store
+  app_widgets --> store & widgets
   cli --> accounts
   copies --> shell & host_registry & holder & store
   delegates --> accounts & acts & mailbox & cli & sessions & stream & transcripts & usage & scheduler & registry & store & inlet & intake

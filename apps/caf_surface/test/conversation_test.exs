@@ -155,4 +155,66 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
 
     refute Enum.any?(queued, &Map.has_key?(&1, :reply_to))
   end
+
+  # F-479: an app posts a widget for an event outside the transcript, and the conversation shows
+  # it among the agent's entries by time, with nothing delivered to the agent or written into
+  # its transcript.
+  test "an app widget shows in the conversation and reaches no agent", ctx do
+    start_supervised!({CodingAgentFramework, ctx.config})
+    instance = ctx.config.instance
+    cwd = Path.join(ctx.dir, "work")
+    db_path = Path.join(ctx.home, "caf.db")
+    widget = %{at: 1_795_597_201_500, kind: "show.run_ended", data: %{run: 7}, ref: "run-7"}
+
+    assert {:refused, :unknown_agent} =
+             CodingAgentFramework.post_widget(instance, "app-main", widget)
+
+    assert {:refused, :no_instance} = CodingAgentFramework.post_widget("nope", "app-main", widget)
+
+    {:ok, sessions} = Table.open(db_path)
+    fields = %{account: "work", session_id: "s-1", cwd: cwd, project: nil, meta: nil}
+    Table.imported(sessions, "ws", "app-main", fields)
+
+    config_dir = Path.join([ctx.home, "accounts", "work", "claude"])
+    {:ok, path} = Transcripts.path(config_dir, cwd, "s-1")
+    File.mkdir_p!(Path.dirname(path))
+
+    bytes =
+      line(%{
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-11-25T09:00:01.000Z",
+        message: %{content: "Go."}
+      }) <>
+        line(%{
+          type: "assistant",
+          uuid: "a1",
+          timestamp: "2026-11-25T09:00:02.000Z",
+          message: %{id: "m1", content: [%{type: "text", text: "Gone."}]}
+        })
+
+    File.write!(path, bytes)
+
+    assert {:ok, :posted} = CodingAgentFramework.post_widget(instance, "app-main", widget)
+    assert {:ok, :already} = CodingAgentFramework.post_widget(instance, "app-main", widget)
+
+    assert {:refused, {:bad, :kind}} =
+             CodingAgentFramework.post_widget(instance, "app-main", %{
+               widget
+               | kind: "delivery.msg"
+             })
+
+    assert {:ok, %{entries: [prompt, shown, reply], queued: []}} =
+             CodingAgentFramework.conversation(instance, "app-main")
+
+    assert {%{uuid: "u1"}, %{uuid: "a1"}} = {prompt, reply}
+
+    assert %{kind: "widget", widget: %{kind: "show.run_ended", ref: "run-7", source: "app"}} =
+             shown
+
+    # Nothing reached the agent: no row to it, and its transcript is as it was.
+    {:ok, mailbox} = Mailbox.Table.open(db_path)
+    assert [] = Mailbox.Table.rows(mailbox)
+    assert File.read!(path) == bytes
+  end
 end

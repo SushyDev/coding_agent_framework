@@ -4564,6 +4564,26 @@ now also calls the `Mailbox`, once per page within the call's step: when it does
 time, the read answers its `{:unknown, …}`, as for any part past its step. This is a join at
 read time and changes nothing over time, as a show call's widget is, so no spec models either.
 
+**App widgets** (decided 2026-12-07, F-479). An app shows an event that is in no transcript
+(a run ending, a proof attached, a landing) in an agent's conversation with
+`CodingAgentFramework.post_widget(instance, agent, %{at, kind, data, ref})`, kept in the
+`app_widgets` table (`AppWidgets`, a pure module over `caf.db`). `kind` is `show.*` only, `at`
+the event's time in ms, `data` a map of JSON values of at most 4,096 bytes, and `ref` an
+optional name the app chooses. `{agent, ref}` is unique: a post again of a ref answers
+`{:ok, :already}` and keeps the first; with no ref each post is its own widget. A field out of
+shape is `{:refused, {:bad, field}}`. Nothing is delivered to the agent and nothing is written
+into its transcript, so the widget costs it no tokens. `conversation/3` merges the agent's
+widgets with its entries by `at`, each an entry `kind: "widget"` with the envelope, `source:
+"app"`, at most `limit` of them a page. The cursors page them by the row's id and `at`
+(`Transcripts.AppPages`): the first read notes the highest id, its older pages split the time
+line below it between them, and each forward read shows every widget posted since by id,
+whatever its `at`. So a widget posted late, with a time inside a page already read, shows on
+the next forward read, and no page shows a widget twice. The ids come from one `AUTOINCREMENT`
+sequence written by one writer at a time, so a read that has seen an id has seen every lower
+one. This is a read at one instant of an append-only table, so no spec models it; a property
+test pages through random posts, appends and reads. The rows are kept as long as the agent's
+row.
+
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a
 reason) and `record_places` (how far the reader has read each source; a first start reads from

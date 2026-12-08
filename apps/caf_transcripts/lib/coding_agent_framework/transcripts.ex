@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.Transcripts do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
-  alias CodingAgentFramework.Transcripts.{Fold, Shows, Table}
+  alias CodingAgentFramework.Transcripts.{AppPages, Fold, Shows, Table}
 
   @timeout 10_000
   # The label of each reader's table of offsets (`offset/4`); not a registered name.
@@ -325,6 +325,12 @@ defmodule CodingAgentFramework.Transcripts do
   `:input_gone` when the reader no longer holds that input. A call whose result is in a newer
   `before:` block than its call, across the blocks' edge, gives no widget.
 
+  With `app_widgets:`, a function of a query that answers `{:ok, %{widgets, top}}`
+  (`AppWidgets.read/3` on the agent), the app's widgets for events outside the transcript are
+  entries too, `kind: "widget"`, merged with the session's own entries by time, at most
+  `limit` of them a page; the cursors carry where they are, so the pages hold each one once
+  (`Transcripts.AppPages`, F-479). It runs in the caller after the read, as `widgets:` does.
+
   `{:refused, :no_file}` for a path with no file, `{:refused, {:bad, key}}` for an option or a
   cursor out of shape (both `from:` and `before:` is `{:bad, :before}`), `{:unknown, {:host,
   reason}}` when the host's shell fails or cannot be reached, `{:refused, {:host, reason}}`
@@ -339,13 +345,18 @@ defmodule CodingAgentFramework.Transcripts do
           {:ok, map} | {:refused, term} | {:unknown, term}
   def conversation(transcripts, path, opts \\ []) do
     widgets = Keyword.get(opts, :widgets)
+    app = Keyword.get(opts, :app_widgets)
 
     with true <- widgets == nil or is_function(widgets, 1) or {:refused, {:bad, :widgets}},
+         true <- app == nil or is_function(app, 1) or {:refused, {:bad, :app_widgets}},
          {:ok, read} <- conversation_opts(opts),
          {:ok, cursor} <- cursor(read),
          {:ok, state} <- reader(transcripts, read.timeout),
-         {:ok, got} <- read_conversation(state, path, cursor, read) do
-      joined(shown(got, read, path, state.shows), widgets)
+         {:ok, got} <- read_conversation(state, path, cursor, read),
+         {:ok, got} <- AppPages.merge(got, cursor, path, read.limit, app),
+         {:ok, got} <- joined(shown(got, read, path, state.shows), widgets) do
+      older = got.older && encode_cursor(got.older)
+      {:ok, %{got | next: got.next && encode_cursor(got.next), older: older}}
     end
   end
 
@@ -486,13 +497,17 @@ defmodule CodingAgentFramework.Transcripts do
 
   defp decode_cursor(_text, key), do: {:refused, {:bad, key}}
 
-  defp cursor?(%{path: path, main: main, files: files}, :from)
+  defp cursor?(%{path: path, main: main, files: files} = cursor, :from)
        when is_binary(path) and is_map(files),
-       do: Enum.all?([main | Map.values(files)], &position?/1)
+       do:
+         Enum.all?([main | Map.values(files)], &position?/1) and
+           AppPages.cursor?(cursor, :from)
 
-  defp cursor?(%{path: path, older: older, agents: agents}, :before)
+  defp cursor?(%{path: path, older: older, agents: agents} = cursor, :before)
        when is_binary(path) and is_map(agents),
-       do: (older == nil or older?(older)) and Enum.all?(Map.values(agents), &older?/1)
+       do:
+         (older == nil or older?(older)) and Enum.all?(Map.values(agents), &older?/1) and
+           AppPages.cursor?(cursor, :before)
 
   defp cursor?(_cursor, _key), do: false
 
@@ -640,7 +655,7 @@ defmodule CodingAgentFramework.Transcripts do
         {:ok,
          %{
            entries: back.entries ++ more,
-           next: encode_cursor(%{path: path, main: main, files: files}),
+           next: %{path: path, main: main, files: files},
            older: older_cursor(path, back.older, agents),
            reset: reset,
            queue: main.queue
@@ -701,7 +716,7 @@ defmodule CodingAgentFramework.Transcripts do
     case read_position(state, path, main, read, nil) do
       {:ok, main, entries} ->
         with {:ok, files, more} <- read_subagents(state, path, files, read, length(entries)) do
-          next = encode_cursor(%{path: path, main: main, files: files})
+          next = %{path: path, main: main, files: files}
 
           {:ok,
            %{entries: entries ++ more, next: next, older: nil, reset: nil, queue: main.queue}}
@@ -795,7 +810,7 @@ defmodule CodingAgentFramework.Transcripts do
   defp older_cursor(path, older, agents) do
     if older == nil and agents == %{},
       do: nil,
-      else: encode_cursor(%{path: path, older: older, agents: agents})
+      else: %{path: path, older: older, agents: agents}
   end
 
   # Reads `chunk`, the bytes from `from` up to a line's start or the file's end, backward
