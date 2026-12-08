@@ -862,7 +862,7 @@ defmodule CodingAgentFramework do
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
-  | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state |
+  | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`start_login/2`) |
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
 
   An app's process that subscribes again whenever its tree comes back:
@@ -969,6 +969,48 @@ defmodule CodingAgentFramework do
           {:ok, term} | {:refused, term} | {:unknown, term}
   def answer(instance, id, choice, who) do
     with {:ok, prompts} <- part(instance, :prompts), do: Prompts.answer(prompts, id, choice, who)
+  end
+
+  @doc """
+  Starts `claude auth login` on `account` in a window of the instance's tmux server, as the
+  operator, from a panel (F-482, `CodingAgentFramework.Logins.start_login/3`). Answers `{:ok,
+  login_id}`, or `{:refused, reason}`: `:unknown_account`, `:login_running`,
+  `:already_logged_in`, `:no_instance`. Each change of the login is cued on `logins:<host>`
+  as `login: {:login, id, :screen | :done | :failed}`.
+
+  A panel login calls `Logins` directly, so it leaves no operator act in the call log: no row
+  there names it, and none holds its code or URL. The operator's MCP tools `login_*` do write one.
+
+      {:ok, id} = CodingAgentFramework.start_login("a", "home")
+  """
+  @spec start_login(String.t(), String.t()) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def start_login(instance, account) do
+    with {:ok, logins} <- part(instance, :logins), do: Logins.start_login(logins, account)
+  end
+
+  @doc """
+  The screen of login `id` (`CodingAgentFramework.Logins.screen/3`): its text, the login URL
+  when it shows one, and its state, `:running`, `:done` or `:failed`.
+
+      {:ok, %{state: :running, url: "https://" <> _}} = CodingAgentFramework.login_screen("a", id)
+  """
+  @spec login_screen(String.t(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def login_screen(instance, id) do
+    with {:ok, logins} <- part(instance, :logins), do: Logins.screen(logins, id)
+  end
+
+  @doc """
+  Types `text`, one line such as the code the browser shows, into login `id`, then Enter
+  (`CodingAgentFramework.Logins.send/4`): control characters and texts over 2 048 bytes are
+  refused.
+
+      {:ok, :sent} = CodingAgentFramework.login_send("a", id, code)
+  """
+  @spec login_send(String.t(), String.t(), String.t()) ::
+          {:ok, :sent} | {:refused, term} | {:unknown, term}
+  def login_send(instance, id, text) do
+    with {:ok, logins} <- part(instance, :logins), do: Logins.send(logins, id, text)
   end
 
   @doc """
@@ -1592,10 +1634,19 @@ defmodule CodingAgentFramework do
           interval: every}
        end},
       # Before every part that starts or resumes on an account, which reads its login first.
+      # A login from the panel runs in a window of the instance's tmux server (F-482).
       {:logins,
        fn _ ->
          {Logins,
-          accounts: w.accounts, host: host, db: db, run: &auth_status(c, w, &1), notify: notify}
+          accounts: w.accounts,
+          host: host,
+          db: db,
+          run: &auth_status(c, w, &1),
+          notify: notify,
+          tmux: w.tmux,
+          sh: login_sh(w.programs),
+          login: &auth_login(c, w, &1),
+          name: {:via, Elixir.Registry, {names(c.instance), :logins}}}
        end},
       {:intake,
        fn pid ->
@@ -2087,6 +2138,7 @@ defmodule CodingAgentFramework do
               mains: {Mains, pid.(:mains)},
               refusals: {Refusals, pid.(:refusals)},
               scheduler: {Scheduler, pid.(:scheduler)},
+              logins: {Logins, pid.(:logins)},
               tmux: w.tmux,
               release: &agent_release(w.agents, &1),
               extensions: extensions,
@@ -2345,6 +2397,29 @@ defmodule CodingAgentFramework do
          {:ok, %{env: env_program}} <- Programs.take(w.programs, [:env]) do
       vars = Enum.map(env, fn {k, v} -> "#{k}=#{v}" end)
       Shell.run(w.programs.host, env_program, ["-i" | vars] ++ argv, timeout: 30_000)
+    end
+  end
+
+  # `claude auth login` on an account, with the launch's own environment (F-482): `Logins` runs it
+  # in a window of its own. Not `Accounts.ready/2`: an account never prepared may log in too.
+  defp auth_login(c, w, name) do
+    with {:ok, dir} <- Accounts.config_dir(w.accounts, name),
+         {:ok, %{argv: argv, env: env}} <-
+           ClaudeCLI.auth_login(Accounts.Account.at(name, dir),
+             claude: c.claude,
+             env: c.env,
+             tool_timeout: c.tool_timeout
+           ),
+         {:ok, %{env: env_program}} <- Programs.take(w.programs, [:env]) do
+      {:ok, [env_program, "-i" | Enum.map(env, fn {k, v} -> "#{k}=#{v}" end)] ++ argv}
+    end
+  end
+
+  # The shell a login's window runs its command under; nil leaves `start_login` refused.
+  defp login_sh(programs) do
+    case Programs.fetch(programs, :sh) do
+      {:ok, sh} -> sh
+      _ -> nil
     end
   end
 

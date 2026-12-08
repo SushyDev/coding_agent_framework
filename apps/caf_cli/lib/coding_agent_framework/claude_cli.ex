@@ -267,6 +267,26 @@ defmodule CodingAgentFramework.ClaudeCLI do
 
   def auth_status(_account, _opts), do: {:refused, :no_account_dir}
 
+  @doc """
+  The argv and environment of `claude auth login` on `account`, with the environment
+  `auth_status/2` gives, so the login is written where every launch reads it (F-482). Pure.
+
+      iex> account = CodingAgentFramework.Accounts.Account.at("work", "/caf/accounts/work/claude")
+      iex> env = %{home: "/h", path: "/bin", term: "xterm-256color", lang: "C.UTF-8"}
+      iex> {:ok, %{argv: argv}} = CodingAgentFramework.ClaudeCLI.auth_login(account,
+      ...>   claude: "/run/bin/claude", env: env, tool_timeout: 3_600_000)
+      iex> argv
+      ["/run/bin/claude", "auth", "login"]
+  """
+  @spec auth_login(Account.t(), keyword) :: {:ok, launch} | {:refused, term}
+  def auth_login(%Account{config_dir: "/" <> _} = account, opts) do
+    with {:ok, claude} <- path(opts, :claude),
+         {:ok, env} <- env(account, opts, %{}),
+         do: {:ok, %{argv: [claude, "auth", "login"], env: env}}
+  end
+
+  def auth_login(_account, _opts), do: {:refused, :no_account_dir}
+
   # The wrapper of "Headless delegates": stdin is the FIFO opened read-write, so the delegate
   # holds a writer itself and never reads end of file; `exec` makes claude the held process.
   # The pid is `Holder.Process`'s record, with its start time, written by the hold around this

@@ -9,6 +9,9 @@ defmodule CodingAgentFramework.Logins.Table do
   `problem` (why a check could not tell, as text), `checked_at` (ms) and `refused_at` (ms, when
   the login was first found refused since it was last logged in; nil while logged in).
 
+  `login_windows`: one row per window of a login from the panel that tmux has not answered
+  gone (F-482): its `session` and its `pane` id, nil until tmux answered the start.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "logins.db")
       iex> {:ok, db} = CodingAgentFramework.Logins.Table.open(path)
       iex> CodingAgentFramework.Logins.Table.refused(db)
@@ -21,12 +24,13 @@ defmodule CodingAgentFramework.Logins.Table do
   CREATE TABLE IF NOT EXISTS logins (
     id INTEGER PRIMARY KEY, account TEXT NOT NULL UNIQUE, state TEXT NOT NULL, method TEXT,
     expires_at INTEGER, problem TEXT, checked_at INTEGER NOT NULL, refused_at INTEGER);
+  CREATE TABLE IF NOT EXISTS login_windows (session TEXT PRIMARY KEY, pane TEXT);
   """
   @columns ~w(id account state method expires_at problem checked_at refused_at)a
 
   @type db :: Store.db()
 
-  @doc "Opens (and creates) the file at `path` with the table."
+  @doc "Opens (and creates) the file at `path` with its tables."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path), do: Store.open(path, @schema)
 
@@ -54,5 +58,30 @@ defmodule CodingAgentFramework.Logins.Table do
       )
 
     id
+  end
+
+  @doc "Every stored login window, by session: its pane id, or nil when tmux never gave one."
+  @spec windows(db) :: %{String.t() => String.t() | nil}
+  def windows(db),
+    do: Map.new(Store.query(db, "SELECT session, pane FROM login_windows", []), &List.to_tuple/1)
+
+  @doc "Stores the window of `session`, with its pane id once tmux gave it."
+  @spec put_window(db, String.t(), String.t() | nil) :: :ok
+  def put_window(db, session, pane) do
+    Store.query(
+      db,
+      "INSERT INTO login_windows (session, pane) VALUES (?1, ?2) " <>
+        "ON CONFLICT (session) DO UPDATE SET pane = excluded.pane",
+      [session, pane]
+    )
+
+    :ok
+  end
+
+  @doc "Forgets the window of `session`, once tmux answered it gone."
+  @spec forget_window(db, String.t()) :: :ok
+  def forget_window(db, session) do
+    Store.query(db, "DELETE FROM login_windows WHERE session = ?1", [session])
+    :ok
   end
 end

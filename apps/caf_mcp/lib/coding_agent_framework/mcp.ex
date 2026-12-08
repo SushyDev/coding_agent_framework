@@ -184,6 +184,12 @@ defmodule CodingAgentFramework.MCP do
     `release_host/3`, as they answer: no new grant goes to the pool host until it is
     released, and with `end: true` each job there is ended and its run ends `lost held`.
     Refused `:no_scheduler` without `scheduler:`.
+  - `login_start(account)`, `login_screen(login)` and `login_send(login, text)`: the operator's
+    alone (F-482); any other caller is refused `:operator_only`. `Logins.start_login/3`,
+    `screen/3` and `send/4`, as they answer: a login of `claude auth login` in a window of its
+    own, its screen and URL, and one line typed into it. The call log keeps no sent text, and of a
+    login's screen only its `id`, `state` and `reason`: never its text or URL.
+    Refused `:no_logins` without `logins:`.
   - `end_main(name)`: the operator's alone (F-143); any other caller is refused
     `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
     (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
@@ -209,7 +215,7 @@ defmodule CodingAgentFramework.MCP do
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
   token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`,
   `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`,
-  `release_host`) are refused
+  `release_host`, `login_start`, `login_screen`, `login_send`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
@@ -319,7 +325,8 @@ defmodule CodingAgentFramework.MCP do
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
   @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action
-               remove_allowed allowed_actions hold_host release_host)
+               remove_allowed allowed_actions hold_host release_host login_start login_screen
+               login_send)
   @holds ~w(hold_host release_host)
   @allow ~w(allow_action remove_allowed allowed_actions)
 
@@ -776,6 +783,32 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "login_start",
+      description:
+        "The operator's: starts `claude auth login` on an account in a window of its own, " <>
+          "refused while one runs on it or it is logged in already. Answers the login's id.",
+      inputSchema: %{type: "object", properties: %{account: @str}, required: ["account"]}
+    },
+    %{
+      name: "login_screen",
+      description:
+        "The operator's: a login's screen as text, the login URL when it shows one, and its " <>
+          "state: running, done or failed.",
+      inputSchema: %{type: "object", properties: %{login: @str}, required: ["login"]}
+    },
+    %{
+      name: "login_send",
+      description:
+        "The operator's: types one line, the code the browser shows, into a running login, " <>
+          "then Enter. No control character; at most 2048 bytes. The text is not kept in the " <>
+          "call log.",
+      inputSchema: %{
+        type: "object",
+        properties: %{login: @str, text: @str},
+        required: ["login", "text"]
+      }
+    },
+    %{
       name: "reload",
       description: "Reloads your own tools.",
       inputSchema: %{type: "object", properties: %{}}
@@ -805,8 +838,9 @@ defmodule CodingAgentFramework.MCP do
   `:no_refusals`. `:scheduler` (optional, F-465) is `{CodingAgentFramework.Scheduler, pid}`,
   which `hold_host` and `release_host` call; without it they are refused `:no_scheduler`.
   `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
-  without it that tool is refused `:no_merge_check`.
-  `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
+  without it that tool is refused `:no_merge_check`. `:logins` (optional, F-482) is
+  `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
+  refused `:no_logins`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code release its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
@@ -862,7 +896,8 @@ defmodule CodingAgentFramework.MCP do
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
   own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
   `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
-  which only the operator sees, and `merge`, which only a main session sees), then the app's
+  `login_start`, `login_screen`, `login_send`, which only the operator sees, and `merge`, which
+  only a main session sees), then the app's
   that its scope holds (`Grants.may_call?/3`), in the order the app gave them. An agent the tree
   does not hold sees none of the app's.
 
@@ -960,11 +995,11 @@ defmodule CodingAgentFramework.MCP do
   @spec answer(GenServer.server(), String.t(), String.t(), map, (term -> written)) :: written
         when written: term
   def answer(mcp, agent, tool, args, write) do
-    case ask(mcp, {:called, agent, tool, JSON.encode!(args)}) do
+    case ask(mcp, {:called, agent, tool, JSON.encode!(logged(tool, args))}) do
       {:ok, id, ctx, agent} ->
         {outcome, taken} = taken(act(ctx, agent, id, tool, args))
         # The outcome stands whether or not its row is written; a row left `called` reads `cut`.
-        ask(mcp, {:answered, id, JSON.encode!(json(outcome))})
+        ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
         written = write.(outcome)
         if taken, do: settle(ctx, taken, written)
         written
@@ -973,6 +1008,15 @@ defmodule CodingAgentFramework.MCP do
         write.(not_called)
     end
   end
+
+  # A login's code is a secret for its few minutes: the call log keeps that one was sent.
+  defp logged("login_send", %{"text" => _} = args), do: %{args | "text" => "(not kept)"}
+  defp logged(_tool, args), do: args
+
+  # A login's screen holds its text, the code once typed, and its URL with the OAuth state: the
+  # call log keeps only which login, its state and why it failed.
+  defp kept("login_" <> _, {:ok, %{} = login}), do: {:ok, Map.take(login, [:id, :state, :reason])}
+  defp kept(_tool, outcome), do: outcome
 
   # A report taken is delivered once written and due again otherwise. When `Mailbox` cannot be
   # told, the end of this process, which it watches, makes the row due again.
@@ -1179,6 +1223,21 @@ defmodule CodingAgentFramework.MCP do
       case ctx.merge do
         nil -> {:refused, :no_merge_check}
         {mod, merge} -> mod.merge(merge, caller, project, pr)
+      end
+    end
+  end
+
+  # A login from the panel (F-482): the operator's alone, through the instance's `Logins`.
+  defp act(ctx, caller, _id, "login_" <> what, args) when what in ~w(start screen send) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.logins != nil or {:refused, :no_logins} do
+      {mod, server} = ctx.logins
+
+      case {what, args} do
+        {"start", %{"account" => a}} when is_binary(a) -> mod.start_login(server, a, [])
+        {"screen", %{"login" => id}} when is_binary(id) -> mod.screen(server, id, [])
+        {"send", %{"login" => id, "text" => t}} when is_binary(id) -> mod.send(server, id, t, [])
+        _ -> {:refused, {:bad, :args}}
       end
     end
   end
@@ -2199,6 +2258,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))
+      ctx = Map.put(ctx, :logins, Keyword.get(opts, :logins))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))

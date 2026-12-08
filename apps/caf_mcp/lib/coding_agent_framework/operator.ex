@@ -318,5 +318,24 @@ defmodule CodingAgentFramework.Operator do
   @spec service_stop(GenServer.server(), String.t()) :: answer
   def service_stop(mcp, name), do: MCP.operate(mcp, "service_stop", %{"name" => name})
 
+  @doc """
+  Starts `claude auth login` on `account` in a window of its own (F-482): `{:ok, login_id}`, or
+  refused `:unknown_account`, `:login_running` or `:already_logged_in`.
+
+      Operator.login_start(mcp, "home")
+      #=> {:ok, "home-12"}
+  """
+  @spec login_start(GenServer.server(), String.t()) :: answer
+  def login_start(mcp, account), do: MCP.operate(mcp, "login_start", %{"account" => account})
+
+  @doc "Login `id`'s screen: its text, its URL when it shows one, and its state."
+  @spec login_screen(GenServer.server(), String.t()) :: answer
+  def login_screen(mcp, id), do: MCP.operate(mcp, "login_screen", %{"login" => id})
+
+  @doc "Types `text`, one line, into login `id`, then Enter; the call log keeps no text."
+  @spec login_send(GenServer.server(), String.t(), String.t()) :: answer
+  def login_send(mcp, id, text),
+    do: MCP.operate(mcp, "login_send", %{"login" => id, "text" => text})
+
   defp fix(mcp, tool, agent), do: MCP.operate(mcp, tool, %{"agent" => agent})
 end
