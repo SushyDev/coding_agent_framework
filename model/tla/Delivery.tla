@@ -1711,7 +1711,8 @@ CallInBound == ~late
 \* its addressee runs (F-440, F-458): checked under BoundSpec, with no
 \* fairness for a session's step. A row that went in, or whose text is on
 \* its way, waits for its evidence, as its sender would; a row to a target
-\* whose process runs waits for it (WorkingGets). NoDeliverBound breaks it.
+\* whose process runs waits for it (WorkingGets). A quiet row waits for a
+\* carrier instead (F-488). NoDeliverBound breaks it.
 OpenSettles ==
     \A i \in Ids :
         []<>(row[i].quiet \/ ~(row[i].st \in {"due", "sending"} /\ NoSign(i) /\ pr[row[i].to] = 0))
