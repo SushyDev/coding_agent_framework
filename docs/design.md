@@ -5802,6 +5802,15 @@ liveness `ForeignCleared`; `Current` requires a limit that belongs, and `Continu
 the record's own conversation. `Break_Limit_KeepForeign` (the design before) fails
 `NoAgentLeftLimited`.
 
+The account's record follows the same rule. A move copies the session's transcript, its limit
+lines included, under the account it moves to, and `Usage` reads every transcript under an
+account as that account's. So a limit reached on one account marked the next one too, and every
+start there waited for the first account's reset. Now `Usage` takes no limit whose reset is not
+the account's own current window while the account's reading of that window is under its
+limit, and drops one it holds once such a reading comes. A limit the account reached names its
+own window's reset, or its reading is full, so it stays. `Limit.tla`'s `ReadCopied` and
+`NoCopiedMark` state it; `Break_Limit_CopiedMarks` (the design before) fails.
+
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
 token, and a scratch config directory; `docs/build-notes/F-181.md` keeps each line):

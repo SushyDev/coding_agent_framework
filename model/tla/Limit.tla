@@ -111,6 +111,13 @@
 (* still the account's. Every act is decided on a limit that belongs       *)
 (* (Current).                                                              *)
 (*                                                                         *)
+(* A move copies the agent's transcript, its limit records included, under *)
+(* the other account. Usage reads each account's transcripts, so it reads  *)
+(* the copied record there too. That record names this account's reset,   *)
+(* not the other account's window, and the other account's own reading     *)
+(* shows it under its limit: Usage does not take it as the other           *)
+(* account's (ReadCopied; CopiedMarks is the design before).               *)
+(*                                                                         *)
 (* Models Usage (the account's record: `limited_until`, read from any      *)
 (* agent's evidence), the Scheduler's gate on it, Sessions' turn state     *)
 (* (`limited`, its remedy's phase on the agent row, and the checked press  *)
@@ -225,7 +232,8 @@ Breaks == {
     "EarlyMove",       \* the account's prompt moves a main before its deadline came
     "BlindGoesOn",     \* a screen the reader could not place goes on at its deadline by the witness
     "NoWakeAgain",     \* a prompt past its deadline is not read again: a screen placed later waits
-    "KeepForeign"      \* a limit stays the row's whatever conversation or account it runs as now
+    "KeepForeign",     \* a limit stays the row's whatever conversation or account it runs as now
+    "CopiedMarks"      \* a moved agent's copied record marks the account it was copied to
 }
 
 ASSUME Break \in Breaks
@@ -1108,6 +1116,18 @@ Foreign(a) ==
     /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars, limConv, limWhere>>
 
+\* Usage reads a moved agent's transcript under the other account, where the move copied it with
+\* its limit records (F-498). No limit is reached on the other account in this spec, so a mark
+\* there from a copied record is always foreign. The design takes no such mark: the record's
+\* reset is not the other account's window, whose own reading is under its limit. Under
+\* CopiedMarks it is taken.
+ReadCopied(a) ==
+    /\ Break = "CopiedMarks"
+    /\ where[a] = "there" /\ hits[a] > 0
+    /\ wrong' = wrong \cup {"marked another account"}
+    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+                   stored, ownGone, pressedOn, streak, grants, moves, moveVars>>
+
 \* Delegates reads a headless delegate's turn from its stream: the `result` that ends the turn
 \* its brief (or its word to go on) began is its report, and its work ends there. A result at a
 \* limit (`api_error: "usage_limit_reached"`) is not one (F-186's new-1): the turn is still
@@ -1282,7 +1302,7 @@ Next ==
           \/ Kept(Hit(a) \/ TurnEnds(a) \/ AutoGo(a) \/ Framework(a) \/ Person(a))
           \/ KeptRow(RowFramework(a))
           \/ KeptPool(PoolSteps(a))
-          \/ Base(MoveAct(a)) \/ Base(Foreign(a))
+          \/ Base(MoveAct(a)) \/ Base(Foreign(a)) \/ Kept(ReadCopied(a))
           \/ NewSession(a)
           \/ Report(a)
           \/ Blind(a) \/ Sees(a)
@@ -1378,6 +1398,10 @@ BoundedRetries == \A a \in Agents : streak[a] <= Bound
 \* A main session is moved only by a person's answer of its limit prompt, or of its account's
 \* prompt that ticked it (F-416c), or by that prompt's deadline once it came (F-441).
 NeverMovesMain == {"moved a main unasked", "moved a main early"} \cap wrong = {}
+
+\* An account is marked limited only by a record written on it, never by one a move copied
+\* there (F-498).
+NoCopiedMark == "marked another account" \notin wrong
 
 \* The framework moves an agent at most once per limit; a refused, failed or unknown move
 \* leaves it to a person.

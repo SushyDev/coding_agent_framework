@@ -131,6 +131,48 @@ defmodule CodingAgentFramework.UsageTest do
     assert a.limited_until == @now + 900
   end
 
+  # F-498: a main limited on another account was moved here, and its transcript came along
+  # with the limit line in it.
+  test "a limit naming another window than the account's own, under its limit, is not the account's" do
+    %{usage: usage} = start(~w(a b), clock: fn -> @now end)
+    own_reset = @now + 5 * 86_400
+    ev = %{"source" => "transcript", "session" => "s1"}
+    record = &%{"status" => "rejected", "resetsAt" => &1, "rateLimitType" => "seven_day"}
+    week = &%{"seven_day" => %{"utilization" => &1, "resetsAt" => own_reset}}
+
+    # The account's own week is at half: a line naming another reset is not taken.
+    assert {:ok, %{ids: [_]}} =
+             Usage.take(usage, "a", %{at: @now * 1000, evidence: ev, windows: week.(0.5)})
+
+    copied = %{at: @now * 1000 + 1, evidence: ev, limit: record.(@now + 2 * 86_400)}
+    assert {:ok, %{ids: []}} = Usage.take(usage, "a", copied)
+    assert {:ok, %{readings: %{"a" => %{limited_until: nil, used: 50.0}}}} = Usage.readings(usage)
+
+    # A line naming its own week's reset is the account's.
+    own = %{at: @now * 1000 + 2, evidence: ev, limit: record.(own_reset)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", own)
+    assert {:ok, %{readings: %{"a" => %{limited_until: ^own_reset}}}} = Usage.readings(usage)
+
+    # A limit taken before the account had a reading, then a reading under its limit of another
+    # window: the limit is dropped.
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "b", copied)
+    assert {:ok, %{readings: %{"b" => %{limited_until: until}}}} = Usage.readings(usage)
+    assert until == @now + 2 * 86_400
+
+    assert {:ok, %{ids: [_]}} =
+             Usage.take(usage, "b", %{at: @now * 1000 + 3, evidence: ev, windows: week.(0.5)})
+
+    assert {:ok, %{readings: %{"b" => %{limited_until: nil, evidence: nil}}}} =
+             Usage.readings(usage)
+
+    # A full week is the account's limit whatever reset the line names.
+    full = %{at: @now * 1000 + 4, evidence: ev, windows: week.(1)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "b", full)
+    later = %{at: @now * 1000 + 5, evidence: ev, limit: record.(@now + 2 * 86_400)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "b", later)
+    assert {:ok, %{readings: %{"b" => %{limited_until: ^until}}}} = Usage.readings(usage)
+  end
+
   defmodule FakeStream do
     @moduledoc "A stand-in of `Stream`'s `rows/2`: the rows an Agent holds."
     def rows(agent, _opts), do: {:ok, %{rows: Agent.get(agent, & &1)}}
