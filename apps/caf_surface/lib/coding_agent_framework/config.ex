@@ -308,6 +308,13 @@ defmodule CodingAgentFramework.Config do
         Config.new(..., widget_rules: {App.Shows, version: 2})
         #=> {:ok, %Config{widget_rules: {App.Shows, [version: 2]}}}
 
+  - `repo_acts`: the git-backed records repos whose acts the `records` verb runs (F-492), name
+    to repo, as `CodingAgentFramework.RepoActs.Spec` checks it: the checkout, its
+    `remote_branch`, the bounds, the projects that reach it and each act's argv and args. The
+    tree starts one `CodingAgentFramework.RepoActs` per repo, the part `{:repo_acts, name}`.
+    One out of shape is refused `{:refused, {:bad, :repo_acts, {name, why}}}`. None by
+    default;
+
   - `dialogs`: how a startup dialog is answered (F-140, `Sessions`' `dialog:`), its kind
     (`:trust`, `:imports`) to the label of the option to press; a kind not named, or a label
     the dialog does not show, waits on a person (the `dialog` prompt). None by default: every
@@ -487,6 +494,7 @@ defmodule CodingAgentFramework.Config do
     Mains,
     MCP,
     Merge,
+    RepoActs,
     Runs,
     Services,
     ToolHooks,
@@ -512,6 +520,7 @@ defmodule CodingAgentFramework.Config do
     :merge_check,
     :dialogs,
     :widget_rules,
+    :repo_acts,
     :permission_modes,
     :claude_settings,
     :claude_settings_by_kind
@@ -566,6 +575,7 @@ defmodule CodingAgentFramework.Config do
     extensions: [],
     dialogs: %{},
     widget_rules: nil,
+    repo_acts: %{},
     secret_file: nil,
     restarts: %{max_restarts: 3, max_seconds: 5},
     parts: %{},
@@ -746,6 +756,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_widget_rules(Map.get(fields, :widget_rules))) != nil ->
         {:refused, {:bad, :widget_rules, bad}}
+
+      (bad = bad_repo_acts(Map.get(fields, :repo_acts, %{}))) != nil ->
+        {:refused, {:bad, :repo_acts, bad}}
 
       not secret_file?(Map.get(fields, :secret_file)) ->
         {:refused, {:bad, :secret_file}}
@@ -1088,6 +1101,14 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp bad_merge_check(other), do: {:not_merge_check, other}
+
+  # The first repo out of shape, `{name, why}`, or nil (F-492).
+  defp bad_repo_acts(repos) do
+    case RepoActs.Spec.check(repos) do
+      :ok -> nil
+      {:refused, why} -> why
+    end
+  end
 
   # The longest home a tree's sockets fit in: a tree that runs agents runs `Services` too.
   defp max_home(true), do: min(@max_home, @socket - @services_around)

@@ -42,6 +42,7 @@ defmodule CafSurface.MixProject do
       {:caf_runs, in_umbrella: true},
       {:caf_prompts, in_umbrella: true},
       {:caf_registry, in_umbrella: true},
+      {:caf_repo_acts, in_umbrella: true},
       {:caf_sampler, in_umbrella: true},
       {:caf_services, in_umbrella: true},
       {:caf_scheduler, in_umbrella: true},

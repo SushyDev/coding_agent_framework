@@ -67,7 +67,18 @@ defmodule CodingAgentFramework.Shell do
   Runs `path` with `args` on `host`. Options: `:timeout` (required), milliseconds before the
   program's group is ended; `:reaper`, a `CodingAgentFramework.Shell.Reaper` that ends the
   group if the caller or the VM dies first; `:input`, bytes written to the program's stdin as
-  it starts (`Tmux.CLI` loads a paste's text this way, so no text is on a command line).
+  it starts (`Tmux.CLI` loads a paste's text this way, so no text is on a command line); `:cd`,
+  the folder the program starts in, on this machine only (F-492: a records repo's act runs in
+  its checkout): refused `{:cd, :not_local}` for a host reached over ssh, and `{:cd, :not_dir}`
+  unless it is an absolute path to a folder; `:max_output`, the most bytes of output kept, its
+  tail, so a program that prints without end holds no more than that.
+
+      iex> host = CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
+      iex> CodingAgentFramework.Shell.run(host, "/run/bin/true", [], timeout: 1_000, cd: "/srv")
+      {:refused, {:cd, :not_local}}
+      iex> host = CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
+      iex> CodingAgentFramework.Shell.run(host, "/run/bin/true", [], timeout: 1_000, cd: "srv")
+      {:refused, {:cd, :not_dir}}
 
   The stdin stays open until the program exits: a program that reads to its end must be told
   the length, as `head -c <n>` is. Input is at most `input_max/0` bytes, which every pipe holds
@@ -77,11 +88,22 @@ defmodule CodingAgentFramework.Shell do
   def run(%Host{} = host, path, args, opts) do
     timeout = Keyword.fetch!(opts, :timeout)
     input = Keyword.get(opts, :input)
+    cd = opts[:cd]
 
-    case command(host, path, args) do
-      _ when is_binary(input) and byte_size(input) > @input_max -> {:refused, {:input, :too_long}}
-      {:ok, {exe, argv}} -> spawn_and_wait(host, exe, argv, timeout, {opts[:reaper], input})
-      refused -> refused
+    cond do
+      is_binary(input) and byte_size(input) > @input_max ->
+        {:refused, {:input, :too_long}}
+
+      cd != nil and host.reach != :local ->
+        {:refused, {:cd, :not_local}}
+
+      cd != nil and not (is_binary(cd) and Path.type(cd) == :absolute and File.dir?(cd)) ->
+        {:refused, {:cd, :not_dir}}
+
+      true ->
+        with {:ok, {exe, argv}} <- command(host, path, args) do
+          spawn_and_wait(host, exe, argv, timeout, {opts[:reaper], input, cd, opts[:max_output]})
+        end
     end
   end
 
@@ -290,15 +312,13 @@ defmodule CodingAgentFramework.Shell do
   @spec shell_quote(String.t()) :: String.t()
   def shell_quote(word), do: "'" <> String.replace(word, "'", "'\\''") <> "'"
 
-  defp spawn_and_wait(host, exe, argv, timeout, {reaper, input}) do
+  defp spawn_and_wait(host, exe, argv, timeout, {reaper, input, cd, most}) do
     port =
-      Port.open({:spawn_executable, exe}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :hide,
-        args: argv
-      ])
+      Port.open(
+        {:spawn_executable, exe},
+        [:binary, :exit_status, :stderr_to_stdout, :hide, args: argv] ++
+          if(cd, do: [cd: cd], else: [])
+      )
 
     # A program that has already exited has closed its port, and the port has no pid left; its
     # output and exit status are in the mailbox all the same, and there is no group to hold.
@@ -311,7 +331,7 @@ defmodule CodingAgentFramework.Shell do
     if reaper && pgid, do: Reaper.hold(reaper, pgid)
     if input, do: send_input(port, input)
     deadline = System.monotonic_time(:millisecond) + timeout
-    outcome = collect(host, port, pgid, deadline, timeout, [])
+    outcome = collect(host, port, pgid, {deadline, timeout, most}, [])
     # Dropped only once the exit was taken or the KILL sent: the reaper never aims at an ended
     # command's id.
     if reaper && pgid, do: Reaper.drop(reaper, pgid)
@@ -327,20 +347,36 @@ defmodule CodingAgentFramework.Shell do
     ArgumentError -> :ok
   end
 
-  defp collect(host, port, pgid, deadline, timeout, acc) do
+  defp collect(host, port, pgid, {deadline, timeout, most} = bounds, acc) do
     left = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
       {^port, {:data, data}} ->
-        collect(host, port, pgid, deadline, timeout, [acc | data])
+        collect(host, port, pgid, bounds, keep([acc | data], most))
 
       {^port, {:exit_status, status}} ->
-        {:ok, %{status: status, output: IO.iodata_to_binary(acc)}}
+        {:ok, %{status: status, output: tail(acc, most)}}
     after
       left ->
         if pgid, do: end_group(host.kill, port, pgid), else: close(port)
         {:unknown, {:timeout, timeout}}
     end
+  end
+
+  # With `max_output`, the output read so far is cut to its tail once it holds twice the bound,
+  # so a long run holds at most that much at once.
+  defp keep(acc, nil), do: acc
+
+  defp keep(acc, most) do
+    if IO.iodata_length(acc) > 2 * most, do: tail(acc, most), else: acc
+  end
+
+  defp tail(acc, nil), do: IO.iodata_to_binary(acc)
+
+  defp tail(acc, most) do
+    bytes = IO.iodata_to_binary(acc)
+    size = byte_size(bytes)
+    if size > most, do: binary_part(bytes, size - most, most), else: bytes
   end
 
   # The port is open and its exit not taken, so the program's pid, the group's id, is still its.

@@ -22,6 +22,7 @@ defmodule CafRecords.MixProject do
       {:caf_grants, in_umbrella: true},
       {:caf_intake, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},
+      {:caf_repo_acts, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
       {:caf_store, in_umbrella: true},
       {:caf_test, in_umbrella: true, only: :test}

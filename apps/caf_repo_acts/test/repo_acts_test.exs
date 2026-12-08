@@ -1,0 +1,396 @@
+defmodule CodingAgentFramework.RepoActsTest do
+  # Contract tests on a real git: a bare `origin`, the repo's checkout, and a stand-in script
+  # for the app's own, all in the test's directory (F-492, `model/tla/RepoActs.tla`).
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.{Acts, RepoActs, Shell, TestHost}
+
+  doctest CodingAgentFramework.RepoActs.Table
+
+  setup do
+    dir = TestHost.test_dir()
+    git = TestHost.program!(:git)
+    sh = TestHost.program!(:sh)
+    sleep = TestHost.program!(:sleep)
+    mkdir = TestHost.program!(:mkdir)
+    rm = TestHost.program!(:rm)
+
+    origin = Path.join(dir, "origin.git")
+    work = Path.join(dir, "work")
+    kb = Path.join(dir, "kb")
+    drafts = Path.join(dir, "drafts")
+    File.mkdir_p!(drafts)
+    run!(git, ["init", "-q", "--bare", "-b", "main", origin], dir)
+    run!(git, ["clone", "-q", origin, work], dir)
+    File.mkdir_p!(Path.join(work, "facts"))
+    File.mkdir_p!(Path.join(work, "other"))
+
+    for f <- ~w(facts/K-1.md facts/K-7-dark-mode.md facts/notes.md other/K-50.md),
+        do: File.write!(Path.join(work, f), f)
+
+    commit!(git, work, "first")
+    run!(git, ["clone", "-q", origin, kb], dir)
+
+    # The app's script, played: each act prints and may fail, hold the turn or land files.
+    script = Path.join(dir, "kb.sh")
+
+    File.write!(script, """
+    #!#{sh}
+    log=#{dir}/log
+    case "$1" in
+      echo) shift; for a in "$@"; do printf '%s\\n' "$a"; done ;;
+      head) #{git} rev-parse HEAD ;;
+      fail) echo "half done"; echo "no such record: $2" >&2; exit 3 ;;
+      slow) exec #{sleep} 30 ;;
+      mess) echo junk > facts/junk.md; echo changed >> facts/K-1.md; echo messed ;;
+      status) if [ -z "$(#{git} status --porcelain)" ]; then echo clean; else echo dirty; fi ;;
+      hold)
+        #{mkdir} #{dir}/inside 2>/dev/null || echo overlap >> "$log"
+        echo "in $2" >> "$log"; #{sleep} "$3"; echo "out $2" >> "$log"
+        #{rm} -rf #{dir}/inside; echo "held $2" ;;
+      write) printf 'draft\\n' > #{drafts}/"$2"; echo "wrote $2" ;;
+      land)
+        shift
+        for f; do cp "$f" facts/; done
+        #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
+          #{git} push -q origin HEAD:main && echo "landed $#" ;;
+    esac
+    """)
+
+    File.chmod!(script, 0o755)
+
+    acts = %{
+      "echo" => %{argv: [script, "echo", {:arg, "words"}], args: %{"words" => {:list, :string}}},
+      "head" => %{argv: [script, "head"], args: %{}},
+      "fail" => %{argv: [script, "fail", {:arg, "key"}], args: %{"key" => :string}},
+      "slow" => %{argv: [script, "slow"], args: %{}},
+      "mess" => %{argv: [script, "mess"], args: %{}},
+      "status" => %{argv: [script, "status"], args: %{}},
+      "hold" => %{
+        argv: [script, "hold", {:arg, "who"}, {:arg, "for"}],
+        args: %{"who" => :string, "for" => :string}
+      },
+      "write" => %{argv: [script, "write", {:arg, "name"}], args: %{"name" => :string}},
+      "land" => %{
+        argv: [script, "land", {:arg, "files"}],
+        args: %{"files" => {:list, {:path, [drafts]}}},
+        lands: "facts"
+      }
+    }
+
+    repo = %{
+      path: kb,
+      remote_branch: "main",
+      timeout: TestHost.scaled(5_000),
+      wait: TestHost.scaled(30_000),
+      hold: 60_000,
+      projects: ["app"],
+      acts: acts
+    }
+
+    {:ok, ledger} =
+      Acts.start_link(db: Path.join(dir, "acts.db"), start_id: "s1", host: "h", instance: "i")
+
+    {:ok, clock} = Agent.start_link(fn -> 1_000 end)
+    reaper = start_supervised!({Shell.Reaper, programs: TestHost.programs()})
+
+    %{
+      dir: dir,
+      git: git,
+      work: work,
+      drafts: drafts,
+      repo: repo,
+      ledger: ledger,
+      clock: clock,
+      start: fn changes -> start(dir, Map.merge(repo, changes), {ledger, reaper}, clock) end
+    }
+  end
+
+  defp start(dir, repo, {ledger, reaper}, clock) do
+    roles = %{"op" => "operator", "d1" => "delegate", "boom" => :raise}
+    projects = %{"m1" => "app", "m2" => "app", "m3" => "other", "d1" => "app"}
+
+    start_supervised!(
+      {RepoActs,
+       name: "kb",
+       repo: repo,
+       db: Path.join(dir, "repo.db"),
+       acts: ledger,
+       programs: TestHost.programs(),
+       reaper: reaper,
+       role: &role(roles, &1),
+       project: &projects[&1],
+       clock: fn -> Agent.get(clock, & &1) end},
+      id: make_ref()
+    )
+  end
+
+  # A caller named "boom" makes the turn's task raise, as a bug in it would.
+  defp role(roles, caller) do
+    case Map.get(roles, caller, "main") do
+      :raise -> raise "boom"
+      role -> role
+    end
+  end
+
+  defp run!(git, args, cd) do
+    {out, 0} = System.cmd(git, args, cd: cd, stderr_to_stdout: true)
+    out
+  end
+
+  defp commit!(git, work, message) do
+    run!(git, ["add", "-A"], work)
+    run!(git, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message], work)
+    run!(git, ["push", "-q", "origin", "HEAD:main"], work)
+  end
+
+  test "an act answers its last line, from a checkout fetched just before", c do
+    repos = c.start.(%{})
+    File.write!(Path.join(c.work, "facts/K-2.md"), "two")
+    commit!(c.git, c.work, "second")
+    head = c.git |> run!(["rev-parse", "HEAD"], c.work) |> String.trim()
+
+    assert RepoActs.run(repos, "m1", [{"head", %{}}]) == {:ok, [head]}
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["a", "b c"]}}]) == {:ok, ["b c"]}
+  end
+
+  test "a failed act answers its exit and the line that says why, and each act is a row", c do
+    repos = c.start.(%{})
+
+    assert RepoActs.run(repos, "m1", [{"fail", %{"key" => "K-9"}}]) ==
+             {:refused, {:act_failed, 3, "no such record: K-9"}}
+
+    assert {:ok, [row]} = Acts.rows(c.ledger, act: "repo:fail")
+    assert %{actor: "m1", target: "repo:kb", status: "settled", outcome: "failed"} = row
+    assert row.detail =~ "K-9"
+    assert row.acted_at
+  end
+
+  test "a word that looks like shell reaches the program as it is", c do
+    repos = c.start.(%{})
+    word = "$(touch #{c.dir}/pwned); `id` | cat > x &"
+
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => [word]}}]) == {:ok, [word]}
+    refute File.exists?(Path.join(c.dir, "pwned"))
+  end
+
+  test "a path out of the roots is refused before anything runs", c do
+    repos = c.start.(%{})
+    link = Path.join(c.drafts, "escape")
+    File.ln_s!("/etc", link)
+
+    for path <- ["/etc/passwd", Path.join(c.drafts, "../kb.sh"), Path.join(link, "passwd")] do
+      assert {:refused, {:bad_arg, "files", {:outside_roots, ^path}}} =
+               RepoActs.run(repos, "m1", [{"land", %{"files" => [path]}}])
+    end
+
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => ["facts/K-3.md"]}}]) ==
+             {:refused, {:bad_arg, "files", {:not_absolute, "facts/K-3.md"}}}
+
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["a\0b"]}}]) ==
+             {:refused, {:bad_arg, "words", :nul}}
+
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["--upload-pack=x"]}}]) ==
+             {:refused, {:bad_arg, "words", :option}}
+
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [c.drafts]}}]) ==
+             {:refused, {:bad_arg, "files", {:outside_roots, c.drafts}}}
+
+    assert RepoActs.run(repos, "m1", [{"echo", %{}}]) == {:refused, {:missing_args, ["words"]}}
+    assert RepoActs.run(repos, "m1", [{"nope", %{}}]) == {:refused, {:no_act, "nope"}}
+    assert {:ok, rows} = Acts.rows(c.ledger, actor: "m1")
+    assert Enum.all?(rows, &(&1.outcome == "failed" and &1.acted_at == nil))
+  end
+
+  test "an act past the repo's timeout is ended and answers unknown", c do
+    repos = c.start.(%{timeout: TestHost.scaled(2_000)})
+
+    assert RepoActs.run(repos, "m1", [{"slow", %{}}]) ==
+             {:unknown, {:timeout, TestHost.scaled(2_000)}}
+
+    assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(c.ledger, act: "repo:slow")
+  end
+
+  test "acts of concurrent callers never overlap", c do
+    repos = c.start.(%{})
+
+    answers =
+      for who <- ~w(a b c d) do
+        Task.async(fn ->
+          RepoActs.run(repos, "m1", [{"hold", %{"who" => who, "for" => "0.1"}}])
+        end)
+      end
+      |> Task.await_many(TestHost.scaled(60_000))
+
+    assert Enum.sort(answers) == for(w <- ~w(a b c d), do: {:ok, ["held #{w}"]})
+    log = c.dir |> Path.join("log") |> File.read!() |> String.split("\n", trim: true)
+    refute "overlap" in log
+    assert log |> Enum.chunk_every(2) |> Enum.all?(fn ["in " <> a, "out " <> b] -> a == b end)
+  end
+
+  test "a call that waited past the repo's wait never runs", c do
+    repos = c.start.(%{wait: 200})
+
+    first =
+      Task.async(fn -> RepoActs.run(repos, "m1", [{"hold", %{"who" => "a", "for" => "1"}}]) end)
+
+    inside = Path.join(c.dir, "inside")
+    assert {:ok, _} = TestHost.await(fn -> if File.exists?(inside), do: {:ok, inside} end)
+
+    assert {:refused, {:waited, _}} =
+             RepoActs.run(repos, "m2", [{"hold", %{"who" => "b", "for" => "0"}}])
+
+    assert Task.await(first, TestHost.scaled(30_000)) == {:ok, ["held a"]}
+    refute File.read!(Path.join(c.dir, "log")) =~ "in b"
+  end
+
+  test "then runs a second act in the same turn after the first succeeds", c do
+    repos = c.start.(%{})
+    draft = Path.join(c.drafts, "K-8-title.md")
+
+    assert RepoActs.run(repos, "m1", [
+             {"write", %{"name" => "K-8-title.md"}},
+             {"land", %{"files" => [draft]}}
+           ]) == {:ok, ["wrote K-8-title.md", "landed 1"]}
+
+    assert RepoActs.run(repos, "m1", [
+             {"fail", %{"key" => "x"}},
+             {"echo", %{"words" => ["never"]}}
+           ]) == {:refused, {:act_failed, 3, "no such record: x"}}
+
+    assert {:ok, []} = Acts.rows(c.ledger, act: "repo:echo")
+
+    assert RepoActs.run(repos, "m1", [
+             {"echo", %{"words" => ["first"]}},
+             {"fail", %{"key" => "y"}}
+           ]) == {:refused, {:then_failed, "first", {:act_failed, 3, "no such record: y"}}}
+  end
+
+  test "next numbers count the remote and the reservations, until a land or the deadline", c do
+    repos = c.start.(%{})
+
+    assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+    assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
+    assert RepoActs.next_number(repos, "m2", "other", "K-") == {:ok, 51}
+
+    # A land that names K-8 ends its reservation; the remote holds it now.
+    draft = Path.join(c.drafts, "K-8-title.md")
+    File.write!(draft, "eight")
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) == {:ok, ["landed 1"]}
+    assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 10}
+
+    # Past the hold, K-9 and K-10 end by their deadline, and numbers still only grow: K-9 never
+    # landed, but its holder may land it late, so it is not handed out again.
+    Agent.update(c.clock, &(&1 + 60_000))
+    assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 11}
+
+    {:ok, rows} = RepoActs.reservations(repos)
+
+    assert for(r <- rows, do: {r.folder, r.number, r.by, r.ended_by}) == [
+             {"facts", 8, "m1", "land"},
+             {"facts", 9, "m2", "deadline"},
+             {"other", 51, "m2", "deadline"},
+             {"facts", 10, "m1", "deadline"},
+             {"facts", 11, "m2", nil}
+           ]
+
+    assert RepoActs.next_number(repos, "m1", "../x", "K-") == {:refused, {:bad_folder, "../x"}}
+    assert RepoActs.next_number(repos, "m1", nil, "K-") == {:refused, {:bad_folder, nil}}
+  end
+
+  test "a land ends only the reservations of the folder it declares", c do
+    repos = c.start.(%{})
+    assert RepoActs.next_number(repos, "m1", "other", "K-") == {:ok, 51}
+
+    draft = Path.join(c.drafts, "K-51.md")
+    File.write!(draft, "fifty-one")
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) == {:ok, ["landed 1"]}
+
+    {:ok, rows} = RepoActs.reservations(repos)
+    assert for(r <- rows, do: {r.folder, r.number, r.ended_by}) == [{"other", 51, nil}]
+  end
+
+  test "every turn starts from the remote as fetched, whatever the last act left", c do
+    repos = c.start.(%{})
+    assert RepoActs.run(repos, "m1", [{"mess", %{}}]) == {:ok, ["messed"]}
+    assert RepoActs.run(repos, "m1", [{"status", %{}}]) == {:ok, ["clean"]}
+
+    # A lock left in the checkout may be a git still running: the turn is refused, and the
+    # lock stays for a person to look at.
+    lock = Path.join(c.repo.path, ".git/index.lock")
+    File.write!(lock, "")
+    assert RepoActs.run(repos, "m1", [{"status", %{}}]) == {:refused, :checkout_locked}
+    assert File.exists?(lock)
+  end
+
+  @tag :capture_log
+  test "a turn that crashes answers unknown, settles its row and frees the repo", c do
+    repos = c.start.(%{})
+
+    assert {:unknown, {:crash, _}} = RepoActs.next_number(repos, "boom", "facts", "K-")
+    assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(c.ledger, actor: "boom")
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["after"]}}]) == {:ok, ["after"]}
+  end
+
+  test "a call whose caller is gone when its turn comes never runs", c do
+    repos = c.start.(%{})
+
+    first =
+      Task.async(fn -> RepoActs.run(repos, "m1", [{"hold", %{"who" => "a", "for" => "1"}}]) end)
+
+    inside = Path.join(c.dir, "inside")
+    assert {:ok, _} = TestHost.await(fn -> if File.exists?(inside), do: {:ok, inside} end)
+
+    gone = spawn(fn -> RepoActs.run(repos, "m2", [{"hold", %{"who" => "b", "for" => "0"}}]) end)
+
+    queued = fn ->
+      if :queue.len(:sys.get_state(repos).queue) == 1, do: {:ok, :queued}
+    end
+
+    assert {:ok, :queued} = TestHost.await(queued)
+    Process.exit(gone, :kill)
+
+    assert Task.await(first, TestHost.scaled(30_000)) == {:ok, ["held a"]}
+    assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["next"]}}]) == {:ok, ["next"]}
+    refute File.read!(Path.join(c.dir, "log")) =~ "in b"
+    assert {:ok, []} = Acts.rows(c.ledger, actor: "m2")
+  end
+
+  test "a remote branch git refuses stops the repo's start", c do
+    assert {:error, _} =
+             start_supervised(
+               {RepoActs,
+                name: "kb",
+                repo: %{c.repo | remote_branch: "a..b"},
+                db: Path.join(c.dir, "repo.db"),
+                acts: c.ledger,
+                programs: TestHost.programs(),
+                reaper: nil}
+             )
+  end
+
+  test "concurrent callers never get the same number", c do
+    repos = c.start.(%{})
+
+    numbers =
+      for who <- ~w(m1 m2 m1 m2 m1 m2) do
+        Task.async(fn -> RepoActs.next_number(repos, who, "facts", "K-") end)
+      end
+      |> Task.await_many(TestHost.scaled(60_000))
+
+    assert Enum.sort(numbers) == for(n <- 8..13, do: {:ok, n})
+  end
+
+  test "a main reaches only its project's repos, and a delegate only when allowed", c do
+    repos = c.start.(%{})
+    echo = [{"echo", %{"words" => ["hi"]}}]
+
+    assert RepoActs.run(repos, "op", echo) == {:ok, ["hi"]}
+    assert RepoActs.run(repos, "m3", echo) == {:refused, {:not_allowed, "m3"}}
+    assert RepoActs.run(repos, "d1", echo) == {:refused, {:not_allowed, "d1"}}
+    assert RepoActs.next_number(repos, "d1", "facts", "K-") == {:refused, {:not_allowed, "d1"}}
+
+    open = c.start.(%{delegates: true})
+    assert RepoActs.run(open, "d1", echo) == {:ok, ["hi"]}
+  end
+end

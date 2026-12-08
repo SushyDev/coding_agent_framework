@@ -1,0 +1,411 @@
+defmodule CodingAgentFramework.RepoActs do
+  @moduledoc """
+  One records repo's acts (F-492; `docs/design.md`, "Records"; `model/tla/RepoActs.tla`). An
+  app keeps a repo of records with a script of its own, and declares the script's acts in its
+  config (`CodingAgentFramework.RepoActs.Spec`). One process per repo takes each call in turn,
+  so acts on a repo never overlap (`OneAtATime`).
+
+  **A turn** runs in a task of its own, so the process still answers while an act runs. It
+  first cleans the checkout to `origin/<remote_branch>` as fetched (`StartsFetched`): a
+  `index.lock` left in it refuses the turn `{:refused, :checkout_locked}`, and is never removed
+  here; a rebase or a merge left over is aborted; then `git fetch -q origin`, `git checkout -f
+  --detach origin/<remote_branch>`, `git reset --hard` to it and `git clean -ffd`. Every git
+  runs with `core.hooksPath=/dev/null`, so no hook of the repo runs. Then the act's argv runs
+  in the checkout. Each command runs within the repo's `timeout`, and its group ends with the
+  task (the reaper) when the task dies first.
+
+  An act answers `{:ok, [last_line]}`, the last line of its output, or `{:refused, {:act_failed,
+  exit, last_line}}`, the line that says why. `Shell` merges the program's stderr into its
+  output, so the last line is the last one the program wrote on either. A call given a second
+  act (`then`) runs it in the same turn once the first succeeds, from the checkout the first
+  left, with its args checked just before it runs, and answers both lines; a second that fails
+  answers `{:refused, {:then_failed, first_line, why}}`. A task that crashes answers
+  `{:unknown, {:crash, why}}`, and its rows are settled `unknown`.
+
+  `next_number/4` takes a turn too: the highest number of a prefix in a folder at
+  `origin/<remote_branch>`, or the highest ever handed out there, plus one, so numbers only
+  grow and none is given twice (`HeldOnce`). The number is reserved (`RepoActs.Table`) until an
+  act declared `lands: folder` names a path holding it in that folder, or until `hold` ms pass
+  (`ReservedOnce`, `EndsByLandOrDeadline`).
+
+  Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
+  args, settled with its outcome. Who may call: the operator; a main session whose project is
+  one of the repo's `projects`; its delegate only with `delegates: true`. Anyone else is
+  refused `{:not_allowed, caller}`.
+
+  A call waits for its turn at most `wait` ms: one taken later is refused `{:waited, ms}` and
+  never runs. A call whose caller is gone when its turn comes is dropped, unanswered. Nothing
+  retries.
+  """
+
+  use GenServer
+
+  alias CodingAgentFramework.{Acts, Programs, Shell}
+  alias CodingAgentFramework.RepoActs.{Spec, Table}
+
+  # The longest last line an answer carries: a reason, not a log.
+  @line_max 500
+  # The most output kept of a command: its tail, which holds the last line.
+  @output_max 65_536
+  # Every git runs with no hook of the repo's.
+  @no_hooks ["-c", "core.hooksPath=/dev/null"]
+
+  @doc """
+  Starts one repo's process. Options: `name` (the repo's name), `repo` (its config, checked by
+  `Spec.check/1`), `db` (the SQLite file of its reservations), `acts` (the `Acts` ledger),
+  `programs` (this machine's `Programs`: git and env), `reaper` (a `Shell.Reaper`, which ends
+  an act's group when its task dies), and optionally `role` (a caller's name to `"operator"`,
+  `"main"` or `"delegate"`), `project` (a caller's name to its project, or nil) and `clock`
+  (ms). A `remote_branch` git's `check-ref-format` refuses stops the start.
+  """
+  @spec start_link(keyword) :: GenServer.on_start()
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc """
+  Runs `steps`, one act `{op, args}` or two (the second its `then`), as `caller`, in one turn.
+  Answers `{:ok, [line]}`, a line per act, or the first refusal.
+  """
+  @spec run(GenServer.server() | nil, String.t(), [{String.t(), map}]) ::
+          {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
+  def run(server, caller, steps) when is_list(steps) and length(steps) in 1..2,
+    do: call(server, {:run, caller, steps, now()}, length(steps))
+
+  @doc """
+  The next number of `prefix` in `folder` (relative to the checkout), reserved for `caller`:
+  `{:ok, number}`.
+  """
+  @spec next_number(GenServer.server() | nil, String.t(), term, term) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def next_number(server, caller, folder, prefix),
+    do: call(server, {:next, caller, folder, prefix, now()}, 1)
+
+  @doc "The repo's reservations, oldest first."
+  @spec reservations(GenServer.server()) :: {:ok, [map]}
+  def reservations(server), do: GenServer.call(server, :reservations, 5_000)
+
+  # The caller's bound covers its wait and the turn: the clean's commands, a fetch and its acts,
+  # each at most `Shell.bound/1`. The bounds are the repo's, so the process answers them first.
+  defp call(nil, _request, _acts), do: {:refused, :no_repo}
+
+  defp call(server, request, acts) do
+    {wait, timeout} = GenServer.call(server, :bounds, 5_000)
+    bound = wait + (7 + acts) * Shell.bound(timeout) + 5_000
+    GenServer.call(server, request, bound)
+  catch
+    :exit, {:noproc, _} -> {:refused, :no_repo}
+    :exit, {:timeout, _} -> {:unknown, :timeout}
+    :exit, {reason, _} -> {:unknown, {:exit, reason}}
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  @impl true
+  def init(opts) do
+    repo = Keyword.fetch!(opts, :repo)
+    name = Keyword.fetch!(opts, :name)
+    programs = Keyword.fetch!(opts, :programs)
+
+    with :ok <- Spec.check(%{name => repo}),
+         {:ok, paths} <- Programs.take(programs, [:git, :env]),
+         :ok <- ref_format(programs.host, paths, repo.remote_branch),
+         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+         {:ok, tasks} <- Task.Supervisor.start_link() do
+      {:ok,
+       %{
+         name: name,
+         repo: repo,
+         db: db,
+         acts: Keyword.fetch!(opts, :acts),
+         host: programs.host,
+         paths: paths,
+         reaper: Keyword.fetch!(opts, :reaper),
+         role: Keyword.get(opts, :role, fn _ -> "main" end),
+         project: Keyword.get(opts, :project, fn _ -> nil end),
+         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+         tasks: tasks,
+         queue: :queue.new(),
+         busy: nil
+       }}
+    else
+      {:refused, why} -> {:stop, why}
+      {:error, why} -> {:stop, why}
+    end
+  end
+
+  # git's own rule for a branch's name, so `origin/<remote_branch>` names one ref.
+  defp ref_format(host, paths, branch) do
+    words = Shell.git_env() ++ [paths.git, "check-ref-format", "--branch", branch]
+
+    case Shell.run(host, paths.env, words, timeout: 10_000) do
+      {:ok, %{status: 0}} -> :ok
+      _ -> {:refused, {:bad_remote_branch, branch}}
+    end
+  end
+
+  @impl true
+  def handle_call(:bounds, _from, s), do: {:reply, {s.repo.wait, s.repo.timeout}, s}
+
+  def handle_call(:reservations, _from, s), do: {:reply, {:ok, Table.rows(s.db, s.name)}, s}
+
+  def handle_call(request, from, s),
+    do: {:noreply, take(%{s | queue: :queue.in({request, from}, s.queue)})}
+
+  @impl true
+  # The task names each row it opens, so a crash settles them.
+  def handle_info({:row, pid, id}, %{busy: %{pid: pid} = busy} = s),
+    do: {:noreply, %{s | busy: %{busy | rows: [id | busy.rows]}}}
+
+  def handle_info({ref, answer}, %{busy: %{ref: ref, from: from}} = s) do
+    Process.demonitor(ref, [:flush])
+    GenServer.reply(from, answer)
+    {:noreply, take(%{s | busy: nil})}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, why}, %{busy: %{ref: ref} = busy} = s) do
+    for id <- busy.rows,
+        do: Acts.settle(s.acts, id, :unknown, reason: {:crash, inspect(why)}, acted: true)
+
+    GenServer.reply(busy.from, {:unknown, {:crash, why}})
+    {:noreply, take(%{s | busy: nil})}
+  end
+
+  def handle_info(_message, s), do: {:noreply, s}
+
+  # The next call whose caller still waits, in a task the process does not link to.
+  defp take(%{busy: nil} = s) do
+    case :queue.out(s.queue) do
+      {{:value, {request, {pid, _} = from}}, queue} ->
+        if Process.alive?(pid) do
+          parent = self()
+          task = Task.Supervisor.async_nolink(s.tasks, fn -> work(s, parent, request) end)
+          %{s | busy: %{ref: task.ref, pid: task.pid, from: from, rows: []}, queue: queue}
+        else
+          take(%{s | queue: queue})
+        end
+
+      {:empty, _} ->
+        s
+    end
+  end
+
+  defp take(s), do: s
+
+  defp work(s, parent, {:run, caller, steps, asked}) do
+    case turn(s, caller, asked) do
+      :ok -> acts(s, parent, caller, steps, [])
+      refused -> record_refused(s, parent, caller, steps, refused)
+    end
+  end
+
+  defp work(s, parent, {:next, caller, folder, prefix, asked}) do
+    with {:ok, id} <- claim(s, parent, caller, Spec.next_op(), %{folder: folder, prefix: prefix}) do
+      answer =
+        with :ok <- turn(s, caller, asked),
+             :ok <- numbered?(folder, prefix),
+             :ok <- clean(s),
+             {:ok, listed} <-
+               git(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
+          reserve(s, caller, folder, prefix, highest(listed, prefix))
+        end
+
+      settle(s, id, answer)
+    end
+  end
+
+  # The caller's scope, then its wait: a call taken past its wait is refused and never runs.
+  defp turn(s, caller, asked) do
+    allowed =
+      case s.role.(caller) do
+        "operator" -> true
+        "main" -> s.project.(caller) in s.repo.projects
+        "delegate" -> Map.get(s.repo, :delegates, false) and s.project.(caller) in s.repo.projects
+        _ -> false
+      end
+
+    waited = now() - asked
+
+    cond do
+      not allowed -> {:refused, {:not_allowed, caller}}
+      waited > s.repo.wait -> {:refused, {:waited, waited}}
+      true -> :ok
+    end
+  end
+
+  # A call refused before its turn is still a row per act, settled `failed`.
+  defp record_refused(s, parent, caller, steps, refused) do
+    for {op, args} <- steps,
+        {:ok, id} <- [claim(s, parent, caller, op, args)],
+        do: settle(s, id, refused)
+
+    refused
+  end
+
+  # Each step's act and args are checked just before it runs, so a second step reads the paths
+  # the first one wrote.
+  defp acts(_s, _parent, _caller, [], lines), do: {:ok, Enum.reverse(lines)}
+
+  defp acts(s, parent, caller, [{op, args} | rest], lines) do
+    with {:ok, id} <- claim(s, parent, caller, op, args) do
+      answer =
+        with {:ok, act} <- s.repo.acts |> Map.fetch(op) |> found(op),
+             {:ok, words} <- Spec.fill(act, args),
+             :ok <- if(lines == [], do: clean(s), else: :ok),
+             {:ok, line} <- act(s, act, words) do
+          if act[:lands], do: Table.land(s.db, s.name, act.lands, landed(act, args), s.clock.())
+          {:ok, line}
+        end
+
+      settle(s, id, answer)
+
+      case {answer, lines} do
+        {{:ok, line}, _} -> acts(s, parent, caller, rest, [line | lines])
+        {refused, []} -> refused
+        {{kind, why}, [first]} -> {kind, {:then_failed, first, why}}
+      end
+    end
+  end
+
+  defp found(:error, op), do: {:refused, {:no_act, op}}
+  defp found(ok, _op), do: ok
+
+  # The last part of each path arg of a land, which names the numbers it holds.
+  defp landed(act, args) do
+    for {name, type} <- act.args,
+        match?({:path, _}, type) or match?({:list, {:path, _}}, type),
+        path <- List.wrap(args[name]),
+        do: Path.basename(path)
+  end
+
+  defp act(s, %{argv: [program | _]}, words) do
+    path = Path.expand(program, s.repo.path)
+
+    case Shell.run(s.host, path, words, run_opts(s)) do
+      {:ok, %{status: 0, output: out}} -> {:ok, last_line(out)}
+      {:ok, %{status: status, output: out}} -> {:refused, {:act_failed, status, last_line(out)}}
+      other -> other
+    end
+  end
+
+  # The checkout made the remote's as fetched, whatever an act before left in it.
+  defp clean(s) do
+    with :ok <- unlocked(s),
+         :ok <- tried(git(s, ["rebase", "--abort"])),
+         :ok <- tried(git(s, ["merge", "--abort"])),
+         {:ok, _} <- git(s, ["fetch", "-q", "origin"]),
+         {:ok, _} <- git(s, ["checkout", "-q", "-f", "--detach", origin(s)]),
+         {:ok, _} <- git(s, ["reset", "-q", "--hard", origin(s)]),
+         {:ok, _} <- git(s, ["clean", "-q", "-ffd"]),
+         do: :ok
+  end
+
+  # A lock may be a git still running, or one that died: a person decides which.
+  defp unlocked(s) do
+    with {:ok, out} <- git(s, ["rev-parse", "--git-path", "index.lock"]) do
+      lock = Path.expand(String.trim(out), s.repo.path)
+      if File.exists?(lock), do: {:refused, :checkout_locked}, else: :ok
+    end
+  end
+
+  # An abort with nothing to abort exits non-zero; only a command that did not end counts.
+  defp tried({:ok, _}), do: :ok
+  defp tried({:refused, {:git_failed, _, _, _}}), do: :ok
+  defp tried(other), do: other
+
+  defp origin(s), do: "origin/" <> s.repo.remote_branch
+
+  # Git under `env` with `Shell.git_env/1` (F-339): no repository the VM's environment names
+  # reaches it.
+  defp git(s, args) do
+    words = Shell.git_env() ++ [s.paths.git | @no_hooks] ++ ["-C", s.repo.path | args]
+
+    case Shell.run(s.host, s.paths.env, words, run_opts(s)) do
+      {:ok, %{status: 0, output: out}} ->
+        {:ok, out}
+
+      {:ok, %{status: status, output: out}} ->
+        {:refused, {:git_failed, hd(args), status, last_line(out)}}
+
+      other ->
+        other
+    end
+  end
+
+  defp run_opts(s),
+    do: [timeout: s.repo.timeout, cd: s.repo.path, reaper: s.reaper, max_output: @output_max]
+
+  defp last_line(out) do
+    line = out |> String.split("\n", trim: true) |> List.last() || ""
+    if byte_size(line) > @line_max, do: binary_part(line, 0, @line_max), else: line
+  end
+
+  defp numbered?(folder, prefix) do
+    cond do
+      not is_binary(prefix) or prefix == "" or String.contains?(prefix, ["/", "\n", <<0>>]) ->
+        {:refused, {:bad_prefix, prefix}}
+
+      not Spec.folder?(folder) ->
+        {:refused, {:bad_folder, folder}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp highest(listed, prefix) do
+    pattern = ~r/\A#{Regex.escape(prefix)}(\d+)(?!\d)/
+
+    listed
+    |> String.split(<<0>>, trim: true)
+    |> Enum.flat_map(fn path ->
+      case Regex.run(pattern, Path.basename(path)) do
+        [_, n] -> [String.to_integer(n)]
+        nil -> []
+      end
+    end)
+    |> Enum.max(fn -> 0 end)
+  end
+
+  defp reserve(s, caller, folder, prefix, on_remote) do
+    now = s.clock.()
+    Table.expire(s.db, s.name, now)
+    n = Table.highest(s.db, s.name, folder, prefix, on_remote) + 1
+
+    Table.reserve(s.db, %{
+      repo: s.name,
+      folder: folder,
+      prefix: prefix,
+      number: n,
+      by: caller,
+      at: now,
+      until: now + s.repo.hold
+    })
+
+    {:ok, n}
+  end
+
+  defp claim(s, parent, caller, op, args) do
+    with {:ok, id} <-
+           Acts.claim(s.acts, caller, "repo:" <> s.name, nil, "repo:" <> op,
+             detail: %{args: args}
+           ) do
+      send(parent, {:row, self(), id})
+      {:ok, id}
+    end
+  end
+
+  # An act that ran and failed is `failed` with its time; a refusal before it ran has none.
+  defp settle(s, id, answer) do
+    case answer do
+      {:ok, v} ->
+        Acts.settle(s.acts, id, :verified, acted: true, answer: v)
+
+      {:refused, {:act_failed, _, _} = why} ->
+        Acts.settle(s.acts, id, :failed, acted: true, reason: why)
+
+      other ->
+        Acts.answered(s.acts, id, other)
+    end
+
+    answer
+  end
+end
