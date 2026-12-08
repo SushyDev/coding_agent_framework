@@ -581,7 +581,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         nonempty(turn_notices(ctx))
       end)
 
-    assert %{to_agent: "main", reply_to: "key:turn:test:r-own", text: told} = notice
+    assert %{to_agent: "main", reply_to: "key:turn:test:r-own", text: told, wake: 0} = notice
     assert told == "Delegate #{name}, in a turn of its own after its report:\n\nIt passed."
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :sys.get_state(ctx.delegates)

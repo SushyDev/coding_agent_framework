@@ -18,6 +18,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   `undelivered` (never typed or read: no waiter came within the wait bound, F-240), or
   `queued` again if it did not go
   in, under the `uuid` it was stored with; `again` says it was made due again, so it goes first.
+  `wake` is 0 for a quiet row (F-488): it never goes by itself, and rides the next waking row
+  to its addressee, `sending` with `via` `ride` and `at` that row's id while it is in flight.
   A row to the operator (a reply, a notice or an ask) is `kept` from its store: it is no
   session's, and no settle reads it (F-138's new-1, `Delivery.tla`'s `StoreRow`).
   A `waiter` row keeps `sent_at`, the wall-clock ms its text was handed on (the take bound runs
@@ -54,7 +56,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at ref quiet answered_by mode)a
+              delivered_at woke_at ref quiet answered_by mode wake)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -75,7 +77,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468), so each is added if missing.
+  # F-458, F-468, F-488), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -92,7 +94,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "ref TEXT",
     "quiet INTEGER NOT NULL DEFAULT 0",
     "answered_by TEXT",
-    "mode TEXT NOT NULL DEFAULT 'next_turn'"
+    "mode TEXT NOT NULL DEFAULT 'next_turn'",
+    "wake INTEGER NOT NULL DEFAULT 1"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -178,7 +181,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
-  `quiet`, `mode`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's
+  `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's
   `subtype` and `is_error`.
   """
   @spec store(db, map) :: integer | nil
@@ -202,6 +205,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       ref: row[:ref],
       quiet: if(row[:quiet], do: 1, else: 0),
       mode: row[:mode] || "next_turn",
+      wake: if(row[:wake] == false, do: 0, else: 1),
       created_at: now,
       updated_at: now
     ]

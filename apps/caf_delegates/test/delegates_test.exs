@@ -492,7 +492,8 @@ defmodule CodingAgentFramework.DelegatesTest do
         if turn_notices(ctx) != [], do: {:ok, :told}
       end)
 
-    assert [%{to_agent: "main", reply_to: ^key, text: text}] = turn_notices(ctx)
+    # Quiet (F-488): it never wakes the parent, and waits for the parent's next waking row.
+    assert [%{to_agent: "main", reply_to: ^key, text: text, wake: 0}] = turn_notices(ctx)
     assert text == "Delegate #{name}, in a turn of its own after its report:\n\non its own"
 
     # Never the report, and once: a later cue and a restart tell it no more.
@@ -549,9 +550,19 @@ defmodule CodingAgentFramework.DelegatesTest do
         if turn_notices(ctx) != [], do: {:ok, :told}
       end)
 
+    # A background notification's turn is told quietly (F-488): it waits for the parent's next
+    # waking row. The turn the parent's message began answers it, and that reply wakes.
     key = "key:turn:test:r-bg-#{u}"
-    assert [%{reply_to: ^key, text: text}] = turn_notices(ctx)
+    assert [%{reply_to: ^key, text: text, wake: 0}] = turn_notices(ctx)
     assert text =~ "in a turn of its own after its report:\n\nthe command ended"
+
+    {:ok, reply} =
+      await(fn ->
+        cue(ctx, current(ctx))
+        with [r] <- Enum.filter(rows(ctx), &(&1.reply_to == mu)), do: {:ok, r}, else: (_ -> nil)
+      end)
+
+    assert %{kind: "reply", from_agent: ^name, to_agent: "main", wake: 1} = reply
 
     assert [%{kind: "reply", text: ^report}] = Enum.filter(rows(ctx), &(&1.reply_to == u))
     assert %{status: "finished", report: "taken", text: ^report} = Table.get(ctx.dtable, id)

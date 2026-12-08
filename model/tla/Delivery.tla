@@ -281,6 +281,25 @@
 (* Intake restart left sending stays so. UnknownUnread makes an unknown    *)
 (* row due again once its turn ended, its marker unread: one whose answer  *)
 (* went in goes twice.                                                     *)
+(*                                                                         *)
+(* Quiet rows (F-488). A row its sender stored with `wake: false` (a       *)
+(* status line no one needs to answer, a delegate's turn of its own after  *)
+(* its report) never starts a turn by itself: Mailbox never marks it on    *)
+(* its own. It rides the next row that wakes its addressee, whatever that  *)
+(* row's transport (stream, waiter, typed or launch): at that row's mark,  *)
+(* each quiet row due to the addressee that no waking row precedes is      *)
+(* marked sending by `ride`, `at` the carrier, and its text goes in the    *)
+(* carrier's, ahead of it, in the order of the pick (Rides). It settles    *)
+(* as its carrier does (RideSettles): delivered with it; due again, first, *)
+(* when the carrier did not go in; unknown with it at a forced end. A call *)
+(* carries none, so a row a call would take waits while a quiet row is     *)
+(* due ahead of it. A quiet row is never given up on by the deliver bound  *)
+(* (it waits for a carrier, not for a turn's end), and a row to an         *)
+(* addressee that ended is ended, as any due row. A person's prompt or a   *)
+(* bare resume starts a turn Mailbox did not hand, so it carries none: the *)
+(* quiet row waits for the next carrier (F-488's findings). QuietWakes     *)
+(* marks a quiet row alone, and its turn starts with it; QuietDropped       *)
+(* settles the rides at the mark but leaves them out of the text.          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -305,6 +324,7 @@ CONSTANTS
                    \* background command still running (F-406)
     NowIds,        \* alone: rows stored with mode now (F-458)
     Blinds,        \* alone: interactive sessions whose pane the Inlet cannot read (F-540)
+    Quiets,        \* alone: a sender may store a message quiet, `wake: false` (F-488)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -352,7 +372,9 @@ Breaks == {
     "ToolContextStuck",      \* a now row no hold settles is never bounded, and an Intake restart strands it sending (F-458)
     "SettleFirst",           \* a now row is marked delivered at its take, before its answer is written (F-458)
     "UnknownUnread",         \* an unknown now row is due again once its turn ended, its marker unread (F-458)
-    "ScreenAgain"            \* a typed write the screen refused is typed again, with no bound (F-540)
+    "ScreenAgain",           \* a typed write the screen refused is typed again, with no bound (F-540)
+    "QuietWakes",            \* a quiet row is marked by itself, and starts a turn (F-488)
+    "QuietDropped"           \* a quiet row is settled at its carrier's mark, its text left out (F-488)
 }
 
 ASSUME Break \in Breaks
@@ -363,6 +385,7 @@ ASSUME Shells \subseteq Addrs \ Headless
 ASSUME NowIds \subseteq Ids
 ASSUME Blinds \subseteq Addrs \ Headless
 ASSUME ClientLeaves \in BOOLEAN /\ SelfTurns \in BOOLEAN /\ Continues \in BOOLEAN
+ASSUME Quiets \in BOOLEAN
 
 Framework == "framework"
 Nobody == "nobody"
@@ -371,7 +394,8 @@ NoResult == -1   \* no result since the last row went in
 Transports == {"stream", "waiter", "typed", "launch", "call"}
 NoRow == [from |-> Nobody, to |-> Nobody, kind |-> "none", re |-> 0, src |-> NoResult,
           st |-> "none", via |-> "none", at |-> 0, again |-> FALSE, woke |-> FALSE, wakes |-> 0,
-          unheard |-> FALSE, hook |-> "none", blind |-> FALSE, redrawn |-> FALSE]
+          unheard |-> FALSE, hook |-> "none", blind |-> FALSE, redrawn |-> FALSE,
+          quiet |-> FALSE]
 
 VARIABLES
     \* The addressee: an instancing spec gives its own state for these.
@@ -449,12 +473,29 @@ ForStart(i) == row[i].via = "launch" \/ (row[i].via = "stream" /\ row[i].at = 0)
 \* line as `idle` does (F-406). ShellRunning reads `shell` as running.
 Ended(a) == idle[a] /\ (~shell[a] \/ Break # "ShellRunning")
 
-\* The row Mailbox picks for its addressee: no row to it in flight, none before it.
+\* The row Mailbox picks for its addressee: no row to it in flight, no
+\* waking row before it. A quiet row is never picked: it rides (F-488).
 First(i) ==
     /\ row[i].st = "due"
+    /\ ~row[i].quiet \/ Break = "QuietWakes"
     /\ ~\E j \in To(row[i].to) : row[j].st = "sending"
                                      \/ (row[j].st = "unknown" /\ row[j].via = "tool_context")
-    /\ ~\E j \in Ids : Precedes(j, i)
+    /\ ~\E j \in Ids : Precedes(j, i) /\ ~row[j].quiet
+
+\* The quiet rows that ride row c's mark (F-488): every one due to c's
+\* addressee that no waking row due to it precedes.
+Rides(c) ==
+    {q \in To(row[c].to) \ {c} :
+        /\ row[q].st = "due" /\ row[q].quiet
+        /\ ~\E j \in To(row[c].to) : row[j].st = "due" /\ ~row[j].quiet /\ Precedes(j, q)}
+
+\* The rows a carrier's mark took along, still sending with it.
+Riding(c) == {q \in Ids : row[q].st = "sending" /\ row[q].via = "ride" /\ row[q].at = c}
+
+\* The rows of S in the pick's order: one made due again first, then oldest.
+Ahead(j, i) == (row[j].again /\ ~row[i].again) \/ (row[j].again = row[i].again /\ j < i)
+InPick(S) ==
+    [k \in 1..Cardinality(S) |-> CHOOSE i \in S : Cardinality({j \in S : Ahead(j, i)}) = k - 1]
 
 \* What the transport needs to reach i's addressee, a, at its process p now.
 Reaches(i, t) ==
@@ -507,16 +548,27 @@ Store(i, f, t, k) ==
 \* or the first stream row to a headless session in Launched, is marked
 \* while no process runs, for the one its start makes; a later stream row
 \* only once that process is Ready.
+\* The quiet rows due ahead of it ride the mark (F-488): marked sending by
+\* `ride`, `at` the carrier, their text in the carrier's. A call carries
+\* none, so it takes no row while one is due ahead of it. QuietDropped
+\* settles them at the mark and leaves their text out.
 Mark(i, t) ==
     LET a == row[i].to
         start == t = "launch" \/ (t = "stream" /\ a \in Launched /\ Break # "BriefAfterInit")
+        rides == Rides(i)
+        rode == IF Break = "QuietDropped" THEN [st |-> "delivered", via |-> "none"]
+                                          ELSE [st |-> "sending", via |-> "ride"]
     IN
     /\ up /\ a \in Addrs /\ First(i) /\ ~over[a]
     /\ IF pr[a] = 0 THEN start ELSE t # "launch" /\ (t # "stream" \/ Ready(a))
     /\ Ended(a) \/ t \in {"call", "waiter"} \/ Break = "IntoRunningTurn"
     /\ ~stopping[a] \/ Break = "MarkWhileStopping"
     /\ Reaches(i, t)
-    /\ row' = [row EXCEPT ![i].st = "sending", ![i].via = t, ![i].at = pr[a]]
+    /\ t = "call" => rides = {}
+    /\ row' = [j \in Ids |->
+                 IF j = i THEN [row[i] EXCEPT !.st = "sending", !.via = t, !.at = pr[a]]
+                 ELSE IF j \in rides THEN [row[j] EXCEPT !.st = rode.st, !.via = rode.via, !.at = i]
+                 ELSE row[j]]
     /\ hand' = hand \cup {i}
     /\ call' = IF t = "call" /\ call[i] = "waiting" THEN [call EXCEPT ![i] = "writing"] ELSE call
     /\ wrong' = wrong \cup (IF idle[a] \/ t \in {"call", "waiter"} THEN {} ELSE {"running turn"})
@@ -638,15 +690,19 @@ Reclaim(i) ==
 \* stream line joins a running turn, and so does a waiter's answer, queued
 \* until the turn's next tool boundary; typed keys start a turn once the
 \* session's own has ended.
+\* The rows riding it go in with it, ahead of it, in the pick's order
+\* (F-488); no turn answers them. A quiet row taken by itself starts a turn
+\* (`quiet woke`), which only QuietWakes allows.
 Take(i) ==
     LET a == row[i].to IN
     /\ wire[i] > 0 /\ pr[a] # 0 /\ (pr[a] = row[i].at \/ Break = "AnyProcess")
     /\ row[i].via \in {"stream", "waiter"} \/ idle[a]
     /\ wire' = [wire EXCEPT ![i] = @ - 1]
-    /\ tx' = [tx EXCEPT ![a] = Append(@, i)]
+    /\ tx' = [tx EXCEPT ![a] = @ \o InPick(Riding(i)) \o <<i>>]
     /\ fold' = [fold EXCEPT ![i] = "turn"]
     /\ last' = IF Break = "SelfReply" THEN [last EXCEPT ![a] = NoResult] ELSE last
     /\ wrong' = wrong \cup (IF pr[a] # row[i].at THEN {"other process"} ELSE {})
+                      \cup (IF row[i].quiet THEN {"quiet woke"} ELSE {})
     /\ UNCHANGED <<row, hand, claimed, waiter, call, rmem, unsure, lost>>
 
 \* stream: the replay of the line, read by the fold while its process runs.
@@ -709,6 +765,18 @@ SettleSeen(i, read) ==
           /\ row' = [row EXCEPT ![i] = DueAgain(i)]
     /\ wire' = IF gone THEN [wire EXCEPT ![i] = 0] ELSE wire
     /\ UNCHANGED <<hand, claimed, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* A quiet row riding carrier c settles as c did (F-488), read from the
+\* table alone: delivered with it; unknown with it at a forced end; due
+\* again, first, when c did not go in (due again, ended by NoStart, or
+\* given up on), so it rides the next carrier. Never dropped.
+RideSettles(q) ==
+    LET c == row[q].at IN
+    /\ up /\ row[q].st = "sending" /\ row[q].via = "ride" /\ row[c].st # "sending"
+    /\ row' = [row EXCEPT ![q] = CASE row[c].st = "delivered" -> Delivered(q)
+                                   [] row[c].st = "unknown"   -> [row[q] EXCEPT !.st = "unknown"]
+                                   [] OTHER                   -> DueAgain(q)]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* A row the typed write refused for good: in Wide (F-240), or refused on
 \* its session's screen (`blind`, F-540).
@@ -784,7 +852,7 @@ NoSign(i) == wire[i] = 0 /\ ~InTx(i)
 \* while the target's process runs.
 Expire(i) ==
     /\ up /\ Break # "NoDeliverBound" /\ i \notin hand
-    /\ \/ row[i].st = "due"
+    /\ \/ row[i].st = "due" /\ ~row[i].quiet
        \/ row[i].st = "sending" /\ row[i].via \in {"waiter", "typed"} /\ NoSign(i)
        \/ Break = "ExpireWentIn" /\ row[i].st = "sending" /\ row[i].via # "call"
     /\ pr[row[i].to] = 0 \/ Break = "ExpireWorking"
@@ -1301,10 +1369,18 @@ Init ==
 
 Mailbox(A) == A /\ UNCHANGED <<avars, alone>>
 
-\* A sender stores a row; the first to a headless session is its brief.
+\* A sender stores a row; the first to a headless session is its brief. A
+\* message may be quiet (F-488), a brief never. A quiet row is never a now row:
+\* a tool call's context takes none, so it waits for a waking row as any.
 Sends(i, s, a) ==
+    LET kind == IF a \in Headless \cup Launched /\ To(a) = {} THEN "brief" ELSE "msg" IN
     /\ i <= MaxSent /\ ~over[a]
-    /\ Store(i, s, a, IF a \in Headless \cup Launched /\ To(a) = {} THEN "brief" ELSE "msg")
+    /\ up /\ row[i].st = "none" /\ i = NextId
+    /\ \E quiet \in IF Quiets /\ kind = "msg" /\ i \notin NowIds THEN BOOLEAN ELSE {FALSE} :
+          row' = [row EXCEPT ![i] = [NoRow EXCEPT !.from = s, !.to = a, !.kind = kind, !.re = i,
+                                                  !.src = NoResult, !.st = "due",
+                                                  !.quiet = quiet]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
     /\ UNCHANGED <<avars, alone>>
 
 \* A take starts a turn; a call's write goes into the turn that called.
@@ -1475,6 +1551,7 @@ Steps ==
                       \/ Mailbox(ReplyStored(i) \/ NoticeStored(i) \/ GoOn(i))
                       \/ Mailbox(WaitBound(i)) \/ \E took \in BOOLEAN : Woken(i, took)
                       \/ Mailbox(ToolContextTimeout(i) \/ MarkerSettle(i))
+                      \/ Mailbox(RideSettles(i))
     \/ IntakeRestart
 
 Next ==
@@ -1494,7 +1571,8 @@ RowSteps(i) ==
     \/ Kept(Mailbox(\/ Refused(i) \/ Reclaim(i) \/ Deadline(i) \/ Written(i) \/ Told(i)
                     \/ CallerSeen(i) \/ SettleCut(i) \/ EndedFirst(i) \/ ReplyStored(i)
                     \/ NoticeStored(i) \/ GoOn(i) \/ ForceSettled(i) \/ WaitBound(i)
-                    \/ ToolContextTimeout(i) \/ MarkerSettle(i)))
+                    \/ ToolContextTimeout(i) \/ MarkerSettle(i)
+                    \/ RideSettles(i)))
 
 Fairness ==
     /\ WF_vars(Kept(FrameworkStarts))
@@ -1552,7 +1630,8 @@ TypeOK ==
                       /\ row[i].wakes \in 0..2
                       /\ row[i].redrawn \in BOOLEAN
                       /\ row[i].hook \in {"none", "held", "handed", "wrote"}
-                      /\ row[i].via \in Transports \cup {"none", "tool_context"}
+                      /\ row[i].via \in Transports \cup {"none", "tool_context", "ride"}
+                      /\ row[i].quiet \in BOOLEAN
                       /\ row[i].kind \in {"none", "msg", "brief", "resume", "reply", "notice",
                                          "ask", "answer", "expired"}
     /\ hand \subseteq Ids /\ claimed \subseteq Ids /\ unsure \subseteq Ids
@@ -1634,7 +1713,8 @@ CallInBound == ~late
 \* its way, waits for its evidence, as its sender would; a row to a target
 \* whose process runs waits for it (WorkingGets). NoDeliverBound breaks it.
 OpenSettles ==
-    \A i \in Ids : []<>~(row[i].st \in {"due", "sending"} /\ NoSign(i) /\ pr[row[i].to] = 0)
+    \A i \in Ids :
+        []<>(row[i].quiet \/ ~(row[i].st \in {"due", "sending"} /\ NoSign(i) /\ pr[row[i].to] = 0))
 
 \* The deliver bound never gives up on a row while its target's process
 \* runs (F-458): a target that works and replies keeps its rows. A wide or blind
@@ -1686,7 +1766,7 @@ Settled(i) ==
     \/ row[i].st = "unknown" /\ row[i].via # "tool_context" /\ row[i].to \in forced
     \/ row[i].st = "undelivered" /\ Waits(i)
 
-Arrives == \A i \in Ids : row[i].st = "due" ~> Settled(i)
+Arrives == \A i \in Ids : (row[i].st = "due" /\ ~row[i].quiet) ~> Settled(i)
 
 \* A row due to a session whose turn ended with a background command still
 \* running arrives, whether or not the command ever ends (F-406): the typed
@@ -1724,6 +1804,40 @@ UndeliveredTold ==
 \* The wake line is typed at most once per row, whatever restarts come
 \* between (F-240). WakeInMemory breaks it.
 WakeOnce == \A i \in Ids : row[i].wakes <= 1
+
+\* Quiet rows (F-488). A quiet row is delivered exactly once: a delivered
+\* one is in its addressee's transcript once. QuietDropped breaks it.
+QuietOnce == \A i \in Ids : row[i].quiet /\ row[i].st = "delivered" => Count(i) = 1
+
+\* A quiet row never starts a turn: no take hands it on by itself.
+\* QuietWakes breaks it.
+QuietNeverWakes == "quiet woke" \notin wrong
+
+\* A quiet row goes in no later than the start of the next turn Mailbox
+\* hands its addressee: while a waking row is in flight to it, by any
+\* transport but a call, no quiet row it could carry is left due ahead of it.
+QuietByNextTurn ==
+    \A c \in Ids :
+        row[c].st = "sending" /\ row[c].via \notin {"ride", "call"} /\ ~row[c].quiet
+          => ~\E q \in To(row[c].to) :
+                 /\ row[q].st = "due" /\ row[q].quiet /\ Ahead(q, c)
+                 /\ ~\E j \in To(row[c].to) : row[j].st = "due" /\ ~row[j].quiet /\ Precedes(j, q)
+
+\* A quiet row is never dropped: ended only once its addressee ended,
+\* unknown only by a forced end, and never given up on.
+QuietKept ==
+    \A i \in Ids : row[i].quiet =>
+        /\ row[i].st = "ended" => over[row[i].to]
+        /\ row[i].st = "unknown" => row[i].to \in forced
+        /\ row[i].st # "undelivered"
+
+\* A quiet row due while a waking row its addressee will take is due, one
+\* that does not go before it, goes in or ends with its addressee.
+QuietArrives ==
+    \A q \in Ids :
+        (/\ row[q].quiet /\ row[q].st = "due"
+         /\ \E c \in To(row[q].to) : row[c].st = "due" /\ ~row[c].quiet /\ ~Precedes(c, q))
+          ~> Settled(q)
 
 \* A delivered row whose turn ends, with a result or with its process's
 \* end, is answered under its key, unless its session ended for good.

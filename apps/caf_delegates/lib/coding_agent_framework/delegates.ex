@@ -1795,9 +1795,9 @@ defmodule CodingAgentFramework.Delegates do
   # TurnTold): a background command of its own woke it, and the turn answers no message. Once
   # its report is taken, each such turn that has ended is told to its parent as a notice, under
   # its result's uuid, which Mailbox takes once, so no restart tells it twice; never as the
-  # report. A headless one's turns are its `Stream` fold's `own`, and Mailbox stores its replies
-  # from that fold. An interactive one's are read from its transcript from the report's turn,
-  # the last only once its session reads the turn ended or its process is gone (F-257,
+  # report. It is told quietly: it rides the parent's next waking row (F-488). A headless
+  # one's turns are its `Stream` fold's `own`, and Mailbox stores its replies from that fold. An
+  # interactive one's are read from its transcript from the report's turn, the last only once its session reads the turn ended or its process is gone (F-257,
   # `Reply.tla`): a turn a message's mark is in answers that message, by Mailbox under the
   # message's key, and is never its own. A turn with no reply text tells nothing. A read that
   # fails decides nothing.
@@ -1984,10 +1984,16 @@ defmodule CodingAgentFramework.Delegates do
     put_in(s.turns[row.id], told)
   end
 
+  # Told quietly (F-488): a turn of its own never wakes the parent, which reads it with the
+  # next row that does. A turn a delivery from its parent began is never its own (the folds keep
+  # only a turn begun by a background command's notification, or a headless process's own, with
+  # no row in it): that turn answers the parent's row as a reply, which wakes it. A delegate
+  # that needs its parent awake says so with `message`.
   defp tell_turn(s, row, agent, %{uuid: uuid, text: text}) do
     text = "Delegate #{row.name}, in a turn of its own after its report:\n\n" <> text
     key = "turn:#{s.host}:#{uuid}"
-    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, key: key, kind: :notice))
+    opts = [key: key, kind: :notice, wake: false]
+    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, opts))
   end
 
   # An interactive delegate's report (F-137, `Delegate.tla`'s ReportAnswersTheBrief): the reply

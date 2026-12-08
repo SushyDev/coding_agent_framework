@@ -135,6 +135,43 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     assert is_integer(two_at)
   end
 
+  # Delivery.tla's QuietNeverWakes, QuietByNextTurn and QuietOnce by the waiter (F-488): a
+  # waiter with only quiet rows due gets nothing; the next waking row carries them, each with
+  # its own mark, ahead of its own text and in the order sent, and all settle by its lines.
+  test "quiet rows wait at an open waiter and go in ahead of the next waking row", ctx do
+    main = main(ctx)
+    m = mailbox(ctx)
+    {:ok, {:queued, q1}} = Mailbox.message(m, "d1", "main", "fyi one", wake: false)
+    {:ok, {:queued, q2}} = Mailbox.notify(m, "main", "fyi two", wake: false)
+
+    # The turn ends and its waiter waits: the quiet rows give it nothing.
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+
+    {:ok, true} =
+      await(fn ->
+        if Intake.waiter?(ctx.intake, "work", main.sid) == {:ok, true}, do: {:ok, true}
+      end)
+
+    cue(ctx)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q1)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q2)
+
+    {:ok, {:queued, go}} = Mailbox.message(m, "d1", "main", "go")
+    assert {2, text} = Task.await(turn, 10_000)
+    [u1, u2, ugo] = Enum.map([q1, q2, go], &Table.get(ctx.mtable, &1).uuid)
+
+    assert text ==
+             "From d1 (message): fyi one\n\n[delivery #{u1}]\n\n" <>
+               "From framework (message): fyi two\n\n[delivery #{u2}]\n\n" <>
+               "From d1 (message): go\n\n[delivery #{ugo}]"
+
+    for id <- [go, q1, q2] do
+      assert {:ok, %{status: "delivered"}} = until(ctx, id, &(&1.status == "delivered"))
+    end
+
+    assert %{via: "ride", at: ^go} = Table.get(ctx.mtable, q1)
+  end
+
   # Break_Delivery_SettleEarly's guard, the take bound (F-122's new-2): with no line of the row
   # past it, the row is due again, first, under its same uuid; an enqueued row is not, until
   # its process is gone with no take. A restart settles from the same evidence.

@@ -78,14 +78,26 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
       kind: "msg"
     })
 
+    # A quiet row (F-488) shows as one, pending for the next row that wakes the agent.
+    Mailbox.Table.store(mailbox, %{
+      from: "app-unit",
+      to: "app-main",
+      text: "fyi",
+      uuid: "row-3",
+      kind: "msg",
+      wake: false
+    })
+
     # The newest entry first, then the one before it by the older cursor, with no queue.
     assert {:ok, %{entries: [reply], next: next, older: older, queued: queued, reset: nil}} =
              CodingAgentFramework.conversation(instance, "app-main", limit: 1)
 
     assert %{kind: "assistant", uuid: "a1", text: "Looked."} = reply
 
-    assert [%{source: :framework, uuid: "row-2", from: "app-unit", status: "queued", text: ^text}] =
-             queued
+    assert [
+             %{source: :framework, uuid: "row-2", status: "queued", text: ^text, wake: true},
+             %{source: :framework, uuid: "row-3", status: "queued", wake: false}
+           ] = queued
 
     assert {:ok, %{entries: [prompt], older: nil, queued: nil}} =
              CodingAgentFramework.conversation(instance, "app-main", before: older)
@@ -103,7 +115,7 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
       [:append]
     )
 
-    assert {:ok, %{entries: [], queued: [%{source: :framework}, claude]}} =
+    assert {:ok, %{entries: [], queued: [%{source: :framework}, %{wake: false}, claude]}} =
              CodingAgentFramework.conversation(instance, "app-main", from: next)
 
     assert %{source: :claude_code, message: "row-2"} = claude
