@@ -19,6 +19,11 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   Inlet's of a menu (`press_kind/2`), the marker read back on the label before Enter. Its kind
   is not `:menu`, so its prompt's id is never a running session's menu's.
 
+  A new account's onboarding draws two screens before the trust dialog (F-499): the theme
+  picker (`:theme`) and the security notes (`:security_notes`). Each shows once a start, so its
+  kind is its key, and the operator's rule presses its selected default in any folder
+  (`first_run_option/1`).
+
   A start may show several menus one after another (F-206), so a start's menu is keyed by its
   read, as a running session's menu is (`Sessions.Menu`): its `at` is the wall-clock ms of the
   read that found it (`seen/3`), and its answer holds that `at`. A read of another menu (by its
@@ -36,10 +41,11 @@ defmodule CodingAgentFramework.Sessions.Dialog do
       {:refused, {:answered, "sent"}}
   """
 
-  @kinds [:trust, :imports, :start_menu]
+  @first_run [:theme, :security_notes]
+  @kinds [:trust, :imports, :start_menu] ++ @first_run
 
   @typedoc "A startup dialog's kind."
-  @type kind :: :trust | :imports | :start_menu
+  @type kind :: :trust | :imports | :start_menu | :theme | :security_notes
 
   @doc "The kinds a start meets before its first turn: those `Sessions` reads and answers."
   @spec kinds() :: [kind]
@@ -65,6 +71,10 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   """
   @spec preset_kinds() :: [kind]
   def preset_kinds, do: @kinds -- [:start_menu]
+
+  @doc "The kinds of a new account's onboarding screens (F-499), which the operator's rule answers."
+  @spec first_run_kinds() :: [kind]
+  def first_run_kinds, do: @first_run
 
   @doc "Whether a `Screen` reading is a startup dialog: a start's menu among them."
   @spec startup?(map) :: boolean
@@ -412,10 +422,33 @@ defmodule CodingAgentFramework.Sessions.Dialog do
   end
 
   @doc """
+  The option the operator's rule presses on a new account's onboarding screen (F-499): the one
+  selected, its default, while it may still be answered (`check/4`). Refused `{:no_first_run,
+  kind}` for another dialog.
+
+      iex> alias CodingAgentFramework.Sessions.Dialog
+      iex> row = %{dialog: %{kind: :theme, options: ["Auto", "Dark mode"], selected: "Dark mode"}, answers: nil}
+      iex> Dialog.first_run_option(row)
+      {:ok, "Dark mode"}
+      iex> Dialog.first_run_option(%{row | dialog: %{kind: :trust, options: ["No, exit"], selected: "No, exit"}})
+      {:refused, {:no_first_run, :trust}}
+  """
+  @spec first_run_option(map) :: {:ok, String.t()} | {:refused, term}
+  def first_run_option(row) do
+    case shown(row) do
+      %{kind: kind, selected: label} when kind in @first_run ->
+        with :ok <- check(row, kind, label), do: {:ok, label}
+
+      shown ->
+        {:refused, {:no_first_run, shown && shown.kind}}
+    end
+  end
+
+  @doc """
   The default of the app's `dialog:` callback: ask a person. Nothing answers a startup dialog
   on its own unless the app gives a callback that does, but for the trust and imports dialogs
-  of a folder the operator's rule names (`trust_option/1`, `imports_option/1`), which the
-  framework presses first.
+  of a folder the operator's rule names (`trust_option/1`, `imports_option/1`) and a new
+  account's onboarding screens anywhere (`first_run_option/1`), which the framework presses first.
 
       iex> CodingAgentFramework.Sessions.Dialog.ask(:trust, ["No, exit", "Yes, I trust this folder"])
       :ask

@@ -113,6 +113,10 @@
 (* In Prompt's terms the rule answers as the app does, for the two kinds   *)
 (* it names; its row in Acts names the framework. The code marks the rule's answer in the same write *)
 (* as the read's dialog, so no view sees it open; here they are two steps. *)
+(* The rule names a new account's first-run screens too (F-499), in any   *)
+(* folder: the theme picker ("theme") and the security notes ("notes"),   *)
+(* each answered by its selected default. A start's menu is never the     *)
+(* rule's (Break MenuByRule).                                            *)
 (* Models `Sessions`' rule (`ruled?/2`, `decide_by_rule/3`), the row's     *)
 (* `trust`, and `Mains`' `trusted: :checkout`.                             *)
 (*                                                                         *)
@@ -177,7 +181,8 @@ Breaks == {
     "ImportsAny",    \* the rule presses the imports dialog of a folder it does not name
     "ReleaseUnnamed", \* a start with no release goes unknown as `no_session_file`, as F-404 found
     "ViewerUnread",  \* a failed read of the pane reads as no dialog, as F-410's new-1 found
-    "ScreenUnread"   \* an unrecognized screen reads as no dialog, as F-424's new-1 found
+    "ScreenUnread",  \* an unrecognized screen reads as no dialog, as F-424's new-1 found
+    "MenuByRule"     \* the rule presses a start's menu as it presses a first-run screen
 }
 
 ASSUME Break \in Breaks
@@ -186,9 +191,13 @@ ASSUME ReleaseFails \in BOOLEAN
 ASSUME ViewerFails \in BOOLEAN
 ASSUME ScreenStrange \in BOOLEAN
 
-\* The kinds the operator's rule answers, of a folder it names: the trust dialog (F-286) and the
-\* imports dialog (F-313).
-RuleKinds == IF Trusted THEN {"trust", "imports"} ELSE {}
+\* A new account's first-run screens (F-499): the theme picker, then the security notes. The
+\* rule answers them in any folder.
+FirstRunKinds == {"theme", "notes"}
+
+\* The kinds the operator's rule answers: the first-run screens anywhere, and of a folder it
+\* names, the trust dialog (F-286) and the imports dialog (F-313).
+RuleKinds == FirstRunKinds \cup (IF Trusted THEN {"trust", "imports"} ELSE {})
 
 \* The order 2.1.322 shows them in (F-140's captures), for the configurations.
 TrustThenImports == <<"trust", "imports">>
@@ -198,6 +207,13 @@ TrustOnly == <<"trust">>
 
 \* A new account's onboarding: the trust dialog, then two menus no rule names (F-206).
 TrustThenMenus == <<"trust", "menu", "menu">>
+
+\* A new account's first start (F-499): its onboarding, the theme picker and the security notes,
+\* then the trust dialog (2.1.322 shows the onboarding first), then a menu no rule names.
+FirstRunThenTrust == <<"theme", "notes", "trust", "menu">>
+
+\* The onboarding, then the trust dialog alone: the fast check.
+FirstRunOnly == <<"theme", "notes", "trust">>
 
 N == Len(Dialogs)
 Reads == 1..N
@@ -272,6 +288,7 @@ P == INSTANCE Prompt WITH
        Break <- CASE Break = "AutoAnswer" -> "AnyAnswerer"
                   [] Break = "TrustAny" -> "AnyAnswerer"
                   [] Break = "ImportsAny" -> "AnyAnswerer"
+                  [] Break = "MenuByRule" -> "AnyAnswerer"
                   [] Break = "RetryUnknown" -> "RetryUnknown"
                   [] Break = "PromptInMemory" -> "InMemory"
                   [] OTHER -> "none",
@@ -349,14 +366,16 @@ Callback ==
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
                    wrong, unasked, killedOn>>
 
-\* The operator's rule, at a trust or imports dialog it reads of a folder the rule names: "yes",
-\* claimed and marked first, as the app's callback is. Under TrustAny the rule presses the trust
-\* dialog of any folder, and under ImportsAny the imports dialog.
+\* The operator's rule, at a first-run screen it reads in any folder (F-499), or a trust or imports
+\* dialog of a folder the rule names: "yes" (a first-run screen's selected default), claimed and
+\* marked first, as the app's callback is. Under TrustAny the rule presses the trust dialog of any
+\* folder, under ImportsAny the imports dialog, and under MenuByRule a start's menu.
 Rule ==
     /\ up /\ status = "dialog" /\ shown # 0 /\ pst[shown] = "open" /\ shown \notin cleared
     /\ \/ Dialogs[shown] \in RuleKinds
        \/ Break = "TrustAny" /\ Dialogs[shown] = "trust"
        \/ Break = "ImportsAny" /\ Dialogs[shown] = "imports"
+       \/ Break = "MenuByRule" /\ Dialogs[shown] = "menu"
     /\ P!Answer(shown, "app", "yes")
     /\ asked' = IF Dialogs[shown] \in RuleKinds THEN asked \cup {shown} ELSE asked
     /\ UNCHANGED <<at, live, status, shown, up, restarts, call, results, cleared, lease, sent,
@@ -747,7 +766,8 @@ UnknownNamed == status = "unknown" => why \in {"release", "viewer", "screen"}
 \* Past the dialogs, the start goes on: the row runs.
 GoesOn == (at = N + 1 /\ live) ~> (status = "running" \/ ~live)
 
-\* In a folder the rule names, the trust and imports dialogs pass with no person (F-286, F-313):
+\* The first-run screens anywhere, and in a folder the rule names the trust and imports dialogs,
+\* pass with no person (F-286, F-313, F-499):
 \* each leaves the pane, the process ends, or its press is unknown or cut, for a person as any
 \* such press; a person who clears a cut press answers it then.
 RulePasses ==
