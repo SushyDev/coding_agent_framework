@@ -4718,12 +4718,59 @@ recorded once and never tried again (`Records.tla`'s `ReadStart`, `EventOnce`;
 and its start's key. The one writer takes the events and the hand moves in turn, each reading
 the status it moves from, so a race of the two leaves a history along the table.
 
+**Repo acts** (F-492, `RepoActs.tla`). An app may keep records of its own in a git repo, with a
+script of its own that files and lands them. Main sessions ran that script by hand: a fetch, a
+detached checkout of `origin/main`, the script's act, and a next record number from a listing.
+Several mains share one checkout, so their runs interleaved. The framework runs them instead.
+The repo and its acts are the app's config, never the framework's code:
+
+- **Config.** `repo_acts: %{name => %{path, remote_branch, timeout, wait, hold, projects,
+  acts}}`, and optionally `delegates: true` (`RepoActs.Spec`, checked by `Config`). Two repos
+  never share a path. Each act is `%{argv, args}`, and `lands: folder` for a land, the folder
+  relative to the checkout whose numbers it lands. The argv is a list of words, never a shell
+  line: its first word is the program (absolute, or relative to the checkout), and every hole,
+  `{:arg, name}`, is a declared arg. An arg is a string, an absolute path strictly under the
+  act's roots (checked on its physical form, every symlink and `..` resolved, and passed in
+  that form), or a list of either. A word with a NUL is refused `:nul`, and one that begins
+  with `-` is refused `:option`; every other word reaches the program as it is.
+- **One process per repo** (`CodingAgentFramework.RepoActs`, the part `{:repo_acts, name}`,
+  before `MCP`) takes each call in turn and runs the turn in a task it does not link to, so it
+  still answers while an act runs and outlives a task that crashes. A turn first cleans the
+  checkout to `origin/<remote_branch>` as fetched: a left `index.lock` refuses the turn
+  `{:refused, :checkout_locked}` and stays for a person to look at; a rebase or a merge left
+  over is aborted; then `git fetch -q origin`, `git checkout -f --detach`, `git reset --hard`
+  and `git clean -ffd`. Every git runs with `core.hooksPath=/dev/null`. Then the act's argv
+  runs in the checkout. Each command runs within `timeout`, keeps at most the tail of its
+  output, and its group ends with the task by the reaper. Acts on a repo never overlap
+  (`OneAtATime`) and each starts from a clean checkout of the remote (`StartsFetched`). An
+  act answers `{:ok, last_line}` or `{:refused, {:act_failed, exit, last_line}}`; a command
+  past its timeout `{:unknown, {:timeout, ms}}`; a task that crashes `{:unknown, {:crash,
+  why}}`, its rows settled `unknown`. A call taken after `wait` ms in the queue is refused
+  `{:waited, ms}` and never runs; one whose caller is gone is dropped. `then` runs a second
+  act in the same turn once the first succeeds, from the checkout the first left, with its
+  args checked just before it runs, and answers both lines.
+- **Next numbers.** `next_number(folder, prefix)` takes a turn too: the highest number of the
+  prefix in the folder at `origin/<remote_branch>`, or the highest ever handed out there, an
+  ended reservation's included, plus one. Numbers only grow, so none is handed out twice
+  (`HeldOnce`). The number is reserved (`repo_reservations`) until an act with `lands:
+  folder`, for that folder, names a path whose last part begins with it (`K-12` begins
+  `K-12-title.md`, not `K-123.md`), or until `hold` ms pass (`ReservedOnce`,
+  `EndsByLandOrDeadline`).
+- **Rows and reach.** Each act, and each next number, is a row in `Acts` before it runs, with
+  the caller, the repo, the act and its args, settled with its outcome. The operator reaches
+  every repo, a main session the repos of its project, and a delegate only with `delegates:
+  true`; anyone else is refused `{:not_allowed, caller}`.
+- **The verb.** `records(act: "repo", repo, op, args, then: {op, args})`, where `op` is an act
+  the repo declares or `next_number` (args `folder`, `prefix`). It answers the act's lines, or
+  the key reserved, as `K-12`.
+
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,
 `create`'s `asked: true`, `mark`), `Records.stop_rule/3` for the app's held `Stop`, and the
 sweep after a start. F-431 builds the moves by events on starts and proofs. F-431b keeps the
 branches a landing merged (`Mains.landed/2`); the moves to `landing` and `landed` stay by hand
-until `Stacks` announces them. F-432 imports old keys as aliases, with their records.
+until `Stacks` announces them. F-432 imports old keys as aliases, with their records. F-492
+builds the repo acts.
 
 ## State that never lags or lies
 
