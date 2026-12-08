@@ -580,13 +580,15 @@ defmodule CodingAgentFramework.ConfigTest do
       :fd => 0,
       :prefixes => %{"app" => "CAT"},
       :short => %{resource: "slot", reserve: 1, under: 1_800_000},
-      :open_work => [until_flags: [{"check", "--timeout"}]]
+      :open_work => [until_flags: [{"check", "--timeout"}]],
+      :boolean => false
     }
 
     bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " ", :fd => -1}
     bad = Map.merge(bad, %{by_class: %{main: 1}, prefixes: %{"app" => "cat-1"}})
     bad = Map.put(bad, :short, %{resource: "slot", reserve: 0, under: 1})
     bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
+    bad = Map.put(bad, :boolean, "false")
 
     for {part, options} <- Config.parts(), {option, type} <- options do
       {kind, value} =

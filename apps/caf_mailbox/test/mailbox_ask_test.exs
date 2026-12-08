@@ -67,7 +67,8 @@ defmodule CodingAgentFramework.MailboxAskTest do
     atoms = %{header: "Tests", question: "Run all?", options: [], multiSelect: true}
     opts = for l <- ~w(Yes No), do: %{label: l, description: l}
 
-    assert {:ok, {:asked, id}} =
+    # A main session's ask also answers the line to push it (F-483, `MailboxPushTest`).
+    assert {:ok, {:asked, id, _push}} =
              Mailbox.ask(m, "main", [question("Base"), %{atoms | options: opts}])
 
     assert {:ok, {:asked, other_id}} = Mailbox.ask(m, "d1", [one])
@@ -88,7 +89,8 @@ defmodule CodingAgentFramework.MailboxAskTest do
     assert %{to_agent: "operator", kind: "ask", status: "kept", attempt: nil} =
              Table.get(ctx.mtable, id)
 
-    assert Table.open_rows(ctx.mtable) == []
+    # Only d1's push to its main session waits to go (F-483).
+    assert [%{kind: "notify", to_agent: "main"}] = Table.open_rows(ctx.mtable)
 
     assert {:refused, :no_ask} = Mailbox.asked(m, 999)
   end
@@ -185,7 +187,7 @@ defmodule CodingAgentFramework.MailboxAskTest do
     until_taken(ctx, ["message #{brief}"])
     m = ctx.mailbox
     {:ok, {:asked, id}} = Mailbox.ask(m, "d1", [question("Base"), question("Do", true)])
-    {:ok, {:asked, mine}} = Mailbox.ask(m, "main", [question("Base")])
+    {:ok, {:asked, mine, _push}} = Mailbox.ask(m, "main", [question("Base")])
 
     assert {:refused, :not_answered} = Mailbox.check_answer(m, "d1", id)
     assert {:refused, :not_yours} = Mailbox.check_answer(m, "main", id)

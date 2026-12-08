@@ -219,7 +219,9 @@ defmodule CodingAgentFramework.Mailbox do
   F-301; every row may by default); `sessions:`, the host's `Sessions`, which writes a switch's
   confirmed model or effort on the agent row (`set_model/4`, `set_effort/4`), with that switch's
   bounds in ms, `switch_wait:` (60 000), `switch_read_back:` (10 000) and `switch_fresh:` (30 000),
-  which a config's `parts` may set.
+  which a config's `parts` may set; `notify_asks:` (true by default), whether an ask has its
+  asker's main session push it to the operator's phone (`ask/4`, F-483), which `parts` may set
+  too.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -309,7 +311,9 @@ defmodule CodingAgentFramework.Mailbox do
   result is never read as a reply to it: a delegate's turn of its own told to its parent
   (F-155); or `:prompt`, a notice from agent `from:` (an agent of the tree), that it waits on a
   person (F-179, `Prompts`): the addressee reads it as `From <from> (prompt): <text>`, and no
-  turn answers it either. Answers `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or
+  turn answers it either; or `:notify`, the framework's word to a main session to push an ask
+  to the operator's phone (F-483, `ask/4`), which no turn answers. Answers
+  `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or
   `{:refused, reason}` with no row (`{:bad, :kind}` for another kind).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
@@ -479,6 +483,13 @@ defmodule CodingAgentFramework.Mailbox do
   for the app as a reply to the operator is, and never delivered: nothing waits on it. Answers
   at once `{:ok, {:asked, id}}`, or `{:refused, reason}` with no row: `Grants`' reason,
   `:no_operator`, `{:not_an_agent, from}` for the operator itself, or `{:bad, :questions}`.
+
+  The push (F-483): the asker's main session, the root of its tree, has the operator's phone
+  told of the ask through Claude Code's PushNotification (`Ask.push/4`, the first question's
+  header). A main session's own ask answers `{:ok, {:asked, id, line}}`, the line for its
+  `ask` tool's answer. A delegate's ask stores a row of kind `notify` from `framework` to its
+  main session, keyed `notify:<id>` as `notify/4` keys one, and delivered as any message is.
+  Option `notify_asks: false` of `start_link/1` turns both off.
 
       Mailbox.ask(mailbox, "app-unit-review", [question])
       #=> {:ok, {:asked, 12}}
@@ -813,6 +824,7 @@ defmodule CodingAgentFramework.Mailbox do
         })
 
       s = Map.put(s, :seated, Keyword.get(opts, :seated, fn _ -> true end))
+      s = Map.put(s, :notify_asks, Keyword.get(opts, :notify_asks, true))
       bound = Keyword.get(opts, :deliver_bound, @deliver_bound)
       s = Map.merge(s, %{deliver_bound: bound, expiry: nil})
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
@@ -896,7 +908,7 @@ defmodule CodingAgentFramework.Mailbox do
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
   defp handle_request({:notify, to, text, key, kind, from}, _from, s) do
-    with true <- kind in [:msg, :notice, :prompt] or {:refused, {:bad, :kind}},
+    with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
@@ -927,7 +939,9 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_binary(from) or {:refused, {:bad, :message}},
          true <- operator != nil or {:refused, :no_operator},
          true <- from != operator or {:refused, {:not_an_agent, from}},
-         :ok <- Grants.may_use?(s.grants, from) do
+         :ok <- Grants.may_use?(s.grants, from),
+         # Read before the ask is stored, so a tree that cannot name the main stores nothing.
+         {:ok, root} <- if(s.notify_asks, do: Grants.main_of(s.grants, from), else: {:ok, nil}) do
       row = %{from: from, to: operator, text: JSON.encode!(questions), kind: "ask"}
 
       case put(s, Map.put(row, :uuid, Stream.uuid())) do
@@ -936,7 +950,7 @@ defmodule CodingAgentFramework.Mailbox do
 
         id ->
           announce(s, id)
-          {:reply, {:ok, {:asked, id}}, s}
+          pushed(s, from, id, hd(questions)["header"], root)
       end
     else
       refused -> {:reply, refused, s}
@@ -981,7 +995,7 @@ defmodule CodingAgentFramework.Mailbox do
       # The labels as the app gave them, beside the agent's text (F-138's new-3).
       row = Map.put(row, :answer, JSON.encode!(answers))
 
-      settle_ask(s, row)
+      settle_ask(s, id, row)
     else
       %{} -> {:reply, {:refused, :no_ask}, s}
       refused -> {:reply, refused, s}
@@ -1018,7 +1032,7 @@ defmodule CodingAgentFramework.Mailbox do
          true <- (is_binary(reason) and String.trim(reason) != "") or {:refused, {:bad, :reason}} do
       text = "Ask #{id} was withdrawn: " <> (reason |> String.split() |> Enum.join(" "))
       row = %{from: m.to_agent, to: m.from_agent, text: text, kind: "withdrawn"}
-      settle_ask(s, Map.merge(row, %{uuid: Stream.uuid(), reply_to: m.uuid}))
+      settle_ask(s, id, Map.merge(row, %{uuid: Stream.uuid(), reply_to: m.uuid}))
     else
       %{} -> {:reply, {:refused, :no_ask}, s}
       refused -> {:reply, refused, s}
@@ -1442,10 +1456,30 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
-  defp settle_ask(s, row) do
+  defp settle_ask(s, ask_id, row) do
     case put(s, row) do
-      nil -> {:reply, {:refused, :settled}, s}
-      id -> stored(s, id)
+      nil ->
+        {:reply, {:refused, :settled}, s}
+
+      id ->
+        unpushed(s, ask_id)
+        stored(s, id)
+    end
+  end
+
+  # F-483: a push for an ask that is settled would only call the operator to nothing. Its
+  # notify row, still queued and in no hand, ends undelivered, as the deliver bound ends one
+  # (`Delivery.tla`'s `Expire`); a row already going in is left to its transport.
+  defp unpushed(s, ask_id) do
+    handing = handing(s)
+
+    case Table.answer(s.db, "key:notify:#{ask_id}") do
+      %{status: "queued"} = m ->
+        unless MapSet.member?(handing, m.id),
+          do: write(s, m, status: "undelivered", attempt: {:ask_settled, ask_id})
+
+      _ ->
+        :ok
     end
   end
 
@@ -1454,6 +1488,21 @@ defmodule CodingAgentFramework.Mailbox do
   defp stored(s, id) do
     announce(s, id)
     {:reply, {:ok, {:queued, id}}, s, {:continue, :settle}}
+  end
+
+  # F-483: the push for an ask comes from the asker's main session, the one on Remote Control.
+  # A main session reads its line in the ask's answer; a delegate's main is told by a row keyed
+  # by the ask, so a second store of it is dropped.
+  defp pushed(s, _from, id, _header, nil), do: {:reply, {:ok, {:asked, id}}, s}
+
+  defp pushed(s, from, id, header, %{main: from, project: project}),
+    do: {:reply, {:ok, {:asked, id, Ask.push(:self, project, id, header)}}, s}
+
+  defp pushed(s, _from, id, header, %{main: main, project: project}) do
+    text = Ask.push(:notify, project, id, header)
+    row = %{from: @framework, to: main, text: text, uuid: Stream.uuid(), kind: "notify"}
+    stored_quietly(s, put(s, Map.put(row, :reply_to, "key:notify:#{id}")))
+    {:reply, {:ok, {:asked, id}}, s, {:continue, :settle}}
   end
 
   defp shown({:refused, _} = refused), do: refused
