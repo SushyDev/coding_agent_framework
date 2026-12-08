@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.MCP do
   refusal included. It answers `{:ok, value}`, `{:refused, reason}` or `{:unknown, reason}`:
 
   - `message(to, text)`: `Grants.may_message?/3`, then the mailbox's `message/5`, with its
-    optional `key`, `ref`, `quiet` and `mode` (`"queue"` or `"steer"`, F-458; null is the default,
+    optional `key`, `ref`, `quiet` and `mode` (`"steer"` or `"next_turn"`, F-458; null is the default, `steer`,
     and any other value is refused `{:bad, :mode}`);
   - `start_delegate(project, branch, model, brief)`: `Grants.may_start_delegate?/3`, then the
     delegates' `start_delegate/7` with the caller as parent (the operator names a main session
@@ -364,10 +364,11 @@ defmodule CodingAgentFramework.MCP do
           "A key is yours and per recipient: the same key to another agent is another message. " <>
           "Set `ref` to the unit or record key the message is about (at most 64 bytes: " <>
           "letters, digits, `_`, `.`, `-`), and `quiet: true` on a progress report; a panel " <>
-          "groups and shows them by these. `mode` is `queue` (the default: it goes in when the " <>
-          "agent's turn has ended) or `steer`: it goes into the agent's running turn at its " <>
-          "next tool call, or at the turn's end as a queued one when no tool call comes; to an " <>
-          "idle agent it goes as a queued one. A null `mode` is the default.",
+          "groups and shows them by these. `mode` is `steer` (the default: it goes into the " <>
+          "agent's running turn at its next tool call, or at the turn's end when no tool call " <>
+          "comes; to an idle agent it goes at once) or `next_turn`: it waits for the agent's " <>
+          "turn to end. A null `mode` is the default. A message to an agent whose process " <>
+          "runs never expires.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -376,7 +377,7 @@ defmodule CodingAgentFramework.MCP do
           key: %{type: "string"},
           ref: %{type: "string"},
           quiet: %{type: "boolean"},
-          mode: %{type: "string", enum: ["queue", "steer"]}
+          mode: %{type: "string", enum: ["steer", "next_turn"]}
         },
         required: ["to", "text"]
       }
@@ -2319,8 +2320,8 @@ defmodule CodingAgentFramework.MCP do
 
   # A message's mode (F-458): the two names `Mailbox` takes, and anything else as it came, which
   # `Mailbox` refuses by name, `{:bad, :mode}`.
-  defp mode("queue"), do: :queue
   defp mode("steer"), do: :steer
+  defp mode("next_turn"), do: :next_turn
   defp mode(other), do: other
 
   # A list with a string in it and nothing else; a tail that is no list is not one either.

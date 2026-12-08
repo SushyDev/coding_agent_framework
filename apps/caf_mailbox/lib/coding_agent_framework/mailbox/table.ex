@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   has one wake line at most, across restarts. A reply or a notice names the uuid of the
   row it answers in `reply_to` (the report is the reply to the brief's uuid), with a result's
   `subtype` and `is_error`. A message keeps the `ref` its sender gave (a unit or record key)
-  and `quiet`, 1 when its sender marked it quiet (F-449), and its `mode`, `queue` or `steer`
+  and `quiet`, 1 when its sender marked it quiet (F-449), and its `mode`, `steer` or `next_turn`
   (F-458): a steer row may go into a running turn by its next tool call's hook, and is then
   `delivered` with `via` `steer`. `reply_to` and `uuid` are unique, so
   one row has one answer, and a
@@ -71,7 +71,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "ref TEXT",
     "quiet INTEGER NOT NULL DEFAULT 0",
     "answered_by TEXT",
-    "mode TEXT NOT NULL DEFAULT 'queue'"
+    "mode TEXT NOT NULL DEFAULT 'next_turn'"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -119,7 +119,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
       again: if(row[:again], do: 1, else: 0),
       ref: row[:ref],
       quiet: if(row[:quiet], do: 1, else: 0),
-      mode: row[:mode] || "queue",
+      mode: row[:mode] || "next_turn",
       created_at: now,
       updated_at: now
     ]

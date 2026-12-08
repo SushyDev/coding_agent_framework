@@ -203,9 +203,13 @@
 (* (SettleReplay, SettleExit, SettleSeen), a refinement of Read then Apply *)
 (* with nothing between them.                                              *)
 (*                                                                         *)
-(* The deliver bound (F-440). No row stays open for ever with no sign of   *)
-(* going in, whatever its addressee does: a turn that never ends, a seat   *)
-(* never held, no transport. Past `deliver_bound:` (Expire) a row still    *)
+(* The deliver bound (F-440, F-458). No row stays open for ever with no    *)
+(* sign of going in while no process of its addressee runs: the target is *)
+(* gone, or idle with no session. A row to a target whose process runs is *)
+(* never given up on: a turn that works for hours gets it by a tool call's *)
+(* steer or at its end (WorkingGets, under WorkSpec, whose running turns   *)
+(* make tool calls); AliveNeverExpires says so, and ExpireWorking breaks   *)
+(* it. Past `deliver_bound:` (Expire) a row still                          *)
 (* due, or sending by a waiter or a typed write with no text on its way   *)
 (* and none in its transcript, is undelivered, final. Its sender gets an   *)
 (* `expired` notice under a key of its own, so a reply that comes later    *)
@@ -326,6 +330,7 @@ Breaks == {
     "NoDeliverBound",        \* an open row has no bound: it waits for its turn for ever (F-440)
     "WindowOnly",            \* a launch row is read through its window alone, not its session's fold (F-440)
     "ExpireWentIn",          \* the deliver bound gives up on a row that went in or is on its way (F-440)
+    "ExpireWorking",         \* the deliver bound gives up on a row whose target's process runs (F-458)
     "SteerTwice",            \* a steer row's settle is lost after its write went in, and it is due again (F-458)
     "SteerStuck",            \* a steer row no hold settles is never bounded, and an Intake restart strands it sending (F-458)
     "SettleFirst",           \* a steer row is marked delivered at its take, before its answer is written (F-458)
@@ -717,13 +722,18 @@ NoSign(i) == wire[i] = 0 /\ ~InTx(i)
 \* (its deadline, its handler's end, a restart). A launch row waits while
 \* its start's process lives, and once it is gone its row is due again
 \* first. A stream row written to its process waits for that process. The
-\* row is undelivered, final, and its sender is told. NoDeliverBound has no
-\* bound; ExpireWentIn gives up on any open row, as the first build did.
+\* row is undelivered, final, and its sender is told. Only while no process
+\* of its target runs (F-458): the target is gone, or idle with no session.
+\* A row to a target that works waits for its steer or its turn's end, for
+\* as long as the target lives. NoDeliverBound has no bound; ExpireWentIn
+\* gives up on any open row, as the first build did; ExpireWorking gives up
+\* while the target's process runs.
 Expire(i) ==
     /\ up /\ Break # "NoDeliverBound" /\ i \notin hand
     /\ \/ row[i].st = "due"
        \/ row[i].st = "sending" /\ row[i].via \in {"waiter", "typed"} /\ NoSign(i)
        \/ Break = "ExpireWentIn" /\ row[i].st = "sending" /\ row[i].via # "call"
+    /\ pr[row[i].to] = 0 \/ Break = "ExpireWorking"
     /\ row' = TellExpired(i, [row EXCEPT ![i].st = "undelivered"])
     /\ claimed' = claimed \ {i}
     /\ UNCHANGED <<hand, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
@@ -842,17 +852,19 @@ SteerTimeout(i) ==
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* The marker settle: an unknown steer row whose `[delivery <uuid>]` is in
-\* its addressee's transcript is delivered; one whose turn has ended (or
-\* whose process is gone) with no marker is due again, first. The turn's
-\* end is read before the transcript, and a held hook holds its turn, so
-\* no write of it comes after that read. Under UnknownUnread the row is due
-\* again once its turn ended, its transcript unread.
+\* its addressee's transcript is delivered. With no marker it is due again,
+\* first, once no write of it can still come: its turn has ended (or its
+\* process is gone), and a held hook holds its turn; or no hold carries it
+\* (`hook` none: its plug is gone, or Intake restarted), so a turn that
+\* works for ever still gets it (F-458). The code reads the second only
+\* past the hook's own timeout and a line's latency. Under UnknownUnread the
+\* row is due again once its turn ended, its transcript unread.
 MarkerSettle(i) ==
     LET a == row[i].to IN
     /\ up /\ SteerUnknown(i)
     /\ IF InTx(i) /\ Break # "UnknownUnread"
          THEN row' = [row EXCEPT ![i].st = "delivered"]
-         ELSE /\ idle[a] \/ pr[a] # row[i].at
+         ELSE /\ idle[a] \/ pr[a] # row[i].at \/ row[i].hook = "none"
               /\ row' = [row EXCEPT ![i] = DueAgain(i)]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
@@ -1459,6 +1471,15 @@ NextBound == Next \/ \E i \in Ids : Kept(Mailbox(Expire(i)))
 
 BoundSpec == Init /\ [][NextBound]_vars /\ BoundFairness
 
+\* A target that works (F-458): BoundSpec, whose turns need never end, with
+\* the tool calls of a running turn strongly fair, each take and each
+\* hold's hand of its answer, as a long turn makes a call at each step.
+WorkFairness ==
+    \A a \in Addrs : /\ SF_vars(Kept(Mailbox(SteerTake(a))))
+                    /\ SF_vars(Kept(Mailbox(SteerHand(a))))
+
+WorkSpec == BoundSpec /\ WorkFairness
+
 -----------------------------------------------------------------------------
 (* What must hold *)
 
@@ -1543,12 +1564,29 @@ ForcedSettles ==
 \* reader's step, never Mailbox's. ReadInMailbox breaks it.
 CallInBound == ~late
 
-\* No row stays open for ever with no sign of going in, whatever its
-\* addressee does (F-440): checked under BoundSpec, with no fairness for a
-\* session's step. A row that went in, or whose text is on its way, waits
-\* for its evidence, as its sender would. NoDeliverBound breaks it.
+\* No row stays open for ever with no sign of going in while no process of
+\* its addressee runs (F-440, F-458): checked under BoundSpec, with no
+\* fairness for a session's step. A row that went in, or whose text is on
+\* its way, waits for its evidence, as its sender would; a row to a target
+\* whose process runs waits for it (WorkingGets). NoDeliverBound breaks it.
 OpenSettles ==
-    \A i \in Ids : []<>~(row[i].st \in {"due", "sending"} /\ NoSign(i))
+    \A i \in Ids : []<>~(row[i].st \in {"due", "sending"} /\ NoSign(i) /\ pr[row[i].to] = 0)
+
+\* The deliver bound never gives up on a row while its target's process
+\* runs (F-458): a target that works and replies keeps its rows. A wide
+\* row's wait bound is apart (F-240). ExpireWorking breaks it.
+AliveNeverExpires ==
+    [][\A i \in Ids \ Wide : row[i].st # "undelivered" /\ row'[i].st = "undelivered"
+                               => pr[row[i].to] = 0]_vars
+
+\* A target whose turn runs and makes tool calls gets its steer rows, by a
+\* tool call's steer or at its turn's end, however long the turn (F-458):
+\* checked under WorkSpec, which drops a turn's end and keeps the tool
+\* calls. A due steer row is not left due for ever while its target works,
+\* in a turn a row started: a person's prompt may keep a typed row in
+\* flight for the whole turn, which blocks every take (F-458's new-16).
+WorkingGets ==
+    \A i \in Steers : []<>~(row[i].st = "due" /\ pr[row[i].to] # 0 /\ ~idle[row[i].to])
 
 \* The sender of a row that went in, or whose text is on its way, is never
 \* told it is undelivered (F-440). ExpireWentIn breaks it.

@@ -492,12 +492,14 @@ defmodule CodingAgentFramework.Mailbox.Transport.Steer do
   ended after it was handed the answer, or no hold settled the row within `Mailbox`'s
   `steer_bound:`) the row is `unknown`, and its mark in the session's transcript settles it.
 
-  The mark found is delivery. The turn the row was taken for ended with none is due again,
-  first: its end is read before the transcript, and the held hook held that turn, so no write
-  of the row comes after the end.
+  The mark found is delivery. With none, the row is due again, first, once no write of it can
+  still come. Either the turn it was taken for ended: its end is read before the transcript,
+  and the held hook held that turn. Or `bound` ms passed since the take, past the hook's own
+  10 s timeout, and `grace` ms more for the line to reach the transcript: a turn that works for
+  hours still gets the row (`Delivery.tla`'s MarkerSettle).
 
       iex> alias CodingAgentFramework.Mailbox.Transport.Steer
-      iex> Steer.settle(%{status: "unknown"}, %{seen: %{ended: true, seen: :none}})
+      iex> Steer.settle(%{status: "unknown", sent_at: 0}, %{seen: %{ended: true, seen: :none}})
       :again
       iex> Steer.settle(%{status: "sending", sent_at: 0}, %{now: 20_000, bound: 10_000, seen: nil})
       :unknown
@@ -531,8 +533,8 @@ defmodule CodingAgentFramework.Mailbox.Transport.Steer do
   @doc """
   Settles a steer row: one `sending` is `:unknown` once `bound` ms passed since its take
   (`now`), else `:keep`; one `unknown` by `seen`, `%{ended: boolean, seen: seen/2's answer |
-  :unread}` (nil when the pass read nothing of it): `:delivered` with its mark, `:again` once
-  its turn ended with none, else `:keep`.
+  :unread}` (nil when the pass read nothing of it): `:delivered` with its mark, `:again` with
+  none once its turn ended or `bound` plus `grace` ms passed since its take, else `:keep`.
   """
   @spec settle(map, map) :: :keep | :delivered | :again | :unknown
   def settle(%{status: "sending", sent_at: at}, %{now: now, bound: bound})
@@ -541,5 +543,10 @@ defmodule CodingAgentFramework.Mailbox.Transport.Steer do
 
   def settle(%{status: "unknown"}, %{seen: %{seen: :taken}}), do: :delivered
   def settle(%{status: "unknown"}, %{seen: %{seen: :none, ended: true}}), do: :again
+
+  def settle(%{status: "unknown", sent_at: at}, %{seen: %{seen: :none}} = evidence)
+      when is_integer(at),
+      do: if(evidence.now >= at + evidence.bound + evidence.grace, do: :again, else: :keep)
+
   def settle(_row, _evidence), do: :keep
 end

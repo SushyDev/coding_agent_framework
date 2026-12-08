@@ -126,7 +126,10 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "First.", mode: :steer)
     {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d2", "main", "Second.", mode: :steer)
-    {:ok, {:queued, plain}} = Mailbox.message(ctx.mailbox, "d1", "main", "Later.")
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Later.", mode: :next_turn)
+
     %{uuid: u1} = Table.get(ctx.mtable, one)
     %{uuid: u2} = Table.get(ctx.mtable, two)
 
@@ -171,13 +174,13 @@ defmodule CodingAgentFramework.MailboxSteerTest do
   end
 
   test "a bad mode is refused by name, and no row is stored", ctx do
-    for mode <- [:later, "steer", nil] do
+    for mode <- [:later, :queue, "steer", nil] do
       assert {:refused, {:bad, :mode}} =
                Mailbox.message(ctx.mailbox, "d1", "main", "x", mode: mode)
     end
 
     assert Table.rows(ctx.mtable) == []
-    assert {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "d1", "main", "x", mode: :queue)
+    assert {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "d1", "main", "x", mode: :next_turn)
   end
 
   # `steer/6` takes no row for a session that is not the agent's now, and none past `room`.
@@ -203,7 +206,10 @@ defmodule CodingAgentFramework.MailboxSteerTest do
   # transport marked, so steer rows keep their order.
   test "a row in flight to the agent blocks the take", ctx do
     main = main(ctx)
-    {:ok, {:queued, plain}} = Mailbox.message(ctx.mailbox, "d1", "main", "Queued.")
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Queued.", mode: :next_turn)
+
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Steer.", mode: :steer)
     # The queued row in flight, as the waiter's mark leaves it until its take bound.
     :ok = Table.update(ctx.mtable, plain, status: "sending", via: "waiter", sent_at: later())
@@ -330,6 +336,22 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
+  # MarkerSettle in a turn that never ends: past the steer bound and the take bound since its
+  # take, no write of an unknown row can still come, so with no mark it is due again, first,
+  # and the turn's next tool call takes it (`Delivery.tla`'s WorkingGets).
+  test "an unknown steer row with no mark is due again past its bounds, in the same turn", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Again.", mode: :steer)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    %{sent_at: taken} = Table.get(ctx.mtable, one)
+
+    assert {:ok, %{again: 1}} = until(ctx, one, &(&1.status == "queued"))
+    assert System.os_time(:millisecond) >= taken + @steer_bound + 1_000
+    assert tool_call(ctx, main, "t2") =~ "Again."
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
   # SteerPutBack on each of Intake's other ends: a drain while the take runs finds no hold
   # for its answer, as a late answer does, and puts the rows back.
   test "a drain while the take runs puts its rows back", ctx do
@@ -383,7 +405,10 @@ defmodule CodingAgentFramework.MailboxSteerTest do
   test "a settle moves only rows a take left sending or unknown", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "One.", mode: :steer)
-    {:ok, {:queued, plain}} = Mailbox.message(ctx.mailbox, "d1", "main", "Plain.")
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Plain.", mode: :next_turn)
+
     assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one, plain], :delivered)
     assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
     assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one, plain], :put_back)

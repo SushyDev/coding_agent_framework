@@ -109,8 +109,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   **No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles` and
   `ToldOnlyIfNotIn`). A row still `queued` `deliver_bound:` ms after it was stored (an hour by
-  default) is `undelivered`, whatever held it: a turn that never ends, a seat not held, a limit,
-  no transport. A row `sending` shows a sign of going in, so it is never given up on: a launch
+  default) is `undelivered` once no process of its addressee runs: the agent row is gone, not
+  `running`, or names no process. While the addressee's process runs, its rows never expire
+  (F-458, `AliveNeverExpires`): a turn that works for hours gets them by a tool call's steer or
+  at its end. A row `sending` shows a sign of going in, so it is never given up on: a launch
   row while its start's process lives, a stream row written to its process, a waiter's or a
   typed row while the take bound runs or its `enqueue` line is there. Its transport makes it
   `queued` again once that sign is gone, and the bound takes it then. An expired row's
@@ -294,8 +296,9 @@ defmodule CodingAgentFramework.Mailbox do
   progress report, else `{:refused, {:bad, :quiet}}`. Both are stored on the row and carried in
   its widget (`widgets/4`); neither changes how it is delivered (F-449).
 
-  Option `:mode` (F-458): `:queue`, the default, or `:steer`, else `{:refused, {:bad, :mode}}`.
-  A queued row goes into the addressee's next ended turn. A steer row goes into a running turn
+  Option `:mode` (F-458): `:steer`, the default, or `:next_turn`, else
+  `{:refused, {:bad, :mode}}`. A `next_turn` row goes into the addressee's next ended turn. A
+  steer row goes into a running turn
   at its next tool call, as that call's hook's `additionalContext` (`steer/5`); with no tool
   call before the turn ends, or to an idle session, it goes as a queued row does.
 
@@ -931,8 +934,8 @@ defmodule CodingAgentFramework.Mailbox do
         do: at_deadline(at)
 
     # A steer row the last process left sending may have gone in: its bound makes it unknown,
-    # and its marker settles it (`Delivery.tla`'s MailboxRestart, SteerTimeout).
-    for %{via: "steer", status: "sending", sent_at: at} <- Table.open_rows(s.db),
+    # and its marker settles it (`Delivery.tla`'s MailboxRestart, SteerTimeout, MarkerSettle).
+    for %{via: "steer", sent_at: at} <- Table.open_rows(s.db),
         is_integer(at),
         do: steer_timer(s, at)
 
@@ -966,14 +969,14 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handle_request({:message, from, to, text, sent}, _from, s) do
     {key, ref, quiet} = {sent[:key], sent[:ref], Map.get(sent, :quiet, false)}
-    mode = Map.get(sent, :mode, :queue)
+    mode = Map.get(sent, :mode, :steer)
 
     with true <-
            (Enum.all?([from, to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
          true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
-         true <- mode in [:queue, :steer] or {:refused, {:bad, :mode}},
+         true <- mode in [:steer, :next_turn] or {:refused, {:bad, :mode}},
          :ok <- Grants.may_message?(s.grants, from, to) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
       row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode)})
@@ -1725,9 +1728,12 @@ defmodule CodingAgentFramework.Mailbox do
   defp steer_open?(%{via: "steer", status: status}), do: status in ["sending", "unknown"]
   defp steer_open?(_row), do: false
 
-  # The pass that reads a steer row taken at `at` once its bound passed.
-  defp steer_timer(s, at),
-    do: Process.send_after(self(), :bound, max(at + s.steer_bound - now(), 0) + 1)
+  # The passes that read a steer row taken at `at`: once its bound passed, which may make it
+  # unknown, and once its grace passed too, which may make an unknown one due again.
+  defp steer_timer(s, at) do
+    for due <- [at + s.steer_bound, at + s.steer_bound + s.waiter.bound],
+        do: Process.send_after(self(), :bound, max(due - now(), 0) + 1)
+  end
 
   # An unknown steer row's evidence (`Transport.Steer`): whether its turn ended, read before
   # its transcript. A held hook holds its turn, so no write of the row comes after that end.
@@ -1880,9 +1886,11 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
-  # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued`
-  # `deliver_bound:` ms after it was stored is `undelivered`, whatever its addressee does: a
-  # turn that never ends, a seat not held, a limit, no transport. A row `sending` has a sign of
+  # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued` `deliver_bound:`
+  # ms after it was stored is `undelivered` once no process of its addressee runs (F-458): a
+  # seat not held, a limit, no transport. A turn that works for hours keeps its rows, which go
+  # in by a tool call's steer or at its end. A `sessions` cue reads them again when the process
+  # ends. A row `sending` has a sign of
   # going in, and waits for its transport to settle it or make it due again. A row in a hand
   # waits for that answer. The table is read as it is now, so a row its evidence settled is
   # never also undelivered. Each sender is told once per pass, of all its rows.
@@ -1892,7 +1900,8 @@ defmodule CodingAgentFramework.Mailbox do
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),
           now >= m.created_at + s.deliver_bound,
-          not MapSet.member?(handing, m.id) do
+          not MapSet.member?(handing, m.id),
+          expirable?(s, m) do
         last = %{status: m.status, via: m.via, attempt: decoded(m.attempt)}
         write(s, m, status: "undelivered", attempt: {:deliver_bound, last})
         m
@@ -1904,6 +1913,13 @@ defmodule CodingAgentFramework.Mailbox do
     |> Enum.each(fn {to, rows} -> tell_expired(s, to, rows) end)
 
     expiry(s, handing, now)
+  end
+
+  # The deliver bound gives up on a row only while no process of its addressee runs: the agent
+  # row is gone, not running, or names no process (F-458, `Delivery.tla`'s Expire).
+  defp expirable?(s, m) do
+    srow = Agents.get(s.agents, m.to_agent)
+    not (srow != nil and Agents.running?(srow) and is_integer(srow.pid))
   end
 
   # An attempt a refusal stored as JSON is kept as that value, not as a string of it, as the
@@ -1934,8 +1950,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp expiry(s, handing, now) do
     if s.expiry, do: Process.cancel_timer(s.expiry)
 
+    # A row whose addressee's process runs has no due: a cue of that process's end reads it.
     dues =
-      for %{status: "queued"} = m <- Table.open_rows(s.db) do
+      for %{status: "queued"} = m <- Table.open_rows(s.db), expirable?(s, m) do
         due = m.created_at + s.deliver_bound
         if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
       end
@@ -1964,7 +1981,9 @@ defmodule CodingAgentFramework.Mailbox do
         _ -> nil
       end
 
-    Transport.Steer.settle(m, %{now: read.now, bound: s.steer_bound, seen: seen})
+    # The grace is the take bound: how long a waiter's line may take to reach the transcript.
+    evidence = %{now: read.now, bound: s.steer_bound, grace: s.waiter.bound, seen: seen}
+    Transport.Steer.settle(m, evidence)
   end
 
   defp read_settle(s, m, read) do

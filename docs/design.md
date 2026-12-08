@@ -385,7 +385,7 @@ serves the decision, and the rest on request (`look`'s `events` and `raw`, F-435
 | Verb | Job | Options | Replaces today's tools |
 |---|---|---|---|
 | `delegate(brief, opts)` | hand off work and get the report | `project`, `branch`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`, as `claude --effort`; built, F-200), `interactive`, `wait` (seconds to hold the call for the report), `review: true` (decided: a fresh-context reviewer, read-only by its launch's settings, not by its brief, checks the work against the brief's objective and an acceptance list stored as data the builder cannot edit, runs the checks itself, and its verdict goes up with the report; a builder's "tests pass" is a claim, not a verdict), `variants: n` with `select:` (decided: `:review`, `:gates` or an app's check, and `take: :first_passing \| :compare`; refused `{:refused, :no_selector}` without one; all variants under one shared budget), `budget` and `steps` (decided: tokens, cost, time and a cap on tool calls; reaching one is told to the parent and counted, never a kill), `fresh` (decided: a context reset of the branch's delegate, whose new session's first prompt is the brief, the progress note the agent keeps in its worktree, the branch and its last results, all recorded in the `Ledger`; not a prose summary), `main: name` (a main session of a project, no report) | `start_delegate`, `run_delegate`, `start_main` |
-| `message(to, text, key, ref, quiet, mode)` | say something along an edge; `mode` `steer` puts it into the target's running turn at its next tool call (`queue`, the default, waits for the turn's end); a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
+| `message(to, text, key, ref, quiet, mode)` | say something along an edge; `mode` `steer`, the default, puts it into the target's running turn at its next tool call (`next_turn` waits for the turn's end); a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
 | `ask(questions)` | ask a person; opens a prompt, and the answer comes as a message ending with its marker `[answer <id> <uuid>]` ("An answer's marker" below) | as today | `ask` |
 | `look(target, opts)` | see the tree, an agent, a service; read the stored answer to your ask by its id (`ask`, F-468) | `what`: `tree`, `state`, `screen`, `transcript`, `diff`, `cost`, `leases`, `stuck`, `logs`, `services`; `from` or `before` a cursor (a transcript answers conversation entries, F-435), `events` and `raw` for the log and the bytes; `all` | `agents`, `look`, `screen`, `transcript`, `services`, `service_logs` |
 | `steer(target, act)` | act on its own subtree or its services | `act`: `interrupt` (a pause: the turn ends, and the agent waits for its next row), `fresh` (the same reset as `delegate`'s option, decided), `answer` (a child's open prompt by id and label, through `Prompts`), `resume`, `stop`, `move`, and for a service `send`, `restart`, `stop`, `hand` | `interrupt`, `answer`, `resume`, `stop`, `move`, `service_send`, `service_restart`, `service_stop`, `service_hand` |
@@ -3787,7 +3787,14 @@ the deliver bound's, one for the next queued row to reach it.
 `ToldOnlyIfNotIn`, `BoundSpec`). A row still `queued` past `Mailbox`'s `deliver_bound:` from its
 store (one hour, not measured) is `undelivered`, `attempt` `["deliver_bound", last]`, where
 `last` holds its status, transport and refusal then, a JSON refusal as its value. This holds
-whatever kept it: a running turn, a seat not held, a limit, no transport (`no_delivery`). A row
+only once no process of its addressee runs: its agent row is gone, not `running`, or names no
+process. Then a seat not held, a limit or no transport (`no_delivery`) no longer matters. While
+the addressee's process runs, its rows never expire (F-458, `AliveNeverExpires`): a turn that
+works for hours gets them by a tool call's steer or at its end (`WorkingGets`, under
+`WorkSpec`, for a turn started by a row: a typed row a person's turn keeps in the input
+blocks steer until that turn ends, F-458's new-16), and a `sessions` cue reads them again
+when the process ends. A bound that expires
+a row to a working target breaks it (`Break_Delivery_ExpireWorking`). A row
 `sending` shows a sign of going in and is never given up on: a launch row while its start's
 process lives, a stream row written to its process, a waiter's or typed row while the take
 bound runs or its `enqueue` line is there. Its transport makes it due again once the sign is
@@ -4255,9 +4262,11 @@ leaves no row `sending`, and none is made due again by its process's end and the
 which would say it never went in. Each of those settles is a row in `Acts` as the call's are.
 
 **A steer row** (F-458; `Delivery.tla`'s steer steps, `SteerTake` to `MarkerSettle`). The
-`message` tool takes `mode`: `queue`, the default, or `steer`; a null mode
-is the default, and any other value is refused `{:bad, :mode}`. A steer row to a session whose
-turn runs goes in as the `additionalContext` of that turn's next held `PreToolUse` answer.
+`message` tool takes `mode`: `steer`, the default, or `next_turn`; a null mode is the default,
+and any other value is refused `{:bad, :mode}`. A steer row to a session whose turn runs goes
+in as the `additionalContext` of that turn's next held `PreToolUse` answer. A `next_turn` row
+waits for the turn's end. Only a message has a mode: a brief, a reply, a notice and an answer
+go at the turn's end.
 
 - **Take.** `Intake` asks `Mailbox.steer/6` after the app's callback answers a pass or an
   allow, never an ask, a deny or a subagent's call (its body names `agent_id`). It asks with
@@ -4281,8 +4290,10 @@ turn runs goes in as the `additionalContext` of that turn's next held `PreToolUs
   its agent. Each settle pass reads whether its turn ended (the process gone, the fold's turn
   ended, a waiter held, or the session file idle), then the session's transcript
   (`Transport.Steer`). Its `[delivery <uuid>]` mark in any line but a queue's `enqueue` settles
-  it `delivered`. Its turn ended with no mark makes it due again, first. A held hook holds its
-  turn, so no write of the row comes after that end.
+  it `delivered`. With no mark it is due again, first, once no write of it can still come:
+  its turn ended (a held hook holds its turn, so no write comes after that end), or the
+  steer bound and then the take bound (the line's latency, not measured) passed since its take.
+  So a turn that never ends still gets the row at a later tool call (`WorkingGets`).
 
 A turn that ends with no tool call leaves them `queued` as well, and an idle session gets a
 steer row as any row. A headless session's turn needs no other check: the hook's post is the
