@@ -30,6 +30,12 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
   footer "Enter to select · ↑/↓ to navigate · Esc to cancel", and the box's named rule.
   The box under a menu may hold a prompt suggestion, drawn dim (`ESC[2m` up to `ESC[0m`) after the
   prompt mark and its no-break space, as the placeholder is.
+
+  A new account's onboarding (F-499's captures, before the trust dialog) draws no rule and no
+  box. Its theme picker: "Let's get started.", then its title, one line of help, a blank line,
+  and its options one column in, each the marker or a space, then `✔` on the theme in use or a
+  space, then the label; a preview of the theme under them, between rules of `╌`. Its security
+  notes: "Security notes:", two numbered notes, and "Press Enter to continue…" last.
   """
 
   @behaviour CodingAgentFramework.Screen.Reading
@@ -59,6 +65,16 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # Not captured (F-233's new-1): modeled on the result line a captured prompt shows under
       # its echo, `  ⎿  ` and the text (the usage limit's notice).
       commands: %{"/reload-plugins" => ~r/\A  ⎿  Reloaded\b/u},
+      # A new account's onboarding screens (F-499), drawn with no box under them.
+      first_run: [
+        %{
+          kind: :theme,
+          intro: "Let's get started.",
+          title: "Choose the text style that looks best with your terminal",
+          option: ~r/\A ([❯ ]) [✔ ] (\S.*)\z/u
+        },
+        %{kind: :security_notes, title: "Security notes:", footer: "Press Enter to continue…"}
+      ],
       dialogs: [
         %{
           kind: :trust,

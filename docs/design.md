@@ -1099,7 +1099,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 |---|---|---|
 | `permission` | `Sessions`, from a held `PermissionRequest`, a subagent's included (the hook names it); a headless delegate's `can_use_tool` request held in its `Stream` fold (F-190) | `Intake`'s hold; `Stream.answer/5` |
 | `question` | `ask`, and Claude Code's question tool intercepted | `Mailbox`, a row to the agent |
-| `startup` | `Sessions`, from a dialog read on the pane: trust, imports, and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
+| `startup` | `Sessions`, from a dialog read on the pane: trust, imports, a new account's onboarding screens (`theme`, `security_notes`, F-499, which the operator's rule presses), and a numbered menu no rule names before the session file, an onboarding menu say (`start_menu`, F-203, its options, no default); and any numbered menu no rule names on a running interactive session's screen (F-198), its options and `esc`, with no default and no deadline | `Sessions`' checked press; a menu's read back, the marker on the label before Enter |
 | `plan` | `Sessions`, from a held call of Claude Code's plan exit | `Intake`'s hold |
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
 | `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
@@ -1590,7 +1590,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Registry` | one per host, over every account the framework holds: reads Claude Code's `<config>/sessions/*.json`, and so each held agent's pid and its session file's `status`, each file live by its pid and its `procStart`, written as `ps -o lstart=` in UTC (macOS) or as a bare integer, the start in clock ticks (Linux, F-246); a start in ticks is turned into the `ps` form as it is read, the `ps` text taken between two reads of `/proc/<pid>/stat` that both hold those ticks, else the file is `replaced` and its row has no start (F-252), so every row's start is in the one form every check and signal compares; a `Reader` | `registry_sessions` |
 | `Transcripts` | one per host, over every account: a session's transcript tail, its chats, its subagents and its tool calls (a sidechain's under its agent id, F-235; on 2.1.322 read from each subagent's own file in `<session id>/subagents/`, found by listing it on each read; a file never read whose meta says the subagent finished is not read, and a running one's first read takes at most its last 1 MB, F-237; a main transcript with no stored fold is read the first time from its last 1 MB too, its fold `partial`, F-244), and whether a transcript holds a delivery's line; a `Reader`. Each session's offset is also in a table of the instance's own (ETS, no name, ending with its process), which `Transcripts.offset/4` reads in the caller's process, so it never waits behind the reader's file reads (F-405) | `transcripts_sessions` |
 | `Refusals` | one per host (F-381): each tool call Claude Code's permission check refused, from the transcripts' folds on their cue, one row written once, the framework's own deny kept `own` and never read; `refusals/2` reads them | `refusals` |
-| `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code version, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text | — |
+| `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code version, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists, and a new account's onboarding screens, the theme picker and the security notes, F-499), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text | — |
 | `Inlet` | the checked typed write into an interactive session with no waiter: `Screen`'s box check, then a paste into a buffer named for the write, under `Tmux`'s one-command check (F-279), one per host; and the typed commands a session's start or a tool needs (a startup dialog's checked press, `/mcp reconnect`, the interrupt key, and the operator's `/reload-plugins`, whose result line it reads outside its write's step, F-233), and a read of a pane for `Sessions`. It is one transport of `Mailbox` | no table |
 | `Stream` | a headless session's transport: a FIFO per process, a spool removed as the line's claim, the event log read from an offset, and its `can_use_tool` requests. Its fold of the log (each message's replay, each result) is evidence `Mailbox` and `Sessions` read; it keeps no delivery state of its own. A read that changes no row writes nothing, its time included: `stream_reads` holds the time of the first read or of the last that changed a row (F-322). It reads every log on its own `interval`; `Delegates` never asks for that read (F-360), so it refuses to start with a `Stream` that has none, as `{:bad, :stream_interval}` (F-393) | `stream_delegates` |
 | `Intake` | hook events in; one hold, of six kinds: `permission` (a person's or an agent's `answer`), `tool` (`PreToolUse`, the app's callback), `post_tool` (`PostToolUse`, the app's callback), `start` (`SessionStart`, the app's callback, from a command hook), `stop` (`Stop` held for the app's callback) and `waiter` (a main session's waiting Stop hook, answered with `Mailbox`'s due text) | `intake_events`, each read by an index: hold, session, event, time (F-314), session and time (F-318); a post-tool row's time and a `Stop`'s shell mark are columns written with the row, each read by its own index (F-321) |
@@ -3015,6 +3015,23 @@ itself trusts the whole repository:
 worktree (F-255's measure), which the rule names too. The mark above stays first in a
 worktree, since a dialog that never shows needs no press; the rule is the press it was the
 fallback for. `.claude.json` is never written for a checkout: the press has no lost update.
+
+**The framework passes a new account's onboarding** (F-499, FEAT-112, `Dialog.tla`'s Rule with
+`FirstRunKinds`). Claude Code 2.1.322 runs an onboarding at an interactive start while its
+account's `.claude.json` lacks `hasCompletedOnboarding: true`, which it writes only once the
+onboarding ends, before the trust dialog: the theme picker ("Let's get started." and "Choose
+the text style that looks best with your terminal", unnumbered options, the `❯` on the theme in
+use), then, on an account that needs no login, "Security notes:" with "Press Enter to
+continue…" (F-499's captures). The theme it picks goes into the account's `settings.json`, not
+`.claude.json`. Neither screen has a rule or a box, and before F-499 `Screen` read neither, so a
+start on one sat `unknown` (reason `screen`) until a person pressed Enter in its pane. `Screen`
+reads them as kinds `theme` and `security_notes` (the notes' one option is their footer), only
+before the session file, as a start's menu is, and only the onboarding's picker: the one
+`/theme` draws on a running session has another title line. The operator's rule presses each
+one's selected default, in any folder, the act's detail `rule: first_run`, as it presses the
+trust dialog, checked, at most once a start. Any other screen a start meets is as before: a
+menu waits on a person, and one `Screen` does not recognize makes the start `unknown`, reason
+`screen` (F-499's new-2). The login screens of an account not logged in are such screens.
 
 A numbered menu no rule names that a start meets before its session file (an onboarding menu
 on a new account, F-203) is a startup dialog too, kind `start_menu`, which no callback answers.
@@ -4957,6 +4974,10 @@ restart; with an end too in `slow/Dialog_TrustedEnds`) adds the framework's pres
 and imports dialogs (`Rule`, `Trusted`, `RuleKinds`; the imports dialog by F-313) and the
 liveness `RulePasses`; under `Break_Dialog_TrustAny` the rule presses another folder's trust
 dialog, and under `Break_Dialog_ImportsAny` its imports dialog, and `OnlyAsked` breaks.
+F-499's `Dialog_FirstRun` (a new account's start: the theme picker and the security notes, then
+the trust dialog and a start's menu of a folder the rule does not name, a restart) adds the rule's
+first-run kinds in any folder (`FirstRunKinds`), checked by `RulePasses`; under
+`Break_Dialog_MenuByRule` the rule presses a start's menu too, and `OnlyAsked` breaks.
 F-410's `Dialog_Release` (both dialogs; a restart in `slow/Dialog_ReleaseRestarts`) adds a
 Claude Code version read that may fail (`ReleaseFails`): the pane is read only with a version, which
 the start reads again (`ReadRelease`, with no fairness, so it may never come), and the deadline,
@@ -5998,7 +6019,7 @@ without it.
   slot, with nothing to see it. `Sessions` reads the pane, the row says `dialog`, and a person
   answers it by label ("Startup dialogs"); nothing answers one on its own unless the app chose
   to, but the trust and imports dialogs of a folder the operator's rule names, which the
-  framework presses (F-286, F-313). The settings never set `disableAllHooks`. A headless delegate skips both.
+  framework presses (F-286, F-313), and a new account's onboarding screens anywhere (F-499). The settings never set `disableAllHooks`. A headless delegate skips both.
 - A headless session draws no status line; its event log's `rate_limit_event` stands in
   ("Headless delegates").
 - Every launch sets `DISABLE_AUTOUPDATER=1`, because devenv pins Claude Code and a session that

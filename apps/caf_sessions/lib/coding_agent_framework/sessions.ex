@@ -2230,9 +2230,10 @@ defmodule CodingAgentFramework.Sessions do
 
   # A menu is a start's only while no session file names the process, read again after the
   # pane: a session may write its file and draw a menu between the start's read of the file
-  # and its read of the pane, and that menu is a running session's (F-203). The trust and
+  # and its read of the pane, and that menu is a running session's (F-203). An onboarding
+  # screen is read so too (F-499), so the rule presses it only for a start. The trust and
   # imports dialogs are never drawn with a file.
-  defp before_file(state, row, %{kind: :menu}) do
+  defp before_file(state, row, %{kind: kind}) when kind in [:menu, :theme, :security_notes] do
     case confirm(state, row, true) do
       {:live, :no_session_file} -> :ok
       _ -> :file
@@ -2259,9 +2260,13 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # The operator's rule (F-286, and the imports dialog by F-313): a trust or imports dialog no
-  # answer has been marked for, on a row whose folder the rule names.
+  # answer has been marked for, on a row whose folder the rule names; and a new account's
+  # onboarding screen no answer has been marked for, in any folder (F-499).
   defp ruled?(row, %{kind: kind}) when kind in [:trust, :imports],
     do: row.trust in @rules and Dialog.answers(row)[kind] == nil
+
+  defp ruled?(row, %{kind: kind}) when kind in [:theme, :security_notes],
+    do: Dialog.answers(row)[kind] == nil
 
   defp ruled?(_row, _shown), do: false
 
@@ -2270,9 +2275,16 @@ defmodule CodingAgentFramework.Sessions do
   # or a press refused before its mark, leaves it to a person: the dialog is written then, as
   # any.
   defp decide_by_rule(state, row, fields) do
-    rule = %{detail: %{why: "operator_rule", rule: row.trust, folder: row.cwd}, fields: fields}
     kind = Dialog.shown(row).kind
-    option = if kind == :trust, do: &Dialog.trust_option/1, else: &Dialog.imports_option/1
+    named = if kind in Dialog.first_run_kinds(), do: "first_run", else: row.trust
+    rule = %{detail: %{why: "operator_rule", rule: named, folder: row.cwd}, fields: fields}
+
+    option =
+      case kind do
+        :trust -> &Dialog.trust_option/1
+        :imports -> &Dialog.imports_option/1
+        _first_run -> &Dialog.first_run_option/1
+      end
 
     with {:ok, label} <- option.(row),
          :ok <- press(state, row, kind, label, @framework, nil, false, rule) do

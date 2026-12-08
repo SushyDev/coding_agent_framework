@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.Prompts do
   | `permission` | a headless delegate's `can_use_tool` request, held in its `Stream` fold (F-189's new-2) | the request is `held` |
   | `denied` | `Intake`'s hold of a `PermissionDenied`, the auto mode classifier's denial (F-490d) | the hold is `held` |
   | `stop_cap` | `Intake`'s hold of a `Stop` at Claude Code's cap of blocks in a row | the hold is `held` |
-  | `dialog` | `Sessions`' agent row on a startup dialog (`trust`, `imports`, a start's menu `start_menu`, F-203) | the row shows it, no press marked |
+  | `dialog` | `Sessions`' agent row on a startup dialog (`trust`, `imports`, a start's menu `start_menu`, F-203; a new account's onboarding screens `theme` and `security_notes`, F-499, which the operator's rule presses) | the row shows it, no press marked |
   | `dialog` | `Sessions`' running row whose screen shows a numbered menu no rule names (F-198, `Sessions.Menu`) | the row's last read of its pane found it, and no press of it was sent |
   | `ask` | `Mailbox`'s ask, from an agent to the operator | no answer row and no withdrawal |
   | `remedy` | `Watch`'s symptom state the healer left to a person (F-182) | the row is `asked` |

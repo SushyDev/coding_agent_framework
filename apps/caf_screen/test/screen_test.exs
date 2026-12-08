@@ -41,6 +41,16 @@ defmodule CodingAgentFramework.ScreenTest do
     options: ["Yes", "Not now", "Don't show again"]
   }
 
+  @themes [
+    "Auto (match terminal)",
+    "Dark mode",
+    "Light mode",
+    "Dark mode (colorblind-friendly)",
+    "Light mode (colorblind-friendly)",
+    "Dark mode (ANSI colors only)",
+    "Light mode (ANSI colors only)"
+  ]
+
   # What each state the capture script records reads as. A state the manifest names and this
   # map does not fails the test below, so a new capture is read before it is trusted.
   @expected %{
@@ -121,7 +131,16 @@ defmodule CodingAgentFramework.ScreenTest do
     "ask-question" => @ask,
     # A dim prompt suggestion is no typed text; without its colors nothing says it is one.
     "suggestion" => %{state: :idle, box: :empty},
-    "suggestion-plain" => %{state: :idle, box: {:text, "yes, run the end-to-end rerun"}}
+    "suggestion-plain" => %{state: :idle, box: {:text, "yes, run the end-to-end rerun"}},
+    # A new account's onboarding, before the trust dialog (F-499): the theme picker, its marker
+    # on the theme in use, and the security notes, answered by Enter.
+    "theme-picker" => %{state: :dialog, kind: :theme, options: @themes, selected: "Dark mode"},
+    "security-notes" => %{
+      state: :dialog,
+      kind: :security_notes,
+      options: ["Press Enter to continue…"],
+      selected: "Press Enter to continue…"
+    }
   }
 
   @suggested "yes, run the end-to-end rerun"
@@ -208,6 +227,37 @@ defmodule CodingAgentFramework.ScreenTest do
   end
 
   describe "a fixture with one change" do
+    # F-499: the theme picker's marker moved reads that option, with the `✔` on the theme in use.
+    test "the theme picker with its marker on another theme" do
+      screen =
+        "theme-picker.txt"
+        |> edit(" ❯ ✔ Dark mode", "   ✔ Dark mode")
+        |> String.replace("     Light mode\n", " ❯   Light mode\n")
+
+      assert {:ok, %{kind: :theme, selected: "Light mode"}} = Screen.read(screen, @release)
+    end
+
+    test "a theme picker with no option marked, or with no intro, is unrecognized" do
+      unmarked = edit("theme-picker.txt", " ❯ ✔ Dark mode", "   ✔ Dark mode")
+      assert Screen.read(unmarked, @release) == {:unknown, {:unrecognized, @release}}
+
+      # /theme on a running session draws its own title; only the onboarding's is a start's.
+      bare = edit("theme-picker.txt", "Let's get started.", "Theme")
+      assert Screen.read(bare, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "an onboarding screen the agent printed above the box is not one" do
+      for file <- ["theme-picker.txt", "security-notes.txt"] do
+        screen = fixture(file) <> fixture("idle-empty.txt")
+        assert Screen.read(screen, @release) == {:ok, %{state: :idle, box: :empty}}, file
+      end
+    end
+
+    test "security notes with another last line are unrecognized" do
+      screen = edit("security-notes.txt", "Press Enter to continue…", "Press Enter to go on…")
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
     # F-228: a permission dialog whose question no reading names is a menu to a person, not an
     # unrecognized screen that leaves the agent reading as idle.
     test "a permission dialog with an unknown question is a menu to a person" do

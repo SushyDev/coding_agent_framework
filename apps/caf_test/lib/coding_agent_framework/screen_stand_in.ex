@@ -47,7 +47,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
     among them draws the `menu` screen as one more startup dialog (F-203), its answer written
     as a running menu's, and the start goes on; `:menu2` draws it with another title
     (`menu_titles/0`), a second onboarding step (F-206), and each menu's answer is appended
-    to `<dir>/menus` (`menu_answers/1`); each key the trust or imports dialog takes is
+    to `<dir>/menus` (`menu_answers/1`); `:theme` and `:security_notes` among them draw a new
+    account's onboarding screens (F-499's captures, `theme-picker` and `security-notes`), which
+    take Enter alone and go on, each appending its kind to `<dir>/onboarding` (`onboarding/1`);
+    each key the trust or imports dialog takes is
     appended to `<dir>/dialog_keys` (`dialog_keys/1`): `down`, `up`, `enter`. Written with
     `marks: true` too, it draws no trust dialog in a folder whose real path
     `$CLAUDE_CONFIG_DIR/.claude.json` marks under `projects`, as 2.1.322 does (F-255): the
@@ -230,6 +233,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
     end
   end
 
+  @doc "The onboarding screens an Enter answered in `dir`, oldest first: `theme`, `security_notes`."
+  def onboarding(dir) do
+    case File.read(Path.join(dir, "onboarding")) do
+      {:ok, text} -> String.split(text, "\n", trim: true)
+      {:error, :enoent} -> []
+    end
+  end
+
   @doc "The keys the trust and imports dialogs took in `dir`, oldest first: `down`, `up`, `enter`."
   def dialog_keys(dir) do
     case File.read(Path.join(dir, "dialog_keys")) do
@@ -277,6 +288,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
       "No, disable external imports",
       "Yes, allow external imports"
     )
+
+    for {name, file} <- [theme: "theme-picker.txt", security_notes: "security-notes.txt"] do
+      shown = fixtures(release) |> Path.join(file) |> File.read!() |> String.trim_trailing("\n")
+      File.write!(Path.join(screens, "#{name}"), shown)
+    end
 
     dialogs = Keyword.get(opts, :dialogs, if(opts[:trust], do: [:trust], else: []))
     transcript = if opts[:transcript], do: "1", else: ""
@@ -606,6 +622,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
         #{program!(:cat)} "#{screens}/$screen-$drawn"
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
         #{program!(:cat)} "#{screens}/$screen-$sel"
+      elif [ $screen = theme ] || [ $screen = security_notes ]; then
+        #{program!(:cat)} "#{screens}/$screen"
       else
         #{program!(:cat)} "#{screens}/top"
         printf '%s' "$shown"
@@ -734,6 +752,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
             announce idle
           fi
         fi
+      elif [ $screen = theme ] || [ $screen = security_notes ]; then
+        # An onboarding screen goes on at Enter, with its selected default (F-499).
+        case $key in
+          $'\\n'|$'\\r')
+            printf '%s\\n' $screen >> "#{dir}/onboarding"
+            shift
+            if [ $# -gt 0 ]; then screen=$1; else screen=idle; first; fi ;;
+        esac
       elif [ $screen = trust ] || [ $screen = imports ]; then
         case $key in
           $'\\e') IFS= read -r -N2 -t 1 seq

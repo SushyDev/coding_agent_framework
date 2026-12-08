@@ -38,7 +38,10 @@ defmodule CodingAgentFramework.Screen do
       wrapped, so it reads as one path that is not whole), `:permission` and `:usage_limit_menu`
       (the menu at a usage limit, in place of the input box; its options are read by label,
       since the third is what the account allows, F-181's new-4). The two a start meets first,
-      `:trust` and `:imports`, send no hook event;
+      `:trust` and `:imports`, send no hook event. A new account's onboarding draws two more
+      before them (F-499), with no box under either: `:theme`, the theme picker, its options
+      the themes and `selected` the one the `❯` marks; and `:security_notes`, whose one
+      option is its footer, "Press Enter to continue…", answered by Enter;
     * `%{state: :dialog, kind: :menu, title: title, detail: [line], options: [label], selected:
       label}`: any other numbered menu (F-198), read by its shape where no kind names it: under
       a rule, its title (its first line), the lines under it (`detail`), two or more numbered
@@ -251,13 +254,66 @@ defmodule CodingAgentFramework.Screen do
   defp dim([c, "2", _, _, _ | rest], dim) when c in ["38", "48", "58"], do: dim(rest, dim)
   defp dim([_ | rest], dim), do: dim(rest, dim)
 
-  # A dialog drawn in place of the box comes first, then a menu no rule names, which may be
-  # drawn above the box, then the box.
+  # A dialog drawn in place of the box comes first, then a new account's onboarding screen, then
+  # a menu no rule names, which may be drawn above the box, then the box.
   defp place(lines, typed, reading) do
     with :error <- exited(lines, reading),
          :error <- dialog(lines, reading),
+         :error <- first_run(lines, reading),
          :none <- menu(lines, reading) do
       boxed(lines, typed, reading)
+    end
+  end
+
+  # A new account's onboarding screen (F-499), under its title, the last line that reads it. It
+  # has no box under it, so a title the agent's own output prints above a box is never one.
+  defp first_run(lines, reading) do
+    Enum.find_value(Map.get(reading, :first_run, []), :error, fn kind ->
+      with {:ok, above, below} <- under_title(lines, kind.title),
+           false <- Enum.any?(below, &upper?(&1, reading)),
+           {:ok, screen} <- first_run_screen(above, below, kind) do
+        {:ok, Map.put(screen, :state, :dialog)}
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  # A picker: its intro just above the title, then a line of help, a blank line, and two or
+  # more options with one marked and no label twice, then a blank line or the screen's end.
+  defp first_run_screen(above, below, %{option: option, intro: intro} = kind) do
+    rest = below |> Enum.drop_while(&(&1 != "")) |> Enum.drop_while(&(&1 == ""))
+    {run, after_run} = Enum.split_while(rest, &Regex.match?(option, &1))
+    parsed = Enum.map(run, &Regex.run(option, &1, capture: :all_but_first))
+    labels = Enum.map(parsed, &List.last/1)
+
+    with true <- above == intro and length(run) >= 2 and Enum.uniq(labels) == labels,
+         true <- List.first(after_run, "") == "",
+         [selected] <- for([mark, label] <- parsed, mark == "❯", do: label) do
+      {:ok, %{kind: kind.kind, options: labels, selected: selected}}
+    else
+      _ -> :error
+    end
+  end
+
+  # Notes answered by Enter: the footer is the last line, and its words the one option.
+  defp first_run_screen(_above, below, %{footer: footer} = kind) do
+    if below |> drop_trailing_blanks() |> List.last("") |> String.trim() == footer,
+      do: {:ok, %{kind: kind.kind, options: [footer], selected: footer}},
+      else: :error
+  end
+
+  # The lines under the last line that reads `title`, and the nearest line above it that is not
+  # blank, trimmed.
+  defp under_title(lines, title) do
+    case lines |> Enum.reverse() |> Enum.find_index(&(String.trim(&1) == title)) do
+      nil ->
+        :error
+
+      from_end ->
+        at = length(lines) - 1 - from_end
+        above = lines |> Enum.take(at) |> Enum.reverse() |> Enum.find("", &(&1 != ""))
+        {:ok, String.trim(above), Enum.drop(lines, at + 1)}
     end
   end
 

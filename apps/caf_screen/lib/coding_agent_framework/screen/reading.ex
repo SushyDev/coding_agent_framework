@@ -25,6 +25,11 @@ defmodule CodingAgentFramework.Screen.Reading do
       (the spaces before the selection mark), and, for a dialog that lists paths, the heading
       above them (`paths`), and the character of its rule (`rule`) when it is not `─`. Two
       kinds that share a footer differ by their title or their rule.
+    * `first_run`: each screen of a new account's onboarding `Screen` knows (F-499), by its kind,
+      drawn with no rule and no box under it: its `title` (a whole line), and either its options
+      under the title (`option`, a pattern whose captures are the selection mark and the label),
+      with the line just above the title its `intro`, or its `footer`, its last line, which
+      Enter answers;
     * `commands`: each typed command `Screen.result/3` reads, by the text typed, which is
       echoed above the box after `❯` and a plain space once it is sent: the pattern of its
       result line, the first line under that echo, matched with its indent.
@@ -38,6 +43,14 @@ defmodule CodingAgentFramework.Screen.Reading do
           required(:indent) => pos_integer,
           optional(:paths) => String.t(),
           optional(:rule) => String.t()
+        }
+
+  @type first_run :: %{
+          required(:kind) => atom,
+          required(:title) => String.t(),
+          optional(:intro) => String.t(),
+          optional(:option) => Regex.t(),
+          optional(:footer) => String.t()
         }
 
   @type t :: %{
@@ -55,6 +68,7 @@ defmodule CodingAgentFramework.Screen.Reading do
             optional(:ask) => %{header: Regex.t(), free_text: String.t()}
           },
           dialogs: [dialog],
+          first_run: [first_run],
           commands: %{String.t() => Regex.t()}
         }
 
