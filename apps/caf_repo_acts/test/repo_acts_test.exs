@@ -5,6 +5,8 @@ defmodule CodingAgentFramework.RepoActsTest do
 
   alias CodingAgentFramework.{Acts, RepoActs, Shell, TestHost}
 
+  doctest CodingAgentFramework.RepoActs.Table
+
   setup do
     dir = TestHost.test_dir()
     git = TestHost.program!(:git)
@@ -264,6 +266,50 @@ defmodule CodingAgentFramework.RepoActsTest do
            ]) == {:refused, {:then_failed, "first", {:act_failed, 3, "no such record: y"}}}
   end
 
+  test "next numbers count the remote and the reservations, until a land or the deadline", c do
+    repos = c.start.(%{})
+
+    assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+    assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
+    assert RepoActs.next_number(repos, "m2", "other", "K-") == {:ok, 51}
+
+    # A land that names K-8 ends its reservation; the remote holds it now.
+    draft = Path.join(c.drafts, "K-8-title.md")
+    File.write!(draft, "eight")
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) == {:ok, ["landed 1"]}
+    assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 10}
+
+    # Past the hold, K-9 and K-10 end by their deadline, and numbers still only grow: K-9 never
+    # landed, but its holder may land it late, so it is not handed out again.
+    Agent.update(c.clock, &(&1 + 60_000))
+    assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 11}
+
+    {:ok, rows} = RepoActs.reservations(repos)
+
+    assert for(r <- rows, do: {r.folder, r.number, r.by, r.ended_by}) == [
+             {"facts", 8, "m1", "land"},
+             {"facts", 9, "m2", "deadline"},
+             {"other", 51, "m2", "deadline"},
+             {"facts", 10, "m1", "deadline"},
+             {"facts", 11, "m2", nil}
+           ]
+
+    assert RepoActs.next_number(repos, "m1", "../x", "K-") == {:refused, {:bad_folder, "../x"}}
+    assert RepoActs.next_number(repos, "m1", nil, "K-") == {:refused, {:bad_folder, nil}}
+  end
+
+  test "a land ends only the reservations of the folder it declares", c do
+    repos = c.start.(%{})
+    assert RepoActs.next_number(repos, "m1", "other", "K-") == {:ok, 51}
+
+    draft = Path.join(c.drafts, "K-51.md")
+    File.write!(draft, "fifty-one")
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) == {:ok, ["landed 1"]}
+
+    {:ok, rows} = RepoActs.reservations(repos)
+    assert for(r <- rows, do: {r.folder, r.number, r.ended_by}) == [{"other", 51, nil}]
+  end
+
   test "every turn starts from the remote as fetched, whatever the last act left", c do
     repos = c.start.(%{})
     assert RepoActs.run(repos, "m1", [{"mess", %{}}]) == {:ok, ["messed"]}
@@ -278,10 +324,11 @@ defmodule CodingAgentFramework.RepoActsTest do
   end
 
   @tag :capture_log
-  test "a turn that crashes answers unknown and frees the repo", c do
+  test "a turn that crashes answers unknown, settles its row and frees the repo", c do
     repos = c.start.(%{})
 
-    assert {:unknown, {:crash, _}} = RepoActs.run(repos, "boom", [{"echo", %{"words" => ["x"]}}])
+    assert {:unknown, {:crash, _}} = RepoActs.next_number(repos, "boom", "facts", "K-")
+    assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(c.ledger, actor: "boom")
     assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["after"]}}]) == {:ok, ["after"]}
   end
 
@@ -322,6 +369,18 @@ defmodule CodingAgentFramework.RepoActsTest do
              )
   end
 
+  test "concurrent callers never get the same number", c do
+    repos = c.start.(%{})
+
+    numbers =
+      for who <- ~w(m1 m2 m1 m2 m1 m2) do
+        Task.async(fn -> RepoActs.next_number(repos, who, "facts", "K-") end)
+      end
+      |> Task.await_many(TestHost.scaled(60_000))
+
+    assert Enum.sort(numbers) == for(n <- 8..13, do: {:ok, n})
+  end
+
   test "a main reaches only its project's repos, and a delegate only when allowed", c do
     repos = c.start.(%{})
     echo = [{"echo", %{"words" => ["hi"]}}]
@@ -329,6 +388,7 @@ defmodule CodingAgentFramework.RepoActsTest do
     assert RepoActs.run(repos, "op", echo) == {:ok, ["hi"]}
     assert RepoActs.run(repos, "m3", echo) == {:refused, {:not_allowed, "m3"}}
     assert RepoActs.run(repos, "d1", echo) == {:refused, {:not_allowed, "d1"}}
+    assert RepoActs.next_number(repos, "d1", "facts", "K-") == {:refused, {:not_allowed, "d1"}}
 
     open = c.start.(%{delegates: true})
     assert RepoActs.run(open, "d1", echo) == {:ok, ["hi"]}

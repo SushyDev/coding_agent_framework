@@ -22,6 +22,12 @@ defmodule CodingAgentFramework.RepoActs do
   answers `{:refused, {:then_failed, first_line, why}}`. A task that crashes answers
   `{:unknown, {:crash, why}}`, and its rows are settled `unknown`.
 
+  `next_number/4` takes a turn too: the highest number of a prefix in a folder at
+  `origin/<remote_branch>`, or the highest ever handed out there, plus one, so numbers only
+  grow and none is given twice (`HeldOnce`). The number is reserved (`RepoActs.Table`) until an
+  act declared `lands: folder` names a path holding it in that folder, or until `hold` ms pass
+  (`ReservedOnce`, `EndsByLandOrDeadline`).
+
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
   one of the repo's `projects`; its delegate only with `delegates: true`. Anyone else is
@@ -35,7 +41,7 @@ defmodule CodingAgentFramework.RepoActs do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Programs, Shell}
-  alias CodingAgentFramework.RepoActs.Spec
+  alias CodingAgentFramework.RepoActs.{Spec, Table}
 
   # The longest last line an answer carries: a reason, not a log.
   @line_max 500
@@ -46,11 +52,11 @@ defmodule CodingAgentFramework.RepoActs do
 
   @doc """
   Starts one repo's process. Options: `name` (the repo's name), `repo` (its config, checked by
-  `Spec.check/1`), `acts` (the `Acts` ledger), `programs` (this machine's `Programs`: git and
-  env), `reaper` (a `Shell.Reaper`, which ends an act's group when its task dies), and
-  optionally `role` (a caller's name to `"operator"`, `"main"` or `"delegate"`) and `project`
-  (a caller's name to its project, or nil). A `remote_branch` git's `check-ref-format`
-  refuses stops the start.
+  `Spec.check/1`), `db` (the SQLite file of its reservations), `acts` (the `Acts` ledger),
+  `programs` (this machine's `Programs`: git and env), `reaper` (a `Shell.Reaper`, which ends
+  an act's group when its task dies), and optionally `role` (a caller's name to `"operator"`,
+  `"main"` or `"delegate"`), `project` (a caller's name to its project, or nil) and `clock`
+  (ms). A `remote_branch` git's `check-ref-format` refuses stops the start.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -63,6 +69,19 @@ defmodule CodingAgentFramework.RepoActs do
           {:ok, [String.t()]} | {:refused, term} | {:unknown, term}
   def run(server, caller, steps) when is_list(steps) and length(steps) in 1..2,
     do: call(server, {:run, caller, steps, now()}, length(steps))
+
+  @doc """
+  The next number of `prefix` in `folder` (relative to the checkout), reserved for `caller`:
+  `{:ok, number}`.
+  """
+  @spec next_number(GenServer.server() | nil, String.t(), term, term) ::
+          {:ok, pos_integer} | {:refused, term} | {:unknown, term}
+  def next_number(server, caller, folder, prefix),
+    do: call(server, {:next, caller, folder, prefix, now()}, 1)
+
+  @doc "The repo's reservations, oldest first."
+  @spec reservations(GenServer.server()) :: {:ok, [map]}
+  def reservations(server), do: GenServer.call(server, :reservations, 5_000)
 
   # The caller's bound covers its wait and the turn: the clean's commands, a fetch and its acts,
   # each at most `Shell.bound/1`. The bounds are the repo's, so the process answers them first.
@@ -89,17 +108,20 @@ defmodule CodingAgentFramework.RepoActs do
     with :ok <- Spec.check(%{name => repo}),
          {:ok, paths} <- Programs.take(programs, [:git, :env]),
          :ok <- ref_format(programs.host, paths, repo.remote_branch),
+         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, tasks} <- Task.Supervisor.start_link() do
       {:ok,
        %{
          name: name,
          repo: repo,
+         db: db,
          acts: Keyword.fetch!(opts, :acts),
          host: programs.host,
          paths: paths,
          reaper: Keyword.fetch!(opts, :reaper),
          role: Keyword.get(opts, :role, fn _ -> "main" end),
          project: Keyword.get(opts, :project, fn _ -> nil end),
+         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
          tasks: tasks,
          queue: :queue.new(),
          busy: nil
@@ -122,6 +144,8 @@ defmodule CodingAgentFramework.RepoActs do
 
   @impl true
   def handle_call(:bounds, _from, s), do: {:reply, {s.repo.wait, s.repo.timeout}, s}
+
+  def handle_call(:reservations, _from, s), do: {:reply, {:ok, Table.rows(s.db, s.name)}, s}
 
   def handle_call(request, from, s),
     do: {:noreply, take(%{s | queue: :queue.in({request, from}, s.queue)})}
@@ -173,6 +197,21 @@ defmodule CodingAgentFramework.RepoActs do
     end
   end
 
+  defp work(s, parent, {:next, caller, folder, prefix, asked}) do
+    with {:ok, id} <- claim(s, parent, caller, Spec.next_op(), %{folder: folder, prefix: prefix}) do
+      answer =
+        with :ok <- turn(s, caller, asked),
+             :ok <- numbered?(folder, prefix),
+             :ok <- clean(s),
+             {:ok, listed} <-
+               git(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
+          reserve(s, caller, folder, prefix, highest(listed, prefix))
+        end
+
+      settle(s, id, answer)
+    end
+  end
+
   # The caller's scope, then its wait: a call taken past its wait is refused and never runs.
   defp turn(s, caller, asked) do
     allowed =
@@ -212,6 +251,7 @@ defmodule CodingAgentFramework.RepoActs do
              {:ok, words} <- Spec.fill(act, args),
              :ok <- if(lines == [], do: clean(s), else: :ok),
              {:ok, line} <- act(s, act, words) do
+          if act[:lands], do: Table.land(s.db, s.name, act.lands, landed(act, args), s.clock.())
           {:ok, line}
         end
 
@@ -227,6 +267,14 @@ defmodule CodingAgentFramework.RepoActs do
 
   defp found(:error, op), do: {:refused, {:no_act, op}}
   defp found(ok, _op), do: ok
+
+  # The last part of each path arg of a land, which names the numbers it holds.
+  defp landed(act, args) do
+    for {name, type} <- act.args,
+        match?({:path, _}, type) or match?({:list, {:path, _}}, type),
+        path <- List.wrap(args[name]),
+        do: Path.basename(path)
+  end
 
   defp act(s, %{argv: [program | _]}, words) do
     path = Path.expand(program, s.repo.path)
@@ -288,6 +336,51 @@ defmodule CodingAgentFramework.RepoActs do
   defp last_line(out) do
     line = out |> String.split("\n", trim: true) |> List.last() || ""
     if byte_size(line) > @line_max, do: binary_part(line, 0, @line_max), else: line
+  end
+
+  defp numbered?(folder, prefix) do
+    cond do
+      not is_binary(prefix) or prefix == "" or String.contains?(prefix, ["/", "\n", <<0>>]) ->
+        {:refused, {:bad_prefix, prefix}}
+
+      not Spec.folder?(folder) ->
+        {:refused, {:bad_folder, folder}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp highest(listed, prefix) do
+    pattern = ~r/\A#{Regex.escape(prefix)}(\d+)(?!\d)/
+
+    listed
+    |> String.split(<<0>>, trim: true)
+    |> Enum.flat_map(fn path ->
+      case Regex.run(pattern, Path.basename(path)) do
+        [_, n] -> [String.to_integer(n)]
+        nil -> []
+      end
+    end)
+    |> Enum.max(fn -> 0 end)
+  end
+
+  defp reserve(s, caller, folder, prefix, on_remote) do
+    now = s.clock.()
+    Table.expire(s.db, s.name, now)
+    n = Table.highest(s.db, s.name, folder, prefix, on_remote) + 1
+
+    Table.reserve(s.db, %{
+      repo: s.name,
+      folder: folder,
+      prefix: prefix,
+      number: n,
+      by: caller,
+      at: now,
+      until: now + s.repo.hold
+    })
+
+    {:ok, n}
   end
 
   defp claim(s, parent, caller, op, args) do
