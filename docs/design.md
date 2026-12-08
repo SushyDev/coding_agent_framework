@@ -1294,6 +1294,21 @@ the session runs, answers at once when it no longer does, and is refused `:remov
 an agent's row settles ended its rules are removed, each as an act of `framework` (F-382's
 new-3).
 
+**A blocked call** (F-490, `BlockedCall.tla`; the research is `docs/research/F-490.md`). The
+operator decides, from the panel, a tool call Claude Code blocked: a permission prompt (a held
+`PermissionRequest` or `can_use_tool` request), or the auto mode classifier's denial, which
+`Intake` will hold as a `PermissionDenied` for the permission hold's 570 s. The operator
+approves it once, approves it with the exact rule, or denies it with a reason. Each decision
+claims `blocked:<session>:<tool_use_id>`, the key a later `allow_action` of the call's refusal
+row claims too, so a blocked call is decided once. A `PreToolUse` allow cannot pass the
+classifier on 2.1.322, so a denial's approval is the exact rule, written into the local file
+as `allow_action` writes it, read back, then `retry`. An approve-once rule leaves the file once
+the framework reads the call's run or the turn's end. Rules go only into the agent's working
+directory's `.claude/settings.local.json`, never a per-kind file. Two choices wait on the
+operator, and the model checks both ways of each: what a permission hold answers at its
+deadline (`TimeoutAction`: a deny, or nothing so the dialog stays), and whether a parent may
+still answer its delegate's permission prompt (`ParentMayAnswer`). Not built yet.
+
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
 `DefaultOnlyDeclared`, `KeptAcrossRestart` and `Escalated` (a budget run out is a prompt), with
