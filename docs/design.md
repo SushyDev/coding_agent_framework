@@ -4264,12 +4264,15 @@ which would say it never went in. Each of those settles is a row in `Acts` as th
 **A steer row** (F-458; `Delivery.tla`'s steer steps, `SteerTake` to `MarkerSettle`). The
 `message` tool takes `mode`: `steer`, the default, or `next_turn`; a null mode is the default,
 and any other value is refused `{:bad, :mode}`. A steer row to a session whose turn runs goes
-in as the `additionalContext` of that turn's next held `PreToolUse` answer. A `next_turn` row
+in as the `additionalContext` of that turn's next held `PostToolUse` answer. A `next_turn` row
 waits for the turn's end. Only a message has a mode: a brief, a reply, a notice and an answer
 go at the turn's end.
 
-- **Take.** `Intake` asks `Mailbox.steer/6` after the app's callback answers a pass or an
-  allow, never an ask, a deny or a subagent's call (its body names `agent_id`). It asks with
+- **Take.** `Intake` asks `Mailbox.steer/6` once the app's `post_tool_use` callback (a pass
+  without one) answered a pass, a context or a replacement, never for a subagent's call (its
+  body names `agent_id`) or an answer out of shape. `PostToolUse`, not `PreToolUse`: the call
+  has run, so rows sent during a long call go in as it ends, and no permission decision stands
+  beside the context. Claude Code reads a `PostToolUse` context on that call (F-201). It asks with
   the room the answer's own context leaves and an absolute `until`: the hold's stored deadline
   less 500 ms. `Mailbox` takes nothing once `until` has passed. Otherwise it takes a non-empty
   prefix, in id order, of the steer rows open to that session, while no row to the agent is in
@@ -4360,14 +4363,6 @@ section.
   Its `data`, the tool's input, stays empty until a decision is taken, since `Transcripts`
   holds the input (F-121's new-4).
   A second post of the key answers the row's decision, or an empty body.
-  With the app's `steer:` map (F-458), `take` and `settle`, the same process then takes the
-  steer rows open to the session, while 500 ms of the deadline are left, and adds their text to
-  the answer's `additionalContext`, a blank line between; a pass that carries it stays a pass.
-  Only a pass or an allow of the agent's own call carries rows. The hold keeps the ids it took:
-  `written` settles them `:delivered`, a plug that ends after it was handed the answer
-  `:unknown`, and every end before that `:put_back`. A take that raises or does
-  not answer `{:ok, _}` is the row's `problem`, `["steer", …]`, and the answer goes without
-  rows. `PreToolUse` is held with `steer:` alone.
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold
   of its own kind, asked as a `PreToolUse` is, under the same `tool_deadline` and 10 s timeout.
   The call has already run; the answer changes what the model reads of it. `{:replace,
@@ -4395,7 +4390,17 @@ section.
   model asked to quote any note with the result: from a command hook and from an `http` hook
   alike the model read the text on that call, shown as "PostToolUse:Bash hook additional
   context: <text>", and the tool's result was unchanged. Without the
-  callback a `PostToolUse` post is answered at once and kept as a row, not held (F-253). `Intake.tla`'s `HT` models both tool kinds.
+  callback or `steer:` a `PostToolUse` post is answered at once and kept as a row, not held
+  (F-253). `Intake.tla`'s `HT` models both tool kinds.
+
+  With the app's `steer:` map (F-458), `take` and `settle`, every `PostToolUse` is held, and
+  the same process takes the steer rows open to the session after the callback, while 500 ms
+  of the deadline are left, and adds their text to the answer's `additionalContext`, a blank
+  line after its own; a pass becomes a context, the output unchanged. A subagent's call and an
+  answer out of shape carry none. The hold keeps the ids it took: `written` settles them
+  `:delivered`, a plug that ends after it was handed the answer `:unknown`, and every end
+  before that `:put_back`. A take that raises or does not answer `{:ok, _}` is the row's
+  `problem`, `["steer", …]`, and the answer goes without rows.
 - **A held `SessionStart`** (F-236). With the app's `session_start` callback, each account's
   settings have a `command` `SessionStart` hook (`Intake.start_hook/4`), the waiter's shape:
   `sh -c` around `curl`, the secret on file descriptor 3, a `timeout` of 10 s. It posts the

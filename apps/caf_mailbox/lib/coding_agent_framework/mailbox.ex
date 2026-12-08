@@ -81,7 +81,7 @@ defmodule CodingAgentFramework.Mailbox do
     window shows (F-440).
 
   - `steer` (F-458), for a row stored with `mode: :steer` while the addressee's turn runs:
-    `Intake` asks `steer/5` as it answers a held `PreToolUse` of that turn's session, and the
+    `Intake` asks `steer/5` as it answers a held `PostToolUse` of that turn's session, and the
     rows open to it go in as that answer's `additionalContext`, each framed as a waiter's row,
     in order, as many as fit. They are marked `delivered` in one write before `Intake` writes
     its answer, so a row goes in at most once. A turn that ends with no tool call leaves them
@@ -2571,7 +2571,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The agent row a steer row may go into: a running interactive session's, or a headless one's.
   # A headless session's turn is not read here: the hook's post is the evidence. Claude Code
-  # posts a PreToolUse only inside a turn, and the turn waits on the held hook, so it runs
+  # posts a PostToolUse only inside a turn, and the turn waits on the held hook, so it runs
   # while the take does. The session the hook names must still be the agent row's.
   defp steer_target({:waiter, srow}),
     do: if(Agents.running?(srow) and is_integer(srow.pid), do: {:waiter, srow})

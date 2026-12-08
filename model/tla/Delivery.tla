@@ -236,7 +236,7 @@
 (*                                                                         *)
 (* A steer row (F-458): a message its sender stored with mode steer. Into  *)
 (* a running turn it goes as the additionalContext of that turn's next     *)
-(* held PreToolUse hook answer. SteerTake: the hold takes a non-empty      *)
+(* held PostToolUse hook answer. SteerTake: the hold takes a non-empty      *)
 (* prefix, in id order, of the steer rows due to the session, and Mailbox  *)
 (* marks them sending, via steer. Intake keeps them with the hold (the     *)
 (* row's `hook`, Intake's memory, which a restart of Intake clears).       *)
@@ -741,7 +741,7 @@ Expire(i) ==
 -----------------------------------------------------------------------------
 (* Steer rows (F-458) *)
 
-\* The steer rows due to a, which a's held PreToolUse hook may take.
+\* The steer rows due to a, which a's held PostToolUse hook may take.
 SteerDue(a) == {i \in To(a) : i \in Steers /\ row[i].st = "due"}
 
 \* The rows of a set, in the order of their ids.
@@ -755,7 +755,7 @@ Hooked(a, phase) == {i \in To(a) : row[i].hook = phase}
 \* and settled by its marker in the transcript (MarkerSettle).
 SteerUnknown(i) == row[i].st = "unknown" /\ row[i].via = "steer"
 
-\* The take: a tool call of a's running turn, whose PreToolUse hook Intake
+\* The take: a tool call of a's running turn, whose PostToolUse hook Intake
 \* holds, takes a non-empty prefix, in id order, of the steer rows due to a
 \* (those that fit the answer's room). Mailbox marks them sending, via
 \* steer, for the process that runs, and the hold keeps them. Only while no
@@ -1272,7 +1272,7 @@ SelfStarts(a) ==
 
 \* A turn of a session in Shells may end with a background command it
 \* started still running (`bg`): its session file then says `shell`. A
-\* held PreToolUse hook holds its turn until its answer is written.
+\* held PostToolUse hook holds its turn until its answer is written.
 TurnEnds(a) ==
     /\ pr[a] # 0 /\ ~idle[a] /\ Hooked(a, "held") \cup Hooked(a, "handed") = {}
     /\ idle' = [idle EXCEPT ![a] = TRUE] /\ turned' = [turned EXCEPT ![a] = TRUE] /\ Result(a)

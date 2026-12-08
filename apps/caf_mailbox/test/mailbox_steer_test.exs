@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.MailboxSteerTest do
   @moduledoc """
   Steer rows (F-458) over a real `Sessions`, `Intake`, `Transcripts`, real dtach and tmux in
   this test's own directory, the interactive stand-in for Claude Code, and `WaiterStandIn` for
-  its waiter. The test plays `Intake.Plug` for a tool call's `PreToolUse` hook: it posts the
+  its waiter. The test plays `Intake.Plug` for a tool call's `PostToolUse` hook: it posts the
   hook's body and reads the response `Intake` hands it. `Intake`'s `steer:` asks the `Mailbox`
   of the moment, as the app's tree wires it. Each test names the `Delivery.tla` step or
   property it checks.
@@ -426,11 +426,17 @@ defmodule CodingAgentFramework.MailboxSteerTest do
 
   defp hook(sid, id) do
     JSON.encode!(%{
-      "hook_event_name" => "PreToolUse",
+      "hook_event_name" => "PostToolUse",
       "session_id" => sid,
       "tool_use_id" => id,
       "tool_name" => "Bash",
-      "tool_input" => %{"command" => "true"}
+      "tool_input" => %{"command" => "true"},
+      "tool_response" => %{
+        "stdout" => "",
+        "stderr" => "",
+        "interrupted" => false,
+        "isImage" => false
+      }
     })
   end
 
@@ -442,7 +448,7 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     end
   end
 
-  # The test as `Intake.Plug`: posts a PreToolUse of the session, writes the answer, and
+  # The test as `Intake.Plug`: posts a PostToolUse of the session, writes the answer, and
   # answers the context its response carries, or nil for none.
   defp tool_call(ctx, main, id) do
     case held_call(ctx, main, id) do

@@ -1,8 +1,9 @@
 defmodule CodingAgentFramework.IntakeSteerTest do
   @moduledoc """
-  `steer:` (F-458, `model/tla/Delivery.tla`'s SteerTake, SteerSettle and SteerPutBack) with
-  stand-ins for `Mailbox`'s take and settle: which answers take steer rows, with what room,
-  and how each end of the hold settles them. `MailboxSteerTest` runs them against `Mailbox`.
+  `steer:` (F-458, `model/tla/Delivery.tla`'s SteerTake, SteerSettle and SteerPutBack) on a
+  held `PostToolUse`, with stand-ins for `Mailbox`'s take and settle: which answers take steer
+  rows, with what room, and how each end of the hold settles them. `MailboxSteerTest` runs them
+  against `Mailbox`.
   """
   use ExUnit.Case, async: true
 
@@ -40,9 +41,11 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     end
   end
 
+  # A PostToolUse of a Bash call that ran: steer rows go with its answer (F-458).
   defp call(id, extra \\ %{}) do
+    response = %{"stdout" => "ran", "stderr" => "", "interrupted" => false, "isImage" => false}
     fields = %{"tool_use_id" => id, "tool_name" => "Bash", "tool_input" => %{}}
-    body("PreToolUse", Map.merge(fields, extra))
+    body("PostToolUse", fields |> Map.put("tool_response", response) |> Map.merge(extra))
   end
 
   defp output(conn) do
@@ -50,57 +53,52 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     JSON.decode!(conn.resp_body)["hookSpecificOutput"]
   end
 
-  test "a pass or an allow carries the rows within the room left, and its write settles them",
+  test "a pass, a context or a replacement carries the rows within the room left, and its write settles them",
        %{start: start} do
-    answers = %{"t1" => {:allow, additional_context: "Ten chars."}, "t2" => :pass}
-    intake = start.([pre_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
+    out = %{"stdout" => "new", "stderr" => "", "interrupted" => false, "isImage" => false}
+    answers = %{"t1" => {:context, "Ten chars."}, "t2" => :pass, "t4" => {:replace, out}}
+    intake = start.([post_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
 
-    assert %{"permissionDecision" => "allow", "additionalContext" => "Ten chars.\n\nStop."} =
+    assert %{"hookEventName" => "PostToolUse", "additionalContext" => "Ten chars.\n\nStop."} =
              output(post(intake, call("t1")))
 
     assert_receive {:take, %{agent: "builder-1", session_id: "s1", room: 9_988} = ask}, 5_000
     assert is_integer(ask.until) and ask.timeout > 0
     assert_receive {:settle, [1], :delivered}, 5_000
 
-    # A pass carries the text and leaves the decision to Claude Code.
+    # A pass carries the text alone: the tool's output stays as it ran.
     assert %{"additionalContext" => "Stop."} = pass = output(post(intake, call("t2")))
-    refute Map.has_key?(pass, "permissionDecision")
+    refute Map.has_key?(pass, "updatedToolOutput")
     assert_receive {:take, %{room: 10_000}}, 5_000
     assert_receive {:settle, [1], :delivered}, 5_000
 
+    # A replacement keeps its output and carries the text beside it.
+    assert %{"updatedToolOutput" => ^out, "additionalContext" => "Stop."} =
+             output(post(intake, call("t4")))
+
+    assert_receive {:settle, [1], :delivered}, 5_000
+
     # Another session: nothing to take, so the pass stays empty, and nothing settles.
-    other = Map.merge(%{"session_id" => "s2"}, %{"tool_use_id" => "t3", "tool_name" => "Bash"})
-    assert %{status: 200, resp_body: ""} = post(intake, body("PreToolUse", other))
+    assert %{status: 200, resp_body: ""} = post(intake, call("t3", %{"session_id" => "s2"}))
     assert_receive {:take, %{session_id: "s2"}}, 5_000
     refute_received {:settle, _, _}
   end
 
-  test "an ask, a deny, a subagent's call and an answer out of shape take nothing",
+  test "a subagent's call, an answer out of shape and a PreToolUse take nothing",
        %{db: db, start: start} do
-    answers = %{
-      "t1" => :ask,
-      "t2" => {:deny, "not here", additional_context: "Ten chars."},
-      "t3" => :allow,
-      "t4" => {:allow, nope: 1}
-    }
-
-    intake = start.([pre_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
-
-    assert %{"permissionDecision" => "ask"} = ask = output(post(intake, call("t1")))
-    refute Map.has_key?(ask, "additionalContext")
-
-    assert %{"permissionDecisionReason" => "not here", "additionalContext" => "Ten chars."} =
-             output(post(intake, call("t2")))
+    answers = %{"t1" => :pass, "t2" => {:replace, "a string"}}
+    intake = start.([post_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
 
     # A subagent's tool call names it; its context would go to the subagent.
-    assert %{"permissionDecision" => "allow"} =
-             sub = output(post(intake, call("t3", %{"agent_id" => "a1"})))
+    assert %{status: 200, resp_body: ""} = post(intake, call("t1", %{"agent_id" => "a1"}))
+    assert %{status: 200, resp_body: ""} = post(intake, call("t2"))
 
-    refute Map.has_key?(sub, "additionalContext")
-    assert %{status: 200, resp_body: ""} = post(intake, call("t4"))
+    # With `steer:` alone a PreToolUse is not held: the take is the PostToolUse's.
+    pre = %{"tool_use_id" => "t3", "tool_name" => "Bash", "tool_input" => %{}}
+    assert %{status: 200, resp_body: ""} = post(intake, body("PreToolUse", pre))
     :sys.get_state(intake)
     refute_received {:take, _}
-    assert [_, _, _, %{hold: "passed", problem: ~s(["bad_answer","nope"])}] = rows(db)
+    assert [_, %{hold: "passed", problem: ~s(["bad_answer","replace"])}] = rows(db)
   end
 
   test "a take that raises or does not answer ok is the row's problem, and the answer goes",
@@ -110,10 +108,11 @@ defmodule CodingAgentFramework.IntakeSteerTest do
       _ask -> {:unknown, {:timeout, 1}}
     end
 
-    intake = start.([pre_tool_use: fn _ -> :allow end, steer: steer(self(), take)] ++ agent())
-    assert %{"permissionDecision" => "allow"} = output(post(intake, call("t1")))
-    other = %{"session_id" => "s2", "tool_use_id" => "t2", "tool_name" => "Bash"}
-    assert %{"permissionDecision" => "allow"} = output(post(intake, body("PreToolUse", other)))
+    note = fn _ -> {:context, "Note."} end
+    intake = start.([post_tool_use: note, steer: steer(self(), take)] ++ agent())
+    assert %{"additionalContext" => "Note."} = output(post(intake, call("t1")))
+    other = call("t2", %{"session_id" => "s2"})
+    assert %{"additionalContext" => "Note."} = output(post(intake, other))
     :sys.get_state(intake)
 
     assert [%{hold: "answered", problem: raised}, %{hold: "answered", problem: unknown}] =
