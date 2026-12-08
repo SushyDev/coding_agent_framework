@@ -1333,7 +1333,7 @@ defmodule CodingAgentFramework.MainsTest do
       ref = Process.monitor(mains)
       # The file is written by this test's Mains, Mailbox and Scheduler, and `hold/1` tries
       # once; under load one try can meet their transaction, so it tries until it takes it.
-      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
+      assert {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
 
       ExUnit.CaptureLog.capture_log(fn ->
         send(mains, :read)
@@ -1342,12 +1342,12 @@ defmodule CodingAgentFramework.MainsTest do
         assert {:ok, _} =
                  await(
                    fn ->
-                     case :sys.get_state(mains, 10_000) do
+                     case :sys.get_state(mains, scaled(10_000)) do
                        %{busy: %{streak: streak}} when streak >= 1 -> {:ok, streak}
                        other -> {:not_yet, Map.get(other, :busy)}
                      end
                    end,
-                   20_000
+                   scaled(20_000)
                  )
       end)
 
