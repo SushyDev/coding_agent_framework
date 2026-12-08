@@ -60,6 +60,8 @@ let
     MKDIR = lib.getExe' pkgs.coreutils "mkdir";
     MKTEMP = lib.getExe' pkgs.coreutils "mktemp";
     ID = lib.getExe' pkgs.coreutils "id";
+    CHOWN = lib.getExe' pkgs.coreutils "chown";
+    SYNC = lib.getExe' pkgs.coreutils "sync";
     MKFIFO = lib.getExe' pkgs.coreutils "mkfifo";
     STTY = lib.getExe' pkgs.coreutils "stty";
     ECHO = lib.getExe' pkgs.coreutils "echo";

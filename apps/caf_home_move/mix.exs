@@ -1,0 +1,28 @@
+defmodule CafHomeMove.MixProject do
+  use Mix.Project
+
+  # The move of a workstation's framework data to the caf user (F-470): `mix caf.move`, which the
+  # operator runs as root, once. It starts no process.
+  def project do
+    [
+      app: :caf_home_move,
+      version: "0.1.0",
+      build_path: "../../_build",
+      deps_path: "../../deps",
+      lockfile: "../../mix.lock",
+      elixir: "~> 1.20",
+      deps: deps()
+    ]
+  end
+
+  def application, do: [extra_applications: [:crypto]]
+
+  defp deps do
+    [
+      {:caf_store, in_umbrella: true},
+      {:caf_holder, in_umbrella: true},
+      {:exqlite, "~> 0.43.0"},
+      {:caf_test, in_umbrella: true, only: :test}
+    ]
+  end
+end

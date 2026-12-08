@@ -214,6 +214,8 @@ defmodule CodingAgentFramework.TestHost do
     :mkdir,
     :mkfifo,
     :id,
+    :chown,
+    :sync,
     :sysctl,
     :stty,
     :echo,

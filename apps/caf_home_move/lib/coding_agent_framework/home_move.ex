@@ -1,0 +1,792 @@
+defmodule CodingAgentFramework.HomeMove do
+  @moduledoc """
+  Moves a workstation's framework data to the `caf` user (F-470, `model/tla/HomeMove.tla`): the
+  framework home with `caf.db`, and each other tree the move names (the Claude account homes,
+  the agents' database's data directory), to their new places, with every stored path rewritten.
+  The operator runs it as root, once, with the tree stopped, through `mix caf.move`; an agent
+  never does. Nothing is made anew: the data is moved.
+
+  **A move** (`new/1`) names the old and new framework home, the other trees as `{old, new}`
+  pairs (or `{old, new, group_read: false}` for a tree the group may not read), the folders
+  inside the home renamed on the way (`{"checkouts", "projects"}`), and the user and group the
+  trees go to. No two of its paths may be one or hold the other: a tree inside the old home
+  moves with it. The mapping from old prefixes to new (`mapping/1`) holds each pair and each
+  renamed folder, the longest old first.
+
+  **The hold.** A run takes both homes' `home.lock` (`HomeMove.Drain.hold/1`) before its check
+  and keeps them to its end, so no app starts under the move; the new home's is taken as soon as
+  the run makes it. The old home's lock stays at the old place, and the remove deletes it. No
+  walk opens a held lock: the operating system gives a process's lock back when the process
+  closes any descriptor of that file.
+
+  **The steps**, in order, each idempotent, each one's end written to the journal
+  (`CodingAgentFramework.HomeMove.Journal`) in the new home after its work:
+
+    1. `move 0`: each entry of the old home but its lock's files renamed into the new home, which the
+       run makes with the old one's mode; `move 1` … each other tree renamed to its new place.
+       Across filesystems, a copy, compared, then renamed into place (`Files.move/2`); the
+       journal records each copy with its fingerprint.
+    2. `rename <folder>`: a folder inside the new home renamed, `checkouts` to `projects`.
+    3. `rewrite`: every old prefix in the new trees' text files, links and SQLite values
+       replaced, and each Claude Code project folder renamed (`Files.rewrite/3`).
+    4. `repair`: `git worktree repair` in each checkout, with its worktrees inside the trees.
+    5. `chown`: each tree given to the user and group, with the group's read unless the tree
+       says not (`Files.own/4`); each file it leaves alone is recorded in the journal. It comes
+       after the rewrite and the repair, which write as root.
+    6. `verify`: no old prefix under the new trees (`Files.scan/3`), no prunable worktree in any
+       checkout, and the `cwd` of every agent row that can still resume (not `ended` or
+       `failed`) is there. A verify that fails is refused, and not journaled; one that cannot
+       read `caf.db` or run git is `{:unknown, …}`, never a pass.
+    7. `remove`: only with `remove_old: true`. The verify runs again first. It deletes only
+       what the journal records: each copy's old place, while its fingerprint is still the one
+       recorded, and the old home's lock files. Then each old place, which must be empty, is removed
+       with `rmdir`; anything left there refuses the remove by name and stays.
+
+  **The check** runs at each start, a resume included, before any step: the running user is
+  root (unless `chown: false`), the user exists with the group as its primary group, the places
+  fit the journal, and each home is drained (`CodingAgentFramework.HomeMove.Drain`). With no
+  journal: every old place is there, no new tree is, and the new home is absent or empty; with
+  one: it was written for this same move.
+
+  **The dry run** (`plan/1`) runs the check and lists every move, rename, rewrite (a text file
+  git tracks marked so), repair, chown, file the chown leaves alone, mount point skipped, and
+  removal, changing nothing.
+
+      {:ok, move} =
+        HomeMove.new(home: {"/home/me/agents", "/var/lib/caf/agents"},
+          trees: [{"/home/me/.claude-a", "/var/lib/caf/accounts/a"}],
+          renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
+          programs: %{git: "/run/current-system/sw/bin/git", id: "…/id", ps: "…/ps",
+            chown: "…/chown", sync: "…/sync"})
+      HomeMove.plan(move)
+      #=> {:ok, %{check: :ok, actions: [{:move, "/home/me/agents", …}, …]}}
+      HomeMove.run(move, remove_old: true)
+      #=> {:ok, [{"move 0", [...]}, …, {"verify", :passed}, {"remove", […]}]}
+  """
+
+  alias CodingAgentFramework.HomeMove.{Drain, Files, Journal}
+  alias CodingAgentFramework.Store
+
+  @programs [:git, :id, :ps, :chown, :sync]
+
+  @enforce_keys [:home, :trees, :renames, :user, :group, :programs]
+  defstruct [:home, :trees, :renames, :user, :group, :programs, chown: true, private: []]
+
+  @type pair :: {String.t(), String.t()}
+  @type t :: %__MODULE__{
+          home: pair,
+          trees: [pair],
+          renames: [pair],
+          user: String.t(),
+          group: String.t(),
+          programs: %{
+            git: String.t(),
+            id: String.t(),
+            ps: String.t(),
+            chown: String.t(),
+            sync: String.t()
+          },
+          chown: boolean,
+          private: [String.t()]
+        }
+
+  @doc """
+  A move from `fields`: `home` (`{old, new}`), `trees` (`[{old, new}]`, or `{old, new,
+  group_read: false}` for a tree that keeps the owner's bits alone), `renames` (`[{from, to}]`,
+  single folder names inside the home), `user`, `group`, `programs` (`%{git:, id:, ps:, chown:,
+  sync:}`, absolute paths) and `chown` (`true` unless given; `false` leaves the owners and modes
+  alone and lets a run go on as another user, for a test). Answers `{:ok, move}` or `{:refused,
+  reason}`: `{:not_absolute, path}` for a path that is not absolute and plain (no `..`, no
+  trailing `/`), `{:nested, a, b}` when `b` is `a` or inside it, `{:bad_rename, name}`,
+  `{:missing, field}`.
+
+      iex> CodingAgentFramework.HomeMove.new(home: {"/a", "/a/b"}, trees: [], renames: [],
+      ...>   user: "caf", group: "caf",
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s"})
+      {:refused, {:nested, "/a", "/a/b"}}
+  """
+  @spec new(keyword) :: {:ok, t} | {:refused, term}
+  def new(fields) do
+    with {:ok, move} <- build(fields),
+         :ok <- absolute(paths(move) ++ Map.values(move.programs)),
+         :ok <- not_nested(paths(move)),
+         :ok <- renames(move.renames),
+         do: {:ok, move}
+  end
+
+  defp build(fields) do
+    missing =
+      Enum.find(
+        [:home, :trees, :renames, :user, :group, :programs],
+        &(not Keyword.has_key?(fields, &1))
+      )
+
+    cond do
+      missing ->
+        {:refused, {:missing, missing}}
+
+      not is_map(fields[:programs]) or
+          Enum.any?(@programs, &(not Map.has_key?(fields[:programs], &1))) ->
+        {:refused, {:missing, :programs}}
+
+      true ->
+        trees = Enum.map(fields[:trees], &{elem(&1, 0), elem(&1, 1)})
+
+        private =
+          for {_old, new, opts} <- fields[:trees],
+              Keyword.get(opts, :group_read) == false,
+              do: new
+
+        {:ok, struct!(__MODULE__, Keyword.merge(fields, trees: trees, private: private))}
+    end
+  end
+
+  defp paths(%{home: {old, new}, trees: trees}),
+    do: [old, new | Enum.flat_map(trees, &Tuple.to_list/1)]
+
+  defp absolute(paths) do
+    case Enum.find(
+           paths,
+           &(not is_binary(&1) or Path.type(&1) != :absolute or Path.expand(&1) != &1)
+         ) do
+      nil -> :ok
+      path -> {:refused, {:not_absolute, path}}
+    end
+  end
+
+  defp not_nested(paths) do
+    pairs =
+      for {a, i} <- Enum.with_index(paths), {b, j} <- Enum.with_index(paths), i != j, do: {a, b}
+
+    case Enum.find(pairs, fn {a, b} -> a == b or String.starts_with?(b, a <> "/") or a == "/" end) do
+      nil -> :ok
+      {a, b} -> {:refused, {:nested, a, b}}
+    end
+  end
+
+  defp renames(renames) do
+    names = Enum.flat_map(renames, &Tuple.to_list/1)
+
+    case Enum.find(
+           names,
+           &(not is_binary(&1) or &1 in ["", ".", ".."] or String.contains?(&1, "/"))
+         ) do
+      nil -> :ok
+      name -> {:refused, {:bad_rename, name}}
+    end
+  end
+
+  @doc """
+  The mapping from each old prefix to its new, the longest old first: each renamed folder of
+  the home, each tree, and the home.
+
+      iex> {:ok, move} = CodingAgentFramework.HomeMove.new(home: {"/o", "/n"}, trees: [{"/c", "/d"}],
+      ...>   renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s"})
+      iex> CodingAgentFramework.HomeMove.mapping(move)
+      [{"/o/checkouts", "/n/projects"}, {"/c", "/d"}, {"/o", "/n"}]
+  """
+  @spec mapping(t) :: [pair]
+  def mapping(%__MODULE__{home: {old, new}} = move) do
+    renamed = for {from, to} <- move.renames, do: {Path.join(old, from), Path.join(new, to)}
+    Enum.sort_by(renamed ++ move.trees ++ [move.home], &(-byte_size(elem(&1, 0))))
+  end
+
+  @doc "The steps of `move`, in order; `remove` only with `remove_old`."
+  @spec steps(t, boolean) :: [String.t()]
+  def steps(%__MODULE__{} = move, remove_old) do
+    moves = for i <- 0..length(move.trees), do: "move #{i}"
+    renames = for {from, _} <- move.renames, do: "rename #{from}"
+
+    moves ++
+      renames ++ ~w(rewrite repair chown verify) ++ if(remove_old, do: ["remove"], else: [])
+  end
+
+  # Each tree's pair, the home first.
+  defp pairs(%__MODULE__{home: home, trees: trees}), do: [home | trees]
+  defp news(move), do: Enum.map(pairs(move), &elem(&1, 1))
+  defp journal(%__MODULE__{home: {_, new}}), do: Journal.path(new)
+
+  # What no walk reads: the journal, and the locks a run holds.
+  defp skips(%__MODULE__{home: {old, new}} = move),
+    do: [journal(move) | Drain.lock_files(old) ++ Drain.lock_files(new)]
+
+  # The move as the journal's first line records it.
+  defp plan_line(%__MODULE__{} = move) do
+    JSON.encode!(%{
+      home: Tuple.to_list(move.home),
+      trees: Enum.map(move.trees, &Tuple.to_list/1),
+      private: move.private,
+      renames: Enum.map(move.renames, &Tuple.to_list/1),
+      user: move.user,
+      group: move.group
+    })
+  end
+
+  @doc """
+  The dry run: the check's answer, and every move, rename, rewrite, repair, chown and removal
+  the run would make, read from where each tree is now. Changes nothing.
+
+  Each action is `{:move, old, new, how}` (`how` is `:rename`, `:copy` across filesystems, or
+  `:done`), `{:rename, from, to}`, what `Files.scan/3` finds (a text file git tracks as
+  `{:text, path, n, :tracked}`), `{:repair, checkout, worktrees}`, `{:chown, tree, user, group,
+  entries, group_read}` (`{:chown_skipped, tree}` with `chown: false`), `{:hardlinked, path}`
+  for a file the chown leaves alone, `{:mount_skipped, path}`, and `{:remove, old}`.
+  """
+  @spec plan(t) :: {:ok, %{check: term, actions: list}} | {:unknown, term}
+  def plan(%__MODULE__{} = move) do
+    {:ok, journal} = with({:refused, _} <- Journal.read(journal(move)), do: {:ok, nil})
+    check = check(move, journal)
+    {old_home, new_home} = move.home
+
+    moves =
+      for {old, new} <- pairs(move) do
+        {:move, old, new, how(old, new)}
+      end
+
+    renames =
+      for {from, to} <- move.renames do
+        {:rename, Path.join(old_home, from), Path.join(new_home, to)}
+      end
+
+    sources = for {old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new)
+
+    with {:ok, found} <- Files.scan(sources, mapping(move), skips(move)),
+         {:ok, tracked} <- tracked(move, sources) do
+      found =
+        Enum.map(found, fn
+          {:text, path, n} = text ->
+            if path in tracked, do: {:text, path, n, :tracked}, else: text
+
+          other ->
+            other
+        end)
+
+      repairs = for {repo, worktrees} <- Files.checkouts(sources), do: {:repair, repo, worktrees}
+
+      chowns =
+        for {source, {_, new}} <- Enum.zip(sources, pairs(move)) do
+          if move.chown,
+            do:
+              {:chown, new, move.user, move.group, Files.entries(source), new not in move.private},
+            else: {:chown_skipped, new}
+        end
+
+      removes = for {old, _} <- pairs(move), do: {:remove, old}
+
+      {:ok,
+       %{
+         check: check,
+         actions:
+           moves ++
+             renames ++
+             found ++
+             repairs ++
+             chowns ++ Files.hardlinked(sources) ++ Files.mounts(sources) ++ removes
+       }}
+    end
+  end
+
+  defp how(old, new) do
+    cond do
+      not Files.exists?(old) -> :done
+      device(old) == device(existing(Path.dirname(new))) -> :rename
+      true -> :copy
+    end
+  end
+
+  defp device(path) do
+    {:ok, stat} = File.stat(path)
+    {stat.major_device, stat.minor_device}
+  end
+
+  defp existing(path), do: if(File.exists?(path), do: path, else: existing(Path.dirname(path)))
+
+  # Every file git tracks in the checkouts and worktrees under `sources`, by its absolute path.
+  defp tracked(move, sources) do
+    dirs =
+      for {repo, worktrees} <- Files.checkouts(sources),
+          dir <- [repo | worktrees],
+          File.dir?(dir),
+          do: dir
+
+    Enum.reduce_while(dirs, {:ok, MapSet.new()}, fn dir, {:ok, acc} ->
+      case System.cmd(move.programs.git, ["-c", "safe.directory=*", "-C", dir, "ls-files", "-z"]) do
+        {out, 0} ->
+          files = for name <- String.split(out, <<0>>, trim: true), do: Path.join(dir, name)
+          {:cont, {:ok, MapSet.union(acc, MapSet.new(files))}}
+
+        {out, status} ->
+          {:halt, {:unknown, {:git, dir, status, out}}}
+      end
+    end)
+  end
+
+  @doc """
+  Runs the move: the hold and the check, then each step the journal does not hold, in order.
+  Options: `remove_old` (`false` unless given) adds the `remove` step; `until` names the last
+  step to run, so the operator can go one step at a time (a name that is no step is refused,
+  `{:unknown_step, name}`). Answers `{:ok, [{step, what}]}`, `what` being `:journaled` for a step
+  an earlier run did; the check's refusal; or the first step's `{:refused, {step, reason}}` or
+  `{:unknown, {step, reason}}`, its work kept and not journaled.
+  """
+  @spec run(t, keyword) :: {:ok, [{String.t(), term}]} | {:refused, term} | {:unknown, term}
+  def run(%__MODULE__{} = move, opts \\ []) do
+    path = journal(move)
+    all = steps(move, Keyword.get(opts, :remove_old, false))
+
+    with {:ok, steps} <- until(all, opts[:until]),
+         {:ok, journal} <- Journal.read(path),
+         :ok <- root(move),
+         {:ok, _ids} <- ids(move),
+         :ok <- places(move, journal) do
+      holding(move, journal, fn ->
+        with :ok <- running(move),
+             {:ok, more} <- begin(move, journal) do
+          try do
+            {:ok, %{done: done}} = Journal.read(path)
+            each(steps, move, done)
+          after
+            Enum.each(more, &Store.let_go/1)
+          end
+        end
+      end)
+    end
+  end
+
+  defp until(steps, nil), do: {:ok, steps}
+
+  defp until(steps, last) do
+    case Enum.find_index(steps, &(&1 == last)) do
+      nil -> {:refused, {:unknown_step, last}}
+      i -> {:ok, Enum.take(steps, i + 1)}
+    end
+  end
+
+  # Both homes' locks, held while `fun` runs. With no journal, the new home is not there yet or
+  # empty, and `begin/2` takes its lock once it has made it.
+  defp holding(%__MODULE__{home: {old, new}}, journal, fun) do
+    homes = if journal, do: [old, new], else: [old]
+
+    case take(homes, []) do
+      {:ok, held} ->
+        try do
+          fun.()
+        after
+          Enum.each(held, &Store.let_go/1)
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp take([], held), do: {:ok, held}
+
+  defp take([home | rest], held) do
+    case Drain.hold(home) do
+      {:ok, nil} ->
+        take(rest, held)
+
+      {:ok, db} ->
+        take(rest, [db | held])
+
+      other ->
+        Enum.each(held, &Store.let_go/1)
+        other
+    end
+  end
+
+  defp running(%__MODULE__{home: {old, new}} = move) do
+    Enum.reduce_while([old, new], :ok, fn home, :ok ->
+      case Drain.running(home, move.programs.ps) do
+        :ok -> {:cont, :ok}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
+  defp each(steps, move, done) do
+    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, acc} ->
+      if MapSet.member?(done, step) do
+        {:cont, {:ok, acc ++ [{step, :journaled}]}}
+      else
+        case attempt(move, step) do
+          {:ok, what} ->
+            Journal.mark(journal(move), step)
+            {:cont, {:ok, acc ++ [{step, what}]}}
+
+          {kind, reason} ->
+            {:halt, {kind, {step, reason}}}
+        end
+      end
+    end)
+  end
+
+  # A file error inside a step is its answer, not a crash: the step is not journaled, and the
+  # next run does it again.
+  defp attempt(move, step) do
+    step(move, step)
+  rescue
+    error in [File.Error, File.RenameError, File.CopyError, File.LinkError] ->
+      {:unknown, Exception.message(error)}
+  end
+
+  defp step(%__MODULE__{home: {old, new}} = move, "move 0") do
+    locks = Drain.lock_files(old)
+    names = if File.dir?(old), do: Enum.sort(File.ls!(old)), else: []
+    names = Enum.reject(names, &(Path.join(old, &1) in locks))
+
+    for lock <- locks,
+        Files.exists?(lock),
+        do: Journal.record(journal(move), %{step: "move 0", kind: "lock", old: lock})
+
+    result =
+      Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
+        case moved(move, "move 0", Path.join(old, name), Path.join(new, name)) do
+          {:ok, how} -> {:cont, {:ok, acc ++ [{name, how}]}}
+          refused -> {:halt, refused}
+        end
+      end)
+
+    with {:ok, _} <- result, :ok <- synced(move, [old, new]), do: result
+  end
+
+  defp step(move, "move " <> i = step) do
+    {old, new} = Enum.at(move.trees, String.to_integer(i) - 1)
+
+    with {:ok, how} <- moved(move, step, old, new),
+         :ok <- synced(move, [Path.dirname(old), Path.dirname(new)]),
+         do: {:ok, how}
+  end
+
+  # A folder gone is one an earlier run renamed, or one the home never had.
+  defp step(%__MODULE__{home: {_, home}} = move, "rename " <> from) do
+    {^from, to} = List.keyfind(move.renames, from, 0)
+    {source, target} = {Path.join(home, from), Path.join(home, to)}
+
+    case {Files.exists?(source), Files.exists?(target)} do
+      {true, false} ->
+        File.rename!(source, target)
+        with :ok <- synced(move, [home]), do: {:ok, :renamed}
+
+      {false, _} ->
+        {:ok, :nothing}
+
+      {true, true} ->
+        {:refused, {:target_exists, target}}
+    end
+  end
+
+  defp step(move, "rewrite") do
+    with {:ok, done} <- Files.rewrite(news(move), mapping(move), skips(move)),
+         :ok <- synced(move, Enum.flat_map(done, &written_dirs/1)),
+         do: {:ok, summary(done)}
+  end
+
+  defp step(move, "repair") do
+    roots = news(move)
+
+    Files.checkouts(roots)
+    |> Enum.reduce_while({:ok, []}, fn {repo, worktrees}, {:ok, acc} ->
+      inside = Enum.filter(worktrees, &inside?(&1, roots))
+
+      case git(move, repo, ["worktree", "repair" | inside]) do
+        {_, 0} -> {:cont, {:ok, acc ++ [{repo, length(inside)}]}}
+        {out, status} -> {:halt, {:refused, {:git, repo, status, out}}}
+      end
+    end)
+  end
+
+  defp step(%__MODULE__{chown: false}, "chown"), do: {:ok, :skipped}
+
+  defp step(move, "chown") do
+    with {:ok, %{uid: uid, gid: gid}} <- ids(move) do
+      Enum.reduce_while(news(move), {:ok, []}, fn tree, {:ok, acc} ->
+        opts = [chown: move.programs.chown, group_read: tree not in move.private]
+
+        case Files.own(tree, uid, gid, opts) do
+          {:ok, owned} ->
+            for {why, path} <- owned.skipped,
+                do: Journal.record(journal(move), %{step: "chown", kind: why, path: path})
+
+            {:cont, {:ok, acc ++ [{tree, owned}]}}
+
+          unknown ->
+            {:halt, unknown}
+        end
+      end)
+    end
+  end
+
+  defp step(move, "verify") do
+    with {:ok, problems} <- problems(move) do
+      if problems == [], do: {:ok, :passed}, else: {:refused, {:verify_failed, problems}}
+    end
+  end
+
+  defp step(move, "remove") do
+    with {:ok, []} <- verified(move),
+         {:ok, %{entries: entries}} <- Journal.read(journal(move)),
+         copies = copies(entries),
+         :ok <- unchanged(copies) do
+      copied = for %{"old" => old} <- copies, Files.exists?(old), do: rm_rf(old)
+
+      locks =
+        for %{"kind" => "lock", "old" => lock} <- entries,
+            match?({:ok, %File.Stat{type: :regular}}, File.lstat(lock)),
+            do: rm(lock)
+
+      {removed, left} =
+        for {old, _} <- pairs(move), Files.exists?(old), reduce: {[], []} do
+          {removed, left} ->
+            case File.rmdir(old) do
+              :ok -> {removed ++ [old], left}
+              {:error, _} -> {removed, left ++ [{old, listing(old)}]}
+            end
+        end
+
+      dirs = Enum.map(copied ++ locks ++ removed, &Path.dirname/1)
+
+      with :ok <- synced(move, dirs) do
+        if left == [],
+          do: {:ok, copied ++ locks ++ removed},
+          else: {:refused, {:left_at_old, left}}
+      end
+    end
+  end
+
+  # A move of one entry, with a copy recorded in the journal as soon as it is made.
+  defp moved(move, step, old, new) do
+    case Files.move(old, new) do
+      {:ok, how, print} ->
+        entry = %{step: step, kind: "copied", old: old, new: new, print: print}
+        Journal.record(journal(move), entry)
+        {:ok, how}
+
+      other ->
+        other
+    end
+  end
+
+  defp verified(move) do
+    case problems(move) do
+      {:ok, []} -> {:ok, []}
+      {:ok, problems} -> {:refused, {:verify_failed, problems}}
+      unknown -> unknown
+    end
+  end
+
+  # The last record of each copy: a run that died after a copy and started again records it
+  # again.
+  defp copies(entries) do
+    entries
+    |> Enum.filter(&(&1["kind"] == "copied"))
+    |> Enum.reverse()
+    |> Enum.uniq_by(& &1["old"])
+    |> Enum.reverse()
+  end
+
+  # Each copy's old place is as it was copied, and its new place is there. A copy whose old
+  # place is gone was removed by a run that died during the remove.
+  defp unchanged(copies) do
+    Enum.reduce_while(copies, :ok, fn %{"old" => old, "new" => new, "print" => print}, :ok ->
+      cond do
+        not Files.exists?(old) -> {:cont, :ok}
+        not Files.exists?(new) -> {:halt, {:refused, {:copy_missing, new}}}
+        Files.fingerprint(old) != print -> {:halt, {:refused, {:changed_since_copy, old}}}
+        true -> {:cont, :ok}
+      end
+    end)
+  end
+
+  defp rm_rf(path) do
+    File.rm_rf!(path)
+    path
+  end
+
+  defp rm(path) do
+    File.rm!(path)
+    path
+  end
+
+  defp listing(path) do
+    case File.ls(path) do
+      {:ok, names} -> Enum.sort(names)
+      {:error, _} -> [Path.basename(path)]
+    end
+  end
+
+  defp written_dirs({:text, path, _}), do: [Path.dirname(path)]
+  defp written_dirs({:link, path, _, _}), do: [Path.dirname(path)]
+  defp written_dirs({:folder, from, _}), do: [Path.dirname(from)]
+  defp written_dirs(_), do: []
+
+  defp synced(move, dirs), do: Files.sync_dirs(move.programs.sync, dirs)
+
+  defp inside?(path, roots),
+    do: Enum.any?(roots, &(path == &1 or String.starts_with?(path, &1 <> "/")))
+
+  defp git(move, repo, args),
+    do:
+      System.cmd(move.programs.git, ["-c", "safe.directory=*", "-C", repo | args],
+        stderr_to_stdout: true
+      )
+
+  defp summary(done) do
+    Enum.frequencies_by(done, &elem(&1, 0))
+  end
+
+  @doc """
+  What the verify finds wrong under the new trees: `{:old_prefix, found}` (`Files.scan/3`),
+  `{:prunable, checkout, lines}`, `{:cwd_missing, agent, cwd}` for an agent row that can still
+  resume. Answers `{:ok, problems}`, or `{:unknown, reason}` when it cannot tell: `caf.db` cannot
+  be read (`{:sqlite, path, reason}`, `{:no_db, path}`), or git fails (`{:git, checkout, status,
+  output}`).
+  """
+  @spec problems(t) :: {:ok, list} | {:unknown, term}
+  def problems(%__MODULE__{home: {_, home}} = move) do
+    roots = news(move)
+
+    with {:ok, found} <- Files.scan(roots, mapping(move), skips(move)),
+         {:ok, prunable} <- prunable(move, roots),
+         {:ok, cwds} <- agent_cwds(Path.join(home, "caf.db")) do
+      prefix = if found == [], do: [], else: [{:old_prefix, found}]
+      missing = for [name, cwd] <- cwds, not File.dir?(cwd), do: {:cwd_missing, name, cwd}
+      {:ok, prefix ++ prunable ++ missing}
+    end
+  end
+
+  defp prunable(move, roots) do
+    Files.checkouts(roots)
+    |> Enum.reduce_while({:ok, []}, fn {repo, _}, {:ok, acc} ->
+      case git(move, repo, ["worktree", "list", "--porcelain"]) do
+        {out, 0} ->
+          lines = Enum.filter(String.split(out, "\n"), &String.starts_with?(&1, "prunable"))
+          {:cont, {:ok, if(lines == [], do: acc, else: acc ++ [{:prunable, repo, lines}])}}
+
+        {out, status} ->
+          {:halt, {:unknown, {:git, repo, status, out}}}
+      end
+    end)
+  end
+
+  # The rows of agents that can still resume: an ended or failed one's folder may be long gone.
+  defp agent_cwds(path) do
+    sql =
+      "SELECT name, cwd FROM agents WHERE cwd IS NOT NULL AND status NOT IN ('ended', 'failed')"
+
+    with true <- File.exists?(path) || {:unknown, {:no_db, path}},
+         {:ok, db} <- Exqlite.Sqlite3.open(path, mode: :readonly) do
+      try do
+        with {:ok, stmt} <- Exqlite.Sqlite3.prepare(db, sql),
+             {:ok, rows} <- Exqlite.Sqlite3.fetch_all(db, stmt),
+             do: {:ok, rows},
+             else: ({:error, reason} -> {:unknown, {:sqlite, path, reason}})
+      after
+        Exqlite.Sqlite3.close(db)
+      end
+    else
+      {:error, reason} -> {:unknown, {:sqlite, path, reason}}
+      unknown -> unknown
+    end
+  end
+
+  @doc """
+  The dry run's check (see the moduledoc), with the journal as `Journal.read/1` gave it: each
+  home's lock taken and given back at once. Answers `:ok` or the first refusal:
+  `{:not_root, uid}`, `{:no_user, user}`, `{:not_primary_group, facts}`, `{:journal_differs,
+  path}`, `{:missing, old}`, `{:target_exists, new}`, `{:no_parent, new}`, `{:not_drained,
+  running}`.
+  """
+  @spec check(t, nil | map) :: :ok | {:refused, term} | {:unknown, term}
+  def check(%__MODULE__{} = move, journal) do
+    with :ok <- root(move),
+         {:ok, _ids} <- ids(move),
+         :ok <- places(move, journal),
+         do: drained(move)
+  end
+
+  defp root(%__MODULE__{chown: false}), do: :ok
+
+  defp root(move) do
+    case System.cmd(move.programs.id, ["-u"], stderr_to_stdout: true) do
+      {"0\n", 0} -> :ok
+      {out, _} -> {:refused, {:not_root, String.trim(out)}}
+    end
+  end
+
+  # The user's uid and its primary group's gid, from `id`.
+  defp ids(%__MODULE__{programs: %{id: id}, user: user, group: group}) do
+    with {:ok, uid} <- id(id, ["-u", user]),
+         {:ok, gid} <- id(id, ["-g", user]),
+         {name, 0} <- System.cmd(id, ["-gn", user], stderr_to_stdout: true) do
+      if String.trim(name) == group,
+        do: {:ok, %{uid: uid, gid: gid}},
+        else:
+          {:refused,
+           {:not_primary_group, %{user: user, group: group, primary: String.trim(name)}}}
+    else
+      _ -> {:refused, {:no_user, user}}
+    end
+  end
+
+  defp id(id, args) do
+    with {out, 0} <- System.cmd(id, args, stderr_to_stdout: true),
+         {n, ""} <- Integer.parse(String.trim(out)),
+         do: {:ok, n}
+  end
+
+  defp drained(%__MODULE__{home: {old, new}} = move) do
+    Enum.reduce_while([old, new], :ok, fn home, :ok ->
+      case Drain.check(home, move.programs.ps) do
+        :ok -> {:cont, :ok}
+        other -> {:halt, other}
+      end
+    end)
+  end
+
+  defp places(move, nil) do
+    {_, new_home} = move.home
+    [_home | trees] = pairs(move)
+
+    cond do
+      old = Enum.find(pairs(move), fn {old, _} -> not File.dir?(old) end) ->
+        {:refused, {:missing, elem(old, 0)}}
+
+      File.exists?(new_home) and File.ls!(new_home) != [] ->
+        {:refused, {:target_exists, new_home}}
+
+      tree = Enum.find(trees, fn {_, new} -> Files.exists?(new) end) ->
+        {:refused, {:target_exists, elem(tree, 1)}}
+
+      tree = Enum.find(pairs(move), fn {_, new} -> not File.dir?(Path.dirname(new)) end) ->
+        {:refused, {:no_parent, elem(tree, 1)}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp places(move, %{plan: plan}) do
+    if plan == plan_line(move), do: :ok, else: {:refused, {:journal_differs, journal(move)}}
+  end
+
+  # The new home, made with the old one's mode (no setuid, setgid or sticky bit), its journal,
+  # both synced, and its lock taken, unless a run before this one made them. Answers the locks
+  # it took, for the run to keep.
+  defp begin(%__MODULE__{home: {old, new}} = move, nil) do
+    if not File.exists?(new) do
+      File.mkdir!(new)
+      File.chmod!(new, Bitwise.band(File.stat!(old).mode, 0o777))
+    end
+
+    Journal.start(journal(move), plan_line(move))
+
+    with :ok <- synced(move, [new, Path.dirname(new)]),
+         {:ok, held} <- Drain.hold(new),
+         do: {:ok, List.wrap(held)}
+  end
+
+  defp begin(_move, _journal), do: {:ok, []}
+end

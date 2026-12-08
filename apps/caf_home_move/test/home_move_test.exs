@@ -1,0 +1,501 @@
+defmodule CodingAgentFramework.HomeMoveTest do
+  # A temp tree stands in for a workstation's homes, and moves to a second temp root as this
+  # VM's own user: `chown: false` leaves owners and modes alone, and lets the run go on as a
+  # user that is not root. Every other step runs as it would for the operator.
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.{HomeMove, Store}
+  alias CodingAgentFramework.HomeMove.{Files, Journal}
+  alias Exqlite.Sqlite3
+
+  import CodingAgentFramework.TestHost, only: [program!: 1, test_dir: 0, test_timeout: 0, user: 0]
+
+  doctest HomeMove
+  doctest Files
+  doctest Journal
+  doctest CodingAgentFramework.HomeMove.Drain, only: [lock_files: 1]
+
+  @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+
+  setup do
+    root = test_dir()
+    old = Path.join(root, "old/agents")
+    new = Path.join(root, "new/agents")
+    account = Path.join(root, "old/claude-a")
+    new_account = Path.join(root, "new/accounts/a")
+    File.mkdir_p!(Path.join(root, "new/accounts"))
+    File.mkdir_p!(old)
+
+    repo = Path.join(old, "checkouts/repo")
+    {w1, w2} = {Path.join(old, "worktrees/w1"), Path.join(old, "worktrees/w2")}
+    File.mkdir_p!(repo)
+    git = fn args -> {_, 0} = System.cmd(program!(:git), ["-C", repo | args], env: @git_env) end
+    git.(["init", "-q", "-b", "main"])
+    File.write!(Path.join(repo, "README"), "a repo\n")
+    # A tracked file that names a path: the dry run marks it, as the rewrite leaves it changed.
+    File.write!(Path.join(repo, "paths.txt"), "#{repo}\n")
+    git.(["add", "README", "paths.txt"])
+    git.(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"])
+    git.(["worktree", "add", "-q", "-b", "one", w1])
+    git.(["worktree", "add", "-q", "-b", "two", w2])
+
+    db(Path.join(old, "caf.db"), [
+      "CREATE TABLE agents (name TEXT PRIMARY KEY, pid INTEGER, proc_start TEXT, cwd TEXT, options TEXT, status TEXT)",
+      "CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, worktree TEXT)",
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, ?3, 'idle')",
+       ["builder", w1, JSON.encode!(%{"repo" => repo, "n" => 1})]},
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'stopped')", ["other", w2]},
+      # An ended agent's folder is long gone, and the verify does not ask for it.
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'ended')",
+       ["gone", Path.join(old, "worktrees/gone")]},
+      {"INSERT INTO jobs VALUES ('j1', 'exited', ?1)", [w1]}
+    ])
+
+    File.write!(
+      Path.join(old, "notes.txt"),
+      "the checkout is #{repo}; #{old}2 is another place; /backup#{old}/x is a backup\n"
+    )
+
+    File.ln_s!(repo, Path.join(old, "repo-link"))
+
+    File.mkdir_p!(Path.join([account, "projects", Files.encode(w1)]))
+    claude = JSON.encode!(%{"projects" => %{w1 => %{"trust" => true}, repo => %{}}})
+    File.write!(Path.join(account, ".claude.json"), claude)
+
+    File.write!(
+      Path.join([account, "projects", Files.encode(w1), "s.jsonl"]),
+      ~s({"cwd":"#{w1}"}\n{"cwd":"#{String.replace(w1, "/", "\\/")}"}\n)
+    )
+
+    # A folder of `<old>-other`, which encodes as `<old>/other` would; no such folder is moved.
+    File.mkdir_p!(Path.join([account, "projects", Files.encode(old <> "-other")]))
+
+    {group, 0} = System.cmd(program!(:id), ["-gn"])
+
+    {:ok, move} =
+      HomeMove.new(
+        home: {old, new},
+        trees: [{account, new_account}],
+        renames: [{"checkouts", "projects"}],
+        user: user(),
+        group: String.trim(group),
+        programs: programs(),
+        chown: false
+      )
+
+    %{
+      root: root,
+      w2: w2,
+      old: old,
+      new: new,
+      account: account,
+      new_account: new_account,
+      move: move,
+      w1: w1,
+      repo: repo
+    }
+  end
+
+  defp programs do
+    %{
+      git: program!(:git),
+      id: program!(:id),
+      ps: program!(:ps),
+      chown: program!(:chown),
+      sync: program!(:sync)
+    }
+  end
+
+  defp db(path, statements) do
+    {:ok, db} = Sqlite3.open(path)
+
+    for statement <- statements do
+      case statement do
+        {sql, args} ->
+          {:ok, stmt} = Sqlite3.prepare(db, sql)
+          :ok = Sqlite3.bind(stmt, args)
+          :done = Sqlite3.step(db, stmt)
+          Sqlite3.release(db, stmt)
+
+        sql ->
+          :ok = Sqlite3.execute(db, sql)
+      end
+    end
+
+    Sqlite3.close(db)
+  end
+
+  defp rows(path, sql) do
+    {:ok, db} = Sqlite3.open(path, mode: :readonly)
+    {:ok, stmt} = Sqlite3.prepare(db, sql)
+    {:ok, rows} = Sqlite3.fetch_all(db, stmt)
+    Sqlite3.close(db)
+    rows
+  end
+
+  test "the dry run changes nothing and lists every move, rename, rewrite and chown", c do
+    before = Files.digest(c.root)
+    {:ok, %{check: :ok, actions: actions}} = HomeMove.plan(c.move)
+    assert Files.digest(c.root) == before
+
+    assert {:move, c.old, c.new, :rename} in actions
+    assert {:move, c.account, c.new_account, :rename} in actions
+    assert {:rename, Path.join(c.old, "checkouts"), Path.join(c.new, "projects")} in actions
+    assert {:text, Path.join(c.old, "notes.txt"), 1} in actions
+    assert {:text, Path.join(c.account, ".claude.json"), 2} in actions
+    assert {:text, Path.join(c.w1, ".git"), 1} in actions
+    assert {:text, Path.join(c.repo, "paths.txt"), 1, :tracked} in actions
+    assert {:text, Path.join(c.w1, "paths.txt"), 1, :tracked} in actions
+
+    assert {:text, Path.join([c.account, "projects", Files.encode(c.w1), "s.jsonl"]), 2} in actions
+
+    refute Enum.any?(actions, &(match?({:folder, _, _}, &1) and elem(&1, 1) =~ "-other"))
+
+    assert {:link, Path.join(c.old, "repo-link"), c.repo, Path.join(c.new, "projects/repo")} in actions
+
+    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "cwd", 3} in actions
+    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "options", 1} in actions
+    assert {:sqlite, Path.join(c.old, "caf.db"), "jobs", "worktree", 1} in actions
+
+    folder = Path.join(c.account, "projects/#{Files.encode(c.w1)}")
+
+    new_folder =
+      Path.join(c.account, "projects/#{Files.encode(Path.join(c.new, "worktrees/w1"))}")
+
+    assert {:folder, folder, new_folder} in actions
+    assert {:repair, c.repo, [c.w1, Path.join(c.old, "worktrees/w2")]} in actions
+    assert {:chown_skipped, c.new} in actions
+    assert {:remove, c.old} in actions
+  end
+
+  test "an apply moves and rewrites everything, and its verify passes", c do
+    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {"verify", :passed} in steps
+    assert {"chown", :skipped} in steps
+    assert HomeMove.problems(c.move) == {:ok, []}
+
+    new_w1 = Path.join(c.new, "worktrees/w1")
+    db = Path.join(c.new, "caf.db")
+    assert [[^new_w1]] = rows(db, "SELECT cwd FROM agents WHERE name = 'builder'")
+    [[options]] = rows(db, "SELECT options FROM agents WHERE name = 'builder'")
+    assert JSON.decode!(options)["repo"] == Path.join(c.new, "projects/repo")
+
+    claude = c.new_account |> Path.join(".claude.json") |> File.read!() |> JSON.decode!()
+
+    assert Map.keys(claude["projects"]) |> Enum.sort() ==
+             Enum.sort([new_w1, Path.join(c.new, "projects/repo")])
+
+    assert File.dir?(Path.join([c.new_account, "projects", Files.encode(new_w1)]))
+    notes = File.read!(Path.join(c.new, "notes.txt"))
+    assert notes =~ "#{c.old}2 is another place"
+    assert notes =~ "/backup#{c.old}/x is a backup"
+    assert File.dir?(Path.join([c.new_account, "projects", Files.encode(c.old <> "-other")]))
+
+    escaped = String.replace(new_w1, "/", "\\/")
+
+    assert File.read!(Path.join([c.new_account, "projects", Files.encode(new_w1), "s.jsonl"])) =~
+             escaped
+
+    {list, 0} =
+      System.cmd(program!(:git), ["-C", Path.join(c.new, "projects/repo"), "worktree", "list"])
+
+    assert list =~ new_w1
+    refute list =~ "prunable"
+
+    # A rename leaves the old home with its lock alone, and the account's old place gone.
+    assert File.ls!(c.old) == ["home.lock"]
+    refute File.exists?(c.account)
+  end
+
+  test "a second apply is a no-op", c do
+    {:ok, _} = HomeMove.run(c.move, remove_old: true)
+    before = {Files.digest(c.new), Files.digest(c.new_account)}
+    {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert Enum.all?(steps, &match?({_, :journaled}, &1))
+    assert {Files.digest(c.new), Files.digest(c.new_account)} == before
+    refute File.exists?(c.old)
+  end
+
+  test "a run that died between steps goes on from the journal", c do
+    {:ok, steps} = HomeMove.run(c.move, until: "rename checkouts")
+    assert List.last(steps) == {"rename checkouts", :renamed}
+
+    # It died after the rename's work and before its end was journaled, with a file half written.
+    journal = Journal.path(c.new)
+    lines = journal |> File.read!() |> String.split("\n", trim: true)
+    File.write!(journal, Enum.join(Enum.drop(lines, -1), "\n") <> "\ndone rew")
+    stray = Path.join(c.new, "notes.txt" <> Files.tmp_suffix())
+    File.write!(stray, "half")
+
+    {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    assert {"move 0", :journaled} in steps
+    assert {"rename checkouts", :nothing} in steps
+    assert {"verify", :passed} in steps
+    lock = Path.join(c.old, "home.lock")
+    assert {"remove", [lock, lock <> "-journal", c.old]} in steps
+    refute File.exists?(stray)
+    refute File.exists?(c.old)
+  end
+
+  test "the old prefix anywhere fails the verify, which is not journaled", c do
+    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    left = Path.join(c.new, "projects/repo/later.txt")
+    File.write!(left, "made in #{c.old}/worktrees/w1\n")
+
+    assert {:refused, {"verify", {:verify_failed, [{:old_prefix, [{:text, ^left, 1}]}]}}} =
+             HomeMove.run(c.move, remove_old: true)
+
+    {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
+    refute "verify" in done
+    assert File.dir?(c.old)
+  end
+
+  test "a tree not drained is refused, by name, having changed nothing", c do
+    {start, 0} =
+      System.cmd(program!(:ps), ["-o", "lstart=", "-p", "#{System.pid()}"],
+        env: [{"LC_ALL", "C"}, {"TZ", "UTC"}]
+      )
+
+    db(Path.join(c.old, "caf.db"), [
+      {"INSERT INTO agents VALUES ('live', ?1, ?2, NULL, NULL, 'idle')",
+       [String.to_integer(System.pid()), start]},
+      "INSERT INTO jobs VALUES ('j2', 'running', NULL)"
+    ])
+
+    before = Files.digest(c.root)
+    pid = String.to_integer(System.pid())
+
+    assert HomeMove.run(c.move) ==
+             {:refused, {:not_drained, [{:agent, "live", pid}, {:job, "j2", "running"}]}}
+
+    # The run takes the old home's lock before it judges the rows, which makes the lock's empty
+    # file, as an app does.
+    assert Map.drop(Files.digest(c.root), ["old/agents/home.lock", "old/agents/home.lock-journal"]) ==
+             before
+  end
+
+  test "a home a tree holds is refused", c do
+    lock = Path.join(c.old, "home.lock")
+    File.write!(lock, "")
+    {:ok, held} = Store.hold(lock)
+    assert HomeMove.run(c.move) == {:refused, {:not_drained, [{:home_held, lock}]}}
+    Sqlite3.close(held)
+  end
+
+  test "a move whose homes nest, either way, is refused", c do
+    fields = [trees: [], renames: [], user: "caf", group: "caf", programs: c.move.programs]
+    assert HomeMove.new([home: {"/a/b", "/a"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
+    assert HomeMove.new([home: {"/a", "/a/b"}] ++ fields) == {:refused, {:nested, "/a", "/a/b"}}
+    assert HomeMove.new([home: {"/a/", "/b"}] ++ fields) == {:refused, {:not_absolute, "/a/"}}
+  end
+
+  test "a copy across filesystems is compared, and a resume compares again", c do
+    target = Path.join(c.root, "copy")
+    File.chmod!(Path.join(c.old, "notes.txt"), 0o600)
+    print = Files.fingerprint(c.old)
+    assert Files.copy(c.old, target) == {:ok, :copied, print}
+    assert Files.digest(target) == Files.digest(c.old)
+    assert Files.move(c.old, target) == {:ok, :copied_before, print}
+
+    File.write!(Path.join(target, "notes.txt"), "changed")
+    assert Files.move(c.old, target) == {:refused, {:copy_differs, target}}
+  end
+
+  test "mix caf.move's dry run prints every action, and its apply is refused to a non-root user",
+       c do
+    Mix.shell(Mix.Shell.Process)
+    on_exit(fn -> Mix.shell(Mix.Shell.IO) end)
+
+    args = [
+      "--old-home",
+      c.old,
+      "--new-home",
+      c.new,
+      "--tree",
+      "#{c.account}=#{c.new_account}",
+      "--rename",
+      "checkouts=projects",
+      "--user",
+      c.move.user,
+      "--group",
+      c.move.group
+    ]
+
+    before = Files.digest(c.root)
+    Mix.Tasks.Caf.Move.run(args)
+    assert_received {:mix_shell, :info, ["move " <> _]}
+    assert_received {:mix_shell, :info, ["counts: " <> counts]}
+    assert counts =~ "2 move"
+    assert_received {:mix_shell, :info, ["check: {:refused, {:not_root, " <> _]}
+    assert Files.digest(c.root) == before
+
+    assert_raise Mix.Error, ~r/not_root/, fn -> Mix.Tasks.Caf.Move.run(args ++ ["--apply"]) end
+    assert Files.digest(c.root) == before
+  end
+
+  test "a copy never carries a setuid or setgid bit", c do
+    tool = Path.join(c.old, "tool")
+    File.write!(tool, "#!/bin/sh\n")
+    File.chmod!(tool, 0o6755)
+    assert Bitwise.band(File.lstat!(tool).mode, 0o7777) == 0o6755
+
+    target = Path.join(c.root, "copy")
+    assert {:ok, :copied, _} = Files.copy(c.old, target)
+    assert Bitwise.band(File.lstat!(Path.join(target, "tool")).mode, 0o7777) == 0o755
+  end
+
+  test "the remove refuses, by name, anything at the old place the journal does not record", c do
+    {:ok, _} = HomeMove.run(c.move, until: "verify")
+    later = Path.join(c.old, "later.txt")
+    File.write!(later, "written at the old place after the move\n")
+
+    assert HomeMove.run(c.move, remove_old: true) ==
+             {:refused, {"remove", {:left_at_old, [{c.old, ["later.txt"]}]}}}
+
+    assert File.read!(later) =~ "after the move"
+    {:ok, %{done: done}} = Journal.read(Journal.path(c.new))
+    refute "remove" in done
+  end
+
+  test "the remove deletes a copy's old place only while it is as it was copied", c do
+    {:ok, _} = HomeMove.run(c.move, until: "move 1")
+
+    # As a copy across filesystems leaves it: the old place whole beside the new, journaled.
+    {:ok, :copied, print} = Files.copy(c.new_account, c.account)
+    entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
+    Journal.record(Journal.path(c.new), entry)
+    {:ok, _} = HomeMove.run(c.move, until: "verify")
+
+    later = Path.join(c.account, "later.txt")
+    File.write!(later, "written after the copy\n")
+
+    assert HomeMove.run(c.move, remove_old: true) ==
+             {:refused, {"remove", {:changed_since_copy, c.account}}}
+
+    assert File.exists?(later)
+
+    File.rm!(later)
+    assert {:ok, steps} = HomeMove.run(c.move, remove_old: true)
+    {"remove", removed} = List.keyfind(steps, "remove", 0)
+    assert c.account in removed
+    refute File.exists?(c.account)
+  end
+
+  test "a run holds both homes' locks from its check to its end", c do
+    dir = test_dir()
+    {ready, go} = {Path.join(dir, "ready"), Path.join(dir, "go")}
+    for fifo <- [ready, go], do: {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+
+    # A git that announces the repair and waits there, so the test looks at the run inside it.
+    git = Path.join(dir, "git")
+
+    File.write!(git, """
+    #!#{program!(:sh)}
+    case "$*" in *"worktree repair"*) echo ready > #{ready}; read go < #{go};; esac
+    exec #{program!(:git)} "$@"
+    """)
+
+    File.chmod!(git, 0o755)
+    move = %{c.move | programs: %{c.move.programs | git: git}}
+    task = Task.async(fn -> HomeMove.run(move) end)
+
+    # The read waits on the git above; a run that fails before its repair fails the test here.
+    # The fifos are opened raw: Erlang's file server would wait on them for every caller.
+    reader = Task.async(fn -> fifo(ready, [:read], &:file.read(&1, 64)) end)
+    assert Task.await(reader, test_timeout()) == {:ok, "ready\n"}
+    assert Store.hold(Path.join(c.old, "home.lock")) == {:refused, :held}
+    assert Store.hold(Path.join(c.new, "home.lock")) == {:refused, :held}
+    :ok = fifo(go, [:write], &:file.write(&1, "go\n"))
+
+    assert {:ok, steps} = Task.await(task, test_timeout())
+    assert {"verify", :passed} in steps
+    {:ok, held} = Store.hold(Path.join(c.new, "home.lock"))
+    Store.let_go(held)
+  end
+
+  test "root never writes or chowns through a link", c do
+    outside = Path.join(c.root, "outside.txt")
+    File.write!(outside, "plain\n")
+    File.chmod!(outside, 0o666)
+    File.ln_s!(outside, Path.join(c.old, "out-link"))
+    File.ln!(outside, Path.join(c.old, "out-hard"))
+
+    named = Path.join(c.root, "named.txt")
+    File.write!(named, "in #{c.old}/x\n")
+    File.ln!(named, Path.join(c.old, "out-text"))
+
+    {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+    assert {:hardlinked, Path.join(c.old, "out-hard")} in actions
+    assert {:hardlinked, Path.join(c.old, "out-text")} in actions
+
+    {:ok, _} = HomeMove.run(c.move)
+    assert File.read!(named) == "in #{c.old}/x\n"
+    assert File.read!(Path.join(c.new, "out-text")) == "in #{c.new}/x\n"
+
+    {uid, gid} = ids()
+    {:ok, owned} = Files.own(c.new, uid, gid, chown: program!(:chown))
+    assert owned.skipped == [{:hardlinked, Path.join(c.new, "out-hard")}]
+    assert owned.links == 2
+    assert Bitwise.band(File.stat!(outside).mode, 0o777) == 0o666
+    assert Bitwise.band(File.lstat!(Path.join(c.new, "notes.txt")).mode, 0o777) == 0o640
+  end
+
+  test "a tree the group may not read keeps the owner's bits alone", c do
+    fields = Map.take(c.move, [:home, :renames, :user, :group, :programs])
+    trees = [{c.account, c.new_account, group_read: false}]
+    {:ok, move} = HomeMove.new(Keyword.new(fields) ++ [trees: trees])
+    assert move.private == [c.new_account]
+
+    {:ok, %{actions: actions}} = HomeMove.plan(move)
+    assert [{:chown, _, _, _, _, false}] = Enum.filter(actions, &(elem(&1, 1) == c.new_account))
+    assert [{:chown, _, _, _, _, true}] = Enum.filter(actions, &(elem(&1, 1) == c.new))
+
+    {uid, gid} = ids()
+    {:ok, _} = Files.own(c.account, uid, gid, chown: program!(:chown), group_read: false)
+    assert Bitwise.band(File.lstat!(c.account).mode, 0o777) == 0o700
+  end
+
+  test "an unknown --until step is refused, having changed nothing", c do
+    assert HomeMove.run(c.move, until: "nope") == {:refused, {:unknown_step, "nope"}}
+    refute File.exists?(c.new)
+  end
+
+  test "the digest reads git's objects too", c do
+    assert Enum.any?(Map.keys(Files.digest(c.repo)), &String.starts_with?(&1, ".git/objects/"))
+  end
+
+  test "a verify that cannot read caf.db or run git answers unknown, never a pass", c do
+    {:ok, _} = HomeMove.run(c.move, until: "chown")
+    db = Path.join(c.new, "caf.db")
+    File.rename!(db, db <> ".aside")
+    assert HomeMove.problems(c.move) == {:unknown, {:no_db, db}}
+
+    File.write!(db, "not a database")
+    assert {:unknown, {:sqlite, ^db, _}} = HomeMove.problems(c.move)
+
+    File.rename!(db <> ".aside", db)
+    File.write!(Path.join(c.new, "projects/repo/.git/HEAD"), "garbage\n")
+    assert {:unknown, {:git, _, _, _}} = HomeMove.problems(c.move)
+  end
+
+  test "a large text file is read and rewritten in pieces", c do
+    line = "cd #{c.w1}\n"
+    n = div(3_000_000, byte_size(line)) + 1
+    File.write!(Path.join(c.old, "big.log"), String.duplicate(line, n))
+
+    {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+    assert {:text, Path.join(c.old, "big.log"), n} in actions
+
+    {:ok, _} = HomeMove.run(c.move)
+    new_line = "cd #{Path.join(c.new, "worktrees/w1")}\n"
+    assert File.read!(Path.join(c.new, "big.log")) == String.duplicate(new_line, n)
+  end
+
+  defp fifo(path, modes, fun), do: File.open!(path, [:raw, :binary | modes], fun)
+
+  defp ids do
+    {uid, 0} = System.cmd(program!(:id), ["-u"])
+    {gid, 0} = System.cmd(program!(:id), ["-g"])
+    {String.to_integer(String.trim(uid)), String.to_integer(String.trim(gid))}
+  end
+end

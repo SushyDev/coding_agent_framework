@@ -932,6 +932,7 @@ flowchart BT
   copies --> shell & host_registry & holder & store
   delegates --> accounts & acts & mailbox & cli & sessions & stream & transcripts & usage & scheduler & registry & store & inlet & intake
   holder --> shell
+  home_move[caf_home_move] --> holder & store
   host_registry --> shell & store
   inlet --> screen & tmux
   intake --> store & widgets
@@ -970,6 +971,8 @@ embedding app hands `caf_cues` each part's declaration of what it reads and `caf
 tree as a function, `caf_screen` reads a screen's text it is given, and `caf_widgets` builds
 the envelope of an automated text. `caf_mcp` reaches `Delegates`, `Mailbox`, the `Tracker`,
 the `Mover`, `Prompts` and `Mains` through modules the embedding app names.
+`caf_home_move` runs no part: it is `mix caf.move`, the one move of a workstation's data to
+the `caf` user, which the operator runs as root.
 
 ## Development
 
