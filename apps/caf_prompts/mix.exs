@@ -35,7 +35,9 @@ defmodule CafPrompts.MixProject do
       {:caf_transcripts, in_umbrella: true, only: :test},
       {:caf_usage, in_umbrella: true, only: :test},
       {:caf_recoveries, in_umbrella: true, only: :test},
-      {:caf_test, in_umbrella: true, only: :test}
+      {:caf_test, in_umbrella: true, only: :test},
+      {:plug, "~> 1.20", only: :test},
+      {:bandit, "~> 1.14", only: :test}
     ]
   end
 end

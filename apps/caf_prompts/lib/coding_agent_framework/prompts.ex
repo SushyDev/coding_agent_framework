@@ -238,8 +238,9 @@ defmodule CodingAgentFramework.Prompts do
   `answering/4`), and optionally `logins:` (the instance's
   `Logins`) with `logins_db:` (its file), `stream:` (the host's `Stream`) with `stream_db:` (its
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
-  usage limit, F-196), `refusals:` (the host's `Refusals`, which decides a held denial, F-490d),
-  `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
+  usage limit, F-196), `refusals:` (the host's `Refusals`, which decides a held denial, F-490d)
+  with `read_back:` (the ms an allow of a `denied` prompt waits for its read-back, `Refusals`'
+  default when absent, F-500), `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `tool_input_bound:` (the most bytes of a permission's input
   its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
@@ -391,7 +392,11 @@ defmodule CodingAgentFramework.Prompts do
     read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
     `:shared_directory`) or `"deny"` and `{"deny", message}` (no retry, and the agent reads the
     message). Its text adds the classifier's reason, and that `"allow"`'s rule is kept until removed. Without `refusals:` it is refused
-    `:no_refusals`;
+    `:no_refusals`. Each answer settles the prompt (F-500): `{:ok, %{rule_id, rule}}` allowed,
+    `{:ok, :denied}` denied, a refusal with its reason, or `{:unknown, reason}` with the hold
+    answered no retry, as `{:unknown, :no_read_back}` when the session never read the rule
+    back by `read_back:`. `answered/3` then shows it `answered` or `unknown` with that reason;
+    it is never left open with its decision taken;
   - `stop_cap`: `"go_on"` (the cap's last block Claude Code honors) or `"end"` (the turn ends);
   - `dialog`: one of its options' labels; for a menu (`…:menu`), also `"esc"`, which presses
     Escape (`Sessions.answer_menu/5`: the marker moved to the label and read back on it before
@@ -542,7 +547,7 @@ defmodule CodingAgentFramework.Prompts do
          {:ok, adb} <- maybe(opts[:acts_db], &Acts.Table.open/1) do
       owners = Map.new(~w(intake sessions mailbox watch acts)a, &{&1, Keyword.fetch!(opts, &1)})
       owners = Map.merge(owners, %{delegates: opts[:delegates], mains: opts[:mains]})
-      owners = Map.put(owners, :refusals, opts[:refusals])
+      owners = Map.merge(owners, %{refusals: opts[:refusals], read_back: opts[:read_back]})
 
       s = %{
         host: host,
@@ -1729,7 +1734,9 @@ defmodule CodingAgentFramework.Prompts do
   defp hand(%{refusals: nil}, %{kind: "denied"}, _decision, _who), do: {:refused, :no_refusals}
 
   defp hand(owners, %{kind: "denied", id: "denied:" <> n, agent: agent}, decision, who) do
-    case Refusals.decide_held(owners.refusals, who, agent, int(n), decision) do
+    wait = if owners.read_back, do: [wait: owners.read_back], else: []
+
+    case Refusals.decide_held(owners.refusals, who, agent, int(n), decision, wait) do
       {:refused, :not_held} -> {:refused, :settled}
       other -> other
     end
