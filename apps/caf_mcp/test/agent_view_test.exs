@@ -145,6 +145,132 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     assert other.session_name == "App - shop 2"
   end
 
+  # F-489: the `agents` tool's default answer.
+  @all %{name: nil, parent: nil, project: nil, state: nil, limit: 100, after: nil}
+
+  test "a line names who the agent is, where it sits, its state, then only what is set" do
+    lines = AgentView.page(tree(), @all, @now).agents
+
+    assert lines == [
+             "app-api delegate idle parent=main project=app last=10m",
+             "app-db delegate starting parent=main project=app last=10m",
+             "app-docs delegate working parent=main project=app tool=Agent(1m) last=10m",
+             "app-fix delegate working parent=main project=app tool=Bash(3s) last=3s",
+             "app-ui delegate waiting parent=main project=app waits_on=1 last=10m",
+             "main main working project=app last=10m"
+           ]
+
+    dialog = %{id: "dialog:app-x:trust", kind: "trust", text: "Trust?", options: ["Yes"]}
+
+    assert AgentView.line(
+             agent("app-x", %{state: "dialog", dialog: dialog, last_event_at: nil}),
+             @now
+           ) ==
+             "app-x delegate dialog parent=main project=app dialog=dialog:app-x:trust"
+
+    assert AgentView.line(
+             agent("app-y", %{dialog: {:refused, :no_prompts}, last_event_at: nil}),
+             @now
+           ) ==
+             "app-y delegate idle parent=main project=app dialog=refused:no_prompts"
+  end
+
+  test "each filter keeps only its agents, and a name ending in * is a prefix" do
+    names = fn filter ->
+      for line <- AgentView.page(tree(), Map.merge(@all, filter), @now).agents,
+          do: hd(String.split(line, " "))
+    end
+
+    assert names.(%{name: {:exact, "app-fix"}}) == ["app-fix"]
+    assert names.(%{name: {:exact, "app-"}}) == []
+    assert names.(%{name: {:prefix, "app-d"}}) == ["app-db", "app-docs"]
+    assert names.(%{name: {:prefix, ""}}) == names.(%{})
+    assert names.(%{parent: "main"}) == ~w(app-api app-db app-docs app-fix app-ui)
+    assert names.(%{state: "working"}) == ~w(app-docs app-fix main)
+    assert names.(%{project: "lib"}) == []
+    assert names.(%{project: "app", state: "working", parent: "main"}) == ~w(app-docs app-fix)
+  end
+
+  test "the cursor pages through every agent once, with no doubles or gaps" do
+    tree = %{agents: for(i <- Enum.shuffle(1..23), do: agent("app-#{i}", %{}))}
+
+    pages =
+      Stream.unfold(nil, fn
+        :done ->
+          nil
+
+        after_name ->
+          page = AgentView.page(tree, %{@all | limit: 5, after: after_name}, @now)
+          {page.agents, Map.get(page, :next, :done)}
+      end)
+      |> Enum.to_list()
+
+    assert Enum.map(pages, &length/1) == [5, 5, 5, 5, 3]
+    names = for line <- List.flatten(pages), do: hd(String.split(line, " "))
+    assert names == Enum.sort(for a <- tree.agents, do: a.name)
+
+    # A page ends exactly at the last agent: no `next` and no empty page after it.
+    refute Map.has_key?(AgentView.page(tree, %{@all | limit: 23}, @now), :next)
+  end
+
+  test "detail answers one agent as the F-436 view shows it" do
+    assert {:ok, %{agents: [docs], stale: stale}} = AgentView.detail(tree(), "app-docs", @now)
+    assert [%{agent_id: "a1", tool: "Grep 2s"}, %{agent_id: "a2"}] = docs.subagents
+    assert %{account: "spare", tool: "Agent 1m"} = docs
+    assert stale == %{"registry:laptop:third" => "1m"}
+    assert AgentView.detail(tree(), "app-no", @now) == {:unknown, {:not_in_tree, "app-no"}}
+  end
+
+  # The tree an operator's analysis saw outgrow the limit (F-489): 200 agents, each with open
+  # background commands and subagents, waits, a tool and a long session name.
+  test "a 200-agent tree answers each page well under Claude Code's tool-output limit" do
+    busy = fn i ->
+      open =
+        for j <- 1..6,
+            do: %{
+              id: "b#{j}",
+              summary: String.duplicate("mix test ", 20),
+              started_at: @now - 9_000,
+              until: nil
+            }
+
+      agent("project-#{rem(i, 7)}-unit-#{String.pad_leading("#{i}", 3, "0")}-long-topic", %{
+        project: "project-#{rem(i, 7)}",
+        parent: "project-#{rem(i, 7)}-main",
+        state: "waiting",
+        session_name: String.duplicate("A session title ", 4),
+        waits_on: [
+          %{request: "req-#{i}", tool: "Bash", input: %{"command" => String.duplicate("x", 300)}}
+        ],
+        tool: %{name: "mcp__caf__service_wait", id: "toolu_#{i}", started_at: @now - 3_000_000},
+        last_event_at: @now - 3_000_000,
+        background_open: open,
+        subagents_open: open,
+        background: %{count: 6, since: @now - 9_000, source: "stream", groups: 2}
+      })
+    end
+
+    tree = %{agents: Enum.map(1..200, busy), sources: %{}, problems: []}
+    size = &byte_size(JSON.encode!(MCP.json({:ok, &1})))
+
+    # The default page, then the cursor's next page: the whole tree in two answers.
+    first = AgentView.page(tree, @all, @now)
+    second = AgentView.page(tree, %{@all | after: first.next}, @now)
+    assert length(first.agents) == 100 and length(second.agents) == 100
+    refute Map.has_key?(second, :next)
+
+    if System.get_env("CAF_F489_SIZES"),
+      do:
+        IO.puts(
+          "agents, 200 busy agents: F-436 view #{size.(AgentView.tree(tree, @now))}, " <>
+            "first page #{size.(first)}, second page #{size.(second)}"
+        )
+
+    # A token holds at least one character, so 25,000 characters stay under Claude Code's
+    # default limit of 25,000 tokens for an MCP answer (docs/build-notes/F-489.md).
+    assert size.(first) < 25_000 and size.(second) < 25_000
+  end
+
   # F-443: what a session waits on between its messages, as ages and a time left.
   test "open background commands and subagents show with their ages and their until" do
     bg = [

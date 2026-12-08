@@ -76,10 +76,13 @@ defmodule CodingAgentFramework.MCP do
     n of them, F-436), and
     `service_wait(name, until, timeout)` (`wait/4`, `timeout` at most the `:cap`), where `until`
     is `{"line": pattern}` (from the current start's offset), `{"port": n}` or `"exit"`;
-  - `agents(all, full)`: `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its
-    view (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here, as
-    an agent reads it (`CodingAgentFramework.MCP.AgentView`, F-436), or with `full: true` the
-    panel's map; a delegate that ended shows only with `all: true`;
+  - `agents(all, full, detail, name, parent, project, state, limit, after)`:
+    `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its view
+    (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here: one short
+    line per agent, filtered and paged (`AgentView.page/3`, F-489), or with `detail: true` and
+    an exact `name` that agent as `AgentView.tree/2` shows it (F-436), or with `full: true` the
+    panel's map; a delegate that ended shows only with `all: true`. A filter of the wrong type,
+    a `limit` outside 1..100 or `detail` without an exact name is `{:refused, {:bad, key}}`;
   - `look(agent, events, raw)`, `transcript(agent, from, before, limit, raw)`:
     `Grants.may_read?/3`, then the agent in the tree. Both read the conversation as
     `Transcripts.conversation/3` folds it for the app (F-260, F-435), from the path the tree
@@ -244,6 +247,10 @@ defmodule CodingAgentFramework.MCP do
   # characters (F-436); both read within the window.
   @logs_last 1_000
   @logs_match 200
+  # A page of `agents` (F-489): at most this many lines, and this many when no `limit` is
+  # given. 100 lines of long names and every short flag measured 14,258 characters, under
+  # Claude Code's 25,000-token limit for an MCP answer (`docs/build-notes/F-489.md`).
+  @agents_page 100
   # A look's conversation entries (F-435): at most this many, newest last, in at most this many
   # bytes of JSON (about 1k tokens), each text cut at this many characters. A page of
   # `transcript` holds `@page_entries` unless asked for up to `@page_max`, its texts cut at
@@ -514,15 +521,27 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "agents",
       description:
-        "The tree: each agent's name, kind, project, parent, account, state, and only when set: " <>
-          "waits_on, dialog, session_name (Claude Code's name for the session, when not its name), tool (the call it runs, with its age), last (age of its last act), bg (background commands), bg_open and subagents_open (each open background command and subagent: id, summary or description, since, until when its call names an end), " <>
-          "subagents (each with its agent_id). stale names sources not read for a minute. " <>
+        "The tree, one line per agent in name order: name kind state parent= project=, then only when set: " <>
+          "waits_on= (how many requests it waits on), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
+          "Filters: name (exact, or a prefix ending in *), parent (one agent's children), project, state. " <>
+          "limit is at most 100 lines, and 100 when not set; next, when more are left, is the name to pass as after for the next page. " <>
+          "stale names sources not read for a minute. detail: true with an exact name answers that agent's whole record: " <>
+          "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents. " <>
           "A delegate that ended shows only with all: true; full: true answers the panel's whole map. " <>
-          "An agent in state dialog waits on a startup dialog, and its dialog is that dialog's prompt in the inbox " <>
-          "(id, kind, status, text, options). A person answers it, not an agent: tell the person its id and options.",
+          "An agent in state dialog waits on a startup dialog. A person answers it, not an agent: tell the person its id and options.",
       inputSchema: %{
         type: "object",
-        properties: %{all: %{type: "boolean"}, full: %{type: "boolean"}}
+        properties: %{
+          all: %{type: "boolean"},
+          full: %{type: "boolean"},
+          detail: %{type: "boolean"},
+          name: %{type: "string"},
+          parent: %{type: "string"},
+          project: %{type: "string"},
+          state: %{type: "string"},
+          limit: %{type: "integer", minimum: 1, maximum: 100},
+          after: %{type: "string"}
+        }
       }
     },
     %{
@@ -1350,16 +1369,24 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # The agent's view by default (F-436), the panel's map with `full: true`.
+  # One short line per agent by default, filtered and paged (F-489), because the whole view
+  # outgrew Claude Code's tool-output limit; one agent's view (F-436) with `detail: true`; the
+  # panel's map with `full: true`.
   defp act(ctx, caller, _id, "agents", args) do
     {mod, server} = ctx.tracker
-    all = is_map(args) and args["all"] == true
-    full = is_map(args) and args["full"] == true
+    args = if is_map(args), do: args, else: %{}
 
     with :ok <- Grants.may_use?(ctx.grants, caller),
-         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: all) do
+         {:ok, filter} <- agents_filter(args),
+         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: args["all"] == true) do
       tree = %{tree | agents: with_dialogs(ctx, tree.agents)}
-      {:ok, if(full, do: tree, else: AgentView.tree(tree, System.os_time(:millisecond)))}
+      now = System.os_time(:millisecond)
+
+      cond do
+        args["full"] == true -> {:ok, tree}
+        args["detail"] == true -> AgentView.detail(tree, elem(filter.name, 1), now)
+        true -> {:ok, AgentView.page(tree, filter, now)}
+      end
     end
   end
 
@@ -2012,6 +2039,51 @@ defmodule CodingAgentFramework.MCP do
   # when some agent waits on one. A startup dialog's prompt is known by its id's last part, never
   # a running screen's `menu`; the newest of an agent's is the one shown. With no inbox, or one
   # that did not answer, the field is that refusal or unknown, never left out.
+  # The `agents` tool's filter (F-489). A name ending in `*` is a prefix; `detail: true` needs
+  # one exact name, since it answers one agent.
+  defp agents_filter(args) do
+    with {:ok, name} <- agents_name(args["name"]),
+         {:ok, limit} <- agents_limit(args["limit"]),
+         [] <-
+           for(
+             key <- [:parent, :project, :state, :after],
+             not text?(args[to_string(key)]),
+             do: key
+           ),
+         true <-
+           args["detail"] != true or match?({:exact, _}, name) or {:refused, {:bad, :detail}} do
+      {:ok,
+       %{
+         name: name,
+         parent: args["parent"],
+         project: args["project"],
+         state: args["state"],
+         limit: limit,
+         after: args["after"]
+       }}
+    else
+      [key | _] -> {:refused, {:bad, key}}
+      refused -> refused
+    end
+  end
+
+  defp agents_name(nil), do: {:ok, nil}
+
+  defp agents_name(name) when is_binary(name) do
+    case String.split_at(name, -1) do
+      {prefix, "*"} -> {:ok, {:prefix, prefix}}
+      _ -> {:ok, {:exact, name}}
+    end
+  end
+
+  defp agents_name(_name), do: {:refused, {:bad, :name}}
+
+  defp agents_limit(nil), do: {:ok, @agents_page}
+  defp agents_limit(n) when is_integer(n) and n in 1..@agents_page, do: {:ok, n}
+  defp agents_limit(_n), do: {:refused, {:bad, :limit}}
+
+  defp text?(value), do: is_nil(value) or is_binary(value)
+
   defp with_dialogs(ctx, agents) do
     agents = Enum.map(agents, &Map.drop(&1, [:session_id, :host]))
 

@@ -30,6 +30,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
   with the call's id, epoch times, each source's age and the background's source, is
   `agents(full: true)`.
 
+  The `agents` tool answers this shape for one agent, with `detail: true` (`detail/3`). Its
+  default answer is `page/3`: one short line per agent (`line/2`), filtered and paged (F-489).
+
       iex> alias CodingAgentFramework.MCP.AgentView
       iex> fix = %{name: "app-fix", kind: "delegate", project: "app", parent: "main",
       ...>   account: "work", state: "working", waits_on: [], transcript: "/t/s1.jsonl",
@@ -53,6 +56,112 @@ defmodule CodingAgentFramework.MCP.AgentView do
     %{agents: Enum.map(agents, &agent(&1, now))}
     |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
     |> set(:problems, Map.get(tree, :problems, []))
+  end
+
+  @doc """
+  One page of the tree as short lines (F-489), the `agents` tool's default answer: the agents
+  `filter` keeps, in name order, at most `limit` of them after the name `after`.
+
+  `filter` holds `name` (`{:exact, name}` or `{:prefix, text}`), `parent`, `project` and
+  `state`, each nil to keep every agent, and `limit` and `after`. The answer has `agents`, one
+  line each (`line/2`), `next` when more agents are left (the name to pass as `after`), and
+  the tree's `stale` and `problems` as `tree/2` shows them. Name order keeps a page stable when
+  the tree changes between calls: a page starts after a name, never at a position.
+
+      iex> alias CodingAgentFramework.MCP.AgentView
+      iex> row = fn name -> %{name: name, kind: "delegate", project: "app", parent: "main",
+      ...>   state: "idle"} end
+      iex> tree = %{agents: [row.("app-b"), row.("lib-a"), row.("app-a")]}
+      iex> filter = %{name: {:prefix, "app-"}, parent: nil, project: nil, state: nil,
+      ...>   limit: 1, after: nil}
+      iex> AgentView.page(tree, filter, 0)
+      %{agents: ["app-a delegate idle parent=main project=app"], next: "app-a"}
+      iex> AgentView.page(tree, %{filter | after: "app-a"}, 0)
+      %{agents: ["app-b delegate idle parent=main project=app"]}
+  """
+  @spec page(map, map, integer) :: map
+  def page(%{agents: agents} = tree, filter, now) when is_integer(now) do
+    kept =
+      agents
+      |> Enum.filter(&keep?(&1, filter))
+      |> Enum.sort_by(& &1.name)
+      |> Enum.drop_while(&(filter.after != nil and &1.name <= filter.after))
+
+    {shown, left} = Enum.split(kept, filter.limit)
+
+    %{agents: Enum.map(shown, &line(&1, now))}
+    |> set(:next, if(left != [], do: List.last(shown).name))
+    |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
+    |> set(:problems, Map.get(tree, :problems, []))
+  end
+
+  defp keep?(a, filter) do
+    name?(a.name, filter.name) and
+      Enum.all?([:parent, :project, :state], fn key ->
+        filter[key] == nil or a[key] == filter[key]
+      end)
+  end
+
+  defp name?(_name, nil), do: true
+  defp name?(name, {:exact, wanted}), do: name == wanted
+  defp name?(name, {:prefix, text}), do: String.starts_with?(name, text)
+
+  @doc """
+  One agent as one line: its name, kind and state, then `parent=` and `project=`, then only
+  what is set and short: `waits_on=` the count of what it waits on, `dialog=` the startup
+  dialog's id, `tool=` the call it runs with its age, and `last=` the age of its last act.
+  Lists, paths and the account are in `detail: true` (F-489).
+
+      iex> CodingAgentFramework.MCP.AgentView.line(%{name: "app-fix", kind: "delegate",
+      ...>   state: "working", parent: "main", project: "app",
+      ...>   tool: %{name: "Bash", started_at: 7_000}, last_event_at: 9_000}, 10_000)
+      "app-fix delegate working parent=main project=app tool=Bash(3s) last=1s"
+  """
+  @spec line(map, integer) :: String.t()
+  def line(a, now) do
+    tool =
+      case a[:tool] do
+        %{name: name} = call ->
+          name <> if(age = ago(call[:started_at], now), do: "(#{age})", else: "")
+
+        _none ->
+          nil
+      end
+
+    [
+      a.name,
+      a[:kind],
+      a[:state],
+      flag("parent", a[:parent]),
+      flag("project", a[:project]),
+      flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
+      flag("dialog", dialog(a[:dialog])),
+      flag("tool", tool),
+      flag("last", ago(a[:last_event_at], now))
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" ")
+  end
+
+  defp flag(_key, nil), do: nil
+  defp flag(key, value), do: "#{key}=#{value}"
+
+  # A dialog's id, or the reason the inbox gave instead of one.
+  defp dialog(%{id: id}), do: id
+  defp dialog({outcome, reason}) when is_atom(reason), do: "#{outcome}:#{reason}"
+  defp dialog({outcome, reason}), do: "#{outcome}:#{inspect(reason)}"
+  defp dialog(_none), do: nil
+
+  @doc """
+  The one agent named `name`, with everything `tree/2` shows for it (`detail: true`, F-489),
+  or `{:unknown, {:not_in_tree, name}}` when the tree has no such agent.
+  """
+  @spec detail(map, String.t(), integer) :: {:ok, map} | {:unknown, {:not_in_tree, String.t()}}
+  def detail(%{agents: agents} = tree, name, now) do
+    case Enum.filter(agents, &(&1.name == name)) do
+      [] -> {:unknown, {:not_in_tree, name}}
+      one -> {:ok, tree(%{tree | agents: one}, now)}
+    end
   end
 
   defp agent(a, now) do

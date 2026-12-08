@@ -53,6 +53,16 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, [5, 6]}
     end
 
+    # A `Tracker` whose tree is the grants' three agents, and an ended one with `all: true`.
+    def agents(test, opts) do
+      send(test, {:agents_opts, opts})
+      row = &%{name: &1, kind: "delegate", project: "app", parent: "app-main", state: &2}
+      main = %{row.("app-main", "idle") | kind: "main", parent: nil}
+      live = [main, row.("app-other", "working"), row.("app-fix", "idle")]
+      ended = if opts[:all], do: [row.("app-old", "ended")], else: []
+      {:ok, %{agents: live ++ ended, sources: %{}, problems: []}}
+    end
+
     def await(test, _to, key, left) do
       send(test, {:await, key, left})
       {:ok, %{id: 4, from: "app-unit-one", kind: "reply", text: "done"}}
@@ -1063,6 +1073,46 @@ defmodule CodingAgentFramework.MCPTest do
 
     # Off the tree, it is a plain refusal: nothing changed for the client.
     assert tool(mcp, t["stray"], "reload", %{}) == %{"refused" => ["unknown_agent", "stray"]}
+  end
+
+  # F-489: the short lines name the agents the panel's map holds for this caller, `all` reaches
+  # the `Tracker` as before, and an argument of the wrong shape is refused, never ignored.
+  test "agents answers short lines with the full answer's scoping", %{mcp: mcp, tokens: t} do
+    for all <- [false, true] do
+      %{"ok" => %{"agents" => lines}} = tool(mcp, t["app-fix"], "agents", %{"all" => all})
+      assert_receive {:agents_opts, opts}
+      assert opts[:all] == all
+
+      %{"ok" => %{"agents" => rows}} =
+        tool(mcp, t["app-fix"], "agents", %{"all" => all, "full" => true})
+
+      assert_receive {:agents_opts, _}
+
+      assert Enum.map(lines, &hd(String.split(&1, " "))) ==
+               Enum.sort(Enum.map(rows, & &1["name"]))
+    end
+
+    assert %{"ok" => %{"agents" => ["app-main main idle project=app"]}} =
+             tool(mcp, t["app-fix"], "agents", %{"name" => "app-main"})
+
+    assert %{"ok" => %{"agents" => [%{"name" => "app-fix", "kind" => "delegate"}]}} =
+             tool(mcp, t["app-fix"], "agents", %{"detail" => true, "name" => "app-fix"})
+
+    assert %{"unknown" => ["not_in_tree", "app-gone"]} =
+             tool(mcp, t["app-fix"], "agents", %{"detail" => true, "name" => "app-gone"})
+
+    for {args, bad} <- [
+          {%{"limit" => 0}, "limit"},
+          {%{"limit" => 101}, "limit"},
+          {%{"limit" => "9"}, "limit"},
+          {%{"name" => 7}, "name"},
+          {%{"parent" => true}, "parent"},
+          {%{"after" => 1}, "after"},
+          {%{"detail" => true}, "detail"},
+          {%{"detail" => true, "name" => "app-*"}, "detail"}
+        ] do
+      assert %{"refused" => ["bad", ^bad]} = tool(mcp, t["app-fix"], "agents", args)
+    end
   end
 
   test "a row a restart left called reads cut" do
