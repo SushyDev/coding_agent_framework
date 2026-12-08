@@ -17,8 +17,11 @@
 (* (`blocked:<session>:<tool_use_id>`) before it acts, the same key a     *)
 (* later allow of the call's refusal row (F-385) claims, so a blocked     *)
 (* call is decided at most once across its hold and its row. A once rule *)
-(* leaves the file when the framework reads that its call ran or that the *)
-(* agent's turn ended. Each hold has a deadline.                          *)
+(* runs once: the framework's `PreToolUse` hook claims the rule's one-use *)
+(* token for the first matching call, and denies every later identical  *)
+(* call ("approved once; it already ran") until the rule leaves the file *)
+(* when the framework reads that its call ran or that the agent's turn   *)
+(* ended (F-490e). Each hold has a deadline.                              *)
 (*                                                                         *)
 (* Two choices are constants, since the operator has not made them:      *)
 (* `TimeoutAction` is what a permission hold answers at its deadline:     *)
@@ -73,6 +76,7 @@ Breaks == {
     "LateAnswer",     \* an answer is taken after the hold's deadline
     "RetryOnWrite",   \* retry once the rule is written, not read back
     "OnceKept",       \* a once rule stays after its run or the turn's end
+    "NoToken",        \* a once rule lets every matching call through
     "TimeoutPasses"   \* a permission hold's deadline answers nothing though
                       \* TimeoutAction is "deny"
 }
@@ -121,11 +125,12 @@ VARIABLES
     posts,      \* the times of the ConfigChange posts the framework received
     writtenAt,  \* c -> when its rule was written, None before
     runs,       \* c -> how many times its call ran through its rule
+    token,      \* c -> a once rule's one-use token: "none", "free" or "used"
     seen        \* c -> the framework read that it ran
 
 vars == <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
           responses, dialog, claim, decisions, deciders, mode, file, applied,
-          ever, posts, writtenAt, runs, seen>>
+          ever, posts, writtenAt, runs, token, seen>>
 
 -----------------------------------------------------------------------------
 
@@ -150,6 +155,7 @@ Init ==
     /\ posts = {}
     /\ writtenAt = [c \in Calls |-> None]
     /\ runs = [c \in Calls |-> 0]
+    /\ token = [c \in Calls |-> "none"]
     /\ seen = [c \in Calls |-> FALSE]
 
 Tick == now' = now + 1
@@ -167,7 +173,7 @@ Block(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, decidedAt, answer, responses, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
-                   writtenAt, runs, seen>>
+                   writtenAt, runs, token, seen>>
 
 \* A decider's answer: the operator's through the app, or the parent's
 \* through the agents' `answer` tool, which is refused unless the parent may
@@ -201,7 +207,8 @@ Decide(c, actor, choice) ==
          THEN /\ mode' = [mode EXCEPT ![c] = IF choice = "rule" THEN "kept" ELSE "once"]
               /\ file' = file \cup {c}
               /\ writtenAt' = [writtenAt EXCEPT ![c] = now]
-         ELSE UNCHANGED <<mode, file, writtenAt>>
+              /\ token' = [token EXCEPT ![c] = IF choice = "once" THEN "free" ELSE @]
+         ELSE UNCHANGED <<mode, file, writtenAt, token>>
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, applied, ever, posts, runs, seen>>
 
@@ -220,7 +227,7 @@ Retry(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, dialog, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
-                   writtenAt, runs, seen>>
+                   writtenAt, runs, token, seen>>
 
 \* The deadline. A permission hold answers as TimeoutAction says: a deny,
 \* the framework's decision under the call's key, which closes the dialog;
@@ -242,7 +249,7 @@ Timeout(c) ==
               /\ UNCHANGED <<dialog, claim, decisions, deciders>>
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, mode, file, applied,
-                   ever, posts, writtenAt, runs, seen>>
+                   ever, posts, writtenAt, runs, token, seen>>
 
 \* A person answers the dialog on the pane. The hold, if still open, is
 \* withdrawn, and the framework's later answer is refused.
@@ -255,7 +262,7 @@ ScreenAnswer(c) ==
     /\ hold' = [hold EXCEPT ![c] = IF @ = "held" THEN "withdrawn" ELSE @]
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
-                   claim, mode, file, applied, ever, posts, writtenAt, runs, seen>>
+                   claim, mode, file, applied, ever, posts, writtenAt, runs, token, seen>>
 
 \* The operator's later allow of the denial's refusal row (F-385): a rule
 \* kept, under the same key, so refused once the call was decided.
@@ -272,7 +279,7 @@ LaterAllow(c) ==
     /\ writtenAt' = [writtenAt EXCEPT ![c] = now]
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
-                   responses, dialog, applied, ever, posts, runs, seen>>
+                   responses, dialog, applied, ever, posts, runs, token, seen>>
 
 \* Claude Code's watcher applies the file and posts ConfigChange, which may
 \* never reach the framework.
@@ -286,15 +293,21 @@ Detect ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
-                   writtenAt, runs, seen>>
+                   writtenAt, runs, token, seen>>
 
 \* The agent makes the denied call again, after its result, and it runs
-\* through the rule the session applies. It may do so more than once.
+\* through the rule the session applies. It may do so more than once. Under
+\* a once rule the framework's `PreToolUse` hook claims the rule's token for
+\* the first call and denies each later one, so that call does not run.
 Run(c) ==
     /\ alive /\ ~turnOver
     /\ c \in DeniedCalls
     /\ hold[c] \in {"answered", "expired", "lost"}
     /\ c \in applied
+    /\ \/ mode[c] # "once" /\ UNCHANGED token
+       \/ mode[c] = "once" /\ token[c] = "free"
+          /\ token' = [token EXCEPT ![c] = "used"]
+       \/ mode[c] = "once" /\ Break = "NoToken" /\ UNCHANGED token
     /\ runs' = [runs EXCEPT ![c] = @ + 1]
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
@@ -310,7 +323,7 @@ ReadRun(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, applied,
-                   ever, posts, writtenAt, runs>>
+                   ever, posts, writtenAt, runs, token>>
 
 \* The agent's turn ends; it cannot end while a hold keeps a call waiting.
 TurnEnd ==
@@ -320,7 +333,7 @@ TurnEnd ==
     /\ Tick
     /\ UNCHANGED <<alive, endRead, hold, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, file, applied, ever,
-                   posts, writtenAt, runs, seen>>
+                   posts, writtenAt, runs, token, seen>>
 
 \* The framework reads the turn's end; every once rule leaves the file.
 ReadEnd ==
@@ -331,7 +344,7 @@ ReadEnd ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, hold, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, applied, ever, posts,
-                   writtenAt, runs, seen>>
+                   writtenAt, runs, token, seen>>
 
 LoseOpen == [c \in Calls |-> IF Open(c) THEN "lost" ELSE hold[c]]
 
@@ -343,7 +356,7 @@ Restart ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, file, applied, ever,
-                   posts, writtenAt, runs, seen>>
+                   posts, writtenAt, runs, token, seen>>
 
 \* The session ends: its holds are lost and its dialogs gone.
 End ==
@@ -354,7 +367,7 @@ End ==
     /\ Tick
     /\ UNCHANGED <<turnOver, endRead, heldAt, decidedAt, answer, responses, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
-                   writtenAt, runs, seen>>
+                   writtenAt, runs, token, seen>>
 
 Next ==
     /\ now < MaxTime
@@ -378,6 +391,7 @@ TypeOK ==
     /\ claim \in [Calls -> {"none"} \cup Actors]
     /\ \A c \in Calls : deciders[c] \subseteq Actors
     /\ mode \in [Calls -> {"none", "once", "kept"}]
+    /\ token \in [Calls -> {"none", "free", "used"}]
     /\ file \subseteq Calls /\ applied \subseteq Calls
     /\ posts \subseteq 0..MaxTime
 
@@ -410,6 +424,9 @@ RuleOnlyFromDecision ==
 
 \* A call runs only through a rule a decision wrote for it.
 RunOnlyDecided == \A c \in Calls : runs[c] > 0 => mode[c] # "none"
+
+\* A once rule lets its call run once.
+OnceRunsOnce == \A c \in Calls : mode[c] = "once" => runs[c] <= 1
 
 \* A once rule is gone once its run or the turn's end is read.
 OnceGone ==

@@ -1302,8 +1302,10 @@ approves it once, approves it with the exact rule, or denies it with a reason. E
 claims `blocked:<session>:<tool_use_id>`, the key a later `allow_action` of the call's refusal
 row claims too, so a blocked call is decided once. A `PreToolUse` allow cannot pass the
 classifier on 2.1.322, so a denial's approval is the exact rule, written into the local file
-as `allow_action` writes it, read back, then `retry`. An approve-once rule leaves the file once
-the framework reads the call's run or the turn's end. Rules go only into the agent's working
+as `allow_action` writes it, read back, then `retry`. An approve-once rule lets its call run once: the framework's `PreToolUse` hook
+claims the rule's one-use token for the first matching call and denies each later identical
+call, "approved once; it already ran", until the rule leaves the file once the framework reads
+the call's run or the turn's end. Rules go only into the agent's working
 directory's `.claude/settings.local.json`, never a per-kind file. Two choices wait on the
 operator, and the model checks both ways of each: what a permission hold answers at its
 deadline (`TimeoutAction`: a deny, or nothing so the dialog stays), and whether a parent may
