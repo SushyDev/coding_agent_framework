@@ -157,8 +157,9 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     assert_receive {:settle, [1], :put_back}, 5_000
   end
 
-  # SteerPutBack: the plug ends after the decision came, before it said it was written.
-  test "a plug that ends before its write is confirmed puts its rows back",
+  # SteerPlugGone: the plug ends after the decision came, before it said it was written. The
+  # answer may have gone in, so its rows are unknown, never put back.
+  test "a plug that ends before its write is confirmed leaves its rows unknown",
        %{db: db, start: start} do
     me = self()
     intake = start.([steer: steer(me)] ++ agent())
@@ -173,7 +174,7 @@ defmodule CodingAgentFramework.IntakeSteerTest do
 
     assert_receive {:decided, response}, 5_000
     assert JSON.decode!(response)["hookSpecificOutput"]["additionalContext"] == "Stop."
-    assert_receive {:settle, [1], :put_back}, 5_000
+    assert_receive {:settle, [1], :unknown}, 5_000
     assert [%{hold: "unknown"}] = rows(db)
   end
 end

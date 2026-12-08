@@ -13,13 +13,17 @@ defmodule CodingAgentFramework.MailboxSteerTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup}
   alias CodingAgentFramework.{Transcripts, WaiterStandIn}
-  alias CodingAgentFramework.Mailbox.Table
+  alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Table, as: Agents
+
+  doctest Transport.Steer
 
   setup {SessionsSetup, :sessions}
 
   # The hold's deadline: a take is asked only while 500 ms of it are left.
   @tool_deadline 2_000
+  # The steer bound, past the hold's deadline as the app's must be.
+  @steer_bound 3_000
 
   setup ctx do
     tree = [
@@ -74,7 +78,8 @@ defmodule CodingAgentFramework.MailboxSteerTest do
       intake: intake,
       transcripts: transcripts,
       accounts: accounts,
-      take_bound: 1_000
+      take_bound: 1_000,
+      steer_bound: @steer_bound
     ]
 
     spec = Supervisor.child_spec({Mailbox, mopts}, id: :mailbox, restart: :temporary)
@@ -275,9 +280,11 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     assert {:ok, %{via: "steer", at: 4_242}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
-  # SteerPutBack: the plug ended before it said the answer was written, so the row is due
-  # again, and the next turn's waiter takes it, once.
-  test "a tool call whose plug ends unwritten puts its row back for the next turn", ctx do
+  # SteerPlugGone, then MarkerSettle: the plug ended before it said the answer was written, so
+  # the row is unknown. Its turn ends with no mark in the transcript: due again, first, and the
+  # next turn's waiter takes it, once.
+  test "a plug that ends unwritten leaves its row unknown; no mark at the turn's end sends it again",
+       ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Back.", mode: :steer)
     assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
@@ -293,12 +300,34 @@ defmodule CodingAgentFramework.MailboxSteerTest do
 
     assert_receive {:decided, response}, 10_000
     assert response =~ "Back."
-    assert_receive {:settled, :put_back, {:ok, [^one]}}, 5_000
-    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, one)
+    assert_receive {:settled, :unknown, {:ok, [^one]}}, 5_000
+    assert %{status: "unknown", via: "steer", attempt: "plug_gone"} = Table.get(ctx.mtable, one)
+    # Unknown, it is in flight: no take carries it, and the turn runs, so it stays unknown.
+    assert tool_call(ctx, main, "t2") == nil
+    _ = cued(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+    assert %{status: "unknown"} = Table.get(ctx.mtable, one)
 
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
     assert {2, "From d1 (message): Back.\n\n[delivery " <> _} = Task.await(turn, 10_000)
-    assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert {:ok, %{via: "waiter", again: 1}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # MarkerSettle: an unknown steer row whose mark is in its session's transcript is delivered,
+  # whatever line carries it, and the next turn's waiter carries nothing.
+  test "an unknown steer row with its mark in the transcript is delivered", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Mark.", mode: :steer)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+
+    line = %{
+      "type" => "attachment",
+      "attachment" => %{"type" => "hook_additional_context", "content" => ["[delivery #{uuid}]"]}
+    }
+
+    File.write!(main.transcript, JSON.encode!(line) <> "\n", [:append])
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
   # SteerPutBack on each of Intake's other ends: a drain while the take runs finds no hold
@@ -328,8 +357,10 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     assert {:ok, :open} = Intake.reopen(ctx.intake)
   end
 
-  # SteerOrphan: a restart of Mailbox puts back a steer row the last one left sending.
-  test "a restart puts back a steer row left sending", ctx do
+  # MailboxRestart, then SteerTimeout and MarkerSettle: a steer row the last Mailbox left
+  # sending may have gone in, so it stays sending; past its bound with no hold settling it, it
+  # is unknown, and at its turn's end with no mark it is due again.
+  test "a restart keeps a steer row sending; its bound makes it unknown", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Kept.", mode: :steer)
     assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
@@ -338,11 +369,18 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     mailbox = start_supervised!(ctx.spec)
     Agent.update(ctx.route, fn _ -> mailbox end)
     _ = :sys.get_state(mailbox)
-    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, one)
+    assert %{status: "sending", via: "steer"} = Table.get(ctx.mtable, one)
+    ctx = %{ctx | mailbox: mailbox}
+    assert {:ok, %{attempt: "steer_bound"}} = until(ctx, one, &(&1.status == "unknown"))
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, "From d1 (message): Kept.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
   end
 
-  # Mailbox's settle moves only a row still sending by steer.
-  test "a settle moves only rows a take left sending", ctx do
+  # Mailbox's settle moves only a row still sending by steer, or one unknown: an unknown one
+  # by a written answer or a put back, never by a second unknown.
+  test "a settle moves only rows a take left sending or unknown", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "One.", mode: :steer)
     {:ok, {:queued, plain}} = Mailbox.message(ctx.mailbox, "d1", "main", "Plain.")
@@ -350,6 +388,12 @@ defmodule CodingAgentFramework.MailboxSteerTest do
     assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
     assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one, plain], :put_back)
     assert %{status: "queued"} = Table.get(ctx.mtable, one)
+    assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :delivered)
+    assert %{status: "delivered"} = Table.get(ctx.mtable, one)
     assert {:refused, {:bad, :settle_steer}} = Mailbox.settle_steer(ctx.mailbox, [one], :maybe)
   end
 

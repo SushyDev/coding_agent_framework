@@ -137,10 +137,19 @@ defmodule CodingAgentFramework.Mailbox.Table do
     Store.update(db, "messages", id, fields)
   end
 
-  @doc "The rows still `queued` or `sending`: a row made due again first, then oldest first."
+  @doc """
+  The open rows: `queued`, `sending`, or a steer row `unknown` until its marker settles it
+  (F-458); a row made due again first, then oldest first.
+  """
   @spec open_rows(db) :: [map]
   def open_rows(db),
-    do: select(db, "status IN ('queued', 'sending') ORDER BY again DESC, id", [])
+    do:
+      select(
+        db,
+        "(status IN ('queued', 'sending') OR (status = 'unknown' AND via = 'steer')) " <>
+          "ORDER BY again DESC, id",
+        []
+      )
 
   @doc """
   The rows `delivered` into session `session_id` under one of `uuids`, of a kind that a turn

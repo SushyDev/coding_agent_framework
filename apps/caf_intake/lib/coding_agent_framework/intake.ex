@@ -55,9 +55,11 @@ defmodule CodingAgentFramework.Intake do
     characters: a pass carries them as a pass with a context. An ask or a deny carries none,
     nor does a subagent's tool call (its body names an `agent_id`), nor an answer out of shape.
     They are taken only while at least 500 ms of the hold's deadline is left. The take marks
-    them sending; the plug's `written/3` settles them delivered, and every other end of the
-    hold (a release, its deadline, a drain, its plug gone, an answer that came late) puts them
-    back, queued for the next turn. A take that raised or did not answer `{:ok, _}` is the
+    them sending; the plug's `written/3` settles them delivered. An end of the hold before its
+    answer was handed to the plug (a release, its deadline, a drain, an answer that came late)
+    puts them back, queued for the next turn. A plug that ends after it was handed the answer
+    makes them unknown: the answer may have gone in, and the row's mark in the transcript
+    settles it. A take that raised or did not answer `{:ok, _}` is the
     row's `problem`, `["steer", …]`, and the answer goes without rows. A correction is a
     decision as any other: its row has
     the response it sent, the input included. An answer out of shape (a longer context, an
@@ -243,7 +245,7 @@ defmodule CodingAgentFramework.Intake do
   {:replace, response, context: text}`, `response` a map of the tool's response shape),
   `session_start:` (`fun(start_event) -> :pass | {:context, text}`),
   `steer:` (`%{take: fun(%{agent, account, session_id, room, until, timeout}) -> {:ok, %{text:
-  text, ids: ids} | :none} | other, settle: fun(ids, :delivered | :put_back) -> any}`, F-458:
+  text, ids: ids} | :none} | other, settle: fun(ids, :delivered | :put_back | :unknown) -> any}`, F-458:
   `take` takes the steer rows for a tool call, at most `room` characters, before `until` (ms,
   `System.os_time/1`), asked within `timeout` ms, such as `CodingAgentFramework.Mailbox.steer/6`;
   `settle` settles them, such as `CodingAgentFramework.Mailbox.settle_steer/4`, run in a
@@ -1046,13 +1048,26 @@ defmodule CodingAgentFramework.Intake do
         hold =
           case kind do
             # F-335: during a stop's drain no decider is asked; the hold is passed below.
-            _ when state.draining -> hold
-            :tool -> ask(state, id, hold, tool_decider(state, row, stored), &tool_event(row, &1, &2))
-            :post_tool -> ask(state, id, hold, state.post_tool_use, &tool_event(row, &1, &2))
-            :start -> ask(state, id, hold, state.session_start, &start_event(row, &1, &2))
-            :stop -> who(state, id, hold, row)
-            :permission -> hold
-            :denied -> hold
+            _ when state.draining ->
+              hold
+
+            :tool ->
+              ask(state, id, hold, tool_decider(state, row, stored), &tool_event(row, &1, &2))
+
+            :post_tool ->
+              ask(state, id, hold, state.post_tool_use, &tool_event(row, &1, &2))
+
+            :start ->
+              ask(state, id, hold, state.session_start, &start_event(row, &1, &2))
+
+            :stop ->
+              who(state, id, hold, row)
+
+            :permission ->
+              hold
+
+            :denied ->
+              hold
           end
 
         cue(state, account, [id])
@@ -1421,7 +1436,8 @@ defmodule CodingAgentFramework.Intake do
   end
 
   # With `steer:`, a PreToolUse's answer carries the steer rows its decider took (F-458): every
-  # end but a decision handed to the plug puts them back, since nothing of them was written.
+  # end before a decision is handed to the plug puts them back, since nothing of them was
+  # written.
   def handle_info({:tool_answer, id, answer}, state) do
     {answer, ids, problem} =
       case answer do
@@ -1513,8 +1529,9 @@ defmodule CodingAgentFramework.Intake do
 
   defp settle(state, id, %{deciding: true} = hold, reason) do
     move(state, id, hold, "deciding", "unknown", nil)
-    # Delivery.tla's SteerPutBack: the plug ended before it said the answer was written.
-    settle_steer(state, Map.get(hold, :steer, []), :put_back)
+    # Delivery.tla's SteerPlugGone: the plug ended before it said the answer was written, which
+    # it may have been.
+    settle_steer(state, Map.get(hold, :steer, []), :unknown)
     if hold[:from], do: GenServer.reply(hold.from, {:unknown, {:request_closed, reason}})
     drop(state, id, hold)
   end

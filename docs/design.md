@@ -4254,8 +4254,8 @@ no process left, after such a claim. So a restart between the end and the operat
 leaves no row `sending`, and none is made due again by its process's end and then `ended`,
 which would say it never went in. Each of those settles is a row in `Acts` as the call's are.
 
-**A steer row** (F-458; `Delivery.tla`'s `SteerTake`, `SteerSettle`, `SteerPutBack` and
-`SteerOrphan`). The `message` tool takes `mode`: `queue`, the default, or `steer`; a null mode
+**A steer row** (F-458; `Delivery.tla`'s steer steps, `SteerTake` to `MarkerSettle`). The
+`message` tool takes `mode`: `queue`, the default, or `steer`; a null mode
 is the default, and any other value is refused `{:bad, :mode}`. A steer row to a session whose
 turn runs goes in as the `additionalContext` of that turn's next held `PreToolUse` answer.
 
@@ -4264,18 +4264,34 @@ turn runs goes in as the `additionalContext` of that turn's next held `PreToolUs
   the room the answer's own context leaves and an absolute `until`: the hold's stored deadline
   less 500 ms. `Mailbox` takes nothing once `until` has passed. Otherwise it takes a non-empty
   prefix, in id order, of the steer rows open to that session, while no row to the agent is in
-  flight, and marks them `sending`, `via` `steer`, in one write.
+  flight or unknown, and marks them `sending`, `via` `steer`, in one write.
 - **Settle.** The plug's `written` settles them `delivered`. Only an answer lost after that
   write loses its rows, which the model names as a loss, not a second send.
-- **Put back.** Every end where nothing was written puts them back `queued`: a release, the
-  deadline, a drain, the plug gone before `written`, and an answer that comes with no hold. A
-  start of `Mailbox` puts back the steer rows it finds `sending`. The next turn's transport
-  then takes them as any row.
+- **Put back.** Every end where `Intake` knows the answer was never handed to the plug puts
+  them back `queued`: a release, the deadline, a drain, and an answer that comes with no hold.
+  The next turn's transport then takes them as any row.
+- **Unknown.** Where the write is not known, the rows are `unknown`, `via` `steer`: never
+  queued again and never left `sending`. The plug ended after it was handed the answer
+  (`attempt` `plug_gone`), or no hold settled them within `Mailbox`'s `steer_bound:` (10 s past
+  the take by default, `attempt` `steer_bound`). The bound must exceed `Intake`'s
+  `tool_deadline:`, so a hold that still holds the rows never meets it. It covers a take that
+  `Mailbox` answered after `Intake` gave up on the call, and a restart of `Intake` alone, of
+  `Mailbox` alone, or of both: a start of `Mailbox` keeps the rows it finds `sending`.
+- **Marker settle.** An unknown steer row is open and in flight: it blocks takes and marks to
+  its agent. Each settle pass reads whether its turn ended (the process gone, the fold's turn
+  ended, a waiter held, or the session file idle), then the session's transcript
+  (`Transport.Steer`). Its `[delivery <uuid>]` mark in any line but a queue's `enqueue` settles
+  it `delivered`. Its turn ended with no mark makes it due again, first. A held hook holds its
+  turn, so no write of the row comes after that end.
 
 A turn that ends with no tool call leaves them `queued` as well, and an idle session gets a
 steer row as any row. A headless session's turn needs no other check: the hook's post is the
-evidence that its turn runs. Order holds per sender and mode: a steer row may go before its
-sender's queued rows, which is what it is for.
+evidence that its turn runs.
+
+**Order is per sender and mode.** Rows from one sender in one mode go in the order they were
+stored. A steer row may go before its sender's queued rows, which is what it is for, and a
+queued row stored before a steer row may arrive after it. Between senders there is no order.
+`Delivery.tla`'s `InOrder` holds per sender and mode.
 
 The restart policy lives with the transport, as one module per transport in `Mailbox` beside
 the one mark and settle, and `Delivery.tla` models each transport's policy as its own choice.
@@ -4337,7 +4353,8 @@ section.
   steer rows open to the session, while 500 ms of the deadline are left, and adds their text to
   the answer's `additionalContext`, a blank line between; a pass that carries it stays a pass.
   Only a pass or an allow of the agent's own call carries rows. The hold keeps the ids it took:
-  `written` settles them `:delivered`, every other end `:put_back`. A take that raises or does
+  `written` settles them `:delivered`, a plug that ends after it was handed the answer
+  `:unknown`, and every end before that `:put_back`. A take that raises or does
   not answer `{:ok, _}` is the row's `problem`, `["steer", …]`, and the answer goes without
   rows. `PreToolUse` is held with `steer:` alone.
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold

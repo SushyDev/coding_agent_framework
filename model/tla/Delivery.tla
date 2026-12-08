@@ -232,24 +232,35 @@
 (*                                                                         *)
 (* A steer row (F-458): a message its sender stored with mode steer. Into  *)
 (* a running turn it goes as the additionalContext of that turn's next     *)
-(* held PreToolUse hook answer, in two steps. SteerTake: the hold takes a  *)
-(* non-empty prefix, in id order, of the steer rows due to the session,    *)
-(* and Mailbox marks them sending, via steer. SteerSettle: the plug wrote  *)
-(* the answer, and they are delivered; an answer lost after that write     *)
-(* leaves them delivered, never sent again (the ghost `lost` names them).  *)
-(* SteerPutBack: on every path where nothing was written (a release, the   *)
-(* deadline, a drain, the plug gone, a late answer) they are due again,    *)
-(* as is a row a restart left sending (SteerOrphan). A turn that ends      *)
-(* with no tool call leaves them due, and the next turn's delivery takes   *)
-(* them as any row; an idle session gets them so too. The hook takes them  *)
-(* only while no row to the session is in flight, so steer rows keep       *)
-(* their order. They may go before their sender's queued rows, which is    *)
-(* what a steer is for: InOrder holds per sender and mode. SettleFirst     *)
-(* marks the rows delivered at the take: one put back is delivered with    *)
-(* nothing in the transcript. SteerTwice loses the mark after the write    *)
-(* went in: the row is due again, and the next turn sends it twice.        *)
-(* SteerStuck never puts a row back: a turn that ends with no further      *)
-(* tool call strands it sending.                                           *)
+(* held PreToolUse hook answer. SteerTake: the hold takes a non-empty      *)
+(* prefix, in id order, of the steer rows due to the session, and Mailbox  *)
+(* marks them sending, via steer. Intake keeps them with the hold (the     *)
+(* row's `hook`, Intake's memory, which a restart of Intake clears).       *)
+(* SteerHand: Intake hands the answer to the plug; SteerWrite: the plug    *)
+(* writes it; SteerSettle: it said so, and they are delivered. An answer   *)
+(* lost after its write leaves them delivered, never sent again (the       *)
+(* ghost `lost` names them). SteerPutBack: on every path where Intake      *)
+(* knows the answer was never handed to the plug (a release, the deadline, *)
+(* a drain, an answer that came with no hold) they are due again. Where    *)
+(* the write is not known they are unknown, never due and never left      *)
+(* sending: the plug ended after it was handed the answer (SteerPlugGone), *)
+(* or no hold settled them within Mailbox's bound, past the hold's         *)
+(* deadline (SteerTimeout: a take answered after Intake gave up on the     *)
+(* call, a restart of Intake alone, of Mailbox alone, or of both).         *)
+(* MarkerSettle settles an unknown row by its marker in the transcript:    *)
+(* there, delivered; its turn ended with none, due again. A held hook      *)
+(* holds its turn, so no write comes after that turn's end. A turn that    *)
+(* ends with no tool call leaves them due, and the next turn's delivery    *)
+(* takes them as any row; an idle session gets them so too. The hook takes *)
+(* them only while no row to the session is in flight or unknown, so steer *)
+(* rows keep their order. They may go before their sender's queued rows,   *)
+(* which is what a steer is for: InOrder holds per sender and mode.        *)
+(* SettleFirst marks the rows delivered at the take: one put back is       *)
+(* delivered with nothing in the transcript. SteerTwice loses the mark     *)
+(* after the write went in: the row is due again, and the next turn sends  *)
+(* it twice. SteerStuck has no bound: a row an Intake restart left sending *)
+(* stays so. UnknownUnread makes an unknown row due again once its turn    *)
+(* ended, its marker unread: one whose answer went in goes twice.          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -316,8 +327,9 @@ Breaks == {
     "WindowOnly",            \* a launch row is read through its window alone, not its session's fold (F-440)
     "ExpireWentIn",          \* the deliver bound gives up on a row that went in or is on its way (F-440)
     "SteerTwice",            \* a steer row's settle is lost after its write went in, and it is due again (F-458)
-    "SteerStuck",            \* a steer row taken by a hook is never put back, and a turn with no tool call strands it (F-458)
-    "SettleFirst"            \* a steer row is marked delivered at its take, before its answer is written (F-458)
+    "SteerStuck",            \* a steer row no hold settles is never bounded, and an Intake restart strands it sending (F-458)
+    "SettleFirst",           \* a steer row is marked delivered at its take, before its answer is written (F-458)
+    "UnknownUnread"          \* an unknown steer row is due again once its turn ended, its marker unread (F-458)
 }
 
 ASSUME Break \in Breaks
@@ -335,7 +347,7 @@ NoResult == -1   \* no result since the last row went in
 Transports == {"stream", "waiter", "typed", "launch", "call"}
 NoRow == [from |-> Nobody, to |-> Nobody, kind |-> "none", re |-> 0, src |-> NoResult,
           st |-> "none", via |-> "none", at |-> 0, again |-> FALSE, woke |-> FALSE, wakes |-> 0,
-          unheard |-> FALSE]
+          unheard |-> FALSE, hook |-> "none"]
 
 VARIABLES
     \* The addressee: an instancing spec gives its own state for these.
@@ -417,6 +429,7 @@ Ended(a) == idle[a] /\ (~shell[a] \/ Break # "ShellRunning")
 First(i) ==
     /\ row[i].st = "due"
     /\ ~\E j \in To(row[i].to) : row[j].st = "sending"
+                                     \/ (row[j].st = "unknown" /\ row[j].via = "steer")
     /\ ~\E j \in Ids : Precedes(j, i)
 
 \* What the transport needs to reach i's addressee, a, at its process p now.
@@ -441,7 +454,8 @@ Open(i) ==
          [] row[i].via = "waiter" -> waiter[a] = p
          [] OTHER                 -> pr[a] = p /\ Ended(a) /\ waiter[a] # p
 
-Due(i) == [row[i] EXCEPT !.st = "due", !.via = "none", !.at = 0, !.unheard = FALSE]
+Due(i) == [row[i] EXCEPT !.st = "due", !.via = "none", !.at = 0, !.unheard = FALSE,
+                                !.hook = "none"]
 DueAgain(i) == [Due(i) EXCEPT !.again = TRUE]
 Delivered(i) == [row[i] EXCEPT !.st = "delivered"]
 
@@ -723,72 +737,152 @@ SteerDue(a) == {i \in To(a) : i \in Steers /\ row[i].st = "due"}
 \* The rows of a set, in the order of their ids.
 InIdOrder(S) == [k \in 1..Cardinality(S) |-> CHOOSE i \in S : Cardinality({j \in S : j <= i}) = k]
 
-\* The steer rows a's held hook took: Intake's memory of that hold, kept
-\* in `hand`, which a restart clears as it clears any hand.
-Hooked(a) == {i \in hand : row[i].to = a /\ row[i].via = "steer"}
+\* The steer rows to a whose hold is at `phase`: Intake's memory of its holds.
+Hooked(a, phase) == {i \in To(a) : row[i].hook = phase}
+
+\* A steer row whose write is not known: a hold's plug ended after it was
+\* handed the answer, or no hold settled it within Mailbox's bound. Open,
+\* and settled by its marker in the transcript (MarkerSettle).
+SteerUnknown(i) == row[i].st = "unknown" /\ row[i].via = "steer"
 
 \* The take: a tool call of a's running turn, whose PreToolUse hook Intake
 \* holds, takes a non-empty prefix, in id order, of the steer rows due to a
 \* (those that fit the answer's room). Mailbox marks them sending, via
 \* steer, for the process that runs, and the hold keeps them. Only while no
-\* row to a is in flight, so steer rows keep their order. Under SettleFirst
-\* they are marked delivered here, before anything is written.
+\* row to a is in flight or unknown, so steer rows keep their order. Under
+\* SettleFirst they are marked delivered here, before anything is written.
 SteerTake(a) ==
     /\ up /\ pr[a] # 0 /\ ~idle[a] /\ ~over[a]
-    /\ ~\E j \in To(a) : row[j].st = "sending"
+    /\ ~\E j \in To(a) : row[j].st = "sending" \/ SteerUnknown(j)
     /\ \E P \in SUBSET SteerDue(a) :
           /\ P # {}
           /\ \A i \in P, j \in SteerDue(a) : j < i => j \in P
           /\ row' = [i \in Ids |-> IF i \in P
                                      THEN [row[i] EXCEPT !.st = IF Break = "SettleFirst"
                                                                   THEN "delivered" ELSE "sending",
-                                                         !.via = "steer", !.at = pr[a]]
+                                                         !.via = "steer", !.at = pr[a],
+                                                         !.hook = "held"]
                                      ELSE row[i]]
-          /\ hand' = hand \cup P
-    /\ UNCHANGED <<claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
-
-\* The settle: the plug wrote the hook's answer and said so (`written`),
-\* while the turn the rows were taken for runs, since a held hook holds it.
-\* They are delivered. Claude Code adds them to the turn (`went`), or the
-\* answer is lost after its write: they stay delivered, never sent again,
-\* and the ghost `lost` names them. The turn goes on: no turn starts, and no
-\* reply names them. Under SteerTwice the mark is lost after the write went
-\* in, and the rows are due again.
-SteerSettle(a, went) ==
-    LET S == Hooked(a) IN
-    /\ up /\ S # {} /\ ~idle[a] /\ \A i \in S : row[i].at = pr[a]
-    /\ hand' = hand \ S
-    /\ row' = [i \in Ids |-> IF i \in S
-                               THEN IF Break = "SteerTwice" THEN Due(i)
-                                    ELSE [row[i] EXCEPT !.st = "delivered"]
-                               ELSE row[i]]
-    /\ tx' = IF went \/ Break = "SteerTwice" THEN [tx EXCEPT ![a] = @ \o InIdOrder(S)] ELSE tx
-    /\ lost' = IF went \/ Break = "SteerTwice" THEN lost
-               ELSE lost \cup {<<i, "hook">> : i \in S}
-    /\ UNCHANGED <<claimed, wire, waiter, call, fold, rmem, last, unsure, wrong>>
-
-\* The put back: Intake knows nothing of the answer was written (the hold
-\* released, its deadline passed, a drain, its plug gone, an answer that
-\* came late), so the rows are due again, as they were, and the next ended
-\* turn's transport takes them as any row. A row no longer sending (under
-\* SettleFirst, delivered at the take) is left as it is. Under SteerStuck
-\* nothing puts them back.
-SteerPutBack(a) ==
-    LET S == Hooked(a) IN
-    /\ up /\ S # {} /\ Break # "SteerStuck"
-    /\ hand' = hand \ S
-    /\ row' = [i \in Ids |-> IF i \in S /\ row[i].st = "sending" THEN Due(i) ELSE row[i]]
-    /\ UNCHANGED <<claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
-
-\* After a restart, a steer row still sending that no hold keeps: its hold
-\* ended with the node, before any answer of it was written, so Mailbox's
-\* start puts it back.
-SteerOrphan(i) ==
-    /\ up /\ row[i].st = "sending" /\ row[i].via = "steer" /\ i \notin hand
-    /\ Break # "SteerStuck"
-    /\ row' = [row EXCEPT ![i] = Due(i)]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
+\* Intake hands the answer that carries them to the hold's plug.
+SteerHand(a) ==
+    LET S == Hooked(a, "held") IN
+    /\ up /\ S # {} /\ ~idle[a] /\ \A i \in S : row[i].at = pr[a]
+    /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "handed"] ELSE row[i]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The plug writes the answer into the turn the rows were taken for, which
+\* the held hook holds. Claude Code adds them to the turn (`went`), or the
+\* answer is lost after its write, and the ghost `lost` names them.
+SteerWrite(a, went) ==
+    LET S == Hooked(a, "handed") IN
+    /\ up /\ S # {} /\ ~idle[a] /\ \A i \in S : row[i].at = pr[a]
+    /\ row' = [i \in Ids |-> IF i \in S THEN [row[i] EXCEPT !.hook = "wrote"] ELSE row[i]]
+    /\ tx' = IF went THEN [tx EXCEPT ![a] = @ \o InIdOrder(S)] ELSE tx
+    /\ lost' = IF went THEN lost ELSE lost \cup {<<i, "hook">> : i \in S}
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, fold, rmem, last, unsure, wrong>>
+
+\* The settle: the plug said it wrote the answer (`written`), so the rows
+\* are delivered, whether they were still sending or Mailbox's bound had
+\* made them unknown. The turn goes on: no turn starts, and no reply names
+\* them. Under SteerTwice the mark is lost after the write went in, and the
+\* rows are due again.
+SteerSettle(a) ==
+    LET S == Hooked(a, "wrote") IN
+    /\ up /\ S # {}
+    /\ row' = [i \in Ids |-> IF i \in S
+                               THEN IF row[i].st \notin {"sending", "unknown"}
+                                      THEN [row[i] EXCEPT !.hook = "none"]
+                                    ELSE IF Break = "SteerTwice" THEN Due(i)
+                                    ELSE [row[i] EXCEPT !.st = "delivered", !.hook = "none"]
+                               ELSE row[i]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The put back: Intake knows nothing of the answer was handed to the plug
+\* (the hold released, its deadline passed, a drain, an answer that came
+\* with no hold), so the rows are due again, as they were, and the next
+\* ended turn's transport takes them as any row. A row no longer open
+\* (under SettleFirst, delivered at the take) is left as it is. Under
+\* SteerStuck nothing puts them back.
+SteerPutBack(a) ==
+    LET S == Hooked(a, "held") IN
+    /\ up /\ S # {} /\ Break # "SteerStuck"
+    /\ row' = [i \in Ids |-> IF i \notin S THEN row[i]
+                             ELSE IF row[i].st \in {"sending", "unknown"} THEN Due(i)
+                             ELSE [row[i] EXCEPT !.hook = "none"]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The plug ended after it was handed the answer and before it said it was
+\* written: the answer went in, or not. The rows are unknown.
+SteerPlugGone(a) ==
+    LET S == Hooked(a, "handed") \cup Hooked(a, "wrote") IN
+    /\ up /\ S # {}
+    /\ row' = [i \in Ids |-> IF i \notin S THEN row[i]
+                             ELSE IF row[i].st = "sending"
+                               THEN [row[i] EXCEPT !.st = "unknown", !.hook = "none"]
+                             ELSE [row[i] EXCEPT !.hook = "none"]]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* A hold's steps after its take: each hold ends, whatever its turn does.
+SteerHold(a) ==
+    \/ SteerHand(a) \/ (\E went \in BOOLEAN : SteerWrite(a, went)) \/ SteerSettle(a)
+    \/ SteerPutBack(a) \/ SteerPlugGone(a)
+
+\* Mailbox's bound: a steer row still sending that no hold settles. The
+\* bound is past the hold's deadline, so no hold still holds the rows
+\* before it handed their answer; one that handed it may still settle them.
+\* That covers a take Mailbox answered after Intake gave up on the call,
+\* and a restart of Intake, of Mailbox or of both. Under SteerStuck nothing
+\* bounds the row.
+SteerTimeout(i) ==
+    /\ up /\ row[i].st = "sending" /\ row[i].via = "steer" /\ row[i].hook # "held"
+    /\ Break # "SteerStuck"
+    /\ row' = [row EXCEPT ![i].st = "unknown"]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The marker settle: an unknown steer row whose `[delivery <uuid>]` is in
+\* its addressee's transcript is delivered; one whose turn has ended (or
+\* whose process is gone) with no marker is due again, first. The turn's
+\* end is read before the transcript, and a held hook holds its turn, so
+\* no write of it comes after that read. Under UnknownUnread the row is due
+\* again once its turn ended, its transcript unread.
+MarkerSettle(i) ==
+    LET a == row[i].to IN
+    /\ up /\ SteerUnknown(i)
+    /\ IF InTx(i) /\ Break # "UnknownUnread"
+         THEN row' = [row EXCEPT ![i].st = "delivered"]
+         ELSE /\ idle[a] \/ pr[a] # row[i].at
+              /\ row' = [row EXCEPT ![i] = DueAgain(i)]
+    /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* Intake's holds end, and their plugs with them. A plug handed a steer
+\* answer wrote it before it ended, or not (W).
+HooksEnd ==
+    \E W \in SUBSET {i \in Ids : row[i].hook = "handed" /\ row[i].at = pr[row[i].to]
+                                 /\ ~idle[row[i].to]} :
+        tx' = [a \in Addrs |-> tx[a] \o InIdOrder({i \in W : row[i].to = a})]
+
+\* Intake restarts alone. The rows stay sending: Mailbox's bound makes them
+\* unknown.
+IntakeRestart ==
+    /\ up /\ restarts < MaxRestarts /\ Steers # {}
+    /\ restarts' = restarts + 1
+    /\ HooksEnd
+    /\ row' = [i \in Ids |-> [row[i] EXCEPT !.hook = "none"]]
+    /\ UNCHANGED <<avars, hand, claimed, wire, waiter, call, fold, rmem, last, unsure, lost, wrong,
+                   lives, ends, prompts, stops, readAt, forced, fcall, shell>>
+
+\* Mailbox restarts alone, while no other transport's hand-on or call is
+\* under way (those are Restart's). Mailbox keeps nothing of a steer row in
+\* memory: its rows and Intake's holds stay as they are. Its pass's reader
+\* ends with it (MailboxDies).
+MailboxRestart ==
+    /\ up /\ restarts < MaxRestarts /\ Steers # {}
+    /\ hand = {} /\ \A i \in Ids : call[i] \in {"none", "timedout", "done"}
+    /\ restarts' = restarts + 1 /\ rmem' = {}
+    /\ UNCHANGED <<avars, row, hand, claimed, wire, waiter, call, tx, fold, last, unsure, lost,
+                   wrong, lives, ends, prompts, stops, readAt, forced, fcall, shell>>
 
 -----------------------------------------------------------------------------
 (* The call transport: a run_delegate that waits on a row *)
@@ -908,24 +1002,29 @@ Exited(a, term) ==
     /\ UNCHANGED <<row, hand, claimed, wire, call, tx, rmem, last, unsure, lost>>
 
 \* What a restart does to Mailbox: its memory goes, the waiters' and the
-\* calls' connections end with the node. Under RedeliverAfterRestart a row a
-\* restart left sending by waiter or typed is made due again, unread; under
-\* WakeInMemory a wake line's mark is forgotten.
+\* calls' connections end with the node. Intake's holds end with it, and a
+\* plug handed a steer answer wrote it before it ended, or not (`Written`);
+\* the rows stay sending, for Mailbox's bound. Under RedeliverAfterRestart a
+\* row a restart left sending by waiter or typed is made due again, unread;
+\* under WakeInMemory a wake line's mark is forgotten.
 Restart ==
+    LET kept == IF Break = "RedeliverAfterRestart"
+                  THEN [i \in Ids |-> IF row[i].st = "sending"
+                                           /\ row[i].via \in {"waiter", "typed", "launch"}
+                                        THEN DueAgain(i) ELSE row[i]]
+                  ELSE IF Break = "WakeInMemory"
+                  THEN [i \in Ids |-> [row[i] EXCEPT !.woke = FALSE]]
+                  ELSE row
+    IN
     /\ hand' = {}
     /\ waiter' = [a \in Addrs |-> 0]
     /\ call' = [i \in Ids |-> IF call[i] \in {"none", "timedout", "done"} THEN call[i] ELSE "done"]
     /\ unsure' = unsure \cup {i \in Ids : call[i] \in {"wrote", "gone"} /\ row[i].via = "call"
                                           /\ row[i].st = "sending"}
     /\ rmem' = {}
-    /\ row' = IF Break = "RedeliverAfterRestart"
-                THEN [i \in Ids |-> IF row[i].st = "sending"
-                                         /\ row[i].via \in {"waiter", "typed", "launch"}
-                                      THEN DueAgain(i) ELSE row[i]]
-                ELSE IF Break = "WakeInMemory"
-                THEN [i \in Ids |-> [row[i] EXCEPT !.woke = FALSE]]
-                ELSE row
-    /\ UNCHANGED <<claimed, wire, tx, fold, last, lost, wrong>>
+    /\ IF Steers = {} THEN UNCHANGED tx ELSE HooksEnd
+    /\ row' = IF Steers = {} THEN kept ELSE [i \in Ids |-> [kept[i] EXCEPT !.hook = "none"]]
+    /\ UNCHANGED <<claimed, wire, fold, last, lost, wrong>>
 
 \* What a restart of a's agent process does to Mailbox (B4): the hand of a
 \* row to a under way there is cut, and answers {:unknown, :restarted}. Its
@@ -1160,9 +1259,10 @@ SelfStarts(a) ==
     /\ UNCHANGED <<up, pr, stopping, over, turned, dvars, alone>>
 
 \* A turn of a session in Shells may end with a background command it
-\* started still running (`bg`): its session file then says `shell`.
+\* started still running (`bg`): its session file then says `shell`. A
+\* held PreToolUse hook holds its turn until its answer is written.
 TurnEnds(a) ==
-    /\ pr[a] # 0 /\ ~idle[a]
+    /\ pr[a] # 0 /\ ~idle[a] /\ Hooked(a, "held") \cup Hooked(a, "handed") = {}
     /\ idle' = [idle EXCEPT ![a] = TRUE] /\ turned' = [turned EXCEPT ![a] = TRUE] /\ Result(a)
     /\ \E bg \in IF a \in Shells THEN BOOLEAN ELSE {FALSE} :
           shell' = [shell EXCEPT ![a] = @ \/ bg]
@@ -1275,6 +1375,7 @@ CallMade(i) ==
 
 \* The pass's reader and its calls end with the node.
 Dies == FrameworkDies /\ ev' = [i \in Ids |-> NoEv] /\ asks' = FALSE /\ UNCHANGED late
+MailboxDies == MailboxRestart /\ ev' = [i \in Ids |-> NoEv] /\ asks' = FALSE /\ UNCHANGED late
 
 \* Every step but the pass's, which leave the pass's variables as they are.
 Kept(A) == A /\ UNCHANGED pvars
@@ -1286,8 +1387,9 @@ Steps ==
                         \/ ForcedEnd(a) \/ Continued(a) \/ ShellEnds(a)
                         \/ Mailbox(Connects(a)) \/ Mailbox(WaiterEnds(a))
                         \/ AgentRestart(a)
-                        \/ Mailbox(SteerTake(a) \/ SteerPutBack(a))
-                        \/ \E went \in BOOLEAN : Mailbox(SteerSettle(a, went))
+                        \/ Mailbox(SteerTake(a) \/ SteerHand(a) \/ SteerSettle(a) \/ SteerPutBack(a)
+                                   \/ SteerPlugGone(a))
+                        \/ \E went \in BOOLEAN : Mailbox(SteerWrite(a, went))
     \/ \E i \in Ids : \/ \E s \in Senders, a \in Addrs : Sends(i, s, a)
                       \/ \E t \in Transports : Mailbox(Mark(i, t))
                       \/ Mailbox(Handed(i) \/ Refused(i) \/ Unknown(i) \/ Reclaim(i))
@@ -1300,10 +1402,11 @@ Steps ==
                       \/ Mailbox(EndedFirst(i)) \/ Mailbox(ForceSettled(i))
                       \/ Mailbox(ReplyStored(i) \/ NoticeStored(i) \/ GoOn(i))
                       \/ Mailbox(WaitBound(i)) \/ \E took \in BOOLEAN : Woken(i, took)
-                      \/ Mailbox(SteerOrphan(i))
+                      \/ Mailbox(SteerTimeout(i) \/ MarkerSettle(i))
+    \/ IntakeRestart
 
 Next ==
-    \/ Kept(Steps) \/ Dies \/ CallIn \/ CallOut
+    \/ Kept(Steps) \/ Dies \/ MailboxDies \/ CallIn \/ CallOut
     \/ \E i \in Ids : Read(i) \/ Apply(i)
 
 \* One row's steps after its mark and hand-on, but the take: each is the
@@ -1312,17 +1415,21 @@ Next ==
 \* each time an answer waits for it. The pass's Read and Apply are fair
 \* each on their own: they are possible at every step a row is sending,
 \* so in that one fairness they would stand for the step the row needs.
+\* A turn's end is strongly fair with steer rows: a held hook holds its turn,
+\* and a tool call's hold may take its rows and put them back again and
+\* again, while a turn has only so many tool calls.
 RowSteps(i) ==
     \/ Kept(Mailbox(\/ Refused(i) \/ Reclaim(i) \/ Deadline(i) \/ Written(i) \/ Told(i)
                     \/ CallerSeen(i) \/ SettleCut(i) \/ EndedFirst(i) \/ ReplyStored(i)
                     \/ NoticeStored(i) \/ GoOn(i) \/ ForceSettled(i) \/ WaitBound(i)
-                    \/ SteerOrphan(i)))
+                    \/ SteerTimeout(i) \/ MarkerSettle(i)))
 
 Fairness ==
     /\ WF_vars(Kept(FrameworkStarts))
     /\ \A a \in Addrs : /\ WF_vars(Kept(TurnEnds(a) \/ Resumed(a) \/ IdleRead(a) \/ Term(a)))
+                        /\ Steers # {} => SF_vars(Kept(TurnEnds(a)))
                         /\ WF_vars(Kept(Mailbox(Connects(a))))
-                        /\ WF_vars(Kept(Mailbox(SteerPutBack(a))))
+                        /\ WF_vars(Kept(Mailbox(SteerHold(a))))
     /\ \A i \in Ids : /\ SF_vars(Kept(\E t \in Transports : Mailbox(Mark(i, t))))
                      /\ SF_vars(Kept(Mailbox(Handed(i)))) /\ SF_vars(Kept(Takes(i)))
                      /\ SF_vars(Kept(Launches(i)))
@@ -1339,7 +1446,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* mark and a refusal may take back and forth.
 BoundFairness ==
     /\ WF_vars(Kept(FrameworkStarts))
-    /\ \A a \in Addrs : WF_vars(Kept(Mailbox(SteerPutBack(a))))
+    /\ \A a \in Addrs : WF_vars(Kept(Mailbox(SteerHold(a))))
     /\ \A i \in Ids : /\ WF_vars(RowSteps(i))
                      /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i)) \/ Launches(i)))
                      /\ WF_vars(Read(i)) /\ WF_vars(Apply(i))
@@ -1359,6 +1466,7 @@ TypeOK ==
     /\ \A i \in Ids : /\ row[i].st \in {"none", "due", "sending", "delivered", "ended", "kept",
                                        "unknown", "undelivered"}
                       /\ row[i].wakes \in 0..2
+                      /\ row[i].hook \in {"none", "held", "handed", "wrote"}
                       /\ row[i].via \in Transports \cup {"none", "steer"}
                       /\ row[i].kind \in {"none", "msg", "brief", "resume", "reply", "notice",
                                          "ask", "answer", "expired"}
@@ -1419,9 +1527,11 @@ AnswersTheBrief ==
 
 \* A row a forced end settled unknown stays so: it is never due again, so
 \* never sent twice, and never counted delivered (F-170). So does a row the
-\* wait bound made undelivered (F-240).
+\* wait bound made undelivered (F-240). An unknown steer row is open: its
+\* marker settles it (F-458).
 UnknownStays ==
-    [][\A i \in Ids : row[i].st \in {"unknown", "undelivered"} => row'[i].st = row[i].st]_row
+    [][\A i \in Ids : row[i].st \in {"unknown", "undelivered"} /\ row[i].via # "steer"
+                     => row'[i].st = row[i].st]_row
 
 \* A row in flight to a session whose end the operator forced settles, once
 \* that session ended, whatever restart comes between (F-172).
@@ -1452,6 +1562,9 @@ DeliveredStays == [][\A i \in Ids : row[i].st = "delivered" => row'[i].st = "del
 \* A row in flight settles.
 SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 
+\* A steer row whose write is unknown settles by its marker (F-458).
+UnknownSettles == \A i \in Ids : SteerUnknown(i) ~> ~SteerUnknown(i)
+
 \* A due row is delivered, or marked ended once its session ended. None
 \* waits for a person's prompt: a long row is typed as a pointer (F-142).
 \* NoPointer breaks it. A row in flight at the operator's forced end of its
@@ -1462,7 +1575,7 @@ SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 \* wait bound, so only a wide one. BoundSpec checks OpenSettles.
 Settled(i) ==
     \/ row[i].st \in {"delivered", "ended"}
-    \/ row[i].st = "unknown" /\ row[i].to \in forced
+    \/ row[i].st = "unknown" /\ row[i].via # "steer" /\ row[i].to \in forced
     \/ row[i].st = "undelivered" /\ i \in Wide
 
 Arrives == \A i \in Ids : row[i].st = "due" ~> Settled(i)
@@ -1475,14 +1588,15 @@ IntoShell ==
                     /\ shell[row[i].to])
                      ~> Settled(i)
 
-\* A row is unknown only by a forced end, and under Spec undelivered only
-\* by the wait bound, so only a wide row (F-240).
+\* A row other than a steer row is unknown only by a forced end, and under
+\* Spec undelivered only by the wait bound, so only a wide row (F-240).
 UnknownWhy ==
-    \A i \in Ids : /\ row[i].st = "unknown" => row[i].to \in forced
+    \A i \in Ids : /\ row[i].st = "unknown" /\ row[i].via # "steer" => row[i].to \in forced
                    /\ row[i].st = "undelivered" => i \in Wide
 
 \* Under BoundSpec the deliver bound may give up on any row (F-440).
-UnknownWhyBound == \A i \in Ids : row[i].st = "unknown" => row[i].to \in forced
+UnknownWhyBound ==
+    \A i \in Ids : row[i].st = "unknown" /\ row[i].via # "steer" => row[i].to \in forced
 
 \* An undelivered row's sender is told (when the table had room): by a
 \* notice under its key at the wait bound, by an expired notice naming it at
