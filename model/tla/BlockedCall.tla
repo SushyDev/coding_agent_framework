@@ -1,0 +1,437 @@
+---------------------------- MODULE BlockedCall ----------------------------
+(***************************************************************************)
+(* The operator decides an agent's tool call that Claude Code blocked     *)
+(* (F-490, `docs/research/F-490.md`). A blocked call is one of two kinds: *)
+(*                                                                         *)
+(* - a permission prompt (`PermCalls`): a held `PermissionRequest`, or a  *)
+(*   headless delegate's held `can_use_tool` request. Its dialog shows on *)
+(*   the pane while it waits, and a person there may answer it first;     *)
+(* - a classifier's denial (`DeniedCalls`): a held `PermissionDenied`.    *)
+(*   Claude Code 2.1.322 awaits the hook inside the call, and its only    *)
+(*   answer is `retry`. No hook answer lets the call through the          *)
+(*   classifier, so an approval is a rule written into the settings file *)
+(*   the session watches, read back by its `ConfigChange`, then `retry`.  *)
+(*                                                                         *)
+(* A decision is one of: approve once, approve with a rule the operator   *)
+(* picks, or deny with a reason. Each claims the call's key in `Acts`     *)
+(* (`allow:refusal:<account>:<session>:<tool_use_id>`) before it acts,    *)
+(* the same key a later allow of the call's refusal row (F-385) claims,   *)
+(* so a blocked call is decided at most once across its hold and its row. *)
+(* A once rule runs once: the framework's `PreToolUse` hook claims the    *)
+(* rule's one-use token for the first matching call, and denies every     *)
+(* later identical call ("approved once; it already ran") as long as the  *)
+(* rule is in the file; it leaves when the framework reads that its call  *)
+(* ran or that the agent's turn ended. The token and that removal are     *)
+(* F-490e's: before it, an approval of a denial writes a rule that stays  *)
+(* (F-490d). Each hold has a deadline.                                    *)
+(*                                                                         *)
+(* Two choices are constants, since the operator has not made them:      *)
+(* `TimeoutAction` is what a permission hold answers at its deadline:     *)
+(* "deny" (a deny with a reason; the dialog closes) or "leave" (an empty  *)
+(* body; the dialog stays for a person). A denial's hold answers no      *)
+(* retry at its deadline either way: the classifier's denial stands, and *)
+(* its row may still be allowed later. `ParentMayAnswer` says whether the *)
+(* agent's parent may answer a permission hold through the agents'       *)
+(* `answer` tool, as today; when FALSE only the operator, through the     *)
+(* app, decides.                                                          *)
+(*                                                                         *)
+(* Rules: one response per hold; one decision per blocked call; a         *)
+(* decision only from a rightful decider, never past the deadline; the   *)
+(* deadline answers as `TimeoutAction` says; `retry` only after the       *)
+(* session read the rule back; a rule only from a decision; a once rule  *)
+(* gone once its run or the turn's end is read.                          *)
+(*                                                                         *)
+(* Models the holds of CodingAgentFramework.Intake (`permission`, and the *)
+(* `denied` kind F-490d adds) and CodingAgentFramework.Stream's held      *)
+(* request, their answers through CodingAgentFramework.Prompts and the    *)
+(* agents' `answer` tool of CodingAgentFramework.MCP, the claim in        *)
+(* CodingAgentFramework.Acts, and the rules' writer                       *)
+(* CodingAgentFramework.Refusals (`Allow.tla` models its write and        *)
+(* read-back in full; here a write is one step and the read-back a post   *)
+(* after it).                                                             *)
+(*                                                                         *)
+(* Left abstract: the rule's text; the reason a deny carries and the      *)
+(* `Mailbox` notice that carries a denial's reason (`Delivery.tla`); the  *)
+(* removal's own read-back (`Allow.tla`); an operator's rule kept for     *)
+(* later calls and its removal by hand. A restart of the framework or the *)
+(* session's end ends every open hold with no response (`Hold.tla`);     *)
+(* claims and rules outlive it.                                           *)
+(*                                                                         *)
+(* Break: "none" is the design. Every other value removes one guard and    *)
+(* has a Break_BlockedCall_<value>.cfg that TLC must fail.                 *)
+(***************************************************************************)
+EXTENDS Integers, FiniteSets, TLC
+
+CONSTANTS
+    PermCalls,        \* blocked calls that are permission prompts
+    DeniedCalls,      \* blocked calls the classifier denied
+    TimeoutAction,    \* "deny" or "leave": a permission hold at its deadline
+    ParentMayAnswer,  \* the agent's parent may answer a permission hold
+    Bound,            \* steps of the clock a hold waits for a decision
+    MaxTime,          \* the clock stops here, to keep the state space finite
+    Break             \* "none", or the guard removed (see Breaks)
+
+Breaks == {
+    "none",
+    "ParentAnswers",  \* the parent's answer is taken though it may not answer
+    "NoClaim",        \* a decision does not claim the call's key
+    "LateAnswer",     \* an answer is taken after the hold's deadline
+    "RetryOnWrite",   \* retry once the rule is written, not read back
+    "OnceKept",       \* a once rule stays after its run or the turn's end
+    "NoToken",        \* a once rule lets every matching call through
+    "TimeoutPasses"   \* a permission hold's deadline answers nothing though
+                      \* TimeoutAction is "deny"
+}
+
+ASSUME Break \in Breaks
+ASSUME TimeoutAction \in {"deny", "leave"}
+ASSUME ParentMayAnswer \in BOOLEAN
+ASSUME PermCalls \cap DeniedCalls = {}
+
+Calls == PermCalls \cup DeniedCalls
+None == -1
+
+Actors == {"operator", "parent", "framework", "person"}
+
+\* Who may decide: the operator through the app, the framework only at a
+\* deadline, a person on the pane, and the parent only when it may.
+Rightful == {"operator", "framework", "person"}
+            \cup (IF ParentMayAnswer THEN {"parent"} ELSE {})
+
+\* "none" before Claude Code blocks the call; "held" while it waits;
+\* "deciding" while a denial's rule waits for its read-back; "answered";
+\* "expired" at the deadline; "withdrawn" once a person answered the dialog;
+\* "lost" when the holder died.
+HoldStates == {"none", "held", "deciding", "answered", "expired", "withdrawn", "lost"}
+Answers == {"none", "allow", "deny", "retry", "noretry", "leave"}
+Choices == {"once", "rule", "deny"}
+
+VARIABLES
+    now,        \* the clock; every step moves it
+    alive,      \* the session runs
+    turnOver,   \* the agent's turn ended
+    endRead,    \* the framework read the turn's end
+    hold,       \* c -> its hold's state
+    heldAt,     \* c -> when it was held, None before
+    decidedAt,  \* c -> when a decider answered it, None before
+    answer,     \* c -> the response Claude Code read for it
+    responses,  \* c -> how many responses went to its hold
+    dialog,     \* c -> its dialog shows on the pane
+    claim,      \* c -> who claimed its key, "none" before
+    decisions,  \* c -> how many decisions it got
+    deciders,   \* c -> who decided it
+    mode,       \* c -> its rule: "none", "once" or "kept"
+    file,       \* the rules the watched settings file holds
+    applied,    \* the rules the session applies, as it last read the file
+    ever,       \* c -> the session has applied a file that held c
+    posts,      \* the times of the ConfigChange posts the framework received
+    writtenAt,  \* c -> when its rule was written, None before
+    runs,       \* c -> how many times its call ran through its rule
+    token,      \* c -> a once rule's one-use token: "none", "free" or "used"
+    seen        \* c -> the framework read that it ran
+
+vars == <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+          responses, dialog, claim, decisions, deciders, mode, file, applied,
+          ever, posts, writtenAt, runs, token, seen>>
+
+-----------------------------------------------------------------------------
+
+Init ==
+    /\ now = 0
+    /\ alive = TRUE
+    /\ turnOver = FALSE
+    /\ endRead = FALSE
+    /\ hold = [c \in Calls |-> "none"]
+    /\ heldAt = [c \in Calls |-> None]
+    /\ decidedAt = [c \in Calls |-> None]
+    /\ answer = [c \in Calls |-> "none"]
+    /\ responses = [c \in Calls |-> 0]
+    /\ dialog = [c \in Calls |-> FALSE]
+    /\ claim = [c \in Calls |-> "none"]
+    /\ decisions = [c \in Calls |-> 0]
+    /\ deciders = [c \in Calls |-> {}]
+    /\ mode = [c \in Calls |-> "none"]
+    /\ file = {}
+    /\ applied = {}
+    /\ ever = [c \in Calls |-> FALSE]
+    /\ posts = {}
+    /\ writtenAt = [c \in Calls |-> None]
+    /\ runs = [c \in Calls |-> 0]
+    /\ token = [c \in Calls |-> "none"]
+    /\ seen = [c \in Calls |-> FALSE]
+
+Tick == now' = now + 1
+
+Open(c) == hold[c] \in {"held", "deciding"}
+
+\* Claude Code blocks the call and the framework holds it. A permission
+\* prompt's dialog shows on the pane.
+Block(c) ==
+    /\ alive /\ ~turnOver
+    /\ hold[c] = "none"
+    /\ hold' = [hold EXCEPT ![c] = "held"]
+    /\ heldAt' = [heldAt EXCEPT ![c] = now]
+    /\ dialog' = [dialog EXCEPT ![c] = c \in PermCalls]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, decidedAt, answer, responses, claim,
+                   decisions, deciders, mode, file, applied, ever, posts,
+                   writtenAt, runs, token, seen>>
+
+\* A decider's answer: the operator's through the app, or the parent's
+\* through the agents' `answer` tool, which is refused unless the parent may
+\* answer. It claims the call's key, then answers the hold. A permission
+\* prompt answers allow or deny at once, and a rule is written beside an
+\* allow. A denial's deny answers no retry; its approval writes the rule and
+\* waits for the read-back.
+Decide(c, actor, choice) ==
+    /\ alive
+    /\ \/ actor = "operator"
+       \/ actor = "parent" /\ c \in PermCalls
+          /\ (ParentMayAnswer \/ Break = "ParentAnswers")
+    /\ \/ hold[c] = "held" /\ now < heldAt[c] + Bound
+       \/ Break = "LateAnswer" /\ hold[c] = "expired"
+    /\ claim[c] = "none" \/ Break = "NoClaim"
+    /\ claim' = [claim EXCEPT ![c] = actor]
+    /\ decisions' = [decisions EXCEPT ![c] = @ + 1]
+    /\ deciders' = [deciders EXCEPT ![c] = @ \cup {actor}]
+    /\ decidedAt' = [decidedAt EXCEPT ![c] = now]
+    /\ IF c \in PermCalls \/ choice = "deny"
+         THEN /\ hold' = [hold EXCEPT ![c] = "answered"]
+              /\ answer' = [answer EXCEPT ![c] =
+                   IF choice = "deny"
+                     THEN IF c \in PermCalls THEN "deny" ELSE "noretry"
+                     ELSE "allow"]
+              /\ responses' = [responses EXCEPT ![c] = @ + 1]
+              /\ dialog' = [dialog EXCEPT ![c] = FALSE]
+         ELSE /\ hold' = [hold EXCEPT ![c] = "deciding"]
+              /\ UNCHANGED <<answer, responses, dialog>>
+    /\ IF choice = "rule" \/ (choice = "once" /\ c \in DeniedCalls)
+         THEN /\ mode' = [mode EXCEPT ![c] = IF choice = "rule" THEN "kept" ELSE "once"]
+              /\ file' = file \cup {c}
+              /\ writtenAt' = [writtenAt EXCEPT ![c] = now]
+              /\ token' = [token EXCEPT ![c] = IF choice = "once" THEN "free" ELSE @]
+         ELSE UNCHANGED <<mode, file, writtenAt, token>>
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, applied, ever, posts, runs, seen>>
+
+\* A post that reads the rule back: from this session, after the write.
+ReadBack(c) == \E p \in posts : p > writtenAt[c]
+
+\* A denial's approval answers retry once its rule is read back.
+Retry(c) ==
+    /\ alive
+    /\ c \in DeniedCalls
+    /\ hold[c] = "deciding"
+    /\ ReadBack(c) \/ Break = "RetryOnWrite"
+    /\ hold' = [hold EXCEPT ![c] = "answered"]
+    /\ answer' = [answer EXCEPT ![c] = "retry"]
+    /\ responses' = [responses EXCEPT ![c] = @ + 1]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, dialog, claim,
+                   decisions, deciders, mode, file, applied, ever, posts,
+                   writtenAt, runs, token, seen>>
+
+\* The deadline. A permission hold answers as TimeoutAction says: a deny,
+\* the framework's decision under the call's key, which closes the dialog;
+\* or an empty body, which leaves it. A denial's hold answers no retry, and
+\* is no decision: the classifier's denial stands, unclaimed.
+Timeout(c) ==
+    /\ Open(c)
+    /\ now >= heldAt[c] + Bound
+    /\ hold' = [hold EXCEPT ![c] = "expired"]
+    /\ responses' = [responses EXCEPT ![c] = @ + 1]
+    /\ IF c \in PermCalls /\ TimeoutAction = "deny" /\ Break # "TimeoutPasses"
+         THEN /\ answer' = [answer EXCEPT ![c] = "deny"]
+              /\ dialog' = [dialog EXCEPT ![c] = FALSE]
+              /\ claim' = [claim EXCEPT ![c] = IF @ = "none" THEN "framework" ELSE @]
+              /\ decisions' = [decisions EXCEPT ![c] = @ + 1]
+              /\ deciders' = [deciders EXCEPT ![c] = @ \cup {"framework"}]
+         ELSE /\ answer' = [answer EXCEPT ![c] =
+                   IF c \in PermCalls THEN "leave" ELSE "noretry"]
+              /\ UNCHANGED <<dialog, claim, decisions, deciders>>
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, mode, file, applied,
+                   ever, posts, writtenAt, runs, token, seen>>
+
+\* A person answers the dialog on the pane. The hold, if still open, is
+\* withdrawn, and the framework's later answer is refused.
+ScreenAnswer(c) ==
+    /\ alive
+    /\ dialog[c]
+    /\ dialog' = [dialog EXCEPT ![c] = FALSE]
+    /\ decisions' = [decisions EXCEPT ![c] = @ + 1]
+    /\ deciders' = [deciders EXCEPT ![c] = @ \cup {"person"}]
+    /\ hold' = [hold EXCEPT ![c] = IF @ = "held" THEN "withdrawn" ELSE @]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
+                   claim, mode, file, applied, ever, posts, writtenAt, runs, token, seen>>
+
+\* The operator's later allow of the denial's refusal row (F-385): a rule
+\* kept, under the same key, so refused once the call was decided.
+LaterAllow(c) ==
+    /\ alive
+    /\ c \in DeniedCalls
+    /\ hold[c] \in {"answered", "expired", "lost"}
+    /\ claim[c] = "none" \/ Break = "NoClaim"
+    /\ claim' = [claim EXCEPT ![c] = "operator"]
+    /\ decisions' = [decisions EXCEPT ![c] = @ + 1]
+    /\ deciders' = [deciders EXCEPT ![c] = @ \cup {"operator"}]
+    /\ mode' = [mode EXCEPT ![c] = "kept"]
+    /\ file' = file \cup {c}
+    /\ writtenAt' = [writtenAt EXCEPT ![c] = now]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, applied, ever, posts, runs, token, seen>>
+
+\* Claude Code's watcher applies the file and posts ConfigChange, which may
+\* never reach the framework.
+Detect ==
+    /\ alive
+    /\ file # applied
+    /\ applied' = file
+    /\ ever' = [c \in Calls |-> ever[c] \/ c \in file]
+    /\ \/ posts' = posts \cup {now}
+       \/ posts' = posts
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   writtenAt, runs, token, seen>>
+
+\* The agent makes the denied call again, after its result, and it runs
+\* through the rule the session applies. It may do so more than once. Under
+\* a once rule the framework's `PreToolUse` hook claims the rule's token for
+\* the first call and denies each later one, so that call does not run.
+Run(c) ==
+    /\ alive /\ ~turnOver
+    /\ c \in DeniedCalls
+    /\ hold[c] \in {"answered", "expired", "lost"}
+    /\ c \in applied
+    /\ \/ mode[c] # "once" /\ UNCHANGED token
+       \/ mode[c] = "once" /\ token[c] = "free"
+          /\ token' = [token EXCEPT ![c] = "used"]
+       \/ mode[c] = "once" /\ Break = "NoToken" /\ UNCHANGED token
+    /\ runs' = [runs EXCEPT ![c] = @ + 1]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, seen>>
+
+\* The framework reads the run in the transcript; a once rule leaves the
+\* file in the same step of its one writer.
+ReadRun(c) ==
+    /\ runs[c] > 0 /\ ~seen[c]
+    /\ seen' = [seen EXCEPT ![c] = TRUE]
+    /\ file' = IF mode[c] = "once" /\ Break # "OnceKept" THEN file \ {c} ELSE file
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, applied,
+                   ever, posts, writtenAt, runs, token>>
+
+\* The agent's turn ends; it cannot end while a hold keeps a call waiting.
+TurnEnd ==
+    /\ alive /\ ~turnOver
+    /\ \A c \in Calls : ~Open(c)
+    /\ turnOver' = TRUE
+    /\ Tick
+    /\ UNCHANGED <<alive, endRead, hold, heldAt, decidedAt, answer, responses,
+                   dialog, claim, decisions, deciders, mode, file, applied, ever,
+                   posts, writtenAt, runs, token, seen>>
+
+\* The framework reads the turn's end; every once rule leaves the file.
+ReadEnd ==
+    /\ turnOver /\ ~endRead
+    /\ endRead' = TRUE
+    /\ file' = IF Break = "OnceKept" THEN file
+               ELSE {c \in file : mode[c] # "once"}
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, hold, heldAt, decidedAt, answer, responses,
+                   dialog, claim, decisions, deciders, mode, applied, ever, posts,
+                   writtenAt, runs, token, seen>>
+
+LoseOpen == [c \in Calls |-> IF Open(c) THEN "lost" ELSE hold[c]]
+
+\* The framework restarts: every open hold ends with no response, and its
+\* dialog stays. Claims and rules outlive it.
+Restart ==
+    /\ \E c \in Calls : Open(c)
+    /\ hold' = LoseOpen
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
+                   dialog, claim, decisions, deciders, mode, file, applied, ever,
+                   posts, writtenAt, runs, token, seen>>
+
+\* The session ends: its holds are lost and its dialogs gone.
+End ==
+    /\ alive
+    /\ alive' = FALSE
+    /\ hold' = LoseOpen
+    /\ dialog' = [c \in Calls |-> FALSE]
+    /\ Tick
+    /\ UNCHANGED <<turnOver, endRead, heldAt, decidedAt, answer, responses, claim,
+                   decisions, deciders, mode, file, applied, ever, posts,
+                   writtenAt, runs, token, seen>>
+
+Next ==
+    /\ now < MaxTime
+    /\ \/ Detect \/ TurnEnd \/ ReadEnd \/ Restart \/ End
+       \/ \E c \in Calls :
+            \/ Block(c) \/ Retry(c) \/ Timeout(c) \/ ScreenAnswer(c)
+            \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
+            \/ \E actor \in {"operator", "parent"}, choice \in Choices :
+                 Decide(c, actor, choice)
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+(* What must hold *)
+
+TypeOK ==
+    /\ now \in 0..MaxTime
+    /\ alive \in BOOLEAN /\ turnOver \in BOOLEAN /\ endRead \in BOOLEAN
+    /\ hold \in [Calls -> HoldStates]
+    /\ answer \in [Calls -> Answers]
+    /\ claim \in [Calls -> {"none"} \cup Actors]
+    /\ \A c \in Calls : deciders[c] \subseteq Actors
+    /\ mode \in [Calls -> {"none", "once", "kept"}]
+    /\ token \in [Calls -> {"none", "free", "used"}]
+    /\ file \subseteq Calls /\ applied \subseteq Calls
+    /\ posts \subseteq 0..MaxTime
+
+\* Claude Code reads at most one response per hold.
+OneResponse == \A c \in Calls : responses[c] <= 1
+
+\* A blocked call is decided at most once, across its hold, its dialog and
+\* a later allow of its row.
+DecidedOnce == \A c \in Calls : decisions[c] <= 1
+
+\* Only a rightful decider decides: never the parent, unless it may.
+OnlyRightful == \A c \in Calls : deciders[c] \subseteq Rightful
+
+\* No decider's answer after the hold's deadline.
+NotAfterDeadline ==
+    \A c \in Calls : decidedAt[c] # None => decidedAt[c] < heldAt[c] + Bound
+
+\* The deadline answers as TimeoutAction says.
+TimeoutAnswers ==
+    \A c \in Calls : hold[c] = "expired" =>
+        answer[c] = IF c \in DeniedCalls THEN "noretry"
+                    ELSE IF TimeoutAction = "deny" THEN "deny" ELSE "leave"
+
+\* Retry only after the session applied the rule.
+RetryAfterReadBack == \A c \in Calls : answer[c] = "retry" => ever[c]
+
+\* A rule only from a decision: each rule the file holds has its call's claim.
+RuleOnlyFromDecision ==
+    \A c \in file : mode[c] # "none" /\ claim[c] \in {"operator", "parent"}
+
+\* A call runs only through a rule a decision wrote for it.
+RunOnlyDecided == \A c \in Calls : runs[c] > 0 => mode[c] # "none"
+
+\* A once rule lets its call run once.
+OnceRunsOnce == \A c \in Calls : mode[c] = "once" => runs[c] <= 1
+
+\* A once rule is gone once its run or the turn's end is read.
+OnceGone ==
+    \A c \in Calls : mode[c] = "once" /\ (seen[c] \/ endRead) => c \notin file
+
+=============================================================================

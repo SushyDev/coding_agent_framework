@@ -291,7 +291,8 @@ defmodule CodingAgentFramework.Intake.Table do
            "('PostToolUse', 'PostToolUseFailure') THEN ?4 ELSE ?2 END " <>
            "AND (e.hold IS NULL OR " <>
            "(e.hold IN ('answered', 'expired', 'passed', 'lost', 'unknown') " <>
-           "AND e.event IS NOT 'PermissionRequest' AND e.prompt IS NOT 'stop_cap')) " <>
+           "AND e.event IS NOT 'PermissionRequest' AND e.event IS NOT 'PermissionDenied' " <>
+           "AND e.prompt IS NOT 'stop_cap')) " <>
            "AND NOT EXISTS (SELECT 1 FROM intake_places p WHERE p.host = ?1 " <>
            "AND (p.event IS NULL OR p.event = e.event) AND p.place < e.id " <>
            "AND p.written_at >= ?5) " <>
@@ -553,8 +554,9 @@ defmodule CodingAgentFramework.Intake.Table do
 
   @doc """
   The host's holds that wait on a person (F-179, `Prompts`), oldest first: each
-  `PermissionRequest` row and each `Stop` row at Claude Code's cap (`prompt` `stop_cap`) whose
-  hold is `held`, or `deciding` (an answer on its way out).
+  `PermissionRequest` row, each `PermissionDenied` row (F-490d), and each `Stop` row at Claude
+  Code's cap (`prompt` `stop_cap`) whose hold is `held`, or `deciding` (an answer on its way
+  out).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "intake.db")
       iex> {:ok, db} = CodingAgentFramework.Intake.Table.open(path)
@@ -565,7 +567,7 @@ defmodule CodingAgentFramework.Intake.Table do
   def waiting(db, host) do
     where =
       "host = ?1 AND hold IN ('held', 'deciding') AND " <>
-        "(event = 'PermissionRequest' OR prompt = 'stop_cap') ORDER BY id"
+        "(event IN ('PermissionRequest', 'PermissionDenied') OR prompt = 'stop_cap') ORDER BY id"
 
     Store.select(db, "intake_events", @columns, where, [host])
   end
@@ -584,7 +586,7 @@ defmodule CodingAgentFramework.Intake.Table do
   def holds(db, host) do
     where =
       "host = ?1 AND hold IS NOT NULL AND " <>
-        "(event = 'PermissionRequest' OR prompt = 'stop_cap') ORDER BY id"
+        "(event IN ('PermissionRequest', 'PermissionDenied') OR prompt = 'stop_cap') ORDER BY id"
 
     Store.select(db, "intake_events", @columns, where, [host])
   end

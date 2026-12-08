@@ -382,7 +382,9 @@ defmodule CodingAgentFramework.Watch.Metrics do
     end
   end
 
-  defp hold_kind(h), do: if(h.prompt == "stop_cap", do: "stop_cap", else: "permission")
+  defp hold_kind(%{prompt: "stop_cap"}), do: "stop_cap"
+  defp hold_kind(%{event: "PermissionDenied"}), do: "denied"
+  defp hold_kind(_hold), do: "permission"
 
   # A hold opened at its `held_at` (F-202); one written before F-202 has only its `written_at`,
   # its open time while it is still held. A hold that settled with an actor (the app's

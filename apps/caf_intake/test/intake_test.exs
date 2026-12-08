@@ -78,6 +78,40 @@ defmodule CodingAgentFramework.IntakeTest do
     assert {:refused, {:not_held, "answered"}} = Intake.answer(intake, id, :allow)
   end
 
+  test "a classifier's denial is held: answered retry or no retry, or left to its deadline",
+       %{db: db, start: start} do
+    intake = start.(deadline: 1_000)
+    # Each hold's own cue: an answer cues its row again.
+    denied = fn tool_use_id, after_id ->
+      fields = %{"tool_use_id" => tool_use_id, "tool_name" => "Bash", "reason" => "risky"}
+      task = Task.async(fn -> post(intake, body("PermissionDenied", fields)) end)
+      assert_receive %{topic: "intake:h:work", ids: [id]} when id > after_id, 5_000
+      {task, id}
+    end
+
+    {task, id} = denied.("t1", 0)
+    assert [%{event: "PermissionDenied", hold: "held"}] = rows(db)
+    # A permission's decision is not a denial's.
+    assert {:refused, {:bad_decision, :allow}} = Intake.answer(intake, id, :allow)
+    assert {:ok, :sent} = Intake.answer(intake, id, :retry, by: "sam")
+    output = JSON.decode!(Task.await(task).resp_body)["hookSpecificOutput"]
+    assert output == %{"hookEventName" => "PermissionDenied", "retry" => true}
+    assert {:refused, {:not_held, "answered"}} = Intake.answer(intake, id, :no_retry)
+
+    {task, id} = denied.("t2", id)
+    assert {:ok, :sent} = Intake.answer(intake, id, :no_retry, by: "sam")
+    assert JSON.decode!(Task.await(task).resp_body)["hookSpecificOutput"]["retry"] == false
+
+    {task, _id} = denied.("t3", id)
+    assert %{status: 200, resp_body: ""} = Task.await(task)
+
+    assert [
+             %{hold: "answered", actor: "sam"},
+             %{hold: "answered", actor: "sam"},
+             %{hold: "expired"}
+           ] = rows(db)
+  end
+
   test "a hold no one answers expires with an empty body", %{db: db, start: start} do
     intake = start.(deadline: 50)
     {task, id} = hold(intake)

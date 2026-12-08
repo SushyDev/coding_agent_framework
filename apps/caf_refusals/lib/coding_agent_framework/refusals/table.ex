@@ -39,7 +39,7 @@ defmodule CodingAgentFramework.Refusals.Table do
   """
   @allowed ~w(id host agent account session_id cwd file_path rule refusal_id tool_name tool_input
               by at deadline state act read_at removed_at removed_by remove_act remove_state
-              remove_deadline)a
+              remove_deadline hold)a
   @columns ~w(refusal_id account session_id tool_use_id agent subagent tool_name tool_input
               tool_input_cut reason kind at)a
 
@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.Refusals.Table do
 
   @doc "Opens (and creates) the file at `path` with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: [allowed: ["hold INTEGER"]])
 
   @doc """
   Writes each row not yet written, in one transaction. Answers the `refusal_id`s it wrote that
@@ -134,7 +134,9 @@ defmodule CodingAgentFramework.Refusals.Table do
   @doc """
   `allowed`: one row per rule the operator's allow wrote (F-385, `Allow.tla`), never deleted.
   `state` is the allow act's: `waiting` once written, `ok` once read back and the notice
-  stored, `unknown` at its deadline with no read-back. A removal sets `removed_at`,
+  stored, `unknown` at its deadline with no read-back. `hold` is the `Intake` row of a held
+  classifier's denial the rule was written for (F-490d): its read-back answers that hold
+  `retry`, in place of the notice. A removal sets `removed_at`,
   `removed_by`, `remove_act` and `remove_state` (the same three states). Answers the new id.
   """
   @spec add_allowed(db, map) :: integer

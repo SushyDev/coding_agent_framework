@@ -27,6 +27,7 @@ defmodule CafPrompts.MixProject do
       {:caf_stream, in_umbrella: true},
       {:caf_delegates, in_umbrella: true},
       {:caf_mains, in_umbrella: true},
+      {:caf_refusals, in_umbrella: true},
       {:caf_accounts, in_umbrella: true, only: :test},
       {:caf_grants, in_umbrella: true, only: :test},
       {:caf_inlet, in_umbrella: true, only: :test},
