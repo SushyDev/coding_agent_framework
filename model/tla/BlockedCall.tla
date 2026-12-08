@@ -25,6 +25,14 @@
 (* F-490e's: before it, an approval of a denial writes a rule that stays  *)
 (* (F-490d). Each hold has a deadline.                                    *)
 (*                                                                         *)
+(* An approval of a denial waits for its read-back at most               *)
+(* `ReadBackBound` steps (F-500). At that bound, with no read-back, it   *)
+(* answers its hold no retry at once: the denial stands, the rule stays  *)
+(* written, and the operator reads the outcome as unknown. A session     *)
+(* that never posts `ConfigChange` (one started before its hooks named   *)
+(* it) so no longer keeps the call open, its decision refused, until    *)
+(* the hold's deadline.                                                   *)
+(*                                                                         *)
 (* Two choices are constants, since the operator has not made them:      *)
 (* `TimeoutAction` is what a permission hold answers at its deadline:     *)
 (* "deny" (a deny with a reason; the dialog closes) or "leave" (an empty  *)
@@ -68,6 +76,7 @@ CONSTANTS
     TimeoutAction,    \* "deny" or "leave": a permission hold at its deadline
     ParentMayAnswer,  \* the agent's parent may answer a permission hold
     Bound,            \* steps of the clock a hold waits for a decision
+    ReadBackBound,    \* steps an approval of a denial waits for its read-back
     MaxTime,          \* the clock stops here, to keep the state space finite
     Break             \* "none", or the guard removed (see Breaks)
 
@@ -79,13 +88,16 @@ Breaks == {
     "RetryOnWrite",   \* retry once the rule is written, not read back
     "OnceKept",       \* a once rule stays after its run or the turn's end
     "NoToken",        \* a once rule lets every matching call through
-    "TimeoutPasses"   \* a permission hold's deadline answers nothing though
+    "TimeoutPasses",  \* a permission hold's deadline answers nothing though
                       \* TimeoutAction is "deny"
+    "NoGiveUp"        \* an approval with no read-back leaves its hold open
+                      \* until the hold's deadline
 }
 
 ASSUME Break \in Breaks
 ASSUME TimeoutAction \in {"deny", "leave"}
 ASSUME ParentMayAnswer \in BOOLEAN
+ASSUME ReadBackBound \in Nat \ {0}
 ASSUME PermCalls \cap DeniedCalls = {}
 
 Calls == PermCalls \cup DeniedCalls
@@ -231,6 +243,32 @@ Retry(c) ==
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen>>
 
+\* The read-back bound passed with no read-back (F-500): the approval
+\* answers its hold no retry at once. The call stays decided under its
+\* claim, so neither a second decision nor a later allow of its row is
+\* taken, and the rule stays in the file.
+GiveUp(c) ==
+    /\ c \in DeniedCalls
+    /\ Break # "NoGiveUp"
+    /\ hold[c] = "deciding"
+    /\ now >= decidedAt[c] + ReadBackBound
+    /\ hold' = [hold EXCEPT ![c] = "answered"]
+    /\ answer' = [answer EXCEPT ![c] = "noretry"]
+    /\ responses' = [responses EXCEPT ![c] = @ + 1]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, dialog, claim,
+                   decisions, deciders, mode, file, applied, ever, posts,
+                   writtenAt, runs, token, seen>>
+
+\* An approval whose read-back bound has passed: its timer fires before any
+\* other step of the framework, so only its own answer (a retry on a
+\* read-back already posted, or the give-up), a restart or the session's
+\* end may come first.
+Overdue ==
+    /\ Break # "NoGiveUp"
+    /\ \E c \in DeniedCalls :
+          hold[c] = "deciding" /\ now >= decidedAt[c] + ReadBackBound
+
 \* The deadline. A permission hold answers as TimeoutAction says: a deny,
 \* the framework's decision under the call's key, which closes the dialog;
 \* or an empty body, which leaves it. A denial's hold answers no retry, and
@@ -373,12 +411,15 @@ End ==
 
 Next ==
     /\ now < MaxTime
-    /\ \/ Detect \/ TurnEnd \/ ReadEnd \/ Restart \/ End
-       \/ \E c \in Calls :
-            \/ Block(c) \/ Retry(c) \/ Timeout(c) \/ ScreenAnswer(c)
-            \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
-            \/ \E actor \in {"operator", "parent"}, choice \in Choices :
-                 Decide(c, actor, choice)
+    /\ \/ Restart \/ End
+       \/ \E c \in Calls : Retry(c) \/ GiveUp(c)
+       \/ /\ ~Overdue
+          /\ \/ Detect \/ TurnEnd \/ ReadEnd
+             \/ \E c \in Calls :
+                  \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
+                  \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
+                  \/ \E actor \in {"operator", "parent"}, choice \in Choices :
+                       Decide(c, actor, choice)
 
 Spec == Init /\ [][Next]_vars
 
@@ -419,6 +460,13 @@ TimeoutAnswers ==
 
 \* Retry only after the session applied the rule.
 RetryAfterReadBack == \A c \in Calls : answer[c] = "retry" => ever[c]
+
+\* An approved denial settles by its read-back bound, never left open to
+\* the hold's deadline, unless that deadline comes first (F-500).
+DecidedSettles ==
+    \A c \in DeniedCalls :
+        hold[c] = "expired" /\ decidedAt[c] # None
+            => decidedAt[c] + ReadBackBound > heldAt[c] + Bound
 
 \* A rule only from a decision: each rule the file holds has its call's claim.
 RuleOnlyFromDecision ==

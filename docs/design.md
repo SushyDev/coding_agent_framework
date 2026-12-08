@@ -1327,6 +1327,15 @@ the denial stands and nothing is claimed, so its refusal row may still be allowe
 F-490e, `"allow"` writes a rule that stays, listed and removable, as `allow_action`'s does;
 the one-use token and the once rule's removal are F-490e's.
 
+F-500: an `"allow"` with no read-back by its bound (30 s, the `Prompts` option `read_back:`)
+answers the hold no retry at once (`BlockedCall.tla`'s `GiveUp`, checked by
+`DecidedSettles`). The denial stands, the rule stays written and listed, and the answer is
+`{:unknown, :no_read_back}`, which the closed prompt shows as `unknown` with that reason. A
+session started before its hooks named `ConfigChange` never reads a rule back; before F-500 its
+call stayed held, its prompt open and its decision refused, until the 570 s deadline. So every
+answer to a `denied` prompt settles: allowed, denied, refused with its reason, or unknown with
+its reason.
+
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
 `DefaultOnlyDeclared`, `KeptAcrossRestart` and `Escalated` (a budget run out is a prompt), with

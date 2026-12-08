@@ -161,7 +161,10 @@ defmodule CodingAgentFramework.Refusals do
     with each of its refusals, and then the hold answers `retry` (`Intake.answer/4`) in place
     of the notice. Answers `{:ok, %{rule_id: id, rule: text}}` once the hold answered,
     `{:unknown, {:retry, reason}}` when the rule was read back but the hold could not be
-    answered (its deadline passed), or `{:unknown, :no_read_back}`.
+    answered (its deadline passed), or `{:unknown, :no_read_back}` when the session did not
+    read the rule back by `wait:`. Then the hold answers no retry at once (F-500,
+    `BlockedCall.tla`'s `GiveUp`): the denial stands, the rule stays written and listed, and the
+    call is decided, so neither a second decision nor an allow of its refusal row is taken.
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
     `Mailbox.notify/4`, under the key `deny:<refusal_id>`. Answers `{:ok, :denied}`, or
     `{:unknown, {:notice, reason}}` when the notice was not stored. A hold that ended before its
@@ -791,6 +794,7 @@ defmodule CodingAgentFramework.Refusals do
         answer = {:unknown, :no_read_back}
 
         if kind == :allow do
+          give_up(s, row)
           Table.update_allowed(s.db, id, state: "unknown")
           Acts.answered(s.acts, row.act, answer)
         else
@@ -801,6 +805,16 @@ defmodule CodingAgentFramework.Refusals do
         done(s, key, answer)
     end
   end
+
+  # BlockedCall.tla's GiveUp (F-500): a held denial's approval with no read-back answers its
+  # hold no retry now, so the call is not kept waiting, and its prompt open but decided, until
+  # the hold's deadline. A session started before its hooks named `ConfigChange` never reads a
+  # rule back. A hold that ended already (its deadline, a restart, the session's end) refuses
+  # the answer, which changes nothing: the act is unknown either way.
+  defp give_up(%{intake: intake}, %{hold: hold, by: by}) when is_integer(hold),
+    do: Intake.answer(intake, hold, :no_retry, by: by, timeout: @timeout)
+
+  defp give_up(_s, _row), do: :ok
 
   defp done(s, key, answer) do
     %{from: from, timer: timer} = s.waits[key]
