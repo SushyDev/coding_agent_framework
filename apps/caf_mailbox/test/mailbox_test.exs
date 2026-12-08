@@ -263,6 +263,34 @@ defmodule CodingAgentFramework.MailboxTest do
     _ = sid
   end
 
+  # F-498: a limit belongs to the session and account it was read from. The agent's limit read
+  # on its account holds its rows; once it runs on another account (a resume or a move there),
+  # its rows go in before the reset.
+  test "a limited agent's rows go in once it runs where its limit does not apply", ctx do
+    {sid, brief} = started(ctx, "d1")
+    until_taken(ctx, ["message #{brief}"])
+    %{id: row, account: account} = Sessions.Table.get(ctx.table, "test", "d1")
+    now = System.os_time(:second)
+
+    limit = %{
+      "until" => now + 3600,
+      "window" => "seven_day",
+      "step" => "look",
+      "session" => sid,
+      "read_on" => account
+    }
+
+    {:ok, _} = Sessions.put_limit(ctx.sessions, "d1", limit)
+    assert {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "go on")
+    cue(ctx)
+    cue(ctx)
+    assert %{status: "queued"} = Table.get(ctx.mtable, id)
+
+    Sessions.Table.update(ctx.table, row, account: account <> "-spare")
+    assert {:ok, %{uuid: u, via: "stream"}} = until(ctx, id, &(&1.status == "delivered"))
+    until_taken(ctx, ["message #{brief}", "message #{u}"])
+  end
+
   # F-165: "since the end" is read from the agent row's end time, never its last write. A brief
   # stored in the end's own millisecond, and a write to the row after both (as the migration's
   # hand-over writes a parent to a row that ended), leave a later start's brief queued.

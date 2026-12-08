@@ -74,7 +74,10 @@ defmodule CodingAgentFramework.Sessions.Table do
   (`CodingAgentFramework.Sessions.Agents.limit/1`), NULL when none: its reset `until` (Unix
   seconds), its `window`, the `line` it was read from, and the remedy's phase `step`, so a
   restart reads it again. A start writes none of it, so a resume that carries the word to go on
-  keeps it until a turn runs after the limit.
+  keeps it until a turn runs after the limit. It names the session and account it was read
+  from (`session`, `read_on`, F-498): a start under a new session id, or a resume or move onto
+  another account, leaves it read as no limit (`Sessions.Limit.belongs?/2`), and the healer
+  clears it.
 
   **The app's metadata** (F-154): `meta` is a map of the embedding app's own keys as JSON
   (`meta_text/1`), given at a start (`Sessions.start/5`'s `meta:`) or set since

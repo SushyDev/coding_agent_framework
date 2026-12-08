@@ -21,6 +21,11 @@ defmodule CodingAgentFramework.Limits do
     never makes a press go again or closes a person's prompt;
   - `Continued`: a turn ran after the row's record: the limit clears, its counts kept
     (`Sessions.Limit.cleared/1`); `Ended`: a turn ended by itself after it, and the counts go;
+  - `Foreign` (F-498): the row's limit names the session it was read from and the account it
+    was read on (`session`, `read_on`). A row that runs as another session (a start under a new
+    session id) or on another account (a resume or a move there) runs where that limit does not
+    apply, and no turn of it can follow the record: the limit clears as by `Continued`, and
+    `Mailbox` hands it its rows again (`Sessions.Limit.belongs?/2`);
   - `look`: the screen read (`look:`). Claude Code's own wait is `own`; the menu is `press` of
     its stop, found by its label, or `credits` where the record says the account can spend (a
     `usage_credits` prompt whose default at its deadline, `credits:` ms, is the stop); an ended
@@ -365,16 +370,32 @@ defmodule CodingAgentFramework.Limits do
     end)
   end
 
+  # Limit.tla's Foreign (F-498): a limit read from another session, or on another account, than
+  # the row runs as now (a start under a new session id, a resume or a move onto another
+  # account). No turn of the row's conversation can follow its record, so Continued never comes:
+  # it clears here as Continued clears one, its counts kept. `Agents.limit/1` already reads it as
+  # none, so `Mailbox` holds no row by it meanwhile.
+  defp heal(s, list, row, ev) do
+    field = Limit.of(row)
+
+    if is_integer(field["until"]) and Agents.limit(row) == nil do
+      Sessions.put_limit(s.sessions, row.name, Limit.cleared(field), from: nil)
+      nil
+    else
+      heal_own(s, list, row, ev)
+    end
+  end
+
   # A row limited by the account's record alone (F-416b) steps whether or not anything of the
   # agent was read: it has no record of its own to read.
-  defp heal(s, list, row, nil) do
+  defp heal_own(s, list, row, nil) do
     case Agents.limit(row) do
       %{"account" => true} = cur -> step_limited(s, list, row, cur, nil)
       _ -> nil
     end
   end
 
-  defp heal(s, list, row, ev) do
+  defp heal_own(s, list, row, ev) do
     field = Limit.of(row)
     cur = Agents.limit(row)
 
@@ -450,6 +471,7 @@ defmodule CodingAgentFramework.Limits do
           "spend" => r[:can_spend] == true,
           "line" => nil,
           "account" => true,
+          "read_on" => row.account,
           "step" => "idle"
         })
 
@@ -473,6 +495,10 @@ defmodule CodingAgentFramework.Limits do
         "window" => rec.window,
         "line" => rec.line,
         "spend" => rec.spend,
+        # The record is the conversation's the row runs as, on its account (F-498): the reader
+        # read that session's transcript or stream.
+        "session" => row.session_id,
+        "read_on" => row.account,
         "step" => if(stays, do: cur["step"], else: "look")
       })
 

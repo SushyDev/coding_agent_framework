@@ -19,7 +19,10 @@ defmodule CodingAgentFramework.Sessions.Limit do
   - `away` (the limit whose move was claimed, or asked of a person: once per limit), `move_to`
     (the account a `limit` prompt offers to move to) and `act` (the move's row in `Acts`);
   - `goes` (go-ons in a row that each hit a limit again) and `noted` (the limit whose word the
-    count took last), kept when the limit clears, so the count runs across limits.
+    count took last), kept when the limit clears, so the count runs across limits;
+  - `session` and `read_on` (F-498): the session the record was read from and the account it
+    was read on. A limit is the row's only while the row runs as that session on that account
+    (`belongs?/2`); an account's mark (`account`) names its account alone.
 
       iex> alias CodingAgentFramework.Sessions.Limit
       iex> l = %{"until" => 100, "step" => "prompt", "goes" => 3, "noted" => 100}
@@ -55,6 +58,31 @@ defmodule CodingAgentFramework.Sessions.Limit do
   end
 
   def of(_), do: nil
+
+  @doc """
+  Whether the field is the limit of `row` now (F-498, `Limit.tla`'s `Own`): read on the account
+  the row runs on and from the session it runs as. A row started under a new session id, or
+  running on another account after a resume or a move, runs where the limit does not apply: no
+  turn of it can follow the record, which is in another transcript. An account's mark (F-416b)
+  names its account alone. A field that names no session or account is the row's.
+
+      iex> alias CodingAgentFramework.Sessions.Limit
+      iex> l = %{"until" => 9, "session" => "s1", "read_on" => "work"}
+      iex> row = %{account: "work", session_id: "s1"}
+      iex> {Limit.belongs?(l, row), Limit.belongs?(l, %{row | session_id: "s2"}),
+      ...>  Limit.belongs?(l, %{row | account: "spare"})}
+      {true, false, false}
+      iex> Limit.belongs?(%{l | "session" => nil} |> Map.put("account", true), %{row | session_id: "s2"})
+      true
+  """
+  @spec belongs?(map, map) :: boolean
+  def belongs?(limit, row) do
+    on = limit["read_on"]
+    session = if limit["account"] == true, do: nil, else: limit["session"]
+
+    (not is_binary(on) or on == Map.get(row, :account)) and
+      (not is_binary(session) or session == Map.get(row, :session_id))
+  end
 
   @doc "The step the field names, or nil for none (no limit)."
   @spec step(map | nil) :: String.t() | nil
