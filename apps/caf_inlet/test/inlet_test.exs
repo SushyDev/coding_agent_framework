@@ -384,11 +384,13 @@ defmodule CodingAgentFramework.InletTest do
     {:ok, _} = screen(ctx, "alpha", &(&1.state == :idle))
     inlet = ctx.inlet
 
+    # Reads repeat until the deadline, so the last one sees the screen the stand-in settles on
+    # after its one paint at Enter; under load that paint can come after an unscaled 300 ms (F-486).
     assert {:unknown, {:no_result, {:ok, %{result: nil}}}} =
              Inlet.reload_plugins(inlet, "alpha",
                release: @release,
                turn: fn -> :ok end,
-               result: 300
+               result: scaled(300)
              )
 
     assert_received {:write, ^inlet, {:text, "/reload-plugins"}}
