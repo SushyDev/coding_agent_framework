@@ -30,6 +30,7 @@ defmodule CodingAgentFramework.Grants do
   | `may_fix?/3` | a parent on its own child; the operator on any agent | `:no_self_fix`, `:main_fixed_by_operator_only`, `:only_parent_fixes` |
   | `may_start_delegate?/3` | a main session, for itself; the operator, for any main session | `:main_session_only`, `:parent_or_operator` |
   | `may_start_main?/2` | a main session, or the operator | `:main_session_only` |
+  | `main_project/2` (`merge`) | a main session alone, not the operator; answers its project | `:not_main` |
   | `may_use?/2` | any agent the tree holds, and the operator | `{:unknown_agent, name}` |
   | `may_call?/3` (an app's tool) | an agent whose role and project its scope holds, and the operator | `:out_of_scope` |
   | `may_start_service?/2` | any agent the tree holds | `{:unknown_agent, name}`, `:operator_owns_nothing` |
@@ -138,6 +139,24 @@ defmodule CodingAgentFramework.Grants do
         caller == parent or operator?(tree, caller) -> :ok
         true -> {:refused, :parent_or_operator}
       end
+    end)
+  end
+
+  @doc """
+  The project of main session `caller`, for an act only a main session takes on its own
+  project (`merge`, F-481): `{:ok, project}`, or `{:refused, :not_main}` for a delegate and for
+  the operator, which has no project.
+
+      iex> tree = fn -> [%{name: "app-main", project: "app", parent: nil},
+      ...>   %{name: "app-fix", project: "app", parent: "app-main"}] end
+      iex> grants = CodingAgentFramework.Grants.new(tree, operator: "op")
+      iex> for a <- ~w(app-main app-fix op), do: CodingAgentFramework.Grants.main_project(grants, a)
+      [{:ok, "app"}, {:refused, :not_main}, {:refused, :not_main}]
+  """
+  @spec main_project(t, String.t()) :: {:ok, String.t()} | {:refused, term}
+  def main_project(grants, caller) do
+    check(grants, [caller], fn tree ->
+      if main?(tree, caller), do: {:ok, tree.projects[caller]}, else: {:refused, :not_main}
     end)
   end
 

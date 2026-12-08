@@ -655,6 +655,24 @@ refuses a tool call. So an intercept is enforced only while the framework answer
 hold regardless is a deny rule in the launch settings, never a hook alone, and a call that went
 on unanswered is a fact the `Watch` counts (F-162's new-9).
 
+**A merge is the framework's act, not a raw command** (decided, F-481; `Merge.tla`). Claude
+Code's auto mode rightly refuses a raw `gh pr merge`, so a main session lands an approved pull
+request with `merge(pr)`: the number of a pull request in its own project's repository (the
+project's `origin`), so no other repository is reachable. No delegate sees it, and there is no
+approve tool: approval stays the operator's, through the ask the app's check reads. The
+framework reads the pull request, refuses a base other than the project's trunk and a fork's
+head, asks the config's `merge_check` (none refuses every merge `:no_merge_check`, never a
+default allow), claims the head it read in `Acts` (act `merge`, state `head:<sha>`), reads the
+pull request again, and asks GitHub's API for a squash with that head as `sha` and the
+framework's own title and message, with the home's gh login; then it deletes the branch when
+its name is safe. GitHub takes no base precondition, so a retarget during that last request
+is the one window left. Answers: `{:ok, %{sha, pr}}`, `{:ok, :already_merged}`,
+`{:refused, reason}` (the check's, `{:not_trunk, base}`, `:fork`, `:not_mergeable`,
+`:head_moved`, `:not_main`), or
+`{:unknown, reason}` when GitHub's answer was lost. A lost answer keeps its head claimed, and
+the next call reads the pull request first: merged, it answers ok and sends nothing, so it
+never asks GitHub twice for a head that might merge. Every merge is a row of the acts log.
+
 **Off the agents' list**, to the app's surface: `answer_startup` (a prompt the app answers),
 `end_main`, `withdraw` (built: since F-176 `MCP.tools/2` lists these operator-only tools to the
 operator alone, and `MCP.operate/3` serves them; F-172's new-5), a main session's
@@ -1455,6 +1473,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `pressure` | how the workstation's pressure is read; another host's is taken as `ok` (F-292) | the host's own |
 | `tool_hooks` | the app's `pre_tool_use`, `post_tool_use`, `stop` and `session_start` (F-236) callbacks, as `{module, opts}` (`ToolHooks`, F-195) | none |
 | `usable` | which accounts the app lets a start or a resume use, as `{module, opts}`: `usable?(account, opts, part)` answers `true` or `{false, reason}`, and the tree hands it to `Mains`, `Delegates` and the `Mover` beside `Logins.usable/3`, an account usable only if both say so (`Usable`, F-207) | none: the framework's check alone |
+| `merge_check` | whether a main session's `merge` may happen, as `{module, opts}`: `merge_check(args, opts, part)` answers `:ok` or `{:refused, reason}`, given the caller, project, repository, pull request and head read (F-481) | none: every merge refused `:no_merge_check` |
 | `heavy` | the app's heavy commands, run under a lease | none |
 | `extensions` | the app's bundles, each `{module, opts}`, made by the module's `bundle/2` | none |
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
@@ -1562,6 +1581,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Limits` | the healer of a usage limit (F-186, `Limit.tla`): each agent's limit record read onto its row, and each phase's remedy (`press_stop`, `go_on`, and F-191's `move` of a limit far from its reset through the `Mover`) on the same shape, written through `Sessions`, pressed through its checked press, the word stored through `Mailbox` or `Delegates` ("Usage limits") | no table of its own: the phase is the agent row's `usage_limit` |
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
+| `Merge` | a main session's squash merge of a pull request of its own project's repository (F-481, `Merge.tla`): reads it, asks the app's `merge_check`, claims the head read in `Acts`, and asks GitHub through `gh api` with that head as the precondition; a pure module | rows in `acts` |
 | `Ghostty` | opens or focuses a session's terminal window | — |
 
 **The order in which the system settles** (R11, F-131) is what each part reads. Each part that
