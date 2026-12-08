@@ -49,6 +49,10 @@ defmodule CodingAgentFramework.MCP.AgentView do
   # A source the `Tracker` read more than this ago is named: it refreshes them on every read,
   # so an older one did not answer.
   @stale 60_000
+  # A page of lines (F-489) holds at most this many bytes of JSON, and each value of a line at
+  # most these many characters, so no name, tool or reason lengthens a page past the limit.
+  @page_bytes 20_000
+  @cut %{name: 64, kind: 64, state: 64, parent: 64, project: 64, tool: 40, dialog: 60}
 
   @doc "The tree `Tracker.agents/2` answered, as an agent reads it at `now` (ms)."
   @spec tree(map, integer) :: map
@@ -60,13 +64,16 @@ defmodule CodingAgentFramework.MCP.AgentView do
 
   @doc """
   One page of the tree as short lines (F-489), the `agents` tool's default answer: the agents
-  `filter` keeps, in name order, at most `limit` of them after the name `after`.
+  `filter` keeps, in name order, after the name `after`, at most `limit` of them and as many
+  as fit in 20,000 bytes of JSON, under Claude Code's tool-output limit.
 
   `filter` holds `name` (`{:exact, name}` or `{:prefix, text}`), `parent`, `project` and
   `state`, each nil to keep every agent, and `limit` and `after`. The answer has `agents`, one
   line each (`line/2`), `next` when more agents are left (the name to pass as `after`), and
   the tree's `stale` and `problems` as `tree/2` shows them. Name order keeps a page stable when
-  the tree changes between calls: a page starts after a name, never at a position.
+  the tree changes between calls: a page starts after a name, never at a position. A name is
+  unique on a host, but two hosts' trees may share one, so a page never splits the agents of
+  one name: it ends after the last of them.
 
       iex> alias CodingAgentFramework.MCP.AgentView
       iex> row = fn name -> %{name: name, kind: "delegate", project: "app", parent: "main",
@@ -81,18 +88,40 @@ defmodule CodingAgentFramework.MCP.AgentView do
   """
   @spec page(map, map, integer) :: map
   def page(%{agents: agents} = tree, filter, now) when is_integer(now) do
-    kept =
+    groups =
       agents
       |> Enum.filter(&keep?(&1, filter))
       |> Enum.sort_by(& &1.name)
       |> Enum.drop_while(&(filter.after != nil and &1.name <= filter.after))
+      |> Enum.chunk_by(& &1.name)
 
-    {shown, left} = Enum.split(kept, filter.limit)
+    {lines, last, left} = fill(groups, filter.limit, now, {[], 0, 0, nil})
 
-    %{agents: Enum.map(shown, &line(&1, now))}
-    |> set(:next, if(left != [], do: List.last(shown).name))
+    %{agents: lines}
+    |> set(:next, if(left, do: last))
     |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
     |> set(:problems, Map.get(tree, :problems, []))
+  end
+
+  # Takes whole groups of one name while the page holds at most `limit` lines and `@page_bytes`
+  # of JSON; the first group always, so a page is never empty while agents are left.
+  defp fill([], _limit, _now, {lines, _count, _bytes, last}),
+    do: {Enum.reverse(lines), last, false}
+
+  defp fill([group | rest], limit, now, {lines, count, bytes, last}) do
+    added = Enum.map(group, &line(&1, now))
+    size = Enum.sum(Enum.map(added, &(byte_size(JSON.encode!(&1)) + 1)))
+
+    if lines == [] or (count + length(added) <= limit and bytes + size <= @page_bytes) do
+      fill(
+        rest,
+        limit,
+        now,
+        {Enum.reverse(added, lines), count + length(added), bytes + size, hd(group).name}
+      )
+    else
+      {Enum.reverse(lines), last, true}
+    end
   end
 
   defp keep?(a, filter) do
@@ -110,7 +139,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
   One agent as one line: its name, kind and state, then `parent=` and `project=`, then only
   what is set and short: `waits_on=` the count of what it waits on, `dialog=` the startup
   dialog's id, `tool=` the call it runs with its age, and `last=` the age of its last act.
-  Lists, paths and the account are in `detail: true` (F-489).
+  Lists, paths and the account are in `detail: true` (F-489). A name, kind, state, parent or
+  project longer than 64 characters, a tool longer than 40 and a dialog longer than 60 are cut
+  and end in `…`.
 
       iex> CodingAgentFramework.MCP.AgentView.line(%{name: "app-fix", kind: "delegate",
       ...>   state: "working", parent: "main", project: "app",
@@ -129,14 +160,14 @@ defmodule CodingAgentFramework.MCP.AgentView do
       end
 
     [
-      a.name,
-      a[:kind],
-      a[:state],
-      flag("parent", a[:parent]),
-      flag("project", a[:project]),
+      cut(a.name, :name),
+      cut(a[:kind], :kind),
+      cut(a[:state], :state),
+      flag("parent", cut(a[:parent], :parent)),
+      flag("project", cut(a[:project], :project)),
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
-      flag("dialog", dialog(a[:dialog])),
-      flag("tool", tool),
+      flag("dialog", cut(dialog(a[:dialog]), :dialog)),
+      flag("tool", cut(tool, :tool)),
       flag("last", ago(a[:last_event_at], now))
     ]
     |> Enum.reject(&is_nil/1)
@@ -146,10 +177,24 @@ defmodule CodingAgentFramework.MCP.AgentView do
   defp flag(_key, nil), do: nil
   defp flag(key, value), do: "#{key}=#{value}"
 
-  # A dialog's id, or the reason the inbox gave instead of one.
+  # A value longer than its bound ends in `…`, the bound counting it.
+  defp cut(nil, _key), do: nil
+
+  defp cut(value, key) do
+    value = to_string(value)
+    max = Map.fetch!(@cut, key)
+    if String.length(value) > max, do: String.slice(value, 0, max - 1) <> "…", else: value
+  end
+
+  # A dialog's id, or the reason the inbox gave instead of one, by its name alone: a line
+  # holds no space inside a value. The whole reason is in `detail: true`.
   defp dialog(%{id: id}), do: id
   defp dialog({outcome, reason}) when is_atom(reason), do: "#{outcome}:#{reason}"
-  defp dialog({outcome, reason}), do: "#{outcome}:#{inspect(reason)}"
+
+  defp dialog({outcome, reason}) when is_tuple(reason) and is_atom(elem(reason, 0)),
+    do: "#{outcome}:#{elem(reason, 0)}"
+
+  defp dialog({outcome, _reason}), do: "#{outcome}"
   defp dialog(_none), do: nil
 
   @doc """

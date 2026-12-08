@@ -609,8 +609,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     {:ok, tree} = settle(ctx, 4, &(&1.state == "idle"))
 
-    # `full: true` is the panel's map: the same tree; only the sources' ages move between reads.
-    full = tool(ctx, "app-unit-one", "agents", %{"full" => true})
+    # `full: true` is the panel's map, for the operator only: the same tree; only the sources'
+    # ages move between reads.
+    full = JSON.decode!(JSON.encode!(MCP.json(MCP.operate(ctx.mcp, "agents", %{"full" => true}))))
 
     expected =
       MCP.json(%{tree | agents: Enum.map(tree.agents, &Map.drop(&1, [:session_id, :host]))})

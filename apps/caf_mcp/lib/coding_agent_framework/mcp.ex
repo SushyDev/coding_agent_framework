@@ -80,9 +80,11 @@ defmodule CodingAgentFramework.MCP do
     `Grants.may_use?/2`, then the tree as the `Tracker` reads it from its view
     (`Tracker.agents/2`, `CodingAgentFramework.Tracker.Tree`), never a copy kept here: one short
     line per agent, filtered and paged (`AgentView.page/3`, F-489), or with `detail: true` and
-    an exact `name` that agent as `AgentView.tree/2` shows it (F-436), or with `full: true` the
-    panel's map; a delegate that ended shows only with `all: true`. A filter of the wrong type,
-    a `limit` outside 1..100 or `detail` without an exact name is `{:refused, {:bad, key}}`;
+    an exact `name` that agent as `AgentView.tree/2` shows it (F-436); a delegate that ended
+    shows only with `all: true`. `full: true` answers the panel's map, unpaged, to the operator
+    (`operate/3`) alone, and refuses an agent `{:refused, :operator_only}`. An argument of the
+    wrong type, a `limit` outside 1..100, `detail` without an exact name, or `full` with any
+    filter, page or `detail` is `{:refused, {:bad, key}}`;
   - `look(agent, events, raw)`, `transcript(agent, from, before, limit, raw)`:
     `Grants.may_read?/3`, then the agent in the tree. Both read the conversation as
     `Transcripts.conversation/3` folds it for the app (F-260, F-435), from the path the tree
@@ -523,17 +525,16 @@ defmodule CodingAgentFramework.MCP do
       description:
         "The tree, one line per agent in name order: name kind state parent= project=, then only when set: " <>
           "waits_on= (how many requests it waits on), dialog= (its startup dialog's id), tool= (the call it runs, with its age), last= (age of its last act). " <>
-          "Filters: name (exact, or a prefix ending in *), parent (one agent's children), project, state. " <>
-          "limit is at most 100 lines, and 100 when not set; next, when more are left, is the name to pass as after for the next page. " <>
+          "Filters: name (exact; a name ending in * is always a prefix), parent (one agent's children), project, state. " <>
+          "limit is at most 100 lines, and 100 when not set; a page also ends at 20,000 bytes, and a long value ends in …; next, when more are left, is the name to pass as after for the next page. " <>
           "stale names sources not read for a minute. detail: true with an exact name answers that agent's whole record: " <>
           "account, waits_on, dialog (id, kind, status, text, options), session_name, tool, last, bg, bg_open, subagents_open, subagents. " <>
-          "A delegate that ended shows only with all: true; full: true answers the panel's whole map. " <>
+          "A delegate that ended shows only with all: true, and detail on one needs all: true too. " <>
           "An agent in state dialog waits on a startup dialog. A person answers it, not an agent: tell the person its id and options.",
       inputSchema: %{
         type: "object",
         properties: %{
           all: %{type: "boolean"},
-          full: %{type: "boolean"},
           detail: %{type: "boolean"},
           name: %{type: "string"},
           parent: %{type: "string"},
@@ -1370,21 +1371,23 @@ defmodule CodingAgentFramework.MCP do
   end
 
   # One short line per agent by default, filtered and paged (F-489), because the whole view
-  # outgrew Claude Code's tool-output limit; one agent's view (F-436) with `detail: true`; the
-  # panel's map with `full: true`.
+  # outgrew Claude Code's tool-output limit; one agent's view (F-436) with `detail: true`. The
+  # panel's map, `full: true`, has no page, so only the app's own code (`operate/3`) reads it.
   defp act(ctx, caller, _id, "agents", args) do
     {mod, server} = ctx.tracker
     args = if is_map(args), do: args, else: %{}
 
     with :ok <- Grants.may_use?(ctx.grants, caller),
          {:ok, filter} <- agents_filter(args),
-         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: args["all"] == true) do
+         true <-
+           not filter.full or caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: filter.all) do
       tree = %{tree | agents: with_dialogs(ctx, tree.agents)}
       now = System.os_time(:millisecond)
 
       cond do
-        args["full"] == true -> {:ok, tree}
-        args["detail"] == true -> AgentView.detail(tree, elem(filter.name, 1), now)
+        filter.full -> {:ok, tree}
+        filter.detail -> AgentView.detail(tree, elem(filter.name, 1), now)
         true -> {:ok, AgentView.page(tree, filter, now)}
       end
     end
@@ -2034,56 +2037,54 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # The tree as a caller sees it: no session id or host, and each agent on a startup dialog with
-  # that dialog's prompt as the inbox holds it (F-310), read once for the whole tree and only
-  # when some agent waits on one. A startup dialog's prompt is known by its id's last part, never
-  # a running screen's `menu`; the newest of an agent's is the one shown. With no inbox, or one
-  # that did not answer, the field is that refusal or unknown, never left out.
-  # The `agents` tool's filter (F-489). A name ending in `*` is a prefix; `detail: true` needs
-  # one exact name, since it answers one agent.
+  # The `agents` tool's arguments (F-489), each of the wrong type refused by its key, never
+  # read as left out. `detail: true` needs one exact name, since it answers one agent, and
+  # `full: true` answers the whole map, so it takes no filter or page.
   defp agents_filter(args) do
-    with {:ok, name} <- agents_name(args["name"]),
+    texts = [:name, :parent, :project, :state, :after]
+    flags = [:all, :full, :detail]
+
+    with [] <- for(key <- texts, not text?(args[to_string(key)]), do: key),
+         [] <- for(key <- flags, not flag?(args[to_string(key)]), do: key),
          {:ok, limit} <- agents_limit(args["limit"]),
-         [] <-
-           for(
-             key <- [:parent, :project, :state, :after],
-             not text?(args[to_string(key)]),
-             do: key
-           ),
+         filter = Map.new(texts ++ flags, &{&1, args[to_string(&1)]}),
+         filter = Map.merge(filter, %{name: agents_name(filter.name), limit: limit}),
+         filter = Map.merge(filter, Map.new(flags, &{&1, filter[&1] == true})),
+         true <- not filter.full or full_alone?(args) or {:refused, {:bad, :full}},
          true <-
-           args["detail"] != true or match?({:exact, _}, name) or {:refused, {:bad, :detail}} do
-      {:ok,
-       %{
-         name: name,
-         parent: args["parent"],
-         project: args["project"],
-         state: args["state"],
-         limit: limit,
-         after: args["after"]
-       }}
+           not filter.detail or match?({:exact, _}, filter.name) or {:refused, {:bad, :detail}} do
+      {:ok, filter}
     else
       [key | _] -> {:refused, {:bad, key}}
       refused -> refused
     end
   end
 
-  defp agents_name(nil), do: {:ok, nil}
+  defp full_alone?(args),
+    do: Enum.all?(~w(detail name limit after parent project state), &is_nil(args[&1]))
 
-  defp agents_name(name) when is_binary(name) do
+  # A name ending in `*` is always a prefix: no agent's name ends in one.
+  defp agents_name(nil), do: nil
+
+  defp agents_name(name) do
     case String.split_at(name, -1) do
-      {prefix, "*"} -> {:ok, {:prefix, prefix}}
-      _ -> {:ok, {:exact, name}}
+      {prefix, "*"} -> {:prefix, prefix}
+      _ -> {:exact, name}
     end
   end
-
-  defp agents_name(_name), do: {:refused, {:bad, :name}}
 
   defp agents_limit(nil), do: {:ok, @agents_page}
   defp agents_limit(n) when is_integer(n) and n in 1..@agents_page, do: {:ok, n}
   defp agents_limit(_n), do: {:refused, {:bad, :limit}}
 
   defp text?(value), do: is_nil(value) or is_binary(value)
+  defp flag?(value), do: is_nil(value) or is_boolean(value)
 
+  # The tree as a caller sees it: no session id or host, and each agent on a startup dialog with
+  # that dialog's prompt as the inbox holds it (F-310), read once for the whole tree and only
+  # when some agent waits on one. A startup dialog's prompt is known by its id's last part, never
+  # a running screen's `menu`; the newest of an agent's is the one shown. With no inbox, or one
+  # that did not answer, the field is that refusal or unknown, never left out.
   defp with_dialogs(ctx, agents) do
     agents = Enum.map(agents, &Map.drop(&1, [:session_id, :host]))
 

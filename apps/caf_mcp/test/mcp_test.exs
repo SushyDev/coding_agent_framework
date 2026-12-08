@@ -1075,22 +1075,22 @@ defmodule CodingAgentFramework.MCPTest do
     assert tool(mcp, t["stray"], "reload", %{}) == %{"refused" => ["unknown_agent", "stray"]}
   end
 
-  # F-489: the short lines name the agents the panel's map holds for this caller, `all` reaches
+  # F-489: the short lines name the agents the tree holds for this caller, `all` reaches
   # the `Tracker` as before, and an argument of the wrong shape is refused, never ignored.
-  test "agents answers short lines with the full answer's scoping", %{mcp: mcp, tokens: t} do
-    for all <- [false, true] do
+  test "agents answers short lines with the tree's scoping", %{mcp: mcp, tokens: t} do
+    # The stand-in `Tracker`'s tree, which the app's own `full: true` answers unchanged.
+    for {all, names} <- [
+          {false, ~w(app-fix app-main app-other)},
+          {true, ~w(app-fix app-main app-old app-other)}
+        ] do
       %{"ok" => %{"agents" => lines}} = tool(mcp, t["app-fix"], "agents", %{"all" => all})
       assert_receive {:agents_opts, opts}
       assert opts[:all] == all
-
-      %{"ok" => %{"agents" => rows}} =
-        tool(mcp, t["app-fix"], "agents", %{"all" => all, "full" => true})
-
-      assert_receive {:agents_opts, _}
-
-      assert Enum.map(lines, &hd(String.split(&1, " "))) ==
-               Enum.sort(Enum.map(rows, & &1["name"]))
+      assert Enum.map(lines, &hd(String.split(&1, " "))) == names
     end
+
+    # The panel's map has no page, so an agent never reads it.
+    assert %{"refused" => "operator_only"} = tool(mcp, t["app-fix"], "agents", %{"full" => true})
 
     assert %{"ok" => %{"agents" => ["app-main main idle project=app"]}} =
              tool(mcp, t["app-fix"], "agents", %{"name" => "app-main"})
@@ -1109,7 +1109,14 @@ defmodule CodingAgentFramework.MCPTest do
           {%{"parent" => true}, "parent"},
           {%{"after" => 1}, "after"},
           {%{"detail" => true}, "detail"},
-          {%{"detail" => true, "name" => "app-*"}, "detail"}
+          {%{"detail" => true, "name" => "app-*"}, "detail"},
+          {%{"detail" => "yes", "name" => "app-fix"}, "detail"},
+          {%{"all" => 1}, "all"},
+          {%{"full" => "true"}, "full"},
+          {%{"full" => true, "name" => "app-fix"}, "full"},
+          {%{"full" => true, "detail" => true, "name" => "app-fix"}, "full"},
+          {%{"full" => true, "limit" => 5}, "full"},
+          {%{"full" => true, "after" => "app-a"}, "full"}
         ] do
       assert %{"refused" => ["bad", ^bad]} = tool(mcp, t["app-fix"], "agents", args)
     end

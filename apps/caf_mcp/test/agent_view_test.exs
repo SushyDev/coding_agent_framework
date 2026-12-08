@@ -173,6 +173,9 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
              @now
            ) ==
              "app-y delegate idle parent=main project=app dialog=refused:no_prompts"
+
+    timeout = agent("app-z", %{dialog: {:unknown, {:timeout, 5_000}}, last_event_at: nil})
+    assert AgentView.line(timeout, @now) =~ ~r/ dialog=unknown:timeout$/
   end
 
   test "each filter keeps only its agents, and a name ending in * is a prefix" do
@@ -211,6 +214,107 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
 
     # A page ends exactly at the last agent: no `next` and no empty page after it.
     refute Map.has_key?(AgentView.page(tree, %{@all | limit: 23}, @now), :next)
+  end
+
+  test "a tree that changes between pages still shows each agent there throughout once" do
+    names = fn page -> for line <- page.agents, do: hd(String.split(line, " ")) end
+    tree = %{agents: for(i <- 10..29, do: agent("app-#{i}", %{}))}
+
+    first = AgentView.page(tree, %{@all | limit: 5}, @now)
+    assert names.(first) == ~w(app-10 app-11 app-12 app-13 app-14) and first.next == "app-14"
+
+    # Before the next page: the cursor's own agent and the one after it end, and agents are
+    # added before the cursor, at it and after it.
+    gone = ~w(app-14 app-15)
+    added = ~w(app-00 app-140 app-155 app-99)
+
+    tree = %{
+      agents: Enum.reject(tree.agents, &(&1.name in gone)) ++ Enum.map(added, &agent(&1, %{}))
+    }
+
+    rest =
+      Stream.unfold(first.next, fn
+        :done ->
+          nil
+
+        cursor ->
+          page = AgentView.page(tree, %{@all | limit: 5, after: cursor}, @now)
+          {names.(page), Map.get(page, :next, :done)}
+      end)
+      |> Enum.concat()
+
+    shown = names.(first) ++ rest
+    assert shown == Enum.uniq(shown)
+    # Every agent there on both reads shows; one added before the cursor waits for a new read.
+    stayed = for i <- 10..29, name = "app-#{i}", name not in gone, do: name
+    assert stayed -- shown == []
+    assert ~w(app-140 app-155 app-99) -- rest == []
+    refute "app-00" in shown
+  end
+
+  test "a page never splits the agents of one name, which two hosts may share" do
+    tree = %{
+      agents: [
+        agent("app-a", %{}),
+        agent("app-b", %{project: "one"}),
+        agent("app-b", %{project: "two"}),
+        agent("app-c", %{})
+      ]
+    }
+
+    # Both app-b lines would pass the limit of 2, so the page ends before them.
+    assert %{agents: ["app-a " <> _], next: "app-a"} =
+             AgentView.page(tree, %{@all | limit: 2}, @now)
+
+    # A page takes its first name whole, even past its limit, so it is never empty.
+    assert %{agents: ["app-b " <> _, "app-b " <> _], next: "app-b"} =
+             AgentView.page(tree, %{@all | limit: 1, after: "app-a"}, @now)
+
+    assert %{agents: ["app-c " <> _]} =
+             AgentView.page(tree, %{@all | limit: 1, after: "app-b"}, @now)
+  end
+
+  test "every value of a line is cut, and a page ends at its byte budget" do
+    long = String.duplicate("x", 1_000)
+
+    row =
+      agent(long, %{
+        kind: long,
+        state: long,
+        parent: long,
+        project: long,
+        tool: %{name: long, started_at: @now - 3_000},
+        dialog: %{id: long}
+      })
+
+    line = AgentView.line(row, @now)
+    words = String.split(line, " ")
+    assert length(words) == 8
+
+    assert Enum.all?(
+             Enum.take(words, 3),
+             &(String.length(&1) == 64 and String.ends_with?(&1, "…"))
+           )
+
+    assert "parent=" <> parent = Enum.at(words, 3)
+    assert String.length(parent) == 64
+    assert "dialog=" <> dialog = Enum.at(words, 5)
+    assert String.length(dialog) == 60 and String.ends_with?(dialog, "…")
+    assert "tool=" <> tool = Enum.at(words, 6)
+    assert String.length(tool) == 40 and String.ends_with?(tool, "…")
+
+    tree = %{agents: for(i <- 1..100, do: %{row | name: "#{i}-" <> long})}
+    page = AgentView.page(tree, @all, @now)
+    bytes = byte_size(JSON.encode!(MCP.json({:ok, page})))
+    assert length(page.agents) < 100 and is_binary(page.next)
+    # The lines stay within the budget; `next` is the whole name, the cursor that pages on.
+    assert bytes - byte_size(page.next) < 20_100
+
+    if System.get_env("CAF_F489_SIZES"),
+      do:
+        IO.puts(
+          "agents, lines of 1,000-character values: #{length(page.agents)} lines, #{bytes} bytes"
+        )
   end
 
   test "detail answers one agent as the F-436 view shows it" do
