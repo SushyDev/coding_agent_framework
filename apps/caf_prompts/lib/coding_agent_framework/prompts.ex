@@ -390,7 +390,7 @@ defmodule CodingAgentFramework.Prompts do
   - `denied` (F-490d, `Refusals.decide_held/6`): `"allow"` (the call's exact rule is written and
     read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
     `:shared_directory`) or `"deny"` and `{"deny", message}` (no retry, and the agent reads the
-    message). Its text adds the classifier's reason. Without `refusals:` it is refused
+    message). Its text adds the classifier's reason, and that `"allow"`'s rule is kept until removed. Without `refusals:` it is refused
     `:no_refusals`;
   - `stop_cap`: `"go_on"` (the cap's last block Claude Code honors) or `"end"` (the turn ends);
   - `dialog`: one of its options' labels; for a menu (`…:menu`), also `"esc"`, which presses
@@ -1239,10 +1239,13 @@ defmodule CodingAgentFramework.Prompts do
 
     text = String.trim("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
 
-    # A denial says why the classifier refused (F-490d), as cut as the input.
+    # A denial says why the classifier refused (F-490d), as cut as the input, and that an allow
+    # keeps its rule: the one-use rule is F-490e's.
     text =
       if kind == "denied",
-        do: "#{text}\nAuto mode denied it: #{String.slice(to_string(data["reason"]), 0, @input)}",
+        do:
+          "#{text}\nAuto mode denied it: #{String.slice(to_string(data["reason"]), 0, @input)}" <>
+            "\nallow (the rule is kept until removed) or deny",
         else: text
 
     %{text: text, options: ~w(allow deny)}

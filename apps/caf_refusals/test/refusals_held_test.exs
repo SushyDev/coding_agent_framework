@@ -17,6 +17,17 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
 
   @secret "s3cr3t"
 
+  defmodule Ended do
+    @moduledoc false
+    # An `Intake` stand-in whose every hold has ended.
+    use GenServer
+    @impl true
+    def init(nil), do: {:ok, nil}
+    @impl true
+    def handle_call({:answer, _id, _decision, _by}, _from, s),
+      do: {:reply, {:refused, {:not_held, "expired"}}, s}
+  end
+
   defmodule Box do
     @moduledoc false
     # A `Mailbox` whose `notify/4` tells the test of every notice.
@@ -85,6 +96,7 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
 
     %{
       dir: dir,
+      db: db,
       rdb: rdb,
       idb: idb,
       acts: acts,
@@ -245,12 +257,51 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
              )
 
     # Another agent cannot decide it, and neither can a choice out of shape.
-    {_task, other} = deny(c, "toolu_9", "ls")
+    {other_task, other} = deny(c, "toolu_9", "ls")
 
     assert {:refused, :not_found} =
              Refusals.decide_held(c.refusals, "op", "app-other", other, :allow)
 
     assert {:refused, {:bad, :decision}} =
              Refusals.decide_held(c.refusals, "op", "app-unit", other, :retry)
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", other, {:deny, "No."})
+
+    assert output(other_task)["hookSpecificOutput"]["retry"] == false
+  end
+
+  test "a deny whose hold ended before its answer frees its claim, so its row may be allowed",
+       c do
+    # An `Intake` whose hold has just ended: it refuses every answer, as at a deadline that
+    # passed between the read of the row and the answer.
+    {:ok, ended} = GenServer.start_link(Ended, nil)
+
+    refusals =
+      start_supervised!(
+        {Refusals,
+         host: "h",
+         db: c.db,
+         transcripts_db: c.db,
+         intake_db: c.db,
+         sessions_db: c.db,
+         acts: c.acts,
+         intake: ended,
+         mailbox: {Box, self()}},
+        id: :ended
+      )
+
+    {task, hold} = deny(c, "toolu_6", "ls")
+
+    assert {:refused, {:not_held, "expired"}} =
+             Refusals.decide_held(refusals, "op", "app-unit", hold, {:deny, "No."})
+
+    refute_received {:notice, _, _, _}
+    assert {:ok, [%{outcome: "not_verified"}]} = Acts.rows(c.acts, act: "deny_held")
+    # The state is free: the next claim of it is taken.
+    assert {:ok, _} = Acts.claim(c.acts, "op", "app-unit", "allow:refusal:work:s1:toolu_6", "x")
+    # The real `Intake` still holds the post: answer it so the test ends what it started.
+    assert {:ok, :sent} = Intake.answer(c.intake, hold, :no_retry)
+    assert output(task)["hookSpecificOutput"]["retry"] == false
   end
 end

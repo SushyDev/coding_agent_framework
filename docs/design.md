@@ -1295,33 +1295,37 @@ an agent's row settles ended its rules are removed, each as an act of `framework
 new-3).
 
 **A blocked call** (F-490, `BlockedCall.tla`; the research is `docs/research/F-490.md`). The
-operator decides, from the panel, a tool call Claude Code blocked: a permission prompt (a held
-`PermissionRequest` or `can_use_tool` request), or the auto mode classifier's denial, which
-`Intake` holds as a `PermissionDenied` for the permission hold's 570 s. The operator
-approves it once, approves it with the exact rule, or denies it with a reason. Each decision
-claims, in `Acts`, `allow:refusal:<account>:<session>:<tool_use_id>`, the state a later
-`allow_action` of the call's refusal row claims too, so a blocked call is decided once. A
-`PreToolUse` allow cannot pass the classifier on 2.1.322, so a denial's approval is the exact rule, written into the local file
-as `allow_action` writes it, read back, then `retry`. An approve-once rule lets its call run
-once: the framework's `PreToolUse` hook claims the rule's one-use token for the first matching
-call and denies each later identical call, "approved once; it already ran", until the rule
-leaves the file once the framework reads the call's run or the turn's end. Rules go only into
-the agent's working directory's `.claude/settings.local.json`, never a per-kind file. Two
-choices wait on the operator, and the model checks both ways of each: what a permission hold answers at its
-deadline (`TimeoutAction`: a deny, or nothing so the dialog stays), and whether a parent may
-still answer its delegate's permission prompt (`ParentMayAnswer`).
+operator decides, from the panel, a tool call Claude Code blocked: a permission prompt
+(a held `PermissionRequest` or `can_use_tool` request), or the auto mode classifier's
+denial, which `Intake` holds as a `PermissionDenied` for the permission hold's 570 s. The
+operator approves it once (from F-490e; before it, an approval keeps its rule), approves
+it with the exact rule, or denies it with a reason. Each decision claims, in `Acts`,
+`allow:refusal:<account>:<session>:<tool_use_id>`, the state a later `allow_action`
+of the call's refusal row claims too, so a blocked call is decided once. A `PreToolUse`
+allow cannot pass the classifier on 2.1.322, so a denial's approval is the exact rule,
+written into the local file as `allow_action` writes it, read back, then `retry`. An
+approve-once rule lets its call run once: the framework's `PreToolUse` hook claims the
+rule's one-use token for the first matching call and denies each later identical call,
+"approved once; it already ran", until the rule leaves the file once the framework reads
+the call's run or the turn's end. Rules go only into the agent's working directory's
+`.claude/settings.local.json`, never a per-kind file. Two choices wait on the operator,
+and the model checks both ways of each: what a permission hold answers at its deadline
+(`TimeoutAction`: a deny, or nothing so the dialog stays), and whether a parent may still
+answer its delegate's permission prompt (`ParentMayAnswer`).
 
-F-490d built the held denial. `Intake` holds every `PermissionDenied` (its post does not say
-whether the classifier gave a verdict, and Claude Code ignores `retry` without one); the hook
-waits 600 s. The hold is the inbox's `denied` prompt, whose text adds the classifier's reason,
-answered only through `Prompts.answer/5`, the operator's path, never an agent's tool.
+F-490d built the held denial. `Intake` holds every `PermissionDenied` (its post does
+not say whether the classifier gave a verdict, and Claude Code ignores `retry` without
+one); the hook waits 600 s. The hold is the inbox's `denied` prompt, whose text adds
+the classifier's reason, answered only through `Prompts.answer/5`, the operator's path,
+never an agent's tool. Its text says that `"allow"` keeps the rule until it is removed.
 `Refusals.decide_held/6` decides it: `"allow"` writes the exact rule with every refusal
-`allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of the
-notice; a deny answers no retry and tells the agent the reason through `Mailbox` (key
-`deny:<refusal_id>`). Its deadline answers an empty body: the denial stands and nothing is
-claimed, so its refusal row may still be allowed. Until F-490e, `"allow"` writes a rule that
-stays, listed and removable, as `allow_action`'s does; the one-use token and the once rule's
-removal are F-490e's.
+`allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of
+the notice; a deny answers no retry and tells the agent the reason through `Mailbox` (key
+`deny:<refusal_id>`). A deny whose hold ended before its answer frees its claim (`Acts`'
+`free: true`), so the refusal row may still be allowed. Its deadline answers an empty body:
+the denial stands and nothing is claimed, so its refusal row may still be allowed. Until
+F-490e, `"allow"` writes a rule that stays, listed and removable, as `allow_action`'s does;
+the one-use token and the once rule's removal are F-490e's.
 
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,

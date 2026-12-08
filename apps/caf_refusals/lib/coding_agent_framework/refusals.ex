@@ -163,7 +163,9 @@ defmodule CodingAgentFramework.Refusals do
     `{:unknown, {:retry, reason}}` when the rule was read back but the hold could not be
     answered (its deadline passed), or `{:unknown, :no_read_back}`.
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
-    `Mailbox.notify/4`, under the key `deny:<refusal_id>`. Answers `{:ok, :denied}`.
+    `Mailbox.notify/4`, under the key `deny:<refusal_id>`. Answers `{:ok, :denied}`, or
+    `{:unknown, {:notice, reason}}` when the notice was not stored. A hold that ended before its
+    answer (`{:refused, {:not_held, hold}}`) leaves the call undecided: its claim is freed.
 
   Refused `:no_intake` without `intake:`, `:not_held` for a row that is no held denial, and as
   `allow_action/5` is.
@@ -460,6 +462,10 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   # BlockedCall.tla's Decide, a deny: the claim, then the hold's answer, then the agent's notice.
+  # `Intake.answer/4` is called from this process, bounded at 5 s (`@timeout`): `Intake` never
+  # calls `Refusals` (it only casts cues), so the call cannot wait on itself. A hold that ended
+  # between its read and its answer leaves the call undecided, so the claim is freed
+  # (`Acts.settle/5`, F-231) and the call's refusal row may still be allowed (`LaterAllow`).
   defp deny_held(s, by, agent, call, hold, message) do
     detail = %{refusal_id: call.refusal_id, hold: hold}
     state = "allow:" <> call.refusal_id
@@ -467,14 +473,25 @@ defmodule CodingAgentFramework.Refusals do
     with {:ok, act} <- Acts.claim(s.acts, by, agent, state, "deny_held", detail: detail) do
       text = "The operator denied your #{call.tool_name} call: #{message}"
 
-      answer =
-        with {:ok, :sent} <- Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout),
-             {:ok, _} <- notify(s, agent, text, "deny:" <> call.refusal_id) do
-          {:ok, :denied}
-        end
+      case Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout) do
+        {:ok, :sent} ->
+          answer =
+            case notify(s, agent, text, "deny:" <> call.refusal_id) do
+              {:ok, _} -> {:ok, :denied}
+              {_, reason} -> {:unknown, {:notice, reason}}
+            end
 
-      Acts.answered(s.acts, act, answer)
-      answer
+          Acts.answered(s.acts, act, answer)
+          answer
+
+        {:refused, _} = refused ->
+          Acts.settle(s.acts, act, :not_verified, answer: refused, free: true)
+          refused
+
+        unknown ->
+          Acts.answered(s.acts, act, unknown)
+          unknown
+      end
     end
   end
 
@@ -696,7 +713,8 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   # BlockedCall.tla's Retry: a held denial's rule, read back, answers its hold `retry`, the
-  # agent's cue to make the call again, in place of the notice.
+  # agent's cue to make the call again, in place of the notice. `Intake.answer/4` is called from
+  # this process, bounded at 5 s (`@timeout`), as `deny_held/6`'s is.
   defp read_back(s, {:allow, id} = key, %{hold: hold} = row, read) when is_integer(hold) do
     answer =
       case Intake.answer(s.intake, hold, :retry, by: row.by, timeout: @timeout) do
