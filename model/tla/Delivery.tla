@@ -1603,6 +1603,12 @@ SendingSettles == \A i \in Ids : row[i].st = "sending" ~> row[i].st # "sending"
 \* A steer row whose write is unknown settles by its marker (F-458).
 UnknownSettles == \A i \in Ids : SteerUnknown(i) ~> ~SteerUnknown(i)
 
+\* A steer row taken leaves sending: written, put back or unknown, whether
+\* or not its target lives (F-458). SteerStuck breaks it: OpenSettles no
+\* longer does, since a row to a live target need not settle.
+SteerLeaves == \A i \in Steers : row[i].st = "sending" /\ row[i].via = "steer"
+                                    ~> ~(row[i].st = "sending" /\ row[i].via = "steer")
+
 \* A due row is delivered, or marked ended once its session ended. None
 \* waits for a person's prompt: a long row is typed as a pointer (F-142).
 \* NoPointer breaks it. A row in flight at the operator's forced end of its
