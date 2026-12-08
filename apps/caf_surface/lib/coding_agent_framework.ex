@@ -937,8 +937,8 @@ defmodule CodingAgentFramework do
   The prompts open now in the instance the config named `instance`, oldest first: everything
   that waits on a person (`CodingAgentFramework.Prompts`, its module doc says each kind and
   field). `filter` narrows them: `agent:` (that agent's), `subtree:` (that agent's and its
-  delegates', at any depth), `kind:` (`"permission"`, `"stop_cap"`, `"dialog"`, `"ask"`),
-  `hidden:` (`false` leaves out the prompts a person set aside, `hide/3`). Each
+  delegates', at any depth), `kind:` (`"permission"`, `"denied"`, `"stop_cap"`, `"dialog"`,
+  `"ask"`), `hidden:` (`false` leaves out the prompts a person set aside, `hide/3`). Each
   write that opens, moves or closes one is cued on `prompts` (`subscribe/2`). Answers `{:ok,
   prompts}`, `{:refused, :no_instance}`, `{:refused, {:bad, :filter}}`, or `{:unknown, reason}`.
 
@@ -1904,6 +1904,23 @@ defmodule CodingAgentFramework do
              notify: notify
            }
          end},
+        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381), and after
+        # `Acts` and `Mailbox`, which the operator's allow claims in and notifies through (F-385).
+        # Before `Prompts`, which decides a held denial through it (F-490d).
+        {:refusals,
+         fn pid ->
+           {Refusals,
+            host: host,
+            db: db,
+            transcripts_db: db,
+            intake_db: db,
+            sessions_db: db,
+            intake: pid.(:intake),
+            acts: pid.(:acts),
+            mailbox: {Mailbox, pid.(:mailbox)},
+            notify: notify,
+            name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
+         end},
         # After every owner of a prompt, `Delegates` and `Mains` among them (a start that waits
         # at a usage limit, F-196); the app finds it in the instance's `Registry`.
         {:prompts,
@@ -1918,6 +1935,7 @@ defmodule CodingAgentFramework do
              sessions: pid.(:sessions),
              sessions_db: db,
              mailbox: pid.(:mailbox),
+             refusals: pid.(:refusals),
              watch: pid.(:watch),
              watch_db: db,
              logins: pid.(:logins),
@@ -1933,21 +1951,6 @@ defmodule CodingAgentFramework do
              notify: notify,
              name: {:via, Elixir.Registry, {names(c.instance), :prompts}}
            }
-         end},
-        # After `Transcripts`, `Intake` and `Sessions`, whose files it reads (F-381), and after
-        # `Acts` and `Mailbox`, which the operator's allow claims in and notifies through (F-385).
-        {:refusals,
-         fn pid ->
-           {Refusals,
-            host: host,
-            db: db,
-            transcripts_db: db,
-            intake_db: db,
-            sessions_db: db,
-            acts: pid.(:acts),
-            mailbox: {Mailbox, pid.(:mailbox)},
-            notify: notify,
-            name: {:via, Elixir.Registry, {names(c.instance), :refusals}}}
          end},
         # After `Mains`, whose resume it makes: the healer of an absent main (F-183). A restart
         # of `Mains` restarts it, so the pid it holds is the live one.

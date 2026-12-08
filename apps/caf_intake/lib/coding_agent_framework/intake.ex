@@ -33,6 +33,12 @@ defmodule CodingAgentFramework.Intake do
     only in their decider, deadline and response:
   - `PermissionRequest`: decided by `answer/4`, which names the row; deadline `deadline:`, 570 s
     by default, before the hook's 600 s timeout. The dialog stays on the screen for a person.
+  - `PermissionDenied` (F-490d): the auto mode classifier's denial of a call, which Claude Code
+    awaits inside the call before the model reads the denial. Decided by `answer/4`: `:retry`
+    adds Claude Code's line that the call may be tried again, and `:no_retry` adds nothing;
+    deadline `deadline:` as a `PermissionRequest`'s, under the same 600 s timeout, where the
+    empty body lets the denial stand. Claude Code ignores `retry` for a denial with no verdict
+    (the classifier could not run), which its post does not tell apart.
   - `PreToolUse`: decided by the app's `pre_tool_use:` callback, in a process of its own;
     deadline `tool_deadline:`, 5 s by default, under the hook's 10 s timeout. `:pass`, a crash,
     an exit or a value that is not a decision is a pass. A decision's row has the actor `app`,
@@ -147,6 +153,7 @@ defmodule CodingAgentFramework.Intake do
   # PreToolUse's deadline is at most 8 s under the hook's 10 s timeout.
   @margins %{
     permission: 5_000,
+    denied: 5_000,
     tool: 1_500,
     post_tool: 1_500,
     start: 1_500,
@@ -257,9 +264,9 @@ defmodule CodingAgentFramework.Intake do
   @doc """
   The settings' `hooks` for `account`: an `http` hook per event of `Event.names/0`, and one for
   each tool callback named in `tools` (`:pre_tool_use`, `:post_tool_use`; `:session_start`'s is
-  `start_hook/4`'s command, not one of these), posting to this
-  host's port with the secret in the `x-caf-secret` header. PermissionRequest waits 600 s and
-  the rest 10 s, which also raises SessionEnd's shared 1.5 s budget: `PreToolUse` and
+  `start_hook/4`'s command, not one of these), posting to this host's port with the secret in
+  the `x-caf-secret` header. PermissionRequest and PermissionDenied wait 600 s and the rest
+  10 s, which also raises SessionEnd's shared 1.5 s budget: `PreToolUse` and
   `PostToolUse` wait 10 s, over `tool_deadline:` and the plug's margin. With `:stop` (the
   app's `stop:` callback), `Stop` waits 600 s too, and `PostToolUse` posts, which resets the
   count of blocks; without `:post_tool_use` that post is answered at once. `onFailure` is left
@@ -281,7 +288,7 @@ defmodule CodingAgentFramework.Intake do
           :pre_tool_use | :post_tool_use | :stop | :session_start
         ]) :: map
   def hooks(port, account, secret, tools \\ []) do
-    long = ["PermissionRequest" | if(:stop in tools, do: ["Stop"], else: [])]
+    long = ["PermissionRequest", "PermissionDenied" | if(:stop in tools, do: ["Stop"], else: [])]
     http = Enum.map(tools -- [:session_start, :post_tool_use, :stop], &Map.fetch!(@tools, &1))
 
     Map.new(Event.names() ++ http, fn name ->
@@ -524,7 +531,8 @@ defmodule CodingAgentFramework.Intake do
   @doc """
   Answers held row `id` with `decision`. A `PermissionRequest`'s: `:allow`, `{:allow,
   updated_permissions}` (for "don't ask again") or `{:deny, message}`; a person may have
-  answered the dialog first, which a later read shows. A `Stop` waiting on a person at Claude
+  answered the dialog first, which a later read shows. A `PermissionDenied`'s: `:retry` or
+  `:no_retry`. A `Stop` waiting on a person at Claude
   Code's cap (`prompt` `stop_cap`): `:go_on`, the last block Claude Code honors, with the
   callback's reason, or `:end`, which lets the turn end. Returns `{:ok, :sent}` once the
   response is written. A row that is not `held` for that answer is refused with
@@ -698,6 +706,7 @@ defmodule CodingAgentFramework.Intake do
           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
           deadlines: %{
             permission: Keyword.get(opts, :deadline, @deadline),
+            denied: Keyword.get(opts, :deadline, @deadline),
             tool: Keyword.get(opts, :tool_deadline, @tool_deadline),
             post_tool: Keyword.get(opts, :tool_deadline, @tool_deadline),
             start: Keyword.get(opts, :tool_deadline, @tool_deadline),
@@ -784,8 +793,10 @@ defmodule CodingAgentFramework.Intake do
       when decision in [:go_on, :end] and not is_map_key(hold, :deciding) ->
         cap_answer(state, id, hold, {decision, by || "person"}, from)
 
-      %{kind: :permission} ->
-        with {:ok, body} <- permission_response(decision),
+      %{kind: kind} when kind in [:permission, :denied] ->
+        respond = if kind == :denied, do: &denied_response/1, else: &permission_response/1
+
+        with {:ok, body} <- respond.(decision),
              {:ok, state} <- decide(state, id, body, by) do
           {:noreply, put_in(state.holds[id][:from], from)}
         else
@@ -978,6 +989,7 @@ defmodule CodingAgentFramework.Intake do
     kinds = %{
       "PreToolUse" => :tool,
       "PostToolUse" => :post_tool,
+      "PermissionDenied" => :denied,
       "SessionStart" => :start,
       "Stop" => :stop
     }
@@ -1020,6 +1032,7 @@ defmodule CodingAgentFramework.Intake do
             :start -> ask(state, id, hold, state.session_start, &start_event(row, &1, &2))
             :stop -> who(state, id, hold, row)
             :permission -> hold
+            :denied -> hold
           end
 
         cue(state, account, [id])
@@ -1621,6 +1634,14 @@ defmodule CodingAgentFramework.Intake do
   rescue
     e -> {:refused, {:bad_decision, Exception.message(e)}}
   end
+
+  # The PermissionDenied output Claude Code 2.1.322 reads: `retry` alone (F-490).
+  defp denied_response(decision) when decision in [:retry, :no_retry] do
+    output = %{"hookEventName" => "PermissionDenied", "retry" => decision == :retry}
+    {:ok, JSON.encode!(%{"hookSpecificOutput" => output})}
+  end
+
+  defp denied_response(other), do: {:refused, {:bad_decision, other}}
 
   defp decision(:allow), do: {:ok, %{"behavior" => "allow"}}
 

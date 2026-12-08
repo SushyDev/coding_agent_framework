@@ -11,6 +11,7 @@ defmodule CodingAgentFramework.Prompts do
   | --- | --- | --- |
   | `permission` | `Intake`'s hold of a `PermissionRequest` (a subagent's included; `subagent` names it) | the hold is `held` |
   | `permission` | a headless delegate's `can_use_tool` request, held in its `Stream` fold (F-189's new-2) | the request is `held` |
+  | `denied` | `Intake`'s hold of a `PermissionDenied`, the auto mode classifier's denial (F-490d) | the hold is `held` |
   | `stop_cap` | `Intake`'s hold of a `Stop` at Claude Code's cap of blocks in a row | the hold is `held` |
   | `dialog` | `Sessions`' agent row on a startup dialog (`trust`, `imports`, a start's menu `start_menu`, F-203) | the row shows it, no press marked |
   | `dialog` | `Sessions`' running row whose screen shows a numbered menu no rule names (F-198, `Sessions.Menu`) | the row's last read of its pane found it, and no press of it was sent |
@@ -27,7 +28,7 @@ defmodule CodingAgentFramework.Prompts do
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
   tool_name, tool_input, tool_input_cut, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
-  (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`,
+  (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`, `"denied:<intake id>"`,
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
   of the read that found the menu, a start's or a running screen's, so each menu of one start
@@ -129,9 +130,9 @@ defmodule CodingAgentFramework.Prompts do
   | kind | it closes when | `by` |
   | --- | --- | --- |
   | any | an answer through `answer/5` is taken, or handed on with its outcome unknown, or its caller ended before the settle (F-297) | the answer's `who` (the answer row's actor) |
-  | `permission`, `stop_cap` | `Intake` decides the hold otherwise: the app's callback, a pause, the cap | the hold's `actor` (`app`, `pause`, `capped`, a name) |
-  | `permission`, `stop_cap` | the hold's deadline passes | `{:framework, :expired}` |
-  | `permission`, `stop_cap` | the hold passes with no actor, or its decision's write is unknown | `{:framework, :passed}`, `{:framework, :unknown}` |
+  | `permission`, `denied`, `stop_cap` | `Intake` decides the hold otherwise: the app's callback, a pause, the cap | the hold's `actor` (`app`, `pause`, `capped`, a name) |
+  | `permission`, `denied`, `stop_cap` | the hold's deadline passes | `{:framework, :expired}` |
+  | `permission`, `denied`, `stop_cap` | the hold passes with no actor, or its decision's write is unknown | `{:framework, :passed}`, `{:framework, :unknown}` |
   | `permission` (a hook's or a stream's) | Claude Code stops waiting on it (its hook's connection closed, or its request left the fold): answered on its screen, or its session ended | `{:framework, :withdrawn}`, `{:framework, :ended}` once its agent row ended or stopped |
   | `dialog` | a startup dialog the app's callback or the config pressed | that press's act's actor in `Acts` |
   | `dialog` | the screen no longer shows it with no press of ours (answered on the pane), or its start stopped | `{:framework, :withdrawn}`, `{:framework, :ended}` |
@@ -171,7 +172,8 @@ defmodule CodingAgentFramework.Prompts do
   use GenServer
 
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Sessions, Stream}
+  alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Refusals}
+  alias CodingAgentFramework.{Sessions, Stream}
   alias CodingAgentFramework.{Store, Watch}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
 
@@ -183,7 +185,7 @@ defmodule CodingAgentFramework.Prompts do
   @tool_input_bound 16_384
   @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil}
 
-  @kinds ~w(permission stop_cap dialog ask remedy login limit usage_credits)
+  @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits)
 
   @typedoc "A prompt, as the module doc says."
   @type prompt :: %{
@@ -236,7 +238,8 @@ defmodule CodingAgentFramework.Prompts do
   `answering/4`), and optionally `logins:` (the instance's
   `Logins`) with `logins_db:` (its file), `stream:` (the host's `Stream`) with `stream_db:` (its
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
-  usage limit, F-196), `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
+  usage limit, F-196), `refusals:` (the host's `Refusals`, which decides a held denial, F-490d),
+  `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `tool_input_bound:` (the most bytes of a permission's input
   its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
@@ -384,6 +387,11 @@ defmodule CodingAgentFramework.Prompts do
   Answers prompt `id` with `choice`, as `who` (a person's name, or the app's), once:
 
   - `permission`: `"allow"`, `"deny"`, or `{"deny", message}` (the agent reads the message);
+  - `denied` (F-490d, `Refusals.decide_held/6`): `"allow"` (the call's exact rule is written and
+    read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
+    `:shared_directory`) or `"deny"` and `{"deny", message}` (no retry, and the agent reads the
+    message). Its text adds the classifier's reason. Without `refusals:` it is refused
+    `:no_refusals`;
   - `stop_cap`: `"go_on"` (the cap's last block Claude Code honors) or `"end"` (the turn ends);
   - `dialog`: one of its options' labels; for a menu (`…:menu`), also `"esc"`, which presses
     Escape (`Sessions.answer_menu/5`: the marker moved to the label and read back on it before
@@ -534,6 +542,7 @@ defmodule CodingAgentFramework.Prompts do
          {:ok, adb} <- maybe(opts[:acts_db], &Acts.Table.open/1) do
       owners = Map.new(~w(intake sessions mailbox watch acts)a, &{&1, Keyword.fetch!(opts, &1)})
       owners = Map.merge(owners, %{delegates: opts[:delegates], mains: opts[:mains]})
+      owners = Map.put(owners, :refusals, opts[:refusals])
 
       s = %{
         host: host,
@@ -974,7 +983,7 @@ defmodule CodingAgentFramework.Prompts do
   defp by_detail(by), do: %{by: dump_by(by)}
 
   # A hold names who decided it, or how it ended (`Intake.Table`'s `hold` and `actor`).
-  defp owned(s, %{kind: kind, id: id} = p) when kind in ["permission", "stop_cap"] do
+  defp owned(s, %{kind: kind, id: id} = p) when kind in ["permission", "denied", "stop_cap"] do
     case String.split(id, ":") do
       [_, n] ->
         case Intake.Table.rows_by_id(s.idb, [int(n)]) do
@@ -1195,7 +1204,13 @@ defmodule CodingAgentFramework.Prompts do
     for row <- Intake.Table.waiting(s.idb, s.host) do
       agent = by_session[{row.account, row.session_id}]
       data = decode(row.data)
-      kind = if row.prompt == "stop_cap", do: "stop_cap", else: "permission"
+
+      kind =
+        cond do
+          row.prompt == "stop_cap" -> "stop_cap"
+          row.event == "PermissionDenied" -> "denied"
+          true -> "permission"
+        end
 
       fields = %{
         id: "#{kind}:#{row.id}",
@@ -1213,7 +1228,7 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  defp hold_text("permission", data) do
+  defp hold_text(kind, data) when kind in ["permission", "denied"] do
     input =
       case data["tool_input"] do
         %{"command" => command} when is_binary(command) -> command
@@ -1223,6 +1238,13 @@ defmodule CodingAgentFramework.Prompts do
       end
 
     text = String.trim("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
+
+    # A denial says why the classifier refused (F-490d), as cut as the input.
+    text =
+      if kind == "denied",
+        do: "#{text}\nAuto mode denied it: #{String.slice(to_string(data["reason"]), 0, @input)}",
+        else: text
+
     %{text: text, options: ~w(allow deny)}
   end
 
@@ -1235,7 +1257,7 @@ defmodule CodingAgentFramework.Prompts do
 
   # The held request's tool and its input as JSON, cut at `bound` bytes on a character's
   # boundary (F-345): the fields an app reads, where the text is for a person.
-  defp tool("permission", data, bound) do
+  defp tool(kind, data, bound) when kind in ["permission", "denied"] do
     {input, cut} =
       case data["tool_input"] do
         nil -> {nil, false}
@@ -1589,7 +1611,7 @@ defmodule CodingAgentFramework.Prompts do
       ["permission", "stream", session | request] when s.sdb != nil ->
         settled_if(stream_request?(s, session, Enum.join(request, ":")))
 
-      [kind, n] when kind in ["permission", "stop_cap"] ->
+      [kind, n] when kind in ["permission", "denied", "stop_cap"] ->
         settled_if(Intake.Table.rows_by_id(s.idb, [int(n)]) != [])
 
       ["dialog", agent, _start, _kind] ->
@@ -1642,11 +1664,14 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # The choice as its owner takes it, checked against what the prompt offers.
-  defp choose(%{kind: "permission"}, "allow", _who), do: {:ok, :allow}
-  defp choose(%{kind: "permission"}, "deny", who), do: {:ok, {:deny, "Denied by #{who}."}}
+  defp choose(%{kind: kind}, "allow", _who) when kind in ["permission", "denied"],
+    do: {:ok, :allow}
 
-  defp choose(%{kind: "permission"}, {"deny", message}, _who)
-       when is_binary(message) and message != "",
+  defp choose(%{kind: kind}, "deny", who) when kind in ["permission", "denied"],
+    do: {:ok, {:deny, "Denied by #{who}."}}
+
+  defp choose(%{kind: kind}, {"deny", message}, _who)
+       when kind in ["permission", "denied"] and is_binary(message) and message != "",
        do: {:ok, {:deny, message}}
 
   defp choose(%{kind: "stop_cap"}, "go_on", _who), do: {:ok, :go_on}
@@ -1692,6 +1717,17 @@ defmodule CodingAgentFramework.Prompts do
     case Stream.answer(owners.stream, session, request, label) do
       {:refused, why} when why in [:no_request, :gone, :not_followed] -> {:refused, :settled}
       {:refused, {:request, _state}} -> {:refused, :settled}
+      other -> other
+    end
+  end
+
+  # A held denial (F-490d): `Refusals` writes and reads back the rule, or tells the agent why
+  # not, and answers the hold.
+  defp hand(%{refusals: nil}, %{kind: "denied"}, _decision, _who), do: {:refused, :no_refusals}
+
+  defp hand(owners, %{kind: "denied", id: "denied:" <> n, agent: agent}, decision, who) do
+    case Refusals.decide_held(owners.refusals, who, agent, int(n), decision) do
+      {:refused, :not_held} -> {:refused, :settled}
       other -> other
     end
   end

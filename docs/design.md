@@ -1297,19 +1297,31 @@ new-3).
 **A blocked call** (F-490, `BlockedCall.tla`; the research is `docs/research/F-490.md`). The
 operator decides, from the panel, a tool call Claude Code blocked: a permission prompt (a held
 `PermissionRequest` or `can_use_tool` request), or the auto mode classifier's denial, which
-`Intake` will hold as a `PermissionDenied` for the permission hold's 570 s. The operator
+`Intake` holds as a `PermissionDenied` for the permission hold's 570 s. The operator
 approves it once, approves it with the exact rule, or denies it with a reason. Each decision
-claims `blocked:<session>:<tool_use_id>`, the key a later `allow_action` of the call's refusal
-row claims too, so a blocked call is decided once. A `PreToolUse` allow cannot pass the
-classifier on 2.1.322, so a denial's approval is the exact rule, written into the local file
-as `allow_action` writes it, read back, then `retry`. An approve-once rule lets its call run once: the framework's `PreToolUse` hook
-claims the rule's one-use token for the first matching call and denies each later identical
-call, "approved once; it already ran", until the rule leaves the file once the framework reads
-the call's run or the turn's end. Rules go only into the agent's working
-directory's `.claude/settings.local.json`, never a per-kind file. Two choices wait on the
-operator, and the model checks both ways of each: what a permission hold answers at its
+claims, in `Acts`, `allow:refusal:<account>:<session>:<tool_use_id>`, the state a later
+`allow_action` of the call's refusal row claims too, so a blocked call is decided once. A
+`PreToolUse` allow cannot pass the classifier on 2.1.322, so a denial's approval is the exact rule, written into the local file
+as `allow_action` writes it, read back, then `retry`. An approve-once rule lets its call run
+once: the framework's `PreToolUse` hook claims the rule's one-use token for the first matching
+call and denies each later identical call, "approved once; it already ran", until the rule
+leaves the file once the framework reads the call's run or the turn's end. Rules go only into
+the agent's working directory's `.claude/settings.local.json`, never a per-kind file. Two
+choices wait on the operator, and the model checks both ways of each: what a permission hold answers at its
 deadline (`TimeoutAction`: a deny, or nothing so the dialog stays), and whether a parent may
-still answer its delegate's permission prompt (`ParentMayAnswer`). Not built yet.
+still answer its delegate's permission prompt (`ParentMayAnswer`).
+
+F-490d built the held denial. `Intake` holds every `PermissionDenied` (its post does not say
+whether the classifier gave a verdict, and Claude Code ignores `retry` without one); the hook
+waits 600 s. The hold is the inbox's `denied` prompt, whose text adds the classifier's reason,
+answered only through `Prompts.answer/5`, the operator's path, never an agent's tool.
+`Refusals.decide_held/6` decides it: `"allow"` writes the exact rule with every refusal
+`allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of the
+notice; a deny answers no retry and tells the agent the reason through `Mailbox` (key
+`deny:<refusal_id>`). Its deadline answers an empty body: the denial stands and nothing is
+claimed, so its refusal row may still be allowed. Until F-490e, `"allow"` writes a rule that
+stays, listed and removable, as `allow_action`'s does; the one-use token and the once rule's
+removal are F-490e's.
 
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
@@ -4240,7 +4252,7 @@ section.
   `PostToolUseFailure` are always written (F-253), and their rows keep only `tool_name`,
   `tool_use_id` and `duration_ms`, the call's own time. They are kept `tool_rows_keep:` (7 days) and then pruned by the prune's rules ("Pruned", F-351); an older call shows `duration_ms` nil. A main session's waiter is the one `command` hook: it
   posts to `/hooks/<account>/waiter` ("Delivery into a main session").
-- **One hold, six kinds** (F-115, R5). A hook that waits is a hold: a key, a deadline under
+- **One hold, seven kinds** (F-115, R5; `denied` F-490d). A hook that waits is a hold: a key, a deadline under
   the hook's `timeout`, a named decider, exactly one response, a late answer dropped, and a
   settle when the holder or its connection dies (`lost` or `unknown` for a hold with a row,
   nothing for the others). `Intake` keeps one structure of holds, one `:DOWN` lookup and one
@@ -4249,6 +4261,7 @@ section.
   | Kind | Hook | Decider | Deadline | Row |
   |---|---|---|---|---|
   | `permission` | `PermissionRequest` | a person, or an agent's or the operator's `answer` | 570 s of 600 s | yes |
+  | `denied` | `PermissionDenied`, the auto mode classifier's denial | the operator, through `Refusals.decide_held/6` | 570 s of 600 s, the same `deadline`; the empty body lets the denial stand | yes |
   | `tool` | `PreToolUse` | the app's callback | 5 s of 10 s | yes |
 | `post_tool` | `PostToolUse` | the app's callback (F-197) | 5 s of 10 s, the same `tool_deadline` | yes |
   | `start` | `SessionStart`, a command hook | the app's callback (F-236) | 5 s of 10 s, the same `tool_deadline` | yes |

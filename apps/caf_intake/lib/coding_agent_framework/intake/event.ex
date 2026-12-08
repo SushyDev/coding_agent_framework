@@ -25,8 +25,9 @@ defmodule CodingAgentFramework.Intake.Event do
   # Posted only when the app gives `Intake` a callback for them. Claude Code 2.1.322 runs no
   # `http` hook on SessionStart (F-236), so its post comes from `Intake.start_hook/4`'s command.
   @tools ~w(PreToolUse SessionStart)
-  # The events whose request `Intake` holds open: each is a kind of its one hold.
-  @held ~w(PermissionRequest PreToolUse)
+  # The events whose request `Intake` holds open: each is a kind of its one hold. A
+  # `PermissionDenied` is held for the operator's answer (F-490d).
+  @held ~w(PermissionRequest PermissionDenied PreToolUse)
   @ids %{
     "PreToolUse" => "tool_use_id",
     "PostToolUse" => "tool_use_id",

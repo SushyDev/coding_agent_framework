@@ -52,6 +52,12 @@ defmodule CodingAgentFramework.Refusals do
   settles ended (the `sessions` cues, and every ended agent at its start) its rules are
   removed, each as an act whose actor is `framework`. A restart keeps each act's row and
   writes nothing again: an act still waiting is read back or expires by its row's deadline.
+
+  **A held denial** (F-490d, `model/tla/BlockedCall.tla`). `decide_held/6` decides a
+  classifier's denial while `Intake` still holds its `PermissionDenied`: its approval writes the
+  same exact rule, and its read-back answers the hold `retry` in place of the notice; its deny
+  answers no retry and tells the agent why. Both claim the state an allow of the call's refusal
+  row claims, so the row the transcript later shows cannot be allowed a second time.
   """
 
   use GenServer
@@ -94,7 +100,8 @@ defmodule CodingAgentFramework.Refusals do
   host, so a refusal made while it was down is a row then. The allow needs `acts:` (the
   instance's `CodingAgentFramework.Acts`) and `mailbox:` (`{CodingAgentFramework.Mailbox, pid}`,
   or a stand-in with its `notify/4`); without them `allow_action/5` and `remove_allowed/4` are
-  refused `:no_acts` or `:no_mailbox`.
+  refused `:no_acts` or `:no_mailbox`. `decide_held/6` also needs `intake:`, the host's
+  `CodingAgentFramework.Intake`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -142,6 +149,41 @@ defmodule CodingAgentFramework.Refusals do
          true <- (is_binary(agent) and is_binary(refusal_id)) or {:refused, {:bad, :args}},
          do: call(refusals, {:allow, by, agent, refusal_id, wait}, timeout: wait + @timeout)
   end
+
+  @doc """
+  Decides the held classifier's denial `hold`, the id of `Intake`'s row of a held
+  `PermissionDenied` of agent `agent`'s session, as `by`, the operator (F-490d,
+  `model/tla/BlockedCall.tla`). `Prompts` calls it for a `denied` prompt's answer. Each choice
+  claims, in `Acts`, the state `allow_action/5` claims for the call's refusal row,
+  `allow:refusal:<account>:<session>:<tool_use_id>`, so a call is decided once, held or later.
+
+  - `:allow`: the call's exact rule is written and read back as `allow_action/5` writes it,
+    with each of its refusals, and then the hold answers `retry` (`Intake.answer/4`) in place
+    of the notice. Answers `{:ok, %{rule_id: id, rule: text}}` once the hold answered,
+    `{:unknown, {:retry, reason}}` when the rule was read back but the hold could not be
+    answered (its deadline passed), or `{:unknown, :no_read_back}`.
+  - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
+    `Mailbox.notify/4`, under the key `deny:<refusal_id>`. Answers `{:ok, :denied}`.
+
+  Refused `:no_intake` without `intake:`, `:not_held` for a row that is no held denial, and as
+  `allow_action/5` is.
+
+      Refusals.decide_held(refusals, "operator", "app-unit", 41, :allow)
+      #=> {:ok, %{rule_id: 4, rule: "Bash(mix test --only unit)"}}
+  """
+  @spec decide_held(GenServer.server(), String.t(), String.t(), integer, term, keyword) ::
+          {:ok, term} | {:refused, term} | {:unknown, term}
+  def decide_held(refusals, by, agent, hold, decision, opts \\ []) do
+    with {:ok, wait} <- wait(opts),
+         true <- (is_binary(agent) and is_integer(hold)) or {:refused, {:bad, :args}},
+         true <- held_choice?(decision) or {:refused, {:bad, :decision}},
+         do:
+           call(refusals, {:held, by, agent, hold, decision, wait}, timeout: wait + 2 * @timeout)
+  end
+
+  defp held_choice?(:allow), do: true
+  defp held_choice?({:deny, message}), do: is_binary(message) and message != ""
+  defp held_choice?(_decision), do: false
 
   @doc """
   Takes allowed rule `rule_id` out of its file as `by`, the same way (`Allow.tla`'s `Remove`):
@@ -243,6 +285,7 @@ defmodule CodingAgentFramework.Refusals do
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
         bound: Keyword.get(opts, :tool_input_bound, @tool_input_bound),
         acts: Keyword.get(opts, :acts),
+        intake: Keyword.get(opts, :intake),
         mailbox: Keyword.get(opts, :mailbox),
         # {:allow | :remove, rule id} -> the caller waiting on it (nil after a restart) and its
         # deadline's timer.
@@ -324,8 +367,47 @@ defmodule CodingAgentFramework.Refusals do
     with :ok <- parts(s),
          {:ok, refusal} <- refusal(s, agent, refusal_id),
          {:ok, row} <- live(s, agent, refusal),
-         :ok <- not_denied(refusal),
-         false <- Rule.classifier_only?(refusal) && {:refused, :classifier_only},
+         :ok <- not_denied(refusal) do
+      write(s, by, agent, refusal, row, nil, wait, from)
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  # BlockedCall.tla's Decide for a denial: the hold is read first, and only a held one of the
+  # agent's running session is decided.
+  defp handle_request({:held, by, agent, hold, decision, wait}, from, s) do
+    with :ok <- parts(s),
+         true <- s.intake != nil or {:refused, :no_intake},
+         {:ok, call} <- held(s, hold),
+         {:ok, row} <- live(s, agent, call) do
+      case decision do
+        :allow -> write(s, by, agent, call, row, hold, wait, from)
+        {:deny, message} -> {:reply, deny_held(s, by, agent, call, hold, message), s}
+      end
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  defp handle_request({:remove, by, id, wait}, from, s) do
+    with :ok <- parts(s),
+         %{} = row <- Table.allowed(s.db, s.host, id) || {:refused, :not_found},
+         true <- is_nil(row.removed_at) or {:refused, :removed},
+         true <- row.state != "waiting" or {:refused, :waiting} do
+      case remove(s, row, by, wait, from) do
+        {:noreply, s} -> {:noreply, s}
+        {answer, s} -> {:reply, answer, s}
+      end
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  # The rule of call `refusal` (a refusal row, or a held denial's call with its `hold`): each
+  # refusal first, with nothing written; then the act's row, the rule's row and the write.
+  defp write(s, by, agent, refusal, row, hold, wait, from) do
+    with false <- Rule.classifier_only?(refusal) && {:refused, :classifier_only},
          false <- refusal.tool_input_cut == true && {:refused, :input_cut},
          {:ok, rule} <- Rule.text(refusal),
          {:ok, cwd} <- cwd(row),
@@ -334,9 +416,11 @@ defmodule CodingAgentFramework.Refusals do
          path = Settings.path(cwd),
          {:ok, _} <- Settings.read(path),
          :ok <- not_allowed(s, path, rule),
-         detail = %{refusal_id: refusal_id, rule: rule},
+         refusal_id = refusal.refusal_id,
+         detail = %{refusal_id: refusal_id, rule: rule, hold: hold},
+         act_name = if(hold, do: "allow_held", else: "allow_action"),
          {:ok, act} <-
-           Acts.claim(s.acts, by, agent, "allow:" <> refusal_id, "allow_action", detail: detail) do
+           Acts.claim(s.acts, by, agent, "allow:" <> refusal_id, act_name, detail: detail) do
       at = now()
 
       fields = %{
@@ -354,7 +438,8 @@ defmodule CodingAgentFramework.Refusals do
         at: at,
         deadline: at + wait,
         state: "waiting",
-        act: act
+        act: act,
+        hold: hold
       }
 
       id = Table.add_allowed(s.db, fields)
@@ -374,18 +459,60 @@ defmodule CodingAgentFramework.Refusals do
     end
   end
 
-  defp handle_request({:remove, by, id, wait}, from, s) do
-    with :ok <- parts(s),
-         %{} = row <- Table.allowed(s.db, s.host, id) || {:refused, :not_found},
-         true <- is_nil(row.removed_at) or {:refused, :removed},
-         true <- row.state != "waiting" or {:refused, :waiting} do
-      case remove(s, row, by, wait, from) do
-        {:noreply, s} -> {:noreply, s}
-        {answer, s} -> {:reply, answer, s}
-      end
-    else
-      other -> {:reply, other, s}
+  # BlockedCall.tla's Decide, a deny: the claim, then the hold's answer, then the agent's notice.
+  defp deny_held(s, by, agent, call, hold, message) do
+    detail = %{refusal_id: call.refusal_id, hold: hold}
+    state = "allow:" <> call.refusal_id
+
+    with {:ok, act} <- Acts.claim(s.acts, by, agent, state, "deny_held", detail: detail) do
+      text = "The operator denied your #{call.tool_name} call: #{message}"
+
+      answer =
+        with {:ok, :sent} <- Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout),
+             {:ok, _} <- notify(s, agent, text, "deny:" <> call.refusal_id) do
+          {:ok, :denied}
+        end
+
+      Acts.answered(s.acts, act, answer)
+      answer
     end
+  end
+
+  # A held `PermissionDenied` row of this host, as the call it holds.
+  defp held(s, id) do
+    with [%{event: "PermissionDenied", hold: "held"} = row] <-
+           Intake.Table.rows_by_id(s.idb, [id]),
+         true <- row.host == s.host,
+         {:ok, %{"tool_use_id" => tool_use_id} = event} when is_binary(tool_use_id) <-
+           JSON.decode(row.data || "") do
+      {input, cut} = bounded(event["tool_input"], s.bound)
+
+      {:ok,
+       %{
+         refusal_id: "refusal:#{row.account}:#{row.session_id}:#{tool_use_id}",
+         account: row.account,
+         session_id: row.session_id,
+         tool_name: event["tool_name"],
+         tool_input: input,
+         tool_input_cut: cut
+       }}
+    else
+      _ -> {:refused, :not_held}
+    end
+  end
+
+  defp bounded(nil, _bound), do: {nil, false}
+
+  defp bounded(input, bound) do
+    case JSON.encode!(input) do
+      json when byte_size(json) <= bound -> {json, false}
+      json -> {Transcripts.Fold.cut(json, bound), true}
+    end
+  end
+
+  defp notify(s, agent, text, key) do
+    {mod, server} = s.mailbox
+    mod.notify(server, agent, text, key: key, timeout: @timeout)
   end
 
   @impl true
@@ -566,6 +693,20 @@ defmodule CodingAgentFramework.Refusals do
     else
       _ -> s
     end
+  end
+
+  # BlockedCall.tla's Retry: a held denial's rule, read back, answers its hold `retry`, the
+  # agent's cue to make the call again, in place of the notice.
+  defp read_back(s, {:allow, id} = key, %{hold: hold} = row, read) when is_integer(hold) do
+    answer =
+      case Intake.answer(s.intake, hold, :retry, by: row.by, timeout: @timeout) do
+        {:ok, :sent} -> {:ok, %{rule_id: id, rule: row.rule}}
+        {_, reason} -> {:unknown, {:retry, reason}}
+      end
+
+    Table.update_allowed(s.db, id, state: "ok", read_at: read)
+    Acts.answered(s.acts, row.act, answer)
+    done(s, key, answer)
   end
 
   # Allow.tla's AllowRead then Notice: the notice is stored once, under the rule's key, and only
