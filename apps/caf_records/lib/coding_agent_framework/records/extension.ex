@@ -22,9 +22,11 @@ defmodule CodingAgentFramework.Records.Extension do
 
   @behaviour CodingAgentFramework.Extension
 
-  alias CodingAgentFramework.Records
+  alias CodingAgentFramework.{Records, RepoActs}
 
   @acts ~w(create get list link unlink move search mark)
+  # The acts on a records repo the app configures (F-492), served by that repo's own process.
+  @repo "repo"
 
   @description """
   Records: features (FEAT-n), knowledge articles (KB-n), proofs (PRF-n), releases (REL-n), and \
@@ -34,7 +36,9 @@ defmodule CodingAgentFramework.Records.Extension do
   list (kind, status, project, linked {key, type, direction in|out}, after, limit) | \
   link, unlink (from, type, to; type contains|proves|relates|blocks|supersedes|split_from) | \
   move (key; status and reason, or priority) | search (text; kind, after) | \
-  mark (key: a feature filed to, or none with a reason).\
+  mark (key: a feature filed to, or none with a reason) | \
+  repo (repo, op: an act the repo declares or next_number, args; then: {op, args} runs after \
+  the first succeeds; next_number takes args folder and prefix).\
   """
 
   @impl true
@@ -43,7 +47,10 @@ defmodule CodingAgentFramework.Records.Extension do
       name: "records",
       description: @description,
       schema: schema(),
-      call: fn caller, args -> call(part.(:records), caller, args) end
+      call: fn
+        caller, %{"act" => @repo} = args -> repo(part.({:repo_acts, args["repo"]}), caller, args)
+        caller, args -> call(part.(:records), caller, args)
+      end
     }
 
     Map.merge(%{name: "records", tools: [tool]}, Map.new(Keyword.take(opts, [:scope])))
@@ -56,7 +63,7 @@ defmodule CodingAgentFramework.Records.Extension do
     %{
       type: "object",
       properties: %{
-        act: %{type: "string", enum: @acts},
+        act: %{type: "string", enum: @acts ++ [@repo]},
         kind: %{type: "string", enum: Map.keys(Records.kinds())},
         title: str,
         body: %{type: ["string", "boolean"]},
@@ -75,7 +82,11 @@ defmodule CodingAgentFramework.Records.Extension do
           properties: %{key: str, type: str, direction: %{type: "string", enum: ~w(out in)}}
         },
         after: int,
-        limit: %{type: "integer", minimum: 1, maximum: 50}
+        limit: %{type: "integer", minimum: 1, maximum: 50},
+        repo: str,
+        op: str,
+        args: %{type: "object"},
+        then: %{type: "object", properties: %{op: str, args: %{type: "object"}}}
       },
       required: ["act"]
     }
@@ -93,6 +104,44 @@ defmodule CodingAgentFramework.Records.Extension do
     do: act(records, caller, act, a)
 
   def call(_records, _caller, _args), do: {:refused, {:bad, :act}}
+
+  @doc """
+  Serves the act `repo` as `caller` on that repo's process (`CodingAgentFramework.RepoActs`,
+  nil when the config names no such repo): `op` and its `args`, and a `then` act in the same
+  turn. Answers each act's last line, a line each, or for `next_number` the reserved key,
+  prefix and number. Who may reach the repo is the repo's own rule.
+  """
+  @spec repo(pid | nil, String.t(), map) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def repo(nil, _caller, a), do: {:refused, {:no_repo, a["repo"]}}
+
+  def repo(server, caller, %{"op" => "next_number"} = a) do
+    with {:ok, args} <- object(a["args"], :args),
+         {:ok, n} <- RepoActs.next_number(server, caller, args["folder"], args["prefix"]),
+         do: {:ok, "#{args["prefix"]}#{n}"}
+  end
+
+  def repo(server, caller, %{"op" => op} = a) when is_binary(op) do
+    with {:ok, args} <- object(a["args"], :args),
+         {:ok, steps} <- steps({op, args}, a["then"]),
+         {:ok, lines} <- RepoActs.run(server, caller, steps),
+         do: {:ok, Enum.join(lines, "\n")}
+  end
+
+  def repo(_server, _caller, _a), do: {:refused, {:bad, :op}}
+
+  # Args are an object of names; anything else is refused, not read.
+  defp object(nil, _what), do: {:ok, %{}}
+  defp object(%{} = args, _what), do: {:ok, args}
+  defp object(_other, what), do: {:refused, {:bad, what}}
+
+  defp steps(first, nil), do: {:ok, [first]}
+
+  defp steps(first, %{"op" => next} = then) when is_binary(next) do
+    with {:ok, args} <- object(then["args"], :then), do: {:ok, [first, {next, args}]}
+  end
+
+  defp steps(_first, _then), do: {:refused, {:bad, :then}}
 
   defp act(r, by, "create", a) do
     fields = %{

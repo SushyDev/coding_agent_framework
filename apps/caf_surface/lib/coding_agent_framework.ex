@@ -100,7 +100,7 @@ defmodule CodingAgentFramework do
   }
 
   alias CodingAgentFramework.Logins
-  alias CodingAgentFramework.Records
+  alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
     Cues,
@@ -798,6 +798,39 @@ defmodule CodingAgentFramework do
 
     with {:ok, rows} <- Store.snapshot(Config.path(c, "caf.db"), read),
          do: Watch.Metrics.fold(rows, Keyword.put(opts, :operator, c.operator))
+  end
+
+  # Who a caller is in the tree: the operator, a main session (no parent), or a delegate. A
+  # records move (F-430) and a repo act (F-492) read it.
+  defp role(grants) do
+    fn name ->
+      cond do
+        name == Grants.operator(grants) -> "operator"
+        Grants.parent(grants, name) == {:refused, :main_has_no_parent} -> "main"
+        true -> "delegate"
+      end
+    end
+  end
+
+  # One part per records repo the config declares (F-492), before `MCP`, whose `records` verb
+  # reaches each as `{:repo_acts, name}`. A caller's project is its agent row's.
+  defp repo_acts(c, w, grants) do
+    project = fn name -> Map.get(Sessions.Agents.get(w.agents, name) || %{}, :project) end
+
+    for {name, repo} <- c.repo_acts do
+      {{:repo_acts, name},
+       fn pid ->
+         {RepoActs,
+          name: name,
+          repo: repo,
+          db: w.db,
+          acts: pid.(:acts),
+          programs: w.programs,
+          reaper: pid.(:reaper),
+          role: role(grants),
+          project: project}
+       end}
+    end
   end
 
   # A table not made yet (a tree with `agents: false` makes no agent's table) has no rows.
@@ -2095,25 +2128,20 @@ defmodule CodingAgentFramework do
         # starts of `Delegates`' rows on their cues.
         {:records,
          fn pid ->
-           role = fn name ->
-             cond do
-               name == Grants.operator(grants) -> "operator"
-               Grants.parent(grants, name) == {:refused, :main_has_no_parent} -> "main"
-               true -> "delegate"
-             end
-           end
-
            {Records,
             db: db,
             notify: notify,
-            role: role,
+            role: role(grants),
             intake_db: db,
             mailbox_db: db,
             delegates_db: db,
             host: host,
             agent: &Sessions.Agents.by_session(w.agents, &1, &2),
             intake: fn -> pid.(:intake) end}
-         end},
+         end}
+      ] ++
+      repo_acts(c, w, grants) ++
+      [
         # The app's extensions are made here, from the config's modules, each given the live
         # lookup of the parts.
         {:mcp,

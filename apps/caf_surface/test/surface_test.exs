@@ -81,6 +81,9 @@ defmodule CodingAgentFramework.SurfaceTest do
         ~w(prompts mains absent_mains limits stuck_backgrounds hooks_silent interventions)a ++
         ~w(records mcp mcp_http ends refusals)a
 
+    # A part per records repo the config declares (F-492).
+    keys = keys ++ for(name <- Map.keys(config.repo_acts), do: {:repo_acts, name})
+
     assert Enum.sort(Map.keys(parts)) ==
              Enum.sort(keys ++ [:registry, :transcripts])
 
@@ -1112,6 +1115,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-188: the tree reads the config's keys, and nothing else.
   test "the config's extensions, secret file and part options reach the tree", ctx do
     secret = Path.join(ctx.dir, "hooks.secret")
+    repo = stand_in_repo(ctx.dir)
 
     {:ok, config} =
       Config.new(
@@ -1119,6 +1123,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           [
             extensions: [{Board, board: "web"}, {CodingAgentFramework.Records.Extension, []}],
             secret_file: secret,
+            repo_acts: %{"kb" => repo},
             restarts: %{max_restarts: 1, max_seconds: 10},
             dialogs: %{trust: "Yes, I trust this folder"},
             parts: %{
@@ -1144,9 +1149,63 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{form: :prefixed}} =
              CodingAgentFramework.Records.lookup(parts.records, "CAT-FEAT-1")
 
+    # A records repo the config declares (F-492): its own part, reached through the verb by a
+    # main of its project.
+    say = %{"act" => "repo", "repo" => "kb", "op" => "say", "args" => %{"words" => ["a", "hi"]}}
+    assert is_pid(parts[{:repo_acts, "kb"}])
+    assert MCP.call(parts.mcp, "app-main", "records", say) == {:ok, "hi"}
+
+    next = %{
+      "act" => "repo",
+      "repo" => "kb",
+      "op" => "next_number",
+      "args" => %{"folder" => "facts", "prefix" => "K-"}
+    }
+
+    assert MCP.call(parts.mcp, "app-main", "records", next) == {:ok, "K-1"}
+
+    assert MCP.call(parts.mcp, "app-main", "records", %{say | "repo" => "none"}) ==
+             {:refused, {:no_repo, "none"}}
+
+    assert MCP.call(parts.mcp, "app-main", "records", %{say | "args" => ["hi"]}) ==
+             {:refused, {:bad, :args}}
+
+    then = Map.put(say, "then", %{"op" => "say", "args" => ["hi"]})
+    assert MCP.call(parts.mcp, "app-main", "records", then) == {:refused, {:bad, :then}}
+
     # The hooks post with the secret of the file the config names, and none is in the home.
     assert hook_secret(ctx.home) == File.read!(secret)
     refute File.exists?(Path.join(ctx.home, "intake.secret"))
+  end
+
+  # A records repo for `repo_acts` (F-492): a bare origin with one commit, its checkout, and a
+  # stand-in for the app's script, whose act `say` prints its words a line each.
+  defp stand_in_repo(dir) do
+    git = program!(:git)
+    origin = Path.join(dir, "kb-origin.git")
+    checkout = Path.join(dir, "kb")
+    {_, 0} = System.cmd(git, ["init", "-q", "--bare", "-b", "main", origin])
+    {_, 0} = System.cmd(git, ["clone", "-q", origin, checkout], stderr_to_stdout: true)
+    File.mkdir_p!(Path.join(checkout, "facts"))
+    File.write!(Path.join(checkout, "facts/notes.md"), "notes")
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"]
+
+    for args <- [["add", "-A"], commit, ["push", "-q", "origin", "HEAD:main"]],
+        do: {_, 0} = System.cmd(git, args, cd: checkout, stderr_to_stdout: true)
+
+    script = Path.join(dir, "kb.sh")
+    File.write!(script, "#!#{program!(:sh)}\nfor word; do printf '%s\\n' \"$word\"; done\n")
+    File.chmod!(script, 0o755)
+
+    %{
+      path: checkout,
+      remote_branch: "main",
+      timeout: 10_000,
+      wait: 30_000,
+      hold: 60_000,
+      projects: ["app"],
+      acts: %{"say" => %{argv: [script, {:arg, "words"}], args: %{"words" => {:list, :string}}}}
+    }
   end
 
   # F-207: the app's `usable` beside the framework's check, an account's flag the app's own

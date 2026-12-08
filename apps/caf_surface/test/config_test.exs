@@ -110,6 +110,30 @@ defmodule CodingAgentFramework.ConfigTest do
     def version(opts), do: opts[:version]
   end
 
+  # F-492: a records repo's acts are data the tree checks before any part starts.
+  test "repo_acts is refused by the repo and the reason out of shape" do
+    assert {:ok, %Config{repo_acts: %{}}} = new([])
+    act = %{argv: ["bin/kb", "land", {:arg, "files"}], args: %{"files" => {:list, :string}}}
+
+    repo = %{
+      path: "/srv/kb",
+      remote_branch: "main",
+      timeout: 10_000,
+      wait: 30_000,
+      hold: 3_600_000,
+      projects: ["app"],
+      acts: %{"land" => act}
+    }
+
+    assert {:ok, %Config{repo_acts: %{"kb" => ^repo}}} = new(repo_acts: %{"kb" => repo})
+
+    assert new(repo_acts: %{"kb" => %{repo | path: "kb"}}) ==
+             {:refused, {:bad, :repo_acts, {"kb", :path}}}
+
+    assert new(repo_acts: %{"kb" => %{repo | acts: %{"land" => %{act | argv: "bin/kb land"}}}}) ==
+             {:refused, {:bad, :repo_acts, {"kb", {"land", :argv}}}}
+  end
+
   test "widget_rules names a module with the rules' callbacks and data options, or none" do
     assert {:ok, %Config{widget_rules: nil}} = new([])
 
