@@ -1331,7 +1331,9 @@ defmodule CodingAgentFramework.MainsTest do
       mains = mains(ctx)
       assert {:ok, %{read_at: before}} = level(ctx, mains)
       ref = Process.monitor(mains)
-      {:ok, held} = CodingAgentFramework.Store.hold(ctx.mailbox_db)
+      # The file is written by this test's Mains, Mailbox and Scheduler, and `hold/1` tries
+      # once; under load one try can meet their transaction, so it tries until it takes it.
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(ctx.mailbox_db) end)
 
       ExUnit.CaptureLog.capture_log(fn ->
         send(mains, :read)

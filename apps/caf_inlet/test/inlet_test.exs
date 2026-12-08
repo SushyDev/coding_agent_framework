@@ -282,6 +282,9 @@ defmodule CodingAgentFramework.InletTest do
     assert {:ok, :sent} = Inlet.choose(inlet, "alpha", menu, not_now, press(inlet))
     assert_received {:write, ^inlet, {:keys, ["Down"]}}
     assert_received {:write, ^inlet, {:keys, ["Enter"]}}
+    # The stand-in records the answer, then draws the idle screen; a read between the two is
+    # unrecognized, and under load that gap is long (F-493).
+    {:ok, _} = screen(ctx, "alpha", &(&1.state == :idle))
     assert ScreenStandIn.menu_answer(ctx.dir) == not_now
 
     assert {:refused, {:screen, %{state: :idle}}} =

@@ -309,7 +309,9 @@ defmodule CodingAgentFramework.CopiesTest do
       File.write!(Path.join(c.dir, "cut-at"), unquote(at))
       assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
 
-      assert {:refused, {:sync, reason}} = sync(c, c.remote, "r2", timeout: 2_000, lock_wait: 200)
+      assert {:refused, {:sync, reason}} =
+               sync(c, c.remote, "r2", timeout: scaled(2_000), lock_wait: scaled(200))
+
       assert elem(reason, 0) in [:git, :status]
       {:ok, {path, _}} = Copies.place(c.remote)
 
@@ -317,7 +319,9 @@ defmodule CodingAgentFramework.CopiesTest do
 
       File.rm!(Path.join(c.dir, "cut-at"))
       # The cut sync keeps the turn until its host side can no longer take the lock.
-      assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r3") end, 10_000)
+      assert {:ok, :taken} =
+               await(fn -> Copies.take(c.copies, c.remote, "r3") end, scaled(10_000))
+
       assert {:ok, _} = sync(c, c.remote, "r3")
       assert assert_checkout(c, c.remote) == ""
       assert File.read!(Path.join(path, "lib/new.txt")) == "new\n"
@@ -421,11 +425,11 @@ defmodule CodingAgentFramework.CopiesTest do
 
     # The push is the sync's first command: its host side waits for the lock after the cut.
     assert {:refused, {:sync, {:git, :push, _, _}}} =
-             sync(c, c.remote, "r1", timeout: 1_000, lock_wait: 1_000)
+             sync(c, c.remote, "r1", timeout: scaled(1_000), lock_wait: scaled(1_000))
 
     assert {:refused, {:turn_held, "r1"}} = Copies.take(c.copies, c.remote, "r2")
     assert {:refused, {:cut, _}} = Copies.give_back(c.copies, c.remote, "r1")
-    assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r2") end, 10_000)
+    assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r2") end, scaled(10_000))
   end
 
   test "TurnInMemory: a restart keeps a sync's and a start's turn, and frees the others", c do
