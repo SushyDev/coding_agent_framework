@@ -123,7 +123,7 @@ defmodule CodingAgentFramework do
   alias CodingAgentFramework.{Runs, Scheduler, Sessions, Shell, Store, Stream, StuckBackgrounds}
   alias CodingAgentFramework.{Tmux, TmuxSampler}
   alias CodingAgentFramework.Tracker
-  alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, Usable, Usage}
+  alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
   alias CodingAgentFramework.{Config, Endpoint, Ends}
 
   require Logger
@@ -800,6 +800,18 @@ defmodule CodingAgentFramework do
          do: Watch.Metrics.fold(rows, Keyword.put(opts, :operator, c.operator))
   end
 
+  @doc """
+  The token costs of the turns the instance `config` names ran (F-487), read-only, as
+  `TurnCosts.read/2` answers them: one row per API message of each transcript its
+  `Transcripts` read, by agent, project, model, cause, tool and time. Tokens only: a price is
+  the app's. Whether the tree runs does not matter.
+
+      {:ok, %{groups: [%{key: %{agent: "app-unit"}, output: 9_120} | _], totals: totals}} =
+        CodingAgentFramework.costs(config, project: "app", group_by: [:agent])
+  """
+  @spec costs(Config.t(), keyword | map) :: {:ok, map} | {:refused, term}
+  def costs(%Config{} = c, query), do: TurnCosts.read(Config.path(c, "caf.db"), query)
+
   # Who a caller is in the tree: the operator, a main session (no parent), or a delegate. A
   # records move (F-430) and a repo act (F-492) read it.
   defp role(grants) do
@@ -889,6 +901,7 @@ defmodule CodingAgentFramework do
   | `registry:<host>:<account>` | `ids`: Claude Code's session rows' ids (`Registry.Table`) |
   | `transcripts:<host>:<account>` | `ids`: the transcript rows' ids (`Transcripts.Table`) |
   | `usage:<host>:<account>` | `ids`: the usage rows' ids (`Usage.Table`) |
+  | `turn_costs:<host>` | `ids`: the turn cost rows' ids a transcript read wrote (`TurnCosts`) |
   | `tmux:<host>:<server>` | `ids`: the tmux sampler's row ids, `[]` for a failed sample |
   | `intake:<host>:<account>` | `ids`: the hooks' rows' ids (`Intake.Table`) |
   | `intake:<host>:<account>:waiters` | `ids`: the session id whose waiter came or went |
@@ -2175,6 +2188,7 @@ defmodule CodingAgentFramework do
               efforts: ClaudeCLI.efforts(),
               acts: pid.(:acts),
               mover: {Mover, pid.(:mover)},
+              costs: {TurnCosts, Config.path(c, "caf.db")},
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
               refusals: {Refusals, pid.(:refusals)},
@@ -2270,6 +2284,7 @@ defmodule CodingAgentFramework do
         {Tracker.TableSource, [table: Sessions.Table] ++ on},
         {Tracker.TableSource, [table: Delegates.Table] ++ on},
         {Tracker.TableSource, [table: Mains.Table] ++ on},
+        {Tracker.TableSource, [table: TurnCosts] ++ on},
         {Tracker.TableSource, [table: TmuxSampler.Table] ++ on ++ [server: server]}
       ]
   end

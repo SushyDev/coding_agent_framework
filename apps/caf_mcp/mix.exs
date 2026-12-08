@@ -31,6 +31,7 @@ defmodule CafMcp.MixProject do
       {:caf_stream, in_umbrella: true, only: :test},
       {:caf_tracker, in_umbrella: true, only: :test},
       {:caf_transcripts, in_umbrella: true, only: :test},
+      {:caf_turn_costs, in_umbrella: true, only: :test},
       {:caf_usage, in_umbrella: true, only: :test},
       {:caf_services, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},

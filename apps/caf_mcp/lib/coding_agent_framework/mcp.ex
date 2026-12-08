@@ -186,6 +186,11 @@ defmodule CodingAgentFramework.MCP do
     session read the rule back and its one retry notice is stored, `{:unknown,
     :no_read_back}` with none, or the refusal that wrote nothing; `allowed_actions` answers
     `%{rules: rows}`. Refused `:no_refusals` without `refusals:`.
+  - `cost(filters, group_by, limit, next)`: read-only, the turns' token costs as
+    `TurnCosts.read/2` answers them, from the `costs: {module, path}` option (F-487). The
+    operator reads every row. A main reads only its own project's: its query's project is set
+    to its own, and another is refused `:own_project_only`. Any other caller is refused
+    `:mains_only`. Refused `:no_costs` without `costs:`.
   - `hold_host(host, why, end)` and `release_host(host)`: the operator's alone (F-465);
     any other caller is refused `:operator_only`. `Scheduler.hold_host/4` and
     `release_host/3`, as they answer: no new grant goes to the pool host until it is
@@ -555,6 +560,36 @@ defmodule CodingAgentFramework.MCP do
           limit: %{type: "integer", minimum: 1, maximum: 100},
           after: %{type: "string"}
         }
+      }
+    },
+    %{
+      name: "cost",
+      description:
+        "Read-only: the tokens each turn cost (input, output, cache_read, cache_write), no prices. " <>
+          "A main reads only its own project's turns; a delegate may not read. " <>
+          "Filters: agent, agents, project, account, model, branch, cause_kind (start, message, wake, " <>
+          "operator, subagent, unknown), tool, subagent, from and until (ms). include: \"delegates\" " <>
+          "adds every agent under agent or agents. group_by: any of agent, parent, project, account, " <>
+          "model, branch, cause_kind, chain, tool, day, hour; by tool a turn counts once per tool, " <>
+          "its tokens never split, and shared_turns counts those with more than one. Without " <>
+          "group_by, the rows, newest first. limit (default 100, at most 1000) and next (a cursor).",
+      inputSchema: %{
+        type: "object",
+        properties:
+          Map.merge(
+            Map.new(
+              ~w(agent project account model branch cause_kind tool include next),
+              &{&1, %{type: "string"}}
+            ),
+            %{
+              agents: %{type: "array", items: %{type: "string"}},
+              group_by: %{type: "array", items: %{type: "string"}},
+              subagent: %{type: "boolean"},
+              from: %{type: "integer"},
+              until: %{type: "integer"},
+              limit: %{type: "integer"}
+            }
+          )
       }
     },
     %{
@@ -1385,6 +1420,19 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-487: the turns' costs. The operator reads every row; a main only its own project's, so
+  # one project's main never reads another's spend; a delegate, which answers to its main, none.
+  defp act(%{costs: nil}, _caller, _id, "cost", _args), do: {:refused, :no_costs}
+
+  defp act(ctx, caller, _id, "cost", args) when is_map(args) do
+    {costs, path} = ctx.costs
+
+    with {:ok, query} <- cost_query(args),
+         {:ok, query} <- cost_scope(ctx, caller, query) do
+      costs.read(path, query)
+    end
+  end
+
   # One short line per agent by default, filtered and paged (F-489), because the whole view
   # outgrew Claude Code's tool-output limit; one agent's view (F-436) with `detail: true`. The
   # panel's map, `full: true`, has no page, so only the app's own code (`operate/3`) reads it.
@@ -1942,6 +1990,65 @@ defmodule CodingAgentFramework.MCP do
   # only (F-447), since a main's screen shows what a person typed there.
   # The operator and a main session the tree holds read any screen; any other caller, a
   # delegate or a name the tree does not hold, reads only its own subtree.
+  @cost_keys ~w(agent agents project account model branch cause_kind tool subagent from until
+                include group_by limit next)
+  @cost_groups ~w(agent parent project account model branch cause_kind chain tool day hour)
+  @cost_atoms Map.new(@cost_keys ++ @cost_groups, &{&1, String.to_atom(&1)})
+
+  # The tool's JSON arguments as `TurnCosts.read/2`'s query: only known keys become atoms.
+  defp cost_query(args) do
+    case Enum.find(Map.keys(args), &(&1 not in @cost_keys)) do
+      nil ->
+        groups = args["group_by"] || []
+
+        cond do
+          not (is_list(groups) and Enum.all?(groups, &(&1 in @cost_groups))) ->
+            {:refused, {:bad, :group_by}}
+
+          args["include"] not in [nil, "delegates"] ->
+            {:refused, {:bad, :include}}
+
+          true ->
+            query =
+              for {key, value} <- args, into: %{} do
+                case key do
+                  "group_by" -> {:group_by, Enum.map(value, &@cost_atoms[&1])}
+                  "include" -> {:include, :delegates}
+                  key -> {@cost_atoms[key], value}
+                end
+              end
+
+            {:ok, query}
+        end
+
+      key ->
+        {:refused, {:bad, key}}
+    end
+  end
+
+  defp cost_scope(ctx, caller, query) do
+    if caller == Grants.operator(ctx.grants) do
+      {:ok, query}
+    else
+      {mod, server} = ctx.tracker
+
+      with {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: true) do
+        asked = Map.get(query, :project)
+
+        case Enum.find(tree.agents, &(&1.name == caller)) do
+          %{kind: "main", project: project} when asked in [nil, project] ->
+            {:ok, Map.put(query, :project, project)}
+
+          %{kind: "main"} ->
+            {:refused, :own_project_only}
+
+          _ ->
+            {:refused, :mains_only}
+        end
+      end
+    end
+  end
+
   defp own_subtree(_agents, operator, _agent, operator), do: :ok
 
   defp own_subtree(agents, caller, agent, _operator) do
@@ -2373,6 +2480,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.merge(ctx, %{step: step, cap: cap, tool_timeout: tool_timeout, margin: margin})
       ctx = Map.put(ctx, :tools, tools(efforts))
       ctx = Map.put(ctx, :mover, Keyword.get(opts, :mover))
+      ctx = Map.put(ctx, :costs, Keyword.get(opts, :costs))
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))

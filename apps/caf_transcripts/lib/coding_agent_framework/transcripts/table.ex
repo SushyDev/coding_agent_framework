@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.Transcripts.Table do
   @moduledoc """
   `transcripts_sessions`, one row per transcript a host's `Transcripts` reads, keyed by `{host,
   account, session_id}`, with its fold (`CodingAgentFramework.Transcripts.Fold`) and so its
-  offset; and `transcripts_reads`, one row per `{host, account}` read at least once. Its table
+  offset; and `transcripts_reads`, one row per `{host, account}` read at least once; and the turn costs
+  its reads find, `CodingAgentFramework.TurnCosts`' tables, in the same file and transaction. Its table
   code is `CodingAgentFramework.Reader`'s, from `meta/0`. `Transcripts` is the one writer; any
   process may open the file and read. A `{host, account}` with no read row is `:unread`.
 
@@ -12,19 +13,19 @@ defmodule CodingAgentFramework.Transcripts.Table do
       :unread
   """
 
-  alias CodingAgentFramework.{Reader, Store}
+  alias CodingAgentFramework.{Reader, Store, TurnCosts}
   alias CodingAgentFramework.Transcripts.Fold
 
   @schema """
-  CREATE TABLE IF NOT EXISTS transcripts_sessions (
-    id INTEGER PRIMARY KEY,
-    host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT NOT NULL,
-    fold BLOB NOT NULL, rewrites INTEGER NOT NULL, problem TEXT, written_at INTEGER NOT NULL,
-    UNIQUE (host, account, session_id));
-  CREATE TABLE IF NOT EXISTS transcripts_reads (
-    host TEXT NOT NULL, account TEXT NOT NULL, read_at INTEGER NOT NULL,
-    PRIMARY KEY (host, account));
-  """
+          CREATE TABLE IF NOT EXISTS transcripts_sessions (
+            id INTEGER PRIMARY KEY,
+            host TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT NOT NULL,
+            fold BLOB NOT NULL, rewrites INTEGER NOT NULL, problem TEXT, written_at INTEGER NOT NULL,
+            UNIQUE (host, account, session_id));
+          CREATE TABLE IF NOT EXISTS transcripts_reads (
+            host TEXT NOT NULL, account TEXT NOT NULL, read_at INTEGER NOT NULL,
+            PRIMARY KEY (host, account));
+          """ <> TurnCosts.schema()
 
   @type db :: Store.db()
 
@@ -86,6 +87,32 @@ defmodule CodingAgentFramework.Transcripts.Table do
              [read_at: at]}
 
     Reader.write(meta(), db, writes)
+  end
+
+  @doc """
+  Writes as `write/4` does and, in the same transaction, each session's turn costs, `{account,
+  session_id, taken}` with `taken` as `CodingAgentFramework.TurnCosts.Fold.take/1` gave it
+  (`CodingAgentFramework.TurnCosts.write/5`), so a fold is never saved without the turns it
+  read, nor the turns without their fold (F-487). Answers `{results, turn_ids}`; with no turns,
+  `write/4`'s results and `[]`.
+  """
+  @spec write(db, String.t(), [{String.t(), [{String.t(), map}]}], integer, [
+          {String.t(), String.t(), map}
+        ]) :: {[map], [integer]}
+  def write(db, host, puts, at, []), do: {write(db, host, puts, at), []}
+
+  def write(db, host, puts, at, turns) do
+    writes =
+      for {account, rows} <- puts,
+          do:
+            {[host: host, account: account], for({sid, row} <- rows, do: {:put, sid, row}),
+             [read_at: at]}
+
+    Reader.write(meta(), db, writes, fn ->
+      Enum.flat_map(turns, fn {account, sid, taken} ->
+        TurnCosts.write(db, host, account, sid, taken)
+      end)
+    end)
   end
 
   @doc """
@@ -155,7 +182,7 @@ defmodule CodingAgentFramework.Transcripts.Table do
     fold = load_fold(row.fold)
     files = Map.new(fold.files, fn {agent, f} -> {agent, Map.delete(f, :seam)} end)
     # A call's input and a refusal's are `refusals/2`'s, not every reader's (F-381).
-    kept = Map.drop(fold, [:seam, :message, :inputs, :refusals, :stops])
+    kept = Map.drop(fold, [:seam, :message, :inputs, :refusals, :stops, :costs])
     Map.merge(Map.delete(row, :fold), %{kept | files: files})
   end
 end

@@ -18,6 +18,7 @@ defmodule CafTranscripts.MixProject do
       {:caf_intake, in_umbrella: true},
       {:caf_shell, in_umbrella: true},
       {:caf_store, in_umbrella: true},
+      {:caf_turn_costs, in_umbrella: true},
       {:caf_widgets, in_umbrella: true},
       {:caf_app_widgets, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test},

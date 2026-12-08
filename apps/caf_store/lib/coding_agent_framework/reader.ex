@@ -213,6 +213,17 @@ defmodule CodingAgentFramework.Reader do
     end
   end
 
+  @doc """
+  Writes as `write/3` does, then runs `also`, a function of no arguments, in the same
+  transaction, so what it writes is saved with the rows or not at all. A transaction is always
+  begun. Answers `{results, what also answered}`.
+  """
+  @spec write(meta, Store.db(), [{scope, [change], keyword}], (-> result)) :: {[map], result}
+        when result: term
+  def write(meta, db, writes, also) when is_function(also, 0) do
+    Store.transaction(db, fn -> {Enum.map(writes, &write_scope(meta, db, &1)), also.()} end)
+  end
+
   defp write_scope(meta, db, {scope, changes, read} = write) do
     if idle?(meta, db, write) do
       %{scope: scope, ids: [], keyed: [], first: false}

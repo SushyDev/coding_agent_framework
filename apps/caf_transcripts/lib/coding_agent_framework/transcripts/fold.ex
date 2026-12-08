@@ -140,6 +140,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   meta names a call the fold does not hold still gets its row, from the meta (`file_meta/3`).
   A partial fold's `usage` counts from the cut and is never the session's total.
 
+  **Turn costs** (F-487): `costs` folds each line of the session's own file and of each
+  subagent's into the rows of `CodingAgentFramework.TurnCosts`
+  (`CodingAgentFramework.TurnCosts.Fold`): one per API message, its usage the last line's, its
+  chain and cause, and its tools' result sizes. `Transcripts` takes the rows read since its
+  last save and writes them in the save's transaction; a fold as stored holds none.
+
   A fold an earlier build stored has other keys, so it is read again from the file's start
   (`Transcripts.Table.load_fold/1`), and its interrupts with it.
 
@@ -150,6 +156,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   """
 
   alias CodingAgentFramework.Intake.Injected
+  alias CodingAgentFramework.TurnCosts.Fold, as: TurnFold
   alias CodingAgentFramework.Widget
 
   @seam 64
@@ -203,7 +210,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           problems: [map],
           shells: %{String.t() => map},
           stops: %{String.t() => {String.t(), integer}},
-          problem_count: non_neg_integer
+          problem_count: non_neg_integer,
+          costs: TurnFold.t()
         }
 
   @doc "A fold that has read nothing."
@@ -231,7 +239,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       problems: [],
       shells: %{},
       stops: %{},
-      problem_count: 0
+      problem_count: 0,
+      costs: TurnFold.new()
     }
   end
 
@@ -285,7 +294,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       [cut, rest] ->
         read = cut <> "\n"
         seam = binary_part(read, byte_size(read), -min(byte_size(read), @seam))
-        {:ok, lines(%{new() | offset: at + byte_size(read), seam: seam, partial: true}, rest)}
+        # The turns this read finds are partial: what came before the cut is not counted.
+        fold = %{new() | offset: at + byte_size(read), seam: seam, partial: true}
+        fold = lines(%{fold | costs: TurnFold.cut(fold.costs, nil)}, rest)
+        {:ok, %{fold | costs: TurnFold.uncut(fold.costs, nil)}}
     end
   end
 
@@ -994,6 +1006,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp entry(fold, line, at, agent) do
     case JSON.decode(line) do
       {:ok, %{"type" => type} = e} when type in @read ->
+        fold = costed(fold, type, e, agent)
         e = if agent, do: Map.merge(e, %{"isSidechain" => true, "agentId" => agent}), else: e
         fold |> seen(e) |> read(type, e, at)
 
@@ -1012,6 +1025,74 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       {:error, _} ->
         problem(fold, at, :not_json)
     end
+  end
+
+  # A line's part in the turns' costs (F-487), by the file it is of: `agent` for a subagent's own
+  # file, nil for the session's. A sidechain entry in the session's own file, an older release's
+  # way to write a subagent, gives none: 2.1.322 writes each subagent to its own file.
+  defp costed(fold, _type, %{"isSidechain" => true}, nil), do: fold
+
+  defp costed(fold, "assistant", %{"message" => %{"id" => id} = m} = e, agent)
+       when is_binary(id) do
+    if e["isApiErrorMessage"] == true or e["apiError"] != nil do
+      fold
+    else
+      content = if is_list(m["content"]), do: m["content"], else: []
+
+      line = %{
+        id: id,
+        at: ms(e["timestamp"]),
+        model: text(m["model"]),
+        usage: if(is_map(m["usage"]), do: usage(m["usage"])),
+        calls:
+          for(
+            %{"type" => "tool_use", "id" => call, "name" => name} <- content,
+            is_binary(call) and is_binary(name),
+            do: {call, name}
+          ),
+        cause: agent && file(fold, agent).tool_use_id
+      }
+
+      %{fold | costs: TurnFold.message(fold.costs, agent, line)}
+    end
+  end
+
+  defp costed(fold, "user", %{"message" => %{"content" => content}} = e, agent) do
+    case user_kind(e, content) do
+      {:results, results} ->
+        sizes =
+          for %{"tool_use_id" => call} = r <- results,
+              is_binary(call),
+              do:
+                {call,
+                 if(r["content"] == nil, do: 0, else: byte_size(JSON.encode!(r["content"])))}
+
+        %{fold | costs: TurnFold.results(fold.costs, sizes)}
+
+      :prompt ->
+        texts = prompt_texts(content)
+
+        if Enum.any?(texts, &(&1 in @interrupts)),
+          do: fold,
+          else: %{
+            fold
+            | costs: TurnFold.prompt(fold.costs, agent, e["uuid"], Enum.join(texts, "\n"))
+          }
+
+      _ ->
+        fold
+    end
+  end
+
+  defp costed(fold, _type, _e, _agent), do: fold
+
+  defp usage(u) do
+    %{
+      input: count(u["input_tokens"]),
+      output: count(u["output_tokens"]),
+      cache_read: count(u["cache_read_input_tokens"]),
+      cache_write: count(u["cache_creation_input_tokens"])
+    }
   end
 
   # A sidechain entry is a subagent's, not the session's: only its tool calls are kept, under its
@@ -1652,7 +1733,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   def take_file_from(fold, agent, at, bytes) do
     old = file(fold, agent)
     keep = %{new_file() | tool_use_id: old.tool_use_id, finished: old.finished}
-    fold = %{fold | agent_tools: Map.delete(fold.agent_tools, agent)}
+
+    fold = %{
+      fold
+      | agent_tools: Map.delete(fold.agent_tools, agent),
+        costs: TurnFold.forget(fold.costs, agent)
+    }
 
     case {at, :binary.split(bytes, "\n")} do
       {0, _} ->
@@ -1662,8 +1748,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         {:ok, fold}
 
       {_, [cut, rest]} ->
+        # The turns this read finds are partial, as a main file's first bounded read's are.
         file = %{keep | offset: at + byte_size(cut) + 1, partial: true}
-        take_file(%{fold | files: Map.put(fold.files, agent, file)}, agent, rest)
+        fold = %{fold | files: Map.put(fold.files, agent, file)}
+        {:ok, fold} = take_file(%{fold | costs: TurnFold.cut(fold.costs, agent)}, agent, rest)
+        {:ok, %{fold | costs: TurnFold.uncut(fold.costs, agent)}}
     end
   end
 
@@ -1690,7 +1779,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     %{
       fold
       | files: Map.put(fold.files, agent, file),
-        agent_tools: Map.delete(fold.agent_tools, agent)
+        agent_tools: Map.delete(fold.agent_tools, agent),
+        costs: TurnFold.forget(fold.costs, agent)
     }
   end
 
