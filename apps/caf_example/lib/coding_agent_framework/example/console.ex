@@ -99,7 +99,7 @@ defmodule CodingAgentFramework.Example.Console do
   @doc "The tree: each agent, its kind, parent, account and state, and why it waits."
   @spec agents(pid, boolean) :: :ok
   def agents(caf, all \\ false) do
-    case operate(caf, "agents", %{"all" => all}) do
+    case operate(caf, "agents", %{"all" => all, "full" => true}) do
       {:ok, %{agents: tree}} ->
         rows = Map.new(Agents.rows(info(caf).agents), &{&1.name, &1})
         if tree == [], do: say("no agents")

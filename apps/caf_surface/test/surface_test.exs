@@ -100,7 +100,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   defp settled(parts, ctx) do
     await(
       fn ->
-        {:ok, tree} = MCP.call(parts.mcp, "app-main", "agents", %{})
+        {:ok, tree} = MCP.operate(parts.mcp, "agents", %{"full" => true})
         delegates = Enum.filter(tree.agents, &(&1.kind == "delegate"))
         rows = for d <- delegates, do: Table.get(ctx.sessions, "ws", d.name)
 
@@ -1285,7 +1285,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert is_binary(id)
 
     # The declared main session is the delegate's parent in the tree.
-    {:ok, tree} = MCP.call(parts.mcp, "app-main", "agents", %{})
+    {:ok, tree} = MCP.operate(parts.mcp, "agents", %{"full" => true})
 
     assert [%{name: "app-main", kind: "main"}, %{name: "app-unit-one", parent: "app-main"}] =
              tree.agents
@@ -1602,7 +1602,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert String.starts_with?(p.id, "dialog:#{name}:")
     assert String.ends_with?(p.id, ":start_menu")
 
-    {:ok, tree} = MCP.call(parts.mcp, "app-main", "agents", %{})
+    {:ok, tree} = MCP.operate(parts.mcp, "agents", %{"full" => true})
     assert %{state: "dialog", dialog: dialog} = Enum.find(tree.agents, &(&1.name == name))
 
     assert dialog == %{

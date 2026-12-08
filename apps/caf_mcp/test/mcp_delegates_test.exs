@@ -609,8 +609,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     {:ok, tree} = settle(ctx, 4, &(&1.state == "idle"))
 
-    # `full: true` is the panel's map: the same tree; only the sources' ages move between reads.
-    full = tool(ctx, "app-unit-one", "agents", %{"full" => true})
+    # `full: true` is the panel's map, for the operator only: the same tree; only the sources'
+    # ages move between reads.
+    full = JSON.decode!(JSON.encode!(MCP.json(MCP.operate(ctx.mcp, "agents", %{"full" => true}))))
 
     expected =
       MCP.json(%{tree | agents: Enum.map(tree.agents, &Map.drop(&1, [:session_id, :host]))})
@@ -618,30 +619,40 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert Map.delete(full["ok"], "sources") == Map.delete(expected, "sources")
     assert Map.keys(full["ok"]["sources"]) == Map.keys(expected["sources"])
 
-    # By default the agent's view (F-436): who each is, where and its state, then only what
-    # is set; no path, no empty list, no epoch time, and no fresh source.
+    # By default one short line per agent, in name order (F-489): the same agents the panel's
+    # map holds for this caller, so the scoping is the full answer's.
     [%{"text" => text}] = content(ctx, "app-unit-one", "agents", %{})
-    assert %{"ok" => %{"agents" => agents} = answer} = JSON.decode!(text)
+    assert %{"ok" => %{"agents" => lines} = answer} = JSON.decode!(text)
     # Only the sources not read are named: here the ones the tracker has had no cue for.
     unread = for {topic, "unread"} <- full["ok"]["sources"], into: %{}, do: {topic, "unread"}
     assert unread != %{} and Map.keys(full["ok"]["sources"]) -- Map.keys(unread) != []
-    assert answer == %{"agents" => agents, "stale" => unread}
+    assert answer == %{"agents" => lines, "stale" => unread}
+
+    names = for line <- lines, do: line |> String.split(" ") |> hd()
+    assert names == Enum.sort(for a <- full["ok"]["agents"], do: a["name"])
 
     assert [
-             %{"name" => "main", "kind" => "main", "project" => "app", "parent" => nil} = main,
-             %{"name" => "app-unit-one", "kind" => "delegate", "parent" => "main"} = one,
-             %{"name" => "app-unit-two", "parent" => "main"},
-             %{"name" => "lmain", "kind" => "main", "project" => "lib"},
-             %{"name" => "lib-unit-four", "project" => "lib", "parent" => "lmain"},
-             %{"name" => "lib-unit-three", "project" => "lib", "parent" => "lmain"}
-           ] = agents
+             "app-unit-one delegate idle parent=main project=app" <> _,
+             "app-unit-two delegate idle parent=main project=app" <> _,
+             "lib-unit-four delegate idle parent=lmain project=lib" <> _,
+             "lib-unit-three delegate idle parent=lmain project=lib" <> _,
+             # A main session's state is its session file's (R9 part 2); this one has no process.
+             "lmain main gone project=lib" <> _,
+             "main main gone project=app" <> _
+           ] = lines
+
+    # The filters, over the tool: one main's children in one project.
+    assert %{"ok" => %{"agents" => ["lib-unit-four " <> _, "lib-unit-three " <> _]}} =
+             tool(ctx, "app-unit-one", "agents", %{"parent" => "lmain", "project" => "lib"})
+
+    # `detail: true` with a name is that agent as the F-436 view shows it.
+    assert %{"ok" => %{"agents" => [one]}} =
+             tool(ctx, "app-unit-one", "agents", %{"detail" => true, "name" => "app-unit-one"})
 
     always = ~w(account kind name parent project state)
-    assert Enum.all?(agents, &(always -- Map.keys(&1) == []))
-    assert Enum.all?(agents, &(Map.keys(&1) -- (always -- ~w(last bg)) == []))
-    assert %{"account" => "work", "state" => "idle"} = one
-    # A main session's state is its session file's (R9 part 2); this one has no process.
-    assert %{"state" => "gone"} = main
+    assert always -- Map.keys(one) == []
+    assert Map.keys(one) -- (always ++ ~w(last bg)) == []
+    assert %{"account" => "work", "state" => "idle", "parent" => "main"} = one
 
     report(:agents, byte_size(JSON.encode!(full)), byte_size(text))
     assert byte_size(text) * 2 < byte_size(JSON.encode!(full))

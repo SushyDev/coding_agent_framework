@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.RealCase do
   # tmux server for a person to read.
   defp end_run(ctx) do
     if Process.alive?(ctx.run) do
-      case CodingAgentFramework.MCP.operate(ctx.mcp, "agents", %{"all" => false}) do
+      case CodingAgentFramework.MCP.operate(ctx.mcp, "agents", %{"all" => false, "full" => true}) do
         {:ok, %{agents: tree}} ->
           for %{name: name, kind: "delegate"} <- tree,
               String.starts_with?(name, ctx.project),
@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.RealCase do
   """
   def agent(ctx, name, all \\ false) do
     {:ok, %{agents: tree}} =
-      CodingAgentFramework.MCP.operate(ctx.mcp, "agents", %{"all" => all})
+      CodingAgentFramework.MCP.operate(ctx.mcp, "agents", %{"all" => all, "full" => true})
 
     Enum.find(tree, &(&1.name == name))
   end
