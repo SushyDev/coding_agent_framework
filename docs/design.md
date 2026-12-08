@@ -5205,6 +5205,15 @@ bounded `RunBoundHolds`. Breaks: `PushOnly` (only the stream writes the end, so 
 it), `FollowNewJob` (the boot sends a new job instead of reading the sent one), `RerunUnsafe`
 and `DeadlineIsLost` (a passed deadline alone marks the run lost).
 
+`TurnCost.tla` (F-487) models a turn's cost row: a transcript grows by lines, an API message's
+lines can be cut across two reads, the reader saves its fold and the rows of what it read in
+one transaction, it can crash between reads, a fold that read nothing starts from a cut near
+the file's end, and the file can be rewritten. `TurnCost_Safety` checks `NoDouble` (a message
+has at most one row), `NoRowLost` (every message a saved fold read has its row, with the last
+line's usage, through crashes and a rewrite), `FinishedOneRow`, `PartialMarked` and the action
+property `RowsKept`. Breaks: `RowsOutsideFold` (the rows are written after the fold, so a
+crash loses them) and `InsertNotUpsert` (a message cut across reads gets two rows).
+
 `RemotePlace.tla` (F-304) models where a run goes when its entry names two other hosts and then
 the workstation: the choice from what `Hosts` keeps, the placement's find, the one fallback on a
 placement found away, the lease, the start settled by its reply or the fence, the host away
