@@ -4028,6 +4028,15 @@ what is left of the fix's bound. A line written since the fold, such as a turn t
 began by itself, moves the state, and the stop is refused `{:moved, now}` with nothing ended;
 a read that runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended. Each shell
 run of that read takes what is left of the bound, so `Stream` answers within it (F-363).
+A stop of an interactive delegate compares its state without the offset (F-513,
+`StopClaim.tla`). Its offset is Intake's newest hook row of the session, and an idle delegate
+still gets rows: a hook's output, a relayed notice. `Sessions` reads the session file idle, and
+no row sending to it, in the step that ends it, so the offset guards no turn there. Compared,
+it refused the stop of a finished delegate whose report was taken each time a row came between
+the claim and the act (`InteractiveStops`; `Break_StopClaim_OffsetInStopClaim`). A headless
+stop keeps the offset: only equal offsets say `Stream`'s fold, which `end_session` checks,
+still shows the turn as it is (`NoCutTurn`; `Break_StopClaim_NoOffsetHeadless`). An interrupt
+and an answer compare the whole state, as before.
 
 **The operator** acts through these same tools and checks, as the parent of every main session
 (F-109). No agent messages the operator: it is no agent's addressee, and an agent reaches a

@@ -931,6 +931,37 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
   end
 
+  # F-513, StopClaim.tla's InteractiveStops: a finished delegate whose report was taken still
+  # gets writes, such as a hook's row or a relayed notice. Its parent's stop, claimed before
+  # them, is not refused moved: an interactive stop compares its state without the offset.
+  test "a stop of a finished interactive delegate goes though its log grew since the claim",
+       ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
+               interactive: true
+             )
+
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user("Go.\n\n[delivery #{u}]"), reply("m1", "Done.")])
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert {:ok, %{status: "delivered"}} = settled(ctx, u)
+    parent_takes(ctx, u)
+
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert %{status: "finished", report: "taken", held: [], moving: false} = state
+
+    lines(path, [%{"type" => "system", "subtype" => "away_summary", "content" => "Idle."}])
+    body = %{"hook_event_name" => "Notification", "session_id" => sid, "message" => "Idle."}
+    assert {:ok, :stored} = Intake.post(ctx.intake, "work", JSON.encode!(body))
+
+    {:ok, now} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert now.offset > state.offset
+    assert Map.delete(now, :offset) == Map.delete(state, :offset)
+
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+  end
+
   # F-284, Delivery.tla's MarkLost: the Mailbox makes the brief's mark later than the start's
   # call waits for it (a loaded host). The start is refused, and starts nothing; the mark is
   # undone and the brief ended before its answer, so the branch's next start goes, its own brief
