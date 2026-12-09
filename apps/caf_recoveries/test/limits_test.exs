@@ -817,6 +817,40 @@ defmodule CodingAgentFramework.LimitsTest do
     refute_received {:move, _, _, _, _}
   end
 
+  # AccountLimit.tla's Unmark (F-498c): an idle delegate draws no reading of its own, so its
+  # account's mark follows the account's record. It stays while `Usage` is unread or holds that
+  # limit, and clears with no word once `Usage` holds it no longer, the reset days away. A mark
+  # written before F-498 (no `read_on`), answered leave, clears the same way.
+  test "an account's mark clears once the account's record no longer holds its limit", ctx do
+    far = 1_000_000 + 3 * 3600
+    agent!(ctx, "app-d1", kind: "delegate")
+    agent!(ctx, "app-d2", kind: "delegate")
+    turn!(ctx, "app-d1", true)
+    usage!(ctx, far)
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:allowance, 1_000_500_000}}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "idle"
+    assert %{"account" => true, "until" => ^far} = limit(ctx, "app-d1")
+
+    old = %{"until" => far, "window" => "seven_day", "line" => nil, "account" => true}
+    assert {:ok, _} = Sessions.put_limit(ctx.sessions, "app-d2", Map.put(old, "step", "left"))
+
+    Agent.update(ctx.world, &Map.put(&1, :usage, :unread))
+    assert {:ok, _} = Limits.check(healer)
+    assert %{"account" => true} = limit(ctx, "app-d1")
+    assert %{"step" => "left"} = limit(ctx, "app-d2")
+
+    under = %{limited_until: nil, limit_window: nil, can_spend: false}
+    Agent.update(ctx.world, &Map.put(&1, :usage, {:ok, %{readings: %{"work" => under}}}))
+    assert settle(healer, ctx, "app-d1") == nil
+    assert limit(ctx, "app-d1") == nil
+    assert limit(ctx, "app-d2") == nil
+    refute_received {:word, _, _, _}
+    refute_received {:go_on, _, _, _}
+    refute_received {:move, _, _, _, _}
+  end
+
   # The one shape: a kind off the list is asked in the Watch, and nothing acts.
   test "a press off the list is asked, never made", ctx do
     {:ok, _} = Watch.remedies(ctx.watch, {:revoke, "limit_menu", "sam"})

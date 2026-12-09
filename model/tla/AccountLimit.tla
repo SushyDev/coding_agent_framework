@@ -24,6 +24,14 @@
 (* A limit the account reached is never dropped: a reading after it shows *)
 (* the window full, and a reading before it is older (OwnLimitHeld).       *)
 (*                                                                         *)
+(* The healer marks each running delegate on an account with the limit    *)
+(* Usage holds (F-416b), and the delegate's mailbox holds while the mark   *)
+(* stands. The mark follows the account's record (F-498c, Unmark): it      *)
+(* clears at its reset, and once Usage no longer holds that limit. It      *)
+(* needs no reading of the delegate's own session, which an idle one never *)
+(* draws (MarkFollowsRecord), and a mark the record holds stays            *)
+(* (MarkKeptWhileHeld).                                                    *)
+(*                                                                         *)
 (* Readings are taken as true at their time. A window's reset is the pair  *)
 (* (account, window); resets are not ordered here, so a record of another  *)
 (* window never replaces the account's own current one. In the code a     *)
@@ -34,12 +42,14 @@
 (* taken, the design before), TakeLate (a line older than a reading under  *)
 (* the limit taken, as after a restart or from an unmarked copy),          *)
 (* KeepAgainstReading (a held record never checked against the reading),   *)
-(* and DropOlderReading (a reading older than the record decides, which    *)
-(* would drop a limit the account reached).                                *)
+(* DropOlderReading (a reading older than the record decides, which would  *)
+(* drop a limit the account reached), and KeepMark (a row's mark clears    *)
+(* only at its reset, the design before F-498c).                           *)
 (*                                                                         *)
 (* Models CodingAgentFramework.Usage (take_lines/3, take_limit/4,          *)
-(* drop_foreign/2, row/3) and CodingAgentFramework.Transcripts.Copy (the   *)
-(* copy's marker, copied_at/1).                                            *)
+(* drop_foreign/2, row/3), CodingAgentFramework.Transcripts.Copy (the      *)
+(* copy's marker, copied_at/1) and CodingAgentFramework.Limits (mark/2,    *)
+(* step_limited/5 and dropped?/3, for an account's mark).                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -52,7 +62,7 @@ CONSTANTS
     Break
 
 Breaks == {"none", "MoveCopyTaken", "ResumeCopyTaken", "TakeLate", "KeepAgainstReading",
-           "DropOlderReading"}
+           "DropOlderReading", "KeepMark"}
 
 ASSUME Break \in Breaks
 
@@ -76,9 +86,10 @@ VARIABLES
     held,       \* each account's limit, as Usage holds it
     rd,         \* each account's reading, as Usage holds it
     copies,
-    restarts
+    restarts,
+    mark        \* the limit the healer marked a delegate row on each account with (F-416b)
 
-vars == <<t, win, full, lines, seen, held, rd, copies, restarts>>
+vars == <<t, win, full, lines, seen, held, rd, copies, restarts, mark>>
 
 Has(h) == h.from # "-"
 \* Its reset is ahead.
@@ -115,32 +126,33 @@ Init ==
     /\ rd = [x \in Accounts |-> NoReading]
     /\ copies = 0
     /\ restarts = 0
+    /\ mark = [x \in Accounts |-> NoLimit]
 
 Tick ==
     /\ t < MaxT
     /\ t' = t + 1
-    /\ UNCHANGED <<win, full, lines, seen, held, rd, copies, restarts>>
+    /\ UNCHANGED <<win, full, lines, seen, held, rd, copies, restarts, mark>>
 
 \* An agent on x hits its window's limit and writes the record into its transcript.
 Hit(x) ==
     /\ ~full[x]
     /\ full' = [full EXCEPT ![x] = TRUE]
     /\ lines' = [lines EXCEPT ![x] = @ \cup {[from |-> x, win |-> win[x], at |-> t, copy |-> "none"]}]
-    /\ UNCHANGED <<t, win, seen, held, rd, copies, restarts>>
+    /\ UNCHANGED <<t, win, seen, held, rd, copies, restarts, mark>>
 
 \* x's window resets: the whole room again.
 Renew(x) ==
     /\ win[x] < MaxWin
     /\ win' = [win EXCEPT ![x] = @ + 1]
     /\ full' = [full EXCEPT ![x] = FALSE]
-    /\ UNCHANGED <<t, lines, seen, held, rd, copies, restarts>>
+    /\ UNCHANGED <<t, lines, seen, held, rd, copies, restarts, mark>>
 
 \* A transcript copied from x to y: by a move, by a resume on y, or with no marker.
 Copy(x, y, how) ==
     /\ x # y /\ copies < MaxCopies /\ lines[x] # {}
     /\ lines' = [lines EXCEPT ![y] = @ \cup {[l EXCEPT !.copy = how] : l \in lines[x]}]
     /\ copies' = copies + 1
-    /\ UNCHANGED <<t, win, full, seen, held, rd, restarts>>
+    /\ UNCHANGED <<t, win, full, seen, held, rd, restarts, mark>>
 
 \* The account's status line (or a headless session's stream) gives a newer reading; a held
 \* record it decides against is dropped.
@@ -150,35 +162,53 @@ Read(x) ==
        IN /\ rd' = [rd EXCEPT ![x] = r]
           /\ held' = IF Break # "KeepAgainstReading" /\ Drops(x, held[x], r)
                      THEN [held EXCEPT ![x] = NoLimit] ELSE held
-    /\ UNCHANGED <<t, win, full, lines, seen, copies, restarts>>
+    /\ UNCHANGED <<t, win, full, lines, seen, copies, restarts, mark>>
 
 \* Usage reads a limit line under x once, and takes it or not.
 TakeLine(x, l) ==
     /\ l \in lines[x] \ seen[x]
     /\ seen' = [seen EXCEPT ![x] = @ \cup {l}]
     /\ held' = IF Takes(x, l) THEN [held EXCEPT ![x] = l] ELSE held
-    /\ UNCHANGED <<t, win, full, lines, rd, copies, restarts>>
+    /\ UNCHANGED <<t, win, full, lines, rd, copies, restarts, mark>>
 
 \* A held limit past its reset reads as none.
 Expire(x) ==
     /\ Has(held[x]) /\ ~Current(held[x])
     /\ held' = [held EXCEPT ![x] = NoLimit]
-    /\ UNCHANGED <<t, win, full, lines, seen, rd, copies, restarts>>
+    /\ UNCHANGED <<t, win, full, lines, seen, rd, copies, restarts, mark>>
 
 \* Usage restarts: the lines it read are forgotten; its table (held, rd) stays.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
     /\ seen' = [x \in Accounts |-> {}]
-    /\ UNCHANGED <<t, win, full, lines, held, rd, copies>>
+    /\ UNCHANGED <<t, win, full, lines, held, rd, copies, mark>>
+
+\* The healer marks a running delegate on x that has no limit of its own with x's held limit
+\* (Limits' mark/2, F-416b). Its mailbox holds while the mark stands.
+MarkRow(x) ==
+    /\ Current(held[x]) /\ ~Has(mark[x])
+    /\ mark' = [mark EXCEPT ![x] = held[x]]
+    /\ UNCHANGED <<t, win, full, lines, seen, held, rd, copies, restarts>>
+
+\* The mark follows the account's record (F-498c): it clears at its reset, and once Usage no
+\* longer holds that limit (dropped, expired or replaced). The row's own session draws no reading
+\* for this: an idle delegate draws none. Under KeepMark it clears only at its reset, the design
+\* before.
+Unmark(x) ==
+    /\ Has(mark[x])
+    /\ ~Current(mark[x]) \/ (Break # "KeepMark" /\ mark[x] # held[x])
+    /\ mark' = [mark EXCEPT ![x] = NoLimit]
+    /\ UNCHANGED <<t, win, full, lines, seen, held, rd, copies, restarts>>
 
 Next ==
     \/ Tick \/ Restart
-    \/ \E x \in Accounts : Hit(x) \/ Renew(x) \/ Read(x) \/ Expire(x)
+    \/ \E x \in Accounts : Hit(x) \/ Renew(x) \/ Read(x) \/ Expire(x) \/ MarkRow(x) \/ Unmark(x)
     \/ \E x, y \in Accounts, how \in Hows : Copy(x, y, how)
     \/ \E x \in Accounts, l \in Lines : TakeLine(x, l)
 
-Spec == Init /\ [][Next]_vars
+\* The healer runs at each cue of Usage (its `usage` topic), so an enabled Unmark is taken.
+Spec == Init /\ [][Next]_vars /\ \A x \in Accounts : WF_vars(Unmark(x))
 
 TypeOK ==
     /\ t \in 0..MaxT
@@ -187,6 +217,16 @@ TypeOK ==
     /\ \A x \in Accounts : lines[x] \subseteq Lines /\ seen[x] \subseteq Lines
     /\ held \in [Accounts -> Lines \cup {NoLimit}]
     /\ rd \in [Accounts -> Readings]
+    /\ mark \in [Accounts -> Lines \cup {NoLimit}]
+
+\* (F-498c) A row's mark that the account's record no longer holds clears, with no reading of
+\* the row's own session: its mailbox never holds on a limit Usage has dropped.
+MarkFollowsRecord ==
+    \A x \in Accounts : (Has(mark[x]) /\ mark[x] # held[x]) ~> (~Has(mark[x]) \/ mark[x] = held[x])
+
+\* A mark the account's record still holds, its reset ahead, stays.
+MarkKeptWhileHeld ==
+    [][\A x \in Accounts : (Current(mark[x]) /\ mark[x] = held[x]) => mark'[x] = mark[x]]_vars
 
 \* (a) A record a move or a resume copied is never the account's limit.
 NoCopyHeld == \A x \in Accounts : held[x].copy \notin {"move", "resume"}
