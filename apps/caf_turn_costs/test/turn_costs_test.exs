@@ -1,0 +1,316 @@
+defmodule CodingAgentFramework.TurnCostsTest do
+  use ExUnit.Case, async: true
+
+  alias CodingAgentFramework.{Store, TestHost, TurnCosts}
+  alias CodingAgentFramework.TurnCosts.Fold
+
+  doctest CodingAgentFramework.TurnCosts
+  doctest CodingAgentFramework.TurnCosts.Fold
+
+  # The columns of `agents` the attribution reads, as `Sessions.Table` names them.
+  @agents """
+  CREATE TABLE IF NOT EXISTS agents (
+    id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+    parent TEXT, project TEXT, account TEXT, session_id TEXT, branch TEXT, worktree TEXT);
+  CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY, uuid TEXT NOT NULL, kind TEXT);
+  """
+
+  setup do
+    path = Path.join(TestHost.test_dir(), "caf.db")
+    {:ok, db} = Store.open(path, TurnCosts.schema() <> @agents)
+    %{path: path, db: db}
+  end
+
+  defp agent(db, name, parent, project, session) do
+    Store.insert(db, "agents",
+      host: "h",
+      name: name,
+      kind: if(parent, do: "delegate", else: "main"),
+      parent: parent,
+      project: project,
+      account: "work",
+      session_id: session,
+      branch: "b-#{name}",
+      worktree: "/w/#{name}"
+    )
+  end
+
+  defp usage(input, output, read \\ 0, write \\ 0),
+    do: %{input: input, output: output, cache_read: read, cache_write: write}
+
+  defp row(id, at, opts \\ []) do
+    calls = Keyword.get(opts, :calls, [])
+
+    Map.merge(
+      %{
+        message_id: id,
+        at: at,
+        model: Keyword.get(opts, :model, "opus"),
+        subagent: Keyword.get(opts, :subagent),
+        chain: Keyword.get(opts, :chain, "u1"),
+        cause_kind: Keyword.get(opts, :cause, "operator"),
+        cause_id: Keyword.get(opts, :cause_id),
+        calls: calls,
+        tools: Enum.map(calls, &elem(&1, 1)),
+        partial: Keyword.get(opts, :partial, false)
+      },
+      Keyword.get(opts, :usage, usage(10, 1))
+    )
+  end
+
+  defp write(db, session, rows, results \\ []) do
+    Store.transaction(db, fn ->
+      TurnCosts.write(db, "h", "work", session, %{rows: rows, results: results})
+    end)
+  end
+
+  describe "the write" do
+    test "a message written twice is one row with the newest usage and all its calls", %{
+      db: db,
+      path: path
+    } do
+      agent(db, "app-main", nil, "app", "s1")
+      [id] = write(db, "s1", [row("m1", 100, usage: usage(5, 1), calls: [{"t1", "Read"}])])
+
+      [^id] =
+        write(db, "s1", [
+          row("m1", 100, usage: usage(5, 9), calls: [{"t1", "Read"}, {"t2", "Bash"}])
+        ])
+
+      {:ok, %{rows: [r], totals: totals}} = TurnCosts.read(path, [])
+
+      assert {r.output, r.tools, r.agent, r.project, r.branch} ==
+               {9, ["Read", "Bash"], "app-main", "app", "b-app-main"}
+
+      assert totals.turns == 1
+    end
+
+    test "the attribution is the first write's, so a later agents row changes no row", %{
+      db: db,
+      path: path
+    } do
+      agent(db, "app-main", nil, "app", "s1")
+      write(db, "s1", [row("m1", 100)])
+      Store.query(db, "UPDATE agents SET branch = 'other'", [])
+      write(db, "s1", [row("m1", 100, usage: usage(10, 5)), row("m2", 200)])
+      {:ok, %{rows: rows}} = TurnCosts.read(path, [])
+
+      assert Enum.map(rows, &{&1.message_id, &1.branch}) == [
+               {"m2", "other"},
+               {"m1", "b-app-main"}
+             ]
+    end
+
+    test "a result's bytes land on its call's row, nil until then", %{db: db, path: path} do
+      write(db, "s1", [row("m1", 100, calls: [{"t1", "Read"}])])
+      {:ok, %{rows: [r]}} = TurnCosts.read(path, [])
+      assert r.result_bytes == nil
+      write(db, "s1", [], [{"t1", 1234}])
+      {:ok, %{rows: [r]}} = TurnCosts.read(path, [])
+      assert r.result_bytes == 1234
+    end
+
+    test "a session with no agents row has no attribution", %{db: db, path: path} do
+      write(db, "s9", [row("m1", 100)])
+      {:ok, %{rows: [r]}} = TurnCosts.read(path, [])
+      assert {r.agent, r.project} == {nil, nil}
+    end
+
+    test "a partial row stays partial when a later read writes it again", %{db: db, path: path} do
+      write(db, "s1", [row("m1", 100, partial: true)])
+      write(db, "s1", [row("m1", 100, usage: usage(10, 7))])
+      {:ok, %{rows: [r], partial: partial}} = TurnCosts.read(path, [])
+      assert {r.partial, partial} == {true, true}
+    end
+  end
+
+  describe "the read" do
+    setup %{db: db} do
+      agent(db, "app-main", nil, "app", "s-main")
+      agent(db, "app-unit", "app-main", "app", "s-unit")
+      agent(db, "app-unit-review", "app-unit", "app", "s-review")
+      agent(db, "web-main", nil, "web", "s-web")
+
+      write(db, "s-main", [
+        row("m1", 1_000, cause: "start", calls: [{"a", "Read"}, {"b", "Bash"}]),
+        row("m2", 3_600_000, cause: "message", cause_id: "d1", calls: [{"c", "Read"}])
+      ])
+
+      write(db, "s-unit", [
+        row("m3", 2_000, model: "sonnet", usage: usage(100, 10, 50, 5)),
+        row("m4", 2_500, subagent: "ag1", cause: "subagent", cause_id: "tu-9")
+      ])
+
+      write(db, "s-review", [row("m5", 3_000, calls: [{"d", "Grep"}])])
+      write(db, "s-web", [row("m6", 4_000, model: "sonnet", partial: true)])
+      write(db, "s-main", [], [{"a", 10}, {"b", 20}, {"c", 5}, {"d", 7}])
+      Store.insert(db, "messages", uuid: "d1", kind: "brief")
+      :ok
+    end
+
+    defp ids(%{rows: rows}), do: Enum.map(rows, & &1.message_id)
+
+    test "with no group_by answers the rows, newest first, with the message's kind", %{path: path} do
+      {:ok, read} = TurnCosts.read(path, [])
+      assert ids(read) == ~w(m2 m6 m5 m4 m3 m1)
+      assert hd(read.rows).message_kind == "brief"
+      assert read.partial == true
+      assert read.totals.turns == 6
+    end
+
+    test "each filter", %{path: path} do
+      read = fn q -> with {:ok, r} <- TurnCosts.read(path, q), do: ids(r) end
+      assert read.(agent: "app-unit") == ~w(m4 m3)
+      assert read.(agents: ["app-unit", "web-main"]) == ~w(m6 m4 m3)
+      assert read.(project: "web") == ~w(m6)
+      assert read.(account: "work") |> length() == 6
+      assert read.(model: "sonnet") == ~w(m6 m3)
+      assert read.(branch: "b-app-unit-review") == ~w(m5)
+      assert read.(cause_kind: "subagent") == ~w(m4)
+      assert read.(tool: "Read") == ~w(m2 m1)
+      assert read.(subagent: true) == ~w(m4)
+      assert read.(subagent: false) |> length() == 5
+      assert read.(from: 2_000, until: 3_000) == ~w(m4 m3)
+      assert read.(project: "app", subagent: false, from: 2_000) == ~w(m2 m5 m3)
+    end
+
+    test "partial says whether a row the filters take came from a cut", %{path: path} do
+      assert {:ok, %{partial: false}} = TurnCosts.read(path, project: "app")
+      assert {:ok, %{partial: true}} = TurnCosts.read(path, project: "web")
+    end
+
+    test "include: :delegates takes every agent under one, two levels down", %{path: path} do
+      {:ok, r} = TurnCosts.read(path, agent: "app-main", include: :delegates)
+      assert ids(r) == ~w(m2 m5 m4 m3 m1)
+      {:ok, r} = TurnCosts.read(path, agent: "app-unit", include: :delegates)
+      assert ids(r) == ~w(m5 m4 m3)
+      {:ok, r} = TurnCosts.read(path, agent: "app-main")
+      assert ids(r) == ~w(m2 m1)
+    end
+
+    test "each group_by key", %{path: path} do
+      keys = ~w(agent parent project account model branch cause_kind chain tool day hour)a
+
+      for key <- keys do
+        {:ok, %{groups: groups, totals: totals}} = TurnCosts.read(path, group_by: [key])
+        assert Enum.all?(groups, &(Map.keys(&1.key) == [key])), "#{key}"
+        assert totals.turns == 6
+
+        unless key == :tool,
+          do: assert(Enum.sum(Enum.map(groups, & &1.turns)) == 6, "#{key}")
+      end
+
+      {:ok, %{groups: groups}} = TurnCosts.read(path, group_by: [:agent])
+      # The most tokens first: app-unit's 100 input and 50 cache read lead.
+      assert hd(groups).key == %{agent: "app-unit"}
+      assert hd(groups).cache_read == 50
+
+      {:ok, %{groups: groups}} = TurnCosts.read(path, group_by: [:hour])
+      assert Enum.map(groups, & &1.key.hour) |> Enum.sort() == ["1970-01-01T00", "1970-01-01T01"]
+
+      {:ok, %{groups: groups}} = TurnCosts.read(path, group_by: [:day, :project])
+
+      assert Enum.sort(Enum.map(groups, & &1.key)) == [
+               %{day: "1970-01-01", project: "app"},
+               %{day: "1970-01-01", project: "web"}
+             ]
+    end
+
+    test "grouping by tool counts a turn once per tool and says which it shares", %{path: path} do
+      {:ok, %{groups: groups, totals: totals}} =
+        TurnCosts.read(path, group_by: [:tool], project: "app")
+
+      by = Map.new(groups, &{&1.key.tool, &1})
+      assert {by["Read"].turns, by["Read"].shared_turns, by["Read"].result_bytes} == {2, 1, 15}
+      assert {by["Bash"].turns, by["Bash"].shared_turns, by["Bash"].result_bytes} == {1, 1, 20}
+      assert {by["Grep"].turns, by["Grep"].shared_turns} == {1, 0}
+      assert by[nil].turns == 2
+      # The totals count each turn once, its tokens never split.
+      assert {totals.turns, totals.input, totals.shared_turns} == {5, 140, 1}
+    end
+
+    test "the cursor pages the rows without doubles or gaps", %{path: path} do
+      pages =
+        Stream.unfold({:start, nil}, fn
+          :done ->
+            nil
+
+          {_, next} ->
+            {:ok, read} = TurnCosts.read(path, limit: 2, next: next)
+            {ids(read), if(read.next, do: {:more, read.next}, else: :done)}
+        end)
+        |> Enum.to_list()
+
+      assert pages == [~w(m2 m6), ~w(m5 m4), ~w(m3 m1)]
+    end
+
+    test "the cursor pages the groups", %{path: path} do
+      {:ok, first} = TurnCosts.read(path, group_by: [:agent], limit: 3)
+      {:ok, second} = TurnCosts.read(path, group_by: [:agent], limit: 3, next: first.next)
+      assert second.next == nil
+      keys = Enum.map(first.groups ++ second.groups, & &1.key.agent)
+      assert Enum.sort(keys) == ~w(app-main app-unit app-unit-review web-main)
+    end
+
+    test "a query out of shape is refused by its key", %{path: path} do
+      assert TurnCosts.read(path, color: "red") == {:refused, {:bad, :color}}
+      assert TurnCosts.read(path, group_by: [:price]) == {:refused, {:bad, :group_by}}
+      assert TurnCosts.read(path, limit: 1_001) == {:refused, {:bad, :limit}}
+      assert TurnCosts.read(path, include: :delegates) == {:refused, {:bad, :include}}
+      assert TurnCosts.read(path, next: "nope") == {:refused, {:bad, :next}}
+      assert TurnCosts.read(path, subagent: "yes") == {:refused, {:bad, :subagent}}
+      assert TurnCosts.read(path, from: "today") == {:refused, {:bad, :from}}
+      {:ok, %{next: rows_cursor}} = TurnCosts.read(path, limit: 1)
+
+      assert TurnCosts.read(path, group_by: [:agent], next: rows_cursor) ==
+               {:refused, {:bad, :next}}
+    end
+  end
+
+  test "a store with no cost table answers none" do
+    path = Path.join(TestHost.test_dir(), "empty.db")
+    {:ok, _db} = Store.open(path, "CREATE TABLE IF NOT EXISTS t (a TEXT);")
+    assert {:ok, %{rows: [], totals: %{turns: 0}, partial: false}} = TurnCosts.read(path, [])
+  end
+
+  describe "the fold" do
+    test "a cut stream's first prompt is not the session's start" do
+      costs = Fold.new() |> Fold.cut(nil)
+      costs = Fold.message(costs, nil, %{id: "m0", at: 1, model: nil, usage: nil, calls: []})
+      costs = costs |> Fold.uncut(nil) |> Fold.prompt(nil, "u2", "go on")
+      costs = Fold.message(costs, nil, %{id: "m1", at: 2, model: nil, usage: nil, calls: []})
+      {%{rows: [cut_turn, later]}, _} = Fold.take(costs)
+      assert {cut_turn.cause_kind, cut_turn.chain, cut_turn.partial} == {"unknown", nil, true}
+      assert {later.cause_kind, later.chain, later.partial} == {"operator", "u2", false}
+    end
+
+    test "each cause from its marker" do
+      cause = fn costs, text ->
+        costs = Fold.prompt(costs, nil, "u", text)
+        costs = Fold.message(costs, nil, %{id: text, at: 1, model: nil, usage: nil, calls: []})
+        {%{rows: [r]}, costs} = Fold.take(costs)
+        {{r.cause_kind, r.cause_id}, costs}
+      end
+
+      {start, costs} = cause.(Fold.new(), "hello")
+      {message, costs} = cause.(costs, "Do it.\n\n[delivery d-2]")
+      {wake, costs} = cause.(costs, "[framework] a message is waiting for you. [wake w-1]")
+      {operator, _} = cause.(costs, "and this")
+
+      assert [start, message, wake, operator] == [
+               {"start", nil},
+               {"message", "d-2"},
+               {"wake", "w-1"},
+               {"operator", nil}
+             ]
+    end
+
+    test "a subagent's turns are its own, caused by the parent's call" do
+      costs = Fold.prompt(Fold.new(), "ag1", "su1", "look around")
+      line = %{id: "m1", at: 1, model: nil, usage: nil, calls: [], cause: "tu-9"}
+      {%{rows: [r]}, _} = Fold.take(Fold.message(costs, "ag1", line))
+      assert {r.subagent, r.cause_kind, r.cause_id, r.chain} == {"ag1", "subagent", "tu-9", "su1"}
+    end
+  end
+end

@@ -857,7 +857,8 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
   `caf_refusals`, the tool calls Claude Code refused, which the operator reads beside it
   (F-381);
 - `Sessions` holds `caf_sessions`, `caf_mover`, `caf_stream`, `caf_inlet`, `caf_screen`,
-  `caf_intake`, `caf_registry`, `caf_transcripts`, `caf_sampler`, `caf_cli`, `caf_accounts`,
+  `caf_intake`, `caf_registry`, `caf_transcripts`, `caf_turn_costs` (each turn's token
+  cost, written with the transcript's fold, F-487), `caf_sampler`, `caf_cli`, `caf_accounts`,
   `caf_logins` (each account's login, checked before a start, F-181) and `caf_tmux`;
 - `Mailbox` holds `caf_mailbox`;
 - `Team` holds `caf_delegates`, `caf_mains`, `caf_grants` and `caf_mcp`, and `caf_records`,
@@ -887,6 +888,7 @@ flowchart BT
   subgraph io["Readers and writers"]
     registry[caf_registry]
     transcripts[caf_transcripts]
+    turn_costs[caf_turn_costs]
     intake[caf_intake]
     accounts[caf_accounts]
     logins[caf_logins]
@@ -957,7 +959,8 @@ flowchart BT
   tmux --> shell
   tool_home --> shell
   tracker --> sessions & store
-  transcripts --> intake & shell & store & widgets
+  transcripts --> intake & shell & store & turn_costs & widgets
+  turn_costs --> store
   usage --> accounts & store & transcripts
   watch --> store
 ```

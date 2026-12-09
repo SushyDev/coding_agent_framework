@@ -333,7 +333,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert Enum.map(listed, & &1["name"]) ==
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
-               ~w(service_restart service_stop service_hand agents look screen transcript) ++
+               ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
                ~w(interrupt answer resume stop move ask reload)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
@@ -1073,7 +1073,7 @@ defmodule CodingAgentFramework.MCPTest do
                "tools" =>
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
-                   ~w(service_restart service_stop service_hand agents look screen transcript) ++
+                   ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
                    ~w(interrupt answer resume stop move ask merge reload)
              }
            }

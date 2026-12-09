@@ -55,6 +55,7 @@ defmodule CafSurface.MixProject do
       {:caf_tool_home, in_umbrella: true},
       {:caf_tracker, in_umbrella: true},
       {:caf_transcripts, in_umbrella: true},
+      {:caf_turn_costs, in_umbrella: true},
       {:caf_usage, in_umbrella: true},
       {:caf_watch, in_umbrella: true},
       {:bandit, "~> 1.14"},

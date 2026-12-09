@@ -47,6 +47,11 @@ defmodule CodingAgentFramework.Transcripts do
   counts it in `rewrites`. After a write that changed an account's rows, or its first read,
   `notify` gets a cue with the account's topic and the row ids, never the data, as `Registry`'s
   does: `%{topic: "transcripts:<host>:<account>", ids: ids}`.
+
+  **Turn costs** (F-487): each read writes the cost rows of the turns it read
+  (`CodingAgentFramework.TurnCosts`) in the transaction that saves the folds, so a restart
+  neither loses nor doubles a turn (`model/tla/TurnCost.tla`), and cues
+  `turn_costs:<host>` with their ids.
   """
 
   use GenServer
@@ -54,6 +59,7 @@ defmodule CodingAgentFramework.Transcripts do
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Programs, Reader, Shell}
   alias CodingAgentFramework.Transcripts.{AppPages, Fold, Shows, Table}
+  alias CodingAgentFramework.TurnCosts.Fold, as: TurnFold
 
   @timeout 10_000
   # The label of each reader's table of offsets (`offset/4`); not a registered name.
@@ -116,10 +122,11 @@ defmodule CodingAgentFramework.Transcripts do
 
   @doc """
   The topics of the cues it writes, each as its whole shape, `*` for a word it fills in
-  (`CodingAgentFramework.Cues`): `transcripts:<host>:<account>`.
+  (`CodingAgentFramework.Cues`): `transcripts:<host>:<account>`, and `turn_costs:<host>` with the
+  ids of the turn rows a read wrote (`CodingAgentFramework.TurnCosts`).
   """
   @spec writes() :: [String.t()]
-  def writes, do: ~w(transcripts:*:*)
+  def writes, do: ~w(transcripts:*:* turn_costs:*)
 
   @doc """
   The transcript's path for a session started in `cwd`: every character other than a letter or
@@ -1100,8 +1107,11 @@ defmodule CodingAgentFramework.Transcripts do
             {puts, failed, folds}
 
           {:ok, s} ->
-            {Map.update(puts, account, [{sid, s}], &[{sid, s} | &1]), failed,
-             Map.put(folds, key, s)}
+            # The turns read since the last save go with this save, and leave the fold kept.
+            {taken, costs} = TurnFold.take(s.fold.costs)
+            s = %{s | fold: %{s.fold | costs: costs}}
+            put = {sid, Map.put(s, :turns, taken)}
+            {Map.update(puts, account, [put], &[put | &1]), failed, Map.put(folds, key, s)}
 
           {_, reason} ->
             {puts, [{account, sid, reason} | failed], folds}
@@ -1110,12 +1120,27 @@ defmodule CodingAgentFramework.Transcripts do
 
     writes =
       for account <- Enum.uniq(accounts ++ Map.keys(puts)),
-          do: {account, puts |> Map.get(account, []) |> Enum.reverse()}
+          do:
+            {account,
+             for(
+               {sid, s} <- puts |> Map.get(account, []) |> Enum.reverse(),
+               do: {sid, Map.delete(s, :turns)}
+             )}
 
-    results = Table.write(state.db, state.host.name, writes, System.os_time(:millisecond))
+    turns =
+      for {account, put} <- puts,
+          {sid, %{turns: taken}} <- put,
+          taken.rows != [] or taken.results != [],
+          do: {account, sid, taken}
+
+    host = state.host.name
+    at = System.os_time(:millisecond)
+    {results, turn_ids} = Table.write(state.db, host, writes, at, turns)
 
     for %{scope: [host: host, account: account]} = result <- results,
         do: Reader.cue(state.notify, "transcripts:#{host}:#{account}", result)
+
+    Reader.cue(state.notify, "turn_costs:#{host}", %{ids: turn_ids, first: false})
 
     # Each session that changed, its offset for `offset/4`, written before the read answers.
     changed = for {account, put} <- puts, {sid, _} <- put, uniq: true, do: {account, sid}
