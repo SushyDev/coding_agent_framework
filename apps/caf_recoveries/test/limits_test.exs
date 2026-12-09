@@ -559,6 +559,86 @@ defmodule CodingAgentFramework.LimitsTest do
     assert detail =~ "sam"
   end
 
+  # Limit.tla's Foreign and ForeignCleared (F-498): a main limited on "work" whose screen the
+  # reading cannot place sits at `look`. It is started again under a new session id on "spare",
+  # whose transcript has no limit line, so no turn follows the record. The limit clears, the
+  # symptom passes, and past `look_after` no `limit` prompt opens.
+  test "a main limited on one account, started as a new session on another, is not limited",
+       ctx do
+    far = 1_000_000 + 3 * 3600
+    id = agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", until: far)
+    screen!(ctx, {:ok, %{state: :running}})
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-epic") == "look"
+    assert %{"session" => "sid-app-epic", "read_on" => "work"} = limit(ctx, "app-epic")
+
+    Sessions.Table.update(ctx.table, id, session_id: "sid-new", account: "spare")
+    fresh = %{session_id: "sid-new", limit: nil, ends_with_reply: false}
+    Agent.update(ctx.world, &Map.put(&1, :transcripts, [fresh]))
+
+    # Mailbox reads it as not limited at once, before the healer clears the field.
+    row = Agents.get(ctx.agents, "app-epic")
+    assert Agents.limit(Agents.unheld(row, far - 1)) == nil
+
+    assert {:ok, _} = Limits.check(healer)
+    assert Sessions.Limit.of(Agents.get(ctx.agents, "app-epic")) == nil
+    assert {:ok, [%{status: "passed"}]} = Watch.read(ctx.watch, kind: "limited")
+
+    :counters.add(ctx.time, 1, 10 * 60_000)
+    assert {:ok, _} = Limits.check(healer)
+    assert Sessions.Limit.of(Agents.get(ctx.agents, "app-epic")) == nil
+    assert {:ok, nil} = Limits.next_check(healer)
+  end
+
+  # Limit.tla's Foreign (F-498): a new session on the same account is another conversation too.
+  # An account's mark (F-416b) names its account alone, so a delegate started again there stays
+  # marked until the reset.
+  test "a new session on the same account clears its own limit, not the account's mark", ctx do
+    main = agent!(ctx, "app-epic")
+    unit = agent!(ctx, "app-unit-m", kind: "delegate")
+    hit!(ctx, "app-epic", "a1")
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    usage!(ctx, @until)
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-epic") == "idle"
+    assert settle(healer, ctx, "app-unit-m") == "idle"
+    assert %{"account" => true, "read_on" => "work"} = limit(ctx, "app-unit-m")
+
+    Sessions.Table.update(ctx.table, main, session_id: "sid-epic-2")
+    Sessions.Table.update(ctx.table, unit, session_id: "sid-unit-2")
+    assert {:ok, _} = Limits.check(healer)
+    assert limit(ctx, "app-epic") == nil
+    assert %{"account" => true, "step" => "idle"} = limit(ctx, "app-unit-m")
+  end
+
+  # Limit.tla's MoveAct then Foreign (F-498): a main moved by a person's answer runs on the other
+  # account under its session id once the Mover's resume ran. Its limit was the other
+  # account's: it clears, with no prompt, whatever its copied transcript shows.
+  test "a main moved to another account is no longer limited there", ctx do
+    far = 1_000_000 + 3 * 3600
+    id = agent!(ctx, "app-epic")
+    hit!(ctx, "app-epic", "a1", until: far)
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "spare"}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-epic") == "prompt"
+    assert {:ok, _} = Sessions.answer_limit(ctx.sessions, "app-epic", "limit", "move", "sam")
+    assert settle(healer, ctx, "app-epic") == "move"
+    assert_received {:move, "sam", "app-epic", "spare", act}
+
+    # The resume wrote the row on "spare", then the Mover settled its act.
+    Sessions.Table.update(ctx.table, id, account: "spare")
+    assert {:ok, _} = Acts.acted(ctx.acts, act)
+    assert {:ok, :verified} = Acts.answered(ctx.acts, act, {:ok, "spare"})
+    assert {:ok, _} = Limits.check(healer)
+    assert Sessions.Limit.of(Agents.get(ctx.agents, "app-epic")) == nil
+    assert {:ok, nil} = Limits.next_check(healer)
+  end
+
   # NeverMovesMain and AccountMoveOnce (F-416c, Limit.tla's Away and AnswerAccount): two mains
   # far from their reset, another account with room, are asked in their account's one prompt
   # (`pool`), and nothing moves until it is answered. The answer moves the one ticked, once; the

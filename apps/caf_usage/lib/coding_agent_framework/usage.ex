@@ -296,10 +296,12 @@ defmodule CodingAgentFramework.Usage do
   def handle_info(:tick, state), do: {:noreply, Reader.tick(__MODULE__, state, &read_now/1)}
 
   defp read_now(state) do
+    now = state.clock.()
+
     rows =
       for name <- state.accounts.names,
           {:ok, path} <- [Accounts.usage_file(state.accounts, name)],
-          row <- [row(path, state.cache[name])],
+          row <- [row(path, state.cache[name], now)],
           row != :none,
           into: %{},
           do: {name, row}
@@ -328,14 +330,15 @@ defmodule CodingAgentFramework.Usage do
   # Both calls bypass the VM's file server. A window a newer stream reading gave is kept, so is
   # one the file lacks, and so is the limit; an account whose file is gone keeps a row while it
   # has a window from the stream or a limit.
-  defp row(path, cached) do
+  defp row(path, cached, now) do
     with {:ok, info} <- :prim_file.read_file_info(path, [{:time, :posix}]),
          {:ok, bytes} <- :prim_file.read_file(path) do
       mtime = File.Stat.from_record(info).mtime * 1000
 
       case Reading.parse(bytes) do
         {:ok, reading} ->
-          %{take_newer(base(cached), reading, mtime, "status_line") | problem: nil}
+          row = take_newer(base(cached), reading, mtime, "status_line")
+          %{drop_foreign(row, now) | problem: nil}
 
         {:malformed, reason} ->
           %{base(cached) | problem: Store.text(reason)}
@@ -420,10 +423,36 @@ defmodule CodingAgentFramework.Usage do
 
     with {:ok, row} <- take_windows(row, fact[:windows], at),
          {:ok, row} <- take_limit(row, fact[:limit], evidence, now),
-         do: {:ok, row}
+         do: {:ok, drop_foreign(row, now)}
   end
 
   defp taken(_cached, _fact, _now), do: {:refused, {:bad, :fact}}
+
+  # F-498: a move copies a session's transcript, its limit lines included, under the account it
+  # moves to, and every transcript under an account is read as that account's. A limit whose
+  # reset is not the account's own current window, while the account's reading of that window
+  # is under its limit, was reached on another account: it is not this account's. A limit the
+  # account reached names its own window's reset, or its reading is full, so it stays.
+  defp drop_foreign(row, now) do
+    if foreign?(row, now),
+      do: %{row | limited_until: nil, limit_window: nil, can_spend: nil, evidence: nil},
+      else: row
+  end
+
+  defp foreign?(row, now) do
+    with at when is_integer(at) <- row[:limited_until],
+         {used, resets} <- window_keys(row[:limit_window]),
+         share when is_number(share) <- row[used],
+         own when is_integer(own) <- row[resets] do
+      own > now and share < 100 and abs(own - at) > @same_window
+    else
+      _ -> false
+    end
+  end
+
+  defp window_keys("seven_day"), do: {:used, :resets_at}
+  defp window_keys("five_hour"), do: {:five_used, :five_resets_at}
+  defp window_keys(_window), do: nil
 
   defp take_windows(row, nil, _at), do: {:ok, row}
 
@@ -439,17 +468,18 @@ defmodule CodingAgentFramework.Usage do
   defp take_limit(row, record, evidence, now) do
     case Limit.parse(record) do
       {:ok, limit} ->
-        if Limit.replaces?(limit, row, now) do
-          {:ok,
-           Map.merge(row, %{
-             limited_until: limit.limited_until,
-             limit_window: limit.window,
-             can_spend: if(limit.can_spend, do: 1, else: 0),
-             evidence: JSON.encode!(evidence)
-           })}
-        else
-          {:ok, row}
-        end
+        new =
+          Map.merge(row, %{
+            limited_until: limit.limited_until,
+            limit_window: limit.window,
+            can_spend: if(limit.can_spend, do: 1, else: 0),
+            evidence: JSON.encode!(evidence)
+          })
+
+        # A foreign limit never replaces the account's own.
+        if Limit.replaces?(limit, row, now) and not foreign?(new, now),
+          do: {:ok, new},
+          else: {:ok, row}
 
       :none ->
         {:ok, row}

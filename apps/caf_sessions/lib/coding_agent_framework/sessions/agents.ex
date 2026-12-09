@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Sessions.Agents do
       ["app-main", "app-fix"]
   """
 
-  alias CodingAgentFramework.Sessions.{Dialog, Menu, Table}
+  alias CodingAgentFramework.Sessions.{Dialog, Limit, Menu, Table}
 
   @enforce_keys [:db, :host]
   defstruct [:db, :host]
@@ -245,16 +245,27 @@ defmodule CodingAgentFramework.Sessions.Agents do
   `step`), or nil when the row is not `limited`. `Sessions.Turn` answers `:limited` for such a
   row: never idle, never an ended turn, until a turn of it runs after the limit.
 
-      iex> CodingAgentFramework.Sessions.Agents.limit(%{usage_limit: ~s({"until":1800000000,"step":"look"})})
+  A limit read from another session or on another account than the row's now is nil too
+  (`Sessions.Limit.belongs?/2`, F-498): the agent runs where it does not apply, so nothing holds
+  its rows by it.
+
+      iex> alias CodingAgentFramework.Sessions.Agents
+      iex> Agents.limit(%{usage_limit: ~s({"until":1800000000,"step":"look"})})
       %{"until" => 1800000000, "step" => "look"}
-      iex> CodingAgentFramework.Sessions.Agents.limit(%{usage_limit: nil})
+      iex> Agents.limit(%{usage_limit: nil})
+      nil
+      iex> field = ~s({"until":1800000000,"step":"look","session":"s1","read_on":"work"})
+      iex> Agents.limit(%{usage_limit: field, account: "spare", session_id: "s2"})
       nil
   """
   @spec limit(row | nil) :: map | nil
-  def limit(%{usage_limit: text}) when is_binary(text) do
+  def limit(%{usage_limit: text} = row) when is_binary(text) do
     case JSON.decode(text) do
-      {:ok, %{"until" => until} = limit} when is_integer(until) -> limit
-      _ -> nil
+      {:ok, %{"until" => until} = limit} when is_integer(until) ->
+        if Limit.belongs?(limit, row), do: limit
+
+      _ ->
+        nil
     end
   end
 

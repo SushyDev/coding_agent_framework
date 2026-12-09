@@ -5785,6 +5785,32 @@ deadline again every `look_after`, so a screen placed again later goes on.
 Until F-441b lands, `NoAgentLeftLimited` does not cover a word queued while the session file
 still reads `busy` after the reset.
 
+Built in F-498: a limit belongs to the conversation and the account it was read from. A main
+limited on one account was started under a new session id on another. Its row kept the old
+limit, its new transcript had no limit line for a turn to follow, so `Continued` never came:
+the row sat at `look`, a `limit` prompt opened every `look_after`, and `Mailbox` held every row
+to it until the old reset. Now the row's limit names the session it was read from and the
+account it was read on (`session`, `read_on`; an account's mark, F-416b, names its account
+alone). `Sessions.Agents.limit/1` reads a limit whose session or account is not the row's now
+as no limit (`Sessions.Limit.belongs?/2`), so `Mailbox` and `Sessions.Turn` stop holding the
+agent at once, and the healer clears the field as `Continued` does, its counts kept. This
+covers a start under a new session id, a resume onto another account and a verified move,
+whose resume writes the row on the other account. The Scheduler's gate still refuses a start
+on a limited account, so the clear never lets a row into a limit. `Limit.tla` gains the
+constant `Renewed`, `conv`, `limConv`, `limWhere`, Own, Belongs, NewSession, Foreign and the
+liveness `ForeignCleared`; `Current` requires a limit that belongs, and `Continued` a turn of
+the record's own conversation. `Break_Limit_KeepForeign` (the design before) fails
+`NoAgentLeftLimited`.
+
+The account's record follows the same rule. A move copies the session's transcript, its limit
+lines included, under the account it moves to, and `Usage` reads every transcript under an
+account as that account's. So a limit reached on one account marked the next one too, and every
+start there waited for the first account's reset. Now `Usage` takes no limit whose reset is not
+the account's own current window while the account's reading of that window is under its
+limit, and drops one it holds once such a reading comes. A limit the account reached names its
+own window's reset, or its reading is full, so it stays. `Limit.tla`'s `ReadCopied` and
+`NoCopiedMark` state it; `Break_Limit_CopiedMarks` (the design before) fails.
+
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
 token, and a scratch config directory; `docs/build-notes/F-181.md` keeps each line):
