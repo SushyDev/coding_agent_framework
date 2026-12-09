@@ -3,8 +3,9 @@
 This page lists each screen and modal state that the pinned Claude Code (2.1.322, `devenv.nix`)
 can draw. For each one it gives how the screen is reached and what it shows. It also says what
 `Screen` reads there, what caf can do there, and how a test brings it about. The hand runs
-behind it are in `docs/build-notes/F-506.md`. The last section proposes a scripted endpoint
-that would let tests bring each screen about.
+behind it are in `docs/build-notes/F-506.md`. Three sections close it: the endpoints the CLI
+calls besides the Messages API, a table of account lifecycle scenarios, and a proposal for a
+scripted endpoint that would let tests bring each screen and scenario about.
 
 ## How to read an entry
 
@@ -16,24 +17,28 @@ that would let tests bring each screen about.
   `{:unknown, {:unrecognized, "2.1.322"}}`. A wrong answer is marked **misread**.
 - **Acts**: the caf tool or function that acts on the screen today, or none.
 - **Test**: how a scripted endpoint (`ANTHROPIC_BASE_URL` on loopback) or a scratch config
-  directory brings the screen about, or why neither can.
+  directory brings the screen about, or why neither can. "The proxy" is the scripted account
+  endpoint of the section Endpoints: a loopback HTTPS proxy with a scratch certificate authority.
 
 Every entry marked *captured* was drawn by the pinned binary in a 120x40 tmux pane during
 F-506. The rest come from the binary's own strings, caf's fixtures, or Claude Code's public
 documentation and changelog, restated here.
 
-Counts: 98 screens. `Screen` reads 42 right, misreads 9, and leaves 43 unrecognized; 4 were not
+Counts: 103 screens. `Screen` reads 42 right, misreads 13, and leaves 44 unrecognized; 4 were not
 measured. caf can act on 47: on an idle or running screen, by a startup rule or prompt, or by its
 permission hold, which answers a tool call whatever the screen reads.
 
 ## 1. Start and first run
 
 ### S-1. Onboarding connectivity check
-- **Trigger**: a config directory with no `hasCompletedOnboarding` in its `.claude.json`.
+- **Trigger**: a config directory with no `hasCompletedOnboarding` in its `.claude.json`, or
+  one with it false. `/logout` sets it false (S-103).
 - **Shows**: "Unable to connect to Anthropic services" and the failed host, then the program
-  exits. It checks `api.anthropic.com` even when `ANTHROPIC_BASE_URL` points elsewhere.
+  exits. It checks `api.anthropic.com/api/hello` and `platform.claude.com/v1/oauth/hello` even
+  when `ANTHROPIC_BASE_URL` points elsewhere. Behind a proxy it adds "A proxy is configured".
 - **Reads**: unrecognized. **Acts**: none. *Captured.*
-- **Test**: a fresh config in a network namespace with loopback only.
+- **Test**: a fresh config in a network namespace with loopback only. With the proxy answering
+  both checks with 200, the check passes.
 
 ### S-2. Theme picker
 - **Trigger**: the first start of a config directory that passed S-1.
@@ -41,7 +46,8 @@ permission hold, which answers a tool call whatever the screen reads.
   Arrows move, Enter picks.
 - **Reads**: dialog `:theme` (first run). **Acts**: the startup rule presses the default
   (F-499).
-- **Test**: no offline test can reach it, because S-1 comes first. F-499's fixture covers it.
+- **Test**: the proxy answering S-1's checks (not run past S-1 in F-506). With no proxy, no
+  offline test reaches it. F-499's fixture covers it.
 
 ### S-3. Security notes
 - **Trigger**: the step after S-2.
@@ -56,7 +62,8 @@ permission hold, which answers a tool call whatever the screen reads.
 - **Reads**: unrecognized (not captured at start; the `/login` form is). **Acts**: none on the
   session. caf logs accounts in with `claude auth login` in a window of its own (`login_start`,
   `login_screen`, `login_send`).
-- **Test**: as S-2. A token or an API key in the environment skips it.
+- **Test**: as S-2. A token or an API key in the environment skips it. The proxy can finish
+  the login it starts (S-99).
 
 ### S-5. API key found in the environment
 - **Trigger**: `ANTHROPIC_API_KEY` set, and no answer for it stored in `.claude.json`.
@@ -457,7 +464,9 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Shows**: "✻ 500 Internal server error · Retrying in 4s · attempt 3/10", and a line naming the
   gateway. Up to 10 attempts, with a growing wait.
 - **Reads**: running; a retry looks like work. **Acts**: `interrupt`. *Captured.*
-- **Test**: the `e500`, `e529` and `e401` answers, or no endpoint.
+- **Test**: the `e500`, `e529` and `e401` answers, or no endpoint. With a credentials file, a
+  401 first makes the CLI refresh its token (`platform.claude.com/v1/oauth/token`) and retry
+  ("API error · Retrying in 1s · attempt 1/10"); when the refresh is refused, see S-66.
 
 ### S-62. Retrying in vim insert mode
 - **Reads**: **misread** as idle (S-28). **Acts**: none. *Captured.*
@@ -482,10 +491,14 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Test**: the `long_prompt` answer.
 
 ### S-66. Not logged in
-- **Trigger**: no token and no key.
-- **Shows**: "⎿ Not logged in · Please run /login" under the prompt, and a notice at the right.
+- **Trigger**: no token and no key; or a credentials file whose access token has expired and
+  whose refresh is refused (`400 invalid_grant`), at start or on a 401 during a turn. A
+  refused refresh blanks both tokens in `.credentials.json` and keeps the file.
+- **Shows**: "⎿ Not logged in · Please run /login" under the prompt, and "Not logged in · Run
+  /login" at the right of the footer. A turn ends at once, with no retry.
 - **Reads**: idle; the notice is not read. **Acts**: none on the session. *Captured.*
-- **Test**: a start with no credentials.
+- **Test**: a start with no credentials; or the proxy refusing the refresh, with an expired
+  `expiresAt` or with the `e401` answer.
 
 ## 8. Usage and limits
 
@@ -500,10 +513,13 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Trigger**: a 429 with the unified `rejected` headers. Auto-continue is on by default.
 - **Shows**: "⎿ You've hit your 5-hour limit · resets 5:22am (UTC)", "Usage limit reached ·
   continuing automatically at 5:22am", and under the box "Continuing automatically at 5:22am ·
-  Esc to cancel".
-- **Reads**: `usage_limit_wait` with `at: "5:22am"`. **Acts**: the `limit` prompt
-  (`Sessions.press_limit`). *Captured.*
-- **Test**: the `limit` answer.
+  Esc to cancel". On a subscription config (a credentials file, profile and usage from the
+  proxy) the line ends "· /usage-credits to continue now", whether extra usage is on or off.
+  The limit line then adds "/usage-credits to finish what you're working on."
+- **Reads**: `usage_limit_wait` with `at: "5:22am"` for the bare line. With the
+  `/usage-credits` suffix it is **misread** as idle: the reading anchors the line at its end.
+  **Acts**: the `limit` prompt (`Sessions.press_limit`) for the bare line. *Captured.*
+- **Test**: the `limit` answer; the suffix with the proxy and `lim-5h-<seconds>`.
 
 ### S-69. Auto-continue called off
 - **Trigger**: Escape on S-68.
@@ -516,10 +532,14 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Trigger**: `/rate-limit-options`, or the limit when auto-continue is off.
 - **Shows**: a `▔` rule, "What do you want to do?", "1. Stop and wait for limit to reset", "2.
   Wait here, then continue automatically at 5:22am", "3. Upgrade your plan". Footer "Enter to
-  confirm · Esc to cancel".
+  confirm · Esc to cancel". On a subscription config option 3 is "Switch to usage credits".
+  When the headers refuse extra usage, choosing it prints only "Visit
+  https://claude.ai/settings/usage… to manage usage credits." and the box comes back.
 - **Reads**: `usage_limit_menu` when the rule is bare (its fixture). Unrecognized when a notice
-  sits in the rule, as it did after S-69. **Acts**: the `limit` prompt. *Captured.*
-- **Test**: S-69, then `/rate-limit-options`.
+  sits in the rule, as it did after S-69. **Misread** as a generic `menu` dialog when the rule
+  holds the effort (S-72's captures), so caf's healer leaves it unplaced. **Acts**: the `limit`
+  prompt for `usage_limit_menu`; F-198's `dialog` prompt for the generic menu. *Captured.*
+- **Test**: S-69, then `/rate-limit-options`; or `lim-7d-<seconds>` with a far reset.
 
 ### S-71. Waiting for the reset
 - **Trigger**: option 1 on S-70.
@@ -527,18 +547,25 @@ a `permission` prompt, and the `answer` tool answers it.
 - **Test**: S-70, then 1.
 
 ### S-72. Weekly, model and extra usage limits
-- **Shows**: from the strings, notices for the weekly limit, an Opus limit, and extra usage
-  ("You're now using extra usage").
-- **Reads**: not measured. **Acts**: the `limit` and `usage_credits` prompts cover the menus
-  caf knows.
-- **Test**: the `7d-*` and `overage-*` headers from the scripted endpoint.
+- **Trigger**: a 429 whose `representative-claim` is `seven_day`, `seven_day_opus` or
+  `seven_day_sonnet`, with `overage-status` `rejected` or `allowed`.
+- **Shows**: "⎿ You've hit your weekly limit · resets Dec 13, 2:54am (UTC)", or "…your Opus
+  limit…". A reset four days away opens S-70 at once (as `/rate-limit-options`), not the wait of
+  S-68. With extra usage allowed, the CLI switches by itself: the turn ends, and the footer says
+  "Now using usage credits" and "You're now using usage credits · Your Opus limit resets …".
+- **Reads**: S-70's menu as a generic `menu` (**misread**, see S-70); the switch as idle, with
+  its footer not read. **Acts**: F-198's `dialog` prompt for the menu. *Captured.*
+- **Test**: `lim-7d-345600`, `lim-opus-345600` and `lim-opus-345600-ov` on the scripted
+  endpoint, with the proxy.
 
 ### S-73. Usage and cost panel
 - **Trigger**: `/usage` or `/cost`. Both open the Usage tab of `/config`.
-- **Shows**: the session's cost and tokens. Plan bars need an account; the placeholder token has
-  none.
+- **Shows**: the session's cost and tokens. With a credentials file it calls
+  `api.anthropic.com/api/oauth/usage` and draws a bar per window ("Current session", "Current
+  week", a model's week) and the usage credits spent of the monthly limit. Unanswered, it says
+  "Could not refresh usage data · r to retry". An environment token skips the call.
 - **Reads**: unrecognized. **Acts**: none. *Captured.*
-- **Test**: `/usage`.
+- **Test**: `/usage`, with the proxy answering the usage call.
 
 ## 9. Compaction and context
 
@@ -580,9 +607,9 @@ caf acts on none of them, except where the row says.
 | # | Command | Shows | Reads | Acts |
 |---|---|---|---|---|
 | S-79 | `/model` | "Select model", numbered models; "Enter to set as default · s to use this session only · Esc to cancel" | unrecognized | `set_model` types `/model <name>` and skips the picker |
-| S-80 | `/login` | a warning that a token is set, "Select login method:", three numbered methods | unrecognized | none (see S-4) |
+| S-80 | `/login` | with an environment token, a warning that a token is set, then "Select login method:", three numbered methods; with a credentials file, the flow of S-99 at once | unrecognized | none (see S-4) |
 | S-81 | `/config` | tabs Settings, Status, Config, Usage, Stats; settings as a list to toggle | unrecognized | none |
-| S-82 | `/status` | the config's Status tab: version, session, folder, account, base URL, model, setting sources | unrecognized | none |
+| S-82 | `/status` | the config's Status tab: version, session, folder, login method, email, base URL, proxy, extra CA, model, setting sources; with a custom base URL, "Managed settings (remote): not fetched" and "Organization policy: not fetched" | unrecognized | none |
 | S-83 | `/permissions` | tabs Permissions, Recently blocked, Allow, Ask, Deny, Auto mode, Workspace | unrecognized | `allow_action` edits the rules in files, not here |
 | S-84 | `/mcp` with a server | "Manage MCP servers", the servers and their tool counts | unrecognized | none |
 | S-85 | `/hooks` | "Hooks", the events, read-only; "Enter to view · Esc to close" | unrecognized | none |
@@ -613,7 +640,8 @@ Not run in F-506, by what `/help` says they do (restated):
   `/autocompact`, `/color`, `/ide`, `/keybindings` (opens a file), `/plan` (shows the plan),
   `/remote-env`, `/rename`, `/sandbox`, `/scroll-speed`, `/statusline`, `/terminal-setup`,
   `/tui`, `/release-notes`, `/powerup`, `/mobile`, `/stickers`, `/radio`, `/voice`, `/chrome`,
-  `/install-github-app`, `/install-slack-app`, `/schedule`, `/teleport`, `/upgrade`, `/logout`.
+  `/install-github-app`, `/install-slack-app`, `/schedule`, `/teleport`, `/upgrade`. (`/logout`
+  is S-103.)
 - Session changes: `/clear` (a new session), `/branch`, `/fork`, `/cd`, `/background`, `/focus`,
   `/diff` (toggles a diff panel), `/copy`, `/debug`, `/goal`, `/loop`, `/subtask`, `/batch`,
   `/workflows`, `/tasks` (S-37).
@@ -634,11 +662,159 @@ Not run in F-506, by what `/help` says they do (restated):
 - **Test**: `/exit` after one turn, with and without the flags. A session with no turn prints no
   resume line.
 
-## 12. Not shown by this version
+## 12. Account and network
+
+### S-99. Login with a code
+- **Trigger**: `/login` on a config with a credentials file, or the subscription choice of S-4.
+- **Shows**: "Login", "Browser didn't open? Use the url below to sign in (c to copy)", the
+  authorize address (`claude.com/cai/oauth/authorize`, its callback on `platform.claude.com`),
+  and "Paste code here if prompted >", which masks what is typed. After a code: "Logged in as
+  <email>", "Login successful. Press Enter to continue…", then "⎿ Login successful" in the
+  session, which goes on.
+- **Reads**: unrecognized. **Acts**: none in the session. caf logs in with `claude auth login`
+  in a window of its own (`login_start`, `login_screen`, `login_send`). *Captured.*
+- **Test**: the proxy answering the code exchange and the profile; type any `<code>#<state>`,
+  the state copied from the address.
+
+### S-100. The stream breaks
+- **Trigger**: the connection closes in the middle of a streamed answer.
+- **Shows**: "Streaming response ended before any complete data was received. Retrying without
+  streaming.", then, when the retry fails too, "● API Error: API returned an empty or malformed
+  response (HTTP 200)" with the stream's counts.
+- **Reads**: running, then idle. **Acts**: as S-13. *Captured.*
+- **Test**: the `net-cut` answer: headers and the first events, then the socket closes.
+
+### S-101. The wait past its reset
+- **Trigger**: S-68 at and after the reset time.
+- **Shows**: under the box, "⚠ Usage limit reached · limit resets 2:52am" and "Continuing
+  shortly · Esc to cancel". About 90 s after the reset the CLI sent its turn: "● Usage limit
+  reset · Continuing automatically". A limit that comes back arms S-68 again for the new reset.
+- **Reads**: **misread** as idle. **Acts**: caf's healer, reading idle, types its go-on at the
+  reset plus 2 min, which can race the CLI's own turn. *Captured.*
+- **Test**: `lim-5h-90`, then wait out the reset.
+
+### S-102. The reset passed while the machine slept
+- **Shows**: from the strings, "Your usage limit has reset" and "Press enter to continue", in
+  place of S-101 when the clock jumped past the reset.
+- **Reads**: not measured. **Acts**: none.
+- **Test**: not reachable without moving the clock; a fixture from the strings.
+
+### S-103. Logout
+- **Trigger**: `/logout`.
+- **Shows**: the CLI revokes the refresh token, deletes `.credentials.json`, sets
+  `hasCompletedOnboarding` false in `.claude.json`, and exits with S-98's resume line. The next
+  start meets S-1 and the onboarding again.
+- **Reads**: as S-98, **misread** with caf's flags. **Acts**: none. caf finds the account logged
+  out only at its next `claude auth status` check. *Captured.*
+- **Test**: the proxy answering the revoke call, a credentials file, then `/logout`.
+
+## 13. Not shown by this version
 
 - The todo list (Ctrl+T): `TodoWrite` is turned off in this build, so the panel stays empty.
 - A `/vim` command: vim editing is the editor mode setting (S-25).
 - The update notice (S-12), on the pin.
+
+## Endpoints
+
+This section lists each address the pinned CLI called besides the Messages API, measured by hand
+against a logging proxy on loopback (`docs/build-notes/F-506.md`). No real account was used.
+
+**How a local server answers them.** `ANTHROPIC_BASE_URL` moves only the Messages calls. Every
+account call goes to `api.anthropic.com`, `platform.claude.com` or a download host, whatever the
+base URL says. They all honor `HTTPS_PROXY`, and the CLI trusts an extra certificate authority
+from `NODE_EXTRA_CA_CERTS` (the nix wrapper sets `CLAUDE_CODE_CERT_STORE=system`, so
+`SSL_CERT_FILE` counts too). A loopback proxy that ends TLS with a scratch authority's
+certificate can then log and answer every call. That is "proxy" below.
+
+**What the credentials decide.** With `CLAUDE_CODE_OAUTH_TOKEN` in the environment the session
+has the inference scope only, and the CLI skips the profile and usage calls. With a
+`.credentials.json` holding the profile scope it makes all of them. A test of the account
+lifecycle needs the file, with placeholder tokens.
+
+| Address | When | What the CLI reads | Answered by |
+|---|---|---|---|
+| `POST /v1/messages`, streamed | each turn | the answer; the `anthropic-ratelimit-unified-*` headers: status, reset, representative claim, per window (`5h`, `7d`) status, reset and utilization, overage status, reset and disabled reason | base URL |
+| `POST /v1/messages/count_tokens` | before a turn, for the context count | `input_tokens` | base URL |
+| `POST /v1/messages`, not streamed | auto mode's check of an action, with a credentials file | the check's verdict; an unusable answer blocks the action (S-10, S-50) | base URL |
+| `GET api.anthropic.com/api/hello`, `GET platform.claude.com/v1/oauth/hello` | the onboarding (S-1) | the status only | proxy |
+| `POST platform.claude.com/v1/oauth/token` | a login code (S-99); an expired token or a 401 (refresh) | `access_token`, `refresh_token`, `expires_in`, `scope`, written to `.credentials.json`; `400 invalid_grant` blanks them (S-66) | proxy |
+| `POST platform.claude.com/v1/oauth/token/revoke` | `/logout` (S-103) | the status only | proxy |
+| `GET /api/oauth/profile` | start, after a login or refresh | the email, name, `has_claude_max`, `has_claude_pro`, the organization's type, billing type and `rate_limit_tier`: the banner's plan and `/status`'s email | proxy |
+| `GET /api/oauth/usage` | `/usage` (S-73) | per window `utilization` and `resets_at` (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`), and `extra_usage` (on, monthly limit, credits used) | proxy |
+| `POST /api/eval/sdk-<key>` | start | feature flags for the account; a 404 leaves the defaults | proxy |
+| `GET /api/claude_cli/bootstrap?entrypoint=cli&model=…` | start, `/model` | start settings; a 404 is accepted | proxy |
+| `GET /api/oauth/claude_cli/roles`, `GET /api/organization/claude_code_first_token_date` | after a login | the account's roles and first use; a 404 is accepted | proxy |
+| `GET /api/oauth/organizations/<id>/referral/eligibility`, `GET /v1/privacy-consents/checkup` | start, with a profile | offers and consent notices; a 404 is accepted | proxy |
+| `GET /api/claude_code_penguin_mode` | start | an organization switch, by its name likely fast mode's (S-96); not confirmed | proxy |
+| `GET /mcp-registry/v0/servers?…`, `GET /api/directory/plugins?…` | start, plugin refresh | the MCP registry and the plugin directory; a 404 gives "Anthropic Directory is unavailable" | proxy |
+| `GET downloads.claude.ai/claude-code-releases/plugins/claude-plugins-official/latest`, `github.com/anthropics/claude-plugins-official.git` | start | the official plugin marketplace | proxy |
+| `GET raw.githubusercontent.com/anthropics/claude-code/refs/heads/main/CHANGELOG.md` | start | the release notes | proxy |
+| `POST /api/event_logging/v2/batch` | every few seconds | nothing; a 404 is logged and dropped | proxy; off with `DISABLE_TELEMETRY` |
+| `GET /api/web/domain_info?domain=…` | WebFetch's domain check (S-45), from the strings | whether the domain may be fetched | proxy; not measured |
+
+Not called in F-506's runs:
+
+- The model list: `/model` draws a built-in list (S-79); `/v1/models` was not called.
+- The update check: the nix wrapper sets `DISABLE_AUTOUPDATER=1`.
+- Remote managed settings and the organization policy: `/status` says neither is fetched with a
+  custom base URL. A test of them would send the Messages calls through the proxy as well.
+- Remote and cloud features in the strings: `/v1/code/sessions…`, `/v1/sessions`,
+  `/v1/environments`, `/v1/files`, `/v1/mcp_servers`, `/api/oauth/account/settings`.
+- Address variables in the strings, not tried: `CLAUDE_CODE_API_BASE_URL`,
+  `CLAUDE_CODE_CUSTOM_OAUTH_URL` (refused unless approved: "is not an approved endpoint"),
+  `CLAUDE_LOCAL_OAUTH_API_BASE`, `CLAUDE_CODE_GB_BASE_URL`, `CLAUDE_CODE_CLIENT_DATA_URL`. The
+  proxy needs none of them.
+
+No address was found that a local server cannot answer. The browser's authorize page is not
+called by the CLI; a test types a code instead (S-99).
+
+## Scenarios of the account lifecycle
+
+One row per case. **Script** is how the scripted endpoint (`go <scenario>`), the proxy or a
+scratch config brings it about. **Screen** is the entry above. **Hold** is the state and the
+owner caf should record: the owner is the one who must act, caf itself, the person (through a
+main's prompt) or the parent (for a delegate). **Way out** is what that owner can do.
+**Mailboxes** says whose messages caf must hold, and when it frees them. **Today** says what caf
+does now; a gap names its finding in `docs/build-notes/F-506.md`.
+
+Limits are scripted with `lim-<window>-<seconds>[-ov]`: a 429 for the window `5h`, `7d`,
+`opus` or `sonnet`, with its reset that many seconds away, and `ov` when extra usage is allowed.
+
+| # | Case | Script | Screen | Hold | Way out | Mailboxes | Today |
+|---|---|---|---|---|---|---|---|
+| L-1 | An account added | the proxy answers the code exchange and the profile; `claude auth login` in caf's login window | S-99 | the account usable, no agent yet; owner the person | `login_send` with the code | none | handled by `Logins` |
+| L-2 | The first start on a new account | a config without `hasCompletedOnboarding`; the proxy answers S-1 | S-1 to S-4 | a startup dialog; owner caf (startup rule) | the startup rule presses through | the new agent's, until it is idle | S-1 unread; new-3 and F-499 |
+| L-3 | An account removed: logout | `/logout` in a session, or the revoke answered and the refresh refused | S-103, then S-66 in its other sessions | each agent on the account logged out; owner the person (main) or the parent (delegate) | log in again and resume, or move to another account | held for every agent on the account until a login or a move | seen only at the next start; new-16 |
+| L-4 | Auth expired, refresh works | an expired `expiresAt`, the proxy answers the refresh | none; one retry of S-61 on a 401 | unchanged | none needed | unchanged | right: nothing to do |
+| L-5 | Token revoked mid-turn | `e401` and the refresh refused | S-66 | the agent logged out; owner as L-3 | as L-3 | held as L-3 | reads idle; a delegate's error result counts as a finished turn; new-16 |
+| L-6 | Session limit, reset seconds away | `lim-5h-30` | S-68, S-101, then a turn | limited until the reset, window `five_hour`; owner the CLI's own wait, watched by caf | the wait; Escape; `/usage-credits` | the agent's held until the reset, then freed | S-68 misread with its suffix, S-101 misread; new-14 |
+| L-7 | Session limit, minutes away | `lim-5h-600` | S-68 | as L-6 | as L-6 | as L-6 | as L-6 |
+| L-8 | Session limit, hours away | `lim-5h-10800` | S-68 | as L-6; past 2 h a delegate moves to an account with room, a main's `limit` prompt offers the move | wait, move, or leave | held until the reset or the move | the healer moves and prompts; the reading as L-6 |
+| L-9 | Weekly limit, days away | `lim-7d-345600` | S-72, then S-70 at once | limited, window `seven_day`; owner the person (main) or caf's move (delegate) | wait, move, credits, or leave | held until the reset or the move | the menu reads as a generic menu: two prompts; new-15 |
+| L-10 | Model limit | `lim-opus-345600` | S-72, S-70 | limited for that model only; the account has room for other models; owner the person | switch the model (`set_model`), move, or wait | the agent's held; the account's other agents free | the whole account is marked and its delegates held; new-17 |
+| L-11 | The reset passes while the agent waits | `lim-5h-90`, then wait | S-101, then "Usage limit reset · Continuing automatically" | limited, then running; owner the CLI | none needed | freed at the reset | S-101 reads idle; the healer types a second go-on; new-14 |
+| L-12 | The reset passes while the machine sleeps | a clock jump past the reset | S-102 | limited past its reset; owner caf | press Enter | freed at the reset | not read; not measured |
+| L-13 | The limit comes back at once | the `lim-*` answer again after the reset | S-68 again, with the new reset | limited again; caf counts the go-on | the wait, or a move after `bound:` go-ons | held again | the CLI's own continues are not counted; new-14 |
+| L-14 | Subscription canceled mid-turn | the profile without a plan and a 403 on the next call (the real answer is not known) | S-63 or S-64 | the account without a plan; owner the person | renew the plan, or move the agents | held for the account's agents | not recognized; new-18 |
+| L-15 | Subscription canceled mid-wait | as L-14, after a `lim-*` wait | S-101, then S-63 | as L-14 | as L-14 | as L-14 | as L-14 |
+| L-16 | Subscription reactivated | the profile with a plan again | none | the account usable; owner the person | `login` prompt's "check", then resume | freed | the `login` prompt covers only a logged-out account; new-18 |
+| L-17 | Plan changed | the profile's `rate_limit_tier` changed; new headers | S-70's option 3 changes label | unchanged; new windows apply | none | unchanged | the `usage_credits` prompt offers whatever option 3 says, "Upgrade your plan" included; new-18 |
+| L-18 | Extra usage offered | `lim-7d-345600` with the overage `allowed` | S-70 with "Switch to usage credits" | limited, `can_spend`; owner the person, with a deadline | switch to credits, wait, or move | held until answered | the `usage_credits` prompt; the menu as L-9 |
+| L-19 | Extra usage accepted | `lim-opus-345600-ov`, or option 3 | S-72's switch, "Now using usage credits" | running on credits; owner none | none needed | freed | the switch is not read; the limit record stays; new-17 |
+| L-20 | Extra usage declined or not answered | L-18, then "Stop and wait" | S-71 | limited until the reset | the wait | held until the reset | the healer presses "Stop and wait" |
+| L-21 | Extra usage refused by the account | `lim-7d-345600` (overage `rejected`) | S-70, option 3 prints a link | limited; owner caf | wait or move | held until the reset or the move | with `can_spend` false the healer presses "Stop and wait"; the menu as L-9 |
+| L-22 | 401 or 403 | `e401`, `e403` | S-61, then S-66 or S-63 | as L-5 for 401; an error for 403; owner the person | log in, or retry | freed: the agent is idle | errors not read; new-12, new-16 |
+| L-23 | 429 that is not a usage limit | a 429 without the unified `rejected` headers | S-61 | running (retrying) | none needed | freed | reads running |
+| L-24 | 529 overloaded, 5xx | `e529`, `e500` | S-61, then S-63 | running, then an error; owner caf, then the person | retry the turn | freed | the final error reads idle; new-12 |
+| L-25 | Network lost mid-stream | `net-cut` | S-100 | as L-24 | as L-24 | freed | the error reads idle; new-12 |
+| L-26 | The model picker | `/model` | S-79 | unchanged | Escape; `set_model` skips it | unchanged | handled by `set_model` |
+| L-27 | Permissions | `go bash`, `go edit`, hooks | S-39 to S-51 | waiting on a permission; owner the person or the parent | `answer` | held while the hook holds | handled by the hook hold; new-4, new-5 |
+| L-28 | Compaction | `ctx`, `/compact` | S-74 to S-77 | running, then idle | `interrupt` | unchanged | reads idle or running |
+| L-29 | An update | off in the wrapper | S-12 | unchanged | none | unchanged | not shown on the pin |
+| L-30 | **Regression (F-498, F-498b):** a limit copied from another account | account A hits `lim-5h-10800`; caf moves the agent to account B, and the copy marks `<session>.copied`; B's endpoint answers normally | none on B | B is not limited, and neither is the moved agent; owner none | none needed | B's delegates' and the moved agent's stay free | `Usage.copied?/2` and `drop_foreign/2`, `Limit.belongs?/2`, `Agents.limit/1`, the healer's Foreign clause, and `mark` of same-account delegates only. Tests: `usage_test.exs:144`, `:185`, `:265`; `limits_test.exs:566`, `:598`, `:620`; `mailbox_test.exs:269`. Two gaps found by reading; F-498c has no note or code here; new-19 |
+
+Rows L-14 to L-17 script what a lapsed or changed plan likely looks like. The real server's
+answer to a lapsed plan was not measured, since no real account may be used.
 
 ## Proposal: a scripted endpoint for screen tests
 
@@ -654,6 +830,15 @@ set). An error step gives a status and a body. The test's prompt names the scena
 The step is counted from the `tool_result` messages after that prompt. A request with no tools
 (a title, a summary) gets a fixed short text. Scenarios that need an MCP server ship one small
 stdio server beside them.
+
+**The account endpoint.** The account lifecycle (L-1 to L-21) needs the calls of the section
+Endpoints answered too. A second module serves them as an HTTPS proxy on loopback: it accepts
+`CONNECT`, ends TLS with a leaf certificate from a scratch authority the test makes, and answers
+by method, host and path from the scenario: profile, usage, token exchange and refresh, revoke,
+and the two onboarding checks; a 404 for the rest. The CLI gets `HTTPS_PROXY`,
+`NODE_EXTRA_CA_CERTS`, and a scratch `.credentials.json` with placeholder tokens and the
+profile scope. A scenario that needs no account calls keeps the environment token and no
+proxy.
 
 **How a test drives it.** The test starts the server, makes a scratch config with
 `hasCompletedOnboarding` and the folder's trust mark, and starts the CLI through caf's own
