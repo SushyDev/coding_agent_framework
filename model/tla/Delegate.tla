@@ -233,6 +233,20 @@
 (* not. So a reused delegate may bring the count over the cap after a     *)
 (* start the cap let in; CapHeld bounds the delegates at work, which only *)
 (* a start adds to.                                                        *)
+(*                                                                         *)
+(* A running row whose agent row another start took (F-542). A name has   *)
+(* one agent row, which every start or resume of it writes anew. One by   *)
+(* another caller (a move's resume, a start of the name elsewhere) that    *)
+(* Sessions refused, once the process was gone, leaves that row refused   *)
+(* with no session of this row's process (NameTaken, for a delegate in    *)
+(* Taken). Nothing then reads its report or resumes it: the Stop event,    *)
+(* the transcript and the resume all need that session. Delegates settles  *)
+(* such a row failed, as a refused resume is: no report will come, and its *)
+(* notice, naming the agent row's status and reason, is the report. So    *)
+(* its seat frees (OrphanSettles). Only an agent row free of a process and *)
+(* with no session counts: one stopping or orphan (F-461's not_settled),   *)
+(* or one free with its session (a kill, the resume path's), never does.   *)
+(* NoOrphanSettle never settles it, and the row holds its seat for ever.   *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -252,6 +266,7 @@ CONSTANTS
     Queued,          \* the delegates whose start's lease is queued, the caller not waiting (F-170)
     Seats,           \* the delegates whose seat frees once finished (F-301)
     MaxMsgs,         \* rows stored to a finished delegate in Seats
+    Taken,           \* the delegates whose name a later refused start takes (F-542)
     Break            \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -284,7 +299,8 @@ Breaks == {
     "RefusedOpens",          \* a refused ask leaves the seat held, the gate open
     "SeatInMemory",          \* the seat is kept in memory: a restart reads it held
     "NoSelfEnd",             \* a finished delegate ends only by a parent's stop (F-437)
-    "EndsWithMessage"        \* its own end comes with a row to it in flight or a turn running
+    "EndsWithMessage",       \* its own end comes with a row to it in flight or a turn running
+    "NoOrphanSettle"         \* a running row whose agent row another start took is never settled
 }
 
 ASSUME Break \in Breaks
@@ -294,6 +310,7 @@ ASSUME Awaited \subseteq Delegates /\ ClientLeaves \in BOOLEAN
 ASSUME Stalls \subseteq Delegates /\ MaxAgain \in Nat /\ MaxWakes \in Nat
 ASSUME Queued \subseteq Delegates
 ASSUME Seats \subseteq Delegates /\ MaxMsgs \in Nat
+ASSUME Taken \subseteq Delegates
 
 Parent == "parent"
 
@@ -330,7 +347,8 @@ VARIABLES
     sess,         \* Sessions: d -> its row of the latest call: "none", "start" or "resume"
                   \*           (written, under way), "held" (a headless process held,
                   \*           its init not read), "running", "refused" (free), "orphan"
-                  \*           (a process held with no line, for Recoveries)
+                  \*           (a process held with no line, for Recoveries), "taken"
+                  \*           (free, written anew by another start refused, F-542)
     marked,       \* Stream's table: d -> the turn's message is marked under the row's uuid
     pipe,         \* d -> message lines in the current process's FIFO, not yet taken
     taken,        \* d -> turn messages the delegate's processes took
@@ -437,7 +455,7 @@ IdleKey(d) == IF Break = "IdlePerDelegate" THEN <<d, 0>> ELSE <<d, idles[d]>>
 \* new-1): ended once the row never called (none) or ended, or once it is
 \* refused, finished or failed and Sessions' row of it is free, so no
 \* process of it may live. Under StatusEndsWork the status alone answers.
-SessionsFree(d) == sess[d] \in {"none", "refused"}
+SessionsFree(d) == sess[d] \in {"none", "refused", "taken"}
 WorkEnded(d) ==
     \/ status[d] \in {"none", "ended"}
     \/ status[d] \in {"refused", "finished", "failed"} /\ (SessionsFree(d) \/ Break = "StatusEndsWork")
@@ -919,6 +937,8 @@ ReportTurnEnded(d) == d \notin shell \/ Break # "BackgroundHolds"
 StopHandled(d) ==
     /\ up /\ d \in stops
     /\ status[d] = "running" => ReportTurnEnded(d)
+    \* F-542: the event is read through the session, which a taken agent row no longer names.
+    /\ status[d] = "running" => sess[d] # "taken"
     /\ stops' = stops \ {d}
     /\ IF status[d] = "running"
          THEN status' = [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
@@ -930,6 +950,7 @@ StopHandled(d) ==
 TranscriptRead(d) ==
     /\ up /\ Break # "NoTranscriptFallback"
     /\ status[d] = "running" /\ reply[d] # "none" /\ d \notin stops /\ ReportTurnEnded(d)
+    /\ sess[d] # "taken"
     /\ status'= [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
                    callVars, policyVars>>
@@ -949,6 +970,7 @@ HeldStored(d) ==
 \* one, by stream for a headless one). A second kill is the report.
 KillSeen(d) ==
     /\ up /\ status[d] = "running" /\ call[d] = "none" /\ proc[d] = "dead" /\ reply[d] = "none"
+    /\ sess[d] # "taken"
     /\ IF resumes[d] = 0 \/ Break = "ResumeAgain"
          THEN /\ Request(d, "resume")
               /\ sess' = [sess EXCEPT ![d] = "none"]
@@ -1052,6 +1074,28 @@ StopUnreported(d) ==
     /\ proc' = [proc EXCEPT ![d] = "none"]
     /\ shell' = shell \ {d}
     /\ UNCHANGED <<others, held, resumes, reply, kills, persons, rsrc, callVars>>
+
+\* F-542: another caller's start or resume of the name (a move's resume, a start elsewhere),
+\* which Sessions refused. Sessions takes a start of a name only once no process of it may
+\* live, so only after the kill. It writes the name's one agent row anew: refused, free, with
+\* no session of this row's process. Sessions' step, so whether Delegates runs or not.
+NameTaken(d) ==
+    /\ d \in Taken /\ status[d] = "running" /\ proc[d] = "dead"
+    /\ sess[d] \in {"running", "refused"}
+    /\ sess' = [sess EXCEPT ![d] = "taken"]
+    /\ UNCHANGED <<others, delegateVars, call, queue, late, marked, pipe, taken, resumed>>
+
+\* F-542: a running row whose agent row is free with no session of its process: no report can
+\* be read and no resume made. Delegates settles it failed on the cue that shows the agent row,
+\* or at the next settle, as a refused resume is: its notice, which names the agent row's
+\* status and reason, is the report. NoOrphanSettle never settles it.
+OrphanSettled(d) ==
+    /\ up /\ Break # "NoOrphanSettle"
+    /\ status[d] = "running" /\ call[d] = "none" /\ sess[d] = "taken"
+    /\ status' = [status EXCEPT ![d] = "failed"]
+    /\ Report(d, "none")
+    /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
+                   callVars, policyVars>>
 
 -----------------------------------------------------------------------------
 (* A finished delegate's seat (F-301) *)
@@ -1216,7 +1260,7 @@ Mailboxes(d) ==
 -----------------------------------------------------------------------------
 Framework(d) ==
     \/ CallAnswered(d) \/ CallGivesUp(d) \/ Settled(d) \/ InputWritten(d)
-    \/ StopHandled(d) \/ TranscriptRead(d) \/ HeldStored(d) \/ KillSeen(d)
+    \/ StopHandled(d) \/ TranscriptRead(d) \/ HeldStored(d) \/ KillSeen(d) \/ OrphanSettled(d)
     \/ DelegateEnds(d) \/ BoundPasses(d) \/ IdleTold(d)
     \/ \E n \in 1..MaxWakes : TurnTold(d, n)
     \/ StartTold(d) \/ StartCleared(d)
@@ -1232,7 +1276,7 @@ Steps ==
                             \/ TurnEndsBare(d) \/ DelegateKilled(d) \/ BackgroundEnds(d)
                             \/ RestartAgent(d) \/ OrphanEnded(d)
                             \/ OwnWakes(d) \/ OwnTurnEnds(d)
-                            \/ StopUnreported(d)
+                            \/ StopUnreported(d) \/ NameTaken(d)
                             \/ Framework(d)
                             \/ Mailboxes(d)
 
@@ -1284,6 +1328,7 @@ Fairness ==
          /\ WF_vars(K(StopHandled(d))) /\ WF_vars(K(TranscriptRead(d)))
          /\ WF_vars(K(HeldStored(d)))
          /\ WF_vars(K(KillSeen(d))) /\ WF_vars(K(DelegateEnds(d)))
+         /\ WF_vars(K(OrphanSettled(d)))
          /\ WF_vars(K(BoundPasses(d))) /\ WF_vars(K(IdleTold(d)))
          /\ \A n \in 1..MaxWakes : WF_vars(K(TurnTold(d, n)))
          /\ WF_vars(K(LeaseAnswered(d))) /\ WF_vars(K(StartTold(d)))
@@ -1328,7 +1373,8 @@ TypeOK ==
     /\ queue \in [Delegates -> {"none", "start", "resume"}]
     /\ late \in [Delegates -> BOOLEAN]
     /\ \A d \in Delegates : queue[d] # "none" => sess[d] = "none"
-    /\ sess \in [Delegates -> {"none", "start", "resume", "held", "running", "refused", "orphan"}]
+    /\ sess \in [Delegates -> {"none", "start", "resume", "held", "running", "refused", "orphan",
+                               "taken"}]
     /\ stops \subseteq Delegates
     /\ idles \in [Delegates -> Nat] /\ overdue \in [Delegates -> BOOLEAN]
     /\ told \in [Delegates -> Nat] /\ againStarts \in Nat
@@ -1361,10 +1407,11 @@ ReportKept ==
 NoReportLost == \A d \in unrep : reply[d] = "none" /\ ~Stored(d)
 
 \* A killed delegate is resumed at most once, and a second kill is reported,
-\* not retried.
+\* not retried. A row failed with no resume is one whose agent row was taken (F-542).
 ResumedAtMostOnce == \A d \in Delegates : resumes[d] <= 1 /\ resumed[d] <= 1
 SecondKillNotRetried ==
-    \A d \in Delegates : status[d] = "failed" => resumes[d] = 1 /\ proc[d] = "dead"
+    \A d \in Delegates : status[d] = "failed" => (resumes[d] = 1 \/ sess[d] = "taken")
+                                                 /\ proc[d] = "dead"
 
 CapHeld == Cardinality(Working) <= Cap
 
@@ -1436,6 +1483,12 @@ FinishedEnds ==
 \* F-437: the stop's own guard, which a delegate's own end keeps: no finished delegate is ended
 \* while its live process has a turn running or a row to it stored or written in.
 EndsWithNothingDue == cut = {}
+
+\* F-542: a running row whose agent row another start took, free with no session of its
+\* process, settles, and its lease's owner then says its work ended, so its seat frees.
+OrphanSettles ==
+    \A d \in Delegates : (status[d] = "running" /\ sess[d] = "taken")
+                           ~> (status[d] # "running" /\ WorkEnded(d))
 
 \* Every start and resume settles.
 CallSettles ==

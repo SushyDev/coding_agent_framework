@@ -900,6 +900,109 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-542 (`Delegate.tla`'s NameTaken, OrphanSettled and OrphanSettles): a running delegate's
+  # process is gone, and a later start of its name that Sessions refuses (its worktree
+  # detached) writes the name's one agent row anew, refused with no session. Delegates is down
+  # meanwhile, so its own resume does not come first. It settles the row failed, its notice the
+  # report, and the Scheduler's one seat frees for a new start.
+  describe "a running delegate whose agent row a later refused start took (F-542)" do
+    test "its row settles failed with the agent row's reason, and its seat frees", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      {id, name} = taken(ctx)
+
+      restart(ctx, scheduler: scheduler)
+      {:ok, row} = cue_until(ctx, id, &(&1.status == "failed" and &1.report == "taken"))
+      assert JSON.decode!(row.reason) == ["agent", "refused", ["worktree", "detached"]]
+      assert [%{to_agent: "main", text: text}] = orphan_notices(ctx)
+      assert text =~ "#{name} has no process and no session" and text =~ "No report will come"
+
+      # The owner says its work ended, so the Scheduler releases its lease, and a new start
+      # under the one seat is granted at once.
+      key = {"delegate", "test:#{id}"}
+
+      {:ok, _} =
+        await(fn ->
+          Scheduler.cue(scheduler, %{topic: "delegates:test"})
+
+          if for(%{holder: ^key, released_at: nil} <- granted(scheduler), do: 1) == [],
+            do: {:ok, 1}
+        end)
+
+      assert {:ok, %{session_id: sid} = two} = begin(ctx, "unit/two", wait: false)
+      assert is_binary(sid) and not Map.has_key?(two, :queued)
+    end
+
+    # Delegates runs throughout, and no cue comes after the refused start, so the stop is what
+    # meets the row: its resume after the kill did nothing, its account's check unable to tell.
+    test "the operator's forced end reaches it, settles it, and answers already stopped", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      {id, name} = taken(ctx, scheduler: scheduler, usable: fn _ -> {:unknown, :held} end)
+      delegates = current(ctx)
+
+      assert {:ok, %{status: "running", orphan: true} = state} =
+               Delegates.fix_state(delegates, "main", name)
+
+      assert :ok = Delegates.fix_check({:end, :force}, state)
+
+      assert {:ok, :already_stopped} =
+               Delegates.fix(delegates, "main", name, {:end, :force}, state)
+
+      assert %{status: "failed", report: "taken", reason: reason} = Table.get(ctx.dtable, id)
+      assert JSON.decode!(reason) == ["agent", "refused", ["worktree", "detached"]]
+      cue(ctx, delegates)
+      assert [_] = orphan_notices(ctx)
+
+      # Settled, it answers already stopped, the parent's stop too, and its resume no session.
+      assert {:ok, state} = Delegates.fix_state(delegates, "main", name)
+      assert {:ok, :already_stopped} = Delegates.fix_check(:end, state)
+      assert {:ok, :already_stopped} = Delegates.fix(delegates, "main", name, :end, state)
+      assert [_] = orphan_notices(ctx)
+    end
+  end
+
+  test "a running row whose agent row another start took takes only a stop" do
+    state = %{status: "running", report: "none", resumes: 0, gone: true, ended: true}
+    state = Map.merge(state, %{interactive: false, limited: false, orphan: true})
+    assert Delegates.fix_check(:end, state) == :ok
+    assert Delegates.fix_check({:end, :force}, state) == :ok
+    assert Delegates.fix_check(:resume, state) == {:refused, :no_session}
+    assert Delegates.fix_check(:interrupt, state) == {:refused, :no_session}
+  end
+
+  # A running delegate of `main`, its process killed, then a start of its name that Sessions
+  # refused, its worktree detached. Delegates is down meanwhile; with `more`, it runs again
+  # with those options from before the kill. Answers its row's id and its name.
+  defp taken(ctx, more \\ nil) do
+    hold(ctx)
+    {:ok, %{id: id, name: name, brief_uuid: u}} = begin(ctx, "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    {:ok, launch} = Delegates.launch(current(ctx), name)
+    if more, do: restart(ctx, more), else: Process.exit(current(ctx), :kill)
+    kill_delegate(ctx, id, [])
+    if more, do: :sys.get_state(current(ctx))
+
+    {:ok, %{cwd: cwd}} =
+      await(fn ->
+        Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+        Sessions.viewer_argv(ctx.sessions, name)
+        ok(Enum.find([session_row(ctx, name)], &(&1.status == "stopped")))
+      end)
+
+    git!(ctx, ["-C", cwd, "checkout", "-q", "--detach"])
+    {:ok, account} = Accounts.ready(Keyword.fetch!(ctx.dopts, :accounts), "work")
+    launch = launch ++ [parent: "main", options: %{}]
+
+    assert {:refused, {:worktree, :detached}} =
+             Sessions.start(ctx.sessions, name, account, launch)
+
+    assert %{status: "refused"} = session_row(ctx, name)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {id, name}
+  end
+
+  defp orphan_notices(ctx),
+    do: Enum.filter(rows(ctx), &(&1.kind == "notice" and &1.text =~ "no process and no session"))
+
   # F-301's new-3: a fix's call waits behind a settle, which read Stream's rows once for each
   # finished delegate's own turns. Three finished delegates: one read of the rows per settle.
   test "a settle reads Stream's rows once for every finished delegate's own turns", ctx do

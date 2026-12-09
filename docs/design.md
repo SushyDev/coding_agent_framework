@@ -4293,6 +4293,26 @@ changes it (`UnknownStays`). The forced end is the operator's alone; an agent's 
 `{:operator_only, :force}`. The act is a row in `Acts` before it acts, and each row's settle is
 a row of its own (`settle`, outcome `unknown`, detail the row's id).
 
+**A delegate whose agent row another start took** (F-542, `Delegate.tla`'s NameTaken,
+OrphanSettled and OrphanSettles; `Break_Delegate_NoOrphanSettle`). A name has one agent row,
+and every start or resume of it writes that row anew. A later start of a delegate's name that
+`Sessions` refused, once the delegate's process was gone, leaves the agent row free with no
+session that process ran. The delegate's row stayed `running` with report `none`: nothing
+could read its report or resume it, and every fix answered `no_session`. It held its seat
+under the cap for good.
+
+- A cue's settle, or the next sweep, settles such a row `failed`. Its reason is
+  `{:agent, status, reason}`, the agent row's status and reason, and its notice is the report.
+- It is `failed`, as a refused resume is, and not `finished` with report `unreported`, which is
+  a parent's stop of a live, idle process (F-454).
+- Only a `running` row counts, whose agent row is free, has no move under way, and names no
+  session its process ran: none, or a headless one `Stream` never followed. An agent row
+  `stopping` or `orphan` is F-461's `not_settled`; one free whose session ran is a kill's, for
+  the resume path.
+- A stop of it, forced or not, settles it the same way and answers `{:ok, :already_stopped}`.
+  Any other fix of it is `{:refused, :no_session}`. The row is read again before it is written,
+  so a stop and a settle never both write it.
+
 **What a forced stop of a delegate skips** (F-516, `StopClaim.tla`'s ForcedStops, StopChecks
 and ReportKept; `Break_StopClaim_ForceChecksReport`). A delegate whose report will never come
 (none, a reply never taken, or a report `Mailbox` settled `unknown`, `ended` or `kept`) could

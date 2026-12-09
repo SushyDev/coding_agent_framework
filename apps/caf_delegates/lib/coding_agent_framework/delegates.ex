@@ -397,6 +397,10 @@ defmodule CodingAgentFramework.Delegates do
     stays held and is delivered as before. A refusal means the delegate may still run: a report not delivered, a
     row open to it, a move under way. One exception: a `running` row whose agent row ended (its
     process died, not resumed yet) is refused `{:status, "ended"}`, and is the resume path's.
+    A `running` row whose agent row another start of its name took, free with no session its
+    process ran (F-542), is a process gone with no report to come: a stop, forced or not,
+    settles it `failed` as a cue does, and answers `{:ok, :already_stopped}`; any other fix of
+    it is `{:refused, :no_session}`.
     Of a row still `starting` (F-152): `Sessions.stop/3` ends its held program by SIGTERM to
     its record, `{:ok, :stopped}` once it is gone, and the start settles refused. Any other fix
     of such a row is `{:refused, {:not_started, "starting"}}`.
@@ -423,7 +427,8 @@ defmodule CodingAgentFramework.Delegates do
   and no usage limit on its agent row, answers `{:ok, :already_stopped}` here (F-461), so its
   caller takes no claim. A `{:end, :force}` is checked as a `:end` but for the report, which
   it skips (F-516). A `:end` of a row still `starting` is let through, to end its held
-  program. What only the act meets is checked then: a stop's report not yet delivered, an
+  program, and so is one of a `running` row whose agent row another start took (`orphan`,
+  F-542), to settle it; any other fix of such a row is `{:refused, :no_session}`. What only the act meets is checked then: a stop's report not yet delivered, an
   interactive turn not on the screen.
 
       Delegates.fix_check(:resume, %{resumes: 0, gone: false, status: "running", ended: false})
@@ -434,6 +439,11 @@ defmodule CodingAgentFramework.Delegates do
       Delegates.fix_check({:end, :force}, state)
       #=> :ok
   """
+  # F-542: a running row whose agent row another start took has no session to fix or resume.
+  # Only a stop reaches it, and the act settles the row.
+  def fix_check(fix, %{orphan: true}) when fix not in [:end, {:end, :force}],
+    do: {:refused, :no_session}
+
   def fix_check(:resume, state) do
     cond do
       state.resumes > 0 -> {:refused, :resumed_once}
@@ -457,6 +467,9 @@ defmodule CodingAgentFramework.Delegates do
   # copies, and then starts the process again (Move.tla's Resuming). So it is refused first:
   # a free row is already stopped only when no move will run it again.
   def fix_check(:end, %{moving: phase}) when is_binary(phase), do: {:refused, {:moving, phase}}
+
+  # F-542: its process is gone and no report will come; the stop settles its row.
+  def fix_check(:end, %{orphan: true}), do: :ok
 
   # F-516 (`StopClaim.tla`'s StartingStops): a row still starting has no report yet, and its
   # stop ends its held program (`stop_starting/3`, F-152).
@@ -1628,6 +1641,10 @@ defmodule CodingAgentFramework.Delegates do
   # A move under way ends the process and resumes it on another account itself: its end is not
   # a kill, and nothing of the row moves until the move is done.
   defp settle_row(s, row, agent) do
+    if orphan?(s, row, agent), do: orphaned(s, row, agent), else: live_row(s, row, agent)
+  end
+
+  defp live_row(s, row, agent) do
     with false <- Agents.moving?(agent),
          :headless <- how(agent),
          {:ok, fold} <- followed(s, agent) do
@@ -1643,6 +1660,62 @@ defmodule CodingAgentFramework.Delegates do
       _unread -> s
     end
   end
+
+  # F-542 (`Delegate.tla`'s NameTaken and OrphanSettled): a name has one agent row, and every
+  # start or resume of it writes that row anew. One by another caller (a move's resume, a start
+  # of the name elsewhere) that `Sessions` refused, once the process was gone, leaves it free
+  # with a session no process of this row ran: none at all, or a headless one `Stream` never
+  # followed. A running row's own agent row names the session its process ran, which `Stream`
+  # keeps in its table, so nothing reads this row's report or resumes it again. An agent row
+  # stopping or orphan is not free (F-461's `not_settled`), and one free whose session ran is a
+  # kill's, which the resume path takes: neither counts. Nor does a move under way.
+  defp orphan?(s, %{status: "running"}, agent), do: agent == nil or sessionless?(s, agent)
+  defp orphan?(_s, _row, _agent), do: false
+
+  defp sessionless?(s, agent) do
+    Agents.free?(agent) and not Agents.moving?(agent) and
+      followed(s, agent) in [{:unknown, :no_session}, {:unknown, :not_followed}]
+  end
+
+  # What a fix reads of a delegate whose agent row is sessionless: a process gone.
+  defp sessionless_fold,
+    do: %{offset: nil, gone: true, ending: false, requests: %{}, sessionless: true}
+
+  # A fix's read of a running row whose agent row is sessionless (`child/3`).
+  defp orphan_fold?(%{status: "running"}, %{sessionless: true}), do: true
+  defp orphan_fold?(_row, _fold), do: false
+
+  # Settled failed, as a refused resume is: no report will come, and the notice, whose reason
+  # names the agent row's status and reason, is the report. The row is read again first, so a
+  # settle that read it before a stop settled it writes nothing twice.
+  defp orphaned(s, row, agent) do
+    case Table.get(s.db, row.id) do
+      %{status: "running"} = row ->
+        {status, why} = if agent, do: {agent.status, decoded(agent.reason)}, else: {"gone", nil}
+
+        text =
+          "Delegate #{row.name} has no process and no session: its agent row is #{status}" <>
+            if(why, do: " (#{JSON.encode!(why)})", else: "") <>
+            ", written by a later start or resume of its name. No report will come."
+
+        fields = [status: "failed", report: "held", text: text, reason: {:agent, status, why}]
+        write(s, row, fields)
+        hand(s, Table.get(s.db, row.id), {:notice, text})
+
+      _settled ->
+        s
+    end
+  end
+
+  # An agent row's reason as `Sessions` stored it: JSON text, or a plain word.
+  defp decoded(reason) when is_binary(reason) do
+    case JSON.decode(reason) do
+      {:ok, value} -> value
+      _word -> reason
+    end
+  end
+
+  defp decoded(reason), do: reason
 
   # The turns after the report's turn. A turn of the delegate's own (F-155, `Delegate.tla`'s
   # TurnTold): a background command of its own woke it, and the turn answers no message. Once
@@ -2547,8 +2620,21 @@ defmodule CodingAgentFramework.Delegates do
       row.status == "waiting" and row.tell == parent ->
         {:refused, {:not_started, row.status}}
 
+      # F-542: an agent row free with no session this row ran reads as a process gone. A stop
+      # settles a running row, and answers a settled one already stopped.
       own? ->
-        with {:ok, fold} <- followed(s, agent), do: {:ok, row, agent, fold}
+        case followed(s, agent) do
+          {:ok, fold} ->
+            {:ok, row, agent, fold}
+
+          {:unknown, why} = unknown when why in [:no_session, :not_followed] ->
+            if Agents.free?(agent) and not Agents.moving?(agent),
+              do: {:ok, row, agent, sessionless_fold()},
+              else: unknown
+
+          other ->
+            other
+        end
 
       true ->
         {:refused, {:no_delegate, name}}
@@ -2572,6 +2658,9 @@ defmodule CodingAgentFramework.Delegates do
       # F-461: a stop answers already stopped only with no move under way or able to begin.
       |> Map.put(:moving, Agents.moving?(agent) and agent.move)
       |> Map.put(:limited, Agents.limit(agent) != nil)
+
+    # F-542: named only when it holds, so every other state reads as before.
+    state = if orphan_fold?(row, fold), do: Map.put(state, :orphan, true), else: state
 
     if fix == :interrupt, do: interrupted(s, state, row.name), else: {:ok, state}
   end
@@ -2639,7 +2728,15 @@ defmodule CodingAgentFramework.Delegates do
   # The report delivered and nothing open to it, by Mailbox; Sessions waits for the exit, and
   # this process does not wait with it. An ended delegate has nothing left to stop.
 
+  # F-542: a running row whose agent row another start took has no process to stop. The stop
+  # settles the row as the settle would, and answers that its process was already gone.
   defp act(s, row, agent, fold, :end, from, force) do
+    if orphan_fold?(row, fold),
+      do: {:reply, {:ok, :already_stopped}, orphaned(s, row, agent)},
+      else: stop(s, row, agent, fold, from, force)
+  end
+
+  defp stop(s, row, agent, fold, from, force) do
     # F-437: a delegate whose own end is under way is not stopped a second time.
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
