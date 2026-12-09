@@ -49,6 +49,8 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
     {ctx, t0} = start_limited!("limweek", @days)
     mark = await_marked!(ctx, "seven_day")
     assert_in_delta mark["until"], t0 + 4 * 86_400, 60
+    # The far limit opens the menu at once (S-70), read as the limit's own.
+    assert {:ok, %{state: :dialog, kind: :usage_limit_menu}} = reading(ctx, ctx.main)
 
     # The healer looks for 5 min, then presses "Stop and wait", since extra usage is refused,
     # and asks the person about the move: one `limit` prompt, no `dialog` prompt.
@@ -61,25 +63,6 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
 
     assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
     assert prompts(ctx, kind: "dialog") == []
-  end
-
-  @tag cli: :known_gap, known_gap: "F-506 new-15"
-  test "the weekly limit, days away: caf reads the limit menu as one" do
-    {ctx, _t0} = start_limited!("limmenu", @days)
-    await_marked!(ctx, "seven_day")
-
-    await_reading!(
-      ctx,
-      ctx.main,
-      "the limit menu read",
-      fn ->
-        case reading(ctx, ctx.main) do
-          {:ok, %{state: :dialog, kind: :usage_limit_menu}} = menu -> {:ok, menu}
-          other -> {:not_yet, other}
-        end
-      end,
-      30_000
-    )
   end
 
   test "the 5-hour limit, hours away: caf offers the move to the account with room" do
