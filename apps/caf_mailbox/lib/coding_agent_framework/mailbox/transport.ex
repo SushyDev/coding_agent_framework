@@ -364,20 +364,33 @@ defmodule CodingAgentFramework.Mailbox.Transport.Typed do
   def turn(state, true), do: {:refused, state}
 
   @doc """
-  Whether a row's stored `attempt` says the `Inlet` refused its text itself (too long, or a
-  character it does not paste): such a row waits for a waiter, and is not typed again. `Mailbox`
-  types its wake line once in its place, and bounds the wait (`wait_bound:`, F-240): past it
-  with no waiter, the row is `undelivered`.
+  Whether a row's stored `attempt` says the `Inlet` refused it for good: its text (too long, or
+  a character it does not paste, F-240), or its session's screen while the turn check passed
+  (`{:screen, reading}`, F-540). A pane whose redraw went wrong reads unrecognized for hours,
+  and a row typed again at each pass was marked and refused for ever while the rows behind it
+  waited. Such a row waits for a waiter, and is not typed again. `Mailbox` types its wake line
+  once in its place, and bounds the wait (`wait_bound:`): past it with no waiter, the row is
+  `undelivered` and its sender told (`Delivery.tla`'s `ScreenRefused`, `BlindSettles`). A turn
+  refusal is not: the turn changed between the pass's read and the `Inlet`'s, and the next pass
+  reads it as it is.
 
-      iex> CodingAgentFramework.Mailbox.Transport.Typed.text_refused?(~s(["too_long",116]))
+      iex> alias CodingAgentFramework.Mailbox.Transport.Typed
+      iex> Typed.stuck?(~s(["too_long",116]))
       true
+      iex> Typed.stuck?(~s(["screen","unrecognized"]))
+      true
+      iex> Typed.stuck?(~s(["turn","running"]))
+      false
   """
-  @spec text_refused?(String.t() | nil) :: boolean
-  def text_refused?(attempt) when is_binary(attempt) do
-    match?({:ok, [kind | _]} when kind in ["too_long", "bad_text"], JSON.decode(attempt))
+  @spec stuck?(String.t() | nil) :: boolean
+  def stuck?(attempt) when is_binary(attempt) do
+    match?(
+      {:ok, [kind | _]} when kind in ["too_long", "bad_text", "screen"],
+      JSON.decode(attempt)
+    )
   end
 
-  def text_refused?(_attempt), do: false
+  def stuck?(_attempt), do: false
 
   @doc "Settles `row` by `evidence` as `Waiter.settle/2` does: the typed write's evidence is the same."
   @spec settle(map, map) :: :keep | :delivered | :again
