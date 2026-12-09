@@ -56,7 +56,8 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     mailbox = start_supervised!({Mailbox, mopts})
     watch = start_supervised!({Watch, db: db, remedies: Watch.default_remedies()})
     popts = [host: "h", intake: intake, intake_db: db, sessions: nil, sessions_db: db]
-    popts = popts ++ [mailbox: mailbox, watch: watch, watch_db: db, acts: acts, acts_db: db]
+    popts = popts ++ [mailbox: mailbox, mailbox_db: db, watch: watch, watch_db: db]
+    popts = popts ++ [acts: acts, acts_db: db]
     # An allow waits 3 s for its read-back here, so the lost answer is read in the test's time.
     popts = popts ++ [refusals: refusals, read_back: scaled(3_000)]
     prompts = start_supervised!({Prompts, popts})

@@ -1107,12 +1107,12 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  defp handle_request(:open_asks, _from, s),
-    do: {:reply, {:ok, Enum.map(Table.open_asks(s.db), &shown_ask(s, &1))}, s}
+  # The query is the table's, which `Prompts` reads from the file itself (F-541).
+  defp handle_request(:open_asks, _from, s), do: {:reply, {:ok, Table.open_asks(s.db)}, s}
 
   defp handle_request({:asked, id}, _from, s) do
     case Table.get(s.db, id) do
-      %{kind: "ask"} = m -> {:reply, {:ok, shown_ask(s, m)}, s}
+      %{kind: "ask"} = m -> {:reply, {:ok, Table.shown_ask(s.db, m)}, s}
       _ -> {:reply, {:refused, :no_ask}, s}
     end
   end
@@ -1655,26 +1655,6 @@ defmodule CodingAgentFramework.Mailbox do
   defp with_text({:ok, shown}, m), do: {:ok, Map.put(shown, :text, m.text)}
 
   defp bool(n), do: %{1 => true, 0 => false}[n]
-
-  defp shown_ask(s, m) do
-    answer =
-      case Table.answer(s.db, m.uuid) do
-        nil ->
-          nil
-
-        a ->
-          answers = a.answer && JSON.decode!(a.answer)
-          %{id: a.id, kind: a.kind, text: a.text, status: a.status, answers: answers}
-      end
-
-    %{
-      id: m.id,
-      from: m.from_agent,
-      questions: JSON.decode!(m.text),
-      asked_at: m.created_at,
-      answer: answer
-    }
-  end
 
   # Every open row, read against Stream's rows and Sessions' rows; a failed read decides nothing.
   # A waiter's row is read against its transcript only when `transcript?` (F-127's new-1): on a

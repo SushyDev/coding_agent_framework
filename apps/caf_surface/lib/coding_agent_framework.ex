@@ -1991,6 +1991,7 @@ defmodule CodingAgentFramework do
              sessions: pid.(:sessions),
              sessions_db: db,
              mailbox: pid.(:mailbox),
+             mailbox_db: db,
              refusals: pid.(:refusals),
              watch: pid.(:watch),
              watch_db: db,

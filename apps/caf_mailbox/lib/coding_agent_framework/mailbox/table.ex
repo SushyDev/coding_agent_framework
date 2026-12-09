@@ -93,6 +93,13 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
+  Opens the file at `path` for a reader of its own (`Prompts`, F-541). It converts nothing, so
+  it writes no row, and a read through it never waits on the `Mailbox` process.
+  """
+  @spec open_read(String.t()) :: {:ok, db} | {:refused, term}
+  def open_read(path), do: Store.open(path, @schema, added: [messages: @added], then: @indexes)
+
+  @doc """
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
@@ -176,14 +183,44 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @spec answer(db, String.t()) :: map | nil
   def answer(db, uuid), do: List.first(select(db, "reply_to = ?1", [uuid]))
 
-  @doc "The asks not settled yet, by an answer or a withdrawal, oldest first."
+  @doc """
+  The asks not settled yet, by an answer or a withdrawal, oldest first, each as `shown_ask/2`
+  shows one: what `Mailbox.open_asks/2` answers, and what `Prompts` reads from the file (F-541).
+  One statement finds the asks with no answer row, so an ask whose answer row is stored is never
+  in it.
+  """
   @spec open_asks(db) :: [map]
   def open_asks(db) do
     where =
       "kind = 'ask' AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.reply_to = messages.uuid) " <>
         "ORDER BY id"
 
-    select(db, where, [])
+    Enum.map(select(db, where, []), &shown_ask(db, &1))
+  end
+
+  @doc """
+  Ask row `m` for the app: `%{id, from, questions, asked_at, answer}`, `answer` nil until it is
+  settled, then `%{id, kind, text, status, answers}` from its answer row (`Mailbox.asked/3`).
+  """
+  @spec shown_ask(db, map) :: map
+  def shown_ask(db, m) do
+    answer =
+      case answer(db, m.uuid) do
+        nil ->
+          nil
+
+        a ->
+          answers = a.answer && JSON.decode!(a.answer)
+          %{id: a.id, kind: a.kind, text: a.text, status: a.status, answers: answers}
+      end
+
+    %{
+      id: m.id,
+      from: m.from_agent,
+      questions: JSON.decode!(m.text),
+      asked_at: m.created_at,
+      answer: answer
+    }
   end
 
   @doc "The row stored under `uuid`, or nil."

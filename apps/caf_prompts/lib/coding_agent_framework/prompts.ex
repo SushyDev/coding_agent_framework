@@ -244,8 +244,8 @@ defmodule CodingAgentFramework.Prompts do
 
   @doc """
   Starts the inbox of one host. Options: `host:`, `intake:` (the host's `Intake`) and
-  `intake_db:` (its file), `sessions:` (the `Sessions`) and `sessions_db:` (its file), `mailbox:`,
-  `watch:` (the `Watch`) and `watch_db:` (its file), `acts:` (where each answer is a row,
+  `intake_db:` (its file), `sessions:` (the `Sessions`) and `sessions_db:` (its file), `mailbox:`
+  and `mailbox_db:` (its file, where the asks are read, F-541), `watch:` (the `Watch`) and `watch_db:` (its file), `acts:` (where each answer is a row,
   `answering/4`), and optionally `logins:` (the instance's
   `Logins`) with `logins_db:` (its file), `stream:` (the host's `Stream`) with `stream_db:` (its
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
@@ -550,6 +550,7 @@ defmodule CodingAgentFramework.Prompts do
 
     with {:ok, idb} <- Intake.Table.open(Keyword.fetch!(opts, :intake_db)),
          {:ok, agents} <- Agents.open(Keyword.fetch!(opts, :sessions_db), host),
+         {:ok, mbdb} <- Mailbox.Table.open_read(Keyword.fetch!(opts, :mailbox_db)),
          {:ok, wdb} <- Watch.Table.open(Keyword.fetch!(opts, :watch_db)),
          {:ok, ldb} <- logins_db(opts[:logins_db]),
          {:ok, sdb} <- stream_db(opts[:stream_db]),
@@ -564,6 +565,7 @@ defmodule CodingAgentFramework.Prompts do
         host: host,
         idb: idb,
         agents: agents,
+        mbdb: mbdb,
         wdb: wdb,
         ldb: ldb,
         sdb: sdb,
@@ -642,19 +644,15 @@ defmodule CodingAgentFramework.Prompts do
   # The read before an answer records each open too (F-254), so every prompt answered here has
   # its `opened` fact, which `answered/3` reads.
   defp handle_request({:get, id}, _from, s) do
-    case list(s) do
-      {:ok, all} ->
-        reply =
-          case Enum.find(all, &(&1.id == id)) do
-            nil -> gone(s, id)
-            prompt -> {:ok, prompt, s.owners, s.notify}
-          end
+    {:ok, all} = list(s)
 
-        {:reply, reply, opened(s, all)}
+    reply =
+      case Enum.find(all, &(&1.id == id)) do
+        nil -> gone(s, id)
+        prompt -> {:ok, prompt, s.owners, s.notify}
+      end
 
-      unread ->
-        {:reply, unread, s}
-    end
+    {:reply, reply, opened(s, all)}
   end
 
   defp handle_request(_closed_or_mark, _from, %{adb: nil} = s),
@@ -867,23 +865,18 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # A read of every prompt: what opened, moved or closed is cued, and a delegate's new prompt
-  # is told to its parent. A read an owner did not answer decides nothing; the next cue reads
-  # again. The ids in `cued` are cued by their answer's caller, so this read leaves them out.
+  # is told to its parent. The ids in `cued` are cued by their answer's caller, so this read
+  # leaves them out.
   defp reread(s, cued \\ []) do
-    case list(s) do
-      {:ok, all} ->
-        # A mark set or taken back moves a prompt as its status does (F-254).
-        now = Map.new(all, &{&1.id, {&1.status, &1.hidden}})
+    {:ok, all} = list(s)
+    # A mark set or taken back moves a prompt as its status does (F-254).
+    now = Map.new(all, &{&1.id, {&1.status, &1.hidden}})
 
-        moved =
-          for {id, _} <- Map.merge(s.shown, now), s.shown[id] != now[id], id not in cued, do: id
+    moved =
+      for {id, _} <- Map.merge(s.shown, now), s.shown[id] != now[id], id not in cued, do: id
 
-        if moved != [], do: s.notify.(%{topic: "prompts", ids: Enum.sort(moved)})
-        %{s | shown: now} |> opened(all) |> tell(all) |> closes(all)
-
-      _unread ->
-        s
-    end
+    if moved != [], do: s.notify.(%{topic: "prompts", ids: Enum.sort(moved)})
+    %{s | shown: now} |> opened(all) |> tell(all) |> closes(all)
   end
 
   # Each prompt's open as a fact (F-202, from F-199's new-3), so one never answered still counts:
@@ -1147,32 +1140,30 @@ defmodule CodingAgentFramework.Prompts do
   `Intake` holds, the agent rows of `Sessions` and the asks of `Mailbox`, and a prompt the inbox
   knows (its last read listed it, or its start found its answer row open, F-297) that left its
   owner while its answer's row is open, `answering` (F-295). `s` is
-  the process's state; answers `{:ok, prompts}` or `{:unknown, reason}` when `Mailbox` did not
-  answer.
+  the process's state; answers `{:ok, prompts}`. Every owner's rows are read from its file,
+  `Mailbox`'s asks too (F-541), so a read never waits on an owner's process.
   """
-  @spec list(map) :: {:ok, [prompt]} | {:unknown, term}
+  @spec list(map) :: {:ok, [prompt]}
   def list(s) do
     rows = Agents.rows(s.agents)
 
-    with {:ok, asks} <- asks(s.owners.mailbox) do
-      prompts =
-        holds(s, rows) ++
-          requests(s, rows) ++
-          dialogs(rows) ++
-          menus(rows) ++
-          Enum.map(asks, &ask(&1, rows)) ++
-          remedies(s, rows) ++
-          acting(s, rows) ++
-          logins(s) ++
-          limits(rows) ++ starts(s)
+    prompts =
+      holds(s, rows) ++
+        requests(s, rows) ++
+        dialogs(rows) ++
+        menus(rows) ++
+        Enum.map(Mailbox.Table.open_asks(s.mbdb), &ask(&1, rows)) ++
+        remedies(s, rows) ++
+        acting(s, rows) ++
+        logins(s) ++
+        limits(rows) ++ starts(s)
 
-      # Only a permission names a tool (F-345); every other kind has the fields, `nil`.
-      prompts = Enum.map(prompts, &Map.merge(Map.put(@no_tool, :rule, nil), &1))
-      prompts = prompts ++ answering(s, prompts)
-      marks = marks(s, Enum.map(prompts, & &1.id))
-      prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
-      {:ok, Enum.sort_by(prompts, &{&1.opened_at || 0, &1.id})}
-    end
+    # Only a permission names a tool (F-345); every other kind has the fields, `nil`.
+    prompts = Enum.map(prompts, &Map.merge(Map.put(@no_tool, :rule, nil), &1))
+    prompts = prompts ++ answering(s, prompts)
+    marks = marks(s, Enum.map(prompts, & &1.id))
+    prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
+    {:ok, Enum.sort_by(prompts, &{&1.opened_at || 0, &1.id})}
   end
 
   # F-295 (`Inbox.tla`'s Listed): a prompt the last read listed that has left its owner's rows
@@ -1204,13 +1195,6 @@ defmodule CodingAgentFramework.Prompts do
       acc ->
         mark = if row.act == "hide", do: %{by: row.actor, at: row.claimed_at}
         Map.put(acc, row.target, mark)
-    end
-  end
-
-  defp asks(mailbox) do
-    case Mailbox.open_asks(mailbox) do
-      {:ok, asks} -> {:ok, asks}
-      {_, reason} -> {:unknown, {:mailbox, reason}}
     end
   end
 
@@ -1643,7 +1627,7 @@ defmodule CodingAgentFramework.Prompts do
         settled_if(Agents.get(s.agents, agent) != nil)
 
       ["ask", n] ->
-        settled_if(match?({:ok, _}, Mailbox.asked(s.owners.mailbox, int(n))))
+        settled_if(match?(%{kind: "ask"}, Mailbox.Table.get(s.mbdb, int(n))))
 
       ["remedy", n] ->
         settled_if(Watch.Table.select(s.wdb, "id = ?1", [int(n)]) != [])
