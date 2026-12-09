@@ -616,13 +616,13 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # F-516 (`StopClaim.tla`'s StartingStops): the check the MCP makes before its claim lets
     # the stop through to `stop_starting/3`; it refused report `none` before.
-    assert :ok = Delegates.fix_check(:stop, state)
-    assert :ok = Delegates.fix_check({:stop, :force}, state)
+    assert :ok = Delegates.fix_check(:end, state)
+    assert :ok = Delegates.fix_check({:end, :force}, state)
 
     assert {:refused, {:not_started, "starting"}} =
              Delegates.fix(delegates, "main", name, :interrupt, state)
 
-    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :end, state)
     assert {:refused, :stopped} = Task.await(call)
     assert [%{status: "refused", reason: "stopped"}] = Table.rows(ctx.dtable, "test")
     assert %{status: "refused", reason: "stopped"} = session_row(ctx, name)
@@ -888,7 +888,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       name = Table.get(ctx.dtable, one).name
 
       {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-      assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+      assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
       {:ok, _} = await(fn -> ok(match?(%{status: "ended"}, session_row(ctx, name)) || nil) end)
 
       Scheduler.cue(scheduler, %{topic: "delegates:test"})
@@ -1631,12 +1631,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     stream_row(ctx, id, & &1.idle)
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check(:end, state)
 
     assert {:refused, {:report, "kept"}} =
-             Delegates.fix(current(ctx), "main", name, :stop, state)
+             Delegates.fix(current(ctx), "main", name, :end, state)
 
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, {:stop, :force}, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, {:end, :force}, state)
     assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
     assert {:ok, %{id: ^reply, status: "kept"}} = Mailbox.answer_to(ctx.mailbox, u)
     {:ok, _} = await(fn -> if Agents.free?(session_row(ctx, name)), do: {:ok, 1} end)
@@ -1653,7 +1653,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
 
     assert {:refused, {:report, "sending"}} =
-             Delegates.fix(current(ctx), "main", name, :stop, state)
+             Delegates.fix(current(ctx), "main", name, :end, state)
 
     assert {:ok, :delivered} = settle(wait, :written)
 
@@ -1667,7 +1667,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
 
     assert {:refused, {:open, [^open]}} =
-             Delegates.fix(current(ctx), "main", name, :stop, state)
+             Delegates.fix(current(ctx), "main", name, :end, state)
 
     File.rm!(Path.join(ctx.dir, "hold"))
     allow(ctx, id, b)
@@ -1677,7 +1677,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     # Stopped: the process is gone, and the agent row is `ended` without a cue from the test, as
     # the stop's own end brings it. It keeps its place in the tree, and its cap is free.
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
 
     {:ok, %{status: "ended"}} =
       await(fn ->
@@ -1698,7 +1698,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "ended"} = agent = session_row(ctx, name)
     row = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
     assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
   end
 
@@ -1708,11 +1708,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     {id, name} = delivered(ctx)
     stream_row(ctx, id, & &1.idle)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
 
     {:ok, again} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :already_stopped} = Delegates.fix_check(:stop, again)
-    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, again)
+    assert {:ok, :already_stopped} = Delegates.fix_check(:end, again)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, again)
     assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
     ended(ctx, name)
     assert Enum.count(HeadlessStandIn.taken(ctx.dir), &(&1 == "end")) == 1
@@ -1731,7 +1731,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{status: "finished", gone: true, ended: false} = state} =
              Delegates.fix_state(current(ctx), "main", name)
 
-    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
     assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
     refute "end" in HeadlessStandIn.taken(ctx.dir)
   end
@@ -1743,7 +1743,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {agent, row} = {session_row(ctx, name), Table.get(ctx.dtable, id)}
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
     assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
   end
 
@@ -1759,17 +1759,17 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{moving: "copying", ended: true} = state} =
              Delegates.fix_state(current(ctx), "main", name)
 
-    assert {:refused, {:moving, "copying"}} = Delegates.fix_check(:stop, state)
-    assert {:refused, {:moving, "copying"}} = Delegates.fix_check({:stop, :force}, state)
+    assert {:refused, {:moving, "copying"}} = Delegates.fix_check(:end, state)
+    assert {:refused, {:moving, "copying"}} = Delegates.fix_check({:end, :force}, state)
 
     assert {:refused, {:moving, "copying"}} =
-             Delegates.fix(current(ctx), "main", name, :stop, state)
+             Delegates.fix(current(ctx), "main", name, :end, state)
 
     assert {session_row(ctx, name), Table.get(ctx.dtable, id)} == {agent, row}
 
     :ok = Sessions.Table.update(ctx.table, agent_id, status: "ended", move: nil)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
   end
 
   # F-461: a free agent row that holds a usage limit may still begin a move, which resumes it
@@ -1782,10 +1782,10 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert %{limited: true, ended: true} = state
-    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check(:end, state)
 
     assert {:refused, {:status, "ended"}} =
-             Delegates.fix(current(ctx), "main", name, :stop, state)
+             Delegates.fix(current(ctx), "main", name, :end, state)
 
     assert %{status: "finished"} = Table.get(ctx.dtable, id)
   end
@@ -1800,7 +1800,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     stream_row(ctx, id, & &1.idle)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     delegates = current(ctx)
-    first = Task.async(fn -> Delegates.fix(delegates, "main", name, :stop, state) end)
+    first = Task.async(fn -> Delegates.fix(delegates, "main", name, :end, state) end)
     assert_receive {:stop_held, ^name}, 10_000
 
     :ok = Table.update(ctx.dtable, id, status: "finished")
@@ -1809,7 +1809,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{status: "finished", ended: false, gone: false} = again
 
     assert {:unknown, {:not_settled, "stopping"}} =
-             Delegates.fix(current(ctx), "main", name, :stop, again)
+             Delegates.fix(current(ctx), "main", name, :end, again)
 
     :ok = __MODULE__.HeldStop.unknown(standin)
     assert {:unknown, :stand_in} = Task.await(first, 10_000)
@@ -1837,7 +1837,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended(ctx, name)
 
     assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
-    assert [%{act: "stop", target: ^name, state: state}] = stops(acts)
+    assert [%{act: "end", target: ^name, state: state}] = ends(acts)
     assert %{"delegate" => ^id, "since" => ^since} = JSON.decode!(state)
   end
 
@@ -1912,7 +1912,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:stop_held, ^name}, 10_000
 
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :ending} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :ending} = Delegates.fix(current(ctx), "main", name, :end, state)
 
     # The stop answers unknown: the end's task tells it back, and its cue tries the end again.
     :ok = __MODULE__.HeldStop.unknown(standin)
@@ -1937,7 +1937,7 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     # The first try's stop was not made: its claim failed with the row it found open, and the
     # second's stopped it.
-    assert [first, second] = Enum.sort_by(stops(acts), & &1.id)
+    assert [first, second] = Enum.sort_by(ends(acts), & &1.id)
     assert %{outcome: "failed", reason: reason} = first
     assert reason =~ "open"
     assert %{outcome: "verified"} = second
@@ -1973,7 +1973,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{report: "taken"} = state} = between.(&Delegates.fix_state(&1, "main", name))
 
     # The stop's act, the same way: answered while the settle holds at a later row.
-    assert {:ok, :stopped} = between.(&Delegates.fix(&1, "main", name, :stop, state))
+    assert {:ok, :stopped} = between.(&Delegates.fix(&1, "main", name, :end, state))
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
 
     {:ok, _} =
@@ -2025,7 +2025,7 @@ defmodule CodingAgentFramework.DelegatesTest do
              Delegates.fix_state(delegates, "main", name)
 
     refute_received {:stream_read, ^standin}
-    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(delegates, "main", name, :end, state)
     refute_received {:stream_read, ^standin}
 
     :ok = __MODULE__.SlowStream.hold_rows(standin)
@@ -2056,7 +2056,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(Path.join(Stream.dir(ctx.dir, sid), "events.jsonl"), init <> "\n", [:append])
 
     assert {:refused, {:moved, %{offset: offset}}} =
-             Delegates.fix(delegates, "main", name, :stop, state)
+             Delegates.fix(delegates, "main", name, :end, state)
 
     assert offset > state.offset
     assert %{status: "running"} = session_row(ctx, name)
@@ -2081,7 +2081,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     File.write!(Path.join(Stream.dir(ctx.dir, sid), "events.jsonl"), line <> "\n", [:append])
 
     assert {:refused, {:moved, %{offset: offset}}} =
-             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     assert offset > state.offset
     assert %{status: "running"} = session_row(ctx, name)
@@ -2482,7 +2482,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {id, name} = delivered(ctx)
     stream_row(ctx, id, & &1.idle)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
     ended(ctx, name)
     assert %{status: "finished"} = Table.get(ctx.dtable, id)
     {id, name}
@@ -2501,7 +2501,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # Delegates' own end of row `id` as it holds it now (F-437).
   defp retried(ctx, id), do: :sys.get_state(current(ctx)).quiet[id]
 
-  defp stops(acts), do: Enum.filter(own_acts(acts), &(&1.act == "stop"))
+  defp ends(acts), do: Enum.filter(own_acts(acts), &(&1.act == "end"))
 
   # An `Acts` in this test's directory, given to a Delegates started again with it.
   defp with_acts(ctx) do

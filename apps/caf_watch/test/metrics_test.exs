@@ -161,11 +161,11 @@ defmodule CodingAgentFramework.Watch.MetricsTest do
         # app-1 crashed: nothing of the framework's ended it before its resume.
         resume.(40, 1, @monday + @hour),
         # app-2 was ended by the operator first: not a kill.
-        act(41, "operator", "end_main", "app-2", @monday + 60_000),
+        act(41, "operator", "end", "app-2", @monday + 60_000),
         resume.(42, 2, @monday + @hour),
-        # app-4's stop came after its resume: it does not excuse the kill.
+        # app-4's end came after its resume: it does not excuse the kill.
         resume.(43, 4, @monday + 60_000),
-        act(44, "app-main", "stop", "app-4", @monday + @hour)
+        act(44, "app-main", "end", "app-4", @monday + @hour)
       ]
     }
 
@@ -363,8 +363,8 @@ defmodule CodingAgentFramework.Watch.MetricsTest do
         act(6, "person", "interrupt", "app-main", @monday, state: "interrupt:app-main:u-1"),
         act(7, "person", "attach", "app-main", @monday, state: "attach:ws:caf:/dev/ttys003:9"),
         act(8, "sam", "answer", "app-1", @monday, detail: ~s({"prompt":"ask:1","kind":"ask"})),
-        act(9, "operator", "stop", "app-1", @monday),
-        # A parent's fixes through MCP are the parent's, and an operator's interrupt is no stop.
+        act(9, "operator", "end", "app-1", @monday),
+        # A parent's fixes through MCP are the parent's, and an operator's interrupt is no end.
         act(10, "app-main", "answer", "app-1", @monday),
         act(11, "app-main", "interrupt", "app-1", @monday, state: ~s({"offset":812})),
         act(12, "operator", "interrupt", "app-1", @monday)
@@ -380,7 +380,7 @@ defmodule CodingAgentFramework.Watch.MetricsTest do
     assert %{count: 5, by_kind: kinds, by_actor: %{"person" => 3, "sam" => 1, "operator" => 1}} =
              period.interventions
 
-    assert %{"typed" => 1, "interrupt" => 1, "attach" => 1, "answer" => 1, "stop" => 1} = kinds
+    assert %{"typed" => 1, "interrupt" => 1, "attach" => 1, "answer" => 1, "end" => 1} = kinds
   end
 
   test "a window or a cut out of shape is refused" do

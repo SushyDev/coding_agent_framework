@@ -430,7 +430,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {"checkout(caf)", "  #{config.home}/checkouts/repo"},
       {~s|start_main(caf, "app", "framework", "Go.")|, ~s|refused: {:running, "framework"}|},
       {~s|message(caf, "nobody", "Hi.")|, "refused: "},
-      {~s|end_main(caf, "app-main")|, "ok: :ended"},
+      {~s|end_agent(caf, "app-main")|, "ok: :ended"},
       {"agents(caf)", "no agents"},
       {"agents(caf, true)", "app-main: main of app, on no account, ended"}
     ]

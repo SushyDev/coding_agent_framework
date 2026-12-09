@@ -334,7 +334,7 @@ defmodule CodingAgentFramework.MCPTest do
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-               ~w(interrupt answer resume stop move ask reload)
+               ~w(interrupt answer resume end move ask reload)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
     for %{"name" => name} = tool <- listed, name in ~w(start_delegate run_delegate) do
@@ -471,10 +471,10 @@ defmodule CodingAgentFramework.MCPTest do
     assert tool(mcp, t["app-fix"], "start_main", start) == %{"refused" => "main_session_only"}
 
     # A main session's end is the operator's alone (F-143): no agent ends one, its own included.
-    assert tool(mcp, t["app-fix"], "end_main", %{}) == %{"refused" => ["bad", "args"]}
+    assert tool(mcp, t["app-fix"], "end", %{}) == %{"refused" => ["bad", "args"]}
 
     for caller <- ~w(app-fix app-main) do
-      assert tool(mcp, t[caller], "end_main", %{"name" => "app-main"}) ==
+      assert tool(mcp, t[caller], "end", %{"agent" => "app-main"}) ==
                %{"refused" => "operator_only"}
     end
   end
@@ -658,18 +658,18 @@ defmodule CodingAgentFramework.MCPTest do
     t = ctx.tokens
 
     for caller <- ~w(app-fix app-main) do
-      assert tool(ctx.mcp, t[caller], "end_main", %{"name" => "app-main", "force" => true}) ==
+      assert tool(ctx.mcp, t[caller], "end", %{"agent" => "app-main", "force" => true}) ==
                %{"refused" => "operator_only"}
     end
 
     assert {:ok, %{done: :ended, act: act, unknown: [5, 6]}} =
-             Operator.end_main(operator, "app-main", force: true)
+             Operator.end(operator, "app-main", force: true)
 
     assert_received {:end_main, "app-main", [force: true]}
     assert_received {:ended_while_sending, "app-main"}
     acts = Process.get(:acts)
 
-    assert {:ok, %{actor: "op", target: "app-main", act: "end_main", outcome: "verified"}} =
+    assert {:ok, %{actor: "op", target: "app-main", act: "end", outcome: "verified"}} =
              Acts.get(acts, act)
 
     assert {:ok, settles} = Acts.rows(acts, act: "settle")
@@ -677,11 +677,11 @@ defmodule CodingAgentFramework.MCPTest do
     assert Enum.all?(settles, &(&1.reason == "ended_while_sending" and &1.outcome == "unknown"))
 
     # Unforced, it is the end as before, and settles nothing.
-    assert Operator.end_main(operator, "app-main") == {:ok, :ended}
+    assert Operator.end(operator, "app-main") == {:ok, :ended}
     assert_received {:end_main, "app-main", []}
     refute_received {:ended_while_sending, _}
 
-    assert MCP.operate(operator, "end_main", %{"name" => "app-main", "force" => "yes"}) ==
+    assert MCP.operate(operator, "end", %{"agent" => "app-main", "force" => "yes"}) ==
              {:refused, {:bad, :args}}
 
     # The forced act says so on its claim, before it acts: `Mailbox`'s own evidence (F-172).
@@ -706,15 +706,27 @@ defmodule CodingAgentFramework.MCPTest do
 
     # The operator's own tools are in its list alone (F-172's new-5).
     own =
-      ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action) ++
+      ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action) ++
         ~w(remove_allowed allowed_actions)
 
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []
     assert own -- Enum.map(MCP.tools(operator, "app-main"), & &1.name) == own
 
-    # An agent's stop is never forced.
-    assert tool(ctx.mcp, t["app-main"], "stop", %{"agent" => "app-fix", "force" => true}) ==
+    # An agent's end of a delegate is never forced.
+    assert tool(ctx.mcp, t["app-main"], "end", %{"agent" => "app-fix", "force" => true}) ==
              %{"refused" => ["operator_only", "force"]}
+
+    # F-519: one `end` for every kind, in an agent's list and the operator's; no old name.
+    assert "end" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
+    assert "end" in Enum.map(MCP.tools(operator, "op"), & &1.name)
+
+    for old <- ~w(stop end_main) do
+      assert tool(ctx.mcp, t["app-main"], old, %{"agent" => "app-fix"}) ==
+               %{"refused" => ["unknown_tool", old]}
+
+      assert MCP.operate(operator, old, %{"agent" => "app-main"}) ==
+               {:refused, {:unknown_tool, old}}
+    end
   end
 
   # F-233: the operator's reload is a row in `Acts` with no state, settled by the mailbox's
@@ -853,7 +865,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:refused, :no_refusals} = MCP.operate(no_refusals(ctx), "allowed_actions", %{})
   end
 
-  # F-465: a hold of a pool host, and its release, are the operator's alone, as a forced stop is.
+  # F-465: a hold of a pool host, and its release, are the operator's alone, as a forced end is.
   test "only the operator holds and releases a pool host", ctx do
     operator = operating(ctx)
     main = token(elem(MCP.issue(operator, "app-main"), 1))
@@ -905,21 +917,21 @@ defmodule CodingAgentFramework.MCPTest do
   # F-269's new-2: a fix whose state read answers unknown takes no claim, since it has no state
   # to claim; the call is an act of its own, outcome unknown with the read's reason, and the
   # caller gets the unknown whole. A second such call is a second act.
-  test "a stop whose state read times out is an unknown act in the ledger", ctx do
+  test "an end whose state read times out is an unknown act in the ledger", ctx do
     operating = operating(ctx)
     acts = Process.get(:acts)
     main = token(elem(MCP.issue(operating, "app-main"), 1))
 
     for n <- 1..2 do
-      assert tool(operating, main, "stop", %{"agent" => "app-fix"}) ==
+      assert tool(operating, main, "end", %{"agent" => "app-fix"}) ==
                %{"unknown" => ["timeout", 15_000]}
 
       assert_received {:fix_state, "app-main", "app-fix"}
-      assert {:ok, rows} = Acts.rows(acts, act: "stop")
+      assert {:ok, rows} = Acts.rows(acts, act: "end")
       assert length(rows) == n
     end
 
-    {:ok, rows} = Acts.rows(acts, act: "stop")
+    {:ok, rows} = Acts.rows(acts, act: "end")
 
     for row <- rows do
       assert %{actor: "app-main", target: "app-fix", outcome: "unknown"} = row
@@ -1074,7 +1086,7 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-                   ~w(interrupt answer resume stop move ask merge reload)
+                   ~w(interrupt answer resume end move ask merge reload)
              }
            }
 

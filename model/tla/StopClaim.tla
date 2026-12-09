@@ -47,7 +47,7 @@
 (*   Sessions   an interactive stop's idle read of the session file;      *)
 (*   Stream     its fold of a headless log, and `end_session`'s check;    *)
 (*   Mailbox    the rows open to the delegate, the report's delivery;     *)
-(*   MCP        the stop, asked again after a refusal.                     *)
+(*   MCP        the tool `end` of a delegate, asked again after a refusal. *)
 (*                                                                         *)
 (* Left abstract: the claim's row in `Acts` (Claim.tla, Team.tla); how a  *)
 (* report is read from a transcript (Delegate.tla); restarts. The act is  *)

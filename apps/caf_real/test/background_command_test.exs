@@ -179,7 +179,7 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
     end)
 
     step("14, the delegate stops", fn ->
-      assert {:ok, %{done: :stopped}} = op(ctx, :stop, [name])
+      assert {:ok, %{done: :stopped}} = op(ctx, :end, [name])
     end)
 
     end_main!(ctx)

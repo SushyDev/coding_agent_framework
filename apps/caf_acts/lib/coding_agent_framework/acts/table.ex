@@ -8,8 +8,9 @@ defmodule CodingAgentFramework.Acts.Table do
 
   The columns: `actor` (who acts: an agent, the operator, `recoveries:<host>:<server>`),
   `target` (what it acts on: an agent's name; a socket's is its agent's), `state` (the target's
-  state as the actor numbers it, as text), `act` (`reopen`, `end`, `interrupt`, `answer`,
-  `resume`, `stop`, `start`, `error`, `fix` for a claim taken before acts were named),
+  state as the actor numbers it, as text), `act` (`reopen`, `end` (a healer's, or the end of
+  a delegate or main session, F-519), `interrupt`, `answer`, `resume`, `start`, `error`, `fix`
+  for a claim taken before acts were named),
   `start_id` (the framework start that wrote it), `status`, `outcome` and `reason` (once
   settled), `answer` and `detail` (what the act answered, and what that answer carries, such as
   a pane), and the times `claimed_at`, `acted_at`, `ended_at` and `cleared_at` (a person's

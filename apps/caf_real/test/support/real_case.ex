@@ -115,19 +115,19 @@ defmodule CodingAgentFramework.RealCase do
         {:ok, %{agents: tree}} ->
           for %{name: name, kind: "delegate"} <- tree,
               String.starts_with?(name, ctx.project),
-              do: Operator.stop(ctx.mcp, name)
+              do: Operator.end(ctx.mcp, name)
 
         _ ->
           :ok
       end
 
-      # A main still at its start's dialog is `starting`, which `end_main` refuses: the dialog
+      # A main still at its start's dialog is `starting`, which `end` refuses: the dialog
       # is answered with its exit first (F-223's new-3).
       for %{id: id, kind: "dialog", options: options} <- prompts(ctx, agent: ctx.main),
           no = Enum.find(options, &(&1 =~ ~r/exit/i)),
           do: press(ctx, ctx.main, id, no)
 
-      Operator.end_main(ctx.mcp, ctx.main, force: true)
+      Operator.end(ctx.mcp, ctx.main, force: true)
       Run.stop(ctx.run)
     end
   end
@@ -582,7 +582,7 @@ defmodule CodingAgentFramework.RealCase do
   """
   def end_main!(ctx) do
     step("14, the main session ends", fn ->
-      ExUnit.Assertions.assert({:ok, _} = op(ctx, :end_main, [ctx.main]))
+      ExUnit.Assertions.assert({:ok, _} = op(ctx, :end, [ctx.main]))
       ExUnit.Assertions.assert(%{state: "ended"} = agent(ctx, ctx.main, true))
     end)
   end

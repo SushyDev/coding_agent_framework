@@ -23,7 +23,7 @@
 (* answers at once. The operator answers an ask once, with a row to the    *)
 (* asking agent under the ask's key, delivered as any row is, or settled   *)
 (* ended when that agent ended first. It owns no service, and no fix's    *)
-(* stop ends a main session: only its end does (`end_main`, F-143), the    *)
+(* end ends a main session: only its own end does (`end`, F-143), the     *)
 (* operator's act alone, refused while any of its delegates has not ended, *)
 (* taken once the main session is idle (SIGTERM, as any stop) or its       *)
 (* process is gone. The row keeps the end asked (a mark, durable, F-144):  *)
@@ -61,14 +61,14 @@
 (*   Stream    the fold of a delegate's log, which Delivery reads;         *)
 (*   Services  each service's owner, its keep flag, its fixes and hand-ons,*)
 (*             and its end with its owner (durable);                       *)
-(*   Sessions  a main session's end (`end_main`): its check of the         *)
+(*   Sessions  a main session's end (`end_main/3`): its check of the      *)
 (*             delegates and its stop, in one process;                     *)
 (*   Delegates a refused start's end, at its settle; the state a parent's  *)
 (*             interrupt reads, which names the newest interrupt that     *)
 (*             acted and settled (`Delegates.fix_state/4`, F-294); its    *)
 (*             settle's walk of the rows, which skips an ended one, and   *)
 (*             a fix's call served between two rows (F-344, Settling);    *)
-(*   MCP       the calls: message, interrupt, answer, resume, stop,        *)
+(*   MCP       the calls: message, interrupt, answer, resume, end,         *)
 (*             service_start, service_restart, service_stop, service_hand  *)
 (*             and ask, each with its caller's fixed identity; the         *)
 (*             operator's acts                                             *)
@@ -276,8 +276,8 @@ ASSUME Cardinality(Operators) <= 1 /\ Operators \cap Agents = {}
 None == "none"
 Ids == 1..(2 * (MaxMsgs + MaxAsks))   \* each message or ask, and its answer
 MaxEpoch == 2 * MaxFaults + 2 * MaxRequests + 1
-Kinds == {"interrupt", "resume", "stop"}
-Needs == [interrupt |-> "stuck", resume |-> "dead", stop |-> "idle"]
+Kinds == {"interrupt", "resume", "end"}
+Needs == [interrupt |-> "stuck", resume |-> "dead", end |-> "idle"]
 Reqs == 1..MaxRequests   \* a request's id is the count of requests made when it was
 
 \* The tree. A main session is a root; a delegate's parent is its main session.
@@ -640,8 +640,8 @@ Mailboxes(i) ==
 -----------------------------------------------------------------------------
 (* Grants: a parent's fix takes a claim on its child's current state first *)
 
-\* A stop ends a delegate only: a main session's end is a person's, outside Grants.
-Stoppable(t, k) == t \in Delegates \/ k # "stop" \/ Break = "OperatorStopsMain"
+\* A fix's end ends a delegate only: a main session's end is a person's, outside Grants.
+Stoppable(t, k) == t \in Delegates \/ k # "end" \/ Break = "OperatorStopsMain"
 
 \* What fix k needs of t's state, read from the state it claims (`Delegates.fix_check/2`,
 \* `Mains.fix_check/2`): a resume of a delegate refused `:live`, of a main session
@@ -715,10 +715,10 @@ FixActs(r) ==
                                                  [] r.act = "interrupt" -> TRUE
                                                  [] OTHER -> @]
           /\ CASE r.act = "interrupt" -> D!Result(r.t)
-               [] r.act = "stop" -> D!Exited(r.t, FALSE)
+               [] r.act = "end" -> D!Exited(r.t, FALSE)
                [] OTHER -> UNCHANGED dvars
           /\ UNCHANGED faults
-       \/ /\ r.act # "stop" /\ ~Retried(r)
+       \/ /\ r.act # "end" /\ ~Retried(r)
           /\ UNCHANGED <<proc, epoch, life, turned, held, dvars, faults>>
        \/ /\ Retried(r) /\ faults < MaxFaults
           /\ epoch' = [epoch EXCEPT ![r.t] = @ + 1] /\ faults' = faults + 1
@@ -966,9 +966,9 @@ ClaimedStateNeedsFix ==
 \* every main session, and so of every agent.
 OnlyParentFixes == \A r \in claims : IsChild(r.t, r.by) \/ r.by \in Operators
 NoSelfFix == \A r \in claims : r.by # r.t
-\* No agent fixes a main session, only the operator; no fix stops one: only
+\* No agent fixes a main session, only the operator; no fix ends one: only
 \* its end does.
-MainFixedByOperatorOnly == \A r \in claims : r.t \in Mains => r.by \in Operators /\ r.act # "stop"
+MainFixedByOperatorOnly == \A r \in claims : r.t \in Mains => r.by \in Operators /\ r.act # "end"
 \* The interrupt of a main session's turn (F-258) is the operator's alone, through `Mains`: no
 \* other main session interrupts it, and it does not interrupt itself through the tool.
 \* MainFixedByOperatorOnly holds it too; this one names the interrupt, so a Break that lets an
