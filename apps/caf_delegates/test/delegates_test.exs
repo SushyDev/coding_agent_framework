@@ -1320,8 +1320,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{effort: "xhigh"} = Table.get(ctx.dtable, id)
   end
 
-  test "a delegate that names no effort launches with no flag, and a resume names none either",
+  # F-508: a start that names no effort takes the instance's default, medium unless the app says.
+  test "a delegate that names no effort launches at medium, kept on its row", ctx do
+    assert {:ok, %{id: id, session_id: sid}} = start(ctx, "app", "unit/one")
+    assert %{effort: "medium"} = Table.get(ctx.dtable, id)
+    assert %{effort: "medium"} = session_row(ctx, Table.get(ctx.dtable, id).name)
+    {:ok, first} = await(fn -> if a = HeadlessStandIn.argv(ctx.dir, sid), do: {:ok, a} end)
+    assert ["--model", "opus", "--effort", "medium"] == Enum.slice(first, 2, 4)
+  end
+
+  test "with no default effort, a delegate that names none launches with no flag, and a resume names none either",
        ctx do
+    restart(ctx, default_effort: nil)
     hold(ctx)
     assert {:ok, %{id: id, session_id: sid, brief_uuid: u}} = start(ctx, "app", "unit/one")
     assert %{effort: nil} = Table.get(ctx.dtable, id)

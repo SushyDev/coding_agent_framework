@@ -302,6 +302,11 @@ defmodule CodingAgentFramework.MCP do
     description:
       "how hard the model thinks, as `claude --effort` takes it; by default no flag goes in"
   }
+  @delegate_effort %{
+    @effort
+    | description:
+        "how hard the model thinks, as `claude --effort` takes it; by default medium (F-508)"
+  }
   @wait %{
     type: "boolean",
     description:
@@ -310,7 +315,7 @@ defmodule CodingAgentFramework.MCP do
   }
   @start Map.new(~w(project branch model brief)a, &{&1, %{type: "string"}})
          |> Map.put(:options, @options)
-         |> Map.put(:effort, @effort)
+         |> Map.put(:effort, @delegate_effort)
          |> Map.put(:interactive, %{
            type: "boolean",
            description: "runs the terminal interface, so a person can attach and type"

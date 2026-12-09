@@ -206,11 +206,11 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert {:ok, launch} = Delegates.launch(ctx.delegates, name)
     assert launch[:effort] == "high"
 
-    # An absent effort, and a null one, are no effort.
+    # A null effort is none named: the delegate takes the default, medium (F-508).
     none = Map.put(start_args("unit/two"), "effort", nil)
     assert %{"ok" => %{"delegate" => "app-unit-two"}} = tool(ctx, "main", "start_delegate", none)
 
-    assert %{effort: nil} =
+    assert %{effort: "medium"} =
              Enum.find(Table.rows(ctx.dtable, "test"), &(&1.name == "app-unit-two"))
   end
 
