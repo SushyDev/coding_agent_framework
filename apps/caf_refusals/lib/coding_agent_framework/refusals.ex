@@ -22,7 +22,7 @@ defmodule CodingAgentFramework.Refusals do
   reads. Such a call is written `own` and never read.
 
   **A row** is `%{refusal_id, agent, subagent, account, session_id, tool_use_id, tool_name,
-  tool_input, tool_input_cut, reason, kind, at}`: `refusal_id` is
+  tool_input, tool_input_cut, reason, kind, at, rule}`: `refusal_id` is
   `"refusal:<account>:<session>:<tool_use_id>"`, stable across a restart and a fold read
   again; `agent` the agent whose session it is (nil for a session no agent row names);
   `subagent` Claude Code's subagent's id when one made the call; `tool_input` the call's input
@@ -30,10 +30,15 @@ defmodule CodingAgentFramework.Refusals do
   permission prompt's, F-345), `tool_input_cut` true when it was cut, both nil when the fold
   did not read the call (a bounded first read began after it); `reason` the text the agent
   read; `kind` Claude Code's own `toolDenialKind` (`permission-rule`, `automode-blocked`,
-  `automode-unavailable`, `automode-parsing-error`); `at` ms.
+  `automode-unavailable`, `automode-parsing-error`); `at` ms; `rule` the operator's allow's
+  verdict before the press (F-514), read with the row, not kept: `{:ok, text}`, the rule an
+  allow would write, or the refusal it would answer from the row alone, `{:refused,
+  :denied_by_rule}` or `Rule.verdict/1`'s. An allow may still be refused for the agent's state
+  (`allow_action/5`).
 
       {:ok, [%{kind: "permission-rule", tool_name: "Bash", tool_input: ~s({"command":"rm x"}),
-               reason: "Permission to use Bash with command rm x has been denied."}]} =
+               reason: "Permission to use Bash with command rm x has been denied.",
+               rule: {:refused, :denied_by_rule}}]} =
         Refusals.read(refusals, agent: "app-unit")
 
   Each row it adds is cued once, `%{topic: "refusals:<host>", ids: refusal_ids}`.
@@ -89,7 +94,8 @@ defmodule CodingAgentFramework.Refusals do
           tool_input_cut: boolean | nil,
           reason: String.t() | nil,
           kind: String.t(),
-          at: integer
+          at: integer,
+          rule: Rule.verdict() | {:refused, :denied_by_rule}
         }
 
   @doc """
@@ -124,8 +130,8 @@ defmodule CodingAgentFramework.Refusals do
   nothing written, `:not_found` (no such refusal of that agent, or the framework's own),
   `:ended` (the agent's row ended or runs another session), `:denied_by_rule` (a `deny` rule
   refused it, and deny rules win), `:classifier_only` (`Rule.classifier_only?/1`),
-  `:input_cut` (the row's input was cut, so no rule names the call) or `:no_narrow_rule`
-  (`Rule.text/1`), `:no_worktree` (the row has no working directory), `:shared_directory`
+  `:input_cut` (the row's input was cut, so no rule names the call) or `{:no_narrow_rule,
+  reason}` (`Rule.text/1` names the reason), `:no_worktree` (the row has no working directory), `:shared_directory`
   (another live agent works there, so the rule would reach it too), `:not_git`, `:tracked` (git
   tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
   `{:allowed, rule_id}` (a rule not removed, `rule_id`, already puts the same text in the same
@@ -351,7 +357,7 @@ defmodule CodingAgentFramework.Refusals do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request({:read, limit, nil}, _from, s),
-    do: {:reply, {:ok, Table.newest(s.db, s.host, limit, nil)}, s}
+    do: {:reply, {:ok, verdicts(Table.newest(s.db, s.host, limit, nil))}, s}
 
   defp handle_request({:read, limit, name}, _from, s) do
     agent =
@@ -360,7 +366,7 @@ defmodule CodingAgentFramework.Refusals do
         nil -> {name, nil, nil}
       end
 
-    {:reply, {:ok, Table.newest(s.db, s.host, limit, agent)}, s}
+    {:reply, {:ok, verdicts(Table.newest(s.db, s.host, limit, agent))}, s}
   end
 
   defp handle_request({:allowed, limit, agent}, _from, s),
@@ -412,9 +418,7 @@ defmodule CodingAgentFramework.Refusals do
   # The rule of call `refusal` (a refusal row, or a held denial's call with its `hold`): each
   # refusal first, with nothing written; then the act's row, the rule's row and the write.
   defp write(s, by, agent, refusal, row, hold, wait, from) do
-    with false <- Rule.classifier_only?(refusal) && {:refused, :classifier_only},
-         false <- refusal.tool_input_cut == true && {:refused, :input_cut},
-         {:ok, rule} <- Rule.text(refusal),
+    with {:ok, rule} <- Rule.verdict(refusal),
          {:ok, cwd} <- cwd(row),
          :ok <- alone(s, agent, cwd),
          {:ok, git} <- Settings.git(cwd),
@@ -584,6 +588,15 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   defp not_denied(_refusal), do: :ok
+
+  # Each row with the verdict an allow of it answers before it reads any state, in the order
+  # the allow checks it: a deny rule's refusal first, then the rule.
+  defp verdicts(rows) do
+    for row <- rows do
+      verdict = with :ok <- not_denied(row), do: Rule.verdict(row)
+      Map.put(row, :rule, verdict)
+    end
+  end
 
   defp cwd(%{cwd: "/" <> _ = cwd}), do: {:ok, cwd}
   defp cwd(_row), do: {:refused, :no_worktree}
