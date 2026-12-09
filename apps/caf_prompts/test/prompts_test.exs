@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
   alias CodingAgentFramework.{Delegates, ScreenStandIn, Sessions, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.{SessionsSetup, Stream, Watch}
-  alias CodingAgentFramework.PromptsTest.{HeldAsks, SlowSettle}
+  alias CodingAgentFramework.PromptsTest.SlowSettle
 
   @trust "Yes, I trust this folder"
 
@@ -72,8 +72,8 @@ defmodule CodingAgentFramework.PromptsTest do
     watch = start_supervised!({Watch, db: db, remedies: Watch.default_remedies(), notify: cue})
     acts = start_supervised!({Acts, db: db, start_id: "s1", host: "test", instance: "t"})
     popts = [host: "test", intake: intake, intake_db: db, sessions: sessions, sessions_db: db]
-    popts = popts ++ [mailbox: mailbox, watch: watch, watch_db: db, acts: acts, acts_db: db]
-    popts = popts ++ [notify: &send(me, {:prompts, &1})]
+    popts = popts ++ [mailbox: mailbox, mailbox_db: db, watch: watch, watch_db: db]
+    popts = popts ++ [acts: acts, acts_db: db, notify: &send(me, {:prompts, &1})]
 
     {:ok,
      intake: intake,
@@ -1367,42 +1367,86 @@ defmodule CodingAgentFramework.PromptsTest do
   end
 
   # F-316: a burst of hook events cues the inbox once per event; one read answers them all.
+  # The inbox's process is held (suspended) while twenty cues queue, as a long read holds it;
+  # each read of every prompt is one call of `Prompts.list/1` in that process, traced.
   test "the cues queued behind a read are answered by one read, which is current", ctx do
-    :ok = stop_supervised(Prompts)
-    front = start_supervised!({HeldAsks, {ctx.mailbox, self()}})
-    prompts = start_supervised!({Prompts, Keyword.put(ctx.popts, :mailbox, front)})
+    prompts = ctx.prompts
+    :sys.get_state(prompts)
+    :erlang.trace_pattern({Prompts, :list, 1}, true, [:local])
+    on_exit(fn -> :erlang.trace_pattern({Prompts, :list, 1}, false, [:local]) end)
+    1 = :erlang.trace(prompts, true, [:call])
 
-    # Its first read waits on the asks; twenty cues queue behind it.
-    assert_receive {:asks, ^front}, 5_000
+    :ok = :sys.suspend(prompts)
     for _ <- 1..20, do: Prompts.cue(prompts, %{topic: "mailbox"})
     assert {:message_queue_len, 20} = Process.info(prompts, :message_queue_len)
 
-    # The first read goes on; the next read took every queued cue before it asked.
-    HeldAsks.go(front, true)
-    assert_receive {:asks, ^front}, 5_000
-    assert {:message_queue_len, 0} = Process.info(prompts, :message_queue_len)
-
-    # An ask written before that read answers is in it.
-    options = [
-      %{"label" => "Rebase", "description" => "a straight history"},
-      %{"label" => "Merge", "description" => "keeps the merge"}
-    ]
-
-    q = %{
-      "header" => "Base",
-      "question" => "Rebase or merge?",
-      "multiSelect" => false,
-      "options" => options
-    }
-
-    {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [q])
-    HeldAsks.go(front, false)
+    # An ask written before that read is in it.
+    {:ok, {:asked, id}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
+    :ok = :sys.resume(prompts)
+    assert_receive {:trace, ^prompts, :call, {Prompts, :list, [_]}}, 5_000
     assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 5_000
     assert ids == ["ask:#{id}"]
 
-    # No third read: two reads in all for the twenty cues.
+    # One read in all for the twenty cues.
     :sys.get_state(prompts)
-    refute_received {:asks, ^front}
+    assert {:message_queue_len, 0} = Process.info(prompts, :message_queue_len)
+    refute_received {:trace, ^prompts, :call, _}
+  end
+
+  describe "a busy Mailbox (F-541)" do
+    # A suspended `Mailbox` takes no call until it is resumed, as one held in a long settle or
+    # a store's busy wait. The inbox reads the asks from its file, so it never waits on it.
+    test "a read and a cue's read answer while Mailbox is busy", ctx do
+      {:ok, {:asked, n}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
+      assert cued(ctx) == ["ask:#{n}"]
+      :ok = :sys.suspend(ctx.mailbox)
+      on_exit(fn -> if Process.alive?(ctx.mailbox), do: :sys.resume(ctx.mailbox) end)
+
+      {micros, read} = :timer.tc(fn -> Prompts.read(ctx.prompts, [], timeout: 1_000) end)
+      assert {:ok, [%{id: "ask:" <> _, status: "open"}]} = read
+      assert micros < 1_000_000
+
+      # An ask row stored as `Mailbox` stores one, and its cue: the cue's read is current.
+      row = %{from: "d1", to: "operator", text: JSON.encode!([question("Again")]), kind: "ask"}
+
+      two =
+        Mailbox.Table.store(ctx.mtable, Map.merge(row, %{uuid: Stream.uuid(), status: "kept"}))
+
+      Prompts.cue(ctx.prompts, %{topic: "mailbox"})
+      assert_receive {:prompts, %{topic: "prompts", ids: [_] = ids}}, 1_000
+      assert ids == ["ask:#{two}"]
+      assert {:ok, [_, _]} = Prompts.read(ctx.prompts, [kind: "ask"], timeout: 1_000)
+      :ok = :sys.resume(ctx.mailbox)
+    end
+
+    # F-289, F-295: an answer handed to a busy Mailbox is not stored yet, so the ask is open; once
+    # its answer row is stored and its row in `Acts` settled, no read shows it.
+    test "an ask answered while Mailbox is busy is never shown open once settled", ctx do
+      {:ok, {:asked, n}} = Mailbox.ask(ctx.mailbox, "d1", [question("Base")])
+      id = "ask:#{n}"
+      assert cued(ctx) == [id]
+      mailbox = ctx.mailbox
+      1 = :erlang.trace(mailbox, true, [:receive])
+      :ok = :sys.suspend(mailbox)
+      on_exit(fn -> if Process.alive?(mailbox), do: :sys.resume(mailbox) end)
+
+      caller = Task.async(fn -> Prompts.answer(ctx.prompts, id, @rebase, "sam") end)
+      assert_receive {:trace, ^mailbox, :receive, {:"$gen_call", _, {:answer, ^n, _, _}}}, 5_000
+      assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts, [], timeout: 1_000)
+      assert {:ok, [%{status: "claimed"}]} = Acts.rows(ctx.acts, act: "answer")
+
+      :ok = :sys.resume(mailbox)
+      assert {:ok, _} = Task.await(caller)
+      :erlang.trace(mailbox, false, [:receive])
+
+      assert {:ok, [%{status: "settled", outcome: "verified"}]} =
+               Acts.rows(ctx.acts, act: "answer")
+
+      assert {:ok, []} = Prompts.read(ctx.prompts)
+
+      assert {:ok, %{prompts: [%{id: ^id, status: "answered", by: "sam"}]}} =
+               Prompts.answered(ctx.prompts)
+    end
   end
 
   describe "a busy store (F-469)" do
@@ -1490,42 +1534,6 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:decision, body} = Task.await(holder)
     assert JSON.decode!(body)["hookSpecificOutput"]["retry"] == false
     assert {:refused, :settled} = Prompts.answer(prompts, id, "allow", "sam")
-  end
-end
-
-defmodule CodingAgentFramework.PromptsTest.HeldAsks do
-  @moduledoc """
-  A `Mailbox` in front of the real one that tells the test of each read of its open asks
-  (`Mailbox.open_asks/2`) and holds it until the test says `go/2`, while it holds; every other
-  call goes straight on. It counts the inbox's reads, and holds the inbox in one.
-  """
-  use GenServer
-
-  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
-
-  @doc "Lets the held read go on to the real `Mailbox`; `hold` says whether the next is held."
-  def go(front, hold), do: GenServer.cast(front, {:go, hold})
-
-  @impl true
-  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, hold: true, held: nil}}
-
-  @impl true
-  def handle_call(:open_asks, from, %{hold: true} = s) do
-    send(s.test, {:asks, self()})
-    {:noreply, %{s | held: from}}
-  end
-
-  def handle_call(:open_asks, _from, s) do
-    send(s.test, {:asks, self()})
-    {:reply, GenServer.call(s.mailbox, :open_asks), s}
-  end
-
-  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request), s}
-
-  @impl true
-  def handle_cast({:go, hold}, %{held: from} = s) do
-    GenServer.reply(from, GenServer.call(s.mailbox, :open_asks))
-    {:noreply, %{s | hold: hold, held: nil}}
   end
 end
 
