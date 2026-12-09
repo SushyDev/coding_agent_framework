@@ -80,6 +80,14 @@ defmodule CodingAgentFramework.Mailbox do
     is `delivered` once `Delegates` stored the report under its uuid, whatever the transcript's
     window shows (F-440).
 
+  - `steer` (F-458), for a row stored with `mode: :steer` while the addressee's turn runs:
+    `Intake` asks `steer/5` as it answers a held `PostToolUse` of that turn's session, and the
+    rows open to it go in as that answer's `additionalContext`, each framed as a waiter's row,
+    in order, as many as fit. They are marked `delivered` in one write before `Intake` writes
+    its answer, so a row goes in at most once. A turn that ends with no tool call leaves them
+    `queued`, and the next turn's transport takes them as any row; to an idle session a steer
+    row goes as any row.
+
   Without `intake:` or `inlet:` a main session's rows stay `queued`, `attempt` `:no_delivery`,
   unless a call takes them.
 
@@ -101,8 +109,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   **No row stays open for ever** (F-440, `Delivery.tla`'s `Expire`, `OpenSettles` and
   `ToldOnlyIfNotIn`). A row still `queued` `deliver_bound:` ms after it was stored (an hour by
-  default) is `undelivered`, whatever held it: a turn that never ends, a seat not held, a limit,
-  no transport. A row `sending` shows a sign of going in, so it is never given up on: a launch
+  default) is `undelivered` once no process of its addressee runs: the agent row is gone, not
+  `running`, or names no process. While the addressee's process runs, its rows never expire
+  (F-458, `AliveNeverExpires`): a turn that works for hours gets them by a tool call's steer or
+  at its end. A row `sending` shows a sign of going in, so it is never given up on: a launch
   row while its start's process lives, a stream row written to its process, a waiter's or a
   typed row while the take bound runs or its `enqueue` line is there. Its transport makes it
   `queued` again once that sign is gone, and the bound takes it then. An expired row's
@@ -163,6 +173,10 @@ defmodule CodingAgentFramework.Mailbox do
   # The take bound (`docs/design.md`, "Delivery"): Claude Code 2.1.322 writes the `enqueue`
   # line within about a second of the waiter's answer (measured for F-127).
   @take_bound 10_000
+  # How long after its take a steer row no hold settled is `unknown` (F-458, `Delivery.tla`'s
+  # SteerTimeout): past any hold's deadline, which Intake keeps under 8.5 s, so a hold that
+  # still holds the row never meets it.
+  @steer_bound 10_000
   # The Inlet's typed write: its reads, the keys, and the box seen before the Enter.
   @inlet 10_000
   # How long a row the Inlet refused waits for a waiter (F-240): long enough for a person's turn
@@ -209,6 +223,8 @@ defmodule CodingAgentFramework.Mailbox do
   was given, whose due directories carry a row too long to type or to launch with, and
   `wait_bound:` (ms, 600 000 by default: how long a row the `Inlet` refused waits for a
   waiter); `deliver_bound:` (ms, 3 600 000 by default: how long a row stays `queued`, F-440);
+  `steer_bound:` (ms, 10 000 by default: how long after its take a steer row no hold settled
+  is `unknown`, F-458; it must exceed `Intake`'s `tool_deadline:`);
   `os:`, the
   workstation's operating system (`Programs.os/1`, this VM's own by default), whose argument
   limit (`ClaudeCLI.prompt_max/1`) bounds a launch's prompt; `frame:`, a function that frames a
@@ -280,15 +296,80 @@ defmodule CodingAgentFramework.Mailbox do
   progress report, else `{:refused, {:bad, :quiet}}`. Both are stored on the row and carried in
   its widget (`widgets/4`); neither changes how it is delivered (F-449).
 
+  Option `:mode` (F-458): `:steer`, the default, or `:next_turn`, else
+  `{:refused, {:bad, :mode}}`. A `next_turn` row goes into the addressee's next ended turn. A
+  steer row goes into a running turn
+  at its next tool call, as that call's hook's `additionalContext` (`steer/5`); with no tool
+  call before the turn ends, or to an idle session, it goes as a queued row does.
+
       Mailbox.message(mailbox, "app-fix", "app-main", "Done.", key: "done")
       #=> {:ok, {:queued, 6}}
       Mailbox.message(mailbox, "app-fix", "app-main", "Tests pass.", ref: "F-12", quiet: true)
       #=> {:ok, {:queued, 7}}
+      Mailbox.message(mailbox, "app-main", "app-fix", "Stop: the API changed.", mode: :steer)
+      #=> {:ok, {:queued, 8}}
   """
   def message(mailbox, from, to, text, opts \\ []) do
-    sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet]))
+    sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet, :mode]))
     call(mailbox, {:message, from, to, text, sent}, opts)
   end
+
+  @doc """
+  Takes the steer rows queued to agent `to` for a tool call's hook in its session `session_id`
+  (F-458, `Delivery.tla`'s `SteerTake`): `{:ok, %{text: text, ids: ids}}`, each row framed with
+  its sender and its uuid on a last line, as a waiter's is, joined by blank lines in the order
+  stored. They are marked `sending`, `via` `steer`, in one write before this answers, and stay
+  so until `settle_steer/4` settles them: `:delivered` once the hook's answer is written,
+  `:put_back` when nothing was.
+
+  `until` is the time (`System.os_time(:millisecond)`) after which a take would come too late
+  for the hook's answer. From then on this takes nothing and writes nothing, so a caller whose
+  call timed out never leaves rows taken that it does not know of.
+
+  `{:ok, :none}` when there is none to take: `until` passed, no steer row queued, `session_id`
+  not the agent's session now, a row to it in flight (so steer rows keep their order), or the
+  agent's rows held (a move, a limit, a seat not held, an end). Rows are taken in order while
+  their text fits in `room` characters; the first that does not fit, and every row after it,
+  stay queued and go at the turn's end as any row.
+
+      Mailbox.steer(mailbox, "app-fix", "6f1c…", 10_000, System.os_time(:millisecond) + 4_500)
+      #=> {:ok, %{text: "From app-main (message): Stop: the API changed.\\n…", ids: [8]}}
+  """
+  @spec steer(GenServer.server(), String.t(), String.t(), non_neg_integer, integer, keyword) ::
+          {:ok, %{text: String.t(), ids: [integer]} | :none}
+          | {:refused, term}
+          | {:unknown, term}
+  def steer(mailbox, to, session_id, room, until, opts \\ [])
+
+  def steer(mailbox, to, session_id, room, until, opts)
+      when is_binary(to) and is_binary(session_id) and is_integer(room) and room >= 0 and
+             is_integer(until),
+      do: call(mailbox, {:steer, to, session_id, room, until}, opts)
+
+  def steer(_mailbox, _to, _session_id, _room, _until, _opts), do: {:refused, {:bad, :steer}}
+
+  @doc """
+  Settles the steer rows `ids` that `steer/6` took (F-458, `Delivery.tla`'s `SteerSettle`,
+  `SteerPutBack` and `SteerPlugGone`): `:delivered` once the hook's answer that carried them is
+  written; `:put_back` when that answer was never handed to the plug (the hold released, its
+  deadline passed, a drain, an answer that came late); `:unknown` when the plug ended after it
+  was handed the answer. A put-back row is `queued` again, as it was, and the next ended turn's
+  transport takes it as any row. An unknown row waits for its mark in the session's transcript
+  (`Transport.Steer`). A row `sending` `via` `steer` moves, and one the steer bound made
+  `unknown` moves by `:delivered` or `:put_back`. Answers `{:ok, ids}`, the rows it moved.
+
+      Mailbox.settle_steer(mailbox, [8], :delivered)
+      #=> {:ok, [8]}
+  """
+  @spec settle_steer(GenServer.server(), [integer], :delivered | :put_back | :unknown, keyword) ::
+          {:ok, [integer]} | {:refused, term} | {:unknown, term}
+  def settle_steer(mailbox, ids, outcome, opts \\ [])
+
+  def settle_steer(mailbox, ids, outcome, opts)
+      when is_list(ids) and outcome in [:delivered, :put_back, :unknown],
+      do: call(mailbox, {:settle_steer, ids, outcome}, opts)
+
+  def settle_steer(_mailbox, _ids, _outcome, _opts), do: {:refused, {:bad, :settle_steer}}
 
   @doc """
   The widget of each row to agent `to` stored under one of `uuids` (F-449;
@@ -827,6 +908,7 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.put(s, :notify_asks, Keyword.get(opts, :notify_asks, true))
       bound = Keyword.get(opts, :deliver_bound, @deliver_bound)
       s = Map.merge(s, %{deliver_bound: bound, expiry: nil})
+      s = Map.put(s, :steer_bound, Keyword.get(opts, :steer_bound, @steer_bound))
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
     else
       {:refused, reason} -> {:stop, reason}
@@ -850,6 +932,12 @@ defmodule CodingAgentFramework.Mailbox do
     for %{via: "launch", status: "sending", sent_at: at, at: nil} <- Table.open_rows(s.db),
         is_integer(at),
         do: at_deadline(at)
+
+    # A steer row the last process left sending may have gone in: its bound makes it unknown,
+    # and its marker settles it (`Delivery.tla`'s MailboxRestart, SteerTimeout, MarkerSettle).
+    for %{via: "steer", sent_at: at} <- Table.open_rows(s.db),
+        is_integer(at),
+        do: steer_timer(s, at)
 
     # A row the Inlet refused waits for its wait bound, which runs from that refusal (F-240).
     for %{status: "queued"} = m <- Table.open_rows(s.db),
@@ -881,15 +969,17 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp handle_request({:message, from, to, text, sent}, _from, s) do
     {key, ref, quiet} = {sent[:key], sent[:ref], Map.get(sent, :quiet, false)}
+    mode = Map.get(sent, :mode, :steer)
 
     with true <-
            (Enum.all?([from, to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
          true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
+         true <- mode in [:steer, :next_turn] or {:refused, {:bad, :mode}},
          :ok <- Grants.may_message?(s.grants, from, to) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
-      row = Map.merge(row, %{ref: ref, quiet: quiet})
+      row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode)})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
 
       case put(s, row) do
@@ -903,6 +993,53 @@ defmodule CodingAgentFramework.Mailbox do
     else
       refused -> {:reply, refused, s}
     end
+  end
+
+  # Delivery.tla's SteerTake: the steer rows queued to `to`, marked sending in one write before
+  # the hook's answer carries them; `settle_steer` settles them. Only before `until`, so a
+  # caller that gave up on this call finds nothing taken; only to the session the agent row
+  # names now, and only while no row to it is in flight, so steer rows keep their order.
+  # `target/3`'s holds (a move, a limit, a seat, an end) keep them queued, as they keep any row.
+  defp handle_request({:steer, to, session, room, until}, _from, s) do
+    rows = Enum.filter(Table.open_rows(s.db), &(&1.to_agent == to))
+    handing = handing(s)
+
+    with true <- now() < until,
+         false <- Enum.any?(rows, &in_flight?/1),
+         {_, %{session_id: ^session} = srow} <- steer_target(target(s, to, %{})),
+         [_ | _] = taken <- steer_rows(s, rows, handing, room) do
+      # `from_byte` nil: a marker settle reads the session's transcript from its start.
+      fields = [status: "sending", via: "steer", session_id: session, at: srow.pid]
+      fields = fields ++ [attempt: nil, sent_at: now(), from_byte: nil]
+      Store.transaction(s.db, fn -> for {m, _} <- taken, do: Table.update(s.db, m.id, fields) end)
+      for {m, _} <- taken, do: announce(s, m.id)
+      steer_timer(s, now())
+      text = Enum.map_join(taken, "\n\n", &elem(&1, 1))
+      {:reply, {:ok, %{text: text, ids: Enum.map(taken, &elem(&1, 0).id)}}, s}
+    else
+      _ -> {:reply, {:ok, :none}, s}
+    end
+  end
+
+  # Delivery.tla's SteerSettle, SteerPutBack and SteerPlugGone: only a row the take left
+  # sending, or one the bound made unknown, moves. A row put back is due as it was, not first,
+  # since nothing of it went in. An unknown one waits for its marker.
+  defp handle_request({:settle_steer, ids, outcome}, _from, s) do
+    moved =
+      for id <- ids,
+          m = Table.get(s.db, id),
+          steer_open?(m),
+          outcome != :unknown or m.status == "sending" do
+        case outcome do
+          :delivered -> write(s, m, status: "delivered", attempt: nil, delivered_at: now())
+          :put_back -> steer_back(s, m, :put_back)
+          :unknown -> write(s, m, status: "unknown", attempt: :plug_gone)
+        end
+
+        id
+      end
+
+    {:reply, {:ok, moved}, s, {:continue, :settle}}
   end
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
@@ -1051,7 +1188,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:launch, to, deadline, via}, caller, s) do
     rows = for %{to_agent: ^to} = m <- Table.open_rows(s.db), do: m
 
-    case {Enum.filter(rows, &(&1.status == "sending")), rows} do
+    case {Enum.filter(rows, &in_flight?/1), rows} do
       _ when via == :launch and not is_map_key(s.waiter, :transcripts) ->
         {:reply, {:refused, :no_transcripts}, s}
 
@@ -1563,8 +1700,13 @@ defmodule CodingAgentFramework.Mailbox do
           unstarted(s, m) == :read,
           do: m
 
+    # An unknown steer row is read at every pass: its marker, or its turn's end, settles it.
+    seen = seen ++ for(%{status: "unknown", via: "steer"} = m <- rows, do: m)
+
     # Only an addressee whose first row is due may be marked, and only it is read for it.
-    looks = for {to, [%{status: "queued"} | _] = g} <- groups, not sending?(g), do: to
+    looks =
+      for {to, [%{status: "queued"} | _] = g} <- groups, not Enum.any?(g, &in_flight?/1), do: to
+
     ended = if s.acts, do: for({to, g} <- groups, sending?(g), do: to), else: []
     r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first])
     task = Task.async(fn -> guarded(fn -> reads(r, seen, looks, ended) end) end)
@@ -1574,6 +1716,62 @@ defmodule CodingAgentFramework.Mailbox do
   defp settle(s, transcript?), do: %{s | again: (s.again || false) or transcript?}
 
   defp sending?(rows), do: Enum.any?(rows, &(&1.status == "sending"))
+
+  # A row in flight to its addressee: sending, or a steer row whose write is unknown until its
+  # marker settles it (`Delivery.tla`'s First and SteerTake): no other row to the addressee is
+  # marked or taken meanwhile, so rows keep their order.
+  defp in_flight?(%{status: "sending"}), do: true
+  defp in_flight?(%{status: "unknown", via: "steer"}), do: true
+  defp in_flight?(_row), do: false
+
+  # A steer row a hold may still settle: sending, or unknown.
+  defp steer_open?(%{via: "steer", status: status}), do: status in ["sending", "unknown"]
+  defp steer_open?(_row), do: false
+
+  # The passes that read a steer row taken at `at`: once its bound passed, which may make it
+  # unknown, and once its grace passed too, which may make an unknown one due again.
+  defp steer_timer(s, at) do
+    for due <- [at + s.steer_bound, at + s.steer_bound + s.waiter.bound],
+        do: Process.send_after(self(), :bound, max(due - now(), 0) + 1)
+  end
+
+  # An unknown steer row's evidence (`Transport.Steer`): whether its turn ended, read before
+  # its transcript. A held hook holds its turn, so no write of the row comes after that end.
+  defp steer_seen(r, m, folds) do
+    srow = Agents.get(r.agents, m.to_agent)
+    ended = steer_ended?(r, srow, m, folds)
+
+    seen =
+      cond do
+        # No agent row: nothing is left to deliver to, and nothing to read.
+        srow == nil -> :none
+        not is_map_key(r.waiter, :transcripts) -> :unread
+        true -> lines(r, srow, m, &Transport.Steer.seen/2)
+      end
+
+    %{ended: ended, seen: seen}
+  end
+
+  # The turn the row was taken for has ended: its process is gone, its fold ended the turn, a
+  # waiter is held, or the session file reads idle.
+  defp steer_ended?(r, srow, m, folds) do
+    cond do
+      srow == nil or srow.pid != m.at or Agents.free?(srow) ->
+        true
+
+      Agents.headless?(srow) ->
+        Turn.headless(srow, folds && folds[m.session_id]) in [:ended, :gone, :not_running]
+
+      waiter?(r, srow) == {:ok, true} ->
+        true
+
+      r.typed != nil ->
+        turn_now(r, srow.name, srow.pid) == :ok
+
+      true ->
+        false
+    end
+  end
 
   # The reader task's reads. `now` is taken before the fold is read, so a start's deadline
   # passed by then means its line, had the start written it, is in that fold.
@@ -1590,13 +1788,14 @@ defmodule CodingAgentFramework.Mailbox do
       now: now,
       folds: folds,
       forced: for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}),
-      seen: Map.new(seen, &{&1.id, {&1, evidence(r, &1)}}),
+      seen: Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}),
       looks: for(to <- looks, look = look(r, to), into: %{}, do: {to, look})
     }
   end
 
-  defp evidence(r, %{via: "launch"} = m), do: launch_seen(r, m)
-  defp evidence(r, m), do: seen(r, m)
+  defp evidence(r, %{via: "launch"} = m, _folds), do: launch_seen(r, m)
+  defp evidence(r, %{via: "steer"} = m, folds), do: steer_seen(r, m, folds)
+  defp evidence(r, m, _folds), do: seen(r, m)
 
   # What a mark to an interactive addressee needs of its session now: whether a waiter is held,
   # and with none and the typed write, the turn as `turn_now/3` reads it. A hand-on reads both
@@ -1649,7 +1848,8 @@ defmodule CodingAgentFramework.Mailbox do
 
     handing = handing(s)
 
-    for %{status: "sending"} = m <- Table.open_rows(s.db),
+    for m <- Table.open_rows(s.db),
+        in_flight?(m),
         not MapSet.member?(handing, m.id) and not launching?(s, m),
         do: settle_read(s, m, read)
 
@@ -1686,9 +1886,11 @@ defmodule CodingAgentFramework.Mailbox do
     s
   end
 
-  # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued`
-  # `deliver_bound:` ms after it was stored is `undelivered`, whatever its addressee does: a
-  # turn that never ends, a seat not held, a limit, no transport. A row `sending` has a sign of
+  # The deliver bound (F-440, `Delivery.tla`'s `Expire`): a row still `queued` `deliver_bound:`
+  # ms after it was stored is `undelivered` once no process of its addressee runs (F-458): a
+  # seat not held, a limit, no transport. A turn that works for hours keeps its rows, which go
+  # in by a tool call's steer or at its end. A `sessions` cue reads them again when the process
+  # ends. A row `sending` has a sign of
   # going in, and waits for its transport to settle it or make it due again. A row in a hand
   # waits for that answer. The table is read as it is now, so a row its evidence settled is
   # never also undelivered. Each sender is told once per pass, of all its rows.
@@ -1698,7 +1900,8 @@ defmodule CodingAgentFramework.Mailbox do
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),
           now >= m.created_at + s.deliver_bound,
-          not MapSet.member?(handing, m.id) do
+          not MapSet.member?(handing, m.id),
+          expirable?(s, m) do
         last = %{status: m.status, via: m.via, attempt: decoded(m.attempt)}
         write(s, m, status: "undelivered", attempt: {:deliver_bound, last})
         m
@@ -1710,6 +1913,13 @@ defmodule CodingAgentFramework.Mailbox do
     |> Enum.each(fn {to, rows} -> tell_expired(s, to, rows) end)
 
     expiry(s, handing, now)
+  end
+
+  # The deliver bound gives up on a row only while no process of its addressee runs: the agent
+  # row is gone, not running, or names no process (F-458, `Delivery.tla`'s Expire).
+  defp expirable?(s, m) do
+    srow = Agents.get(s.agents, m.to_agent)
+    not (srow != nil and Agents.running?(srow) and is_integer(srow.pid))
   end
 
   # An attempt a refusal stored as JSON is kept as that value, not as a string of it, as the
@@ -1740,8 +1950,9 @@ defmodule CodingAgentFramework.Mailbox do
   defp expiry(s, handing, now) do
     if s.expiry, do: Process.cancel_timer(s.expiry)
 
+    # A row whose addressee's process runs has no due: a cue of that process's end reads it.
     dues =
-      for %{status: "queued"} = m <- Table.open_rows(s.db) do
+      for %{status: "queued"} = m <- Table.open_rows(s.db), expirable?(s, m) do
         due = m.created_at + s.deliver_bound
         if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
       end
@@ -1760,6 +1971,19 @@ defmodule CodingAgentFramework.Mailbox do
       :waits -> :ok
       settle -> settled(s, m, settle)
     end
+  end
+
+  # A steer row: sending, by its bound alone; unknown, by what the pass read of it.
+  defp read_settle(s, %{via: "steer"} = m, read) do
+    seen =
+      case read.seen[m.id] do
+        {^m, part} -> part
+        _ -> nil
+      end
+
+    # The grace is the take bound: how long a waiter's line may take to reach the transcript.
+    evidence = %{now: read.now, bound: s.steer_bound, grace: s.waiter.bound, seen: seen}
+    Transport.Steer.settle(m, evidence)
   end
 
   defp read_settle(s, m, read) do
@@ -1922,6 +2146,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp settled(s, m, :again), do: again(s, m, nil)
 
+  # A steer row past its bound, which no hold settled: it may have gone in, so its marker
+  # settles it (`Delivery.tla`'s SteerTimeout).
+  defp settled(s, m, :unknown), do: write(s, m, status: "unknown", attempt: :steer_bound)
+
   # Due again, first, under its same uuid.
   defp again(s, m, why),
     do: write(s, m, status: "queued", via: nil, at: nil, again: 1, attempt: why, sent_at: nil)
@@ -2052,7 +2280,7 @@ defmodule CodingAgentFramework.Mailbox do
         s
 
       # One row in flight per addressee.
-      Enum.any?(rows, &(&1.status == "sending")) or not ready?(srow, fold) ->
+      Enum.any?(rows, &in_flight?/1) or not ready?(srow, fold) ->
         s
 
       true ->
@@ -2072,7 +2300,7 @@ defmodule CodingAgentFramework.Mailbox do
     m = hd(rows)
 
     cond do
-      Enum.any?(rows, &(&1.status == "sending")) ->
+      Enum.any?(rows, &in_flight?/1) ->
         s
 
       not Agents.running?(srow) or not is_integer(srow.pid) or not is_binary(srow.session_id) ->
@@ -2340,6 +2568,41 @@ defmodule CodingAgentFramework.Mailbox do
     do: {m.from_agent, "message"}
 
   defp sender_of(_row_of, m), do: {m.from_agent, m.kind}
+
+  # The agent row a steer row may go into: a running interactive session's, or a headless one's.
+  # A headless session's turn is not read here: the hook's post is the evidence. Claude Code
+  # posts a PostToolUse only inside a turn, and the turn waits on the held hook, so it runs
+  # while the take does. The session the hook names must still be the agent row's.
+  defp steer_target({:waiter, srow}),
+    do: if(Agents.running?(srow) and is_integer(srow.pid), do: {:waiter, srow})
+
+  defp steer_target({:stream, srow, _fold}), do: {:stream, srow}
+  defp steer_target(_target), do: nil
+
+  # Due again for its next turn, as it was before the take: nothing of it went in.
+  defp steer_back(s, m, why),
+    do: write(s, m, status: "queued", via: nil, at: nil, sent_at: nil, attempt: why)
+
+  # The steer rows to take, each with its text as a waiter's, in order while they fit in `room`
+  # with a blank line between: the first that does not fit, whose frame is refused, or that a
+  # hand-on holds, stops the take, so none goes before a row stored earlier.
+  defp steer_rows(s, rows, handing, room) do
+    rows
+    |> Enum.filter(&(&1.status == "queued" and &1.mode == "steer" and &1.kind == "msg"))
+    |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
+      with false <- MapSet.member?(handing, m.id),
+           {:ok, framed} <- framed(s, m),
+           text = Transport.Waiter.text(framed, m.uuid),
+           used = used + 2 + String.length(text),
+           true <- used <= room do
+        {:cont, {[{m, text} | taken], used}}
+      else
+        _ -> {:halt, {taken, used}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
 
   # A transport's mark with the framed text, or none: a frame refused is the row's attempt.
   defp with_framed(s, m, mark) do
@@ -2800,7 +3063,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp first?(s, m) do
     rows = for %{to_agent: to} = r <- Table.open_rows(s.db), to == m.to_agent, do: r
 
-    not Enum.any?(rows, &(&1.status == "sending")) and
+    not Enum.any?(rows, &in_flight?/1) and
       not Enum.any?(rows, fn r ->
         r.id != m.id and r.status == "queued" and r.from_agent == m.from_agent and
           (r.again > m.again or (r.again == m.again and r.id < m.id))

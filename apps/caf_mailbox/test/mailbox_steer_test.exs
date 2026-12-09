@@ -1,0 +1,503 @@
+defmodule CodingAgentFramework.MailboxSteerTest do
+  @moduledoc """
+  Steer rows (F-458) over a real `Sessions`, `Intake`, `Transcripts`, real dtach and tmux in
+  this test's own directory, the interactive stand-in for Claude Code, and `WaiterStandIn` for
+  its waiter. The test plays `Intake.Plug` for a tool call's `PostToolUse` hook: it posts the
+  hook's body and reads the response `Intake` hands it. `Intake`'s `steer:` asks the `Mailbox`
+  of the moment, as the app's tree wires it. Each test names the `Delivery.tla` step or
+  property it checks.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Transcripts, WaiterStandIn}
+  alias CodingAgentFramework.Mailbox.{Table, Transport}
+  alias CodingAgentFramework.Sessions.Table, as: Agents
+
+  doctest Transport.Steer
+
+  setup {SessionsSetup, :sessions}
+
+  # The hold's deadline: a take is asked only while 500 ms of it are left.
+  @tool_deadline 2_000
+  # The steer bound, past the hold's deadline as the app's must be.
+  @steer_bound 3_000
+
+  setup ctx do
+    tree = [
+      %{name: "main", project: "app", parent: nil},
+      %{name: "d1", project: "app", parent: "main"},
+      %{name: "d2", project: "app", parent: "main"},
+      %{name: "h1", project: "app", parent: "main"}
+    ]
+
+    db = Path.join(ctx.dir, "caf.db")
+    test = self()
+    route = start_supervised!(Supervisor.child_spec({Agent, fn -> nil end}, id: :route))
+
+    notify = fn cue ->
+      with pid when is_pid(pid) <- Agent.get(route, & &1), do: Mailbox.cue(pid, cue)
+    end
+
+    steer = %{
+      take: fn %{agent: name, session_id: sid, room: room, until: until, timeout: t} ->
+        Mailbox.steer(Agent.get(route, & &1), name, sid, room, until, timeout: t)
+      end,
+      # It tells the test what it settled, once Mailbox answered.
+      settle: fn ids, outcome ->
+        settled = Mailbox.settle_steer(Agent.get(route, & &1), ids, outcome)
+        send(test, {:settled, outcome, settled})
+      end
+    }
+
+    secret = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+    agent = fn "work", sid -> if sid == "hs", do: "h1", else: "main" end
+    iopts = [db: db, host: "test", notify: notify, steer: steer, agent: agent]
+    intake = start_supervised!({Intake, iopts ++ [tool_deadline: @tool_deadline]})
+    plug = {Intake.Plug, intake: intake, secret: secret}
+
+    server =
+      start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    opts = ctx.opts ++ [waiter: %{port: port, secret: secret}]
+    sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :waiting))
+    {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+
+    transcripts =
+      start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
+
+    mopts = [
+      db: db,
+      grants: Grants.new(fn -> tree end),
+      stream: ctx.stream,
+      sessions_db: db,
+      host: "test",
+      intake: intake,
+      transcripts: transcripts,
+      accounts: accounts,
+      take_bound: 1_000,
+      steer_bound: @steer_bound
+    ]
+
+    spec = Supervisor.child_spec({Mailbox, mopts}, id: :mailbox, restart: :temporary)
+    mailbox = start_supervised!(spec)
+    Agent.update(route, fn _ -> mailbox end)
+    {:ok, mtable} = Table.open(db)
+
+    {:ok,
+     mailbox: mailbox,
+     mtable: mtable,
+     intake: intake,
+     waiting: sessions,
+     db: db,
+     route: route,
+     spec: spec}
+  end
+
+  # SteerTake, then SteerSettle: a steer row to a session whose turn runs goes in with its
+  # next tool call's answer, sending until the plug wrote it, then delivered once; a later
+  # tool call's answer carries nothing.
+  test "a steer row reaches a running turn at its next tool call, delivered once", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Stop.", mode: :steer)
+    # No turn has ended, so no waiter: the row waits, queued.
+    assert {:ok, %{status: "queued"}} = until(ctx, one, &(&1.attempt == "no_waiter"))
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+
+    {hold, ref, context} = held_call(ctx, main, "t1")
+    assert context == "From d1 (message): Stop.\n\n[delivery #{uuid}]"
+
+    assert %{status: "sending", via: "steer", session_id: sid, at: at} =
+             Table.get(ctx.mtable, one)
+
+    assert {sid, at} == {main.sid, main.pid}
+
+    Intake.written(ctx.intake, hold, ref)
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert tool_call(ctx, main, "t2") == nil
+    assert %{status: "delivered", via: "steer"} = Table.get(ctx.mtable, one)
+  end
+
+  # SteerTake takes every steer row open to the session, in order, in one answer.
+  test "two steer rows in one turn go in together, in order", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "First.", mode: :steer)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d2", "main", "Second.", mode: :steer)
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Later.", mode: :next_turn)
+
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+    %{uuid: u2} = Table.get(ctx.mtable, two)
+
+    assert tool_call(ctx, main, "t1") ==
+             "From d1 (message): First.\n\n[delivery #{u1}]\n\n" <>
+               "From d2 (message): Second.\n\n[delivery #{u2}]"
+
+    assert {:ok, _} = until(ctx, one, &(&1.status == "delivered"))
+    assert {:ok, _} = until(ctx, two, &(&1.status == "delivered"))
+    # A queued row waits for the turn's end, as it always did.
+    assert %{status: "queued"} = Table.get(ctx.mtable, plain)
+  end
+
+  # A turn that ends with no tool call: the steer row is still due, and the next turn's
+  # delivery takes it, the waiter here. It goes in once.
+  test "a turn that ends with no tool call delivers it at the next turn", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Turn.", mode: :steer)
+    assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, "From d1 (message): Turn.\n\n[delivery " <> rest} = Task.await(turn, 10_000)
+    assert rest == uuid <> "]"
+    assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert tool_call(ctx, main, "t1") == nil
+  end
+
+  # An idle session with a waiter: a steer row goes as any row, at once.
+  test "an idle target gets a steer row as a normal message", ctx do
+    main = main(ctx)
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+
+    {:ok, true} =
+      await(fn ->
+        if Intake.waiter?(ctx.intake, "work", main.sid) == {:ok, true}, do: {:ok, true}
+      end)
+
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Idle.", mode: :steer)
+    assert {2, "From d1 (message): Idle.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  test "a bad mode is refused by name, and no row is stored", ctx do
+    for mode <- [:later, :queue, "steer", nil] do
+      assert {:refused, {:bad, :mode}} =
+               Mailbox.message(ctx.mailbox, "d1", "main", "x", mode: mode)
+    end
+
+    assert Table.rows(ctx.mtable) == []
+    assert {:ok, {:queued, _}} = Mailbox.message(ctx.mailbox, "d1", "main", "x", mode: :next_turn)
+  end
+
+  # `steer/6` takes no row for a session that is not the agent's now, and none past `room`.
+  test "a steer takes only the agent's session, and only what fits", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Fits.", mode: :steer)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "Too.", mode: :steer)
+    assert {:ok, :none} = Mailbox.steer(ctx.mailbox, "main", "another-session", 10_000, later())
+
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+    first = "From d1 (message): Fits.\n\n[delivery #{u1}]"
+    room = String.length(first)
+    assert {:ok, :none} = Mailbox.steer(ctx.mailbox, "main", main.sid, room - 1, later())
+
+    assert {:ok, %{text: ^first, ids: [^one]}} =
+             Mailbox.steer(ctx.mailbox, "main", main.sid, room + 3, later())
+
+    assert %{status: "sending"} = Table.get(ctx.mtable, one)
+    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+  end
+
+  # SteerTake's guard: no row to the agent in flight, a steer row taken or a queued row a
+  # transport marked, so steer rows keep their order.
+  test "a row in flight to the agent blocks the take", ctx do
+    main = main(ctx)
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Queued.", mode: :next_turn)
+
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Steer.", mode: :steer)
+    # The queued row in flight, as the waiter's mark leaves it until its take bound.
+    :ok = Table.update(ctx.mtable, plain, status: "sending", via: "waiter", sent_at: later())
+    assert {:ok, :none} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert %{status: "queued"} = Table.get(ctx.mtable, one)
+
+    :ok = Table.update(ctx.mtable, plain, status: "delivered")
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "Next.", mode: :steer)
+    assert {:ok, :none} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+  end
+
+  # Two hooks of one session at once: Mailbox takes for one; the other finds the rows taken.
+  test "two tool calls at once: one takes the row, the other none", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Once.", mode: :steer)
+    me = self()
+
+    for id <- ["t1", "t2"],
+        do: spawn_link(fn -> send(me, {:context, id, tool_call(ctx, main, id)}) end)
+
+    contexts = for id <- ["t1", "t2"], do: receive_context(id)
+    assert Enum.count(contexts, &is_binary/1) == 1
+    assert Enum.count(contexts, &is_nil/1) == 1
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # MUST 1: a take that reaches Mailbox after `until`, its caller's call timed out, writes
+  # nothing, so no row is left taken that no hold knows of. The hold's row names the take's
+  # unknown as its problem.
+  test "a take that reaches Mailbox past its until takes nothing", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Late.", mode: :steer)
+    assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
+    :ok = :sys.suspend(ctx.mailbox)
+    task = Task.async(fn -> tool_call(ctx, main, "t1") end)
+    # The take's call times out before the hold's deadline; the answer goes with no row.
+    assert Task.await(task, 10_000) == nil
+    :ok = :sys.resume(ctx.mailbox)
+    _ = :sys.get_state(ctx.mailbox)
+    assert %{status: "queued"} = Table.get(ctx.mtable, one)
+
+    {:ok, idb} = Intake.Table.open(ctx.db)
+    {:ok, %{rows: [row]}} = Intake.Table.rows(idb, "test", "work")
+    assert row.problem =~ "steer"
+    assert row.problem =~ "timeout"
+  end
+
+  # A headless session's tool call takes its steer rows as an interactive one's does: the
+  # hook's post is the evidence that its turn runs.
+  test "a headless target's steer row goes with its session's tool call", ctx do
+    {:ok, agents} = Agents.open(ctx.db)
+
+    id =
+      Agents.starting(agents, %{
+        host: "test",
+        name: "h1",
+        role: "delegate",
+        account: "work",
+        cwd: ctx.dir,
+        project: "app",
+        socket: "h1",
+        session_id: "hs"
+      })
+
+    :ok = Agents.update(agents, id, status: "running", pid: 4_242)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "h1", "Turn.", mode: :steer)
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+
+    assert tool_call(ctx, %{sid: "hs"}, "t1") ==
+             "From main (message): Turn.\n\n[delivery #{uuid}]"
+
+    assert {:ok, %{via: "steer", at: 4_242}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # SteerPlugGone, then MarkerSettle: the plug ended before it said the answer was written, so
+  # the row is unknown. Its turn ends with no mark in the transcript: due again, first, and the
+  # next turn's waiter takes it, once.
+  test "a plug that ends unwritten leaves its row unknown; no mark at the turn's end sends it again",
+       ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Back.", mode: :steer)
+    assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
+    me = self()
+
+    spawn(fn ->
+      {:ok, {:held, _hold, ref, _wait}} = Intake.post(ctx.intake, "work", hook(main.sid, "t1"))
+
+      receive do
+        {^ref, {:decision, response}} -> send(me, {:decided, response})
+      end
+    end)
+
+    assert_receive {:decided, response}, 10_000
+    assert response =~ "Back."
+    assert_receive {:settled, :unknown, {:ok, [^one]}}, 5_000
+    assert %{status: "unknown", via: "steer", attempt: "plug_gone"} = Table.get(ctx.mtable, one)
+    # Unknown, it is in flight: no take carries it, and the turn runs, so it stays unknown.
+    assert tool_call(ctx, main, "t2") == nil
+    _ = cued(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+    assert %{status: "unknown"} = Table.get(ctx.mtable, one)
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, "From d1 (message): Back.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {:ok, %{via: "waiter", again: 1}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # MarkerSettle: an unknown steer row whose mark is in its session's transcript is delivered,
+  # whatever line carries it, and the next turn's waiter carries nothing.
+  test "an unknown steer row with its mark in the transcript is delivered", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Mark.", mode: :steer)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    %{uuid: uuid} = Table.get(ctx.mtable, one)
+
+    line = %{
+      "type" => "attachment",
+      "attachment" => %{"type" => "hook_additional_context", "content" => ["[delivery #{uuid}]"]}
+    }
+
+    File.write!(main.transcript, JSON.encode!(line) <> "\n", [:append])
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # MarkerSettle in a turn that never ends: past the steer bound and the take bound since its
+  # take, no write of an unknown row can still come, so with no mark it is due again, first,
+  # and the turn's next tool call takes it (`Delivery.tla`'s WorkingGets).
+  test "an unknown steer row with no mark is due again past its bounds, in the same turn", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Again.", mode: :steer)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    %{sent_at: taken} = Table.get(ctx.mtable, one)
+
+    assert {:ok, %{again: 1}} = until(ctx, one, &(&1.status == "queued"))
+    assert System.os_time(:millisecond) >= taken + @steer_bound + 1_000
+    assert tool_call(ctx, main, "t2") =~ "Again."
+    assert {:ok, %{via: "steer"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # SteerPutBack on each of Intake's other ends: a drain while the take runs finds no hold
+  # for its answer, as a late answer does, and puts the rows back.
+  test "a drain while the take runs puts its rows back", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Drain.", mode: :steer)
+    assert {:ok, _} = until(ctx, one, &(&1.attempt == "no_waiter"))
+    :ok = :sys.suspend(ctx.mailbox)
+    me = self()
+
+    spawn(fn ->
+      {:ok, {:held, hold, ref, _wait}} = Intake.post(ctx.intake, "work", hook(main.sid, "t1"))
+      send(me, :held)
+
+      receive do
+        {^ref, :drain} -> Intake.drained(ctx.intake, hold, ref)
+      end
+    end)
+
+    assert_receive :held, 5_000
+    assert {:ok, %{passed: 1}} = Intake.drain(ctx.intake)
+    :ok = :sys.resume(ctx.mailbox)
+    # The take came once Mailbox resumed, before its until; its answer found no hold.
+    assert_receive {:settled, :put_back, {:ok, [^one]}}, 5_000
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, one)
+    assert {:ok, :open} = Intake.reopen(ctx.intake)
+  end
+
+  # MailboxRestart, then SteerTimeout and MarkerSettle: a steer row the last Mailbox left
+  # sending may have gone in, so it stays sending; past its bound with no hold settling it, it
+  # is unknown, and at its turn's end with no mark it is due again.
+  test "a restart keeps a steer row sending; its bound makes it unknown", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Kept.", mode: :steer)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    stop_supervised!(:mailbox)
+
+    mailbox = start_supervised!(ctx.spec)
+    Agent.update(ctx.route, fn _ -> mailbox end)
+    _ = :sys.get_state(mailbox)
+    assert %{status: "sending", via: "steer"} = Table.get(ctx.mtable, one)
+    ctx = %{ctx | mailbox: mailbox}
+    assert {:ok, %{attempt: "steer_bound"}} = until(ctx, one, &(&1.status == "unknown"))
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, "From d1 (message): Kept.\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {:ok, %{via: "waiter"}} = until(ctx, one, &(&1.status == "delivered"))
+  end
+
+  # Mailbox's settle moves only a row still sending by steer, or one unknown: an unknown one
+  # by a written answer or a put back, never by a second unknown.
+  test "a settle moves only rows a take left sending or unknown", ctx do
+    main = main(ctx)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "One.", mode: :steer)
+
+    {:ok, {:queued, plain}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Plain.", mode: :next_turn)
+
+    assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one, plain], :delivered)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one, plain], :put_back)
+    assert %{status: "queued"} = Table.get(ctx.mtable, one)
+    assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, %{ids: [^one]}} = Mailbox.steer(ctx.mailbox, "main", main.sid, 10_000, later())
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, []} = Mailbox.settle_steer(ctx.mailbox, [one], :unknown)
+    assert {:ok, [^one]} = Mailbox.settle_steer(ctx.mailbox, [one], :delivered)
+    assert %{status: "delivered"} = Table.get(ctx.mtable, one)
+    assert {:refused, {:bad, :settle_steer}} = Mailbox.settle_steer(ctx.mailbox, [one], :maybe)
+  end
+
+  defp later, do: System.os_time(:millisecond) + 60_000
+
+  defp hook(sid, id) do
+    JSON.encode!(%{
+      "hook_event_name" => "PostToolUse",
+      "session_id" => sid,
+      "tool_use_id" => id,
+      "tool_name" => "Bash",
+      "tool_input" => %{"command" => "true"},
+      "tool_response" => %{
+        "stdout" => "",
+        "stderr" => "",
+        "interrupted" => false,
+        "isImage" => false
+      }
+    })
+  end
+
+  defp receive_context(id) do
+    receive do
+      {:context, ^id, context} -> context
+    after
+      10_000 -> flunk("no answer to the tool call #{id}")
+    end
+  end
+
+  # The test as `Intake.Plug`: posts a PostToolUse of the session, writes the answer, and
+  # answers the context its response carries, or nil for none.
+  defp tool_call(ctx, main, id) do
+    case held_call(ctx, main, id) do
+      {hold, ref, context} ->
+        Intake.written(ctx.intake, hold, ref)
+        context
+
+      nil ->
+        nil
+    end
+  end
+
+  # The post and the answer, not yet written: `{hold, ref, context}`, or nil for a release.
+  defp held_call(ctx, main, id) do
+    {:ok, {:held, hold, ref, wait}} = Intake.post(ctx.intake, "work", hook(main.sid, id))
+
+    receive do
+      {^ref, {:decision, response}} ->
+        {hold, ref, JSON.decode!(response)["hookSpecificOutput"]["additionalContext"]}
+
+      {^ref, :release} ->
+        nil
+    after
+      wait -> flunk("no answer to the tool call #{id}")
+    end
+  end
+
+  defp main(ctx) do
+    {:ok, %{pid: pid, session_id: sid}} =
+      Sessions.start(ctx.waiting, "main", ctx.account, SessionsSetup.launch(ctx, :at_start))
+
+    settings = Path.join(ctx.account.config_dir, "framework/agents/main.settings.json")
+    {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
+    %{pid: pid, sid: sid, settings: settings, transcript: transcript}
+  end
+
+  defp until(ctx, id, ready?) do
+    await(
+      fn ->
+        cued(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+        row = Table.get(ctx.mtable, id)
+        if ready?.(row), do: {:ok, row}, else: row
+      end,
+      10_000
+    )
+  end
+
+  defp cued(mailbox, cue) do
+    Mailbox.cue(mailbox, cue)
+    {:ok, _} = await(fn -> if :sys.get_state(mailbox).pass == nil, do: {:ok, :passed} end)
+  end
+end

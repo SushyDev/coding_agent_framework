@@ -385,7 +385,7 @@ serves the decision, and the rest on request (`look`'s `events` and `raw`, F-435
 | Verb | Job | Options | Replaces today's tools |
 |---|---|---|---|
 | `delegate(brief, opts)` | hand off work and get the report | `project`, `branch`, `model`, `effort` (`low`, `medium`, `high`, `xhigh` or `max`, as `claude --effort`; built, F-200), `interactive`, `wait` (seconds to hold the call for the report), `review: true` (decided: a fresh-context reviewer, read-only by its launch's settings, not by its brief, checks the work against the brief's objective and an acceptance list stored as data the builder cannot edit, runs the checks itself, and its verdict goes up with the report; a builder's "tests pass" is a claim, not a verdict), `variants: n` with `select:` (decided: `:review`, `:gates` or an app's check, and `take: :first_passing \| :compare`; refused `{:refused, :no_selector}` without one; all variants under one shared budget), `budget` and `steps` (decided: tokens, cost, time and a cap on tool calls; reaching one is told to the parent and counted, never a kill), `fresh` (decided: a context reset of the branch's delegate, whose new session's first prompt is the brief, the progress note the agent keeps in its worktree, the branch and its last results, all recorded in the `Ledger`; not a prose summary), `main: name` (a main session of a project, no report) | `start_delegate`, `run_delegate`, `start_main` |
-| `message(to, text, key, ref, quiet)` | say something along an edge; a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
+| `message(to, text, key, ref, quiet, mode)` | say something along an edge; `mode` `steer`, the default, puts it into the target's running turn at its next tool call (`next_turn` waits for the turn's end); a `key` (at most 128 bytes, per sender and recipient) makes a send again after `unknown` safe; `ref` names the unit or record it is about and `quiet` marks a progress report, both carried in its widget ("Widgets") | `urgent` (a nudge: interrupt, then this message ahead of every due row, as one checked step) | `message` |
 | `ask(questions)` | ask a person; opens a prompt, and the answer comes as a message ending with its marker `[answer <id> <uuid>]` ("An answer's marker" below) | as today | `ask` |
 | `look(target, opts)` | see the tree, an agent, a service; read the stored answer to your ask by its id (`ask`, F-468) | `what`: `tree`, `state`, `screen`, `transcript`, `diff`, `cost`, `leases`, `stuck`, `logs`, `services`; `from` or `before` a cursor (a transcript answers conversation entries, F-435), `events` and `raw` for the log and the bytes; `all` | `agents`, `look`, `screen`, `transcript`, `services`, `service_logs` |
 | `steer(target, act)` | act on its own subtree or its services | `act`: `interrupt` (a pause: the turn ends, and the agent waits for its next row), `fresh` (the same reset as `delegate`'s option, decided), `answer` (a child's open prompt by id and label, through `Prompts`), `resume`, `stop`, `move`, and for a service `send`, `restart`, `stop`, `hand` | `interrupt`, `answer`, `resume`, `stop`, `move`, `service_send`, `service_restart`, `service_stop`, `service_hand` |
@@ -3790,7 +3790,14 @@ the deliver bound's, one for the next queued row to reach it.
 `ToldOnlyIfNotIn`, `BoundSpec`). A row still `queued` past `Mailbox`'s `deliver_bound:` from its
 store (one hour, not measured) is `undelivered`, `attempt` `["deliver_bound", last]`, where
 `last` holds its status, transport and refusal then, a JSON refusal as its value. This holds
-whatever kept it: a running turn, a seat not held, a limit, no transport (`no_delivery`). A row
+only once no process of its addressee runs: its agent row is gone, not `running`, or names no
+process. Then a seat not held, a limit or no transport (`no_delivery`) no longer matters. While
+the addressee's process runs, its rows never expire (F-458, `AliveNeverExpires`): a turn that
+works for hours gets them by a tool call's steer or at its end (`WorkingGets`, under
+`WorkSpec`, for a turn started by a row: a typed row a person's turn keeps in the input
+blocks steer until that turn ends, F-458's new-16), and a `sessions` cue reads them again
+when the process ends. A bound that expires
+a row to a working target breaks it (`Break_Delivery_ExpireWorking`). A row
 `sending` shows a sign of going in and is never given up on: a launch row while its start's
 process lives, a stream row written to its process, a waiter's or typed row while the take
 bound runs or its `enqueue` line is there. Its transport makes it due again once the sign is
@@ -3902,7 +3909,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | Tool | Who | What it does |
 |---|---|---|
 | `agents(all, detail, name, parent, project, state, limit, after)` | any agent | the tree as one short line per agent, in name order (F-489, `MCP.AgentView.page/3`): its name, kind and state, `parent=` and `project=`, then only what is set and short: `waits_on=` (how many requests), `dialog=` (the dialog's id), `tool=` (the call it runs with its age, `Bash(3s)`) and `last=`. Filters keep one `name` (a prefix when it ends in `*`), one `parent`'s children, one `project` or one `state`; `limit` is at most 100 lines and 100 when not set, a page ends at 20,000 bytes of JSON, a name, parent or project is cut at 64 characters, a tool at 40 and a dialog at 60, ending in `…`, and `next`, when more are left, is the name to pass as `after`, so a page starts after a name and pages hold no doubles or gaps while the tree changes; two hosts may share a name, so a page never splits one name's agents. An argument of the wrong type, a `limit` outside 1..100, `detail` without an exact name, or `full` with a filter, page or `detail` is refused `{:bad, key}`. `detail` on a delegate that ended needs `all: true`. `detail: true` with an exact `name` answers that agent as an agent reads it (F-436, `MCP.AgentView.tree/2`), `{:unknown, {:not_in_tree, name}}` when the tree has none: its `name`, `kind`, `project`, `parent`, `account` and `state`, then only what is set: `waits_on`, `dialog`, `tool` (the call it runs, as its name and age, `"Bash 3s"`), `last` (the age of its last act), `bg` (its background commands' count and the age of the oldest, or why no source can know, unless its state says it), `bg_open` and `subagents_open` (each background command and subagent its transcript shows open: id, summary or description, `since`, and `until` when its call names an end, F-443), `partial`, its `subagents`; and `stale`, only the sources unread or read more than a minute ago. An answer is read again on every later turn, so the panel's map is not on the tool: `full: true` answers the tree as the `Tracker` reads it, unpaged, only to the operator (`MCP.operate/3`), and an agent asking for it is refused `operator_only`. The transcript's path is in `look`. The full tree: each agent's name, kind, project, parent, account, state (working, waiting, idle, stuck, gone; `starting` while a start or resume is under way, `unread` while nothing has read its session yet; a main session's and an interactive delegate's from its session file alone, the one its pid and start time name, F-153's new-6), what it waits on, its transcript's path (nil until the transcripts' source has read one, never built from the cwd), its subagents (each with Claude Code's `agent_id` from its start, from its file's meta, and the call it runs now, F-237), its background commands (`background`, a count with its `since` and `source`, or `{:unknown, reason}`, F-259), the tool call it runs now (`tool`) and when it last did anything (`last_event_at`), both from its transcript, never a hook (F-235; `Tracker.tool_calls/3` answers its recent calls, a subagent's under its `agent_id`, each with two times: `ms`, the transcript's result less its call, which for calls sent in one batch is the batch's wait, and `duration_ms`, the call's own time from the `PostToolUse` or `PostToolUseFailure` hook's row (F-253), nil for a call with no row or one swept after 7 days, never filled from `ms`), read from the `Tracker`'s view, never a copy (F-99). A delegate that ended keeps its place but shows only with `all: true` (F-129's new-5). An agent in state `dialog`, waiting on a startup dialog, also has `dialog`: that dialog's prompt as `Prompts` holds it (`id`, the dialog's `kind`, `status`, `text`, `options`), nil while the inbox lists none, or the inbox's refusal or unknown, read once per call and only when some agent waits on one (F-310). The main reads what a person must answer and tells the person; it does not answer it |
-| `message(to, text, key, ref, quiet)` | along an edge | stores a message and delivers it to the target when its turn has ended; answers `queued{id}`, then the sender learns `delivered`. With a `key`, a send again from the same sender to the same target stores no second row and answers the first `queued{id}`; the key is per sender and recipient, so one key to another target, or from another sender, is another message (F-305); an `unknown` answer names the key. A key over 128 bytes, or empty, is refused `bad_key`. `ref` (a unit or record key, at most 64 bytes, a letter or digit then letters, digits, `_`, `.` or `-`) and `quiet` (a boolean, false when left out) are stored on the row and carried in its widget; a bad one is refused `bad, ref` or `bad, quiet` (F-449) |
+| `message(to, text, key, ref, quiet, mode)` | along an edge | stores a message and delivers it to the target when its turn has ended; answers `queued{id}`, then the sender learns `delivered`. With a `key`, a send again from the same sender to the same target stores no second row and answers the first `queued{id}`; the key is per sender and recipient, so one key to another target, or from another sender, is another message (F-305); an `unknown` answer names the key. A key over 128 bytes, or empty, is refused `bad_key`. `ref` (a unit or record key, at most 64 bytes, a letter or digit then letters, digits, `_`, `.` or `-`) and `quiet` (a boolean, false when left out) are stored on the row and carried in its widget; a bad one is refused `bad, ref` or `bad, quiet` (F-449). `mode` is `queue` (the default) or `steer`, which goes into the target's running turn at its next tool call, else at the next turn (F-458, "Delivery"); any other value is refused `bad, mode` |
 | `look(agent, events, raw)` | parent, child, main sessions | the agent's state, its open requests, its transcript's `path` and its newest conversation entries, as `Transcripts.conversation/3` folds them for the app (F-260): who spoke, the text, each tool call by name with its input, result, error and time, newest last, at most 10 in at most 4 KB of JSON (about 1k tokens), each text cut at 500 characters with how many more it had (F-435); a cut entry keeps its `offset`, where its line starts, so `transcript(raw: true, from: offset)` reads it whole (F-436). No time, uuid or usage: `events: true` adds the last 16 KB of a delegate's event log, `raw: true` the last 16 KB of its transcript, each its own text item, so every fact the bytes hold is one flag away. For a headless delegate the log and the bytes hold the same messages, each in its line envelope: about 9k tokens a call against the entries' 0.6k (F-428). A delegate on a startup dialog with no session yet answers its state, its waits and its `dialog`, as `agents` gives it, and nothing new is read from its pane; any other state with no session is refused `no_session` (F-310). A main session is refused `no_screen`: it is read with `screen` |
 | `screen(agent)` | parent, child, main sessions; a delegate only its own subtree | one capture of the agent's pane, a main session's as any other's, and nothing typed, sent or resized (F-447): its text with escapes dropped, the last 60 lines in at most 8 KB, the Claude Code release, `Screen.read/2`'s reading of it (its state, or `unknown{unrecognized, release}`) and when it was captured. An agent with no pane, a headless delegate's, is refused `no_pane`, a refusal of `Tmux` comes by its own name, and a capture not done within the step is `unknown`. It answers what a person at the pane would see when a typed delivery is refused `{:screen, :unrecognized}` |
 | `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from`. A prompt carries its `widget` when it is a delivered message or a compact summary, and `typed` and `injected` when Claude Code wrote a block into it ("Widgets", F-449) |
@@ -4257,6 +4264,52 @@ no process left, after such a claim. So a restart between the end and the operat
 leaves no row `sending`, and none is made due again by its process's end and then `ended`,
 which would say it never went in. Each of those settles is a row in `Acts` as the call's are.
 
+**A steer row** (F-458; `Delivery.tla`'s steer steps, `SteerTake` to `MarkerSettle`). The
+`message` tool takes `mode`: `steer`, the default, or `next_turn`; a null mode is the default,
+and any other value is refused `{:bad, :mode}`. A steer row to a session whose turn runs goes
+in as the `additionalContext` of that turn's next held `PostToolUse` answer. A `next_turn` row
+waits for the turn's end. Only a message has a mode: a brief, a reply, a notice and an answer
+go at the turn's end.
+
+- **Take.** `Intake` asks `Mailbox.steer/6` once the app's `post_tool_use` callback (a pass
+  without one) answered a pass, a context or a replacement, never for a subagent's call (its
+  body names `agent_id`) or an answer out of shape. `PostToolUse`, not `PreToolUse`: the call
+  has run, so rows sent during a long call go in as it ends, and no permission decision stands
+  beside the context. Claude Code reads a `PostToolUse` context on that call (F-201). It asks with
+  the room the answer's own context leaves and an absolute `until`: the hold's stored deadline
+  less 500 ms. `Mailbox` takes nothing once `until` has passed. Otherwise it takes a non-empty
+  prefix, in id order, of the steer rows open to that session, while no row to the agent is in
+  flight or unknown, and marks them `sending`, `via` `steer`, in one write.
+- **Settle.** The plug's `written` settles them `delivered`. Only an answer lost after that
+  write loses its rows, which the model names as a loss, not a second send.
+- **Put back.** Every end where `Intake` knows the answer was never handed to the plug puts
+  them back `queued`: a release, the deadline, a drain, and an answer that comes with no hold.
+  The next turn's transport then takes them as any row.
+- **Unknown.** Where the write is not known, the rows are `unknown`, `via` `steer`: never
+  queued again and never left `sending`. The plug ended after it was handed the answer
+  (`attempt` `plug_gone`), or no hold settled them within `Mailbox`'s `steer_bound:` (10 s past
+  the take by default, `attempt` `steer_bound`). The bound must exceed `Intake`'s
+  `tool_deadline:`, so a hold that still holds the rows never meets it. It covers a take that
+  `Mailbox` answered after `Intake` gave up on the call, and a restart of `Intake` alone, of
+  `Mailbox` alone, or of both: a start of `Mailbox` keeps the rows it finds `sending`.
+- **Marker settle.** An unknown steer row is open and in flight: it blocks takes and marks to
+  its agent. Each settle pass reads whether its turn ended (the process gone, the fold's turn
+  ended, a waiter held, or the session file idle), then the session's transcript
+  (`Transport.Steer`). Its `[delivery <uuid>]` mark in any line but a queue's `enqueue` settles
+  it `delivered`. With no mark it is due again, first, once no write of it can still come:
+  its turn ended (a held hook holds its turn, so no write comes after that end), or the
+  steer bound and then the take bound (the line's latency, not measured) passed since its take.
+  So a turn that never ends still gets the row at a later tool call (`WorkingGets`).
+
+A turn that ends with no tool call leaves them `queued` as well, and an idle session gets a
+steer row as any row. A headless session's turn needs no other check: the hook's post is the
+evidence that its turn runs.
+
+**Order is per sender and mode.** Rows from one sender in one mode go in the order they were
+stored. A steer row may go before its sender's queued rows, which is what it is for, and a
+queued row stored before a steer row may arrive after it. Between senders there is no order.
+`Delivery.tla`'s `InOrder` holds per sender and mode.
+
 The restart policy lives with the transport, as one module per transport in `Mailbox` beside
 the one mark and settle, and `Delivery.tla` models each transport's policy as its own choice.
 The common part (the row first, refused undoes, unknown keeps, a settle by evidence at a cue
@@ -4340,7 +4393,17 @@ section.
   model asked to quote any note with the result: from a command hook and from an `http` hook
   alike the model read the text on that call, shown as "PostToolUse:Bash hook additional
   context: <text>", and the tool's result was unchanged. Without the
-  callback a `PostToolUse` post is answered at once and kept as a row, not held (F-253). `Intake.tla`'s `HT` models both tool kinds.
+  callback or `steer:` a `PostToolUse` post is answered at once and kept as a row, not held
+  (F-253). `Intake.tla`'s `HT` models both tool kinds.
+
+  With the app's `steer:` map (F-458), `take` and `settle`, every `PostToolUse` is held, and
+  the same process takes the steer rows open to the session after the callback, while 500 ms
+  of the deadline are left, and adds their text to the answer's `additionalContext`, a blank
+  line after its own; a pass becomes a context, the output unchanged. A subagent's call and an
+  answer out of shape carry none. The hold keeps the ids it took: `written` settles them
+  `:delivered`, a plug that ends after it was handed the answer `:unknown`, and every end
+  before that `:put_back`. A take that raises or does not answer `{:ok, _}` is the row's
+  `problem`, `["steer", …]`, and the answer goes without rows.
 - **A held `SessionStart`** (F-236). With the app's `session_start` callback, each account's
   settings have a `command` `SessionStart` hook (`Intake.start_hook/4`), the waiter's shape:
   `sh -c` around `curl`, the secret on file descriptor 3, a `timeout` of 10 s. It posts the

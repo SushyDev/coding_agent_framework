@@ -1,8 +1,9 @@
 defmodule CodingAgentFramework.MailboxBoundTest do
   @moduledoc """
   The deliver bound (F-440, `Delivery.tla`'s `Expire`, `OpenSettles`): every row still `queued`
-  past `deliver_bound:` is undelivered, whatever holds it, and its sender gets one notice per
-  pass. A launch row of a brief settles by its report, whatever its window shows. Over a real
+  past `deliver_bound:` to an addressee with no process is undelivered, and its sender gets one
+  notice per pass. A row to an addressee whose process runs never is (F-458,
+  `AliveNeverExpires`). A launch row of a brief settles by its report, whatever its window shows. Over a real
   `Sessions` and `Stream`, real dtach and tmux in this test's own directory, and the headless
   stand-in for Claude Code.
   """
@@ -81,16 +82,20 @@ defmodule CodingAgentFramework.MailboxBoundTest do
     assert grouped.text == "undelivered after 8 s: message #{one} to main, message #{two} to main"
   end
 
-  test "a row to a delegate whose seat is not held, or whose limit holds, is undelivered", ctx do
+  # F-458: the delegate's process runs, so the bound never gives up on its rows; the seat or
+  # the limit holds them until it lets them go.
+  test "a row to a live delegate whose seat is not held, or whose limit holds, waits", ctx do
     {_sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])
 
     Agent.update(ctx.seat, fn _ -> false end)
     assert {:ok, {:queued, unseated}} = Mailbox.message(ctx.mailbox, "main", "d1", "go on")
-    assert {:ok, _} = until(ctx, unseated, &(&1.status == "undelivered"))
-    assert [%{text: "undelivered after 8 s: message " <> _}] = notices(ctx, "main")
+    assert {:ok, %{status: "queued"}} = past_bound(ctx, unseated)
+    assert notices(ctx, "main") == []
 
     Agent.update(ctx.seat, fn _ -> true end)
+    assert {:ok, %{uuid: on}} = until(ctx, unseated, &(&1.status == "delivered"))
+    until_taken(ctx, ["message #{brief}", "message #{on}"])
 
     limit = %{
       "until" => System.os_time(:second) + 3600,
@@ -100,9 +105,9 @@ defmodule CodingAgentFramework.MailboxBoundTest do
 
     {:ok, _} = Sessions.put_limit(ctx.sessions, "d1", limit)
     assert {:ok, {:queued, limited}} = Mailbox.message(ctx.mailbox, "main", "d1", "later")
-    assert {:ok, _} = until(ctx, limited, &(&1.status == "undelivered"))
-    assert length(notices(ctx, "main")) == 2
-    assert HeadlessStandIn.taken(ctx.dir) == ["message #{brief}"]
+    assert {:ok, %{status: "queued"}} = past_bound(ctx, limited)
+    assert notices(ctx, "main") == []
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{brief}", "message #{on}"]
   end
 
   # Rows 139 and 140 of the live store: a brief marked by launch whose held offset is past its
@@ -190,6 +195,11 @@ defmodule CodingAgentFramework.MailboxBoundTest do
     {:ok, _} = Stream.read(ctx.stream)
     Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
     {:ok, _} = await(fn -> if :sys.get_state(ctx.mailbox).pass == nil, do: {:ok, 1} end, 10_000)
+  end
+
+  # The row once a second more than the bound has passed since it was stored, read by a pass.
+  defp past_bound(ctx, id) do
+    until(ctx, id, &(System.os_time(:millisecond) > &1.created_at + @bound + 1_000))
   end
 
   defp until(ctx, id, ready?) do
