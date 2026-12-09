@@ -945,8 +945,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, _} = Application.ensure_all_started(:inets)
     headers = for {k, v} <- headers, do: {to_charlist(k), to_charlist(v)}
 
+    # A call's id is its tool's name, or the input's `id`, so a resent call is a call of its own.
     post_input = fn event, tool, input ->
-      body = %{"hook_event_name" => event, "session_id" => "s1", "tool_use_id" => tool}
+      {id, input} = Map.pop(input, "id", tool)
+      body = %{"hook_event_name" => event, "session_id" => "s1", "tool_use_id" => id}
       body = JSON.encode!(Map.merge(body, %{"tool_name" => tool, "tool_input" => input}))
       request = {to_charlist(url), headers, ~c"application/json", body}
       {:ok, {{_, 200, _}, _, answer}} = :httpc.request(:post, request, [timeout: 10_000], [])
@@ -969,12 +971,18 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert %{"updatedToolOutput" => %{"stdout" => "src/a.ex"}} =
              JSON.decode!(post.("PostToolUse", "Grep"))["hookSpecificOutput"]
 
-    # A background command the app passes runs with its stdin at end of file, and the decision
-    # stays Claude Code's (F-180).
+    # A background command the app passes, its stdin not closed, is denied with the exact
+    # command to send, never rewritten (F-180, F-512).
     background = %{"command" => "ls", "run_in_background" => true}
     answer = JSON.decode!(post_input.("PreToolUse", "Bash", background))["hookSpecificOutput"]
-    assert answer["updatedInput"] == %{background | "command" => "exec </dev/null; ls"}
-    refute Map.has_key?(answer, "permissionDecision")
+    assert answer["permissionDecision"] == "deny"
+
+    assert answer["permissionDecisionReason"] =~
+             "Send exactly this command: exec </dev/null; ls\n"
+
+    refute Map.has_key?(answer, "updatedInput")
+    closed = %{background | "command" => "exec </dev/null; ls"} |> Map.put("id", "resent")
+    assert post_input.("PreToolUse", "Bash", closed) == ""
     # The hook reached the live `Mailbox` through its lookup.
     mailbox = parts.mailbox
     assert_receive {:after, %{tool_name: "Read", agent: nil}, ^mailbox}, 5_000
