@@ -360,7 +360,9 @@ defmodule CodingAgentFramework.Delegates do
   @doc """
   Fixes `parent`'s delegate `name`, only while `state` (`fix_state/3`'s, which the caller
   claimed) is still its state, read again here; else `{:refused, {:moved, now}}` and nothing
-  acts. `fix` is:
+  acts. A stop of an interactive delegate compares the two without `offset` (F-513): a hook or
+  a relayed notice writes to an idle delegate, and `Sessions` reads its session file idle when
+  it ends it. Every other fix, and a headless stop, compares the whole state. `fix` is:
 
   - `:interrupt`: `Stream.interrupt/3`; for an interactive delegate, `Inlet.interrupt/3`
     (Escape, once its screen shows a turn running, until it shows the turn ended);
@@ -814,22 +816,10 @@ defmodule CodingAgentFramework.Delegates do
     case child(read, parent, name) do
       {:ok, row, agent, fold} ->
         case claimed(read, row, agent, fold, fix) do
-          {:ok, ^state} ->
-            checked = fix_check(fix, state)
-
-            cond do
-              checked != :ok -> {:reply, checked, s}
-              # A stop reads its session's log once more within the same bound (F-355).
-              fix in [:stop, {:stop, :force}] -> unbound(act(read, row, agent, fold, fix, from))
-              true -> act(s, row, agent, fold, fix, from)
-            end
-
-          # F-461: a stop whose delegate stopped since its caller read the state, as when its
-          # process exited after the claim, answers that it is already stopped.
           {:ok, now} ->
-            if fix in [:stop, {:stop, :force}] and fix_check(fix, now) == {:ok, :already_stopped},
-              do: {:reply, {:ok, :already_stopped}, s},
-              else: moved(now, s)
+            if compared(now, fix) == compared(state, fix),
+              do: fix_claimed(s, read, {row, agent, fold}, fix, state, from),
+              else: moved_since(now, fix, s)
 
           unknown ->
             {:reply, unknown, s}
@@ -2685,6 +2675,35 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp moved(now, s), do: {:reply, {:refused, {:moved, now}}, s}
+
+  # F-513 (`StopClaim.tla`): an interactive delegate's stop compares its state without the
+  # offset. The offset is Intake's newest hook row, and a hook or a relayed notice moves it
+  # while the delegate idles; `Sessions` reads the session file idle in the step that ends it,
+  # so the offset guards nothing there. A headless stop keeps it: equal offsets are what say
+  # `Stream`'s fold, which `end_session` checks, still shows the turn as it is.
+  defp compared(%{interactive: true} = state, fix) when fix in [:stop, {:stop, :force}],
+    do: Map.delete(state, :offset)
+
+  defp compared(state, _fix), do: state
+
+  defp fix_claimed(s, read, {row, agent, fold}, fix, state, from) do
+    checked = fix_check(fix, state)
+
+    cond do
+      checked != :ok -> {:reply, checked, s}
+      # A stop reads its session's log once more within the same bound (F-355).
+      fix in [:stop, {:stop, :force}] -> unbound(act(read, row, agent, fold, fix, from))
+      true -> act(s, row, agent, fold, fix, from)
+    end
+  end
+
+  # F-461: a stop whose delegate stopped since its caller read the state, as when its process
+  # exited after the claim, answers that it is already stopped.
+  defp moved_since(now, fix, s) do
+    if fix in [:stop, {:stop, :force}] and fix_check(fix, now) == {:ok, :already_stopped},
+      do: {:reply, {:ok, :already_stopped}, s},
+      else: moved(now, s)
+  end
 
   # A start stuck before its confirm (a headless process whose init never came, F-152): its
   # held program ends by SIGTERM to its record, through `Sessions.stop/3`, and the start's own

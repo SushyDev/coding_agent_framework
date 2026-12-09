@@ -1957,6 +1957,30 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{gone: false, idle: false} = stream_row(ctx, id, &(not &1.idle))
   end
 
+  # F-513, StopClaim.tla's NoOffsetHeadless: a headless stop keeps the offset in what it
+  # compares, since only equal offsets say `Stream`'s fold still shows the turn as it is. A line
+  # that starts no turn, written between the claim and the act, still refuses it moved.
+  test "a headless stop is refused moved by any line written since its claim", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    wait = caller(ctx, u, 10_000)
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    assert_receive {:took, {:ok, _}}, 10_000
+    assert {:ok, :delivered} = settle(wait, :written)
+    %{session: sid} = stream_row(ctx, id, & &1.idle)
+
+    assert {:ok, %{status: "finished", report: "taken"} = state} =
+             Delegates.fix_state(ctx.delegates, "main", name)
+
+    line = JSON.encode!(%{type: "system", subtype: "status", session_id: sid})
+    File.write!(Path.join(Stream.dir(ctx.dir, sid), "events.jsonl"), line <> "\n", [:append])
+
+    assert {:refused, {:moved, %{offset: offset}}} =
+             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+
+    assert offset > state.offset
+    assert %{status: "running"} = session_row(ctx, name)
+  end
+
   # F-355 (F-344's new-1): one interactive row's step made several reads, 5 s each, which
   # together could pass the 15 s a fix's call waits for one row. Its reads now share one budget.
   # Here the first row's first read is held and never answered: its step ends at its budget,
