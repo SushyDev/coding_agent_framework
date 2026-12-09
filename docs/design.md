@@ -3195,7 +3195,12 @@ and a move may begin from that row in the meantime (F-461's new-3).
   an agent is one function there (`Sessions.Agents.holds?/1`, R9): a
   delegate holds its place in the tree from its start (its call under way in `Delegates`, then
   its agent row) until it has ended or its start was refused; the cap counts those of them
-  whose report was not taken, and those taken up again.
+  whose report was not taken, and those taken up again. A start past the cap is refused
+  `{:cap, cap, holders}` (F-505): each holder is `%{name: name, why: why}`, `why` one of
+  `:starting` (its start under way, or its agent row still `starting`), `:waiting` (its start waits at a usage limit),
+  `:active` (no report taken yet) or `:busy_after_report` (its report taken, but busy again).
+  The start's own name is counted but not listed. MCP shows it as
+  `{"refused": ["cap", 1, [{"name": "app-unit-one", "why": "active"}]]}`.
 - **A finished delegate ends by itself** (F-437, `Delegate.tla`'s `FinishedEnds`). A main's
   builder start was refused at its cap, again and again, by delegates squashed a week before
   whose sessions no one ended; ending one took a stop a main's own permission gate refused, so
