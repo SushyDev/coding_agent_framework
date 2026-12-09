@@ -314,7 +314,8 @@ defmodule CodingAgentFramework.DelegatesTest do
              Enum.filter(rows(ctx), &(&1.kind == "brief"))
 
     # The cap counts a delegate until it ends: a finished one holds its report and its tree.
-    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :active}]}} =
+             start(ctx, "app", "unit/two")
 
     assert {:ok, %{report: "taken", text: text, taken_by: "result"}} =
              cue_until(ctx, id, &(&1.status == "finished"))
@@ -354,6 +355,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     cue(ctx, current(ctx))
     assert %{status: "refused"} = Table.get(ctx.dtable, id)
     assert session_row(ctx, "app-unit-one") == nil
+  end
+
+  # F-505: a delegate whose agent row is still starting holds its seat, named as starting.
+  test "a start past the cap names a starting delegate as its holder", ctx do
+    agent = %{host: "test", name: "app-unit-one", kind: "delegate", parent: "main"}
+    agent = Map.merge(agent, %{project: "app", role: "parent", account: "work", cwd: ctx.dir})
+    deadline = Agent.get(ctx.clock, & &1) + 3_600_000
+    agent = Map.merge(agent, %{session_id: nil, deadline: deadline, socket: "app-unit-one"})
+    Sessions.Table.starting(ctx.table, agent)
+
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :starting}]}} =
+             start(ctx, "app", "unit/two")
   end
 
   # Delegate.tla's TurnEndsBare, BoundPasses and IdleTold: IdleToldOnce and IdleNoticed.
@@ -940,7 +953,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert row.deadline == until + 120_000
     assert session_row(ctx, "app-unit-one") == nil
     assert {:refused, {:waiting, "app-unit-one"}} = start(ctx, "app", "unit/one")
-    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
+
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :waiting}]}} =
+             start(ctx, "app", "unit/two")
 
     # The prompt's answer `wait` once per reset; a restart keeps the row.
     assert {:ok, :waiting} = Delegates.answer_wait(current(ctx), id, "wait", "sam")
@@ -1784,7 +1799,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", name, "One more.")
     {:ok, %{uuid: mu}} = mailbox_until(ctx, m, &(&1.status == "delivered"))
     stream_row(ctx, id, &(&1.requests["req-" <> mu] != nil))
-    assert {:refused, {:cap, 1}} = start(ctx, "app", "unit/two")
+
+    assert {:refused, {:cap, 1, [%{name: ^name, why: :busy_after_report}]}} =
+             start(ctx, "app", "unit/two")
 
     File.rm!(Path.join(ctx.dir, "hold"))
     allow(ctx, id, mu)

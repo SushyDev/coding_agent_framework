@@ -128,7 +128,9 @@ defmodule CodingAgentFramework.Delegates do
 
   **The cap** counts a parent's delegates that are starting, waiting, running or resuming, and
   one whose report was taken only while it is busy again (its report not yet delivered, a turn
-  running or a row to it open), so a parent is never refused for work that is done.
+  running or a row to it open), so a parent is never refused for work that is done. A start
+  past it is refused `{:cap, cap, holders}`, each holder `%{name: name, why: why}` with `why`
+  one of `:starting`, `:waiting`, `:active` or `:busy_after_report`.
 
   **A parent's fix** (`fix_state/3`, `fix_check/2`, `fix/5`; `Team.tla`'s `Needed` and
   `FixActs`) is checked against the state and claimed by its caller (`MCP`); here it acts only
@@ -715,7 +717,7 @@ defmodule CodingAgentFramework.Delegates do
          {:go, again} <- again(s, old, parent),
          # Move.tla's NoStartWhileDraining: no delegate starts under a parent a move drains.
          false <- Agents.moving?(Agents.get(s.agents, parent)) and {:refused, {:moving, parent}},
-         true <- holding(s, parent, name) <= p.cap or {:refused, {:cap, p.cap}},
+         :ok <- within_cap(holding(s, parent, name), name, p.cap),
          picked = pick(s),
          :ok <- picked_or_limited(picked),
          :ok <- if(again, do: replaced(s, old), else: leftovers(s, name)) do
@@ -980,10 +982,14 @@ defmodule CodingAgentFramework.Delegates do
   # not busy, ended or not, so a parent is never refused for work that is done. One taken up
   # again (its report not yet delivered, a turn running, a row to it open: `quiet_state/4`'s
   # `:busy`) counts again; one whose state could not be read does not.
+  # F-505: each holder comes with why it holds its seat, the first reason in the order below;
+  # one in the tree whose agent row is still starting is named `:starting` too.
   defp holding(s, parent, name) do
-    starting = for {_, %{parent: ^parent, name: n}} <- s.pending, do: n
+    starting = for {_, %{parent: ^parent, name: n}} <- s.pending, do: {n, :starting}
     # A start that waits at a usage limit holds its place too (F-196).
-    waiting = for %{tell: ^parent, name: n} <- Table.with_status(s.db, s.host, ["waiting"]), do: n
+    waiting =
+      for %{tell: ^parent, name: n} <- Table.with_status(s.db, s.host, ["waiting"]),
+          do: {n, :waiting}
 
     done =
       for %{status: status, report: "taken", name: n} = row <- Table.latest(s.db, s.host),
@@ -994,11 +1000,23 @@ defmodule CodingAgentFramework.Delegates do
     held =
       for %{kind: "delegate", parent: ^parent, name: n} = agent <- Agents.rows(s.agents),
           Agents.active?(agent),
-          not Map.has_key?(done, n) or busy?(s, done[n], agent),
-          do: n
+          why = held_why(s, done[n], agent),
+          why != nil,
+          do: {n, why}
 
-    length(Enum.uniq([name | held ++ starting ++ waiting]))
+    Enum.uniq_by([{name, :new} | starting ++ waiting ++ held], &elem(&1, 0))
   end
+
+  # The count is the one the cap always made, the start's own name in it; the refusal names
+  # the others, so a parent sees which delegate to stop or wait for.
+  defp within_cap(holders, name, cap) do
+    if length(holders) <= cap,
+      do: :ok,
+      else: {:refused, {:cap, cap, for({n, why} <- holders, n != name, do: %{name: n, why: why})}}
+  end
+
+  defp held_why(_s, nil, agent), do: if(Agents.starting?(agent), do: :starting, else: :active)
+  defp held_why(s, row, agent), do: if(busy?(s, row, agent), do: :busy_after_report)
 
   defp busy?(s, row, agent),
     do: Agents.running?(agent) and quiet_state(s, row, agent) == :busy

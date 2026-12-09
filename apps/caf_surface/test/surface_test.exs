@@ -185,14 +185,22 @@ defmodule CodingAgentFramework.SurfaceTest do
     # process, so each is still busy and holds its slot (F-437).
     {:ok, ddb} = Delegates.Table.open(Path.join(ctx.home, "caf.db"))
 
-    {:ok, _} =
+    {:ok, rows} =
       await(fn ->
         rows = Delegates.Table.rows(ddb, "ws")
         if length(rows) == 2 and Enum.all?(rows, &(&1.report == "taken")), do: {:ok, rows}
       end)
 
-    assert {:refused, {:cap, 2}} =
-             MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/three"))
+    # F-505: the refusal names each holder and why, and the tool's JSON text carries them.
+    assert {:refused, {:cap, 2, holders}} =
+             refusal = MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/three"))
+
+    names = rows |> Enum.map(& &1.name) |> Enum.sort()
+    assert holders |> Enum.map(& &1.name) |> Enum.sort() == names
+    assert Enum.all?(holders, &(&1.why == :busy_after_report))
+
+    assert %{"refused" => ["cap", 2, [%{"why" => "busy_after_report"}, _]]} =
+             JSON.decode!(JSON.encode!(MCP.json(refusal)))
   end
 
   # F-433: every session starts with the shared settings, under the framework's own.
