@@ -694,6 +694,53 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert_already_stopped(ctx, id, name)
   end
 
+  # F-516, `StopClaim.tla`'s ForcedStops and StopChecks: the brief's turn holds no reply and no
+  # later turn closed it, so the delegate may never report. A parent's stop is still refused
+  # report `none`; the operator's forced stop ends it, its row `finished` and `unreported`.
+  test "the operator's forced stop ends an interactive delegate with report none", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:report, "none"}} =
+             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert :ok = Delegates.fix_check({:stop, :force}, state)
+
+    assert {:ok, :stopped} =
+             Delegates.fix(ctx.delegates, "main", name, {:stop, :force}, state)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    # Its process gone, it is not resumed, and its agent row ends: its place under the cap is
+    # free.
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Agents.ended?(Agents.get(ctx.agents, name)), do: {:ok, true}
+      end)
+
+    assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
+  end
+
   # F-461: a stop of a delegate already stopped answers ok and writes nothing. Until its agent
   # row has ended, the first stop's own cue may still end it, so only an ended one is compared
   # whole; before, the delegate row keeps its status and report.

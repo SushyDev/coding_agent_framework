@@ -391,7 +391,10 @@ defmodule CodingAgentFramework.Delegates do
     or `orphan` (an end Sessions has not settled yet) answers `{:unknown, {:not_settled,
     status}}` at once, with nothing asked of Sessions: its caller asks again after the next
     cue, and a stop that stays unsettled is the operator's. A forced stop skips that check and
-    goes on to Sessions. A refusal means the delegate may still run: a report not delivered, a
+    goes on to Sessions. A forced stop skips the report checks too (F-516): a delegate whose
+    report will never come is ended, its row `finished` with report `unreported` when it had
+    none, once its turn reads ended (else `{:refused, {:not_idle, "busy"}}`); a held report
+    stays held and is delivered as before. A refusal means the delegate may still run: a report not delivered, a
     row open to it, a move under way. One exception: a `running` row whose agent row ended (its
     process died, not resumed yet) is refused `{:status, "ended"}`, and is the resume path's.
     Of a row still `starting` (F-152): `Sessions.stop/3` ends its held program by SIGTERM to
@@ -418,13 +421,18 @@ defmodule CodingAgentFramework.Delegates do
   an `:interrupt` `:gone` once its process is. A `:stop` while a move of its agent is under way
   is refused `{:moving, phase}`. A `:stop` of a delegate already stopped, with no move under way
   and no usage limit on its agent row, answers `{:ok, :already_stopped}` here (F-461), so its
-  caller takes no claim. What only the act meets is checked then: a stop's report not yet
-  delivered, an interactive turn not on the screen.
+  caller takes no claim. A `{:stop, :force}` is checked as a `:stop` but for the report, which
+  it skips (F-516). A `:stop` of a row still `starting` is let through, to end its held
+  program. What only the act meets is checked then: a stop's report not yet delivered, an
+  interactive turn not on the screen.
 
       Delegates.fix_check(:resume, %{resumes: 0, gone: false, status: "running", ended: false})
       #=> {:refused, :live}
       Delegates.fix_check(:stop, %{status: "finished", ended: true, limited: false})
       #=> {:ok, :already_stopped}
+      state = %{status: "finished", report: "held", ended: false, gone: false, limited: false}
+      Delegates.fix_check({:stop, :force}, state)
+      #=> :ok
   """
   def fix_check(:resume, state) do
     cond do
@@ -436,12 +444,23 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  def fix_check({:stop, :force}, state), do: fix_check(:stop, state)
+  # F-516 (`StopClaim.tla`'s ForcedStops): the operator's forced stop skips the report checks,
+  # so a delegate that will never report is still ended. A move under way still refuses it.
+  def fix_check({:stop, :force}, state) do
+    case fix_check(:stop, state) do
+      {:refused, {:report, _report}} -> :ok
+      checked -> checked
+    end
+  end
 
   # F-461: a move under way holds the agent row free (`stopped`) or its process gone while it
   # copies, and then starts the process again (Move.tla's Resuming). So it is refused first:
   # a free row is already stopped only when no move will run it again.
   def fix_check(:stop, %{moving: phase}) when is_binary(phase), do: {:refused, {:moving, phase}}
+
+  # F-516 (`StopClaim.tla`'s StartingStops): a row still starting has no report yet, and its
+  # stop ends its held program (`stop_starting/3`, F-152).
+  def fix_check(:stop, %{status: "starting"}), do: :ok
 
   # F-461: a stop is idempotent. A finished or failed delegate whose agent row is free, or a
   # headless one whose process Stream saw exit, has nothing left to stop: no claim, no write.
@@ -2609,8 +2628,9 @@ defmodule CodingAgentFramework.Delegates do
   defp act(s, row, agent, fold, :resume, _from),
     do: resumed(exited(s, row, agent, fold), row.id)
 
-  # The operator's forced stop (F-170): the report delivered as for any stop, and no wait for
-  # the rows to it; its caller settles each one left sending (`Mailbox.ended_while_sending/3`).
+  # The operator's forced stop (F-170, F-516): no report check and no wait for the rows to it;
+  # its caller settles each one left sending (`Mailbox.ended_while_sending/3`). A held report
+  # stays held and is delivered as before; a row with none is written `unreported`.
   defp act(s, row, agent, fold, {:stop, :force}, from),
     do: act(s, row, agent, fold, :stop, from, true)
 
@@ -2625,7 +2645,7 @@ defmodule CodingAgentFramework.Delegates do
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
          :ok <- unmoved(s, row, agent, fold, {:stop, force}),
-         {:ok, %{status: "delivered"}} <- report(s, row) |> unreported(s, row, agent),
+         {:ok, %{status: "delivered"}} <- reported(s, row, agent, fold, force),
          {:ok, []} <-
            if(force, do: {:ok, []}, else: Mailbox.open_to(s.mailbox, row.name)) |> open() do
       if row.report == "none", do: write(s, row, status: "finished", report: "unreported")
@@ -2737,6 +2757,20 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp row_session(s, row), do: agent(s, row).session_id
+
+  # The stop's report check: what lets a stop go on, `{:ok, %{status: "delivered"}}`, or the
+  # report that refuses it. A forced stop skips it (F-516). Its row with no report is written
+  # `unreported` before Sessions ends it, so it reads the turn ended first: a turn that runs
+  # keeps its row as it is, and Sessions would refuse it anyway.
+  defp reported(s, row, agent, fold, true) do
+    case row.report == "none" and ended_turn(s, agent, fold) do
+      {:ok, false} -> {:refused, {:not_idle, "busy"}}
+      :unread -> {:unknown, :turn_unread}
+      _ended_or_reported -> {:ok, %{status: "delivered"}}
+    end
+  end
+
+  defp reported(s, row, agent, _fold, false), do: report(s, row) |> unreported(s, row, agent)
 
   defp report(s, row) do
     case Mailbox.answer_to(s.mailbox, row.brief_uuid) do

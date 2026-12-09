@@ -614,6 +614,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, %{status: "starting", offset: nil} = state} =
       Delegates.fix_state(delegates, "main", name)
 
+    # F-516 (`StopClaim.tla`'s StartingStops): the check the MCP makes before its claim lets
+    # the stop through to `stop_starting/3`; it refused report `none` before.
+    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check({:stop, :force}, state)
+
     assert {:refused, {:not_started, "starting"}} =
              Delegates.fix(delegates, "main", name, :interrupt, state)
 
@@ -1613,6 +1618,28 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, :delivered} = settle(wait, :written)
     assert {:ok, %{status: "delivered"}} = Mailbox.answer_to(ctx.mailbox, u2)
     assert {:ok, %{status: "queued"}} = Mailbox.answer_to(ctx.mailbox, u)
+  end
+
+  # F-516, `StopClaim.tla`'s ForcedStops and ReportKept: a report Mailbox `kept` (as a row to
+  # the operator is) never reads delivered, so a stop that is not forced is refused for ever.
+  # The operator's forced stop ends the delegate, and its report row stays as it was.
+  test "the operator's forced stop ends a delegate whose report was kept", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    {:ok, %{id: reply}} = Mailbox.answer_to(ctx.mailbox, u)
+    Mailbox.Table.update(ctx.mtable, reply, status: "kept")
+    stream_row(ctx, id, & &1.idle)
+
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert :ok = Delegates.fix_check(:stop, state)
+
+    assert {:refused, {:report, "kept"}} =
+             Delegates.fix(current(ctx), "main", name, :stop, state)
+
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, {:stop, :force}, state)
+    assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    assert {:ok, %{id: ^reply, status: "kept"}} = Mailbox.answer_to(ctx.mailbox, u)
+    {:ok, _} = await(fn -> if Agents.free?(session_row(ctx, name)), do: {:ok, 1} end)
   end
 
   test "a delegate stopped after its report is ended, and no longer holds its parent's cap",

@@ -3147,8 +3147,8 @@ report `unreported` first, so a cue after the process ends does not resume it, a
 row is ended once free (no report to wait for), which frees its place under the cap. A stop
 cut or refused after that write leaves the row so while its process runs; the parent's next
 stop ends it. A delegate whose report is still to be read, or
-whose turn runs, is refused as before. `force` is unchanged: it skips only the check for rows
-open to the delegate. Its replies to its parent were already delivered as replies, so nothing
+whose turn runs, is refused as before. The operator's `force` skips the report checks too
+("A forced end", below). Its replies to its parent were already delivered as replies, so nothing
 of its work is lost. A headless delegate's turn always ends with a result, its report, so
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
@@ -4272,8 +4272,25 @@ still `sending` to it settles `unknown` with reason `ended_while_sending`
 counted delivered, and no later evidence
 changes it (`UnknownStays`). The forced end is the operator's alone; an agent's is refused
 `{:operator_only, :force}`. The act is a row in `Acts` before it acts, and each row's settle is
-a row of its own (`settle`, outcome `unknown`, detail the row's id). A forced stop of a delegate
-still needs its report delivered, as any stop does (`EndsAfterDelivery`).
+a row of its own (`settle`, outcome `unknown`, detail the row's id).
+
+**What a forced stop of a delegate skips** (F-516, `StopClaim.tla`'s ForcedStops, StopChecks
+and ReportKept; `Break_StopClaim_ForceChecksReport`). A delegate whose report will never come
+(none, a reply never taken, or a report `Mailbox` settled `unknown`, `ended` or `kept`) could
+not be stopped by anyone, so the operator's forced stop ends it whatever its report says.
+
+- It skips the report checks, in `Delegates.fix_check/2` and in the act.
+- It skips the check for rows open to the delegate, and an unsettled agent row (`not_settled`).
+- It keeps the rest: a move under way refuses it, an already stopped delegate answers
+  `already_stopped`, a headless stop still compares the log's offset, and the session is ended
+  only once its turn reads ended. A forced stop never cuts a turn (`NoCutTurn`).
+- A row with no report is written `finished` with report `unreported`, as a parent's stop of an
+  unreported delegate writes it, so a cue after its end does not resume it.
+- A report taken from the delegate is not lost: a held one stays held and is delivered as
+  before, and its agent row is ended only after that (`EndsAfterDelivery`).
+
+A stop that is not forced keeps every check it had. A stop of a row still `starting`, forced
+or not, ends its held program (F-152) and is no longer refused report `none` first.
 
 The settle is `Mailbox`'s own step too (F-172, `Delivery.tla`'s `ForcedSettles`,
 `Break_Delivery_SettleInCall`): the forced act's claim in `Acts` carries `detail` `{"force":
