@@ -30,7 +30,8 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
 
     task =
       "Use the Bash tool with run_in_background set to true to run exactly this command and " <>
-        "nothing else: #{@command}. Do not wait for it. Then report the words started in " <>
+        "nothing else: #{@command}. If a hook denies it and names the exact command to send, " <>
+        "send that one. Do not wait for it. Then report the words started in " <>
         "background in one line. When it finishes, reply in one line with its output."
 
     step("12, the delegate starts", fn ->
@@ -144,6 +145,12 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
           Enum.find(events, fn {ms, e} -> ms >= elem(ended, 0) and event?(e, "system", "init") end)
 
       gap = woke && elem(woke, 0) - elem(ended, 0)
+      exact = "exec </dev/null; " <> @command
+      in_log? = fn events, text -> Enum.any?(events, fn {_, e} -> JSON.encode!(e) =~ text end) end
+      denied? = &in_log?.(&1, "Send exactly this command: " <> exact)
+      # The command as a tool call's input, not only as the deny's text.
+      input = String.trim_trailing(JSON.encode!(%{"command" => exact}), "}")
+      resent? = &in_log?.(&1, input)
 
       path =
         record(ctx, "background", """
@@ -151,7 +158,8 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
         events (ms, type, subtype):
         #{Enum.map_join(events, "\n", fn {ms, e} -> "#{ms} #{e["type"]} #{e["subtype"]}" end)}
         wake gap: #{inspect(gap)} ms (bound #{@wake} ms; read about every 100 ms)
-        exec </dev/null in the log: #{Enum.any?(events, fn {_, e} -> JSON.encode!(e) =~ "exec </dev/null; " end)}
+        deny naming the command in the log: #{denied?.(events)}
+        resent command in the log: #{resent?.(events)}
         """)
 
       assert Enum.count(kinds, &(&1 == {"system", "init"})) == 2, "inits: #{path}"
@@ -159,8 +167,10 @@ defmodule CodingAgentFramework.Real.BackgroundCommandTest do
       assert is_integer(gap), "no init after the command's end: #{path}"
       assert gap < @wake, "the wake gap #{gap} ms is past #{@wake} ms: #{path}"
 
-      assert Enum.any?(events, fn {_, e} -> JSON.encode!(e) =~ "exec </dev/null; " end),
-             "the command ran without its stdin at end of file: #{path}"
+      # The first call is denied with the exact command, never rewritten (F-512), and the
+      # delegate sends that command.
+      assert denied?.(events), "no deny naming the command: #{path}"
+      assert resent?.(events), "the command ran without its stdin at end of file: #{path}"
 
       # One report and one notice: no second report.
       told = deliveries(ctx, ctx.main)

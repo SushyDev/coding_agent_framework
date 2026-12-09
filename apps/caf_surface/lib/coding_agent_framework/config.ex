@@ -203,8 +203,9 @@ defmodule CodingAgentFramework.Config do
     model reads of a call's output (`{:replace, response}`, F-197); `stop` holds each turn's end
     for the app (the `Stop` hold, with its cap and pauses). None by default. A callback may
     correct a call rather than refuse it (`Intake`'s `{:allow, updated_input: map,
-    additional_context: text}`). Whatever it answers, a background `Bash` command it lets run
-    runs with its stdin at end of file (`Intake.Background`, always on). The old form, a map of
+    additional_context: text}`). Whatever it answers short of a deny, a background `Bash` command
+    without its stdin closed is denied with the exact command to send (`Intake.Background`,
+    always on). The old form, a map of
     functions, is refused, `{:refused, {:bad, :tool_hooks, {:not_tool_hooks, value}}}`, as a
     module with none of the callbacks is; options that hold a function, pid, port or reference
     `{:not_data, module}`, and options that hold a struct (this config among them: the hooks
