@@ -1,8 +1,8 @@
-defmodule CodingAgentFramework.IntakeSteerTest do
+defmodule CodingAgentFramework.IntakeToolContextTest do
   @moduledoc """
-  `steer:` (F-458, `model/tla/Delivery.tla`'s SteerTake, SteerSettle and SteerPutBack) on a
-  held `PostToolUse`, with stand-ins for `Mailbox`'s take and settle: which answers take steer
-  rows, with what room, and how each end of the hold settles them. `MailboxSteerTest` runs them
+  `tool_context:` (F-458, `model/tla/Delivery.tla`'s ToolContextTake, ToolContextSettle and
+  ToolContextPutBack) on a held `PostToolUse`, with stand-ins for `Mailbox`'s take and settle: which answers take `now`
+  rows, with what room, and how each end of the hold settles them. `MailboxNowTest` runs them
   against `Mailbox`.
   """
   use ExUnit.Case, async: true
@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.IntakeSteerTest do
 
   # A take that tells the test each ask and answers `take`, by default row 1 for session s1;
   # a settle that tells the test what it settled.
-  defp steer(me, take \\ &taken/1) do
+  defp tool_context(me, take \\ &taken/1) do
     %{
       take: fn ask ->
         send(me, {:take, ask})
@@ -41,7 +41,7 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     end
   end
 
-  # A PostToolUse of a Bash call that ran: steer rows go with its answer (F-458).
+  # A PostToolUse of a Bash call that ran: `now` rows go with its answer (F-458).
   defp call(id, extra \\ %{}) do
     response = %{"stdout" => "ran", "stderr" => "", "interrupted" => false, "isImage" => false}
     fields = %{"tool_use_id" => id, "tool_name" => "Bash", "tool_input" => %{}}
@@ -57,7 +57,11 @@ defmodule CodingAgentFramework.IntakeSteerTest do
        %{start: start} do
     out = %{"stdout" => "new", "stderr" => "", "interrupted" => false, "isImage" => false}
     answers = %{"t1" => {:context, "Ten chars."}, "t2" => :pass, "t4" => {:replace, out}}
-    intake = start.([post_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
+
+    intake =
+      start.(
+        [post_tool_use: &answers[&1.tool_use_id], tool_context: tool_context(self())] ++ agent()
+      )
 
     assert %{"hookEventName" => "PostToolUse", "additionalContext" => "Ten chars.\n\nStop."} =
              output(post(intake, call("t1")))
@@ -87,13 +91,17 @@ defmodule CodingAgentFramework.IntakeSteerTest do
   test "a subagent's call, an answer out of shape and a PreToolUse take nothing",
        %{db: db, start: start} do
     answers = %{"t1" => :pass, "t2" => {:replace, "a string"}}
-    intake = start.([post_tool_use: &answers[&1.tool_use_id], steer: steer(self())] ++ agent())
+
+    intake =
+      start.(
+        [post_tool_use: &answers[&1.tool_use_id], tool_context: tool_context(self())] ++ agent()
+      )
 
     # A subagent's tool call names it; its context would go to the subagent.
     assert %{status: 200, resp_body: ""} = post(intake, call("t1", %{"agent_id" => "a1"}))
     assert %{status: 200, resp_body: ""} = post(intake, call("t2"))
 
-    # With `steer:` alone a PreToolUse is not held: the take is the PostToolUse's.
+    # With `tool_context:` alone a PreToolUse is not held: the take is the PostToolUse's.
     pre = %{"tool_use_id" => "t3", "tool_name" => "Bash", "tool_input" => %{}}
     assert %{status: 200, resp_body: ""} = post(intake, body("PreToolUse", pre))
     :sys.get_state(intake)
@@ -109,7 +117,7 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     end
 
     note = fn _ -> {:context, "Note."} end
-    intake = start.([post_tool_use: note, steer: steer(self(), take)] ++ agent())
+    intake = start.([post_tool_use: note, tool_context: tool_context(self(), take)] ++ agent())
     assert %{"additionalContext" => "Note."} = output(post(intake, call("t1")))
     other = call("t2", %{"session_id" => "s2"})
     assert %{"additionalContext" => "Note."} = output(post(intake, other))
@@ -118,16 +126,19 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     assert [%{hold: "answered", problem: raised}, %{hold: "answered", problem: unknown}] =
              rows(db)
 
-    assert raised == ~s(["steer",["raised","Elixir.RuntimeError"]])
-    assert unknown == ~s(["steer",["unknown",["timeout",1]]])
+    assert raised == ~s(["tool_context",["raised","Elixir.RuntimeError"]])
+    assert unknown == ~s(["tool_context",["unknown",["timeout",1]]])
     refute_received {:settle, _, _}
   end
 
-  # SteerPutBack: the take answered after the hold's deadline released the request, so
+  # ToolContextPutBack: the take answered after the hold's deadline released the request, so
   # nothing of its rows was written.
   test "an answer that comes after the deadline puts its rows back", %{db: db, start: start} do
     me = self()
-    intake = start.([steer: steer(me, waiting_take(me)), tool_deadline: 1_000] ++ agent())
+
+    intake =
+      start.([tool_context: tool_context(me, waiting_take(me)), tool_deadline: 1_000] ++ agent())
+
     task = Task.async(fn -> post(intake, call("t1")) end)
     assert_receive {:taking, taker}, 5_000
     assert %{status: 200, resp_body: ""} = Task.await(task)
@@ -137,10 +148,10 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     assert_receive {:settle, [1], :put_back}, 5_000
   end
 
-  # SteerPutBack: a drain passes the request while the take runs; its answer finds no hold.
+  # ToolContextPutBack: a drain passes the request while the take runs; its answer finds no hold.
   test "a drain while the take runs puts its rows back", %{start: start} do
     me = self()
-    intake = start.([steer: steer(me, waiting_take(me))] ++ agent())
+    intake = start.([tool_context: tool_context(me, waiting_take(me))] ++ agent())
 
     spawn_link(fn ->
       {:ok, {:held, id, ref, _wait}} = Intake.post(intake, "work", call("t1"))
@@ -156,12 +167,12 @@ defmodule CodingAgentFramework.IntakeSteerTest do
     assert_receive {:settle, [1], :put_back}, 5_000
   end
 
-  # SteerPlugGone: the plug ends after the decision came, before it said it was written. The
+  # ToolContextPlugGone: the plug ends after the decision came, before it said it was written. The
   # answer may have gone in, so its rows are unknown, never put back.
   test "a plug that ends before its write is confirmed leaves its rows unknown",
        %{db: db, start: start} do
     me = self()
-    intake = start.([steer: steer(me)] ++ agent())
+    intake = start.([tool_context: tool_context(me)] ++ agent())
 
     spawn(fn ->
       {:ok, {:held, _id, ref, _wait}} = Intake.post(intake, "work", call("t1"))

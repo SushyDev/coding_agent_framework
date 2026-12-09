@@ -71,11 +71,12 @@ defmodule CodingAgentFramework.Intake do
     ignored; an `http` hook past its `timeout` leaves the output unchanged and the turn goes on.
     `updatedMCPToolOutput` and an `Edit`'s output were not measured. A replacement's row has
     the actor `app`, the response it sent, and as `data` the tool's name and `tool_use_id`. With
-    no callback and no `steer:` a `PostToolUse` is not held.
+    no callback and no `tool_context:` a `PostToolUse` is not held.
 
-    With `steer:` (F-458, `Delivery.tla`'s steer steps) every `PostToolUse` is held, and the
-    steer rows queued to the agent go in the answer's context, after the callback's own and
-    within the same 10,000 characters: a pass becomes `{:context, text}`, the output unchanged,
+    With `tool_context:` (F-458, `Delivery.tla`'s tool context steps) every `PostToolUse` is
+    held, and the `now` rows queued to the agent go in the answer's context, after the
+    callback's own and within the same 10,000 characters: a pass becomes `{:context, text}`,
+    the output unchanged,
     and a replacement keeps its output. The call has run, so rows sent during a long call go in
     as it ends, and no permission decision stands beside the context. A subagent's tool call
     (its body names an `agent_id`) carries none, nor does an answer out of shape. They are
@@ -85,7 +86,7 @@ defmodule CodingAgentFramework.Intake do
     puts them back, queued for the next turn. A plug that ends after it was handed the answer
     makes them unknown: the answer may have gone in, and the row's mark in the transcript
     settles it. A take that raised or did not answer `{:ok, _}` is the row's `problem`,
-    `["steer", …]`, and the answer goes without rows.
+    `["tool_context", …]`, and the answer goes without rows.
   - A tool call's row keeps `data` empty until a decision is taken: `Transcripts` holds the
     tool's input and output.
   - `ConfigChange` (F-384) is recorded, never held: a session posts it with `source` and
@@ -182,9 +183,9 @@ defmodule CodingAgentFramework.Intake do
   @tools %{pre_tool_use: "PreToolUse", post_tool_use: "PostToolUse", stop: "PostToolUse"}
   # Claude Code 2.1.322 reads a hook's `additionalContext` up to this many characters.
   @context_max 10_000
-  # How much of a PostToolUse hold's deadline a steer row's ask must leave: the answer still
+  # How much of a PostToolUse hold's deadline a `now` row's ask must leave: the answer still
   # goes back to this process and out to the plug (F-458). Not measured.
-  @steer_margin 500
+  @tool_context_margin 500
 
   @typedoc """
   A tool call, as a callback gets it: the agent (`nil` when the `agent:` lookup knows none), its
@@ -246,11 +247,12 @@ defmodule CodingAgentFramework.Intake do
   `post_tool_use:` (`fun(tool_event) -> :pass | {:replace, response} | {:context, text} |
   {:replace, response, context: text}`, `response` a map of the tool's response shape),
   `session_start:` (`fun(start_event) -> :pass | {:context, text}`),
-  `steer:` (`%{take: fun(%{agent, account, session_id, room, until, timeout}) -> {:ok, %{text:
-  text, ids: ids} | :none} | other, settle: fun(ids, :delivered | :put_back | :unknown) -> any}`, F-458:
-  `take` takes the steer rows for a tool call, at most `room` characters, before `until` (ms,
-  `System.os_time/1`), asked within `timeout` ms, such as `CodingAgentFramework.Mailbox.steer/6`;
-  `settle` settles them, such as `CodingAgentFramework.Mailbox.settle_steer/4`, run in a
+  `tool_context:` (`%{take: fun(%{agent, account, session_id, room, until, timeout}) ->
+  {:ok, %{text: text, ids: ids} | :none} | other, settle: fun(ids, :delivered | :put_back |
+  :unknown) -> any}`, F-458: `take` takes the `now` rows for a tool call, at most `room`
+  characters, before `until` (ms, `System.os_time/1`), asked within `timeout` ms, such as
+  `CodingAgentFramework.Mailbox.tool_context/6`; `settle` settles them, such as
+  `CodingAgentFramework.Mailbox.settle_tool_context/4`, run in a
   process of its own; it makes each `PreToolUse` a hold, with or without `pre_tool_use:`),
   `tool_deadline:` (ms each of the three is waited for, under 8.5 s),
   `waiter_deadline:` (ms a waiter is held, under the waiter hook's
@@ -740,7 +742,7 @@ defmodule CodingAgentFramework.Intake do
           # {account, session_id} -> the key of the session's waiter
           waiters: %{},
           pre_tool_use: Keyword.get(opts, :pre_tool_use),
-          steer: Keyword.get(opts, :steer),
+          tool_context: Keyword.get(opts, :tool_context),
           post_tool_use: Keyword.get(opts, :post_tool_use),
           session_start: Keyword.get(opts, :session_start),
           stop: Keyword.get(opts, :stop),
@@ -788,10 +790,10 @@ defmodule CodingAgentFramework.Intake do
         if state.stop,
           do: Table.reset_blocks(state.db, state.host, account, row.session_id, now())
 
-        # With no callback and no `steer:` the row is kept, not held: it carries the call's
+        # With no callback and no `tool_context:` the row is kept, not held: it carries the call's
         # `duration_ms`.
         store(
-          %{row | hold: state.post_tool_use != nil or state.steer != nil},
+          %{row | hold: state.post_tool_use != nil or state.tool_context != nil},
           account,
           from,
           state
@@ -1123,66 +1125,68 @@ defmodule CodingAgentFramework.Intake do
     Map.put(hold, :wmon, wmon)
   end
 
-  # A PostToolUse's decider: the app's callback (a pass without one), then, with `steer:`, the
-  # steer rows for the session, added to the answer's context (F-458, `Delivery.tla`'s
-  # SteerTake). PostToolUse, not PreToolUse: it comes once the call ran, so rows sent during a
-  # long call go in at its end, and no permission decision stands beside the context. Both run
-  # in the callback's own process, which answers `{:steered, answer, ids, problem}`: the rows it
-  # took go with the answer, so this process settles or puts them back. `until` comes from the
-  # hold's stored deadline, less `@steer_margin`: the answer that carries the rows still reaches
-  # the plug before the deadline drops it.
+  # A PostToolUse's decider: the app's callback (a pass without one), then, with
+  # `tool_context:`, the `now` rows for the session, added to the answer's context (F-458,
+  # `Delivery.tla`'s ToolContextTake). PostToolUse, not PreToolUse: it comes once the call ran,
+  # so rows sent during a long call go in at its end, and no permission decision stands beside
+  # the context. Both run in the callback's own process, which answers `{:carried, answer, ids,
+  # problem}`: the rows it took go with the answer, so this process settles or puts them back.
+  # `until` comes from the hold's stored deadline, less `@tool_context_margin`: the answer that
+  # carries the rows still reaches the plug before the deadline drops it.
   defp post_decider(state, row, stored) do
     callback = state.post_tool_use || fn _event -> :pass end
 
-    case state.steer do
+    case state.tool_context do
       %{take: take} ->
-        until = stored.deadline - @steer_margin
-        fn event -> steered(take, callback.(event), event, until, row) end
+        until = stored.deadline - @tool_context_margin
+        fn event -> carried(take, callback.(event), event, until, row) end
 
       nil ->
         callback
     end
   end
 
-  defp steered(take, answer, event, until, row) do
+  defp carried(take, answer, event, until, row) do
     left = until - now()
 
     with true <- left > 0 and is_binary(event.agent) and not subagent?(row),
-         {:ok, room} <- steer_room(answer) do
+         {:ok, room} <- context_room(answer) do
       ask = %{agent: event.agent, account: event.account, session_id: event.session_id}
-      ask = Map.merge(ask, %{room: room, until: until, timeout: left + div(@steer_margin, 2)})
 
-      case take_steer(take, ask) do
+      ask =
+        Map.merge(ask, %{room: room, until: until, timeout: left + div(@tool_context_margin, 2)})
+
+      case take_rows(take, ask) do
         {:ok, %{text: text, ids: [_ | _] = ids}} when is_binary(text) and text != "" ->
-          {:steered, with_steer(answer, text), ids, nil}
+          {:carried, with_rows(answer, text), ids, nil}
 
         {:ok, _none} ->
-          {:steered, answer, [], nil}
+          {:carried, answer, [], nil}
 
         other ->
-          {:steered, answer, [], ["steer", other]}
+          {:carried, answer, [], ["tool_context", other]}
       end
     else
-      _ -> {:steered, answer, [], nil}
+      _ -> {:carried, answer, [], nil}
     end
   end
 
   # Only the take is guarded: once it answered rows, they go with the answer, whatever comes.
-  defp take_steer(take, ask) do
+  defp take_rows(take, ask) do
     take.(ask)
   rescue
     e -> {:raised, e.__struct__}
   catch
-    kind, _ -> {kind, :steer}
+    kind, _ -> {kind, :tool_context}
   end
 
   # A subagent's tool call names its `agent_id`: its context goes to the subagent, not to the
   # agent the rows are for.
   defp subagent?(row), do: match?({:ok, %{"agent_id" => _}}, JSON.decode(row.data))
 
-  # The characters left for the steer rows beside the answer's own context, with a blank line
+  # The characters left for the `now` rows beside the answer's own context, with a blank line
   # between. An answer out of shape is a pass whose row names why, and carries none.
-  defp steer_room(answer) do
+  defp context_room(answer) do
     case post_response(answer) do
       :pass ->
         {:ok, @context_max}
@@ -1200,30 +1204,30 @@ defmodule CodingAgentFramework.Intake do
 
   defp room(context), do: max(@context_max - String.length(context) - 2, 0)
 
-  # The answer with the steer rows' text added to its context, after the callback's own. A
+  # The answer with the `now` rows' text added to its context, after the callback's own. A
   # replacement keeps its output; a pass becomes a context alone, the output unchanged.
-  defp with_steer({:context, context}, text), do: {:context, context <> "\n\n" <> text}
-  defp with_steer({:replace, response}, text), do: {:replace, response, context: text}
+  defp with_rows({:context, context}, text), do: {:context, context <> "\n\n" <> text}
+  defp with_rows({:replace, response}, text), do: {:replace, response, context: text}
 
-  defp with_steer({:replace, response, opts}, text) do
+  defp with_rows({:replace, response, opts}, text) do
     case Keyword.get(opts, :context) do
       nil -> {:replace, response, opts ++ [context: text]}
       context -> {:replace, response, Keyword.put(opts, :context, context <> "\n\n" <> text)}
     end
   end
 
-  defp with_steer(_pass, text), do: {:context, text}
+  defp with_rows(_pass, text), do: {:context, text}
 
-  # F-458: the steer rows a hold carried, settled by the app's `settle` in a process of its
+  # F-458: the `now` rows a hold carried, settled by the app's `settle` in a process of its
   # own, so this process never waits on it.
-  defp settle_steer(_state, [], _outcome), do: :ok
+  defp settle_tool_context(_state, [], _outcome), do: :ok
 
-  defp settle_steer(%{steer: %{settle: settle}}, ids, outcome) do
+  defp settle_tool_context(%{tool_context: %{settle: settle}}, ids, outcome) do
     spawn(fn -> settle.(ids, outcome) end)
     :ok
   end
 
-  defp settle_steer(_state, _ids, _outcome), do: :ok
+  defp settle_tool_context(_state, _ids, _outcome), do: :ok
 
   # Hold's Asked: the row says deciding, with the response it carries, before the response is
   # handed to the plug (Decides). Only a held row moves, so a late decision is dropped.
@@ -1392,8 +1396,8 @@ defmodule CodingAgentFramework.Intake do
         # Spec actions AnswerMarked, ToolMarked and TextMarked (Hold's Marked): the plug wrote
         # the decision.
         move(state, id, hold, "deciding", "answered", nil)
-        # Delivery.tla's SteerSettle: the answer that carried the steer rows is written.
-        settle_steer(state, Map.get(hold, :steer, []), :delivered)
+        # Delivery.tla's ToolContextSettle: the answer that carried the `now` rows is written.
+        settle_tool_context(state, Map.get(hold, :tool_context, []), :delivered)
         if hold[:from], do: GenServer.reply(hold.from, {:ok, :sent})
         {:noreply, drop(state, id, hold)}
 
@@ -1442,13 +1446,13 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
-  # With `steer:`, a PostToolUse's answer carries the steer rows its decider took (F-458): every
-  # end before a decision is handed to the plug puts them back, since nothing of them was
-  # written.
+  # With `tool_context:`, a PostToolUse's answer carries the `now` rows its decider took
+  # (F-458): every end before a decision is handed to the plug puts them back, since nothing of
+  # them was written.
   def handle_info({:tool_answer, id, answer}, state) do
     {answer, ids, problem} =
       case answer do
-        {:steered, answer, ids, problem} -> {answer, ids, problem}
+        {:carried, answer, ids, problem} -> {answer, ids, problem}
         answer -> {answer, [], nil}
       end
 
@@ -1457,27 +1461,27 @@ defmodule CodingAgentFramework.Intake do
     case {hold, hold && tool_answer(hold.kind, answer)} do
       # A decision after the deadline, or for a request gone: dropped, never sent (LateDropped).
       {nil, _} ->
-        settle_steer(state, ids, :put_back)
+        settle_tool_context(state, ids, :put_back)
         {:noreply, state}
 
       {%{deciding: true}, _} ->
-        settle_steer(state, ids, :put_back)
+        settle_tool_context(state, ids, :put_back)
         {:noreply, state}
 
       {hold, :pass} ->
-        settle_steer(state, ids, :put_back)
+        settle_tool_context(state, ids, :put_back)
         {:noreply, release(state, id, hold, "passed", problem: problem)}
 
       # An answer out of shape is no decision, and its row says why.
       {hold, {:refused, why}} ->
-        settle_steer(state, ids, :put_back)
+        settle_tool_context(state, ids, :put_back)
         {:noreply, release(state, id, hold, "passed", problem: why)}
 
       {_, {:decision, body}} ->
         case decide(state, id, body, "app", problem) do
-          {:ok, state} when ids != [] -> {:noreply, put_in(state.holds[id][:steer], ids)}
+          {:ok, state} when ids != [] -> {:noreply, put_in(state.holds[id][:tool_context], ids)}
           {:ok, state} -> {:noreply, state}
-          :not_held -> {:noreply, tap(state, &settle_steer(&1, ids, :put_back))}
+          :not_held -> {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
         end
     end
   end
@@ -1536,9 +1540,10 @@ defmodule CodingAgentFramework.Intake do
 
   defp settle(state, id, %{deciding: true} = hold, reason) do
     move(state, id, hold, "deciding", "unknown", nil)
-    # Delivery.tla's SteerPlugGone: the plug ended before it said the answer was written, which
-    # it may have been.
-    settle_steer(state, Map.get(hold, :steer, []), :unknown)
+
+    # Delivery.tla's ToolContextPlugGone: the plug ended before it said the answer was written,
+    # which it may have been.
+    settle_tool_context(state, Map.get(hold, :tool_context, []), :unknown)
     if hold[:from], do: GenServer.reply(hold.from, {:unknown, {:request_closed, reason}})
     drop(state, id, hold)
   end

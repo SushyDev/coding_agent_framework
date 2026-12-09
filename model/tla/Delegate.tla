@@ -416,7 +416,7 @@ D == INSTANCE Delivery WITH
        call <- dcall,
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
-       Shells <- {}, Steers <- {}, shell <- [a \in {Parent} |-> FALSE],
+       Shells <- {}, NowIds <- {}, shell <- [a \in {Parent} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
 \* Delegates at work: started, or starting, and their report not yet handed to Mailbox.

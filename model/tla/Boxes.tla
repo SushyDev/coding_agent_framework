@@ -483,8 +483,8 @@ EndedRow(i) ==
 (* Prompts and the dialog's press *)
 
 \* A person answers an open prompt: Prompts marks it answering, and hands the
-\* answer to its owner through Team.operate/4 and Sessions.steer/3, which the
-\* agent process takes as a press to send. With no agent process it is
+\* answer to its owner through Team.operate/4 to the agent process, which
+\* takes it as a press to send. With no agent process it is
 \* refused, and the prompt stays open.
 Answer(a) ==
     /\ pr[a] = "open" /\ Up(a)

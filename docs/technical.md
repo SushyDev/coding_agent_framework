@@ -83,11 +83,11 @@ out.
 | Box | Does | Interface |
 |---|---|---|
 | `Team` | the tree, the agents' verbs, who may act; one entry for agents, the operator, the app and the healer | `operate/4`, `tree/2`, `tools/2` |
-| `Sessions` | runs each Claude Code session under its own process and reaches into it: start, resume, stop, move, press, hand a line | `start/2`, `steer/3`, `read/2`, `hand/3` |
+| `Sessions` | runs each Claude Code session under its own process and reaches into it: start, resume, stop, move, press, hand a line | `start/2`, `read/2`, `hand/3` |
 | `Mailbox` | hands an agent text once, in order, into an ended turn, and fires what it waits for | `send/3`, `subscribe/3`, `read/2` |
 | `Prompts` | everything waiting on a person or a parent, at any depth: permissions, questions, dialogs, plans, limits, remedies | `open/2`, `answer/3`, `read/2` |
 | `Scheduler` | admits every start, heavy run and landing within capacity and allowance | `request/2`, `read/2` |
-| `Hosts` | runs jobs and services on any host, in a copy of the worktree | `run/3`, `serve/3`, `steer/3`, `read/2` |
+| `Hosts` | runs jobs and services on any host, in a copy of the worktree | `run/3`, `serve/3`, `send/3`, `restart/2`, `stop/2`, `hand/3`, `read/2` |
 | `Watch` | shows what runs, measures it, heals only by approved remedies | `view/2`, `metrics/2`, `digest/2`, `remedies/3`, `clear/3` |
 
 Under them, the base: `Shell`, `Holder`, `Store` and the `Ledger` (`claim/2`, `settle/3`,
@@ -95,9 +95,10 @@ Under them, the base: `Shell`, `Holder`, `Store` and the `Ledger` (`claim/2`, `s
 a cue.
 
 **An agent's surface** is native Claude Code (its own Bash, background commands and subagents,
-intercepted by hooks where the framework must place, lease or drain them) and seven verbs:
+intercepted by hooks where the framework must place, lease or drain them) and its verbs:
 `delegate` (with `wait`, `review`, `variants`, `budget`, `fresh`), `message`, `ask`, `look`,
-`steer` (its own subtree and services), `wait_for` (never poll) and `serve`. An app adds its own
+`wait_for` (never poll), `serve`, and the fixes on its own subtree: `interrupt`, `resume`, `end`
+and `move`. An app adds its own
 powers as extensions: a verb, a skill, context at the right moment, events in, and guards.
 
 **The app's surface** is one config and one supervisor in; `operate`, `answer`, `prompts`,

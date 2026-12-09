@@ -293,7 +293,7 @@ D == INSTANCE Delivery WITH
        lost <- dlost,
        restarts <- 0, lives <- 0, ends <- 0, prompts <- 0, stops <- 0, readAt <- 0,
        forced <- {}, fcall <- {},
-       Shells <- {}, Steers <- {}, shell <- [a \in {Main} |-> bg # {}],
+       Shells <- {}, NowIds <- {}, shell <- [a \in {Main} |-> bg # {}],
        ev <- 0, asks <- FALSE, late <- FALSE
 
 \* Starts are refused from the drain on until the session has moved.
