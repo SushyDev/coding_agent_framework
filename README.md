@@ -10,8 +10,9 @@ library with SQLite tables, and an embedding app adds its own policies and scree
 
 ## Key features
 
-- **Native Claude Code and seven verbs.** An agent is a real Claude Code session, plus `delegate`,
-  `message`, `ask`, `look`, `steer`, `wait_for` and `serve`.
+- **Native Claude Code and its verbs.** An agent is a real Claude Code session, plus `delegate`,
+  `message`, `ask`, `look`, `wait_for` and `serve`, and the fixes on its own subtree:
+  `interrupt`, `resume`, `end` and `move`.
 - **A tree of agents.** Main sessions start delegates, delegates use Claude Code's own subagents,
   and each agent talks to its parent and its children.
 - **Every tool call is checked** by the app's policies before it runs.

@@ -28,9 +28,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
   has one wake line at most, across restarts. A reply or a notice names the uuid of the
   row it answers in `reply_to` (the report is the reply to the brief's uuid), with a result's
   `subtype` and `is_error`. A message keeps the `ref` its sender gave (a unit or record key)
-  and `quiet`, 1 when its sender marked it quiet (F-449), and its `mode`, `steer` or `next_turn`
-  (F-458): a steer row may go into a running turn by its next tool call's hook, and is then
-  `delivered` with `via` `steer`. `reply_to` and `uuid` are unique, so
+  and `quiet`, 1 when its sender marked it quiet (F-449), and its `mode`, `now` or `next_turn`
+  (F-458): a `now` row may go into a running turn by its next tool call's hook, and is then
+  `delivered` with `via` `tool_context`. `reply_to` and `uuid` are unique, so
   one row has one answer, and a
   row stored twice under one uuid is stored once.
 
@@ -145,7 +145,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   end
 
   @doc """
-  The open rows: `queued`, `sending`, or a steer row `unknown` until its marker settles it
+  The open rows: `queued`, `sending`, or a `now` row `unknown` until its marker settles it
   (F-458); a row made due again first, then oldest first.
   """
   @spec open_rows(db) :: [map]
@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
     do:
       select(
         db,
-        "(status IN ('queued', 'sending') OR (status = 'unknown' AND via = 'steer')) " <>
+        "(status IN ('queued', 'sending') OR (status = 'unknown' AND via = 'tool_context')) " <>
           "ORDER BY again DESC, id",
         []
       )

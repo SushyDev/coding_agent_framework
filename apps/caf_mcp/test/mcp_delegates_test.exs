@@ -912,17 +912,21 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     assert send.(%{"ref" => "not a key"}) == %{"refused" => ["bad", "ref"]}
     assert send.(%{"quiet" => "yes"}) == %{"refused" => ["bad", "quiet"]}
-    # F-458: a mode other than steer or next_turn is refused by name, and no row is stored.
+    # F-458: a mode other than now or next_turn is refused by name, and no row is stored.
     assert send.(%{"mode" => "later"}) == %{"refused" => ["bad", "mode"]}
     assert send.(%{"mode" => 1}) == %{"refused" => ["bad", "mode"]}
     assert send.(%{"mode" => "queue"}) == %{"refused" => ["bad", "mode"]}
+    # F-518: the old name of `now` has no alias; it is refused as any unknown mode is.
+    assert send.(%{"mode" => "steer"}) == %{"refused" => ["bad", "mode"]}
+    assert %{"ok" => ["queued", now]} = send.(%{"mode" => "now", "text" => "Now."})
+    assert %{mode: "now"} = Mailbox.Table.get(ctx.mtable, now)
     assert %{"ok" => ["queued", next]} = send.(%{"mode" => "next_turn", "text" => "Later."})
     assert %{mode: "next_turn"} = Mailbox.Table.get(ctx.mtable, next)
-    # A null mode, as a client sends an unset argument, is the default, steer.
+    # A null mode, as a client sends an unset argument, is the default, now.
     assert %{"ok" => ["queued", null]} = send.(%{"mode" => nil, "text" => "Null."})
-    assert %{mode: "steer"} = Mailbox.Table.get(ctx.mtable, null)
+    assert %{mode: "now"} = Mailbox.Table.get(ctx.mtable, null)
     assert %{"ok" => ["queued", id]} = send.(%{"ref" => "F-12", "quiet" => true})
-    assert %{ref: "F-12", quiet: 1, uuid: uuid, mode: "steer"} = Mailbox.Table.get(ctx.mtable, id)
+    assert %{ref: "F-12", quiet: 1, uuid: uuid, mode: "now"} = Mailbox.Table.get(ctx.mtable, id)
     # A row to another agent: its mark in this agent's transcript gives no widget.
     {:ok, {:queued, up}} = Mailbox.message(ctx.mailbox, "app-unit-one", "main", "Up.")
     other = Mailbox.Table.get(ctx.mtable, up).uuid

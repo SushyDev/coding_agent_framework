@@ -27,8 +27,10 @@ defmodule CodingAgentFramework.Mailbox.Transport do
   def settle(%{via: "waiter"} = row, evidence), do: Waiter.settle(row, evidence.waiter)
   def settle(%{via: "typed"} = row, evidence), do: Typed.settle(row, evidence.typed)
   def settle(%{via: "launch"} = row, evidence), do: Launch.settle(row, evidence.launch)
-  # A steer row is settled by its hold (`Mailbox.settle_steer/4`) or by `Transport.Steer`.
-  def settle(%{via: "steer"}, _evidence), do: :keep
+
+  # A `now` row is settled by its hold (`Mailbox.settle_tool_context/4`) or by
+  # `Transport.ToolContext`.
+  def settle(%{via: "tool_context"}, _evidence), do: :keep
   def settle(row, evidence), do: Stream.settle(row, evidence.fold, evidence[:now])
 
   @doc """
@@ -496,14 +498,15 @@ defmodule CodingAgentFramework.Mailbox.Transport.Launch do
   def settle(_row, _evidence), do: :keep
 end
 
-defmodule CodingAgentFramework.Mailbox.Transport.Steer do
+defmodule CodingAgentFramework.Mailbox.Transport.ToolContext do
   @moduledoc """
-  The `steer` transport (F-458, `docs/design.md`, "Steer"; `Delivery.tla`'s steer steps): a
-  running turn's held PreToolUse hook carries the row's text, with its mark on a last line, as
-  its answer's `additionalContext`. The hold settles the row: delivered once the plug wrote the
-  answer, due again when nothing was handed to the plug. Where the write is not known (the plug
-  ended after it was handed the answer, or no hold settled the row within `Mailbox`'s
-  `steer_bound:`) the row is `unknown`, and its mark in the session's transcript settles it.
+  The `tool_context` transport (F-458, `docs/design.md`, "A `now` row"; `Delivery.tla`'s tool
+  context steps): a running turn's held PreToolUse hook carries the row's text, with its mark
+  on a last line, as its answer's `additionalContext`. The hold settles the row: delivered once
+  the plug wrote the answer, due again when nothing was handed to the plug. Where the write is
+  not known (the plug ended after it was handed the answer, or no hold settled the row within
+  `Mailbox`'s `tool_context_bound:`) the row is `unknown`, and its mark in the session's
+  transcript settles it.
 
   The mark found is delivery. With none, the row is due again, first, once no write of it can
   still come. Either the turn it was taken for ended: its end is read before the transcript,
@@ -511,23 +514,25 @@ defmodule CodingAgentFramework.Mailbox.Transport.Steer do
   10 s timeout, and `grace` ms more for the line to reach the transcript: a turn that works for
   hours still gets the row (`Delivery.tla`'s MarkerSettle).
 
-      iex> alias CodingAgentFramework.Mailbox.Transport.Steer
-      iex> Steer.settle(%{status: "unknown", sent_at: 0}, %{seen: %{ended: true, seen: :none}})
+      iex> alias CodingAgentFramework.Mailbox.Transport.ToolContext
+      iex> ended = %{seen: %{ended: true, seen: :none}}
+      iex> ToolContext.settle(%{status: "unknown", sent_at: 0}, ended)
       :again
-      iex> Steer.settle(%{status: "sending", sent_at: 0}, %{now: 20_000, bound: 10_000, seen: nil})
+      iex> past = %{now: 20_000, bound: 10_000, seen: nil}
+      iex> ToolContext.settle(%{status: "sending", sent_at: 0}, past)
       :unknown
   """
 
   alias CodingAgentFramework.Mailbox.Transport.Waiter
 
   @doc """
-  What the transcript `bytes` (whole lines) show of the steer row stored under `uuid`: `:taken`
+  What the transcript `bytes` (whole lines) show of the `now` row stored under `uuid`: `:taken`
   when a line other than a queue's `enqueue` carries its mark, else `:none`. Which line Claude
   Code writes for a hook's `additionalContext` is not measured, so any line that carries the
   mark counts: the mark reaches the transcript only with the text.
 
       iex> line = ~s({"type":"attachment","attachment":{"content":"hi\\\\n\\\\n[delivery u1]"}}\\n)
-      iex> CodingAgentFramework.Mailbox.Transport.Steer.seen(line, "u1")
+      iex> CodingAgentFramework.Mailbox.Transport.ToolContext.seen(line, "u1")
       :taken
   """
   @spec seen(binary, String.t()) :: :taken | :none
@@ -544,7 +549,7 @@ defmodule CodingAgentFramework.Mailbox.Transport.Steer do
   end
 
   @doc """
-  Settles a steer row: one `sending` is `:unknown` once `bound` ms passed since its take
+  Settles a `now` row: one `sending` is `:unknown` once `bound` ms passed since its take
   (`now`), else `:keep`; one `unknown` by `seen`, `%{ended: boolean, seen: seen/2's answer |
   :unread}` (nil when the pass read nothing of it): `:delivered` with its mark, `:again` with
   none once its turn ended or `bound` plus `grace` ms passed since its take, else `:keep`.

@@ -7,7 +7,7 @@
 (* session's own subagent, whose hook names it), its kind, its options, a  *)
 (* default and a deadline. It is answered once, by its rightful answerer:  *)
 (* a person through the app, for every kind; the app's decider, for the    *)
-(* kinds the app chose; the asker's parent through steer, for permission,  *)
+(* kinds the app chose; the asker's parent through answer, for permission, *)
 (* plan and elicitation; never the asker itself, a sibling or any other    *)
 (* agent. An answer is checked against the row read before its claim (the  *)
 (* prompt still open, its answerer rightful), claimed in the Ledger on the *)
@@ -123,7 +123,7 @@ CONSTANTS
     Agents,        \* the agents of the tree
     Parent,        \* a -> a's parent agent, or a value no agent is (a main session's)
     Persons,       \* who answers as a person, through the app
-    ParentKinds,   \* the kinds the asker's parent may answer, through steer
+    ParentKinds,   \* the kinds the asker's parent may answer, through answer
     AppKinds,      \* the kinds the app's decider answers
     DefaultKinds,  \* the kinds that declare a safe default, taken at the deadline
     ExpireKinds,   \* the kinds with a deadline and no default: expired at it
@@ -459,7 +459,7 @@ AtLimit ==
     /\ Open("limit")
     /\ UNCHANGED <<Rest, up, restarts, holdVars, ownVars, askerVars>>
 
-\* Someone answers, through answer/3 (a person, the app) or steer (an agent). An ask's owner
+\* Someone answers, through answer/3 (a person, the app) or the answer tool (an agent). An ask's owner
 \* stores the answer row in the same call: it took.
 Answers(p, who, l) ==
     /\ up /\ l \in Options(p)
