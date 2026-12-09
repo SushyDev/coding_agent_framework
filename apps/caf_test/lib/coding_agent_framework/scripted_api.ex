@@ -1,0 +1,482 @@
+defmodule CodingAgentFramework.ScriptedApi do
+  @moduledoc """
+  A scripted model and account service on loopback, for the CLI tier (`mix test.cli`): the
+  pinned Claude Code runs against it, never against a real model or a real account.
+
+  One listener on `127.0.0.1` and a free port answers two kinds of request:
+
+  - **The Messages API**, in plain HTTP, which the CLI reaches through `ANTHROPIC_BASE_URL`.
+  - **The account calls**, which ignore the base URL (`docs/cli-screens.md`, Endpoints;
+    F-506's new-20). The CLI sends them through `HTTPS_PROXY` as `CONNECT`, and this server
+    ends their TLS with a leaf certificate from an authority made at start, in `dir`. The CLI
+    trusts it through `NODE_EXTRA_CA_CERTS` in its own environment only. Nothing is forwarded:
+    a call no answer names gets a 404.
+
+  `env/1` names the variables a CLI needs to reach it. Each instance is its own process with no
+  name; the caller's test starts it under `start_supervised/1`.
+
+  **The script** is data, a map of scenario name to steps. The CLI's prompt names the scenario:
+  the last user text `go <name>` picks it, and each `tool_result` after it moves one step on, as
+  in F-506's hand runs. A request with no tools (a title, a summary) gets a short text. A step
+  is one of:
+
+  - `{:text, text}`: an answer, ended `end_turn`;
+  - `{:tool, name, input}`: a short text and one `tool_use`, ended `tool_use`;
+  - `{:limit, window, seconds}`: a 429 with the unified `rejected` headers for `window`
+    (`"five_hour"`, `"seven_day"`, `"seven_day_opus"` or `"seven_day_sonnet"`), its reset that
+    many seconds after the server starts. Until that reset every request of the step gets the
+    same 429, and every allowed answer names that reset for the window, at 95 % used, as the
+    real window does. After it the scenario goes on to the next step, as the real limit ends.
+    So the step a request is at depends only on the script and the clock;
+  - `{:error, status}`: an error body of the status's type (529 `overloaded_error`, 500
+    `api_error`, 401 `authentication_error`, 403 `permission_error`, 400
+    `invalid_request_error`).
+
+  Every answer carries the `anthropic-ratelimit-unified-*` headers the CLI reads for its limits
+  and its status line. Their names and values are F-506's measured set (`docs/cli-screens.md`,
+  Endpoints, the `/v1/messages` row, and S-67, S-68 and S-72): an allowed answer holds both
+  windows as above, and a 429 holds the window's `rejected` status, reset and utilization, and
+  overage `rejected` with the reason `out_of_credits`. The `/api/oauth/usage` answer stays at
+  low use; no scenario here reads it.
+
+      {:ok, api} = start_supervised({ScriptedApi, dir: dir, script: %{"lim" => [{:limit, "five_hour", 60}]}})
+      ScriptedApi.env(api)
+      #=> [{"ANTHROPIC_BASE_URL", "http://127.0.0.1:40123"}, {"HTTPS_PROXY", …}, …]
+  """
+
+  use GenServer
+
+  alias CodingAgentFramework.TestHost
+
+  # The hosts the account calls went to in F-506 (`docs/cli-screens.md`, Endpoints).
+  @hosts ~w(api.anthropic.com *.anthropic.com platform.claude.com *.claude.com *.claude.ai
+            github.com raw.githubusercontent.com)
+  @recv 30_000
+
+  @doc """
+  Starts the server. Options: `dir:` (where the authority's `ca.pem` goes), `script:` (the
+  scenarios), and `accounts:`, a map of `{method, host, path}` to `{status, body}` that replaces
+  the default account answers (`answers/0`).
+  """
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  def child_spec(opts),
+    do: %{id: {__MODULE__, make_ref()}, start: {__MODULE__, :start_link, [opts]}}
+
+  @doc "The variables a CLI's environment needs to reach this server and trust its authority."
+  def env(api) do
+    %{port: port, ca: ca} = GenServer.call(api, :info)
+    url = "http://127.0.0.1:#{port}"
+
+    [
+      {"ANTHROPIC_BASE_URL", url},
+      {"HTTPS_PROXY", url},
+      {"HTTP_PROXY", url},
+      {"NO_PROXY", "127.0.0.1,localhost"},
+      {"NODE_EXTRA_CA_CERTS", ca},
+      {"SSL_CERT_FILE", ca}
+    ]
+  end
+
+  @doc """
+  The requests served so far, oldest first, each `%{method:, host:, path:, scenario:, status:}`
+  (`host` is nil for the Messages API, `scenario` nil for an account call).
+  """
+  def requests(api), do: GenServer.call(api, :requests)
+
+  @doc """
+  The account answers by default, each placeholder: the onboarding checks, a Max plan's profile
+  (`docs/cli-screens.md`, the `/api/oauth/profile` row), and the usage of both windows (the
+  `/api/oauth/usage` row).
+  """
+  def answers do
+    in_hours = &(DateTime.utc_now() |> DateTime.add(&1 * 3600) |> DateTime.to_iso8601())
+
+    %{
+      {"GET", "api.anthropic.com", "/api/hello"} => {200, %{}},
+      {"GET", "platform.claude.com", "/v1/oauth/hello"} => {200, %{}},
+      {"GET", "api.anthropic.com", "/api/oauth/profile"} =>
+        {200,
+         %{
+           account: %{
+             uuid: "00000000-0000-4000-8000-000000000507",
+             email: "cli-tier@example.invalid",
+             display_name: "CLI tier",
+             has_claude_max: true,
+             has_claude_pro: false
+           },
+           organization: %{
+             uuid: "00000000-0000-4000-8000-000000000508",
+             name: "CLI tier",
+             organization_type: "claude_max",
+             billing_type: "stripe_subscription",
+             rate_limit_tier: "default_claude_max_20x"
+           }
+         }},
+      {"GET", "api.anthropic.com", "/api/oauth/usage"} =>
+        {200,
+         %{
+           five_hour: %{utilization: 2, resets_at: in_hours.(2)},
+           seven_day: %{utilization: 41, resets_at: in_hours.(96)},
+           seven_day_opus: nil,
+           seven_day_sonnet: nil,
+           extra_usage: %{is_enabled: false, monthly_limit: nil, used_credits: nil}
+         }}
+    }
+  end
+
+  @impl true
+  def init(opts) do
+    {:ok, _} = Application.ensure_all_started(:ssl)
+    dir = Keyword.fetch!(opts, :dir)
+    File.mkdir_p!(dir)
+    {ca, tls} = authority(dir)
+    port = TestHost.free_port()
+
+    {:ok, listen} =
+      :gen_tcp.listen(port, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    server = self()
+    spawn_link(fn -> accept(listen, server, tls) end)
+
+    # A limit's reset is fixed from the start, as the real window's is: every answer before it
+    # names the same reset, which `Usage` checks a limit against (F-498).
+    started = System.os_time(:second)
+
+    script =
+      Map.new(Keyword.fetch!(opts, :script), fn {name, steps} ->
+        {name,
+         Enum.map(steps, fn
+           {:limit, window, seconds} -> {:limit, window, started + seconds}
+           step -> step
+         end)}
+      end)
+
+    {:ok,
+     %{
+       port: port,
+       ca: ca,
+       listen: listen,
+       script: script,
+       accounts: Map.merge(answers(), Keyword.get(opts, :accounts, %{})),
+       log: []
+     }}
+  end
+
+  @impl true
+  def handle_call(:info, _from, s), do: {:reply, Map.take(s, [:port, :ca]), s}
+  def handle_call(:requests, _from, s), do: {:reply, Enum.reverse(s.log), s}
+
+  def handle_call({:account, method, host, path}, _from, s) do
+    {status, body} = Map.get(s.accounts, {method, host, path}, {404, not_found()})
+    entry = %{method: method, host: host, path: path, scenario: nil, status: status}
+    {:reply, {status, [], JSON.encode!(body)}, %{s | log: [entry | s.log]}}
+  end
+
+  def handle_call({:messages, request}, _from, s) do
+    now = System.os_time(:second)
+    name = scenario(request, Map.keys(s.script))
+    answer = answer(name, s.script, now)
+    answer = if request["stream"] == true, do: answer, else: whole(answer)
+    status = elem(answer, 0)
+    name = if is_tuple(name), do: elem(name, 0), else: name
+    entry = %{method: "POST", host: nil, path: "/v1/messages", scenario: name, status: status}
+    {:reply, answer, %{s | log: [entry | s.log]}}
+  end
+
+  # The step a request is at, a pure function of the script and the clock: each limit step
+  # whose reset passed counts as done.
+  defp answer(:side, script, now), do: reply([{:text, "Scripted title"}], "end_turn", script, now)
+
+  defp answer({name, step}, script, now) do
+    steps = Map.get(script, name, [])
+    passed = Enum.count(steps, &match?({:limit, _, at} when at <= now, &1))
+
+    case Enum.at(steps, step + passed, {:text, "Done."}) do
+      {:text, text} ->
+        reply([{:text, text}], "end_turn", script, now)
+
+      {:tool, tool, input} ->
+        reply([{:text, "Calling #{tool}."}, {:tool, tool, input}], "tool_use", script, now)
+
+      {:limit, window, at} ->
+        limit(window, at)
+
+      {:error, status} ->
+        error(status)
+    end
+  end
+
+  # The scenario a request names: `:side` for one with no tools, else the last `go <name>` that
+  # names a scenario, and the tool results after it. caf may wrap a prompt (a delivery's marker
+  # after it), so the name is found in the text, not at its end. A tool result and the next
+  # prompt can share one user message: the prompt wins (F-506).
+  defp scenario(%{"tools" => [_ | _], "messages" => messages}, names) do
+    messages
+    |> Enum.filter(&(&1["role"] == "user"))
+    |> Enum.reduce({"text", 0}, fn message, {name, step} ->
+      case go(message["content"], names) do
+        {:go, new} -> {new, 0}
+        :tool_result -> {name, step + 1}
+        :other -> {name, step}
+      end
+    end)
+  end
+
+  defp scenario(_request, _names), do: :side
+
+  defp go(text, names) when is_binary(text), do: go_text(text, names)
+
+  defp go(blocks, names) when is_list(blocks) do
+    texts = for %{"type" => "text", "text" => t} <- blocks, do: go_text(t, names)
+
+    case Enum.find(Enum.reverse(texts), &match?({:go, _}, &1)) do
+      {:go, _} = go -> go
+      nil -> if Enum.any?(blocks, &(&1["type"] == "tool_result")), do: :tool_result, else: :other
+    end
+  end
+
+  defp go(_, _names), do: :other
+
+  defp go_text(text, names) do
+    found =
+      for [name] <- Regex.scan(~r/\bgo ([a-z0-9][a-z0-9_-]*)/, text, capture: :all_but_first),
+          name in names,
+          do: name
+
+    if found == [], do: :other, else: {:go, List.last(found)}
+  end
+
+  # An answer as `{status, headers, body}`; the body is streamed as server-sent events.
+  defp reply(blocks, stop, script, now) do
+    usage = %{input_tokens: 1200, output_tokens: 20, cache_read_input_tokens: 0}
+    message = %{id: "msg_#{System.unique_integer([:positive])}", type: "message"}
+    message = Map.merge(message, %{role: "assistant", model: "claude-sonnet-5-5", content: []})
+
+    start = %{
+      type: "message_start",
+      message: Map.merge(message, %{stop_reason: nil, usage: usage})
+    }
+
+    events =
+      [{"message_start", start}] ++
+        Enum.flat_map(Enum.with_index(blocks), &block/1) ++
+        [
+          {"message_delta",
+           %{type: "message_delta", delta: %{stop_reason: stop}, usage: %{output_tokens: 20}}},
+          {"message_stop", %{type: "message_stop"}}
+        ]
+
+    body =
+      Enum.map_join(events, fn {name, data} ->
+        "event: #{name}\ndata: #{JSON.encode!(data)}\n\n"
+      end)
+
+    {200, [{"content-type", "text/event-stream"} | allowed(script, now)], body}
+  end
+
+  # A request that is not streamed (auto mode's check of an action) gets the same answer as one
+  # JSON message.
+  defp whole({200, [_ | headers], body}) do
+    events = for "data: " <> json <- String.split(body, "\n"), do: JSON.decode!(json)
+    [%{"message" => message} | _] = events
+    blocks = for %{"content_block" => b} <- events, do: b
+    deltas = for %{"type" => "content_block_delta", "delta" => d} <- events, do: d
+
+    content =
+      Enum.zip_with(blocks, deltas, fn
+        %{"type" => "text"} = b, d -> %{b | "text" => d["text"]}
+        b, d -> %{b | "input" => JSON.decode!(d["partial_json"])}
+      end)
+
+    [stop] = for %{"type" => "message_delta", "delta" => d} <- events, do: d["stop_reason"]
+    message = %{message | "content" => content, "stop_reason" => stop}
+    {200, [{"content-type", "application/json"} | headers], JSON.encode!(message)}
+  end
+
+  defp whole(error), do: error
+
+  defp block({{:text, text}, i}),
+    do: [
+      {"content_block_start",
+       %{type: "content_block_start", index: i, content_block: %{type: "text", text: ""}}},
+      {"content_block_delta",
+       %{type: "content_block_delta", index: i, delta: %{type: "text_delta", text: text}}},
+      {"content_block_stop", %{type: "content_block_stop", index: i}}
+    ]
+
+  defp block({{:tool, name, input}, i}) do
+    id = "toolu_#{System.unique_integer([:positive])}"
+    use = %{type: "tool_use", id: id, name: name, input: %{}}
+    json = %{type: "input_json_delta", partial_json: JSON.encode!(input)}
+
+    [
+      {"content_block_start", %{type: "content_block_start", index: i, content_block: use}},
+      {"content_block_delta", %{type: "content_block_delta", index: i, delta: json}},
+      {"content_block_stop", %{type: "content_block_stop", index: i}}
+    ]
+  end
+
+  # Both windows: a window with a scripted limit still ahead names its reset at 95 % used;
+  # another is at low use, as F-506's allowed answers had it, its reset 2 h or 4 days away.
+  defp allowed(script, now) do
+    ahead = for {_, steps} <- script, {:limit, w, at} <- steps, at > now, do: {short(w), at}
+    {five, five_used} = window_of(ahead, "5h", now + 2 * 3600, "0.02")
+    {week, week_used} = window_of(ahead, "7d", now + 4 * 86_400, "0.41")
+
+    unified("allowed", five, "five_hour") ++
+      window("5h", "allowed", five, five_used) ++ window("7d", "allowed", week, week_used)
+  end
+
+  defp window_of(ahead, short, reset, used) do
+    case for({^short, at} <- ahead, do: at) do
+      [] -> {reset, used}
+      resets -> {Enum.min(resets), "0.95"}
+    end
+  end
+
+  # A window's short name in the header names: the model windows are weekly.
+  defp short("five_hour"), do: "5h"
+  defp short(_weekly), do: "7d"
+
+  defp limit(window, reset) do
+    headers =
+      [{"content-type", "application/json"}] ++
+        unified("rejected", reset, window) ++
+        window(short(window), "rejected", reset, "1.0") ++
+        [
+          {"anthropic-ratelimit-unified-overage-status", "rejected"},
+          {"anthropic-ratelimit-unified-overage-disabled-reason", "out_of_credits"}
+        ]
+
+    body = %{type: "error", error: %{type: "rate_limit_error", message: "limit"}}
+    {429, headers, JSON.encode!(body)}
+  end
+
+  defp unified(status, reset, claim),
+    do: [
+      {"anthropic-ratelimit-unified-status", status},
+      {"anthropic-ratelimit-unified-reset", "#{reset}"},
+      {"anthropic-ratelimit-unified-representative-claim", claim}
+    ]
+
+  defp window(short, status, reset, used),
+    do: [
+      {"anthropic-ratelimit-unified-#{short}-status", status},
+      {"anthropic-ratelimit-unified-#{short}-reset", "#{reset}"},
+      {"anthropic-ratelimit-unified-#{short}-utilization", used}
+    ]
+
+  @errors %{
+    400 => {"invalid_request_error", "scripted bad request"},
+    401 => {"authentication_error", "invalid x-api-key"},
+    403 => {"permission_error", "forbidden"},
+    529 => {"overloaded_error", "Overloaded"}
+  }
+
+  defp error(status) do
+    {type, message} = Map.get(@errors, status, {"api_error", "Internal server error"})
+    body = %{type: "error", error: %{type: type, message: message}}
+    {status, [{"content-type", "application/json"}], JSON.encode!(body)}
+  end
+
+  defp not_found, do: %{type: "error", error: %{type: "not_found_error", message: "scripted"}}
+
+  # A scratch authority and one leaf for every account host, made per instance; only the CLI's
+  # own environment names the authority.
+  defp authority(dir) do
+    names = Enum.map(@hosts, &{:dNSName, String.to_charlist(&1)})
+    san = {:Extension, {2, 5, 29, 17}, false, names}
+    opts = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    chain = %{root: opts, intermediates: [], peer: [extensions: [san]] ++ opts}
+    data = :public_key.pkix_test_data(chain)
+    ca = Path.join(dir, "ca.pem")
+    pem = for der <- data[:cacerts], do: {:Certificate, der, :not_encrypted}
+    File.write!(ca, :public_key.pem_encode(pem))
+    {ca, [cert: data[:cert], key: data[:key]]}
+  end
+
+  defp accept(listen, server, tls) do
+    case :gen_tcp.accept(listen) do
+      {:ok, socket} ->
+        pid = spawn_link(fn -> receive(do: (:go -> connection(socket, server, tls))) end)
+        :ok = :gen_tcp.controlling_process(socket, pid)
+        send(pid, :go)
+        accept(listen, server, tls)
+
+      {:error, :closed} ->
+        :ok
+    end
+  end
+
+  defp connection(socket, server, tls) do
+    plain = {fn -> :gen_tcp.recv(socket, 0, @recv) end, &:gen_tcp.send(socket, &1)}
+
+    case head(plain, "") do
+      {:ok, "CONNECT " <> rest} ->
+        host = rest |> String.split([" ", ":"]) |> hd()
+        :gen_tcp.send(socket, "HTTP/1.1 200 Connection established\r\n\r\n")
+
+        with {:ok, t} <- :ssl.handshake(socket, tls, @recv),
+             do: serve({fn -> :ssl.recv(t, 0, @recv) end, &:ssl.send(t, &1)}, server, host, "")
+
+      {:ok, data} ->
+        serve(plain, server, nil, data)
+
+      _closed ->
+        :ok
+    end
+  end
+
+  # Requests on one connection, kept alive, each answered whole.
+  defp serve({_, send} = io, server, host, buffer) do
+    with {:ok, data} <- head(io, buffer),
+         [head, rest] = String.split(data, "\r\n\r\n", parts: 2),
+         [line | lines] = String.split(head, "\r\n"),
+         [method, target | _] = String.split(line, " "),
+         headers = Map.new(lines, &header/1),
+         {:ok, body, rest} <- body(io, rest, String.to_integer(headers["content-length"] || "0")) do
+      path = target |> URI.parse() |> Map.fetch!(:path)
+
+      {status, out, payload} =
+        if host,
+          do: GenServer.call(server, {:account, method, host, path}),
+          else: GenServer.call(server, {:messages, decode(body)})
+
+      lines = ["HTTP/1.1 #{status} Scripted", "content-length: #{byte_size(payload)}"]
+
+      lines =
+        lines ++ ["request-id: req_scripted"] ++ Enum.map(out, fn {k, v} -> "#{k}: #{v}" end)
+
+      send.(Enum.join(lines, "\r\n") <> "\r\n\r\n" <> payload)
+      serve(io, server, host, rest)
+    end
+  end
+
+  defp decode(body) do
+    case JSON.decode(body) do
+      {:ok, %{} = request} -> request
+      _ -> %{}
+    end
+  end
+
+  defp header(line) do
+    [name, value] = String.split(line, ":", parts: 2)
+    {String.downcase(name), String.trim(value)}
+  end
+
+  defp head({recv, _} = io, buffer) do
+    if String.contains?(buffer, "\r\n\r\n") do
+      {:ok, buffer}
+    else
+      with {:ok, more} <- recv.(), do: head(io, buffer <> more)
+    end
+  end
+
+  defp body(_io, have, length) when byte_size(have) >= length,
+    do: {:ok, binary_part(have, 0, length), binary_part(have, length, byte_size(have) - length)}
+
+  defp body({recv, _} = io, have, length) do
+    with {:ok, more} <- recv.(), do: body(io, have <> more, length)
+  end
+end

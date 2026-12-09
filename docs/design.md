@@ -6309,14 +6309,26 @@ reads no credential and calls no API.
   dead.
 - A test of a cleanup cleans only a directory of its own: one that swept the real tmux socket
   directory with fake liveness ended every other suite's servers.
-- No test the gates run reaches the real Claude Code. `caf_real`'s tests do, only under
-  `mix test.real` with `CAF_REAL_SETUP` set: the end-to-end run's steps as tests (F-223).
+- No test the gates run reaches a real model or a real account (decided by the operator,
+  2026-12-09). `caf_real`'s `:real` tests do, only under `mix test.real` with `CAF_REAL_SETUP`
+  set: the end-to-end run's steps as tests (F-223).
 - A CLI tier runs the real CLI against a scripted model (decided by the operator, 2026-12-09:
   ask 6175, "Real CLI, scripted model", and ask 6182, "New CLI tier"). It is `mix test.cli`, its
   tests tagged `:cli`. Each test starts the CLI `devenv.nix` pins against a scripted server on
   loopback, with a throwaway config directory, no login, and telemetry and updates off. It is a
   proof each unit attaches first, and it joins the gates once it is fast and clean. Its
   scripted server is sketched at the end of `docs/cli-screens.md` (F-506).
+- The CLI tier's shape (F-507). `ScriptedApi`, a test aid in `caf_test`, is one loopback
+  listener per test. It answers the Messages API in plain HTTP and the account calls as an
+  `HTTPS_PROXY`, ending their TLS with an authority it makes; nothing is forwarded. Its script
+  is data, and the step a request is at depends only on the script and the clock. The `:cli`
+  tests live in `caf_real` and start the example app's tree through `CliCase`. Each has a home
+  under the test VM's directory, its own tmux server and placeholder credentials. Its
+  `launch.claude` is a script that sets the server's variables, then runs the pinned CLI. Each
+  asserts what caf reads: the screen, the agent's limit mark, the account's usage row and the
+  prompts. A test of a reading caf gets wrong today asserts the right one and is tagged
+  `cli: :known_gap` with `known_gap:` naming the finding; `mix test.cli` (`--only cli:true`)
+  leaves it out, and `--include known_gap` runs it.
 - A fake is a test aid: it lives in the app's `test/support/` or in `caf_test`, never in a
   library's `lib/`, where it compiles into the package (`Tmux.Fake`, F-115's new-12, moves in R1
   or R2).
