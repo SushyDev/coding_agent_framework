@@ -379,7 +379,16 @@ defmodule CodingAgentFramework.PromptsTest do
     fact = %{at: System.os_time(:millisecond), evidence: %{"source" => "test"}, limit: limit}
     {:ok, _} = Usage.take(usage, "work", fact)
     transcripts = {Transcripts, programs: programs(), accounts: ["work"], db: db}
-    project = %{name: "app", repo: ctx.dir, trunk: "main", setup: [], setup_timeout: 1_000}
+
+    project = %{
+      name: "app",
+      repo: ctx.dir,
+      trunk: "main",
+      remote: nil,
+      setup: [],
+      setup_timeout: 1_000
+    }
+
     project = Map.merge(project, %{env: %{}, branches: ~r/\Aunit\//, cap: 1})
 
     dopts = [host: "test", db: db, sessions_db: db, sessions: ctx.sessions, stream: ctx.stream]

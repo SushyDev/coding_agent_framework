@@ -283,6 +283,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       name: "app",
       repo: repo,
       trunk: "main",
+      remote: nil,
       setup: [],
       setup_timeout: 10_000,
       env: %{"HOME" => ctx.dir},

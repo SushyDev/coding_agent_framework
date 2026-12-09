@@ -399,6 +399,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       name: "app",
       repo: ctx.repo,
       trunk: "main",
+      remote: nil,
       setup: [[program!(:sh), "-c", "echo built >> built.log"]],
       setup_timeout: 10_000,
       env: %{"HOME" => ctx.dir}

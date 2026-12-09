@@ -12,8 +12,11 @@ defmodule CodingAgentFramework.Sessions.WorktreeTest do
   end
 
   test "a project names its repository and every program by an absolute path" do
-    good = %{name: "app", repo: "/r", trunk: "main", setup: [], setup_timeout: 1, env: %{}}
+    good = %{name: "app", repo: "/r", trunk: "main", remote: nil, setup: [], setup_timeout: 1}
+    good = Map.put(good, :env, %{})
     assert {:ok, _} = Worktree.project(good)
+    assert {:ok, _} = Worktree.project(%{good | remote: "origin"})
+    assert {:refused, {:bad, :remote}} = Worktree.project(%{good | remote: "-x"})
     assert {:refused, {:bad, :repo}} = Worktree.project(%{good | repo: "r"})
     assert {:refused, {:bad, :setup}} = Worktree.project(%{good | setup: [["make"]]})
     assert {:refused, {:bad, :env}} = Worktree.project(%{good | env: %{"A B" => "1"}})

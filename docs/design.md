@@ -3421,9 +3421,10 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
 - It lives at `<home>/worktrees/<project>/<name>`, by the session's name, under the framework
   home's physical path (git prints worktree paths with symlinks resolved). The row's `cwd` is
   that path, with the project's checkout and the branch.
-- `Sessions` reads a project as `%{name, repo, trunk, setup, setup_timeout, env}`: the absolute
-  path of the project's checkout ("Concepts"), where its worktrees are made and never the
-  person's own clone, the trunk a new branch starts from, the setup as a list of commands (each an argv whose program is an absolute path), one deadline for the whole setup,
+- `Sessions` reads a project as `%{name, repo, trunk, remote, setup, setup_timeout, env}`: the
+  absolute path of the project's checkout ("Concepts"), where its worktrees are made and never
+  the person's own clone, the trunk, the remote in the checkout that trunk lands on (`origin`
+  for a checkout `Mains` cloned, or `nil`: the app's explicit choice of the local trunk), the setup as a list of commands (each an argv whose program is an absolute path), one deadline for the whole setup,
   and the environment that git and the setup run in, built from nothing (`env -i`), so nothing
   of the framework's own environment, such as a `GIT_DIR`, reaches the repository. The branch
   pattern and the cap are `Delegates`' checks; `Sessions` checks that the branch is a plain ref
@@ -3435,8 +3436,15 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   its branch behind. "Clean" is `git status --porcelain --untracked-files=all` listing nothing:
   no change to a tracked file and no untracked file that is not ignored. Ignored files, such as
   the build state the setup made, do not count, and `git worktree remove` deletes them.
-- A free path is added with `git worktree add <path> <branch>` when the branch exists, and with
-  `-b <branch> <path> <trunk>` when it does not. A path that holds anything else is refused.
+- A free path is added with `git worktree add <path> <branch>` when the branch exists, as it
+  is, with no fetch. When it does not, the start first fetches the trunk from the remote
+  (`git fetch <remote> refs/heads/<trunk>:refs/remotes/<remote>/<trunk>`, only forward) and
+  adds `--no-track -b <branch> <path> refs/remotes/<remote>/<trunk>`. **A new branch starts
+  from the remote trunk as fetched at its start, never from the local trunk branch** (F-510,
+  `Start.tla`'s BaseFresh): changes land on the remote and the checkout runs detached, so
+  nothing moves the local branch. A fetch that fails refuses the start
+  `{:git, :fetch, status, output}`, one past its bound is `unknown`, and neither falls back to
+  the local trunk. A path that holds anything else is refused.
 - Every start runs the setup, in a reused worktree too, so a project's setup must be safe to run
   again: a setup that failed or passed its deadline leaves the worktree as it is, and the start
   answers `refused{setup, …}`; the next start of the name reuses it when clean and runs the

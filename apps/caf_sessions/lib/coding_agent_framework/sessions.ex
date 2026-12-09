@@ -215,7 +215,9 @@ defmodule CodingAgentFramework.Sessions do
   # Each git command of a worktree, and the checks and the add before a setup: three lists or
   # reads and the add.
   @git 10_000
-  @tree 4 * @git
+  # The fetch of the remote trunk before a new branch's add, which reaches over the network.
+  @fetch 60_000
+  @tree 4 * @git + @fetch
   # The physical path of the worktrees' root, made first; `$2` is mkdir.
   @root ~S("$2" -p -- "$1" && cd -- "$1" && pwd -P)
   # A read of a row, which waits only for a start's own steps ahead of it in the queue.
@@ -3508,7 +3510,8 @@ defmodule CodingAgentFramework.Sessions do
   defp add(_run, _project, :reuse, _path, _branch), do: :ok
 
   defp add(run, project, :add, path, branch) do
-    with {:ok, exists?} <- branch?(run, project, branch) do
+    with {:ok, exists?} <- branch?(run, project, branch),
+         :ok <- fetch(run, project, exists?) do
       added = git(run, project, {:add, path, branch, exists?})
 
       with {:ok, list} <- git(run, project, :list) do
@@ -3519,6 +3522,17 @@ defmodule CodingAgentFramework.Sessions do
         end
       end
     end
+  end
+
+  # A new branch starts from the remote trunk as fetched now, never from the local trunk branch,
+  # which nothing moves (F-510, `Start.tla`'s BaseFresh). A failed fetch refuses the start with
+  # git's reason; an existing branch is checked out as it is, and `remote: nil` is the app's
+  # explicit choice of the local trunk.
+  defp fetch(_run, _project, true), do: :ok
+  defp fetch(_run, %{remote: nil}, false), do: :ok
+
+  defp fetch(run, project, false) do
+    with {:ok, _} <- git(run, project, :fetch, @fetch), do: :ok
   end
 
   defp branch?(run, project, branch) do
@@ -3759,8 +3773,8 @@ defmodule CodingAgentFramework.Sessions do
     e -> {:refused, {:uses, Exception.message(e)}}
   end
 
-  defp git(run, project, command) do
-    case shell(run, ["-i", run.git | Worktree.git(project, command)], @git) do
+  defp git(run, project, command, timeout \\ @git) do
+    case shell(run, ["-i", run.git | Worktree.git(project, command)], timeout) do
       {:ok, %{status: 0, output: out}} ->
         {:ok, out}
 

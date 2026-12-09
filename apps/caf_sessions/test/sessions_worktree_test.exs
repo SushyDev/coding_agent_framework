@@ -20,9 +20,55 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     File.write!(Path.join(repo, ".gitignore"), "built.log\n")
     git!(ctx, ["-C", repo, "add", ".gitignore"])
     git!(ctx, ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"])
+    # A bare remote the repository's trunk lands on, as a project's origin.
+    remote = Path.join(ctx.dir, "remote.git")
+    git!(ctx, ["clone", "-q", "--bare", repo, remote])
+    git!(ctx, ["-C", repo, "remote", "add", "origin", remote])
     # The root as git prints it: the test's directory may sit behind a symlink.
     {root, 0} = System.cmd(program!(:sh), ["-c", ~S(cd -- "$1" && pwd -P), "sh", ctx.dir])
-    {:ok, repo: repo, root: Path.join(String.trim(root), "worktrees/app")}
+    {:ok, repo: repo, remote: remote, root: Path.join(String.trim(root), "worktrees/app")}
+  end
+
+  test "BaseFresh: a new branch starts from the remote trunk, ahead of the local one", ctx do
+    ahead = land(ctx)
+    assert git!(ctx, ["-C", ctx.repo, "rev-parse", "main"]) != ahead
+
+    assert {:ok, _} = start(ctx, "w9", "unit/nine")
+    assert git!(ctx, ["-C", Path.join(ctx.root, "w9"), "rev-parse", "HEAD"]) == ahead
+    # The branch is the session's own: it tracks no upstream.
+    assert {_, 1} = git(ctx, ["-C", ctx.repo, "config", "branch.unit/nine.remote"])
+  end
+
+  test "BaseFresh: a fetch that fails refuses the start with git's reason", ctx do
+    launch = tree_launch(ctx, "unit/ten") |> put_in([:worktree, :project, :remote], "nowhere")
+
+    assert {:refused, {:git, :fetch, 128, why}} =
+             Sessions.start(ctx.sessions, "w10", ctx.account, launch)
+
+    assert why =~ "nowhere"
+
+    git!(ctx, ["-C", ctx.repo, "remote", "set-url", "origin", Path.join(ctx.dir, "gone.git")])
+    assert {:refused, {:git, :fetch, 128, why}} = start(ctx, "w11", "unit/eleven")
+    assert why =~ "gone.git"
+
+    for branch <- ["unit/ten", "unit/eleven"],
+        do:
+          assert(
+            {_, 1} = git(ctx, ["-C", ctx.repo, "show-ref", "--quiet", "refs/heads/" <> branch])
+          )
+
+    refute File.exists?(Path.join(ctx.root, "w11"))
+  end
+
+  test "an existing branch is checked out as it is, with no fetch", ctx do
+    old = git!(ctx, ["-C", ctx.repo, "rev-parse", "main"])
+    git!(ctx, ["-C", ctx.repo, "branch", "unit/old", "main"])
+    land(ctx)
+    # A fetch would fail now, so the start shows that none runs.
+    git!(ctx, ["-C", ctx.repo, "remote", "set-url", "origin", Path.join(ctx.dir, "gone.git")])
+
+    assert {:ok, _} = start(ctx, "w12", "unit/old")
+    assert git!(ctx, ["-C", Path.join(ctx.root, "w12"), "rev-parse", "HEAD"]) == old
   end
 
   test "Checked, Added and the setup: a new branch's tree, set up again at each start", ctx do
@@ -129,6 +175,7 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
       name: "app",
       repo: ctx.repo,
       trunk: "main",
+      remote: "origin",
       setup: setup,
       setup_timeout: timeout,
       env: %{"HOME" => ctx.dir}
@@ -170,6 +217,17 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
       end,
       10_000
     )
+  end
+
+  # A commit lands on the remote's trunk from another clone, so the repository's own refs do not
+  # move; answers the remote trunk's new head.
+  defp land(ctx) do
+    other = Path.join(ctx.dir, "other")
+    git!(ctx, ["clone", "-q", ctx.remote, other])
+    commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty"]
+    git!(ctx, ["-C", other | commit ++ ["-m", "landed"]])
+    git!(ctx, ["-C", other, "push", "-q", "origin", "main"])
+    git!(ctx, ["-C", ctx.remote, "rev-parse", "main"])
   end
 
   # git in an empty environment, on this test's own repository only.
