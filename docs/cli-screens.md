@@ -3,9 +3,10 @@
 This page lists each screen and modal state that the pinned Claude Code (2.1.322, `devenv.nix`)
 can draw. For each one it gives how the screen is reached and what it shows. It also says what
 `Screen` reads there, what caf can do there, and how a test brings it about. The hand runs
-behind it are in `docs/build-notes/F-506.md`. Three sections close it: the endpoints the CLI
-calls besides the Messages API, a table of account lifecycle scenarios, and a proposal for a
-scripted endpoint that would let tests bring each screen and scenario about.
+behind it are in `docs/build-notes/F-506.md`. Four sections close it: the endpoints the CLI
+calls besides the Messages API, a table of account lifecycle scenarios, the chat elements and
+how caf can capture each, and a proposal for a scripted endpoint that would let tests bring
+each screen and scenario about.
 
 ## How to read an entry
 
@@ -815,6 +816,70 @@ Limits are scripted with `lim-<window>-<seconds>[-ov]`: a 429 for the window `5h
 
 Rows L-14 to L-17 script what a lapsed or changed plan likely looks like. The real server's
 answer to a lapsed plan was not measured, since no real account may be used.
+
+## Chat elements
+
+This section lists what the CLI draws inside the conversation besides plain text. For each
+element it says where caf can capture it and how live that is. It also says what caf captures
+today and sketches the typed event it would become, so a chat view can draw each element and
+follow subagents while they run.
+
+**The sources and their delay**, measured on 2.1.322 in F-506 and before:
+
+- **Screen**: what the pane draws, token by token, read by `Screen` at the rate caf captures
+  it. Only the screen shows a reply while it streams, the spinner, and retries.
+- **Session transcript**: `<config>/projects/<project>/<session>.jsonl`, appended once per
+  finished block. A reply streamed for 120 s was written as one line at its end (or at an
+  interrupt). A `tool_use` line is in the file when the tool starts (F-235). caf reads it with
+  `Transcripts`, every `interval:` ms.
+- **A subagent's transcript**: `<session>/subagents/agent-<id>.jsonl` and its `.meta.json`
+  (`toolUseId`, `agentType`, `description`), appended as the session's own file is (F-237).
+  Each line has `isSidechain: true` and the `agentId`.
+- **A task's output file**: `/tmp/claude-<uid>/<project>/<session>/tasks/<id>.output`, named by
+  the `<task-notification>` and by the Agent result's `outputFile`. The command writes it as it
+  runs; F-506 did not time it.
+- **Hooks**: posted to caf's `Intake` when the event happens. caf registers SessionEnd, Stop,
+  StopFailure, SubagentStart, SubagentStop, Notification, UserPromptSubmit, PermissionRequest,
+  PermissionDenied, PostToolUse, PostToolUseFailure and ConfigChange, and PreToolUse and
+  SessionStart through a callback. The binary also names PreCompact, PostCompact,
+  PostToolBatch, TaskCreated, TaskCompleted, Elicitation, ElicitationResult,
+  InstructionsLoaded, CwdChanged, FileChanged, WorktreeCreate and TeammateIdle; their payloads
+  were not measured.
+
+**What caf captures today**: `Transcripts.Fold.entries/2` turns transcript lines into
+`prompt`, `assistant`, `tool_call`, `notice`, `interrupt` and `system` entries, and its fold keeps
+tool calls, subagents (`agent_tools`, `take_file/3`), open background shells (`shells`),
+Claude Code's queue and the last usage limit. `Intake` keeps the hook events above. The table
+names the entry or field, or "none".
+
+| Element | Where caf can capture it | Live: source and delay | caf today | Typed event |
+|---|---|---|---|---|
+| Reply text | screen; transcript `assistant` text block | screen per token; transcript per finished block | `assistant` entry | `reply` {id, text, done} |
+| Thinking | transcript `thinking` block (its text and signature) | per finished block | none: skipped | `thinking` {id, text} |
+| Tool call and result | transcript `tool_use` and `tool_result`; PreToolUse, PostToolUse, PostToolUseFailure | the call at its start, the result at its end | `tool_call` entry: input, result text (20,000 characters at most), error, duration | `tool.started` {id, name, input}; `tool.ended` {id, result, is_error, ms} |
+| Diff of an edit | Edit's `toolUseResult.structuredPatch` and `originalFile`; Write's input; PostToolUse's `tool_response` | at the result | the input only; the patch is dropped | `diff` {tool_id, path, hunks, created?} |
+| A permission asked and answered | PermissionRequest, PreToolUse (held); screen S-39 to S-51; a refusal's `tool_result` | at the event | `Intake` holds and the `permission` prompt | `permission.asked` {tool_id, name, input, reason}; `permission.answered` {tool_id, by, choice} |
+| Hook output | a refusal's `tool_result` text ("PreToolUse:Write hook error: …", measured); `hook_*` attachments (`hook_success`, `hook_additional_context`, `hook_blocking_error`, `hook_system_message`, from the strings) | at the hook's end | none | `hook` {event, tool_id?, outcome, text} |
+| Subagent block and progress | the Agent `tool_use` (description, prompt, type) and its result (`agentId`, `isAsync`, `outputFile`, `status`, `resolvedModel`); the subagent's own file; SubagentStart and SubagentStop | start and stop at the event; progress per finished block of its own file | fold `subagents`, `agent_tools`, `files`; `Intake` SubagentStart and SubagentStop | `agent.started` {agent_id, tool_id, type, description}; then every event above with `agent_id`; `agent.ended` {agent_id, status} |
+| Background shell | Bash with `run_in_background` and its `backgroundTaskId`; the task's output file; the `<task-notification>` (`queued_command` attachment) | output live in its file; the end at the notification | fold `shells` (F-443), `notice` entry with `task_id` and `status` | `task.started` {task_id, tool_id, command}; `task.output` {task_id, bytes}; `task.ended` {task_id, status} |
+| Background agent | as a subagent, with `isAsync` and the notification | as a subagent | as a subagent and a shell | as a subagent, and `task.ended` |
+| Todo list | none: `TodoWrite` is off in this build, and no Task tool was called | none | none | `todos` {items: [{text, status}]} when a version shows one |
+| Plan mode and its exit | `permission-mode` lines (`permissionMode`); `plan_mode` and `plan_mode_exit` attachments; ExitPlanMode's `tool_use` (`input.plan`) and its result | per line | `tool_call` entry only | `mode` {mode}; `plan` {tool_id, text, outcome} |
+| Questions | AskUserQuestion's `tool_use` (`questions`) and `toolUseResult` (`answers`, `annotations`); screen S-57 to S-59 | at the call and the answer | `tool_call` entry | `question` {tool_id, questions}; `answered` {tool_id, answers} |
+| Compaction | `system` `compact_boundary` (`compactMetadata`: trigger, tokens before and after, ms) and the `isCompactSummary` prompt; PreCompact and PostCompact; screen S-75 | at the boundary; "Compacting" only on the screen | `system` entry with `compact`, the summary widget (F-449) | `compact` {trigger, pre_tokens, post_tokens, summary} |
+| Errors | the `isApiErrorMessage` reply (`apiError`, `apiErrorStatus`, `error`); StopFailure | at the turn's end | `system` entry `api_error`; the usage limit | `error` {kind, status, text} |
+| Retries | screen only (S-61: "attempt 3/10", the wait) | screen | none (reads running) | `retry` {attempt, of, wait_s, status} |
+| Notices | `system` `informational` lines with a `level` (the limit wait, auto mode's notice, a refusal noted, a stream retried) | per line | `system` entry; the level is dropped | `notice` {level, text} |
+| Turn end | `system` `turn_duration` (`durationMs`, `messageCount`); Stop | per line | `system` entry | `turn.ended` {ms, messages} |
+| Interrupt | the `[Request interrupted by user]` prompt line | per line | `interrupt` entry | `interrupt` {tool_use} |
+| Queued message | `queue-operation` lines; screen S-17 | per line | fold `queue` (F-267) | `queued` {text}; `dequeued` {text} |
+| Local command | `system` `local_command` lines (`/model` and the rest) | per line | `system` entry | `command` {name, output} |
+| Files and skills attached | `file`, `invoked_skills`, `queued_command` attachments | per line | none, but `queued_command` | `attached` {kind, name} |
+| Usage warning | screen S-67; the headers, not the transcript | screen | none | `usage` {window, percent, resets_at} |
+
+Elements found only in the strings and not drawn in F-506's runs: the Task tools' lists
+(`TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`), teammates (`TeammateIdle`), and worktrees
+(`WorktreeCreate`).
 
 ## Proposal: a scripted endpoint for screen tests
 
