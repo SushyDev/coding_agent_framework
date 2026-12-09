@@ -357,10 +357,17 @@ defmodule CodingAgentFramework.MCPTest do
 
       assert Enum.map(efforts, &elem(&1, 0)) == ~w(start_delegate run_delegate start_main)
 
-      for {_name, effort} <- efforts do
+      for {name, effort} <- efforts do
         assert %{type: "string", enum: ^levels, description: description} = effort
-        # The description says what an effort is; the levels are the `enum`'s alone.
-        for level <- @efforts, do: refute(description =~ level)
+        # The description says what an effort is; the levels are the `enum`'s alone. A
+        # delegate's names its default, medium, and no other (F-508).
+        {default, rest} =
+          if name == "start_main",
+            do: {nil, description},
+            else: {"medium", String.replace(description, "by default medium", "")}
+
+        assert default == nil or description =~ "by default medium"
+        for level <- @efforts, do: refute(rest =~ level)
       end
     end
   end

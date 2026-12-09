@@ -3229,7 +3229,10 @@ and a move may begin from that row in the meantime (F-461's new-3).
   so does `Operator.start_delegate`; any other value is refused `{:effort, value}` before any
   row. It goes to the launch as `--effort <level>` and is kept on `Delegates`' row (a column
   added to a file made before it), and a resume, its own or a move's (`Delegates.launch/2`),
-  launches with the row's again. With none there is no flag, and Claude Code uses its own. The
+  launches with the row's again. A start that names none takes the instance's `default_effort:`,
+  `medium` unless the app says (F-508): a delegate works a unit from a brief, which medium serves
+  at a lower cost. With a `default_effort:` of nil there is no flag, and Claude Code uses its own. A
+  main session names none by default. The
   agent row keeps it too, a main session's and a delegate's alike (F-346): `Sessions` writes the
   level each start and resume launched, takes its row's again on a resume that names none (a
   main session's by `Mains` or a move), and writes nil when none was passed, `effort_source`

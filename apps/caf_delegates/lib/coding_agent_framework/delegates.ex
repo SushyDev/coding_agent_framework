@@ -178,6 +178,10 @@ defmodule CodingAgentFramework.Delegates do
   @margin 120_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
+
+  # The effort a delegate starts at when its caller names none (F-508): a delegate's work is a
+  # unit with a brief, which medium serves at a lower cost than the CLI's own default.
+  @default_effort "medium"
   # ... and how soon an own end not handed on, or one whose stop did not answer ok, is tried again.
   @end_retry 60_000
   @twice "The delegate was killed twice before its last reply; it is not resumed again."
@@ -264,7 +268,9 @@ defmodule CodingAgentFramework.Delegates do
   which its resume takes again; `:effort`, how hard the model thinks, one of
   `ClaudeCLI.efforts/0` (`low`, `medium`, `high`, `xhigh`, `max`), launched as `--effort <level>`
   and kept on the delegate's row, which its resume launches with again (F-200), and refused
-  `{:effort, value}` for any other value, before any row, with none meaning no flag;
+  `{:effort, value}` for any other value, before any row. With none named, the start takes
+  the instance's `default_effort:` (`medium` unless the app says, F-508); a `default_effort:`
+  of nil means no flag;
   `:meta`, a map of the app's own keys kept on the agent row
   (`Sessions.start/5`; refused `{:bad, :meta}` when not a map), which the framework reads for
   two keys alone (`Records`, F-431): `feature` and `role`, which tie the start to a feature;
@@ -560,6 +566,7 @@ defmodule CodingAgentFramework.Delegates do
           scheduler: Keyword.get(opts, :scheduler),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
           margin: Keyword.get(opts, :limit_margin, @margin),
+          default_effort: Keyword.get(opts, :default_effort, @default_effort),
           registry: Keyword.get(opts, :registry),
           # An interactive delegate's fixes: Escape through the Inlet, and its held
           # PermissionRequests answered through Intake (F-137's new-3).
@@ -687,6 +694,8 @@ defmodule CodingAgentFramework.Delegates do
          from,
          s
        ) do
+    effort = effort || s.default_effort
+
     with true <-
            Enum.all?([parent, model, brief], &(is_binary(&1) and &1 != "")) or
              {:refused, {:bad, :start}},
