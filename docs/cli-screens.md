@@ -881,10 +881,79 @@ Elements found only in the strings and not drawn in F-506's runs: the Task tools
 (`TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`), teammates (`TeammateIdle`), and worktrees
 (`WorktreeCreate`).
 
+### What the pane draws for each
+
+caf's pane capture reads none of these blocks today: `Screen` answers the box's state (idle,
+running, a dialog), not the conversation above it.
+
+- **A subagent**: "● Agent(<description>)", then "⎿ Backgrounded agent (↓ to manage · ctrl+o to
+  expand)" for a background one, and the turn line "✻ Waiting for 1 background agent to
+  finish". Its own steps show only in its view (S-36, after "← for agents") or the tasks panel
+  (S-37). Its end comes back as a notification and a new turn (S-35, new-8).
+- **A tool call**: collapsed to a summary, "Ran 1 shell command", "Read notes.txt (3 lines)";
+  Ctrl+O opens the full calls and results (S-38).
+- **A background shell**: the call's summary, then "· 1 shell still running" on the turn's end
+  line; its output in the tasks panel and S-34; its end as a notification.
+- **A permission or choice inside a turn**: the dialogs of S-39 to S-51 and S-57 to S-59 take
+  the box's place; when answered, the call's block shows the outcome ("User answered Claude's
+  questions", "User rejected Claude's plan").
+- **Plan mode**: the footer "⏸ plan mode on"; the plan's approval (S-53) draws the plan in a
+  box, and a refusal keeps it under "User rejected Claude's plan".
+- **Todo list**: none in this build (section 13).
+- **Compaction**: "Compacting conversation" while it runs (S-75), then "⎿ Compacted (ctrl+o to
+  see full summary)" and the files read again (S-76).
+- **Errors, retries and notices**: S-61 to S-66, the limit lines of section 8, and the
+  notices at the right above the box (S-67, S-74).
+
+### Tool results that get cut
+
+A result is cut in four places, and only the first is caf's:
+
+- caf keeps a result's text up to 20,000 characters in a `tool_call` entry (`Fold`).
+- The pane collapses each call to a summary line (above).
+- The CLI writes a large result to a file under the session's `tool-results/` folder and gives
+  the model `<persisted-output>` with a preview; `<truncated-output>` marks a cut result
+  (strings; not measured in F-506).
+- Later in a long session the CLI replaces old results with "[Old tool result content
+  cleared]" (strings).
+
+The transcript's `toolUseResult` keeps the tool's own structured answer (for Edit the
+`structuredPatch` and `originalFile`), so a full result can come from it or from the persisted
+file, not from the pane.
+
+### Live output: a sketch
+
+This is a design sketch; nothing of it is built. A chat view that watches a subagent live
+needs one ordered stream per session, of typed events made from the sources above. Each event
+has `session`, `agent_id` (nil for the main session), `at` (the source's timestamp, ms), and
+`source` (`transcript`, `agent_file`, `task_file`, `hook` or `pane`).
+
+| Event | Source | Fields | Delay |
+|---|---|---|---|
+| `subagent_started` | the Agent `tool_use` line; SubagentStart; the subagent's `.meta.json` | `agent_id`, `tool_use_id`, `type`, `description`, `prompt`, `background` | at the call |
+| `subagent_progress` | each new line of `subagents/agent-<id>.jsonl`, folded as the session's own | `agent_id`, then one of the events below for that step | per finished block |
+| `subagent_finished` | the Agent result (`status`, `resolvedModel`), the `<task-notification>` for a background one, SubagentStop | `agent_id`, `status` (`completed`, `stopped`, `failed`), `summary`, `tokens` | at the result or notification |
+| `tool_started` | a `tool_use` block; PreToolUse | `tool_use_id`, `name`, `input` | at the call (F-235) |
+| `tool_finished` | its `tool_result` and `toolUseResult`; PostToolUse or PostToolUseFailure | `tool_use_id`, `is_error`, `text` (cut), `structured` (a patch, answers, a task id), `ms` | at the result |
+| `reply` | an `assistant` text block | `text` | per finished block |
+| `reply_streaming` | the pane: the text above the box while the footer shows a turn | `text` drawn so far | at caf's capture rate |
+| `thinking` | a `thinking` block | `text` | per finished block |
+| `task_output` | a tail of the task's output file | `task_id`, `bytes` | as the file grows |
+| `task_finished` | the `<task-notification>` | `task_id`, `status`, `summary` | at the notification |
+| `retry` | the pane's retry line (S-61) | `attempt`, `of`, `wait_s`, `status` | at caf's capture rate |
+| `compacted` | `compact_boundary` and the summary prompt; PreCompact | `trigger`, `pre_tokens`, `post_tokens`, `summary` | at the boundary |
+| `notice` | `system` `informational` lines | `level`, `text` | per line |
+| `turn_finished` | `turn_duration`; Stop or StopFailure | `ms`, `messages`, `error` | at the turn's end |
+
+The transcript and the subagent files give the order and the content; hooks give the earliest
+signal and join by `tool_use_id` and `agent_id`; the pane fills only what no file holds, the
+streaming reply and the retry. A pane event is replaced by the file's event for the same block
+once that is written.
+
 ## Proposal: a scripted endpoint for screen tests
 
-This is a proposal. Whether the gates may run the real CLI is the operator's decision
-(`docs/build-notes/F-506.md`, new-1).
+The operator decided the tier (`docs/design.md`, Tests): `mix test.cli`, tagged `:cli`, runs
+the pinned CLI against a scripted local server. This section sketches that server and its use.
 
 **The server's shape.** One Elixir module under `caf_test` serves the Messages API on a loopback
 port the test picks. Each screen has one scenario file in
@@ -917,7 +986,8 @@ renews the fixtures per version.
 with `claude --version` and skips with a stated reason when the scenario set was not written
 for it. The nix wrapper's environment stays: it already turns off the updater.
 
-**How it runs.** Under its own tag and alias (`mix test.screens`), not the gates. It runs in a
-network namespace with loopback only (`unshare -cn`), so the CLI cannot reach any host. The work
-folder sits outside every repository, since the CLI loads `CLAUDE.md` files from parent folders.
-Each test ends its tmux server by its socket and checks that no process it started is left.
+**How it runs.** As `mix test.cli`, a proof each unit attaches, until it is fast and clean enough
+to join the gates. It runs in a network namespace with loopback only (`unshare -cn`), so the
+CLI cannot reach any host. The work folder sits outside every repository, since the CLI loads
+`CLAUDE.md` files from parent folders. Each test ends its tmux server by its socket and checks
+that no process it started is left.

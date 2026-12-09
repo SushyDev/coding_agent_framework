@@ -6200,6 +6200,12 @@ reads no credential and calls no API.
   directory with fake liveness ended every other suite's servers.
 - No test the gates run reaches the real Claude Code. `caf_real`'s tests do, only under
   `mix test.real` with `CAF_REAL_SETUP` set: the end-to-end run's steps as tests (F-223).
+- A CLI tier runs the real CLI against a scripted model (decided by the operator, 2026-12-09:
+  ask 6175, "Real CLI, scripted model", and ask 6182, "New CLI tier"). It is `mix test.cli`, its
+  tests tagged `:cli`. Each test starts the CLI `devenv.nix` pins against a scripted server on
+  loopback, with a throwaway config directory, no login, and telemetry and updates off. It is a
+  proof each unit attaches first, and it joins the gates once it is fast and clean. Its
+  scripted server is sketched at the end of `docs/cli-screens.md` (F-506).
 - A fake is a test aid: it lives in the app's `test/support/` or in `caf_test`, never in a
   library's `lib/`, where it compiles into the package (`Tmux.Fake`, F-115's new-12, moves in R1
   or R2).
