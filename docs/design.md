@@ -5816,10 +5816,16 @@ account's reset. Two rules close every path (`AccountLimit.tla`):
   reading comes. This catches a copy with no marker (made before F-498, or by hand) and a line
   read again after `Usage` restarts. A limit the account reached names its own reset, and a
   reading after it shows the window full, so it stays.
+- **A row's mark follows the account's record** (F-498c). The healer marks each running
+  delegate on a limited account (`account`, F-416b), and `Mailbox` holds its rows while the
+  mark stands. The mark clears at its reset, and also once `Usage` no longer holds that limit
+  for the account: dropped by the rules above, or replaced. It needs no reading of the
+  delegate's own session, which an idle delegate never draws. With `Usage` unread the mark
+  stays.
 
-`Break_AccountLimit_MoveCopyTaken`, `_ResumeCopyTaken`, `_TakeLate`, `_KeepAgainstReading` and
-`_DropOlderReading` fail; `Limit.tla`'s `Break_Limit_CopiedMarks` is the design before at the
-agent's level.
+`Break_AccountLimit_MoveCopyTaken`, `_ResumeCopyTaken`, `_TakeLate`, `_KeepAgainstReading`,
+`_DropOlderReading` and `_KeepMark` fail; `Limit.tla`'s `Break_Limit_CopiedMarks` is the design
+before at the agent's level.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's

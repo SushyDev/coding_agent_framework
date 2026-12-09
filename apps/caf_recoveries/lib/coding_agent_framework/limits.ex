@@ -427,12 +427,14 @@ defmodule CodingAgentFramework.Limits do
   # limited past the reset plus the margin, unless its move is under way (Limit.tla's
   # AcctEnds): it has no turn to go on, so no word goes. Before that it moves only once its
   # turn reads ended (Limit.tla's Away): a running turn ends by itself, or at the limit, whose
-  # own record then moves it with its word.
+  # own record then moves it with its word. Such a mark also clears once `Usage` no longer holds
+  # that limit for the account (`AccountLimit.tla`'s Unmark, F-498c): dropped as not the
+  # account's, or replaced. An idle delegate draws no reading of its own, so nothing else would.
   defp step_limited(s, list, row, cur, ev) do
     account? = cur["account"] == true
 
     cond do
-      account? and cur["step"] != "move" and due?(s, cur) ->
+      account? and cur["step"] != "move" and (due?(s, cur) or dropped?(s, row, cur)) ->
         Sessions.put_limit(s.sessions, row.name, Limit.cleared(cur), from: cur["step"])
         nil
 
@@ -452,11 +454,7 @@ defmodule CodingAgentFramework.Limits do
   # or its move, and `away/4` moves it where the reset is far and another account has room.
   # Answers the names it marked.
   defp mark(s, rows) do
-    readings =
-      case s.usage.() do
-        {:ok, %{readings: readings}} -> readings
-        _unread -> %{}
-      end
+    readings = readings(s)
 
     for row <- rows,
         row.kind == "delegate" and Agents.running?(row) and Agents.limit(row) == nil,
@@ -1191,6 +1189,22 @@ defmodule CodingAgentFramework.Limits do
   defp at(_s, _l), do: nil
 
   defp due?(s, l), do: now(s) >= l["until"] * 1000 + s.margin
+
+  # The account's record no longer holds the mark's limit. With no record read, nothing is known,
+  # so the mark stays.
+  defp dropped?(s, row, l) do
+    case s.usage.() do
+      {:ok, %{readings: readings}} -> (readings[row.account] || %{})[:limited_until] != l["until"]
+      _unread -> false
+    end
+  end
+
+  defp readings(s) do
+    case s.usage.() do
+      {:ok, %{readings: readings}} -> readings
+      _unread -> %{}
+    end
+  end
 
   defp screen(s, row) do
     case s.look.(row) do
