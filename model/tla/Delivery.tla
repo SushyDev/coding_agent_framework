@@ -44,6 +44,15 @@
 (*           the row. It waits for a waiter for a bound only. Past it, the *)
 (*           row is undelivered and its sender gets a notice (WaitBound);  *)
 (*           the rows behind it wait no longer than that.                  *)
+(*           A session in Blinds has a pane the Inlet cannot read (a       *)
+(*           terminal whose redraw went wrong reads unrecognized, F-540),  *)
+(*           so its screen check refuses every write while the session     *)
+(*           file reads idle (ScreenRefused). The refusal marks the row    *)
+(*           `blind`, kept on the row: it is stuck as a Wide row is, never *)
+(*           typed again, and the wake line and the wait bound settle it.  *)
+(*           Under ScreenAgain a screen refusal only undoes the mark, as   *)
+(*           the code did before F-540: the row is marked and refused for  *)
+(*           ever, and every row behind it waits.                          *)
 (*                                                                         *)
 (* A waiter connects only once a turn of its process has ended (`turned`): *)
 (* each turn's end starts the next one, and nothing starts one before the  *)
@@ -288,6 +297,7 @@ CONSTANTS
     Shells,        \* alone: interactive sessions with no waiter whose turn may end with a
                    \* background command still running (F-406)
     Steers,        \* alone: rows stored with mode steer (F-458)
+    Blinds,        \* alone: interactive sessions whose pane the Inlet cannot read (F-540)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -334,7 +344,8 @@ Breaks == {
     "SteerTwice",            \* a steer row's settle is lost after its write went in, and it is due again (F-458)
     "SteerStuck",            \* a steer row no hold settles is never bounded, and an Intake restart strands it sending (F-458)
     "SettleFirst",           \* a steer row is marked delivered at its take, before its answer is written (F-458)
-    "UnknownUnread"          \* an unknown steer row is due again once its turn ended, its marker unread (F-458)
+    "UnknownUnread",         \* an unknown steer row is due again once its turn ended, its marker unread (F-458)
+    "ScreenAgain"            \* a typed write the screen refused is typed again, with no bound (F-540)
 }
 
 ASSUME Break \in Breaks
@@ -343,6 +354,7 @@ ASSUME Wide \subseteq Long
 ASSUME Launched \subseteq Addrs
 ASSUME Shells \subseteq Addrs \ Headless
 ASSUME Steers \subseteq Ids
+ASSUME Blinds \subseteq Addrs \ Headless
 ASSUME ClientLeaves \in BOOLEAN /\ SelfTurns \in BOOLEAN /\ Continues \in BOOLEAN
 
 Framework == "framework"
@@ -352,7 +364,7 @@ NoResult == -1   \* no result since the last row went in
 Transports == {"stream", "waiter", "typed", "launch", "call"}
 NoRow == [from |-> Nobody, to |-> Nobody, kind |-> "none", re |-> 0, src |-> NoResult,
           st |-> "none", via |-> "none", at |-> 0, again |-> FALSE, woke |-> FALSE, wakes |-> 0,
-          unheard |-> FALSE, hook |-> "none"]
+          unheard |-> FALSE, hook |-> "none", blind |-> FALSE]
 
 VARIABLES
     \* The addressee: an instancing spec gives its own state for these.
@@ -444,6 +456,7 @@ Reaches(i, t) ==
       [] t = "waiter" -> a \notin Headless /\ waiter[a] = pr[a]
       [] t = "typed"  -> a \notin Headless /\ waiter[a] # pr[a]
                          /\ (i \notin Long \/ Break # "NoPointer") /\ i \notin Wide
+                         /\ ~row[i].blind
       [] t = "launch" -> a \notin Headless
       [] t = "call"   -> /\ i \in Awaited
                          /\ \/ call[i] = "waiting"
@@ -502,12 +515,16 @@ Mark(i, t) ==
     /\ wrong' = wrong \cup (IF idle[a] \/ t \in {"call", "waiter"} THEN {} ELSE {"running turn"})
     /\ UNCHANGED <<claimed, wire, waiter, tx, fold, rmem, last, unsure, lost>>
 
+\* The Inlet's screen check: a session in Blinds shows a screen it cannot
+\* read, before any key goes (F-540).
+SeesNothing(i) == row[i].via = "typed" /\ row[i].to \in Blinds
+
 \* The transport hands it on: a stream line claimed for its process's FIFO,
 \* a waiter of its process answered, or the Inlet's write done.
 Handed(i) ==
     LET a == row[i].to IN
     /\ up /\ i \in hand /\ row[i].via \in {"stream", "waiter", "typed"} /\ ~ForStart(i)
-    /\ Open(i)
+    /\ Open(i) /\ ~SeesNothing(i)
     /\ hand' = hand \ {i}
     /\ wire' = [wire EXCEPT ![i] = @ + 1]
     /\ claimed' = IF row[i].via = "stream" THEN claimed \cup {i} ELSE claimed
@@ -569,11 +586,21 @@ NoStart(i) ==
 \* The Inlet answers unknown: the keys may have gone in. The mark stays, for
 \* the evidence; under UnknownUndone it is undone.
 Unknown(i) ==
-    /\ up /\ i \in hand /\ row[i].via = "typed" /\ Open(i)
+    /\ up /\ i \in hand /\ row[i].via = "typed" /\ Open(i) /\ ~SeesNothing(i)
     /\ hand' = hand \ {i}
     /\ wire' \in {wire, [wire EXCEPT ![i] = @ + 1]}
     /\ row' = IF Break = "UnknownUndone" THEN [row EXCEPT ![i] = Due(i)] ELSE row
     /\ UNCHANGED <<claimed, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The Inlet refuses on the screen while its turn check passes: nothing
+\* went out. The mark is undone, and the row is marked `blind`, kept on the
+\* row, so it is stuck (Stuck) and never typed again. Under ScreenAgain only
+\* the mark is undone, and the next pass types it again.
+ScreenRefused(i) ==
+    /\ up /\ i \in hand /\ Open(i) /\ SeesNothing(i)
+    /\ hand' = hand \ {i}
+    /\ row' = [row EXCEPT ![i] = [Due(i) EXCEPT !.blind = Break # "ScreenAgain"]]
+    /\ UNCHANGED <<claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* After a restart, a stream row whose line is not claimed is claimed again:
 \* the spool is still there, so nothing of it went in.
@@ -659,12 +686,15 @@ SettleSeen(i, read) ==
     /\ wire' = IF gone THEN [wire EXCEPT ![i] = 0] ELSE wire
     /\ UNCHANGED <<hand, claimed, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
-\* A row in Wide, first to its interactive addressee, whose process runs
-\* idle with no waiter, was refused by the typed write and waits for a
-\* waiter (F-240).
+\* A row the typed write refused for good: in Wide (F-240), or refused on
+\* its session's screen (`blind`, F-540).
+Waits(i) == i \in Wide \/ row[i].blind
+
+\* Such a row, first to its interactive addressee, whose process runs idle
+\* with no waiter, waits for a waiter.
 Stuck(i) ==
     LET a == row[i].to IN
-    /\ up /\ i \in Wide /\ First(i) /\ a \notin Headless
+    /\ up /\ Waits(i) /\ First(i) /\ a \notin Headless
     /\ pr[a] # 0 /\ Ended(a) /\ waiter[a] # pr[a]
 
 \* The wake line: a short fixed line typed in the row's place, once per row.
@@ -1251,8 +1281,9 @@ Sends(i, s, a) ==
 
 \* A take starts a turn; a call's write goes into the turn that called.
 \* The wake line goes in, and the session takes it (a turn starts) or not.
+\* A session in Blinds refuses it on its screen, as it refused the row.
 Woken(i, took) ==
-    /\ Wake(i)
+    /\ Wake(i) /\ (took => row[i].to \notin Blinds)
     /\ idle' = IF took THEN [idle EXCEPT ![row[i].to] = FALSE] ELSE idle
     /\ UNCHANGED <<up, pr, stopping, over, turned, alone>>
 
@@ -1405,6 +1436,7 @@ Steps ==
     \/ \E i \in Ids : \/ \E s \in Senders, a \in Addrs : Sends(i, s, a)
                       \/ \E t \in Transports : Mailbox(Mark(i, t))
                       \/ Mailbox(Handed(i) \/ Refused(i) \/ Unknown(i) \/ Reclaim(i))
+                      \/ Mailbox(ScreenRefused(i))
                       \/ Mailbox(MarkLost(i) \/ NoStart(i))
                       \/ Launches(i)
                       \/ Takes(i)
@@ -1443,7 +1475,8 @@ Fairness ==
                         /\ WF_vars(Kept(Mailbox(Connects(a))))
                         /\ WF_vars(Kept(Mailbox(SteerHold(a))))
     /\ \A i \in Ids : /\ SF_vars(Kept(\E t \in Transports : Mailbox(Mark(i, t))))
-                     /\ SF_vars(Kept(Mailbox(Handed(i)))) /\ SF_vars(Kept(Takes(i)))
+                     /\ SF_vars(Kept(Mailbox(Handed(i) \/ ScreenRefused(i))))
+                     /\ SF_vars(Kept(Takes(i)))
                      /\ SF_vars(Kept(Launches(i)))
                      /\ WF_vars(RowSteps(i))
                      /\ WF_vars(Read(i)) /\ WF_vars(Apply(i))
@@ -1460,7 +1493,8 @@ BoundFairness ==
     /\ WF_vars(Kept(FrameworkStarts))
     /\ \A a \in Addrs : WF_vars(Kept(Mailbox(SteerHold(a))))
     /\ \A i \in Ids : /\ WF_vars(RowSteps(i))
-                     /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i)) \/ Launches(i)))
+                     /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i) \/ ScreenRefused(i))
+                                      \/ Launches(i)))
                      /\ WF_vars(Read(i)) /\ WF_vars(Apply(i))
                      /\ SF_vars(Kept(Mailbox(Expire(i))))
 
@@ -1573,11 +1607,11 @@ OpenSettles ==
     \A i \in Ids : []<>~(row[i].st \in {"due", "sending"} /\ NoSign(i) /\ pr[row[i].to] = 0)
 
 \* The deliver bound never gives up on a row while its target's process
-\* runs (F-458): a target that works and replies keeps its rows. A wide
+\* runs (F-458): a target that works and replies keeps its rows. A wide or blind
 \* row's wait bound is apart (F-240). ExpireWorking breaks it.
 AliveNeverExpires ==
-    [][\A i \in Ids \ Wide : row[i].st # "undelivered" /\ row'[i].st = "undelivered"
-                               => pr[row[i].to] = 0]_vars
+    [][\A i \in Ids : ~Waits(i) /\ row[i].st # "undelivered" /\ row'[i].st = "undelivered"
+                       => pr[row[i].to] = 0]_vars
 
 \* A target whose turn runs and makes tool calls gets its steer rows, by a
 \* tool call's steer or at its turn's end, however long the turn (F-458):
@@ -1620,7 +1654,7 @@ SteerLeaves == \A i \in Steers : row[i].st = "sending" /\ row[i].via = "steer"
 Settled(i) ==
     \/ row[i].st \in {"delivered", "ended"}
     \/ row[i].st = "unknown" /\ row[i].via # "steer" /\ row[i].to \in forced
-    \/ row[i].st = "undelivered" /\ i \in Wide
+    \/ row[i].st = "undelivered" /\ Waits(i)
 
 Arrives == \A i \in Ids : row[i].st = "due" ~> Settled(i)
 
@@ -1636,7 +1670,14 @@ IntoShell ==
 \* Spec undelivered only by the wait bound, so only a wide row (F-240).
 UnknownWhy ==
     \A i \in Ids : /\ row[i].st = "unknown" /\ row[i].via # "steer" => row[i].to \in forced
-                   /\ row[i].st = "undelivered" => i \in Wide
+                   /\ row[i].st = "undelivered" => Waits(i)
+
+\* A row to a session whose pane the Inlet cannot read settles, though its
+\* process runs and so its rows never expire (F-540): by a waiter, or
+\* undelivered at the wait bound with its sender told. ScreenAgain breaks
+\* it: the row is marked and refused for ever, and the rows behind it wait.
+BlindSettles ==
+    \A i \in Ids : (row[i].st \in {"due", "sending"} /\ row[i].to \in Blinds) ~> Settled(i)
 
 \* Under BoundSpec the deliver bound may give up on any row (F-440).
 UnknownWhyBound ==

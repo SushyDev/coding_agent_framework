@@ -24,6 +24,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - started with `--screen limit_wait`, it draws `usage-limit-wait`'s screen, Claude Code's own
     wait at a usage limit, and takes no key; its session file says `busy`, since what 2.1.322's
     says during the wait was never measured (F-191), so only the screen tells the wait;
+  - written with `garbled: true`, it draws a pane whose redraw went wrong (F-540): an earlier
+    turn's text drawn over older text, its words wrapped a few letters to a line at the right
+    edge, and no box, as a real session's pane read for hours. `Screen` reads it unrecognized.
+    Its session file says `idle`, as that session's did, and it takes no key;
   - started with `--screen menu`, or written with `menu: true`, it draws the `menu` fixture's screen (F-198), a menu no rule
     names above the box, its marker on its first option, its session file `waiting` with
     `waitingFor` `dialog open`, as 2.1.322's says while its exit dialog is open (F-232). Down
@@ -104,6 +108,18 @@ defmodule CodingAgentFramework.ScreenStandIn do
   """
 
   import CodingAgentFramework.TestHost, only: [program!: 1, stand_in_idle: 0]
+
+  # A pane whose redraw went wrong, modeled on one an operator described (F-540), not captured.
+  @garbled """
+  ● Dthoe nreb.a sReo nmtoon   ttho ef rmaamine wwoirtkh  F -4588
+                                                              it
+                                                              is
+                                                              on
+                                                              to
+                                                              go
+  ● Background shell command didn't fini
+  new task? /clear to save 193k tokens\
+  """
 
   # The options of the menu fixture (`menu.ansi`), in order.
   @menu ["Yes", "Not now", "Don't show again"]
@@ -274,6 +290,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     File.write!(Path.join(screens, "running"), String.trim_trailing(running, "\n"))
     wait = File.read!(Path.join(fixtures(release), "usage-limit-wait.txt"))
     File.write!(Path.join(screens, "limit_wait"), String.trim_trailing(wait, "\n"))
+    File.write!(Path.join(screens, "garbled"), @garbled)
 
     menu!(screens, release, "menu", @title)
     menu!(screens, release, "menu2", @title2)
@@ -297,7 +314,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
     dialogs = Keyword.get(opts, :dialogs, if(opts[:trust], do: [:trust], else: []))
     transcript = if opts[:transcript], do: "1", else: ""
     reloaded = if Keyword.get(opts, :reloaded, true), do: "1", else: ""
-    first = if opts[:menu], do: "menu", else: "idle"
+
+    first =
+      cond do
+        opts[:menu] -> "menu"
+        opts[:garbled] -> "garbled"
+        true -> "idle"
+      end
+
     suffix = Enum.map_join(dialogs, &"-#{&1}") <> if(opts[:transcript], do: "-tx", else: "")
     suffix = suffix <> if(opts[:menu], do: "-menu", else: "")
     suffix = suffix <> if(reloaded == "", do: "-silent", else: "")
@@ -616,7 +640,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     }
     paint() {
       printf '\\033[H\\033[2J'
-      if [ $screen = running ] || [ $screen = limit_wait ]; then
+      if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ]; then
         #{program!(:cat)} "#{screens}/$screen"
       elif [ $screen = trust ] || [ $screen = imports ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
@@ -674,7 +698,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     }
     # `box` is the text the box holds, `view` how it is drawn, `pastes` the pastes in it.
     box='' view='' pastes=0
-    [ $screen = idle ] && first
+    { [ $screen = idle ] || [ $screen = garbled ]; } && first
     [ $screen = running ] && announce busy && statusline
     [ $screen = limit_wait ] && announce busy
     # A menu among the startup dialogs is shown before the session file; a running one after it,
@@ -726,7 +750,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         break
       fi
       idle_at=$(($(ms) + #{idle} * 1000))
-      if [ $screen = limit_wait ]; then
+      if [ $screen = limit_wait ] || [ $screen = garbled ]; then
         continue
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
         # The marker moves; Enter answers its option, a lone Escape esc: the idle screen after,

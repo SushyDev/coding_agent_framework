@@ -54,9 +54,10 @@ defmodule CodingAgentFramework.Mailbox do
     (`Sessions.due_dir/2`, which each interactive start of the agent may read by `--add-dir`),
     and the line pasted names that file in backticks, framed with the row's sender
     (`Transport.pointer_line/2`, `Transport.Typed.pointer/2`, F-172). A row whose text the
-    `Inlet` refused (a control character other than newline and tab), or one too long with no
-    `home:`, is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake` and
-    `WaitBound`). With the session idle and no waiter held, the wake line, `[framework] a
+    `Inlet` refused (a control character other than newline and tab), one too long with no
+    `home:`, or one the `Inlet` refused on its session's screen (a pane it cannot read, F-540),
+    is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake`, `WaitBound` and
+    `ScreenRefused`; `Transport.Typed.stuck?/1`). With the session idle and no waiter held, the wake line, `[framework] a
     message is waiting for you. [wake <uuid>]` (`Transport.Typed.wake/1`, the row's uuid in a
     mark that is never a delivery's), is typed once in its place, its mark (`woke_at`) written
     before its keys: that turn's end brings a waiter, which carries the row whole. `wait_bound:`
@@ -941,7 +942,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     # A row the Inlet refused waits for its wait bound, which runs from that refusal (F-240).
     for %{status: "queued"} = m <- Table.open_rows(s.db),
-        Transport.Typed.text_refused?(m.attempt),
+        Transport.Typed.stuck?(m.attempt),
         do: wait_timer(s, m)
 
     {:noreply, settle(s, true)}
@@ -2305,7 +2306,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp interactive(s, m, srow, %{held: {:ok, true}}), do: hand(s, m, srow)
 
   defp interactive(s, m, srow, %{held: held, turn: turn}) do
-    refused = Transport.Typed.text_refused?(m.attempt)
+    refused = Transport.Typed.stuck?(m.attempt)
 
     cond do
       # Only a waiter known absent: an unread one may be there, and its turn not ended.
@@ -2893,7 +2894,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp refused(s, m) do
     m = Table.get(s.db, m.id)
 
-    if Transport.Typed.text_refused?(m.attempt) do
+    if Transport.Typed.stuck?(m.attempt) do
       wait_timer(s, m)
       send(self(), :bound)
     end

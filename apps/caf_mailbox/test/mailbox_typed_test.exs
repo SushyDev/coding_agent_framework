@@ -152,6 +152,36 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, long)
   end
 
+  # BlindSettles (Break_Delivery_ScreenAgain, F-540): a session whose pane the Inlet cannot read
+  # while its session file reads idle. The first typed write is refused on the screen, and the
+  # row is never marked again: one wake line, which the screen refuses too, then undelivered at
+  # the wait bound, its sender told, and the row behind it goes the same way. Before, each pass
+  # marked and refused the row again, for hours, and the row behind it waited.
+  test "a row the screen refuses is not typed again, and the wait bound settles it", ctx do
+    main(ctx, garbled: true)
+    stop_supervised!(Mailbox)
+    opts = Keyword.put(ctx.mopts, :wait_bound, scaled(1_000))
+    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :blind))
+    {:ok, {:queued, one}} = Mailbox.message(mailbox, "d1", "main", "one")
+    {:ok, {:queued, two}} = Mailbox.message(mailbox, "d1", "main", "two")
+
+    for id <- [one, two] do
+      assert {:ok, row} = settled(mailbox, ctx.mtable, id)
+
+      assert %{status: "undelivered", attempt: attempt, woke_at: woke_at} = row
+      assert attempt == ~s(["wait_bound",["screen","unrecognized"]])
+      assert is_integer(woke_at)
+
+      assert [%{from_agent: "framework", to_agent: "d1", text: text}] =
+               for(r <- Table.rows(ctx.mtable), r.kind == "notice", r.reply_to == row.uuid, do: r)
+
+      assert text == "undelivered: message #{id} to main, after #{div(scaled(1_000), 1000)} s"
+    end
+
+    assert ScreenStandIn.submitted(ctx.dir) == []
+    assert {:ok, []} = Mailbox.open_to(mailbox, "main")
+  end
+
   # Break_Delivery_SettleEarly's guard (the take bound): with no user line past it, the row is
   # due again, first, under its same uuid, and typed again. The row behind it waits only that
   # long, and goes once the retry is delivered (F-277).
@@ -453,6 +483,19 @@ defmodule CodingAgentFramework.MailboxTypedTest do
         if ready?.(row), do: {:ok, row}, else: row
       end,
       scaled(10_000)
+    )
+  end
+
+  # Waits for row `id` to leave the open rows, cueing `mailbox` at each look: the wait bound's
+  # own timer settles it, and a cue reads the session again.
+  defp settled(mailbox, mtable, id) do
+    await(
+      fn ->
+        cued(mailbox, %{topic: "sessions:test:work", ids: []})
+        row = Table.get(mtable, id)
+        if row.status in ["queued", "sending"], do: row, else: {:ok, row}
+      end,
+      scaled(20_000)
     )
   end
 
