@@ -1,0 +1,114 @@
+defmodule CodingAgentFramework.CliCase do
+  @moduledoc """
+  The case of the CLI tier (`mix test.cli`, tag `:cli`): the example app's tree, as
+  `CodingAgentFramework.RealCase` starts it, running the Claude Code `devenv.nix` pins against a
+  scripted model (`CodingAgentFramework.ScriptedApi`), never a real model or a real account.
+
+  Each test has a home of its own under the test VM's directory, outside every repository, with
+  its own tmux server. Accounts `one` and `two` are throwaway config directories: the onboarding
+  marked done, and a credentials file of placeholder tokens with the profile scope, so the CLI
+  runs as on a subscription and makes its account calls (`docs/cli-screens.md`, Endpoints).
+  `launch.claude` is a script in the home that adds the server's variables and turns telemetry
+  and error reports off, then runs the pinned CLI. caf's own launch adds the updater's switch.
+
+  A test that asserts a reading caf gets wrong today asserts the right one, and is tagged
+  `cli: :known_gap` and `known_gap: "<finding>"`, so `mix test.cli` (`--only cli:true`) leaves
+  it out and `mix test.cli --include known_gap` runs it.
+  """
+
+  use ExUnit.CaseTemplate
+
+  alias CodingAgentFramework.Example.Run
+  alias CodingAgentFramework.Sessions.Limit
+  alias CodingAgentFramework.{RealCase, ScriptedApi, Screen, TestHost, Usage}
+
+  # The release the scenarios' screens were measured on (F-506).
+  @release "2.1.322"
+
+  using do
+    quote do
+      import CodingAgentFramework.RealCase
+      import CodingAgentFramework.CliCase
+      @moduletag :cli
+      # A limit's own wait runs about 90 s past its reset (F-506); each test bounds its waits.
+      @moduletag timeout: 900_000
+    end
+  end
+
+  @doc """
+  Starts the scripted server with `script` and the example app's tree against it, as
+  `RealCase.start_tree!/3` does, in a new home. Answers `RealCase`'s context with `api` added.
+  """
+  def start_cli_tree!(name, script) do
+    home = TestHost.test_dir()
+
+    {:ok, api} =
+      ExUnit.Callbacks.start_supervised(
+        {ScriptedApi, dir: Path.join(home, "api"), script: script}
+      )
+
+    for account <- ~w(one two), do: seed!(Path.join([home, "accounts", account, "claude"]))
+    launch = %{"user" => TestHost.user(), "claude" => wrapper!(home, ScriptedApi.env(api))}
+    ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
+    Map.put(ctx, :api, api)
+  end
+
+  defp seed!(dir) do
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, ".claude.json"), JSON.encode!(%{hasCompletedOnboarding: true}))
+
+    oauth = %{
+      accessToken: "sk-ant-oat01-cli-tier-placeholder",
+      refreshToken: "sk-ant-ort01-cli-tier-placeholder",
+      expiresAt: System.os_time(:millisecond) + 30 * 86_400_000,
+      scopes: ~w(user:inference user:profile user:sessions:claude_code),
+      subscriptionType: "max"
+    }
+
+    File.write!(Path.join(dir, ".credentials.json"), JSON.encode!(%{claudeAiOauth: oauth}))
+  end
+
+  defp wrapper!(home, vars) do
+    vars = vars ++ [{"DISABLE_TELEMETRY", "1"}, {"DISABLE_ERROR_REPORTING", "1"}]
+    words = Enum.map(vars, fn {k, v} -> "'#{k}=#{v}'" end)
+    # devenv's pinned CLI, the example config's own default for `launch.claude`.
+    claude = System.fetch_env!("CAF_CLAUDE")
+    path = Path.join([home, "bin", "claude"])
+    File.mkdir_p!(Path.dirname(path))
+    env = TestHost.program!(:env)
+    File.write!(path, "#!/bin/sh\nexec #{env} #{Enum.join(words, " ")} '#{claude}' \"$@\"\n")
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  @doc "What caf's `Screen` reads of agent `name`'s pane now."
+  def reading(ctx, name), do: Screen.read(RealCase.capture(ctx, name, true), @release)
+
+  @doc "Agent `name`'s limit mark, its row's `usage_limit` field (`Sessions.Limit.of/1`)."
+  def mark(ctx, name), do: Limit.of(RealCase.row(ctx, name))
+
+  @doc "Account `account`'s row as `Usage` reads it, or nil."
+  def usage(ctx, account) do
+    case Usage.readings(Run.parts(ctx.run).usage) do
+      {:ok, %{readings: readings}} -> readings[account]
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Waits until `check` answers `{:ok, value}`, then answers it. A failure names `what`, the
+  agent's screen and caf's three readings of it.
+  """
+  def await_reading!(ctx, name, what, check, ms) do
+    RealCase.await!(ctx, "#{what} (#{readings(ctx, name)})", check, ms, name)
+  end
+
+  @doc "caf's readings of agent `name`, in one line: the screen, the mark, the account's row."
+  def readings(ctx, name) do
+    row = RealCase.row(ctx, name)
+    account = row && row.account
+
+    "screen #{inspect(reading(ctx, name), limit: 8)}; mark #{inspect(mark(ctx, name))}; " <>
+      "usage of #{account} #{inspect(account && usage(ctx, account))}"
+  end
+end

@@ -11,8 +11,10 @@ defmodule CodingAgentFramework.MixProject do
   end
 
   # The end-to-end run against the real Claude Code (F-223): only `caf_real`'s tests, tagged
-  # `:real`, which every other run leaves out.
-  def cli, do: [preferred_envs: ["test.real": :test]]
+  # `:real`, which every other run leaves out. The CLI tier (F-507): the pinned Claude Code
+  # against a scripted model, the tests tagged `:cli`; one tagged `cli: :known_gap` asserts a
+  # reading caf gets wrong today, and runs only with `--include known_gap`.
+  def cli, do: [preferred_envs: ["test.real": :test, "test.cli": :test]]
 
-  defp aliases, do: ["test.real": ["test --only real"]]
+  defp aliases, do: ["test.real": ["test --only real"], "test.cli": ["test --only cli:true"]]
 end

@@ -54,14 +54,15 @@ defmodule CodingAgentFramework.RealCase do
   project `demo` cloned from a new bare origin, main session `demo-main` declared. Answers the
   context the helpers below take; the tree is stopped and its tmux server ended at the test's end.
   `adjust` takes the parsed config and answers the one the tree starts on, for a test that needs
-  a field the config file does not name.
+  a field the config file does not name. `given` replaces top-level keys of the config file:
+  the CLI tier (`CodingAgentFramework.CliCase`) gives its own `home` and `launch`.
   """
-  def start_tree!(name, adjust \\ & &1) do
+  def start_tree!(name, adjust \\ & &1, given \\ %{}) do
     # The setup's home is the suite's own. A login is kept by its config directory's path
     # (macOS's Keychain names the path), so another home's link to it is logged out: the trees
     # start on the setup's home itself, one at a time (F-215 holds the home). Each run has its
     # own project, origin and agent names, so an earlier run's ended rows never collide.
-    home = setup_dir()
+    home = given["home"] || setup_dir()
     run_id = "r" <> Integer.to_string(System.os_time(:second), 36)
     project = String.downcase(name <> run_id)
     main = project <> "-main"
@@ -84,6 +85,7 @@ defmodule CodingAgentFramework.RealCase do
       "launch" => %{"user" => TestHost.user()}
     }
 
+    config = Map.merge(config, given)
     {:ok, c} = ConfigFile.parse(JSON.encode!(config), System.get_env())
     c = adjust.(c)
     {:ok, run} = Run.start(c)
@@ -351,10 +353,11 @@ defmodule CodingAgentFramework.RealCase do
   end
 
   @doc """
-  The suite's records folder (F-239): `records` in the setup's home, as `docs/e2e.md`'s step 0
-  keeps a run's readings in a folder of their own. Made when first written.
+  The suite's records folder (F-239): `records` in the run's home (the setup's, or a CLI tier
+  test's own), as `docs/e2e.md`'s step 0 keeps a run's readings in a folder of their own. Made
+  when first written.
   """
-  def records_dir, do: Path.join(setup_dir(), "records")
+  def records_dir(ctx), do: Path.join(ctx.home, "records")
 
   @doc """
   Writes agent `name`'s pane into the records folder as `<project>-<what>.txt` (plain) and
@@ -365,7 +368,7 @@ defmodule CodingAgentFramework.RealCase do
       record_screen!(ctx, ctx.main, "reload-1", "answer: {:ok, %{done: :reloaded}}")
   """
   def record_screen!(ctx, name, what, note \\ "") do
-    dir = records_dir()
+    dir = records_dir(ctx)
     File.mkdir_p!(dir)
     base = Path.join(dir, "#{ctx.project}-#{what}")
     {width, _} = tmux(ctx, ["display-message", "-p", "-t", "=#{name}:", "\#{pane_width}"])
@@ -380,8 +383,8 @@ defmodule CodingAgentFramework.RealCase do
   answers its path.
   """
   def record(ctx, what, text) do
-    File.mkdir_p!(records_dir())
-    path = Path.join(records_dir(), "#{ctx.project}-#{what}.txt")
+    File.mkdir_p!(records_dir(ctx))
+    path = Path.join(records_dir(ctx), "#{ctx.project}-#{what}.txt")
     File.write!(path, text)
     path
   end
@@ -416,7 +419,7 @@ defmodule CodingAgentFramework.RealCase do
       {answer, dir} = press(ctx, ctx.main, "dialog:main:trust", "Yes, I trust this folder")
   """
   def press(ctx, name, id, label) do
-    prefix = Path.join(records_dir(), "#{ctx.project}-press-")
+    prefix = Path.join(records_dir(ctx), "#{ctx.project}-press-")
     dir = "#{prefix}#{length(Path.wildcard(prefix <> "*")) + 1}-#{slug(label)}"
     File.mkdir_p!(Path.join(dir, "frames"))
     write_pane!(ctx, name, Path.join(dir, "before"))

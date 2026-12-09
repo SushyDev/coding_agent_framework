@@ -19,6 +19,9 @@ defmodule CafTest.MixProject do
     ]
   end
 
+  # `ScriptedApi` ends TLS with an authority it makes.
+  def application, do: [extra_applications: [:ssl, :public_key]]
+
   # The aids compile only for tests, as they did under test/support.
   defp elixirc_paths(:test), do: ["lib"]
   defp elixirc_paths(_), do: []

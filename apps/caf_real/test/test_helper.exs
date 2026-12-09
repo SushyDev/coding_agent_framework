@@ -10,11 +10,11 @@ IO.puts(
     "test timeout #{CodingAgentFramework.TestHost.test_timeout()} ms"
 )
 
-# The real Claude Code runs only under `mix test.real` (`--only real`); every other run of the
-# suite, the gates' among them, leaves these tests out.
-# Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
+# The real Claude Code runs only under `mix test.real` (`--only real`) and `mix test.cli`
+# (`--only cli:true`); every other run of the suite, the gates' among them, leaves these tests
+# out. Each test's own timeout is ExUnit's 60 s, scaled as its waits are (F-342).
 ExUnit.start(
   timeout: CodingAgentFramework.TestHost.test_timeout(),
-  exclude: [:real],
+  exclude: [:real, :cli, :known_gap],
   assert_receive_timeout: 5_000
 )
