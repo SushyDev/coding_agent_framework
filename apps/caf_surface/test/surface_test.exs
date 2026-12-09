@@ -937,8 +937,10 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, _} = Application.ensure_all_started(:inets)
     headers = for {k, v} <- headers, do: {to_charlist(k), to_charlist(v)}
 
+    # A call's id is its tool's name, or the input's `id`, so a resent call is a call of its own.
     post_input = fn event, tool, input ->
-      body = %{"hook_event_name" => event, "session_id" => "s1", "tool_use_id" => tool}
+      {id, input} = Map.pop(input, "id", tool)
+      body = %{"hook_event_name" => event, "session_id" => "s1", "tool_use_id" => id}
       body = JSON.encode!(Map.merge(body, %{"tool_name" => tool, "tool_input" => input}))
       request = {to_charlist(url), headers, ~c"application/json", body}
       {:ok, {{_, 200, _}, _, answer}} = :httpc.request(:post, request, [timeout: 10_000], [])
@@ -971,7 +973,7 @@ defmodule CodingAgentFramework.SurfaceTest do
              "Send exactly this command: exec </dev/null; ls\n"
 
     refute Map.has_key?(answer, "updatedInput")
-    closed = %{background | "command" => "exec </dev/null; ls"}
+    closed = %{background | "command" => "exec </dev/null; ls"} |> Map.put("id", "resent")
     assert post_input.("PreToolUse", "Bash", closed) == ""
     # The hook reached the live `Mailbox` through its lookup.
     mailbox = parts.mailbox
