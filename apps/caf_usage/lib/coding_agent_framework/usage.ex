@@ -422,17 +422,17 @@ defmodule CodingAgentFramework.Usage do
     row = base(cached)
 
     with {:ok, row} <- take_windows(row, fact[:windows], at),
-         {:ok, row} <- take_limit(row, fact[:limit], evidence, now),
+         {:ok, row} <- take_limit(row, fact[:limit], Map.put(evidence, "at", at), now),
          do: {:ok, drop_foreign(row, now)}
   end
 
   defp taken(_cached, _fact, _now), do: {:refused, {:bad, :fact}}
 
-  # F-498: a move copies a session's transcript, its limit lines included, under the account it
-  # moves to, and every transcript under an account is read as that account's. A limit whose
-  # reset is not the account's own current window, while the account's reading of that window
-  # is under its limit, was reached on another account: it is not this account's. A limit the
-  # account reached names its own window's reset, or its reading is full, so it stays.
+  # F-498 (b): the account's own reading of the limit's current window, under its limit, decides
+  # against a limit that names another reset (a record copied from another account) or that is
+  # older than the reading (a line read late, as after a restart). Such a limit is not taken,
+  # and one held is dropped (`AccountLimit.tla`'s Drops). A limit the account reached names its
+  # own reset, and a reading after it shows the window full, so it stays.
   defp drop_foreign(row, now) do
     if foreign?(row, now),
       do: %{row | limited_until: nil, limit_window: nil, can_spend: nil, evidence: nil},
@@ -441,17 +441,29 @@ defmodule CodingAgentFramework.Usage do
 
   defp foreign?(row, now) do
     with at when is_integer(at) <- row[:limited_until],
-         {used, resets} <- window_keys(row[:limit_window]),
+         {used, resets, seen} <- window_keys(row[:limit_window]),
          share when is_number(share) <- row[used],
-         own when is_integer(own) <- row[resets] do
-      own > now and share < 100 and abs(own - at) > @same_window
+         own when is_integer(own) <- row[resets],
+         true <- own > now and share < 100 do
+      abs(own - at) > @same_window or newer?(row[seen], row[:evidence])
     else
       _ -> false
     end
   end
 
-  defp window_keys("seven_day"), do: {:used, :resets_at}
-  defp window_keys("five_hour"), do: {:five_used, :five_resets_at}
+  # The reading (ms) was seen after the limit was reached; a limit taken before this unit names
+  # no time.
+  defp newer?(seen, evidence) when is_integer(seen) and is_binary(evidence) do
+    case JSON.decode(evidence) do
+      {:ok, %{"at" => at}} when is_integer(at) -> seen > at
+      _ -> false
+    end
+  end
+
+  defp newer?(_seen, _evidence), do: false
+
+  defp window_keys("seven_day"), do: {:used, :resets_at, :seen_at}
+  defp window_keys("five_hour"), do: {:five_used, :five_resets_at, :five_seen_at}
   defp window_keys(_window), do: nil
 
   defp take_windows(row, nil, _at), do: {:ok, row}
@@ -521,11 +533,14 @@ defmodule CodingAgentFramework.Usage do
       with %{record: %{} = record, uuid: uuid} = line <- Map.get(row, :limit),
            true <- state.lines[key] != uuid do
         evidence = %{"source" => "transcript", "session" => row.session_id, "line" => uuid}
-        fact = %{at: line_time(line.at, row.written_at), evidence: evidence, limit: record}
+        at = line_time(line.at, row.written_at)
+        fact = %{at: at, evidence: evidence, limit: record}
         state = %{state | lines: Map.put(state.lines, key, uuid)}
 
-        case taken(state.cache[account], fact, state.clock.()) do
-          {:ok, new} -> state |> write(%{account => new}, false) |> elem(1)
+        with false <- copied?(row, at),
+             {:ok, new} <- taken(state.cache[account], fact, state.clock.()) do
+          state |> write(%{account => new}, false) |> elem(1)
+        else
           _ -> state
         end
       else
@@ -542,6 +557,15 @@ defmodule CodingAgentFramework.Usage do
   end
 
   defp line_time(_at, written_at), do: written_at
+
+  # F-498 (a): a line written up to the transcript's last copy here was written on another
+  # account, or before the session left this one (`AccountLimit.tla`'s Marked).
+  defp copied?(%{path: path}, at) when is_binary(path) do
+    copied = Transcripts.Copy.copied_at(path)
+    is_integer(copied) and at <= copied
+  end
+
+  defp copied?(_row, _at), do: false
 
   defp account_of(accounts, path) when is_binary(path) do
     Enum.find_value(accounts.names, {:refused, :no_account}, fn name ->

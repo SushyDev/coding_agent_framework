@@ -106,8 +106,16 @@ defmodule CodingAgentFramework.UsageTest do
     assert_receive %{topic: "usage:h:a", ids: [_]}
     {:ok, %{readings: %{"a" => a}}} = Usage.readings(usage)
 
-    assert %{limited_until: until, limit_window: "seven_day", can_spend: false, evidence: ^ev} = a
+    assert %{
+             limited_until: until,
+             limit_window: "seven_day",
+             can_spend: false,
+             evidence: evidence
+           } = a
+
     assert until == @now + 600
+    # The evidence names when the limit was reached (F-498).
+    assert evidence == Map.put(ev, "at", @now * 1000)
     {:ok, conn} = Allowance.open(db)
     assert Allowance.check(conn, "a", now: @now) == {:spent, (@now + 600) * 1000}
 
@@ -173,6 +181,34 @@ defmodule CodingAgentFramework.UsageTest do
     assert {:ok, %{readings: %{"b" => %{limited_until: ^until}}}} = Usage.readings(usage)
   end
 
+  # F-498 (b): AccountLimit.tla's Drops, and OwnLimitHeld.
+  test "the account's newer reading of a limit's own window, under its limit, drops the limit" do
+    %{usage: usage} = start(~w(a b c), clock: fn -> @now end)
+    reset = @now + 5 * 86_400
+    ev = %{"source" => "transcript", "session" => "s1"}
+    limit = %{"status" => "rejected", "resetsAt" => reset, "rateLimitType" => "seven_day"}
+    week = &%{"seven_day" => %{"utilization" => &1, "resetsAt" => reset}}
+    at = @now * 1000
+
+    # A reading under the limit from before the limit was reached does not decide.
+    for x <- ~w(a b) do
+      assert {:ok, _} = Usage.take(usage, x, %{at: at - 1, evidence: ev, windows: week.(0.97)})
+      assert {:ok, %{ids: [_]}} = Usage.take(usage, x, %{at: at, evidence: ev, limit: limit})
+    end
+
+    # A newer reading of the full window keeps it; one under the limit drops it.
+    assert {:ok, _} = Usage.take(usage, "a", %{at: at + 1, evidence: ev, windows: week.(1)})
+    assert {:ok, _} = Usage.take(usage, "b", %{at: at + 1, evidence: ev, windows: week.(0.97)})
+    assert {:ok, %{readings: r}} = Usage.readings(usage)
+    assert %{limited_until: ^reset, used: 100.0} = r["a"]
+    assert %{limited_until: nil, evidence: nil, used: 97.0} = r["b"]
+
+    # A line read late, as after a restart, older than a reading under the limit: not taken.
+    assert {:ok, _} = Usage.take(usage, "c", %{at: at + 1, evidence: ev, windows: week.(0.97)})
+    assert {:ok, %{ids: []}} = Usage.take(usage, "c", %{at: at, evidence: ev, limit: limit})
+    assert {:ok, %{readings: %{"c" => %{limited_until: nil}}}} = Usage.readings(usage)
+  end
+
   defmodule FakeStream do
     @moduledoc "A stand-in of `Stream`'s `rows/2`: the rows an Agent holds."
     def rows(agent, _opts), do: {:ok, %{rows: Agent.get(agent, & &1)}}
@@ -213,7 +249,7 @@ defmodule CodingAgentFramework.UsageTest do
     {:ok, %{readings: %{"b" => b}}} = Usage.readings(usage)
     assert %{limited_until: until, limit_window: "seven_day"} = b
     assert until == @now + 600
-    assert b.evidence == %{"source" => "transcript", "session" => "s1", "line" => "l1"}
+    assert %{"source" => "transcript", "session" => "s1", "line" => "l1", "at" => _} = b.evidence
 
     # The same line read again adds nothing; a later limit's line replaces it.
     put.(line.("l1", @now + 600))
@@ -222,6 +258,61 @@ defmodule CodingAgentFramework.UsageTest do
     assert_receive %{topic: "usage:h:b", ids: [_]}
     assert {:ok, %{readings: %{"b" => %{limited_until: later}}}} = Usage.readings(usage)
     assert later == @now + 900
+  end
+
+  # F-498 (a): AccountLimit.tla's Marked. A move (the Mover) and a resume on another account
+  # (Mains) both copy by `Transcripts.Copy`, so its marker closes both.
+  test "a limit line a copy brought is never the account's; one written after the copy is" do
+    alias CodingAgentFramework.Transcripts
+
+    dir = TestHost.test_dir()
+    tdb = Path.join(dir, "transcripts.db")
+    {:ok, conn} = Transcripts.Table.open(tdb)
+    %{usage: usage} = start(~w(a b), transcripts_db: tdb, clock: fn -> @now end)
+
+    line = fn uuid, at, resets ->
+      JSON.encode!(%{
+        "type" => "assistant",
+        "uuid" => uuid,
+        "timestamp" => at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+        "isApiErrorMessage" => true,
+        "apiError" => "usage_limit_reached",
+        "quotaLimits" => %{
+          "status" => "rejected",
+          "resetsAt" => resets,
+          "rateLimitType" => "seven_day"
+        },
+        "message" => %{"id" => uuid, "stop_reason" => "stop_sequence", "content" => []}
+      }) <> "\n"
+    end
+
+    # The session hit the limit on its first account, then was copied to b, with no reading
+    # of b at all.
+    {from, to} = {Path.join(dir, "from"), Path.join(dir, "to")}
+    {:ok, source} = Transcripts.path(from, "/srv/app", "s1")
+    File.mkdir_p!(Path.dirname(source))
+    File.write!(source, line.("l1", System.os_time(:millisecond) - 60_000, @now + 600))
+    :ok = Transcripts.Copy.copy(from, to, "/srv/app", "s1")
+    {:ok, copy} = Transcripts.path(to, "/srv/app", "s1")
+    copied = Transcripts.Copy.copied_at(copy)
+
+    put = fn bytes ->
+      {:ok, fold} = Transcripts.Fold.take(Transcripts.Fold.new(), bytes)
+      row = %{path: copy, fold: fold, rewrites: 0, problem: nil}
+      Transcripts.Table.write(conn, "h", [{"b", [{"s1", row}]}], @now * 1000)
+      :ok = Usage.cue(usage, %{topic: "transcripts:h:b", ids: [1]})
+    end
+
+    put.(File.read!(copy))
+    refute_receive %{topic: "usage:h:b"}, 200
+    refute match?({:ok, %{readings: %{"b" => _}}}, Usage.readings(usage))
+
+    # The session hits b's own limit after the copy: that line is b's.
+    put.(File.read!(copy) <> line.("l2", copied + 1, @now + 900))
+    assert_receive %{topic: "usage:h:b", ids: [_]}
+    assert {:ok, %{readings: %{"b" => b}}} = Usage.readings(usage)
+    assert b.limited_until == @now + 900
+    assert %{"line" => "l2"} = b.evidence
   end
 
   test "a headless session's stream gives the windows and the limit, on its cue" do
@@ -272,7 +363,7 @@ defmodule CodingAgentFramework.UsageTest do
     {:ok, %{readings: %{"b" => b}}} = Usage.readings(usage)
     assert %{used: 41.0, five_used: 100.0, limited_until: until, can_spend: false} = b
     assert until == @now + 600
-    assert b.evidence == %{"source" => "stream", "session" => "s1"}
+    assert %{"source" => "stream", "session" => "s1", "at" => _} = b.evidence
 
     # A status line written before the stream's reading does not replace it.
     {:ok, path} = Accounts.usage_file(accounts, "b")

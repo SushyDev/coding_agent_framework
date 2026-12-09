@@ -5802,14 +5802,24 @@ liveness `ForeignCleared`; `Current` requires a limit that belongs, and `Continu
 the record's own conversation. `Break_Limit_KeepForeign` (the design before) fails
 `NoAgentLeftLimited`.
 
-The account's record follows the same rule. A move copies the session's transcript, its limit
-lines included, under the account it moves to, and `Usage` reads every transcript under an
-account as that account's. So a limit reached on one account marked the next one too, and every
-start there waited for the first account's reset. Now `Usage` takes no limit whose reset is not
-the account's own current window while the account's reading of that window is under its
-limit, and drops one it holds once such a reading comes. A limit the account reached names its
-own window's reset, or its reading is full, so it stays. `Limit.tla`'s `ReadCopied` and
-`NoCopiedMark` state it; `Break_Limit_CopiedMarks` (the design before) fails.
+The account's record follows the same rule. A move (the `Mover`) and a resume on another
+account (`Mains`) copy the session's transcript, its limit lines included, under the other
+account, and `Usage` reads every transcript under an account as that account's. So a limit
+reached on one account marked the next one too, and every start there waited for the first
+account's reset. Two rules close every path (`AccountLimit.tla`):
+
+- **A copy's lines are not the account's.** `Transcripts.Copy` writes the copy's time beside
+  the transcript (`<session id>.copied`). `Usage` takes no limit line written up to it.
+- **The account's own reading decides.** When the account's reading of the limit's window is
+  current and under its limit, it decides against a limit that names another reset, or that is
+  older than the reading. Such a limit is not taken, and one held is dropped when such a
+  reading comes. This catches a copy with no marker (made before F-498, or by hand) and a line
+  read again after `Usage` restarts. A limit the account reached names its own reset, and a
+  reading after it shows the window full, so it stays.
+
+`Break_AccountLimit_MoveCopyTaken`, `_ResumeCopyTaken`, `_TakeLate`, `_KeepAgainstReading` and
+`_DropOlderReading` fail; `Limit.tla`'s `Break_Limit_CopiedMarks` is the design before at the
+agent's level.
 
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
