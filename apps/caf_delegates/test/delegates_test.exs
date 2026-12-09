@@ -161,6 +161,40 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStop do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldStart do
+  @moduledoc false
+  # Plays `Sessions` for a start under way (F-511): every call goes to the real `Sessions`, but
+  # the first start is held, before Sessions writes its agent row, and announced to the test.
+  # The test releases it to the real `Sessions`.
+  use GenServer
+
+  def start_link({sessions, test}), do: GenServer.start_link(__MODULE__, {sessions, test})
+
+  def release(standin), do: GenServer.call(standin, :release, 60_000)
+
+  @impl true
+  def init({sessions, test}), do: {:ok, %{sessions: sessions, test: test, held: nil, armed: true}}
+
+  @impl true
+  def handle_call(:release, _from, %{held: {from, request}} = s) do
+    GenServer.reply(from, GenServer.call(s.sessions, request, 60_000))
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call({{:start, name, _, _, _, _}, _timeout} = request, from, %{armed: true} = s) do
+    send(s.test, {:start_held, name})
+    {:noreply, %{s | held: {from, request}, armed: false}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.OpenOnce do
   @moduledoc false
   # Plays `Mailbox` for an own end (F-437): every call goes to the real `Mailbox`, but once armed,
@@ -367,6 +401,34 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :starting}]}} =
              start(ctx, "app", "unit/two")
+  end
+
+  # F-511 (F-505's new-1): a start whose call to Sessions is under way holds its parent's seat
+  # before Sessions writes its agent row. Delegate.tla's CapHeld (config Delegate_Cap), which
+  # Break_Delegate_CapSkipsStarting breaks as the code did.
+  test "a start under way at Sessions holds its parent's seat", ctx do
+    {standin, first} = start_held(ctx)
+
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :starting}]}} =
+             start(ctx, "app", "unit/two")
+
+    :ok = __MODULE__.HeldStart.release(standin)
+    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, 30_000)
+  end
+
+  # F-511: the parent of a start under way at Sessions finds it as starting, and no other agent
+  # does. With no parent on the start, its own parent was refused `:no_delegate`.
+  test "a start under way at Sessions is its parent's to look at", ctx do
+    {standin, first} = start_held(ctx)
+
+    assert {:ok, %{status: "starting", offset: nil}} =
+             Delegates.fix_state(current(ctx), "main", "app-unit-one")
+
+    assert {:refused, {:no_delegate, "app-unit-one"}} =
+             Delegates.fix_state(current(ctx), "other", "app-unit-one")
+
+    :ok = __MODULE__.HeldStart.release(standin)
+    assert {:ok, %{name: "app-unit-one"}} = Task.await(first, 30_000)
   end
 
   # Delegate.tla's TurnEndsBare, BoundPasses and IdleTold: IdleToldOnce and IdleNoticed.
@@ -2485,6 +2547,22 @@ defmodule CodingAgentFramework.DelegatesTest do
       end,
       10_000
     )
+  end
+
+  # F-511: `main`'s start of `app-unit-one`, its call to Sessions held before Sessions writes
+  # its agent row. Answers the stand-in and the start's task.
+  defp start_held(ctx) do
+    standin = start_supervised!({__MODULE__.HeldStart, {ctx.sessions, self()}})
+    delegates = restart(ctx, sessions: standin)
+
+    first =
+      Task.async(fn ->
+        Delegates.start_delegate(delegates, "main", "app", "unit/one", "opus", "Review it.")
+      end)
+
+    assert_receive {:start_held, "app-unit-one"}, 10_000
+    assert session_row(ctx, "app-unit-one") == nil
+    {standin, first}
   end
 
   defp restart(ctx, more \\ []) do

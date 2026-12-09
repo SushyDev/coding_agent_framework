@@ -1117,7 +1117,9 @@ defmodule CodingAgentFramework.Delegates do
         answer
       end)
 
-    parent = with {parent, _} when is_binary(parent) <- start, do: parent, else: (_ -> nil)
+    # A start holds its parent's seat from here, before Sessions writes its agent row
+    # (Delegate.tla's CapHeld); a resume's agent row already names its parent.
+    parent = with {parent, _, _} when is_binary(parent) <- start, do: parent, else: (_ -> nil)
     put_in(s.pending[task.ref], %{id: row.id, from: from, parent: parent, name: row.name})
   end
 
