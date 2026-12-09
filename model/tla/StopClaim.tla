@@ -1,66 +1,93 @@
 ------------------------------ MODULE StopClaim ------------------------------
 (***************************************************************************)
-(* What a parent's stop compares between its claim and its act (F-513).    *)
-(* One delegate has finished its brief and its report was taken. Its       *)
-(* parent stops it: it reads the delegate's state, claims it, and the act  *)
-(* reads the state again and goes on only while the two are the same. The *)
-(* delegate's log can still grow at any time: hook output, a notice the   *)
-(* framework relays, a message delivered that starts a turn, the end of   *)
-(* that turn. Each such write moves the log's offset and nothing else of  *)
-(* what the claim holds (status, report, held requests, moving, ended).   *)
+(* What a stop of a delegate checks between its claim and its act (F-513), *)
+(* and what the operator's forced stop skips of it (F-516).                *)
 (*                                                                         *)
-(* A stop must never end a turn that runs (NoCutTurn). What tells a turn   *)
-(* that runs differs by kind:                                              *)
+(* A parent or the operator stops one delegate: it reads the delegate's    *)
+(* state, claims it, and the act reads the state again and goes on only   *)
+(* while the two are the same. The delegate's log can still grow at any   *)
+(* time: hook output, a notice the framework relays, a message delivered  *)
+(* that starts a turn, the end of that turn. Each such write moves the     *)
+(* log's offset and nothing else of what the claim holds.                  *)
+(*                                                                         *)
+(* A stop must never end a turn that runs (NoCutTurn), forced or not: a    *)
+(* forced stop still ends a session only once it reads idle (F-170). What  *)
+(* tells a turn that runs differs by kind:                                 *)
 (*   headless     `Stream`'s fold of the log, which may be one interval   *)
-(*                old. The claim reads that fold. The act reads the log   *)
-(*                again and compares offsets: equal offsets say no line   *)
-(*                came since the fold the claim read, so the fold's turn  *)
-(*                is the turn now, and `end_session` checks that turn.    *)
+(*                old. The act reads the log again and compares offsets: *)
+(*                equal offsets say the fold's turn is the turn now, and  *)
+(*                `end_session` checks that turn.                          *)
 (*   interactive  the session file, which `Sessions` reads in the step    *)
-(*                that ends the process (idle, and no row sending to it). *)
-(*                The offset is Intake's newest hook row, and it says      *)
-(*                nothing that read does not.                              *)
+(*                that ends the process. The offset is Intake's newest    *)
+(*                hook row, and it says nothing that read does not.       *)
 (* So a headless stop compares the offset, and an interactive stop leaves *)
-(* it out: an idle interactive delegate whose log still grows is stopped   *)
-(* (InteractiveStops).                                                     *)
+(* it out (InteractiveStops).                                              *)
+(*                                                                         *)
+(* The report, as the act reads it (`report`, the row's own or Mailbox's):*)
+(*   none        no reply: the brief's turn ended with none (F-454)        *)
+(*   readable    a reply the framework can still read as the report; it   *)
+(*               is taken only when TakeComes (not, the f-488 case)        *)
+(*   held        taken from the delegate, its delivery to the parent due  *)
+(*   delivered   the parent has it                                         *)
+(*   stuck       Mailbox settled it unknown, ended or kept: never clears  *)
+(*   unreported  a stop ended the delegate with none (F-454)               *)
+(* A stop that is not forced goes on only once the report is delivered or *)
+(* unreported, or, of an interactive delegate, is none (F-454), and with  *)
+(* no row open to the delegate. The operator's forced stop skips both     *)
+(* checks; a report none or readable is written unreported, and a held one*)
+(* stays held and is delivered as before: ending the process loses no     *)
+(* report taken from it. A row still starting has no turn the framework   *)
+(* knows of; its stop, forced or not, ends its held program (F-152) and   *)
+(* the start settles refused.                                              *)
 (*                                                                         *)
 (* Models these parts of CodingAgentFramework:                             *)
-(*   Delegates  `claimed/5` (the state a fix claims) and `fix/5`'s compare *)
-(*              of it, `unmoved/5` (a headless stop's read of its log);   *)
+(*   Delegates  `claimed/5` and `fix/5`'s compare, `unmoved/5`, the        *)
+(*              report checks of `fix_check/2` and of the stop's act      *)
+(*              (`unreported/4`), and `stop_starting/3`;                   *)
 (*   Sessions   an interactive stop's idle read of the session file;      *)
-(*   Stream     its fold of a headless log, and `end_session`'s check of  *)
-(*              the fold's turn;                                           *)
-(*   Mailbox    the rows open to the delegate (`open_to/2`);               *)
-(*   MCP        the parent's `stop`, asked again after a refusal.          *)
+(*   Stream     its fold of a headless log, and `end_session`'s check;    *)
+(*   Mailbox    the rows open to the delegate, the report's delivery;     *)
+(*   MCP        the stop, asked again after a refusal.                     *)
 (*                                                                         *)
-(* Left abstract: the claim's row in `Acts`, which is Claim.tla's and      *)
-(* Team.tla's (there a state is one number, `epoch`, and this spec says    *)
-(* which reads move it for a stop); the report's delivery, which is        *)
-(* Delegate.tla's; restarts; a forced stop, which skips only the open-row  *)
-(* check. The act is one step, as `Sessions` checks idle and the rows      *)
-(* sending in one step.                                                    *)
+(* Left abstract: the claim's row in `Acts` (Claim.tla, Team.tla); how a  *)
+(* report is read from a transcript (Delegate.tla); restarts. The act is  *)
+(* one step, as `Sessions` checks idle and the rows sending in one step;  *)
+(* the row's `unreported` write comes just before it in the code, so a cue*)
+(* after the process ends does not resume it (F-454).                      *)
 (*                                                                         *)
 (* Fairness: the framework's steps and a turn's end happen while they stay *)
-(* possible, and the parent asks again after each refusal. A write is not  *)
-(* fair and can come forever, between any claim and its act.               *)
+(* possible, and the stop is asked again after each refusal. A write is   *)
+(* not fair and can come forever, between any claim and its act. The take *)
+(* of a readable report is fair only when TakeComes.                       *)
 (*                                                                         *)
-(* Break: "none" is the design. Every other value is one wrong compare and *)
+(* Break: "none" is the design. Every other value is one wrong check and  *)
 (* has a Break_StopClaim_<value>.cfg that TLC must fail.                   *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
-    Kind,     \* "interactive" or "headless"
-    MaxMsgs,  \* messages sent to the delegate over the run
-    Break     \* "none", or the wrong compare (see Breaks)
+    Kind,       \* "interactive" or "headless"
+    MaxMsgs,    \* messages sent to the delegate over the run
+    Force,      \* the stop is the operator's forced one
+    Reports,    \* the reports the delegate may have when the stop begins
+    Starting,   \* whether the row may still be starting when the stop begins
+    TakeComes,  \* a readable report is taken in the end
+    Break       \* "none", or the wrong check (see Breaks)
 
 Breaks == {
     "none",
     "OffsetInStopClaim",  \* an interactive stop compares the offset too (the bug F-513 fixed)
-    "NoOffsetHeadless"    \* a headless stop leaves the offset out
+    "NoOffsetHeadless",   \* a headless stop leaves the offset out
+    "ForceChecksReport",  \* a forced stop still checks the report (the bug F-516 fixed)
+    "StopSkipsReport",    \* a stop that is not forced skips the report check
+    "StartingRefused"     \* a stop of a starting row is refused report none
 }
 
-ASSUME Kind \in {"interactive", "headless"} /\ MaxMsgs \in Nat /\ Break \in Breaks
+AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
+
+ASSUME /\ Kind \in {"interactive", "headless"} /\ MaxMsgs \in Nat /\ Break \in Breaks
+       /\ Force \in BOOLEAN /\ Reports \subseteq AllReports /\ Starting \in BOOLEAN
+       /\ TakeComes \in BOOLEAN
 
 VARIABLES
     turn,      \* "idle" or "running": the delegate's turn
@@ -68,12 +95,17 @@ VARIABLES
     msgs,      \* the messages sent so far
     behind,    \* a line came since Stream last folded the log
     foldTurn,  \* the turn as Stream last folded it
-    pc,        \* the parent's stop: "none", "claimed" or "stopped"
+    pc,        \* the stop: "none", "claimed" or "stopped"
     moved,     \* the offset now differs from the one the claim read
     ended,     \* the delegate's process ended
-    cut        \* ghost: the stop ended a turn that ran
+    cut,       \* ghost: the stop ended a turn that ran
+    report,    \* the report (see above)
+    starting,  \* the row is still starting: its start not confirmed
+    early,     \* the stop claimed the row while it was starting
+    atStop     \* ghost: <<report, open>> when the stop acted, or <<>>
 
-vars == <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut>>
+vars == <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting, early,
+          atStop>>
 
 \* Whether the stop's compare holds the offset.
 OffsetCompared ==
@@ -82,79 +114,163 @@ OffsetCompared ==
 \* What the act reads as idle: the session file now, or Stream's fold.
 ReadIdle == IF Kind = "interactive" THEN turn = "idle" ELSE foldTurn = "idle"
 
+\* The report checks of `fix_check/2` and the act: delivered, unreported, or an
+\* interactive delegate's none (F-454; its act already reads it idle).
+ReportLets ==
+    \/ report \in {"delivered", "unreported"}
+    \/ report = "none" /\ Kind = "interactive"
+
+\* What a forced stop skips: the report checks and the open rows.
+Skips == (Force /\ Break # "ForceChecksReport") \/ Break = "StopSkipsReport"
+
 TypeOK ==
     /\ turn \in {"idle", "running"} /\ open \in BOOLEAN /\ msgs \in 0..MaxMsgs
     /\ behind \in BOOLEAN /\ foldTurn \in {"idle", "running"}
     /\ pc \in {"none", "claimed", "stopped"}
     /\ moved \in BOOLEAN /\ ended \in BOOLEAN /\ cut \in BOOLEAN
+    /\ report \in AllReports /\ starting \in BOOLEAN /\ early \in BOOLEAN
+    /\ atStop \in {<<>>} \cup (AllReports \X BOOLEAN)
 
 Init ==
     /\ turn = "idle" /\ open = FALSE /\ msgs = 0
     /\ behind = FALSE /\ foldTurn = "idle"
     /\ pc = "none" /\ moved = FALSE /\ ended = FALSE /\ cut = FALSE
+    /\ starting \in IF Starting THEN BOOLEAN ELSE {FALSE}
+    \* A starting row has no report yet.
+    /\ report \in IF starting THEN {"none"} ELSE Reports
+    /\ early = FALSE /\ atStop = <<>>
 
 \* A line is written to the log: the offset moves past the fold and the claim.
 Line == behind' = TRUE /\ moved' = TRUE
 
+Kept == UNCHANGED <<report, starting, early, atStop>>
+
 \* Bytes with no new turn: hook output, a relayed notice.
 Write ==
-    /\ ~ended /\ Line
-    /\ UNCHANGED <<turn, open, msgs, foldTurn, pc, ended, cut>>
+    /\ ~ended /\ ~starting /\ Line
+    /\ UNCHANGED <<turn, open, msgs, foldTurn, pc, ended, cut>> /\ Kept
 
 Send ==
     /\ ~ended /\ msgs < MaxMsgs /\ ~open
     /\ open' = TRUE /\ msgs' = msgs + 1
-    /\ UNCHANGED <<turn, behind, foldTurn, pc, moved, ended, cut>>
+    /\ UNCHANGED <<turn, behind, foldTurn, pc, moved, ended, cut>> /\ Kept
 
 \* The row goes into the idle delegate and starts a turn.
 Deliver ==
-    /\ ~ended /\ open /\ turn = "idle"
+    /\ ~ended /\ ~starting /\ open /\ turn = "idle"
     /\ open' = FALSE /\ turn' = "running" /\ Line
-    /\ UNCHANGED <<msgs, foldTurn, pc, ended, cut>>
+    /\ UNCHANGED <<msgs, foldTurn, pc, ended, cut>> /\ Kept
 
 TurnEnds ==
     /\ ~ended /\ turn = "running"
     /\ turn' = "idle" /\ Line
-    /\ UNCHANGED <<open, msgs, foldTurn, pc, ended, cut>>
+    /\ UNCHANGED <<open, msgs, foldTurn, pc, ended, cut>> /\ Kept
 
 Fold ==
     /\ behind
     /\ behind' = FALSE /\ foldTurn' = turn
-    /\ UNCHANGED <<turn, open, msgs, pc, moved, ended, cut>>
+    /\ UNCHANGED <<turn, open, msgs, pc, moved, ended, cut>> /\ Kept
 
-\* The parent reads the state and claims it. A headless state is Stream's
-\* fold, which is behind when a line came since; an interactive one is read
-\* from Intake's table, current.
+\* The start is confirmed. Not fair: a start whose init never comes stays.
+Confirm ==
+    /\ starting /\ ~ended
+    /\ starting' = FALSE
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   report, early, atStop>>
+
+\* `Delegates` takes a readable report from the delegate; it needs no process.
+Take ==
+    /\ report = "readable" /\ TakeComes
+    /\ report' = "held"
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   starting, early, atStop>>
+
+\* `Mailbox` delivers a held report to the parent; it needs no process.
+Hand ==
+    /\ report = "held"
+    /\ report' = "delivered"
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
+                   starting, early, atStop>>
+
+\* The stop reads the state and claims it. A headless state is Stream's fold,
+\* which is behind when a line came since; an interactive one is read from
+\* Intake's table, current. A starting row is claimed by its row alone.
 Claim ==
     /\ pc = "none" /\ ~ended
     /\ pc' = "claimed"
-    /\ moved' = (Kind = "headless" /\ behind)
-    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, ended, cut>>
+    /\ moved' = (~starting /\ Kind = "headless" /\ behind)
+    /\ early' = starting
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, ended, cut, report, starting, atStop>>
 
-\* The act: refused moved when the compare sees a change, refused while a row
-\* is open or the delegate reads busy; else its process ends. A refusal lets
-\* the claim go, and the parent asks again.
+\* The act of a starting row (`stop_starting/3`): its held program ends, and the
+\* start settles refused. Refused report none under StartingRefused.
+StopStarting ==
+    /\ pc = "claimed" /\ starting
+    /\ IF Break = "StartingRefused" /\ ~Force
+         THEN pc' = "none" /\ UNCHANGED <<ended, atStop>>
+         ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open>>
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, cut, report, starting, early>>
+
+\* The act: refused moved when the compare sees a change (a start confirmed
+\* since a claim of the starting row too), refused by the
+\* report or an open row unless they are skipped, and refused while the
+\* delegate reads busy; else its process ends, a report none or readable
+\* written unreported. A refusal lets the claim go, and the stop is asked again.
 Act ==
-    /\ pc = "claimed"
-    /\ IF (OffsetCompared /\ moved) \/ open \/ ~ReadIdle
+    /\ pc = "claimed" /\ ~starting
+    /\ IF \/ early
+          \/ OffsetCompared /\ moved
+          \/ ~Skips /\ (~ReportLets \/ open)
+          \/ ~ReadIdle
          THEN /\ pc' = "none"
-              /\ UNCHANGED <<ended, cut>>
+              /\ UNCHANGED <<ended, cut, report, atStop>>
          ELSE /\ pc' = "stopped" /\ ended' = TRUE
               /\ cut' = (turn = "running")
-    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved>>
+              /\ report' = IF report \in {"none", "readable"} THEN "unreported" ELSE report
+              /\ atStop' = <<report, open>>
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early>>
 
-Next == Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Claim \/ Act
+Next ==
+    \/ Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Confirm \/ Take \/ Hand
+    \/ Claim \/ StopStarting \/ Act
 
 Fairness ==
     /\ WF_vars(Deliver) /\ WF_vars(TurnEnds) /\ WF_vars(Fold)
-    /\ WF_vars(Claim) /\ WF_vars(Act)
+    /\ WF_vars(Take) /\ WF_vars(Hand)
+    /\ WF_vars(Claim) /\ WF_vars(Act) /\ WF_vars(StopStarting)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
-\* A stop never ends a turn that runs.
+\* A stop never ends a turn that runs, forced or not.
 NoCutTurn == ~cut
 
-\* A finished interactive delegate whose report was taken is stopped, though
-\* its log may grow between every claim and its act.
+\* A stop that is not forced keeps every check it had: it ends a delegate only
+\* with its report delivered or unreported, or an interactive one's none, and
+\* no row open to it; or a row still starting.
+StopChecks ==
+    (~Force /\ atStop # <<>> /\ ~starting) =>
+        /\ atStop[1] \in {"delivered", "unreported"} \/ (atStop[1] = "none" /\ Kind = "interactive")
+        /\ ~atStop[2]
+
+\* No stop loses a report taken from the delegate: a held report stays held
+\* until it is delivered, and a delivered one stays delivered.
+ReportKept ==
+    [][/\ report = "held" => report' \in {"held", "delivered"}
+       /\ report = "delivered" => report' = "delivered"
+       /\ report = "stuck" => report' = "stuck"]_vars
+
+\* A held report is delivered, the delegate ended or not.
+HeldDelivered == (report = "held") ~> (report = "delivered")
+
+\* A finished interactive delegate whose report was delivered is stopped,
+\* though its log may grow between every claim and its act.
 InteractiveStops == Kind = "interactive" => <>(pc = "stopped")
+
+\* The operator's forced stop ends an interactive delegate whatever its report:
+\* one that will never report (none, a reply never taken, stuck) included.
+ForcedStops == (Force /\ Kind = "interactive") => <>(pc = "stopped")
+
+\* A stop that claimed a row still starting ends it, unless the start was
+\* confirmed first: its act is then refused moved, and the stop asked again.
+StartingStops == (pc = "claimed" /\ early) ~> (pc = "stopped" \/ ~starting)
 =============================================================================
