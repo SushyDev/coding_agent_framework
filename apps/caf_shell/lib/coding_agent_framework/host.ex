@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.Host do
   @moduledoc """
-  A machine agents run on, and how it is reached: on this machine, or over ssh.
+  A machine that runs jobs and services, and how it is reached: on this machine, or over ssh.
 
   It is data only. `CodingAgentFramework.Shell` runs programs on it, and every key of the
   host layer starts with its `name`.

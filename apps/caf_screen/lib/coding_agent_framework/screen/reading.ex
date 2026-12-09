@@ -1,6 +1,6 @@
 defmodule CodingAgentFramework.Screen.Reading do
   @moduledoc """
-  What one Claude Code release draws, as data `CodingAgentFramework.Screen` reads a capture by.
+  What one Claude Code version draws, as data `CodingAgentFramework.Screen` reads a capture by.
 
   Each release has a module of its own named by its version, `Reading.V<major>_<minor>_<patch>`
   (`Reading.V2_1_322` for 2.1.322). `Screen` finds it by that name, so a new release adds one
