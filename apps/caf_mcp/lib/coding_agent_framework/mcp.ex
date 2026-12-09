@@ -615,7 +615,7 @@ defmodule CodingAgentFramework.MCP do
       name: "screen",
       description:
         "An agent's terminal screen as text, main sessions included: one capture of its pane, " <>
-          "its last 60 lines (8 KB), the Claude Code release, how the framework reads the " <>
+          "its last 60 lines (8 KB), the Claude Code version, how the framework reads the " <>
           "screen, and when it was captured. It only reads: it never types or sends keys.",
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
@@ -905,7 +905,7 @@ defmodule CodingAgentFramework.MCP do
   `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
   refused `:no_logins`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
-  Claude Code release its session runs, or nil; without `:tmux`, `screen` is refused
+  Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
