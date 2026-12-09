@@ -1378,7 +1378,7 @@ One config and one supervisor in; a few calls and one stream of cues out.
   must clear, and the next start takes the home. A tree that ends in a VM that lives on has
   given the lock back by the time its end is announced (F-423).
 - **Calls.** `operate(caf, actor, verb, args)`: the seven verbs as the operator, and the
-  operator's own: `end` of a main session, a main session's `move` and `resume`, a remedy's `approve` and
+  operator's own: a main session's `end`, `move` and `resume`, a remedy's `approve` and
   `revoke`, a symptom's `clear`. `answer(caf, prompt, choice)` answers any prompt, in place of
   `answer_startup`, an ask's answer and a request's answer. `hide(caf, prompt, who)` and
   `unhide(caf, prompt, who)` set an open prompt aside for a person's console and bring it back
@@ -2773,8 +2773,9 @@ an interactive delegate's second interrupt is claimed once the first settled. `T
 `Retried` and `InterruptRetryOpen` cover every agent, and `Break_Team_DelegateRetryBlocked`
 keeps a delegate's state and fails.
 
-**Its end** (F-143, `Team.tla`'s `MainEnds`) is the operator's act alone: `end(agent)` of a main session, the
-operator's tool (one `end` for every kind, F-519), `Mains.end_main/3`, which `Sessions.end_main/3` does. It is refused while a
+**Its end** (F-143, `Team.tla`'s `MainEnds`) is the operator's act alone: `end(agent)` of a
+main session, the operator's grant on the one `end` tool for every kind (F-519), then
+`Mains.end_main/3`, which `Sessions.end_main/3` does. It is refused while a
 start of the name is under way, but for a start whose call answered and whose agent row waits
 on a startup dialog (F-231, `Dialog.tla`'s AskEnd): that one is ended as a stop of a row on a
 dialog ends it (below), and the start is refused, `ended`. It is refused while any delegate of

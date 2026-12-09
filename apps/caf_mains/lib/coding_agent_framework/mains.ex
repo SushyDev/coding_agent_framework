@@ -354,8 +354,8 @@ defmodule CodingAgentFramework.Mains do
 
   @doc """
   Ends main session `name` for good (F-143; `Team.tla`'s `MainEnds`): the operator's act
-  alone, which the app or the operator's tool `end` calls on a main session. Refused `{:starting, name}`
-  while a start of it is under way here, but for one whose call answered and whose agent row
+  alone, which the app or the operator's tool `end` calls on a main session. Refused
+  `{:starting, name}` while a start of it is under way here, but for one whose call answered and whose agent row
   waits on a startup dialog (F-231): `Sessions` presses that dialog's exit option, or sends
   SIGTERM, and ends it, and the start is then refused, `ended`. `Sessions.end_main/3` refuses
   it while any of its delegates has not ended (`{:delegates, names}`), stops it once idle, and marks its agent row
