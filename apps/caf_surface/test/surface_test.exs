@@ -961,12 +961,18 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert %{"updatedToolOutput" => %{"stdout" => "src/a.ex"}} =
              JSON.decode!(post.("PostToolUse", "Grep"))["hookSpecificOutput"]
 
-    # A background command the app passes runs with its stdin at end of file, and the decision
-    # stays Claude Code's (F-180).
+    # A background command the app passes, its stdin not closed, is denied with the exact
+    # command to send, never rewritten (F-180, F-512).
     background = %{"command" => "ls", "run_in_background" => true}
     answer = JSON.decode!(post_input.("PreToolUse", "Bash", background))["hookSpecificOutput"]
-    assert answer["updatedInput"] == %{background | "command" => "exec </dev/null; ls"}
-    refute Map.has_key?(answer, "permissionDecision")
+    assert answer["permissionDecision"] == "deny"
+
+    assert answer["permissionDecisionReason"] =~
+             "Send exactly this command: exec </dev/null; ls\n"
+
+    refute Map.has_key?(answer, "updatedInput")
+    closed = %{background | "command" => "exec </dev/null; ls"}
+    assert post_input.("PreToolUse", "Bash", closed) == ""
     # The hook reached the live `Mailbox` through its lookup.
     mailbox = parts.mailbox
     assert_receive {:after, %{tool_name: "Read", agent: nil}, ^mailbox}, 5_000

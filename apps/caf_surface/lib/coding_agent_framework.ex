@@ -1697,8 +1697,8 @@ defmodule CodingAgentFramework do
       {:intake,
        fn pid ->
          # The framework's PreToolUse callback first (a move's drain), then the app's, whose
-         # answer a heavy command's wrapper corrects, and a background command's stdin closed
-         # in what that answer runs. The app's hooks get the live lookup of the parts, as an
+         # answer a heavy command's wrapper corrects; a background command without its stdin
+         # closed is denied before either answer goes out. The app's hooks get the live lookup of the parts, as an
          # extension's tools do (F-195).
          hooks = ToolHooks.callbacks(c.tool_hooks, pid)
          heavy = Runs.pre_tool_use(w.runs, hooks[:pre_tool_use])

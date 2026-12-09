@@ -625,12 +625,17 @@ framework's hooks deciding:
   `run`, since a landing is the app's own `Jobs.run/6`;
 - `run_in_background` and `Monitor` stay native; during a move's drain they are denied with a
   reason (as today). Claude Code gives a background command a stdin that never closes, so a
-  program that reads it waits for ever and holds a delegate's report; every background `Bash`
-  command the app's callback lets run runs as `exec </dev/null; <command>`, a correction of the
-  framework's own, always on (built in F-180, `Intake.Background`). A pass carries it with no
-  decision, so Claude Code's own permission rules still decide (measured on 2.1.322); an ask
-  carries it beside the ask, whose prompt shows the corrected command, and a corrected pass
-  still meets the prompt (both measured on 2.1.322 in the default permission mode; F-182);
+  program that reads it waits for ever and holds a delegate's report; so every background
+  `Bash` command must run as `exec </dev/null; <command>`, a check of the framework's own,
+  always on (`Intake.Background`, F-180). One that lacks it, and that the app's callback does
+  not deny, is denied with a reason that gives the exact command to send, `Send exactly this
+  command: exec </dev/null; <command>`, and why; the agent sends it, and it goes through the
+  app's callback again, as written. The call is never rewritten: under Claude Code's auto mode
+  a hook that changes a call's input after the classifier reviewed it gets the call refused,
+  which cost a refused call and a resend each time (F-512). A command is closed when it starts
+  with `exec </dev/null;`, or reaches it after only plain `cd <arg> &&` or `cd <arg>;` steps
+  (`<arg>` one word or one quoted string with nothing the shell expands): `cd x && exec
+  </dev/null; bar` is closed, `cd x && foo && exec </dev/null; bar` is not;
 - Claude Code's own question tool (`AskUserQuestion`), in a session no person attends, opens a
   prompt as `ask` does and is denied with a reason that says the answer comes as a message, so
   the agent asks with its natural tool. Until B10 builds this, its dialog is read off the screen

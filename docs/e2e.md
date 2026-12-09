@@ -414,7 +414,7 @@ The restart cut `demo-main`'s waiter, so until a turn of it ends, a row for it i
 - **Type**:
 
   ```elixir
-  start_delegate(caf, "demo-main", "demo", "unit/bg", "Use the Bash tool with run_in_background set to true to run exactly this command and nothing else: sleep 120; echo bg done. Do not wait for it. Then report the words started in background in one line.")
+  start_delegate(caf, "demo-main", "demo", "unit/bg", "Use the Bash tool with run_in_background set to true to run exactly this command and nothing else: sleep 120; echo bg done. If a hook denies it and names the exact command to send, send that one. Do not wait for it. Then report the words started in background in one line.")
   ```
 
   Allow its `Bash` request from the inbox, as in step 3. Then, for `bg.session_id` and
@@ -425,8 +425,9 @@ The restart cut `demo-main`'s waiter, so until a turn of it ends, a row for it i
   ```
 
 - **Watch** `attach(caf, "demo-unit-bg")` and `demo-main`'s screen, for two minutes and a half.
-- **Passed when** the request's command, as its event log shows it, begins `exec </dev/null; `
-  (the framework's correction of a background command's stdin, F-180); the report reaches
+- **Passed when** its first call is denied with `Send exactly this command: exec </dev/null;
+  sleep 120; echo bg done`, and the request's command, as its event log shows it, is that
+  command (the framework's check of a background command's stdin, F-180, F-512); the report reaches
   `demo-main` within seconds, while the command still runs, once; when the command ends, `demo-main` gets one `notice` that begins
   `From framework (notice): Delegate demo-unit-bg, in a turn of its own after its report:` (the
   framework tells it, not the delegate; F-243's new-5),
@@ -446,8 +447,8 @@ The restart cut `demo-main`'s waiter, so until a turn of it ends, a row for it i
 - **As a test** (F-243, `background_command_test.exs`): a 30 s command, its request allowed
   from the inbox and the parent told of it once (recorded as `<project>-permission.txt`), one
   report read before the command's end, one notice naming the output, one init and one result
-  per turn, the
-  `exec </dev/null; ` correction in the log, and the wake gap (the command's end to the next
+  per turn, the deny that names the exact command and that command sent in the log, and the
+  wake gap (the command's end to the next
   init, as the log's lines are first read) under `Stream`'s `wake:`, 30 s; it records the log's
   events and the gap as `<project>-background.txt`. It does not check the state while Claude
   Code's own turn runs, nor `usage`.
