@@ -796,7 +796,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert {:ok, %{id: r}} = Mailbox.await(parts.mailbox, "app-main", u, 5_000)
     assert {:ok, :delivered} = Mailbox.told(parts.mailbox, r, :written)
     {:ok, state} = Delegates.fix_state(parts.delegates, "app-main", "app-unit-one")
-    fix = Delegates.fix(parts.delegates, "app-main", "app-unit-one", :stop, state)
+    fix = Delegates.fix(parts.delegates, "app-main", "app-unit-one", :end, state)
     assert {:ok, :stopped} = fix
 
     # No cue from the test: the stop's own end makes the agent row `ended`, a `sessions:` cue
@@ -1435,9 +1435,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     # A main session's end (F-143) is the operator's: a declared one with no delegate ends at
     # once, and its name never starts again.
     assert {:refused, :operator_only} =
-             MCP.call(parts.mcp, "app-main", "end_main", %{"name" => "app-main"})
+             MCP.call(parts.mcp, "app-main", "end", %{"agent" => "app-main"})
 
-    assert {:ok, :ended} = Operator.end_main(parts.mcp, "app-main")
+    assert {:ok, :ended} = Operator.end(parts.mcp, "app-main")
 
     # The operator's answer of a main session's held permission request goes to `Mains`, and
     # through `Intake` (F-146's new-5), on a state of its own: an ended one holds none, and the

@@ -299,8 +299,8 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     assert_receive {:held, _from, _text}, 5_000
 
     # An end not forced is no evidence: the claim must say so.
-    {:ok, plain} = Acts.claim(acts, "op", "main", "s0", "stop")
-    {:ok, act} = Acts.claim(acts, "op", "main", nil, "end_main", detail: %{force: true})
+    {:ok, plain} = Acts.claim(acts, "op", "main", "s0", "end")
+    {:ok, act} = Acts.claim(acts, "op", "main", nil, "end", detail: %{force: true})
     GenServer.stop(m)
     assert {:ok, :ended} = Sessions.end_main(ctx.waiting, "main", force: true, timeout: 10_000)
     {:ok, _} = Acts.answered(acts, act, {:ok, :ended})

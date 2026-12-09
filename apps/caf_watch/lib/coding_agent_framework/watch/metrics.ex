@@ -13,9 +13,9 @@ defmodule CodingAgentFramework.Watch.Metrics do
 
   @day 86_400_000
   @late 60_000
-  # An act of the framework's that ends an agent's process: a parent's or the operator's stop,
-  # a healer's or the operator's end, a move.
-  @ends ~w(stop end end_main move)
+  # An act of the framework's that ends an agent's process: an end (a parent's, the operator's or
+  # a healer's), a move.
+  @ends ~w(end move)
   # The healers' actors (`<prefix><host>…`): each act of theirs is a recovery.
   @healers ~w(recoveries: absent_mains: stuck_backgrounds: limits: delegates:)
   # A person's interventions that `Interventions` and `TmuxSampler` read as facts.
@@ -76,7 +76,7 @@ defmodule CodingAgentFramework.Watch.Metrics do
     included), a delegate killed twice counted twice (`delegates` counts the delegates): each
     `killed` record of `Delegates` (F-202), keyed by its row and its resumes before the kill,
     whatever followed it, a resume or a failure; before F-202, a resume its row counts or its
-    resume claim names. No act that ends a process (`stop`, `end`, `end_main`, `move`) was
+    resume claim names. No act that ends a process (`end`, `move`) was
     claimed on its name from the kill before it (or its start) to the kill.
   - `restarted`: each resume `Delegates` claimed after such a kill, with its outcome.
   - `dropped`: each report settled `unknown` or made due again.
@@ -99,8 +99,7 @@ defmodule CodingAgentFramework.Watch.Metrics do
   - `interventions`: each of a person's acts, by its act (`by_kind`) and by actor: an answer of
     `answer/4` (`answer` with its prompt in its `detail`); typed input, an interrupt and a viewer
     attached (`typed`, `interrupt`, `attach`), each a fact recorded under a key that begins with
-    its act, so a parent's interrupt through `MCP` is not one; and the operator's `stop`, `end`
-    and `end_main`.
+    its act, so a parent's interrupt through `MCP` is not one; and the operator's `end`.
 
       iex> alias CodingAgentFramework.Watch.Metrics
       iex> rows = %{acts: [], messages: [], symptoms: [], holds: [],
@@ -411,7 +410,7 @@ defmodule CodingAgentFramework.Watch.Metrics do
   defp interventions(acts, operator) do
     for a <- acts,
         (a.act == "answer" and is_binary((a.detail || %{})["prompt"])) or read_fact?(a) or
-          (a.actor == operator and a.act in ~w(stop end end_main)),
+          (a.actor == operator and a.act == "end"),
         do: {:interventions, a.claimed_at, Map.merge(act(a), %{actor: a.actor, kind: a.act})}
   end
 

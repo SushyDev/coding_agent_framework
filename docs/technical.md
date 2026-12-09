@@ -187,7 +187,7 @@ Built, each from a checked model in `model/tla/`:
   started in the checkout under a free name, its brief its first message, through the
   `Scheduler` and the startup dialogs. The example app declares its projects and main sessions
   through it;
-- a main session's end (F-143), against `Team.tla`: the operator's `end_main`, refused while
+- a main session's end (F-143), against `Team.tla`: the operator's `end` of a main session, refused while
   a delegate of it has not ended, the session stopped once idle and its agent row ended, so
   every service it owns ends, kept ones too; a main session's resume under a lease of its own,
   a refused start's brief settled, the model a start names, and a stale lock in the checkout
@@ -406,7 +406,7 @@ Built, each from a checked model in `model/tla/`:
 - a project never takes another project's checkout (F-229): a path another project's row holds
   is refused, and a directory whose `origin` is another repository reads `failed`.
 - the tree names each session's transcript and each subagent's `agent_id` (F-234);
-- an end reaches a start that waits on its dialog (F-231): `end_main` and a stop press the trust
+- an end reaches a start that waits on its dialog (F-231): the end of a main session and a stop press the trust
   dialog's `No, exit`, or send SIGTERM, and end it; a fix refused before it acted frees its
   state in `Acts`, so the next fix of that state is taken.
 - the operator reloads an interactive agent's plugins (F-233): `Operator.reload_plugins/2`
@@ -1055,8 +1055,8 @@ Code:
    `answer_dialog(caf, …)`, `start_main(caf, …)`, `start_delegate(caf, …)`,
    `run_delegate(caf, …)`, `message(caf, …)` and `status(caf, id)` (with the reply's text),
    `requests(caf, …)` and `answer_request(caf, …)` (a main session's or a delegate's held
-   permission request), `asks(caf)`, `move(caf, …)`, `end_main(caf, …)`, `leases(caf)`,
-   `faults(caf)` and the rest (`h CodingAgentFramework.Example.Console`). Each acts as the
+   permission request), `asks(caf)`, `move(caf, …)`, `end_agent(caf, …)` (`Operator.end/3`,
+   since the shell cannot call a function named `end`), `leases(caf)`, `faults(caf)` and the rest (`h CodingAgentFramework.Example.Console`). Each acts as the
    operator, through the same tools and checks as an agent's, and prints a short reading.
    Quitting the shell stops the framework; the agents run on under dtach, and the next start
    adopts them, with the hooks' secret the first start wrote to `<home>/intake.secret`.

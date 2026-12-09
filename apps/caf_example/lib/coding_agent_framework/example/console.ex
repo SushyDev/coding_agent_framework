@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.Example.Console do
       answer_request(caf, "demo-unit-readme", "req-1", "allow")   # a delegate's permission
       requests(caf, "demo-main")                     # a main session's held requests
       answer_request(caf, "demo-main", "41", "allow")             # and the answer to one
-      stop_delegate(caf, "demo-unit-readme")         # once its report is delivered
+      end_agent(caf, "demo-unit-readme")             # once its report is delivered
       prompts(caf)                                   # everything that waits on a person
       prompts(caf, subtree: "demo-main", kind: "permission")
       answer(caf, "permission:41", "allow")          # as the config's operator, once
@@ -33,7 +33,7 @@ defmodule CodingAgentFramework.Example.Console do
       groups(caf, "demo-unit-readme")                # its process groups, as the healer reads them
       asks(caf)                                      # then answer_ask(caf, id, ["Rebase"])
       move(caf, "demo-main", "two")
-      end_main(caf, "demo-main")
+      end_agent(caf, "demo-main")                    # once its delegates ended
       leases(caf)                                    # held leases and refusals
       faults(caf)                                    # the fault ledger
       checkout(caf)                                  # each project's checkout
@@ -178,18 +178,17 @@ defmodule CodingAgentFramework.Example.Console do
     end
   end
 
-  @doc "Ends delegate `agent` once its report is delivered, under a claim."
-  @spec stop_delegate(pid, String.t()) :: :ok
-  def stop_delegate(caf, agent), do: show(Operator.stop(mcp(caf), agent))
+  @doc """
+  Ends `agent` for good, a delegate once its report is delivered, a main session once every
+  delegate of it has ended (`Operator.end/3`). The shell cannot call a function named `end`.
+  """
+  @spec end_agent(pid, String.t()) :: :ok
+  def end_agent(caf, agent), do: show(Operator.end(mcp(caf), agent))
 
   @doc "Starts main session `name` of `project`, `brief` its first message."
   @spec start_main(pid, String.t(), String.t(), String.t(), String.t() | nil) :: :ok
   def start_main(caf, project, name, brief, model \\ nil),
     do: show(Operator.start_main(mcp(caf), project, name, brief, model))
-
-  @doc "Ends main session `name` for good, once every delegate of it has ended."
-  @spec end_main(pid, String.t()) :: :ok
-  def end_main(caf, name), do: show(Operator.end_main(mcp(caf), name))
 
   @doc """
   Starts a delegate of main session `parent` on `branch`; its report goes to `parent`.

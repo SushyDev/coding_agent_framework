@@ -133,18 +133,18 @@ defmodule CodingAgentFramework.MCP do
     no agent fixes a main session; the operator's resume of one claims `Mains.fix_state/3`'s
     state and calls `Mains.resume_main/3` with it, F-144, its answer of one's held permission
     request calls `Mains.answer/5` the same way, F-147, its interrupt of one's turn calls
-    `Mains.interrupt/3` the same way, F-258, and its stop of one is refused `{:not_built,
-    :main_fix}`): `interrupt(agent)`, `answer(agent, dialog, label)` (`dialog`
+    `Mains.interrupt/3` the same way, F-258, and its end of one is no fix, below):
+    `interrupt(agent)`, `answer(agent, dialog, label)` (`dialog`
     is the open request's id: a headless delegate's `can_use_tool` request, or the
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
     `label` `allow` or `deny`), `resume(agent)` (a delegate whose
-    process died) and `stop(agent)` (once its report is delivered; a delegate already stopped
-    answers `ok{already_stopped}` with no claim, F-461). Each reads the delegate's
+    process died) and `end(agent)` of a delegate (once its report is delivered; one already
+    stopped answers `ok{already_stopped}` with no claim, F-461). Each reads the delegate's
     state (`Delegates.fix_state/3`), checks an answer's `dialog` against that state's `held`
     (an id it does not hold is refused `{:not_held, id}` with no claim, F-148, so the next
     answer, with the right id, is taken), checks what the fix needs of that state
     (`Delegates.fix_check/2`, `Mains.fix_check/2`: a resume refused `:live` or `{:not_stopped,
-    status}`, a stop `{:report, status}`, takes no claim, F-149, so the state's next fix is
+    status}`, an end `{:report, status}`, takes no claim, F-149, so the state's next fix is
     taken), claims it in `Acts` (`Acts.claim/6`, act the tool's
     name), then `Delegates.fix/5` acts only while that state is still the delegate's, and the claim
     is settled `verified` when the fix answered `ok` and the state read after has moved, else
@@ -202,10 +202,11 @@ defmodule CodingAgentFramework.MCP do
     own, its screen and URL, and one line typed into it. The call log keeps no sent text, and of a
     login's screen only its `id`, `state` and `reason`: never its text or URL.
     Refused `:no_logins` without `logins:`.
-  - `end_main(name)`: the operator's alone (F-143); any other caller is refused
-    `:operator_only`. The mains' `end_main/3`: refused while a delegate of it has not ended
-    (`{:delegates, names}`), else the session stopped once idle and its agent row `ended`, so
-    the app ends what it owns. Answers `Mains`' answer.
+  - `end(agent)` of a main session (F-519; F-143): the operator's alone, a grant, not a tool
+    name; any other caller is refused `:operator_only`. The mains' `end_main/3`: refused while
+    a delegate of it has not ended (`{:delegates, names}`), else the session stopped once idle
+    and its agent row `ended`, so the app ends what it owns. Answers `Mains`' answer. `end`
+    tells the kinds apart by `Grants.parent/2`: an agent with no parent is a main session.
   - `merge(pr)` (F-481, `CodingAgentFramework.Merge`): a main session's alone, on its own
     project (`Grants.main_project/2`); any other caller is refused `:not_main` and sees no
     such tool. The merger's `merge/4` with that project, so no other repository is named:
@@ -225,7 +226,7 @@ defmodule CodingAgentFramework.MCP do
 
   **The operator** calls the same tools through `operate/3`, which writes its row under the
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
-  token. The operator's own tools (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`,
+  token. The operator's own tools (`answer_startup`, `withdraw`, `reload_plugins`,
   `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`,
   `release_host`, `login_start`, `login_screen`, `login_send`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
@@ -336,7 +337,7 @@ defmodule CodingAgentFramework.MCP do
   @timeout %{type: "integer", minimum: 1, description: "ms, at most a day"}
   @row ~w(name host owner state restarts port local)a
   @str %{type: "string"}
-  @fixes ~w(interrupt answer resume stop)
+  @fixes ~w(interrupt answer resume end)
   @force %{
     type: "boolean",
     description:
@@ -345,7 +346,7 @@ defmodule CodingAgentFramework.MCP do
   }
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
-  @operator ~w(answer_startup end_main withdraw reload_plugins set_model set_effort allow_action
+  @operator ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action
                remove_allowed allowed_actions hold_host release_host login_start login_screen
                login_send)
   @holds ~w(hold_host release_host)
@@ -660,12 +661,12 @@ defmodule CodingAgentFramework.MCP do
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
-      name: "stop",
+      name: "end",
       description:
-        "Ends your delegate once its report is delivered, under a claim. One already stopped " <>
-          "answers ok{already_stopped}; one refused moving waits for its move. Ask an " <>
-          "unknown{not_settled} again after the next cue; a stop that stays unsettled is the " <>
-          "operator's.",
+        "Ends your delegate for good once its report is delivered, under a claim. One already " <>
+          "stopped answers ok{already_stopped}; one refused moving waits for its move. Ask an " <>
+          "unknown{not_settled} again after the next cue; an end that stays unsettled is the " <>
+          "operator's. Only the operator ends a main session.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force},
@@ -695,17 +696,6 @@ defmodule CodingAgentFramework.MCP do
           label: @str
         },
         required: ["agent", "kind", "label"]
-      }
-    },
-    %{
-      name: "end_main",
-      description:
-        "The operator's: ends a main session for good, once every delegate of it has ended; " <>
-          "what it owns ends with it.",
-      inputSchema: %{
-        type: "object",
-        properties: %{name: @str, force: @force},
-        required: ["name"]
       }
     },
     %{
@@ -967,7 +957,7 @@ defmodule CodingAgentFramework.MCP do
 
   @doc """
   The tools `agent` sees, as its `tools/list` answers them: the framework's but the operator's
-  own (`answer_startup`, `end_main`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
+  own (`answer_startup`, `withdraw`, `reload_plugins`, `set_model`, `set_effort`,
   `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`, `release_host`,
   `login_start`, `login_screen`, `login_send`, which only the operator sees, and `merge`, which
   only a main session sees), then the app's
@@ -1201,13 +1191,12 @@ defmodule CodingAgentFramework.MCP do
          do: {:ok, Map.merge(%{main: name}, Map.take(started, [:waiting]))}
   end
 
-  # A main session's end is the operator's alone (Team.tla's MainEnds): no agent ends one.
-  defp act(ctx, caller, _id, "end_main", %{"name" => name} = a) when is_binary(name) do
-    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
-         true <- ctx.mains != nil or {:refused, :no_mains},
-         {:ok, force} <- force(a) do
-      {mod, server} = ctx.mains
-      if force, do: forced(ctx, caller, name), else: mod.end_main(server, name)
+  # One `end` for every agent kind (F-519), split by the target's kind: a main session's is the
+  # operator's alone (Team.tla's MainEnds), so no agent ends one; a delegate's is a fix.
+  defp act(ctx, caller, _id, "end", %{"agent" => agent} = a) when is_binary(agent) do
+    case Grants.parent(ctx.grants, agent) do
+      {:refused, :main_has_no_parent} -> end_main(ctx, caller, agent, a)
+      _ -> fix_act(ctx, caller, agent, "end", a)
     end
   end
 
@@ -1530,7 +1519,25 @@ defmodule CodingAgentFramework.MCP do
   # settled claim keeps its state, so one taken for a fix the state refuses would refuse the
   # state's next fix, the one it needs, until the state moved.
   defp act(ctx, caller, _id, tool, %{"agent" => agent} = a)
-       when tool in @fixes and is_binary(agent) do
+       when tool in @fixes and is_binary(agent),
+       do: fix_act(ctx, caller, agent, tool, a)
+
+  # An app's tool (F-154): its scope's check, then its function within its deadline, the
+  # client's tool timeout less the margin unless the tool names a shorter one.
+  defp act(%{app: app} = ctx, caller, _id, tool, args) when is_map_key(app, tool) do
+    %{^tool => t} = app
+
+    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope),
+         do: Extension.run(t, caller, args, t.timeout || ctx.tool_timeout - ctx.margin)
+  end
+
+  defp act(_ctx, _caller, _id, tool, _args) do
+    if Enum.any?(@tools, &(&1.name == tool)),
+      do: {:refused, {:bad, :args}},
+      else: {:refused, {:unknown_tool, tool}}
+  end
+
+  defp fix_act(ctx, caller, agent, tool, a) do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
          :ok <- Grants.may_fix?(ctx.grants, caller, agent),
@@ -1554,7 +1561,7 @@ defmodule CodingAgentFramework.MCP do
       settled = Acts.settle(ctx.acts, claim, verdict, fields)
 
       case outcome do
-        {:ok, done} when fix == {:stop, :force} ->
+        {:ok, done} when fix == {:end, :force} ->
           with {:ok, ids} <- unknown_rows(ctx, caller, agent),
                do: {:ok, %{done: done, claim: claim, settled: settled, unknown: ids}}
 
@@ -1567,19 +1574,14 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # An app's tool (F-154): its scope's check, then its function within its deadline, the
-  # client's tool timeout less the margin unless the tool names a shorter one.
-  defp act(%{app: app} = ctx, caller, _id, tool, args) when is_map_key(app, tool) do
-    %{^tool => t} = app
-
-    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope),
-         do: Extension.run(t, caller, args, t.timeout || ctx.tool_timeout - ctx.margin)
-  end
-
-  defp act(_ctx, _caller, _id, tool, _args) do
-    if Enum.any?(@tools, &(&1.name == tool)),
-      do: {:refused, {:bad, :args}},
-      else: {:refused, {:unknown_tool, tool}}
+  # A main session's end is the operator's alone (Team.tla's MainEnds): no agent ends one.
+  defp end_main(ctx, caller, name, a) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.mains != nil or {:refused, :no_mains},
+         {:ok, force} <- force(a) do
+      {mod, server} = ctx.mains
+      if force, do: forced(ctx, caller, name), else: mod.end_main(server, name)
+    end
   end
 
   defp allow(mod, server, caller, "allow_action", %{"agent" => a, "refusal_id" => r})
@@ -1829,8 +1831,8 @@ defmodule CodingAgentFramework.MCP do
 
   defp fix("answer", _args), do: {:refused, {:bad, :args}}
 
-  defp fix("stop", args) do
-    with {:ok, force} <- force(args), do: {:ok, if(force, do: {:stop, :force}, else: :stop)}
+  defp fix("end", args) do
+    with {:ok, force} <- force(args), do: {:ok, if(force, do: {:end, :force}, else: :end)}
   end
 
   defp fix(tool, _args), do: {:ok, String.to_existing_atom(tool)}
@@ -1842,8 +1844,8 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # A forced stop or end is the operator's alone (`Team.tla`'s ForcedByOperator, F-170).
-  defp forced_by(ctx, caller, {:stop, :force}) do
+  # A forced end is the operator's alone (`Team.tla`'s ForcedByOperator, F-170).
+  defp forced_by(ctx, caller, {:end, :force}) do
     if caller == Grants.operator(ctx.grants), do: :ok, else: {:refused, {:operator_only, :force}}
   end
 
@@ -1851,7 +1853,7 @@ defmodule CodingAgentFramework.MCP do
 
   # A forced act says so on its claim, before it acts: `Mailbox` reads it as the evidence that
   # settles the rows left sending unknown, at its own settle (F-172).
-  defp forced_detail({:stop, :force}), do: [detail: %{force: true}]
+  defp forced_detail({:end, :force}), do: [detail: %{force: true}]
   defp forced_detail(_fix), do: []
 
   # The operator's forced end of a main session (F-170, `Team.tla`'s MainEnds with `f`): the act
@@ -1864,7 +1866,7 @@ defmodule CodingAgentFramework.MCP do
     {mod, server} = ctx.mains
 
     with {:ok, act} <-
-           Acts.claim(ctx.acts, caller, name, nil, "end_main", forced_detail({:stop, :force})) do
+           Acts.claim(ctx.acts, caller, name, nil, "end", forced_detail({:end, :force})) do
       outcome = mod.end_main(server, name, force: true)
       outcome = with {:ok, done} <- outcome, do: with_unknown(ctx, caller, name, done, act)
       Acts.answered(ctx.acts, act, outcome)
@@ -2345,8 +2347,8 @@ defmodule CodingAgentFramework.MCP do
   end
 
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
-  # for the operator's resume, answer and interrupt of a main session. Its stop is not built:
-  # a main session ends by `end_main`.
+  # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:
+  # `act/5`'s `end` sends a main session's to `Mains`.
   defp fixer(ctx, caller, agent, tool) do
     case as_parent(ctx, caller, agent) do
       # An interrupt's state names the newest interrupt that acted and settled (F-294).

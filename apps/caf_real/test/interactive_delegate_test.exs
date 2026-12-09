@@ -115,8 +115,8 @@ defmodule CodingAgentFramework.Real.InteractiveDelegateTest do
     end)
 
     step("14, the delegate stops and the main session ends", fn ->
-      assert {:refused, {:delegates, [^name]}} = op(ctx, :end_main, [ctx.main])
-      assert {:ok, %{done: :stopped}} = op(ctx, :stop, [name])
+      assert {:refused, {:delegates, [^name]}} = op(ctx, :end, [ctx.main])
+      assert {:ok, %{done: :stopped}} = op(ctx, :end, [name])
     end)
 
     end_main!(ctx)

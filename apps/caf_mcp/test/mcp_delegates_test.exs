@@ -326,9 +326,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     assert tool(ctx, "app-old", "interrupt", one) == %{"refused" => "only_parent_fixes"}
 
-    assert tool(ctx, "app-old", "stop", %{"agent" => "main"}) == %{
-             "refused" => "main_fixed_by_operator_only"
-           }
+    # A main session's end is the operator's grant (F-519): no agent ends one.
+    assert tool(ctx, "app-old", "end", %{"agent" => "main"}) == %{"refused" => "operator_only"}
 
     assert tool(ctx, "stray", "resume", one) == %{"refused" => ["unknown_agent", "stray"]}
     answer = Map.merge(one, %{"dialog" => req_one, "label" => "maybe"})
@@ -346,7 +345,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     # What a fix needs of the state is checked before the claim (F-149): a fix the state refuses
     # takes no claim, so the next fix of that state is taken.
     assert tool(ctx, "main", "resume", one) == %{"refused" => "live"}
-    assert tool(ctx, "main", "stop", one) == %{"refused" => ["report", "none"]}
+    assert tool(ctx, "main", "end", one) == %{"refused" => ["report", "none"]}
     assert {:ok, []} = Acts.rows(ctx.acts)
 
     # An answer moves the state at once: its request is no longer held.
@@ -363,8 +362,8 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     # A claim still open on a state refuses a second fix as claimed.
     {:ok, _} = cue_until(ctx, &(&1.name == "app-unit-two" and &1.status == "finished"))
     {:ok, now} = Delegates.fix_state(ctx.delegates, "main", "app-unit-two")
-    {:ok, id} = Acts.claim(ctx.acts, "main", "app-unit-two", now, :stop)
-    assert tool(ctx, "main", "stop", two) == %{"refused" => ["claimed", "main"]}
+    {:ok, id} = Acts.claim(ctx.acts, "main", "app-unit-two", now, :end)
+    assert tool(ctx, "main", "end", two) == %{"refused" => ["claimed", "main"]}
 
     assert {:ok, [%{state: ^stored} = r1, %{target: "app-unit-two"} = r2, %{id: ^id} = r3]} =
              Acts.rows(ctx.acts)
@@ -423,15 +422,15 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     # run_delegate's report reached its caller; the other one is due for its parent's waiter.
     assert row.report == "taken"
-    assert tool(ctx, "main", "stop", two) == %{"refused" => ["report", "queued"]}
+    assert tool(ctx, "main", "end", two) == %{"refused" => ["report", "queued"]}
 
     # Its report handed but not delivered is what the stop meets when it acts, after its claim:
     # the claim settles not verified, and since the stop acted on nothing its state is free
     # (F-231's new-6): a second stop of the same state is taken, and meets the same refusal.
-    assert tool(ctx, "main", "stop", two) == %{"refused" => ["report", "queued"]}
+    assert tool(ctx, "main", "end", two) == %{"refused" => ["report", "queued"]}
 
     assert %{"ok" => %{"done" => "stopped", "settled" => %{"ok" => "verified"}}} =
-             tool(ctx, "main", "stop", %{"agent" => "app-unit-one"})
+             tool(ctx, "main", "end", %{"agent" => "app-unit-one"})
 
     assert {:ok,
             [
@@ -445,11 +444,11 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     # no claim.
     {:ok, rows} = Acts.rows(ctx.acts)
     one = %{"agent" => "app-unit-one"}
-    assert tool(ctx, "main", "stop", one) == %{"ok" => "already_stopped"}
+    assert tool(ctx, "main", "end", one) == %{"ok" => "already_stopped"}
     assert Acts.rows(ctx.acts) == {:ok, rows}
 
     # The operator's forced stop answers the same, with no claim and no rows settled.
-    assert Operator.stop(ctx.mcp, "app-unit-one", force: true) == {:ok, :already_stopped}
+    assert Operator.end(ctx.mcp, "app-unit-one", force: true) == {:ok, :already_stopped}
     assert Acts.rows(ctx.acts) == {:ok, rows}
 
     assert "interrupt" in HeadlessStandIn.taken(ctx.dir)

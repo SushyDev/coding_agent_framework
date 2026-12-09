@@ -495,15 +495,15 @@ The restart cut `demo-main`'s waiter, so until a turn of it ends, a row for it i
 
 ## 14. The main session's end
 
-- **Type**: first `end_main(caf, "demo-main")`, which is refused while any delegate of it has
-  not ended. Then end each delegate whose report was delivered: `stop_delegate(caf,
+- **Type**: first `end_agent(caf, "demo-main")`, which is refused while any delegate of it has
+  not ended. Then end each delegate whose report was delivered: `end_agent(caf,
   "demo-unit-hello")`, and the same for `demo-unit-notes`, `demo-unit-slow`, `demo-unit-inbox`
-  and `demo-unit-bg`. Then `end_main(caf, "demo-main")` again, and `start_main(caf, "demo",
+  and `demo-unit-bg`. Then `end_agent(caf, "demo-main")` again, and `start_main(caf, "demo",
   "demo-main", "Again.")`. Then `symptoms(caf)` and `faults(caf)`.
 - **Watch** `agents(caf)` and `demo-main`'s screen.
-- **Passed when** the first `end_main` is refused `{:delegates, names}`; each stop answers ok;
-  the second `end_main` reads `ok: :ended`; `agents(caf)` reads `no agents` and `agents(caf,
-  true)` shows all six `ended`; `demo-main`'s process is gone and its viewer closes; the new
+- **Passed when** the first end of `demo-main` is refused `{:delegates, names}`; each
+  delegate's end answers ok; the second end of `demo-main` reads `ok: :ended`; `agents(caf)`
+  reads `no agents` and `agents(caf, true)` shows all six `ended`; `demo-main`'s process is gone and its viewer closes; the new
   start is refused `{:running, "demo-main"}`; `leases(caf)` holds nothing; `prompts(caf)`
   lists only `login:three`. Then, if you have a login to give it (any of yours), `bin/caf-login
   /Users/me/caf-e2e three` and `answer(caf, "login:three", "check")`: it reads

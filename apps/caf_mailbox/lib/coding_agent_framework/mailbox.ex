@@ -2048,7 +2048,7 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp forced_act(s, srow) do
-    case Acts.rows(s.acts, [target: srow.name, act: ["end_main", "stop"]], timeout: @step) do
+    case Acts.rows(s.acts, [target: srow.name, act: "end"], timeout: @step) do
       {:ok, acts} ->
         Enum.find(acts, fn a ->
           a.detail == Store.text(%{force: true}) and a.outcome != "failed" and

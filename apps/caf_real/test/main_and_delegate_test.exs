@@ -110,9 +110,9 @@ defmodule CodingAgentFramework.Real.MainAndDelegateTest do
 
     # Step 14: the main session's end is refused while its delegate lives; after the stop, it
     # ends, and nothing of the tree holds a lease.
-    assert {:refused, {:delegates, [^name]}} = op(ctx, :end_main, [ctx.main])
-    assert {:ok, %{done: :stopped}} = op(ctx, :stop, [name])
-    assert {:ok, _} = op(ctx, :end_main, [ctx.main])
+    assert {:refused, {:delegates, [^name]}} = op(ctx, :end, [ctx.main])
+    assert {:ok, %{done: :stopped}} = op(ctx, :end, [name])
+    assert {:ok, _} = op(ctx, :end, [ctx.main])
     assert %{state: "ended"} = agent(ctx, ctx.main, true)
   end
 

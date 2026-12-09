@@ -87,23 +87,34 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
-  Ends main session `name` for good (F-143): refused while any delegate of it has not ended;
-  otherwise it is stopped once idle, its agent row is `ended`, and what it owns ends with it.
+  Ends `agent` for good, a delegate or a main session, by the target's kind (F-519). Only the
+  operator ends a main session. `force: true` is the operator's, with its meaning for each kind.
 
-      Operator.end_main(mcp, "app-epic")
+  A delegate ends once its report is delivered, under a claim on its state. A delegate already
+  stopped answers `{:ok, :already_stopped}` with no claim (F-461), a forced end too.
+
+      Operator.end(mcp, "app-unit-api")
+      #=> {:ok, %{done: :stopped, claim: 4, settled: {:ok, :verified}}}
+
+  A main session (F-143) is refused while any delegate of it has not ended; otherwise it is
+  stopped once idle, its agent row is `ended`, and what it owns ends with it.
+
+      Operator.end(mcp, "app-epic")
       #=> {:ok, :ended}
 
-  With `force: true` (F-170) the end does not wait for a row in flight to the session, which a
-  session that never takes a turn (one not logged in, say) never settles: it is stopped once
-  idle, and each row still `sending` to it settles `unknown` (`ended_while_sending`), never
-  resent and never counted delivered. The act and each row's settle are rows in `Acts`.
+  A forced end (F-170) does not wait for a row in flight to the agent, which a session that
+  never takes a turn never settles. Each row still `sending` to it settles `unknown`
+  (`ended_while_sending`), never resent and never counted delivered, and the answer names
+  them (`unknown: ids`). A forced end of a delegate ends it whatever its report says (F-516),
+  and one already stopped names none. The act and each row's settle are rows in `Acts`.
 
-      Operator.end_main(mcp, "app-epic", force: true)
+      Operator.end(mcp, "app-epic", force: true)
       #=> {:ok, %{done: :ended, act: 12, unknown: [7]}}
   """
-  @spec end_main(GenServer.server(), String.t(), keyword) :: answer
-  def end_main(mcp, name, opts \\ []),
-    do: MCP.operate(mcp, "end_main", forced(%{"name" => name}, opts))
+  # `end` is a reserved word, so the definition quotes it; a caller writes `Operator.end(…)`.
+  @spec unquote(:end)(GenServer.server(), String.t(), keyword) :: answer
+  def unquote(:end)(mcp, agent, opts \\ []),
+    do: MCP.operate(mcp, "end", forced(%{"agent" => agent}, opts))
 
   @doc "Sends `text` to agent `to`, stored first and typed into an ended turn, as any message."
   @spec message(GenServer.server(), String.t(), String.t()) :: answer
@@ -279,17 +290,6 @@ defmodule CodingAgentFramework.Operator do
   @doc "Resumes `agent` whose process died, once per state, under a claim."
   @spec resume(GenServer.server(), String.t()) :: answer
   def resume(mcp, agent), do: fix(mcp, "resume", agent)
-
-  @doc """
-  Ends `agent` once its report is delivered, under a claim. With `force: true` (F-170) the stop
-  does not wait for the rows to it, and each row still `sending` to it settles `unknown`, as a
-  forced `end_main/3`'s do; its answer then names them (`unknown: ids`).
-  A delegate already stopped answers `{:ok, :already_stopped}` with no claim (F-461), a forced
-  stop too: that answer skips the settle of rows still `sending` to it, and names none.
-  """
-  @spec stop(GenServer.server(), String.t(), keyword) :: answer
-  def stop(mcp, agent, opts \\ []),
-    do: MCP.operate(mcp, "stop", forced(%{"agent" => agent}, opts))
 
   defp forced(args, opts),
     do: if(Keyword.get(opts, :force) == true, do: Map.put(args, "force", true), else: args)

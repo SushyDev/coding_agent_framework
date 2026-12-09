@@ -49,7 +49,7 @@ list.
   interface with Remote Control, because a person works in it. It sits on the project's trunk
   and does no work there itself: work happens in worktrees, and once merged, the main session
   pulls trunk, so it always holds the project's latest trunk. It is never archived; the
-  operator alone ends one, once its delegates have ended (`end_main`, F-143).
+  operator alone ends one, once its delegates have ended (the tool `end`, F-143, F-519).
 - **Delegate**: an agent a main session starts through the framework, on any account, in its
   own worktree. By default it runs headless: it reads JSON messages on stdin and writes JSON
   events on stdout, and nothing reads its screen. Started `interactive: true`, it runs Claude
@@ -398,7 +398,7 @@ since the moment the call names fires at once.
 
 **The verbs are the model's monitor** (decided). Each verb's act is legal only in the states the
 spec's transitions allow it from: a `steer(:resume)` of a delegate that is running, a `message`
-along no edge, a `stop` before the report is handed, a `delegate` under a parent that ended.
+along no edge, an `end` before the report is handed, a `delegate` under a parent that ended.
 `Team.operate/4` checks the act against the target's state, read before the claim, and refuses
 anything else with `{:refused, {:not_legal, state, act}}`, so the protocol checked in TLC is the
 one enforced at run time. The table of legal acts per state is written once beside the spec it
@@ -679,7 +679,7 @@ the next call reads the pull request first: merged, it answers ok and sends noth
 never asks GitHub twice for a head that might merge. Every merge is a row of the acts log.
 
 **Off the agents' list**, to the app's surface: `answer_startup` (a prompt the app answers),
-`end_main`, `withdraw` (built: since F-176 `MCP.tools/2` lists these operator-only tools to the
+`withdraw` (built: since F-176 `MCP.tools/2` lists these operator-only tools to the
 operator alone, and `MCP.operate/3` serves them; F-172's new-5), a main session's
 move and resume (the operator's alone, as decided), the leases (asked by `Team` for every
 start, `Hosts` for every job), and `reload` (the framework reconnects an agent's tools when its
@@ -760,12 +760,12 @@ moved onto the framework, so the two compare (decided in F-199's brief):
 | `reported` | `delegates`; `messages` | the reply or notice to the row's `brief_uuid`; its time, that row's `created_at` less the delegate's |
 | `stalled` | `delegates`; `symptoms` | `stuck_background` on the delegate's name while the row is the name's latest; or a `Stop` that never came, the row's `taken_by` `transcript` |
 | `late` | `delegates`; `messages`; `acts` | (a) the row's `taken_by` `transcript`; (b) the report stored after the `stuck_backgrounds` healer's `end` on its delegate; (c) the report's `delivered_at` more than 60 s after it was stored |
-| `killed`, `restarted` | `delegates`; `acts` | each `killed` record of `Delegates`, keyed by the row and its resumes, and no `stop`, `end`, `end_main` or `move` claimed on its name since the kill before it (or its start); each resume after such a kill by its outcome |
+| `killed`, `restarted` | `delegates`; `acts` | each `killed` record of `Delegates`, keyed by the row and its resumes, and no `end` or `move` claimed on its name since the kill before it (or its start); each resume after such a kill by its outcome |
 | `dropped` | `messages` | a report settled `unknown`, or made due again |
 | `limited`, `moves` | `symptoms`; `acts` | each `limited` symptom, its account and window, and its time from the reset to its pass; each `move` of `Limits`, by outcome |
 | `prompts` | `messages`; `symptoms`; `holds`; `acts` | each ask, remedy prompt, hold (by its `held_at`), open `Prompts` recorded (act `opened`) and prompt an answer row names, opened and answered, by kind, with who answered and the time to answer; a hold settled by an actor was answered by it |
 | `recoveries` | `acts`; `symptoms` | each act of a healer (`recoveries:`, `absent_mains:`, `stuck_backgrounds:`, `limits:`, `delegates:`) or a person's remedy, by outcome; and each symptom asked of a person |
-| `interventions` | `acts` | each answer of `answer/4`, each `typed`, `interrupt` and `attach` fact under its own key, and the operator's `stop`, `end` and `end_main`, by act and by actor |
+| `interventions` | `acts` | each answer of `answer/4`, each `typed`, `interrupt` and `attach` fact under its own key, and the operator's `end`, by act and by actor |
 
 A rule whose fact no row holds yet counts nothing, and its metric names it in `unread`, so a
 zero is never read as measured; since F-202 no rule has one. Each metric carries its evidence,
@@ -1378,7 +1378,7 @@ One config and one supervisor in; a few calls and one stream of cues out.
   must clear, and the next start takes the home. A tree that ends in a VM that lives on has
   given the lock back by the time its end is announced (F-423).
 - **Calls.** `operate(caf, actor, verb, args)`: the seven verbs as the operator, and the
-  operator's own: `end_main`, a main session's `move` and `resume`, a remedy's `approve` and
+  operator's own: a main session's `end`, `move` and `resume`, a remedy's `approve` and
   `revoke`, a symptom's `clear`. `answer(caf, prompt, choice)` answers any prompt, in place of
   `answer_startup`, an ask's answer and a request's answer. `hide(caf, prompt, who)` and
   `unhide(caf, prompt, who)` set an open prompt aside for a person's console and bring it back
@@ -1619,7 +1619,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Intake` | hook events in; one hold, of six kinds: `permission` (a person's or an agent's `answer`), `tool` (`PreToolUse`, the app's callback), `post_tool` (`PostToolUse`, the app's callback), `start` (`SessionStart`, the app's callback, from a command hook), `stop` (`Stop` held for the app's callback) and `waiter` (a main session's waiting Stop hook, answered with `Mailbox`'s due text) | `intake_events`, each read by an index: hold, session, event, time (F-314), session and time (F-318); a post-tool row's time and a `Stop`'s shell mark are columns written with the row, each read by its own index (F-321) |
 | `Sessions` | the agent row: one row per agent, main session or delegate, with its kind, parent, project, account, launch options, model and effort (the `--effort` its start launched, F-346, then the level its status line reads, F-347, with `effort_source`; nil for neither), held process and status; start, resume, and stop by SIGTERM once idle; the tree as one function of its rows; each session's turn state as one function per kind of session, from its evidence. Other parts read its rows only through `Sessions.Agents`, a pure module over a reader's own connection, which answers what each status means | `agents` |
 | `Mover` | drains a session, a main session or a delegate, and moves it between accounts; its phase is a field of the agent row (`move`, with the accounts, its act and its deadline), which `Sessions` writes for it | — |
-| `Mains` | each project's main sessions, as agent rows of kind `main` it declares in `Sessions`; the project's checkout, made once, and the pull after a landing; the start of one (`start_main`), through the `Scheduler` and the startup dialogs (F-141, `Checkout.tla`); its resume under a lease of its own, and its end, the operator's (`end_main`, F-143, `Team.tla`) | `checkouts`: each checkout's reading, for a view; `main_starts`: each start, the holder of its lease |
+| `Mains` | each project's main sessions, as agent rows of kind `main` it declares in `Sessions`; the project's checkout, made once, and the pull after a landing; the start of one (`start_main`), through the `Scheduler` and the startup dialogs (F-141, `Checkout.tla`); its resume under a lease of its own, and its end, the operator's (`end`, F-143, `Team.tla`) | `checkouts`: each checkout's reading, for a view; `main_starts`: each start, the holder of its lease |
 | `Delegates` | the delegate protocol only: its checks, the cap, the account pick, resume once, report a second kill, a turn at a usage limit no report and its word's resume (F-187); it hands the report to `Mailbox` as the reply to the brief | `delegates`: branch, brief uuid, resumes, whether the report was taken |
 | `Mailbox` | every delivery: messages, replies, notices, reports, briefs, the words to go on and the app's word, stored, delivered once, in order per sender and addressee; one mark and settle, with the transport the target's kind chooses | `messages` |
 | `Acts` | one ledger of acts: an actor's act on a target's state, written before it acts, once per state, settled after, closed as interrupted when a restart cut it, with a cue. Fixes, the operator's acts, recoveries, kills, resumes, starts and raised errors are its rows, and the fault ledger is a query of it | `acts` |
@@ -1704,7 +1704,7 @@ delegate's `result` is read without waiting for another cue; that interval is th
 (R2). `Registry` also follows a turn in flight (F-281): a read that leaves a live session file
 `busy`, `shell` or `waiting` reads again within `follow` (1 s, never later than the interval), so
 the tree shows a turn's end within that and one read's time of the file, whatever the interval
-and whichever part read last. A delegate ended after its report (by `stop`) is `ended` on its agent row, so the cue
+and whichever part read last. A delegate ended after its report (by `end`) is `ended` on its agent row, so the cue
 shows it and its services end (F-103's new-2). `on_late_end` answers `:ok` or `{:unknown,
 reason}`, and on the second the job stays owed for the next cue: keeping an end never needs a
 crash (new-1). A delegate's reply to a message from `framework` goes to its main session, as
@@ -2773,8 +2773,9 @@ an interactive delegate's second interrupt is claimed once the first settled. `T
 `Retried` and `InterruptRetryOpen` cover every agent, and `Break_Team_DelegateRetryBlocked`
 keeps a delegate's state and fails.
 
-**Its end** (F-143, `Team.tla`'s `MainEnds`) is the operator's act alone: `end_main(name)`, the
-operator's tool, `Mains.end_main/3`, which `Sessions.end_main/3` does. It is refused while a
+**Its end** (F-143, `Team.tla`'s `MainEnds`) is the operator's act alone: `end(agent)` of a
+main session, the operator's grant on the one `end` tool for every kind (F-519), then
+`Mains.end_main/3`, which `Sessions.end_main/3` does. It is refused while a
 start of the name is under way, but for a start whose call answered and whose agent row waits
 on a startup dialog (F-231, `Dialog.tla`'s AskEnd): that one is ended as a stop of a row on a
 dialog ends it (below), and the start is refused, `ended`. It is refused while any delegate of
@@ -2992,7 +2993,7 @@ show that dialog with its first option selected clears a cut press once
 next dialog becomes the row's; past the dialogs the session file names the process and the row
 runs, as a start's confirm makes it. "No, exit" ends the process, and the row is `stopped`. A
 person may give up a start without answering: `Sessions.stop/3` of a row on a dialog, or the
-operator's `end_main` of a main session on one, presses the trust dialog's exit option, `No,
+operator's `end` of a main session on one, presses the trust dialog's exit option, `No,
 exit`, as a person's answer, checked, an act in `Acts` (F-231, `Dialog.tla`'s EndPress). A
 dialog with no exit option (the imports dialog, a start's menu), one whose answer is marked, or
 a press that did not end the process, gets SIGTERM to its held program's record
@@ -3145,7 +3146,7 @@ is told at most once per idle state across restarts.
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
 A delegate that ends that turn with no reply text, waiting on a background command, and does
 its work in later turns or in replies to its parent's messages has no report, and never gets
-one by that turn. Its row stayed `running` with report `none`, and `stop` refused
+one by that turn. Its row stayed `running` with report `none`, and `end` refused
 `{:report, "none"}` for ever, so the delegate held its place under its parent's cap until a
 person ended it. So a parent's stop of such a delegate ends it: while it is idle with no
 report (as above, read at the stop), and the turn its brief began (and its resume's word, if
@@ -3163,7 +3164,7 @@ this applies to interactive delegates only. Taking a later turn's reply as the r
 separate unit (F-454's findings).
 
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
-`{:ok, :already_stopped}`, and the MCP `stop` tool `ok{already_stopped}`, with nothing written
+`{:ok, :already_stopped}`, and the MCP `end` tool `ok{already_stopped}`, with nothing written
 and no claim taken. Already stopped means its row is `finished` or `failed`, its agent row is
 free (`stopped` or `ended`) or, for a headless delegate, `Stream` saw its process exit before
 `Sessions` settled its agent row, with no move under way and no usage limit on
@@ -3203,7 +3204,7 @@ and a move may begin from that row in the meantime (F-461's new-3).
   process of it may live: a failed one at once, since it is never resumed again, one whose
   start was refused after its call reached `Sessions` at once too (its process ran and was
   stopped, as a headless start whose init never came; it has no report and no process, so a
-  stop refuses it, and with its agent row left `stopped` its parent's `end_main` waited on it
+  stop refuses it, and with its agent row left `stopped` its parent's end waited on it
   forever: F-153's new-7, `Team.tla`'s `RefusedEnds`), and a finished one once its report was
   delivered and its process stopped. Which rows hold
   an agent is one function there (`Sessions.Agents.holds?/1`, R9): a
@@ -3222,7 +3223,7 @@ and a move may begin from that row in the meantime (F-461's new-3).
   settled, its process idles in an ended turn, waiting on no person, with no row to it open in
   `Mailbox`, and that state lasted `end_bound:` (10 minutes by default) from `Delegates`' first
   read of it, `Delegates` ends it through the end a stop takes: a claim in `Acts` (actor
-  `delegates:<host>`, act `stop`, on that state), a headless one's log read again just before,
+  `delegates:<host>`, act `end`, on that state), a headless one's log read again just before,
   then, in one task, `Mailbox` read again for any row to it open (queued or sending: `Sessions`
   refuses only a sending one, and an interactive delegate has no log to read) and
   `Sessions.stop/3` only when none is, and its agent row `ended` at the next cue. A stop not
@@ -3361,7 +3362,7 @@ and a move may begin from that row in the meantime (F-461's new-3).
   again (a start refused before its hold wrote nothing); before the answer, a fold with no line
   of it decides nothing until the start's deadline. The write is made once: one refused leaves the start to its deadline. A
   start or resume with no row due is not made, since it would never be confirmed.
-- **A start that is never confirmed can be stopped** (F-152). `stop_delegate` of a row still
+- **A start that is never confirmed can be stopped** (F-152). `end` of a row still
   starting goes to `Sessions.stop/3`, which ends the held program by SIGTERM to its record, as
   a start on a dialog is given up (F-144), once the start is past its hold; the start then
   answers `refused{stopped}` once the process is gone and its socket dead, and `Sessions`' row,
@@ -3943,7 +3944,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, dialog, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
-| `stop(agent)` | parent | ends a delegate after its report is delivered, under a claim |
+| `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
 | `move(agent, to)` | parent | moves a delegate to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a main session is moved by the operator only |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
@@ -4282,7 +4283,7 @@ answer is not framed: its JSON names the delegate.
 **A forced end** (F-170; `Delivery.tla`'s `ForcedEnd` and `ForceSettled`, `Team.tla`'s
 `ForcedByOperator`). An end waits for every row in flight to the session to settle (`{:sending,
 ids}`), and a session that never takes a turn (one not logged in, say) never settles one. The
-operator's `end_main` and `stop` take `force: true`: the session is ended as usual, SIGTERM once
+operator's `end` takes `force: true`, of either kind: the session is ended as usual, SIGTERM once
 its file reads idle, but whatever row to it is in flight. Once its process is gone, each row
 still `sending` to it settles `unknown` with reason `ended_while_sending`
 (`Mailbox.ended_while_sending/3`, and `Mailbox`'s own settle, F-172): never resent, never
@@ -5048,7 +5049,7 @@ removal act a restart cut or git did not answer is removed by a later sweep).
      owner, or none once it ended; every row to the operator is kept for the app, an ask or an
      answer to its own message, and no message goes to it; an ask has at most one answer, the
      operator's, to the agent that asked (F-138); a main session ends only by the operator's
-     `end_main`, idle or with its process gone, and never while a delegate of it has not ended
+     `end`, idle or with its process gone, and never while a delegate of it has not ended
      (F-143); a forced end is the operator's only, and each row it leaves in flight settles
      `unknown`, never delivered or resent (F-170, `ForcedByOperator`, `Delivery.tla`'s
      `ForceSettled` and `UnknownStays`; Breaks `Team_ForceByAgent`, `Delivery_ForceEnded`).
@@ -6532,7 +6533,7 @@ uuid, and each spec that instances a module compares its state counts before and
     built in F-137, with the `launch` transport, "Interactive delegates"),
     then **`Mains`** (item 6: what R9 leaves, the checkout, the pull after a landing and
     `start_main`; built in F-141, against `Checkout.tla`), then a main session's end, the
-    operator's `end_main`, with its kept services (F-109's new-4) ending with it, and F-141's
+    operator's end of it, with its kept services (F-109's new-4) ending with it, and F-141's
     follow-ups (`resume_main` under its own lease, a refused start's brief settled, a locked
     checkout shown; built in F-143, against `Team.tla`). F-140's follow-ups (the dialog's press
     in a task, a person's clear of a cut press, the stop of a row on a dialog, a shortened
@@ -6614,7 +6615,7 @@ model before the code it describes (B4, B6, B8, B9, B11); B2 and B3 change no be
   +900, −700, and it may split by kind (a main session's, then a delegate's).
 - **B5. The seven verbs**: `Team.operate/4` and the MCP endpoint serve `delegate`, `message`,
   `ask`, `look`, `steer`, `wait_for` (answering `refused{not_built}` until B9) and `serve` over
-  today's mechanisms; `end_main` and a main session's move and resume go to the app's surface;
+  today's mechanisms; a main session's `end`, move and resume go to the app's surface;
   `reload` stays hidden until F-162's new-2 is measured; `run` is gone (F-176).
   About +600, −700, most of it tool schemas and their tests.
 - **B6. `Prompts`**, against `Prompt.tla` (its first part built in F-179: "Prompts" says what,

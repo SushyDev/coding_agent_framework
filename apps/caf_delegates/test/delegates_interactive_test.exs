@@ -387,10 +387,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
     # F-454: a running row passes the check; the act reads the reply not yet taken and refuses.
-    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check(:end, state)
 
     assert {:refused, {:report, "none"}} =
-             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     lines(path, [%{"type" => "system", "subtype" => "turn_duration", "durationMs" => 4_000}])
 
@@ -659,18 +659,18 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check(:end, state)
 
     # The session file reads idle, but no later turn has closed the brief's: its reply may
     # still come, so the stop is refused as before. A refusal means it still runs (F-461).
     assert {:refused, {:report, "none"}} =
-             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     # Its work went on in a later turn (a message, a run's notice), which closed the brief's
     # with no reply. Now the stop ends it.
     lines(path, [user("Is it green?"), reply("m1", "Green.")])
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
 
     assert {:ok, _} =
@@ -721,13 +721,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
     assert {:refused, {:report, "none"}} =
-             Delegates.fix(ctx.delegates, "main", name, :stop, state)
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
-    assert :ok = Delegates.fix_check({:stop, :force}, state)
+    assert :ok = Delegates.fix_check({:end, :force}, state)
 
     assert {:ok, :stopped} =
-             Delegates.fix(ctx.delegates, "main", name, {:stop, :force}, state)
+             Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
 
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
 
@@ -748,8 +748,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp assert_already_stopped(ctx, id, name) do
     {row, agent} = {Table.get(ctx.dtable, id), Agents.get(ctx.agents, name)}
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :already_stopped} = Delegates.fix_check(:stop, state)
-    assert {:ok, :already_stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :already_stopped} = Delegates.fix_check(:end, state)
+    assert {:ok, :already_stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
     after_stop = {Table.get(ctx.dtable, id), Agents.get(ctx.agents, name)}
 
     if Agents.ended?(agent),
@@ -963,7 +963,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     parent_takes(ctx, u1)
 
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     assert {:ok, %{id: two, name: ^name, brief_uuid: u2, session_id: sid2}} = start.("Again.")
     assert two != one and sid2 != sid1
@@ -976,7 +976,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{status: "delivered"}} = settled(ctx, u2)
     parent_takes(ctx, u2)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
   end
 
   # F-513, StopClaim.tla's InteractiveStops: a finished delegate whose report was taken still
@@ -1007,7 +1007,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert now.offset > state.offset
     assert Map.delete(now, :offset) == Map.delete(state, :offset)
 
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
   end
 
   # F-284, Delivery.tla's MarkLost: the Mailbox makes the brief's mark later than the start's
