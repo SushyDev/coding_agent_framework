@@ -10,6 +10,11 @@ defmodule CodingAgentFramework.Transcripts.Copy do
   and `Mains` a stopped main session's before it resumes on another account than its row's
   (F-177). The caller makes sure no process of the session runs, so the transcript is final.
 
+  Last, it writes the copy's marker, `<session id>.copied` beside the transcript, holding the
+  copy's time in ms (F-498). Each line of the transcript up to then was written on another
+  account, or before the session left this one: `Usage` takes no limit line of it as this
+  account's (`copied_at/1`). A later copy writes the marker again.
+
       iex> alias CodingAgentFramework.{Transcripts, Transcripts.Copy}
       iex> dir = CodingAgentFramework.TestHost.test_dir()
       iex> {from, to} = {Path.join(dir, "a"), Path.join(dir, "b")}
@@ -20,6 +25,10 @@ defmodule CodingAgentFramework.Transcripts.Copy do
       :ok
       iex> File.read!(Path.join(to, "projects/-srv-app/s1.jsonl"))
       "{}\\n"
+      iex> is_integer(Copy.copied_at(Path.join(to, "projects/-srv-app/s1.jsonl")))
+      true
+      iex> Copy.copied_at(file)
+      nil
       iex> Copy.copy(from, to, "/srv/app", "s2")
       {:refused, {:no_transcript, :enoent}}
   """
@@ -30,7 +39,8 @@ defmodule CodingAgentFramework.Transcripts.Copy do
   Copies session `session_id`, started in `cwd`, from config directory `from` to `to`. Answers
   `:ok`, or `{:refused, reason}`: `{:no_transcript, posix}` when the source has none, `{:size,
   bytes}` when the copy's size is not the source's, or the step that failed (`{:mkdir, posix}`,
-  `{:copy, posix}`, `{:rename, posix}`, `{:copy_dir, posix}`), and `Transcripts.path/3`'s.
+  `{:copy, posix}`, `{:rename, posix}`, `{:copy_dir, posix}`, `{:mark, posix}`), and
+  `Transcripts.path/3`'s.
   """
   @spec copy(Path.t(), Path.t(), Path.t(), String.t()) :: :ok | {:refused, term}
   def copy(from, to, cwd, session_id) do
@@ -39,8 +49,33 @@ defmodule CodingAgentFramework.Transcripts.Copy do
          :ok <- copy_file(source, copy),
          :ok <- copy_dir(Path.rootname(source), Path.rootname(copy)) do
       env = Path.join("session-env", session_id)
-      copy_any(Path.join(from, env), Path.join(to, env))
+
+      with :ok <- copy_any(Path.join(from, env), Path.join(to, env)),
+           do: mark(copy, System.os_time(:millisecond))
     end
+  end
+
+  @doc """
+  When the transcript at `path` was last copied here, in ms, from its marker: nil for one never
+  copied, or whose marker cannot be read. A line written at or before it is not this account's.
+  """
+  @spec copied_at(Path.t()) :: integer | nil
+  def copied_at(path) do
+    with {:ok, text} <- File.read(marker(path)),
+         {at, ""} <- Integer.parse(String.trim(text)) do
+      at
+    else
+      _ -> nil
+    end
+  end
+
+  defp marker(path), do: Path.rootname(path) <> ".copied"
+
+  defp mark(copy, at) do
+    tmp = marker(copy) <> ".copying"
+
+    with :ok <- File.write(tmp, Integer.to_string(at)) |> named(:mark),
+         do: File.rename(tmp, marker(copy)) |> named(:mark)
   end
 
   # `session-env/<session id>` is a directory or a file; a session with none has nothing to copy.
