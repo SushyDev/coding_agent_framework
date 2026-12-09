@@ -16,8 +16,8 @@ defmodule CodingAgentFramework.Delegates do
         sessions: sessions, stream: stream, usage: usage, accounts: accounts,
         transcripts: transcripts, mailbox: mailbox,
         launch: [claude: claude, env: env, tool_timeout: 3_600_000],
-        projects: %{"app" => %{name: "app", repo: "/src/app", trunk: "main", setup: [],
-          setup_timeout: 60_000, env: %{}, branches: ~r/\\Aunit\\//, cap: 3}})
+        projects: %{"app" => %{name: "app", repo: "/src/app", trunk: "main", remote: "origin",
+          setup: [], setup_timeout: 60_000, env: %{}, branches: ~r/\\Aunit\\//, cap: 3}})
       Delegates.start_delegate(delegates, "app-main", "app", "unit/review", "opus", "Review it.")
       #=> {:ok, %{id: 1, name: "app-unit-review", session_id: "…", account: "work",
       #=>   brief_uuid: "…"}}

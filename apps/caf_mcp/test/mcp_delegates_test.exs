@@ -38,7 +38,15 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     transcripts =
       start_supervised!({Transcripts, programs: programs(), accounts: ["work"], db: db})
 
-    project = %{name: "app", repo: repo, trunk: "main", setup: [], setup_timeout: 10_000}
+    project = %{
+      name: "app",
+      repo: repo,
+      trunk: "main",
+      remote: nil,
+      setup: [],
+      setup_timeout: 10_000
+    }
+
     project = Map.merge(project, %{env: %{"HOME" => ctx.dir}, branches: ~r/\Aunit\//, cap: 2})
 
     {:ok, dtable} = Table.open(db)

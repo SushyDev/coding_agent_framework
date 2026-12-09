@@ -162,16 +162,24 @@ defmodule CodingAgentFramework.Mains do
   @doc """
   Project `name` as `Sessions` and `Delegates` read it: `data` with its `name`, its `dir` (the
   checkout's directory: `data`'s `dir:`, by default the repository's name,
-  `Checkout.dir_name/1`, F-156) and its `repo`, the checkout under `home`.
+  `Checkout.dir_name/1`, F-156), its `repo`, the checkout under `home`, and its `remote`,
+  `"origin"`, the name the checkout's clone gives `origin`: a new branch starts from that
+  remote's trunk (F-510).
 
       iex> CodingAgentFramework.Mains.project("/srv/caf", "app", %{origin: "/src/app_repo", trunk: "main"})
-      %{name: "app", dir: "app_repo", origin: "/src/app_repo", repo: "/srv/caf/checkouts/app_repo", trunk: "main"}
+      %{name: "app", dir: "app_repo", origin: "/src/app_repo", repo: "/srv/caf/checkouts/app_repo",
+        remote: "origin", trunk: "main"}
   """
   @spec project(String.t(), String.t(), map) :: map
   def project(home, name, data) do
     dir = data[:dir] || Checkout.dir_name(data[:origin])
     repo = if Checkout.dir?(dir), do: Checkout.path(home, dir)
-    data |> Map.put(:name, name) |> Map.put(:dir, dir) |> Map.put(:repo, repo)
+    # `Checkout.git({:clone, …})` names the remote `origin`.
+    data
+    |> Map.put(:name, name)
+    |> Map.put(:dir, dir)
+    |> Map.put(:repo, repo)
+    |> Map.put(:remote, "origin")
   end
 
   @doc """

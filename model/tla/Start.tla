@@ -134,6 +134,14 @@
 (* one (`<path>@<head>~<id>`), and one that reads it gone records the cut  *)
 (* removal `verified` and goes on to the copy.                             *)
 (*                                                                         *)
+(* A new branch's base (F-510): before an add that makes the branch, the   *)
+(* start fetches the trunk from the project's remote and names the        *)
+(* fetched head as the base. Landings move only the remote trunk          *)
+(* (`Landed`, an outside event); the checkout's local trunk stays where   *)
+(* it was, so a branch made from it starts behind (BaseFresh, the Break   *)
+(* LocalTrunk). A failed fetch refuses the start. An existing branch is   *)
+(* checked out as it is, with no fetch.                                    *)
+(*                                                                         *)
 (* Left abstract: the viewer's own failures (Agent.tla), which accounts    *)
 (* the sessions are on, the text of the command line, the worktree's path  *)
 (* and the project's data, and the setup's commands, which are one step    *)
@@ -301,7 +309,9 @@ Breaks == {
     "CutClaimKept",       \* a sweep claims the cut act's own state, which Acts refuses
     \* F-427b: a session file named other than the launch's --name
     "ConfirmByName",      \* the file is found by the launch's name, not the record's pid
-    "NameUnguarded"       \* with no own file found, any file with the launch's name confirms
+    "NameUnguarded",      \* with no own file found, any file with the launch's name confirms
+    \* F-510: the trunk a new branch starts from
+    "LocalTrunk"          \* a new branch starts from the checkout's local trunk, which lags
 }
 
 ASSUME Break \in Breaks
@@ -375,9 +385,14 @@ VARIABLES
     copyEarly,   \* ghost: a copy was removed while its tree was there
     \* F-324: the tree's removal act
     rmAct,       \* table (Acts): p -> "none", "open" or "cut", the newest act holding p's tree
-    removing     \* in memory: the sweeps that claimed the tree's act and have not removed it
+    removing,    \* in memory: the sweeps that claimed the tree's act and have not removed it
+    \* F-510: the trunk a new branch starts from
+    remote,      \* git: the remote trunk's head, a count of the landings on it
+    fetched,     \* in memory: s -> the remote trunk's head the start's fetch read
+    staleBase    \* ghost: a branch was made at a start from other than that start's fetch
 
-trees == <<wt, dirty, ready, branch, setupRuns, outside>>
+trunk == <<remote, fetched, staleBase>>
+trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
 copyVars == <<copy, stuck, copying, copyEarly>>
 cutVars == <<rmAct, removing>>
 sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable, copyVars, cutVars>>
@@ -473,6 +488,7 @@ Init ==
     /\ copy = [p \in Paths |-> FALSE] /\ stuck = [p \in Paths |-> FALSE]
     /\ copying = {} /\ copyEarly = FALSE
     /\ rmAct = [p \in Paths |-> "none"] /\ removing = {}
+    /\ remote = 0 /\ fetched = [s \in S |-> 0] /\ staleBase = FALSE
 
 \* Writes row s's status; entering an ended status counts as its end.
 SetRow(s, st) ==
@@ -514,7 +530,7 @@ Remove(s) ==
            /\ dirty' = [dirty EXCEPT ![p] = FALSE] /\ ready' = [ready EXCEPT ![p] = FALSE]
            /\ removedDirty' = (removedDirty \/ dirty[p])
            /\ touched' = (touched \/ Busy(p))
-           /\ UNCHANGED <<branch, setupRuns, outside, offTree, reusedDirty>>
+           /\ UNCHANGED <<branch, setupRuns, outside, offTree, reusedDirty, trunk>>
       ELSE UNCHANGED <<trees, treeGhosts>>
 
 -----------------------------------------------------------------------------
@@ -535,7 +551,7 @@ FrameworkDies ==
     /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, row, rowProc, starts, resume, past, proc, file, foreign, clock, onTime,
                    ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
-                   hardKills, records, clears>>
+                   hardKills, records, clears, trunk>>
 
 \* Sessions settles every row when it starts: a cue for each. Ends' start
 \* asks for a sweep of every row ended for good (F-311).
@@ -570,7 +586,7 @@ RestartAgent(s) ==
     /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, row, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
-                   hardKills, records, endVars>>
+                   hardKills, records, endVars, trunk>>
 
 -----------------------------------------------------------------------------
 (* The outside: processes, dtach, other programs, people, Claude Code's     *)
@@ -666,7 +682,7 @@ PathTaken(p) ==
     /\ outside < MaxOutside /\ wt[p] = "none"
     /\ wt' = [wt EXCEPT ![p] = "other"] /\ outside' = outside + 1
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
-                   clock, late, onTime, ends, wrongKills, dirty, ready, branch, setupRuns,
+                   clock, late, onTime, ends, wrongKills, dirty, ready, branch, setupRuns, trunk,
                    treeGhosts, socks, records, endVars>>
 
 \* Someone changes files in a tree: its agent, a person, or an add cut midway.
@@ -674,15 +690,23 @@ TreeChanged(p) ==
     /\ outside < MaxOutside /\ wt[p] = "tree" /\ ~dirty[p]
     /\ dirty' = [dirty EXCEPT ![p] = TRUE] /\ outside' = outside + 1
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
-                   clock, late, onTime, ends, wrongKills, wt, ready, branch, setupRuns,
+                   clock, late, onTime, ends, wrongKills, wt, ready, branch, setupRuns, trunk,
                    treeGhosts, socks, records, endVars>>
+
+\* A change lands on the remote trunk (F-510), by a lander or a person.
+Landed ==
+    /\ Worktrees /\ outside < MaxOutside
+    /\ remote' = remote + 1 /\ outside' = outside + 1
+    /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
+                   clock, late, onTime, ends, wrongKills, wt, dirty, ready, branch, setupRuns,
+                   fetched, staleBase, treeGhosts, socks, records, endVars>>
 
 \* A setup a restart left running (SetupOutlives only) ends by itself.
 LeftSetupEnds(p) ==
     /\ setupRuns[p] /\ \A s \in S : PathOf(s) = p => call[s] # "setting"
     /\ setupRuns' = [setupRuns EXCEPT ![p] = FALSE]
     /\ UNCHANGED <<up, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
-                   clock, late, onTime, ends, wrongKills, wt, dirty, ready, branch, outside,
+                   clock, late, onTime, ends, wrongKills, wt, dirty, ready, branch, outside, trunk,
                    treeGhosts, socks, records, endVars>>
 
 -----------------------------------------------------------------------------
@@ -710,7 +734,9 @@ RowWritten(s) ==
 
 \* The checks of the path (git worktree list, git status): absent, so it is
 \* added; a tree on the branch, reused when clean or for a resume; anything
-\* else refused. A resume needs its tree.
+\* else refused. A resume needs its tree. Before an add that makes its branch
+\* (`-b`), the start fetches the remote trunk (F-510): the head it read is
+\* the new branch's base, or the fetch fails and the start is refused.
 Checked(s) ==
     /\ up /\ call[s] = "check"
     /\ LET p == PathOf(s)
@@ -718,24 +744,37 @@ Checked(s) ==
                           \/ wt[p] = "other" /\ Break = "ReuseOther"
                        /\ ~dirty[p] \/ resume[s] \/ Break = "ReuseDirty"
                     \/ wt[p] = "none" /\ resume[s] /\ Break = "ResumeAbsent"
-       IN \/ /\ wt[p] = "none" /\ ~resume[s]
+       IN \/ /\ wt[p] = "none" /\ ~resume[s] /\ branch[p]
              /\ call' = [call EXCEPT ![s] = "add"]
-             /\ UNCHANGED <<row, ends, treeGhosts>>
+             /\ UNCHANGED <<row, ends, treeGhosts, fetched>>
+          \/ /\ wt[p] = "none" /\ ~resume[s] /\ ~branch[p]
+             /\ \/ /\ fetched' = [fetched EXCEPT ![s] = remote]
+                   /\ call' = [call EXCEPT ![s] = "add"]
+                   /\ UNCHANGED <<row, ends>>
+                \/ /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
+                   /\ UNCHANGED fetched
+             /\ UNCHANGED treeGhosts
           \/ /\ reuse
              /\ call' = [call EXCEPT ![s] = IF Break = "ReuseSkipsSetup" THEN "hold" ELSE "setup"]
              /\ touched' = (touched \/ Busy(p))
              /\ reusedDirty' = (reusedDirty \/ (dirty[p] /\ ~resume[s]))
-             /\ UNCHANGED <<row, ends, offTree, removedDirty>>
+             /\ UNCHANGED <<row, ends, offTree, removedDirty, fetched>>
           \/ /\ ~reuse /\ (wt[p] # "none" \/ resume[s])
              /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
-             /\ UNCHANGED treeGhosts
+             /\ UNCHANGED <<treeGhosts, fetched>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
-                   onTime, wrongKills, trees, socks, records, endVars>>
+                   onTime, wrongKills, wt, dirty, ready, branch, setupRuns, outside, remote,
+                   staleBase, socks, records, endVars>>
 
 \* git worktree add: with -b when the branch does not exist. At a path taken
-\* since the check it fails, and a -b leaves its new branch behind.
+\* since the check it fails, and a -b leaves its new branch behind. A -b names
+\* the fetched remote trunk as the base; under LocalTrunk the checkout's
+\* local trunk, which no step moves: landings are on the remote, and the
+\* checkout runs detached.
 Added(s) ==
     /\ up /\ call[s] = "add"
+    /\ LET base == IF Break = "LocalTrunk" THEN 0 ELSE fetched[s]
+       IN staleBase' = (staleBase \/ (~branch[PathOf(s)] /\ base # fetched[s]))
     /\ LET p == PathOf(s) IN
        \/ /\ wt[p] = "none"
           /\ wt' = [wt EXCEPT ![p] = "tree"] /\ branch' = [branch EXCEPT ![p] = TRUE]
@@ -748,8 +787,8 @@ Added(s) ==
                THEN call' = [call EXCEPT ![s] = "setup"] /\ UNCHANGED <<row, ends>>
                ELSE SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
-                   onTime, wrongKills, dirty, ready, setupRuns, outside, treeGhosts, socks,
-                   records, endVars>>
+                   onTime, wrongKills, dirty, ready, setupRuns, outside, remote, fetched,
+                   treeGhosts, socks, records, endVars>>
 
 \* The project's setup starts in the path; what it builds is not ready yet.
 SetupStarts(s) ==
@@ -761,7 +800,7 @@ SetupStarts(s) ==
        /\ offTree' = (offTree \/ wt[p] # "tree")
     /\ call' = [call EXCEPT ![s] = "setting"]
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, past, proc, file, foreign,
-                   clock, onTime, ends, wrongKills, wt, dirty, branch, outside, removedDirty,
+                   clock, onTime, ends, wrongKills, wt, dirty, branch, outside, trunk, removedDirty,
                    reusedDirty, socks, records, endVars>>
 
 \* The setup finishes, and the start goes on to the hold; or it fails or
@@ -776,7 +815,7 @@ SetupEnds(s) ==
           \/ /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
              /\ UNCHANGED ready
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, proc, file, foreign, clock,
-                   onTime, wrongKills, wt, dirty, branch, outside, treeGhosts, socks,
+                   onTime, wrongKills, wt, dirty, branch, outside, trunk, treeGhosts, socks,
                    records, endVars>>
 
 \* dtach -n: the process is held on a live socket; or the hold is refused,
@@ -1094,8 +1133,8 @@ SweepRemoves(s) ==
                       /\ removedOff' = (removedOff \/ wt[p] # "tree")
                       /\ touched' = (touched \/ Busy(p))
                       /\ sweptUsable' = (sweptUsable \/ UsableAt(p))
-                      /\ UNCHANGED <<branch, setupRuns, offTree, reusedDirty>>
-           Kept == UNCHANGED <<wt, dirty, ready, branch, setupRuns, treeGhosts, removedOff,
+                      /\ UNCHANGED <<branch, setupRuns, offTree, reusedDirty, trunk>>
+           Kept == UNCHANGED <<wt, dirty, ready, branch, setupRuns, trunk, treeGhosts, removedOff,
                                sweptUsable>>
        IN
        \/ /\ rmAct' = [rmAct EXCEPT ![p] = "none"] /\ UNCHANGED outside
@@ -1144,7 +1183,7 @@ CopyStuck(p) ==
                    cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, wt, dirty, ready, branch, setupRuns,
-                   treeGhosts, socks, records, endVars>>
+                   trunk, treeGhosts, socks, records, endVars>>
 
 CopyCleared(p) ==
     /\ stuck[p] /\ stuck' = [stuck EXCEPT ![p] = FALSE]
@@ -1162,7 +1201,7 @@ Sweeps ==
 -----------------------------------------------------------------------------
 \* The steps before F-311 leave the sweep's state as it is; the restarts set it.
 Before311 ==
-    \/ ForeignStarts
+    \/ ForeignStarts \/ Landed
     \/ \E p \in Paths : PathTaken(p) \/ TreeChanged(p) \/ LeftSetupEnds(p)
     \/ \E s \in S :
          \/ ProcExits(s)\/ DtachExits(s) \/ DtachKilled(s) \/ FileWritten(s) \/ Tick(s)
@@ -1222,6 +1261,7 @@ TypeOK ==
     /\ wt \in [Paths -> {"none", "tree", "other"}]
     /\ dirty \in [Paths -> BOOLEAN] /\ ready \in [Paths -> BOOLEAN]
     /\ branch \in [Paths -> BOOLEAN] /\ setupRuns \in [Paths -> BOOLEAN]
+    /\ remote \in 0..MaxOutside /\ fetched \in [S -> 0..MaxOutside] /\ staleBase \in BOOLEAN
     /\ sock \in [S -> BOOLEAN] /\ cued \in [S -> BOOLEAN] /\ busy \in [S -> BOOLEAN]
     /\ \A s \in S : proc[s] = NoProc \/ proc[s].pid \in Pids
     /\ \A s \in S : pidFile[s] = NoProc \/ pidFile[s].pid \in Pids
@@ -1338,6 +1378,10 @@ ReusedWasClean == ~reusedDirty
 \* A setup or a held process runs only in a worktree on its branch: a branch
 \* a failed add left behind is not taken for a worktree.
 OnlyInTrees == ~offTree
+
+\* A branch a start makes starts from the remote trunk's head as that start
+\* fetched it, never from a local trunk that lags (F-510).
+BaseFresh == ~staleBase
 
 \* A held process runs in a worktree whose last setup finished.
 StartsInReadyTree ==
