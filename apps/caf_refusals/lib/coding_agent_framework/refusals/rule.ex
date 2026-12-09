@@ -10,16 +10,16 @@ defmodule CodingAgentFramework.Refusals.Rule do
   (`function A(e){return e.replaceAll("\\","\\\\").replaceAll("(","\\(")
   .replaceAll(")","\\)")}`), and `parse/1` reads it back as the bundle's `Z0` and `Er` do.
 
-  | Tool | Rule | Refused `no_narrow_rule` |
+  | Tool | Rule | Refused `{:no_narrow_rule, reason}` |
   |---|---|---|
-  | `Bash` | `Bash(<exact command>)` | an empty command, or one with any `*`: unescaped it is a wildcard rule, at the end after `:` a prefix rule, and escaped (`\*`) it is held until a real test shows how an exact rule matches it (F-382's new-5) |
-  | `Edit`, `Write`, `Read` | `<Tool>(//<absolute path>)` | a relative path, or one with a glob character (`*`, `?`, `[`, `]`, `{`, `}`, `\`) |
-  | an MCP tool, `mcp__<server>__<tool>` | its bare name | — |
-  | `Artifact` | `Artifact(url:<url>)` | a call with no `url` (a first publish): only the bare name covers it, which is wider than the call, so that is the operator's choice, not this function's |
-  | any other | — | always |
+  | `Bash` | `Bash(<exact command>)` | `:empty_command`, a command empty or absent; `:star`, one with any `*`: unescaped it is a wildcard rule, at the end after `:` a prefix rule, and escaped (`\*`) it is held until a real test shows how an exact rule matches it (F-382's new-5, F-514's new-1) |
+  | `Edit`, `Write`, `Read` | `<Tool>(//<absolute path>)` | `:relative_path`, a path that is relative or absent; `:glob_path`, one with a glob character (`*`, `?`, `[`, `]`, `{`, `}`, `\`) |
+  | an MCP tool, `mcp__<server>__<tool>` | its bare name | `:tool`, a name not of that shape |
+  | `Artifact` | `Artifact(url:<url>)` | `:no_url`, a call with no `url` (a first publish): only the bare name covers it, which is wider than the call, so that is the operator's choice, not this function's |
+  | any other | — | `:tool`, always |
 
-  A row whose input was cut (`tool_input_cut`), or is not a JSON object, has no exact call to
-  name, and is refused too.
+  A row whose input was cut (`tool_input_cut`) has no exact call to name, `:input_cut`, and one
+  whose input is not a JSON object, or that names no tool, `:not_object`.
 
       iex> alias CodingAgentFramework.Refusals.Rule
       iex> Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"mix test"})})
@@ -27,27 +27,27 @@ defmodule CodingAgentFramework.Refusals.Rule do
       iex> Rule.text(%{tool_name: "Bash", tool_input: ~s|{"command":"echo (a) \\\\ b"}|})
       {:ok, "Bash(echo \\(a\\) \\\\ b)"}
       iex> Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"rm *.log"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :star}}
       iex> Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"git status:*"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :star}}
       iex> Rule.text(%{tool_name: "Edit", tool_input: ~s({"file_path":"/w/lib/a.ex"})})
       {:ok, "Edit(//w/lib/a.ex)"}
       iex> Rule.text(%{tool_name: "Write", tool_input: ~s|{"file_path":"/w/notes (1).md"}|})
       {:ok, "Write(//w/notes \\(1\\).md)"}
       iex> Rule.text(%{tool_name: "Read", tool_input: ~s({"file_path":"lib/a.ex"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :relative_path}}
       iex> Rule.text(%{tool_name: "Read", tool_input: ~s({"file_path":"/w/lib/*.ex"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :glob_path}}
       iex> Rule.text(%{tool_name: "mcp__caf__look", tool_input: ~s({"agent":"a"})})
       {:ok, "mcp__caf__look"}
       iex> Rule.text(%{tool_name: "Artifact", tool_input: ~s({"url":"https://claude.ai/artifact/x1"})})
       {:ok, "Artifact(url:https://claude.ai/artifact/x1)"}
       iex> Rule.text(%{tool_name: "Artifact", tool_input: ~s({"file_path":"/w/page.html"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :no_url}}
       iex> Rule.text(%{tool_name: "WebFetch", tool_input: ~s({"url":"https://example.com"})})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :tool}}
       iex> Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"ls"}), tool_input_cut: true})
-      {:refused, :no_narrow_rule}
+      {:refused, {:no_narrow_rule, :input_cut}}
   """
 
   @globs ~w(* ? [ ] { } \\)
@@ -57,23 +57,63 @@ defmodule CodingAgentFramework.Refusals.Rule do
                   ["lua", "npx", "bunx", "npm run", "yarn run", "pnpm run", "bun run", "bash"] ++
                   ["sh", "ssh", "zsh", "fish", "eval", "exec", "env", "xargs", "sudo"]
 
+  @typedoc "Why no rule names exactly one call; the module's table says each."
+  @type reason ::
+          :input_cut
+          | :not_object
+          | :empty_command
+          | :star
+          | :relative_path
+          | :glob_path
+          | :no_url
+          | :tool
+
+  @typedoc "What an allow of a refused call answers before it reads any state (`verdict/1`)."
+  @type verdict ::
+          {:ok, String.t()}
+          | {:refused, :classifier_only | :input_cut | {:no_narrow_rule, reason}}
+
   @doc """
-  The narrowest rule for the refused call `row`: `{:ok, text}` or `{:refused,
-  :no_narrow_rule}`. `row` has `tool_name` and `tool_input`, the input as the refusal row keeps
-  it (JSON text) or already decoded, and may have `tool_input_cut`.
+  The narrowest rule for the refused call `row`: `{:ok, text}` or `{:refused, {:no_narrow_rule,
+  reason}}`. `row` has `tool_name` and `tool_input`, the input as the refusal row keeps it (JSON
+  text) or already decoded, and may have `tool_input_cut`.
   """
-  @spec text(map) :: {:ok, String.t()} | {:refused, :no_narrow_rule}
+  @spec text(map) :: {:ok, String.t()} | {:refused, {:no_narrow_rule, reason}}
   def text(%{tool_name: tool, tool_input: input} = row) when is_binary(tool) do
-    with false <- row[:tool_input_cut] == true,
-         {:ok, %{} = input} <- decode(input),
+    with {:ok, input} <- whole(row, input),
          {:ok, _} = ok <- rule(tool, input) do
       ok
     else
-      _ -> {:refused, :no_narrow_rule}
+      {:error, reason} -> {:refused, {:no_narrow_rule, reason}}
     end
   end
 
-  def text(_row), do: {:refused, :no_narrow_rule}
+  def text(_row), do: {:refused, {:no_narrow_rule, :not_object}}
+
+  @doc """
+  Whether an allow of the refused call `row` can name it, as the operator's allow
+  (`Refusals.allow_action/5`, `Refusals.decide_held/6`) answers before it reads any state. So an
+  app shows the verdict before the press (F-514): refusal rows and `denied` prompts carry it as
+  `rule`. `{:ok, text}` is the rule an allow writes. `{:refused, :classifier_only}`
+  (`classifier_only?/1`), `{:refused, :input_cut}`, or `text/1`'s `{:refused, {:no_narrow_rule,
+  reason}}` is the refusal it answers.
+
+      iex> alias CodingAgentFramework.Refusals.Rule
+      iex> Rule.verdict(%{tool_name: "Bash", tool_input: ~s({"command":"mix test"})})
+      {:ok, "Bash(mix test)"}
+      iex> Rule.verdict(%{tool_name: "Bash", tool_input: ~s({"command":"node"})})
+      {:refused, :classifier_only}
+      iex> Rule.verdict(%{tool_name: "Bash", tool_input: ~s({"command":"node -e 'a*'"})})
+      {:refused, {:no_narrow_rule, :star}}
+  """
+  @spec verdict(map) :: verdict
+  def verdict(row) do
+    cond do
+      classifier_only?(row) -> {:refused, :classifier_only}
+      row[:tool_input_cut] == true -> {:refused, :input_cut}
+      true -> text(row)
+    end
+  end
 
   @doc """
   Whether Claude Code 2.1.322 would set aside any allow rule for the refused call `row`, so the
@@ -165,29 +205,46 @@ defmodule CodingAgentFramework.Refusals.Rule do
   defp decode(%{} = input), do: {:ok, input}
   defp decode(_), do: :error
 
+  defp whole(%{tool_input_cut: true}, _input), do: {:error, :input_cut}
+
+  defp whole(_row, input) do
+    case decode(input) do
+      {:ok, %{} = input} -> {:ok, input}
+      _ -> {:error, :not_object}
+    end
+  end
+
   defp rule("Bash", %{"command" => command}) when is_binary(command) and command != "" do
     # The bundle's `S4e`: `:*` at the end is a prefix rule, an unescaped `*` a wildcard. An
     # escaped `\*` is refused too until a real test shows how an exact rule matches it (F-382's
-    # new-5): the safe side for a permission rule.
+    # new-5; `caf_real`'s `EscapedStarTest` measures it): the safe side for a permission rule.
     if String.contains?(command, "*"),
-      do: :error,
+      do: {:error, :star},
       else: {:ok, "Bash(#{escape(command)})"}
   end
+
+  defp rule("Bash", _input), do: {:error, :empty_command}
 
   defp rule(tool, %{"file_path" => "/" <> _ = path}) when tool in ~w(Edit Write Read) do
     # `//` is an absolute path (`cyo`); its pattern reads `\x` and `[x]` as escapes, so a path
     # with a glob character would match more, or less, than itself.
-    if String.contains?(path, @globs), do: :error, else: {:ok, "#{tool}(/#{escape(path)})"}
+    if String.contains?(path, @globs),
+      do: {:error, :glob_path},
+      else: {:ok, "#{tool}(/#{escape(path)})"}
   end
 
+  defp rule(tool, _input) when tool in ~w(Edit Write Read), do: {:error, :relative_path}
+
   defp rule("mcp__" <> rest = tool, _input) do
-    if rest =~ ~r/\A[A-Za-z0-9_-]+__[A-Za-z0-9_-]+\z/, do: {:ok, tool}, else: :error
+    if rest =~ ~r/\A[A-Za-z0-9_-]+__[A-Za-z0-9_-]+\z/, do: {:ok, tool}, else: {:error, :tool}
   end
 
   defp rule("Artifact", %{"url" => url}) when is_binary(url) and url != "",
     do: {:ok, "Artifact(#{escape("url:" <> url)})"}
 
-  defp rule(_tool, _input), do: :error
+  defp rule("Artifact", _input), do: {:error, :no_url}
+
+  defp rule(_tool, _input), do: {:error, :tool}
 
   defp escape(content),
     do:

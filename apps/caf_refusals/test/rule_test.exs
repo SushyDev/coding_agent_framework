@@ -32,39 +32,66 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
     assert Rule.text(%{tool_name: "Bash", tool_input: %{"command" => "ls"}}) == {:ok, "Bash(ls)"}
   end
 
-  test "each refusal of a call no rule names exactly" do
-    refused = {:refused, :no_narrow_rule}
-
-    for {tool, input} <- [
-          {"Bash", %{"command" => "rm -rf *"}},
-          {"Bash", %{"command" => ~S(echo \\*)}},
+  test "each refusal of a call no rule names exactly, with its reason" do
+    for {reason, tool, input} <- [
+          {:star, "Bash", %{"command" => "rm -rf *"}},
+          {:star, "Bash", %{"command" => ~S(echo \\*)}},
           # An escaped star too, held until a real test shows how it matches (F-382's new-5).
-          {"Bash", %{"command" => ~S(echo \*)}},
-          {"Bash", %{"command" => "npm run:*"}},
-          {"Bash", %{"command" => ""}},
-          {"Bash", %{}},
-          {"Edit", %{"file_path" => "lib/a.ex"}},
-          {"Write", %{"file_path" => "/w/{a,b}.ex"}},
-          {"Read", %{"file_path" => "/w/a?.ex"}},
-          {"Read", %{"file_path" => "/w/[ab].ex"}},
-          {"Edit", %{"file_path" => ~S(/w/a\b.ex)}},
-          {"mcp__caf", %{}},
-          {"mcp__caf__look(x)", %{}},
-          {"Artifact", %{"type_url" => "https://claude.ai/type/t"}},
-          {"Artifact", %{"url" => ""}},
-          {"Agent", %{"prompt" => "go"}},
-          {"WebSearch", %{"query" => "q"}}
+          {:star, "Bash", %{"command" => ~S(echo \*)}},
+          {:star, "Bash", %{"command" => "npm run:*"}},
+          # The call the operator could not allow (F-514): a regular expression's star.
+          {:star, "Bash", %{"command" => ~S|node -e 'x.match(/a[^\n]*b/)'|}},
+          {:empty_command, "Bash", %{"command" => ""}},
+          {:empty_command, "Bash", %{}},
+          {:relative_path, "Edit", %{"file_path" => "lib/a.ex"}},
+          {:relative_path, "Read", %{}},
+          {:glob_path, "Write", %{"file_path" => "/w/{a,b}.ex"}},
+          {:glob_path, "Read", %{"file_path" => "/w/a?.ex"}},
+          {:glob_path, "Read", %{"file_path" => "/w/[ab].ex"}},
+          {:glob_path, "Edit", %{"file_path" => ~S(/w/a\b.ex)}},
+          {:tool, "mcp__caf", %{}},
+          {:tool, "mcp__caf__look(x)", %{}},
+          {:no_url, "Artifact", %{"type_url" => "https://claude.ai/type/t"}},
+          {:no_url, "Artifact", %{"url" => ""}},
+          {:tool, "Agent", %{"prompt" => "go"}},
+          {:tool, "WebSearch", %{"query" => "q"}}
         ] do
-      assert Rule.text(row(tool, input)) == refused, inspect({tool, input})
+      assert Rule.text(row(tool, input)) == {:refused, {:no_narrow_rule, reason}},
+             inspect({tool, input})
     end
 
     # An input that was cut, or is not an object, names no exact call.
     assert Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"ls"}), tool_input_cut: true}) ==
-             refused
+             {:refused, {:no_narrow_rule, :input_cut}}
 
-    assert Rule.text(%{tool_name: "Bash", tool_input: ~s({"command":"l)}) == refused
-    assert Rule.text(%{tool_name: "Bash", tool_input: ~s(["ls"])}) == refused
-    assert Rule.text(%{tool_name: nil, tool_input: "{}"}) == refused
+    for row <- [
+          %{tool_name: "Bash", tool_input: ~s({"command":"l)},
+          %{tool_name: "Bash", tool_input: ~s(["ls"])},
+          %{tool_name: "Bash", tool_input: nil},
+          %{tool_name: nil, tool_input: "{}"}
+        ],
+        do: assert(Rule.text(row) == {:refused, {:no_narrow_rule, :not_object}}, inspect(row))
+  end
+
+  test "the verdict is what an allow answers from the call alone, in the allow's order" do
+    assert Rule.verdict(row("Bash", %{"command" => "mix test"})) == {:ok, "Bash(mix test)"}
+
+    # An interpreter alone is a rule auto mode sets aside; with arguments it is a rule.
+    assert Rule.verdict(row("Bash", %{"command" => "node"})) == {:refused, :classifier_only}
+    assert Rule.verdict(row("Bash", %{"command" => "node -e 1"})) == {:ok, "Bash(node -e 1)"}
+
+    assert Rule.verdict(row("SubagentHandback", %{"message" => "x"})) ==
+             {:refused, :classifier_only}
+
+    # A cut input is the allow's own refusal, ahead of the rule's.
+    assert Rule.verdict(%{tool_name: "Bash", tool_input: ~s({"command":"l), tool_input_cut: true}) ==
+             {:refused, :input_cut}
+
+    assert Rule.verdict(row("Bash", %{"command" => "rm *.log"})) ==
+             {:refused, {:no_narrow_rule, :star}}
+
+    assert Rule.verdict(row("Read", %{"file_path" => "a.ex"})) ==
+             {:refused, {:no_narrow_rule, :relative_path}}
   end
 
   test "the grammar reads the bare name, the content and a malformed rule as the bundle does" do
@@ -101,7 +128,7 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
           {:ok, rule} ->
             assert Rule.parse(rule) == {:ok, {tool, content}}, rule
 
-          {:refused, :no_narrow_rule} ->
+          {:refused, {:no_narrow_rule, :glob_path}} ->
             # Only a path with `\` is refused here: the text holds no other glob or star.
             assert tool in ~w(Edit Write Read) and String.contains?(path, "\\")
         end

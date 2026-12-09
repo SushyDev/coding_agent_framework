@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Prompts do
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
-  tool_name, tool_input, tool_input_cut, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
+  tool_name, tool_input, tool_input_cut, rule, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
   (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`, `"denied:<intake id>"`,
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
@@ -70,6 +70,15 @@ defmodule CodingAgentFramework.Prompts do
 
       %{kind: "permission", text: "Bash ls -la", tool_name: "Bash",
         tool_input: ~s({"command":"ls -la"}), tool_input_cut: false}
+
+  **A denial's rule** (F-514). A `denied` prompt's `"allow"` writes the call's exact rule, so
+  its `rule` is that allow's verdict before the press, `Refusals.Rule.verdict/1` of its three
+  tool fields: `{:ok, text}`, the rule, or the refusal the allow would answer, such as
+  `{:refused, {:no_narrow_rule, :star}}`. An app grays the allow and names the reason. Every
+  other kind's `rule` is `nil`.
+
+      %{kind: "denied", tool_name: "Bash", tool_input: ~s({"command":"rm *.log"}),
+        rule: {:refused, {:no_narrow_rule, :star}}}
 
   **A remedy answered `act`** (F-196, from F-193's new-2): the person's act is the healer's to
   take at its next check, under a claim in `Acts` whose actor is the person and whose detail's
@@ -173,6 +182,7 @@ defmodule CodingAgentFramework.Prompts do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Delegates, Intake, Logins, Mailbox, Mains, Refusals}
+  alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
   alias CodingAgentFramework.{Store, Watch}
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
@@ -201,6 +211,7 @@ defmodule CodingAgentFramework.Prompts do
           tool_name: String.t() | nil,
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
+          rule: Rule.verdict() | nil,
           opened_at: integer | nil,
           deadline: integer | nil,
           hidden: %{by: String.t(), at: integer} | nil
@@ -1156,7 +1167,7 @@ defmodule CodingAgentFramework.Prompts do
           limits(rows) ++ starts(s)
 
       # Only a permission names a tool (F-345); every other kind has the fields, `nil`.
-      prompts = Enum.map(prompts, &Map.merge(@no_tool, &1))
+      prompts = Enum.map(prompts, &Map.merge(Map.put(@no_tool, :rule, nil), &1))
       prompts = prompts ++ answering(s, prompts)
       marks = marks(s, Enum.map(prompts, & &1.id))
       prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
@@ -1229,6 +1240,7 @@ defmodule CodingAgentFramework.Prompts do
       }
 
       fields = Map.merge(fields, tool(kind, data, s.tool_input_bound))
+      fields = Map.put(fields, :rule, rule(kind, fields))
       Map.merge(of(agent), Map.merge(fields, hold_text(kind, data)))
     end
   end
@@ -1276,6 +1288,11 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   defp tool(_kind, _data, _bound), do: @no_tool
+
+  # A denial's `"allow"` writes the call's exact rule (F-490d), so its verdict is read before the
+  # press (F-514); a permission's allow writes none.
+  defp rule("denied", fields), do: Rule.verdict(fields)
+  defp rule(_kind, _fields), do: nil
 
   defp cut_input(json, bound) when byte_size(json) <= bound, do: {json, false}
   defp cut_input(json, bound), do: {whole(binary_part(json, 0, bound)), true}

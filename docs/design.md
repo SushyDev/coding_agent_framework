@@ -1257,9 +1257,9 @@ refusal from the panel (`allow_action(agent, refusal_id)`), and no agent can, so
 launders a permission. The rule is the narrowest Claude Code accepts for that call, from the
 row's `tool_name` and `tool_input` (`Refusals.Rule.text/1`, pure): `Bash(<exact command>)`,
 `Edit(//<absolute path>)`, `Write(//…)`, `Read(//…)`, an MCP tool's exact name,
-`Artifact(url:<url>)` for a call that names a URL; any other refused `no_narrow_rule`, as are a
-command with any `*` (an escaped `\*` until a real test shows how it matches), a relative path or one with a glob character,
-an `Artifact` call with no URL, and an input that was cut. It goes
+`Artifact(url:<url>)` for a call that names a URL. Any other tool is refused `{:no_narrow_rule,
+:tool}`, and the reason names each other call no rule names: a command empty (`:empty_command`) or with any `*` (`:star`; an escaped `\*` until a real test shows how it matches), a relative path (`:relative_path`) or one with a glob character (`:glob_path`),
+an `Artifact` call with no URL (`:no_url`), and an input that was cut (`:input_cut`) or is no JSON object (`:not_object`). It goes
 into the agent's working directory's `.claude/settings.local.json`, the narrowest source a
 running session watches: Claude Code 2.1.322 never watches a `--settings` file, so the
 framework's own settings reach a session only at its start or resume. Claude Code sees the
@@ -1279,7 +1279,7 @@ removed it), and the three are operator-only tools of `MCP` (`Operator.allow_act
 `remove_allowed/2`, `allowed_actions/2`; the app's read is `allowed_actions/2`). An allow
 refuses, writing nothing, `:not_found`, `:ended` (the agent's row ended or runs another
 session), `:denied_by_rule` (deny is checked first), `:classifier_only`, `:input_cut` (kept
-apart from `:no_narrow_rule` so the operator sees why), `:no_narrow_rule`, `:no_worktree`,
+apart from `:no_narrow_rule` so the operator sees why), `{:no_narrow_rule, reason}`, `:no_worktree`,
 `:shared_directory` (another live agent works in the same directory: F-382's new-2, so main
 sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file),
 `:bad_settings`, and `{:allowed, rule_id}` when a rule not removed already puts the same text in
@@ -1298,6 +1298,15 @@ the session runs, answers at once when it no longer does, and is refused `:remov
 `:waiting` (its allow still waits); a text another live row of the file names stays in it. When
 an agent's row settles ended its rules are removed, each as an act of `framework` (F-382's
 new-3).
+
+**The verdict before the press** (F-514). An allow that can never work is not offered as one.
+`Refusals.Rule.verdict/1` is what an allow answers from the call alone, in the allow's order:
+`{:refused, :classifier_only}`, then `{:refused, :input_cut}`, then `Rule.text/1`'s rule or
+`{:refused, {:no_narrow_rule, reason}}`. Each refusal row `Refusals.read/3` answers carries it
+as `rule`, after a deny rule's `{:refused, :denied_by_rule}`, and so does each `denied` prompt,
+whose `"allow"` writes the same rule (`nil` for every other kind). It is computed at each read,
+never stored. An app grays the button and names the reason; an allow it still presses may be
+refused for the agent's state (`:ended`, `:shared_directory`, `:not_git`, `:tracked`, …).
 
 **A blocked call** (F-490, `BlockedCall.tla`; the research is `docs/research/F-490.md`). The
 operator decides, from the panel, a tool call Claude Code blocked: a permission prompt

@@ -98,10 +98,12 @@ defmodule CodingAgentFramework.RefusalsTest do
              tool_input_cut: false,
              reason: "Permission to use Bash with command rm -rf x has been denied.",
              kind: "permission-rule",
-             at: 1_796_029_200_000
+             at: 1_796_029_200_000,
+             rule: {:refused, :denied_by_rule}
            }
 
     assert %{tool_name: "Write", kind: "automode-blocked", tool_input_cut: false} = second
+    assert second.rule == {:ok, "Write(//etc/hosts)"}
 
     assert second.reason ==
              "Permission for this action was denied by the Claude Code auto mode classifier. " <>

@@ -162,7 +162,9 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     say(claude, "u1", "bash mix test --only unit")
     until(claude, ~s("uuid":"r-u1"))
     {task, id} = deny(c, "toolu_1", "mix test --only unit")
-    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(c.prompts, kind: "denied")
+
+    assert {:ok, [%{id: ^id, status: "open", rule: {:ok, "Bash(mix test --only unit)"}}]} =
+             Prompts.read(c.prompts, kind: "denied")
 
     assert {:ok, %{rule: "Bash(mix test --only unit)"}} =
              Prompts.answer(c.prompts, id, "allow", "sam")
@@ -180,6 +182,19 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     assert {:ok, []} = Prompts.read(c.prompts, kind: "denied")
     assert %{status: "answered", choice: "allow", by: "sam"} = closed(c, id)
     assert {:refused, :settled} = Prompts.answer(c.prompts, id, "deny", "sam")
+  end
+
+  test "a denied call no rule names shows why before the press, and its allow answers the same",
+       c do
+    # The operator's call that could not be allowed (F-514): a regular expression's star.
+    {task, id} = deny(c, "toolu_4", ~S|node -e 'x.match(/a[^\n]*b/)'|)
+    verdict = {:refused, {:no_narrow_rule, :star}}
+    assert {:ok, [%{id: ^id, rule: ^verdict}]} = Prompts.read(c.prompts, kind: "denied")
+    assert Prompts.answer(c.prompts, id, "allow", "sam") == verdict
+    refute File.exists?(Settings.path(c.work))
+
+    assert {:ok, :denied} = Prompts.answer(c.prompts, id, {"deny", "Not this one."}, "sam")
+    assert output(task)["hookSpecificOutput"]["retry"] == false
   end
 
   test "Deny answers no retry, and the closed prompt shows it denied", c do

@@ -460,8 +460,9 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
        unit.(tool: "SubagentHandback", input: ~s({"message":"done"}), kind: "automode-blocked")},
       {:classifier_only, "app-unit", unit.(command: "python3", kind: "automode-blocked")},
       {:input_cut, "app-unit", unit.(input: ~s({"command":"mix te), cut: true)},
-      {:no_narrow_rule, "app-unit", unit.(command: "rm *.log")},
-      {:no_narrow_rule, "app-unit", unit.(tool: "WebFetch", input: ~s({"url":"https://x"}))},
+      {{:no_narrow_rule, :star}, "app-unit", unit.(command: "rm *.log")},
+      {{:no_narrow_rule, :tool}, "app-unit",
+       unit.(tool: "WebFetch", input: ~s({"url":"https://x"}))},
       {:shared_directory, "app-a", refusal(c, "app-a", "sa", [])},
       {:tracked, "app-tracked", refusal(c, "app-tracked", "st", [])},
       {:not_git, "app-plain", refusal(c, "app-plain", "sp", [])}
@@ -470,6 +471,20 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     for {reason, agent, id} <- cases do
       assert {reason, {:refused, reason}} ==
                {reason, Refusals.allow_action(c.refusals, "op", agent, id, wait: 1_000)}
+    end
+
+    # The row the app reads carries the verdict before the press (F-514): a refusal the row
+    # alone decides is the allow's own; one the agent's state decides leaves the rule.
+    {:ok, rows} = Refusals.read(c.refusals, limit: 200)
+    verdicts = Map.new(rows, &{&1.refusal_id, &1.rule})
+
+    for {reason, _agent, id} <- cases, id in Map.keys(verdicts) do
+      expected =
+        if reason in [:not_found, :ended, :shared_directory, :tracked, :not_git],
+          do: {:ok, "Bash(mix test)"},
+          else: {:refused, reason}
+
+      assert {id, verdicts[id]} == {id, expected}
     end
 
     for dir <- [work, shared, plain], do: refute(File.exists?(Path.join(dir, ".claude")))
