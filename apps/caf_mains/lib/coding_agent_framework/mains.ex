@@ -1372,9 +1372,13 @@ defmodule CodingAgentFramework.Mains do
   end
 
   # git under `env -i` with the project's environment, so nothing of the framework's own
-  # environment reaches the repository; with the host's reaper.
+  # environment reaches the repository; with the host's reaper. The clone and the fetch reach
+  # the remote, so a credential no helper answers fails them at once, never waits on a prompt.
   defp git(s, p, command, timeout) do
-    args = Worktree.env_args(p) ++ [s.run.git | Checkout.git(command)]
+    env =
+      if Checkout.remote?(command), do: Worktree.remote_env_args(p), else: Worktree.env_args(p)
+
+    args = env ++ [s.run.git | Checkout.git(command)]
 
     case Shell.run(s.run.host, s.run.env, args, timeout: timeout, reaper: s.run.reaper) do
       {:ok, %{status: 0, output: out}} -> {:ok, out}

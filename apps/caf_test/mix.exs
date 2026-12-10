@@ -29,6 +29,9 @@ defmodule CafTest.MixProject do
   defp deps do
     [
       {:caf_shell, in_umbrella: true},
+      # `HttpRemote` serves a repository over http.
+      {:plug, "~> 1.20"},
+      {:bandit, "~> 1.14"},
       # Dev too, so that `mix format` can import its formatter rules.
       {:stream_data, "~> 1.4", only: [:dev, :test]}
     ]

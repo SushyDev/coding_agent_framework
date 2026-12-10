@@ -9,7 +9,8 @@ defmodule CodingAgentFramework.RepoActs do
   first cleans the checkout to `origin/<remote_branch>` as fetched (`StartsFetched`): a
   `index.lock` left in it refuses the turn `{:refused, :checkout_locked}`, and is never removed
   here; a rebase or a merge left over is aborted; then `git fetch -q origin`, `git checkout -f
-  --detach origin/<remote_branch>`, `git reset --hard` to it and `git clean -ffd`. Every git
+  --detach origin/<remote_branch>`, `git reset --hard` to it and `git clean -ffd`. The fetch
+  runs with the repo's `env` alone and never waits on a terminal prompt. Every git
   runs with `core.hooksPath=/dev/null`, so no hook of the repo runs. Then the act's argv runs
   in the checkout. Each command runs within the repo's `timeout`, and its group ends with the
   task (the reaper) when the task dies first.
@@ -54,7 +55,8 @@ defmodule CodingAgentFramework.RepoActs do
   Starts one repo's process. Options: `name` (the repo's name), `repo` (its config, checked by
   `Spec.check/1`), `db` (the SQLite file of its reservations), `acts` (the `Acts` ledger),
   `programs` (this machine's `Programs`: git and env), `reaper` (a `Shell.Reaper`, which ends
-  an act's group when its task dies), and optionally `role` (a caller's name to `"operator"`,
+  an act's group when its task dies), `env` (`{name, value}` pairs, the whole environment of
+  the fetch, which reaches the remote: the tree gives the tool home's and `PATH`), and optionally `role` (a caller's name to `"operator"`,
   `"main"` or `"delegate"`), `project` (a caller's name to its project, or nil) and `clock`
   (ms). A `remote_branch` git's `check-ref-format` refuses stops the start.
   """
@@ -119,6 +121,7 @@ defmodule CodingAgentFramework.RepoActs do
          host: programs.host,
          paths: paths,
          reaper: Keyword.fetch!(opts, :reaper),
+         env: Keyword.fetch!(opts, :env),
          role: Keyword.get(opts, :role, fn _ -> "main" end),
          project: Keyword.get(opts, :project, fn _ -> nil end),
          clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
@@ -291,7 +294,7 @@ defmodule CodingAgentFramework.RepoActs do
     with :ok <- unlocked(s),
          :ok <- tried(git(s, ["rebase", "--abort"])),
          :ok <- tried(git(s, ["merge", "--abort"])),
-         {:ok, _} <- git(s, ["fetch", "-q", "origin"]),
+         {:ok, _} <- git(s, fetch_env(s), ["fetch", "-q", "origin"]),
          {:ok, _} <- git(s, ["checkout", "-q", "-f", "--detach", origin(s)]),
          {:ok, _} <- git(s, ["reset", "-q", "--hard", origin(s)]),
          {:ok, _} <- git(s, ["clean", "-q", "-ffd"]),
@@ -313,10 +316,18 @@ defmodule CodingAgentFramework.RepoActs do
 
   defp origin(s), do: "origin/" <> s.repo.remote_branch
 
+  # The fetch alone reaches the remote: it runs with `env` only, as a project's fetch does, and
+  # `GIT_TERMINAL_PROMPT=0` last, so a credential no helper answers fails it at once (F-553).
+  defp fetch_env(s),
+    do:
+      ["-i" | for({name, value} <- s.env, do: name <> "=" <> value)] ++ ["GIT_TERMINAL_PROMPT=0"]
+
   # Git under `env` with `Shell.git_env/1` (F-339): no repository the VM's environment names
   # reaches it.
-  defp git(s, args) do
-    words = Shell.git_env() ++ [s.paths.git | @no_hooks] ++ ["-C", s.repo.path | args]
+  defp git(s, args), do: git(s, Shell.git_env(), args)
+
+  defp git(s, env, args) do
+    words = env ++ [s.paths.git | @no_hooks] ++ ["-C", s.repo.path | args]
 
     case Shell.run(s.host, s.paths.env, words, run_opts(s)) do
       {:ok, %{status: 0, output: out}} ->
