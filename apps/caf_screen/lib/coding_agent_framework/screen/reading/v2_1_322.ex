@@ -4,7 +4,10 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
   F-140's for the imports dialog).
 
   The input box is one line between two rules of `─`: `❯`, a no-break space, then the typed text
-  or the placeholder `Try "…"`. An earlier prompt in the conversation shows `❯` and a plain
+  or the placeholder `Try "…"`. A text wider than the pane, or with a newline in it, takes more
+  lines, each further one two columns in; a paste of many lines is folded on the box's one
+  line as `[Pasted text #1 +11 lines]`, with "paste again to expand" under the lower rule
+  (F-544's captures, the CLI tier at 200 columns). An earlier prompt in the conversation shows `❯` and a plain
   space, so it never reads as the box. The trust dialog's options are bare labels one column in;
   the imports dialog's two columns in, under the external paths it lists, one a line: a path
   wider than the pane is shortened in its middle with `…` and never wrapped (F-144's capture);
@@ -45,6 +48,11 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
     %{
       box: "❯\u00a0",
       prompt: "❯",
+      # F-544's captures: a wrapped or many-line text draws each further line two columns in.
+      continued: "  ",
+      # F-544's captures: Ctrl-L redraws and keeps the text in the box, one line, many or a
+      # paste fold, and sends nothing. Its keymap names it `chat:clearInput`.
+      redraw: "C-l",
       named_rule: ~r/\A─+ \S(?:.*\S)? ─\z/u,
       placeholder: ~r/\ATry ".*"\z/u,
       running: "esc to interrupt",

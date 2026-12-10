@@ -41,6 +41,12 @@ defmodule CodingAgentFramework.ScreenTest do
     options: ["Yes", "Not now", "Don't show again"]
   }
 
+  # The text `cli_box_test.exs` types, wrapped at 200 columns at a word's end.
+  @wrapped [
+    Enum.map_join(1..29, " ", &"word#{&1}"),
+    Enum.map_join(30..40, " ", &"word#{&1}") <> " wrapend"
+  ]
+
   @themes [
     "Auto (match terminal)",
     "Dark mode",
@@ -140,7 +146,20 @@ defmodule CodingAgentFramework.ScreenTest do
       kind: :security_notes,
       options: ["Press Enter to continue…"],
       selected: "Press Enter to continue…"
-    }
+    },
+    # The box's states on the CLI tier (F-544): a wrap and a newline draw alike, each further
+    # line two columns in; a paste of 12 lines folds on one line. Each after Ctrl-L, then the
+    # sentinel Q: the text kept, Q after it.
+    "box-wrapped" => %{state: :idle, box: {:lines, @wrapped}},
+    "box-wrapped-ctrl-l" => %{
+      state: :idle,
+      box: {:lines, List.update_at(@wrapped, 1, &(&1 <> "Q"))}
+    },
+    "box-newline" => %{state: :idle, box: {:lines, ["first line", "second line"]}},
+    "box-newline-ctrl-l" => %{state: :idle, box: {:lines, ["first line", "second lineQ"]}},
+    "box-paste-fold" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]"}},
+    "box-paste-fold-ctrl-l" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]Q"}},
+    "box-short-ctrl-l" => %{state: :idle, box: {:text, "short textQ"}}
   }
 
   @suggested "yes, run the end-to-end rerun"
@@ -305,8 +324,23 @@ defmodule CodingAgentFramework.ScreenTest do
       assert Screen.read(screen, @release) == {:ok, %{state: :idle, box: {:text, "❯"}}}
     end
 
-    test "a box of two lines is unrecognized while no turn runs" do
+    test "a box of two lines is read line by line while no turn runs" do
       screen = edit("text-typed.txt", "capture script\n", "capture script\n  and more\n")
+
+      assert Screen.read(screen, @release) ==
+               {:ok,
+                %{state: :idle, box: {:lines, ["hello from the capture script", "and more"]}}}
+    end
+
+    test "a blank line inside a box of many lines is an empty line of its text" do
+      screen = edit("box-newline.txt", "  second line\n", "\n  second line\n")
+
+      assert Screen.read(screen, @release) ==
+               {:ok, %{state: :idle, box: {:lines, ["first line", "", "second line"]}}}
+    end
+
+    test "a further line of the box not at the release's indent is unrecognized" do
+      screen = edit("box-newline.txt", "  second line\n", " second line\n")
       assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
     end
 

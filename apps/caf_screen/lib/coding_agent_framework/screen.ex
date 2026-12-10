@@ -24,6 +24,12 @@ defmodule CodingAgentFramework.Screen do
       `:empty`. Only a capture with escapes (`capture-pane -e`) shows it; without them a
       suggestion reads as text. Only the screen sees a suggestion: what a person typed and sent
       reaches the framework from `UserPromptSubmit` (F-194), never from here;
+    * `%{state: :idle, box: {:lines, [line]}}`: text of more than one line in the box, each
+      line as drawn (F-544's captures). A text wider than the pane wraps at a word's end, and a
+      typed newline starts a line too: both draw each further line at the release's indent
+      (`continued`), so the screen cannot tell a wrap from a newline, and the lines are not
+      joined into one text. A paste of many lines is drawn folded on one line, `[Pasted text
+      #1 +11 lines]`, and so reads `{:text, …}` as drawn;
     * `%{state: :running}`: a turn runs. Only the footer under the box says so; a spinner line
       alone does not, and an ended turn's `… · done` line stays above the box;
     * `%{state: :usage_limit_wait, at: time}`: Claude Code's own wait at a usage limit, `at` the
@@ -55,8 +61,9 @@ defmodule CodingAgentFramework.Screen do
     * `%{state: :exited}`: Claude Code has exited.
 
   A screen the release's reading cannot place, or places only by a guess, is unrecognized: a
-  box of more than one line while no turn runs, a dialog of an unknown kind, options with no
-  one selected or a label twice. This module starts no process and reads no file.
+  box whose further lines are not at the release's indent, a dialog of an unknown kind,
+  options with no one selected or a label twice. An idle box with text in it is never
+  unrecognized, so an unrecognized screen holds no typed text the release draws as captured. This module starts no process and reads no file.
 
   Nothing it reads depends on the pane's width: a rule is a line of `─` alone, however long, and
   the rule above the box may carry the session's name (`──── name ─`, a session started with
@@ -66,7 +73,7 @@ defmodule CodingAgentFramework.Screen do
 
   alias CodingAgentFramework.Screen.Reading
 
-  @type box :: :empty | {:text, String.t()}
+  @type box :: :empty | {:text, String.t()} | {:lines, [String.t(), ...]}
   @type t ::
           %{state: :idle, box: box}
           | %{state: :running}
@@ -349,10 +356,30 @@ defmodule CodingAgentFramework.Screen do
         wait -> {:ok, %{state: :usage_limit_wait, at: hd(wait)}}
         Enum.any?(footer, &String.contains?(&1, reading.running)) -> {:ok, %{state: :running}}
         length(inside) == 1 -> {:ok, %{state: :idle, box: box_text(first, reading)}}
-        true -> :error
+        true -> box_lines(first, tl(inside), reading)
       end
     else
       _ -> :error
+    end
+  end
+
+  # A box of more than one line: each further line at the release's indent, or blank (an empty
+  # line of a text with newlines). Any other line in the box is no text the release draws.
+  defp box_lines(first, rest, %{continued: indent} = reading) do
+    if Enum.all?(rest, &(&1 == "" or String.starts_with?(&1, indent))) do
+      head =
+        case box_text(first, reading) do
+          :empty -> ""
+          {:text, text} -> text
+        end
+
+      {:ok,
+       %{
+         state: :idle,
+         box: {:lines, [head | Enum.map(rest, &String.replace_prefix(&1, indent, ""))]}
+       }}
+    else
+      :error
     end
   end
 

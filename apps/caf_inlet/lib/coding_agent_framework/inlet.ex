@@ -25,10 +25,11 @@ defmodule CodingAgentFramework.Inlet do
      first, so the Enter submits it whole.
 
   **What the box shows.** Claude Code 2.1.322 draws a long or many-line paste folded, as
-  `[Pasted text #1 +N lines]`, and a short one as its text. No fixture of the fold was
-  captured, and `Screen` reads a box of more than one line as unrecognized (F-113's new-1). So
-  the check after the paste is that the box no longer reads empty: its text, or a screen
-  `Screen` cannot read. The box was empty before the paste, so what it holds is the paste.
+  `[Pasted text #1 +N lines]`, and a short one as its text (F-544's captures). `Screen` reads
+  the fold as the box's text and a box of more than one line by its lines. So the check after
+  the paste is that the idle box holds text, `{:text, …}` or `{:lines, …}`: the box was empty
+  before the paste, so what it holds is the paste. A screen `Screen` cannot read is not the
+  paste drawn.
   The text is confirmed by the transcript's user line, which carries it whole with its mark
   (`Mailbox`'s settle), never by the screen. A text is refused, not pasted, as
   `Tmux.paste_text/1` refuses it: empty, over `Tmux.paste_max/0` bytes, or with a control
@@ -773,8 +774,8 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  # After the paste, the box no longer reads empty: its text, or a fold or many lines `Screen`
-  # cannot read. A turn started, a dialog or an empty box is not the paste drawn.
+  # After the paste, the idle box holds text: the text, its fold, or its lines. A turn started,
+  # a dialog, an empty box or a screen `Screen` cannot read is not the paste drawn.
   defp pasted(tmux, pane, session, release, deadline) do
     reading =
       with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
@@ -782,7 +783,7 @@ defmodule CodingAgentFramework.Inlet do
 
     drawn? =
       match?({:ok, %{state: :idle, box: {:text, _}}}, reading) or
-        match?({:unknown, {:unrecognized, _}}, reading)
+        match?({:ok, %{state: :idle, box: {:lines, _}}}, reading)
 
     cond do
       drawn? ->
