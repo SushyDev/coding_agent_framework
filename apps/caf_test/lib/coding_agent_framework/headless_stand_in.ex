@@ -209,7 +209,7 @@ defmodule CodingAgentFramework.HeadlessStandIn do
           fi
           if [ -e "DIR/logged_out" ]; then
             w="Not logged in · Please run /login"
-            [ "$(cat "DIR/logged_out")" = expired ] && w="Login expired · Please run /login"
+            [ "$(<"DIR/logged_out")" = expired ] && w="Login expired · Please run /login"
             ev '{"type":"assistant","session_id":"'"$sid"'","uuid":"a-'"$u"'","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"'"$w"'"}]}}'
             ev '{"type":"result","subtype":"success","is_error":true,"result":"'"$w"'","session_id":"'"$sid"'","uuid":"r-'"$u"'","user_message_uuids":["'"$u"'"]}'
             exit 1

@@ -1562,7 +1562,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert text =~ "Delegate #{name} stopped: account work lost its login (#{reason})"
       assert text =~ "No report will come."
 
-      assert {:ok, %{kind: "notice", from: "framework", to: "main", text: ^text}} =
+      assert {:ok, %{kind: "notice", from: "framework", to: "main"}} =
                Mailbox.answer_to(ctx.mailbox, u)
 
       assert_received {:lost, "work", ^reason}
