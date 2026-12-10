@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.MCPLoginTest do
 
   defmodule StandIn do
     @moduledoc false
-    def start_login(me, account, _opts), do: answer(me, {:start_login, account}, {:ok, "home-1"})
+    def login_start(me, account, _opts), do: answer(me, {:login_start, account}, {:ok, "home-1"})
     def screen(me, id, _opts), do: answer(me, {:screen, id}, {:ok, screen(id)})
 
     # The window echoes the sent code, and its URL carries the OAuth state.
@@ -60,7 +60,7 @@ defmodule CodingAgentFramework.MCPLoginTest do
   test "the operator starts, reads and drives a login; no code, text or URL is kept" do
     mcp = start(test_dir(), {StandIn, self()})
     assert Operator.login_start(mcp, "home") == {:ok, "home-1"}
-    assert_received {:start_login, "home"}
+    assert_received {:login_start, "home"}
     assert Operator.login_screen(mcp, "home-1") == {:ok, StandIn.screen("home-1")}
     assert_received {:screen, "home-1"}
     assert Operator.login_send(mcp, "home-1", "secret-code") == {:ok, :sent}

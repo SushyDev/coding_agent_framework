@@ -19,7 +19,7 @@
 (* pane id, and stays on the kill list until tmux answers the kill: a     *)
 (* lost answer is tried again.                                            *)
 (*                                                                         *)
-(* Models `CodingAgentFramework.Logins` (`start_login/3`, `send/4`, its   *)
+(* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`, its   *)
 (* read of each running login, its kill list) and `Logins.Window`.       *)
 (*                                                                         *)
 (* Left abstract: the screen's text (a read that changed it is a cue, not *)
@@ -69,7 +69,7 @@ Init ==
     /\ age = [i \in Ids |-> 0]
     /\ loggedIn = FALSE
 
-\* `start_login`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
+\* `login_start`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
 \* answers the pane, or its answer is lost and the window may or may not have opened.
 Start(i) ==
     /\ state[i] = "none"

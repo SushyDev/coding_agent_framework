@@ -330,8 +330,16 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert tool(ctx, "app-old", "end", %{"agent" => "main"}) == %{"refused" => "operator_only"}
 
     assert tool(ctx, "stray", "resume", one) == %{"refused" => ["unknown_agent", "stray"]}
-    answer = Map.merge(one, %{"dialog" => req_one, "label" => "maybe"})
+    answer = Map.merge(one, %{"request" => req_one, "label" => "maybe"})
     assert tool(ctx, "main", "answer", answer) == %{"refused" => ["bad", "args"]}
+
+    # The old key `dialog` is refused by its name, with no alias, even beside `request`.
+    old = Map.merge(one, %{"dialog" => req_one, "label" => "allow"})
+    assert tool(ctx, "main", "answer", old) == %{"refused" => ["bad", "dialog"]}
+
+    assert tool(ctx, "main", "answer", Map.put(old, "request", req_one)) ==
+             %{"refused" => ["bad", "dialog"]}
+
     assert {:ok, []} = Acts.rows(ctx.acts)
 
     # The act reads the state again: one that moved since the claim is not acted on.
@@ -355,7 +363,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
                  ctx,
                  "main",
                  "answer",
-                 Map.merge(agent, %{"dialog" => req, "label" => "allow"})
+                 Map.merge(agent, %{"request" => req, "label" => "allow"})
                )
     end
 
@@ -379,7 +387,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   test "an answer's request is checked before its claim, so a wrong id takes nothing", ctx do
     File.write!(Path.join(ctx.dir, "hold"), "")
     {req, _} = stuck(ctx, "unit/one")
-    answer = &%{"agent" => "app-unit-one", "dialog" => &1, "label" => "allow"}
+    answer = &%{"agent" => "app-unit-one", "request" => &1, "label" => "allow"}
     unheld = req <> "-nope"
 
     assert tool(ctx, "main", "answer", answer.(unheld)) == %{"refused" => ["not_held", unheld]}

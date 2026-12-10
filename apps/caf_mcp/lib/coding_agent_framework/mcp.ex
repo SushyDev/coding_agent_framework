@@ -63,7 +63,7 @@ defmodule CodingAgentFramework.MCP do
     (`Prompts.answer/5`, F-179), which `Mailbox.withdraw/4` settles: a person dismissed the ask
     in the app, and the agent reads the reason once, in the answer's place. Answers `Mailbox`'s
     answer, refused `:settled` once the ask was answered or withdrawn;
-  - `reload()`: `Grants.may_use?/2`, then the tools' names; the endpoint sends the client
+  - `reload_tools()`: `Grants.may_use?/2`, then the tools' names; the endpoint sends the client
     `notifications/tools/list_changed` first;
   - the service tools, each through the services' own function, which makes its own `Grants`
     check, and answers as it does: `service_start(name, argv, opts)` (`start/5` in the copy
@@ -134,13 +134,13 @@ defmodule CodingAgentFramework.MCP do
     state and calls `Mains.resume_main/3` with it, F-144, its answer of one's held permission
     request calls `Mains.answer/5` the same way, F-147, its interrupt of one's turn calls
     `Mains.interrupt/3` the same way, F-258, and its end of one is no fix, below):
-    `interrupt(agent)`, `answer(agent, dialog, label)` (`dialog`
+    `interrupt(agent)`, `answer(agent, request, label)` (`request`
     is the open request's id: a headless delegate's `can_use_tool` request, or the
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
     `label` `allow` or `deny`), `resume(agent)` (a delegate whose
     process died) and `end(agent)` of a delegate (once its report is delivered; one already
     stopped answers `ok{already_stopped}` with no claim, F-461). Each reads the delegate's
-    state (`Delegates.fix_state/3`), checks an answer's `dialog` against that state's `held`
+    state (`Delegates.fix_state/3`), checks an answer's `request` against that state's `held`
     (an id it does not hold is refused `{:not_held, id}` with no claim, F-148, so the next
     answer, with the right id, is taken), checks what the fix needs of that state
     (`Delegates.fix_check/2`, `Mains.fix_check/2`: a resume refused `:live` or `{:not_stopped,
@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.MCP do
     released, and with `end: true` each job there is ended and its run ends `lost held`.
     Refused `:no_scheduler` without `scheduler:`.
   - `login_start(account)`, `login_screen(login)` and `login_send(login, text)`: the operator's
-    alone (F-482); any other caller is refused `:operator_only`. `Logins.start_login/3`,
+    alone (F-482); any other caller is refused `:operator_only`. `Logins.login_start/3`,
     `screen/3` and `send/4`, as they answer: a login of `claude auth login` in a window of its
     own, its screen and URL, and one line typed into it. The call log keeps no sent text, and of a
     login's screen only its `id`, `state` and `reason`: never its text or URL.
@@ -644,15 +644,15 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "answer",
       description:
-        "Answers your delegate's open permission request (dialog: its request id) with allow or deny.",
+        "Answers your delegate's open permission request (request: its id) with allow or deny.",
       inputSchema: %{
         type: "object",
         properties: %{
           agent: @str,
-          dialog: @str,
+          request: @str,
           label: %{type: "string", enum: ["allow", "deny"]}
         },
-        required: ["agent", "dialog", "label"]
+        required: ["agent", "request", "label"]
       }
     },
     %{
@@ -872,8 +872,11 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
-      name: "reload",
-      description: "Reloads your own tools.",
+      name: "reload_tools",
+      description:
+        "Reloads your list of this server's tools. The server tells your client its tools " <>
+          "changed, so the client reads them again, and the answer names them. " <>
+          "It reloads no plugins, skills or settings.",
       inputSchema: %{type: "object", properties: %{}}
     }
   ]
@@ -1317,7 +1320,7 @@ defmodule CodingAgentFramework.MCP do
       {mod, server} = ctx.logins
 
       case {what, args} do
-        {"start", %{"account" => a}} when is_binary(a) -> mod.start_login(server, a, [])
+        {"start", %{"account" => a}} when is_binary(a) -> mod.login_start(server, a, [])
         {"screen", %{"login" => id}} when is_binary(id) -> mod.screen(server, id, [])
         {"send", %{"login" => id, "text" => t}} when is_binary(id) -> mod.send(server, id, t, [])
         _ -> {:refused, {:bad, :args}}
@@ -1325,7 +1328,7 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp act(ctx, caller, _id, "reload", _args) do
+  defp act(ctx, caller, _id, "reload_tools", _args) do
     with :ok <- Grants.may_use?(ctx.grants, caller),
          do: {:ok, %{tools: Enum.map(listed(ctx, caller), & &1.name)}}
   end
@@ -1825,9 +1828,13 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # The key is `request`; the old `dialog` has no alias, so a caller that still sends it learns
+  # the name at once instead of reading a plain bad-arguments refusal.
+  defp fix("answer", %{"dialog" => _}), do: {:refused, {:bad, :dialog}}
+
   # A label is checked before the claim: a bad one never takes the state.
-  defp fix("answer", %{"dialog" => d, "label" => l}) when is_binary(d) and l in ~w(allow deny),
-    do: {:ok, {:answer, d, l}}
+  defp fix("answer", %{"request" => r, "label" => l}) when is_binary(r) and l in ~w(allow deny),
+    do: {:ok, {:answer, r, l}}
 
   defp fix("answer", _args), do: {:refused, {:bad, :args}}
 

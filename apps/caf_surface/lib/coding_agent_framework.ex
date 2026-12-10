@@ -908,7 +908,7 @@ defmodule CodingAgentFramework do
   | `prompts` | `ids`: the prompts that opened, moved or closed (`prompts/2`, `Prompts`) |
   | `refusals:<host>` | `ids`: the `refusal_id`s of the refusals added (`refusals/2`, `Refusals`) |
   | `watch` | `ids`: the symptom rows' ids (`symptoms/2`, `Watch`); none for an act on the allow-list |
-  | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`start_login/2`) |
+  | `logins:<host>` | `ids`: the login rows' ids (`Logins.Table`), at a change of an account's login state; or no `ids`, and `login:` `{:login, id, :screen | :done | :failed}`, a login from the panel (`login_start/2`) |
   | `records` | `ids`: the records' ids a write changed, links' ends included (`Records`) |
 
   An app's process that subscribes again whenever its tree comes back:
@@ -1019,7 +1019,7 @@ defmodule CodingAgentFramework do
 
   @doc """
   Starts `claude auth login` on `account` in a window of the instance's tmux server, as the
-  operator, from a panel (F-482, `CodingAgentFramework.Logins.start_login/3`). Answers `{:ok,
+  operator, from a panel (F-482, `CodingAgentFramework.Logins.login_start/3`). Answers `{:ok,
   login_id}`, or `{:refused, reason}`: `:unknown_account`, `:login_running`,
   `:already_logged_in`, `:no_instance`. Each change of the login is cued on `logins:<host>`
   as `login: {:login, id, :screen | :done | :failed}`.
@@ -1027,12 +1027,12 @@ defmodule CodingAgentFramework do
   A panel login calls `Logins` directly, so it leaves no operator act in the call log: no row
   there names it, and none holds its code or URL. The operator's MCP tools `login_*` do write one.
 
-      {:ok, id} = CodingAgentFramework.start_login("a", "home")
+      {:ok, id} = CodingAgentFramework.login_start("a", "home")
   """
-  @spec start_login(String.t(), String.t()) ::
+  @spec login_start(String.t(), String.t()) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
-  def start_login(instance, account) do
-    with {:ok, logins} <- part(instance, :logins), do: Logins.start_login(logins, account)
+  def login_start(instance, account) do
+    with {:ok, logins} <- part(instance, :logins), do: Logins.login_start(logins, account)
   end
 
   @doc """
@@ -2474,7 +2474,7 @@ defmodule CodingAgentFramework do
     end
   end
 
-  # The shell a login's window runs its command under; nil leaves `start_login` refused.
+  # The shell a login's window runs its command under; nil leaves `login_start` refused.
   defp login_sh(programs) do
     case Programs.fetch(programs, :sh) do
       {:ok, sh} -> sh
