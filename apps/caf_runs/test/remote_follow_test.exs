@@ -52,21 +52,25 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
   defp start_tree(c, port) do
     find = &part(c.tab, &1)
 
+    # A test's own options replace these, `follow: nil` included.
     plug =
-      [
-        scheduler: fn -> find.(:scheduler) end,
-        units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-        secret: @secret,
-        host: "ws",
-        policy: c.runs,
-        jobs: fn -> find.(:jobs) end,
-        where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
-        drain: fn -> find.(:drain) end,
-        follow: fn -> find.(:follow) end,
-        follow_wait: 1_000,
-        poll: 50,
-        beat: 200
-      ] ++ Map.get(c, :plug, [])
+      Keyword.merge(
+        [
+          scheduler: fn -> find.(:scheduler) end,
+          units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+          secret: @secret,
+          host: "ws",
+          policy: c.runs,
+          jobs: fn -> find.(:jobs) end,
+          where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: c.wt}} end,
+          drain: fn -> find.(:drain) end,
+          follow: fn -> find.(:follow) end,
+          follow_wait: 1_000,
+          poll: 50,
+          beat: 200
+        ],
+        Map.get(c, :plug, [])
+      )
 
     listener =
       {Bandit,
@@ -167,6 +171,137 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
   defp started(id), do: "caf-run: started on box (job run-#{id})\n"
   defp following(id), do: "caf-run: following run-#{id} on box to its end\n"
+
+  # F-559: a proxy in front of the listener, and the wrapper written for it, so a test can close
+  # one wrapper's connection for real. Each connection is a relay process of its own, which
+  # sends `{:marked, relay}` once the listener's side sent `marker`, and closes both its sockets
+  # when sent `:cut`.
+  defp through_proxy(c, port, marker) do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, through} = :inet.port(listen)
+    test = self()
+    acceptor = spawn_link(fn -> accept(listen, port, marker, test) end)
+    :ok = :gen_tcp.controlling_process(listen, acceptor)
+    :ok = Runs.prepare(c.runs, programs(), through, @secret)
+  end
+
+  defp accept(listen, port, marker, test) do
+    {:ok, down} = :gen_tcp.accept(listen)
+    relay = spawn_link(fn -> relay(port, marker, test) end)
+    :ok = :gen_tcp.controlling_process(down, relay)
+    send(relay, {:down, down})
+    accept(listen, port, marker, test)
+  end
+
+  defp relay(port, marker, test) do
+    receive do
+      {:down, down} ->
+        {:ok, up} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: true])
+        :ok = :inet.setopts(down, active: true)
+        pump(down, up, marker, test, "")
+    end
+  end
+
+  defp pump(down, up, marker, test, seen) do
+    receive do
+      {:tcp, ^down, data} ->
+        :gen_tcp.send(up, data)
+        pump(down, up, marker, test, seen)
+
+      {:tcp, ^up, data} ->
+        :gen_tcp.send(down, data)
+        seen = seen <> data
+
+        if marker && String.contains?(seen, marker) do
+          send(test, {:marked, self()})
+          pump(down, up, nil, test, "")
+        else
+          pump(down, up, marker, test, seen)
+        end
+
+      :cut ->
+        :gen_tcp.close(down)
+        :gen_tcp.close(up)
+
+      {:tcp_closed, _socket} ->
+        :gen_tcp.close(down)
+        :gen_tcp.close(up)
+    end
+  end
+
+  # Cuts the wrapper's stream at the proxy, and waits for the listener's process that streamed
+  # it to end, which it does once a write to the wrapper fails. Only that stream is open then.
+  defp cut(c, relay) do
+    {:ok, [stream]} = ThousandIsland.connection_pids(part(c.tab, :listener))
+    watch = Process.monitor(stream)
+    send(relay, :cut)
+    assert_receive {:DOWN, ^watch, :process, _, _}, 10_000
+  end
+
+  test "a cut of a followed run's stream keeps its job, and the follow reads its real end", c do
+    port = first_tree(c)
+    :ok = through_proxy(c, port, "followed\n")
+    gate = gate(c)
+    err = Path.join(c.dir, "f9.err")
+
+    command =
+      ~s(: mix test; echo held > '#{gate}.ran'; read -r x < '#{gate}'; echo result > out.txt; exit 3)
+
+    run = Task.async(fn -> wrapped(c, "toolu_f9", command, err) end)
+    assert_receive {:marked, relay}, 30_000
+    cut(c, relay)
+
+    # The stream's process ended with no cancel: the job runs on under its lease.
+    jobs = part(c.tab, :jobs)
+    assert {:ok, %{state: "running", cancel: nil}} = Jobs.row(jobs, "run-toolu_f9")
+    File.write!(gate, "go\n")
+
+    # The wrapper's follow asks read the run's real end, which the follow read from the host.
+    assert {:ok, %{status: 3, output: ""}} = Task.await(run, 60_000)
+    assert File.read!(Path.join(c.wt, "out.txt")) == "result\n"
+
+    assert File.read!(err) ==
+             started("toolu_f9") <> following("toolu_f9") <> "caf-run: fetch done\n"
+
+    assert {:ok, %{state: "exited", code: 3, cancel: nil}} = Jobs.row(jobs, "run-toolu_f9")
+
+    assert {:ok, %{state: "ended", line: "ended exit 3 fetch done"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f9")
+  end
+
+  test "a cut of a run nobody follows still cancels its job", c do
+    c = Map.put(c, :plug, follow: nil)
+    port = first_tree(c)
+    :ok = through_proxy(c, port, "started on box")
+    gate = gate(c)
+    err = Path.join(c.dir, "f10.err")
+    command = ~s(: mix test; read -r x < '#{gate}'; echo after > '#{gate}.after')
+    run = Task.async(fn -> wrapped(c, "toolu_f10", command, err) end)
+    assert_receive {:marked, relay}, 30_000
+    cut(c, relay)
+
+    jobs = part(c.tab, :jobs)
+    assert {:ok, %{cancel: "asked"}} = Jobs.row(jobs, "run-toolu_f10")
+    assert {:ok, %{status: 69, output: ""}} = Task.await(run, 30_000)
+
+    assert File.read!(err) ==
+             started("toolu_f10") <>
+               "caf-run: the run on box was cut off; its job may still run there\n" <>
+               "caf-run: fetch not_fetched\n"
+
+    assert {:ok, %{state: "canceled"}} =
+             await(
+               fn ->
+                 case Jobs.row(jobs, "run-toolu_f10") do
+                   {:ok, %{state: "canceled"} = row} -> {:ok, row}
+                   other -> {:running, other}
+                 end
+               end,
+               15_000
+             )
+
+    refute File.exists?(gate <> ".after")
+  end
 
   test "a restart while a sent job runs: the wrapper ends with the job's exit and fetched files",
        c do
