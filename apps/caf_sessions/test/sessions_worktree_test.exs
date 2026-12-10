@@ -60,6 +60,26 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     refute File.exists?(Path.join(ctx.root, "w11"))
   end
 
+  test "the fetch runs with the project's environment: its PATH and its credential helper", ctx do
+    ahead = land(ctx)
+    env = credential_remote(ctx, "password=secret")
+    launch = tree_launch(ctx, "unit/twelve") |> put_in([:worktree, :project, :env], env)
+
+    assert {:ok, _} = Sessions.start(ctx.sessions, "w13", ctx.account, launch)
+    assert git!(ctx, ["-C", Path.join(ctx.root, "w13"), "rev-parse", "HEAD"]) == ahead
+  end
+
+  test "a credential no helper answers refuses the fetch, never waits on a prompt", ctx do
+    env = credential_remote(ctx, "")
+    launch = tree_launch(ctx, "unit/fourteen") |> put_in([:worktree, :project, :env], env)
+
+    assert {:refused, {:git, :fetch, 128, why}} =
+             Sessions.start(ctx.sessions, "w14", ctx.account, launch)
+
+    assert why =~ "terminal prompts disabled"
+    refute File.exists?(Path.join(ctx.root, "w14"))
+  end
+
   test "an existing branch is checked out as it is, with no fetch", ctx do
     old = git!(ctx, ["-C", ctx.repo, "rev-parse", "main"])
     git!(ctx, ["-C", ctx.repo, "branch", "unit/old", "main"])
@@ -228,6 +248,47 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     git!(ctx, ["-C", other | commit ++ ["-m", "landed"]])
     git!(ctx, ["-C", other, "push", "-q", "origin", "main"])
     git!(ctx, ["-C", ctx.remote, "rev-parse", "main"])
+  end
+
+  # Points `origin` at a remote that only the project's environment reaches, as an https remote
+  # with GitHub's credential helper is: the `cred::` transport's helper is found on the
+  # environment's PATH, asks `git credential fill`, and goes on only with the password `secret`.
+  # The credential helper `stand` is named in the environment's `GIT_CONFIG_GLOBAL` and found on
+  # its PATH; it answers `answer`. Answers that environment.
+  defp credential_remote(ctx, answer) do
+    bin = Path.join(ctx.dir, "bin")
+    File.mkdir_p!(bin)
+    sh = program!(:sh)
+
+    script(bin, "git-remote-cred", """
+    #!#{sh}
+    out=$(printf 'protocol=https\\nhost=example.test\\n\\n' | git credential fill) || exit 1
+    case "$out" in *password=secret*) ;; *) echo "cred: no credential" >&2; exit 1;; esac
+    exec git remote-ext "$1" "git %s $2"
+    """)
+
+    script(bin, "git-credential-stand", """
+    #!#{sh}
+    [ "$1" = get ] && printf 'username=caf\\n#{answer}\\n'
+    exit 0
+    """)
+
+    config = Path.join(ctx.dir, "gitconfig")
+    File.write!(config, "[credential]\n\thelper = stand\n")
+    git!(ctx, ["-C", ctx.repo, "remote", "set-url", "origin", "cred::" <> ctx.remote])
+
+    %{
+      "HOME" => ctx.dir,
+      "PATH" => bin <> ":" <> Path.dirname(program!(:git)),
+      "GIT_CONFIG_GLOBAL" => config,
+      "GIT_CONFIG_NOSYSTEM" => "1"
+    }
+  end
+
+  defp script(dir, name, text) do
+    path = Path.join(dir, name)
+    File.write!(path, text)
+    File.chmod!(path, 0o755)
   end
 
   # git in an empty environment, on this test's own repository only.

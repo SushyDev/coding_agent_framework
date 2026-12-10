@@ -3527,7 +3527,8 @@ defmodule CodingAgentFramework.Sessions do
   # A new branch starts from the remote trunk as fetched now, never from the local trunk branch,
   # which nothing moves (F-510, `Start.tla`'s BaseFresh). A failed fetch refuses the start with
   # git's reason; an existing branch is checked out as it is, and `remote: nil` is the app's
-  # explicit choice of the local trunk.
+  # explicit choice of the local trunk. The fetch runs with the project's environment, which holds
+  # the credential helper's config (F-551, `Worktree.env_args/2`).
   defp fetch(_run, _project, true), do: :ok
   defp fetch(_run, %{remote: nil}, false), do: :ok
 
@@ -3774,7 +3775,9 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   defp git(run, project, command, timeout \\ @git) do
-    case shell(run, ["-i", run.git | Worktree.git(project, command)], timeout) do
+    args = Worktree.env_args(project, command) ++ [run.git | Worktree.git(project, command)]
+
+    case shell(run, args, timeout) do
       {:ok, %{status: 0, output: out}} ->
         {:ok, out}
 
