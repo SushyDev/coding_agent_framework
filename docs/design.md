@@ -1277,8 +1277,11 @@ agent ends, or when a way out is picked:
   that spell's prompt opens in the old one's place.
 - `interrupt`, the parent's or a person's: Escape the same way. Still unrecognized, it ends the
   spell and closes the prompt, so the next typed write sends its own key.
-- `end`: a delegate's is its parent's `end` (a person's through the inbox goes to
-  `Delegates.fix/5` as the parent); a main session's stays the operator's, through `Mains`.
+- `end`: a delegate's is its parent's `end`. A person's through the inbox is the same act
+  (F-561): the state read, checked and claimed in `Acts` (act `end`, actor the person), then
+  `Delegates.fix/5` as the parent, settled as MCP settles a fix. While another end or fix holds
+  that state's claim, it answers `{:refused, {:claimed, by}}` and the prompt stays open. A main
+  session's stays the operator's, through `Mains`.
 
 Each answers `{:ok, …}`, `{:refused, why}` with no key sent (`:settled`, `:no_redraw_key`, the
 `Inlet`'s or the end's refusal), or `{:unknown, why}` once a key may have gone.
@@ -5301,6 +5304,8 @@ dialog is never read, and a start whose deadline reads one is `unknown`, reason 
 `Break_Dialog_ScreenUnread` (an unrecognized screen taken as no dialog) breaks
 `NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
+`Break_Claim_NoClaim` (F-561: a caller acts with no claim, as the inbox's `end` of a delegate
+did) breaks `OneActPerState` too.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
 screen: the pane read into the row's menu, a person's answer by a label or `esc` marked before
