@@ -106,6 +106,27 @@ defmodule CodingAgentFramework.MailboxHeldTest do
     assert length(held_notices(ctx, "main")) == 1
   end
 
+  # A quiet row waits for a carrier by design (F-488): it holds nothing, and its sender, who
+  # asked for no wake, is never told it waits.
+  test "a quiet message holds nothing and is never told as held", ctx do
+    assert {:ok, {:queued, quiet}} =
+             Mailbox.message(ctx.mailbox, "main", "d1", "still running", wake: false)
+
+    {:ok, _} = cue(ctx)
+    assert {:ok, held} = Mailbox.held(ctx.mailbox)
+    refute Map.has_key?(held, "d1")
+
+    # A waking message stored after it is held, and told: by then the quiet one is past the
+    # held bound too, and still no notice names it.
+    assert {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "a message")
+    assert {:ok, %{"d1" => %{id: ^id}}} = Mailbox.held(ctx.mailbox)
+    {:ok, [told]} = held_notices_until(ctx, "main", 1)
+    assert told.text =~ "message #{id} to d1"
+    for _ <- 1..3, do: cue(ctx)
+    assert [_] = held_notices(ctx, "main")
+    assert Table.get(ctx.mtable, quiet).status == "queued"
+  end
+
   # The framework's notices to `to` that a message of its is held, oldest first.
   defp held_notices(ctx, to) do
     Enum.filter(all(ctx), fn row ->

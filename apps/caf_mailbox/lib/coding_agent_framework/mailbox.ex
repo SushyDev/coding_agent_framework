@@ -786,7 +786,8 @@ defmodule CodingAgentFramework.Mailbox do
   words: a move under way, a usage limit and whose it is (its session's, or an account's mark),
   a finished delegate's seat not held, the last refusal of a try (a turn running, a screen the
   `Inlet` cannot place, no waiter), or else a turn not ended. An ended agent's rows end, and are
-  left out. Option `at:` (wall-clock ms, now by default) reads a limit's reset at that time.
+  left out. A quiet row (`wake: false`, F-488) waits for a carrier, so it holds nothing and is
+  left out too. Option `at:` (wall-clock ms, now by default) reads a limit's reset at that time.
 
       Mailbox.held(mailbox)
       #=> {:ok, %{"app-fix" => %{id: 12, from: "app-main", since: 1_765_240_000_000,
@@ -2359,7 +2360,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The addressees whose rows wait, none of them `sending`, each with its oldest row and why.
   defp held_now(s, at) do
-    for {to, rows} <- Enum.group_by(Table.open_rows(s.db), & &1.to_agent),
+    # A quiet row waits for a carrier by design, so it holds nothing (F-488).
+    waking = Enum.reject(Table.open_rows(s.db), &quiet?/1)
+
+    for {to, rows} <- Enum.group_by(waking, & &1.to_agent),
         not Enum.any?(rows, &(&1.status == "sending")),
         oldest = Enum.min_by(rows, & &1.created_at),
         why = hold_cause(s, to, oldest, at),
@@ -2385,6 +2389,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp told_due(s, held) do
     for %{status: "queued", kind: kind} = m <- Table.open_rows(s.db),
         kind in [nil, "msg"] and Map.has_key?(held, m.to_agent),
+        not quiet?(m),
         not MapSet.member?(s.told_held, m.id),
         do: m
   end
@@ -2833,7 +2838,9 @@ defmodule CodingAgentFramework.Mailbox do
   # left for a waking row to carry (F-488).
   defp now_rows(s, rows, handing, room) do
     rows
-    |> Enum.filter(&(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg" and not quiet?(&1)))
+    |> Enum.filter(
+      &(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg" and not quiet?(&1))
+    )
     |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
       with false <- MapSet.member?(handing, m.id),
            {:ok, framed} <- framed(s, m),

@@ -205,6 +205,23 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
   end
 
+  # A quiet row waits for a waking row to carry it (F-488): a tool call's context takes none,
+  # whatever its mode, and takes the `now` row behind it.
+  test "a take leaves a quiet row for a waking row", ctx do
+    main = main(ctx)
+
+    {:ok, {:queued, quiet}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Quiet.", mode: :now, wake: false)
+
+    assert {:ok, :none} = Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Now.", mode: :now)
+
+    assert {:ok, %{ids: [^one]}} =
+             Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
+
+    assert %{status: "queued", wake: 0} = Table.get(ctx.mtable, quiet)
+  end
+
   # ToolContextTake's guard: no row to the agent in flight, a `now` row taken or a queued row a
   # transport marked, so `now` rows keep their order.
   test "a row in flight to the agent blocks the take", ctx do
