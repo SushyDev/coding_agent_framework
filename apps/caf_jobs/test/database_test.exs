@@ -121,11 +121,16 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   defp migrated(c), do: c.dir |> Path.join("migrated") |> File.read!() |> String.split()
 
+  # A drop the host did not answer is tried again at the next settle, so the wait cues one. A
+  # row that still names its clone is not done: an `{:ok, row}` would end the wait.
   defp dropped(c, id) do
-    await(
+    await_cued(
+      c.jobs,
+      fn -> Jobs.cue(c.jobs, %{topic: :f408}) end,
       fn ->
         case Jobs.row(c.jobs, id) do
           {:ok, %{clone: nil}} -> {:ok, TestPostgres.databases(c.pg, job(c, id))}
+          {:ok, row} -> {:not_yet, row}
           other -> other
         end
       end,
@@ -348,16 +353,20 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     spawn(fn -> run(c, "e3", script: extras(c, "e3")) end)
     assert {:ok, prefix} = await_seen(c, "e3")
 
-    # The crash: `Jobs` goes while the job runs, its row `running`; the job runs on.
+    # The crash: `Jobs` goes while the job runs; the job runs on. Its row is `running`, or
+    # still `starting` when the call had not yet written the start it read.
     c = restart(c, c.opts)
     assert TestPostgres.databases(c.pg, ghost) == []
     assert TestPostgres.databases(c.pg, prefix) == [prefix <> "a", prefix <> "b"]
 
     File.rm!(Path.join(c.dir, "hold-e3"))
 
+    # A row the restart read `starting` settles only once its start bound has passed, then
+    # ends at a later cue. Until then it is not done: an `{:ok, row}` would end the wait.
     gone = fn ->
       case Jobs.row(c.jobs, "e3") do
         {:ok, %{clone: nil, state: "exited"}} -> {:ok, TestPostgres.databases(c.pg, prefix)}
+        {:ok, row} -> {:not_yet, row}
         other -> other
       end
     end
