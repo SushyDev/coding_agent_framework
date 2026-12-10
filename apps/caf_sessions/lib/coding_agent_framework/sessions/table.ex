@@ -128,6 +128,11 @@ defmodule CodingAgentFramework.Sessions.Table do
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
   CREATE INDEX IF NOT EXISTS agents_move ON agents (host, move);
   CREATE INDEX IF NOT EXISTS agents_session ON agents (host, session_id);
+  CREATE TABLE IF NOT EXISTS agent_ends (
+    id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+    parent TEXT, session_id TEXT, branch TEXT, status TEXT NOT NULL, reason TEXT,
+    started_at INTEGER NOT NULL, ended_at INTEGER, replaced_at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS agent_ends_name ON agent_ends (host, name);
   """
 
   # The columns a later build added to `agents`, so added if missing: the release a session
@@ -304,7 +309,10 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   @doc """
   Writes a new start of `{host, name}` as `starting`, over any row it had before, and returns
-  its id. The caller has checked that the old row, if any, is free. `start` holds `kind` (by
+  its id. The caller has checked that the old row, if any, is free. An old row that was done
+  (`refused` or `ended`) is a run that will not come back: its end (status, reason,
+  `ended_at`, with its kind, parent, session id, branch and start) is kept first, in the same
+  transaction, as a row of `agent_ends` that `ends/3` reads (F-556). `start` holds `kind` (by
   default `delegate` for role `delegate`, else `main`), `parent`, `project`, `deadline`, and a
   headless delegate's `session_id`, which the framework
   chose; an interactive session's is nil until its session file names it.
@@ -333,15 +341,51 @@ defmodule CodingAgentFramework.Sessions.Table do
         ", status = 'starting', started_at = excluded.started_at, " <>
         "updated_at = excluded.updated_at, " <> reset
 
-    [[id]] =
-      Store.insert(
-        db,
-        "agents",
-        fields,
-        "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
-      )
+    Store.transaction(db, fn ->
+      keep_end(db, get(db, start.host, start.name), now)
 
-    id
+      [[id]] =
+        Store.insert(
+          db,
+          "agents",
+          fields,
+          "ON CONFLICT (host, name) DO UPDATE SET #{sets} RETURNING id"
+        )
+
+      id
+    end)
+  end
+
+  @end_keys ~w(host name kind parent session_id branch status reason started_at ended_at)a
+
+  defp keep_end(db, %{status: status} = old, now) when status in @done do
+    fields = Enum.map(@end_keys, &{&1, Map.fetch!(old, &1)}) ++ [replaced_at: now]
+    Store.insert(db, "agent_ends", fields)
+  end
+
+  defp keep_end(_db, _old, _now), do: :ok
+
+  @doc """
+  The ends of `{host, name}`'s earlier runs whose row a later start reused (F-556), newest
+  first: each a map of `host`, `name`, `kind`, `parent`, `session_id`, `branch`, `status`,
+  `reason`, `started_at`, `ended_at` and `replaced_at` (when the later start wrote over it).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "ends.db")
+      iex> {:ok, db} = CodingAgentFramework.Sessions.Table.open(path)
+      iex> CodingAgentFramework.Sessions.Table.ends(db, "laptop", "alpha")
+      []
+  """
+  @spec ends(db, String.t(), String.t()) :: [map]
+  def ends(db, host, name) do
+    keys = @end_keys ++ [:replaced_at]
+
+    Store.query(
+      db,
+      "SELECT #{Enum.join(keys, ",")} FROM agent_ends WHERE host = ?1 AND name = ?2 " <>
+        "ORDER BY id DESC",
+      [host, name]
+    )
+    |> Enum.map(&Map.new(Enum.zip(keys, &1)))
   end
 
   @doc """

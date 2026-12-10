@@ -151,6 +151,42 @@ defmodule CodingAgentFramework.AgentsTest do
     assert %{ended_at: nil} = Table.get(ctx.table, host, "app-done")
   end
 
+  # F-556: a new start reuses the name's one row; the run it writes over keeps its end in
+  # `agent_ends`. A row not done (stopped, a resume's) is the same run, and keeps none.
+  test "a start over a done row keeps the old run's end", ctx do
+    host = "other"
+    row = %{host: host, name: "app-again", kind: "delegate", socket: "app-again", account: "w"}
+    row = Map.merge(row, %{role: "delegate", cwd: ctx.dir, parent: "main", branch: "f-1"})
+    id = Table.starting(ctx.table, Map.put(row, :session_id, "s-1"))
+    Table.update(ctx.table, id, status: "stopped", reason: "ended")
+    Table.starting(ctx.table, Map.put(row, :session_id, "s-1"))
+    assert Agents.ends(%Agents{db: ctx.table, host: host}, "app-again") == []
+
+    Table.update(ctx.table, id, status: "ended", reason: "quiet")
+    %{started_at: started, ended_at: ended} = Table.get(ctx.table, host, "app-again")
+    ^id = Table.starting(ctx.table, Map.put(row, :session_id, "s-2"))
+
+    assert %{status: "starting", reason: nil, ended_at: nil} =
+             Table.get(ctx.table, host, "app-again")
+
+    assert [
+             %{
+               name: "app-again",
+               kind: "delegate",
+               parent: "main",
+               branch: "f-1",
+               session_id: "s-1",
+               status: "ended",
+               reason: "quiet",
+               started_at: ^started,
+               ended_at: ^ended,
+               replaced_at: replaced
+             }
+           ] = Agents.ends(%Agents{db: ctx.table, host: host}, "app-again")
+
+    assert replaced >= ended
+  end
+
   test "the migration's hand-over gives a delegate with no parent its parent and its end", ctx do
     row = %{host: "test", name: "app-old", kind: "delegate", socket: "app-old", account: "work"}
     row = Map.put(row, :deadline, System.os_time(:millisecond) + 600_000)

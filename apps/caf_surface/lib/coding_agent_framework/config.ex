@@ -373,7 +373,10 @@ defmodule CodingAgentFramework.Config do
     F-430); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
     its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
     `delegates`
-    `idle_bound` (none by default: an idle delegate is not told to its parent); `mover`
+    `idle_bound` (none by default: an idle delegate is not told to its parent) and `end_bound`
+    (600 000, 10 minutes, by default: how long a finished delegate whose report was taken stays
+    quiet before it ends by itself; an app whose main sessions review a report and queue its
+    landing before they message the delegate raises it, F-556); `mover`
     `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after` and `look_after`;
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
     person's interventions, `"person"` by default), `settle` and `slack`; `registry`,
@@ -399,9 +402,14 @@ defmodule CodingAgentFramework.Config do
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
         ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
-        ...>   env: %{path: "/bin"}, user: "me", parts: %{delegates: %{idle_bound: 600_000}})
+        ...>   env: %{path: "/bin"}, user: "me",
+        ...>   parts: %{delegates: %{idle_bound: 600_000, end_bound: 7_200_000}})
         iex> CodingAgentFramework.Config.options(c, :delegates, host: "ws")
-        [host: "ws", idle_bound: 600_000]
+        [host: "ws", idle_bound: 600_000, end_bound: 7_200_000]
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me", parts: %{delegates: %{end_bound: "2h"}})
+        {:refused, {:bad, :parts, {:delegates, :end_bound}}}
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
         ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
         ...>   env: %{path: "/bin"},
@@ -986,7 +994,7 @@ defmodule CodingAgentFramework.Config do
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
     mains: [clone_timeout: :ms],
-    delegates: [idle_bound: :ms],
+    delegates: [idle_bound: :ms, end_bound: :ms],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],
     limits: [margin: :ms, credits: :ms, bound: :count, move_after: :ms, look_after: :ms],
     stuck_backgrounds: [quiet: :ms],

@@ -292,7 +292,12 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   Sends `text` from agent `from` to agent `to`: `{:ok, {:queued, id}}` once its row is stored,
-  or `{:refused, reason}` with no row (`Grants`' reason, or `{:bad, :message}`). Option `:key`: a
+  or `{:refused, reason}` with no row (`Grants`' reason, or `{:bad, :message}`). A delegate
+  whose agent row ended, with no later start's brief stored since, is refused
+  `{:ended, :start_again}`: no process of it will take the row, so its sender starts it again
+  first (F-556). A row stored before its addressee ended, which it never took, is written
+  `ended`, and its sender gets a notice from `"framework"` first: ``not delivered: message
+  <id> to <agent>: <why>, …``, under a key of the row's own. Option `:key`: a
   string the sender chose; a message sent again from the same sender to the same recipient
   under the same key stores no second row and answers `{:ok, {:queued, id}}` with the first
   row's id, so a sender that got `{:unknown, _}` can send again safely. A key is per sender and
@@ -317,6 +322,8 @@ defmodule CodingAgentFramework.Mailbox do
       #=> {:ok, {:queued, 7}}
       Mailbox.message(mailbox, "app-main", "app-fix", "Stop: the API changed.", mode: :now)
       #=> {:ok, {:queued, 8}}
+      Mailbox.message(mailbox, "app-main", "app-done", "Rebase on main.")
+      #=> {:refused, {:ended, :start_again}}
   """
   def message(mailbox, from, to, text, opts \\ []) do
     sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet, :mode]))
@@ -551,7 +558,8 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   Delegate `to` will never take a row: its start was refused. Its `queued` rows are settled
-  `ended`. Answers `{:ok, ids}`.
+  `ended`, each message's sender told first, as for any row written `ended`. Answers
+  `{:ok, ids}`.
   """
   def ended(mailbox, to, opts \\ []), do: call(mailbox, {:ended, to}, opts)
 
@@ -1026,7 +1034,8 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
-         :ok <- Grants.may_message?(s.grants, from, to) do
+         :ok <- Grants.may_message?(s.grants, from, to),
+         :ok <- not_ended(s, to) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
       row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode)})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
@@ -1350,9 +1359,9 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp handle_request({:ended, to}, _from, s) do
-    ids = for %{to_agent: ^to, status: "queued"} = m <- Table.open_rows(s.db), do: m.id
-    for id <- ids, do: write(s, %{id: id}, status: "ended")
-    {:reply, {:ok, ids}, s}
+    rows = for %{to_agent: ^to, status: "queued"} = m <- Table.open_rows(s.db), do: m
+    for m <- rows, do: end_row(s, m, "its start was refused")
+    {:reply, {:ok, Enum.map(rows, & &1.id)}, s}
   end
 
   defp handle_request({:ended_while_sending, to}, _from, s) do
@@ -2249,7 +2258,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     cond do
       Agents.ended?(srow) ->
-        {:ended, srow.ended_at}
+        {:ended, srow}
 
       # A move under way (Move.tla's MarkWhileEnding): no row that would start a turn goes in
       # until the session runs on the other account; a waiting call's answer still may.
@@ -2363,14 +2372,16 @@ defmodule CodingAgentFramework.Mailbox do
   defp deliver(s, _rows, :limited), do: s
   defp deliver(s, _rows, :unseated), do: s
 
-  # An agent that ended takes nothing: no process of it runs again (EndedNotDelivered). A brief
-  # stored since its end is a later start's, stored before `Sessions` writes that start, and
-  # waits for it. "Since" is read from the end's own time, which only the end writes, never the
-  # row's last write (F-165).
-  defp deliver(s, rows, {:ended, at}) do
+  # An agent that ended takes nothing: no process of it runs again (EndedNotDelivered). A row
+  # stored since its end is a later start's, a brief stored before `Sessions` writes that start
+  # or a message `not_ended/2` let in behind it, and waits for it (F-556). "Since" is read from
+  # the end's own time, which only the end writes, never the row's last write (F-165).
+  defp deliver(s, rows, {:ended, srow}) do
+    why = ended_why(srow)
+
     for %{status: "queued"} = m <- rows,
-        m.kind != "brief" or before_end?(m, at),
-        do: write(s, m, status: "ended")
+        before_end?(m, srow.ended_at),
+        do: end_row(s, m, why)
 
     s
   end
@@ -2379,7 +2390,7 @@ defmodule CodingAgentFramework.Mailbox do
     cond do
       # EndedFirst: queued rows only; a sending one is settled first.
       match?(%{gone: true, ending: true}, fold) ->
-        for %{status: "queued"} = m <- rows, do: write(s, m, status: "ended")
+        for %{status: "queued"} = m <- rows, do: end_row(s, m, "its session ended")
         s
 
       # One row in flight per addressee.
@@ -2422,6 +2433,44 @@ defmodule CodingAgentFramework.Mailbox do
   # a start's own brief cannot go unsent and its start end within one millisecond (a refused
   # start's brief is settled by `ended/3` instead). An end with no time yet (a file an earlier
   # build wrote, until `Sessions` opens it) ends no brief.
+  # F-556 (`Delegate.tla`'s RowsEnded, NeverJustEnded): a message its addressee will never
+  # take is answered to its sender as not delivered, with why, before the row is written
+  # `ended`. The notice's key is the row's own, so a pass that ends it again after a restart
+  # stores no second notice. A reply, a notice or an answer tells no one, as at the deliver
+  # bound.
+  defp end_row(s, m, why) do
+    with kind when kind in [nil, "msg"] <- m.kind,
+         to when is_binary(to) <- sender(s, m) do
+      text =
+        "not delivered: message #{m.id} to #{m.to_agent}: #{why}, and no process of it runs. " <>
+          "Start #{m.to_agent} again, then send the message again."
+
+      row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
+      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:ended:" <> m.uuid)))
+    end
+
+    write(s, m, status: "ended")
+  end
+
+  defp ended_why(%{status: "refused"}), do: "its start was refused"
+  defp ended_why(%{reason: reason}) when is_binary(reason), do: "it ended (#{reason})"
+  defp ended_why(_srow), do: "it ended"
+
+  # F-556: a message to a delegate that ended is refused at send, so its sender learns at once
+  # that it must start it again. A brief stored since the end is a later start's, under way:
+  # a message then waits for that start, as the brief does.
+  defp not_ended(s, to) do
+    srow = Agents.get(s.agents, to)
+
+    with true <- Agents.ended?(srow),
+         brief = Table.brief(s.db, to),
+         false <- brief != nil and not before_end?(brief, srow.ended_at) do
+      {:refused, {:ended, :start_again}}
+    else
+      _ -> :ok
+    end
+  end
+
   defp before_end?(m, at) when is_integer(at), do: m.created_at < at
   defp before_end?(_m, nil), do: false
 
