@@ -1164,14 +1164,14 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     assert {:ok, state} = Delegates.fix_state(current(ctx), "main", "app-unit-one")
     assert %{id: ^id, status: "waiting", until: ^until} = state
-    assert :ok = Delegates.fix_check(:stop, state)
+    assert :ok = Delegates.fix_check(:end, state)
     assert {:refused, {:not_started, "waiting"}} = Delegates.fix_check(:interrupt, state)
     assert {:ok, "main"} = Delegates.waiting(current(ctx), "app-unit-one")
 
     assert {:refused, {:no_delegate, "app-unit-one"}} =
              Delegates.fix_state(current(ctx), "other", "app-unit-one")
 
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-one", :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-one", :end, state)
     assert %{status: "refused", reason: "stopped", tell: nil} = get(ctx, id)
     assert {:refused, {:no_delegate, _}} = Delegates.waiting(current(ctx), "app-unit-one")
 
@@ -1179,7 +1179,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{id: two, waiting: ^until}} = start(ctx, "app", "unit/two")
     assert {:ok, "main"} = Delegates.waiting(current(ctx), "app-unit-two")
     {:ok, state} = Delegates.fix_state(current(ctx), "main", "app-unit-two")
-    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-two", :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-two", :end, state)
     assert %{status: "refused", reason: "stopped"} = get(ctx, two)
 
     # The name is free: a new start of the branch waits as a row of its own.

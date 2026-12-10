@@ -892,7 +892,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
     assert File.dir?(cwd)
     assert {_, 0} = System.cmd("git", ["-C", cwd, "rev-parse", "--verify", "unit/one"])

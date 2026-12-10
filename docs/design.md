@@ -1167,7 +1167,7 @@ its healer (`Limits`, not `Sessions` as the table says: `Sessions` is the row's 
 that every usable account refused at a usage limit, `Delegates`' `waiting` row (id
 `limit:start:delegate:<row>`, its parent the start's) or `Mains`' (`limit:start:main:<row>`),
 open until answered for this reset, its deadline the row's, answered `wait` or `leave` through
-the owner's `answer_wait/4`. F-503b made a waiting start its parent's to `stop` too
+the owner's `answer_wait/4`. F-503b made a waiting start its parent's to `end` too
 (`Delegates.waiting/2` names the parent while the row has no agent row in the tree), its row
 `refused` with reason `stopped`; and a cue of `usage` picks its account again before its
 deadline, so a reset two days away never holds it once an account has room. A `remedy` answered `act` kept `answering` until its act's row
