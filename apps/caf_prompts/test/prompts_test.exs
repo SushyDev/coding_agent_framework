@@ -1141,13 +1141,26 @@ defmodule CodingAgentFramework.PromptsTest do
     id = menu_prompt(ctx)
     assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts)
 
+    # A read lists the menu, but only the inbox's own pass on a cue records its open, and a busy
+    # store skips that pass: the menu is ended only once its `opened` fact is written.
+    {:ok, _} =
+      await(
+        fn ->
+          Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+          if MapSet.member?(:sys.get_state(ctx.prompts).opened, id), do: {:ok, id}
+        end,
+        scaled(5_000)
+      )
+
     # Its process ends with the menu drawn, killed by the pid its stand-in recorded: `Sessions`
     # stops the row, which keeps the menu it read last.
     {:ok, agents} = Sessions.Agents.open(Path.join(ctx.dir, "caf.db"), "test")
     [pid] = File.ls!(Path.join(ctx.dir, "pids"))
     {_, 0} = System.cmd("kill", [pid])
 
-    {:ok, []} =
+    # Its close is written by the inbox's pass that no longer lists it, so the wait is on that
+    # record, not on a read that no longer lists the menu.
+    {:ok, [%{id: ^id, status: "closed", by: {:framework, :ended}}]} =
       await(
         fn ->
           # As the host's sampler does: the registry read first, then its cue.
@@ -1157,15 +1170,15 @@ defmodule CodingAgentFramework.PromptsTest do
           Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
           row = Sessions.Agents.get(agents, "alpha")
 
-          with {:ok, [_ | _]} = open <- Prompts.read(ctx.prompts),
-               do: {open, row && Map.take(row, [:status, :reason, :pid])}
+          case Prompts.answered(ctx.prompts, agent: "alpha") do
+            {:ok, %{prompts: [%{status: "closed"}] = closed}} -> {:ok, closed}
+            other -> {other, row && Map.take(row, [:status, :reason, :pid])}
+          end
         end,
         scaled(10_000)
       )
 
-    assert {:ok, %{prompts: [%{id: ^id, status: "closed", by: {:framework, :ended}}]}} =
-             Prompts.answered(ctx.prompts, agent: "alpha")
-
+    assert {:ok, []} = Prompts.read(ctx.prompts)
     assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "Yes", "sam")
   end
 
