@@ -38,6 +38,17 @@ defmodule CodingAgentFramework.Inlet do
   Answers `{:ok, :sent}`; `{:refused, reason}` when nothing was typed; `{:unknown, reason}`
   when something may have been typed: an unknown write is never typed again here.
 
+  **The redraw** (F-548, `model/tla/Inlet.tla`). A screen `Screen` cannot read while the turn
+  check passes is a pane whose drawing went wrong, or a dialog with no hook event that `Screen`
+  does not know; the read cannot tell them apart (F-544). Step 2 then sends the release's
+  redraw key (`Screen.redraw_key/1`, Ctrl-L for 2.1.322) once, and reads the screen again
+  until it is recognized (`see:` ms). A recognized read goes on as step 2 does. A read still
+  unrecognized answers `{:unknown, {:screen, :unrecognized}}`, and so does a release whose
+  reading names no key, with nothing sent. That opens the session's spell, which this process
+  keeps: until a typed write reads the session's screen recognized again, no second key goes,
+  and an unrecognized screen is refused `{:screen, :unrecognized}` with no key. The spell is
+  this process's memory, so a restart of it opens a new one.
+
   **The queue** (F-249, `model/tla/Inlet.tla`). This process runs the calls on its host one at
   a time, each in a task, so it answers the others while one runs. Every call has a finite
   `timeout:` (15 s by default), and its deadline is that less 1 000, the reply's way back: the
@@ -187,8 +198,10 @@ defmodule CodingAgentFramework.Inlet do
   max}`), `{:bad_buffer, name}`, `:no_release`, `{:unknown_release, release}`, `{:turn,
   reason}`, `{:screen, reading}` (the screen read but not idle with an empty box, or
   `:unrecognized`), and `Tmux`'s (`:no_pane`, `{:tagged_for, other}`, `:no_server`, `{:load,
-  reason}`, `:no_buffer`). Unknown: `{:not_seen, reading}` (pasted, and the box never showed
-  it; no Enter went), `{:enter, reason}` (pasted and seen, the Enter's outcome not known), or
+  reason}`, `:no_buffer`). Unknown: `{:screen, :unrecognized}` (the screen still unrecognized
+  after the redraw key, or with no key to send; nothing pasted), `{:redraw, reason}` (the
+  key's outcome not known), `{:not_seen, reading}` (pasted, and the box never showed it; no
+  Enter went), `{:enter, reason}` (pasted and seen, the Enter's outcome not known), or
   `Tmux`'s.
   """
   @spec type(GenServer.server(), String.t(), String.t(), keyword) :: outcome
@@ -396,7 +409,9 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @impl true
-  def init(state), do: {:ok, Map.merge(state, %{queue: [], running: nil})}
+  # `spells`: the sessions whose redraw key went and whose screen no typed write has read
+  # recognized since (F-548).
+  def init(state), do: {:ok, Map.merge(state, %{queue: [], running: nil, spells: MapSet.new()})}
 
   @impl true
   def handle_call({:press_bound, _see, _deadline}, _from, state),
@@ -413,10 +428,10 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @impl true
-  def handle_info({ref, answer}, %{running: %{ref: ref, from: from}} = state) do
+  def handle_info({ref, {answer, spell}}, %{running: %{ref: ref, from: from}} = state) do
     Process.demonitor(ref, [:flush])
     GenServer.reply(from, answer)
-    {:noreply, next(%{state | running: nil})}
+    {:noreply, next(%{state | running: nil, spells: spelled(state.spells, spell)})}
   end
 
   def handle_info({:late, id}, state) do
@@ -437,7 +452,8 @@ defmodule CodingAgentFramework.Inlet do
 
     if now() + entry.bound <= entry.deadline do
       tmux = state.tmux
-      task = Task.async(fn -> act(entry.request, entry.see, tmux) end)
+      spells = state.spells
+      task = Task.async(fn -> run(entry.request, entry.see, tmux, spells) end)
       %{state | queue: rest, running: %{ref: task.ref, from: entry.from}}
     else
       GenServer.reply(entry.from, {:refused, :busy})
@@ -478,17 +494,87 @@ defmodule CodingAgentFramework.Inlet do
          do: {:ok, before}
   end
 
-  defp act({:type, session, text, {release, turn}, buffer}, see, tmux) do
+  # A call's answer, and what it did to its session's spell (F-548): only a typed write opens
+  # or closes one.
+  defp run({:type, session, _text, _checks, _buffer} = request, see, tmux, spells),
+    do: type_write(request, see, tmux, MapSet.member?(spells, session))
+
+  defp run(request, see, tmux, _spells), do: {act(request, see, tmux), nil}
+
+  defp spelled(spells, nil), do: spells
+  defp spelled(spells, {:open, session}), do: MapSet.put(spells, session)
+  defp spelled(spells, {:close, session}), do: MapSet.delete(spells, session)
+
+  defp type_write({:type, session, text, {release, turn}, buffer}, see, tmux, spent?) do
     with :ok <- Tmux.paste_text(text),
          :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
-         :ok <- turn(turn),
-         {:ok, _width} <- empty_box(tmux, pane, session, release),
-         {:ok, :sent} <- Tmux.write(tmux, pane, session, {:paste, buffer, text}) do
-      case pasted(tmux, pane, session, release, now() + see) do
-        :seen -> enter(tmux, pane, session)
-        {:not_seen, reading} -> {:unknown, {:not_seen, reading}}
-      end
+         :ok <- turn(turn) do
+      {box, spell} = redrawn_box(tmux, pane, session, release, spent?, see)
+
+      answer =
+        with {:ok, _width} <- box,
+             {:ok, :sent} <- Tmux.write(tmux, pane, session, {:paste, buffer, text}) do
+          case pasted(tmux, pane, session, release, now() + see) do
+            :seen -> enter(tmux, pane, session)
+            {:not_seen, reading} -> {:unknown, {:not_seen, reading}}
+          end
+        end
+
+      {answer, spell && {spell, session}}
+    else
+      other -> {other, nil}
+    end
+  end
+
+  # The box read empty, with at most one redraw key per spell between two reads (F-548,
+  # `Inlet.tla`'s FirstRead and SecondRead). A recognized read closes the session's spell; the
+  # key, or a release with none, opens it. A spell already open refuses as before, no key.
+  defp redrawn_box(tmux, pane, session, release, spent?, see) do
+    case empty_box(tmux, pane, session, release) do
+      {:refused, {:screen, :unrecognized}} = refused when spent? -> {refused, nil}
+      {:refused, {:screen, :unrecognized}} -> redraw(tmux, pane, session, release, see)
+      {:ok, _width} = ok -> {ok, :close}
+      {:refused, {:screen, _reading}} = refused -> {refused, :close}
+      other -> {other, nil}
+    end
+  end
+
+  defp redraw(tmux, pane, session, release, see) do
+    with {:ok, key} when is_binary(key) <- Screen.redraw_key(release),
+         {:ok, :sent} <- Tmux.write(tmux, pane, session, {:keys, [key]}) do
+      reread(tmux, pane, session, release, now() + see)
+    else
+      {:ok, nil} -> {{:unknown, {:screen, :unrecognized}}, :open}
+      {:refused, _} = refused -> {refused, nil}
+      {:unknown, reason} -> {{:unknown, {:redraw, reason}}, :open}
+    end
+  end
+
+  # After the key: the screen read until it is recognized or the bound passes. Once recognized
+  # the write goes on as at a first read, so a box that is not empty still refuses: the key
+  # typed nothing into it (F-544's capture).
+  defp reread(tmux, pane, session, release, deadline) do
+    case empty_box(tmux, pane, session, release) do
+      {:refused, {:screen, :unrecognized}} ->
+        if now() >= deadline do
+          {{:unknown, {:screen, :unrecognized}}, :open}
+        else
+          receive do
+          after
+            @look -> reread(tmux, pane, session, release, deadline)
+          end
+        end
+
+      {:ok, _width} = ok ->
+        {ok, :close}
+
+      {:refused, {:screen, _reading}} = refused ->
+        {refused, :close}
+
+      # The key went: a capture that fails now says nothing of the screen.
+      {_, reason} ->
+        {{:unknown, {:redraw, reason}}, :open}
     end
   end
 

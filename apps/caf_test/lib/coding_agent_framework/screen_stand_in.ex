@@ -24,10 +24,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - started with `--screen limit_wait`, it draws `usage-limit-wait`'s screen, Claude Code's own
     wait at a usage limit, and takes no key; its session file says `busy`, since what 2.1.322's
     says during the wait was never measured (F-191), so only the screen tells the wait;
-  - written with `garbled: true`, it draws a pane whose redraw went wrong (F-540): an earlier
-    turn's text drawn over older text, its words wrapped a few letters to a line at the right
-    edge, and no box, as a real session's pane read for hours. `Screen` reads it unrecognized.
-    Its session file says `idle`, as that session's did, and it takes no key;
+  - written with `garbled: true`, it draws a pane whose redraw went wrong: the release's
+    `garbled-pane` capture (F-548), lines drawn over each other and words one to a row at the
+    right edge, and no box. `Screen` reads it unrecognized. Its session file says `idle`, as
+    that session's did. It takes no key but Ctrl-L, which it appends to `<dir>/redraws`
+    (`redraws/1`) and which leaves it as it is; with `garbled: :mends`, Ctrl-L draws the idle
+    screen, its box empty, as a redraw that mends the pane would;
+  - written with `unknown_dialog: true`, it draws a dialog that sends no hook event and that
+    `Screen` does not know (modeled, not captured), its session file `idle`. It takes Ctrl-L
+    as an unmended `garbled` pane does, and no other key;
   - started with `--screen menu`, or written with `menu: true`, it draws the `menu` fixture's screen (F-198), a menu no rule
     names above the box, its marker on its first option, its session file `waiting` with
     `waitingFor` `dialog open`, as 2.1.322's says while its exit dialog is open (F-232). Down
@@ -87,8 +92,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     2.1.322 reads it; `Accounts.prepare/3` writes one, F-357), it also draws every interval
     while idle or running, keys or none, as the bundle's refresh timer does. Written with
     `status_line: :still`, it draws at its start only, never after a switch;
-  - idle, at Ctrl-G it draws the garbled pane above and takes no key after, as a session whose
-    screen went bad while idle (F-503b);
+  - idle, at Ctrl-G it draws the garbled pane above and takes no key after but Ctrl-L, as a
+    session whose screen went bad while idle (F-503b);
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture).
 
@@ -111,16 +116,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   import CodingAgentFramework.TestHost, only: [program!: 1, stand_in_idle: 0]
 
-  # A pane whose redraw went wrong, modeled on one an operator described (F-540), not captured.
-  @garbled """
-  ● Dthoe nreb.a sReo nmtoon   ttho ef rmaamine wwoirtkh  F -4588
-                                                              it
-                                                              is
-                                                              on
-                                                              to
-                                                              go
-  ● Background shell command didn't fini
-  new task? /clear to save 193k tokens\
+  # A dialog no rule names and no hook event announces, its options unnumbered and with no
+  # footer, so `Screen` reads it unrecognized (F-548). Modeled, not captured.
+  @unknown_dialog """
+  ╭──────────────────────────────────────────────╮
+  │ A new setting is ready for this project.     │
+  │                                              │
+  │ ❯ Turn it on                                 │
+  │   Keep it off                                │
+  ╰──────────────────────────────────────────────╯\
   """
 
   # The options of the menu fixture (`menu.ansi`), in order.
@@ -292,7 +296,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
     File.write!(Path.join(screens, "running"), String.trim_trailing(running, "\n"))
     wait = File.read!(Path.join(fixtures(release), "usage-limit-wait.txt"))
     File.write!(Path.join(screens, "limit_wait"), String.trim_trailing(wait, "\n"))
-    File.write!(Path.join(screens, "garbled"), @garbled)
+    garbled = File.read!(Path.join(fixtures(release), "garbled-pane.txt"))
+    File.write!(Path.join(screens, "garbled"), String.trim_trailing(garbled, "\n"))
+    File.write!(Path.join(screens, "unknown_dialog"), @unknown_dialog)
 
     menu!(screens, release, "menu", @title)
     menu!(screens, release, "menu2", @title2)
@@ -321,10 +327,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
       cond do
         opts[:menu] -> "menu"
         opts[:garbled] -> "garbled"
+        opts[:unknown_dialog] -> "unknown_dialog"
         true -> "idle"
       end
 
+    mends = if opts[:garbled] == :mends, do: "1", else: ""
     suffix = Enum.map_join(dialogs, &"-#{&1}") <> if(opts[:transcript], do: "-tx", else: "")
+    suffix = suffix <> if(first in ["garbled", "unknown_dialog"], do: "-#{first}", else: "")
+    suffix = suffix <> if(mends != "", do: "-mends", else: "")
     suffix = suffix <> if(opts[:menu], do: "-menu", else: "")
     suffix = suffix <> if(reloaded == "", do: "-silent", else: "")
     session_file = if Keyword.get(opts, :session_file, true), do: "1", else: ""
@@ -371,7 +381,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once, status, yield}}
+       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -379,6 +389,16 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # Renamed into place, as `ClaudeStandIn.write!/3` does: a start may be running the path.
     File.rename!(tmp, path)
     path
+  end
+
+  @doc """
+  How many Ctrl-L keys a `garbled` or `unknown_dialog` stand-in started in `dir` took (F-548).
+  """
+  def redraws(dir) do
+    case File.read(Path.join(dir, "redraws")) do
+      {:ok, lines} -> lines |> String.split("\n", trim: true) |> length()
+      {:error, :enoent} -> 0
+    end
   end
 
   @doc "The start prompts (the argument after `--`) the stand-ins started in `dir` ran."
@@ -508,7 +528,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once, status, yield}} = flags
+     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends}} = flags
 
     ~s"""
     #!#{program!(:bash)}
@@ -642,7 +662,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     }
     paint() {
       printf '\\033[H\\033[2J'
-      if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ]; then
+      if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ] ||
+         [ $screen = unknown_dialog ]; then
         #{program!(:cat)} "#{screens}/$screen"
       elif [ $screen = trust ] || [ $screen = imports ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
@@ -700,7 +721,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     }
     # `box` is the text the box holds, `view` how it is drawn, `pastes` the pastes in it.
     box='' view='' pastes=0
-    { [ $screen = idle ] || [ $screen = garbled ]; } && first
+    { [ $screen = idle ] || [ $screen = garbled ] || [ $screen = unknown_dialog ]; } && first
     [ $screen = running ] && announce busy && statusline
     [ $screen = limit_wait ] && announce busy
     # A menu among the startup dialogs is shown before the session file; a running one after it,
@@ -752,7 +773,14 @@ defmodule CodingAgentFramework.ScreenStandIn do
         break
       fi
       idle_at=$(($(ms) + #{idle} * 1000))
-      if [ $screen = limit_wait ] || [ $screen = garbled ]; then
+      if [ $screen = limit_wait ]; then
+        continue
+      elif [ $screen = garbled ] || [ $screen = unknown_dialog ]; then
+        # Ctrl-L, the redraw (F-548): recorded; a pane that mends is drawn idle, its box empty.
+        if [ "$key" = $'\\f' ]; then
+          printf 'redraw\\n' >> "#{dir}/redraws"
+          if [ $screen = garbled ] && [ -n "#{mends}" ]; then screen=idle; draw; fi
+        fi
         continue
       elif [ $screen = idle ] && [ "$key" = $'\\a' ]; then
         # Ctrl-G, idle: a screen no fixture matches, as a terminal left in a bad state draws.

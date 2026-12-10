@@ -57,7 +57,10 @@ defmodule CodingAgentFramework.Mailbox do
     `Inlet` refused (a control character other than newline and tab), one too long with no
     `home:`, or one the `Inlet` refused on its session's screen (a pane it cannot read, F-540),
     is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake`, `WaitBound` and
-    `ScreenRefused`; `Transport.Typed.stuck?/1`). With the session idle and no waiter held, the wake line, `[framework] a
+    `ScreenRefused`; `Transport.Typed.stuck?/1`). Before its screen refusal, the `Inlet` sends one
+    redraw key; a write the pane is still unrecognized after is unknown, and the session's parent
+    gets one notice, `unrecognized after one redraw` (F-548, `ScreenUnknown`). With the session
+    idle and no waiter held, the wake line, `[framework] a
     message is waiting for you. [wake <uuid>]` (`Transport.Typed.wake/1`, the row's uuid in a
     mark that is never a delivery's), is typed once in its place, its mark (`woke_at`) written
     before its keys: that turn's end brings a waiter, which carries the row whole. `wait_bound:`
@@ -2476,11 +2479,15 @@ defmodule CodingAgentFramework.Mailbox do
     inlet = s.typed.inlet
     opts = [release: srow.release, turn: turn, buffer: "caf-wake-#{m.uuid}", timeout: @inlet]
     # Its answer writes nothing: the row stays queued, and the waiter or the bound settles it.
+    # A redraw that left the screen unrecognized tells the parent, as a row's does.
     hand_on(
       s,
       m,
       fn -> Inlet.type(inlet, srow.name, Transport.Typed.wake(m.uuid), opts) end,
-      fn _s, _m, _ -> :ok end
+      fn
+        s, m, {:unknown, {:screen, :unrecognized}} -> unreadable(s, m)
+        _s, _m, _ -> :ok
+      end
     )
   end
 
@@ -2553,7 +2560,27 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp sent(s, m, {:unknown, why}, from) do
     write(s, m, [sent_at: now(), attempt: why] ++ from)
+    if why == {:screen, :unrecognized}, do: unreadable(s, m)
     bound(s, now())
+  end
+
+  # The Inlet's redraw left the screen unrecognized (F-548, `Inlet.tla`'s SecondRead): the
+  # addressee's parent in the tree gets one notice, with a key of its own so a reply to the row
+  # still lands. The Inlet answers so once per spell, so one notice per spell. A main session
+  # has no parent, and no one is told.
+  defp unreadable(s, m) do
+    case Grants.parent(s.grants, m.to_agent) do
+      {:ok, parent} ->
+        text =
+          "unrecognized after one redraw: the screen of #{m.to_agent} cannot be read, " <>
+            "so message #{m.id} to it was not typed. Its pane needs a person's look."
+
+        row = %{from: @framework, to: parent, text: text, uuid: Stream.uuid(), kind: "notice"}
+        stored_quietly(s, put(s, row))
+
+      {:refused, _} ->
+        :ok
+    end
   end
 
   defp waiter?(%{waiter: %{intake: nil}}, _srow), do: {:ok, false}
