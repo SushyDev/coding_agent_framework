@@ -1538,6 +1538,14 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-567 (BlockedCall.tla's ParentMay): a delegate's held classifier denial, by the id its
+  # parent's notice names. Its parent may deny it through `Refusals`, which claims the call's
+  # key as the operator's answer does; only the operator allows one, from the inbox, so no
+  # agent's allow launders a permission.
+  defp act(ctx, caller, _id, "answer", %{"agent" => agent, "request" => "denied:" <> n} = a)
+       when is_binary(agent),
+       do: denied(ctx, caller, agent, a["request"], n, a["label"])
+
   # Team.tla's ClaimTaken, then FixActs or FixRefused (in `Delegates`, which reads the state
   # again), then the claim settled by the state read after: verified when the fix took and the
   # state moved. A claim left open by an unknown settle is a restart's to close as interrupted.
@@ -1547,14 +1555,6 @@ defmodule CodingAgentFramework.MCP do
   # fix needs of the state, by the part that acts (`fix_check/2`, `Team.tla`'s Needed, F-149): a
   # settled claim keeps its state, so one taken for a fix the state refuses would refuse the
   # state's next fix, the one it needs, until the state moved.
-  # F-567 (BlockedCall.tla's ParentMay): a delegate's held classifier denial, by the id its
-  # parent's notice names. Its parent may deny it through `Refusals`, which claims the call's
-  # key as the operator's answer does; only the operator allows one, from the inbox, so no
-  # agent's allow launders a permission.
-  defp act(ctx, caller, _id, "answer", %{"agent" => agent, "request" => "denied:" <> n} = a)
-       when is_binary(agent),
-       do: denied(ctx, caller, agent, a["request"], n, a["label"])
-
   defp act(ctx, caller, _id, tool, %{"agent" => agent} = a)
        when tool in @fixes and is_binary(agent),
        do: fix_act(ctx, caller, agent, tool, a)
