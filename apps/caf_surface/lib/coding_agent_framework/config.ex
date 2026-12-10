@@ -405,7 +405,7 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, user: "me",
         ...>   parts: %{delegates: %{idle_bound: 600_000, end_bound: 7_200_000}})
         iex> CodingAgentFramework.Config.options(c, :delegates, host: "ws")
-        [host: "ws", end_bound: 7_200_000, idle_bound: 600_000]
+        [host: "ws", idle_bound: 600_000, end_bound: 7_200_000]
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
         ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
         ...>   env: %{path: "/bin"}, user: "me", parts: %{delegates: %{end_bound: "2h"}})
