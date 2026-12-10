@@ -301,6 +301,14 @@ defmodule CodingAgentFramework.ScreenTest do
       assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
     end
 
+    # F-548: a live session's pane, garbled on 2.1.322 for hours, paths scrubbed. No escaped
+    # form was taken, so it stays out of the manifest, whose fixtures each read as a state.
+    test "the garbled pane captured on 2.1.322 is unrecognized" do
+      screen = fixture("garbled-pane.txt")
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+      assert Screen.redraw_key(@release) == {:ok, "C-l"}
+    end
+
     # F-228: a permission dialog whose question no reading names is a menu to a person, not an
     # unrecognized screen that leaves the agent reading as idle.
     test "a permission dialog with an unknown question is a menu to a person" do

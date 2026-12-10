@@ -152,11 +152,70 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, long)
   end
 
+  # F-548 (`Inlet.tla`'s SecondRead, GoesOn): the pane reads garbled, the 2.1.322 capture, while
+  # its session file reads idle. The write sends one Ctrl-L, the pane is drawn again with its box
+  # empty, and the row is pasted and delivered as any. No one is told.
+  test "a garbled pane mended by its one redraw takes the row", ctx do
+    d1 = session(ctx, "d1", garbled: :mends)
+    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "d1", "one")
+
+    %{uuid: u1} = Table.get(ctx.mtable, one)
+    line1 = "From main (message): one [delivery #{u1}]"
+    assert {:ok, [^line1]} = submitted(ctx, 1)
+    assert ScreenStandIn.redraws(ctx.dir) == 1
+
+    user_line(d1, line1)
+    assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert unreadable(ctx) == []
+  end
+
+  # F-548 (OneKeyPerSpell, OneNoticePerSpell, ScreenUnknown then ScreenRefused): a pane still
+  # garbled after its one Ctrl-L. The write is unknown and the parent gets one notice. The row
+  # is due again past the take bound, and the spell refuses it with no key; the wake line and
+  # the row behind it are refused the same way. Each ends undelivered at the wait bound.
+  test "a pane still unrecognized after one redraw: unknown, one notice, no second key", ctx do
+    blind(ctx, garbled: true)
+  end
+
+  # F-548: a dialog with no hook event that Screen does not know reads as a garbled pane does.
+  # It gets exactly one key, which leaves it, and no more.
+  test "an unknown dialog with no hook gets exactly one key", ctx do
+    blind(ctx, unknown_dialog: true)
+  end
+
+  defp blind(ctx, stand_in) do
+    session(ctx, "d1", stand_in)
+    stop_supervised!(Mailbox)
+    opts = Keyword.put(ctx.mopts, :wait_bound, scaled(1_000))
+    mailbox = start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :blind))
+    {:ok, {:queued, one}} = Mailbox.message(mailbox, "main", "d1", "one")
+    {:ok, {:queued, two}} = Mailbox.message(mailbox, "main", "d1", "two")
+
+    for id <- [one, two] do
+      assert {:ok, %{status: "undelivered"}} = settled(mailbox, ctx.mtable, id)
+    end
+
+    assert [%{to_agent: "main", text: "unrecognized after one redraw: " <> rest}] =
+             unreadable(ctx)
+
+    assert rest =~ "message #{one} to it was not typed"
+    assert ScreenStandIn.redraws(ctx.dir) == 1
+    assert ScreenStandIn.submitted(ctx.dir) == []
+  end
+
+  defp unreadable(ctx) do
+    for %{kind: "notice", from_agent: "framework", text: "unrecognized after one redraw" <> _} =
+          r <- Table.rows(ctx.mtable),
+        do: r
+  end
+
   # BlindSettles (Break_Delivery_ScreenAgain, F-540): a session whose pane the Inlet cannot read
-  # while its session file reads idle. The first typed write is refused on the screen, and the
-  # row is never marked again: one wake line, which the screen refuses too, then undelivered at
-  # the wait bound, its sender told, and the row behind it goes the same way. Before, each pass
-  # marked and refused the row again, for hours, and the row behind it waited.
+  # while its session file reads idle. The first typed write sends the one redraw key and is
+  # unknown (F-548); a main session has no parent to tell. Past the take bound the row is due
+  # again, refused on the screen with no key, and never marked again: one wake line, which the
+  # screen refuses too, then undelivered at the wait bound, its sender told, and the row behind
+  # it goes the same way. Before F-540, each pass marked and refused the row again, for hours,
+  # and the row behind it waited.
   test "a row the screen refuses is not typed again, and the wait bound settles it", ctx do
     main(ctx, garbled: true)
     stop_supervised!(Mailbox)
@@ -392,12 +451,14 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert %{via: "typed"} = Table.get(ctx.mtable, one)
   end
 
-  defp main(ctx, stand_in \\ []) do
+  defp main(ctx, stand_in \\ []), do: session(ctx, "main", stand_in)
+
+  defp session(ctx, name, stand_in) do
     claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), stand_in)
     launch = Keyword.put(SessionsSetup.launch(ctx, :at_start), :claude, claude)
 
     {:ok, %{pid: pid, session_id: sid}} =
-      Sessions.start(ctx.sessions, "main", ctx.account, launch)
+      Sessions.start(ctx.sessions, name, ctx.account, launch)
 
     {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     %{pid: pid, transcript: transcript}

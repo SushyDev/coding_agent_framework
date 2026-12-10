@@ -1,0 +1,42 @@
+el-gA The next wrking row toxthe same agentycarries,it,ibyrstream, waiter,ntypedeorslaunch.tEachbquieterowagoesaaheadtofathatlrow'setext,twitheitstownm[delivery uuid]emark,sinmtheborderpsent.st.exs an
+d     It is delivered wh n the carrying row is deli   ed. I  is made due again when the carrying row fails, so it is never dropped.                                                                    m
+aiThatMailbox.pending/3 lists the rows not yet in.
+d - Delegates: e   y lat r- urn notice is sent quiet. A reply to th  parent's o n message still wakes the parent.
+s - MCP: the message too  takes wake, true by default. look shows a pending list.                                                                                                                      f
+ifthPan l: conversation/3's queued entr es carry a wake flag. The panel itself lives in the embedding app.
+✻rBaNaming: I called0she flng wake everywhere, not quiet. F-449 already haspa quietrflagithatfmarksmaaprogressfreport,tandeonelnamerforltwoameaningsqwouldrconfuse readers.                            ◐
+────Docs: docs/de─ign.md covers this in the Delivery and Delegat─s section─, the transport tabl─, a─d─the message─and─look─rows.────────────────────────────────────────────────────────────────────────
+──
+──Gate (gate-quick, at─57d0305c, log /work/repo/tmp/gate-quick.log)
+──-─Format,─both─forced─--warnings-as-errors─compiles─and─MIX_ENV=test mix caf.deps─passed.─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+──-rQuiet rows are delivered once, never wake, go in no later than the next turn and are never dropped; the two Breaks fail (tla_model): Delivery_Quiet passed (174,195 states). Delivery_QuietArrives p
+assed                                                                                                                                                                                                  (
+3,750                                                                                                                                                                                                  s
+tates).                                                                                                                                                                                                Q
+uietWakes                                                                                                                                                                                              a
+nd                                                                                                                                                                                                     Q
+uietDropped                                                                                                                                                                                            f
+ind                                                                                                                                                                                                    t
+heir                                                                                                                                                                                                   c
+ounterexamples.                                                                                                                                                                                        T
+he                                                                                                                                                                                                     t
+wo                                                                                                                                                                                                     s
+low                                                                                                                                                                                                    c
+onfigurations                                                                                                                                                                                          p
+assed                                                                                                                                                                                                  e
+arlier                                                                                                                                                                                                 (
+108                                                                                                                                                                                                    a
+nd                                                                                                                                                                                                     4
+05                                                                                                                                                                                                     s
+).- A background-notifrcation turnlrvaches theapareot quielly, andnd Termply to the pQuint's message wakes i  (tests_and_gates): delegates_test.exs ("axturn a background command's end begins…" and "a
+turn of a deleg                                                                                                                                                                                        '
+s own…"), and                                                                                                                                                                                          d
+elegat                                                                                                                                                                                                 s
+_intA quietorow rides the next waki grrow by stream, waiter, typed and launch (tests_and_gates): the test above for stream, plus one new test each in mailbox_waiter_test.exs,rmailbox_typed_test.exs an
+d                                                                                                                                                                                                      m
+aiThat turn goes through none of Mailbox's transports, so the quiet row waits for the next waking row. I recommend a UserPromptSubmit hook answering additionalContext, built as its own unit and modele
+d                                                                                                                                                                                                      a
+s                                                                                                                                                                                                      f
+ifth                                                                                                                                                                                                   c
+●rBackground shell command didn't fini                                                                                                                                                                 n
+ew task? /clear to save 193k tokens

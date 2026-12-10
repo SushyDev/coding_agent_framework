@@ -13,7 +13,8 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `prompt`: the prompt mark alone, which is an empty box too;
     * `continued`: what starts each further line of a box of more than one line;
     * `redraw`: the tmux key that redraws the screen and keeps the box's text, as the release's
-      captures show it, or nil when no capture showed one. Nothing sends it yet;
+      captures show it, or nil when no capture showed one. The `Inlet` sends it once per spell
+      of a pane that reads unrecognized (F-548), and with nil sends nothing;
     * `named_rule`: the rule above the box of a session that has a name, with the name in it;
     * `placeholder`: the hint an empty box shows, which is not typed text;
     * `running`: the words in the footer under the box while a turn runs;

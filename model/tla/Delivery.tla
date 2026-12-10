@@ -53,6 +53,13 @@
 (*           Under ScreenAgain a screen refusal only undoes the mark, as   *)
 (*           the code did before F-540: the row is marked and refused for  *)
 (*           ever, and every row behind it waits.                          *)
+(*           Before that refusal, once per spell, the Inlet sends its      *)
+(*           redraw key and reads again (Inlet.tla, F-548): a session in   *)
+(*           Blinds still reads unrecognized, so the write is unknown with *)
+(*           no text sent (ScreenUnknown), and the row settles as any      *)
+(*           unknown typed row. The spell is the Inlet's memory (`redrawn` *)
+(*           on the row stands for it), which a restart forgets. The       *)
+(*           notice Mailbox stores to the parent is counted in Inlet.tla.  *)
 (*                                                                         *)
 (* A waiter connects only once a turn of its process has ended (`turned`): *)
 (* each turn's end starts the next one, and nothing starts one before the  *)
@@ -364,7 +371,7 @@ NoResult == -1   \* no result since the last row went in
 Transports == {"stream", "waiter", "typed", "launch", "call"}
 NoRow == [from |-> Nobody, to |-> Nobody, kind |-> "none", re |-> 0, src |-> NoResult,
           st |-> "none", via |-> "none", at |-> 0, again |-> FALSE, woke |-> FALSE, wakes |-> 0,
-          unheard |-> FALSE, hook |-> "none", blind |-> FALSE]
+          unheard |-> FALSE, hook |-> "none", blind |-> FALSE, redrawn |-> FALSE]
 
 VARIABLES
     \* The addressee: an instancing spec gives its own state for these.
@@ -519,6 +526,11 @@ Mark(i, t) ==
 \* read, before any key goes (F-540).
 SeesNothing(i) == row[i].via = "typed" /\ row[i].to \in Blinds
 
+\* The Inlet's spell of a's pane is spent: a redraw key went since a's last
+\* recognized read, in this run of the Inlet (F-548). A pane in Blinds is
+\* never read again, so its spell ends only with a restart.
+Redrawn(a) == \E j \in To(a) : row[j].redrawn
+
 \* The transport hands it on: a stream line claimed for its process's FIFO,
 \* a waiter of its process answered, or the Inlet's write done.
 Handed(i) ==
@@ -597,9 +609,21 @@ Unknown(i) ==
 \* row, so it is stuck (Stuck) and never typed again. Under ScreenAgain only
 \* the mark is undone, and the next pass types it again.
 ScreenRefused(i) ==
-    /\ up /\ i \in hand /\ Open(i) /\ SeesNothing(i)
+    /\ up /\ i \in hand /\ Open(i) /\ SeesNothing(i) /\ Redrawn(row[i].to)
     /\ hand' = hand \ {i}
     /\ row' = [row EXCEPT ![i] = [Due(i) EXCEPT !.blind = Break # "ScreenAgain"]]
+    /\ UNCHANGED <<claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
+
+\* The Inlet's redraw, once per spell (F-548): the screen reads unrecognized
+\* while the turn check passes, its key goes, and the pane still reads
+\* unrecognized. The answer is unknown, `{:unknown, {:screen,
+\* :unrecognized}}`, with no text sent: the mark stays, and the row settles
+\* as any unknown typed row (SettleSeen: no line, due again). Its next write
+\* finds the spell spent, and is ScreenRefused.
+ScreenUnknown(i) ==
+    /\ up /\ i \in hand /\ Open(i) /\ SeesNothing(i) /\ ~Redrawn(row[i].to)
+    /\ hand' = hand \ {i}
+    /\ row' = [row EXCEPT ![i].redrawn = TRUE]
     /\ UNCHANGED <<claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* After a restart, a stream row whose line is not claimed is claimed again:
@@ -1049,15 +1073,18 @@ Exited(a, term) ==
 \* plug handed an answer with now rows wrote it before it ended, or not (`Written`);
 \* the rows stay sending, for Mailbox's bound. Under RedeliverAfterRestart a
 \* row a restart left sending by waiter or typed is made due again, unread;
-\* under WakeInMemory a wake line's mark is forgotten.
+\* under WakeInMemory a wake line's mark is forgotten. The Inlet's spells
+\* are its memory, and go with it (F-548).
 Restart ==
-    LET kept == IF Break = "RedeliverAfterRestart"
+    LET forgot == [i \in Ids |-> [row[i] EXCEPT !.redrawn = FALSE]]
+        kept == IF Break = "RedeliverAfterRestart"
                   THEN [i \in Ids |-> IF row[i].st = "sending"
                                            /\ row[i].via \in {"waiter", "typed", "launch"}
-                                        THEN DueAgain(i) ELSE row[i]]
+                                        THEN [DueAgain(i) EXCEPT !.redrawn = FALSE]
+                                        ELSE forgot[i]]
                   ELSE IF Break = "WakeInMemory"
-                  THEN [i \in Ids |-> [row[i] EXCEPT !.woke = FALSE]]
-                  ELSE row
+                  THEN [i \in Ids |-> [forgot[i] EXCEPT !.woke = FALSE]]
+                  ELSE forgot
     IN
     /\ hand' = {}
     /\ waiter' = [a \in Addrs |-> 0]
@@ -1437,7 +1464,7 @@ Steps ==
     \/ \E i \in Ids : \/ \E s \in Senders, a \in Addrs : Sends(i, s, a)
                       \/ \E t \in Transports : Mailbox(Mark(i, t))
                       \/ Mailbox(Handed(i) \/ Refused(i) \/ Unknown(i) \/ Reclaim(i))
-                      \/ Mailbox(ScreenRefused(i))
+                      \/ Mailbox(ScreenRefused(i) \/ ScreenUnknown(i))
                       \/ Mailbox(MarkLost(i) \/ NoStart(i))
                       \/ Launches(i)
                       \/ Takes(i)
@@ -1476,7 +1503,7 @@ Fairness ==
                         /\ WF_vars(Kept(Mailbox(Connects(a))))
                         /\ WF_vars(Kept(Mailbox(ToolContextHold(a))))
     /\ \A i \in Ids : /\ SF_vars(Kept(\E t \in Transports : Mailbox(Mark(i, t))))
-                     /\ SF_vars(Kept(Mailbox(Handed(i) \/ ScreenRefused(i))))
+                     /\ SF_vars(Kept(Mailbox(Handed(i) \/ ScreenRefused(i) \/ ScreenUnknown(i))))
                      /\ SF_vars(Kept(Takes(i)))
                      /\ SF_vars(Kept(Launches(i)))
                      /\ WF_vars(RowSteps(i))
@@ -1494,7 +1521,8 @@ BoundFairness ==
     /\ WF_vars(Kept(FrameworkStarts))
     /\ \A a \in Addrs : WF_vars(Kept(Mailbox(ToolContextHold(a))))
     /\ \A i \in Ids : /\ WF_vars(RowSteps(i))
-                     /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i) \/ ScreenRefused(i))
+                     /\ WF_vars(Kept(Mailbox(Handed(i) \/ Refused(i) \/ ScreenRefused(i)
+                                              \/ ScreenUnknown(i))
                                       \/ Launches(i)))
                      /\ WF_vars(Read(i)) /\ WF_vars(Apply(i))
                      /\ SF_vars(Kept(Mailbox(Expire(i))))
@@ -1522,6 +1550,7 @@ TypeOK ==
     /\ \A i \in Ids : /\ row[i].st \in {"none", "due", "sending", "delivered", "ended", "kept",
                                        "unknown", "undelivered"}
                       /\ row[i].wakes \in 0..2
+                      /\ row[i].redrawn \in BOOLEAN
                       /\ row[i].hook \in {"none", "held", "handed", "wrote"}
                       /\ row[i].via \in Transports \cup {"none", "tool_context"}
                       /\ row[i].kind \in {"none", "msg", "brief", "resume", "reply", "notice",

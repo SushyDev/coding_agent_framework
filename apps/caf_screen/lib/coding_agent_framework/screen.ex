@@ -215,6 +215,24 @@ defmodule CodingAgentFramework.Screen do
 
   def option_keys(_screen, _label), do: {:refused, :no_dialog}
 
+  @doc """
+  The tmux key that redraws the screen of Claude Code `release` and keeps the box's text (its
+  reading's `redraw`), or nil when no capture of the release showed one. The `Inlet` sends it
+  once per spell of a pane that reads unrecognized (F-548).
+
+      iex> CodingAgentFramework.Screen.redraw_key("2.1.322")
+      {:ok, "C-l"}
+      iex> CodingAgentFramework.Screen.redraw_key("0.0.1")
+      {:refused, {:unknown_release, "0.0.1"}}
+  """
+  @spec redraw_key(String.t() | nil) :: {:ok, String.t() | nil} | {:refused, term}
+  def redraw_key(release) do
+    case reading(release) do
+      {:ok, reading} -> {:ok, reading.redraw}
+      :no_reading -> {:refused, {:unknown_release, release}}
+    end
+  end
+
   defp reading(release) when is_binary(release) do
     # Only a version string reaches Module.concat, so the atoms it makes stay few.
     with true <- Regex.match?(~r/\A\d{1,4}\.\d{1,4}\.\d{1,4}\z/, release),
