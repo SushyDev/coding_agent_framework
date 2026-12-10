@@ -3273,7 +3273,8 @@ and a move may begin from that row in the meantime (F-461's new-3).
   operator's `Operator.start_delegate/7` option; no keep by default, and a headless start that
   names it is refused `{:bad, :keep}`): a kept one ends only by a stop.
 - **The bound is the app's** (F-556). `end_bound:` is an option of `Delegates`' start, in
-  milliseconds, 600 000 (10 minutes) by default. An app raises it when a parent keeps its
+  milliseconds, 600 000 (10 minutes) by default, which an embedding app sets through
+  `Config`'s parts, `parts: %{delegates: %{end_bound: 7_200_000}}`. An app raises it when a parent keeps its
   finished delegates longer, such as a main session that reviews each report and queues the
   landing, then messages the delegate to rebase: past the bound that delegate has ended, and
   the parent starts it again on its branch. Which bound fits is the app's choice, so the
