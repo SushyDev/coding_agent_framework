@@ -140,6 +140,18 @@ defmodule CodingAgentFramework.Mains.Checkout do
   def clone_path(home, dir), do: Path.join([home, "checkouts", "." <> dir <> ".clone"])
 
   @doc """
+  Whether git `command` reaches the remote: the clone and the fetch do, every other step reads
+  or changes the checkout alone.
+
+      iex> CodingAgentFramework.Mains.Checkout.remote?({:fetch, "/c", "main"})
+      true
+      iex> CodingAgentFramework.Mains.Checkout.remote?({:merge, "/c", "main"})
+      false
+  """
+  @spec remote?(tuple) :: boolean
+  def remote?(command), do: elem(command, 0) in [:clone, :fetch]
+
+  @doc """
   git's arguments for each step: `{:clone, origin, trunk, to}`, `{:head, path, trunk}`,
   `{:branch, path}`, `{:origin, path}`, `{:status, path}` (`--no-optional-locks`: a read writes nothing back, so
   it never holds the index lock a person's git in the checkout needs), `{:counts, path, trunk}`,

@@ -2651,7 +2651,10 @@ fetch, so a landing during the pull owes the next; it goes only from a reading o
 and not ahead, and is `git merge --ff-only`, which refuses a local commit and an edit it would
 overwrite and carries any other, so an edit made between the check and the merge is never lost.
 Any other reading holds the pull back, still owed, and the read after a person cleans the
-checkout pulls; a clone or a fetch that failed waits for the next landing or start. The reading
+checkout pulls; a clone or a fetch that failed waits for the next landing or start. Every git
+runs with the project's environment alone (`env -i`); the clone and the fetch reach the remote, so
+they also get `GIT_TERMINAL_PROMPT=0`, and a credential no helper answers fails them at once
+with git's reason (F-553). The reading
 (trunk, branch, clean, ahead and behind `origin/<trunk>` as the last fetch left it, and a state
 word) is a row of `checkouts`, read on an interval and at each pull, which the `Tracker` shows.
 `start_main` refuses a name any agent row holds but a declared main session of that project, a
@@ -4952,7 +4955,11 @@ The repo and its acts are the app's config, never the framework's code:
   checkout to `origin/<remote_branch>` as fetched: a left `index.lock` refuses the turn
   `{:refused, :checkout_locked}` and stays for a person to look at; a rebase or a merge left
   over is aborted; then `git fetch -q origin`, `git checkout -f --detach`, `git reset --hard`
-  and `git clean -ffd`. Every git runs with `core.hooksPath=/dev/null`. Then the act's argv
+  and `git clean -ffd`. Every git runs with `core.hooksPath=/dev/null`. The fetch alone reaches
+  the remote: it runs with the repo's `env` only (`env -i`), which the tree gives as the tool
+  home's environment and devenv's `PATH`, as a workstation job's, and `GIT_TERMINAL_PROMPT=0`,
+  so a credential no helper answers refuses the turn at once with git's reason (F-553). Then
+  the act's argv
   runs in the checkout. Each command runs within `timeout`, keeps at most the tail of its
   output, and its group ends with the task by the reaper. Acts on a repo never overlap
   (`OneAtATime`) and each starts from a clean checkout of the remote (`StartsFetched`). An

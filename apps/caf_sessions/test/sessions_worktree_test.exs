@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Sessions, SessionsSetup}
+  alias CodingAgentFramework.{HttpRemote, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -60,24 +60,30 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     refute File.exists?(Path.join(ctx.root, "w11"))
   end
 
-  test "the fetch runs with the project's environment: its PATH and its credential helper", ctx do
+  test "an http remote's fetch finds the credential helper through the project's environment",
+       ctx do
     ahead = land(ctx)
-    env = credential_remote(ctx, "password=secret")
+    env = http_remote(ctx, HttpRemote.credential())
     launch = tree_launch(ctx, "unit/twelve") |> put_in([:worktree, :project, :env], env)
 
     assert {:ok, _} = Sessions.start(ctx.sessions, "w13", ctx.account, launch)
     assert git!(ctx, ["-C", Path.join(ctx.root, "w13"), "rev-parse", "HEAD"]) == ahead
   end
 
-  test "a credential no helper answers refuses the fetch, never waits on a prompt", ctx do
-    env = credential_remote(ctx, "")
-    launch = tree_launch(ctx, "unit/fourteen") |> put_in([:worktree, :project, :env], env)
+  test "an http remote with no credential refuses the fetch at once, never a prompt", ctx do
+    env = http_remote(ctx, "")
 
-    assert {:refused, {:git, :fetch, 128, why}} =
-             Sessions.start(ctx.sessions, "w14", ctx.account, launch)
+    # A helper that answers nothing, then an environment with no git config to name a helper.
+    for {name, branch, env} <- [{"w14", "unit/fourteen", env}, {"w15", "unit/fifteen", %{}}] do
+      launch = tree_launch(ctx, branch) |> put_in([:worktree, :project, :env], env)
 
-    assert why =~ "terminal prompts disabled"
-    refute File.exists?(Path.join(ctx.root, "w14"))
+      assert {:refused, {:git, :fetch, 128, why}} =
+               Sessions.start(ctx.sessions, name, ctx.account, launch)
+
+      assert why =~ "could not read Username for 'http://127.0.0.1:"
+      assert why =~ "terminal prompts disabled"
+      refute File.exists?(Path.join(ctx.root, name))
+    end
   end
 
   test "an existing branch is checked out as it is, with no fetch", ctx do
@@ -250,45 +256,14 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     git!(ctx, ["-C", ctx.remote, "rev-parse", "main"])
   end
 
-  # Points `origin` at a remote that only the project's environment reaches, as an https remote
-  # with GitHub's credential helper is: the `cred::` transport's helper is found on the
-  # environment's PATH, asks `git credential fill`, and goes on only with the password `secret`.
-  # The credential helper `stand` is named in the environment's `GIT_CONFIG_GLOBAL` and found on
-  # its PATH; it answers `answer`. Answers that environment.
-  defp credential_remote(ctx, answer) do
-    bin = Path.join(ctx.dir, "bin")
-    File.mkdir_p!(bin)
-    sh = program!(:sh)
-
-    script(bin, "git-remote-cred", """
-    #!#{sh}
-    out=$(printf 'protocol=https\\nhost=example.test\\n\\n' | git credential fill) || exit 1
-    case "$out" in *password=secret*) ;; *) echo "cred: no credential" >&2; exit 1;; esac
-    exec git remote-ext "$1" "git %s $2"
-    """)
-
-    script(bin, "git-credential-stand", """
-    #!#{sh}
-    [ "$1" = get ] && printf 'username=caf\\n#{answer}\\n'
-    exit 0
-    """)
-
-    config = Path.join(ctx.dir, "gitconfig")
-    File.write!(config, "[credential]\n\thelper = stand\n")
-    git!(ctx, ["-C", ctx.repo, "remote", "set-url", "origin", "cred::" <> ctx.remote])
-
-    %{
-      "HOME" => ctx.dir,
-      "PATH" => bin <> ":" <> Path.dirname(program!(:git)),
-      "GIT_CONFIG_GLOBAL" => config,
-      "GIT_CONFIG_NOSYSTEM" => "1"
-    }
-  end
-
-  defp script(dir, name, text) do
-    path = Path.join(dir, name)
-    File.write!(path, text)
-    File.chmod!(path, 0o755)
+  # Points `origin` at the bare remote served over http (`HttpRemote`), which answers 401 to a
+  # request without its user and password, as an https remote does. Answers the project's
+  # environment, whose credential helper prints `answer`.
+  defp http_remote(ctx, answer) do
+    server = start_supervised!(HttpRemote.child_spec(ctx.remote))
+    url = HttpRemote.url(server)
+    git!(ctx, ["-C", ctx.repo, "remote", "set-url", "origin", url])
+    HttpRemote.env(ctx.dir, url, answer)
   end
 
   # git in an empty environment, on this test's own repository only.

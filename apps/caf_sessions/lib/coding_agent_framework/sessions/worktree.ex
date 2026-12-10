@@ -110,8 +110,20 @@ defmodule CodingAgentFramework.Sessions.Worktree do
       ["-i"]
   """
   @spec env_args(project, term) :: [String.t()]
-  def env_args(project, :fetch), do: env_args(project) ++ ["GIT_TERMINAL_PROMPT=0"]
+  def env_args(project, :fetch), do: remote_env_args(project)
   def env_args(_project, _command), do: ["-i"]
+
+  @doc """
+  The `env -i` arguments before a git that reaches the remote: the project's environment, then
+  `GIT_TERMINAL_PROMPT=0`, so a credential no helper answers fails at once with git's reason.
+  The worktree's fetch and `Mains`' clone and pull use it (F-551, F-553).
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.remote_env_args(%{env: %{"HOME" => "/h"}})
+      ["-i", "HOME=/h", "GIT_TERMINAL_PROMPT=0"]
+  """
+  @spec remote_env_args(project) :: [String.t()]
+  def remote_env_args(project), do: env_args(project) ++ ["GIT_TERMINAL_PROMPT=0"]
 
   @doc """
   git's arguments: `:list`, `{:status, path}`, `{:branch?, b}`, `:fetch`, `{:add, …}`,

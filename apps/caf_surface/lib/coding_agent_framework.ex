@@ -825,9 +825,11 @@ defmodule CodingAgentFramework do
   end
 
   # One part per records repo the config declares (F-492), before `MCP`, whose `records` verb
-  # reaches each as `{:repo_acts, name}`. A caller's project is its agent row's.
+  # reaches each as `{:repo_acts, name}`. A caller's project is its agent row's. Its fetch runs
+  # with the tool home's environment and devenv's PATH, as a project's fetch does (F-553).
   defp repo_acts(c, w, grants) do
     project = fn name -> Map.get(Sessions.Agents.get(w.agents, name) || %{}, :project) end
+    env = c.env.tools ++ [{"PATH", c.env.path}]
 
     for {name, repo} <- c.repo_acts do
       {{:repo_acts, name},
@@ -839,6 +841,7 @@ defmodule CodingAgentFramework do
           acts: pid.(:acts),
           programs: w.programs,
           reaper: pid.(:reaper),
+          env: env,
           role: role(grants),
           project: project}
        end}

@@ -3,7 +3,7 @@ defmodule CodingAgentFramework.RepoActsTest do
   # for the app's own, all in the test's directory (F-492, `model/tla/RepoActs.tla`).
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Acts, RepoActs, Shell, TestHost}
+  alias CodingAgentFramework.{Acts, HttpRemote, RepoActs, Shell, TestHost}
 
   doctest CodingAgentFramework.RepoActs.Table
 
@@ -102,11 +102,17 @@ defmodule CodingAgentFramework.RepoActsTest do
       repo: repo,
       ledger: ledger,
       clock: clock,
-      start: fn changes -> start(dir, Map.merge(repo, changes), {ledger, reaper}, clock) end
+      kb: kb,
+      origin: origin,
+      start: fn changes -> start(dir, Map.merge(repo, changes), {ledger, reaper}, clock) end,
+      start_env: fn env -> start(dir, repo, {ledger, reaper}, clock, env) end
     }
   end
 
-  defp start(dir, repo, {ledger, reaper}, clock) do
+  # The fetch's environment is git's PATH and the test's HOME, unless a test names `env`.
+  defp start(dir, repo, {ledger, reaper}, clock, env \\ nil) do
+    env = env || %{"HOME" => dir, "PATH" => Path.dirname(TestHost.program!(:git))}
+
     roles = %{"op" => "operator", "d1" => "delegate", "boom" => :raise}
     projects = %{"m1" => "app", "m2" => "app", "m3" => "other", "d1" => "app"}
 
@@ -118,6 +124,7 @@ defmodule CodingAgentFramework.RepoActsTest do
        acts: ledger,
        programs: TestHost.programs(),
        reaper: reaper,
+       env: env,
        role: &role(roles, &1),
        project: &projects[&1],
        clock: fn -> Agent.get(clock, & &1) end},
@@ -354,6 +361,37 @@ defmodule CodingAgentFramework.RepoActsTest do
     assert RepoActs.run(repos, "m1", [{"echo", %{"words" => ["next"]}}]) == {:ok, ["next"]}
     refute File.read!(Path.join(c.dir, "log")) =~ "in b"
     assert {:ok, []} = Acts.rows(c.ledger, actor: "m2")
+  end
+
+  test "the fetch reaches an http remote through the repo's env and its credential helper", c do
+    File.write!(Path.join(c.work, "facts/K-3.md"), "three")
+    commit!(c.git, c.work, "third")
+    head = c.git |> run!(["rev-parse", "HEAD"], c.work) |> String.trim()
+    env = http_remote(c, HttpRemote.credential())
+
+    assert RepoActs.run(c.start_env.(env), "m1", [{"head", %{}}]) == {:ok, [head]}
+  end
+
+  test "an http remote with no credential refuses the fetch at once, never a prompt", c do
+    # A helper that answers nothing, then an environment with no git config to name a helper.
+    env = http_remote(c, "")
+
+    for env <- [env, %{"PATH" => env["PATH"]}] do
+      assert {:refused, {:git_failed, "fetch", 128, why}} =
+               RepoActs.run(c.start_env.(env), "m1", [{"head", %{}}])
+
+      assert why =~ "could not read Username for 'http://127.0.0.1:"
+      assert why =~ "terminal prompts disabled"
+    end
+  end
+
+  # Serves `origin` over http (`HttpRemote`) and points the repo's checkout at it. Answers the
+  # environment whose credential helper prints `answer`.
+  defp http_remote(c, answer) do
+    server = start_supervised!(HttpRemote.child_spec(c.origin))
+    url = HttpRemote.url(server)
+    run!(c.git, ["-C", c.kb, "remote", "set-url", "origin", url], c.dir)
+    HttpRemote.env(Path.join(c.dir, "home"), url, answer)
   end
 
   test "a remote branch git refuses stops the repo's start", c do

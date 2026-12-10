@@ -31,7 +31,8 @@ defmodule CodingAgentFramework.MainsTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Grants, Inlet, Intake, Mailbox, Mains, Registry}
+  alias CodingAgentFramework.{Accounts, Acts, Grants, HttpRemote, Inlet, Intake, Mailbox, Mains}
+  alias CodingAgentFramework.Registry
   alias CodingAgentFramework.Scheduler
   alias CodingAgentFramework.{ScreenStandIn, Sessions, SessionsSetup, Transcripts, Usage}
   alias CodingAgentFramework.Mains.{Checkout, Import, Starts, Work}
@@ -1287,6 +1288,56 @@ defmodule CodingAgentFramework.MainsTest do
 
     assert head(ctx, ctx.checkout) == before
     assert File.exists?(Path.join(ctx.checkout, ".git"))
+  end
+
+  # F-553: an origin over http behind basic auth, as an https remote is. The clone and the pull
+  # reach it through the project's environment and its credential helper; with no credential
+  # each fails at once with git's reason, never a wait on a terminal prompt.
+  test "an http origin is cloned and pulled with the project's environment", ctx do
+    server = start_supervised!(HttpRemote.child_spec(Path.join(ctx.origin, ".git")))
+    url = HttpRemote.url(server)
+    home = Path.join(ctx.dir, "http_home")
+    web = %{ctx.project | origin: url, env: HttpRemote.env(home, url, HttpRemote.credential())}
+    web = Map.put(web, :dir, "web_http")
+    opts = Keyword.merge(ctx.mains_opts, projects: %{"web" => web}, mains: %{})
+    mains = mains(%{ctx | mains_opts: opts})
+
+    assert {:ok, %{path: path}} = await(fn -> ready(mains, "web") end, 15_000)
+    assert head(ctx, path) == head(ctx, ctx.origin)
+
+    commit!(ctx, ctx.origin, "one")
+    HttpRemote.info!(Path.join(ctx.origin, ".git"))
+    assert :ok = Mains.landed(mains, "web")
+    assert {:ok, _} = await(fn -> same_head(ctx, path, ctx.origin) end, 15_000)
+    GenServer.stop(mains)
+
+    # No credential: the pull at the start fails, and a new project's clone fails.
+    commit!(ctx, ctx.origin, "two")
+    HttpRemote.info!(Path.join(ctx.origin, ".git"))
+    bare = %{web | env: HttpRemote.env(Path.join(ctx.dir, "bare_home"), url, "")}
+    fresh = Map.put(bare, :dir, "fresh_http")
+    opts = Keyword.put(opts, :projects, %{"web" => bare, "fresh" => fresh})
+    mains = mains(%{ctx | mains_opts: opts})
+
+    # A failed pull reads `failed`; a failed clone leaves the checkout `absent`, with its reason.
+    for {project, state, step} <- [{"web", "failed", "pull"}, {"fresh", "absent", "clone"}] do
+      assert {:ok, %{reason: reason}} = await(fn -> reason(mains, project, state) end, 15_000)
+      assert reason =~ step
+      assert reason =~ "could not read Username for 'http://127.0.0.1:"
+      assert reason =~ "terminal prompts disabled"
+    end
+
+    refute head(ctx, path) == head(ctx, ctx.origin)
+  end
+
+  defp same_head(ctx, path, origin),
+    do: if(head(ctx, path) == head(ctx, origin), do: {:ok, path}, else: :behind)
+
+  defp reason(mains, project, state) do
+    case Mains.checkout(mains, project) do
+      {:ok, %{state: ^state, reason: reason} = row} when is_binary(reason) -> {:ok, row}
+      other -> {:not_yet, other}
+    end
   end
 
   defp ready(mains, project) do
