@@ -339,9 +339,10 @@ ScreenAnswer(c) ==
                    claim, mode, file, applied, ever, posts, writtenAt, runs, token, seen>>
 
 \* The parent's answer of an open prompt that is not taken: it answers a
-\* refusal with its reason and changes nothing else. A choice the parent
-\* may not make is `operator_only`; a call another decision claimed is
-\* `claimed`; a hold that ended or passed its deadline is `settled`. Under
+\* refusal with its reason and changes nothing else, in `Refusals`' order:
+\* a choice the parent may not make is `operator_only`; a hold that ended
+\* is `settled`; an open call another decision claimed is `claimed`; and a
+\* hold past its deadline is `settled`. Under
 \* IdMismatch a denial is looked up among the permission holds, and the
 \* answer is `not_held` though the hold is open. It is the one step that
 \* leaves the clock: it moves no other part, and a tick would only repeat
@@ -351,6 +352,7 @@ ParentRefuse(c, choice) ==
     /\ LET onTime == hold[c] = "held" /\ now < heldAt[c] + Bound
            why == IF Break = "IdMismatch" /\ c \in DeniedCalls THEN "not_held"
                   ELSE IF choice \notin ParentMay(c) THEN "operator_only"
+                  ELSE IF ~Open(c) THEN "settled"
                   ELSE IF claim[c] # "none" THEN "claimed"
                   ELSE IF ~onTime THEN "settled"
                   ELSE "taken"

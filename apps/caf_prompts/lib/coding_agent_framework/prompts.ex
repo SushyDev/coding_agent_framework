@@ -173,7 +173,9 @@ defmodule CodingAgentFramework.Prompts do
   `Mailbox` (`Mailbox.notify/4`, kind `prompt`, from the delegate): ``From <delegate> (prompt):
   waiting on <kind>: <text> (prompt <id>)``, stored under the prompt's id, so a read after a
   restart finds it stored and the parent reads it once (`Prompt.tla`'s `ParentToldOnce`). A
-  builder waiting on a dialog is so never read as idle with no word.
+  builder waiting on a dialog is so never read as idle with no word. A `denied` prompt's notice
+  offers its parent only `deny`, since an allow is the operator's (F-567, `BlockedCall.tla`'s
+  `Offered`): its last line reads "deny (an allow is the operator's)".
 
   **Cues.** It reads again on each cue of its owners (`reads/0`), one read for every cue queued
   before it (F-316, as `Inbox.tla`'s one `dirty` flag), and after a read that opened,
@@ -1131,7 +1133,7 @@ defmodule CodingAgentFramework.Prompts do
         match?(%{kind: "delegate"}, rows[agent]) and is_binary(parent),
         reduce: s do
       s ->
-        text = "waiting on #{p.kind}: #{p.text} (prompt #{p.id})"
+        text = "waiting on #{p.kind}: #{parent_text(p)} (prompt #{p.id})"
         opts = [key: "prompt:" <> p.id, kind: :prompt, from: agent]
 
         case Mailbox.notify(s.owners.mailbox, parent, text, opts) do
@@ -1141,6 +1143,15 @@ defmodule CodingAgentFramework.Prompts do
         end
     end
   end
+
+  # BlockedCall.tla's Offered (F-567): the parent's notice names only what its `answer` takes.
+  # Of a denial that is a deny; the last line, the operator's choices, gives way to it.
+  defp parent_text(%{kind: "denied", text: text}) do
+    lines = String.split(text, "\n")
+    Enum.join(Enum.drop(lines, -1), "\n") <> "\ndeny (an allow is the operator's)"
+  end
+
+  defp parent_text(%{text: text}), do: text
 
   @doc """
   Every prompt open now, as one function of its owners' rows (the module doc's table): the

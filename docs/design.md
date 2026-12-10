@@ -1403,8 +1403,19 @@ answer its delegate's permission prompt (`ParentMayAnswer`).
 F-490d built the held denial. `Intake` holds every `PermissionDenied` (its post does
 not say whether the classifier gave a verdict, and Claude Code ignores `retry` without
 one); the hook waits 600 s. The hold is the inbox's `denied` prompt, whose text adds
-the classifier's reason, answered only through `Prompts.answer/5`, the operator's path,
-never an agent's tool. Its text says that `"allow"` keeps the rule until it is removed.
+the classifier's reason. The operator answers it through `Prompts.answer/5`. Its text says
+that `"allow"` keeps the rule until it is removed.
+
+F-567: the agent's parent may deny the held denial, and only the operator may allow it
+(`BlockedCall.tla`'s `ParentMay`, `ParentNeverAllowsDenied`). A deny never widens what the
+agent may do, so no agent's allow launders a permission. The parent's notice of the prompt
+("The parent told once") ends "deny (an allow is the operator's)" in place of the operator's
+choices, and names the prompt's id, `denied:<n>`. The parent's `answer` with that id as
+`request` goes from `MCP` to `Refusals.decide_held/6`, as the operator's does, and claims the
+same key. A deny answers the hold no retry at once, and the agent reads "Your parent denied
+your <tool> call". The answer is refused, in the model's order, `{:operator_only, id}` for an
+allow, `{:settled, id}` once the hold ended or its deadline passed, and `{:claimed, by}` while
+another decision holds the call.
 `Refusals.decide_held/6` decides it: `"allow"` writes the exact rule with every refusal
 `allow_action` has, and its `ConfigChange` read-back answers the hold `retry` in place of
 the notice; a deny answers no retry and tells the agent the reason through `Mailbox` (key
@@ -4590,7 +4601,7 @@ section.
   | Kind | Hook | Decider | Deadline | Row |
   |---|---|---|---|---|
   | `permission` | `PermissionRequest` | a person, or an agent's or the operator's `answer` | 570 s of 600 s | yes |
-  | `denied` | `PermissionDenied`, the auto mode classifier's denial | the operator, through `Refusals.decide_held/6` | 570 s of 600 s, the same `deadline`; the empty body lets the denial stand | yes |
+  | `denied` | `PermissionDenied`, the auto mode classifier's denial | the operator, through `Refusals.decide_held/6`; the agent's parent may deny it (F-567) | 570 s of 600 s, the same `deadline`; the empty body lets the denial stand | yes |
   | `tool` | `PreToolUse` | the app's callback | 5 s of 10 s | yes |
 | `post_tool` | `PostToolUse` | the app's callback (F-197) | 5 s of 10 s, the same `tool_deadline` | yes |
   | `start` | `SessionStart`, a command hook | the app's callback (F-236) | 5 s of 10 s, the same `tool_deadline` | yes |

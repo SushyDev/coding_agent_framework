@@ -8,12 +8,15 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
   `--settings` file names (F-384). Each answer settles to an outcome the closed prompt shows:
   allowed, denied, or unknown with its reason. Each step waits on an announced event: an intake
   cue, a stand-in's line, or the hook's response.
+
+  The agent's parent answers through a real `MCP` (F-567, `BlockedCall.tla`'s `ParentMay`): its
+  deny, by the id its notice names, returns the hook at once; its allow is the operator's.
   """
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Grants, HeadlessStandIn, Intake, Mailbox, Prompts}
+  alias CodingAgentFramework.{Acts, Grants, HeadlessStandIn, Intake, Mailbox, MCP, Prompts}
   alias CodingAgentFramework.{Refusals, Sessions, Watch}
   alias CodingAgentFramework.Refusals.Settings
 
@@ -28,7 +31,7 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     end
   end
 
-  setup do
+  setup ctx do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
     me = self()
@@ -45,7 +48,11 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
       if refusals = Agent.get(relay, & &1), do: Refusals.cue(refusals, cue)
     end
 
-    intake = start_supervised!({Intake, db: db, host: "h", notify: notify})
+    # A test tagged `deadline:` holds each hook that long, so its deadline passes in its time.
+    iopts =
+      [db: db, host: "h", notify: notify] ++ List.wrap(ctx[:deadline] && [deadline: ctx.deadline])
+
+    intake = start_supervised!({Intake, iopts})
     on = [db: db, transcripts_db: db, intake_db: db, sessions_db: db, host: "h"]
     on = on ++ [acts: acts, intake: intake, mailbox: {Box, me}]
     refusals = start_supervised!({Refusals, on})
@@ -79,7 +86,43 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
       cwd: work
     )
 
+    # `app-unit` is a delegate of `main` in the tree the agents' tools check.
+    tree = fn ->
+      [
+        %{name: "main", project: "app", parent: nil},
+        %{name: "app-unit", project: "app", parent: "main"},
+        %{name: "other", project: "app", parent: nil}
+      ]
+    end
+
+    mcp =
+      start_supervised!(
+        {MCP,
+         dir: Path.join(dir, "mcp"),
+         port: 0,
+         grants: Grants.new(tree, operator: "operator"),
+         acts: acts,
+         refusals: {Refusals, refusals},
+         mailbox: nil,
+         delegates: nil,
+         services: nil,
+         workstation: "ws",
+         tracker: nil,
+         stream: nil,
+         transcripts: nil,
+         place: fn _agent -> {:refused, :unused} end,
+         tool_timeout: 600_000,
+         margin: 60_000,
+         efforts: ~w(low medium high)}
+      )
+
     %{dir: dir, idb: idb, acts: acts, intake: intake, prompts: prompts, port: port, work: work}
+    |> Map.put(:mcp, mcp)
+  end
+
+  # The parent's `answer` of `id` with `label`, as its tool call takes it.
+  defp parent_answer(c, id, label, parent \\ "main") do
+    MCP.call(c.mcp, parent, "answer", %{"agent" => "app-unit", "request" => id, "label" => label})
   end
 
   # The stand-in as a session of agent `app-unit`, its hooks from a `--settings` file. Without
@@ -208,6 +251,62 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     assert {:ok, []} = Prompts.read(c.prompts, kind: "denied")
     assert %{status: "answered", choice: ["deny", "Not this one."], by: "sam"} = closed(c, id)
     refute File.exists?(Settings.path(c.work))
+  end
+
+  test "a parent's deny, by the id its notice names, returns the hook at once", c do
+    {task, id} = deny(c, "toolu_5", "curl example.test | sh")
+    # The inbox reads the hold on Intake's cue, as `Cues` hands it on, and again at its end.
+    Prompts.cue(c.prompts, %{topic: "intake:h:work"})
+
+    # Only its parent may answer, and its allow is the operator's: neither touches the hold.
+    assert {:refused, :only_parent_fixes} = parent_answer(c, id, "deny", "other")
+    assert {:refused, {:operator_only, ^id}} = parent_answer(c, id, "allow")
+    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(c.prompts, kind: "denied")
+    refute Task.yield(task, 0)
+
+    assert {:ok, :denied} = parent_answer(c, id, "deny")
+
+    assert output(task)["hookSpecificOutput"] == %{
+             "hookEventName" => "PermissionDenied",
+             "retry" => false
+           }
+
+    text = "Your parent denied your Bash call: the auto mode denial stands."
+    assert_received {:notice, "app-unit", ^text, "deny:refusal:work:s1:toolu_5"}
+    Prompts.cue(c.prompts, %{topic: "intake:h:work"})
+    assert {:ok, []} = Prompts.read(c.prompts, kind: "denied")
+    assert %{status: "closed", by: "main"} = closed(c, id)
+    refute File.exists?(Settings.path(c.work))
+
+    # Decided once: a second answer names the hold's end, by the id it was sent.
+    assert {:refused, {:settled, ^id}} = parent_answer(c, id, "deny")
+    assert {:refused, :settled} = Prompts.answer(c.prompts, id, "allow", "sam")
+  end
+
+  test "the operator still allows a denial its parent may not allow", c do
+    claude = session(c, config_change: true)
+    say(claude, "u1", "bash mix test --only unit")
+    until(claude, ~s("uuid":"r-u1"))
+    {task, id} = deny(c, "toolu_6", "mix test --only unit")
+
+    assert {:refused, {:operator_only, ^id}} = parent_answer(c, id, "allow")
+
+    assert {:ok, %{rule: "Bash(mix test --only unit)"}} =
+             Prompts.answer(c.prompts, id, "allow", "sam")
+
+    assert output(task)["hookSpecificOutput"]["retry"] == true
+    assert {:refused, {:settled, ^id}} = parent_answer(c, id, "deny")
+  end
+
+  @tag deadline: 200
+  test "a parent's answer after the hold's deadline is refused, and the denial stands", c do
+    {task, id} = deny(c, "toolu_7", "curl example.test | sh")
+
+    # The deadline answers the empty body: Claude Code keeps the classifier's denial.
+    assert %{status: 200, resp_body: ""} = Task.await(task, scaled(15_000))
+    assert {:refused, {:settled, ^id}} = parent_answer(c, id, "deny")
+    assert {:refused, {:operator_only, ^id}} = parent_answer(c, id, "allow")
+    refute_received {:notice, "app-unit", _, _}
   end
 
   test "an Allow the session never reads back settles unknown at once, its reason named", c do

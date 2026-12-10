@@ -172,7 +172,9 @@ defmodule CodingAgentFramework.Refusals do
     `BlockedCall.tla`'s `GiveUp`): the denial stands, the rule stays written and listed, and the
     call is decided, so neither a second decision nor an allow of its refusal row is taken.
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
-    `Mailbox.notify/4`, under the key `deny:<refusal_id>`. Answers `{:ok, :denied}`, or
+    `Mailbox.notify/4`, under the key `deny:<refusal_id>`, after who denied it: option
+    `denier:`, "The operator" unless given (a parent's deny through `MCP`, F-567, names its
+    parent). Answers `{:ok, :denied}`, or
     `{:unknown, {:notice, reason}}` when the notice was not stored. A hold that ended before its
     answer (`{:refused, {:not_held, hold}}`) leaves the call undecided: its claim is freed.
 
@@ -188,8 +190,11 @@ defmodule CodingAgentFramework.Refusals do
     with {:ok, wait} <- wait(opts),
          true <- (is_binary(agent) and is_integer(hold)) or {:refused, {:bad, :args}},
          true <- held_choice?(decision) or {:refused, {:bad, :decision}},
+         denier = Keyword.get(opts, :denier, "The operator"),
          do:
-           call(refusals, {:held, by, agent, hold, decision, wait}, timeout: wait + 2 * @timeout)
+           call(refusals, {:held, by, agent, hold, decision, wait, denier},
+             timeout: wait + 2 * @timeout
+           )
   end
 
   defp held_choice?(:allow), do: true
@@ -387,14 +392,14 @@ defmodule CodingAgentFramework.Refusals do
 
   # BlockedCall.tla's Decide for a denial: the hold is read first, and only a held one of the
   # agent's running session is decided.
-  defp handle_request({:held, by, agent, hold, decision, wait}, from, s) do
+  defp handle_request({:held, by, agent, hold, decision, wait, denier}, from, s) do
     with :ok <- parts(s),
          true <- s.intake != nil or {:refused, :no_intake},
          {:ok, call} <- held(s, hold),
          {:ok, row} <- live(s, agent, call) do
       case decision do
         :allow -> write(s, by, agent, call, row, hold, wait, from)
-        {:deny, message} -> {:reply, deny_held(s, by, agent, call, hold, message), s}
+        {:deny, message} -> {:reply, deny_held(s, by, agent, call, hold, {denier, message}), s}
       end
     else
       other -> {:reply, other, s}
@@ -473,12 +478,12 @@ defmodule CodingAgentFramework.Refusals do
   # calls `Refusals` (it only casts cues), so the call cannot wait on itself. A hold that ended
   # between its read and its answer leaves the call undecided, so the claim is freed
   # (`Acts.settle/5`, F-231) and the call's refusal row may still be allowed (`LaterAllow`).
-  defp deny_held(s, by, agent, call, hold, message) do
+  defp deny_held(s, by, agent, call, hold, {denier, message}) do
     detail = %{refusal_id: call.refusal_id, hold: hold}
     state = "allow:" <> call.refusal_id
 
     with {:ok, act} <- Acts.claim(s.acts, by, agent, state, "deny_held", detail: detail) do
-      text = "The operator denied your #{call.tool_name} call: #{message}"
+      text = "#{denier} denied your #{call.tool_name} call: #{message}"
 
       case Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout) do
         {:ok, :sent} ->

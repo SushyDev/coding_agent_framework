@@ -31,6 +31,7 @@ defmodule CafPrompts.MixProject do
       {:caf_accounts, in_umbrella: true, only: :test},
       {:caf_grants, in_umbrella: true, only: :test},
       {:caf_inlet, in_umbrella: true, only: :test},
+      {:caf_mcp, in_umbrella: true, only: :test},
       {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_transcripts, in_umbrella: true, only: :test},
       {:caf_usage, in_umbrella: true, only: :test},
