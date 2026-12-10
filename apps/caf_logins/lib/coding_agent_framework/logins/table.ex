@@ -4,9 +4,10 @@ defmodule CodingAgentFramework.Logins.Table do
   one writer; this module is its SQL, and the read `Prompts` makes of the `login` prompts
   (`refused/1`).
 
-  Its columns: `account`, `state` (`logged_in`, `logged_out`, `expired`, or `unknown` when the
-  check could not tell), `method` (Claude Code's `authMethod`), `expires_at` (ms, or nil),
-  `problem` (why a check could not tell, as text), `checked_at` (ms) and `refused_at` (ms, when
+  Its columns: `account`, `state` (`logged_in`, `logged_out`, `expired`, `lost` when a session's
+  screen showed the login lost, or `unknown` when the check could not tell), `method` (Claude
+  Code's `authMethod`), `expires_at` (ms, or nil), `problem` (why a check could not tell, as
+  text, or a `lost` row's reason: `expired`, `logged_out`), `checked_at` (ms) and `refused_at` (ms, when
   the login was first found refused since it was last logged in; nil while logged in).
 
   `login_windows`: one row per window of a login from the panel that tmux has not answered
@@ -38,7 +39,7 @@ defmodule CodingAgentFramework.Logins.Table do
   @spec rows(db) :: %{String.t() => map}
   def rows(db), do: Map.new(Store.select(db, "logins", @columns, "1 = 1", []), &{&1.account, &1})
 
-  @doc "The rows of a login refused (`logged_out` or `expired`), oldest refusal first."
+  @doc "The rows of a login refused (`logged_out`, `expired` or `lost`), oldest refusal first."
   @spec refused(db) :: [map]
   def refused(db),
     do: Store.select(db, "logins", @columns, "refused_at IS NOT NULL ORDER BY refused_at, id", [])

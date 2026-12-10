@@ -117,6 +117,23 @@ defmodule CodingAgentFramework.LoginWindowTest do
     assert Logins.login_start(ctx.logins, "work") == {:refused, :already_logged_in}
   end
 
+  # F-563: `claude auth status` reads the account logged in, but a session's screen found its
+  # login lost; the panel's login goes on, and its done clears the mark.
+  test "a login of an account a screen found lost starts without the logged-in check", ctx do
+    {:ok, config} = Accounts.config_dir(ctx.accounts, "work")
+    File.mkdir_p!(config)
+    File.write!(Path.join(config, "logged-in"), "")
+    assert Logins.check(ctx.logins, "work") == :ok
+    assert Logins.login_start(ctx.logins, "work") == {:refused, :already_logged_in}
+
+    assert Logins.lost(ctx.logins, "work", :expired) == :ok
+    assert {:ok, id} = Logins.login_start(ctx.logins, "work")
+    {:ok, _} = url_shown(ctx.logins, id)
+    assert Logins.send(ctx.logins, id, "good-code") == {:ok, :sent}
+    assert_receive %{topic: "logins:h", login: {:login, ^id, :done}}, scaled(5_000)
+    assert Logins.check(ctx.logins, "work") == :ok
+  end
+
   test "a wrong code fails with the screen's last text", ctx do
     {:ok, id} = Logins.login_start(ctx.logins, "home")
     {:ok, _} = url_shown(ctx.logins, id)

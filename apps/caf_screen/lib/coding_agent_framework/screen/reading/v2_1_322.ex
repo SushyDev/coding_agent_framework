@@ -75,6 +75,12 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # The error a turn ends on after its last try (F-545's and F-555's captures): a 500's or
       # a 529's reply, or the timeout's result line, drawn with no reply.
       error: ~r/\A((?:API Error: \d{3}\b|Request timed out \(API_TIMEOUT_MS=).*)\z/u,
+      # A turn that ends with the login lost (F-545's captures): a refresh refused, or a plan on
+      # hold, draws the first as a reply; the credentials gone, the second as a result line.
+      logged_out: %{
+        "Login expired · Please run /login" => :expired,
+        "Not logged in · Please run /login" => :logged_out
+      },
       exited: "Resume this session with:",
       resume: "claude --resume ",
       # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and

@@ -31,6 +31,8 @@ defmodule CodingAgentFramework.Screen.Reading do
       and the indent of each further line (`continued`);
     * `error`: an ended turn's last message, a reply's text or a result's, when the turn ended
       on an error after its last try; its one capture is the error's text;
+    * `logged_out`: the whole lines an ended turn's last message may be when the account's
+      login is lost, each to its reason (`:expired`, `:logged_out`);
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
@@ -84,6 +86,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           echo: String.t(),
           result: %{mark: Regex.t(), continued: String.t()},
           error: Regex.t(),
+          logged_out: %{String.t() => :expired | :logged_out},
           exited: String.t(),
           resume: String.t(),
           # `ask`: Claude Code's own question (F-230), its header line and its free-text option.

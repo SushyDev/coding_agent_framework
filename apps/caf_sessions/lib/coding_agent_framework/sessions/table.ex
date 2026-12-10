@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
-              effort_source model_id claude session_name name_source unreadable)a
+              effort_source model_id claude session_name name_source unreadable logged_out)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     move_from TEXT, move_to TEXT, move_act INTEGER, move_deadline INTEGER, dialog TEXT,
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
-    claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT,
+    claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
     UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
@@ -142,7 +142,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   # session's title (F-275), and the folder rule a start is trusted by (F-286), and the effort a
   # start launched (F-346), and where the effort came from (F-347), and the model id a switch
   # confirmed (F-357), and the program a start launched (F-424), and the
-  # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c).
+  # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
+  # its screen's logged-out line (F-563).
   @added [
     agents: [
       "release TEXT",
@@ -167,7 +168,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "claude TEXT",
       "session_name TEXT",
       "name_source TEXT",
-      "unreadable TEXT"
+      "unreadable TEXT",
+      "logged_out TEXT"
     ]
   ]
 
@@ -284,7 +286,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :claude,
                :session_name,
                :name_source,
-               :unreadable
+               :unreadable,
+               :logged_out
              ])
 
       Store.transaction(db, fn ->
@@ -450,7 +453,8 @@ defmodule CodingAgentFramework.Sessions.Table do
 
   @doc """
   Sets `fields` (status, reason, viewer, pid, session_id, proc_start, deadline, worktree,
-  parent, project, dialog, answers, end_asked, meta, usage_limit, menu, unreadable, effort,
+  parent, project, dialog, answers, end_asked, meta, usage_limit, menu, unreadable, logged_out,
+  effort,
   effort_source,
   model, model_id, release (a start's read again, F-410),
   and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`) on row `id`, with

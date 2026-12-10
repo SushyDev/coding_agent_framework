@@ -168,8 +168,8 @@ defmodule CodingAgentFramework.ScreenTest do
     # The CLI tier's captures (F-545). The wait reads with its subscription suffix, and past
     # its reset with no time (F-554). The menu reads under a rule that holds the usage warning,
     # and a request the CLI tries again is a turn that runs, as is one whose Stop hooks run.
-    # An error after the last retry is an ended turn with its error (F-555). A login lost or
-    # removed reads as idle, which `docs/build-notes/F-545.md` names as a finding.
+    # An error after the last retry is an ended turn with its error (F-555). A login lost, or
+    # its credentials removed, reads logged out (F-563).
     "usage-limit-wait-credits" => %{state: :usage_limit_wait, at: "12:21am"},
     "usage-limit-continuing-shortly" => %{state: :usage_limit_wait, at: nil},
     "usage-limit-menu-warning" => %{
@@ -183,8 +183,8 @@ defmodule CodingAgentFramework.ScreenTest do
       selected: "Stop and wait for limit to reset"
     },
     "usage-limit-stop-hooks" => %{state: :running},
-    "login-expired" => %{state: :idle, box: :empty},
-    "not-logged-in" => %{state: :idle, box: :empty},
+    "login-expired" => %{state: :logged_out, reason: :expired},
+    "not-logged-in" => %{state: :logged_out, reason: :logged_out},
     "api-error-500" => %{state: :idle, box: :empty, error: @error_500},
     "api-retrying" => %{state: :running},
     "api-retrying-529" => %{state: :running},
@@ -507,6 +507,41 @@ defmodule CodingAgentFramework.ScreenTest do
         replace_error(fixture("api-error-500.txt"), "● The log shows API Error: 500 twice.")
 
       assert Screen.read(quoted, @release) == {:ok, %{state: :idle, box: :empty}}
+    end
+
+    # F-563: either line as a reply or as a result line, with no done line under it or with
+    # one; text a person typed into the box over it reads as typed.
+    test "a logged-out line is the turn's last message, as a reply or a result" do
+      expired = "● Login expired · Please run /login"
+      as_result = "● Stop hook feedback\n  ⎿  Login expired · Please run /login"
+
+      assert {:ok, %{reason: :expired}} =
+               Screen.read(edit("login-expired.txt", expired, as_result), @release)
+
+      no_done = edit("login-expired.txt", "✻ Baked for 0s · done 12:29 AM\n", "")
+      assert {:ok, %{state: :logged_out, reason: :expired}} = Screen.read(no_done, @release)
+
+      as_reply = edit("login-expired.txt", "● Login expired", "● Not logged in")
+      assert {:ok, %{reason: :logged_out}} = Screen.read(as_reply, @release)
+
+      typed = edit("not-logged-in.txt", "❯ \n", "❯ /login\n")
+      assert Screen.read(typed, @release) == {:ok, %{state: :idle, box: {:text, "/login"}}}
+    end
+
+    test "a logged-out line that is not the last message, or not whole, is none" do
+      later =
+        edit(
+          "login-expired.txt",
+          "✻ Baked for 0s · done 12:29 AM",
+          "✻ Baked for 0s · done 12:29 AM\n\n❯ /login\n\n  ⎿  Login successful\n"
+        )
+
+      assert Screen.read(later, @release) == {:ok, %{state: :idle, box: :empty}}
+
+      for line <- ["● Run /login: Login expired · Please run /login", "● Login expired"] do
+        quoted = edit("login-expired.txt", "● Login expired · Please run /login", line)
+        assert Screen.read(quoted, @release) == {:ok, %{state: :idle, box: :empty}}, line
+      end
     end
 
     test "the imports dialog lists each external path, and needs one" do

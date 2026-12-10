@@ -1788,6 +1788,7 @@ defmodule CodingAgentFramework do
              # (F-140), who answers it through the inbox (`answer/4`).
              # One viewer size for the first open and the healer's reopen (F-188's new-2).
              # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
+             # A screen that shows the login lost marks its account, from a look's task (F-563).
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -1802,6 +1803,7 @@ defmodule CodingAgentFramework do
              permission_modes: c.permission_modes,
              nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
+             logged_out: &Logins.lost(pid.(:logins), &1, &2, timeout: 5_000),
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
              uses: &worktree_uses(c, &1),

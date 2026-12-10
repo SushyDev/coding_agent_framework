@@ -278,6 +278,11 @@ defmodule CodingAgentFramework.Sessions do
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
     `name` that are open, or only `sending`, as `Mailbox.open_to/3` answers them; a stop reads
     it (`stop/3`);
+  - `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end`, as
+    `Logins.lost/4` answers: called once a look reads a running row's screen logged out
+    (F-563, `Login.tla`'s Read), from the look's task. The row records the line
+    (`Agents.logged_out/1`) once it answered `:ok`, and is not asked again until a look reads
+    anything else;
   - `waiter:`, `%{port: port, secret: secret}`, `Intake`'s: an interactive session's start
     puts the waiter hook (`Intake.waiter_hook/5`, with the host's sh and curl) into its launch
     overlay, beside the account's hooks, so `Mailbox` delivers to it ("Delivery into a main
@@ -946,6 +951,7 @@ defmodule CodingAgentFramework.Sessions do
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         reaper: Keyword.get(opts, :reaper),
         open_to: Keyword.get(opts, :open_to),
+        logged_out: Keyword.get(opts, :logged_out),
         acts: Keyword.get(opts, :acts),
         waiter: waiter,
         git: Programs.fetch(programs, :git),
@@ -1884,7 +1890,8 @@ defmodule CodingAgentFramework.Sessions do
   # A running row's pane, read for a menu (F-198): it is the row's only while the row is still
   # that start, running, with no call under way for its name, and this read is the one asked
   # last (an answer's press drops the one before it).
-  def handle_info({ref, {:menu_looked, name, started, answer}}, state) when is_reference(ref) do
+  def handle_info({ref, {:menu_looked, name, started, answer, marked}}, state)
+      when is_reference(ref) do
     Process.demonitor(ref, [:flush])
     latest? = state.menus[name] == ref
     state = if latest?, do: %{state | menus: Map.delete(state.menus, name)}, else: state
@@ -1901,7 +1908,8 @@ defmodule CodingAgentFramework.Sessions do
 
       # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
       readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
-      if menu ++ readable != [], do: write(state, row, menu ++ readable)
+      fields = menu ++ readable ++ lost_field(row, screen, marked, state.clock.())
+      if fields != [], do: write(state, row, fields)
     end
 
     {:noreply, state}
@@ -2580,6 +2588,7 @@ defmodule CodingAgentFramework.Sessions do
         reduce: state do
       state ->
         {inlet, name, release, started} = {state.inlet, row.name, row.release, row.started_at}
+        lost = {state.logged_out, row.account, Agents.logged_out(row)}
 
         task =
           Task.async(fn ->
@@ -2590,12 +2599,41 @@ defmodule CodingAgentFramework.Sessions do
                 how, _ -> {:unknown, {how, :look}}
               end
 
-            {:menu_looked, name, started, answer}
+            {:menu_looked, name, started, answer, mark_lost(lost, answer)}
           end)
 
         %{state | menus: Map.put(state.menus, name, task.ref)}
     end
   end
+
+  # F-563 (`Login.tla`'s Read): the account marked from the look's task, so a slow mark never
+  # holds this process, and only for a line the row has not recorded. With no `logged_out:`
+  # there is nothing to mark, and the row records the line alone.
+  defp mark_lost({fun, account, nil}, {:ok, %{state: :logged_out, reason: reason}}) do
+    if fun do
+      try do
+        fun.(account, reason)
+      catch
+        how, _ -> {:unknown, {how, :logged_out}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp mark_lost(_lost, _answer), do: nil
+
+  # The row's record of the line (`Login.tla`'s Read and Clear): written once its mark answered
+  # `:ok`, kept while the screen reads logged out, and cleared once a look reads anything else.
+  defp lost_field(row, %{state: :logged_out, reason: reason}, :ok, now) do
+    field = %{"at" => now, "start" => row.started_at, "reason" => Atom.to_string(reason)}
+    [logged_out: Store.text(field)]
+  end
+
+  defp lost_field(_row, %{state: :logged_out}, _marked, _now), do: []
+
+  defp lost_field(row, _screen, _marked, _now),
+    do: if(Agents.logged_out(row), do: [logged_out: nil], else: [])
 
   # A row whose screen may show a menu: an interactive one, with a release to read it by.
   defp menu_row?(%{role: "parent", release: release}) when is_binary(release), do: true
