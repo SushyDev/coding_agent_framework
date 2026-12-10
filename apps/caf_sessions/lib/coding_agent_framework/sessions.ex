@@ -1326,8 +1326,11 @@ defmodule CodingAgentFramework.Sessions do
         {_way, {:ok, _}} ->
           write(state, row, unreadable: nil)
 
+        # A new prompt, so a new id: its `at` is later than the old one's, the clock even if
+        # it has not moved since.
         {:redraw, {:unknown, {:screen, :unrecognized}}} ->
-          write(state, row, unreadable: JSON.encode!(%{field | "at" => state.clock.()}))
+          at = max(state.clock.(), at + 1)
+          write(state, row, unreadable: JSON.encode!(%{field | "at" => at}))
 
         {:interrupt, {:unknown, {:screen, :unrecognized}}} ->
           write(state, row, unreadable: nil)

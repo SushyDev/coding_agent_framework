@@ -389,7 +389,9 @@ defmodule CodingAgentFramework.Delegates do
     (Escape, once its screen shows a turn running, until it shows the turn ended);
   - `{:answer, request_id, label}`: `Stream.answer/5`, through the request the delegate holds;
     for an interactive delegate, `Intake.answer/4` on its held `PermissionRequest` row, whose
-    id is the request's (`allow`, or a deny with a reason);
+    id is the request's (`allow`, or a deny with a reason); for a request
+    `unreadable:<agent>:<at>`, the way out `redraw` or `interrupt` of its unreadable screen's
+    prompt, `Sessions.answer_unreadable/5` (F-503c);
   - `:resume`: a dead delegate (its process gone, the row `running`) goes down the resume path
     a cue takes, which counts its one resume first: `{:ok, :resuming}`. A live one is refused
     as `:live`, one already resumed as `:resumed_once`, one whose agent row may still hold a

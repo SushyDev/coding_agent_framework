@@ -58,8 +58,8 @@ defmodule CodingAgentFramework.Mailbox do
     `home:`, or one the `Inlet` refused on its session's screen (a pane it cannot read, F-540),
     is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake`, `WaitBound` and
     `ScreenRefused`; `Transport.Typed.stuck?/1`). Before its screen refusal, the `Inlet` sends one
-    redraw key; a write the pane is still unrecognized after is unknown, and the session's parent
-    gets one notice, `unrecognized after one redraw` (F-548, `ScreenUnknown`). With the session
+    redraw key; a write the pane is still unrecognized after is unknown (F-548, `ScreenUnknown`),
+    and the agent's unreadable prompt opens (`Sessions.unreadable/3`, F-503c). With the session
     idle and no waiter held, the wake line, `[framework] a
     message is waiting for you. [wake <uuid>]` (`Transport.Typed.wake/1`, the row's uuid in a
     mark that is never a delivery's), is typed once in its place, its mark (`woke_at`) written

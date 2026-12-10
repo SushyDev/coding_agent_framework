@@ -1127,6 +1127,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
 | `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181) | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
+| `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
 | `restarts` | a supervisor whose budget ran out | its process started again |
 | `stop_cap` | the `Stop` hold, at Claude Code's cap of 8 blocks in a row, in place of being overridden (decided) | `Intake`'s hold: go on, or let the turn end |
@@ -1252,6 +1253,30 @@ kind, and a fact written before F-345, has them `nil`. An ask's
 option needs its description, as `ask` says; the app checks an ask first with
 `CodingAgentFramework.check_ask/1`, the same function `Mailbox` refuses one by. Not yet: the parent's answer through `Prompts` (still the `answer` fix under `Grants`' claim), the
 `expired` prompts kept shown, and the kinds that need a reading first.
+
+**A screen unreadable** (F-503c, `Inlet.tla`'s Open, Look, Way and End). A typed write's
+spell sends one redraw key (F-548); a screen still unrecognized after it opens one
+`unreadable` prompt for that agent, the `unreadable` field of its running agent row
+(`Sessions.unreadable/3`), id `unreadable:<agent>:<at>`. A field already open is kept, so an
+`Inlet` restart's new spell opens no second one. The inbox lists it only for a live row, so an
+ended agent has none (`NoPromptForEnded`). A delegate's parent is told once, as for any
+delegate's prompt, and the text names the prompt and its ways out. A main session has no
+parent: its prompt reaches the app through `CodingAgentFramework.prompts/2`, where its
+`limit` prompt does. It closes when `Sessions`' look reads the screen recognized, when the
+agent ends, or when a way out is picked:
+
+- `redraw`, the parent's (`answer` with the prompt's id as `request`) or a person's: the
+  `Inlet` reads the screen and sends the redraw key only over an unrecognized read
+  (`NoKeyOverText`), then reads again. `{:ok, :readable}` (no key went) or `{:ok, :mended}`
+  closes the prompt; `{:unknown, {:screen, :unrecognized}}` means the key began a new spell, and
+  that spell's prompt opens in the old one's place.
+- `interrupt`, the parent's or a person's: Escape the same way. Still unrecognized, it ends the
+  spell and closes the prompt, so the next typed write sends its own key.
+- `end`: a delegate's is its parent's `end` (a person's through the inbox goes to
+  `Delegates.fix/5` as the parent); a main session's stays the operator's, through `Mains`.
+
+Each answers `{:ok, …}`, `{:refused, why}` with no key sent (`:settled`, `:no_redraw_key`, the
+`Inlet`'s or the end's refusal), or `{:unknown, why}` once a key may have gone.
 
 **A refused call** (F-381) waits on no one, so it is no prompt: it is a row of its own,
 `Refusals`' (`caf_refusals`), which the operator reads beside the inbox so that a later unit
@@ -1635,7 +1660,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Transcripts` | one per host, over every account: a session's transcript tail, its chats, its subagents and its tool calls (a sidechain's under its agent id, F-235; on 2.1.322 read from each subagent's own file in `<session id>/subagents/`, found by listing it on each read; a file never read whose meta says the subagent finished is not read, and a running one's first read takes at most its last 1 MB, F-237; a main transcript with no stored fold is read the first time from its last 1 MB too, its fold `partial`, F-244), and whether a transcript holds a delivery's line; a `Reader`. Each session's offset is also in a table of the instance's own (ETS, no name, ending with its process), which `Transcripts.offset/4` reads in the caller's process, so it never waits behind the reader's file reads (F-405) | `transcripts_sessions` |
 | `Refusals` | one per host (F-381): each tool call Claude Code's permission check refused, from the transcripts' folds on their cue, one row written once, the framework's own deny kept `own` and never read; `refusals/2` reads them | `refusals` |
 | `Screen` | a pure reading of a main session's screen and dialogs, per Claude Code version, from real fixtures captured with a script: the startup dialogs (trust, and external imports with the paths it lists, and a new account's onboarding screens, the theme picker and the security notes, F-499), any numbered menu by its shape (F-198), typed commands and their result lines, the box before a typed write, a dim prompt suggestion in it read as no text, and a box of more than one line read line by line and a paste fold as text (F-544), so an idle box with text never reads unrecognized; each version names its redraw key as data, which the `Inlet` sends (F-548) | — |
-| `Inlet` | the checked typed write into an interactive session with no waiter: `Screen`'s box check, then a paste into a buffer named for the write, under `Tmux`'s one-command check (F-279), one per host; and the typed commands a session's start or a tool needs (a startup dialog's checked press, `/mcp reconnect`, the interrupt key, and the operator's `/reload-plugins`, whose result line it reads outside its write's step, F-233), and a read of a pane for `Sessions`. A typed write that reads the screen unrecognized while the turn reads ended sends the release's redraw key once per spell, then reads again: recognized, it goes on; still unrecognized, it is unknown, and the spell refuses the next write with no key (F-548, `Inlet.tla`). It is one transport of `Mailbox` | no table |
+| `Inlet` | the checked typed write into an interactive session with no waiter: `Screen`'s box check, then a paste into a buffer named for the write, under `Tmux`'s one-command check (F-279), one per host; and the typed commands a session's start or a tool needs (a startup dialog's checked press, `/mcp reconnect`, the interrupt key, and the operator's `/reload-plugins`, whose result line it reads outside its write's step, F-233), and a read of a pane for `Sessions`. A typed write that reads the screen unrecognized while the turn reads ended sends the release's redraw key once per spell, then reads again: recognized, it goes on; still unrecognized, it is unknown, and the spell refuses the next write with no key (F-548, `Inlet.tla`); an unreadable prompt's ways out are `Inlet.mend/4`, Ctrl-L or Escape, each only over an unrecognized read (F-503c). It is one transport of `Mailbox` | no table |
 | `Stream` | a headless session's transport: a FIFO per process, a spool removed as the line's claim, the event log read from an offset, and its `can_use_tool` requests. Its fold of the log (each message's replay, each result) is evidence `Mailbox` and `Sessions` read; it keeps no delivery state of its own. A read that changes no row writes nothing, its time included: `stream_reads` holds the time of the first read or of the last that changed a row (F-322). It reads every log on its own `interval`; `Delegates` never asks for that read (F-360), so it refuses to start with a `Stream` that has none, as `{:bad, :stream_interval}` (F-393) | `stream_delegates` |
 | `Intake` | hook events in; one hold, of seven kinds: `permission` (a person's or an agent's `answer`), `tool` (`PreToolUse`, the app's callback), `post_tool` (`PostToolUse`, the app's callback), `start` (`SessionStart`, the app's callback, from a command hook), `stop` (`Stop` held for the app's callback), `denied` (`PermissionDenied`, the operator's decision) and `waiter` (a main session's waiting Stop hook, answered with `Mailbox`'s due text) | `intake_events`, each read by an index: hold, session, event, time (F-314), session and time (F-318); a post-tool row's time and a `Stop`'s shell mark are columns written with the row, each read by its own index (F-321) |
 | `Sessions` | the agent row: one row per agent, main session or delegate, with its kind, parent, project, account, launch options, model and effort (the `--effort` its start launched, F-346, then the level its status line reads, F-347, with `effort_source`; nil for neither), held process and status; start, resume, and stop by SIGTERM once idle; the tree as one function of its rows; each session's turn state as one function per kind of session, from its evidence. Other parts read its rows only through `Sessions.Agents`, a pure module over a reader's own connection, which answers what each status means | `agents` |
@@ -3876,7 +3901,7 @@ behind it wait as long and no longer. A row the `Inlet` refused on its session's
 typed again, the wake line goes once, and the wait bound settles it. A pane whose redraw went
 wrong read unrecognized for 9 hours, and a row marked and refused at every pass, a few seconds
 apart, read `sending` to every stop, and its process ran, so the deliver bound never took it
-(`AliveNeverExpires`). Before that refusal, the `Inlet` sends its one redraw key (F-548): a pane it mends takes the row, and one still unrecognized answers unknown and tells the session's parent once, `unrecognized after one redraw` (`Delivery.tla`'s `ScreenUnknown`). A turn refusal is not stuck: the turn changed between the pass's read
+(`AliveNeverExpires`). Before that refusal, the `Inlet` sends its one redraw key (F-548): a pane it mends takes the row, and one still unrecognized answers unknown (`Delivery.tla`'s `ScreenUnknown`) and opens the agent's `unreadable` prompt (F-503c, "Prompts"). A turn refusal is not stuck: the turn changed between the pass's read
 and the `Inlet`'s, and the next pass reads it as it is now. A box wrapped over two lines would
 carry the pointer itself; it needs a captured fixture first (F-240's new-1). `Intake` cues a
 session's waiter coming and going on a topic of its own (`intake:<host>:<account>:waiters`, with
