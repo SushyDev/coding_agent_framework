@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  Sonnet 5.5 · Claude Max
+ ▝▝   ▝▝   /work/errorsrtptj3j
+
+
+❯ go e500
+
+  [delivery 0e91a762-67e2-4de7-a225-9e271bd9a4ee]
+
+● Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call for risky actions and prompt injection before executing. Actions Claude identifies as safe are
+  executed, while actions Claude identifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude can make mistakes that allow harmful commands to
+  run, it's recommended to only use in isolated environments. Shift+Tab to change mode.
+
+● API Error: 500 Internal server error. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26127).
+
+✻ Sautéed for 2s · done 7:21 AM
+
+❯ From operator (message): go e529 [delivery 4cf73128-f1e9-4f84-8d33-70e7e10e0d72]
+
+● API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26127).
+
+✻ Cooked for 1s · done 7:21 AM
+
+❯ From operator (message): go stall [delivery e1942324-3609-4fc1-a2b2-7ed2c2c7331e]
+  ⎿  Request timed out (API_TIMEOUT_MS=4000ms, try increasing it)
+
+✻ Sautéed for 13s · done 7:22 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── errorsrtptj3j-main ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle)

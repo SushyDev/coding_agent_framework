@@ -30,10 +30,18 @@ defmodule CodingAgentFramework.Screen do
       (`continued`), so the screen cannot tell a wrap from a newline, and the lines are not
       joined into one text. A paste of many lines is drawn folded on one line, `[Pasted text
       #1 +11 lines]`, and so reads `{:text, …}` as drawn;
-    * `%{state: :running}`: a turn runs. The footer under the box says so, or the line just
-      above the box is the release's retry line ("Request timed out. · Retrying in 2s · attempt
-      2/2"): between two tries the footer says nothing, yet the turn still runs. Any other
-      spinner line alone does not, and an ended turn's `… · done` line stays above the box;
+    * `%{state: :idle, box: box, error: text}`: as above, a turn that ended on an error after
+      its last try, its last message above the box the release's error line ("API Error: 500
+      …", "Request timed out (API_TIMEOUT_MS=4000ms, try increasing it)", F-545's captures),
+      under its `… · done` line or not. `text` is that line from the error's words on, with any
+      lines it wraps to joined by a space. The turn has ended, so whatever reads an ended turn
+      reads this one too; the error tells it that the turn's last words are no answer;
+    * `%{state: :running}`: a turn runs. The footer under the box says so, or the first line of
+      the last block above the box (under it only indented lines: a `⎿` tip, the effort hint)
+      is the release's retry line ("Request timed out. · Retrying in 2s · attempt 2/2") or its
+      spinner ("Roosting… (running Stop hooks… 1/2 · 0s)"): between two tries, and while the
+      turn's Stop hooks run, the footer says nothing, yet the turn still runs. An ended turn's
+      `… · done` line in that place is no spinner;
     * `%{state: :usage_limit_wait, at: time}`: Claude Code's own wait at a usage limit, `at` the
       time its notice under the box names as drawn ("Continuing automatically at <time> · Esc to
       cancel"), or nil past that time, when the notice names none ("Continuing shortly · Esc to
@@ -79,7 +87,7 @@ defmodule CodingAgentFramework.Screen do
 
   @type box :: :empty | {:text, String.t()} | {:lines, [String.t(), ...]}
   @type t ::
-          %{state: :idle, box: box}
+          %{required(:state) => :idle, required(:box) => box, optional(:error) => String.t()}
           | %{state: :running}
           | %{
               required(:state) => :dialog,
@@ -374,12 +382,24 @@ defmodule CodingAgentFramework.Screen do
           &Regex.run(reading.wait, String.trim(&1), capture: :all_but_first)
         )
 
+      {head, under, rest} = last_block(before)
+
       cond do
-        wait -> {:ok, %{state: :usage_limit_wait, at: wait_time(wait)}}
-        Enum.any?(footer, &String.contains?(&1, reading.running)) -> {:ok, %{state: :running}}
-        retrying?(before, reading) -> {:ok, %{state: :running}}
-        length(inside) == 1 -> {:ok, %{state: :idle, box: box_text(first, reading)}}
-        true -> box_lines(first, tl(inside), reading)
+        wait ->
+          {:ok, %{state: :usage_limit_wait, at: wait_time(wait)}}
+
+        Enum.any?(footer, &String.contains?(&1, reading.running)) ->
+          {:ok, %{state: :running}}
+
+        runs?(head, reading) ->
+          {:ok, %{state: :running}}
+
+        length(inside) == 1 ->
+          ended(%{state: :idle, box: box_text(first, reading)}, head, under, rest, reading)
+
+        true ->
+          with {:ok, idle} <- box_lines(first, tl(inside), reading),
+               do: ended(idle, head, under, rest, reading)
       end
     else
       _ -> :error
@@ -390,10 +410,67 @@ defmodule CodingAgentFramework.Screen do
   defp wait_time([at | _]) when at != "", do: at
   defp wait_time(_unset), do: nil
 
-  # The last line drawn above the box is the release's retry line: the turn waits to try again.
-  defp retrying?(before, reading) do
-    line = before |> drop_trailing_blanks() |> List.last("")
-    Regex.match?(reading.retrying, String.trim(line))
+  # The last block drawn above the box says a turn runs: the release's retry line (the turn waits
+  # to try again), or its spinner line (the turn's Stop hooks run with no footer that says so).
+  defp runs?(head, reading),
+    do: Regex.match?(reading.retrying, head) or Regex.match?(reading.spinner, head)
+
+  # An ended turn whose last message is the release's error line, under its `done` line or not:
+  # the turn ended in an error after its last try, and that line is all it answered.
+  defp ended(idle, head, under, rest, reading) do
+    {head, under} =
+      case Regex.match?(reading.done, head) && last_block(rest) do
+        {message, wrapped, _above} -> {message, wrapped}
+        false -> {head, under}
+      end
+
+    with {first, more} <- message(head, under, reading),
+         [text] <- Regex.run(reading.error, first, capture: :all_but_first) do
+      {:ok, Map.put(idle, :error, Enum.join([text | more], " "))}
+    else
+      _ -> {:ok, idle}
+    end
+  end
+
+  # A block's message and the lines it wraps to: a reply after its mark, or, under an echoed
+  # prompt, the first result line after its `⎿`, where the release draws an error that came
+  # before any reply (the timeout's). Nil for any other block.
+  defp message(head, under, %{message: mark, result: result} = reading) do
+    cond do
+      Regex.match?(mark, head) ->
+        {Regex.replace(mark, head, ""), wrapped(under, reading.continued)}
+
+      String.starts_with?(head, reading.echo) ->
+        case Enum.drop_while(under, &(not Regex.match?(result.mark, &1))) do
+          [line | more] -> {Regex.replace(result.mark, line, ""), wrapped(more, result.continued)}
+          [] -> nil
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  # A line wider than the pane goes on at its own indent, up to a blank line; a line indented
+  # further (the effort hint) is no part of it.
+  defp wrapped(lines, indent) do
+    lines
+    |> Enum.take_while(
+      &(String.starts_with?(&1, indent) and not String.starts_with?(&1, indent <> " "))
+    )
+    |> Enum.map(&String.trim/1)
+  end
+
+  # The last block drawn above the box: its first line, at the screen's left edge, trimmed; the
+  # lines under it, each indented or blank (a wrapped line, a `⎿` line, the effort hint); and
+  # the lines above it. An empty head when nothing is drawn at the left edge.
+  defp last_block(lines) do
+    case lines
+         |> Enum.reverse()
+         |> Enum.split_while(&(&1 == "" or String.starts_with?(&1, " "))) do
+      {under, [head | above]} -> {String.trim(head), Enum.reverse(under), Enum.reverse(above)}
+      {under, []} -> {"", Enum.reverse(under), []}
+    end
   end
 
   # A box of more than one line: each further line at the release's indent, or blank (an empty

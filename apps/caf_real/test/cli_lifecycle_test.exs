@@ -137,8 +137,9 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     assert %{limit_window: "seven_day_opus"} = usage(ctx, "one")
   end
 
-  test "server errors: 500, overloaded and a timeout end the turn, and caf reads it as idle" do
+  test "server errors: 500, overloaded and a timeout end the turn, and caf reads the error" do
     script = %{
+      "ready" => [{:text, "Ready."}],
       "e500" => [{:error, 500}],
       "e529" => [{:error, 529}],
       "stall" => [{:stall, 30_000}]
@@ -147,7 +148,9 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     # Two retries keep the test short; the screens are those of the last retry's end.
     env = [{"CLAUDE_CODE_MAX_RETRIES", "2"}, {"API_TIMEOUT_MS", "4000"}]
     ctx = start_cli_tree!("errors", script, env: env)
-    go!(ctx, "e500", "API Error: 500")
+    # A first turn that answers: the start waits up to 20 s for a trust dialog that may not
+    # come, and an error's retries in that turn would be over before any capture.
+    go!(ctx, "ready", "Ready.")
 
     # Each scenario ends its turn with its own line; the timeout's names no API Error.
     for {name, shown} <- [
@@ -155,14 +158,18 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
           {"e529", "API Error: 529"},
           {"stall", "Request timed out (API_TIMEOUT_MS=4000ms"}
         ] do
-      if name != "e500", do: assert({:ok, _} = op(ctx, :message, [ctx.main, "go #{name}"]))
+      assert {:ok, _} = op(ctx, :message, [ctx.main, "go #{name}"])
 
-      # Between two tries of the timed-out request the turn still runs (F-554).
-      if name == "stall",
-        do: assert({:ok, %{state: :running}} = await_read!(ctx, "Retrying in", 120_000))
+      # Between two tries the turn still runs (F-554), whatever the error.
+      retry = await_read!(ctx, "Retrying in", 120_000)
+      record_screen!(ctx, ctx.main, "retry-#{name}", inspect(retry))
+      assert {:ok, %{state: :running}} = retry
 
+      # After the last try the turn has ended on the error, which caf reads (F-555).
       await_idle_with!(ctx, shown)
       record_screen!(ctx, ctx.main, "error-#{name}", inspect(reading(ctx, ctx.main)))
+      assert {:ok, %{state: :idle, box: :empty, error: error}} = reading(ctx, ctx.main)
+      assert String.starts_with?(error, shown)
       assert mark(ctx, ctx.main) == nil
     end
 

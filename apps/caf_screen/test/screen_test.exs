@@ -47,6 +47,11 @@ defmodule CodingAgentFramework.ScreenTest do
     Enum.map_join(30..40, " ", &"word#{&1}") <> " wrapend"
   ]
 
+  # The 500's line after the last retry, as `api-error-500` draws it (F-545's capture).
+  @error_500 "API Error: 500 Internal server error. This is a server-side issue, usually " <>
+               "temporary — try again in a moment. If it persists, check your inference " <>
+               "gateway (127.0.0.1:32363)."
+
   @themes [
     "Auto (match terminal)",
     "Dark mode",
@@ -162,9 +167,9 @@ defmodule CodingAgentFramework.ScreenTest do
     "box-short-ctrl-l" => %{state: :idle, box: {:text, "short textQ"}},
     # The CLI tier's captures (F-545). The wait reads with its subscription suffix, and past
     # its reset with no time (F-554). The menu reads under a rule that holds the usage warning,
-    # and a request the CLI tries again is a turn that runs. The rest read as idle, which
-    # `docs/build-notes/F-545.md` names as findings: the CLI's own turn while its Stop hooks
-    # run, a login lost or removed, and an error after the last retry.
+    # and a request the CLI tries again is a turn that runs, as is one whose Stop hooks run.
+    # An error after the last retry is an ended turn with its error (F-555). A login lost or
+    # removed reads as idle, which `docs/build-notes/F-545.md` names as a finding.
     "usage-limit-wait-credits" => %{state: :usage_limit_wait, at: "12:21am"},
     "usage-limit-continuing-shortly" => %{state: :usage_limit_wait, at: nil},
     "usage-limit-menu-warning" => %{
@@ -177,16 +182,39 @@ defmodule CodingAgentFramework.ScreenTest do
       ],
       selected: "Stop and wait for limit to reset"
     },
-    "usage-limit-stop-hooks" => %{state: :idle, box: :empty},
+    "usage-limit-stop-hooks" => %{state: :running},
     "login-expired" => %{state: :idle, box: :empty},
     "not-logged-in" => %{state: :idle, box: :empty},
-    "api-error-500" => %{state: :idle, box: :empty},
-    "api-retrying" => %{state: :running}
+    "api-error-500" => %{state: :idle, box: :empty, error: @error_500},
+    "api-retrying" => %{state: :running},
+    "api-retrying-529" => %{state: :running},
+    "api-error-529" => %{
+      state: :idle,
+      box: :empty,
+      error:
+        String.replace(
+          String.replace(@error_500, "500 Internal server error", "529 Overloaded"),
+          "32363",
+          "26127"
+        )
+    },
+    "api-error-timeout" => %{
+      state: :idle,
+      box: :empty,
+      error: "Request timed out (API_TIMEOUT_MS=4000ms, try increasing it)"
+    }
   }
 
   @suggested "yes, run the end-to-end rerun"
 
   defp fixture(name), do: File.read!(Path.join(@fixtures, name))
+
+  # The fixture `api-error-500` with its error line replaced by `drawn`.
+  defp replace_error(screen, drawn) do
+    replaced = String.replace(screen, ~r/^● API Error: 500 .*$/mu, drawn)
+    assert replaced != screen
+    replaced
+  end
 
   # One change to a fixture; the change must apply, or the test would read the fixture itself.
   defp edit(name, from, to) do
@@ -388,10 +416,97 @@ defmodule CodingAgentFramework.ScreenTest do
       assert Screen.read(screen, @release) == {:ok, %{state: :running}}
     end
 
-    test "a spinner line with no running footer is not a running turn" do
+    # While its Stop hooks run, a turn's footer does not say it runs; its spinner does (F-555).
+    test "a spinner line with no running footer is a running turn, and its done line is not" do
       screen = edit("turn-running.ansi", " · esc to interrupt", "")
       assert screen =~ "Ionizing"
-      assert Screen.read(screen, @release) == {:ok, %{state: :idle, box: :empty}}
+      assert Screen.read(screen, @release) == {:ok, %{state: :running}}
+
+      hooks = edit("turn-running.txt", " · esc to interrupt", "")
+      hooks = String.replace(hooks, "✳ Ionizing…", "✢ Roosting… (running Stop hooks… 1/2 · 0s)")
+      assert Screen.read(hooks, @release) == {:ok, %{state: :running}}
+
+      done =
+        edit(
+          "usage-limit-stop-hooks.txt",
+          "✢ Roosting… (running Stop hooks… 1/2 · 0s)",
+          "✻ Roosted for 3s · done 12:31 AM"
+        )
+
+      assert Screen.read(done, @release) == {:ok, %{state: :idle, box: :empty}}
+    end
+
+    test "a line of the agent's own that ends in … is no spinner" do
+      for line <- ["● Looking into it…", "❯ go on…", "Roosting…"] do
+        screen =
+          edit("usage-limit-stop-hooks.txt", "✢ Roosting… (running Stop hooks… 1/2 · 0s)", line)
+
+        assert Screen.read(screen, @release) == {:ok, %{state: :idle, box: :empty}}, line
+      end
+    end
+
+    test "an error after the last retry ends the turn with the error's text" do
+      # Another status's line, as the CLI tier shows it, and a line that wraps.
+      for {drawn, text} <- [
+            {"● API Error: 529 Overloaded.", "API Error: 529 Overloaded."},
+            {"⏺ API Error: 529 Overloaded. This is a server-side issue,\n  usually temporary.",
+             "API Error: 529 Overloaded. This is a server-side issue, usually temporary."}
+          ] do
+        screen = replace_error(fixture("api-error-500.txt"), drawn)
+        assert {:ok, %{state: :idle, box: :empty, error: ^text}} = Screen.read(screen, @release)
+
+        # With no done line under it, the error is still the turn's last message.
+        bare = String.replace(screen, "✻ Worked for 2s · done 12:31 AM\n", "")
+        assert {:ok, %{state: :idle, box: :empty, error: ^text}} = Screen.read(bare, @release)
+
+        # The effort hint drawn under it is no part of its text.
+        hint = String.duplicate(" ", 100) <> "◐ medium · /effort\n─"
+        hinted = String.replace(bare, "\n─", "\n" <> hint, global: false)
+        assert hinted =~ "/effort"
+        assert {:ok, %{state: :idle, box: :empty, error: ^text}} = Screen.read(hinted, @release)
+      end
+
+      # Text typed into the box after the error keeps the error.
+      typed = edit("api-error-500.txt", "❯ \n", "❯ try again\n")
+      assert {:ok, %{box: {:text, "try again"}, error: @error_500}} = Screen.read(typed, @release)
+    end
+
+    test "the timeout's error is the result line under the prompt, wrapped or not" do
+      timeout = "Request timed out (API_TIMEOUT_MS=4000ms, try increasing it)"
+      line = "  ⎿  " <> timeout
+
+      wrapped =
+        edit(
+          "api-error-timeout.txt",
+          line,
+          "  ⎿  Request timed out (API_TIMEOUT_MS=4000ms,\n     try increasing it)"
+        )
+
+      assert {:ok, %{error: ^timeout}} = Screen.read(wrapped, @release)
+
+      # Another result under the prompt, or the error under a reply's tool call, is no error.
+      other = edit("api-error-timeout.txt", line, "  ⎿  Interrupted by user")
+      assert Screen.read(other, @release) == {:ok, %{state: :idle, box: :empty}}
+
+      echo = "❯ From operator (message): go stall [delivery e1942324-3609-4fc1-a2b2-7ed2c2c7331e]"
+      tool = edit("api-error-timeout.txt", echo, "● Bash(curl it)")
+      assert Screen.read(tool, @release) == {:ok, %{state: :idle, box: :empty}}
+    end
+
+    test "an error that is not the last message, or a reply naming one, is no error" do
+      later =
+        edit(
+          "api-error-500.txt",
+          "✻ Worked for 2s · done 12:31 AM",
+          "✻ Worked for 2s · done 12:31 AM\n\n❯ go on\n\n● Done.\n\n✻ Worked for 1s · done 12:32 AM"
+        )
+
+      assert Screen.read(later, @release) == {:ok, %{state: :idle, box: :empty}}
+
+      quoted =
+        replace_error(fixture("api-error-500.txt"), "● The log shows API Error: 500 twice.")
+
+      assert Screen.read(quoted, @release) == {:ok, %{state: :idle, box: :empty}}
     end
 
     test "the imports dialog lists each external path, and needs one" do
@@ -459,6 +574,12 @@ defmodule CodingAgentFramework.ScreenTest do
       other = "✻ API Error: 529 Overloaded. · Retrying in 8s · attempt 3/10"
 
       assert Screen.read(edit("api-retrying.txt", retry, other), @release) ==
+               {:ok, %{state: :running}}
+
+      # A 529's later tries, as F-555 sampled them on the CLI tier with four retries.
+      later = "✻ 529 Overloaded · Retrying in 2s · attempt 3/4"
+
+      assert Screen.read(edit("api-retrying.txt", retry, later), @release) ==
                {:ok, %{state: :running}}
 
       # The turn ended: its `done` line is under the retry line, the last above the box.
