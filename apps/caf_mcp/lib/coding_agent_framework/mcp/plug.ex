@@ -100,8 +100,10 @@ defmodule CodingAgentFramework.MCP.Plug do
   # once the socket took every byte (Bandit: `:gen_tcp.send/2` answered `:ok`), and raises when
   # the socket refuses it; it cannot tell whether the client read the bytes. The exception is
   # raised again after `MCP` has heard of it, so the server sees what it would have seen.
-  defp answer(conn, mcp, agent, "tools/call", %{"id" => id, "params" => %{"name" => tool} = p}) do
+  defp answer(conn, mcp, agent, "tools/call", %{"id" => id, "params" => %{"name" => name} = p}) do
     args = Map.get(p, "arguments") || %{}
+    # An alias runs as its tool, so `reload` also tells the client its tools changed.
+    tool = MCP.Renamed.tool(name)
 
     write = &write(conn, id, tool, &1)
 
@@ -130,7 +132,7 @@ defmodule CodingAgentFramework.MCP.Plug do
     {json, line} = pushed(MCP.json(outcome))
 
     result = %{
-      content: content(json, Map.get(@raw, tool, [])) ++ line,
+      content: content(json, Map.get(@raw, tool, [])) ++ line ++ hint(outcome),
       isError: elem(outcome, 0) != :ok
     }
 
@@ -175,6 +177,15 @@ defmodule CodingAgentFramework.MCP.Plug do
     do: {%{json | "ok" => Map.delete(ok, "push")}, [%{type: "text", text: line}]}
 
   defp pushed(json), do: {json, []}
+
+  # F-557: a renamed tool's or argument's refusal carries, as its own last item, what to call
+  # next, in plain words a session whose list predates the rename reads and follows.
+  defp hint(outcome) do
+    case MCP.Renamed.hint(outcome) do
+      nil -> []
+      text -> [%{type: "text", text: text}]
+    end
+  end
 
   defp rpc(id, result), do: %{jsonrpc: "2.0", id: id, result: result}
   defp reply(conn, id, result), do: send_json(conn, rpc(id, result))

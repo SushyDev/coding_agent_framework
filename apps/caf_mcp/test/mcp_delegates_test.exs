@@ -333,12 +333,21 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     answer = Map.merge(one, %{"request" => req_one, "label" => "maybe"})
     assert tool(ctx, "main", "answer", answer) == %{"refused" => ["bad", "args"]}
 
-    # The old key `dialog` is refused by its name, with no alias, even beside `request`.
+    # The old key `dialog` is refused with its new name (F-557), with no alias, even beside
+    # `request`, and the answer's last item says what to call next.
     old = Map.merge(one, %{"dialog" => req_one, "label" => "allow"})
-    assert tool(ctx, "main", "answer", old) == %{"refused" => ["bad", "dialog"]}
+    renamed = %{"refused" => ["renamed_argument", "answer", "dialog", "request"]}
 
-    assert tool(ctx, "main", "answer", Map.put(old, "request", req_one)) ==
-             %{"refused" => ["bad", "dialog"]}
+    hint =
+      "The `answer` argument `dialog` is now `request`. " <>
+        "Call `reload_tools` to read your tools again, then call `answer` with `request`."
+
+    for args <- [old, Map.put(old, "request", req_one)] do
+      assert [%{"text" => text}, %{"type" => "text", "text" => ^hint}] =
+               content(ctx, "main", "answer", args)
+
+      assert JSON.decode!(text) == renamed
+    end
 
     assert {:ok, []} = Acts.rows(ctx.acts)
 

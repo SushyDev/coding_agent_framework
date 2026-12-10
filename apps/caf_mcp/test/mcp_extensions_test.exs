@@ -191,6 +191,8 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
     for {bad, why} <- [
           {%{name: "service", tools: []}, {:extension, "service", :clashes}},
+          # A renamed tool's old name stays the framework's (F-557).
+          {%{name: "stop", tools: []}, {:extension, "stop", :clashes}},
           {%{name: "kb", tools: [tool("find", [:main], &ok/2)]},
            {:extension, "kb", {:tool, "find"}}},
           {%{name: "kb", guards: []}, {:extension, "kb", {:unknown_key, :guards}}},

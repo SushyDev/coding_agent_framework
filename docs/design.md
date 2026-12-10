@@ -687,6 +687,20 @@ start, `Hosts` for every job). `reload_tools` stays on every agent's list: an ag
 reconnect its own tools (F-162's new-2). `MCP` serves 39 tools; 14 are the operator's alone, so a
 main session's list holds 25 and a delegate's 24, without `merge`. At most one verb per extension.
 
+**Renamed tools** strand no running session (F-557). A client reads its tool list once, at its
+start, so a session started before a rename still offers its agent the old name. A rename
+therefore keeps each old name in one table, `MCP.Renamed`, as a refusal with a hint. A call of
+a renamed tool answers `{:refused, {:renamed, old, new}}`, and a renamed argument answers
+`{:refused, {:renamed_argument, tool, old, new}}`, even beside the new one. The answer's last
+text item tells the agent to call `reload_tools`, then the new name. The reload tool is the one
+exception: its old names stay working aliases, since a session whose list lacks `reload_tools`
+has no other way to refresh it. An alias runs as its tool, `list_changed` included, and the
+call log names the tool it ran as. No list shows an old name or an alias, and no app tool may
+take one. The table holds `stop` and `end_main` (now `end`, F-519), `answer`'s `dialog` (now
+`request`, F-550), and the alias `reload` (F-550). An entry stays until a later unit removes it,
+once every embedding app is pinned past the rename. This is the one exception to breaking
+changes over compatibility: it keeps no old behavior, only the way to the new one.
+
 ### Metrics and healing
 
 Both are folds of what is already recorded: every act a row in the `Ledger`, every status write
@@ -4006,7 +4020,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `service_restart(name)` / `service_stop(name)` | owner, owner's parent | restarts or ends a service, under a claim |
 | `service_hand(name, to)` | owner | hands a service to its parent or one of its children |
 | `ask(questions)` | any agent | asks a person one to four questions, each with a header, its text and two to four options (a label and a description each, and whether several may be chosen), so an app can show it as a dialog; answers the ask's id at once and never waits. The person's answer comes later as a message from the operator, one line per question (F-138) |
-| `reload_tools()` | any agent | reloads the caller's own tools |
+| `reload_tools()` | any agent | reloads the caller's own tools; its old name `reload` stays an alias that no list shows ("Renamed tools") |
 | `reload_plugins(agent)` | the operator | types `/reload-plugins` into an interactive agent's idle session with an empty box, checked as a typed message is, and reads its result line (F-233); each call is an act in `Acts` with no state claimed, since a reload moves none and may be made again. A headless delegate is refused `headless`: it has no screen, and loads its plugins at its next start. An idle session the framework delivers to by the waiter has one holding its turn (F-241, `Reload.tla`): with a row to it open the row goes first by that waiter and the reload is refused `message_due`, else the waiter is passed (it exits 0 and wakes nothing) and the reload is typed once the turn reads idle with no waiter, within 5 s, else it is `unknown` with nothing typed. No waiter holds after it until a turn ends, so the next row is typed |
 | `set_model(agent, model)` / `set_effort(agent, effort)` | the operator | switches an interactive agent's running session (F-357, through `Mailbox.set_model/4` and `set_effort/4`, F-356, `Reload.tla`'s switch): `/model <m>` or `/effort <l>` typed into its idle turn once a row open to it went first and a turn under way ended, the waiter passed as the reload's is, and read back from its status line; the agent row moves only once a draw since the Enter names the value, and a fresh reading that already names it types nothing. Each call is an act in `Acts` with no state claimed, the value in its detail, settled by the answer, which is the mailbox's as it is: `%{model: m}` or `%{effort: l}`; refused `unknown_model`, `bad_effort`, `headless`, `ended`, `no_status_line`, `busy` (past the wait with nothing typed) and the rest `Mailbox` names; `unknown` `no_read_back` when no draw since named it |
 
