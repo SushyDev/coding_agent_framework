@@ -3265,12 +3265,27 @@ and a move may begin from that row in the meantime (F-461's new-3).
   memory, so a
   restart starts it again; any event of the delegate, or a row stored to it, starts it again
   too, so a message sent before the end goes in and its turn runs as before
-  (`EndsWithNothingDue`: the stop's own guard, no row to it open, holds for its own end). One
+  (`EndsWithNothingDue`: the stop's own guard, no turn running and no row written in, holds for
+  its own end; a row only stored as it ends is answered, below). One
   whose process is gone, or a failed one, ends at once, as before. An interactive delegate,
   whose session lives on for a person after its report, ends the same way unless its start said
   `keep: true` (the parent's `start_delegate` or `run_delegate` argument `keep`, or the
   operator's `Operator.start_delegate/7` option; no keep by default, and a headless start that
   names it is refused `{:bad, :keep}`): a kept one ends only by a stop.
+- **The bound is the app's** (F-556). `end_bound:` is an option of `Delegates`' start, in
+  milliseconds, 600 000 (10 minutes) by default. An app raises it when a parent keeps its
+  finished delegates longer, such as a main session that reviews each report and queues the
+  landing, then messages the delegate to rebase: past the bound that delegate has ended, and
+  the parent starts it again on its branch. Which bound fits is the app's choice, so the
+  default stays.
+- **No message is lost to the own end** (F-556, `Delegate.tla`'s EndRead, RowsEnded,
+  `NeverJustEnded` and `EndedRowsAnswered`; `Break_Delegate_EndedSilent`). The end's task
+  reads `Mailbox` and then stops the delegate in a later step, and an interactive stop reads
+  only rows `sending`. A message stored in between is never taken. Once the delegate ended,
+  `Mailbox` answers each such row to its sender as not delivered, with why, and then writes it
+  `ended` ("Messages"). The two steps were not made to exclude each other: the answer covers
+  every end that strands a queued row, a parent's end and a session's own end as well, in one
+  part, while a claim read at the store would cover only this end.
 - `Delegates`' own row keeps the marks
   of its own calls (starting, resuming, going_on), the protocol's outcome (running, finished with a
   reply, failed with a notice, refused) and its own facts: branch, model, effort, brief uuid,
@@ -4048,11 +4063,15 @@ them. Each is a delivery ("Delivery"), the same row a report and a reply are: on
 when the target's turn has ended, marked before it goes, settled from the target's replay or
 transcript after a restart, never resent blind. Messages are kept in order per sender and addressee. A message is refused when its addressee is
 not along an edge of the sender, or is a name the framework does not hold; one to a dead agent
-is held until it is resumed or ends. A message to a delegate that has ended is not delivered:
-its row is stored and settled `ended` (its name keeps its place in the tree, so the message is
-not refused as an unknown agent), and the sender (the delegate's main session, its only
-sender) learns that in place of `delivered`, from a settled row. Ended rows are kept; no
-retention rule drops them yet.
+is held until it is resumed or ends. A message to a delegate that has ended is refused at send,
+`{:refused, {:ended, :start_again}}`, and stores no row: no process of it will take one, so its
+sender starts it again first (F-556). Its name keeps its place in the tree, so the message is
+not refused as an unknown agent. A brief stored since the end is a later start's, under way,
+and a message sent after it waits for that start with it. A row stored before its addressee
+ended, which it never took, is settled `ended`, and its sender is told first by a notice from
+`framework`: ``not delivered: message <id> to <agent>: <why>, …``, which says to start it
+again. The notice's key is the row's own, so it is told once. A reply, a notice or an answer
+tells no one, as at the deliver bound. Ended rows are kept; no retention rule drops them yet.
 
 A message into a delegate starts a turn of its own after its report; that turn's `result` is
 the delegate's reply. `Mailbox` stores it as a message from the delegate to its main session,
@@ -4358,7 +4377,10 @@ a row of its own (`settle`, outcome `unknown`, detail the row's id).
 
 **A delegate whose agent row another start took** (F-542, `Delegate.tla`'s NameTaken,
 OrphanSettled and OrphanSettles; `Break_Delegate_NoOrphanSettle`). A name has one agent row,
-and every start or resume of it writes that row anew. A later start of a delegate's name that
+and every start or resume of it writes that row anew. A start over a row that was done
+(`refused` or `ended`) first keeps that run's end, its status, reason and `ended_at` with its
+session id and branch, as a row of `Sessions`' `agent_ends` table, in the same transaction
+(`Sessions.Agents.ends/2`, F-556). A later start of a delegate's name that
 `Sessions` refused, once the delegate's process was gone, leaves the agent row free with no
 session that process ran. The delegate's row stayed `running` with report `none`: nothing
 could read its report or resume it, and every fix answered `no_session`. It held its seat

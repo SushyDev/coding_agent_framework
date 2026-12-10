@@ -74,6 +74,13 @@ defmodule CodingAgentFramework.Sessions.Agents do
   @spec get(t, String.t()) :: row | nil
   def get(%__MODULE__{db: db, host: host}, name), do: Table.get(db, host, name)
 
+  @doc """
+  The ends of agent `name`'s earlier runs whose row a later start reused, newest first
+  (`Table.ends/3`): how each ended (status, reason, `ended_at`) after its row reads the new run.
+  """
+  @spec ends(t, String.t()) :: [map]
+  def ends(%__MODULE__{db: db, host: host}, name), do: Table.ends(db, host, name)
+
   @doc "The tree of the host's rows, read now: `tree/1` of `rows/1`."
   @spec read_tree(t) :: [map]
   def read_tree(agents), do: tree(rows(agents))

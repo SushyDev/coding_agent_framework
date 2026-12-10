@@ -2099,6 +2099,21 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert %{tries: 2} = retried(ctx, id)
   end
 
+  # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
+  # message to it is refused at send with the reason to start it again, and stores no row.
+  test "a message to a delegate its own end ended is refused, to start it again", ctx do
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    ended(ctx, name)
+
+    assert {:refused, {:ended, :start_again}} =
+             Mailbox.message(ctx.mailbox, "main", name, "Rebase on main.")
+
+    assert {:ok, []} = Mailbox.open_to(ctx.mailbox, name)
+  end
+
   # F-437: a row to the delegate open when the end's task reads `Mailbox`, just before its stop,
   # holds the stop (Sessions refuses only a sending row); the end is tried again after.
   test "an own end finds a row open to its delegate just before the stop, and stops nothing",

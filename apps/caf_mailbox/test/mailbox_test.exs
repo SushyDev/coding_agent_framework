@@ -217,27 +217,41 @@ defmodule CodingAgentFramework.MailboxTest do
     {:ok, _} = await(fn -> if fold(ctx, sid).gone, do: {:ok, 1} end)
 
     assert {:ok, {:queued, id}} = Mailbox.message(ctx.mailbox, "main", "d1", "late")
-    {:ok, _} = until(ctx, id, &(&1.status == "ended"))
+    {:ok, %{uuid: late}} = until(ctx, id, &(&1.status == "ended"))
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{brief}", "end"]
+
+    # F-556 (`Delegate.tla`'s NeverJustEnded): its sender is told it was not delivered, and why.
+    assert %{from_agent: "framework", to_agent: "main", kind: "notice", text: text} =
+             Table.answer(ctx.mtable, "key:ended:" <> late)
+
+    assert text =~ "not delivered: message #{id} to d1: its session ended"
+    assert text =~ "Start d1 again"
 
     # A start that was refused: Delegates says so, and its brief never goes.
     {:ok, {:queued, b}} = Mailbox.brief(mailbox(ctx), "main", "d2", "Go.", Stream.uuid())
     assert {:ok, [^b]} = Mailbox.ended(mailbox(ctx), "d2")
     assert %{status: "ended"} = Table.get(ctx.mtable, b)
 
-    # An agent row `ended` (Delegates asked Sessions): a message is settled ended, but a later
-    # start's brief, stored before that start's row, waits for it.
+    # An agent row `ended` (Delegates asked Sessions): a message is refused at send, and stores
+    # nothing (F-556). A later start's brief, stored before that start's row, waits for it,
+    # and so does a message sent after it.
     {:ok, _} =
       await(fn ->
         Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
         ok_ended(Sessions.ended(ctx.sessions, "d1"))
       end)
 
-    assert {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", "d1", "later")
-    {:ok, _} = until(ctx, m, &(&1.status == "ended"))
+    open = length(Table.open_rows(ctx.mtable))
+
+    assert {:refused, {:ended, :start_again}} =
+             Mailbox.message(ctx.mailbox, "main", "d1", "later")
+
+    assert length(Table.open_rows(ctx.mtable)) == open
     {:ok, {:queued, next}} = Mailbox.brief(mailbox(ctx), "main", "d1", "Again.", Stream.uuid())
+    assert {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", "d1", "later")
     cue(ctx)
     assert %{status: "queued"} = Table.get(ctx.mtable, next)
+    assert %{status: "queued"} = Table.get(ctx.mtable, m)
   end
 
   # Boxes.tla's NoRowIntoLimit (F-185): an agent `limited` takes no row before its limit's
@@ -312,16 +326,31 @@ defmodule CodingAgentFramework.MailboxTest do
     assert %{ended_at: ^at, updated_at: later} = Sessions.Table.get(ctx.table, "test", "d1")
     assert later >= at
 
-    # The message is ended at a cue that read the brief again; the brief still waits.
+    # A message sent behind that brief is the later start's too: it waits with it (F-556).
     assert {:ok, {:queued, m}} = Mailbox.message(ctx.mailbox, "main", "d1", "later")
-    {:ok, _} = until(ctx, m, &(&1.status == "ended"))
+    cue(ctx)
+    assert %{status: "queued"} = Table.get(ctx.mtable, m)
     assert %{status: "queued"} = Table.get(ctx.mtable, next)
 
-    # A brief stored before the end is the ended start's: ended.
+    # A brief stored before the end is the ended start's: ended, and no one is told.
     old = %{from: "main", to: "d1", text: "Old.", uuid: Stream.uuid(), kind: "brief"}
     early = Table.store(ctx.mtable, old)
     Table.update(ctx.mtable, early, created_at: at - 1)
     {:ok, _} = until(ctx, early, &(&1.status == "ended"))
+    assert Table.answer(ctx.mtable, "key:ended:" <> old.uuid) == nil
+
+    # F-556, `Delegate.tla`'s RowsEnded: a message stored before the end that it never took (as
+    # one stored between an own end's read of `Mailbox` and its stop) is ended, and its sender
+    # told under a key of the row's own.
+    stranded = %{from: "main", to: "d1", text: "Rebase.", uuid: Stream.uuid(), kind: "msg"}
+    lost = Table.store(ctx.mtable, stranded)
+    Table.update(ctx.mtable, lost, created_at: at - 1)
+    {:ok, _} = until(ctx, lost, &(&1.status == "ended"))
+
+    assert %{to_agent: "main", kind: "notice", text: text} =
+             Table.answer(ctx.mtable, "key:ended:" <> stranded.uuid)
+
+    assert text =~ "not delivered: message #{lost} to d1: it ended"
   end
 
   # Sessions settles the stopped row at a cue; until then the end is refused.
