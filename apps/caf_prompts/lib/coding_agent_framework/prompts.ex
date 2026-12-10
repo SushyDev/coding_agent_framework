@@ -1879,7 +1879,7 @@ defmodule CodingAgentFramework.Prompts do
     at = id |> String.split(":") |> List.last() |> int()
 
     case way do
-      "end" -> end_agent(owners, prompt)
+      "end" -> end_agent(owners, prompt, who)
       "redraw" -> unreadable_way(owners, agent, at, :redraw, who)
       "interrupt" -> unreadable_way(owners, agent, at, :interrupt, who)
     end
@@ -1907,14 +1907,34 @@ defmodule CodingAgentFramework.Prompts do
     end
   end
 
-  defp end_agent(%{mains: nil}, %{parent: nil}), do: {:refused, :no_mains}
-  defp end_agent(owners, %{parent: nil, agent: agent}), do: Mains.end_main(owners.mains, agent)
-  defp end_agent(%{delegates: nil}, _prompt), do: {:refused, :no_delegates}
+  defp end_agent(%{mains: nil}, %{parent: nil}, _who), do: {:refused, :no_mains}
 
-  defp end_agent(owners, %{parent: parent, agent: agent}) do
+  defp end_agent(owners, %{parent: nil, agent: agent}, _who),
+    do: Mains.end_main(owners.mains, agent)
+
+  defp end_agent(%{delegates: nil}, _prompt, _who), do: {:refused, :no_delegates}
+
+  # F-561 (`Claim.tla`'s NoClaim): a person's end of a delegate is the act MCP's `end` takes,
+  # claimed in `Acts` on the state it read before `Delegates.fix/5` acts. `fix/5` answers
+  # while its stop still runs, so without the claim a second end or another fix of that state
+  # would act beside it; with it, that one is refused `{:claimed, by}`. Settled as MCP settles
+  # a fix: verified when the state read after moved, and a refusal frees the state.
+  defp end_agent(owners, %{parent: parent, agent: agent}, who) do
     with {:ok, state} <- Delegates.fix_state(owners.delegates, parent, agent),
          :ok <- Delegates.fix_check(:end, state),
-         do: Delegates.fix(owners.delegates, parent, agent, :end, state)
+         {:ok, claim} <- Acts.claim(owners.acts, who, agent, state, "end") do
+      outcome = Delegates.fix(owners.delegates, parent, agent, :end, state)
+
+      verdict =
+        case {outcome, Delegates.fix_state(owners.delegates, parent, agent)} do
+          {{:ok, _}, {:ok, read}} when read != state -> :verified
+          _ -> :not_verified
+        end
+
+      acted = not match?({:refused, _}, outcome)
+      Acts.settle(owners.acts, claim, verdict, answer: outcome, acted: acted, free: not acted)
+      outcome
+    end
   end
 
   defp filtered(all, filter, rows) do

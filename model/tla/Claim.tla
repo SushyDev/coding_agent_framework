@@ -25,6 +25,12 @@
 (* name, and what the act does and needs beside a current claim. A spec   *)
 (* that does not number its states says when they pass (Passes).          *)
 (*                                                                         *)
+(* Every path to an act takes its claim, whoever asks: an agent's tool, a  *)
+(* person's answer in the inbox, a recovery. An act with no claim          *)
+(* (NoClaim: the inbox's `end` of a delegate before F-561) is not fenced   *)
+(* by the claim another caller holds or settled on the same state, and     *)
+(* two acts run on one state.                                              *)
+(*                                                                         *)
 (* Alone, the spec has targets whose state moves on at any step, two       *)
 (* actors, and restarts at any step. An act may leave the state as it is   *)
 (* (a fix that did not help), and a claim may be let go on a current state *)
@@ -58,7 +64,8 @@ Breaks == {
     "TwoClaims",  \* a claim does not check for one on the same state
     "InMemory",   \* a claim is held in memory only, with no row
     "Stale",      \* the act runs without checking that its claim's state is current
-    "FreeActed"   \* a row whose act ran leaves its state free too, as a refused one does
+    "FreeActed",  \* a row whose act ran leaves its state free too, as a refused one does
+    "NoClaim"     \* a caller acts on a state with no claim (F-561)
 }
 
 ASSUME Break \in Breaks
@@ -102,6 +109,15 @@ TakeAndAct(by, t, act) ==
         /\ acted' = acted \cup {k}
         /\ twice' = (twice \/ k \in acted)
         /\ UNCHANGED <<acting, cut>>
+
+\* Under NoClaim, a caller that takes no claim: it acts on t's state now with
+\* no row, whatever claim of that state another caller holds or settled.
+Unclaimed(t) ==
+    LET k == <<t, now[t]>> IN
+    /\ Break = "NoClaim"
+    /\ acted' = acted \cup {k}
+    /\ twice' = (twice \/ k \in acted)
+    /\ UNCHANGED <<rows, acting, done, cut>>
 
 \* The claim's state is still the target's. Under Stale any claim is.
 Current(c) == c.s = now[c.t] \/ Break = "Stale"
@@ -174,6 +190,7 @@ Moves(t) ==
 Next ==
     \/ \E by \in Actors, t \in Targets : Take(by, t, "act") /\ UNCHANGED now
     \/ \E c \in acting : (Act(c) \/ LetGo(c)) /\ UNCHANGED now
+    \/ \E t \in Targets : Unclaimed(t) /\ UNCHANGED now
     \/ \E c \in rows : Settle(c) /\ UNCHANGED now
     \/ \E c \in done : Free(c) /\ UNCHANGED now
     \/ Restart /\ UNCHANGED now
