@@ -122,6 +122,15 @@ defmodule CodingAgentFramework.Runs.Plug do
   else `follow` (ask again), `ended unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
   `refused bad_follow -` for a malformed id.
 
+  **A followed run's cancel** (F-562, `RunFollow.tla`'s `Cancel`). A cut stream keeps its job,
+  so the wrapper traps a person's Ctrl-C and asks `cancel=run-<id>` with its `agent`. The run's
+  row must be that agent's. A stream of it that still runs ends and cancels its job, as for a
+  wrapper gone (`Runs.Remote`), waited for up to 5 s; with none, or none that answered, the
+  row's job is canceled here (`Jobs.cancel/2`). The answer: `cancel asked <job>`,
+  `cancel ended <job>` (it already ended), the row's end line once the row ended, `refused
+  not_yours -`, `refused no_run -`, `refused bad_cancel -` for a malformed id, or `unknown
+  <why>`.
+
       iex> plug = CodingAgentFramework.Runs.Plug
       iex> opts = plug.init(scheduler: fn -> nil end, units: fn _, _, _ -> {:ok, %{}} end,
       ...>   secret: "s")
@@ -134,7 +143,7 @@ defmodule CodingAgentFramework.Runs.Plug do
 
   import Plug.Conn
 
-  alias CodingAgentFramework.{Runs, Scheduler}
+  alias CodingAgentFramework.{Jobs, Runs, Scheduler}
 
   @header "x-caf-secret"
   # A run on another host sends its command, which one argument of the wrapper bounds at 128 KiB
@@ -151,6 +160,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   @find_every 50
   # How long one follow ask waits for its run's end before it answers `follow` again (F-456).
   @follow_wait 20_000
+  # How long a cancel waits for the run's stream to end and cancel its job (F-562).
+  @cancel_wait 5_000
   @run_id ~r/\Arun-[A-Za-z0-9_-]{1,128}\z/
 
   @impl true
@@ -201,10 +212,11 @@ defmodule CodingAgentFramework.Runs.Plug do
          {:ok, body, conn} <- read_body(conn, length: @max_body) do
       fields = URI.decode_query(body)
 
-      case {fields["follow"], Runs.ask(fields)} do
-        {run, _ask} when run not in [nil, ""] -> followed(conn, opts, run)
-        {_, {:ok, ask}} -> lease(conn, opts, ask)
-        {_, {:refused, {:bad, field}}} -> answer(conn, "refused bad_#{field} -")
+      case {fields["cancel"], fields["follow"], Runs.ask(fields)} do
+        {run, _, _ask} when run not in [nil, ""] -> cancel(conn, opts, fields)
+        {_, run, _ask} when run not in [nil, ""] -> followed(conn, opts, run)
+        {_, _, {:ok, ask}} -> lease(conn, opts, ask)
+        {_, _, {:refused, {:bad, field}}} -> answer(conn, "refused bad_#{field} -")
       end
     else
       {:path, _} -> send_resp(conn, 404, "")
@@ -242,6 +254,54 @@ defmodule CodingAgentFramework.Runs.Plug do
     else
       :bad -> answer(conn, "refused bad_follow -")
       nil -> answer(conn, "unknown no_follow")
+    end
+  end
+
+  # F-562, `RunFollow.tla`'s `Cancel`: only the run's own agent cancels it. Its stream, if one
+  # still runs, ends first, so `Jobs` alone settles the row, as for a wrapper gone.
+  defp cancel(conn, opts, %{"cancel" => run} = fields) do
+    with true <- run =~ @run_id or :bad,
+         follow when is_pid(follow) <- follow_of(opts),
+         {:ok, %{state: state} = row, stream} when state in ~w(queued sent) <-
+           Runs.Follow.target(follow, run, fields["agent"]) do
+      canceled =
+        cond do
+          end_stream(stream) == :canceled -> {:ok, :asked}
+          row.job -> Jobs.cancel(opts.jobs.(), row.job)
+          true -> {:refused, :no_job}
+        end
+
+      case canceled do
+        {:ok, done} -> answer(conn, "cancel #{done} #{row.job}")
+        {:refused, why} -> answer(conn, "refused #{word(why)} -")
+        {:unknown, why} -> answer(conn, "unknown #{word(why)}")
+      end
+    else
+      :bad -> answer(conn, "refused bad_cancel -")
+      nil -> answer(conn, "unknown no_follow")
+      {:ok, %{line: line}, _stream} -> answer(conn, line)
+      {:refused, why} -> answer(conn, "refused #{word(why)} -")
+      {:unknown, why} -> answer(conn, "unknown #{word(why)}")
+    end
+  end
+
+  defp end_stream(nil), do: :none
+
+  defp end_stream(stream) do
+    ref = Process.monitor(stream)
+    send(stream, {:caf_runs_cancel, self(), ref})
+
+    receive do
+      {:caf_runs_canceled, ^ref} ->
+        Process.demonitor(ref, [:flush])
+        :canceled
+
+      {:DOWN, ^ref, :process, _, _} ->
+        :ended
+    after
+      @cancel_wait ->
+        Process.demonitor(ref, [:flush])
+        :ended
     end
   end
 

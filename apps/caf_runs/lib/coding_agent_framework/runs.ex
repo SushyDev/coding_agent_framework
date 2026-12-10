@@ -108,7 +108,10 @@ defmodule CodingAgentFramework.Runs do
   that may still run is followed instead: the wrapper, told `follow` (at a stop, or at a cut
   once told `followed`), prints `caf-run: following run-<id> on mac to its end` and asks
   `follow=run-<id>` again until its run's row ends, then ends as that row's line says; only
-  past its own wait does it print the not-followed line and exit 69. A wrapper that
+  past its own wait does it print the not-followed line and exit 69. A cut stream does not
+  cancel a followed job, so an INT (a person's Ctrl-C) or a TERM asks it (F-562): the wrapper
+  asks `cancel=run-<id>`, prints `caf-run: interrupted; cancel asked run-<id>` (the plug's
+  answer) and exits 130 or 143. A wrapper that
   got its `started` line never runs the command itself. One ask's bound is its wait, the
   job's timeout and 300 s.
 
@@ -275,6 +278,18 @@ defmodule CodingAgentFramework.Runs do
   fi
   # F-304: whether the paths `--fetch` named came back, once the end is read.
   fetched() { [ -z "$fetch" ] || printf 'caf-run: fetch %s\n' "$1" >&2; }
+  # F-562: a cut stream keeps a followed run's job, so a person's Ctrl-C (INT) or an end asked
+  # (TERM) of a run on another host asks its cancel by run id. The shell runs the trap once
+  # the ask it waits on ends, which the same signal ends.
+  cancel() {
+    trap - INT TERM
+    ! timer || kill "$d" 2>/dev/null
+    c=$("$curl" -s --max-time 10 -K "$cfg" --data-urlencode "cancel=run-$id" \
+      --data-urlencode "agent=$agent" "$url" 2>/dev/null) || c=
+    printf 'caf-run: interrupted; %s\n' "${c:-unknown no_answer}" >&2
+    exit "$1"
+  }
+  [ -z "$host$pool" ] || { trap 'cancel 130' INT; trap 'cancel 143' TERM; }
   start=$(LC_ALL=C TZ=UTC "$ps" -o lstart= -p $$) || start=
   again=0 d= first= until= p=1 ordered= count= following=
   timer() { [ -n "$d" ] && kill -0 "$d" 2>/dev/null; }

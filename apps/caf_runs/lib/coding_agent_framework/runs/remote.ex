@@ -35,10 +35,12 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   **The host away.** Once the job started, a log read that fails is not yet an end: the reads
   go on, and only once they have failed for `away:` ms in a row (30 s by default) does the run
-  end `ended unknown host_away`. Its process is ended then, and the job canceled (below): the
-  job may still run on the host, so its lease is released once `Jobs` reads its end there,
-  never before (`NoRunUnleased`); a host away takes no new work meanwhile. A pool run is never
-  ended so (below).
+  end `ended unknown host_away`. Its process is ended then. A run not followed has its job
+  canceled (below): the job may still run on the host, so its lease is released once `Jobs`
+  reads its end there, never before (`NoRunUnleased`); a host away takes no new work
+  meanwhile. A followed run keeps its job and its lease (F-562, `RunFollow.tla`'s `GiveUp`):
+  its wrapper is told `follow`, and `Runs.Follow` reads the job's end from the host's status
+  file once the host answers again, as after a restart. A pool run is never ended so (below).
 
   **A pool run** (F-388, `model/tla/RemotePlace.tla`'s `PoolSpec`, `Pool.tla`'s grant). For a
   pool entry the run's job asks the pool itself: `Jobs.run/6` with `lease: %{where: :pool,
@@ -73,7 +75,13 @@ defmodule CodingAgentFramework.Runs.Remote do
   does not end when its stream is cut: it reads its run's row instead (`follow=run-<id>`). So
   a failed write to it ends the run's process with no cancel, as a stop does: the job runs on
   under its lease, and `Runs.Follow` reads its end from the host's status file once the stream
-  detaches. A Ctrl-C reads the same as a cut here, so such a job runs to its own end.
+  detaches. The row's `cut` keeps why: the failed write's reason (`timeout` for the listener's
+  write bound, `closed` for a wrapper gone), or `host_away`.
+
+  **A followed run's cancel** (F-562, `RunFollow.tla`'s `Cancel`). A Ctrl-C reads the same as
+  a cut here, so the wrapper traps it and asks `cancel=run-<id>` (`Runs.Plug`). A stream that
+  still runs is sent `{:caf_runs_cancel, from, ref}`: its process ends and its job is
+  canceled, as for a wrapper gone, and it answers `{:caf_runs_canceled, ref}`.
 
   **Its forwards** (F-334). The job's `forwards:` are the matched entry's of the app's list
   (`Runs.forwards/2`, which the plug reads), never a field of the wrapper's: sockets of this
@@ -334,6 +342,12 @@ defmodule CodingAgentFramework.Runs.Remote do
         conn = done(st, stopped(st))
         send(from, {:caf_runs_stopped, ref})
         conn
+
+      # F-562: the wrapper asked its run's cancel (`Runs.Plug`): it is gone, so its job is too.
+      {:caf_runs_cancel, from, ref} ->
+        stop(st)
+        send(from, {:caf_runs_canceled, ref})
+        st.conn
     after
       opts.poll ->
         case tick(st, opts) do
@@ -341,7 +355,7 @@ defmodule CodingAgentFramework.Runs.Remote do
             loop(st, opts)
 
           {:away, st} ->
-            stop(st)
+            cut(Map.put(st, :why, :host_away))
             done(st, "ended unknown host_away")
 
           {:gone, st} ->
@@ -416,7 +430,8 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp send_text(st, text, opts \\ nil) do
     case chunk(st.conn, text) do
       {:ok, conn} -> {:ok, %{st | conn: conn, beat: next_beat(st, opts)}}
-      {:error, _} -> {:gone, st}
+      # F-562: why the write failed is kept on the run's row (`cut/1`).
+      {:error, why} -> {:gone, Map.put(st, :why, why)}
     end
   end
 
@@ -600,8 +615,14 @@ defmodule CodingAgentFramework.Runs.Remote do
   # F-559, `RunFollow.tla`'s `Cut`: a wrapper told `followed` reads its run's row once its
   # stream is cut, so a failed write is not the run's end. The run's process ends with no
   # cancel, as at a stop: the job runs on under its lease, and the follow reads its end from
-  # the host once the stream detaches. A run not followed is canceled, as nobody reads it.
-  defp cut(%{follow: follow, started: true} = st) when follow != nil, do: abandon(st)
+  # the host once the stream detaches. So does a host away (F-562, `GiveUp`: the operator's
+  # decision reverses F-296 for a followed run). The row keeps why. A run not followed is
+  # canceled, as nobody reads it.
+  defp cut(%{follow: follow, started: true} = st) when follow != nil do
+    abandon(st)
+    Follow.cut(follow, st.run, Runs.Plug.word(st.why))
+  end
+
   defp cut(st), do: stop(st)
 
   # The end line of a run a stop ended. A job read started may run on: unknown. One never read

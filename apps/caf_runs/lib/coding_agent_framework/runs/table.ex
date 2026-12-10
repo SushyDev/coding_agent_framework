@@ -13,7 +13,9 @@ defmodule CodingAgentFramework.Runs.Table do
   past times go by, and `safe` is 1 when the run's kind may be run again. `spec` is how its job
   is sent again (Erlang terms, Base64). `reruns` counts the times it was run again,
   `missing_at` is when the host first had no record of its job, and `told` is 1 once its waiter
-  was told its end.
+  was told its end. `cut` says why its stream last ended before the run did: the failed
+  write's reason (`timeout` for the listener's write bound, `closed` for a wrapper gone), or
+  `host_away`.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
       iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)
@@ -24,19 +26,21 @@ defmodule CodingAgentFramework.Runs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id agent first_at deadline_at state line job fence key safe spec reruns missing_at
-              told)a
+              told cut)a
   @schema """
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, agent TEXT, first_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
     state TEXT NOT NULL, line TEXT, job TEXT, fence INTEGER, key TEXT, safe INTEGER NOT NULL,
-    spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL);
+    spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL, cut TEXT);
   """
+  # F-562: a file made before it gains the column.
+  @added [runs: ["cut TEXT"]]
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc "The row of run `id`, or nil."
   @spec get(db, String.t()) :: map | nil
