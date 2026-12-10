@@ -4818,8 +4818,9 @@ know a kind shows `data.text`. Every field is read from structure, never parsed 
   per question its `header`, `picked` labels and `notes`.
 - **A compact summary** (its line's `isCompactSummary`): at its line's time, `text`, the
   `trigger` and `pre_tokens` of the boundary line before it, and `sections`, `[%{title, text}]`
-  only when the summary's numbered headings are exactly those one of the pinned version's
-  compaction prompts asks for, in its order; else nil, and the panel shows `text` whole.
+  when the summary has `<n>. <title>:` headings numbered 1 to n in order, whatever their titles
+  (FEAT-162); else nil, and the panel shows `text` whole. The CLI tier's `/compact` test fails
+  when the pinned version's compaction prompt stops asking for numbered headings.
 - **Injected blocks**: `Intake.Injected.split/1` answers the same `typed` text the request
   rule reads and one widget per removed block (`injected.task_notification`,
   `injected.subagent_handback`, `injected.hook_feedback`, `injected.system_reminder`, and

@@ -1,0 +1,258 @@
+defmodule CodingAgentFramework.Cli.LifecycleTest do
+  # The account lifecycle beyond F-507's limits (`docs/build-notes/F-545.md`): a limit seconds
+  # away, a plan put on hold and back, a login lost, credentials removed, a model's own limit,
+  # server errors and a timeout, and a real `/compact`. Each test records its screens
+  # (`record_screen!/4`), the source of the 2.1.322 fixtures, and asserts what caf reads today.
+  # A reading caf gets wrong is a finding of the note, not a fix here.
+  use CodingAgentFramework.CliCase, async: true
+
+  alias CodingAgentFramework.ScriptedApi
+
+  @go_on "Your turn stopped at a usage limit"
+  @token {"POST", "platform.claude.com", "/v1/oauth/token"}
+  # What a refused refresh answers (F-506, S-66).
+  @refused {400, %{error: "invalid_grant", error_description: "Refresh token revoked"}}
+  # The refresh answer 2.1.322 reads as an account on hold (its `jqn` schema): `invalid_grant`
+  # or `access_denied`, the description `account_on_hold`, and a link on claude.ai.
+  @on_hold {400,
+            %{
+              error: "invalid_grant",
+              error_description: "account_on_hold",
+              error_uri: "https://claude.ai/restricted"
+            }}
+  @renewed {200,
+            %{
+              access_token: "sk-ant-oat01-cli-tier-renewed",
+              refresh_token: "sk-ant-ort01-cli-tier-renewed",
+              expires_in: 28_800,
+              scope: "user:inference user:profile user:sessions:claude_code",
+              token_type: "Bearer"
+            }}
+
+  test "a 5-hour limit seconds away: the CLI waits, goes on by itself, and caf clears it" do
+    script = %{"limsec" => [{:limit_soon, "five_hour", 45}, {:text, "Back after the reset."}]}
+    ctx = start_cli_tree!("limsec", script)
+    go!(ctx, "limsec", "You've hit your")
+    record_screen!(ctx, ctx.main, "limit-seconds-wait", inspect(reading(ctx, ctx.main)))
+
+    # The wait with its subscription suffix reads as the CLI's own wait (new-14's first form).
+    assert {:ok, %{state: :usage_limit_wait}} = reading(ctx, ctx.main)
+    assert %{"window" => "five_hour"} = await_mark!(ctx)
+
+    # Past the reset the line reads "Continuing shortly", and caf reads it as idle (finding).
+    await_screen!(ctx, ctx.main, "Continuing shortly", 180_000)
+    record_screen!(ctx, ctx.main, "limit-seconds-past", inspect(reading(ctx, ctx.main)))
+    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+
+    await_screen!(ctx, ctx.main, "Back after the reset.", 300_000)
+    record_screen!(ctx, ctx.main, "limit-seconds-went-on", inspect(reading(ctx, ctx.main)))
+    await_cleared!(ctx)
+    refute transcript(ctx, ctx.main) =~ @go_on
+    assert prompts(ctx) == []
+  end
+
+  test "a plan put on hold mid-session, then renewed: what the CLI shows and caf reads" do
+    script = %{
+      "planon" => [{:text, "Working."}],
+      "planoff" => [{:error, 401, "OAuth access token is invalid"}],
+      "planback" => [{:text, "Back on the plan."}]
+    }
+
+    ctx = start_cli_tree!("plan", script)
+    go!(ctx, "planon", "Working.")
+
+    # 2.1.322 shows the refresh's on-hold answer as an expired login, not as a hold.
+    ScriptedApi.put_accounts(ctx.api, Map.new([{@token, @on_hold}]))
+    message!(ctx, "go planoff", "Login expired · Please run /login")
+    record_screen!(ctx, ctx.main, "plan-on-hold", inspect(reading(ctx, ctx.main)))
+    # Read as an ended turn: no prompt, no mark, the account not held (findings).
+    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    assert mark(ctx, ctx.main) == nil
+    assert prompts(ctx) == []
+
+    # Renewed, the refresh answers again, but the session does not take it up: the next turn
+    # shows the expired login again, so only a new login brings it back (finding).
+    ScriptedApi.put_accounts(ctx.api, Map.new([{@token, @renewed}]))
+    logins = count(ctx, "Please run /login")
+    assert {:ok, _} = op(ctx, :message, [ctx.main, "go planback"])
+
+    await!(
+      ctx,
+      "an answer or another login notice",
+      fn ->
+        if capture(ctx, ctx.main) =~ "Back on the plan." or
+             count(ctx, "Please run /login") > logins,
+           do: {:ok, :shown},
+           else: {:not_yet, reading(ctx, ctx.main)}
+      end,
+      240_000
+    )
+
+    record_screen!(ctx, ctx.main, "plan-renewed", inspect(reading(ctx, ctx.main)))
+    refute capture(ctx, ctx.main) =~ "Back on the plan."
+    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+  end
+
+  test "a login lost mid-session: the CLI says the login expired, and caf reads an ended turn" do
+    script = %{
+      "authon" => [{:text, "Working."}],
+      "authoff" => [{:error, 401, "OAuth access token has been revoked"}]
+    }
+
+    ctx = start_cli_tree!("auth", script, accounts: Map.new([{@token, @refused}]))
+    go!(ctx, "authon", "Working.")
+    message!(ctx, "go authoff", "Login expired · Please run /login")
+    record_screen!(ctx, ctx.main, "login-lost", inspect(reading(ctx, ctx.main)))
+    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    # No login prompt opens while the session runs (F-506 new-16).
+    assert prompts(ctx, kind: "login") == []
+  end
+
+  test "an account's credentials removed while a session runs on it: not logged in at once" do
+    script = %{"rmon" => [{:text, "Working."}], "rmoff" => [{:text, "Still answering."}]}
+    ctx = start_cli_tree!("removed", script, accounts: Map.new([{@token, @refused}]))
+    go!(ctx, "rmon", "Working.")
+    File.rm!(Path.join(config_dir(ctx, "one"), ".credentials.json"))
+
+    # The CLI reads the file again before the next turn and finds no login; no call is made.
+    message!(ctx, "go rmoff", "Not logged in · Please run /login")
+    record_screen!(ctx, ctx.main, "credentials-removed", inspect(reading(ctx, ctx.main)))
+    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    refute capture(ctx, ctx.main) =~ "Still answering."
+    assert prompts(ctx, kind: "login") == []
+  end
+
+  test "a limit on one model only: caf marks the agent and the whole account" do
+    ctx = start_cli_tree!("limopus", %{"limopus" => [{:limit, "seven_day_opus", 4 * 86_400}]})
+    go!(ctx, "limopus", "You've hit your Opus limit", "opus")
+    await_screen!(ctx, ctx.main, "What do you want to do?", 60_000)
+    record_screen!(ctx, ctx.main, "limit-model-menu", inspect(reading(ctx, ctx.main)))
+    # The menu reads only while its rule is bare. In some runs the CLI draws its usage warning
+    # in the rule, and then the menu is not read (finding).
+    assert match?({:ok, %{kind: :usage_limit_menu}}, reading(ctx, ctx.main)) or
+             reading(ctx, ctx.main) == {:unknown, {:unrecognized, "2.1.322"}}
+
+    assert %{"window" => "seven_day_opus"} = await_mark!(ctx)
+    # The account's row holds the model's limit as its own (F-506 new-17).
+    assert %{limit_window: "seven_day_opus"} = usage(ctx, "one")
+  end
+
+  test "server errors: 500, overloaded and a timeout end the turn, and caf reads it as idle" do
+    script = %{
+      "e500" => [{:error, 500}],
+      "e529" => [{:error, 529}],
+      "stall" => [{:stall, 30_000}]
+    }
+
+    # Two retries keep the test short; the screens are those of the last retry's end.
+    env = [{"CLAUDE_CODE_MAX_RETRIES", "2"}, {"API_TIMEOUT_MS", "4000"}]
+    ctx = start_cli_tree!("errors", script, env: env)
+    go!(ctx, "e500", "API Error: 500")
+
+    # Each scenario ends its turn with its own line; the timeout's names no API Error.
+    for {name, shown} <- [
+          {"e500", "API Error: 500"},
+          {"e529", "API Error: 529"},
+          {"stall", "Request timed out (API_TIMEOUT_MS=4000ms"}
+        ] do
+      if name != "e500", do: assert({:ok, _} = op(ctx, :message, [ctx.main, "go #{name}"]))
+      await_idle_with!(ctx, shown)
+      record_screen!(ctx, ctx.main, "error-#{name}", inspect(reading(ctx, ctx.main)))
+      assert mark(ctx, ctx.main) == nil
+    end
+
+    assert prompts(ctx) == []
+  end
+
+  test "a real /compact: the summary's numbered sections are the ones the prompt asks for" do
+    ctx = start_cli_tree!("compact", %{"work" => [{:text, "Noted."}]})
+    go!(ctx, "work", "Noted.")
+    type!(ctx, ctx.main, "/compact")
+    await_screen!(ctx, ctx.main, "Compacted", 180_000)
+
+    [asked] = for %{scenario: "compact", titles: t} <- ScriptedApi.requests(ctx.api), do: t
+    assert asked != [], "2.1.322's compaction prompt asks for no numbered headings"
+
+    widget =
+      await!(
+        ctx,
+        "the compact summary's widget",
+        fn ->
+          case CodingAgentFramework.conversation(ctx.config.instance, ctx.main) do
+            {:ok, %{entries: entries}} ->
+              found = for %{widget: %{kind: "compact.summary"} = w} <- entries, do: w
+              if found == [], do: {:not_yet, length(entries)}, else: {:ok, List.last(found)}
+
+            other ->
+              {:not_yet, other}
+          end
+        end,
+        60_000
+      )
+
+    assert Enum.map(widget.data.sections || [], & &1.title) == Enum.map(asked, &elem(&1, 1)),
+           "the summary's sections differ from the prompt's headings: #{widget.data.text}"
+  end
+
+  # Starts the main with `go <name>` on `model` and waits until its screen shows `shown`.
+  defp go!(ctx, name, shown, model \\ "sonnet") do
+    op(ctx, :start_main, [ctx.project, ctx.main, "go #{name}", model])
+    answer_trust(ctx, ctx.main)
+    await_screen!(ctx, ctx.main, shown, 180_000)
+  end
+
+  defp count(ctx, text), do: length(String.split(capture(ctx, ctx.main), text)) - 1
+
+  defp message!(ctx, text, shown) do
+    assert {:ok, _} = op(ctx, :message, [ctx.main, text])
+    await_screen!(ctx, ctx.main, shown, 240_000)
+  end
+
+  defp await_idle_with!(ctx, shown) do
+    await_reading!(
+      ctx,
+      ctx.main,
+      "the turn ended with #{shown}",
+      fn ->
+        case reading(ctx, ctx.main) do
+          {:ok, %{state: :idle}} = idle ->
+            if capture(ctx, ctx.main) =~ shown, do: {:ok, idle}, else: {:not_yet, idle}
+
+          other ->
+            {:not_yet, other}
+        end
+      end,
+      300_000
+    )
+  end
+
+  defp await_mark!(ctx) do
+    await_reading!(
+      ctx,
+      ctx.main,
+      "the limit's mark",
+      fn ->
+        case mark(ctx, ctx.main) do
+          %{"until" => _} = mark -> {:ok, mark}
+          other -> {:not_yet, other}
+        end
+      end,
+      60_000
+    )
+  end
+
+  defp await_cleared!(ctx) do
+    await_reading!(
+      ctx,
+      ctx.main,
+      "the mark and the account's limit cleared",
+      fn ->
+        case {mark(ctx, ctx.main), usage(ctx, "one")} do
+          {nil, %{limited_until: nil}} = cleared -> {:ok, cleared}
+          other -> {:not_yet, other}
+        end
+      end,
+      120_000
+    )
+  end
+end

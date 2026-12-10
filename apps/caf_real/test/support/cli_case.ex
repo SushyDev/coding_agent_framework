@@ -38,19 +38,42 @@ defmodule CodingAgentFramework.CliCase do
   @doc """
   Starts the scripted server with `script` and the example app's tree against it, as
   `RealCase.start_tree!/3` does, in a new home. Answers `RealCase`'s context with `api` added.
-  """
-  def start_cli_tree!(name, script) do
-    home = TestHost.test_dir()
+  Options: `accounts:`, the server's account answers that differ, and `env:`, more variables
+  for the CLI's environment (`API_TIMEOUT_MS`, `CLAUDE_CODE_MAX_RETRIES`).
 
-    {:ok, api} =
-      ExUnit.Callbacks.start_supervised(
-        {ScriptedApi, dir: Path.join(home, "api"), script: script}
-      )
+  With `CAF_CLI_RECORDS` set, the test's records folder (`RealCase.record_screen!/4`) is copied
+  there at its end, so its captures outlive the test VM's directory and can become fixtures.
+  """
+  def start_cli_tree!(name, script, opts \\ []) do
+    home = TestHost.test_dir()
+    server = [dir: Path.join(home, "api"), script: script, accounts: opts[:accounts] || %{}]
+    {:ok, api} = ExUnit.Callbacks.start_supervised({ScriptedApi, server})
 
     for account <- ~w(one two), do: seed!(Path.join([home, "accounts", account, "claude"]))
-    launch = %{"user" => TestHost.user(), "claude" => wrapper!(home, ScriptedApi.env(api))}
+    vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
+    launch = %{"user" => TestHost.user(), "claude" => wrapper!(home, vars)}
     ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
+
+    if keep = System.get_env("CAF_CLI_RECORDS") do
+      ExUnit.Callbacks.on_exit(fn -> File.cp_r(RealCase.records_dir(ctx), keep) end)
+    end
+
     Map.put(ctx, :api, api)
+  end
+
+  @doc "Account `account`'s config directory in the test's home."
+  def config_dir(ctx, account), do: Path.join([ctx.home, "accounts", account, "claude"])
+
+  @doc """
+  Types `text` into agent `name`'s pane and presses Enter, as a person at the pane does: for a
+  command caf has no call for, such as `/compact`.
+  """
+  def type!(ctx, name, text) do
+    tmux = TestHost.program!(:tmux)
+    socket = ["-S", Path.join(ctx.home, "tmux.sock"), "send-keys", "-t", "=#{name}:"]
+    {_, 0} = System.cmd(tmux, socket ++ ["-l", text])
+    {_, 0} = System.cmd(tmux, socket ++ ["Enter"])
+    :ok
   end
 
   defp seed!(dir) do

@@ -933,21 +933,6 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     end)
   end
 
-  # Compaction prompts' section titles in 2.1.322's bundle, in order: the whole and the recent
-  # summary's, and the summary of a part with its last two titles of its own.
-  @firsts [
-    "Primary Request and Intent",
-    "Key Technical Concepts",
-    "Files and Code Sections",
-    "Errors and fixes",
-    "Problem Solving",
-    "All user messages",
-    "Pending Tasks"
-  ]
-  @titles [
-    @firsts ++ ["Current Work", "Optional Next Step"],
-    @firsts ++ ["Work Completed", "Context for Continuing Work"]
-  ]
   # What the release writes after the summary, each ending its last section.
   @trailers ~r/\n\nIf you need specific details from before compaction \(like exact code snippets, error messages, or content you generated\), read the full transcript at: |\n\nNote: part of the earlier conversation was too large to include and is NOT covered by this summary|\n\nNote: (?:\d+ tool results? \(|The text of \d+ refused or stopped call)|\nContinue the conversation from where it left off without asking the user any further questions\.|\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim\./
 
@@ -955,14 +940,14 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   The `compact.summary` widget of a compact summary's `text`, with `compact`, the `trigger` and
   `pre_tokens` of the compaction's boundary line before it (nil when this read did not hold
   it). `sections` is `[%{title, text}]` when the summary, after the release's `Summary:` line,
-  has exactly the numbered headings (`1. <title>:` at a line's start) one of 2.1.322's
-  compaction prompts asks for, in its order; else nil, and a panel shows `text` whole. The
-  model writes the summary, so a near match is never split.
+  has numbered headings (`<n>. <title>:` at a line's start) numbered 1 to n in order, whatever
+  their titles; else nil, and a panel shows `text` whole. Titles are not checked: the model
+  writes them, and a release's compaction prompt may word them otherwise.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
-      iex> w = Fold.compact("Summary:\\n1. Primary Request and Intent:\\n  Ship it.", nil)
+      iex> w = Fold.compact("Summary:\\n1. Intent:\\n  Ship it.\\n2. Next:\\n  Test.", nil)
       iex> {w.kind, w.data.trigger, w.data.sections}
-      {"compact.summary", nil, nil}
+      {"compact.summary", nil, [%{title: "Intent", text: "Ship it."}, %{title: "Next", text: "Test."}]}
   """
   @spec compact(String.t(), map | nil) :: Widget.t()
   def compact(text, compact) do
@@ -979,9 +964,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp sections(text) do
     with [_, body] <- String.split(text, "Summary:\n", parts: 2),
          body = body |> String.split(@trailers, parts: 2) |> hd(),
-         heads = Regex.scan(~r/^(\d+)\. ([^\n:]+):/m, body, return: :index),
-         titles = Enum.map(heads, fn [_, _, {at, len}] -> binary_part(body, at, len) end),
-         true <- titles in @titles,
+         [_ | _] = heads <- Regex.scan(~r/^(\d+)\. ([^\n:]+):/m, body, return: :index),
          true <- Enum.with_index(heads, 1) |> Enum.all?(&numbered?(body, &1)) do
       starts = Enum.map(heads, fn [{at, _} | _] -> at end) ++ [byte_size(body)]
 

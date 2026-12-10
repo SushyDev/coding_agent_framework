@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  Sonnet 5.5 · Claude Max
+ ▝▝   ▝▝   /work/limsecrtpszm7
+
+
+❯ go limsec
+
+  [delivery faf9e486-5809-4543-a3fe-eb8df867bc48]
+  ⎿  You've hit your 5-hour limit · resets 12:21am (UTC)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 12:21am · esc to cancel
+
+✻ Worked for 0s · done 12:20 AM
+
+● Auto mode lets Claude handle permission prompts automatically — Claude checks each tool call for risky actions and prompt injection before executing. Actions Claude identifies as safe are
+  executed, while actions Claude identifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude can make mistakes that allow harmful commands to
+  run, it's recommended to only use in isolated environments. Shift+Tab to change mode.
+
+● Usage limit reset · Continuing automatically
+
+● Back after the reset.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+✢ Roosting… (running Stop hooks… 1/2 · 0s)
+  ⎿  Tip: Start with small features or bug fixes, tell Claude to propose a plan, and verify its suggested edits
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── limsecrtpszm7-main ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle)
