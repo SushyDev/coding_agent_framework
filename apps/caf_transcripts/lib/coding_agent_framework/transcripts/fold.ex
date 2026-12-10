@@ -323,33 +323,61 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   @doc """
-  The reply of the turn that the first prompt holding `mark` began, in `bytes` (whole lines of
-  a transcript): an interactive delegate's report, the reply to its brief (F-137). Answers
-  `:absent` while no prompt holds `mark`, else `{:ok, %{reply: text | nil, closed: closed,
-  ended: ended}}`: the last reply that ended a message of that turn (`stop_reason` `end_turn`);
-  whether a later user entry began another turn, which closes it: a prompt, or a notification
-  that starts a turn (a waiter's text); and whether Claude Code's turn-end line
-  (`turn_duration`) follows that reply, which ends the turn whatever still runs in the
-  background (F-269). A text queued into the running turn (a waiter's `queued_command`
-  attachment) joins it, as Claude Code takes it there.
+  The reply to the first prompt holding `mark`, in `bytes` (whole lines of a transcript): an
+  interactive delegate's report, the reply to its brief (F-137). Answers `:absent` while no
+  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress}}`.
+
+  The report is the reply of the first turn of its chain that ended with no background work
+  open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
+  began: a turn that ended while a background command or subagent of it still ran is not the
+  agent's answer, since that work's end wakes it. Another turn (a person's prompt, a waiter's
+  message) is not in the chain, and the chain goes on after it. Work is open at a turn's end
+  when the fold holds it in `shells`, or a subagent in state `:background`.
+
+  - `reply`: the last reply that ended a message of the chain's current turn (`stop_reason`
+    `end_turn`), or nil;
+  - `closed`: whether a later user entry began another turn after it: a prompt, or a
+    notification that starts a turn;
+  - `ended`: whether Claude Code's turn-end line (`turn_duration`) follows that reply (F-269);
+  - `open`: the work still open at that turn's end (each a summary), `[]` when none. A turn
+    that ended with work open is never the report;
+  - `at`: the index of the report's turn among the turns from `mark` (`turns/2`'s), or nil
+    while the chain is open;
+  - `progress`: the chain's turns that ended with work open, oldest first, each `%{uuid,
+    text}` of its last reply: progress, never a report.
+
+  A text queued into the running turn (a waiter's `queued_command` attachment) joins it, as
+  Claude Code takes it there.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> brief = ~s({"type":"user","message":{"content":"Review it. [delivery b-1]"}}\\n)
       iex> reply = ~s({"type":"assistant","message":{"id":"m1","stop_reason":"end_turn",) <>
       ...>   ~s("content":[{"type":"text","text":"Done."}]}}\\n)
-      iex> Fold.reply_to(brief <> reply, "[delivery b-1]")
-      {:ok, %{reply: "Done.", closed: false, ended: false}}
+      iex> {:ok, turn} = Fold.reply_to(brief <> reply, "[delivery b-1]")
+      iex> Map.take(turn, [:reply, :closed, :ended, :open])
+      %{reply: "Done.", closed: false, ended: false, open: []}
       iex> done = ~s({"type":"system","subtype":"turn_duration","durationMs":900}\\n)
-      iex> Fold.reply_to(brief <> reply <> done, "[delivery b-1]")
-      {:ok, %{reply: "Done.", closed: false, ended: true}}
+      iex> {:ok, turn} = Fold.reply_to(brief <> reply <> done, "[delivery b-1]")
+      iex> {turn.ended, turn.at}
+      {true, 0}
       iex> later = ~s({"type":"user","message":{"content":"And now?"}}\\n)
-      iex> Fold.reply_to(brief <> reply <> later, "[delivery b-1]")
-      {:ok, %{reply: "Done.", closed: true, ended: false}}
+      iex> {:ok, turn} = Fold.reply_to(brief <> reply <> later, "[delivery b-1]")
+      iex> {turn.reply, turn.closed, turn.at}
+      {"Done.", true, 0}
       iex> Fold.reply_to(reply, "[delivery b-1]")
       :absent
   """
   @spec reply_to(binary, String.t()) ::
-          :absent | {:ok, %{reply: String.t() | nil, closed: boolean, ended: boolean}}
+          :absent
+          | {:ok,
+             %{
+               reply: String.t() | nil,
+               closed: boolean,
+               ended: boolean,
+               open: [String.t()],
+               at: non_neg_integer | nil,
+               progress: [%{uuid: String.t() | nil, text: String.t()}]
+             }}
   def reply_to(bytes, mark) do
     lines = bytes |> String.split("\n") |> Enum.drop(-1)
 
@@ -358,16 +386,87 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         :absent
 
       {_, [first | rest]} ->
-        {fold, closed, ended} =
-          Enum.reduce_while(rest, {line(new(), first), false, false}, fn l, {f, _, ended} ->
-            if opens?(l),
-              do: {:halt, {f, true, ended}},
-              else: {:cont, {line(f, l), false, turn_end(l, ended)}}
+        chain = %{
+          fold: line(new(), first),
+          i: 0,
+          in: true,
+          ended: false,
+          last: nil,
+          done: nil,
+          progress: []
+        }
+
+        chain =
+          Enum.reduce_while(rest, chain, fn l, c ->
+            if opens?(l) do
+              c = turn_over(c, true)
+
+              if c.done,
+                do: {:halt, c},
+                else: {:cont, next_turn(c, l)}
+            else
+              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended)}}
+            end
           end)
 
-        reply = fold.last_reply && fold.last_reply.text
-        {:ok, %{reply: reply, closed: closed, ended: ended and reply != nil}}
+        {:ok, chain_answer(chain)}
     end
+  end
+
+  # The chain's current turn ended: by a later turn (`closed`), or read at the end of the bytes.
+  # A turn of the chain with no work open is the report's; one with work open is progress.
+  defp turn_over(%{in: false} = c, _closed), do: c
+
+  defp turn_over(c, closed) do
+    reply = c.fold.last_reply
+    text = reply && reply.text
+    open = open_work(c.fold)
+    ended = closed or (c.ended and text != nil)
+
+    cond do
+      not ended ->
+        %{c | last: %{reply: text, closed: false, ended: false, open: open, at: nil}}
+
+      open == [] ->
+        %{c | done: %{reply: text, closed: closed, ended: c.ended and text != nil, at: c.i}}
+
+      true ->
+        progress = if text, do: c.progress ++ [%{uuid: reply.uuid, text: text}], else: c.progress
+        last = %{reply: text, closed: closed, ended: c.ended and text != nil, open: open, at: nil}
+        %{c | progress: progress, last: last}
+    end
+  end
+
+  # A later turn: in the chain when a background task's notification began it. The fold goes on,
+  # so the work it holds stays open across turns; each turn has a reply of its own.
+  defp next_turn(c, l) do
+    fold = line(%{c.fold | last_reply: nil}, l)
+    own = Enum.any?(line_texts(l), &notification/1)
+    %{c | fold: fold, i: c.i + 1, in: own, ended: false}
+  end
+
+  defp chain_answer(c) do
+    c = if c.done, do: c, else: turn_over(c, false)
+
+    answer =
+      case c do
+        %{done: %{} = done} -> Map.put(done, :open, [])
+        %{last: %{} = last} -> last
+      end
+
+    Map.put(answer, :progress, c.progress)
+  end
+
+  # The background work a fold holds open: its commands and its subagents in the background.
+  defp open_work(fold) do
+    shells = for {_, sh} <- fold.shells, do: sh.summary || "a background command"
+
+    agents =
+      for {_, a} <- fold.subagents,
+          a.state == :background,
+          do: a.description || a.type || "a background subagent"
+
+    shells ++ agents
   end
 
   # Claude Code ends a turn's lines with its own `system` line `turn_duration`, after the reply

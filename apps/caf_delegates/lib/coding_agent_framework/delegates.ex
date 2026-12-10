@@ -105,7 +105,18 @@ defmodule CodingAgentFramework.Delegates do
   **The report** is handed to `Mailbox` (`Mailbox.report/5`) under the brief's uuid, to the
   agent row's parent, and the row's `report` is then `taken`; until `Mailbox` takes it, it is
   `held`, with its text, and handed again at each cue. The row keeps how the report was taken
-  (`taken_by`, F-202): `result`, `transcript` (its process gone first) or `turn_end`.
+  (`taken_by`, F-202): `result`, `transcript` (its process gone first), `turn_end` or
+  `open_work` (F-543, below).
+
+  **An interactive report waits for its background work** (F-543, `Delegate.tla`'s ReportReady
+  and OpenBound): its report is the reply of the first turn of its chain (the brief's turn,
+  then each turn a background task's notification began) that ended with no background command
+  or subagent open (`Transcripts.Fold.reply_to/2`). The reply of a chain's turn that ended with
+  work open goes to the parent at once as progress, a notice under its turn's key, never as the
+  report. When no turn closes the chain within `open_bound:` from this process's first read of
+  its latest open turn, or the process is gone with its work open, the row is `finished` with
+  the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
+  open and holds the last reply.
 
   **An ended delegate**: once no process of it may live, a failed one at once (it is never
   resumed again), one whose start was refused after its call reached `Sessions` at once too
@@ -180,6 +191,8 @@ defmodule CodingAgentFramework.Delegates do
   @margin 120_000
   # F-437: how long a finished delegate stays quiet before it ends by itself, by default.
   @end_bound 600_000
+  # F-543: 4 h, longer than the longest gate run a delegate waits on in the background.
+  @open_bound 14_400_000
 
   # The effort a delegate starts at when its caller names none (F-508): a delegate's work is a
   # unit with a brief, which medium serves at a lower cost than the CLI's own default.
@@ -232,7 +245,9 @@ defmodule CodingAgentFramework.Delegates do
   pass after it alike (F-360): each read takes what is left of it, a read with none left is not
   made, and the step ends as a read that failed ends it, deciding nothing more. It is logged
   once, and the settle goes on to the next row. With `end_bound:` (ms, default 600 000), how
-  long a finished delegate stays quiet before it ends by itself (F-437).
+  long a finished delegate stays quiet before it ends by itself (F-437). With `open_bound:` (ms,
+  default 14 400 000), how long an interactive delegate's report chain may stay open with
+  background work before its row is settled with a notice in place of a report (F-543).
 
   It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
   (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
@@ -625,6 +640,11 @@ defmodule CodingAgentFramework.Delegates do
           # stop was handed on.
           end_bound: Keyword.get(opts, :end_bound, @end_bound),
           quiet: %{},
+          # F-543: an interactive delegate's report chain open with background work, past
+          # `open_bound:` from when this process first read its latest turn so: row id to that
+          # turn's key and the read's time.
+          open_bound: Keyword.get(opts, :open_bound, @open_bound),
+          open_work: %{},
           # The turns of a delegate's own told to its parent: row id to their keys. Mailbox
           # holds the keys; this only spares it a repeat at each cue.
           turns: %{},
@@ -1777,11 +1797,17 @@ defmodule CodingAgentFramework.Delegates do
 
   defp interactive_turns(s, row, agent) do
     case turns_read(s, row, agent, row.resume_uuid || row.brief_uuid) do
-      {:ok, turns, s} ->
+      {:ok, {turns, report}, s} ->
         turns = ended_turns(s, row, agent, turns)
         s = answer_turns(s, row, agent, turns)
-        # The first is the report's turn, never its own.
-        own = for t <- Enum.drop(turns, 1), t.own and is_binary(t.uuid), do: t
+        # The report's turn is never its own (F-543: the first of its chain that ended with no
+        # background work open). One before it was told as progress, under the same key.
+        own =
+          for {t, i} <- Enum.with_index(turns),
+              i > 0,
+              i != report,
+              t.own and is_binary(t.uuid),
+              do: t
 
         if row.status == "finished" and row.report == "taken",
           do: tell_turns(s, row, agent, own),
@@ -1815,9 +1841,9 @@ defmodule CodingAgentFramework.Delegates do
       _ ->
         {turn, s} = turn_of(s, agent, uuid)
 
-        with {:ok, {:ok, %{}}} <- turn,
+        with {:ok, {:ok, %{} = chain}} <- turn,
              {:ok, bytes} <- report_turn(s, agent, uuid) do
-          turns = Fold.turns(bytes, &Waiter.marks/1)
+          turns = {Fold.turns(bytes, &Waiter.marks/1), chain.at}
           s = if is_integer(at), do: put_in(s.own[row.id], {at, turns}), else: s
           {:ok, turns, s}
         else
@@ -1911,8 +1937,9 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # An interactive delegate's report (F-137, `Delegate.tla`'s ReportAnswersTheBrief): the reply
-  # of the turn its brief, or its word to go on, began, read from its transcript, once that
-  # turn has ended: a later turn closed it, its turn-end line follows the reply (F-269), or its
+  # of the turn its brief, or its word to go on, began, read from its transcript, or of the
+  # first own turn after it when that turn ended with background work open (F-543), once that
+  # turn has ended with none open: a later turn closed it, its turn-end line follows the reply (F-269), or its
   # session reads its turn ended (`Delegate.tla`'s ReportTurnEnded). Never the transcript's
   # last reply, which a person's later turn gives. Its process gone with no such reply, it is
   # resumed once, as a headless one is. A read that fails decides nothing.
@@ -1931,8 +1958,13 @@ defmodule CodingAgentFramework.Delegates do
          # word goes on with the turn (`go_on/5`), whose reply is the report.
          false <- acts?(agent, turn) and interactive_limit(s, agent) != :none do
       reply = with {:ok, %{reply: text}} when is_binary(text) <- turn, do: text, else: (_ -> nil)
+      open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
 
       cond do
+        # F-543: its process gone with background work open, no turn will close the chain.
+        open != [] and Agents.free?(agent) ->
+          finish(s, row, "finished", {:notice, open_notice(row, reply, open, :gone)}, "open_work")
+
         reply && Agents.free?(agent) ->
           finish(s, row, "finished", {:reply, reply, %{}}, "transcript")
 
@@ -1945,8 +1977,11 @@ defmodule CodingAgentFramework.Delegates do
         Agents.free?(agent) ->
           resume(s, row, agent, brief != :absent)
 
-        reply && (turn_closed?(turn) or turn_ended?(s, agent)) ->
+        reply && open == [] && (turn_closed?(turn) or turn_ended?(s, agent)) ->
           finish(s, row, "finished", {:reply, reply, %{}}, "turn_end")
+
+        open != [] ->
+          s |> tell_progress(row, agent, turn) |> open_bound(row, reply, open, turn)
 
         true ->
           s
@@ -1954,6 +1989,81 @@ defmodule CodingAgentFramework.Delegates do
     else
       _unread -> s
     end
+  end
+
+  # F-543 (`Delegate.tla`'s ReportReady): a turn of the report's chain that ended with
+  # background work open is not the agent's answer; the work's end wakes it. Its reply goes to
+  # the parent as progress, a notice under its turn's key, the key a turn of its own after the
+  # report would use, so `Mailbox` takes each once and it is never told again as one.
+  defp tell_progress(s, row, agent, {:ok, %{progress: progress}}) do
+    told =
+      Enum.reduce(progress, Map.get(s.turns, row.id, MapSet.new()), fn
+        %{uuid: uuid, text: text}, told when is_binary(uuid) ->
+          if MapSet.member?(told, uuid) or not progress_told(s, row, agent, uuid, text),
+            do: told,
+            else: MapSet.put(told, uuid)
+
+        _turn, told ->
+          told
+      end)
+
+    put_in(s.turns[row.id], told)
+  end
+
+  defp progress_told(s, row, agent, uuid, text) do
+    text =
+      "Delegate #{row.name}, in progress (its turn ended with background work still " <>
+        "running; this is not its report):\n\n" <> text
+
+    key = "turn:#{s.host}:#{uuid}"
+    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, key: key, kind: :notice))
+  end
+
+  # F-543 (`Delegate.tla`'s OpenBound): the chain open past `open_bound:`, from when this
+  # process first read its latest turn ended with work open (in memory: a restart starts it
+  # again). A command that never ends would hold the report for ever, so the row is settled
+  # with the framework's notice, which names the work and holds the last reply, never as the
+  # report. A later turn of the chain starts the bound again. One wake at the bound; not a poll.
+  defp open_bound(s, row, reply, open, {:ok, turn}) do
+    key = List.last(turn.progress)[:uuid] || {:open, reply}
+    now = s.clock.()
+
+    since =
+      case s.open_work[row.id] do
+        %{key: ^key, since: since} ->
+          since
+
+        _ ->
+          Process.send_after(self(), :deadline, s.open_bound)
+          now
+      end
+
+    if now - since >= s.open_bound do
+      notice = open_notice(row, reply, open, {:bound, s.open_bound})
+      s = finish(s, row, "finished", {:notice, notice}, "open_work")
+      %{s | open_work: Map.delete(s.open_work, row.id)}
+    else
+      put_in(s.open_work[row.id], %{key: key, since: since})
+    end
+  end
+
+  defp open_notice(row, reply, open, why) do
+    lead =
+      case why do
+        :gone ->
+          "its process is gone while background work it started was still open"
+
+        {:bound, ms} ->
+          "its turn ended with background work still open, and no turn closed it within " <>
+            "#{div(ms, 1000)} s"
+      end
+
+    last =
+      if reply,
+        do: "Its last reply, which is not a report:\n\n" <> reply,
+        else: "It has no reply."
+
+    "Delegate #{row.name} has no report: #{lead} (#{Enum.join(open, "; ")}). " <> last
   end
 
   # The transcript shows the turn ended: a later turn closed it, or Claude Code's turn-end line

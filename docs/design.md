@@ -3529,9 +3529,20 @@ carries goes as a pointer to its file (F-155, "The launch").
   `stop_hook_summary`; checked against each pinned Claude Code version) follows the reply, or its
   session file reads its turn ended. A background command the turn started may run on after the
   turn, and the session file then reads `shell`, which `Delegates` reads as a turn not ended; the
-  turn-end line ends the report's turn whatever runs, so a report is never held behind a hung
-  command, as a headless one's is not ("A background command outlives its report"; `Delegate.tla`'s
-  `ReportTurnEnded`, `Break_Delegate_BackgroundHolds`, F-269). A message due to the delegate
+  turn-end line ends the turn whatever the file reads (`Delegate.tla`'s `ReportTurnEnded`, F-269).
+  But a turn that ended while a background command or subagent it started still runs is not the
+  agent's answer: Claude Code wakes it with that work's `<task-notification>`, and it goes on in
+  a new turn (F-543). The report is the reply of the first turn of its chain that ended with no
+  such work open; the chain is the brief's turn, then each turn a task's notification began. A
+  person's or a message's turn is not in the chain, and the chain goes on after it. The reply of
+  a chain's turn that ended with work open goes to the parent at once as progress, under its
+  turn's key. The wait has a bound: past `open_bound:` (default 4 h) from `Delegates`'s first
+  read of the latest such turn, or at once when its process is gone with the work open, the row
+  is `finished` with the framework's notice in place of a report (`taken_by` `open_work`), which
+  names the open work and holds the last reply (`Delegate.tla`'s `ReportReady`, `OpenBound`,
+  `NoReportFromOpenTurn`, `FirstClosedReported`, `Break_Delegate_OpenTaken`). A command an own
+  turn started after the report runs on as a headless one's does ("A background command
+  outlives its report"; `Break_Delegate_BackgroundHolds`). A message due to the delegate
   still goes by its transports' own rules. Never the transcript's last reply: a person may have
   typed a turn of their own since (`Delegate.tla`'s `ReportAnswersTheBrief`,
   `Break_Delegate_LastReply`). Once its marked line is found, `Delegates` keeps that line's

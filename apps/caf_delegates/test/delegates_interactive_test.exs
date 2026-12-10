@@ -405,6 +405,117 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
   end
 
+  # F-543, `Delegate.tla`'s ReportReady and NoReportFromOpenTurn: the brief's turn started a
+  # background command and ended, waiting on it, with its turn-end line. That turn is not the
+  # report: its reply goes to the parent as progress. The command's end began a turn of its own,
+  # which ended with no work open: its reply is the report, and it is not told as its own.
+  test "a turn that ended with background work open is progress; the report comes after",
+       ctx do
+    {id, name, u, path} = open_turn(ctx)
+
+    {:ok, [progress]} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        nonempty(turn_notices(ctx))
+      end)
+
+    assert %{to_agent: "main", reply_to: "key:turn:test:r-wait", text: told} = progress
+    assert told =~ "Delegate #{name}, in progress"
+    assert told =~ "The suite is still running; I'll continue when it ends."
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    lines(path, [
+      user(task_done("b-1", "tu-1")),
+      Map.put(reply("m2", "All 12 tests pass. Report: done."), "uuid", "r-report"),
+      turn_end()
+    ])
+
+    assert {:ok, %{text: "All 12 tests pass. Report: done.", taken_by: "turn_end"}} =
+             cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+    assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+    assert [%{reply_to: "key:turn:test:r-wait"}] = turn_notices(ctx)
+  end
+
+  # F-543, `Delegate.tla`'s OpenBound: the command never ends, so no turn closes the chain. Past
+  # `open_bound:` from the first read of that turn, the row is settled with the framework's
+  # notice, which names the open work and holds the last reply, never as the report.
+  test "a chain open past its bound is settled with a notice, never as the report", ctx do
+    {id, name, _u, _path} = open_turn(ctx)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+
+    assert {:ok, %{taken_by: "open_work", text: text}} =
+             cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+    assert text =~ "Delegate #{name} has no report: its turn ended with background work"
+    assert text =~ "(mix test)"
+    assert text =~ "which is not a report:\n\nThe suite is still running"
+  end
+
+  # F-543: its process gone while the work its turn left open ran, no turn will close the chain:
+  # the row is settled at once with the notice, never with the waiting turn's reply as report.
+  test "a process gone with background work open is settled with a notice", ctx do
+    {id, name, _u, _path} = open_turn(ctx)
+    assert {:ok, _} = Sessions.stop(ctx.dopts[:sessions], name)
+
+    assert {:ok, %{taken_by: "open_work", text: text}} =
+             cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+    assert text =~ "its process is gone while background work it started was still open"
+  end
+
+  # The brief's turn of an interactive delegate: a `Bash` call in the background, its result
+  # naming its task, and a reply that waits on it, then the turn-end line.
+  defp open_turn(ctx) do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.",
+               interactive: true
+             )
+
+    text = "Go.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    input = %{"command" => "mix test", "description" => "mix test", "run_in_background" => true}
+    call = %{"type" => "tool_use", "id" => "tu-1", "name" => "Bash", "input" => input}
+    result = %{"type" => "tool_result", "tool_use_id" => "tu-1", "content" => "Started."}
+
+    lines(path, [
+      user(text),
+      %{"type" => "assistant", "message" => %{"id" => "m0", "content" => [call]}},
+      %{
+        "type" => "user",
+        "toolUseResult" => %{"backgroundTaskId" => "b-1"},
+        "message" => %{"content" => [result]}
+      },
+      Map.put(
+        reply("m1", "The suite is still running; I'll continue when it ends."),
+        "uuid",
+        "r-wait"
+      ),
+      turn_end()
+    ])
+
+    {id, name, u, path}
+  end
+
+  defp turn_end, do: %{"type" => "system", "subtype" => "turn_duration", "durationMs" => 900}
+
+  defp task_done(task, call) do
+    "<task-notification>\n<task-id>#{task}</task-id>\n<tool-use-id>#{call}</tool-use-id>\n" <>
+      "<status>completed</status>\n</task-notification>"
+  end
+
   # F-200: an interactive delegate is run as a main session is (role `parent`), but it is a
   # delegate: its launch line has `--effort`, and its settings file says no git instructions.
   # F-275: and no Remote Control, neither the flag nor in its overlay.

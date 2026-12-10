@@ -72,12 +72,24 @@
 (* (ReportAnswersTheBrief). Later rows to it go by its waiter or the typed *)
 (* write, as to a main session (Delivery.tla's Delivery_Launch).          *)
 (*                                                                         *)
-(* Its report's turn ends at the transcript's turn-end line after the      *)
-(* reply (F-269), as a headless one's ends at its result (F-184): a        *)
-(* background command the turn started may run on after it (`shell`, its   *)
-(* session file's state), and a hung one never ends (BackgroundEnds has no *)
-(* fairness). BackgroundHolds reads the session file instead, and the      *)
-(* report waits behind the command for ever (ReportArrives fails).         *)
+(* A turn ends at the transcript's turn-end line after its reply (F-269), *)
+(* as a headless one's ends at its result (F-184). A background command   *)
+(* the turn started may run on after it (`shell`). A turn that ended with *)
+(* background work open is not the agent's answer: the work's end wakes   *)
+(* it, a turn of its own (F-543). So an interactive report is the reply of *)
+(* the first turn of its chain that ended with no background work open    *)
+(* (`reportTurn`): the brief's turn (or the word to go on's), or an own turn    *)
+(* that followed it. A person's turn is never in the chain. A turn that   *)
+(* ended with work open goes to the parent as progress, a notice under its *)
+(* turn's key (left abstract for the brief's turn, as any notice's        *)
+(* delivery). A hung command never ends (BackgroundEnds has no fairness), *)
+(* so past the app's bound (OpenBound, fair) the row is settled with a     *)
+(* notice that says so and holds the last reply, never as the report      *)
+(* (rsrc "bound"). NoReportFromOpenTurn, ReportFromFirstClosedTurn and    *)
+(* FirstClosedReported; OpenTaken takes the reply of a turn that ended    *)
+(* with work open. BackgroundHolds also waits until the session file no   *)
+(* longer reads `shell`, which an own turn after the report's may hold for *)
+(* ever (ReportArrives fails).                                             *)
 (*                                                                         *)
 (* A delegate idle with no report (F-150, item 14): a turn of its may end *)
 (* with nothing the framework reads as its report (TurnEndsBare: an       *)
@@ -96,10 +108,12 @@
 (* last reply goes to the parent as a notice in Mailbox, once per such    *)
 (* turn, stored under the turn's key (its result's uuid), which Mailbox   *)
 (* takes once (`keys`, as F-150's idle notice is); never as the report,   *)
-(* which stays the reply of the brief's turn. The notice comes only once  *)
-(* the report is handed on, so it never goes before it. TurnToldOnce,     *)
-(* TurnNotReport and TurnNoticed. TurnNotReport's guard is ReplyTurn's,    *)
-(* which Break_Delegate_LastReply removes.                                *)
+(* unless it is the report's turn (`reportTurn`, above), which is not told as  *)
+(* its own. A turn after the report's turn is told only once the report   *)
+(* is handed on, so it never goes before it; one before it, which ended   *)
+(* with work open, is progress, told at once. TurnToldOnce, TurnNotReport *)
+(* and TurnNoticed. TurnNotReport's guard is ReplyTurn's, which           *)
+(* Break_Delegate_LastReply removes.                                      *)
 (*                                                                         *)
 (* A start idempotent per branch (F-150): a second start of a delegate    *)
 (* whose session is live answers that delegate and writes nothing, so it  *)
@@ -293,6 +307,7 @@ Breaks == {
     "StartOwedInMemory",     \* the parent owed a queued start's outcome is kept in memory only
     "StartNoKey",            \* a queued start's outcome is told under no key Mailbox checks
     "BackgroundHolds",       \* an interactive report's turn ends by its session file (F-269)
+    "OpenTaken",             \* the report is the reply of a turn that ended with work open (F-543)
     "NoGate",                \* Mailbox marks a row to a delegate whose seat is free (F-301)
     "NoClosing",             \* the seat frees on one read, the gate open in between
     "AskWhileFree",          \* a seat is asked for with the row still free
@@ -380,6 +395,9 @@ VARIABLES
     bound,        \* in memory: d -> the bound passed since Delegates read it quiet
     cut,          \* ghost: delegates ended while their live process had something due
     unrep,        \* ghost: delegates a parent's stop ended with no report (F-454)
+    \* F-543: the report's turn
+    reportTurn,        \* the transcript: d -> the first turn of its report's chain that ended with
+                  \*   no background work open: "none", "brief" or "own"
     \* Delivery's, for the reports: row d is d's report
     row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong
 
@@ -395,7 +413,7 @@ dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
 endVars == <<bound, cut, unrep>>
 vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
-          endVars>>
+          endVars, reportTurn>>
 
 \* The parent's process Mailbox sees: one number per process.
 ParentProc == IF parentRuns THEN parentStops + 1 ELSE 0
@@ -525,6 +543,7 @@ Init ==
     /\ waitAsk = [d \in Delegates |-> FALSE] /\ askGrant = [d \in Delegates |-> FALSE]
     /\ startRel = [d \in Delegates |-> FALSE] /\ turnHeld = [d \in Delegates |-> 0]
     /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {}
+    /\ reportTurn = [d \in Delegates |-> "none"]
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -786,9 +805,29 @@ Report(d, src) ==
 NoReport == UNCHANGED <<held, dvars, rsrc>>
 
 \* The turn the report is read from: the reply to the brief's key, the
-\* result of the turn the brief or the word to go on started. LastReply
-\* reads the transcript's last reply, whatever turn it ends.
-ReplyTurn(d) == IF Break = "LastReply" THEN reply[d] ELSE "brief"
+\* result of the first turn of its chain (the brief's or the word to go on's,
+\* then its own turns) that ended with no background work open (F-543).
+\* LastReply reads the transcript's last reply, whatever turn it ends; a read
+\* before any such turn (OpenTaken's) is of a turn that ended with work open.
+ReplyTurn(d) ==
+    CASE Break = "LastReply" -> reply[d]
+      [] reportTurn[d] = "none"   -> "open"
+      [] OTHER               -> reportTurn[d]
+
+\* A turn of d that ends with `sh` its background work closes its report's
+\* chain: no report yet, no turn of the chain closed it before, and no
+\* background command runs on. A person's turn is never in the chain.
+Closes(d, sh) ==
+    /\ status[d] \in {"starting", "running", "resuming"} /\ reportTurn[d] = "none"
+    /\ d \notin sh
+
+\* F-543: each step keeps `reportTurn`, but a turn of the chain that ends and
+\* closes it: the brief's (proc working) or its own (proc own).
+TurnKept ==
+    reportTurn' = [d \in Delegates |->
+                IF /\ proc[d] \in {"working", "own"} /\ proc'[d] = "idle"
+                   /\ Closes(d, shell')
+                  THEN reply'[d] ELSE reportTurn[d]]
 
 Settle(d, s) ==
     /\ status' = [status EXCEPT ![d] = Outcome(d, s)]
@@ -904,14 +943,17 @@ OwnWakes(d) ==
                    leaseVars, dvars>>
 
 \* That turn ends with its last reply and its result, which the log or the
-\* transcript keeps, and its Stop event comes.
+\* transcript keeps, and its Stop event comes. An interactive one may end
+\* with a background command it started still running (F-543). The turn
+\* that closes the report's chain is the report's, not told as its own.
 OwnTurnEnds(d) ==
     /\ proc[d] = "own"
     /\ proc' = [proc EXCEPT ![d] = "idle"]
     /\ reply' = [reply EXCEPT ![d] = "own"]
-    /\ ownDone' = ownDone \cup {<<d, woken[d]>>}
+    /\ shell' \in IF d \in Interactive THEN {shell, shell \cup {d}} ELSE {shell}
+    /\ ownDone' = IF Closes(d, shell') THEN ownDone ELSE ownDone \cup {<<d, woken[d]>>}
     /\ stops' = IF up THEN stops \cup {d} ELSE stops
-    /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, kills, shell, persons, rsrc,
+    /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, kills, persons, rsrc,
                    callVars, idles, overdue, told, keys, againStarts, woken, ownTold, leaseVars,
                    dvars>>
 
@@ -933,11 +975,15 @@ DelegateKilled(d) ==
 \* background command runs it reads `shell`, which holds the report.
 ReportTurnEnded(d) == d \notin shell \/ Break # "BackgroundHolds"
 
+\* F-543: a report is read only once a turn of its chain ended with no
+\* background work open. OpenTaken reads it from any turn that ended.
+ReportReady(d) == IF Break = "OpenTaken" THEN reply[d] # "none" ELSE reportTurn[d] # "none"
+
 \* The Stop event is the cue to read the report. Only a running delegate's
 \* row changes, so the event and the transcript fallback give one report.
 StopHandled(d) ==
     /\ up /\ d \in stops
-    /\ status[d] = "running" => ReportTurnEnded(d)
+    /\ status[d] = "running" => ReportReady(d) /\ ReportTurnEnded(d)
     \* F-542: the event is read through the session, which a taken agent row no longer names.
     /\ status[d] = "running" => sess[d] # "taken"
     /\ stops' = stops \ {d}
@@ -950,9 +996,22 @@ StopHandled(d) ==
 \* A restart lost the Stop event: the transcript's reply is the report.
 TranscriptRead(d) ==
     /\ up /\ Break # "NoTranscriptFallback"
-    /\ status[d] = "running" /\ reply[d] # "none" /\ d \notin stops /\ ReportTurnEnded(d)
+    /\ status[d] = "running" /\ ReportReady(d) /\ d \notin stops /\ ReportTurnEnded(d)
     /\ sess[d] # "taken"
     /\ status'= [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
+    /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
+                   callVars, policyVars>>
+
+\* F-543: the chain is still open past the app's bound: a turn of it has a
+\* reply, but none ended with no background work open (a command that never
+\* ends, a process gone with its work, or a later turn a person or a message
+\* began). The row is settled with the framework's notice, which says so and
+\* holds the last reply, never as the report. Time is abstract: the bound
+\* passes, so the step is fair.
+OpenBound(d) ==
+    /\ up /\ status[d] = "running" /\ call[d] = "none"
+    /\ reply[d] # "none" /\ reportTurn[d] = "none"
+    /\ status' = [status EXCEPT ![d] = "finished"] /\ Report(d, "bound")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
                    callVars, policyVars>>
 
@@ -1006,9 +1065,12 @@ IdleTold(d) ==
                    againStarts, woken, ownDone, ownTold, leaseVars, dvars>>
 
 \* An own turn's last reply goes to the parent once the report is handed
-\* on: a notice stored under the turn's key, which Mailbox takes once.
+\* on: a notice stored under the turn's key, which Mailbox takes once. One
+\* that ended before the report's chain closed, with work open, is progress,
+\* told at once (F-543).
 TurnTold(d, n) ==
-    /\ up /\ <<d, n>> \in ownDone /\ Stored(d) /\ TurnKey(d, n) \notin keys
+    /\ up /\ <<d, n>> \in ownDone /\ TurnKey(d, n) \notin keys
+    /\ Stored(d) \/ (status[d] = "running" /\ reportTurn[d] = "none")
     /\ keys' = keys \cup {TurnKey(d, n)}
     /\ ownTold' = [ownTold EXCEPT ![<<d, n>>] = @ + 1]
     /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue, told,
@@ -1262,6 +1324,7 @@ Mailboxes(d) ==
 Framework(d) ==
     \/ CallAnswered(d) \/ CallGivesUp(d) \/ Settled(d) \/ InputWritten(d)
     \/ StopHandled(d) \/ TranscriptRead(d) \/ HeldStored(d) \/ KillSeen(d) \/ OrphanSettled(d)
+    \/ OpenBound(d)
     \/ DelegateEnds(d) \/ BoundPasses(d) \/ IdleTold(d)
     \/ \E n \in 1..MaxWakes : TurnTold(d, n)
     \/ StartTold(d) \/ StartCleared(d)
@@ -1305,18 +1368,18 @@ EndsKept ==
 \* framework takes Delegates' memory of it too.
 Next ==
     \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
-       /\ UNCHANGED <<cut, unrep>>
-    \/ Steps /\ UNCHANGED seatVars /\ EndsKept
-    \/ \E d \in Delegates : Seat(d) /\ EndsKept
-    \/ \E d \in Delegates : BoundPasses437(d)
+       /\ UNCHANGED <<cut, unrep, reportTurn>>
+    \/ Steps /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept
+    \/ \E d \in Delegates : Seat(d) /\ EndsKept /\ TurnKept
+    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED reportTurn
 
 \* Sessions decides a call it took, and a delegate reads its stdin. A call
 \* that waits is taken or reaches its deadline. The agent's call and the
 \* handler's end need not happen. K is a step from before F-301, which leaves
 \* the seat's state as it is; E is a seat's step. Each keeps F-437's bound as
 \* Next does.
-K(A) == A /\ UNCHANGED seatVars /\ EndsKept
-E(A) == A /\ EndsKept
+K(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept
+E(A) == A /\ EndsKept /\ TurnKept
 
 Fairness ==
     /\ WF_vars(K(FrameworkStarts)) /\ WF_vars(K(ParentRuns)) /\ WF_vars(K(TurnEnds))
@@ -1327,6 +1390,7 @@ Fairness ==
          /\ WF_vars(K(CallAnswered(d)))
          /\ WF_vars(K(Settled(d))) /\ WF_vars(K(InputWritten(d))) /\ WF_vars(K(InputTaken(d)))
          /\ WF_vars(K(StopHandled(d))) /\ WF_vars(K(TranscriptRead(d)))
+         /\ WF_vars(K(OpenBound(d)))
          /\ WF_vars(K(HeldStored(d)))
          /\ WF_vars(K(KillSeen(d))) /\ WF_vars(K(DelegateEnds(d)))
          /\ WF_vars(K(OrphanSettled(d)))
@@ -1344,7 +1408,7 @@ Fairness ==
          /\ WF_vars(E(MessageMarked(d))) /\ WF_vars(E(MessageTaken(d)))
          /\ WF_vars(E(MessageTurnEnds(d)))
          \* F-437: Delegates' wake at the bound.
-         /\ WF_vars(BoundPasses437(d))
+         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED reportTurn)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1367,7 +1431,8 @@ TypeOK ==
     /\ waitAsk \in [Delegates -> BOOLEAN] /\ askGrant \in [Delegates -> BOOLEAN]
     /\ startRel \in [Delegates -> BOOLEAN] /\ turnHeld \in [Delegates -> Nat]
     /\ reply \in [Delegates -> {"none", "brief", "person", "own"}]
-    /\ rsrc \in [Delegates -> {"none", "brief", "person", "own"}]
+    /\ rsrc \in [Delegates -> {"none", "brief", "person", "own", "open", "bound"}]
+    /\ reportTurn \in [Delegates -> {"none", "brief", "own"}]
     /\ call \in [Delegates -> {"none", "start", "resume", "lease"}]
     /\ sched \in [Delegates -> {"none", "queued"}] /\ owed \in [Delegates -> BOOLEAN]
     /\ atOnce \in [Delegates -> BOOLEAN] /\ startTold \in [Delegates -> Nat]
@@ -1508,11 +1573,24 @@ IdleNoticed == \A d \in Delegates : Idle(d) ~> (told[d] >= 1 \/ ~Idle(d))
 \* restarts come (F-155) ...
 TurnToldOnce == \A t \in Turns : ownTold[t] <= 1
 
-\* ... never as its report: the report is the brief's turn's reply ...
-TurnNotReport == \A d \in Delegates : rsrc[d] # "own"
+\* ... never as its report, unless it closed the report's chain (F-543) ...
+TurnNotReport == \A d \in Delegates : rsrc[d] = "own" => reportTurn[d] = "own"
 
 \* ... and always: every own turn that ended is told.
 TurnNoticed == \A t \in Turns : t \in ownDone ~> ownTold[t] >= 1
+
+\* F-543: a report is never the reply of a turn that ended with background
+\* work open ...
+NoReportFromOpenTurn == \A d \in Delegates : rsrc[d] # "open"
+
+\* ... it is the reply of the first turn of its chain that ended with none
+\* open, never a later one's ...
+ReportFromFirstClosedTurn ==
+    \A d \in Delegates : rsrc[d] \in {"brief", "own"} => rsrc[d] = reportTurn[d]
+
+\* ... and once that turn has ended, its reply is taken as the report.
+FirstClosedReported ==
+    \A d \in Delegates : (status[d] = "running" /\ reportTurn[d] # "none") ~> rsrc[d] = reportTurn[d]
 
 \* A start answered queued at once has its outcome told to its parent at most
 \* once, whatever restarts come (F-170) ...

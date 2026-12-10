@@ -229,4 +229,61 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
     assert {:ok, %{rows: [row]}} = Table.rows(db, "h", "w")
     assert row.shells == whole.shells and not Map.has_key?(row, :stops)
   end
+
+  describe "reply_to/2 with background work (F-543)" do
+    defp brief, do: line(%{"type" => "user", "message" => %{"content" => "Go. [delivery b-1]"}})
+
+    defp said(id, text, uuid) do
+      content = [%{"type" => "text", "text" => text}]
+      message = %{"id" => id, "stop_reason" => "end_turn", "content" => content}
+      line(%{"type" => "assistant", "uuid" => uuid, "message" => message})
+    end
+
+    defp turn_end, do: line(%{"type" => "system", "subtype" => "turn_duration"})
+
+    defp waited do
+      brief() <>
+        bash("tu-1", "mix test") <>
+        started("tu-1", "b1") <>
+        said("m1", "Still running.", "r-1") <> turn_end()
+    end
+
+    test "a turn that ended with a command open is progress, never the report" do
+      assert {:ok, turn} = Fold.reply_to(waited(), "[delivery b-1]")
+      assert %{reply: "Still running.", ended: true, at: nil, open: [_]} = turn
+      assert turn.progress == [%{uuid: "r-1", text: "Still running."}]
+    end
+
+    test "the turn the command's end began, ended with none open, is the report" do
+      bytes = waited() <> notice("b1", "tu-1") <> said("m2", "All pass.", "r-2") <> turn_end()
+      assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
+      assert %{reply: "All pass.", ended: true, open: [], at: 1} = turn
+      assert turn.progress == [%{uuid: "r-1", text: "Still running."}]
+    end
+
+    test "a notification queued into the turn closes the work before its end" do
+      bytes =
+        brief() <>
+          bash("tu-1", "mix test") <>
+          started("tu-1", "b1") <>
+          queued_notice("b1", "tu-1", "completed") <> said("m1", "All pass.", "r-1") <> turn_end()
+
+      assert {:ok, %{reply: "All pass.", open: [], at: 0, progress: []}} =
+               Fold.reply_to(bytes, "[delivery b-1]")
+    end
+
+    test "a person's turn is not the report, and the chain goes on after it" do
+      person = line(%{"type" => "user", "message" => %{"content" => "How is it going?"}})
+
+      bytes =
+        waited() <>
+          person <>
+          said("m2", "Still waiting.", "r-p") <>
+          turn_end() <>
+          notice("b1", "tu-1") <> said("m3", "All pass.", "r-3") <> turn_end()
+
+      assert {:ok, %{reply: "All pass.", at: 2, open: []}} =
+               Fold.reply_to(bytes, "[delivery b-1]")
+    end
+  end
 end
