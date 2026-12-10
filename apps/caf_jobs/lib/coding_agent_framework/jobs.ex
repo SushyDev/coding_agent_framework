@@ -88,7 +88,7 @@ defmodule CodingAgentFramework.Jobs do
 
   **The lease** (`docs/design.md`, "A lease"; `model/tla/Schedule.tla`). With a `scheduler:`,
   a run asks it for a lease before the copy's turn, in the class its caller names (`lease:`,
-  `%{class: :heavy | :builder | :landing, module: m, units: units}`): one request for every
+  `%{class: :heavy | :delegate | :landing, module: m, units: units}`): one request for every
   unit the job needs, so a landing's slot and lock come in one gang lease or not at all. It
   names the job's host (`where: %{host: host}`), so a slot is that host's (F-292); a pool
   lease names none ("A pool job" above). The
@@ -302,7 +302,7 @@ defmodule CodingAgentFramework.Jobs do
   between reads that failed; `:log_bytes`, the tail's size; `:fetch`, the paths to bring back,
   relative to the worktree. The fetch's rsync has the sync's timeout and lock wait. With a
   `scheduler:`, `:lease` (`%{class: class, module: module, units: units}`, the class one of
-  `:landing`, `:builder`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
+  `:landing`, `:delegate`, `:heavy`) and `:lease_wait` (ms a queued lease is waited for, 300 000
   by default); without `:lease` the run is refused `{:bad, :lease}` before any row is written.
   `:first` (F-414): the wall-clock ms of the first ask of the run this job asks again for, after
   a stop told its caller to ask again; the request carries it, so the `Scheduler` keeps the
@@ -663,7 +663,7 @@ defmodule CodingAgentFramework.Jobs do
     case Keyword.get(opts, :lease) do
       # A pool request (F-387) names no host: the grant does (Pool.tla).
       %{where: :pool, needs: needs, key: key, class: class, module: module, units: units}
-      when class in [:landing, :builder, :heavy] ->
+      when class in [:landing, :delegate, :heavy] ->
         {:ok,
          %{
            id: "job:" <> id,
@@ -686,7 +686,7 @@ defmodule CodingAgentFramework.Jobs do
       %{where: _} ->
         {:refused, {:bad, :lease}}
 
-      %{class: class, module: module, units: units} when class in [:landing, :builder, :heavy] ->
+      %{class: class, module: module, units: units} when class in [:landing, :delegate, :heavy] ->
         {:ok,
          %{
            id: "job:" <> id,

@@ -168,18 +168,21 @@ defmodule CodingAgentFramework.Config do
     `{"slot", "mac"} => 2`; a job on a host with no slot declared is refused
     `{:lease, {{:unknown_host, host}, _}}` (`Scheduler`, F-292);
   - `lease`: the units a delegate's start asks for; `%{"seat" => 1}` by default;
-  - `job_lease`: the units a job asks for, by the class its caller names (`heavy`, `builder`,
+  - `job_lease`: the units a job asks for, by the class its caller names (`heavy`, `delegate`,
     `landing`); a heavy slot each by default. A landing also takes its project's landing lock,
     `land:<project>`, which the app declares with capacity one for each project, in the same
     gang lease;
   - `nice`: the CPU niceness, 0 to 19, of what the framework launches, by lease class (`main`,
-    `landing`, `builder`, `heavy`), and `default` for what has no class (a service); a class
+    `landing`, `delegate`, `heavy`), and `default` for what has no class (a service); a class
     left out takes `default` (F-312). A main session runs at `main`'s, a delegate at
-    `builder`'s, a job and a heavy run at their lease's class's, each from its first
+    `delegate`'s, a job and a heavy run at their lease's class's, each from its first
     instruction, so all they start inherit it. The app's own node is never changed, so it keeps
     its share of the CPU however busy the agents are. `%{default: 10}` by default, the
     recommended value; `%{default: 0}` launches at the app's own niceness. A tree that lowers
     anything needs `programs` to name `nice` (`{:refused, {:no_program, :nice}}` at its start).
+    The old class `builder` as a key of `nice` or `job_lease`, of the `Scheduler`'s
+    `queue_bound` or `max_wait` under `parts`, or as a `heavy` entry's `class` is refused
+    `{:bad, at, {:renamed, :builder, :delegate}}`, `at` the option (F-552).
     A value outside 0 to 19, or a key that is not a class, is refused;
 
         iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
@@ -245,7 +248,7 @@ defmodule CodingAgentFramework.Config do
   - `heavy`: the app's heavy commands (F-171), each `%{match: regex_or_string, class: class}`
     as `CodingAgentFramework.Runs` takes them: an agent's `Bash` call whose command matches
     runs under the wrapper `<home>/bin/caf-run`, which takes a lease of that class (`heavy`,
-    `builder` or `landing`, its units the `job_lease` of the class) before it runs. Its
+    `delegate` or `landing`, its units the `job_lease` of the class) before it runs. Its
     pattern begins with `^` or `\\A` and is compiled anchored, so every branch matches only at
     the command's start (F-348, F-349). An entry `Runs.heavy/1` refuses is `{:bad, :heavy,
     {reason, i}}`, `i` its index from 0 and `reason` `:entry`, `:regex`, `:unanchored`,
@@ -566,7 +569,7 @@ defmodule CodingAgentFramework.Config do
     interval: 2_000,
     resources: %{"seat" => 4, "slot" => 2},
     lease: %{"seat" => 1},
-    job_lease: %{heavy: %{"slot" => 1}, builder: %{"slot" => 1}, landing: %{"slot" => 1}},
+    job_lease: %{heavy: %{"slot" => 1}, delegate: %{"slot" => 1}, landing: %{"slot" => 1}},
     nice: %{default: 10},
     pressure: nil,
     tool_hooks: nil,
@@ -705,6 +708,11 @@ defmodule CodingAgentFramework.Config do
 
       not operator_user?(fields) ->
         {:refused, {:bad, :operator_user}}
+
+      # F-552: the lease class `builder` is `delegate`, with no alias. An option still keyed by
+      # the old name is refused naming the new one, not read as an unknown class.
+      (at = builder_class(fields)) != nil ->
+        {:refused, {:bad, at, {:renamed, :builder, :delegate}}}
 
       # F-348, F-349: each heavy refusal names its entry, so it passes through as it is.
       not match?({:ok, _}, heavy = Runs.heavy(Map.get(fields, :heavy, []))) ->
@@ -885,7 +893,7 @@ defmodule CodingAgentFramework.Config do
       iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
       ...>   programs: %{}, env: %{path: "/bin"}, agents: false, nice: %{heavy: 15})
       iex> CodingAgentFramework.Config.nices(c)
-      %{builder: 10, default: 10, heavy: 15, landing: 10, main: 10}
+      %{delegate: 10, default: 10, heavy: 15, landing: 10, main: 10}
   """
   @spec nices(t) :: %{atom => 0..19}
   def nices(%__MODULE__{} = c),
@@ -900,6 +908,37 @@ defmodule CodingAgentFramework.Config do
       end)
 
   defp nice?(_nice), do: false
+
+  # The first option that names the old lease class `builder`: a class-keyed map (`nice`,
+  # `job_lease`, the `Scheduler`'s `queue_bound` and `max_wait` under `parts`) or a heavy
+  # entry's `class`. Nil when none does.
+  defp builder_class(fields) do
+    scheduler = with %{scheduler: %{} = opts} <- Map.get(fields, :parts, %{}), do: opts
+
+    keyed =
+      [nice: Map.get(fields, :nice), job_lease: Map.get(fields, :job_lease)] ++
+        for(
+          key <- [:queue_bound, :max_wait],
+          is_map(scheduler),
+          do: {{:parts, :scheduler, key}, scheduler[key]}
+        )
+
+    heavy = Map.get(fields, :heavy, [])
+
+    cond do
+      at =
+          Enum.find_value(keyed, fn {at, map} ->
+            is_map(map) and is_map_key(map, :builder) and at
+          end) ->
+        at
+
+      is_list(heavy) and Enum.any?(heavy, &match?(%{class: :builder}, &1)) ->
+        :heavy
+
+      true ->
+        nil
+    end
+  end
 
   defp secret_file?(nil), do: true
   defp secret_file?(path), do: path?(path)

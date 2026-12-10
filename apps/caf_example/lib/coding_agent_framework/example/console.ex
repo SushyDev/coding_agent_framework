@@ -532,7 +532,7 @@ defmodule CodingAgentFramework.Example.Console do
   the account its grant was read against, `asked on work`, which is not where a delegate a
   resume or a move put on another account runs now: its agent row names that (F-211).
 
-      lease 3: builder for app asked on work, seat 1: held by delegate laptop:12
+      lease 3: delegate for app asked on work, seat 1: held by delegate laptop:12
   """
   @spec leases(pid, boolean) :: :ok
   def leases(caf, all \\ false) do

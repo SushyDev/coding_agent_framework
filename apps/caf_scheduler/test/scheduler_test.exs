@@ -61,15 +61,15 @@ defmodule CodingAgentFramework.SchedulerTest do
 
   test "a grant within capacity, a queued request answered once, idempotent by id", ctx do
     s = start(ctx.opts)
-    assert {:ok, %{id: first}} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+    assert {:ok, %{id: first}} = Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
     # Granted at once: the reply is the answer, and no message follows.
     refute_received {:lease, "r1", _}
 
     assert {:queued, %{id: "r2", position: 1}} =
-             Scheduler.request(s, req("r2", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("r2", :delegate, %{"seat" => 1}))
 
     # Asked again: the same lease, never a second.
-    assert {:ok, %{id: ^first}} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+    assert {:ok, %{id: ^first}} = Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
 
     ended(ctx, s, "r1")
     assert_receive {:lease, "r2", {:ok, %{id: second, waited: waited}}}
@@ -252,12 +252,12 @@ defmodule CodingAgentFramework.SchedulerTest do
 
   test "inside a class the modules take turns, and an aged request goes first", ctx do
     s = start(ctx.opts, queue_bound: 4, age: nil)
-    {:ok, _} = Scheduler.request(s, req("hold", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("hold", :delegate, %{"seat" => 1}))
 
     for id <- ~w(x1 x2),
-        do: {:queued, _} = Scheduler.request(s, req(id, :builder, %{"seat" => 1}, module: "x"))
+        do: {:queued, _} = Scheduler.request(s, req(id, :delegate, %{"seat" => 1}, module: "x"))
 
-    {:queued, _} = Scheduler.request(s, req("y1", :builder, %{"seat" => 1}, module: "y"))
+    {:queued, _} = Scheduler.request(s, req("y1", :delegate, %{"seat" => 1}, module: "y"))
 
     for {done, next} <- [{"hold", "x1"}, {"x1", "y1"}, {"y1", "x2"}] do
       ended(ctx, s, done)
@@ -265,17 +265,17 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     entry = fn seq, at, module ->
-      %{seq: seq, asked_at: at, req: %{class: :builder, module: module, units: %{"seat" => 1}}}
+      %{seq: seq, asked_at: at, req: %{class: :delegate, module: module, units: %{"seat" => 1}}}
     end
 
     [old, young] = [entry.(1, 0, "x"), entry.(2, 900, "y")]
     yes = fn _ -> true end
     # The rotation would serve "y" after "x"; "x"'s request has waited past the age.
     assert {:grant, ^old, _} =
-             Queue.next([old, young], %{builder: "x"}, %{}, %{"seat" => 1}, yes, 1_000, 500)
+             Queue.next([old, young], %{delegate: "x"}, %{}, %{"seat" => 1}, yes, 1_000, 500)
 
     assert {:grant, ^young, _} =
-             Queue.next([old, young], %{builder: "x"}, %{}, %{"seat" => 1}, yes, 1_000, nil)
+             Queue.next([old, young], %{delegate: "x"}, %{}, %{"seat" => 1}, yes, 1_000, nil)
   end
 
   test "the four refusals, each final, holding nothing, and counted", ctx do
@@ -289,18 +289,18 @@ defmodule CodingAgentFramework.SchedulerTest do
     :telemetry.attach_many(handler, events, &__MODULE__.handle_event/4, self())
     on_exit(fn -> :telemetry.detach(handler) end)
 
-    s = start(ctx.opts, max_wait: %{main: 60_000, landing: 60_000, builder: 60_000, heavy: 50})
+    s = start(ctx.opts, max_wait: %{main: 60_000, landing: 60_000, delegate: 60_000, heavy: 50})
     Agent.update(ctx.gates, &put_in(&1.spent["spent"], {:spent, 1_900_000_000_000}))
 
     assert {:refused, {:allowance, 1_900_000_000_000}} =
-             Scheduler.request(s, req("s", :builder, %{"seat" => 1}, account: "spent"))
+             Scheduler.request(s, req("s", :delegate, %{"seat" => 1}, account: "spent"))
 
-    {:ok, _} = Scheduler.request(s, req("b1", :builder, %{"seat" => 1}))
-    {:queued, _} = Scheduler.request(s, req("b2", :builder, %{"seat" => 1}, account: "late"))
-    {:queued, _} = Scheduler.request(s, req("b3", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("b1", :delegate, %{"seat" => 1}))
+    {:queued, _} = Scheduler.request(s, req("b2", :delegate, %{"seat" => 1}, account: "late"))
+    {:queued, _} = Scheduler.request(s, req("b3", :delegate, %{"seat" => 1}))
 
     assert {:refused, {:queue_full, _}} =
-             Scheduler.request(s, req("b4", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("b4", :delegate, %{"seat" => 1}))
 
     {:ok, _} = Scheduler.request(s, req("h1", :heavy, %{"slot" => 2}))
     {:queued, _} = Scheduler.request(s, req("h2", :heavy, %{"slot" => 1}))
@@ -328,7 +328,7 @@ defmodule CodingAgentFramework.SchedulerTest do
            )
 
     assert_receive {:telemetry, [_, _, :refusal], %{count: 1},
-                    %{reason: :allowance, class: :builder}}
+                    %{reason: :allowance, class: :delegate}}
 
     assert_receive {:telemetry, [_, _, :grant], %{wait: _}, %{class: :heavy, module: "m"}}
   end
@@ -363,7 +363,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
   test "pressure: severe admits only a person's main session; high bars heavy runs", ctx do
     {s, set} =
-      leveled(ctx, max_wait: %{main: 60_000, landing: 60_000, builder: 50, heavy: 60_000})
+      leveled(ctx, max_wait: %{main: 60_000, landing: 60_000, delegate: 50, heavy: 60_000})
 
     set.(4)
     assert %{level: :severe, source: "kernel", at: at, unread: nil} = Scheduler.pressure(s)
@@ -384,7 +384,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
     # Barred, the request queues and says why (F-276).
     assert {:queued, %{position: 1, barred: {:pressure, :severe, %{share: 4}}}} =
-             Scheduler.request(s, req("b", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("b", :delegate, %{"seat" => 1}))
 
     # At its deadline, still barred, the refusal names the reading that set the level, in the
     # answer and in the row. Samples go on every 5 ms, so the reading is the latest.
@@ -462,11 +462,11 @@ defmodule CodingAgentFramework.SchedulerTest do
 
   test "a request past its deadline is never granted, though its timer has not fired", ctx do
     s = start(ctx.opts, max_wait: 3_000)
-    {:ok, _} = Scheduler.request(s, req("x", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("x", :delegate, %{"seat" => 1}))
 
     # One carries its caller's wait, one only its class's.
-    {:queued, _} = Scheduler.request(s, req("late", :builder, %{"seat" => 1}, wait: 2_000))
-    {:queued, _} = Scheduler.request(s, req("slow", :builder, %{"seat" => 1}))
+    {:queued, _} = Scheduler.request(s, req("late", :delegate, %{"seat" => 1}, wait: 2_000))
+    {:queued, _} = Scheduler.request(s, req("slow", :delegate, %{"seat" => 1}))
 
     # The seat frees while the Scheduler is held; it reads that cue only once the timers are in
     # its mailbox behind it, so the grant's own check is what refuses them. Every request has a
@@ -489,7 +489,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
     db = elem(Table.open(ctx.opts[:db]), 1)
     assert Table.lease(db, "late") == nil and Table.lease(db, "slow") == nil
-    assert {:ok, _} = Scheduler.request(s, req("fresh", :builder, %{"seat" => 1}))
+    assert {:ok, _} = Scheduler.request(s, req("fresh", :delegate, %{"seat" => 1}))
   end
 
   test "a request names declared resources and a holder", ctx do
@@ -499,6 +499,8 @@ defmodule CodingAgentFramework.SchedulerTest do
              Scheduler.request(s, req("x", :heavy, %{"gpu" => 1}))
 
     assert {:refused, {:bad, :class}} = Scheduler.request(s, req("x", :urgent, %{"seat" => 1}))
+    # F-552: the old class `builder` has no alias.
+    assert {:refused, {:bad, :class}} = Scheduler.request(s, req("x", :builder, %{"seat" => 1}))
     assert {:refused, {:bad, :request}} = Scheduler.request(s, %{id: "x"})
 
     assert {:refused, {:bad, :wait}} =
@@ -625,9 +627,9 @@ defmodule CodingAgentFramework.SchedulerTest do
     s = start(ctx.opts)
     assert Scheduler.waiting(s) == %{"seat" => 0, "slot" => 0, "lock" => 0}
 
-    {:ok, _} = Scheduler.request(s, req("x", :builder, %{"seat" => 1}))
-    {:queued, _} = Scheduler.request(s, req("w1", :builder, %{"seat" => 1}))
-    {:queued, _} = Scheduler.request(s, req("w2", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("x", :delegate, %{"seat" => 1}))
+    {:queued, _} = Scheduler.request(s, req("w1", :delegate, %{"seat" => 1}))
+    {:queued, _} = Scheduler.request(s, req("w2", :delegate, %{"seat" => 1}))
     assert Scheduler.waiting(s) == %{"seat" => 2, "slot" => 0, "lock" => 0}
 
     ended(ctx, s, "x")
@@ -751,7 +753,7 @@ defmodule CodingAgentFramework.SchedulerTest do
        ctx do
     {owner, asks, block} = counting_owner(self())
     s = start(ctx.opts, holders: %{"work" => owner}, resources: %{"seat" => 3})
-    for id <- ~w(a b c), do: {:ok, _} = Scheduler.request(s, req(id, :builder, %{"seat" => 1}))
+    for id <- ~w(a b c), do: {:ok, _} = Scheduler.request(s, req(id, :delegate, %{"seat" => 1}))
     Scheduler.leases(s)
     before = :counters.get(asks, 1)
 
@@ -771,7 +773,7 @@ defmodule CodingAgentFramework.SchedulerTest do
   defp held(ctx) do
     {owner, _asks, block} = counting_owner(self())
     s = start(ctx.opts, holders: %{"work" => owner}, resources: %{"seat" => 2})
-    {:ok, %{id: a}} = Scheduler.request(s, req("a", :builder, %{"seat" => 1}))
+    {:ok, %{id: a}} = Scheduler.request(s, req("a", :delegate, %{"seat" => 1}))
     assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}
 
     block.()
@@ -785,7 +787,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     # F-299's new-1: a call waits in the mailbox past its caller's bound. Its caller was
     # answered unknown; the call carries that bound, so it is refused when read, not granted.
     {s, scheduler} = held(ctx)
-    late = req("late", :builder, %{"seat" => 1})
+    late = req("late", :delegate, %{"seat" => 1})
     assert {:unknown, {:timeout, 50}} = Scheduler.request(s, late, timeout: 50)
     send(scheduler, :go)
 
@@ -796,7 +798,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
     # The seat stayed free: the next request takes it at once.
     assert {:ok, %{request_id: "next"}} =
-             Scheduler.request(s, req("next", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("next", :delegate, %{"seat" => 1}))
   end
 
   test "a request read within its caller's bound is granted, or queued, as before (F-306)",
@@ -812,7 +814,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     # The heavy run needs both seats, so it queues whichever call is read first.
-    granted = ask.("in-time", :builder, 1)
+    granted = ask.("in-time", :delegate, 1)
     queued = ask.("queued", :heavy, 2)
     assert_receive {:asking, "in-time"}
     assert_receive {:asking, "queued"}
@@ -831,8 +833,8 @@ defmodule CodingAgentFramework.SchedulerTest do
   test "a stop's drain refuses each queued request stopping, and nothing queues until reopen",
        ctx do
     s = start(ctx.opts)
-    assert {:ok, %{id: first}} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
-    assert {:queued, %{id: "r2"}} = Scheduler.request(s, req("r2", :builder, %{"seat" => 1}))
+    assert {:ok, %{id: first}} = Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
+    assert {:queued, %{id: "r2"}} = Scheduler.request(s, req("r2", :delegate, %{"seat" => 1}))
 
     assert {:ok, %{refused: 1}} = Scheduler.drain(s)
     assert_receive {:lease, "r2", {:refused, {:stopping, nil}}}
@@ -846,13 +848,13 @@ defmodule CodingAgentFramework.SchedulerTest do
              Scheduler.request(s, req("r3", :heavy, %{"slot" => 1}))
 
     assert {:ok, %{id: ^first, released_at: nil}} =
-             Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
 
     assert %{"seat" => 0} = Scheduler.waiting(s)
     assert {:ok, %{refused: 0}} = Scheduler.drain(s)
 
     assert {:ok, :open} = Scheduler.reopen(s)
-    assert {:queued, %{id: "r4"}} = Scheduler.request(s, req("r4", :builder, %{"seat" => 1}))
+    assert {:queued, %{id: "r4"}} = Scheduler.request(s, req("r4", :delegate, %{"seat" => 1}))
     refute_received {:lease, "r2", _}
   end
 
@@ -860,17 +862,17 @@ defmodule CodingAgentFramework.SchedulerTest do
        ctx do
     s = start(ctx.opts)
     start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
-    {:ok, _} = Scheduler.request(s, req("r1", :builder, %{"seat" => 1}))
-    assert {:queued, _} = Scheduler.request(s, req("r2", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}))
+    assert {:queued, _} = Scheduler.request(s, req("r2", :delegate, %{"seat" => 1}))
 
     :ok = stop_supervised(Scheduler.Drain)
     assert_receive {:lease, "r2", {:refused, {:stopping, nil}}}
 
     assert {:refused, {:stopping, nil}} =
-             Scheduler.request(s, req("r3", :builder, %{"seat" => 1}))
+             Scheduler.request(s, req("r3", :delegate, %{"seat" => 1}))
 
     start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
-    assert {:queued, _} = Scheduler.request(s, req("r4", :builder, %{"seat" => 1}))
+    assert {:queued, _} = Scheduler.request(s, req("r4", :delegate, %{"seat" => 1}))
   end
 
   # F-412, `Schedule.tla`'s Place and KeepsOrder: a request asked again after a stop carries
@@ -878,15 +880,15 @@ defmodule CodingAgentFramework.SchedulerTest do
   # it came later.
   test "a request asked with its first ask's time keeps its place in its module", ctx do
     s = start(ctx.opts)
-    {:ok, _} = Scheduler.request(s, req("held", :builder, %{"seat" => 1}))
+    {:ok, _} = Scheduler.request(s, req("held", :delegate, %{"seat" => 1}))
     first = System.os_time(:millisecond) - 10_000
-    assert {:queued, %{position: 1}} = Scheduler.request(s, req("b", :builder, %{"seat" => 1}))
+    assert {:queued, %{position: 1}} = Scheduler.request(s, req("b", :delegate, %{"seat" => 1}))
 
     assert {:queued, %{position: 1}} =
-             Scheduler.request(s, req("a", :builder, %{"seat" => 1}, first: first))
+             Scheduler.request(s, req("a", :delegate, %{"seat" => 1}, first: first))
 
     assert {:refused, {:bad, :first}} =
-             Scheduler.request(s, req("c", :builder, %{"seat" => 1}, first: "x"))
+             Scheduler.request(s, req("c", :delegate, %{"seat" => 1}, first: "x"))
 
     ended(ctx, s, "held")
     assert_receive {:lease, "a", {:ok, _}}
@@ -905,7 +907,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     test "the pressure's serve and each check are skipped, and the next check grants", ctx do
       {s, set} = leveled(ctx, interval: 60_000)
       set.(4)
-      req = req("b", :builder, %{"seat" => 1})
+      req = req("b", :delegate, %{"seat" => 1})
 
       assert {:queued, %{position: 1, barred: {:pressure, :severe, _}}} =
                Scheduler.request(s, req)
@@ -931,7 +933,7 @@ defmodule CodingAgentFramework.SchedulerTest do
       Agent.update(ctx.gates, &put_in(&1, [:spent, "x"], {:spent, 99}))
 
       assert {:unknown, :store_busy} =
-               Scheduler.request(s, req("x", :builder, %{"seat" => 1}, account: "x"))
+               Scheduler.request(s, req("x", :delegate, %{"seat" => 1}, account: "x"))
 
       # The queue's serve meets the held lock after the request queued: it waits as queued.
       assert {:queued, %{id: "main"}} = Scheduler.request(s, req("main", :main, %{"lock" => 1}))
@@ -964,8 +966,8 @@ defmodule CodingAgentFramework.SchedulerTest do
       {s, set} = leveled(ctx, interval: 60_000, notify: notify)
       set.(4)
 
-      assert {:queued, _} = Scheduler.request(s, req("r1", :builder, %{"slot" => 1}))
-      assert {:queued, _} = Scheduler.request(s, req("r2", :builder, %{"slot" => 1}))
+      assert {:queued, _} = Scheduler.request(s, req("r1", :delegate, %{"slot" => 1}))
+      assert {:queued, _} = Scheduler.request(s, req("r2", :delegate, %{"slot" => 1}))
       Agent.update(arm, fn _ -> :armed end)
 
       ExUnit.CaptureLog.capture_log(fn ->

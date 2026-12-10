@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   pure module over the `Scheduler`'s queue, which is in memory.
 
   - **Classes**, four and fixed, in this order: `:main` (a person's main session), `:landing`
-    (a landing's gates), `:builder`, `:heavy`. A class is served only when no waiting request
+    (a landing's gates), `:delegate`, `:heavy`. A class is served only when no waiting request
     of a higher class can be granted.
   - **The hold.** A grant takes no unit a waiting request of a higher class needs: the units
     those requests need are reserved beside the held ones, so a waiting landing holds the next
@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
       iex> {:grant, ^heavy, _} = Queue.next([heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> true end, 0, nil)
   """
 
-  @classes [:main, :landing, :builder, :heavy]
+  @classes [:main, :landing, :delegate, :heavy]
 
   @type entry :: %{seq: integer, asked_at: integer, req: map}
 
@@ -70,7 +70,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
       iex> e = %{req: %{class: :landing, units: %{"slot" => 1}}}
       iex> Queue.reserved([e, e], :heavy)
       %{"slot" => 2}
-      iex> long = %{req: %{class: :builder, units: %{"slot" => 1},
+      iex> long = %{req: %{class: :delegate, units: %{"slot" => 1},
       ...>   check: %{"slot" => 1, {:long, "slot"} => 1}}}
       iex> Queue.reserved([long], :heavy, %{{:long, "slot"} => 2}, %{{:long, "slot"} => 2})
       %{}

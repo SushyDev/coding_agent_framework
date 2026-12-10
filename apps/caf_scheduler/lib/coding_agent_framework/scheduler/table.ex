@@ -37,7 +37,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> alias CodingAgentFramework.Scheduler.Table
       iex> {:ok, db} = Table.open(path)
-      iex> req = %{id: "r1", class: :builder, module: "app", account: "work",
+      iex> req = %{id: "r1", class: :delegate, module: "app", account: "work",
       ...>   units: %{"seat" => 1}, holder: {"delegate", "ws:1"}, asked_at: 0}
       iex> {:ok, lease} = Table.grant(db, req, %{"seat" => 1}, %{}, 5)
       iex> {lease.id, lease.units}

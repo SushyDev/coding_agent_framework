@@ -44,10 +44,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     is a signing key of the account and `email` one of its verified emails. Without it, git
     refuses an agent's commit.
   - `scheduler`: `resources` (name to capacity, `seat` 4 and `slot` 2 by default), `lease` (a
-    delegate's start, `{"seat": 1}`), `job_lease` (by class `heavy`, `builder`, `landing`, a
+    delegate's start, `{"seat": 1}`), `job_lease` (by class `heavy`, `delegate`, `landing`, a
     slot each), and `heavy`, the heavy commands an agent's `Bash` runs under a lease (F-171):
-    each `{"match": <regular expression>, "class": "heavy" | "builder" | "landing"}`, none by
-    default. The expression is anchored at the command's start (F-348, F-349): it begins with
+    each `{"match": <regular expression>, "class": "heavy" | "delegate" | "landing"}`, none by
+    default. The old class `builder`, as a `job_lease` key or an entry's `class`, is refused
+    `{<its path>, {:renamed, :builder, :delegate}}`. The expression is anchored at the command's start (F-348, F-349): it begins with
     `^` or `\\A` and every branch matches only there, so a heredoc or a `grep` that holds its
     words is not taken, and `"^(cd \\\\S+ && )?mix test"` also takes the suite run from another
     directory. An entry `Config.new/1` refuses is `{:bad, :heavy, {reason, i}}`, `i` the index
@@ -178,7 +179,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   # A forward's `env` value: one of these words is its atom, any other string is itself.
   @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
   @locale ~r/\A[A-Za-z0-9_.@-]+\z/
-  @classes %{"heavy" => :heavy, "builder" => :builder, "landing" => :landing}
+  @classes %{"heavy" => :heavy, "delegate" => :delegate, "landing" => :landing}
   @short ~r/\A[a-z0-9][a-z0-9_-]{0,31}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
 
@@ -347,7 +348,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
 
   defp scheduler(s, known) do
     default = %{"seat" => 4, "slot" => 2}
-    jobs = %{"heavy" => %{"slot" => 1}, "builder" => %{"slot" => 1}, "landing" => %{"slot" => 1}}
+    jobs = %{"heavy" => %{"slot" => 1}, "delegate" => %{"slot" => 1}, "landing" => %{"slot" => 1}}
 
     with :ok <- known(s, @scheduler, "scheduler."),
          {:ok, resources} <- units(Map.get(s, "resources", default), "scheduler.resources"),
@@ -455,6 +456,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   end
 
   defp heavy(_, _), do: {:refused, {"scheduler.heavy", :not_a_list}}
+
+  # F-552: the lease class `builder` is `delegate`, with no alias.
+  defp heavy_entry(%{"class" => "builder"}, at, _known),
+    do: {:refused, {at <> ".class", {:renamed, :builder, :delegate}}}
 
   defp heavy_entry(%{"match" => m, "class" => c} = e, at, known)
        when is_binary(m) and is_map_key(@classes, c) do
@@ -575,6 +580,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   end
 
   defp forward_env(_, at), do: {:refused, {at, :not_an_object}}
+
+  defp job_lease(%{"builder" => _}, _resources),
+    do: {:refused, {"scheduler.job_lease.builder", {:renamed, :builder, :delegate}}}
 
   defp job_lease(classes, resources) do
     with :ok <- known(classes, Map.keys(@classes), "scheduler.job_lease.") do

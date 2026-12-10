@@ -25,7 +25,7 @@
 (* wrapper takes on its host before it runs (F-139: Jobs' wrapper).        *)
 (*                                                                         *)
 (* The classes, in order: 1 a person's main session, 2 a landing's gates,  *)
-(* 3 a builder, 4 a heavy run. No class takes back another's lease. A      *)
+(* 3 a delegate, 4 a heavy run. No class takes back another's lease. A     *)
 (* class is served only when no waiting request of a higher class can be   *)
 (* granted, and a grant takes no unit a waiting request of a higher class  *)
 (* needs: a waiting landing holds the next free unit of each resource it   *)
@@ -323,9 +323,9 @@ ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
 Landing == 2
-Builder == 3
+Delegate == 3
 Heavy == 4
-Classes == {Main, Landing, Builder, Heavy}
+Classes == {Main, Landing, Delegate, Heavy}
 
 Resources == {"seat", "slot", "lock"}
 Need(seat, slot, lock) == [seat |-> seat, slot |-> slot, lock |-> lock]
@@ -339,7 +339,7 @@ Table ==
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       [] Shape = "Mains" ->
            << [class |-> Main,    module |-> 1, account |-> "a1", units |-> Need(1, 0, 0)],
-              [class |-> Builder, module |-> 2, account |-> "a1", units |-> Need(1, 0, 0)] >>
+              [class |-> Delegate, module |-> 2, account |-> "a1", units |-> Need(1, 0, 0)] >>
       [] Shape = "Liveness" ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>

@@ -174,7 +174,7 @@ Built, each from a checked model in `model/tla/`:
   person answers by label (`CodingAgentFramework.answer/4`, the operator's `answer_startup`),
   marked first, pressed once and checked on the screen;
 - `Jobs` under the `Scheduler` (F-139): every job asks for a lease in the class its caller
-  names (a heavy run, a builder's suite, a landing's gates), its row the holder, released once
+  names (a heavy run, a delegate's suite, a landing's gates), its row the holder, released once
   `Jobs` read the job's end; a refused job is a row that says why and when to ask again; a
   heavy slot is the first fenced resource, so a start that lands late runs nothing; and a
   landing takes its slot and its project's lock in one gang lease, run by the app through
@@ -705,7 +705,7 @@ Built, each from a checked model in `model/tla/`:
   `copy_busy` refusal settles the rows owed behind it at once (F-403); a transcript's offset
   is read without waiting behind tail reads (F-405); a `Stream` that `Delegates` reads must
   have an interval (F-393); and every open message settles within the deliver bound (F-440).
-- a delegate whose report was taken ends by itself and holds no builder slot (F-437); a
+- a delegate whose report was taken ends by itself and holds no `delegate` lease (F-437); a
   parent's stop ends an idle interactive delegate with no report (F-454); stopping a delegate
   already stopped answers ok (F-461); and one heavy slot is kept for short runs, which a long
   run cannot take (F-438).

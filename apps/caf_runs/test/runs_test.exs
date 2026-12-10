@@ -361,7 +361,7 @@ defmodule CodingAgentFramework.RunsTest do
     @tag :linux_proc
     test "a granted command runs at its class's niceness", ctx do
       vm = niceness(System.pid())
-      serve(ctx, prepare: [nice: %{heavy: 14, builder: 3}])
+      serve(ctx, prepare: [nice: %{heavy: 14, delegate: 3}])
 
       assert {:ok, %{status: 0, output: out}} =
                wrapped(ctx.runs, "toolu_n", ~s[read -r s < /proc/$$/stat; echo "${s##*) }"])
