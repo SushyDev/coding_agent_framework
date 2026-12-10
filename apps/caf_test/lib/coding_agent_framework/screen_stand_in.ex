@@ -87,6 +87,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     2.1.322 reads it; `Accounts.prepare/3` writes one, F-357), it also draws every interval
     while idle or running, keys or none, as the bundle's refresh timer does. Written with
     `status_line: :still`, it draws at its start only, never after a switch;
+  - idle, at Ctrl-G it draws the garbled pane above and takes no key after, as a session whose
+    screen went bad while idle (F-503b);
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture).
 
@@ -752,6 +754,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
       idle_at=$(($(ms) + #{idle} * 1000))
       if [ $screen = limit_wait ] || [ $screen = garbled ]; then
         continue
+      elif [ $screen = idle ] && [ "$key" = $'\\a' ]; then
+        # Ctrl-G, idle: a screen no fixture matches, as a terminal left in a bad state draws.
+        screen=garbled
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
         # The marker moves; Enter answers its option, a lone Escape esc: the idle screen after,
         # or for a startup menu the next dialog, then the session as past the others.

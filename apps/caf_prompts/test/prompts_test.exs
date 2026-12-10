@@ -1135,6 +1135,53 @@ defmodule CodingAgentFramework.PromptsTest do
              Prompts.answered(ctx.prompts, agent: "alpha")
   end
 
+  # F-503b, fact 5 (`Stall.tla`'s PromptOwnerLive): a menu read on a session's screen leaves the
+  # inbox once its session ends, closed by the framework, though the row keeps the last menu.
+  test "a menu whose session ended is no prompt, and reads closed by the agent's end", ctx do
+    id = menu_prompt(ctx)
+    assert {:ok, [%{id: ^id, status: "open"}]} = Prompts.read(ctx.prompts)
+
+    # A read lists the menu, but only the inbox's own pass on a cue records its open, and a busy
+    # store skips that pass: the menu is ended only once its `opened` fact is written.
+    {:ok, _} =
+      await(
+        fn ->
+          Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+          if MapSet.member?(:sys.get_state(ctx.prompts).opened, id), do: {:ok, id}
+        end,
+        scaled(5_000)
+      )
+
+    # Its process ends with the menu drawn, killed by the pid its stand-in recorded: `Sessions`
+    # stops the row, which keeps the menu it read last.
+    {:ok, agents} = Sessions.Agents.open(Path.join(ctx.dir, "caf.db"), "test")
+    [pid] = File.ls!(Path.join(ctx.dir, "pids"))
+    {_, 0} = System.cmd("kill", [pid])
+
+    # Its close is written by the inbox's pass that no longer lists it, so the wait is on that
+    # record, not on a read that no longer lists the menu.
+    {:ok, [%{id: ^id, status: "closed", by: {:framework, :ended}}]} =
+      await(
+        fn ->
+          # As the host's sampler does: the registry read first, then its cue.
+          _ = CodingAgentFramework.Registry.read(ctx.registry)
+          Sessions.cue(ctx.sessions, %{topic: "registry:test:work", ids: []})
+          :sys.get_state(ctx.sessions)
+          Prompts.cue(ctx.prompts, %{topic: "sessions:test"})
+          row = Sessions.Agents.get(agents, "alpha")
+
+          case Prompts.answered(ctx.prompts, agent: "alpha") do
+            {:ok, %{prompts: [%{status: "closed"}] = closed}} -> {:ok, closed}
+            other -> {other, row && Map.take(row, [:status, :reason, :pid])}
+          end
+        end,
+        scaled(10_000)
+      )
+
+    assert {:ok, []} = Prompts.read(ctx.prompts)
+    assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "Yes", "sam")
+  end
+
   # F-254: a hidden prompt stays open and answerable; its mark is read only while it is open.
   test "a hidden prompt is still answered, reads closed with its answer, and unhide brings it back",
        ctx do

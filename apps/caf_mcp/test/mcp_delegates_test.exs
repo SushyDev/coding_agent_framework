@@ -628,6 +628,17 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     # ages move between reads.
     full = JSON.decode!(JSON.encode!(MCP.json(MCP.operate(ctx.mcp, "agents", %{"full" => true}))))
 
+    # The reports to each main wait, since a main here has no transport: `held` says so (F-503b).
+    {held, agents} =
+      Enum.map_reduce(full["ok"]["agents"], %{}, fn a, held ->
+        {Map.delete(a, "held"), Map.put(held, a["name"], a["held"]["why"])}
+      end)
+      |> then(fn {agents, held} -> {held, agents} end)
+
+    assert %{"main" => "its last try was refused: no_delivery"} = held
+    assert %{"lmain" => "its last try was refused: no_delivery", "app-unit-one" => nil} = held
+    full = put_in(full["ok"]["agents"], agents)
+
     expected =
       MCP.json(%{tree | agents: Enum.map(tree.agents, &Map.drop(&1, [:session_id, :host]))})
 
@@ -786,6 +797,44 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   end
 
   defp replies(entries), do: for(%{"kind" => "assistant", "text" => t} <- entries, do: t)
+
+  # F-503b, facts 2, 3 and 7 of 8 Dec: a delegate's held mailbox shows its cause and age in
+  # `agents` and `look`; past two minutes the short line's state says a message waits.
+  test "agents and look show what holds a delegate's mailbox, and since when", ctx do
+    name = start(ctx, "main", "app", "unit/one")
+    {:ok, _} = settle(ctx, 1, &(&1.state == "idle"))
+
+    until = System.os_time(:second) + 3_600
+    iso = until |> DateTime.from_unix!() |> DateTime.to_iso8601()
+    limit = %{"until" => until, "window" => "five_hour", "step" => "idle"}
+    {:ok, _} = Sessions.put_limit(ctx.sessions, name, limit)
+    assert %{"ok" => _} = tool(ctx, "main", "message", %{"to" => name, "text" => "Go on."})
+
+    why = "its session's usage limit until #{iso}"
+
+    assert %{"ok" => %{"agents" => [one]}} =
+             tool(ctx, "main", "agents", %{"detail" => true, "name" => name})
+
+    assert %{"held" => %{"why" => ^why, "since" => _}} = one
+
+    assert %{"ok" => %{"held" => %{"why" => ^why}}} =
+             tool(ctx, "main", "look", %{"agent" => name})
+
+    # Young, the short line keeps its state; three minutes old, it names the wait.
+    [line] = lines(ctx, name)
+    assert line =~ ~r/\A#{name} delegate idle parent=main/
+
+    [row] = Enum.filter(Mailbox.Table.open_rows(ctx.mtable), &(&1.to_agent == name))
+    old = System.os_time(:millisecond) - 180_000
+    :ok = Mailbox.Table.update(ctx.mtable, row.id, created_at: old)
+    [line] = lines(ctx, name)
+    assert line =~ "#{name} delegate idle · message waiting 3m: #{why} parent=main"
+  end
+
+  defp lines(ctx, name) do
+    %{"ok" => %{"agents" => lines}} = tool(ctx, "main", "agents", %{"name" => name})
+    lines
+  end
 
   test "look answers conversation entries, the event log and the bytes on request; transcript pages",
        ctx do

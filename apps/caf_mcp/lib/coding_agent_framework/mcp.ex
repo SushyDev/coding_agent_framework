@@ -139,7 +139,9 @@ defmodule CodingAgentFramework.MCP do
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
     `label` `allow` or `deny`), `resume(agent)` (a delegate whose
     process died) and `end(agent)` of a delegate (once its report is delivered; one already
-    stopped answers `ok{already_stopped}` with no claim, F-461). Each reads the delegate's
+    stopped answers `ok{already_stopped}` with no claim, F-461; a start waiting at a usage limit,
+    which the tree does not hold yet, is ended by its parent as `Delegates.waiting/2` names it
+    and answers `ok{stopped}`, F-503b). Each reads the delegate's
     state (`Delegates.fix_state/3`), checks an answer's `request` against that state's `held`
     (an id it does not hold is refused `{:not_held, id}` with no claim, F-148, so the next
     answer, with the right id, is taken), checks what the fix needs of that state
@@ -1437,7 +1439,7 @@ defmodule CodingAgentFramework.MCP do
          true <-
            not filter.full or caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
          {:ok, tree} <- mod.agents(server, timeout: ctx.step, all: filter.all) do
-      tree = %{tree | agents: with_dialogs(ctx, tree.agents)}
+      tree = %{tree | agents: with_held(with_dialogs(ctx, tree.agents), mailbox_held(ctx))}
       now = System.os_time(:millisecond)
 
       cond do
@@ -1543,7 +1545,7 @@ defmodule CodingAgentFramework.MCP do
   defp fix_act(ctx, caller, agent, tool, a) do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
-         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         :ok <- may_fix(ctx, caller, agent, fix),
          {:ok, by} <- fixer(ctx, caller, agent, tool),
          {:ok, state} <- fix_state(ctx, caller, agent, tool, by),
          :ok <- held(fix, state),
@@ -1637,6 +1639,7 @@ defmodule CodingAgentFramework.MCP do
       answer =
         Map.merge(
           %{state: a.state, requests: a.waits_on, entries: look_entries(read)}
+          |> Map.merge(held_of(mailbox_held(ctx), a.name))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )
@@ -2231,6 +2234,30 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-503b: what holds each agent's rows in `Mailbox`, and since when (`Mailbox.held/2`). A
+  # read that fails shows nothing held rather than failing the tool, as does a mailbox module
+  # with no such read (a test's stand-in).
+  defp mailbox_held(%{mailbox: {mod, server}} = ctx) do
+    with true <- function_exported?(mod, :held, 2),
+         {:ok, held} <- mod.held(server, timeout: ctx.step) do
+      held
+    else
+      _ -> %{}
+    end
+  end
+
+  defp mailbox_held(_ctx), do: %{}
+
+  defp with_held(agents, held),
+    do: Enum.map(agents, &Map.merge(&1, held_of(held, &1.name)))
+
+  defp held_of(held, name) do
+    case held[name] do
+      %{why: why, since: since} -> %{held: %{why: why, since: since}}
+      _ -> %{}
+    end
+  end
+
   defp dialog_prompts(%{prompts: nil}), do: {:refused, :no_prompts}
 
   defp dialog_prompts(ctx) do
@@ -2417,13 +2444,43 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-503b (`Stall.tla`'s Stop): a start waiting at a usage limit has no agent row, so the tree
+  # does not hold it; its `end` is its parent's, or the operator's, as `Delegates` names it.
+  defp may_fix(ctx, caller, agent, fix) do
+    case Grants.may_fix?(ctx.grants, caller, agent) do
+      {:refused, {:unknown_agent, ^agent}} = unknown when fix in [:end, {:end, :force}] ->
+        case waiting_parent(ctx, agent) do
+          {:ok, parent} when parent == caller ->
+            :ok
+
+          {:ok, _parent} ->
+            if operator?(ctx, caller), do: :ok, else: {:refused, :only_parent_fixes}
+
+          _ ->
+            unknown
+        end
+
+      checked ->
+        checked
+    end
+  end
+
+  defp waiting_parent(%{delegates: {mod, server}}, agent), do: mod.waiting(server, agent)
+  defp operator?(ctx, caller), do: caller == Grants.operator(ctx.grants)
+
   # `Delegates` knows a delegate by its parent: the operator's fix acts as that parent would.
   # A main session's own fixes need `Mains`.
   defp as_parent(ctx, caller, agent) do
-    if caller == Grants.operator(ctx.grants) do
+    if operator?(ctx, caller) do
       case Grants.parent(ctx.grants, agent) do
-        {:refused, :main_has_no_parent} -> {:refused, {:not_built, :main_fix}}
-        found -> found
+        {:refused, :main_has_no_parent} ->
+          {:refused, {:not_built, :main_fix}}
+
+        {:refused, {:unknown_agent, ^agent}} = unknown ->
+          with({:refused, _} <- waiting_parent(ctx, agent), do: unknown)
+
+        found ->
+          found
       end
     else
       {:ok, caller}

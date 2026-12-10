@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   in wall-clock ms, tells that call's agent row from an earlier one; `deadline` is the
   wall-clock time it is settled by), then `running`, then `finished` (a reply is its report) or
   `failed` (a notice is) once, or `refused` with its `reason` (`left` for a waiting start a
-  person left). `brief_uuid` and `resume_uuid`
+  person left, `stopped` for one its parent stopped, F-503b). `brief_uuid` and `resume_uuid`
   are the uuids of `Mailbox`'s rows of the brief and of the word to go on, chosen before they
   are stored. `report` is `none`, then `held` with its `text` until `Mailbox` takes it, then
   `taken`; how it is delivered is `Mailbox`'s row, the reply to `brief_uuid`. `model` is what
