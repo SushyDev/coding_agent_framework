@@ -354,6 +354,58 @@ defmodule CodingAgentFramework.MailboxTest do
   end
 
   # Sessions settles the stopped row at a cue; until then the end is refused.
+  # Delivery.tla's QuietNeverWakes, QuietOnce, QuietByNextTurn and QuietKept (F-488): a quiet
+  # row starts no turn and holds no end; it rides the next waking row, delivered with it, once,
+  # in the order sent, across a restart.
+  test "a quiet row wakes no one and rides the next waking row once, through a restart", ctx do
+    {_sid, brief} = started(ctx, "d1")
+    until_taken(ctx, ["message #{brief}"])
+
+    assert {:refused, {:bad, :wake}} =
+             Mailbox.message(ctx.mailbox, "main", "d1", "fyi", wake: "no")
+
+    {:ok, {:queued, q1}} = Mailbox.message(ctx.mailbox, "main", "d1", "fyi one", wake: false)
+    {:ok, {:queued, q2}} = Mailbox.notify(ctx.mailbox, "d1", "fyi two", wake: false)
+    cue(ctx)
+
+    # Nothing goes: no turn starts, and neither row holds the agent's end.
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q1)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q2)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{brief}"]
+    assert {:ok, []} = Mailbox.open_to(ctx.mailbox, "d1")
+
+    assert {:ok, [%{id: ^q1, wake: false, status: "queued"}, %{id: ^q2, wake: false}]} =
+             Mailbox.pending(ctx.mailbox, "d1")
+
+    # A quiet row asks for no answer: its turn's result is never stored as a reply.
+    %{uuid: u1} = Table.get(ctx.mtable, q1)
+    assert {:refused, :not_a_message} = Mailbox.answered(ctx.mailbox, "d1", u1, "ok")
+
+    # A restart keeps them due, in their order.
+    GenServer.stop(ctx.mailbox)
+    Process.put(:mailbox, restart(ctx.mopts))
+    cue(ctx)
+    assert %{status: "queued"} = Table.get(ctx.mtable, q1)
+
+    # The next waking row carries both, ahead of it: one line, one turn, each delivered once.
+    {:ok, {:queued, go}} = Mailbox.message(mailbox(ctx), "main", "d1", "go")
+    assert {:ok, %{uuid: ugo}} = until(ctx, go, &(&1.status == "delivered"))
+
+    for q <- [q1, q2] do
+      assert {:ok, %{via: "ride", at: ^go}} = until(ctx, q, &(&1.status == "delivered"))
+    end
+
+    until_taken(ctx, ["message #{brief}", "message #{ugo}"])
+    assert {:ok, []} = Mailbox.pending(mailbox(ctx), "d1")
+
+    # Settled once: a later pass and restart send none of them again.
+    GenServer.stop(mailbox(ctx))
+    Process.put(:mailbox, restart(ctx.mopts))
+    cue(ctx)
+    assert HeadlessStandIn.taken(ctx.dir) == ["message #{brief}", "message #{ugo}"]
+    assert Enum.map([q1, q2], &Table.get(ctx.mtable, &1).status) == ~w(delivered delivered)
+  end
+
   defp ok_ended({:ok, :ended} = ok), do: ok
   defp ok_ended(_), do: nil
 

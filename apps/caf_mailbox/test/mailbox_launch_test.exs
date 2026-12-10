@@ -97,6 +97,30 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
   end
 
+  # Delivery.tla's QuietNeverWakes and QuietByNextTurn by a launch (F-488): a quiet row alone
+  # marks no start; the first waking row's prompt carries it ahead of its own text.
+  test "a quiet row alone marks no start, and rides the first waking row's prompt", ctx do
+    m = mailbox(ctx)
+    deadline = System.os_time(:millisecond) + 30_000
+    {:ok, {:queued, q}} = Mailbox.message(m, "d1", "main", "fyi", wake: false)
+    assert {:ok, :none} = Mailbox.launch(m, "main", deadline)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q)
+
+    {:ok, {:queued, go}} = Mailbox.message(m, "d1", "main", "go")
+    assert {:ok, %{id: ^go, uuid: ugo, text: text}} = Mailbox.launch(m, "main", deadline)
+    %{uuid: uq} = Table.get(ctx.mtable, q)
+
+    assert text ==
+             "From d1 (message): fyi\n\n[delivery #{uq}]\n\nFrom d1 (message): go\n\n[delivery #{ugo}]"
+
+    assert %{status: "sending", via: "ride", at: ^go} = Table.get(ctx.mtable, q)
+
+    # A start refused makes the carrier due again, and its ride with it, never dropped.
+    assert {:ok, "queued"} = Mailbox.launched(m, go, {:refused, :setup})
+    assert {:ok, %{again: 1}} = until(ctx, q, &(&1.status == "queued"))
+    assert %{status: "queued"} = Table.get(ctx.mtable, go)
+  end
+
   # Refused undoes the mark: a start refused makes the row due again, under its same uuid.
   # After a restart that lost the start's answer, with no agent row, the row waits for the
   # start's deadline, since the start may still write one (F-284); then no process of the start

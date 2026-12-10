@@ -78,6 +78,29 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     assert {:ok, %{via: "typed", again: 0}} = until(ctx, two, &(&1.status == "delivered"))
   end
 
+  # Delivery.tla's QuietNeverWakes, QuietByNextTurn and QuietOnce by the typed transport
+  # (F-488): a quiet row is never typed alone; the next waking row's line carries it ahead of
+  # its own text, and that row's user line settles both.
+  test "a quiet row is never typed alone, and goes in ahead of the next waking row", ctx do
+    main = main(ctx)
+    {:ok, {:queued, q}} = Mailbox.message(ctx.mailbox, "d1", "main", "fyi", wake: false)
+    cue(ctx)
+    assert %{status: "queued", via: nil} = Table.get(ctx.mtable, q)
+
+    {:ok, {:queued, go}} = Mailbox.message(ctx.mailbox, "d1", "main", "go")
+    [uq, ugo] = Enum.map([q, go], &Table.get(ctx.mtable, &1).uuid)
+    line = "From d1 (message): fyi\n\n[delivery #{uq}]\n\nFrom d1 (message): go [delivery #{ugo}]"
+    assert {:ok, [typed]} = submitted(ctx, 1)
+    assert typed == String.replace(line, "\n", "\\n")
+    assert %{status: "sending", via: "ride", at: ^go} = Table.get(ctx.mtable, q)
+
+    user_line(main, line)
+
+    for id <- [go, q] do
+      assert {:ok, %{status: "delivered"}} = until(ctx, id, &(&1.status == "delivered"))
+    end
+  end
+
   # F-188's new-3: the framework's own frame names the sender's account, read from the sender's
   # agent row, so an app passes no frame of its own for it.
   test "the frame names the sender's account from its agent row", ctx do

@@ -406,7 +406,8 @@ defmodule CodingAgentFramework do
 
   `queued` is what waits for the agent, each entry marked by its `source`: first the rows to it
   still `queued` or `sending`, oldest first, each `%{source: :framework, id, uuid, from, kind,
-  text, status, at, key}`; then Claude Code's own queue, what its transcript enqueued and did
+  text, status, at, key, wake}`, `wake` false for a row sent with `wake: false`, which waits for
+  the next row that wakes the agent (F-488); then Claude Code's own queue, what its transcript enqueued and did
   not yet take, each `%{source: :claude_code, text, at, offset, message}`. A row's `key` is the
   `key:` its send was given (`Mailbox.message/5`, `Mailbox.notify/4`), read by `Mailbox.key/1`,
   or nil for a row sent under none, so an app matches its pending send to the row by that key,
@@ -551,7 +552,8 @@ defmodule CodingAgentFramework do
         text: m.text,
         status: m.status,
         at: m.created_at,
-        key: Mailbox.key(m.reply_to)
+        key: Mailbox.key(m.reply_to),
+        wake: m.wake != 0
       }
     end
   end

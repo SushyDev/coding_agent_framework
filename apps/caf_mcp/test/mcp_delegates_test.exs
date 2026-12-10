@@ -968,6 +968,40 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
   def rules(_pair, _context, _opts), do: {:ok, []}
 
+  # F-488: `wake: false` stores a quiet row, which starts no turn; `look` shows it pending, and
+  # it goes in with the next waking row, ahead of it.
+  test "message with wake false wakes no one, shows pending in look, and rides the next", ctx do
+    start(ctx, "main", "app", "unit/one")
+    {:ok, _tree} = settle(ctx, 1, &(&1.state == "idle"))
+
+    send =
+      &tool(ctx, "main", "message", Map.merge(%{"to" => "app-unit-one", "text" => "FYI."}, &1))
+
+    assert send.(%{"wake" => "no"}) == %{"refused" => ["bad", "wake"]}
+    assert %{"ok" => ["queued", q]} = send.(%{"wake" => false})
+    Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
+    assert {:ok, %{status: "queued"}} = Mailbox.status(ctx.mailbox, q)
+
+    assert %{"ok" => %{"pending" => [%{"id" => ^q, "wake" => false, "status" => "queued"}]}} =
+             tool(ctx, "main", "look", %{"agent" => "app-unit-one"})
+
+    assert %{"ok" => ["queued", go]} = send.(%{"text" => "Go."})
+
+    {:ok, _} =
+      await(fn ->
+        Mailbox.cue(ctx.mailbox, %{topic: "stream:test", ids: []})
+
+        if Enum.all?(
+             [q, go],
+             &match?({:ok, %{status: "delivered"}}, Mailbox.status(ctx.mailbox, &1))
+           ),
+           do: {:ok, :delivered}
+      end)
+
+    assert %{via: "ride", at: ^go} = Mailbox.Table.get(ctx.mtable, q)
+    refute Map.has_key?(tool(ctx, "main", "look", %{"agent" => "app-unit-one"})["ok"], "pending")
+  end
+
   test "message stores a ref and quiet, refused by name; transcript shows the widgets", ctx do
     start(ctx, "main", "app", "unit/one")
     {:ok, tree} = settle(ctx, 1, &(&1.state == "idle"))

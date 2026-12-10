@@ -126,6 +126,14 @@ defmodule CodingAgentFramework.Mailbox do
   later still lands. A reply, a notice or an answer tells no one. A row a hand-on holds waits
   for that answer, and is read again five minutes later. The first pass after a start expires
   every row past its bound, after settling the launch rows whose reports were stored.
+  A quiet row is not given up on by the bound.
+
+  **Quiet rows** (F-488, `Delivery.tla`'s `Rides`). A row sent with `wake: false` is never
+  handed on by itself, so it starts no turn. The next waking row to the same addressee carries
+  it, by any transport but `call`: its text goes ahead of that row's, with its own delivery
+  mark, in the order the rows are picked. It is marked `sending`, `via` `"ride"`, `at` that
+  row's id, and settles as that row settles: delivered, `unknown`, or else due again, first. It
+  asks for no answer and holds no end (`open_to/3` leaves it out while `queued`).
 
   **Answers.** A delivered message's turn ends with a `result` that names its uuid; that
   result's text is stored as a reply from the delegate to the message's sender (to its parent,
@@ -316,17 +324,24 @@ defmodule CodingAgentFramework.Mailbox do
   `additionalContext` (`tool_context/6`); with no tool call before the turn ends, or to an idle
   session, it goes as a queued row does.
 
+  Option `:wake`: a boolean, true by default, else `{:refused, {:bad, :wake}}`. A message sent
+  with `wake: false` is quiet (F-488): it never starts a turn by itself. It rides the next row
+  that wakes its addressee, ahead of that row's text, and no turn answers it. A tool call's
+  context never takes it, whatever its mode.
+
       Mailbox.message(mailbox, "app-fix", "app-main", "Done.", key: "done")
       #=> {:ok, {:queued, 6}}
       Mailbox.message(mailbox, "app-fix", "app-main", "Tests pass.", ref: "F-12", quiet: true)
       #=> {:ok, {:queued, 7}}
       Mailbox.message(mailbox, "app-main", "app-fix", "Stop: the API changed.", mode: :now)
       #=> {:ok, {:queued, 8}}
+      Mailbox.message(mailbox, "app-fix", "app-main", "Still running.", wake: false)
+      #=> {:ok, {:queued, 9}}
       Mailbox.message(mailbox, "app-main", "app-done", "Rebase on main.")
       #=> {:refused, {:ended, :start_again}}
   """
   def message(mailbox, from, to, text, opts \\ []) do
-    sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet, :mode]))
+    sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet, :mode, :wake]))
     call(mailbox, {:message, from, to, text, sent}, opts)
   end
 
@@ -425,9 +440,10 @@ defmodule CodingAgentFramework.Mailbox do
   (F-155); or `:prompt`, a notice from agent `from:` (an agent of the tree), that it waits on a
   person (F-179, `Prompts`): the addressee reads it as `From <from> (prompt): <text>`, and no
   turn answers it either; or `:notify`, the framework's word to a main session to push an ask
-  to the operator's phone (F-483, `ask/4`), which no turn answers. Answers
-  `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or
-  `{:refused, reason}` with no row (`{:bad, :kind}` for another kind).
+  to the operator's phone (F-483, `ask/4`), which no turn answers. Option `:wake`: false stores
+  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Answers
+  `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
+  (`{:bad, :kind}` for another kind, `{:bad, :wake}` for a wake that is no boolean).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
       #=> {:ok, {:queued, 9}}
@@ -437,7 +453,8 @@ defmodule CodingAgentFramework.Mailbox do
   """
   def notify(mailbox, to, text, opts \\ []) do
     {key, kind} = {Keyword.get(opts, :key), Keyword.get(opts, :kind, :msg)}
-    call(mailbox, {:notify, to, text, key, kind, Keyword.get(opts, :from, @framework)}, opts)
+    {from, wake} = {Keyword.get(opts, :from, @framework), Keyword.get(opts, :wake, true)}
+    call(mailbox, {:notify, to, text, key, kind, from, wake}, opts)
   end
 
   @doc """
@@ -731,8 +748,9 @@ defmodule CodingAgentFramework.Mailbox do
   def reply(mailbox, id), do: call(mailbox, {:reply, id}, [])
 
   @doc """
-  The ids of the rows to `to` still `queued` or `sending`: `{:ok, ids}`. With `status:
-  :sending`, only those `sending`. `Sessions` reads it before a stop, through the `open_to:`
+  The ids of the rows to `to` still `queued` or `sending`: `{:ok, ids}`. A quiet row still
+  `queued` is left out (F-488): it waits for a row that wakes `to`, so it holds no stop, end or
+  seat, and is `ended` with `to`. With `status: :sending`, only those `sending`. `Sessions` reads it before a stop, through the `open_to:`
   function the embedding app hands it:
 
       open_to = fn name, which -> Mailbox.open_to(mailbox, name, status: which) end
@@ -741,6 +759,16 @@ defmodule CodingAgentFramework.Mailbox do
   """
   def open_to(mailbox, to, opts \\ []),
     do: call(mailbox, {:open_to, to, Keyword.get(opts, :status, :open)}, opts)
+
+  @doc """
+  The rows to `to` still `queued` or `sending`, in the order they go (F-488): `{:ok, rows}`, each
+  `%{id, from, kind, status, wake}`. `wake` is false for a row sent with `wake: false`, which
+  waits for the next row that wakes `to` and goes in with it. `look` shows them as `pending`.
+
+      Mailbox.pending(mailbox, "app-main")
+      #=> {:ok, [%{id: 8, from: "app-fix", kind: "msg", status: "queued", wake: false}]}
+  """
+  def pending(mailbox, to, opts \\ []), do: call(mailbox, {:pending, to}, opts)
 
   @doc """
   The keys of the calls of agent `to` that wait here now for an answer (`await/4`, a
@@ -758,7 +786,8 @@ defmodule CodingAgentFramework.Mailbox do
   words: a move under way, a usage limit and whose it is (its session's, or an account's mark),
   a finished delegate's seat not held, the last refusal of a try (a turn running, a screen the
   `Inlet` cannot place, no waiter), or else a turn not ended. An ended agent's rows end, and are
-  left out. Option `at:` (wall-clock ms, now by default) reads a limit's reset at that time.
+  left out. A quiet row (`wake: false`, F-488) waits for a carrier, so it holds nothing and is
+  left out too. Option `at:` (wall-clock ms, now by default) reads a limit's reset at that time.
 
       Mailbox.held(mailbox)
       #=> {:ok, %{"app-fix" => %{id: 12, from: "app-main", since: 1_765_240_000_000,
@@ -1018,7 +1047,7 @@ defmodule CodingAgentFramework.Mailbox do
       else: Skip.call(state, fn -> handle_request(request, from, state) end)
   end
 
-  @read_calls [:check_answer, :asked, :reply, :open_to, :held, :awaited, :widgets]
+  @read_calls [:check_answer, :asked, :reply, :open_to, :held, :pending, :awaited, :widgets]
 
   defp read?(request) when request in [:open_asks, :switch_bounds], do: true
   defp read?(request) when is_tuple(request), do: elem(request, 0) in @read_calls
@@ -1027,6 +1056,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:message, from, to, text, sent}, _from, s) do
     {key, ref, quiet} = {sent[:key], sent[:ref], Map.get(sent, :quiet, false)}
     mode = Map.get(sent, :mode, :now)
+    wake = Map.get(sent, :wake, true)
 
     with true <-
            (Enum.all?([from, to, text], &(is_binary(&1) and &1 != "")) and
@@ -1034,10 +1064,11 @@ defmodule CodingAgentFramework.Mailbox do
          true <- is_nil(ref) or (is_binary(ref) and ref =~ @ref) or {:refused, {:bad, :ref}},
          true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
+         true <- is_boolean(wake) or {:refused, {:bad, :wake}},
          :ok <- Grants.may_message?(s.grants, from, to),
          :ok <- not_ended(s, to) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
-      row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode)})
+      row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode), wake: wake})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
 
       case put(s, row) do
@@ -1103,8 +1134,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
-  defp handle_request({:notify, to, text, key, kind, from}, _from, s) do
+  defp handle_request({:notify, to, text, key, kind, from, wake}, _from, s) do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
+         true <- is_boolean(wake) or {:refused, {:bad, :wake}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
@@ -1119,7 +1151,8 @@ defmodule CodingAgentFramework.Mailbox do
         to: to,
         text: text,
         uuid: Stream.uuid(),
-        kind: Atom.to_string(kind)
+        kind: Atom.to_string(kind),
+        wake: wake
       }
 
       stored(s, put(s, Map.put(row, :reply_to, key && "key:" <> key)))
@@ -1245,9 +1278,11 @@ defmodule CodingAgentFramework.Mailbox do
   # the start makes; its transcript's offset now bounds what its settle reads. The row is in
   # `launching` until the start's answer: no evidence settles it before.
   defp handle_request({:launch, to, deadline, via}, caller, s) do
+    # Rides whose carrier settled go back first, so they ride this start (F-488).
+    s = settle_rides(s)
     rows = for %{to_agent: ^to} = m <- Table.open_rows(s.db), do: m
 
-    case {Enum.filter(rows, &in_flight?/1), rows} do
+    case {Enum.filter(rows, &in_flight?/1), List.wrap(carrier(rows))} do
       _ when via == :launch and not is_map_key(s.waiter, :transcripts) ->
         {:reply, {:refused, :no_transcripts}, s}
 
@@ -1259,8 +1294,10 @@ defmodule CodingAgentFramework.Mailbox do
 
       # Delivery.tla's stream row for a start: marked while no process of it runs (`at` nil),
       # for the session the agent row names at a resume, or the start's answer names.
-      {[], [m | _]} when via == :stream ->
+      {[], [m]} when via == :stream ->
         with {:ok, text} <- framed(s, m) do
+          {text, rides} = with_rides(s, m, text)
+          ride(s, m, rides)
           srow = Agents.get(s.agents, to)
           mark = [status: "sending", via: "stream", session_id: srow && srow.session_id, at: nil]
           write(s, m, mark ++ [attempt: nil, sent_at: deadline])
@@ -1272,8 +1309,9 @@ defmodule CodingAgentFramework.Mailbox do
         end
 
       # A resume's offset is read in a task, which answers the caller (`launch_offset/5`).
-      {[], [m | _]} ->
-        with {:ok, text} <- launch_text(s, to, m) do
+      {[], [m]} ->
+        with {:ok, text, rides} <- launch_text(s, to, m) do
+          ride(s, m, rides)
           srow = Agents.get(s.agents, to)
           sid = srow && srow.session_id
           mark = [status: "sending", via: "launch", session_id: sid, at: nil, attempt: nil]
@@ -1457,11 +1495,21 @@ defmodule CodingAgentFramework.Mailbox do
     m = Table.by_uuid(s.db, uuid)
 
     cond do
-      m == nil -> {:reply, {:refused, :no_message}, s}
-      m.to_agent != from or m.kind not in [nil, "msg"] -> {:reply, {:refused, :not_a_message}, s}
-      m.status != "delivered" -> {:reply, {:refused, :not_delivered}, s}
-      sender(s, m) == nil -> {:reply, {:refused, :no_sender}, s}
-      true -> stored(s, put(s, answer_row(m, sender(s, m), outcome(answer))))
+      m == nil ->
+        {:reply, {:refused, :no_message}, s}
+
+      # A quiet row asks for no answer (F-488).
+      m.to_agent != from or m.kind not in [nil, "msg"] or quiet?(m) ->
+        {:reply, {:refused, :not_a_message}, s}
+
+      m.status != "delivered" ->
+        {:reply, {:refused, :not_delivered}, s}
+
+      sender(s, m) == nil ->
+        {:reply, {:refused, :no_sender}, s}
+
+      true ->
+        stored(s, put(s, answer_row(m, sender(s, m), outcome(answer))))
     end
   end
 
@@ -1562,13 +1610,22 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:open_to, to, which}, _from, s) do
     ids =
       for %{to_agent: ^to} = m <- Table.open_rows(s.db),
-          which == :open or m.status == "sending",
+          (which == :open and not (m.status == "queued" and quiet?(m))) or
+            m.status == "sending",
           do: m.id
 
     {:reply, {:ok, ids}, s}
   end
 
   defp handle_request({:held, at}, _from, s), do: {:reply, {:ok, held_now(s, at)}, s}
+
+  defp handle_request({:pending, to}, _from, s) do
+    rows =
+      for %{to_agent: ^to} = m <- Table.open_rows(s.db),
+          do: %{id: m.id, from: m.from_agent, kind: m.kind, status: m.status, wake: not quiet?(m)}
+
+    {:reply, {:ok, rows}, s}
+  end
 
   defp handle_request({:awaited, to}, _from, s),
     do: {:reply, {:ok, for({key, %{to: ^to}} <- s.waits, do: key)}, s}
@@ -1746,7 +1803,7 @@ defmodule CodingAgentFramework.Mailbox do
 
     # Only an addressee whose first row is due may be marked, and only it is read for it.
     looks =
-      for {to, [%{status: "queued"} | _] = g} <- groups, not Enum.any?(g, &in_flight?/1), do: to
+      for {to, g} <- groups, not Enum.any?(g, &in_flight?/1), carrier(g) != nil, do: to
 
     ended = if s.acts, do: for({to, g} <- groups, sending?(g), do: to), else: []
     r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first])
@@ -1867,10 +1924,18 @@ defmodule CodingAgentFramework.Mailbox do
     passed(applied)
   end
 
-  defp applied(s, _raised), do: s |> step(&reported/1) |> passed(&expired/1) |> passed()
+  defp applied(s, _raised) do
+    s
+    |> step(&reported/1)
+    |> passed(fn s -> step(s, &settle_rides/1) end)
+    |> passed(&expired/1)
+    |> passed()
+  end
 
   defp delivered(s, read) do
     with {:ok, s} <- step(s, &settle_reads(&1, read)),
+         # After its carrier's settle, before any mark: a ride follows its carrier (F-488).
+         {:ok, s} <- step(s, &settle_rides/1),
          # After the settles: a row its transport made due again, with no sign left of going
          # in, is given up on in this pass, before it is marked again.
          {:ok, s} <- step(s, &expire/1),
@@ -1891,8 +1956,10 @@ defmodule CodingAgentFramework.Mailbox do
 
     handing = handing(s)
 
+    # A ride has no evidence of its own: `settle_rides/1` settles it by its carrier (F-488).
     for m <- Table.open_rows(s.db),
         in_flight?(m),
+        m.via != "ride",
         not MapSet.member?(handing, m.id) and not launching?(s, m),
         do: settle_read(s, m, read)
 
@@ -1942,6 +2009,8 @@ defmodule CodingAgentFramework.Mailbox do
 
     expired =
       for %{status: "queued"} = m <- Table.open_rows(s.db),
+          # A quiet row waits for a carrier, not for a turn: never given up on (F-488).
+          not quiet?(m),
           now >= m.created_at + s.deliver_bound,
           not MapSet.member?(handing, m.id),
           expirable?(s, m) do
@@ -2291,7 +2360,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The addressees whose rows wait, none of them `sending`, each with its oldest row and why.
   defp held_now(s, at) do
-    for {to, rows} <- Enum.group_by(Table.open_rows(s.db), & &1.to_agent),
+    # A quiet row waits for a carrier by design, so it holds nothing (F-488).
+    waking = Enum.reject(Table.open_rows(s.db), &quiet?/1)
+
+    for {to, rows} <- Enum.group_by(waking, & &1.to_agent),
         not Enum.any?(rows, &(&1.status == "sending")),
         oldest = Enum.min_by(rows, & &1.created_at),
         why = hold_cause(s, to, oldest, at),
@@ -2317,6 +2389,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp told_due(s, held) do
     for %{status: "queued", kind: kind} = m <- Table.open_rows(s.db),
         kind in [nil, "msg"] and Map.has_key?(held, m.to_agent),
+        not quiet?(m),
         not MapSet.member?(s.told_held, m.id),
         do: m
   end
@@ -2393,12 +2466,12 @@ defmodule CodingAgentFramework.Mailbox do
         for %{status: "queued"} = m <- rows, do: end_row(s, m, "its session ended")
         s
 
-      # One row in flight per addressee.
-      Enum.any?(rows, &in_flight?/1) or not ready?(srow, fold) ->
+      # One row in flight per addressee, and a quiet row never by itself (F-488).
+      Enum.any?(rows, &in_flight?/1) or not ready?(srow, fold) or carrier(rows) == nil ->
         s
 
       true ->
-        mark(s, hd(rows), srow.session_id, fold.resumes)
+        mark(s, carrier(rows), srow.session_id, fold.resumes)
     end
   end
 
@@ -2411,10 +2484,10 @@ defmodule CodingAgentFramework.Mailbox do
   # session it did not read as it runs now (its first row came due in this pass) is read by
   # the next pass.
   defp deliver(s, rows, {:waiter, srow, look}) do
-    m = hd(rows)
+    m = carrier(rows)
 
     cond do
-      Enum.any?(rows, &in_flight?/1) ->
+      m == nil or Enum.any?(rows, &in_flight?/1) ->
         s
 
       not Agents.running?(srow) or not is_integer(srow.pid) or not is_binary(srow.session_id) ->
@@ -2659,14 +2732,15 @@ defmodule CodingAgentFramework.Mailbox do
   # written refuses the write.
   defp line(s, m, srow) do
     with {:ok, text} <- framed(s, m) do
+      {text, rides} = with_rides(s, m, text)
       pasted = Transport.Typed.text(text, m.uuid)
 
       if byte_size(pasted) <= Transport.Typed.bound() do
-        {:ok, pasted}
+        {:ok, pasted, rides}
       else
         with {:ok, path} <- due_file(s, srow.name, m, text),
              {:ok, line} <- pointer(s, m, path) do
-          {:ok, Transport.Typed.pointer(line, m.uuid)}
+          {:ok, Transport.Typed.pointer(line, m.uuid), rides}
         else
           {:unknown, why} -> {:refused, why}
           refused -> refused
@@ -2760,10 +2834,13 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The `now` rows to take, each with its text as a waiter's, in order while they fit in `room`
   # with a blank line between: the first that does not fit, whose frame is refused, or that a
-  # hand-on holds, stops the take, so none goes before a row stored earlier.
+  # hand-on holds, stops the take, so none goes before a row stored earlier. A quiet row is
+  # left for a waking row to carry (F-488).
   defp now_rows(s, rows, handing, room) do
     rows
-    |> Enum.filter(&(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg"))
+    |> Enum.filter(
+      &(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg" and not quiet?(&1))
+    )
     |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
       with false <- MapSet.member?(handing, m.id),
            {:ok, framed} <- framed(s, m),
@@ -2783,6 +2860,8 @@ defmodule CodingAgentFramework.Mailbox do
   defp with_framed(s, m, mark) do
     case framed(s, m) do
       {:ok, text} ->
+        {text, rides} = with_rides(s, m, text)
+        ride(s, m, rides)
         mark.(s, text)
 
       {:refused, why} ->
@@ -2795,17 +2874,64 @@ defmodule CodingAgentFramework.Mailbox do
   # a short line naming the file its text is in, as a typed row's pointer (F-155).
   defp launch_text(s, to, m) do
     with {:ok, framed} <- framed(s, m),
+         {framed, rides} = with_rides(s, m, framed),
          text = Transport.Launch.text(framed, m.uuid),
          {:ok, max} <- ClaudeCLI.prompt_max(s.os) do
       if byte_size(text) <= max,
-        do: {:ok, text},
+        do: {:ok, text, rides},
         else:
           with(
             {:ok, path} <- due_file(s, to, m, framed),
             {:ok, line} <- pointer(s, m, path),
-            do: {:ok, Transport.Launch.pointer(line, m.uuid)}
+            do: {:ok, Transport.Launch.pointer(line, m.uuid), rides}
           )
     end
+  end
+
+  # The pick (F-488, `Delivery.tla`'s `First`): an addressee's first waking row due, or nil. A
+  # quiet row is never handed on by itself, so a quiet row alone waits.
+  defp carrier(rows), do: Enum.find(rows, &(&1.status == "queued" and not quiet?(&1)))
+
+  defp quiet?(m), do: m.wake == 0
+
+  # The quiet rows a mark of `m` carries (`Delivery.tla`'s `Rides`): those due to its addressee
+  # ahead of it in the pick's order, each framed with its own delivery mark, ahead of its text.
+  # A ride whose frame is refused is left due; a mark of another row may carry it.
+  defp with_rides(s, m, text) do
+    rides =
+      for r <- Table.open_rows(s.db),
+          r.to_agent == m.to_agent,
+          r.status == "queued" and quiet?(r) and ahead?(r, m),
+          {:ok, framed} <- [framed(s, r)],
+          do: {r, Transport.Waiter.text(framed, r.uuid)}
+
+    {Enum.map_join(rides, &(elem(&1, 1) <> "\n\n")) <> text, Enum.map(rides, &elem(&1, 0))}
+  end
+
+  # The order `Table.open_rows/1` picks in: a row made due again first, then the oldest.
+  defp ahead?(r, m), do: {-r.again, r.id} < {-m.again, m.id}
+
+  # Each ride is marked with its carrier, in the carrier's step: `at` names the carrier's id.
+  defp ride(s, m, rides) do
+    for r <- rides, do: write(s, r, status: "sending", via: "ride", at: m.id, attempt: nil)
+    :ok
+  end
+
+  # A quiet row riding a carrier settles as it did, read from the table alone (F-488,
+  # `Delivery.tla`'s `RideSettles`): delivered with it, unknown with it at a forced end, and
+  # else (due again, ended at a start that never ran, given up on) due again, first, so it
+  # rides the next carrier. It is never dropped.
+  defp settle_rides(s) do
+    for %{status: "sending", via: "ride"} = r <- Table.open_rows(s.db) do
+      case Table.get(s.db, r.at) do
+        %{status: "sending"} -> :ok
+        %{status: "delivered"} -> settled(s, r, :delivered)
+        %{status: "unknown", attempt: why} -> write(s, r, status: "unknown", attempt: why)
+        _ -> again(s, r, :carrier)
+      end
+    end
+
+    s
   end
 
   # The row's whole text in the agent's due directory, written whole and renamed into place.
@@ -2832,7 +2958,8 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The hand-on reads the transcript's offset before the keys, as `hand/4`'s does.
-  defp type_line(s, m, srow, {:ok, text}) do
+  defp type_line(s, m, srow, {:ok, text, rides}) do
+    ride(s, m, rides)
     mark = [status: "sending", via: "typed", session_id: srow.session_id, at: srow.pid]
     write(s, m, mark ++ [from_byte: nil, sent_at: now() + @inlet])
     reads = Map.take(s, [:agents, :typed, :waiter])
@@ -3238,11 +3365,13 @@ defmodule CodingAgentFramework.Mailbox do
   defp first?(s, m) do
     rows = for %{to_agent: to} = r <- Table.open_rows(s.db), to == m.to_agent, do: r
 
+    # A call carries no quiet row, so it takes none while one is due ahead (F-488).
     not Enum.any?(rows, &in_flight?/1) and
       not Enum.any?(rows, fn r ->
         r.id != m.id and r.status == "queued" and r.from_agent == m.from_agent and
           (r.again > m.again or (r.again == m.again and r.id < m.id))
-      end)
+      end) and
+      not Enum.any?(rows, &(&1.status == "queued" and quiet?(&1) and ahead?(&1, m)))
   end
 
   defp take(s, key, w, m) do

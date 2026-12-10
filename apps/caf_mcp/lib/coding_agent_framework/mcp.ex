@@ -384,7 +384,8 @@ defmodule CodingAgentFramework.MCP do
           "agent's running turn at its next tool call, or at the turn's end when no tool call " <>
           "comes; to an idle agent it goes at once) or `next_turn`: it waits for the agent's " <>
           "turn to end. A null `mode` is the default. A message to an agent whose process " <>
-          "runs never expires.",
+          "runs never expires. Set `wake: false` when no reply is needed: the message never " <>
+          "starts the recipient's turn and goes in with its next one.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -393,7 +394,8 @@ defmodule CodingAgentFramework.MCP do
           key: %{type: "string"},
           ref: %{type: "string"},
           quiet: %{type: "boolean"},
-          mode: %{type: "string", enum: ["now", "next_turn"]}
+          mode: %{type: "string", enum: ["now", "next_turn"]},
+          wake: %{type: "boolean"}
         },
         required: ["to", "text"]
       }
@@ -602,6 +604,7 @@ defmodule CodingAgentFramework.MCP do
       name: "look",
       description:
         "An agent's state, open requests, transcript path and newest conversation entries (at most 10, 4 KB); " <>
+          "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
           "Or ask: an ask id of yours, without agent: its stored answer, the one to act on: " <>
@@ -1153,9 +1156,10 @@ defmodule CodingAgentFramework.MCP do
          :ok <- Grants.may_message?(ctx.grants, caller, to) do
       # Mailbox scopes the key to the sender and recipient, apart from the framework's keys.
       opts = [timeout: ctx.step] ++ if(key, do: [key: key], else: [])
-      # `Mailbox` checks a `ref` and a `quiet` and refuses either by name (F-449).
+      # `Mailbox` checks a `ref`, a `quiet` and a `wake` and refuses each by name (F-449, F-488).
       opts =
-        opts ++ for k <- ~w(ref quiet), Map.has_key?(args, k), do: {String.to_atom(k), args[k]}
+        opts ++
+          for k <- ~w(ref quiet wake), Map.has_key?(args, k), do: {String.to_atom(k), args[k]}
 
       # A null `mode` takes the default, as a missing one does.
       opts = if args["mode"] != nil, do: opts ++ [mode: mode(args["mode"])], else: opts
@@ -1658,6 +1662,7 @@ defmodule CodingAgentFramework.MCP do
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )
+        |> Map.merge(pending(ctx, a))
 
       answer = if flags.events, do: Map.put(answer, :events, events(ctx, a)), else: answer
 
@@ -1754,6 +1759,18 @@ defmodule CodingAgentFramework.MCP do
     do: %{queue: Enum.map(queue, &cut(&1.text, @look_cut))}
 
   defp queue(_read), do: %{}
+
+  # The rows the framework still holds for the agent, a quiet one marked (F-488): it waits for
+  # the next row that wakes the agent. A read that fails shows its outcome in their place.
+  defp pending(ctx, a) do
+    {mod, server} = ctx.mailbox
+
+    case mod.pending(server, a.name, timeout: ctx.step) do
+      {:ok, []} -> %{}
+      {:ok, rows} -> %{pending: rows}
+      other -> %{pending: other}
+    end
+  end
 
   defp page_args(%{"raw" => true} = args) do
     case Map.get(args, "from", 0) do
