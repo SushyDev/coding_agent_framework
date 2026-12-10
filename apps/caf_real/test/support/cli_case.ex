@@ -110,6 +110,25 @@ defmodule CodingAgentFramework.CliCase do
   @doc "Agent `name`'s limit mark, its row's `usage_limit` field (`Sessions.Limit.of/1`)."
   def mark(ctx, name), do: Limit.of(RealCase.row(ctx, name))
 
+  @doc """
+  Waits until the healer has read the main's usage limit menu: its mark holds the menu's
+  options, "Stop and wait for limit to reset" first. Answers the mark.
+  """
+  def await_menu_read!(ctx, ms \\ 120_000) do
+    await_reading!(
+      ctx,
+      ctx.main,
+      "the healer read the limit menu",
+      fn ->
+        case mark(ctx, ctx.main) do
+          %{"options" => ["Stop and wait for limit to reset" | _]} = read -> {:ok, read}
+          other -> {:not_yet, other}
+        end
+      end,
+      ms
+    )
+  end
+
   @doc "Account `account`'s row as `Usage` reads it, or nil."
   def usage(ctx, account) do
     case Usage.readings(Run.parts(ctx.run).usage) do

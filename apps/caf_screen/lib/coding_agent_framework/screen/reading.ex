@@ -18,7 +18,9 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `placeholder`: the hint an empty box shows, which is not typed text;
     * `running`: the words in the footer under the box while a turn runs;
     * `wait`: a line of the footer under the box while Claude Code waits at a usage limit by
-      itself, its one capture the time it names;
+      itself, its one capture the time it names, left unset by a line that names none;
+    * `retrying`: the line just above the box while Claude Code waits to try a request again,
+      a turn that runs though the footer does not say so;
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
@@ -65,6 +67,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           placeholder: Regex.t(),
           running: String.t(),
           wait: Regex.t(),
+          retrying: Regex.t(),
           exited: String.t(),
           resume: String.t(),
           # `ask`: Claude Code's own question (F-230), its header line and its free-text option.
