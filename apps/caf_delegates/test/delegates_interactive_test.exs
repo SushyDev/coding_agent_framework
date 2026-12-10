@@ -724,7 +724,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text)])
-    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
 
     {:ok, _} =
       await(fn ->
@@ -760,7 +760,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text)])
-    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
 
     {:ok, _} =
       await(fn ->
@@ -820,7 +820,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
     {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
     lines(path, [user(text)])
-    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
 
     {:ok, _} =
       await(fn ->
@@ -869,7 +869,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     cwd = Agents.get(ctx.agents, name).cwd
     {:ok, path} = Transcripts.path(dir, cwd, sid)
     lines(path, [user(text)])
-    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
 
     {:ok, _} =
       await(fn ->
@@ -1398,6 +1398,15 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     end)
   end
 
+  # Brief `u` once delivered. `brief/2` answers `{:ok, row}` for the row in any state, so every
+  # other state is a not-yet answer, never passed through (F-568).
+  defp delivered(ctx, u) do
+    case brief(ctx, u) do
+      {:ok, %{status: "delivered"}} = ok -> ok
+      other -> {:not_yet, other}
+    end
+  end
+
   # The parent's `run_delegate` takes the report to brief `u` (the call transport): delivered.
   defp parent_takes(ctx, u) do
     assert {:ok, %{id: id, kind: "reply"}} = Mailbox.await(ctx.mailbox, "main", u, 5_000)
@@ -1481,9 +1490,12 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
       Transcripts.read(ctx.dopts[:transcripts])
 
+      # An offset short of the end is also `{:ok, offset}`: a not-yet answer (F-568).
       with {:ok, ^size} <- offset_of(ctx, path),
            notices when length(notices) == n <- turn_notices(ctx) do
         {:ok, notices}
+      else
+        other -> {:not_yet, other}
       end
     end)
   end

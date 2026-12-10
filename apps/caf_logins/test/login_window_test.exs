@@ -78,12 +78,13 @@ defmodule CodingAgentFramework.LoginWindowTest do
     {:ok, logins: logins, server: server, clock: clock, accounts: accounts, opts: opts}
   end
 
-  # The login's screen once it shows its URL, read after a cue said it changed.
+  # The login's screen once it shows its URL. A screen read before the stand-in printed it is
+  # also `{:ok, screen}`, so it is a not-yet answer, never passed through (F-568).
   defp url_shown(logins, id) do
     await(fn ->
       case Logins.screen(logins, id) do
         {:ok, %{url: @url} = screen} -> {:ok, screen}
-        other -> other
+        other -> {:not_yet, other}
       end
     end)
   end

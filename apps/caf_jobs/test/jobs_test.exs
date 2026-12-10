@@ -183,12 +183,17 @@ defmodule CodingAgentFramework.JobsTest do
     test "BoundedRead: a log read on #{host} from an offset answers at most the bound", c do
       assert {:ok, %{exit: 0}} = run(c, "jc", unquote(host), ~w(chatty))
       # The log is written by dtach's own process, and may still be coming when the exit is known.
-      await(
-        fn ->
-          with {:ok, %{text: <<_>>}} <- Jobs.log(c.jobs, "jc", 150_000, max: 1), do: {:ok, :whole}
-        end,
-        scaled(5_000)
-      )
+      # A read short of the last byte is also `{:ok, log}`: a not-yet answer (F-568).
+      assert {:ok, :whole} =
+               await(
+                 fn ->
+                   case Jobs.log(c.jobs, "jc", 150_000, max: 1) do
+                     {:ok, %{text: <<_>>}} -> {:ok, :whole}
+                     other -> {:not_yet, other}
+                   end
+                 end,
+                 scaled(5_000)
+               )
 
       assert {:ok, %{text: first, next: 100}} = Jobs.log(c.jobs, "jc", 0, max: 100)
       assert byte_size(first) == 100
