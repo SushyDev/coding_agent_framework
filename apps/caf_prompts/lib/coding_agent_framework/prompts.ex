@@ -20,6 +20,7 @@ defmodule CodingAgentFramework.Prompts do
   | `remedy` | the same row answered `act` (F-196), shown `answering` | no row in `Acts` of that act has ended, and its state did not pass before its act (F-203) |
   | `login` | `Logins`' row of an account whose login a check refused (F-181) | no check found it logged in since |
   | `limit` | `Sessions`' agent row at a usage limit the healer left to a person (F-186) | its step is `prompt` |
+  | `unreadable` | `Sessions`' running row whose screen still read unrecognized after a typed write's one redraw (F-503c, `Sessions.unreadable/3`) | the row's `unreadable` field is this start's |
   | `limit` | the `Sessions` rows of an account's mains whose move to another account is asked, one prompt per account and limit (F-416c) | a row of its `pool` is at step `prompt` |
   | `usage_credits` | `Sessions`' agent row on the usage limit menu, the account able to spend | its step is `credits` |
   | `limit` | `Delegates`' or `Mains`' start row refused at a usage limit (F-196) | the row is `waiting`, not answered for this reset |
@@ -36,7 +37,8 @@ defmodule CodingAgentFramework.Prompts do
   `"ask:<mailbox id>"`, `"remedy:<symptom id>"`, `"login:<account>:<refused_at>"` (`refused_at`
   the wall-clock ms of the check that refused it, so an account refused again after a login
   is a new prompt, F-205), `"limit:<agent>:<until>"`, `"limit:account:<account>:<until>"`,
-  `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"` and `"limit:start:main:<row>"`);
+  `"usage_credits:<agent>:<until>"`, `"limit:start:delegate:<row>"`, `"limit:start:main:<row>"`
+  and `"unreadable:<agent>:<at>"`, `at` the wall-clock ms it opened);
   `status` is `open`, `answering` (an answer is on its way to the owner; for a remedy answered
   `act`, its act not yet ended),
   or for a dialog `cut` or `unknown` (a restart cut its press: a person clears it,
@@ -148,6 +150,7 @@ defmodule CodingAgentFramework.Prompts do
   | `ask` | only by `answer/5` (an answer or a withdrawal) | the answer's `who`; one answered before F-194 has no answer row, and reads `{:framework, :passed}` |
   | `remedy` | the `Watch`'s row answered elsewhere (a healer copying a person's answer, F-183), or its state passed | the row's `answered_by`; `{:framework, :passed}` |
   | `login` | a check before a start or a resume finds the account logged in | `{:framework, :logged_in}` |
+  | `unreadable` | `Sessions`' look reads the screen recognized | `{:framework, :passed}` |
   | start's `limit` | its deadline passes: its owner takes the wait | `{:framework, :default}`, else `{:framework, :passed}` |
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
   | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on (F-441) | `{:framework, :default}` past its deadline, else `{:framework, :passed}` |
@@ -196,7 +199,9 @@ defmodule CodingAgentFramework.Prompts do
   @tool_input_bound 16_384
   @no_tool %{tool_name: nil, tool_input: nil, tool_input_cut: nil}
 
-  @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits)
+  @kinds ~w(permission denied stop_cap dialog ask remedy login limit usage_credits unreadable)
+  # An unreadable screen's ways out (F-503c).
+  @ways ~w(redraw interrupt end)
 
   @typedoc "A prompt, as the module doc says."
   @type prompt :: %{
@@ -1157,6 +1162,7 @@ defmodule CodingAgentFramework.Prompts do
         requests(s, rows) ++
         dialogs(live) ++
         menus(live) ++
+        unreadables(live) ++
         Enum.map(Mailbox.Table.open_asks(s.mbdb), &ask(&1, rows)) ++
         remedies(s, rows) ++
         acting(s, rows) ++
@@ -1353,6 +1359,34 @@ defmodule CodingAgentFramework.Prompts do
         text: Menu.text(m),
         options: Menu.choices(m),
         opened_at: m["at"],
+        deadline: nil
+      }
+
+      Map.merge(of(row), fields)
+    end
+  end
+
+  # A screen still unreadable after its spell's one redraw (F-503c, `Inlet.tla`): a live row's
+  # only, so an agent that ended has none. Its ways out are the options; no default and no
+  # deadline, since only a person or the parent knows what the pane needs.
+  defp unreadables(rows) do
+    for %{} = row <- rows, u = Agents.unreadable(row) do
+      id = "unreadable:#{row.name}:#{u["at"]}"
+
+      text =
+        "screen unreadable: the screen of #{row.name} still reads unrecognized after one " <>
+          "redraw, so messages to it wait. Ways out: redraw (one more redraw key), interrupt " <>
+          "(Escape), end. A parent answers with answer(agent: #{row.name}, request: #{id}, " <>
+          "label: redraw or interrupt), or end(agent: #{row.name})."
+
+      fields = %{
+        id: id,
+        kind: "unreadable",
+        status: "open",
+        subagent: nil,
+        text: text,
+        options: @ways,
+        opened_at: u["at"],
         deadline: nil
       }
 
@@ -1719,6 +1753,8 @@ defmodule CodingAgentFramework.Prompts do
        when kind in ["limit", "usage_credits"],
        do: if(choice in options, do: {:ok, choice}, else: {:refused, {:bad, :choice}})
 
+  defp choose(%{kind: "unreadable"}, choice, _who) when choice in @ways, do: {:ok, choice}
+
   defp choose(_prompt, _choice, _who), do: {:refused, {:bad, :choice}}
 
   # The owner takes the answer, in the caller's process; its refusal of a request no longer
@@ -1837,6 +1873,18 @@ defmodule CodingAgentFramework.Prompts do
        when kind in ["limit", "usage_credits"],
        do: Sessions.answer_limit(owners.sessions, agent, kind, choice, who)
 
+  # F-503c: a way out of an unreadable screen. `end` is the agent's end by its kind: a
+  # delegate's as its parent's fix, a main session's the operator's, whose app this is.
+  defp hand(owners, %{kind: "unreadable", agent: agent, id: id} = prompt, way, who) do
+    at = id |> String.split(":") |> List.last() |> int()
+
+    case way do
+      "end" -> end_agent(owners, prompt)
+      "redraw" -> unreadable_way(owners, agent, at, :redraw, who)
+      "interrupt" -> unreadable_way(owners, agent, at, :interrupt, who)
+    end
+  end
+
   defp check_filter(filter) when is_list(filter) do
     ok? =
       Enum.all?(filter, fn
@@ -1850,6 +1898,24 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   defp check_filter(_), do: {:refused, {:bad, :filter}}
+
+  defp unreadable_way(owners, agent, at, way, who) do
+    case Sessions.answer_unreadable(owners.sessions, agent, at, way, by: who) do
+      {:refused, why} when why in [:no_session, :settled] -> {:refused, :settled}
+      {:refused, {:not_running, _}} -> {:refused, :settled}
+      other -> other
+    end
+  end
+
+  defp end_agent(%{mains: nil}, %{parent: nil}), do: {:refused, :no_mains}
+  defp end_agent(owners, %{parent: nil, agent: agent}), do: Mains.end_main(owners.mains, agent)
+  defp end_agent(%{delegates: nil}, _prompt), do: {:refused, :no_delegates}
+
+  defp end_agent(owners, %{parent: parent, agent: agent}) do
+    with {:ok, state} <- Delegates.fix_state(owners.delegates, parent, agent),
+         :ok <- Delegates.fix_check(:end, state),
+         do: Delegates.fix(owners.delegates, parent, agent, :end, state)
+  end
 
   defp filtered(all, filter, rows) do
     Enum.reduce(filter, all, fn

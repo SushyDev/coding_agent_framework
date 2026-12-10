@@ -191,6 +191,26 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   def menu(_), do: nil
 
+  @doc """
+  The open unreadable prompt of a running row's screen (F-503c, `Inlet.tla`): `%{"at",
+  "start"}`, `at` when it opened and `start` the row's start it belongs to; nil when none is
+  open, the row is not running, or the field is from an earlier start.
+
+      iex> row = %{status: "running", started_at: 5, unreadable: ~s({"at":9,"start":5})}
+      iex> CodingAgentFramework.Sessions.Agents.unreadable(row)
+      %{"at" => 9, "start" => 5}
+  """
+  @spec unreadable(row | nil) :: map | nil
+  def unreadable(%{status: "running", started_at: start, unreadable: text})
+      when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{"at" => at, "start" => ^start} = field} when is_integer(at) -> field
+      _ -> nil
+    end
+  end
+
+  def unreadable(_), do: nil
+
   @doc "Whether a start or a resume of the row is under way."
   @spec starting?(row | nil) :: boolean
   def starting?(%{status: "starting"}), do: true

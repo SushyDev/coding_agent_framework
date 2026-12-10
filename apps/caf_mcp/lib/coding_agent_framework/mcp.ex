@@ -138,7 +138,9 @@ defmodule CodingAgentFramework.MCP do
     `interrupt(agent)`, `answer(agent, request, label)` (`request`
     is the open request's id: a headless delegate's `can_use_tool` request, or the
     `PermissionRequest` row `Intake` holds for an interactive delegate or a main session;
-    `label` `allow` or `deny`), `resume(agent)` (a delegate whose
+    `label` `allow` or `deny`; or an interactive delegate's `unreadable:<agent>:<at>` prompt,
+    `label` `redraw` or `interrupt`, its way out through `Sessions.answer_unreadable/5`,
+    F-503c), `resume(agent)` (a delegate whose
     process died) and `end(agent)` of a delegate (once its report is delivered; one already
     stopped answers `ok{already_stopped}` with no claim, F-461; a start waiting at a usage limit,
     which the tree does not hold yet, is ended by its parent as `Delegates.waiting/2` names it
@@ -647,13 +649,15 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "answer",
       description:
-        "Answers your delegate's open permission request (request: its id) with allow or deny.",
+        "Answers your delegate's open permission request (request: its id) with allow or deny, " <>
+          "or its unreadable screen's prompt (request: unreadable:<agent>:<at>) with redraw " <>
+          "or interrupt.",
       inputSchema: %{
         type: "object",
         properties: %{
           agent: @str,
           request: @str,
-          label: %{type: "string", enum: ["allow", "deny"]}
+          label: %{type: "string", enum: ["allow", "deny", "redraw", "interrupt"]}
         },
         required: ["agent", "request", "label"]
       }
@@ -1845,6 +1849,12 @@ defmodule CodingAgentFramework.MCP do
   # The key is `request`; the old `dialog` has no alias, so a caller that still sends it learns
   # the name at once instead of reading a plain bad-arguments refusal.
   # A label is checked before the claim: a bad one never takes the state.
+  defp fix("answer", %{"request" => "unreadable:" <> _ = r, "label" => l})
+       when l in ~w(redraw interrupt),
+       do: {:ok, {:answer, r, l}}
+
+  defp fix("answer", %{"request" => "unreadable:" <> _}), do: {:refused, {:bad, :args}}
+
   defp fix("answer", %{"request" => r, "label" => l}) when is_binary(r) and l in ~w(allow deny),
     do: {:ok, {:answer, r, l}}
 

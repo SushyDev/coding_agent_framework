@@ -2614,20 +2614,19 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The Inlet's redraw left the screen unrecognized (F-548, `Inlet.tla`'s SecondRead): the
-  # addressee's parent in the tree gets one notice, with a key of its own so a reply to the row
-  # still lands. The Inlet answers so once per spell, so one notice per spell. A main session
-  # has no parent, and no one is told.
+  # addressee's unreadable prompt opens on its agent row (F-503c, `Inlet.tla`'s Open), which the
+  # inbox lists for a person and tells a delegate's parent. The Inlet answers so once per
+  # spell, and `Sessions` keeps one open prompt a row. An answer other than opened or open
+  # leaves no prompt: it is logged, since the row's own attempt still says why it waits.
+  defp unreadable(%{sessions: nil}, _m), do: :ok
+
   defp unreadable(s, m) do
-    case Grants.parent(s.grants, m.to_agent) do
-      {:ok, parent} ->
-        text =
-          "unrecognized after one redraw: the screen of #{m.to_agent} cannot be read, " <>
-            "so message #{m.id} to it was not typed. Its pane needs a person's look."
+    case Sessions.unreadable(s.sessions, m.to_agent, timeout: @step) do
+      {:ok, _opened_or_open} ->
+        :ok
 
-        row = %{from: @framework, to: parent, text: text, uuid: Stream.uuid(), kind: "notice"}
-        stored_quietly(s, put(s, row))
-
-      {:refused, _} ->
+      other ->
+        Logger.warning("unreadable prompt of #{m.to_agent} not opened: #{inspect(other)}")
         :ok
     end
   end

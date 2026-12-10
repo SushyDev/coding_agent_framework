@@ -538,6 +538,53 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   @doc """
+  Opens agent `name`'s unreadable prompt (F-503c, `Inlet.tla`'s Open): `Mailbox` asks it when
+  a typed write's one redraw left the screen unrecognized. Written on the row's `unreadable`
+  field, `%{"at", "start"}`, only while the row is `running`; a field already open for this
+  start is kept, so a pane has at most one. The prompt closes when this process's look reads
+  the screen recognized, when the row stops running, or when a way out is picked
+  (`answer_unreadable/5`).
+
+  Answers `{:ok, :opened}` or `{:ok, :open}` (one was open already); refused `:no_session` or
+  `{:not_running, status}`. Option `:timeout`.
+
+      Sessions.unreadable(sessions, "app-unit")
+      #=> {:ok, :opened}
+  """
+  @spec unreadable(GenServer.server(), String.t(), keyword) ::
+          {:ok, :opened | :open} | {:refused, term} | {:unknown, term}
+  def unreadable(sessions, name, opts \\ []),
+    do: call(sessions, {:unreadable, name}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
+  Takes way out `way`, `:redraw` or `:interrupt`, of agent `name`'s unreadable prompt opened at
+  `at` (F-503c, `Inlet.tla`'s Way): `Inlet.mend/4` in the caller's process, then the field
+  written by its answer. A recognized screen (`{:ok, :readable}` or `{:ok, :mended}`) closes
+  the prompt. A redraw that leaves the screen unrecognized opens a new prompt in its place,
+  since its key began a new spell; an interrupt that does closes it, and the next typed write
+  sends its own redraw key. Any other answer leaves the prompt open.
+
+  Answers the `Inlet`'s answer; refused before any key `:no_session`, `{:not_running, status}`,
+  `:settled` (no prompt opened at `at` is open now) or `:no_inlet`. Option `:timeout` (ms, the
+  `Inlet` call's, 15 000 by default).
+
+      Sessions.answer_unreadable(sessions, "app-unit", 1_795_254_036_000, :redraw)
+      #=> {:ok, :mended}
+  """
+  @spec answer_unreadable(GenServer.server(), String.t(), integer, :redraw | :interrupt, keyword) ::
+          {:ok, :readable | :mended} | {:refused, term} | {:unknown, term}
+  def answer_unreadable(sessions, name, at, way, opts \\ [])
+      when way in [:redraw, :interrupt] do
+    timeout = Keyword.get(opts, :timeout, 15_000)
+
+    with {:ok, inlet, release} <- call(sessions, {:unreadable_way, name, at}, @read) do
+      answer = Inlet.mend(inlet, name, way, release: release, timeout: timeout)
+      call(sessions, {:unreadable_took, name, at, way, answer}, @read)
+      answer
+    end
+  end
+
+  @doc """
   A person clears agent `name`'s answer to startup dialog `kind` whose press a restart cut
   (its mark `cut`, F-144, `Dialog.tla`'s Clear), once they have seen the pane still show that
   dialog with its first option selected: no key of the press moved the selection or landed.
@@ -1242,6 +1289,57 @@ defmodule CodingAgentFramework.Sessions do
     {:reply, reply, state}
   end
 
+  defp handle_request({:unreadable, name}, _from, state) do
+    reply =
+      with {:ok, row} <- running_row(state, name) do
+        if Agents.unreadable(row) do
+          {:ok, :open}
+        else
+          field = %{"at" => state.clock.(), "start" => row.started_at}
+          write(state, row, unreadable: JSON.encode!(field))
+          {:ok, :opened}
+        end
+      end
+
+    {:reply, reply, state}
+  end
+
+  defp handle_request({:unreadable_way, name, at}, _from, state) do
+    reply =
+      with {:ok, row} <- running_row(state, name),
+           %{"at" => ^at} <- Agents.unreadable(row) || {:refused, :settled},
+           true <- state.inlet != nil or {:refused, :no_inlet} do
+        {:ok, state.inlet, row.release}
+      else
+        %{} -> {:refused, :settled}
+        refused -> refused
+      end
+
+    {:reply, reply, state}
+  end
+
+  # The way's answer on the field, only while the prompt it answered is still the open one.
+  defp handle_request({:unreadable_took, name, at, way, answer}, _from, state) do
+    with {:ok, row} <- running_row(state, name),
+         %{"at" => ^at} = field <- Agents.unreadable(row) do
+      case {way, answer} do
+        {_way, {:ok, _}} ->
+          write(state, row, unreadable: nil)
+
+        {:redraw, {:unknown, {:screen, :unrecognized}}} ->
+          write(state, row, unreadable: JSON.encode!(%{field | "at" => state.clock.()}))
+
+        {:interrupt, {:unknown, {:screen, :unrecognized}}} ->
+          write(state, row, unreadable: nil)
+
+        _kept ->
+          :ok
+      end
+    end
+
+    {:reply, :ok, state}
+  end
+
   defp handle_request({:switched, name, pid, change}, _from, state) do
     reply =
       with {:ok, fields} <- switch_fields(change),
@@ -1791,9 +1889,16 @@ defmodule CodingAgentFramework.Sessions do
     with true <- latest? and not Map.has_key?(state.pending, name),
          {:ok, screen} <- answer,
          %{status: "running", started_at: ^started} = row <-
-           Table.get(state.db, state.host.name, name),
-         {:write, field} <- Menu.seen(Agents.menu(row), screen, started, state.clock.()) do
-      write(state, row, menu: field && Store.text(field))
+           Table.get(state.db, state.host.name, name) do
+      menu =
+        case Menu.seen(Agents.menu(row), screen, started, state.clock.()) do
+          {:write, field} -> [menu: field && Store.text(field)]
+          :same -> []
+        end
+
+      # F-503c (`Inlet.tla`'s Look): a recognized read closes the unreadable prompt.
+      readable = if Agents.unreadable(row), do: [unreadable: nil], else: []
+      if menu ++ readable != [], do: write(state, row, menu ++ readable)
     end
 
     {:noreply, state}
@@ -3925,6 +4030,14 @@ defmodule CodingAgentFramework.Sessions do
         {:ok, :resized} -> {:ok, pane}
         failed -> {:unknown, {:resize, pane, failed}}
       end
+    end
+  end
+
+  defp running_row(state, name) do
+    case Table.get(state.db, state.host.name, name) do
+      nil -> {:refused, :no_session}
+      %{status: "running"} = row -> {:ok, row}
+      row -> {:refused, {:not_running, row.status}}
     end
   end
 

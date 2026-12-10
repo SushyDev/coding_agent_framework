@@ -2856,6 +2856,26 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
+  # F-503c: a way out of the delegate's unreadable screen, the prompt its id names. Sessions
+  # checks the prompt is still the open one, and the Inlet reads before any key.
+  # The way's keys and reads take seconds, so they run in a task that answers the caller.
+  defp act(s, row, _agent, _fold, {:answer, "unreadable:" <> key, label}, from) do
+    case Integer.parse(key |> String.split(":") |> List.last()) do
+      {at, ""} ->
+        way = if label == "redraw", do: :redraw, else: :interrupt
+
+        Task.start(fn ->
+          answer = Sessions.answer_unreadable(s.sessions, row.name, at, way, timeout: @call)
+          GenServer.reply(from, answer)
+        end)
+
+        {:noreply, s}
+
+      _ ->
+        {:reply, {:refused, {:bad, :request}}, s}
+    end
+  end
+
   # An interactive delegate's request is Intake's held PermissionRequest, as a main session's.
   defp act(s, row, agent, fold, {:answer, request, label}, _from) do
     cond do
