@@ -59,6 +59,33 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
     assert {:finished, %{text: ""}} = Turn.next(@row, done)
   end
 
+  # F-570, `Login.tla`'s Read and NoReportLoggedOut: an error result whose whole text is a lost
+  # login's line is no report. Its near misses are: a reply that is not an error, one that
+  # quotes the line inside a longer answer, and one whose last line alone is the line.
+  test "a result that reads the login lost is no report; a reply that quotes it is one" do
+    delivered = %{"b1" => %{state: :delivered}}
+    expired = "Login expired · Please run /login"
+    lost = fn text, error -> Map.put(result(text, "b1"), :is_error, error) end
+
+    assert {:logged_out, :expired} = Turn.next(@row, fold(delivered, true, lost.(expired, true)))
+
+    assert {:logged_out, :logged_out} =
+             Turn.next(
+               @row,
+               fold(delivered, true, lost.("Not logged in · Please run /login\n", true))
+             )
+
+    for {text, error} <- [
+          {expired, false},
+          {expired, nil},
+          {"The CLI said \"#{expired}\" once; I logged in and finished.", true},
+          {"Here is my report.\n#{expired}", true}
+        ] do
+      assert {:finished, %{text: ^text}} =
+               Turn.next(@row, fold(delivered, true, lost.(text, error)))
+    end
+  end
+
   test "a result that names another message is not this turn's" do
     # A self-started turn's, or a later message's: the brief still waits for its own.
     assert :waiting =

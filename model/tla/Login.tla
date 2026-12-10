@@ -33,9 +33,20 @@
 (* limit healer's go-on alike. A person's own `/login` in the session    *)
 (* draws over the line.                                                   *)
 (*                                                                         *)
+(* A headless delegate on the account (F-570, `Headless`): its `Stream`   *)
+(* result reads the same lines, so `Lose` and `Read` are the same steps,  *)
+(* `Delegates`' read of the fold in place of the look at a screen. What   *)
+(* differs: the read also ends the delegate's turn failed, never as its   *)
+(* report; nothing draws over the line, as no person types into it; and  *)
+(* `Sessions.Turn` reads the fold logged out, not ended, so `Mailbox`     *)
+(* types nothing into it either. The delegate's brief turn is the one    *)
+(* that loses the login.                                                  *)
+(*                                                                         *)
 (* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`,       *)
 (* `lost/3`, its read of each running login, its kill list),             *)
-(* `Logins.Window`, and `Sessions`' look at a running session's screen.  *)
+(* `Logins.Window`, `Sessions`' look at a running session's screen, and, *)
+(* headless, `Delegates.Turn.next/2`, `Stream.Fold.logged_out/1` and     *)
+(* `Sessions.Turn.stream/1`.                                              *)
 (*                                                                         *)
 (* Left abstract: the screen's text (a read that changed it is a cue, not *)
 (* a state); the operator's read of a login (`screen/3`, by its id or by *)
@@ -52,19 +63,23 @@
 (* the account start; "IgnoreKill" ends a login and takes its kill as     *)
 (* done whatever tmux answered; "TypeLoggedOut" types a delivery or a    *)
 (* go-on into a session whose screen reads logged out; "Reopen" marks    *)
-(* the account at every look at that screen, each a new prompt. Each has *)
-(* a Break_Login_*.cfg that must fail.                                    *)
+(* the account at every look at that screen, each a new prompt;          *)
+(* "ReportLoggedOut" takes a headless turn that ended on the line as the  *)
+(* delegate's report. Each has a Break_Login_*.cfg that must fail.        *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
     N,      \* the logins started, one after another, on one account
     E,      \* the ticks a login may run
-    Lost,   \* whether the login may be lost on a session's screen
-    Break   \* "none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen"
+    Lost,     \* whether the login may be lost on a session's screen
+    Headless, \* whether that session is a headless delegate, read from its stream
+    Break     \* "none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
+              \* "ReportLoggedOut"
 
-ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen"}
-ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1 /\ Lost \in BOOLEAN
+ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen",
+                  "ReportLoggedOut"}
+ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1 /\ Lost \in BOOLEAN /\ Headless \in BOOLEAN
 
 Ids == 1..N
 
@@ -82,10 +97,11 @@ VARIABLES
     seen,     \* the agent row's record that its screen shows the line
     mark,     \* the account's row reads `lost`
     opened,   \* `login` prompts opened since the mark was last cleared
-    typed     \* whether anything was typed into the session while its screen read "lost"
+    typed,    \* whether anything was typed into the session while its screen read "lost"
+    report    \* a headless delegate's brief turn: "none", "report" (its report), "failed"
 
 login == <<state, window, found, kill, prog, code, age>>
-lost == <<screen, lostOnce, seen, mark, opened, typed>>
+lost == <<screen, lostOnce, seen, mark, opened, typed, report>>
 vars == <<login, loggedIn, lost>>
 
 Running == {i \in Ids : state[i] = "running"}
@@ -105,6 +121,7 @@ Init ==
     /\ mark = FALSE
     /\ opened = 0
     /\ typed = FALSE
+    /\ report = "none"
 
 \* `login_start`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
 \* answers the pane, or its answer is lost and the window may or may not have opened. An account
@@ -178,7 +195,7 @@ Settle(i) ==
                  ELSE IF loggedIn THEN {"done", "failed"} ELSE {"failed"}) :
           /\ EndAs(i, s)
           /\ Cleared(s = "done")
-    /\ UNCHANGED <<found, prog, code, age, loggedIn, screen, lostOnce, seen, typed>>
+    /\ UNCHANGED <<found, prog, code, age, loggedIn, screen, lostOnce, seen, typed, report>>
 
 Tick(i) ==
     /\ state[i] = "running"
@@ -212,54 +229,68 @@ KillLost(i) ==
 
 \* The account's login is lost under a running session: its next turn ends on "Login expired"
 \* (a refresh refused, the status still logged in or not) or "Not logged in" (the credentials
-\* gone, the status not logged in).
+\* gone, the status not logged in). Headless, the brief turn's result reads the line.
 Lose ==
     /\ Lost /\ ~lostOnce
+    /\ ~Headless \/ report = "none"
     /\ screen' = "lost"
     /\ lostOnce' = TRUE
     /\ \E l \in {loggedIn, FALSE} : loggedIn' = l
-    /\ UNCHANGED <<login, seen, mark, opened, typed>>
+    /\ UNCHANGED <<login, seen, mark, opened, typed, report>>
 
 \* Sessions' look reads the line: recorded on the agent row once, and the account marked `lost`,
 \* which opens its prompt unless the mark is already there. "Reopen" marks at every look, each
-\* a new prompt, as a mark that kept no first time would.
+\* a new prompt, as a mark that kept no first time would. Headless, `Delegates` reads the line
+\* in the stream and, in the same step, ends the delegate's turn failed.
 Read ==
     /\ screen = "lost"
     /\ Break = "Reopen" \/ ~seen
     /\ seen' = TRUE
     /\ mark' = TRUE
     /\ opened' = IF mark /\ Break /= "Reopen" THEN opened ELSE opened + 1
+    /\ report' = IF Headless /\ report = "none" THEN "failed" ELSE report
     /\ UNCHANGED <<login, loggedIn, screen, lostOnce, typed>>
+
+\* A headless brief turn's result taken as the delegate's report: only one that does not read
+\* the line. "ReportLoggedOut" takes any result, as `Delegates.Turn.next/2` did before F-570.
+Report ==
+    /\ Headless /\ report = "none"
+    /\ Break = "ReportLoggedOut" \/ screen /= "lost"
+    /\ report' = "report"
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, mark, opened, typed>>
 
 \* A look that reads any other screen clears the agent row's record.
 Clear ==
     /\ screen = "ok"
     /\ seen
     /\ seen' = FALSE
-    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, mark, opened, typed>>
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, mark, opened, typed, report>>
 
 \* A delivery or the limit healer's go-on: the Inlet types only into a screen it reads as an
-\* ended turn with an empty box, which a logged-out screen is not.
+\* ended turn with an empty box, which a logged-out screen is not. Headless, `Mailbox` writes
+\* only into a stream `Sessions.Turn` reads ended, which a logged-out one is not.
 Type ==
     /\ Break = "TypeLoggedOut" \/ screen /= "lost"
     /\ typed' = (typed \/ screen = "lost")
-    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, mark, opened>>
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, mark, opened, report>>
 
 \* A person's `/login` inside the session: the account is logged in, and the screen moves on.
+\* A headless delegate has no pane to type it into.
 PaneLogin ==
+    /\ ~Headless
     /\ screen = "lost"
     /\ screen' = "ok"
     /\ loggedIn' = TRUE
-    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed>>
+    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed, report>>
 
 \* The prompt answered `check` (`recheck/3`): the status read now; logged in clears the mark.
 Recheck ==
     /\ mark
     /\ Cleared(loggedIn)
-    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, typed>>
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, typed, report>>
 
 Next ==
-    \/ Lose \/ Read \/ Clear \/ Type \/ PaneLogin \/ Recheck
+    \/ Lose \/ Read \/ Clear \/ Type \/ PaneLogin \/ Recheck \/ Report
     \/ \E i \in Ids :
         \/ Start(i) \/ Find(i)
         \/ \E c \in {"good", "bad"} : Send(i, c)
@@ -287,6 +318,7 @@ TypeOK ==
     /\ mark \in BOOLEAN
     /\ opened \in Nat
     /\ typed \in BOOLEAN
+    /\ report \in {"none", "report", "failed"}
 
 \* One login per account at a time.
 OnePerAccount == Cardinality(Running) <= 1
@@ -304,6 +336,9 @@ WindowWhileRunning ==
 \* Nothing is typed into a session whose screen reads logged out.
 NoTypeLoggedOut == ~typed
 
+\* A headless turn that ended on the line is never the delegate's report.
+NoReportLoggedOut == ~(report = "report" /\ screen = "lost")
+
 \* The account's `login` prompt is open exactly while it is marked `lost`: one prompt a mark.
 PromptOnce == opened = IF mark THEN 1 ELSE 0
 
@@ -316,6 +351,9 @@ WindowGoes == \A i \in Ids : state[i] \in {"done", "failed"} ~> window[i] /= "op
 \* A screen that shows the line is read and the account marked, unless a person's `/login`
 \* drew over it first.
 LostRead == screen = "lost" ~> (seen \/ screen = "ok")
+
+\* A headless delegate whose turn ended on the line ends failed, and its parent is told.
+LostFails == Headless /\ screen = "lost" ~> report = "failed"
 
 \* A marked account can be logged in from the panel: a start is open to it while none runs.
 MarkedCanStart == mark /\ Running = {} => \A i \in Ids : state[i] = "none" => ENABLED Start(i)

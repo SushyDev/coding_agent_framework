@@ -41,6 +41,18 @@ defmodule CodingAgentFramework.Sessions.TurnTest do
     assert Turn.headless(%{row | status: "stopping"}, fold) == :not_running
   end
 
+  # F-570, `Login.tla`'s Type: a turn that ended on a lost login takes nothing written into
+  # it, so `Mailbox` and a go-on never read it as an ended turn. A reply that is no error reads
+  # ended as before.
+  test "a headless turn that ended on a lost login is not an ended turn" do
+    row = %{status: "running", role: "delegate"}
+    expired = %{is_error: true, text: "Login expired · Please run /login"}
+    fold = %{idle: true, gone: false, ending: false, requests: %{}, last_result: expired}
+    assert Turn.headless(row, fold) == :logged_out
+    assert Turn.headless(row, %{fold | last_result: %{expired | is_error: false}}) == :ended
+    assert Turn.headless(row, %{fold | gone: true}) == :gone
+  end
+
   test "a row limited is never idle nor an ended turn, whatever its evidence says" do
     limit = ~s({"until":1800000000,"step":"idle"})
     main = Map.put(@main, :usage_limit, limit)

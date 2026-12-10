@@ -50,7 +50,10 @@ defmodule CodingAgentFramework.Delegates do
 
   **A running delegate** is read from its `Stream` row at each cue: once the turn's message is
   delivered and a `result` names it, the row is `finished` with that result as its report.
-  When its process is gone first, the transcript says whether it had given its last reply: if
+  A result that reads the account's login lost (`Delegates.Turn.next/2`'s `{:logged_out,
+  reason}`, F-570) is no report: the account is marked through `logged_out:` once, and the row
+  is `failed` with reason `{:logged_out, reason}`, its notice the parent's. When its process is
+  gone first, the transcript says whether it had given its last reply: if
   so it finished with that reply. Otherwise it is resumed once, after its agent row is free (no
   process of it may live): the row counts the resume first, as `resuming`, then
   `Sessions.resume/6` follows it again, with the agent row's own options. It resumes on its
@@ -247,7 +250,11 @@ defmodule CodingAgentFramework.Delegates do
   once, and the settle goes on to the next row. With `end_bound:` (ms, default 600 000), how
   long a finished delegate stays quiet before it ends by itself (F-437). With `open_bound:` (ms,
   default 14 400 000), how long an interactive delegate's report chain may stay open with
-  background work before its row is settled with a notice in place of a report (F-543).
+  background work before its row is settled with a notice in place of a report (F-543). With
+  `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end` (the app's
+  `Logins.lost/4`), a headless turn that ends on a lost login marks its account (F-570): a
+  `{:unknown, _}` answer leaves the row running, to mark again at the next cue; with none, the
+  row fails all the same and nothing is marked.
 
   It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
   (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
@@ -645,6 +652,7 @@ defmodule CodingAgentFramework.Delegates do
           margin: Keyword.get(opts, :limit_margin, @margin),
           default_effort: Keyword.get(opts, :default_effort, @default_effort),
           registry: Keyword.get(opts, :registry),
+          logged_out: Keyword.get(opts, :logged_out),
           # An interactive delegate's fixes: Escape through the Inlet, and its held
           # PermissionRequests answered through Intake (F-137's new-3).
           inlet: Keyword.get(opts, :inlet),
@@ -1724,6 +1732,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, fold} <- followed(s, agent) do
       case Turn.next(row, fold) do
         {:finished, r} -> finish(s, row, "finished", {:reply, r.text, r}, "result")
+        {:logged_out, why} -> logged_out(s, row, agent, why)
         :exited -> exited(s, row, agent, fold)
         # Its turn is at a usage limit: no report and no resume here; the healer goes on.
         :limited -> s
@@ -1734,6 +1743,33 @@ defmodule CodingAgentFramework.Delegates do
       _unread -> s
     end
   end
+
+  # `Login.tla`'s Read for a headless delegate (F-570): the account is marked, then the turn
+  # ends failed in the same settle, so the parent never takes the line as a report. The mark
+  # comes first: an unknown answer leaves the row running, and the next cue marks again, which
+  # `Logins.lost/4` keeps as one prompt.
+  defp logged_out(s, row, agent, why) do
+    case mark_lost(s.logged_out, agent.account, why) do
+      {:unknown, _} ->
+        s
+
+      marked ->
+        text =
+          "Delegate #{row.name} stopped: account #{agent.account} lost its login " <>
+            "(#{why}), and its turn ended on \"Please run /login\". No report will come. " <>
+            "Log the account in, then start the delegate again." <> mark_note(marked)
+
+        write(s, row, reason: {:logged_out, why})
+        finish(s, row, "failed", {:notice, text})
+    end
+  end
+
+  defp mark_lost(nil, _account, _why), do: :none
+  defp mark_lost(fun, account, why), do: fun.(account, why)
+
+  defp mark_note(:ok), do: ""
+  defp mark_note(:none), do: " The framework was given no way to mark the account."
+  defp mark_note(refused), do: " Marking the account was refused: #{inspect(refused)}."
 
   # F-542 (`Delegate.tla`'s NameTaken and OrphanSettled): a name has one agent row, and every
   # start or resume of it writes that row anew. One by another caller (a move's resume, a start

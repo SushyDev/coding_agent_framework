@@ -1860,7 +1860,12 @@ defmodule CodingAgentFramework.Mailbox do
         true
 
       Agents.headless?(srow) ->
-        Turn.headless(srow, folds && folds[m.session_id]) in [:ended, :gone, :not_running]
+        Turn.headless(srow, folds && folds[m.session_id]) in [
+          :ended,
+          :logged_out,
+          :gone,
+          :not_running
+        ]
 
       waiter?(r, srow) == {:ok, true} ->
         true

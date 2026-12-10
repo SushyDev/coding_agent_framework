@@ -33,6 +33,9 @@ defmodule CodingAgentFramework.Sessions.Turn do
     never idle, never stuck and never an ended turn, until a turn of it runs after the limit
     and the row says so. `Mailbox` reads its turn as for any row once the limit's reset passed
     (`Sessions.Agents.held?/2`), so the word to go on goes into an ended turn;
+  - `:logged_out`: a headless session's last `result` reads the account's login lost
+    (`Stream.Fold.logged_out/1`, F-570): its turn ended, but nothing may be written into it, as
+    a screen that reads logged out takes nothing typed (`Login.tla`'s `Type`);
   - `:not_running`: the agent row is not `running`, so no turn is read;
   - `:unread`: nothing read names the session's process yet.
 
@@ -49,6 +52,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
   alias CodingAgentFramework.Holder
   alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Stream.Fold
 
   @type t ::
           :ended
@@ -60,6 +64,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
           | :gone
           | :dialog
           | :limited
+          | :logged_out
           | :not_running
           | :unread
 
@@ -89,12 +94,16 @@ defmodule CodingAgentFramework.Sessions.Turn do
 
   @doc """
   What a `Stream` fold alone says of the turn, whatever the row: `:unread` with no fold,
-  `:gone`, `:ending`, `:ended` once the turn's `result` was read and no background command of
-  its own runs, `:waiting` while a `can_use_tool` request is held, else `:running`. A fold as
-  the `Tracker`'s view holds it is read the same way.
+  `:gone`, `:ending`, `:logged_out` once the last `result` reads the login lost, `:ended` once
+  the turn's `result` was read and no background command of its own runs, `:waiting` while a
+  `can_use_tool` request is held, else `:running`. A fold as the `Tracker`'s view holds it is
+  read the same way.
 
       iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, gone: false, ending: false})
       :ended
+      iex> lost = %{is_error: true, text: "Not logged in · Please run /login"}
+      iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, last_result: lost})
+      :logged_out
       iex> CodingAgentFramework.Sessions.Turn.stream(%{idle: true, tasks: %{"b1" => %{}}})
       :running
   """
@@ -105,6 +114,7 @@ defmodule CodingAgentFramework.Sessions.Turn do
     cond do
       fold[:gone] == true -> :gone
       fold[:ending] == true -> :ending
+      Fold.logged_out(fold[:last_result]) != nil -> :logged_out
       fold[:idle] == true and Enum.empty?(fold[:tasks] || %{}) -> :ended
       held?(fold[:requests]) -> :waiting
       true -> :running
