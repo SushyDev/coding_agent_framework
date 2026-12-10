@@ -108,6 +108,61 @@ defmodule CodingAgentFramework.Acts do
   end
 
   @doc """
+  A fix under its claim (F-569, `Team.tla`'s ClaimTaken, `DelegateClaim.tla`): the one way
+  every path acts on a target's state, a parent's tool and a person's answer in the inbox
+  alike. It reads the state with `by.state`, checks it with `by.check` (a fix the state
+  refuses takes no claim, F-149), claims it for `act` by `actor`, acts with `by.fix`, and
+  settles the claim by the state read after: `verified` when the act answered ok and the state
+  moved, or no longer reads (a waiting start its leave refused), else `not_verified`. A refused act acted on nothing, so its state is freed
+  (`settle/5`'s `free: true`, F-231). A read with no answer claims nothing; it is written as
+  an act of its own, outcome `unknown`, so the ledger shows the call (F-269's new-2).
+
+  `by` holds three functions: `state` (no argument; `{:ok, state}`), `check` (the state; `:ok`
+  or the answer to give instead) and `fix` (the state; the act's answer). `opts` go to
+  `claim/6` (`detail:`). Answers `{:ok, %{done: done, claim: id, settled: settled}}` for the
+  act's `{:ok, done}`, else the answer of the step that stopped: a refused claim is
+  `{:refused, {:claimed, by}}` or `{:refused, {:already_claimed, by}}`.
+
+      Acts.fix(acts, "app-main", "app-unit-review", "end", %{
+        state: fn -> Delegates.fix_state(delegates, "app-main", "app-unit-review") end,
+        check: &Delegates.fix_check(:end, &1),
+        fix: &Delegates.fix(delegates, "app-main", "app-unit-review", :end, &1)
+      })
+      #=> {:ok, %{done: :stopped, claim: 12, settled: {:ok, :not_verified}}}
+  """
+  @spec fix(GenServer.server(), String.t(), String.t(), atom | String.t(), map, keyword) ::
+          answer(map) | term
+  def fix(acts, actor, target, act, by, opts \\ []) do
+    with {:ok, state} <- read(acts, actor, target, act, by.state.()),
+         :ok <- by.check.(state),
+         {:ok, claim} <- claim(acts, actor, target, state, act, opts) do
+      outcome = by.fix.(state)
+
+      verdict =
+        case {outcome, by.state.()} do
+          {{:ok, _}, {:ok, read}} when read != state -> :verified
+          {{:ok, _}, {:refused, _gone}} -> :verified
+          _ -> :not_verified
+        end
+
+      acted = not match?({:refused, _}, outcome)
+      settled = settle(acts, claim, verdict, answer: outcome, acted: acted, free: not acted)
+
+      case outcome do
+        {:ok, done} -> {:ok, %{done: done, claim: claim, settled: settled}}
+        other -> other
+      end
+    end
+  end
+
+  defp read(acts, actor, target, act, {:unknown, why} = unknown) do
+    record(acts, actor, target, act, :unknown, reason: why, detail: %{step: "state"})
+    unknown
+  end
+
+  defp read(_acts, _actor, _target, _act, read), do: read
+
+  @doc """
   Writes a state seen and not acted on as `skipped`, with `reason`: a later claim takes it over.
   A `skipped` row of the state takes the new reason; any other is refused as `claim/6` is.
   """

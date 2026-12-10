@@ -181,7 +181,14 @@ section. An app shows its own words; across the seam it uses these.
   the agent runs on.
 - **Claim**: an actor's hold on one of its targets (a child, a service, a broken state), in one
   state, taken before an act, so that only one act on that state runs. Every claim is a row in
-  `Acts`, whoever the actor: an agent's fix, the operator's act, a recovery.
+  `Acts`, whoever the actor: an agent's fix, the operator's act, a recovery. A claim fences
+  only the acts that claim the same state, so every act that changes a delegate's row claims
+  one key, `Delegates.fix_state/3`'s state, read the same way by each path: its parent's or
+  the operator's fixes, the inbox's `end`, way out and `leave`, and its own end. While one is in
+  flight, any other is refused `{:claimed, by}` (F-569, `DelegateClaim.tla`). Each path takes it
+  through `Acts.fix/6`, but the own end, which claims it inside `Delegates`. A move still claims
+  its own key (F-569's new-1): once it began, a stop of its delegate is refused `{:moving,
+  phase}` by `Delegates`'s check instead.
 - **Delivery**: text the framework hands an agent (a message, a reply, a notice, a report, a
   delegate's brief and its word to go on after a resume, the app's word), one row in `Mailbox`,
   marked before it goes and settled from evidence after (F-122's new-4). A message's row is
@@ -2836,10 +2843,11 @@ came. Now the next is claimed on a new state once the first settled; while the f
 way the state is the same and a second is refused as claimed; a claim a restart cut moves
 nothing, since its key may have gone. After an interrupt that ended the turn the next is
 claimed too, finds no turn running, and is refused `{:screen, reading}` with its claim let go.
-A delegate's interrupt reads its state the same way (F-294, `Delegates.fix_state/4` with `fix:
-:interrupt`): `interrupted` is the newest interrupt of it, by its parent or the operator acting
-as its parent, whose act ran and settled (`Acts.newest_acted/3`, which `Mains` reads too), so
-an interactive delegate's second interrupt is claimed once the first settled. `Team.tla`'s
+A delegate's state names `interrupted` too (F-294, `Delegates.fix_state/3`): the newest
+interrupt of it, by its parent or the operator acting as its parent, whose act ran and settled
+(`Acts.newest_acted/3`, which `Mains` reads too), so an interactive delegate's second
+interrupt is claimed once the first settled. Every fix of a delegate reads that one state, so
+an interrupt and an end claim one key (F-569, "Claim"). `Team.tla`'s
 `Retried` and `InterruptRetryOpen` cover every agent, and `Break_Team_DelegateRetryBlocked`
 keeps a delegate's state and fails.
 
@@ -5345,7 +5353,10 @@ dialog is never read, and a start whose deadline reads one is `unknown`, reason 
 `NotEndedOnDialog`. `Claim.tla`'s `Free` lets a claim let go with no act free its state,
 and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`.
 `Break_Claim_NoClaim` (F-561: a caller acts with no claim, as the inbox's `end` of a delegate
-did) breaks `OneActPerState` too.
+did) breaks `OneActPerState` too. `DelegateClaim.tla` (F-569) models the paths that act on one
+delegate, each claiming its state and acting only while it is current: `OneInFlight` holds,
+and `Break_DelegateClaim_TwoKeys` (the own end keyed on its own state, as before F-569) breaks
+it.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
 screen: the pane read into the row's menu, a person's answer by a label or `esc` marked before

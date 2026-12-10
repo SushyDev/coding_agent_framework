@@ -1851,15 +1851,17 @@ defmodule CodingAgentFramework.Prompts do
   end
 
   # A start's wait is its owner's row: `Delegates` or `Mains` lets one answer in per reset.
-  defp hand(owners, %{kind: "limit", id: "limit:start:" <> key}, choice, who) do
+  defp hand(owners, %{kind: "limit", id: "limit:start:" <> key} = prompt, choice, who) do
     answer =
       case String.split(key, ":") do
+        ["delegate", n] when choice == "leave" -> leave(owners, prompt, int(n), who)
         ["delegate", n] -> Delegates.answer_wait(owners.delegates, int(n), choice, who)
         ["main", n] -> Mains.answer_wait(owners.mains, int(n), choice, who)
       end
 
     case answer do
       {:refused, why} when why in [:settled, :no_start] -> {:refused, :settled}
+      {:refused, {:no_delegate, _name}} -> {:refused, :settled}
       other -> other
     end
   end
@@ -1887,8 +1889,33 @@ defmodule CodingAgentFramework.Prompts do
 
     case way do
       "end" -> end_agent(owners, prompt, who)
+      _way when is_binary(prompt.parent) -> delegate_way(owners, prompt, way, who)
       "redraw" -> unreadable_way(owners, agent, at, :redraw, who)
       "interrupt" -> unreadable_way(owners, agent, at, :interrupt, who)
+    end
+  end
+
+  # F-569: a leave refuses the waiting row, as its parent's `end` of it does, so it claims the
+  # state that `end` claims (`fix_state/3`'s waiting row). A `wait` moves nothing that state
+  # holds, so a claim of it would refuse the parent's end until the reset: it takes none.
+  defp leave(owners, %{parent: parent, agent: agent}, id, who) do
+    by = %{
+      state: fn -> Delegates.fix_state(owners.delegates, parent, agent) end,
+      check: &if(&1[:id] == id, do: :ok, else: {:refused, :settled}),
+      fix: fn _state -> Delegates.answer_wait(owners.delegates, id, "leave", who) end
+    }
+
+    with {:ok, %{done: done}} <- Acts.fix(owners.acts, who, agent, "leave", by), do: {:ok, done}
+  end
+
+  # A delegate's way out is the `answer` fix MCP takes on its prompt (F-503c), claimed as one.
+  defp delegate_way(%{delegates: nil}, _prompt, _way, _who), do: {:refused, :no_delegates}
+
+  defp delegate_way(owners, %{parent: parent, agent: agent, id: id}, way, who) do
+    case delegate_fix(owners, parent, agent, who, "answer", {:answer, id, way}) do
+      {:refused, why} when why in [:no_session, :settled] -> {:refused, :settled}
+      {:refused, {:not_running, _}} -> {:refused, :settled}
+      other -> other
     end
   end
 
@@ -1921,27 +1948,20 @@ defmodule CodingAgentFramework.Prompts do
 
   defp end_agent(%{delegates: nil}, _prompt, _who), do: {:refused, :no_delegates}
 
-  # F-561 (`Claim.tla`'s NoClaim): a person's end of a delegate is the act MCP's `end` takes,
-  # claimed in `Acts` on the state it read before `Delegates.fix/5` acts. `fix/5` answers
-  # while its stop still runs, so without the claim a second end or another fix of that state
-  # would act beside it; with it, that one is refused `{:claimed, by}`. Settled as MCP settles
-  # a fix: verified when the state read after moved, and a refusal frees the state.
-  defp end_agent(owners, %{parent: parent, agent: agent}, who) do
-    with {:ok, state} <- Delegates.fix_state(owners.delegates, parent, agent),
-         :ok <- Delegates.fix_check(:end, state),
-         {:ok, claim} <- Acts.claim(owners.acts, who, agent, state, "end") do
-      outcome = Delegates.fix(owners.delegates, parent, agent, :end, state)
+  # F-561 (`Claim.tla`'s NoClaim), F-569 (`DelegateClaim.tla`): a person's act on a delegate is
+  # the claimed act MCP's tools take, `Acts.fix/6` on `fix_state/3`'s state, so it and any
+  # other act on that state refuse each other while one is in flight.
+  defp end_agent(owners, %{parent: parent, agent: agent}, who),
+    do: delegate_fix(owners, parent, agent, who, "end", :end)
 
-      verdict =
-        case {outcome, Delegates.fix_state(owners.delegates, parent, agent)} do
-          {{:ok, _}, {:ok, read}} when read != state -> :verified
-          _ -> :not_verified
-        end
+  defp delegate_fix(owners, parent, agent, who, act, fix) do
+    by = %{
+      state: fn -> Delegates.fix_state(owners.delegates, parent, agent) end,
+      check: &Delegates.fix_check(fix, &1),
+      fix: &Delegates.fix(owners.delegates, parent, agent, fix, &1)
+    }
 
-      acted = not match?({:refused, _}, outcome)
-      Acts.settle(owners.acts, claim, verdict, answer: outcome, acted: acted, free: not acted)
-      outcome
-    end
+    with {:ok, %{done: done}} <- Acts.fix(owners.acts, who, agent, act, by), do: {:ok, done}
   end
 
   defp filtered(all, filter, rows) do

@@ -1561,36 +1561,22 @@ defmodule CodingAgentFramework.MCP do
       else: {:refused, Renamed.refusal(tool)}
   end
 
+  # The claimed act is `Acts.fix/6`, the one every path to a delegate takes (F-569).
   defp fix_act(ctx, caller, agent, tool, a) do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
          :ok <- may_fix(ctx, caller, agent, fix),
-         {:ok, by} <- fixer(ctx, caller, agent, tool),
-         {:ok, state} <- fix_state(ctx, caller, agent, tool, by),
-         :ok <- held(fix, state),
-         :ok <- by.check.(fix, state),
-         {:ok, claim} <- Acts.claim(ctx.acts, caller, agent, state, tool, forced_detail(fix)) do
-      outcome = by.fix.(fix, state)
+         {:ok, by} <- fixer(ctx, caller, agent, tool) do
+      by = %{
+        state: by.state,
+        check: &with(:ok <- held(fix, &1), do: by.check.(fix, &1)),
+        fix: &by.fix.(fix, &1)
+      }
 
-      verdict =
-        case {outcome, by.state.()} do
-          {{:ok, _}, {:ok, read}} when read != state -> :verified
-          _ -> :not_verified
-        end
-
-      # A fix refused when it acts let its claim go with no act (`Claim.tla`'s LetGo), and its
-      # state is free for the next fix (Free, F-231's new-6): it has nothing to repeat or guard.
-      acted = not match?({:refused, _}, outcome)
-      fields = [answer: outcome, acted: acted, free: not acted]
-      settled = Acts.settle(ctx.acts, claim, verdict, fields)
-
-      case outcome do
-        {:ok, done} when fix == {:end, :force} ->
+      case Acts.fix(ctx.acts, caller, agent, tool, by, forced_detail(fix)) do
+        {:ok, %{done: _} = done} when fix == {:end, :force} ->
           with {:ok, ids} <- unknown_rows(ctx, caller, agent),
-               do: {:ok, %{done: done, claim: claim, settled: settled, unknown: ids}}
-
-        {:ok, done} ->
-          {:ok, %{done: done, claim: claim, settled: settled}}
+               do: {:ok, Map.put(done, :unknown, ids)}
 
         other ->
           other
@@ -1844,24 +1830,6 @@ defmodule CodingAgentFramework.MCP do
   defp cut(map, cap) when is_map(map), do: Map.new(map, fn {k, v} -> {k, cut(v, cap)} end)
   defp cut(list, cap) when is_list(list), do: Enum.map(list, &cut(&1, cap))
   defp cut(other, _cap), do: other
-
-  # The claim holds the state its fix was decided on, so a read with no answer claims nothing
-  # (F-269's new-2): it is an act of its own, outcome unknown with the read's reason, so the
-  # ledger shows the call was made. The caller gets the unknown whole.
-  defp fix_state(ctx, caller, agent, tool, by) do
-    case by.state.() do
-      {:unknown, why} = unknown ->
-        Acts.record(ctx.acts, caller, agent, tool, :unknown,
-          reason: why,
-          detail: %{step: "state"}
-        )
-
-        unknown
-
-      read ->
-        read
-    end
-  end
 
   # The key is `request`; the old `dialog` has no alias, so a caller that still sends it learns
   # the name at once instead of reading a plain bad-arguments refusal.
@@ -2421,18 +2389,13 @@ defmodule CodingAgentFramework.MCP do
   # `act/5`'s `end` sends a main session's to `Mains`.
   defp fixer(ctx, caller, agent, tool) do
     case as_parent(ctx, caller, agent) do
-      # An interrupt's state names the newest interrupt that acted and settled (F-294).
+      # Every fix of a delegate claims one state, read one way (F-569).
       {:ok, parent} ->
         {mod, server} = ctx.delegates
 
-        state =
-          if tool == "interrupt",
-            do: fn -> mod.fix_state(server, parent, agent, fix: :interrupt) end,
-            else: fn -> mod.fix_state(server, parent, agent) end
-
         {:ok,
          %{
-           state: state,
+           state: fn -> mod.fix_state(server, parent, agent) end,
            check: &mod.fix_check/2,
            fix: fn fix, state -> mod.fix(server, parent, agent, fix, state) end
          }}

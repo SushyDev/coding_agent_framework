@@ -243,13 +243,13 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              )
 
     assert {:ok, %{interrupted: nil} = first} =
-             Delegates.fix_state(delegates, "main", name, fix: :interrupt)
+             Delegates.fix_state(delegates, "main", name)
 
     # The first: the key goes, and the screen goes on running.
     {:ok, one} = Acts.claim(acts, "main", name, first, :interrupt)
 
     # While it is under way the state is the same, and a second claim of it is refused.
-    assert {:ok, ^first} = Delegates.fix_state(delegates, "main", name, fix: :interrupt)
+    assert {:ok, ^first} = Delegates.fix_state(delegates, "main", name)
     assert {:refused, {:claimed, "main"}} = Acts.claim(acts, "main", name, first, :interrupt)
 
     assert {:unknown, {:still_running, _}} =
@@ -265,7 +265,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              Acts.claim(acts, "operator", name, first, :interrupt)
 
     assert {:ok, %{interrupted: ^one} = second} =
-             Delegates.fix_state(delegates, "main", name, fix: :interrupt)
+             Delegates.fix_state(delegates, "main", name)
 
     assert second.offset == first.offset
 
@@ -279,7 +279,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # The turn ended: the next is claimed on a new state and finds no turn, its claim let go.
     assert {:ok, %{interrupted: ^two} = third} =
-             Delegates.fix_state(delegates, "main", name, fix: :interrupt)
+             Delegates.fix_state(delegates, "main", name)
 
     {:ok, three} = Acts.claim(acts, "main", name, third, :interrupt)
 
@@ -290,7 +290,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert File.read!(Path.join(ctx.dir, "escapes")) == "esc\n"
 
     # A claim let go moved nothing: the state is the same, and free for the next.
-    assert {:ok, ^third} = Delegates.fix_state(delegates, "main", name, fix: :interrupt)
+    assert {:ok, ^third} = Delegates.fix_state(delegates, "main", name)
     assert {:ok, _} = Acts.claim(acts, "main", name, third, :interrupt)
   end
 
