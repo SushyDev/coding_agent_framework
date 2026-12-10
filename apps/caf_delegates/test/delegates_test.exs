@@ -728,7 +728,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert [
                %{
                  outcome: "granted",
-                 class: "builder",
+                 class: "delegate",
                  module: "app",
                  account: "work",
                  holder: {"delegate", ^key},

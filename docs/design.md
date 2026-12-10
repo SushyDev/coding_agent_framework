@@ -55,12 +55,13 @@ section. An app shows its own words; across the seam it uses these.
   and type, and what the framework hands it goes in as a main session's does, but it never has
   Remote Control (F-275): a person looks at it through the app's panel. It acts like a subagent
   of its main session: it gets a brief and gives its reports.
-- **Builder** and **reviewer**: a builder is a delegate started with `review: true`, which does
-  the work; the reviewer is a fresh delegate that checks it against an acceptance list the
-  builder cannot edit, read-only by its launch ("The agent's surface", `delegate`'s `review`).
-  The `Scheduler`'s class `builders` holds every delegate, with `review` or without ("Classes"
-  under "A lease"), and a record's `role: builder` means any delegate that builds the feature
-  ("Records").
+- **Builder** and **reviewer**: roles an app gives the delegates it starts, not kinds the
+  framework knows. A builder is a delegate that does the work; a reviewer is a delegate that
+  checks it. Every delegate, whatever its role, asks for its start's lease in the `Scheduler`'s
+  class `delegate` ("Classes" under "A lease"). A record's `role: builder` means any delegate
+  that builds the feature ("Records"). `delegate`'s `review` option, a fresh reviewer that is
+  read-only by its launch and checks against an acceptance list the builder cannot edit, is
+  decided and not built ("The agent's surface").
 - **Operator**: a person or the app acting on agents from outside the tree (from a view, say).
   It acts through the same checks and claims as a parent, as a parent of every main session and
   so of every agent, and every act names it as the actor.
@@ -1564,7 +1565,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
 
 An app like a development loop's (views, builders, gates, landings) needs nothing more: a
-builder is a `delegate` with `review`, a gate is a heavy command or a job, a landing a job of
+builder is a `delegate`, a gate is a heavy command or a job, a landing a job of
 class landing that opens a `policy` prompt where the app wants a person to confirm, the inbox
 `prompts` re-read on its cue, and each view a `view` or a `digest` re-read on a cue.
 
@@ -1776,7 +1777,7 @@ any reply does (new-4).
   (what the leases hold is counted per resource, not per account), so a delegate that a resume
   or a move puts on another account keeps its start's lease, whose row names the account the
   grant was read against, not the one it runs on now; the agent row names that (F-210). So the
-  example's console says `lease 3: builder for app asked on work, …` (F-211).
+  example's console says `lease 3: delegate for app asked on work, …` (F-211).
   A request also names its holder: the row of the work the lease
   admits (an agent row, a job row), which its owner writes `starting` before it asks (F-134's
   new-1), and may carry its caller's `wait`, the bound of the caller's own wait for the answer
@@ -1911,8 +1912,9 @@ any reply does (new-4).
     order; `TrustCarried` (any pair taken) lets a forged time go first; `TakeLater` (a request
     asked again takes a place first asked after it) leaves it ordered by a time that is not its
     row's.
-  - **Classes**, four and fixed, in this order: a person's main session, a landing's gates,
-    builders, heavy runs. The class `builders` holds every delegate, with `review` or without.
+  - **Classes**, four and fixed, in this order: `main` (a person's main session), `landing` (a
+    landing's gates), `delegate` (every delegate's start, whatever its role, and a job or heavy
+    command the app gives that class) and `heavy` (heavy runs).
     A class is served only when no waiting request of a higher class can
     be granted, a grant takes no capacity unit a waiting request of a higher class needs (a waiting
     landing holds the next free capacity unit of each resource it needs, F-134's new-2), and no
@@ -1924,7 +1926,7 @@ any reply does (new-4).
     framework launched shared the CPU with the app's own node at nice 0, so a busy host
     starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for
     what has no class (a service): `%{default: 10}` unless the app says otherwise, the
-    recommended value. A main session runs at `main`'s, a delegate at `builder`'s, a job and a
+    recommended value. A main session runs at `main`'s, a delegate at `delegate`'s, a job and a
     heavy run at their lease's class's. Each starts at it from its first instruction, so all it
     starts inherits it: the held program's wrapper (`Holder.Process.hold/4`), and `caf-run`
     for a heavy command, read their own niceness and exec the program under `nice -n` with the
@@ -2039,7 +2041,7 @@ any reply does (new-4).
     never run only once `Jobs` took the fence itself. So a start that lands after its lease was
     released runs nothing, which `Copy.tla` had assumed never happens.
   - **Jobs and landings** (F-139). A job asks in the class its caller names: a landing's
-    gates, a builder's suite, or a heavy run (the default); its row, written `asked` first, is
+    gates, a delegate's suite, or a heavy run (the default); its row, written `asked` first, is
     the holder. A landing's job asks for every resource the landing needs in one request, the
     app's declaration: in the example a heavy slot and its project's landing lock
     (`land:<project>`, capacity one), so it is one gang lease. The app names the class in its
@@ -2048,7 +2050,7 @@ any reply does (new-4).
     list, never from the asker alone (F-315): a wrapper that asks `landing` is granted it only
     when its command matches an entry of class `:landing` there (the first match deciding, as
     the rewrite reads it), and is refused `landing_unlisted` otherwise, before any request, so
-    no agent jumps builders or passes `high` pressure by typing the class. A run no agent asks
+    no agent jumps delegates or passes `high` pressure by typing the class. A run no agent asks
     for (the app's lander) takes its project, and so its landing lock, from its folder, the
     same `Runs.folder/2` answer that places it on another host; a folder the framework does not
     know refuses a landing with the folder's reason. A refused job's row says why and when to
@@ -4708,7 +4710,7 @@ knowledge and proofs. `Records.tla` models this section, before its code.
 - **Moves by events** (F-431). The part reads the `Ledger`'s facts by their cues, as any reader
   does, and moves a feature only when the fact names it: a delegate started whose agent row's
   `meta` names the feature (`feature`, a key) and its role (`role`: `research`, `builder` or
-  `reviewer`; `builder` means any delegate that builds the feature, with `review` or without),
+  `reviewer`; `builder` means any delegate that builds the feature),
   which the app's start gives (decided, F-431's new-1); and a proof record linked
   `proves` to it. A start without both keys moves nothing. Never by a branch's name or a
   brief's text (Principle 6). The moves to `landing` and to `landed` stay by hand (`records(act:

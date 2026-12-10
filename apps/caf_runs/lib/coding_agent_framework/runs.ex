@@ -7,7 +7,7 @@ defmodule CodingAgentFramework.Runs do
 
   **The rewrite.** The app's list of heavy commands is data: each a pattern (a `Regex`, or a
   string compiled as one) anchored at the command's start, and the class its lease takes
-  (`:heavy`, `:builder` or `:landing`); the first that matches decides. A pattern begins with
+  (`:heavy`, `:delegate` or `:landing`); the first that matches decides. A pattern begins with
   `^` or `\\A`, and it is compiled anchored, so every branch matches only at the command's
   start and a heredoc's body or a `grep`'s argument that holds the same words never matches
   (F-348, F-349): `^(cd \\S+ && )?mix test` also takes a command run from another directory.
@@ -38,7 +38,7 @@ defmodule CodingAgentFramework.Runs do
   A request pressure bars waits in the queue, its queued line saying so.
 
   **A landing's class is the app's** (F-315). The class is the wrapper's first argument, so any
-  agent could type `caf-run landing …` and be served ahead of builders and past `high`
+  agent could type `caf-run landing …` and be served ahead of delegates and past `high`
   pressure. A landing's wrapper sends its command and its directory, and the plug grants the
   class only when the command matches an entry of class `:landing` in this list (the first
   match deciding, as the rewrite reads it); otherwise it is refused `landing_unlisted`, the
@@ -167,7 +167,7 @@ defmodule CodingAgentFramework.Runs do
   defstruct [:home, :heavy, :host, :env, :ps, proc: "/proc"]
 
   @type t :: %__MODULE__{}
-  @type class :: :heavy | :builder | :landing
+  @type class :: :heavy | :delegate | :landing
   @typedoc "Why `heavy/1` refuses an entry (F-349)."
   @type refusal ::
           :entry
@@ -197,7 +197,7 @@ defmodule CodingAgentFramework.Runs do
           db: map | nil
         }
 
-  @classes [:heavy, :builder, :landing]
+  @classes [:heavy, :delegate, :landing]
   @id ~r/\A[A-Za-z0-9_-]{1,128}\z/
   @agent ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/
   # A place key (F-451): the run's own name for its place, at most 64 bytes.
@@ -283,7 +283,7 @@ defmodule CodingAgentFramework.Runs do
   run() {
     ! timer || kill "$d" 2>/dev/null
     case $class in
-      heavy) n=$nice_heavy ;; builder) n=$nice_builder ;; landing) n=$nice_landing ;; *) n= ;;
+      heavy) n=$nice_heavy ;; delegate) n=$nice_delegate ;; landing) n=$nice_landing ;; *) n= ;;
     esac
     if [ -n "$n" ]; then
       o=$("$ps" -o nice= -p $$) || { echo 'caf-run: not run: its niceness is unknown' >&2; exit 75; }
@@ -489,7 +489,7 @@ defmodule CodingAgentFramework.Runs do
   that is not a list is `{:refused, {:bad, :heavy}}`; an entry refused is `{:refused, {:bad,
   :heavy, {reason, i}}}`, `i` its index from 0 (F-349), and `reason` one of:
 
-  - `:entry`: not a map with `match` and a `class` of `:heavy`, `:builder` or `:landing`;
+  - `:entry`: not a map with `match` and a `class` of `:heavy`, `:delegate` or `:landing`;
   - `:regex`: a `match` that is neither a `Regex` nor a string that compiles as one;
   - `:unanchored`: a pattern that does not begin with `^` or `\\A` (F-348);
   - `:host`: a `host` that is not a name or a list of names, each once;
@@ -914,7 +914,7 @@ defmodule CodingAgentFramework.Runs do
   `--max-time`); an ask cut there is no answer. An app that sets the plug's `:wait` sets it here
   too. Option `:remote_timeout` (ms, `remote_timeout/0` by default): the plug's, which bounds a
   run on another host's ask with its wait and 300 s. Option `:nice` (F-312): the CPU niceness,
-  0 to 19, by class (`%{heavy: 15, builder: 10}`; other keys are not read): a granted command
+  0 to 19, by class (`%{heavy: 15, delegate: 10}`; other keys are not read): a granted command
   runs at its class's, under `nice -n` with the difference from the wrapper's own, which is the
   agent's; a wrapper already at or past it keeps its own. `programs` then names nice. A class
   left out runs at the agent's niceness. Answers `:ok`, `{:refused, reason}` for a program
@@ -990,12 +990,12 @@ defmodule CodingAgentFramework.Runs do
   (see the module's doc). A callback that raises is taken as `:pass`.
 
       iex> {:ok, runs} = CodingAgentFramework.Runs.new("/srv/caf",
-      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^make", class: :builder}])
+      ...>   CodingAgentFramework.TestHost.programs(), [%{match: "^make", class: :delegate}])
       iex> pre = CodingAgentFramework.Runs.pre_tool_use(runs, nil)
       iex> {:allow, updated_input: %{"command" => c}} = pre.(%{agent: "fix-1",
       ...>   tool_name: "Bash", tool_use_id: "toolu_1", tool_input: %{"command" => "make it"}})
       iex> c
-      "'/srv/caf/bin/caf-run' builder 'toolu_1' 'fix-1' -- 'make it'"
+      "'/srv/caf/bin/caf-run' delegate 'toolu_1' 'fix-1' -- 'make it'"
   """
   @spec pre_tool_use(t, (map -> term) | nil) :: (map -> term)
   def pre_tool_use(%__MODULE__{} = runs, then) do

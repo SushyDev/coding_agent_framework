@@ -98,11 +98,23 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert c.resources == %{"seat" => 4, "slot" => 2} and c.lease == %{"seat" => 1}
     assert c.job_lease.landing == %{"slot" => 1}
     assert c.heavy == [] and c.hosts == %{} and c.workstation == "ws"
-    heavy = [%{"match" => "^mix test", "class" => "builder"}]
+    heavy = [%{"match" => "^mix test", "class" => "delegate"}]
     data = put_in(ctx.data, ["scheduler"], %{"heavy" => heavy})
 
-    assert {:ok, %Config{heavy: [%{match: "^mix test", class: :builder}]}} =
+    assert {:ok, %Config{heavy: [%{match: "^mix test", class: :delegate}]}} =
              ConfigFile.read(write!(ctx, data), ctx.env)
+
+    # F-552: the old class `builder` is refused naming the new one, with no alias.
+    old =
+      put_in(ctx.data, ["scheduler"], %{"heavy" => [%{"match" => "^x", "class" => "builder"}]})
+
+    assert {:refused, {"scheduler.heavy.0.class", {:renamed, :builder, :delegate}}} =
+             ConfigFile.read(write!(ctx, old), ctx.env)
+
+    old = put_in(ctx.data, ["scheduler"], %{"job_lease" => %{"builder" => %{"slot" => 1}}})
+
+    assert {:refused, {"scheduler.job_lease.builder", {:renamed, :builder, :delegate}}} =
+             ConfigFile.read(write!(ctx, old), ctx.env)
 
     # F-155: devenv's programs first on a launch's and a project's PATH, the system's last.
     assert %{home: _, path: path, term: _, lang: _} = c.env
@@ -139,7 +151,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       },
       %{
         "match" => "^mix dialyzer",
-        "class" => "builder",
+        "class" => "delegate",
         "host" => ["mac", "box"],
         "name" => "dialyzer",
         "needs" => %{"os" => "darwin", "whole" => true, "cores" => 2, "mem_per_core" => 1024}
@@ -180,7 +192,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
              },
              %{
                match: "^mix dialyzer",
-               class: :builder,
+               class: :delegate,
                host: ["mac", "box"],
                name: "dialyzer",
                needs: %{os: "darwin", whole: true, cores: 2, mem_per_core: 1024}
@@ -519,7 +531,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
     see.(
       fn -> Console.leases(caf, true) end,
-      ~r/lease \d+: builder for app asked on one, seat 1: /
+      ~r/lease \d+: delegate for app asked on one, seat 1: /
     )
 
     see.(fn -> Console.faults(caf) end, "no faults")

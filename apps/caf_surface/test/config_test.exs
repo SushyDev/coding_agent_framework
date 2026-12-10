@@ -30,13 +30,39 @@ defmodule CodingAgentFramework.ConfigTest do
   test "each class's niceness is 0 to 19, and a class left out takes the default" do
     fields = [user: "me"] ++ @fields
     assert {:ok, c} = Config.new(fields)
-    assert Config.nices(c) == %{default: 10, main: 10, landing: 10, builder: 10, heavy: 10}
+    assert Config.nices(c) == %{default: 10, main: 10, landing: 10, delegate: 10, heavy: 10}
 
     assert {:ok, c} = Config.new([nice: %{default: 0, heavy: 19}] ++ fields)
-    assert {Config.nice(c, :heavy), Config.nice(c, :builder), Config.nice(c, nil)} == {19, 0, 0}
+    assert {Config.nice(c, :heavy), Config.nice(c, :delegate), Config.nice(c, nil)} == {19, 0, 0}
 
     for bad <- [%{default: 20}, %{heavy: -1}, %{web: 5}, %{main: 1.5}, 10],
         do: assert(Config.new([nice: bad] ++ fields) == {:refused, {:bad, :nice}})
+  end
+
+  # F-552: the lease class `builder` is `delegate`, with no alias. Each option keyed by class,
+  # and a heavy entry's class, refuses the old name and names the new one.
+  test "the old class builder is refused by the option that names it" do
+    fields = [user: "me"] ++ @fields
+    renamed = {:renamed, :builder, :delegate}
+    all = %{main: 1, landing: 1, heavy: 1}
+
+    for {opt, at} <- [
+          {[nice: %{builder: 5}], :nice},
+          {[job_lease: %{builder: %{"slot" => 1}}], :job_lease},
+          {[heavy: [%{match: "^x", class: :builder}]], :heavy},
+          {[parts: %{scheduler: %{max_wait: Map.put(all, :builder, 1)}}],
+           {:parts, :scheduler, :max_wait}},
+          {[parts: %{scheduler: %{queue_bound: Map.put(all, :builder, 1)}}],
+           {:parts, :scheduler, :queue_bound}}
+        ],
+        do: assert(Config.new(opt ++ fields) == {:refused, {:bad, at, renamed}})
+
+    assert {:ok, c} =
+             Config.new(
+               [nice: %{delegate: 5}, heavy: [%{match: "^x", class: :delegate}]] ++ fields
+             )
+
+    assert Config.nice(c, :delegate) == 5
   end
 
   # F-156: a checkout's directory is its repository's name, or the project's `dir:`, and two
@@ -161,7 +187,7 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{permission_modes: %{headless: "auto"}}} =
              new(permission_modes: %{headless: "auto"})
 
-    for bad <- [[], %{headless: "default"}, %{builder: "auto"}, %{main: :auto}],
+    for bad <- [[], %{headless: "default"}, %{delegate: "auto"}, %{main: :auto}],
         do: assert(new(permission_modes: bad) == {:refused, {:bad, :permission_modes}})
   end
 
@@ -600,7 +626,7 @@ defmodule CodingAgentFramework.ConfigTest do
       :path => "/srv/caf/old.db",
       :name => "sam",
       :ms_or_nil => nil,
-      :by_class => %{main: 1, landing: 2, builder: 3, heavy: 4},
+      :by_class => %{main: 1, landing: 2, delegate: 3, heavy: 4},
       :fd => 0,
       :prefixes => %{"app" => "CAT"},
       :short => %{resource: "slot", reserve: 1, under: 1_800_000},

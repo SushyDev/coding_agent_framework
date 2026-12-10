@@ -26,7 +26,7 @@
 (* asked once: two of a key whose history is long, one of a key with no    *)
 (* history (long), one short run, two of a key whose history says short    *)
 (* but whose runs take long, and one more of the long key in a higher      *)
-(* class (a builder's or a landing's, above the heavy runs). A declared    *)
+(* class (a delegate's or a landing's, above the heavy runs). A declared   *)
 (* bound is one more source of the same estimate, never under the history  *)
 (* (`Short.estimate/3` takes the larger), so it is left out.               *)
 (*                                                                         *)

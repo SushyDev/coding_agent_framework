@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Scheduler do
   embedding app; the one writer of the `leases` table (`Scheduler.Table`).
 
   **A request** names its `id` (the requester's; asking again under it is safe), its `class`
-  (`:main`, `:landing`, `:builder` or `:heavy`), its `module` (who asks, for the turns inside a
+  (`:main`, `:landing`, `:delegate` or `:heavy`), its `module` (who asks, for the turns inside a
   class), its `account` (or nil), the `units` of each declared resource it needs, all taken in
   one lease, and its `holder`, `{kind, key}`: the row of the work the lease admits (an agent
   row, a job row), whose owner says when that work ended, and optionally its caller's `wait`
@@ -183,7 +183,7 @@ defmodule CodingAgentFramework.Scheduler do
       {:ok, s} = Scheduler.start_link(db: path, host: "ws", resources: %{"seat" => 4},
         holders: %{"delegate" => &Delegates.Work.state(work, &1)},
         allowance: &Usage.Allowance.room(usage, &1))
-      Scheduler.request(s, %{id: "delegate:ws:7", class: :builder, module: "app",
+      Scheduler.request(s, %{id: "delegate:ws:7", class: :delegate, module: "app",
         account: "work", units: %{"seat" => 1}, holder: {"delegate", "ws:7"}})
       #=> {:ok, %{id: 12, request_id: "delegate:ws:7", ...}}
   """

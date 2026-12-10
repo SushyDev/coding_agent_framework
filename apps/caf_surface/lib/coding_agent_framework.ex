@@ -1785,7 +1785,7 @@ defmodule CodingAgentFramework do
              # A startup dialog the config's `dialogs` does not answer waits on a person
              # (F-140), who answers it through the inbox (`answer/4`).
              # One viewer size for the first open and the healer's reopen (F-188's new-2).
-             # A main session's class is `main`, a delegate's `builder`, as their leases' are.
+             # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -1798,7 +1798,7 @@ defmodule CodingAgentFramework do
              inlet: pid.(:inlet),
              dialog: &Config.dialog(c, &1, &2),
              permission_modes: c.permission_modes,
-             nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :builder)},
+             nice: %{main: Config.nice(c, :main), delegate: Config.nice(c, :delegate)},
              open_to: &Mailbox.open_to(pid.(:mailbox), &1, status: &2),
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),

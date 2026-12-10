@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.Delegates do
   move of a delegate is under way (`Sessions.Agents.moving?/1`), its end is the move's, not a
   kill, and its row waits for the move. It picks the usable account with the most room
   (`Usage.pick/4`: by `usable:`, the most room in the tighter window), and writes its row first, as `starting`, with the uuid its brief will go in
-  under. With a `scheduler:`, it then asks for a lease, class `:builder`, its module the
+  under. With a `scheduler:`, it then asks for a lease, class `:delegate`, its module the
   project, on that account, naming the row as the lease's holder (`Delegates.Work` answers
   whether its work ended): granted, the start goes on; queued, it waits in this process for the
   one more answer, the caller with it; refused, the row is `refused` with reason `{:lease,
@@ -1061,7 +1061,7 @@ defmodule CodingAgentFramework.Delegates do
     Scheduler.request(s.scheduler, %{
       # The row's start time too: a table made anew numbers its rows from 1 again.
       id: "delegate:#{key}:#{row.created_at}",
-      class: :builder,
+      class: :delegate,
       module: project,
       account: account.name,
       units: s.lease,
@@ -2248,7 +2248,7 @@ defmodule CodingAgentFramework.Delegates do
 
     request = %{
       id: "delegate:#{key}:#{row.created_at}:#{row.seats}",
-      class: :builder,
+      class: :delegate,
       module: agent.project,
       account: agent.account,
       units: s.lease,

@@ -116,13 +116,13 @@ defmodule CodingAgentFramework.ShortSlotTest do
     assert %{overrun: 3_000_000, short: true} = row(s, second.id)
   end
 
-  test "a waiting long builder holds no kept slot: a short heavy run behind it takes it", ctx do
+  test "a waiting long delegate holds no kept slot: a short heavy run behind it takes it", ctx do
     s = start_supervised!({Scheduler, ctx.opts})
     {:ok, _} = Scheduler.request(s, req("full-1", key: "full"))
     {:ok, _} = Scheduler.request(s, req("full-2", key: "full"))
 
     # A higher class, long: the long runs' share is full, so it waits.
-    assert {:queued, _} = Scheduler.request(s, req("builder", class: :builder, key: "full"))
+    assert {:queued, _} = Scheduler.request(s, req("delegate", class: :delegate, key: "full"))
 
     # It cannot take the kept slot, so it does not hold it from a short heavy run.
     assert {:ok, %{short: true}} =

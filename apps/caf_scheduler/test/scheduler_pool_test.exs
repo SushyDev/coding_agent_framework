@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
   test "with no fitting host it waits, a beat that frees room grants it, a deadline refuses",
        ctx do
     beat(ctx, "a", free_cores: 0)
-    s = start(ctx, max_wait: %{main: 60_000, landing: 60_000, builder: 300, heavy: 60_000})
+    s = start(ctx, max_wait: %{main: 60_000, landing: 60_000, delegate: 300, heavy: 60_000})
 
     assert {:queued, %{id: "r1"}} = Scheduler.request(s, pool("r1", %{cores: 2}))
     beat(ctx, "a", free_cores: 3)
@@ -143,7 +143,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
 
     # A host's whole room is asked for and never frees: refused at the class's deadline.
     assert {:queued, %{id: "r2"}} =
-             Scheduler.request(s, pool("r2", %{cores: 4}, class: :builder))
+             Scheduler.request(s, pool("r2", %{cores: 4}, class: :delegate))
 
     assert_receive {:lease, "r2", {:refused, {:deadline, _}}}, 2_000
   end

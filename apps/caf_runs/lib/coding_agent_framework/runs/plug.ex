@@ -16,7 +16,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   command matches an entry of class `:landing` in the app's list (`policy:`, the first match
   deciding, as the rewrite reads it), and is refused `landing_unlisted` otherwise, before
   anything is asked: any wrapper can name a class, and the landing class is served ahead of
-  builders and passes `high` pressure (F-315). `host` is the plug's `host:`, the host it runs on: it answers 127.0.0.1 alone,
+  delegates and passes `high` pressure (F-315). `host` is the plug's `host:`, the host it runs on: it answers 127.0.0.1 alone,
   so every wrapper it serves runs there, and the lease is that host's slot (F-292); without
   `host:` the request names none, the `Scheduler`'s own. `wait` is the wrapper's own
   (`caf-run --wait`, F-292), or else the plug's `wait:`; it is the request's caller deadline

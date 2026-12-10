@@ -724,7 +724,7 @@ defmodule CodingAgentFramework.SurfaceTest do
         20_000
       )
 
-    assert %{outcome: "granted", class: "builder", holder: {"delegate", "ws:" <> _}} = lease
+    assert %{outcome: "granted", class: "delegate", holder: {"delegate", "ws:" <> _}} = lease
 
     {:ok, _} =
       await(fn ->
