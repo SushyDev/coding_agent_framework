@@ -1353,26 +1353,6 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # A login's screen is named by exactly one of its id or its account.
-  defp login_screen(mod, server, args) do
-    case {args["login"], args["account"]} do
-      {id, nil} when is_binary(id) ->
-        mod.screen(server, id, [])
-
-      {nil, account} when is_binary(account) ->
-        mod.screen(server, {:account, account}, [])
-
-      {nil, nil} ->
-        {:refused, {:bad, :login_or_account}}
-
-      {id, account} when is_binary(id) and is_binary(account) ->
-        {:refused, {:bad, :login_or_account}}
-
-      _ ->
-        {:refused, {:bad, :args}}
-    end
-  end
-
   defp act(ctx, caller, _id, "reload_tools", _args) do
     with :ok <- Grants.may_use?(ctx.grants, caller),
          do: {:ok, %{tools: Enum.map(listed(ctx, caller), & &1.name)}}
@@ -1646,6 +1626,26 @@ defmodule CodingAgentFramework.MCP do
     do: mod.release_host(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+
+  # A login's screen is named by exactly one of its id or its account.
+  defp login_screen(mod, server, args) do
+    case {args["login"], args["account"]} do
+      {id, nil} when is_binary(id) ->
+        mod.screen(server, id, [])
+
+      {nil, account} when is_binary(account) ->
+        mod.screen(server, {:account, account}, [])
+
+      {nil, nil} ->
+        {:refused, {:bad, :login_or_account}}
+
+      {id, account} when is_binary(id) and is_binary(account) ->
+        {:refused, {:bad, :login_or_account}}
+
+      _ ->
+        {:refused, {:bad, :args}}
+    end
+  end
 
   # A look answers what an agent reads to decide (F-435): the state, the open requests and the
   # newest conversation entries. Its answer stays in the caller's context and is read again on
