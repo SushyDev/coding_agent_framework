@@ -1,0 +1,50 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.322[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · Claude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/work/errorsrtptj3j[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mgo e500[39m
+
+  [38;5;231m[delivery 0e91a762-67e2-4de7-a225-9e271bd9a4ee][39m
+
+[38;5;246m[49m●[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically — Claude checks each tool call for risky actions and prompt injection before executing. Actions Claude identifies as safe are [39m
+  [38;5;246mexecuted, while actions Claude identifies as risky are blocked and Claude may try a different approach. Ideal for long-running tasks. Claude can make mistakes that allow harmful commands to [39m
+  [38;5;246mrun, it's recommended to only use in isolated environments. Shift+Tab to change mode.[39m
+
+[38;5;220m●[39m [38;5;220mAPI Error: 500 Internal server error. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:26127).[39m
+
+[38;5;246m✻[39m [38;5;246mSautéed for 2s · done 7:21 AM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mFrom operator (message): go e529 [delivery 4cf73128-f1e9-4f84-8d33-70e7e10e0d72][39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;211m[49m✻[39m [38;5;211mAPI error[38;5;246m · Retrying in 1s · attempt 1/2[39m
+
+[38;5;244m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── errorsrtptj3j-main ─
+[38;5;246m❯ [7m[39m [0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle)[39m

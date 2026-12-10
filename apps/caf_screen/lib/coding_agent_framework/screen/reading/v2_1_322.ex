@@ -63,6 +63,18 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # On a subscription the line goes on, "· /usage-credits to continue now" (F-545's capture).
       wait: ~r/\AContinuing (?:automatically at (.+?)|shortly) · Esc to cancel(?: · .+)?\z/u,
       retrying: ~r/\A\S \S.* · Retrying in \d+s · attempt \d+\/\d+\z/u,
+      # A turn's spinner: its mark, a verb with `…`, and what runs in parentheses ("(running
+      # Stop hooks… 1/2 · 0s)", F-545's capture). Once the turn ends, the line reads `done`.
+      spinner: ~r/\A[·✢✳✶✻✽*] \S[^·]*…(?: \(.+\))?\z/u,
+      done: ~r/\A\S \S+ for .+ · done\b/u,
+      # A reply's mark, an earlier prompt's echo, and a result line under it: `⎿`, a space and
+      # a no-break space, each further line five columns in (F-555's capture of the timeout).
+      message: ~r/\A[●⏺] /u,
+      echo: "❯ ",
+      result: %{mark: ~r/\A  ⎿[ \x{a0}]+/u, continued: "     "},
+      # The error a turn ends on after its last try (F-545's and F-555's captures): a 500's or
+      # a 529's reply, or the timeout's result line, drawn with no reply.
+      error: ~r/\A((?:API Error: \d{3}\b|Request timed out \(API_TIMEOUT_MS=).*)\z/u,
       exited: "Resume this session with:",
       resume: "claude --resume ",
       # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and

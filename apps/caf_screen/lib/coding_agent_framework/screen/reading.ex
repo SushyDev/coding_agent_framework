@@ -20,8 +20,17 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `running`: the words in the footer under the box while a turn runs;
     * `wait`: a line of the footer under the box while Claude Code waits at a usage limit by
       itself, its one capture the time it names, left unset by a line that names none;
-    * `retrying`: the line just above the box while Claude Code waits to try a request again,
-      a turn that runs though the footer does not say so;
+    * `retrying`: the first line of the last block above the box while Claude Code waits to try
+      a request again, a turn that runs though the footer does not say so;
+    * `spinner`: a running turn's spinner line, read in the same place, for the time the footer
+      does not say a turn runs (while its Stop hooks run);
+    * `done`: the line an ended turn leaves above the box, which says how long it ran;
+    * `message`: what starts a reply's first line, its mark;
+    * `echo`: what starts an earlier prompt, echoed above the box once it is sent;
+    * `result`: a result line under an echoed prompt: its `mark`, a pattern of what starts it,
+      and the indent of each further line (`continued`);
+    * `error`: an ended turn's last message, a reply's text or a result's, when the turn ended
+      on an error after its last try; its one capture is the error's text;
     * `exited`: the line Claude Code leaves on the screen when it exits;
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
@@ -69,6 +78,12 @@ defmodule CodingAgentFramework.Screen.Reading do
           running: String.t(),
           wait: Regex.t(),
           retrying: Regex.t(),
+          spinner: Regex.t(),
+          done: Regex.t(),
+          message: Regex.t(),
+          echo: String.t(),
+          result: %{mark: Regex.t(), continued: String.t()},
+          error: Regex.t(),
           exited: String.t(),
           resume: String.t(),
           # `ask`: Claude Code's own question (F-230), its header line and its free-text option.
