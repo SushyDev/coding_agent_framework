@@ -20,9 +20,9 @@ defmodule CodingAgentFramework.Logins do
 
   **A login from the panel** (F-482, `model/tla/Login.tla`). The operator logs an account in
   without a terminal: `login_start/3` runs `claude auth login` in a window of the instance's
-  own tmux server (`CodingAgentFramework.Logins.Window`), `screen/3` reads that window, and
-  `send/4` types one line into it, the code the browser shows. One login runs per account at a
-  time. Each running login's window is read every `tick:` ms. Once the program exits, or its
+  own tmux server (`CodingAgentFramework.Logins.Window`), `screen/3` reads that window, by the
+  login's id or by its account, and `send/4` types one line into it, the code the browser
+  shows. One login runs per account at a time. Each running login's window is read every `tick:` ms. Once the program exits, or its
   window is gone, a check of `claude auth status` decides: logged in is `done`, anything else
   `failed` with the check's answer as its reason. A login still running after `login_max:` ms
   is `failed` with reason `:expired`. An ended login's window is killed by its pane id, again
@@ -48,6 +48,10 @@ defmodule CodingAgentFramework.Logins do
       #=> {:refused, {:login, :logged_out}}
       {:ok, id} = Logins.login_start(logins, "home")
       Logins.screen(logins, id)
+      #=> {:ok, %{id: id, account: "home", state: :running, url: "https://…", text: "…"}}
+      Logins.login_start(logins, "home")
+      #=> {:refused, {:login_running, id}}
+      Logins.screen(logins, {:account, "home"})
       #=> {:ok, %{id: id, account: "home", state: :running, url: "https://…", text: "…"}}
       Logins.send(logins, id, "the-code-from-the-browser")
       #=> {:ok, :sent}
@@ -134,7 +138,9 @@ defmodule CodingAgentFramework.Logins do
   @doc """
   Starts `claude auth login` on `account` in a window of its own, the account's config
   directory made first when it is missing. Answers `{:ok, login_id}`, or `{:refused, reason}`:
-  `:unknown_account`, `:login_running` (one runs on the account), `:already_logged_in` (a check
+  `:unknown_account`, `{:login_running, id}` (login `id` runs on the account; `screen/3` reads
+  it), `:login_starting` (another start's status check runs, and no login has an id yet),
+  `:already_logged_in` (a check
   now reads it logged in; no check runs for an account marked `lost`, `lost/4`), `:no_login`
   (no `tmux:`, `sh:` or `login:`), or the login command's
   or tmux's refusal. When tmux's answer to the window's start is unknown, the login is kept
@@ -151,8 +157,16 @@ defmodule CodingAgentFramework.Logins do
   `state` `:running`, `:done` or `:failed`, `url` the login link the screen shows (nil when
   none), and `reason` why a login failed (nil otherwise). The newest login of each account is
   kept after it ends. `{:refused, :unknown_login}` for any other id.
+
+  `{:account, account}` in place of an id answers that account's newest login, running or
+  ended, so a panel that did not start it can open it. It is refused `:no_login` when the
+  account has had none since this process started, and `:unknown_account` for an account
+  not in the config.
+
+      Logins.screen(logins, {:account, "home"})
+      #=> {:ok, %{id: "home-12", account: "home", state: :done, text: "…", url: nil, reason: nil}}
   """
-  @spec screen(GenServer.server(), String.t(), keyword) ::
+  @spec screen(GenServer.server(), String.t() | {:account, String.t()}, keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def screen(logins, id, opts \\ []), do: call(logins, {:screen, id}, opts)
 
@@ -238,9 +252,8 @@ defmodule CodingAgentFramework.Logins do
 
   defp handle_request({:login_start, account}, from, s) do
     with true <- account in s.accounts.names or {:refused, :unknown_account},
-         true <-
-           (running(s, account) == [] and account not in s.starting) or
-             {:refused, :login_running},
+         true <- account not in s.starting or {:refused, :login_starting},
+         nil <- Enum.find_value(running(s, account), &{:refused, {:login_running, &1.id}}),
          true <- (s.tmux && s.sh && s.login && true) || {:refused, :no_login} do
       if lost?(s, account) do
         {reply, s} = open_login(s, account)
@@ -274,14 +287,23 @@ defmodule CodingAgentFramework.Logins do
     end
   end
 
+  # An account keeps at most one login (`add/2` drops its ended one, and a start is refused
+  # while one runs), so the one found is its newest.
+  defp handle_request({:screen, {:account, account}}, _from, s) do
+    reply =
+      cond do
+        account not in s.accounts.names -> {:refused, :unknown_account}
+        login = Enum.find(Map.values(s.logins), &(&1.account == account)) -> shown(login)
+        true -> {:refused, :no_login}
+      end
+
+    {:reply, reply, s}
+  end
+
   defp handle_request({:screen, id}, _from, s) do
     case s.logins[id] do
-      nil ->
-        {:reply, {:refused, :unknown_login}, s}
-
-      login ->
-        {:reply,
-         {:ok, Map.merge(Map.take(login, ~w(id account state reason)a), login.screen.value)}, s}
+      nil -> {:reply, {:refused, :unknown_login}, s}
+      login -> {:reply, shown(login), s}
     end
   end
 
@@ -573,6 +595,9 @@ defmodule CodingAgentFramework.Logins do
         other
     end
   end
+
+  defp shown(login),
+    do: {:ok, Map.merge(Map.take(login, ~w(id account state reason)a), login.screen.value)}
 
   defp put(s, login), do: %{s | logins: Map.put(s.logins, login.id, login)}
 

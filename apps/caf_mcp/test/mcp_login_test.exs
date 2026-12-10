@@ -11,7 +11,17 @@ defmodule CodingAgentFramework.MCPLoginTest do
 
   defmodule StandIn do
     @moduledoc false
+    def login_start(me, "busy", _opts),
+      do: answer(me, {:login_start, "busy"}, {:refused, {:login_running, "home-1"}})
+
     def login_start(me, account, _opts), do: answer(me, {:login_start, account}, {:ok, "home-1"})
+
+    def screen(me, {:account, "home"} = of, _opts),
+      do: answer(me, {:screen, of}, {:ok, screen("home-1")})
+
+    def screen(me, {:account, _} = of, _opts),
+      do: answer(me, {:screen, of}, {:refused, :no_login})
+
     def screen(me, id, _opts), do: answer(me, {:screen, id}, {:ok, screen(id)})
 
     # The window echoes the sent code, and its URL carries the OAuth state.
@@ -79,12 +89,38 @@ defmodule CodingAgentFramework.MCPLoginTest do
     assert Enum.any?(rows, &(&1.tool == "login_send" and &1.args =~ "(not kept)"))
   end
 
+  test "the operator reads a login by its account, or by the id a refused start names" do
+    mcp = start(test_dir(), {StandIn, self()})
+    assert {:refused, {:login_running, id}} = Operator.login_start(mcp, "busy")
+    assert Operator.login_screen(mcp, id) == {:ok, StandIn.screen("home-1")}
+    assert Operator.login_of(mcp, "home") == {:ok, StandIn.screen("home-1")}
+    assert_received {:screen, {:account, "home"}}
+    assert Operator.login_of(mcp, "other") == {:refused, :no_login}
+
+    # The call log keeps the screen's id, state and reason by account too, never its text.
+    rows = Enum.filter(MCP.calls(mcp), &(&1.tool == "login_screen" and &1.args =~ "account"))
+    assert [_, _] = rows
+    refute Enum.any?(rows, &(&1.outcome =~ "secret" or &1.outcome =~ "https:"))
+  end
+
+  test "login_screen takes exactly one of login and account" do
+    mcp = start(test_dir(), {StandIn, self()})
+
+    for args <- [%{}, %{"login" => "home-1", "account" => "home"}] do
+      assert MCP.operate(mcp, "login_screen", args) == {:refused, {:bad, :login_or_account}}
+    end
+
+    assert MCP.operate(mcp, "login_screen", %{"account" => 7}) == {:refused, {:bad, :args}}
+    refute_received {:screen, _}
+  end
+
   test "an agent is refused, and sees none of the login tools" do
     mcp = start(test_dir(), {StandIn, self()})
 
     for {tool, args} <- [
           {"login_start", %{"account" => "home"}},
           {"login_screen", %{"login" => "home-1"}},
+          {"login_screen", %{"account" => "home"}},
           {"login_send", %{"login" => "home-1", "text" => "code"}}
         ] do
       assert MCP.call(mcp, "main", tool, args) == {:refused, :operator_only}

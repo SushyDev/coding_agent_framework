@@ -1025,8 +1025,9 @@ defmodule CodingAgentFramework do
   @doc """
   Starts `claude auth login` on `account` in a window of the instance's tmux server, as the
   operator, from a panel (F-482, `CodingAgentFramework.Logins.login_start/3`). Answers `{:ok,
-  login_id}`, or `{:refused, reason}`: `:unknown_account`, `:login_running`,
-  `:already_logged_in`, `:no_instance`. Each change of the login is cued on `logins:<host>`
+  login_id}`, or `{:refused, reason}`: `:unknown_account`, `{:login_running, id}` (login
+  `id` runs; `login_screen/2` opens it), `:login_starting`, `:already_logged_in`,
+  `:no_instance`. Each change of the login is cued on `logins:<host>`
   as `login: {:login, id, :screen | :done | :failed}`.
 
   A panel login calls `Logins` directly, so it leaves no operator act in the call log: no row
@@ -1042,11 +1043,14 @@ defmodule CodingAgentFramework do
 
   @doc """
   The screen of login `id` (`CodingAgentFramework.Logins.screen/3`): its text, the login URL
-  when it shows one, and its state, `:running`, `:done` or `:failed`.
+  when it shows one, and its state, `:running`, `:done` or `:failed`. `{:account, account}` in
+  place of `id` reads that account's newest login, one this panel did not start too.
 
       {:ok, %{state: :running, url: "https://" <> _}} = CodingAgentFramework.login_screen("a", id)
+      {:ok, %{id: ^id}} = CodingAgentFramework.login_screen("a", {:account, "home"})
   """
-  @spec login_screen(String.t(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  @spec login_screen(String.t(), String.t() | {:account, String.t()}) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
   def login_screen(instance, id) do
     with {:ok, logins} <- part(instance, :logins), do: Logins.screen(logins, id)
   end

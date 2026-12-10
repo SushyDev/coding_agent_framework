@@ -154,12 +154,71 @@ defmodule CodingAgentFramework.LoginWindowTest do
 
   test "one login per account; others and unknown accounts are refused", ctx do
     {:ok, id} = Logins.login_start(ctx.logins, "work")
-    assert Logins.login_start(ctx.logins, "work") == {:refused, :login_running}
+    assert Logins.login_start(ctx.logins, "work") == {:refused, {:login_running, id}}
     assert Logins.login_start(ctx.logins, "nope") == {:refused, :unknown_account}
     assert {:ok, other} = Logins.login_start(ctx.logins, "home")
     {:ok, _} = url_shown(ctx.logins, id)
     {:ok, _} = url_shown(ctx.logins, other)
     assert Logins.screen(ctx.logins, "work-0") == {:refused, :unknown_login}
+  end
+
+  # F-572: a panel that did not start a login opens it by its account, or by the id a refused
+  # start names.
+  test "an account's newest login reads by account, running, done and failed", ctx do
+    assert Logins.screen(ctx.logins, {:account, "work"}) == {:refused, :no_login}
+    assert Logins.screen(ctx.logins, {:account, "nope"}) == {:refused, :unknown_account}
+
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
+    {:ok, _} = url_shown(ctx.logins, id)
+    # The id a refused start names opens the login, as the account does.
+    assert {:refused, {:login_running, ^id}} = Logins.login_start(ctx.logins, "work")
+    assert {:ok, %{id: ^id, state: :running, url: @url}} = Logins.screen(ctx.logins, id)
+
+    assert {:ok, %{id: ^id, account: "work", state: :running, url: @url}} =
+             Logins.screen(ctx.logins, {:account, "work"})
+
+    assert Logins.screen(ctx.logins, {:account, "home"}) == {:refused, :no_login}
+
+    assert Logins.send(ctx.logins, id, "wrong-code") == {:ok, :sent}
+    assert_receive %{topic: "logins:h", login: {:login, ^id, :failed}}, scaled(5_000)
+
+    assert {:ok, %{id: ^id, account: "work", state: :failed, reason: {:refused, _}}} =
+             Logins.screen(ctx.logins, {:account, "work"})
+
+    {:ok, next} = Logins.login_start(ctx.logins, "work")
+    {:ok, _} = url_shown(ctx.logins, next)
+    assert {:ok, %{id: ^next, state: :running}} = Logins.screen(ctx.logins, {:account, "work"})
+    assert Logins.send(ctx.logins, next, "good-code") == {:ok, :sent}
+    assert_receive %{topic: "logins:h", login: {:login, ^next, :done}}, scaled(5_000)
+
+    assert {:ok, %{id: ^next, state: :done, reason: nil, text: text}} =
+             Logins.screen(ctx.logins, {:account, "work"})
+
+    assert text =~ "Login successful."
+  end
+
+  test "a start refused while another start's check runs names no login yet", ctx do
+    me = self()
+
+    run = fn _ ->
+      send(me, {:checking, self()})
+
+      receive do
+        :answer -> {:ok, %{status: 1, output: @logged_out}}
+      after
+        scaled(5_000) -> {:unknown, :no_answer}
+      end
+    end
+
+    opts = Keyword.merge(ctx.opts, run: run, db: Path.join(test_dir(), "starting.db"))
+    {:ok, logins} = Logins.start_link(opts)
+    start = Task.async(fn -> Logins.login_start(logins, "work") end)
+    assert_receive {:checking, checker}, scaled(5_000)
+    assert Logins.login_start(logins, "work") == {:refused, :login_starting}
+    assert Logins.screen(logins, {:account, "work"}) == {:refused, :no_login}
+    send(checker, :answer)
+    assert {:ok, id} = Task.await(start)
+    assert {:ok, %{id: ^id}} = Logins.screen(logins, {:account, "work"})
   end
 
   test "a login past its bound is failed expired, and its window killed", ctx do
@@ -271,7 +330,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
   test "a start whose answer is unknown keeps the login, finds its window, and expires it", ctx do
     logins = lossy(ctx, %{start: 1, kill: 0})
     assert {:unknown, {:login, id, :lost}} = Logins.login_start(logins, "work")
-    assert Logins.login_start(logins, "work") == {:refused, :login_running}
+    assert Logins.login_start(logins, "work") == {:refused, {:login_running, id}}
     # The next read finds the window by its session's tag.
     {:ok, %{state: :running}} = url_shown(logins, id)
     Agent.update(ctx.clock, &(&1 + 60_000))
