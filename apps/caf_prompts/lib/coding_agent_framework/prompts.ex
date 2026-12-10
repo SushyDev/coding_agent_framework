@@ -152,6 +152,7 @@ defmodule CodingAgentFramework.Prompts do
   | `usage_credits` | its deadline passes: the healer takes the stop | `{:framework, :default}` |
   | `limit` (an agent's or an account's) | the limit leaves its row (a reset, a turn after it), or its deadline moves it or goes on (F-441) | `{:framework, :default}` past its deadline, else `{:framework, :passed}` |
   | any with an agent | its agent row ended or stopped first | `{:framework, :ended}` |
+  | `dialog` (a startup dialog or a menu) | its agent row ended or stopped, though the row keeps the menu or dialog it last read (F-503b) | `{:framework, :ended}` |
 
   `{:framework, why}` names the framework's own close: `:expired` (a deadline passed, no
   default), `:default` (a deadline passed and its owner took its kind's default), `:ended`,
@@ -1067,11 +1068,12 @@ defmodule CodingAgentFramework.Prompts do
   # Its agent ended (or its process is gone), else its deadline passed, else `why`.
   defp ended_or(s, %{agent: agent} = p, why) when is_binary(agent) do
     row = Agents.get(s.agents, agent)
-    gone? = row == nil or Agents.ended?(row) or row.status == "stopped"
-    if gone?, do: {:framework, :ended}, else: due_or(s, p, why)
+    if gone?(row), do: {:framework, :ended}, else: due_or(s, p, why)
   end
 
   defp ended_or(s, p, why), do: due_or(s, p, why)
+
+  defp gone?(row), do: row == nil or Agents.ended?(row) or row.status == "stopped"
 
   # Past its deadline: its kind's default taken (a start's wait, the usage limit menu's stop),
   # or, for a kind with none, expired.
@@ -1146,12 +1148,15 @@ defmodule CodingAgentFramework.Prompts do
   @spec list(map) :: {:ok, [prompt]}
   def list(s) do
     rows = Agents.rows(s.agents)
+    # F-503b (`Stall.tla`'s PromptOwnerLive): an agent row keeps the menu or dialog it last
+    # read after its process ended, and a prompt is only a live owner's.
+    live = Enum.reject(rows, &gone?/1)
 
     prompts =
       holds(s, rows) ++
         requests(s, rows) ++
-        dialogs(rows) ++
-        menus(rows) ++
+        dialogs(live) ++
+        menus(live) ++
         Enum.map(Mailbox.Table.open_asks(s.mbdb), &ask(&1, rows)) ++
         remedies(s, rows) ++
         acting(s, rows) ++

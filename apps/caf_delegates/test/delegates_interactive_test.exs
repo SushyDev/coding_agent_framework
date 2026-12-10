@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox}
   alias CodingAgentFramework.ScreenStandIn
-  alias CodingAgentFramework.{Sessions, SessionsSetup, Transcripts, Usage}
+  alias CodingAgentFramework.{Sessions, SessionsSetup, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.Delegates.{Table, Turn}
   alias CodingAgentFramework.Sessions.{Agents, Dialog}
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
@@ -851,6 +851,51 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       end)
 
     assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
+  end
+
+  # F-503b, fact 1 (`Stall.tla`'s Stop at an unreadable screen): a delegate with no report
+  # whose screen no fixture matches cannot be told idle, so its brief's turn is never closed
+  # and the stop was refused `{:report, "none"}` for hours. Its parent's stop now ends it; its
+  # branch and worktree stay.
+  test "a parent's stop ends a delegate with no report whose screen is unreadable", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    cwd = Agents.get(ctx.agents, name).cwd
+    {:ok, path} = Transcripts.path(dir, cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> with {:ok, %{status: "delivered"}} = ok <- brief(ctx, u), do: ok end)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+      end)
+
+    # Ctrl-G makes the stand-in draw its garbled pane, which no fixture matches.
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    %{pane: pane} = Enum.find(panes, &match?(%{tag: ^name}, &1))
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, name, {:keys, ["C-g"]})
+
+    {:ok, _} =
+      await(fn ->
+        case Tmux.capture(ctx.server, pane, name) do
+          {:ok, %{text: screen}} -> if screen =~ "Background shell command", do: {:ok, screen}
+          _ -> nil
+        end
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :stop, state)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+    assert File.dir?(cwd)
+    assert {_, 0} = System.cmd("git", ["-C", cwd, "rev-parse", "--verify", "unit/one"])
   end
 
   # F-461: a stop of a delegate already stopped answers ok and writes nothing. Until its agent

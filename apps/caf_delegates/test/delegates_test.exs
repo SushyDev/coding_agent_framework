@@ -1151,6 +1151,81 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert notice.text =~ "has started"
   end
 
+  # F-503b, fact 8 (`Stall.tla`'s Stop): a start answered `wait` has no prompt left to leave,
+  # and its parent's stop is its way out. A waiting start holds its place under its parent's
+  # cap (`holding/3`), so the stop frees that seat; the branch then starts again as a new row.
+  test "a parent stops its start waiting at a usage limit, and the branch starts again", ctx do
+    until = limit(ctx, 2 * 86_400)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    assert {:ok, :waiting} = Delegates.answer_wait(current(ctx), id, "wait", "sam")
+
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :waiting}]}} =
+             start(ctx, "app", "unit/two")
+
+    assert {:ok, state} = Delegates.fix_state(current(ctx), "main", "app-unit-one")
+    assert %{id: ^id, status: "waiting", until: ^until} = state
+    assert :ok = Delegates.fix_check(:stop, state)
+    assert {:refused, {:not_started, "waiting"}} = Delegates.fix_check(:interrupt, state)
+    assert {:ok, "main"} = Delegates.waiting(current(ctx), "app-unit-one")
+
+    assert {:refused, {:no_delegate, "app-unit-one"}} =
+             Delegates.fix_state(current(ctx), "other", "app-unit-one")
+
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-one", :stop, state)
+    assert %{status: "refused", reason: "stopped", tell: nil} = get(ctx, id)
+    assert {:refused, {:no_delegate, _}} = Delegates.waiting(current(ctx), "app-unit-one")
+
+    # The seat is free: another branch's start is no longer refused at the cap, and waits.
+    assert {:ok, %{id: two, waiting: ^until}} = start(ctx, "app", "unit/two")
+    assert {:ok, "main"} = Delegates.waiting(current(ctx), "app-unit-two")
+    {:ok, state} = Delegates.fix_state(current(ctx), "main", "app-unit-two")
+    assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", "app-unit-two", :stop, state)
+    assert %{status: "refused", reason: "stopped"} = get(ctx, two)
+
+    # The name is free: a new start of the branch waits as a row of its own.
+    assert {:ok, %{id: again, waiting: ^until}} = start(ctx, "app", "unit/one")
+    assert again != id
+  end
+
+  # F-503b, fact 8 (`Stall.tla`'s Recheck and StartsOnRoom): an account whose record reads room
+  # again starts every waiting row on the host at the next `usage` cue, under any parent and
+  # project, not at a reset two days away.
+  test "every start waiting at a usage limit starts once the account's record reads room", ctx do
+    projects = Map.put(ctx.dopts[:projects], "lib", %{ctx.dopts[:projects]["app"] | name: "lib"})
+    restart(ctx, projects: projects)
+    until = limit(ctx, 2 * 86_400)
+    assert {:ok, %{id: id, waiting: ^until}} = start(ctx, "app", "unit/one")
+    assert {:ok, :waiting} = Delegates.answer_wait(current(ctx), id, "wait", "sam")
+
+    # Another parent's start in another project, parked at the same limit, its prompt open.
+    assert {:ok, %{id: other, waiting: ^until}} =
+             Delegates.start_delegate(current(ctx), "other", "lib", "unit/two", "opus", "Go.")
+
+    assert {:ok, "other"} = Delegates.waiting(current(ctx), "lib-unit-two")
+    cue(ctx, current(ctx))
+    assert %{status: "waiting"} = get(ctx, id)
+    assert %{status: "waiting"} = get(ctx, other)
+
+    # A reading of the same window under its limit drops the account's limit (F-498b).
+    window = %{"five_hour" => %{"utilization" => 0.2, "resetsAt" => div(until, 1000)}}
+
+    fact = %{
+      at: System.os_time(:millisecond) + 1,
+      evidence: %{"source" => "test"},
+      windows: window
+    }
+
+    {:ok, _} = Usage.take(Keyword.fetch!(ctx.dopts, :usage), "work", fact)
+    Delegates.cue(current(ctx), %{topic: "usage:test:work", ids: []})
+
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert Agent.get(ctx.clock, & &1) < until
+    assert {:ok, %{report: "taken"}} = cue_until(ctx, other, &(&1.status == "finished"))
+    assert %{parent: "other"} = session_row(ctx, "lib-unit-two")
+    {:ok, notice} = await(fn -> ok(waited_notice(ctx)) end)
+    assert notice.text =~ "has started"
+  end
+
   # Limit.tla's AnswerLeave (F-196): the row refused `left`, and its parent told.
   test "a start waiting at a usage limit that a person leaves is refused, left", ctx do
     limit(ctx, 3_600)

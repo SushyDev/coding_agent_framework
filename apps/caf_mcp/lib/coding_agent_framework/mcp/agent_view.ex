@@ -10,6 +10,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
 
   - `waits_on`, when it waits on something: what to answer, or tell a person to answer.
   - `dialog`, the startup dialog's prompt an agent in state `dialog` waits on (F-310).
+  - `held`, when rows to it wait in `Mailbox` with none being typed (F-503b): `why`, what holds
+    them (a usage limit and whose, a turn running, an unreadable screen, a move), and `since`,
+    the age of the oldest. Past two minutes the short line's state says so too.
   - `session_name`, the name Claude Code shows for the session (F-427b), when it is not `name`:
     a title, a name Claude Code chose when a live session held the launch's, or a `/rename`.
   - `tool`, the call it runs now, as its name and age (`"Bash 3s"`): whether it is stuck.
@@ -52,7 +55,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
   # A page of lines (F-489) holds at most this many bytes of JSON, and each value of a line at
   # most these many characters, so no name, tool or reason lengthens a page past the limit.
   @page_bytes 20_000
-  @cut %{name: 64, kind: 64, state: 64, parent: 64, project: 64, tool: 40, dialog: 60}
+  # F-503b: a hold this old shows on the short line, so one about to go in makes no noise.
+  @held_line 120_000
+  @cut %{name: 64, kind: 64, state: 64, parent: 64, project: 64, tool: 40, dialog: 60, held: 120}
 
   @doc "The tree `Tracker.agents/2` answered, as an agent reads it at `now` (ms)."
   @spec tree(map, integer) :: map
@@ -162,7 +167,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
     [
       cut(a.name, :name),
       cut(a[:kind], :kind),
-      cut(a[:state], :state),
+      held_state(cut(a[:state], :state), a[:held], now),
       flag("parent", cut(a[:parent], :parent)),
       flag("project", cut(a[:project], :project)),
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
@@ -173,6 +178,12 @@ defmodule CodingAgentFramework.MCP.AgentView do
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
   end
+
+  # `idle · message waiting 3m: <why>`, past the line's bound.
+  defp held_state(state, %{since: since, why: why}, now) when now - since >= @held_line,
+    do: "#{state} · message waiting #{ago(since, now)}: #{cut(why, :held)}"
+
+  defp held_state(state, _held, _now), do: state
 
   defp flag(_key, nil), do: nil
   defp flag(key, value), do: "#{key}=#{value}"
@@ -214,6 +225,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       [
         waits_on: a[:waits_on],
         dialog: a[:dialog],
+        held: held(a[:held], now),
         session_name: if(a[:session_name] != a[:name], do: a[:session_name]),
         tool: call(a[:tool], now),
         last: ago(a[:last_event_at], now),
@@ -227,6 +239,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
       fn {key, value}, shown -> set(shown, key, value) end
     )
   end
+
+  defp held(%{why: why, since: since}, now), do: %{why: why, since: ago(since, now)}
+  defp held(_none, _now), do: nil
 
   defp subagent(s, now) do
     s

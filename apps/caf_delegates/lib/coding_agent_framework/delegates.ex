@@ -317,6 +317,10 @@ defmodule CodingAgentFramework.Delegates do
   `limit_margin:` it picks its account again and asks for its lease under its own request id
   (StartAtReset); a newer limit makes it wait for that reset. Once it leaves `waiting` its
   parent is told as above. A second start of its name is refused `{:waiting, name}`.
+  At every settle, a `usage` cue's among them, it picks once for the rows still before their
+  deadline: an account with room starts them then, not at the reset (F-503b). Its parent's
+  `stop` (`fix/5`, or the operator's, as that parent) refuses the row `stopped`, so the name
+  may start again; `waiting/2` names the parent for a caller whose tree has no row of it yet.
 
   **Before the row** (F-331): an answer with `queued:` or `waiting:` comes before `Sessions`
   has the delegate's agent row, which is written only once the lease is granted, so
@@ -395,7 +399,9 @@ defmodule CodingAgentFramework.Delegates do
     `Stream`, only once `Mailbox` has the report delivered and no row to the delegate still
     `queued` or `sending`; else `{:refused, {:report, status}}` or `{:refused, {:open, ids}}`.
     An interactive delegate idle with no report, whose brief's turn holds no reply to read, is
-    stopped too, its row `finished` with report `unreported` (F-454).
+    stopped too, its row `finished` with report `unreported` (F-454). So is one whose screen the
+    `Inlet` cannot place, while no reply of its turn can be read (F-503b): rows `queued` to it
+    then end with it, and only a row `sending` refuses the stop. Its branch and worktree stay.
     While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
     nothing a second time. A stop is idempotent (F-461): a delegate already stopped, its row
     `finished` or `failed` and its agent row free (`stopped` or `ended`), or a headless one
@@ -443,7 +449,9 @@ defmodule CodingAgentFramework.Delegates do
   caller takes no claim. A `{:end, :force}` is checked as a `:end` but for the report, which
   it skips (F-516). A `:end` of a row still `starting` is let through, to end its held
   program, and so is one of a `running` row whose agent row another start took (`orphan`,
-  F-542), to settle it; any other fix of such a row is `{:refused, :no_session}`. What only the act meets is checked then: a stop's report not yet delivered, an
+  F-542), to settle it; any other fix of such a row is `{:refused, :no_session}`. A `:end` of a
+  start `waiting` at a usage limit is let through too, and any other fix of it is
+  `{:refused, {:not_started, "waiting"}}` (F-503b). What only the act meets is checked then: a stop's report not yet delivered, an
   interactive turn not on the screen.
 
       Delegates.fix_check(:resume, %{resumes: 0, gone: false, status: "running", ended: false})
@@ -468,6 +476,11 @@ defmodule CodingAgentFramework.Delegates do
       true -> :ok
     end
   end
+
+  # F-503b (`Stall.tla`'s Stop): a start waiting at a usage limit has no process, and a stop,
+  # forced or not, is the one fix it takes, so a parent always has a way out of it.
+  def fix_check(fix, %{status: "waiting"}) when fix in [:end, {:end, :force}], do: :ok
+  def fix_check(_fix, %{status: "waiting"}), do: {:refused, {:not_started, "waiting"}}
 
   # F-516 (`StopClaim.tla`'s ForcedStops): the operator's forced stop skips the report checks,
   # so a delegate that will never report is still ended. A move under way still refuses it.
@@ -574,11 +587,23 @@ defmodule CodingAgentFramework.Delegates do
     do: call(delegates, {:answer_wait, id, choice, who}, [], @step)
 
   @doc """
+  The parent of `name`'s start while it waits at a usage limit, the latest row of that name
+  (F-503b). Its agent row is written only once it starts, so `Grants`' tree does not hold it
+  yet, and `MCP` asks here who may stop it. Answers `{:ok, parent}` or `{:refused,
+  {:no_delegate, name}}`.
+
+      Delegates.waiting(delegates, "app-unit-review")
+      #=> {:ok, "app-main"}
+  """
+  def waiting(delegates, name), do: call(delegates, {:waiting, name}, [], @step)
+
+  @doc """
   What `Delegates` reads, for `Cues`: a stream's events and a transcript's lines (a turn's end
-  and its report), the agent rows (a start or an end) and `Mailbox`'s rows (a report taken).
+  and its report), the agent rows (a start or an end), `Mailbox`'s rows (a report taken) and `Usage`'s
+  records (an account with room for a waiting start, F-503b).
   """
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
-  def reads, do: %{topics: ~w(stream transcripts sessions mailbox), cue: &cue/2}
+  def reads, do: %{topics: ~w(stream transcripts sessions mailbox usage), cue: &cue/2}
 
   # A bound's end, on the clock of this node, where Delegates and every caller of a fix run
   # (the MCP is served from the framework's node). Not `clock:`, which a test moves.
@@ -821,6 +846,16 @@ defmodule CodingAgentFramework.Delegates do
     {:reply, reply, s}
   end
 
+  defp handle_request({:waiting, name}, _from, s) do
+    reply =
+      case Enum.find(Table.latest(s.db, s.host), &(&1.name == name)) do
+        %{status: "waiting", tell: parent} when is_binary(parent) -> {:ok, parent}
+        _ -> {:refused, {:no_delegate, name}}
+      end
+
+    {:reply, reply, s}
+  end
+
   defp handle_request({:launch, name}, _from, s) do
     reply =
       with %{} = row <- Enum.find(Table.latest(s.db, s.host), &(&1.name == name)),
@@ -855,6 +890,7 @@ defmodule CodingAgentFramework.Delegates do
       case child(%{s | ends: ends}, parent, name) do
         {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold, fix)
         {:starting, row} -> {:ok, starting(row)}
+        {:waiting, row} -> {:ok, waiting(row)}
         refused -> refused
       end
 
@@ -886,6 +922,15 @@ defmodule CodingAgentFramework.Delegates do
           now != state -> moved(now, s)
           fix in [:end, {:end, :force}] -> stop_starting(s, row, from)
           true -> {:reply, {:refused, {:not_started, "starting"}}, s}
+        end
+
+      # F-503b: its row is refused `stopped`, so the name may start again; the caller is the
+      # parent and is answered here, so no notice is owed.
+      {:waiting, row} ->
+        cond do
+          waiting(row) != state -> moved(waiting(row), s)
+          fix in [:end, {:end, :force}] -> stop_waiting(s, row, parent)
+          true -> {:reply, {:refused, {:not_started, "waiting"}}, s}
         end
 
       refused ->
@@ -1362,9 +1407,16 @@ defmodule CodingAgentFramework.Delegates do
   # margin), whether a person answered `wait` or not, picks its account again (Pick) and asks
   # for its lease under the row's own request id. A newer limit makes it wait for that reset.
   # A pick refused otherwise refuses the row; one that read no reading decides nothing.
+  # F-503b (`Stall.tla`'s Recheck): every settle, a `usage` cue's among them, also picks once
+  # for the rows before their deadline, and an account with room makes them all due, so a
+  # start never waits for a reset days away once an account's record reads room.
   defp waits(s) do
     now = s.clock.()
-    Enum.filter(Table.with_status(s.db, s.host, ["waiting"]), &(&1.deadline <= now))
+
+    {due, early} =
+      Enum.split_with(Table.with_status(s.db, s.host, ["waiting"]), &(&1.deadline <= now))
+
+    if early != [] and match?({:ok, _}, pick(s)), do: due ++ early, else: due
   end
 
   defp repick(s, row) do
@@ -2726,9 +2778,9 @@ defmodule CodingAgentFramework.Delegates do
       row.status == "refused" and mine? ->
         {:refused, {:not_started, row.status}}
 
-      # A start that waits at a usage limit has nothing to fix yet (F-196).
+      # A start that waits at a usage limit takes only a stop (F-503b).
       row.status == "waiting" and row.tell == parent ->
-        {:refused, {:not_started, row.status}}
+        {:waiting, row}
 
       # F-542: an agent row free with no session this row ran reads as a process gone. A stop
       # settles a running row, and answers a settled one already stopped.
@@ -2852,9 +2904,8 @@ defmodule CodingAgentFramework.Delegates do
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
          :ok <- unmoved(s, row, agent, fold, {:end, force}),
-         {:ok, %{status: "delivered"}} <- reported(s, row, agent, fold, force),
-         {:ok, []} <-
-           if(force, do: {:ok, []}, else: Mailbox.open_to(s.mailbox, row.name)) |> open() do
+         {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, force),
+         {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
       if row.report == "none", do: write(s, row, status: "finished", report: "unreported")
       me = self()
 
@@ -2919,6 +2970,14 @@ defmodule CodingAgentFramework.Delegates do
   defp starting(row) do
     state = Map.take(row, [:id, :status, :resumes, :report])
     Map.merge(state, %{offset: nil, gone: false, ending: false, held: [], ended: false})
+  end
+
+  # A start waiting at a usage limit: its row alone, and the reset it waits for.
+  defp waiting(row), do: Map.put(starting(row), :until, row.until)
+
+  defp stop_waiting(s, row, parent) do
+    write(s, row, status: "refused", reason: "stopped", waited: parent, tell: nil)
+    {:reply, {:ok, :stopped}, s}
   end
 
   defp moved(now, s), do: {:reply, {:refused, {:moved, now}}, s}
@@ -2995,13 +3054,15 @@ defmodule CodingAgentFramework.Delegates do
   defp unreported({:ok, %{status: "unreported"}}, _s, _row, _agent),
     do: {:ok, %{status: "delivered"}}
 
+  # F-503b (`Stall.tla`'s Stop): a screen the reader cannot place takes no typed row and no
+  # Escape, so its parent's stop is the way out. Its turn need not be closed, only hold no
+  # reply; the rows queued to it end with it (`Mailbox`'s ended), and a row being typed into it
+  # still refuses the stop.
   defp unreported({:ok, %{status: "none"}} = none, s, %{status: "running"} = row, agent) do
     with false <- Agents.headless?(agent),
          false <- Agents.free?(agent),
-         {:idle, _key} <- idle_state(s, row, agent),
-         true <- no_reply?(s, agent, row.brief_uuid),
-         true <- row.resume_uuid == nil or no_reply?(s, agent, row.resume_uuid) do
-      {:ok, %{status: "delivered"}}
+         {:ok, rows} <- idle_or_unreadable(s, row, agent) do
+      {:ok, %{status: "delivered", rows: rows}}
     else
       _not_now -> none
     end
@@ -3009,10 +3070,46 @@ defmodule CodingAgentFramework.Delegates do
 
   defp unreported(report, _s, _row, _agent), do: report
 
+  # Idle with its turns closed, any open row refusing; or, idle or not, a screen the reader
+  # cannot place with no reply in its turns, only a row `sending` refusing.
+  defp idle_or_unreadable(s, row, agent) do
+    cond do
+      match?({:idle, _key}, idle_state(s, row, agent)) and no_replies?(s, row, agent, true) ->
+        {:ok, :open}
+
+      unreadable?(s, row, agent) and no_replies?(s, row, agent, false) ->
+        {:ok, :sending}
+
+      true ->
+        :busy
+    end
+  end
+
+  defp no_replies?(s, row, agent, closed) do
+    no_reply?(s, agent, row.brief_uuid, closed) and
+      (row.resume_uuid == nil or no_reply?(s, agent, row.resume_uuid, closed))
+  end
+
+  defp unreadable?(%{inlet: nil}, _row, _agent), do: false
+
+  defp unreadable?(s, row, agent) do
+    look = &Inlet.look(s.inlet, row.name, agent.release, timeout: &1)
+    match?({:unknown, {:unrecognized, _}}, bounded(s, :screen, look))
+  end
+
   # The turn is over in the transcript itself, not by the session file alone (which may still
-  # read idle from before the prompt): a later turn closed it, with no reply.
-  defp no_reply?(s, agent, uuid),
+  # read idle from before the prompt): a later turn closed it, with no reply. An unreadable
+  # screen's turn needs only no reply.
+  defp no_reply?(s, agent, uuid, true),
     do: match?({{:ok, {:ok, %{reply: nil, closed: true}}}, _s}, turn_of(s, agent, uuid))
+
+  defp no_reply?(s, agent, uuid, false),
+    do: match?({{:ok, {:ok, %{reply: nil}}}, _s}, turn_of(s, agent, uuid))
+
+  defp open_before_stop(_s, _row, true, _which), do: {:ok, []}
+
+  defp open_before_stop(s, row, false, which),
+    do: Mailbox.open_to(s.mailbox, row.name, status: which)
 
   defp open({:ok, []}), do: {:ok, []}
   defp open({:ok, ids}), do: {:refused, {:open, ids}}

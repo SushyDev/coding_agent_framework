@@ -186,6 +186,9 @@ defmodule CodingAgentFramework.Mailbox do
   # How long a row may stay `queued` (F-440): past it the row is `undelivered`. Long enough for
   # a delegate's turn under way to end and take a row. Not measured.
   @deliver_bound 3_600_000
+  # F-503b: how long a row may wait before its sender is told why, and `held/2` names it on the
+  # agent's line. Short against the deliver bound, so a sender hears long before it.
+  @held_bound 120_000
   # How soon a row past its bound that a hand-on holds is read again, as `Limits`' `look_after:`.
   @held_again 300_000
   # A typed command's: its reads, its keys, and its result line (F-233).
@@ -226,6 +229,8 @@ defmodule CodingAgentFramework.Mailbox do
   waiter); `deliver_bound:` (ms, 3 600 000 by default: how long a row stays `queued`, F-440);
   `tool_context_bound:` (ms, 10 000 by default: how long after its take a `now` row no hold settled
   is `unknown`, F-458; it must exceed `Intake`'s `tool_deadline:`);
+  `held_bound:` (ms, 120 000 by default: how long a held message waits before its sender is told
+  why, once, F-503b);
   `os:`, the
   workstation's operating system (`Programs.os/1`, this VM's own by default), whose argument
   limit (`ClaudeCLI.prompt_max/1`) bounds a launch's prompt; `frame:`, a function that frames a
@@ -737,6 +742,21 @@ defmodule CodingAgentFramework.Mailbox do
   def awaited(mailbox, to, opts \\ []), do: call(mailbox, {:awaited, to}, opts)
 
   @doc """
+  What holds each addressee's rows now (F-503b, `Stall.tla`'s Held): for every agent with a row
+  `queued` and none `sending`, its oldest row's `id`, `from` and `since` (ms) and `why`, in
+  words: a move under way, a usage limit and whose it is (its session's, or an account's mark),
+  a finished delegate's seat not held, the last refusal of a try (a turn running, a screen the
+  `Inlet` cannot place, no waiter), or else a turn not ended. An ended agent's rows end, and are
+  left out. Option `at:` (wall-clock ms, now by default) reads a limit's reset at that time.
+
+      Mailbox.held(mailbox)
+      #=> {:ok, %{"app-fix" => %{id: 12, from: "app-main", since: 1_765_240_000_000,
+      #=>   why: "account spare's usage limit until 2026-12-11T09:00:00Z"}}}
+  """
+  def held(mailbox, opts \\ []),
+    do: call(mailbox, {:held, Keyword.get_lazy(opts, :at, &now/0)}, opts)
+
+  @doc """
   Hands it a reader's cue: every open row is read again. A `waiter` row's lines are read from
   its transcript only on a `transcripts:` cue or a waiter's (and at its take bound): the other
   cues leave it as it is. Answers `:ok` at once.
@@ -933,6 +953,8 @@ defmodule CodingAgentFramework.Mailbox do
           Keyword.get(opts, :tool_context_bound, @tool_context_bound)
         )
 
+      held = Keyword.get(opts, :held_bound, @held_bound)
+      s = Map.merge(s, %{held_bound: held, told_held: MapSet.new()})
       {:ok, Map.merge(s, %{waiter: waiter, typed: typed}), {:continue, :read}}
     else
       {:refused, reason} -> {:stop, reason}
@@ -985,7 +1007,7 @@ defmodule CodingAgentFramework.Mailbox do
       else: Skip.call(state, fn -> handle_request(request, from, state) end)
   end
 
-  @read_calls [:check_answer, :asked, :reply, :open_to, :awaited, :widgets]
+  @read_calls [:check_answer, :asked, :reply, :open_to, :held, :awaited, :widgets]
 
   defp read?(request) when request in [:open_asks, :switch_bounds], do: true
   defp read?(request) when is_tuple(request), do: elem(request, 0) in @read_calls
@@ -1534,6 +1556,8 @@ defmodule CodingAgentFramework.Mailbox do
     {:reply, {:ok, ids}, s}
   end
 
+  defp handle_request({:held, at}, _from, s), do: {:reply, {:ok, held_now(s, at)}, s}
+
   defp handle_request({:awaited, to}, _from, s),
     do: {:reply, {:ok, for({key, %{to: ^to}} <- s.waits, do: key)}, s}
 
@@ -1919,7 +1943,7 @@ defmodule CodingAgentFramework.Mailbox do
     |> Enum.group_by(&sender(s, &1))
     |> Enum.each(fn {to, rows} -> tell_expired(s, to, rows) end)
 
-    expiry(s, handing, now)
+    s |> tell_held(now) |> expiry(handing, now)
   end
 
   # The deliver bound gives up on a row only while no process of its addressee runs: the agent
@@ -1963,6 +1987,9 @@ defmodule CodingAgentFramework.Mailbox do
         due = m.created_at + s.deliver_bound
         if due <= now and MapSet.member?(handing, m.id), do: now + @held_again, else: due
       end
+
+    # A held message not yet told wakes the pass at its held bound.
+    dues = dues ++ for(m <- told_due(s, held_now(s, now)), do: m.created_at + s.held_bound)
 
     case dues do
       [] -> %{s | expiry: nil}
@@ -2248,6 +2275,72 @@ defmodule CodingAgentFramework.Mailbox do
       true ->
         :none
     end
+  end
+
+  # The addressees whose rows wait, none of them `sending`, each with its oldest row and why.
+  defp held_now(s, at) do
+    for {to, rows} <- Enum.group_by(Table.open_rows(s.db), & &1.to_agent),
+        not Enum.any?(rows, &(&1.status == "sending")),
+        oldest = Enum.min_by(rows, & &1.created_at),
+        why = hold_cause(s, to, oldest, at),
+        into: %{},
+        do: {to, %{why: why, since: oldest.created_at, id: oldest.id, from: oldest.from_agent}}
+  end
+
+  # F-503b (`Stall.tla`'s ShowHeld): each message held past `held_bound:` tells its sender why,
+  # once, under a key of its own; a restart that tells it again stores nothing.
+  defp tell_held(s, now) do
+    held = held_now(s, now)
+
+    told =
+      for m <- told_due(s, held), now >= m.created_at + s.held_bound, reduce: s.told_held do
+        told ->
+          held_notice(s, m, held[m.to_agent].why, now)
+          MapSet.put(told, m.id)
+      end
+
+    %{s | told_held: told}
+  end
+
+  defp told_due(s, held) do
+    for %{status: "queued", kind: kind} = m <- Table.open_rows(s.db),
+        kind in [nil, "msg"] and Map.has_key?(held, m.to_agent),
+        not MapSet.member?(s.told_held, m.id),
+        do: m
+  end
+
+  defp held_notice(s, m, why, now) do
+    with to when is_binary(to) <- sender(s, m) do
+      age = div(now - m.created_at, 1000)
+      text = "held: message #{m.id} to #{m.to_agent} has waited #{age} s: #{why}"
+      row = %{from: @framework, to: to, text: text, uuid: Stream.uuid(), kind: "notice"}
+      stored_quietly(s, put(s, Map.put(row, :reply_to, "key:held:" <> m.uuid)))
+    end
+  end
+
+  # Why `target/3` and the transports leave a row queued, in the order `target/3` reads them.
+  defp hold_cause(s, to, oldest, at) do
+    srow = s.agents |> Agents.get(to) |> Agents.unheld(div(at, 1000))
+    limit = Agents.limit(srow)
+
+    cond do
+      srow == nil -> "no agent row of it yet"
+      Agents.ended?(srow) -> nil
+      Agents.moving?(srow) -> "a move of it under way"
+      limit != nil -> limit_cause(limit)
+      not seated?(s, to) -> "its seat is not held: it is finished, and waits for a lease"
+      is_binary(oldest.attempt) -> "its last try was refused: #{oldest.attempt}"
+      true -> "its turn has not ended"
+    end
+  end
+
+  defp limit_cause(%{"until" => until} = limit) do
+    whose =
+      if limit["account"] == true,
+        do: "account #{limit["read_on"]}'s usage limit",
+        else: "its session's usage limit"
+
+    "#{whose} until #{until |> DateTime.from_unix!() |> DateTime.to_iso8601()}"
   end
 
   # The look a pass makes in its task has no gate: the step that marks reads it.

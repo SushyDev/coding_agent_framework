@@ -1167,7 +1167,10 @@ its healer (`Limits`, not `Sessions` as the table says: `Sessions` is the row's 
 that every usable account refused at a usage limit, `Delegates`' `waiting` row (id
 `limit:start:delegate:<row>`, its parent the start's) or `Mains`' (`limit:start:main:<row>`),
 open until answered for this reset, its deadline the row's, answered `wait` or `leave` through
-the owner's `answer_wait/4`; and a `remedy` answered `act` kept `answering` until its act's row
+the owner's `answer_wait/4`. F-503b made a waiting start its parent's to `stop` too
+(`Delegates.waiting/2` names the parent while the row has no agent row in the tree), its row
+`refused` with reason `stopped`; and a cue of `usage` picks its account again before its
+deadline, so a reset two days away never holds it once an account has room. A `remedy` answered `act` kept `answering` until its act's row
 ends, read from `Acts`' file (`acts_db:`). F-190 added a headless delegate's permission request: `Prompts` reads each `Stream`
 fold's held `can_use_tool` request as kind `permission`, id
 `permission:stream:<session>:<request id>`, no deadline (Claude Code waits on the stream),
@@ -1179,7 +1182,9 @@ a row in `Acts` ("Metrics and healing"). F-198 added any numbered menu on a runn
 from a read of the pane every `look:` ms; the inbox shows it as kind `dialog`, id
 `dialog:<agent>:<at>:menu` (`at` the read that found it), its options' labels and `esc`, no
 default and no deadline, open until a press of it is sent, and gone once a read finds no menu,
-whoever answered it. `answer/4` hands a label to `Sessions.answer_menu/5`: an act in `Acts`,
+whoever answered it. A menu or startup dialog whose agent row ended or stopped is no prompt,
+though the row keeps the last one read: it reads closed by `{:framework, :ended}` (F-503b,
+`Stall.tla`'s `PromptOwnerLive`). `answer/4` hands a label to `Sessions.answer_menu/5`: an act in `Acts`,
 the mark `pressing`, then the `Inlet`'s checked press, the marker moved and read back on the
 label before Enter (`esc` is Escape); sent or unknown, never pressed again. F-203 (F-198's new-4) added
 such a menu that a start meets before its session file as a startup dialog, kind `start_menu`
@@ -3164,6 +3169,14 @@ of its work is lost. A headless delegate's turn always ends with a result, its r
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
 
+**A stop at an unreadable screen** (F-503b, `Stall.tla`'s `Stop`). A delegate with no report
+whose screen no fixture matches (`Inlet.look/4` answers `{:unknown, {:unrecognized, _}}`) is
+never read idle, so the rule above never let its parent stop it, and finished delegates held
+their seats for hours. Its parent's stop now ends it when the brief's turn holds no reply,
+closed or not, and only a row `sending` to it refuses the stop (a `queued` one would wait on
+the screen for ever). Its branch and worktree stay. The row is `finished` with report
+`unreported`, as above.
+
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
 `{:ok, :already_stopped}`, and the MCP `end` tool `ok{already_stopped}`, with nothing written
 and no claim taken. Already stopped means its row is `finished` or `failed`, its agent row is
@@ -3868,6 +3881,15 @@ stored the report under its uuid: its turn ended, whatever the window shows (`De
 known (F-440's build note). Read only through such a window, the brief would be due again and
 sent twice (`Break_Delivery_WindowOnly`). A message's or a resume's launch row is still read
 only through its window.
+
+**A held mailbox is never silent** (F-503b, `Stall.tla`'s `ShowHeld`, `HeldShown`,
+`NoSilentExpiry`). `Mailbox.held/2` names, for each agent whose rows wait with none `sending`,
+what holds them and since when: no agent row yet, a move under way, a usage limit and whose (the
+session's own, or an account's mark), a seat not held, the last try's refusal, or a turn that has
+not ended. `agents` and `look` show it as `held: {why, since}`, and past two minutes the short
+line's state reads `idle · message waiting <age>: <why>`. A message (kind `msg`) held past
+`held_bound:` (two minutes) tells its sender once, keyed `held:<uuid>`: ``held: message <id> to
+<agent> has waited <n> s: <why>``, long before the deliver bound gives up on it.
 
 **Ending a session** is SIGTERM to its pid, by the row's pid and start time, once its session
 file says `idle` and no `Mailbox` row to the session is `sending`; once its row is `stopping`,
@@ -5518,6 +5540,14 @@ its own bound. A call starts only while its bound fits before its deadline
 (`StartsInTime`, `Break_Inlet_StartLate`), and one still queued at its last start is answered
 busy while another runs, so every caller has its answer by its deadline
 (`AnsweredByDeadline`, `Break_Inlet_InProcess`).
+`Stall.tla` (F-503b) is the whole tree's liveness: each delegate's waiting start, turn, screen,
+report, menu and mailbox, with the environment free to change rooms, garble screens and draw
+menus. `NoSilentStall` says a delegate that cannot move has a way out a parent or person can
+take (an open prompt, a stop, an interrupt) until it moves; `StartsOnRoom` says a waiting start
+starts once an account has room; `HeldShown` and `NoSilentExpiry` say a held mailbox is shown
+before its row is given up on; `PromptOwnerLive` says no prompt outlives its owner. Each 8 Dec
+behavior is a Break that fails: `StopRefusedWaiting`, `StopUnreadable`, `NoRecheck`,
+`PromptOfEnded`, `HeldHidden`. The usage limit's own steps stay in `Limit.tla`.
 
 **The remodel's model** (F-115). Each mechanism is written once, and the specs above are
 reshaped around three new ones, in R4 and R6, before the code they describe:

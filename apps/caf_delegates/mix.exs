@@ -30,6 +30,7 @@ defmodule CafDelegates.MixProject do
       {:caf_intake, in_umbrella: true},
       {:caf_grants, in_umbrella: true, only: :test},
       {:caf_holder, in_umbrella: true, only: :test},
+      {:caf_tmux, in_umbrella: true, only: :test},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end
