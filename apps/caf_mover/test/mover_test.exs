@@ -94,6 +94,10 @@ defmodule CodingAgentFramework.MoverTest do
   @tag take_bound: 3_000
   test "rows to the session wait through the move and go once, to the new process", ctx do
     main = main(ctx)
+    # Row one leaves `sending` at its take bound, whatever the test's pace, and the drain ends at
+    # the `Mover`'s next step. So the test holds the `Mover` at the step its drain reads clear,
+    # to read the session while it still drains (F-565).
+    held = hold_drain(ctx, "main")
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d0", "main", "report one")
 
     # The old process's waiter is handed row one, and the text never reached a turn.
@@ -104,11 +108,16 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = move(ctx, "main")
     {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d0", "main", "report two")
 
-    # StopWhileSending: nothing ends the old process while row one is sending.
+    # StopWhileSending: the drain read row one sending, and nothing ended the old process until
+    # it read no row sending, past the take bound that made row one due again.
+    assert_receive {:drain_held, ^held, gate, seen}, scaled(20_000)
+    assert [{:ok, [_ | _]} | _] = seen
     assert %{move: "draining"} = row(ctx, "main")
     assert alive?(main.pid)
+    assert %{status: "queued", again: 1} = mrow(ctx, one)
 
-    # Past the take bound row one is due again, the drain is clear, and the move goes on.
+    # Released, the move goes on.
+    send(gate, {:drain_go, held})
     assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
 
     # MarkWhileEnding: neither row was marked during the move; row one, made due again, went
@@ -739,6 +748,52 @@ defmodule CodingAgentFramework.MoverTest do
       end
     end)
 
+    ref
+  end
+
+  # Holds the `Mover`'s drain of agent `name` at the step that would end it. The `Mover` is
+  # started again with a `MailboxGate` as its `mailbox:`, which passes every request on. At the
+  # first answer that no row to `name` is sending, the gate announces `{:drain_held, ref, gate,
+  # seen}`, `seen` the earlier answers to that read, oldest first. It answers only after
+  # `{:drain_go, ref}`. The `Mover`'s own call gives up at its step bound and reads the drain not
+  # clear, so a hold never released keeps the drain, and the wait is bounded. Answers `ref`.
+  defp hold_drain(ctx, name) do
+    test = self()
+    ref = make_ref()
+
+    answer = fn
+      {:open_to, ^name, :sending} = request ->
+        reply = GenServer.call(ctx.mailbox, request, 15_000)
+        seen = Process.get(ref, [])
+
+        cond do
+          seen == :released ->
+            {:answer, reply}
+
+          reply == {:ok, []} ->
+            send(test, {:drain_held, ref, self(), Enum.reverse(seen)})
+
+            receive do
+              {:drain_go, ^ref} -> :ok
+            after
+              scaled(60_000) -> :ok
+            end
+
+            Process.put(ref, :released)
+            {:answer, reply}
+
+          true ->
+            Process.put(ref, [reply | seen])
+            {:answer, reply}
+        end
+
+      _request ->
+        :pass
+    end
+
+    gate = start_supervised!({MailboxGate, mailbox: ctx.mailbox, answer: answer})
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :mailbox, gate)})
     ref
   end
 
