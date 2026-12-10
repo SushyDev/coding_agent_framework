@@ -159,7 +159,18 @@ defmodule CodingAgentFramework.ScreenTest do
     "box-newline-ctrl-l" => %{state: :idle, box: {:lines, ["first line", "second lineQ"]}},
     "box-paste-fold" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]"}},
     "box-paste-fold-ctrl-l" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]Q"}},
-    "box-short-ctrl-l" => %{state: :idle, box: {:text, "short textQ"}}
+    "box-short-ctrl-l" => %{state: :idle, box: {:text, "short textQ"}},
+    # The CLI tier's captures (F-545). The wait reads with its subscription suffix. The rest
+    # read as idle, which `docs/build-notes/F-545.md` names as findings: the wait past its
+    # reset, the CLI's own turn while its Stop hooks run, a login lost or removed, an
+    # error after the last retry, and the CLI retrying a request.
+    "usage-limit-wait-credits" => %{state: :usage_limit_wait, at: "12:21am"},
+    "usage-limit-continuing-shortly" => %{state: :idle, box: :empty},
+    "usage-limit-stop-hooks" => %{state: :idle, box: :empty},
+    "login-expired" => %{state: :idle, box: :empty},
+    "not-logged-in" => %{state: :idle, box: :empty},
+    "api-error-500" => %{state: :idle, box: :empty},
+    "api-retrying" => %{state: :idle, box: :empty}
   }
 
   @suggested "yes, run the end-to-end rerun"
@@ -171,6 +182,15 @@ defmodule CodingAgentFramework.ScreenTest do
     text = fixture(name)
     assert String.contains?(text, from), "#{name} has no #{inspect(from)}"
     String.replace(text, from, to)
+  end
+
+  # In some runs the CLI draws its usage warning in the menu's `▔` rule, and the menu is not
+  # read (F-545's finding, F-506's new-9). This test fails once it is: move the fixture into
+  # `@expected`.
+  test "the usage limit menu under a rule holding the usage warning is not read yet" do
+    for file <- ["usage-limit-menu-warning.txt", "usage-limit-menu-warning.ansi"] do
+      assert Screen.read(fixture(file), @release) == {:unknown, {:unrecognized, @release}}
+    end
   end
 
   test "the manifest names each fixture with escapes and without" do
@@ -191,7 +211,9 @@ defmodule CodingAgentFramework.ScreenTest do
   # screen at their width (F-153's new-2): each fixture reads the same with its rules redrawn
   # at 80 and at 400 columns, and with the session's name in the rule above its box.
   describe "at any width" do
-    for %{"file" => file, "state" => state} <- @manifest["fixtures"], width <- [80, 400] do
+    for %{"file" => file, "state" => state} = entry <- @manifest["fixtures"],
+        entry["shown"] != false,
+        width <- [80, 400] do
       test "#{file} reads as #{state} at #{width} columns" do
         screen = redraw(fixture(unquote(file)), unquote(width))
         assert Screen.read(screen, @release) == {:ok, @expected[unquote(state)]}

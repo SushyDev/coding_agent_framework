@@ -28,9 +28,19 @@ defmodule CodingAgentFramework.ScriptedApi do
     same 429, and every allowed answer names that reset for the window, at 95 % used, as the
     real window does. After it the scenario goes on to the next step, as the real limit ends.
     So the step a request is at depends only on the script and the clock;
+  - `{:limit_soon, window, seconds}`: as `{:limit, …}`, its reset that many seconds after the
+    scenario's first request, so a reset seconds away is not spent while the tree starts;
   - `{:error, status}`: an error body of the status's type (529 `overloaded_error`, 500
     `api_error`, 401 `authentication_error`, 403 `permission_error`, 400
-    `invalid_request_error`).
+    `invalid_request_error`); `{:error, status, message}` names its message, for the texts the
+    CLI matches (`docs/build-notes/F-545.md`);
+  - `{:stall, ms}`: no answer; the connection closes after `ms`, past the CLI's
+    `API_TIMEOUT_MS`.
+
+  A request that asks for a compaction (its last user text holds "Your summary should include
+  the following sections:") gets a summary with one section per numbered heading of the
+  prompt's `<summary>` example, in its order, whatever the scenario. Its log entry's scenario
+  is `"compact"` and its `titles` are those headings, so a test sees what the prompt asked for.
 
   Every answer carries the `anthropic-ratelimit-unified-*` headers the CLI reads for its limits
   and its status line. Their names and values are F-506's measured set (`docs/cli-screens.md`,
@@ -83,6 +93,12 @@ defmodule CodingAgentFramework.ScriptedApi do
   (`host` is nil for the Messages API, `scenario` nil for an account call).
   """
   def requests(api), do: GenServer.call(api, :requests)
+
+  @doc """
+  Replaces account answers from now on, as `start_link/1`'s `accounts:` does: a plan that
+  lapses or comes back mid-session.
+  """
+  def put_accounts(api, answers), do: GenServer.call(api, {:put_accounts, answers})
 
   @doc """
   The account answers by default, each placeholder: the onboarding checks, a Max plan's profile
@@ -159,7 +175,8 @@ defmodule CodingAgentFramework.ScriptedApi do
        listen: listen,
        script: script,
        accounts: Map.merge(answers(), Keyword.get(opts, :accounts, %{})),
-       log: []
+       log: [],
+       first: %{}
      }}
   end
 
@@ -173,15 +190,92 @@ defmodule CodingAgentFramework.ScriptedApi do
     {:reply, {status, [], JSON.encode!(body)}, %{s | log: [entry | s.log]}}
   end
 
+  def handle_call({:put_accounts, answers}, _from, s),
+    do: {:reply, :ok, %{s | accounts: Map.merge(s.accounts, answers)}}
+
   def handle_call({:messages, request}, _from, s) do
     now = System.os_time(:second)
-    name = scenario(request, Map.keys(s.script))
-    answer = answer(name, s.script, now)
+
+    {name, s} =
+      case scenario(request, Map.keys(s.script)) do
+        {key, _} = name -> {name, %{s | first: Map.put_new(s.first, key, now)}}
+        :side -> {:side, s}
+      end
+
+    script = resolve(s.script, s.first)
+
+    {answer, entry} =
+      case compaction(request) do
+        nil ->
+          {answer(name, script, now),
+           %{scenario: if(name == :side, do: :side, else: elem(name, 0))}}
+
+        titles ->
+          {summary(titles, script, now), %{scenario: "compact", titles: titles}}
+      end
+
     answer = if request["stream"] == true, do: answer, else: whole(answer)
-    status = elem(answer, 0)
-    name = if is_tuple(name), do: elem(name, 0), else: name
-    entry = %{method: "POST", host: nil, path: "/v1/messages", scenario: name, status: status}
+
+    entry =
+      Map.merge(
+        %{method: "POST", host: nil, path: "/v1/messages", status: elem(answer, 0)},
+        entry
+      )
+
     {:reply, answer, %{s | log: [entry | s.log]}}
+  end
+
+  # A `:limit_soon` step's reset counts from its scenario's first request; before that request
+  # the step is `:pending`, which no answer names.
+  defp resolve(script, first) do
+    Map.new(script, fn {name, steps} ->
+      {name,
+       Enum.map(steps, fn
+         {:limit_soon, window, seconds} when is_map_key(first, name) ->
+           {:limit, window, first[name] + seconds}
+
+         {:limit_soon, window, _} ->
+           {:pending, window}
+
+         step ->
+           step
+       end)}
+    end)
+  end
+
+  # The headings a compaction prompt asks for, from its `<summary>` example; nil when the
+  # request asks for no compaction.
+  defp compaction(%{"messages" => [_ | _] = messages}) do
+    text =
+      case List.last(messages)["content"] do
+        text when is_binary(text) -> text
+        blocks when is_list(blocks) -> Enum.map_join(blocks, "\n", &(&1["text"] || ""))
+        _ -> ""
+      end
+
+    if String.contains?(text, "Your summary should include the following sections:") do
+      # The instructions name the tag around the example too: the example is the `<summary>`
+      # block with the most headings.
+      text
+      |> String.split("</summary>")
+      |> Enum.map(&(&1 |> String.split("<summary>") |> List.last() |> headings()))
+      |> Enum.max_by(&length/1)
+    end
+  end
+
+  defp compaction(_request), do: nil
+
+  defp headings(text) do
+    for [n, title] <- Regex.scan(~r/^(\d+)\. ([^\n:]+):[ \t]*$/m, text, capture: :all_but_first),
+        do: {String.to_integer(n), title}
+  end
+
+  defp summary(titles, script, now) do
+    sections =
+      Enum.map_join(titles, "\n\n", fn {n, title} -> "#{n}. #{title}:\n   Scripted #{n}." end)
+
+    text = "<analysis>\nScripted.\n</analysis>\n\n<summary>\n#{sections}\n</summary>"
+    reply([{:text, text}], "end_turn", script, now)
   end
 
   # The step a request is at, a pure function of the script and the clock: each limit step
@@ -204,6 +298,12 @@ defmodule CodingAgentFramework.ScriptedApi do
 
       {:error, status} ->
         error(status)
+
+      {:error, status, message} ->
+        error(status, message)
+
+      {:stall, ms} ->
+        {:stall, ms}
     end
   end
 
@@ -374,8 +474,9 @@ defmodule CodingAgentFramework.ScriptedApi do
     529 => {"overloaded_error", "Overloaded"}
   }
 
-  defp error(status) do
-    {type, message} = Map.get(@errors, status, {"api_error", "Internal server error"})
+  defp error(status, message \\ nil) do
+    {type, default} = Map.get(@errors, status, {"api_error", "Internal server error"})
+    message = message || default
     body = %{type: "error", error: %{type: type, message: message}}
     {status, [{"content-type", "application/json"}], JSON.encode!(body)}
   end
@@ -429,7 +530,7 @@ defmodule CodingAgentFramework.ScriptedApi do
   end
 
   # Requests on one connection, kept alive, each answered whole.
-  defp serve({_, send} = io, server, host, buffer) do
+  defp serve(io, server, host, buffer) do
     with {:ok, data} <- head(io, buffer),
          [head, rest] = String.split(data, "\r\n\r\n", parts: 2),
          [line | lines] = String.split(head, "\r\n"),
@@ -438,19 +539,32 @@ defmodule CodingAgentFramework.ScriptedApi do
          {:ok, body, rest} <- body(io, rest, String.to_integer(headers["content-length"] || "0")) do
       path = target |> URI.parse() |> Map.fetch!(:path)
 
-      {status, out, payload} =
+      answer =
         if host,
           do: GenServer.call(server, {:account, method, host, path}),
           else: GenServer.call(server, {:messages, decode(body)})
 
-      lines = ["HTTP/1.1 #{status} Scripted", "content-length: #{byte_size(payload)}"]
-
-      lines =
-        lines ++ ["request-id: req_scripted"] ++ Enum.map(out, fn {k, v} -> "#{k}: #{v}" end)
-
-      send.(Enum.join(lines, "\r\n") <> "\r\n\r\n" <> payload)
-      serve(io, server, host, rest)
+      respond(io, server, host, rest, answer)
     end
+  end
+
+  # A stalled answer is a server that never answers in time: the connection closes after `ms`
+  # with nothing sent, as the CLI sees an upstream timeout.
+  defp respond(_io, _server, _host, _rest, {:stall, ms}) do
+    receive do
+    after
+      ms -> :ok
+    end
+  end
+
+  defp respond({_, send} = io, server, host, rest, {status, out, payload}) do
+    lines = ["HTTP/1.1 #{status} Scripted", "content-length: #{byte_size(payload)}"]
+
+    lines =
+      lines ++ ["request-id: req_scripted"] ++ Enum.map(out, fn {k, v} -> "#{k}: #{v}" end)
+
+    send.(Enum.join(lines, "\r\n") <> "\r\n\r\n" <> payload)
+    serve(io, server, host, rest)
   end
 
   defp decode(body) do

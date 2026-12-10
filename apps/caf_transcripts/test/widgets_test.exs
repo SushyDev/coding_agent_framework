@@ -86,16 +86,23 @@ defmodule CodingAgentFramework.TranscriptWidgetsTest do
     assert %{trigger: nil, pre_tokens: nil, sections: [_ | _]} = entry.widget.data
   end
 
-  test "a summary whose headings only nearly match the release's is shown whole", ctx do
-    near = [
-      body(List.replace_at(@titles, 3, "Errors and Fixes")),
-      body(Enum.take(@titles, 8)),
-      body(Enum.reverse(@titles)),
-      body(@titles) <> "\n\n10. Extra:\n   more.",
-      String.replace(body(@titles), "2. Key", "3. Key")
+  test "a summary with other titles splits; one with a broken numbering is shown whole", ctx do
+    File.write!(ctx.path, summary(body(["Goal", "Errors and Fixes", "Next"])))
+    {:ok, %{entries: [entry]}} = Transcripts.conversation(ctx.t, ctx.path)
+
+    assert Enum.map(entry.widget.data.sections, & &1.title) == [
+             "Goal",
+             "Errors and Fixes",
+             "Next"
+           ]
+
+    whole = [
+      "No headings at all.",
+      String.replace(body(@titles), "2. Key", "3. Key"),
+      String.replace(body(@titles), "1. Primary", "0. Primary")
     ]
 
-    for text <- near do
+    for text <- whole do
       File.write!(ctx.path, summary(text))
       {:ok, %{entries: [entry]}} = Transcripts.conversation(ctx.t, ctx.path)
       assert %{kind: "compact.summary", data: %{sections: nil}} = entry.widget, text

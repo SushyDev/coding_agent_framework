@@ -56,7 +56,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       named_rule: ~r/\A─+ \S(?:.*\S)? ─\z/u,
       placeholder: ~r/\ATry ".*"\z/u,
       running: "esc to interrupt",
-      wait: ~r/\AContinuing automatically at (.+) · Esc to cancel\z/u,
+      # On a subscription the line goes on, "· /usage-credits to continue now" (F-545's capture).
+      wait: ~r/\AContinuing automatically at (.+?) · Esc to cancel(?: · .+)?\z/u,
       exited: "Resume this session with:",
       resume: "claude --resume ",
       # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and

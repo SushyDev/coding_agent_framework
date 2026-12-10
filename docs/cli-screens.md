@@ -517,9 +517,8 @@ a `permission` prompt, and the `answer` tool answers it.
   Esc to cancel". On a subscription config (a credentials file, profile and usage from the
   proxy) the line ends "· /usage-credits to continue now", whether extra usage is on or off.
   The limit line then adds "/usage-credits to finish what you're working on."
-- **Reads**: `usage_limit_wait` with `at: "5:22am"` for the bare line. With the
-  `/usage-credits` suffix it is **misread** as idle: the reading anchors the line at its end.
-  **Acts**: the `limit` prompt (`Sessions.press_limit`) for the bare line. *Captured.*
+- **Reads**: `usage_limit_wait` with `at: "5:22am"`, with or without the `/usage-credits`
+  suffix (F-545). **Acts**: the `limit` prompt (`Sessions.press_limit`). *Captured.*
 - **Test**: the `limit` answer; the suffix with the proxy and `lim-5h-<seconds>`.
 
 ### S-69. Auto-continue called off

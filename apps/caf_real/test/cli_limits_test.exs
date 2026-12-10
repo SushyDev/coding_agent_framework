@@ -1,8 +1,7 @@
 defmodule CodingAgentFramework.Cli.LimitsTest do
   # The limit group of the account lifecycle in `docs/cli-screens.md` (L-7, L-8, L-9 with L-21,
-  # L-11): the pinned CLI hits a scripted limit, and each test asserts what caf reads of it. A
-  # test of a reading caf gets wrong today asserts the right one, tagged with its finding. Each
-  # test has its own home, server and tmux server, so they run together.
+  # L-11): the pinned CLI hits a scripted limit, and each test asserts what caf reads of it.
+  # Each test has its own home, server and tmux server, so they run together.
   use CodingAgentFramework.CliCase, async: true
 
   # The healer's go-on, which it types when it reads a limit's end as an ended turn.
@@ -26,7 +25,6 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
     assert prompts(ctx) == []
   end
 
-  @tag cli: :known_gap, known_gap: "F-506 new-14"
   test "the 5-hour limit, minutes away: caf reads Claude Code's own wait" do
     {ctx, _t0} = start_limited!("limwait", @minutes)
     await_marked!(ctx, "five_hour")
@@ -45,11 +43,15 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
     )
   end
 
+  # The allowed answers before the limit say 95 % used, and in some runs the CLI draws that
+  # warning in the menu's rule. The menu is then not read and the healer cannot press it.
+  @tag cli: :known_gap, known_gap: "F-545 new-3"
   test "the weekly limit, days away: caf stops the menu's wait and offers the move" do
     {ctx, t0} = start_limited!("limweek", @days)
     mark = await_marked!(ctx, "seven_day")
     assert_in_delta mark["until"], t0 + 4 * 86_400, 60
     # The far limit opens the menu at once (S-70), read as the limit's own.
+    record_screen!(ctx, ctx.main, "limit-days-menu", inspect(reading(ctx, ctx.main)))
     assert {:ok, %{state: :dialog, kind: :usage_limit_menu}} = reading(ctx, ctx.main)
 
     # The healer looks for 5 min, then presses "Stop and wait", since extra usage is refused,
