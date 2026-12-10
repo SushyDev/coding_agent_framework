@@ -64,7 +64,8 @@ defmodule CodingAgentFramework.MCP do
     in the app, and the agent reads the reason once, in the answer's place. Answers `Mailbox`'s
     answer, refused `:settled` once the ask was answered or withdrawn;
   - `reload_tools()`: `Grants.may_use?/2`, then the tools' names; the endpoint sends the client
-    `notifications/tools/list_changed` first;
+    `notifications/tools/list_changed` first. Its old name `reload` is an alias that no list
+    shows, and a renamed tool or argument is refused with its new name (`MCP.Renamed`);
   - the service tools, each through the services' own function, which makes its own `Grants`
     check, and answers as it does: `service_start(name, argv, opts)` (`start/5` in the copy
     `place` names, on `opts`' `host`, the `:workstation` unless named, with its `forward`, the
@@ -248,7 +249,7 @@ defmodule CodingAgentFramework.MCP do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
-  alias CodingAgentFramework.MCP.{AgentView, Table}
+  alias CodingAgentFramework.MCP.{AgentView, Renamed, Table}
 
   @step 5_000
   # The most bytes of a log or a transcript one answer carries.
@@ -1000,7 +1001,10 @@ defmodule CodingAgentFramework.MCP do
   """
   @spec extensions(term, pos_integer, pos_integer) :: {:ok, [map]} | {:refused, term}
   def extensions(extensions, tool_timeout, margin),
-    do: Extension.check(extensions, Enum.map(@tools, & &1.name), tool_timeout - margin)
+    do: Extension.check(extensions, taken_names(), tool_timeout - margin)
+
+  # A renamed tool's old name and an alias stay the framework's, so no app tool hides them.
+  defp taken_names, do: Enum.map(@tools, & &1.name) ++ Renamed.names()
 
   defp app_tools(ctx, agent) do
     for t <- ctx.app_tools,
@@ -1063,9 +1067,11 @@ defmodule CodingAgentFramework.MCP do
   @spec answer(GenServer.server(), String.t(), String.t(), map, (term -> written)) :: written
         when written: term
   def answer(mcp, agent, tool, args, write) do
+    tool = Renamed.tool(tool)
+
     case ask(mcp, {:called, agent, tool, JSON.encode!(logged(tool, args))}) do
       {:ok, id, ctx, agent} ->
-        {outcome, taken} = taken(act(ctx, agent, id, tool, args))
+        {outcome, taken} = taken(acted(ctx, agent, id, tool, args))
         # The outcome stands whether or not its row is written; a row left `called` reads `cut`.
         ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
         written = write.(outcome)
@@ -1075,6 +1081,11 @@ defmodule CodingAgentFramework.MCP do
       not_called ->
         write.(not_called)
     end
+  end
+
+  # An argument a rename removed is refused by its name before the tool reads any other.
+  defp acted(ctx, agent, id, tool, args) do
+    with :ok <- Renamed.arguments(tool, args), do: act(ctx, agent, id, tool, args)
   end
 
   # A login's code is a secret for its few minutes: the call log keeps that one was sent.
@@ -1539,7 +1550,7 @@ defmodule CodingAgentFramework.MCP do
   defp act(_ctx, _caller, _id, tool, _args) do
     if Enum.any?(@tools, &(&1.name == tool)),
       do: {:refused, {:bad, :args}},
-      else: {:refused, {:unknown_tool, tool}}
+      else: {:refused, Renamed.refusal(tool)}
   end
 
   defp fix_act(ctx, caller, agent, tool, a) do
@@ -1833,8 +1844,6 @@ defmodule CodingAgentFramework.MCP do
 
   # The key is `request`; the old `dialog` has no alias, so a caller that still sends it learns
   # the name at once instead of reading a plain bad-arguments refusal.
-  defp fix("answer", %{"dialog" => _}), do: {:refused, {:bad, :dialog}}
-
   # A label is checked before the claim: a bad one never takes the state.
   defp fix("answer", %{"request" => r, "label" => l}) when is_binary(r) and l in ~w(allow deny),
     do: {:ok, {:answer, r, l}}

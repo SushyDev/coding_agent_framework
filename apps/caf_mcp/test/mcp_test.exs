@@ -6,6 +6,7 @@ defmodule CodingAgentFramework.MCPTest do
 
   doctest CodingAgentFramework.MCP.Table
   doctest CodingAgentFramework.MCP.Plug
+  doctest CodingAgentFramework.MCP.Renamed
   doctest CodingAgentFramework.MCP, only: [extensions: 3, tools: 1]
 
   import CodingAgentFramework.TestHost, only: [test_dir: 0]
@@ -279,6 +280,17 @@ defmodule CodingAgentFramework.MCPTest do
 
     %{"result" => %{"content" => [%{"text" => text}]}} = JSON.decode!(body)
     JSON.decode!(text)
+  end
+
+  # A refusal that carries a hint, as the answer's JSON and the hint's line.
+  defp hinted(mcp, token, name, args) do
+    %{status: 200, resp_body: body} =
+      post(mcp, token, "tools/call", %{name: name, arguments: args})
+
+    %{"result" => %{"isError" => true, "content" => [%{"text" => text}, %{"text" => hint}]}} =
+      JSON.decode!(body)
+
+    {JSON.decode!(text), hint}
   end
 
   test "served on 127.0.0.1, it answers initialize and lists the tools", %{mcp: mcp, tokens: t} do
@@ -720,12 +732,15 @@ defmodule CodingAgentFramework.MCPTest do
     assert "end" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     assert "end" in Enum.map(MCP.tools(operator, "op"), & &1.name)
 
+    # F-557: each old name is refused with the new one, and nothing is ended.
     for old <- ~w(stop end_main) do
-      assert tool(ctx.mcp, t["app-main"], old, %{"agent" => "app-fix"}) ==
-               %{"refused" => ["unknown_tool", old]}
+      assert hinted(ctx.mcp, t["app-main"], old, %{"agent" => "app-fix"}) ==
+               {%{"refused" => ["renamed", old, "end"]},
+                "The tool `#{old}` is now `end`. " <>
+                  "Call `reload_tools` to read your tools again, then call `end`."}
 
       assert MCP.operate(operator, old, %{"agent" => "app-main"}) ==
-               {:refused, {:unknown_tool, old}}
+               {:refused, {:renamed, old, "end"}}
     end
   end
 
@@ -1095,8 +1110,33 @@ defmodule CodingAgentFramework.MCPTest do
              "refused" => ["unknown_agent", "stray"]
            }
 
-    # The old name is an unknown tool, with no alias.
-    assert tool(mcp, t["app-main"], "reload", %{}) == %{"refused" => ["unknown_tool", "reload"]}
+    # An unknown name is still refused as unknown, with no hint.
+    assert tool(mcp, t["app-main"], "frobnicate", %{}) ==
+             %{"refused" => ["unknown_tool", "frobnicate"]}
+  end
+
+  # F-557: a session whose list predates F-550 still holds `reload`, its one way to refresh.
+  test "the old name reload works as reload_tools and is in no list", %{mcp: mcp, tokens: t} do
+    conn = post(mcp, t["app-main"], "tools/call", %{name: "reload"})
+    assert ["text/event-stream" <> _] = Plug.Conn.get_resp_header(conn, "content-type")
+
+    assert [note, %{"result" => %{"isError" => false, "content" => [%{"text" => text}]}}] =
+             for("data: " <> d <- String.split(conn.resp_body, "\n"), do: JSON.decode!(d))
+
+    assert note == %{"jsonrpc" => "2.0", "method" => "notifications/tools/list_changed"}
+    assert %{"ok" => %{"tools" => names}} = JSON.decode!(text)
+    assert "reload_tools" in names
+
+    %{"result" => %{"tools" => listed}} =
+      JSON.decode!(post(mcp, t["app-main"], "tools/list", %{}).resp_body)
+
+    listed = Enum.map(listed, & &1["name"])
+    assert "reload_tools" in listed
+    assert listed -- ~w(reload stop end_main) == listed
+    assert names == listed
+
+    # The call log names the tool the alias ran as.
+    assert %{tool: "reload_tools"} = List.last(MCP.calls(mcp))
   end
 
   # F-489: the short lines name the agents the tree holds for this caller, `all` reaches
