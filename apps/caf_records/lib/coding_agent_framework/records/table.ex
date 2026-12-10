@@ -164,10 +164,10 @@ defmodule CodingAgentFramework.Records.Table do
         do: {f, t, ty}
   end
 
-  @doc "Every `contains` link, as a map of each container's id to the ids it contains."
-  @spec contains(db) :: %{integer => [integer]}
-  def contains(db) do
-    Store.query(db, "SELECT from_id, to_id FROM record_links WHERE type = 'contains'", [])
+  @doc "Every link of `type`, as a map of each source's id to the ids it links to."
+  @spec links_by_type(db, String.t()) :: %{integer => [integer]}
+  def links_by_type(db, type) do
+    Store.query(db, "SELECT from_id, to_id FROM record_links WHERE type = ?1", [type])
     |> Enum.group_by(&hd/1, &List.last/1)
   end
 

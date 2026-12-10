@@ -631,6 +631,8 @@ defmodule CodingAgentFramework.ConfigTest do
       :prefixes => %{"app" => "CAT"},
       :short => %{resource: "slot", reserve: 1, under: 1_800_000},
       :open_work => [until_flags: [{"check", "--timeout"}]],
+      :status_table => CodingAgentFramework.Records.Status.default(),
+      :module_opts => {Enum, []},
       :boolean => false
     }
 
@@ -639,6 +641,7 @@ defmodule CodingAgentFramework.ConfigTest do
     bad = Map.put(bad, :short, %{resource: "slot", reserve: 0, under: 1})
     bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
     bad = Map.put(bad, :boolean, "false")
+    bad = Map.merge(bad, %{status_table: %{states: []}, module_opts: "Enum"})
 
     for {part, options} <- Config.parts(), {option, type} <- options do
       {kind, value} =

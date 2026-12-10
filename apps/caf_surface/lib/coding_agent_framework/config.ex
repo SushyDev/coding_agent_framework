@@ -370,7 +370,8 @@ defmodule CodingAgentFramework.Config do
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
     the resource for runs estimated under `under` ms (`Scheduler.Short`);
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
-    F-430); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
+    F-430), `table` (an app's status table, `Records.Status.new/1`) and `guards` (`{module,
+    opts}`, F-558); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
     its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
     `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent) and `end_bound`
@@ -983,7 +984,7 @@ defmodule CodingAgentFramework.Config do
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
     scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil, short: :short],
     logins: [max_age: :ms],
-    records: [prefixes: :prefixes],
+    records: [prefixes: :prefixes, table: :status_table, guards: :module_opts],
     mailbox: [
       take_bound: :ms,
       switch_wait: :ms,
@@ -1068,6 +1069,11 @@ defmodule CodingAgentFramework.Config do
       end)
 
   defp typed?(:prefixes, _v), do: false
+
+  # F-558: an app's status table, checked as `Records` checks it at its start, and its guards.
+  defp typed?(:status_table, v), do: match?({:ok, _}, CodingAgentFramework.Records.Status.new(v))
+  defp typed?(:module_opts, {module, _opts}), do: is_atom(module) and module != nil
+  defp typed?(:module_opts, _v), do: false
 
   # F-446: `Tracker`'s `open_work` holds only `until_flags`, each a program's base name and the
   # flag that takes its whole seconds, neither empty.
