@@ -36,6 +36,12 @@ defmodule CodingAgentFramework.Screen do
       under its `… · done` line or not. `text` is that line from the error's words on, with any
       lines it wraps to joined by a space. The turn has ended, so whatever reads an ended turn
       reads this one too; the error tells it that the turn's last words are no answer;
+    * `%{state: :logged_out, reason: :expired | :logged_out}`: a turn that ended with the
+      account's login lost, its box empty, its last message one of the release's logged-out
+      lines: "Login expired · Please run /login" as a reply, or "Not logged in · Please run
+      /login" as the first result line under the last block (F-545's captures). A plan on hold
+      draws the first too. It is no ended turn: Claude Code makes no call until a new login, so
+      nothing may be typed into it (F-563, `Login.tla`);
     * `%{state: :running}`: a turn runs. The footer under the box says so, or the first line of
       the last block above the box (under it only indented lines: a `⎿` tip, the effort hint)
       is the release's retry line ("Request timed out. · Retrying in 2s · attempt 2/2") or its
@@ -88,6 +94,7 @@ defmodule CodingAgentFramework.Screen do
   @type box :: :empty | {:text, String.t()} | {:lines, [String.t(), ...]}
   @type t ::
           %{required(:state) => :idle, required(:box) => box, optional(:error) => String.t()}
+          | %{state: :logged_out, reason: :expired | :logged_out}
           | %{state: :running}
           | %{
               required(:state) => :dialog,
@@ -415,8 +422,9 @@ defmodule CodingAgentFramework.Screen do
   defp runs?(head, reading),
     do: Regex.match?(reading.retrying, head) or Regex.match?(reading.spinner, head)
 
-  # An ended turn whose last message is the release's error line, under its `done` line or not:
-  # the turn ended in an error after its last try, and that line is all it answered.
+  # An ended turn whose last message, under its `done` line or not, is a logged-out line (no
+  # ended turn, then) or the release's error line: the turn ended in an error after its last
+  # try, and that line is all it answered.
   defp ended(idle, head, under, rest, reading) do
     {head, under} =
       case Regex.match?(reading.done, head) && last_block(rest) do
@@ -424,13 +432,33 @@ defmodule CodingAgentFramework.Screen do
         false -> {head, under}
       end
 
-    with {first, more} <- message(head, under, reading),
+    with nil <- logged_out(idle, head, under, reading),
+         {first, more} <- message(head, under, reading),
          [text] <- Regex.run(reading.error, first, capture: :all_but_first) do
       {:ok, Map.put(idle, :error, Enum.join([text | more], " "))}
     else
+      {:logged_out, reason} -> {:ok, %{state: :logged_out, reason: reason}}
       _ -> {:ok, idle}
     end
   end
+
+  # The login lost (F-563): the last block's reply, or the first result line under it, is a
+  # whole logged-out line of the release. Text in the box is a person's, so it reads as typed.
+  defp logged_out(%{box: :empty}, head, under, %{logged_out: lines} = reading) do
+    reply = if Regex.match?(reading.message, head), do: Regex.replace(reading.message, head, "")
+
+    result =
+      Enum.find_value(under, fn line ->
+        Regex.match?(reading.result.mark, line) && Regex.replace(reading.result.mark, line, "")
+      end)
+
+    case Enum.find_value([reply, result], &lines[&1]) do
+      nil -> nil
+      reason -> {:logged_out, reason}
+    end
+  end
+
+  defp logged_out(_idle, _head, _under, _reading), do: nil
 
   # A block's message and the lines it wraps to: a reply after its mark, or, under an echoed
   # prompt, the first result line after its `⎿`, where the release draws an error that came

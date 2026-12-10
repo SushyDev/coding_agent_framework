@@ -98,7 +98,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - idle, at Ctrl-G it draws the garbled pane above and takes no key after but Ctrl-L, as a
     session whose screen went bad while idle (F-503b);
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
-    with `--name` (`──── name ─`, F-153's capture).
+    with `--name` (`──── name ─`, F-153's capture);
+  - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
+    Please run /login" and a `done` line; with `logged_out: :logged_out`, "● Stop hook feedback"
+    and its result "Not logged in · Please run /login" (F-545's captures, F-563). An Enter of
+    `/login` clears what was drawn, and the turns after it end as usual.
 
   - its arguments, one to a line, go to `<dir>/argv/<pid>` (`argvs/1`), so a test reads the
     launch line a start gave it, as `HeadlessStandIn.argv/2` does for a headless delegate.
@@ -379,12 +383,22 @@ defmodule CodingAgentFramework.ScreenStandIn do
     yield = Keyword.get(opts, :yield, "")
     true = yield =~ ~r/\A[A-Za-z0-9 -]*\z/
     suffix = suffix <> if(yield != "", do: "-yield" <> String.replace(yield, " ", "_"), else: "")
+    # The login lost (F-563): each turn's last block, as F-545's captures draw it.
+    lost = if(reason = opts[:logged_out], do: Atom.to_string(reason), else: "")
+    File.write!(Path.join(screens, "lost-expired"), "● Login expired · Please run /login\n")
+
+    File.write!(
+      Path.join(screens, "lost-logged_out"),
+      "● Stop hook feedback\n  ⎿  Not logged in · Please run /login\n"
+    )
+
+    suffix = suffix <> if(lost != "", do: "-lost#{lost}", else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends}}
+       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -542,7 +556,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends}} = flags
+     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost}} = flags
 
     ~s"""
     #!#{program!(:bash)}
@@ -735,6 +749,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
     }
     # `box` is the text the box holds, `view` how it is drawn, `pastes` the pastes in it.
     box='' view='' pastes=0
+    # With the login lost, each turn ends on its line.
+    lost='#{lost}'
+    lose() { shown="$shown$(#{program!(:cat)} "#{screens}/lost-$lost")"$'\\n'"✻ Baked for 0s · done"$'\\n'; }
     { [ $screen = idle ] || [ $screen = garbled ] || [ $screen = unknown_dialog ]; } && first
     [ $screen = running ] && announce busy && statusline
     [ $screen = limit_wait ] && announce busy
@@ -883,6 +900,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
         if [ "$box" = /reload-plugins ]; then
           shown="$shown❯ /reload-plugins"$'\\n'
           [ -n "$reloaded" ] && shown="$shown  ⎿  Reloaded: 1 plugin · 0 skills · 0 agents · 0 hooks"$'\\n'
+        fi
+        # A person's `/login` logs the session in and clears what was drawn, an assumption no
+        # capture shows (F-563's new-2); any other turn ends on the line again.
+        if [ -n "$lost" ] && [ "$box" = /login ]; then
+          shown='' lost=''
+        elif [ -n "$lost" ]; then
+          lose
         fi
         box='' view='' pastes=0
         announce busy

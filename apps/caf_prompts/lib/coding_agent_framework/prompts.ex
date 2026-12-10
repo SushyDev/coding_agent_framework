@@ -1534,16 +1534,12 @@ defmodule CodingAgentFramework.Prompts do
 
   defp logins(s) do
     for row <- Logins.Table.refused(s.ldb) do
-      text =
-        "account #{row.account} is not logged in (#{row.state}): log it in with bin/caf-login, " <>
-          "then answer check"
-
       fields = %{
         id: "login:#{row.account}:#{row.refused_at}",
         kind: "login",
         status: "open",
         subagent: nil,
-        text: text,
+        text: login_text(row),
         options: ~w(check),
         opened_at: row.refused_at,
         deadline: nil
@@ -1551,6 +1547,17 @@ defmodule CodingAgentFramework.Prompts do
 
       Map.merge(of(nil), fields)
     end
+  end
+
+  # A plan on hold draws "Login expired" too (F-545's new-5), so a lost login may be a lapse.
+  defp login_text(%{state: "lost"} = row) do
+    "account #{row.account} lost its login in a session (#{row.problem}); its plan may also " <>
+      "have lapsed, which looks the same: log it in with bin/caf-login, then answer check"
+  end
+
+  defp login_text(row) do
+    "account #{row.account} is not logged in (#{row.state}): log it in with bin/caf-login, " <>
+      "then answer check"
   end
 
   # The usage limit's prompts, by the row's step (`Sessions.Limit.prompt/1`); the mains of one

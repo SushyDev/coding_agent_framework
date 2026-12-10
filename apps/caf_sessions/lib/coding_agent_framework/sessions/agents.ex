@@ -211,6 +211,28 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   def unreadable(_), do: nil
 
+  @doc """
+  A running row's screen ended a turn with the account's login lost (F-563, `Login.tla`):
+  `%{"at", "start", "reason"}`, `at` the look that read it, `start` the row's start it belongs
+  to, and `reason` `Screen`'s (`"expired"`, `"logged_out"`); nil when no look read it since the
+  screen last showed anything else, the row is not running, or the field is from an earlier
+  start.
+
+      iex> row = %{status: "running", started_at: 5, logged_out: ~s({"at":9,"start":5,"reason":"expired"})}
+      iex> CodingAgentFramework.Sessions.Agents.logged_out(row)
+      %{"at" => 9, "start" => 5, "reason" => "expired"}
+  """
+  @spec logged_out(row | nil) :: map | nil
+  def logged_out(%{status: "running", started_at: start, logged_out: text})
+      when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{"at" => at, "start" => ^start} = field} when is_integer(at) -> field
+      _ -> nil
+    end
+  end
+
+  def logged_out(_), do: nil
+
   @doc "Whether a start or a resume of the row is under way."
   @spec starting?(row | nil) :: boolean
   def starting?(%{status: "starting"}), do: true

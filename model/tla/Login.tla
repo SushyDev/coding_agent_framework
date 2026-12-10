@@ -19,29 +19,49 @@
 (* pane id, and stays on the kill list until tmux answers the kill: a     *)
 (* lost answer is tried again.                                            *)
 (*                                                                         *)
-(* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`, its   *)
-(* read of each running login, its kill list) and `Logins.Window`.       *)
+(* A login lost on a session's screen (F-563): a session on the account  *)
+(* ends a turn on "Login expired" or "Not logged in", whether `claude    *)
+(* auth status` still reads it logged in (a refused refresh, a plan on   *)
+(* hold) or not (the credentials gone). Sessions' look at the screen     *)
+(* records it on the agent row once and marks the account `lost`, which  *)
+(* opens the account's `login` prompt once. The mark stays until a       *)
+(* login from the panel ends `done` or a person's `check` reads the      *)
+(* account logged in; no check before a start runs while it stays, and   *)
+(* a login from the panel starts though the status reads logged in.      *)
+(* Nothing is typed into a session whose screen reads logged out: that   *)
+(* reading is no ended turn, so the Inlet refuses a delivery and the     *)
+(* limit healer's go-on alike. A person's own `/login` in the session    *)
+(* draws over the line.                                                   *)
+(*                                                                         *)
+(* Models `CodingAgentFramework.Logins` (`login_start/3`, `send/4`,       *)
+(* `lost/3`, its read of each running login, its kill list),             *)
+(* `Logins.Window`, and `Sessions`' look at a running session's screen.  *)
 (*                                                                         *)
 (* Left abstract: the screen's text (a read that changed it is a cue, not *)
 (* a state); the status check's own process (its answer comes back as    *)
 (* one step); a restart of Logins, which puts every stored window on the  *)
-(* kill list, as an end does here; a login made outside the framework.   *)
+(* kill list, as an end does here; a login made outside the framework;   *)
+(* which part types (a delivery and a go-on are one `Type`); a second    *)
+(* loss of the login, which repeats the first.                            *)
 (*                                                                         *)
 (* Break: "none" is the design. "NoCheck" ends a login whose program      *)
 (* exited `done` with no status check; "NoSlot" lets a second login of   *)
 (* the account start; "IgnoreKill" ends a login and takes its kill as     *)
-(* done whatever tmux answered. Each has a Break_Login_*.cfg that must    *)
-(* fail.                                                                  *)
+(* done whatever tmux answered; "TypeLoggedOut" types a delivery or a    *)
+(* go-on into a session whose screen reads logged out; "Reopen" marks    *)
+(* the account at every look at that screen, each a new prompt. Each has *)
+(* a Break_Login_*.cfg that must fail.                                    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
     N,      \* the logins started, one after another, on one account
     E,      \* the ticks a login may run
-    Break   \* "none", "NoCheck", "NoSlot", "IgnoreKill"
+    Lost,   \* whether the login may be lost on a session's screen
+    Break   \* "none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen"
 
-ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill"}
-ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1
+ASSUME Break \in {"none", "NoCheck", "NoSlot", "IgnoreKill", "TypeLoggedOut", "Reopen"}
+ASSUME N \in Nat /\ N >= 1 /\ E \in Nat /\ E >= 1 /\ Lost \in BOOLEAN
 
 Ids == 1..N
 
@@ -53,9 +73,17 @@ VARIABLES
     prog,     \* each login's program: "none", "url", "read", "exited", "killed"
     code,     \* the code sent to each login: "none", "good", "bad"
     age,      \* ticks each login has run
-    loggedIn  \* what `claude auth status` reads of the account
+    loggedIn, \* what `claude auth status` reads of the account
+    screen,   \* a session's screen on the account: "ok", or "lost" (the line is its last)
+    lostOnce, \* whether the login was lost yet
+    seen,     \* the agent row's record that its screen shows the line
+    mark,     \* the account's row reads `lost`
+    opened,   \* `login` prompts opened since the mark was last cleared
+    typed     \* whether anything was typed into the session while its screen read "lost"
 
-vars == <<state, window, found, kill, prog, code, age, loggedIn>>
+login == <<state, window, found, kill, prog, code, age>>
+lost == <<screen, lostOnce, seen, mark, opened, typed>>
+vars == <<login, loggedIn, lost>>
 
 Running == {i \in Ids : state[i] = "running"}
 
@@ -68,13 +96,20 @@ Init ==
     /\ code = [i \in Ids |-> "none"]
     /\ age = [i \in Ids |-> 0]
     /\ loggedIn = FALSE
+    /\ screen = "ok"
+    /\ lostOnce = FALSE
+    /\ seen = FALSE
+    /\ mark = FALSE
+    /\ opened = 0
+    /\ typed = FALSE
 
 \* `login_start`: refused `login_running` or `already_logged_in`, else a window of its own. tmux
-\* answers the pane, or its answer is lost and the window may or may not have opened.
+\* answers the pane, or its answer is lost and the window may or may not have opened. An account
+\* marked `lost` is not checked first: the status may read logged in what the server refuses.
 Start(i) ==
     /\ state[i] = "none"
     /\ Break = "NoSlot" \/ Running = {}
-    /\ ~loggedIn
+    /\ ~loggedIn \/ mark
     /\ state' = [state EXCEPT ![i] = "running"]
     /\ \/ /\ window' = [window EXCEPT ![i] = "open"]
           /\ prog' = [prog EXCEPT ![i] = "url"]
@@ -83,7 +118,7 @@ Start(i) ==
                 /\ window' = [window EXCEPT ![i] = w]
                 /\ prog' = [prog EXCEPT ![i] = IF w = "open" THEN "url" ELSE "none"]
           /\ UNCHANGED found
-    /\ UNCHANGED <<kill, code, age, loggedIn>>
+    /\ UNCHANGED <<kill, code, age, loggedIn, lost>>
 
 \* A read of a login with no known pane finds its window by the session's tag.
 Find(i) ==
@@ -91,7 +126,7 @@ Find(i) ==
     /\ ~found[i]
     /\ window[i] = "open"
     /\ found' = [found EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<state, window, kill, prog, code, age, loggedIn>>
+    /\ UNCHANGED <<state, window, kill, prog, code, age, loggedIn, lost>>
 
 \* `send/4`: refused unless the login runs and its pane is known; the program reads the line.
 Send(i, c) ==
@@ -100,21 +135,21 @@ Send(i, c) ==
     /\ prog[i] = "url"
     /\ code' = [code EXCEPT ![i] = c]
     /\ prog' = [prog EXCEPT ![i] = "read"]
-    /\ UNCHANGED <<state, window, found, kill, age, loggedIn>>
+    /\ UNCHANGED <<state, window, found, kill, age, loggedIn, lost>>
 
 \* The program exits, with a code it checked or with none; only a good code logs the account in.
 Exit(i) ==
     /\ prog[i] \in {"url", "read"}
     /\ prog' = [prog EXCEPT ![i] = "exited"]
     /\ loggedIn' = (loggedIn \/ code[i] = "good")
-    /\ UNCHANGED <<state, window, found, kill, code, age>>
+    /\ UNCHANGED <<state, window, found, kill, code, age, lost>>
 
 \* The window ends under the login (its read answers `no_pane`), its program with it.
 Vanish(i) ==
     /\ window[i] = "open"
     /\ window' = [window EXCEPT ![i] = "gone"]
     /\ prog' = [prog EXCEPT ![i] = IF @ = "exited" THEN "exited" ELSE "killed"]
-    /\ UNCHANGED <<state, found, kill, code, age, loggedIn>>
+    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, lost>>
 
 \* An end puts the window on the kill list; "IgnoreKill" takes the kill as done whatever tmux
 \* answered, so the window may stay.
@@ -127,6 +162,10 @@ EndAs(i, s) ==
           ELSE /\ kill' = [kill EXCEPT ![i] = "pending"]
                /\ UNCHANGED window
 
+\* A check that read the account logged in clears its `lost` mark, and its prompt leaves.
+Cleared(yes) ==
+    IF yes THEN mark' = FALSE /\ opened' = 0 ELSE UNCHANGED <<mark, opened>>
+
 \* Logins' read finds the program exited (its marker, once its pane is known) or the window
 \* gone: the status check decides. Logged in is `done`, a check that could not tell `failed`.
 Settle(i) ==
@@ -134,21 +173,22 @@ Settle(i) ==
     /\ (found[i] /\ prog[i] = "exited") \/ window[i] /= "open"
     /\ \E s \in (IF Break = "NoCheck" THEN {"done"}
                  ELSE IF loggedIn THEN {"done", "failed"} ELSE {"failed"}) :
-          EndAs(i, s)
-    /\ UNCHANGED <<found, prog, code, age, loggedIn>>
+          /\ EndAs(i, s)
+          /\ Cleared(s = "done")
+    /\ UNCHANGED <<found, prog, code, age, loggedIn, screen, lostOnce, seen, typed>>
 
 Tick(i) ==
     /\ state[i] = "running"
     /\ age[i] < E
     /\ age' = [age EXCEPT ![i] = @ + 1]
-    /\ UNCHANGED <<state, window, found, kill, prog, code, loggedIn>>
+    /\ UNCHANGED <<state, window, found, kill, prog, code, loggedIn, lost>>
 
 \* Past its bound: ended `failed`, its window on the kill list.
 Expire(i) ==
     /\ state[i] = "running"
     /\ age[i] >= E
     /\ EndAs(i, "failed")
-    /\ UNCHANGED <<found, prog, code, age, loggedIn>>
+    /\ UNCHANGED <<found, prog, code, age, loggedIn, lost>>
 
 \* tmux answers a kill: the pane is gone, killed now or before.
 KillDone(i) ==
@@ -156,7 +196,7 @@ KillDone(i) ==
     /\ kill' = [kill EXCEPT ![i] = "none"]
     /\ window' = [window EXCEPT ![i] = IF @ = "open" THEN "gone" ELSE @]
     /\ prog' = [prog EXCEPT ![i] = IF @ \in {"url", "read"} THEN "killed" ELSE @]
-    /\ UNCHANGED <<state, found, code, age, loggedIn>>
+    /\ UNCHANGED <<state, found, code, age, loggedIn, lost>>
 
 \* A kill whose answer is lost: it may have ended the window, and it stays on the kill list.
 KillLost(i) ==
@@ -165,10 +205,59 @@ KillLost(i) ==
           /\ window' = [window EXCEPT ![i] = w]
           /\ prog' = [prog EXCEPT ![i] =
                          IF w = "gone" /\ @ \in {"url", "read"} THEN "killed" ELSE @]
-    /\ UNCHANGED <<state, found, kill, code, age, loggedIn>>
+    /\ UNCHANGED <<state, found, kill, code, age, loggedIn, lost>>
+
+\* The account's login is lost under a running session: its next turn ends on "Login expired"
+\* (a refresh refused, the status still logged in or not) or "Not logged in" (the credentials
+\* gone, the status not logged in).
+Lose ==
+    /\ Lost /\ ~lostOnce
+    /\ screen' = "lost"
+    /\ lostOnce' = TRUE
+    /\ \E l \in {loggedIn, FALSE} : loggedIn' = l
+    /\ UNCHANGED <<login, seen, mark, opened, typed>>
+
+\* Sessions' look reads the line: recorded on the agent row once, and the account marked `lost`,
+\* which opens its prompt unless the mark is already there. "Reopen" marks at every look, each
+\* a new prompt, as a mark that kept no first time would.
+Read ==
+    /\ screen = "lost"
+    /\ Break = "Reopen" \/ ~seen
+    /\ seen' = TRUE
+    /\ mark' = TRUE
+    /\ opened' = IF mark /\ Break /= "Reopen" THEN opened ELSE opened + 1
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, typed>>
+
+\* A look that reads any other screen clears the agent row's record.
+Clear ==
+    /\ screen = "ok"
+    /\ seen
+    /\ seen' = FALSE
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, mark, opened, typed>>
+
+\* A delivery or the limit healer's go-on: the Inlet types only into a screen it reads as an
+\* ended turn with an empty box, which a logged-out screen is not.
+Type ==
+    /\ Break = "TypeLoggedOut" \/ screen /= "lost"
+    /\ typed' = (typed \/ screen = "lost")
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, mark, opened>>
+
+\* A person's `/login` inside the session: the account is logged in, and the screen moves on.
+PaneLogin ==
+    /\ screen = "lost"
+    /\ screen' = "ok"
+    /\ loggedIn' = TRUE
+    /\ UNCHANGED <<login, lostOnce, seen, mark, opened, typed>>
+
+\* The prompt answered `check` (`recheck/3`): the status read now; logged in clears the mark.
+Recheck ==
+    /\ mark
+    /\ Cleared(loggedIn)
+    /\ UNCHANGED <<login, loggedIn, screen, lostOnce, seen, typed>>
 
 Next ==
-    \E i \in Ids :
+    \/ Lose \/ Read \/ Clear \/ Type \/ PaneLogin \/ Recheck
+    \/ \E i \in Ids :
         \/ Start(i) \/ Find(i)
         \/ \E c \in {"good", "bad"} : Send(i, c)
         \/ Exit(i) \/ Vanish(i) \/ Settle(i) \/ Tick(i) \/ Expire(i)
@@ -178,6 +267,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ \A i \in Ids : WF_vars(Find(i)) /\ WF_vars(Exit(i)) /\ WF_vars(Settle(i))
                       /\ WF_vars(Tick(i)) /\ WF_vars(Expire(i)) /\ WF_vars(KillDone(i))
+    /\ WF_vars(Read) /\ WF_vars(Clear)
 
 TypeOK ==
     /\ state \in [Ids -> {"none", "running", "done", "failed"}]
@@ -188,22 +278,43 @@ TypeOK ==
     /\ code \in [Ids -> {"none", "good", "bad"}]
     /\ age \in [Ids -> 0..E]
     /\ loggedIn \in BOOLEAN
+    /\ screen \in {"ok", "lost"}
+    /\ lostOnce \in BOOLEAN
+    /\ seen \in BOOLEAN
+    /\ mark \in BOOLEAN
+    /\ opened \in Nat
+    /\ typed \in BOOLEAN
 
 \* One login per account at a time.
 OnePerAccount == Cardinality(Running) <= 1
 
-\* A login answers done only when the check reads the account logged in.
-DoneMeansLoggedIn == \A i \in Ids : state[i] = "done" => loggedIn
+\* A login answers done only when the check reads the account logged in: a step property, since
+\* the login may be lost again after it.
+DoneMeansLoggedIn ==
+    [][\A i \in Ids : state[i] /= "done" /\ state'[i] = "done" => loggedIn']_vars
 
 \* A window is open only while its login runs or its kill waits on tmux's answer: an ended
 \* login whose kill was confirmed leaves none.
 WindowWhileRunning ==
     \A i \in Ids : window[i] = "open" => state[i] = "running" \/ kill[i] = "pending"
 
+\* Nothing is typed into a session whose screen reads logged out.
+NoTypeLoggedOut == ~typed
+
+\* The account's `login` prompt is open exactly while it is marked `lost`: one prompt a mark.
+PromptOnce == opened = IF mark THEN 1 ELSE 0
+
 \* Every login that starts ends, done or failed.
 Ends == \A i \in Ids : state[i] = "running" ~> state[i] \in {"done", "failed"}
 
 \* Every ended login's window goes.
 WindowGoes == \A i \in Ids : state[i] \in {"done", "failed"} ~> window[i] /= "open"
+
+\* A screen that shows the line is read and the account marked, unless a person's `/login`
+\* drew over it first.
+LostRead == screen = "lost" ~> (seen \/ screen = "ok")
+
+\* A marked account can be logged in from the panel: a start is open to it while none runs.
+MarkedCanStart == mark /\ Running = {} => \A i \in Ids : state[i] = "none" => ENABLED Start(i)
 
 =============================================================================

@@ -77,6 +77,7 @@ defmodule CodingAgentFramework.PromptsTest do
 
     {:ok,
      intake: intake,
+     inlet: inlet,
      acts: acts,
      watch: watch,
      mailbox: mailbox,
@@ -579,6 +580,75 @@ defmodule CodingAgentFramework.PromptsTest do
 
     assert {:refused, :no_prompt} =
              Prompts.answer_startup(ctx.prompts, "nobody", "trust", @trust, "sam")
+  end
+
+  # F-563, `Login.tla`: a turn that ends on a lost login, as either line, marks the account once
+  # and opens its one login prompt, which says a lapsed plan looks the same; nothing is typed
+  # into the session while it shows the line. A recheck that finds the account logged in
+  # settles the prompt; the line stays drawn and is not marked again until a person's `/login`
+  # clears it, after which the session takes text again.
+  for reason <- [:expired, :logged_out] do
+    test "a session's screen that shows the login lost (#{reason}) is one login prompt", ctx do
+      me = self()
+      reason = unquote(reason)
+      db = Path.join(ctx.dir, "caf.db")
+      {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work"])
+      said = {:ok, %{status: 0, output: ~s({"loggedIn": true})}}
+      notify = &send(me, {:cue, &1})
+      lopts = [accounts: accounts, host: "test", db: db, run: fn _ -> said end, notify: notify]
+      logins = start_supervised!({Logins, lopts})
+
+      lost = fn account, why ->
+        send(me, {:lost, account, why})
+        Logins.lost(logins, account, why, timeout: 5_000)
+      end
+
+      :ok = stop_supervised(:dialogs)
+      opts = Keyword.merge(ctx.opts, inlet: ctx.inlet, look: 50, logged_out: lost)
+      sessions = start_supervised!(Supervisor.child_spec({Sessions, opts}, id: :lost))
+      :ok = stop_supervised(Prompts)
+      popts = Keyword.put(ctx.popts, :sessions, sessions) ++ [logins: logins, logins_db: db]
+      ctx = %{ctx | prompts: start_supervised!({Prompts, popts}), sessions: sessions}
+
+      claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), logged_out: reason)
+      launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, claude)
+      assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+      type = [release: "2.1.322", buffer: "caf-t", turn: fn -> :ok end]
+      assert {:ok, :sent} = Inlet.type(ctx.inlet, "alpha", "hello", type)
+
+      {:ok, [%{id: "login:work:" <> _ = id, kind: "login", options: ["check"]} = p]} =
+        prompts_until(ctx, &(&1 != []))
+
+      assert p.text =~ "account work lost its login in a session (#{reason})"
+      assert p.text =~ "its plan may also have lapsed"
+      assert_received {:lost, "work", ^reason}
+
+      assert {:refused, {:screen, %{state: :logged_out, reason: ^reason}}} =
+               Inlet.type(ctx.inlet, "alpha", "go on", type)
+
+      # The look records the line on the row once the mark answered, so later looks leave it.
+      recorded = fn ->
+        row = Sessions.Table.get(ctx.table, "test", "alpha")
+        if field = Sessions.Agents.logged_out(row), do: {:ok, field}
+      end
+
+      reason_text = Atom.to_string(reason)
+      assert {:ok, %{"reason" => ^reason_text}} = await(recorded)
+      assert {:ok, :logged_in} = Prompts.answer(ctx.prompts, id, "check", "sam")
+      assert {:ok, []} = prompts_until(ctx, &(&1 == []))
+
+      {:ok, panes} = Tmux.list_panes(ctx.server)
+      pane = Enum.find_value(panes, &(&1.tag == "alpha" && &1.pane))
+      assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:text, "/login"})
+      assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Enter"]})
+      assert {:ok, :sent} = await(fn -> Inlet.type(ctx.inlet, "alpha", "after", type) end)
+
+      # The stand-in records a submit once it read the Enter, after `Inlet` saw the box clear.
+      all = ["hello", "/login", "after"]
+      assert {:ok, ^all} = await(fn -> {:ok, ScreenStandIn.submitted(ctx.dir)} end, &(&1 == all))
+      refute_received {:lost, _, _}
+      assert {:ok, []} = Prompts.read(ctx.prompts, kind: "login")
+    end
   end
 
   # F-198, Menu.tla: a numbered menu no rule names, on a running main session's screen, is a

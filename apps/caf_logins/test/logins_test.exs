@@ -72,6 +72,42 @@ defmodule CodingAgentFramework.LoginsTest do
     assert Table.refused(conn) == []
   end
 
+  # F-563, `Login.tla`'s Read and Recheck: `claude auth status` may still read logged in once the
+  # server refused the login, so the screen's mark is kept until a check asked again.
+  test "a login a screen found lost is marked once and kept until a recheck" do
+    %{logins: logins, said: said, db: db} =
+      start(%{"work" => {:ok, %{status: 0, output: @logged_in}}})
+
+    {:ok, conn} = Table.open(db)
+    assert Logins.check(logins, "work") == :ok
+    assert_receive {:ran, "work"}
+    assert_receive %{topic: "logins:h"}
+
+    assert Logins.lost(logins, "work", :expired) == :ok
+    assert_receive %{topic: "logins:h", ids: [_]}
+
+    assert [%{account: "work", state: "lost", problem: "expired", refused_at: at}] =
+             Table.refused(conn)
+
+    # Marked again, by another look or another session: the same row, the same refusal.
+    assert Logins.lost(logins, "work", :logged_out) == :ok
+    refute_received %{topic: "logins:h"}
+    assert [%{state: "lost", problem: "expired", refused_at: ^at}] = Table.refused(conn)
+
+    # A check keeps the mark, though `claude auth status` would read logged in.
+    assert Logins.check(logins, "work") == {:refused, {:login, :lost}}
+    refute_received {:ran, _}
+    assert Logins.lost(logins, "nope", :expired) == {:refused, {:unknown_account, "nope"}}
+
+    Agent.update(said, &Map.put(&1, "work", {:ok, %{status: 1, output: @logged_out}}))
+    assert Logins.recheck(logins, "work") == {:refused, {:login, :logged_out}}
+    assert [%{state: "logged_out", refused_at: ^at}] = Table.refused(conn)
+
+    Agent.update(said, &Map.put(&1, "work", {:ok, %{status: 0, output: @logged_in}}))
+    assert Logins.recheck(logins, "work") == :ok
+    assert Table.refused(conn) == []
+  end
+
   test "a check that cannot tell is never kept, and says why" do
     %{logins: logins} =
       start(%{

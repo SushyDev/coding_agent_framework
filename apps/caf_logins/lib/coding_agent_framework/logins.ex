@@ -86,12 +86,31 @@ defmodule CodingAgentFramework.Logins do
 
   @doc """
   `account`'s login, checked now unless a check younger than `max_age` says it: `:ok` (logged
-  in), `{:refused, {:login, :logged_out | :expired}}`, `{:refused, {:unknown_account, name}}`,
+  in), `{:refused, {:login, :logged_out | :expired | :lost}}` (`:lost`: see `lost/4`),
+  `{:refused, {:unknown_account, name}}`,
   or `{:unknown, reason}` when the check could not tell. Option `:timeout` (ms).
   """
   @spec check(GenServer.server(), String.t(), keyword) ::
           :ok | {:refused, term} | {:unknown, term}
   def check(logins, account, opts \\ []), do: call(logins, {:check, account, false}, opts)
+
+  @doc """
+  Marks `account`'s login lost (F-563, `Login.tla`'s Read): a session's screen ended a turn on
+  "Login expired" (`reason` `:expired`; a refresh refused, or a plan on hold) or "Not logged in"
+  (`:logged_out`). The row reads `lost`, with the reason as its `problem`, and its `login`
+  prompt opens; a refusal already kept keeps its time, so the prompt opens once. The mark stays
+  until `recheck/3` reads the account logged in or a login from the panel ends `done`: `check/3`
+  answers `{:refused, {:login, :lost}}` meanwhile and runs no status check, which may read
+  logged in what the server refuses. Answers `:ok`, or `{:refused, {:unknown_account, name}}`.
+  Option `:timeout` (ms).
+
+      Logins.lost(logins, "home", :expired)
+      #=> :ok
+  """
+  @spec lost(GenServer.server(), String.t(), :expired | :logged_out, keyword) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def lost(logins, account, reason, opts \\ []) when reason in [:expired, :logged_out],
+    do: call(logins, {:lost, account, reason}, opts)
 
   @doc "As `check/3`, but checked now whatever the last check said: a `login` prompt's answer."
   @spec recheck(GenServer.server(), String.t(), keyword) ::
@@ -116,7 +135,8 @@ defmodule CodingAgentFramework.Logins do
   Starts `claude auth login` on `account` in a window of its own, the account's config
   directory made first when it is missing. Answers `{:ok, login_id}`, or `{:refused, reason}`:
   `:unknown_account`, `:login_running` (one runs on the account), `:already_logged_in` (a check
-  now reads it logged in), `:no_login` (no `tmux:`, `sh:` or `login:`), or the login command's
+  now reads it logged in; no check runs for an account marked `lost`, `lost/4`), `:no_login`
+  (no `tmux:`, `sh:` or `login:`), or the login command's
   or tmux's refusal. When tmux's answer to the window's start is unknown, the login is kept
   running all the same and answers `{:unknown, {:login, id, reason}}`: its next read finds the
   window by its session's tag, or ends the login when there is none. Option `:timeout` (ms).
@@ -222,10 +242,35 @@ defmodule CodingAgentFramework.Logins do
            (running(s, account) == [] and account not in s.starting) or
              {:refused, :login_running},
          true <- (s.tmux && s.sh && s.login && true) || {:refused, :no_login} do
-      s = %{s | starting: MapSet.put(s.starting, account)}
-      {:noreply, checking(s, account, {:start, from})}
+      if lost?(s, account) do
+        {reply, s} = open_login(s, account)
+        {:reply, reply, ticking(s)}
+      else
+        s = %{s | starting: MapSet.put(s.starting, account)}
+        {:noreply, checking(s, account, {:start, from})}
+      end
     else
       refused -> {:reply, refused, s}
+    end
+  end
+
+  # The first mark keeps its row's refusal time, and a second changes nothing.
+  defp handle_request({:lost, account, reason}, _from, s) do
+    row = Table.rows(s.db)[account]
+
+    cond do
+      account not in s.accounts.names ->
+        {:reply, {:refused, {:unknown_account, account}}, s}
+
+      match?(%{state: "lost"}, row) ->
+        {:reply, :ok, s}
+
+      true ->
+        now = s.clock.()
+        fields = %{state: "lost", problem: Atom.to_string(reason), checked_at: now}
+        id = Table.put(s.db, account, Map.put(fields, :refused_at, refused_at(row, now)))
+        s.notify.(%{topic: "logins:#{s.host}", ids: [id]})
+        {:reply, :ok, s}
     end
   end
 
@@ -542,6 +587,9 @@ defmodule CodingAgentFramework.Logins do
     if not again and fresh?(row, now, s.max_age), do: outcome(row)
   end
 
+  # A login a screen found lost is kept whatever its age, until a check asked again (`recheck/3`).
+  defp fresh?(%{state: "lost"}, _now, _max_age), do: true
+
   defp fresh?(%{state: state, checked_at: at}, now, max_age) when state != "unknown",
     do: now - at < max_age
 
@@ -592,8 +640,10 @@ defmodule CodingAgentFramework.Logins do
 
   defp outcome(%{state: "logged_in"}), do: :ok
 
-  defp outcome(%{state: state}) when state in ["logged_out", "expired"],
+  defp outcome(%{state: state}) when state in ["logged_out", "expired", "lost"],
     do: {:refused, {:login, String.to_existing_atom(state)}}
 
   defp outcome(%{problem: problem}), do: {:unknown, {:login_check, problem}}
+
+  defp lost?(s, account), do: match?(%{state: "lost"}, Table.rows(s.db)[account])
 end
