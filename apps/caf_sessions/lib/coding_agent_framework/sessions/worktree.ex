@@ -95,6 +95,25 @@ defmodule CodingAgentFramework.Sessions.Worktree do
     do: ["-i" | Enum.map(Enum.sort(project.env), fn {k, v} -> "#{k}=#{v}" end)]
 
   @doc """
+  The `env -i` arguments before git `command`. Only the fetch reaches the remote, so only it runs
+  with the project's environment: the app gives it the tool home's `GIT_CONFIG_GLOBAL` (with
+  GitHub's credential helper) and `GH_CONFIG_DIR`, and the `PATH` and `HOME` an agent's git
+  gets. `GIT_TERMINAL_PROMPT=0` comes last, so a credential no helper answers refuses the fetch
+  at once rather than waiting on a terminal. Every other command reads the checkout alone and
+  runs with nothing (F-551).
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> p = %{env: %{"PATH" => "/bin", "GIT_TERMINAL_PROMPT" => "1"}}
+      iex> Worktree.env_args(p, :fetch)
+      ["-i", "GIT_TERMINAL_PROMPT=1", "PATH=/bin", "GIT_TERMINAL_PROMPT=0"]
+      iex> Worktree.env_args(p, :list)
+      ["-i"]
+  """
+  @spec env_args(project, term) :: [String.t()]
+  def env_args(project, :fetch), do: env_args(project) ++ ["GIT_TERMINAL_PROMPT=0"]
+  def env_args(_project, _command), do: ["-i"]
+
+  @doc """
   git's arguments: `:list`, `{:status, path}`, `{:branch?, b}`, `:fetch`, `{:add, …}`,
   `{:remove, path}`. `:fetch` moves the remote-tracking trunk only forward, and the add of a
   new branch starts it there, with no upstream: the branch is the session's own.

@@ -3427,8 +3427,12 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   absolute path of the project's checkout ("Concepts"), where its worktrees are made and never
   the person's own clone, the trunk, the remote in the checkout that trunk lands on (`origin`
   for a checkout `Mains` cloned, or `nil`: the app's explicit choice of the local trunk), the setup as a list of commands (each an argv whose program is an absolute path), one deadline for the whole setup,
-  and the environment that git and the setup run in, built from nothing (`env -i`), so nothing
-  of the framework's own environment, such as a `GIT_DIR`, reaches the repository. The branch
+  and the environment that the fetch and the setup run in, built from nothing (`env -i`), so nothing
+  of the framework's own environment, such as a `GIT_DIR`, reaches the repository. The app's
+  project environment holds `ToolHome`'s, so the fetch finds the credential helper as an agent's
+  git does; it adds `GIT_TERMINAL_PROMPT=0`, so a credential no helper answers refuses the
+  fetch at once. Every other git of the worktree reads the checkout alone and runs with an
+  empty environment (F-551). The branch
   pattern and the cap are `Delegates`' checks; `Sessions` checks that the branch is a plain ref
   name.
 - A path is held by an agent when a row that has not ended has it as its `cwd`. A start whose
