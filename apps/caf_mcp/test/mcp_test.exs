@@ -334,7 +334,7 @@ defmodule CodingAgentFramework.MCPTest do
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-               ~w(interrupt answer resume end move ask reload)
+               ~w(interrupt answer resume end move ask reload_tools)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
     for %{"name" => name} = tool <- listed, name in ~w(start_delegate run_delegate) do
@@ -1068,8 +1068,8 @@ defmodule CodingAgentFramework.MCPTest do
            }
   end
 
-  test "reload tells the client its tools changed, then answers", %{mcp: mcp, tokens: t} do
-    conn = post(mcp, t["app-main"], "tools/call", %{name: "reload"})
+  test "reload_tools tells the client its tools changed, then answers", %{mcp: mcp, tokens: t} do
+    conn = post(mcp, t["app-main"], "tools/call", %{name: "reload_tools"})
     assert ["text/event-stream" <> _] = Plug.Conn.get_resp_header(conn, "content-type")
 
     assert [note, result] =
@@ -1086,12 +1086,17 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-                   ~w(interrupt answer resume end move ask merge reload)
+                   ~w(interrupt answer resume end move ask merge reload_tools)
              }
            }
 
     # Off the tree, it is a plain refusal: nothing changed for the client.
-    assert tool(mcp, t["stray"], "reload", %{}) == %{"refused" => ["unknown_agent", "stray"]}
+    assert tool(mcp, t["stray"], "reload_tools", %{}) == %{
+             "refused" => ["unknown_agent", "stray"]
+           }
+
+    # The old name is an unknown tool, with no alias.
+    assert tool(mcp, t["app-main"], "reload", %{}) == %{"refused" => ["unknown_tool", "reload"]}
   end
 
   # F-489: the short lines name the agents the tree holds for this caller, `all` reaches

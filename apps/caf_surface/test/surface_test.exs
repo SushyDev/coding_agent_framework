@@ -1699,7 +1699,7 @@ defmodule CodingAgentFramework.SurfaceTest do
     # An agent's answer of it is refused as before: the `answer` tool holds no dialog, and
     # `answer_startup` is the operator's.
     allow = Enum.find(dialog.options, &(&1 =~ ~r/\AYes/))
-    answer = %{"agent" => name, "dialog" => dialog.id, "label" => "allow"}
+    answer = %{"agent" => name, "request" => dialog.id, "label" => "allow"}
     id = dialog.id
     assert {:refused, {:not_held, ^id}} = MCP.call(parts.mcp, "app-main", "answer", answer)
     startup = %{"agent" => name, "kind" => "start_menu", "label" => allow}

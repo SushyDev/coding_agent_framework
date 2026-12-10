@@ -19,7 +19,7 @@ defmodule CodingAgentFramework.Logins do
   `logins:<host>`.
 
   **A login from the panel** (F-482, `model/tla/Login.tla`). The operator logs an account in
-  without a terminal: `start_login/3` runs `claude auth login` in a window of the instance's
+  without a terminal: `login_start/3` runs `claude auth login` in a window of the instance's
   own tmux server (`CodingAgentFramework.Logins.Window`), `screen/3` reads that window, and
   `send/4` types one line into it, the code the browser shows. One login runs per account at a
   time. Each running login's window is read every `tick:` ms. Once the program exits, or its
@@ -46,7 +46,7 @@ defmodule CodingAgentFramework.Logins do
       #=> :ok
       Logins.check(logins, "home")
       #=> {:refused, {:login, :logged_out}}
-      {:ok, id} = Logins.start_login(logins, "home")
+      {:ok, id} = Logins.login_start(logins, "home")
       Logins.screen(logins, id)
       #=> {:ok, %{id: id, account: "home", state: :running, url: "https://…", text: "…"}}
       Logins.send(logins, id, "the-code-from-the-browser")
@@ -74,7 +74,7 @@ defmodule CodingAgentFramework.Logins do
   A login from the panel also needs `tmux:` (the instance's `Tmux` server), `sh:` (the host's
   shell's path) and `login:` (a function of an account's name answering `{:ok, argv}`, the
   `claude auth login` command with the launch's environment, or a refusal); without them
-  `start_login/2` is refused `:no_login`. `login_max:` (ms, default 15 minutes) bounds a
+  `login_start/2` is refused `:no_login`. `login_max:` (ms, default 15 minutes) bounds a
   login, and `tick:` (ms, default 1 000) is how often a running login's window is read.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -121,10 +121,10 @@ defmodule CodingAgentFramework.Logins do
   running all the same and answers `{:unknown, {:login, id, reason}}`: its next read finds the
   window by its session's tag, or ends the login when there is none. Option `:timeout` (ms).
   """
-  @spec start_login(GenServer.server(), String.t(), keyword) ::
+  @spec login_start(GenServer.server(), String.t(), keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
-  def start_login(logins, account, opts \\ []),
-    do: call(logins, {:start_login, account}, opts)
+  def login_start(logins, account, opts \\ []),
+    do: call(logins, {:login_start, account}, opts)
 
   @doc """
   Login `id` as its window last showed: `{:ok, %{id, account, state, text, url, reason}}`, with
@@ -216,7 +216,7 @@ defmodule CodingAgentFramework.Logins do
     end
   end
 
-  defp handle_request({:start_login, account}, from, s) do
+  defp handle_request({:login_start, account}, from, s) do
     with true <- account in s.accounts.names or {:refused, :unknown_account},
          true <-
            (running(s, account) == [] and account not in s.starting) or

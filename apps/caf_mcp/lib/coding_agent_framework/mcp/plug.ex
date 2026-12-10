@@ -15,7 +15,7 @@ defmodule CodingAgentFramework.MCP.Plug do
   (`events`, `transcript`, `text`) follow it as their own text items, unescaped, each field
   naming its item as `{"text_item": n}` (F-435). A main session's `ask` answer ends with the
   line that has it push the ask to the operator's phone, as its own text item (F-483).
-  `reload`'s answer is an event stream that sends `notifications/tools/list_changed` before
+  `reload_tools`'s answer is an event stream that sends `notifications/tools/list_changed` before
   the result, and `initialize` says the server sends it (`listChanged`). `initialize` also
   sends `instructions`, the agents' rules (`MCP.instructions/0`): the rule on a delivered
   answer (F-468), then the rule on a push (F-483).
@@ -134,7 +134,7 @@ defmodule CodingAgentFramework.MCP.Plug do
       isError: elem(outcome, 0) != :ok
     }
 
-    if tool == "reload" and elem(outcome, 0) == :ok do
+    if tool == "reload_tools" and elem(outcome, 0) == :ok do
       note = %{jsonrpc: "2.0", method: "notifications/tools/list_changed"}
       stream(conn, [note, rpc(id, result)])
     else

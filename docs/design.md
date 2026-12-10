@@ -683,7 +683,7 @@ never asks GitHub twice for a head that might merge. Every merge is a row of the
 `withdraw` (built: since F-176 `MCP.tools/2` lists these operator-only tools to the
 operator alone, and `MCP.operate/3` serves them; F-172's new-5), a main session's
 move and resume (the operator's alone, as decided), the leases (asked by `Team` for every
-start, `Hosts` for every job). `reload` stays on every agent's list: an agent calls it to
+start, `Hosts` for every job). `reload_tools` stays on every agent's list: an agent calls it to
 reconnect its own tools (F-162's new-2). `MCP` serves 39 tools; 14 are the operator's alone, so a
 main session's list holds 25 and a delegate's 24, without `merge`. At most one verb per extension.
 
@@ -1110,7 +1110,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
 | `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
-| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181) | a person, at `bin/caf-login` or from the panel (`start_login`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
+| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181) | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
 | `restarts` | a supervisor whose budget ran out | its process started again |
@@ -3961,7 +3961,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `screen(agent)` | parent, child, main sessions; a delegate only its own subtree | one capture of the agent's pane, a main session's as any other's, and nothing typed, sent or resized (F-447): its text with escapes dropped, the last 60 lines in at most 8 KB, the Claude Code version, `Screen.read/2`'s reading of it (its state, or `unknown{unrecognized, release}`) and when it was captured. An agent with no pane, a headless delegate's, is refused `no_pane`, a refusal of `Tmux` comes by its own name, and a capture not done within the step is `unknown`. It answers what a person at the pane would see when a typed delivery is refused `{:screen, :unrecognized}` |
 | `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from`. A prompt carries its `widget` when it is a delivered message or a compact summary, and `typed` and `injected` when Claude Code wrote a block into it ("Widgets", F-449) |
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
-| `answer(agent, dialog, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
+| `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
 | `move(agent, to)` | parent | moves a delegate to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a main session is moved by the operator only |
@@ -3977,7 +3977,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `service_restart(name)` / `service_stop(name)` | owner, owner's parent | restarts or ends a service, under a claim |
 | `service_hand(name, to)` | owner | hands a service to its parent or one of its children |
 | `ask(questions)` | any agent | asks a person one to four questions, each with a header, its text and two to four options (a label and a description each, and whether several may be chosen), so an app can show it as a dialog; answers the ask's id at once and never waits. The person's answer comes later as a message from the operator, one line per question (F-138) |
-| `reload()` | any agent | reloads the caller's own tools |
+| `reload_tools()` | any agent | reloads the caller's own tools |
 | `reload_plugins(agent)` | the operator | types `/reload-plugins` into an interactive agent's idle session with an empty box, checked as a typed message is, and reads its result line (F-233); each call is an act in `Acts` with no state claimed, since a reload moves none and may be made again. A headless delegate is refused `headless`: it has no screen, and loads its plugins at its next start. An idle session the framework delivers to by the waiter has one holding its turn (F-241, `Reload.tla`): with a row to it open the row goes first by that waiter and the reload is refused `message_due`, else the waiter is passed (it exits 0 and wakes nothing) and the reload is typed once the turn reads idle with no waiter, within 5 s, else it is `unknown` with nothing typed. No waiter holds after it until a turn ends, so the next row is typed |
 | `set_model(agent, model)` / `set_effort(agent, effort)` | the operator | switches an interactive agent's running session (F-357, through `Mailbox.set_model/4` and `set_effort/4`, F-356, `Reload.tla`'s switch): `/model <m>` or `/effort <l>` typed into its idle turn once a row open to it went first and a turn under way ended, the waiter passed as the reload's is, and read back from its status line; the agent row moves only once a draw since the Enter names the value, and a fresh reading that already names it types nothing. Each call is an act in `Acts` with no state claimed, the value in its detail, settled by the answer, which is the mailbox's as it is: `%{model: m}` or `%{effort: l}`; refused `unknown_model`, `bad_effort`, `headless`, `ended`, `no_status_line`, `busy` (past the wait with nothing typed) and the rest `Mailbox` names; `unknown` `no_read_back` when no draw since named it |
 
@@ -4544,7 +4544,7 @@ section.
   pid, a start by the session file, which is the only reader of a start (no `http` hook posts
   one, F-236).
 - **A held `PermissionRequest`.** `Intake` writes its row "held", with the request's id, and
-  keeps the request open. `answer(agent, dialog, label)` names that id. The row says
+  keeps the request open. `answer(agent, request, label)` names that id. The row says
   "deciding" before the decision goes out as the response (`hookSpecificOutput.decision`:
   `{"behavior": "allow"}`, with `updatedPermissions` for "don't ask again", or `{"behavior":
   "deny", "message": …}`), then "answered". An answer to a row that is not "held" is refused. It
@@ -6656,7 +6656,7 @@ model before the code it describes (B4, B6, B8, B9, B11); B2 and B3 change no be
 - **B5. The verbs**: `Team.operate/4` and the MCP endpoint serve `delegate`, `message`,
   `ask`, `look`, `wait_for` (answering `refused{not_built}` until B9) and `serve`, and the
   fixes `interrupt`, `resume`, `end` and `move`, over today's mechanisms; a main session's `end`, move and resume go to the app's surface;
-  `reload` stays hidden until F-162's new-2 is measured; `run` is gone (F-176).
+  `reload_tools` stays hidden until F-162's new-2 is measured; `run` is gone (F-176).
   About +600, −700, most of it tool schemas and their tests.
 - **B6. `Prompts`**, against `Prompt.tla` (its first part built in F-179: "Prompts" says what,
   with no table of its own): the `prompts` table, `open/2`, `answer/3`, `read/2`

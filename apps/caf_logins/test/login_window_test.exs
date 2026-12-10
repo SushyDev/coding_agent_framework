@@ -99,7 +99,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
   test "start makes the config dir, shows the URL, and a good code ends it done", ctx do
     {:ok, config} = Accounts.config_dir(ctx.accounts, "work")
     refute File.dir?(config)
-    assert {:ok, id} = Logins.start_login(ctx.logins, "work")
+    assert {:ok, id} = Logins.login_start(ctx.logins, "work")
     assert File.dir?(config)
     assert_receive %{topic: "logins:h", login: {:login, ^id, :screen}}, scaled(5_000)
     {:ok, screen} = url_shown(ctx.logins, id)
@@ -114,11 +114,11 @@ defmodule CodingAgentFramework.LoginWindowTest do
     refute ("login-" <> id) in sessions(ctx.server)
     assert Logins.check(ctx.logins, "work") == :ok
     assert Logins.send(ctx.logins, id, "again") == {:refused, :not_running}
-    assert Logins.start_login(ctx.logins, "work") == {:refused, :already_logged_in}
+    assert Logins.login_start(ctx.logins, "work") == {:refused, :already_logged_in}
   end
 
   test "a wrong code fails with the screen's last text", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "home")
+    {:ok, id} = Logins.login_start(ctx.logins, "home")
     {:ok, _} = url_shown(ctx.logins, id)
     assert Logins.send(ctx.logins, id, "wrong-code") == {:ok, :sent}
     assert_receive %{topic: "logins:h", login: {:login, ^id, :failed}}, scaled(5_000)
@@ -129,23 +129,23 @@ defmodule CodingAgentFramework.LoginWindowTest do
     assert text =~ "OAuth error: invalid code"
     refute ("login-" <> id) in sessions(ctx.server)
     # A failed login frees the account for the next.
-    assert {:ok, next} = Logins.start_login(ctx.logins, "home")
+    assert {:ok, next} = Logins.login_start(ctx.logins, "home")
     assert next != id
     assert Logins.screen(ctx.logins, id) == {:refused, :unknown_login}
   end
 
   test "one login per account; others and unknown accounts are refused", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "work")
-    assert Logins.start_login(ctx.logins, "work") == {:refused, :login_running}
-    assert Logins.start_login(ctx.logins, "nope") == {:refused, :unknown_account}
-    assert {:ok, other} = Logins.start_login(ctx.logins, "home")
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
+    assert Logins.login_start(ctx.logins, "work") == {:refused, :login_running}
+    assert Logins.login_start(ctx.logins, "nope") == {:refused, :unknown_account}
+    assert {:ok, other} = Logins.login_start(ctx.logins, "home")
     {:ok, _} = url_shown(ctx.logins, id)
     {:ok, _} = url_shown(ctx.logins, other)
     assert Logins.screen(ctx.logins, "work-0") == {:refused, :unknown_login}
   end
 
   test "a login past its bound is failed expired, and its window killed", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "work")
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
     {:ok, _} = url_shown(ctx.logins, id)
     assert ("login-" <> id) in sessions(ctx.server)
     Agent.update(ctx.clock, &(&1 + 60_000))
@@ -156,7 +156,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
   end
 
   test "a send with a control character or over 2 KB is refused, and nothing is typed", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "work")
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
     {:ok, _} = url_shown(ctx.logins, id)
 
     for text <- ["good-code\n", "good\e[201~", "a\tb", <<7>>] do
@@ -185,7 +185,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
         run: fn _ -> {:ok, %{status: 1, output: @logged_out}} end
       )
 
-    assert Logins.start_login(logins, "work") == {:refused, :no_login}
+    assert Logins.login_start(logins, "work") == {:refused, :no_login}
   end
 
   # A tmux server whose answers to a start or a kill are lost the first `lost` times: the command
@@ -242,7 +242,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
 
   test "a kill whose answer is unknown is tried again at each tick until tmux answers", ctx do
     logins = lossy(ctx, %{start: 0, kill: 2})
-    {:ok, id} = Logins.start_login(logins, "work")
+    {:ok, id} = Logins.login_start(logins, "work")
     {:ok, _} = url_shown(logins, id)
     Agent.update(ctx.clock, &(&1 + 60_000))
     assert_receive %{topic: "logins:h", login: {:login, ^id, :failed}}, scaled(5_000)
@@ -252,8 +252,8 @@ defmodule CodingAgentFramework.LoginWindowTest do
 
   test "a start whose answer is unknown keeps the login, finds its window, and expires it", ctx do
     logins = lossy(ctx, %{start: 1, kill: 0})
-    assert {:unknown, {:login, id, :lost}} = Logins.start_login(logins, "work")
-    assert Logins.start_login(logins, "work") == {:refused, :login_running}
+    assert {:unknown, {:login, id, :lost}} = Logins.login_start(logins, "work")
+    assert Logins.login_start(logins, "work") == {:refused, :login_running}
     # The next read finds the window by its session's tag.
     {:ok, %{state: :running}} = url_shown(logins, id)
     Agent.update(ctx.clock, &(&1 + 60_000))
@@ -263,7 +263,7 @@ defmodule CodingAgentFramework.LoginWindowTest do
   end
 
   test "a restart kills each window the last run stored, by its pane id", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "work")
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
     {:ok, _} = url_shown(ctx.logins, id)
     {:ok, db} = Table.open(ctx.opts[:db])
     assert ["%" <> _] = Map.values(Table.windows(db))
@@ -274,11 +274,11 @@ defmodule CodingAgentFramework.LoginWindowTest do
     {:ok, again} = Logins.start_link(ctx.opts)
     refute ("login-" <> id) in sessions(ctx.server)
     assert Table.windows(db) == %{}
-    assert {:ok, _next} = Logins.start_login(again, "work")
+    assert {:ok, _next} = Logins.login_start(again, "work")
   end
 
   test "no stored row, status or crash report holds the code, the screen or the URL", ctx do
-    {:ok, id} = Logins.start_login(ctx.logins, "work")
+    {:ok, id} = Logins.login_start(ctx.logins, "work")
     {:ok, _} = url_shown(ctx.logins, id)
     # A code the stand-in refuses, so the window echoes it and the login fails.
     assert Logins.send(ctx.logins, id, "wrong-code") == {:ok, :sent}

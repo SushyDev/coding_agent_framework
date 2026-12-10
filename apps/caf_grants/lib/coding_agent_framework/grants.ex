@@ -192,7 +192,7 @@ defmodule CodingAgentFramework.Grants do
   end
 
   @doc """
-  May `caller` use a tool open to every agent the tree holds (`run`, `reload`, `agents`, …)?
+  May `caller` use a tool open to every agent the tree holds (`run`, `reload_tools`, `agents`, …)?
   The operator may too.
 
       iex> grants = CodingAgentFramework.Grants.new(fn -> [] end)

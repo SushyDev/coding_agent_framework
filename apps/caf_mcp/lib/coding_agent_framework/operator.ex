@@ -174,16 +174,16 @@ defmodule CodingAgentFramework.Operator do
     do: MCP.operate(mcp, "set_effort", %{"agent" => agent, "effort" => level})
 
   @doc """
-  Answers `agent`'s open request `dialog` with `label`, `"allow"` or `"deny"`, under a claim:
+  Answers `agent`'s open request `request` with `label`, `"allow"` or `"deny"`, under a claim:
   a delegate's through `Delegates`, as its parent would, and a main session's held
-  `PermissionRequest` (`dialog` its row's id) through `Mains.answer/5` (F-147).
+  `PermissionRequest` (`request` its row's id) through `Mains.answer/5` (F-147).
 
       Operator.answer(mcp, "app-main", "41", "allow")
       #=> {:ok, %{done: :sent, claim: 7, settled: {:ok, :verified}}}
   """
   @spec answer(GenServer.server(), String.t(), String.t(), String.t()) :: answer
-  def answer(mcp, agent, dialog, label),
-    do: MCP.operate(mcp, "answer", %{"agent" => agent, "dialog" => dialog, "label" => label})
+  def answer(mcp, agent, request, label),
+    do: MCP.operate(mcp, "answer", %{"agent" => agent, "request" => request, "label" => label})
 
   @doc """
   Withdraws an agent's open ask `ask` (F-172): a person dismissed it in the app's inbox, and

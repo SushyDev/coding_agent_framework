@@ -11,7 +11,7 @@
 (*           holds a PermissionRequest's request open, its row "held",     *)
 (*           until an answer, or until its own deadline, which comes       *)
 (*           before Claude Code's timeout for the hook;                    *)
-(*   MCP     answer(agent, dialog, label), which names one held request    *)
+(*   MCP     answer(agent, request, label), which names one held request   *)
 (*           by its id (the agent's claim is Team.tla's).                  *)
 (* And Claude Code 2.1.322: it posts each event once and never retries; a  *)
 (* refused or failed post loses that event; the dialog is on the screen    *)
