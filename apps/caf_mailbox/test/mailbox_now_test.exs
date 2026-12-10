@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Accounts, Grants, Intake, Mailbox, Sessions, SessionsSetup, Store}
   alias CodingAgentFramework.{Transcripts, WaiterStandIn}
   alias CodingAgentFramework.Mailbox.{Table, Transport}
   alias CodingAgentFramework.Sessions.Table, as: Agents
@@ -446,6 +446,65 @@ defmodule CodingAgentFramework.MailboxNowTest do
 
     assert {:refused, {:bad, :settle_tool_context}} =
              Mailbox.settle_tool_context(ctx.mailbox, [one], :maybe)
+  end
+
+  # F-547: rows an earlier build stored under F-518's old names, in a file with no version,
+  # as the Mailbox that wrote them left it. The restarted Mailbox's open resets them, and
+  # they settle and go by the `tool_context` path: MailboxRestart, ToolContextTimeout,
+  # MarkerSettle, then ToolContextTake and ToolContextSettle.
+  test "rows stored under the old names `steer` settle and go as `now` rows", ctx do
+    main = main(ctx)
+    stop_supervised!(:mailbox)
+    Store.query(ctx.mtable, "DROP TABLE messages_version", [])
+    now = System.os_time(:millisecond)
+    taken = [session_id: main.sid, at: main.pid, via: "steer"]
+    unknown = old_row(ctx, "Unknown.", [status: "unknown", attempt: "steer_bound"] ++ taken)
+    :ok = Table.update(ctx.mtable, unknown, sent_at: now - 60_000)
+    # Taken a tool context bound ago: the restart's first pass finds its bound passed.
+    sending =
+      old_row(ctx, "Sending.", [status: "sending", sent_at: now - @tool_context_bound] ++ taken)
+
+    queued = old_row(ctx, "Queued.", [])
+    %{uuid: uuid} = Table.get(ctx.mtable, unknown)
+
+    line = %{
+      "type" => "attachment",
+      "attachment" => %{"type" => "hook_additional_context", "content" => ["[delivery #{uuid}]"]}
+    }
+
+    File.write!(main.transcript, JSON.encode!(line) <> "\n", [:append])
+    mailbox = start_supervised!(ctx.spec)
+    Agent.update(ctx.route, fn _ -> mailbox end)
+    ctx = %{ctx | mailbox: mailbox}
+
+    assert [
+             %{id: ^unknown, mode: "now", via: "tool_context"},
+             %{id: ^sending, mode: "now", via: "tool_context"},
+             %{id: ^queued, mode: "now", via: nil}
+           ] = Table.rows(ctx.mtable)
+
+    # The unknown row's mark is in the transcript: delivered by its marker.
+    assert {:ok, %{via: "tool_context"}} = until(ctx, unknown, &(&1.status == "delivered"))
+    # The sending row's bound made it unknown; with no mark past its grace, it is due again.
+    assert {:ok, %{again: 1}} = until(ctx, sending, &(&1.status == "queued"))
+
+    assert tool_call(ctx, main, "t1") ==
+             "From d1 (message): Sending.\n\n[delivery #{Table.get(ctx.mtable, sending).uuid}]" <>
+               "\n\nFrom d1 (message): Queued.\n\n[delivery #{Table.get(ctx.mtable, queued).uuid}]"
+
+    for id <- [sending, queued],
+        do: assert({:ok, %{via: "tool_context"}} = until(ctx, id, &(&1.status == "delivered")))
+
+    # A second open is current: it changes nothing.
+    assert Table.rename_reset(ctx.mtable) == :current
+  end
+
+  defp old_row(ctx, text, fields) do
+    uuid = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    row = %{from: "d1", to: "main", text: text, uuid: uuid, kind: "msg", mode: "steer"}
+    id = Table.store(ctx.mtable, row)
+    if fields != [], do: :ok = Table.update(ctx.mtable, id, fields)
+    id
   end
 
   defp later, do: System.os_time(:millisecond) + 60_000

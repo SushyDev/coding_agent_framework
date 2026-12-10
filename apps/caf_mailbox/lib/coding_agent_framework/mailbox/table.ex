@@ -34,6 +34,14 @@ defmodule CodingAgentFramework.Mailbox.Table do
   one row has one answer, and a
   row stored twice under one uuid is stored once.
 
+  `messages_version` holds the table's version in one row; a file an earlier build made has
+  none. `open/1` brings the file to this build's version before it reads or writes a row
+  (`rename_reset/1`). Version 1 is a one-time reset of the values an earlier build stored under
+  the old names: `mode` `steer` becomes `now`, `via` `steer` becomes `tool_context`, and
+  `attempt` `steer_bound` becomes `tool_context_bound`. It rewrites the stored values once and
+  never runs again. No read maps an old value, by the design's rule of breaking changes over
+  compatibility (`docs/research/taxonomy.md`, 7.2).
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Mailbox.Table.open(path)
       iex> CodingAgentFramework.Mailbox.Table.get(db, 1)
@@ -41,6 +49,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   """
 
   alias CodingAgentFramework.Store
+
+  require Logger
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
@@ -51,7 +61,18 @@ defmodule CodingAgentFramework.Mailbox.Table do
     id INTEGER PRIMARY KEY, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
     text TEXT NOT NULL, uuid TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT,
     attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS messages_version (version INTEGER NOT NULL);
   """
+
+  # Decisions: F-547. The file's `PRAGMA user_version` is not used: every part's table shares
+  # `caf.db`, and each part writes its own table only.
+  @version 1
+  # Version 1's reset, F-518's renames: each column, its old value and its new one.
+  @renamed [
+    mode: {"steer", "now"},
+    via: {"steer", "tool_context"},
+    attempt: {"steer_bound", "tool_context_bound"}
+  ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
   # F-458, F-468), so each is added if missing.
@@ -81,20 +102,74 @@ defmodule CodingAgentFramework.Mailbox.Table do
   @type db :: Store.db()
 
   @doc """
-  Opens (and creates) the file at `path`, with the table. An `attempt` an earlier build stored
-  as `inspect` text is converted to `Store.text/1`'s rule.
+  Opens (and creates) the file at `path`, with the table: the open of `Mailbox`, the writer. It
+  first brings the file to this build's version (`rename_reset/1`) and logs each column's count
+  when that changed a row. Then an `attempt` an earlier build stored as `inspect` text is
+  converted to `Store.text/1`'s rule.
   """
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
   def open(path) do
     with {:ok, db} <- Store.open(path, @schema, added: [messages: @added], then: @indexes) do
+      with {:reset, counts} <- rename_reset(db),
+           true <- Enum.any?(counts, fn {_column, count} -> count > 0 end) do
+        by_column =
+          Enum.map_join(@renamed, ", ", fn {column, _} -> "#{column} #{counts[column]}" end)
+
+        Logger.notice("messages: reset rows of the old names, by column: #{by_column}")
+      end
+
       Store.convert(db, "messages", [:attempt])
       {:ok, db}
     end
   end
 
   @doc """
-  Opens the file at `path` for a reader of its own (`Prompts`, F-541). It converts nothing, so
-  it writes no row, and a read through it never waits on the `Mailbox` process.
+  Brings the file to version 1, once. In one transaction it rewrites `mode` `steer` to `now`,
+  `via` `steer` to `tool_context` and `attempt` `steer_bound` to `tool_context_bound`, and stores
+  the version. Answers `{:reset, counts}`, the rows changed by column, or `:current` for a file
+  at this version, which it reads but neither scans nor writes.
+
+      iex> alias CodingAgentFramework.Mailbox.Table
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "reset.db")
+      iex> {:ok, db} = Table.open(path)
+      iex> Table.rename_reset(db)
+      :current
+  """
+  @spec rename_reset(db) :: :current | {:reset, %{atom => non_neg_integer}}
+  def rename_reset(db) do
+    # A read first, with no write lock (F-319): a current file's open takes no lock here.
+    if version(db) >= @version do
+      :current
+    else
+      Store.transaction(db, fn ->
+        # Another open may have reset the file between that read and this lock.
+        if version(db) >= @version, do: :current, else: {:reset, reset(db)}
+      end)
+    end
+  end
+
+  defp reset(db) do
+    counts =
+      Map.new(@renamed, fn {column, {old, new}} ->
+        sql = "UPDATE messages SET #{column} = ?1 WHERE #{column} = ?2 RETURNING id"
+        {column, length(Store.query(db, sql, [new, old]))}
+      end)
+
+    Store.query(db, "DELETE FROM messages_version", [])
+    Store.query(db, "INSERT INTO messages_version (version) VALUES (?1)", [@version])
+    counts
+  end
+
+  defp version(db) do
+    case Store.query(db, "SELECT max(version) FROM messages_version", []) do
+      [[version]] when is_integer(version) -> version
+      _none -> 0
+    end
+  end
+
+  @doc """
+  Opens the file at `path` for a reader of its own (`Prompts`, F-541). It converts and resets
+  nothing, so it writes no row, and a read through it never waits on the `Mailbox` process.
   """
   @spec open_read(String.t()) :: {:ok, db} | {:refused, term}
   def open_read(path), do: Store.open(path, @schema, added: [messages: @added], then: @indexes)

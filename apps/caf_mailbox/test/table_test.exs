@@ -1,6 +1,8 @@
 defmodule CodingAgentFramework.Mailbox.TableTest do
-  @moduledoc "`Mailbox.Table`: one answer per row, one row per uuid, and a file F-77 made."
+  @moduledoc "`Mailbox.Table`: one answer per row, one row per uuid, a file F-77 made, and the reset of F-518's old names."
   use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
 
   alias CodingAgentFramework.Mailbox.Table
   alias CodingAgentFramework.TestHost
@@ -60,6 +62,58 @@ defmodule CodingAgentFramework.Mailbox.TableTest do
     assert is_integer(Table.store(db, reply("app-unit-a", "r1", "m1")))
     # A second open finds the columns and the indexes there.
     assert {:ok, _} = Table.open(path)
+  end
+
+  # F-547: a file whose rows F-518's renames left under the old names, as an earlier build made
+  # it, with no `messages_version`. The writer's open resets them once, in every state.
+  test "the writer's open resets the old names' rows once, and logs each column's count" do
+    path = Path.join(TestHost.test_dir(), "steer.db")
+    {:ok, old} = Sqlite3.open(path)
+
+    :ok =
+      Sqlite3.execute(old, """
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
+        text TEXT NOT NULL, uuid TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT,
+        attempt TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, kind TEXT,
+        via TEXT, mode TEXT NOT NULL DEFAULT 'next_turn');
+      INSERT INTO messages (id, from_agent, to_agent, text, uuid, status, attempt, via, mode,
+        created_at, updated_at) VALUES
+        (1, 'd1', 'main', 'q', 'u1', 'queued', 'no_waiter', NULL, 'steer', 0, 0),
+        (2, 'd1', 'main', 's', 'u2', 'sending', NULL, 'steer', 'steer', 0, 0),
+        (3, 'd1', 'main', 'u', 'u3', 'unknown', 'steer_bound', 'steer', 'steer', 0, 0),
+        (4, 'd1', 'main', 'd', 'u4', 'delivered', NULL, 'steer', 'steer', 0, 0),
+        (5, 'd1', 'main', 'n', 'u5', 'delivered', NULL, 'waiter', 'next_turn', 0, 0);
+      """)
+
+    :ok = Sqlite3.close(old)
+
+    # The reader's open resets nothing.
+    {:ok, reader} = Table.open_read(path)
+    assert %{mode: "steer", via: "steer", attempt: "steer_bound"} = Table.get(reader, 3)
+
+    log = capture_log(fn -> assert {:ok, _} = Table.open(path) end)
+    assert log =~ "reset rows of the old names, by column: mode 4, via 3, attempt 1"
+
+    {:ok, db} = Table.open(path)
+
+    assert [
+             %{id: 1, status: "queued", mode: "now", via: nil, attempt: "no_waiter"},
+             %{id: 2, status: "sending", mode: "now", via: "tool_context"},
+             %{id: 3, status: "unknown", mode: "now", via: "tool_context"},
+             %{id: 4, status: "delivered", mode: "now", via: "tool_context"},
+             %{id: 5, mode: "next_turn", via: "waiter"}
+           ] = Table.rows(db)
+
+    assert %{attempt: "tool_context_bound"} = Table.get(db, 3)
+    assert Enum.map(Table.open_rows(db), & &1.id) == [1, 2, 3]
+
+    # The version is stored: a later open neither scans nor writes, so an old value written
+    # after the reset stays as it is, and nothing is logged.
+    :ok = Table.update(db, 5, mode: "steer")
+    assert Table.rename_reset(db) == :current
+    assert capture_log(fn -> assert {:ok, _} = Table.open(path) end) == ""
+    assert %{mode: "steer"} = Table.get(db, 5)
   end
 
   defp reply(from, uuid, key),
