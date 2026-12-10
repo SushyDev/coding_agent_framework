@@ -19,8 +19,9 @@ defmodule CodingAgentFramework.Limits do
   - `Read`: a record newer than the row's, no turn run after it: the row is `limited` until the
     record's reset, its step `look`; a step `unknown` or `prompt` stays, so a record read late
     never makes a press go again or closes a person's prompt;
-  - `Continued`: a turn ran after the row's record: the limit clears, its counts kept
-    (`Sessions.Limit.cleared/1`); `Ended`: a turn ended by itself after it, and the counts go;
+  - `Continued`: a turn ran after the newest record, the row's or a later one never read onto
+    it (F-566): the limit clears, its counts kept (`Sessions.Limit.cleared/1`), and its prompt
+    closes; `Ended`: a turn ended by itself after it, and the counts go;
   - `Foreign` (F-498): the row's limit names the session it was read from and the account it
     was read on (`session`, `read_on`). A row that runs as another session (a start under a new
     session id) or on another account (a resume or a move there) runs where that limit does not
@@ -47,7 +48,10 @@ defmodule CodingAgentFramework.Limits do
     row the word. A delegate's word is `Delegates`' (`go_on:`, F-186's new-1; an interactive
     one's too, F-187's new-2): its limited turn was not its report, the word is its word to go
     on, whose turn's reply is, and a gone process is resumed with it under its start's lease,
-    not counted as the resume after a kill. Then `word`, until a turn shows;
+    not counted as the resume after a kill. Then `word`, until a turn shows. A delegate's word
+    refused `{:not_limited, _}` (`Delegates` read a turn after the limit, later than this check
+    did) is no person's prompt: the row waits at `word` for that turn, and `Continued` clears it
+    (F-566);
   - before the reset, `idle` or `own` with the reset more than `move_after:` away and another
     account with room (`room:`), once per limit (`Limit.tla`'s Away, F-191): a delegate's
     move (`limit_far`, remedy `move`), claimed, the step `move` with its act on the row, the
@@ -405,9 +409,10 @@ defmodule CodingAgentFramework.Limits do
       ev.rec != nil and ev.rec.line != (cur && cur["line"]) and not ev.after? ->
         read_limit(s, row, cur, field, ev.rec)
 
-      # Continued: a turn ran after the row's record.
-      cur != nil and cur["account"] != true and ev.after? and
-          (ev.rec == nil or ev.rec.line == cur["line"]) ->
+      # Continued: a turn ran after the newest record, so after the row's too. The newest may be
+      # a later line than the row's, never read onto it (F-566): a session that hit the limit
+      # again and went on by itself has its prompt closed here.
+      cur != nil and cur["account"] != true and ev.after? ->
         Sessions.put_limit(s.sessions, row.name, Limit.cleared(cur), from: cur["step"])
         nil
 
@@ -918,6 +923,15 @@ defmodule CodingAgentFramework.Limits do
     case s.go_on.(row.name, @word, key, []) do
       {:ok, answer} ->
         Acts.settle(s.acts, id, :recovered, answer: inspect(answer), acted: true)
+        put(s, row.name, l, %{"step" => "word"})
+
+      # `Delegates` reads the delegate's turn again as it takes the word, later than this check
+      # read it, and finds no turn at the limit: it went on by itself (F-566, Limit.tla's
+      # WordFails only while no turn ran). No person is asked: the row waits at `word` for the
+      # turn this healer has not read yet, and Continued clears it once it does. The claim
+      # stored nothing, so its state is free for a later limit with the same reset.
+      {:refused, {:not_limited, what} = why} when what != :unread ->
+        Acts.settle(s.acts, id, :not_verified, answer: {:refused, why}, free: true)
         put(s, row.name, l, %{"step" => "word"})
 
       {:refused, why} ->

@@ -247,7 +247,8 @@ Breaks == {
     "NoWakeAgain",     \* a prompt past its deadline is not read again: a screen placed later waits
     "KeepForeign",     \* a limit stays the row's whatever conversation or account it runs as now
     "CopiedMarks",     \* a moved agent's copied record marks the account it was copied to
-    "ModelHoldsAll"    \* a model's window holds every agent and start on the account
+    "ModelHoldsAll",   \* a model's window holds every agent and start on the account
+    "StalePrompt"      \* a word refused as no turn is at the limit opens a prompt (F-566)
 }
 
 ASSUME Break \in Breaks
@@ -787,10 +788,14 @@ Send(a) ==
 \* The word's send fails (F-441): Mailbox or Delegates refused it, its outcome is unknown (it
 \* may be stored), or a restart cut its claim. The row is the `limit` prompt, its go-on counted
 \* (`noted`), whose deadline sends it again below Bound (PromptDeadline). Bounded with a
-\* person's acts, as the outside's.
+\* person's acts, as the outside's. A failure is read only while no turn ran after the limit
+\* (F-566): Delegates reads the turn again as it takes the word, and a turn after the limit is
+\* its refusal `not_limited`, which is no failure; Continued clears the row. Under StalePrompt
+\* that refusal opens the prompt, while the session works.
 WordFails(a) ==
     /\ Outside
     /\ step[a] = "send" /\ pend[a] = 0 /\ Current(a)
+    /\ cc[a] \notin {"working", "done"} \/ Break = "StalePrompt"
     /\ \/ UNCHANGED <<due, wkey, stored>>
        \/ /\ wkey[a] # lim[a]
           /\ due' = [due EXCEPT ![a] = @ + 1]
@@ -1446,6 +1451,16 @@ NeverMovesMain == {"moved a main unasked", "moved a main early"} \cap wrong = {}
 \* An account is marked limited only by a record written on it, never by one a move copied
 \* there (F-498).
 NoCopiedMark == "marked another account" \notin wrong
+
+\* A limit prompt opens only while its limit holds (F-566): by the account's mark on the row, or,
+\* for the row's own record, while no turn ran after it (the transcript's witness). A session that
+\* went on by itself is never asked about. Continued withdraws a prompt open when a turn runs. A
+\* restart's prompt for a cut move is a person's whatever the turn shows (Heal.tla's Ask), and
+\* Continued withdraws it the same way.
+PromptOpensLimited ==
+    [][\A a \in Agents :
+          (~pp[a] /\ pp'[a] /\ restarts' = restarts)
+              => (lim[a] > 0 /\ (acct[a] \/ cc[a] \notin {"working", "done"}))]_vars
 
 \* The framework moves an agent at most once per limit; a refused, failed or unknown move
 \* leaves it to a person.

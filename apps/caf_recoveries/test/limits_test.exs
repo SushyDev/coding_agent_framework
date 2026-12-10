@@ -294,6 +294,84 @@ defmodule CodingAgentFramework.LimitsTest do
     assert_received {:word, "app-api", _, _}
   end
 
+  # PromptOpensLimited (F-566, StalePrompt): the incident's shape. An interactive delegate hit
+  # the limit, its row read one line; it hit the limit again and went on by itself after the
+  # reset, before this check read its transcript. `Delegates` reads the turn as it takes the
+  # word, finds it not at the limit, and refuses: that is no person's prompt. The row waits for
+  # the turn, and clears once this healer reads it. A refusal whose read failed (`:unread`) is
+  # still asked.
+  test "a word refused as the delegate went on by itself opens no prompt", ctx do
+    for name <- ["app-unit-d", "app-unit-e"], do: agent!(ctx, name, kind: "delegate")
+    hit!(ctx, "app-unit-d", "d1")
+    hit!(ctx, "app-unit-e", "e1")
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+
+    Agent.update(ctx.world, fn w ->
+      w
+      |> Map.put({:go_on, "app-unit-d"}, {:refused, {:not_limited, :none}})
+      |> Map.put({:go_on, "app-unit-e"}, {:refused, {:not_limited, :unread}})
+    end)
+
+    healer = healer!(ctx)
+    assert settle(healer, ctx, "app-unit-d") == "idle"
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-unit-d") == "word"
+    assert_received {:go_on, "app-unit-d", _, _}
+    refute_received {:go_on, "app-unit-d", _, _}
+    assert Sessions.Limit.prompt(limit(ctx, "app-unit-d")) == nil
+
+    assert {:ok, [%{outcome: "not_verified", acted_at: nil}]} =
+             Acts.rows(ctx.acts, act: "go_on", target: "app-unit-d")
+
+    # This healer's reading catches up with the turn `Delegates` read: Continued clears it.
+    hit!(ctx, "app-unit-d", "d2", followed: true)
+    assert settle(healer, ctx, "app-unit-d") == nil
+    assert limit(ctx, "app-unit-d") == nil
+    refute_received {:go_on, "app-unit-d", _, _}
+    assert step(ctx, "app-unit-e") == "prompt"
+    assert limit(ctx, "app-unit-e")["why"] =~ "unread"
+  end
+
+  # PromptOpensLimited and Continued (F-566): a prompt already open closes once a turn runs after
+  # the newest record, even when that record is a later line than the row's, never read onto it.
+  # Before, only a turn after the row's own line cleared it: a delegate's prompt stayed open four
+  # hours while it worked, and another waited for a person after the CLI went on by itself.
+  test "an open prompt closes when the session goes on after a later limit line", ctx do
+    agent!(ctx, "app-unit-w", kind: "delegate")
+    hit!(ctx, "app-unit-w", "w1")
+    screen!(ctx, {:ok, %{state: :usage_limit_wait, at: "9pm"}})
+    healer = healer!(ctx)
+    assert settle(healer, ctx, "app-unit-w") == "own"
+    past_reset!(ctx)
+    assert settle(healer, ctx, "app-unit-w") == "prompt"
+    assert Sessions.Limit.prompt(limit(ctx, "app-unit-w")) == "limit"
+
+    # Claude Code went on by itself after a second limit line, both read in one check.
+    hit!(ctx, "app-unit-w", "w2", followed: true)
+    assert {:ok, %{acted: []}} = Limits.check(healer)
+    assert limit(ctx, "app-unit-w") == nil
+    assert Sessions.Limit.prompt(limit(ctx, "app-unit-w")) == nil
+    refute_received {:go_on, _, _, _}
+    refute_received {:word, _, _, _}
+  end
+
+  # The same before the prompt step: the session went on after a later line before the reset
+  # plus the margin, so at the reset no word goes and no prompt opens.
+  test "a session that went on after a later limit line gets no word and no prompt", ctx do
+    agent!(ctx, "app-unit-v", kind: "delegate")
+    hit!(ctx, "app-unit-v", "v1")
+    screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    healer = healer!(ctx)
+    assert settle(healer, ctx, "app-unit-v") == "idle"
+
+    hit!(ctx, "app-unit-v", "v2", followed: true)
+    past_reset!(ctx)
+    assert {:ok, %{acted: []}} = Limits.check(healer)
+    assert limit(ctx, "app-unit-v") == nil
+    refute_received {:go_on, _, _, _}
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "go_on")
+  end
+
   # NeverSpends and DefaultSpends: where the account can spend, a person is asked first; the
   # deadline's default is the stop, and the credits are pressed only as a person's answer.
   test "an account able to spend asks first; its deadline presses the stop", ctx do
