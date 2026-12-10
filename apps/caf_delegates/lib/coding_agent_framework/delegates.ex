@@ -389,7 +389,9 @@ defmodule CodingAgentFramework.Delegates do
     (Escape, once its screen shows a turn running, until it shows the turn ended);
   - `{:answer, request_id, label}`: `Stream.answer/5`, through the request the delegate holds;
     for an interactive delegate, `Intake.answer/4` on its held `PermissionRequest` row, whose
-    id is the request's (`allow`, or a deny with a reason);
+    id is the request's (`allow`, or a deny with a reason); for a request
+    `unreadable:<agent>:<at>`, the way out `redraw` or `interrupt` of its unreadable screen's
+    prompt, `Sessions.answer_unreadable/5` (F-503c);
   - `:resume`: a dead delegate (its process gone, the row `running`) goes down the resume path
     a cue takes, which counts its one resume first: `{:ok, :resuming}`. A live one is refused
     as `:live`, one already resumed as `:resumed_once`, one whose agent row may still hold a
@@ -2853,6 +2855,26 @@ defmodule CodingAgentFramework.Delegates do
 
       true ->
         {:reply, Inlet.interrupt(s.inlet, row.name, release: agent.release, timeout: @call), s}
+    end
+  end
+
+  # F-503c: a way out of the delegate's unreadable screen, the prompt its id names. Sessions
+  # checks the prompt is still the open one, and the Inlet reads before any key.
+  # The way's keys and reads take seconds, so they run in a task that answers the caller.
+  defp act(s, row, _agent, _fold, {:answer, "unreadable:" <> key, label}, from) do
+    case Integer.parse(key |> String.split(":") |> List.last()) do
+      {at, ""} ->
+        way = if label == "redraw", do: :redraw, else: :interrupt
+
+        Task.start(fn ->
+          answer = Sessions.answer_unreadable(s.sessions, row.name, at, way, timeout: @call)
+          GenServer.reply(from, answer)
+        end)
+
+        {:noreply, s}
+
+      _ ->
+        {:reply, {:refused, {:bad, :request}}, s}
     end
   end
 

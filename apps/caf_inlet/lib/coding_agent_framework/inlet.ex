@@ -285,6 +285,34 @@ defmodule CodingAgentFramework.Inlet do
   end
 
   @doc """
+  A way out of `session`'s unreadable prompt (F-503c, `Inlet.tla`'s Way): `:redraw` sends the
+  release's redraw key, `:interrupt` sends Escape. It reads the screen first, and a screen it
+  reads recognized gets no key, so no key ever goes over a box's text. Over an unrecognized
+  read the key goes, and the screen is read again until it is recognized (`see:` ms). A
+  recognized read closes the session's spell. A redraw's key is a new spell's: a screen still
+  unrecognized after it leaves that spell open, as a typed write's redraw does. An interrupt
+  ends the spell, so the next typed write sends its own redraw key. Options `release:`
+  (required), `see:` (5 000 by default) and `timeout:`.
+
+  Answers `{:ok, :readable}` when the first read was recognized and nothing went, `{:ok,
+  :mended}` when the key went and the screen reads now; `{:refused, reason}` when no key
+  went: `:no_release`, `:no_redraw_key` (the release names none), or `Tmux`'s; `{:unknown,
+  reason}` once the key may have gone: `{:screen, :unrecognized}` (still unreadable) or
+  `{:key, reason}`.
+
+      iex> {:ok, fake} = CodingAgentFramework.Tmux.Fake.start_link(key: {"laptop", "fake"})
+      iex> server = CodingAgentFramework.Tmux.Fake.new(fake, {"laptop", "fake"})
+      iex> {:ok, inlet} = CodingAgentFramework.Inlet.start_link(tmux: server)
+      iex> CodingAgentFramework.Inlet.mend(inlet, "alpha", :redraw, release: nil)
+      {:refused, :no_release}
+  """
+  @spec mend(GenServer.server(), String.t(), :redraw | :interrupt, keyword) :: outcome
+  def mend(inlet, session, way, opts) when way in [:redraw, :interrupt] do
+    request = {:mend, session, way, Keyword.fetch!(opts, :release)}
+    call(inlet, request, Keyword.get(opts, :see, 5_000), opts)
+  end
+
+  @doc """
   Types `/reload-plugins` into `session` and reads its result line (F-233): a person's way to
   load a changed plugin into a running session, which the framework types for them since it
   owns every write. It goes as `type/4`'s text goes, with the same checks in one turn of the
@@ -499,7 +527,67 @@ defmodule CodingAgentFramework.Inlet do
   defp run({:type, session, _text, _checks, _buffer} = request, see, tmux, spells),
     do: type_write(request, see, tmux, MapSet.member?(spells, session))
 
+  defp run({:mend, session, way, release}, see, tmux, _spells) do
+    with :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
+         {:ok, pane} <- pane(tmux, session) do
+      case screen_read(tmux, pane, session, release) do
+        :recognized -> {{:ok, :readable}, {:close, session}}
+        :unrecognized -> keyed(tmux, pane, session, release, way, see)
+        refused -> {refused, nil}
+      end
+    else
+      refused -> {refused, nil}
+    end
+  end
+
   defp run(request, see, tmux, _spells), do: {act(request, see, tmux), nil}
+
+  defp screen_read(tmux, pane, session, release) do
+    with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do
+      case Screen.read(screen, release) do
+        {:ok, _reading} -> :recognized
+        {:unknown, {:unrecognized, _}} -> :unrecognized
+        other -> other
+      end
+    end
+  end
+
+  # The way's key over an unrecognized read, then the screen read until it is recognized. What
+  # an answer that may have sent the key leaves of the spell: a redraw's opens it, an
+  # interrupt's ends it.
+  defp keyed(tmux, pane, session, release, way, see) do
+    left = if way == :redraw, do: {:open, session}, else: {:close, session}
+
+    with {:ok, key} when is_binary(key) <- way_key(way, release),
+         {:ok, :sent} <- Tmux.write(tmux, pane, session, {:keys, [key]}) do
+      if read_again(tmux, pane, session, release, now() + see),
+        do: {{:ok, :mended}, {:close, session}},
+        else: {{:unknown, {:screen, :unrecognized}}, left}
+    else
+      {:ok, nil} -> {{:refused, :no_redraw_key}, nil}
+      {:refused, _} = refused -> {refused, nil}
+      {:unknown, reason} -> {{:unknown, {:key, reason}}, left}
+    end
+  end
+
+  defp way_key(:redraw, release), do: Screen.redraw_key(release)
+  defp way_key(:interrupt, _release), do: {:ok, "Escape"}
+
+  defp read_again(tmux, pane, session, release, deadline) do
+    cond do
+      screen_read(tmux, pane, session, release) == :recognized ->
+        true
+
+      now() >= deadline ->
+        false
+
+      true ->
+        receive do
+        after
+          @look -> read_again(tmux, pane, session, release, deadline)
+        end
+    end
+  end
 
   defp spelled(spells, nil), do: spells
   defp spelled(spells, {:open, session}), do: MapSet.put(spells, session)

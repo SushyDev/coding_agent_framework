@@ -17,7 +17,10 @@
 (* a typed write's screen check and its redraw, F-548) and the callers     *)
 (* that pass a deadline: CodingAgentFramework.Sessions (a press's          *)
 (* `timeout:`, `press_wait/1`) and CodingAgentFramework.Mailbox (a typed   *)
-(* write, and the notice it stores for a write unknown on the screen).     *)
+(* write, and the unreadable prompt it has Sessions open for a write       *)
+(* unknown on the screen, F-503c), CodingAgentFramework.Sessions (the     *)
+(* prompt's field, its look and its ways out) and CodingAgentFramework.   *)
+(* Prompts (the inbox's list of live rows' prompts).                       *)
 (*                                                                         *)
 (* Alone, the spec has callers that each call once, at any time, and a     *)
 (* clock that ticks while nothing in the Inlet is due. A call's run ends   *)
@@ -40,8 +43,8 @@
 (* read cannot tell them apart (F-544). The Inlet then sends the release's *)
 (* redraw key once, and reads again. A recognized read goes on as a first  *)
 (* read would. A read still unrecognized ends the call unknown,            *)
-(* `{:unknown, {:screen, :unrecognized}}`, and Mailbox stores one notice   *)
-(* to the session's parent, "unrecognized after one redraw". A release     *)
+(* `{:unknown, {:screen, :unrecognized}}`, and the agent's unreadable      *)
+(* prompt opens (below). A release                                         *)
 (* with no redraw key sends nothing and ends unknown at once.              *)
 (*                                                                         *)
 (* A spell is the Inlet's memory of one pane: it opens at the redraw (or   *)
@@ -51,6 +54,20 @@
 (* F-548. The memory is the Inlet process's, so a restart of the Inlet     *)
 (* opens a new spell (Restart): at most one key more per restart, never a  *)
 (* loop.                                                                   *)
+(*                                                                         *)
+(* The unreadable prompt (F-503c). A spell whose one redraw left the      *)
+(* screen unrecognized opens one `unreadable` prompt for its agent: the    *)
+(* agent row's field, which Mailbox asks Sessions to write at the unknown  *)
+(* answer, in place of a notice, and only on a running row. The inbox     *)
+(* lists it while the row is live, and tells a delegate's parent; a main   *)
+(* session's reaches the app as its limit prompt does. It closes when      *)
+(* Sessions' look reads the screen recognized (Look), when its agent ends  *)
+(* (End: the inbox no longer lists it), or when someone picks a way out    *)
+(* (Way): `redraw` reads the screen, sends the redraw key only over an     *)
+(* unrecognized read, and reads again, which is a new spell's key and its  *)
+(* second read; `interrupt` sends Escape the same way and ends the spell,  *)
+(* so the next write has its own key. `end` is End. A field already set   *)
+(* is kept, so a restart's new spell opens no second prompt.              *)
 (*                                                                         *)
 (* Left abstract: a press's screen (Dialog.tla's Press), and what Mailbox  *)
 (* does with each answer (Delivery.tla's typed: ScreenRefused,             *)
@@ -70,6 +87,8 @@ CONSTANTS
     MaxTime,     \* the clock stops here, to keep the state space finite
     HasKey,      \* the release's Reading names a redraw key (2.1.322: "C-l"); FALSE for nil
     MaxRestarts, \* restarts of the Inlet, each of which forgets its spell
+    MaxPicks,    \* ways out picked of the unreadable prompt, at most (F-503c)
+    CanEnd,      \* the agent may end (F-503c)
     Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -78,12 +97,15 @@ Breaks == {
     "InProcess",      \* the Inlet runs a call in its own process: it answers nothing while one runs
     "TwoRedraws",     \* a redraw goes at every unrecognized read: the spell is not kept (F-548)
     "RedrawOnText",   \* a redraw goes at any read but an empty box, a box with text too (F-548)
-    "BlindDelivered"  \* a read still unrecognized after the redraw is taken as the box drawn (F-548)
+    "BlindDelivered", \* a read still unrecognized after the redraw is taken as the box drawn (F-548)
+    "TwoPrompts",     \* the prompt's field is written over one already set (F-503c)
+    "ShowEnded",      \* the inbox lists the prompt of an agent row that ended (F-503c)
+    "WayBlind"        \* a way out sends its key without reading the screen first (F-503c)
 }
 
 ASSUME Break \in Breaks
 ASSUME \A c \in Callers : Bound[c] \in Nat \ {0} /\ Timeout[c] \in Nat
-ASSUME HasKey \in BOOLEAN /\ MaxRestarts \in Nat
+ASSUME HasKey \in BOOLEAN /\ MaxRestarts \in Nat /\ MaxPicks \in Nat /\ CanEnd \in BOOLEAN
 
 \* idle: not called yet
 \* queued: called, waiting for its turn
@@ -118,12 +140,25 @@ VARIABLES
     ph,        \* c -> where c's run is, one of Phases
     out,       \* c -> c's answer, one of Outcomes
     keys,      \* ghost: redraw keys sent in this spell
-    told,      \* ghost: notices "unrecognized after one redraw" stored in this spell
-    wrong      \* ghost: what a guard should have refused
+    told,      \* ghost: unreadable prompts opened in this spell
+    wrong,     \* ghost: what a guard should have refused
+    prompt,    \* the agent row's unreadable prompts: 0 or 1 (more only under TwoPrompts)
+    ended,     \* the agent row ended
+    picks      \* ways out picked so far
 
 queueVars == <<now, pc, deadline, started, queue>>
-screenVars == <<pane, idle, spell, restarts, ph, out, keys, told, wrong>>
+promptVars == <<prompt, ended, picks>>
+screenVars == <<pane, idle, spell, restarts, ph, out, keys, told, wrong, promptVars>>
 vars == <<queueVars, screenVars>>
+
+\* What the inbox lists: the field of a live row. ShowEnded lists an ended one's.
+Shown == IF ended /\ Break # "ShowEnded" THEN 0 ELSE prompt
+
+\* Mailbox asks Sessions to open the prompt at the unknown answer: written on
+\* a running row only, and kept when one is open.
+Open ==
+    prompt' = IF ended THEN prompt
+              ELSE IF prompt = 0 \/ Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
 
 Running == {c \in Callers : pc[c] = "running"}
 
@@ -147,6 +182,9 @@ Init ==
     /\ keys = 0
     /\ told = 0
     /\ wrong = {}
+    /\ prompt = 0
+    /\ ended = FALSE
+    /\ picks = 0
 
 \* The call wrapper sets the deadline from the caller's timeout, and the
 \* Inlet queues the call.
@@ -204,7 +242,7 @@ GoesOn(c) ==
          THEN out' = [out EXCEPT ![c] = "sent"] /\ idle' = FALSE
          ELSE out' = [out EXCEPT ![c] = "refused"] /\ UNCHANGED idle
     /\ Recognized
-    /\ UNCHANGED <<pane, wrong>>
+    /\ UNCHANGED <<pane, wrong, promptVars>>
 
 \* The run ends with an answer, the screen as it is.
 Ends(c, o) ==
@@ -225,26 +263,26 @@ RedrawFor(p) == IF Break = "RedrawOnText" THEN p # "empty" ELSE p \in Unrecogniz
 FirstRead(c) ==
     /\ pc[c] = "running" /\ ph[c] = "read"
     /\ IF ~idle
-         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong>>
+         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars>>
        ELSE IF ~RedrawFor(pane)
          THEN GoesOn(c)
        ELSE IF spell /\ Break # "TwoRedraws"
          \* The spell's key is spent: refused, no key.
-         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong>>
+         THEN Ends(c, "refused") /\ UNCHANGED <<pane, idle, spell, keys, told, wrong, promptVars>>
        ELSE IF ~HasKey
          \* The release's Reading has no redraw key: nothing sent, unknown at once.
-         THEN /\ Ends(c, "unknown") /\ spell' = TRUE /\ told' = told + 1
-              /\ UNCHANGED <<pane, idle, keys, wrong>>
+         THEN /\ Ends(c, "unknown") /\ spell' = TRUE /\ told' = told + 1 /\ Open
+              /\ UNCHANGED <<pane, idle, keys, wrong, ended, picks>>
        ELSE /\ \E p \in Redrawn(pane) : pane' = p
             /\ spell' = TRUE /\ keys' = keys + 1
             /\ wrong' = wrong \cup (IF pane = "text" THEN {"key over text"} ELSE {})
             /\ ph' = [ph EXCEPT ![c] = "redrawn"]
-            /\ UNCHANGED <<idle, out, told>>
+            /\ UNCHANGED <<idle, out, told, promptVars>>
     /\ UNCHANGED <<queueVars, restarts>>
 
 \* The second read, after the key. Recognized: the write goes on as at a
-\* first read. Still unrecognized: unknown, and Mailbox stores one notice to
-\* the parent in its answer's step. Under BlindDelivered a read still
+\* first read. Still unrecognized: unknown, and Mailbox has the unreadable
+\* prompt opened in its answer's step (F-503c). Under BlindDelivered a read still
 \* unrecognized is taken as the box drawn, and the paste goes.
 SecondRead(c) ==
     /\ pc[c] = "running" /\ ph[c] = "redrawn"
@@ -253,9 +291,9 @@ SecondRead(c) ==
        ELSE IF Break = "BlindDelivered"
          THEN /\ Ends(c, "sent") /\ idle' = FALSE
               /\ wrong' = wrong \cup {"pasted unread"}
-              /\ UNCHANGED <<pane, spell, keys, told>>
-       ELSE /\ Ends(c, "unknown") /\ told' = told + 1
-            /\ UNCHANGED <<pane, idle, spell, keys, wrong>>
+              /\ UNCHANGED <<pane, spell, keys, told, promptVars>>
+       ELSE /\ Ends(c, "unknown") /\ told' = told + 1 /\ Open
+            /\ UNCHANGED <<pane, idle, spell, keys, wrong, ended, picks>>
     /\ UNCHANGED <<queueVars, restarts>>
 
 \* The pane changes by itself, at any time: its drawing goes wrong, a dialog
@@ -266,12 +304,12 @@ PaneMoves ==
           /\ p = "dialog" => pane = "empty"
           /\ pane = "dialog" => p = "empty"
           /\ pane' = p
-    /\ UNCHANGED <<queueVars, idle, spell, restarts, ph, out, keys, told, wrong>>
+    /\ UNCHANGED <<queueVars, idle, spell, restarts, ph, out, keys, told, wrong, promptVars>>
 
 \* A turn starts or ends.
 TurnMoves ==
     /\ idle' = ~idle
-    /\ UNCHANGED <<queueVars, pane, spell, restarts, ph, out, keys, told, wrong>>
+    /\ UNCHANGED <<queueVars, pane, spell, restarts, ph, out, keys, told, wrong, promptVars>>
 
 \* The Inlet restarts between calls: its memory, and so its spell, is gone.
 \* The ghosts count a new spell from here.
@@ -279,7 +317,57 @@ Restart ==
     /\ restarts < MaxRestarts /\ Running = {}
     /\ restarts' = restarts + 1
     /\ spell' = FALSE /\ keys' = 0 /\ told' = 0
-    /\ UNCHANGED <<queueVars, pane, idle, ph, out, wrong>>
+    /\ UNCHANGED <<queueVars, pane, idle, ph, out, wrong, promptVars>>
+
+-----------------------------------------------------------------------------
+(* The unreadable prompt's close (F-503c)                                  *)
+
+\* Sessions' look, an Inlet call of its own: a recognized read closes the
+\* prompt. It writes nothing to the Inlet's spell, which the next write closes.
+Look ==
+    /\ Running = {} /\ prompt > 0 /\ ~ended
+    /\ pane \notin Unrecognized
+    /\ prompt' = 0
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, ended, picks>>
+
+\* The agent ends: the `end` way out, or any other end. The row is no longer
+\* live, so the inbox no longer lists its prompt.
+End ==
+    /\ CanEnd /\ ~ended
+    /\ ended' = TRUE
+    /\ UNCHANGED <<queueVars, pane, idle, spell, restarts, ph, out, keys, told, wrong, prompt, picks>>
+
+\* What a way's key does: the redraw key as a typed write's; Escape leaves
+\* a dialog with no hook event, or leaves it shown, and draws nothing else.
+Keyed(w, p) == IF w = "redraw" THEN Redrawn(p)
+               ELSE IF p = "dialog" THEN {"empty", "dialog"} ELSE {p}
+
+\* A way out, `redraw` or `interrupt`, picked by the parent or a person: one
+\* Inlet call, run while no other runs. It reads the screen first, and a
+\* recognized read sends no key, closing the prompt and the spell. Over an
+\* unrecognized read it sends its key and reads again: recognized closes
+\* both. Still unrecognized, a redraw's key was a new spell's, and that
+\* spell's prompt opens in the old one's place; an interrupt's ends the
+\* spell and closes the prompt, so the next write sends its own key.
+\* Under WayBlind the key goes without the first read.
+Way(w) ==
+    /\ prompt > 0 /\ ~ended /\ picks < MaxPicks /\ Running = {}
+    \* A release with no redraw key refuses the redraw, sending nothing.
+    /\ w = "redraw" => HasKey
+    /\ picks' = picks + 1
+    /\ IF pane \notin Unrecognized /\ Break # "WayBlind"
+         THEN /\ prompt' = 0 /\ Recognized
+              /\ UNCHANGED <<pane, wrong>>
+       ELSE \E p \in Keyed(w, pane) :
+            /\ pane' = p
+            /\ wrong' = wrong \cup (IF pane = "text" THEN {"key over text"} ELSE {})
+            /\ IF p \notin Unrecognized
+                 THEN prompt' = 0 /\ Recognized
+               ELSE IF w = "redraw"
+                 THEN /\ prompt' = IF Break = "TwoPrompts" THEN prompt + 1 ELSE prompt
+                      /\ spell' = TRUE /\ keys' = 1 /\ told' = 1
+               ELSE prompt' = 0 /\ spell' = FALSE /\ keys' = 0 /\ told' = 0
+    /\ UNCHANGED <<queueVars, idle, restarts, ph, out, ended>>
 
 -----------------------------------------------------------------------------
 
@@ -300,6 +388,7 @@ Next ==
     \/ Start
     \/ Tick
     \/ PaneMoves \/ TurnMoves \/ Restart
+    \/ Look \/ End \/ \E w \in {"redraw", "interrupt"} : Way(w)
 
 \* A started call's run goes on: the Inlet's own reads are fair.
 Fairness == \A c \in Callers : WF_vars(FirstRead(c)) /\ WF_vars(SecondRead(c))
@@ -319,6 +408,7 @@ TypeOK ==
     /\ restarts \in 0..MaxRestarts
     /\ ph \in [Callers -> Phases] /\ out \in [Callers -> Outcomes]
     /\ keys \in Nat /\ told \in Nat
+    /\ prompt \in Nat /\ ended \in BOOLEAN /\ picks \in 0..MaxPicks
 
 \* The Inlet runs one call at a time.
 OneAtATime == \A a, b \in Running : a = b
@@ -335,7 +425,8 @@ AnsweredByDeadline ==
 \* At most one redraw key per spell (F-548). TwoRedraws breaks it.
 OneKeyPerSpell == keys <= 1
 
-\* At most one notice per spell; with a key, only once the key went.
+\* At most one unreadable prompt opened per spell; with a key, only once the
+\* key went.
 OneNoticePerSpell == told <= 1 /\ (HasKey => told <= keys)
 
 \* No key goes while the box holds text: a box with text reads recognized
@@ -345,6 +436,13 @@ NoKeyOverText == "key over text" \notin wrong
 \* The paste goes only after a recognized read of an empty box, never on a
 \* read still unrecognized after the key. BlindDelivered breaks it.
 PastesOnRead == "pasted unread" \notin wrong
+
+\* At most one unreadable prompt is open for the agent (F-503c). TwoPrompts
+\* breaks it.
+OnePromptPerAgent == prompt <= 1
+
+\* No prompt is shown for an agent that ended (F-503c). ShowEnded breaks it.
+NoPromptForEnded == ended => Shown = 0
 
 \* A started call's run ends: no loop of keys and reads.
 RunEnds == \A c \in Callers : pc[c] = "running" ~> ph[c] = "end"

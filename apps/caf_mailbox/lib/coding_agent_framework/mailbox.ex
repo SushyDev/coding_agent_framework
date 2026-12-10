@@ -58,8 +58,8 @@ defmodule CodingAgentFramework.Mailbox do
     `home:`, or one the `Inlet` refused on its session's screen (a pane it cannot read, F-540),
     is not typed again: it waits for a waiter (F-240, `Delivery.tla`'s `Wake`, `WaitBound` and
     `ScreenRefused`; `Transport.Typed.stuck?/1`). Before its screen refusal, the `Inlet` sends one
-    redraw key; a write the pane is still unrecognized after is unknown, and the session's parent
-    gets one notice, `unrecognized after one redraw` (F-548, `ScreenUnknown`). With the session
+    redraw key; a write the pane is still unrecognized after is unknown (F-548, `ScreenUnknown`),
+    and the agent's unreadable prompt opens (`Sessions.unreadable/3`, F-503c). With the session
     idle and no waiter held, the wake line, `[framework] a
     message is waiting for you. [wake <uuid>]` (`Transport.Typed.wake/1`, the row's uuid in a
     mark that is never a delivery's), is typed once in its place, its mark (`woke_at`) written
@@ -2614,20 +2614,19 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The Inlet's redraw left the screen unrecognized (F-548, `Inlet.tla`'s SecondRead): the
-  # addressee's parent in the tree gets one notice, with a key of its own so a reply to the row
-  # still lands. The Inlet answers so once per spell, so one notice per spell. A main session
-  # has no parent, and no one is told.
+  # addressee's unreadable prompt opens on its agent row (F-503c, `Inlet.tla`'s Open), which the
+  # inbox lists for a person and tells a delegate's parent. The Inlet answers so once per
+  # spell, and `Sessions` keeps one open prompt a row. An answer other than opened or open
+  # leaves no prompt: it is logged, since the row's own attempt still says why it waits.
+  defp unreadable(%{sessions: nil}, _m), do: :ok
+
   defp unreadable(s, m) do
-    case Grants.parent(s.grants, m.to_agent) do
-      {:ok, parent} ->
-        text =
-          "unrecognized after one redraw: the screen of #{m.to_agent} cannot be read, " <>
-            "so message #{m.id} to it was not typed. Its pane needs a person's look."
+    case Sessions.unreadable(s.sessions, m.to_agent, timeout: @step) do
+      {:ok, _opened_or_open} ->
+        :ok
 
-        row = %{from: @framework, to: parent, text: text, uuid: Stream.uuid(), kind: "notice"}
-        stored_quietly(s, put(s, row))
-
-      {:refused, _} ->
+      other ->
+        Logger.warning("unreadable prompt of #{m.to_agent} not opened: #{inspect(other)}")
         :ok
     end
   end

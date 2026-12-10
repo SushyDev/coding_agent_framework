@@ -12,6 +12,7 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
   alias CodingAgentFramework.{Accounts, Grants, Inlet, Mailbox, ScreenStandIn, Sessions}
   alias CodingAgentFramework.{SessionsSetup, Transcripts}
+  alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Mailbox.{Table, Transport}
 
   doctest Transport.Typed
@@ -166,14 +167,15 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
     user_line(d1, line1)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
-    assert unreadable(ctx) == []
+    assert Agents.unreadable(Sessions.Table.get(ctx.table, "test", "d1")) == nil
   end
 
   # F-548 (OneKeyPerSpell, OneNoticePerSpell, ScreenUnknown then ScreenRefused): a pane still
-  # garbled after its one Ctrl-L. The write is unknown and the parent gets one notice. The row
-  # is due again past the take bound, and the spell refuses it with no key; the wake line and
-  # the row behind it are refused the same way. Each ends undelivered at the wait bound.
-  test "a pane still unrecognized after one redraw: unknown, one notice, no second key", ctx do
+  # garbled after its one Ctrl-L. The write is unknown and its unreadable prompt opens, once
+  # (F-503c, `Inlet.tla`'s Open). The row is due again past the take bound, and the spell
+  # refuses it with no key; the wake line and the row behind it are refused the same way. Each
+  # ends undelivered at the wait bound.
+  test "a pane still unrecognized after one redraw: unknown, one prompt, no second key", ctx do
     blind(ctx, garbled: true)
   end
 
@@ -186,27 +188,30 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   defp blind(ctx, stand_in) do
     session(ctx, "d1", stand_in)
     stop_supervised!(Mailbox)
-    opts = Keyword.put(ctx.mopts, :wait_bound, scaled(1_000))
+    opts = Keyword.merge(ctx.mopts, wait_bound: scaled(1_000), sessions: ctx.sessions)
     mailbox = start_supervised!(Supervisor.child_spec({Mailbox, opts}, id: :blind))
     {:ok, {:queued, one}} = Mailbox.message(mailbox, "main", "d1", "one")
     {:ok, {:queued, two}} = Mailbox.message(mailbox, "main", "d1", "two")
+
+    assert {:ok, %{"at" => at}} =
+             await(
+               fn ->
+                 field = Agents.unreadable(Sessions.Table.get(ctx.table, "test", "d1"))
+                 if field, do: {:ok, field}, else: :none
+               end,
+               scaled(5_000)
+             )
 
     for id <- [one, two] do
       assert {:ok, %{status: "undelivered"}} = settled(mailbox, ctx.mtable, id)
     end
 
-    assert [%{to_agent: "main", text: "unrecognized after one redraw: " <> rest}] =
-             unreadable(ctx)
-
-    assert rest =~ "message #{one} to it was not typed"
+    # One prompt: the field the first unknown answer wrote. The only notices are each row's
+    # `undelivered`, which answers its row.
+    assert %{"at" => ^at} = Agents.unreadable(Sessions.Table.get(ctx.table, "test", "d1"))
+    assert for(%{kind: "notice", reply_to: nil} = r <- Table.rows(ctx.mtable), do: r) == []
     assert ScreenStandIn.redraws(ctx.dir) == 1
     assert ScreenStandIn.submitted(ctx.dir) == []
-  end
-
-  defp unreadable(ctx) do
-    for %{kind: "notice", from_agent: "framework", text: "unrecognized after one redraw" <> _} =
-          r <- Table.rows(ctx.mtable),
-        do: r
   end
 
   # BlindSettles (Break_Delivery_ScreenAgain, F-540): a session whose pane the Inlet cannot read

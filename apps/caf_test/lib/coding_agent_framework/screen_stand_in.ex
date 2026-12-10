@@ -29,10 +29,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
     right edge, and no box. `Screen` reads it unrecognized. Its session file says `idle`, as
     that session's did. It takes no key but Ctrl-L, which it appends to `<dir>/redraws`
     (`redraws/1`) and which leaves it as it is; with `garbled: :mends`, Ctrl-L draws the idle
-    screen, its box empty, as a redraw that mends the pane would;
+    screen, its box empty, as a redraw that mends the pane would. Escape is a line `esc` in
+    `<dir>/escapes` (`escapes/1`) and leaves it as it is; Ctrl-O, which a test sends, draws the
+    idle screen, as Claude Code drawing the pane again on its own would (F-503c);
   - written with `unknown_dialog: true`, it draws a dialog that sends no hook event and that
     `Screen` does not know (modeled, not captured), its session file `idle`. It takes Ctrl-L
-    as an unmended `garbled` pane does, and no other key;
+    as an unmended `garbled` pane does, and Escape, which is recorded as a garbled pane's is and
+    leaves the dialog, drawing the idle screen (F-503c);
   - started with `--screen menu`, or written with `menu: true`, it draws the `menu` fixture's screen (F-198), a menu no rule
     names above the box, its marker on its first option, its session file `waiting` with
     `waitingFor` `dialog open`, as 2.1.322's says while its exit dialog is open (F-232). Down
@@ -396,6 +399,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
   """
   def redraws(dir) do
     case File.read(Path.join(dir, "redraws")) do
+      {:ok, lines} -> lines |> String.split("\n", trim: true) |> length()
+      {:error, :enoent} -> 0
+    end
+  end
+
+  @doc """
+  How many Escape keys the stand-ins started in `dir` recorded: a running turn's ignored ones
+  (F-270), and a `garbled` or `unknown_dialog` pane's (F-503c).
+  """
+  def escapes(dir) do
+    case File.read(Path.join(dir, "escapes")) do
       {:ok, lines} -> lines |> String.split("\n", trim: true) |> length()
       {:error, :enoent} -> 0
     end
@@ -780,6 +794,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
         if [ "$key" = $'\\f' ]; then
           printf 'redraw\\n' >> "#{dir}/redraws"
           if [ $screen = garbled ] && [ -n "#{mends}" ]; then screen=idle; draw; fi
+        elif [ "$key" = $'\\e' ]; then
+          # Escape (F-503c): recorded; it leaves the unknown dialog, and a garbled pane as it is.
+          printf 'esc\\n' >> "#{dir}/escapes"
+          if [ $screen = unknown_dialog ]; then screen=idle; draw; fi
+        elif [ "$key" = $'\\x0f' ] && [ $screen = garbled ]; then
+          # Ctrl-O, the test's: the pane draws itself whole again, as Claude Code may on its own.
+          screen=idle; draw
         fi
         continue
       elif [ $screen = idle ] && [ "$key" = $'\\a' ]; then
