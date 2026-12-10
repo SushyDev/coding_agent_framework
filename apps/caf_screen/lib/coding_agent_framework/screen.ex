@@ -30,12 +30,16 @@ defmodule CodingAgentFramework.Screen do
       (`continued`), so the screen cannot tell a wrap from a newline, and the lines are not
       joined into one text. A paste of many lines is drawn folded on one line, `[Pasted text
       #1 +11 lines]`, and so reads `{:text, …}` as drawn;
-    * `%{state: :running}`: a turn runs. Only the footer under the box says so; a spinner line
-      alone does not, and an ended turn's `… · done` line stays above the box;
+    * `%{state: :running}`: a turn runs. The footer under the box says so, or the line just
+      above the box is the release's retry line ("Request timed out. · Retrying in 2s · attempt
+      2/2"): between two tries the footer says nothing, yet the turn still runs. Any other
+      spinner line alone does not, and an ended turn's `… · done` line stays above the box;
     * `%{state: :usage_limit_wait, at: time}`: Claude Code's own wait at a usage limit, `at` the
       time its notice under the box names as drawn ("Continuing automatically at <time> · Esc to
+      cancel"), or nil past that time, when the notice names none ("Continuing shortly · Esc to
       cancel"). The box is drawn empty under it, as at an ended turn, but the wait is no ended
-      turn: a text typed into it would start a turn into the limit (F-181's new-3);
+      turn: a text typed into it would start a turn into the limit (F-181's new-3), or a second
+      turn beside the one the CLI sends at the reset (F-545's new-1);
     * `%{state: :dialog, kind: kind, options: [label], selected: label}`: a dialog, its
       options' labels in order and the one the `❯` marks. Answer it by label (`option_keys/2`).
       Its kinds: `:trust` (the folder trust dialog), `:imports` (external `CLAUDE.md` imports,
@@ -88,7 +92,7 @@ defmodule CodingAgentFramework.Screen do
               optional(:numbers) => %{String.t() => pos_integer},
               optional(:shortened) => [String.t()]
             }
-          | %{state: :usage_limit_wait, at: String.t()}
+          | %{state: :usage_limit_wait, at: String.t() | nil}
           | %{state: :exited}
 
   @doc """
@@ -353,14 +357,25 @@ defmodule CodingAgentFramework.Screen do
         )
 
       cond do
-        wait -> {:ok, %{state: :usage_limit_wait, at: hd(wait)}}
+        wait -> {:ok, %{state: :usage_limit_wait, at: wait_time(wait)}}
         Enum.any?(footer, &String.contains?(&1, reading.running)) -> {:ok, %{state: :running}}
+        retrying?(before, reading) -> {:ok, %{state: :running}}
         length(inside) == 1 -> {:ok, %{state: :idle, box: box_text(first, reading)}}
         true -> box_lines(first, tl(inside), reading)
       end
     else
       _ -> :error
     end
+  end
+
+  # The wait's time as drawn; a notice that names none (past the reset) leaves its group unset.
+  defp wait_time([at | _]) when at != "", do: at
+  defp wait_time(_unset), do: nil
+
+  # The last line drawn above the box is the release's retry line: the turn waits to try again.
+  defp retrying?(before, reading) do
+    line = before |> drop_trailing_blanks() |> List.last("")
+    Regex.match?(reading.retrying, String.trim(line))
   end
 
   # A box of more than one line: each further line at the release's indent, or blank (an empty
@@ -398,7 +413,7 @@ defmodule CodingAgentFramework.Screen do
   # kind names its rule's character when it is not `─` (the usage limit's menu, `▔`).
   defp dialog(lines, reading) do
     Enum.find_value(reading.dialogs, :error, fn kind ->
-      with {:ok, _, region} <- split_at_last_rule(lines, &rule?(&1, Map.get(kind, :rule, "─"))) do
+      with {:ok, _, region} <- split_at_last_rule(lines, &dialog_rule?(&1, kind)) do
         footer = region |> List.last("") |> String.trim_leading()
         String.starts_with?(footer, kind.footer) && options(Enum.drop(region, -1), kind)
       else
@@ -648,6 +663,18 @@ defmodule CodingAgentFramework.Screen do
         {:ok, Enum.take(lines, length(lines) - after_it - 1), Enum.take(lines, -after_it)}
     end
   end
+
+  # A rule of a kind's own character may carry a notice at its right, after a space: the CLI
+  # draws its usage warning there ("▔▔▔ You've used 95% of your weekly limit · …", F-545's
+  # new-3). A rule of `─` stays bare: the agent's own output may draw `─` with text after it.
+  defp dialog_rule?(line, %{rule: char}) when char != "─" do
+    case String.split(line, " ", parts: 2) do
+      [run, notice] -> rule?(run, char) and String.trim(notice) != ""
+      [run] -> rule?(run, char)
+    end
+  end
+
+  defp dialog_rule?(line, _kind), do: rule?(line)
 
   defp indent(line), do: String.length(line) - String.length(String.trim_leading(line, " "))
 

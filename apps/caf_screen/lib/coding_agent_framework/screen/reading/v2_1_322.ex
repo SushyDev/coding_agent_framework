@@ -18,7 +18,11 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
   At a usage limit (F-181's captures, against a local endpoint): Claude Code's own wait draws
   the empty box with its notice under the lower rule, "Continuing automatically at <time> · Esc
   to cancel", and the menu replaces the box, under a rule of `▔`, its numbered options three
-  columns in under "What do you want to do?".
+  columns in under "What do you want to do?". F-545's CLI tier captures more: past the reset
+  the notice reads "Continuing shortly · Esc to cancel", with no time; the menu's rule may hold
+  a usage warning at its right ("▔▔▔ You've used 95% of your weekly limit · …"); and while
+  the CLI waits to try a request again, the line just above the box reads "Request timed out. ·
+  Retrying in 2s · attempt 2/2", with nothing in the footer that says a turn runs.
 
   A menu no rule names (F-198's capture of "Teach auto mode about your environment?") is drawn
   under a rule of `─`, above the box's named rule: its title two columns in, a line under it,
@@ -57,7 +61,8 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       placeholder: ~r/\ATry ".*"\z/u,
       running: "esc to interrupt",
       # On a subscription the line goes on, "· /usage-credits to continue now" (F-545's capture).
-      wait: ~r/\AContinuing automatically at (.+?) · Esc to cancel(?: · .+)?\z/u,
+      wait: ~r/\AContinuing (?:automatically at (.+?)|shortly) · Esc to cancel(?: · .+)?\z/u,
+      retrying: ~r/\A\S \S.* · Retrying in \d+s · attempt \d+\/\d+\z/u,
       exited: "Resume this session with:",
       resume: "claude --resume ",
       # A menu's footer: most dialogs', a permission dialog's that offers to amend (F-228), and

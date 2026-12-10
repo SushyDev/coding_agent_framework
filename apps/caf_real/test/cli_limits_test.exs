@@ -44,17 +44,18 @@ defmodule CodingAgentFramework.Cli.LimitsTest do
   end
 
   # The allowed answers before the limit say 95 % used, and in some runs the CLI draws that
-  # warning in the menu's rule. The menu is then not read and the healer cannot press it.
-  @tag cli: :known_gap, known_gap: "F-545 new-3"
+  # warning in the menu's rule; the menu reads either way (F-554).
   test "the weekly limit, days away: caf stops the menu's wait and offers the move" do
     {ctx, t0} = start_limited!("limweek", @days)
     mark = await_marked!(ctx, "seven_day")
     assert_in_delta mark["until"], t0 + 4 * 86_400, 60
-    # The far limit opens the menu at once (S-70), read as the limit's own.
+    # The far limit opens the menu at once (S-70), read as the limit's own: the healer keeps
+    # its options on the mark. The healer may press it within moments, so the screen is no
+    # witness (F-554).
+    await_menu_read!(ctx)
     record_screen!(ctx, ctx.main, "limit-days-menu", inspect(reading(ctx, ctx.main)))
-    assert {:ok, %{state: :dialog, kind: :usage_limit_menu}} = reading(ctx, ctx.main)
 
-    # The healer looks for 5 min, then presses "Stop and wait", since extra usage is refused,
+    # The healer presses "Stop and wait", since extra usage is refused,
     # and asks the person about the move: one `limit` prompt, no `dialog` prompt.
     prompt = await_limit_prompt!(ctx, 480_000)
     assert prompt.id == "limit:account:one:#{mark["until"]}"

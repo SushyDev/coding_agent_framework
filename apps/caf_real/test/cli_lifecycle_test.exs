@@ -39,10 +39,11 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     assert {:ok, %{state: :usage_limit_wait}} = reading(ctx, ctx.main)
     assert %{"window" => "five_hour"} = await_mark!(ctx)
 
-    # Past the reset the line reads "Continuing shortly", and caf reads it as idle (finding).
-    await_screen!(ctx, ctx.main, "Continuing shortly", 180_000)
-    record_screen!(ctx, ctx.main, "limit-seconds-past", inspect(reading(ctx, ctx.main)))
-    assert {:ok, %{state: :idle}} = reading(ctx, ctx.main)
+    # Past the reset the line reads "Continuing shortly": still the CLI's own wait, with no
+    # time, so the healer types no word to go on into it (F-554).
+    shortly = await_read!(ctx, "Continuing shortly", 180_000)
+    record_screen!(ctx, ctx.main, "limit-seconds-past", inspect(shortly))
+    assert {:ok, %{state: :usage_limit_wait, at: nil}} = shortly
 
     await_screen!(ctx, ctx.main, "Back after the reset.", 300_000)
     record_screen!(ctx, ctx.main, "limit-seconds-went-on", inspect(reading(ctx, ctx.main)))
@@ -125,12 +126,11 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
   test "a limit on one model only: caf marks the agent and the whole account" do
     ctx = start_cli_tree!("limopus", %{"limopus" => [{:limit, "seven_day_opus", 4 * 86_400}]})
     go!(ctx, "limopus", "You've hit your Opus limit", "opus")
-    await_screen!(ctx, ctx.main, "What do you want to do?", 60_000)
+    # The menu reads with a bare rule and with the usage warning in it (F-554): the healer
+    # keeps its options on the mark, and may press it within moments, so the screen is no
+    # witness.
+    await_menu_read!(ctx)
     record_screen!(ctx, ctx.main, "limit-model-menu", inspect(reading(ctx, ctx.main)))
-    # The menu reads only while its rule is bare. In some runs the CLI draws its usage warning
-    # in the rule, and then the menu is not read (finding).
-    assert match?({:ok, %{kind: :usage_limit_menu}}, reading(ctx, ctx.main)) or
-             reading(ctx, ctx.main) == {:unknown, {:unrecognized, "2.1.322"}}
 
     assert %{"window" => "seven_day_opus"} = await_mark!(ctx)
     # The account's row holds the model's limit as its own (F-506 new-17).
@@ -156,6 +156,11 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
           {"stall", "Request timed out (API_TIMEOUT_MS=4000ms"}
         ] do
       if name != "e500", do: assert({:ok, _} = op(ctx, :message, [ctx.main, "go #{name}"]))
+
+      # Between two tries of the timed-out request the turn still runs (F-554).
+      if name == "stall",
+        do: assert({:ok, %{state: :running}} = await_read!(ctx, "Retrying in", 120_000))
+
       await_idle_with!(ctx, shown)
       record_screen!(ctx, ctx.main, "error-#{name}", inspect(reading(ctx, ctx.main)))
       assert mark(ctx, ctx.main) == nil
@@ -206,6 +211,23 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
   defp message!(ctx, text, shown) do
     assert {:ok, _} = op(ctx, :message, [ctx.main, text])
     await_screen!(ctx, ctx.main, shown, 240_000)
+  end
+
+  # The reading of the first capture that shows `shown`, read from that same capture, so a
+  # screen that lasts a second is read as it was drawn.
+  defp await_read!(ctx, shown, ms) do
+    await!(
+      ctx,
+      "a capture showing #{inspect(shown)}",
+      fn ->
+        captured = capture(ctx, ctx.main, true)
+
+        if captured =~ shown,
+          do: {:ok, CodingAgentFramework.Screen.read(captured, "2.1.322")},
+          else: {:not_yet, nil}
+      end,
+      ms
+    )
   end
 
   defp await_idle_with!(ctx, shown) do

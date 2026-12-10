@@ -160,17 +160,28 @@ defmodule CodingAgentFramework.ScreenTest do
     "box-paste-fold" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]"}},
     "box-paste-fold-ctrl-l" => %{state: :idle, box: {:text, "[Pasted text #1 +11 lines]Q"}},
     "box-short-ctrl-l" => %{state: :idle, box: {:text, "short textQ"}},
-    # The CLI tier's captures (F-545). The wait reads with its subscription suffix. The rest
-    # read as idle, which `docs/build-notes/F-545.md` names as findings: the wait past its
-    # reset, the CLI's own turn while its Stop hooks run, a login lost or removed, an
-    # error after the last retry, and the CLI retrying a request.
+    # The CLI tier's captures (F-545). The wait reads with its subscription suffix, and past
+    # its reset with no time (F-554). The menu reads under a rule that holds the usage warning,
+    # and a request the CLI tries again is a turn that runs. The rest read as idle, which
+    # `docs/build-notes/F-545.md` names as findings: the CLI's own turn while its Stop hooks
+    # run, a login lost or removed, and an error after the last retry.
     "usage-limit-wait-credits" => %{state: :usage_limit_wait, at: "12:21am"},
-    "usage-limit-continuing-shortly" => %{state: :idle, box: :empty},
+    "usage-limit-continuing-shortly" => %{state: :usage_limit_wait, at: nil},
+    "usage-limit-menu-warning" => %{
+      state: :dialog,
+      kind: :usage_limit_menu,
+      options: [
+        "Stop and wait for limit to reset",
+        "Wait here, then continue automatically at Dec 14, 12:24am",
+        "Switch to usage credits"
+      ],
+      selected: "Stop and wait for limit to reset"
+    },
     "usage-limit-stop-hooks" => %{state: :idle, box: :empty},
     "login-expired" => %{state: :idle, box: :empty},
     "not-logged-in" => %{state: :idle, box: :empty},
     "api-error-500" => %{state: :idle, box: :empty},
-    "api-retrying" => %{state: :idle, box: :empty}
+    "api-retrying" => %{state: :running}
   }
 
   @suggested "yes, run the end-to-end rerun"
@@ -182,15 +193,6 @@ defmodule CodingAgentFramework.ScreenTest do
     text = fixture(name)
     assert String.contains?(text, from), "#{name} has no #{inspect(from)}"
     String.replace(text, from, to)
-  end
-
-  # In some runs the CLI draws its usage warning in the menu's `▔` rule, and the menu is not
-  # read (F-545's finding, F-506's new-9). This test fails once it is: move the fixture into
-  # `@expected`.
-  test "the usage limit menu under a rule holding the usage warning is not read yet" do
-    for file <- ["usage-limit-menu-warning.txt", "usage-limit-menu-warning.ansi"] do
-      assert Screen.read(fixture(file), @release) == {:unknown, {:unrecognized, @release}}
-    end
   end
 
   test "the manifest names each fixture with escapes and without" do
@@ -431,6 +433,41 @@ defmodule CodingAgentFramework.ScreenTest do
         )
 
       assert Screen.read(gone, @release) == {:ok, %{state: :idle, box: :empty}}
+    end
+
+    test "past its reset the wait names no time, and is still no ended turn" do
+      screen =
+        edit(
+          "usage-limit-wait.txt",
+          "Continuing automatically at 7:57am · Esc to cancel",
+          "Continuing shortly · Esc to cancel · /usage-credits to keep going"
+        )
+
+      assert Screen.read(screen, @release) == {:ok, %{state: :usage_limit_wait, at: nil}}
+    end
+
+    test "a request tried again is a turn that runs, only while its line is above the box" do
+      retry = "✻ Request timed out. · Retrying in 2s · attempt 2/2"
+      other = "✻ API Error: 529 Overloaded. · Retrying in 8s · attempt 3/10"
+
+      assert Screen.read(edit("api-retrying.txt", retry, other), @release) ==
+               {:ok, %{state: :running}}
+
+      # The turn ended: its `done` line is under the retry line, the last above the box.
+      ended = edit("api-retrying.txt", retry, retry <> "\n✻ Worked for 9s · done 12:31 AM")
+      assert Screen.read(ended, @release) == {:ok, %{state: :idle, box: :empty}}
+    end
+
+    test "the menu's rule holds the warning in either capture, and a rule of ─ stays bare" do
+      for file <- ["usage-limit-menu-warning.txt", "usage-limit-menu-warning.ansi"] do
+        assert {:ok, %{kind: :usage_limit_menu, options: [_, _, "Switch to usage credits"]}} =
+                 Screen.read(fixture(file), @release)
+      end
+
+      # The trust dialog under a `─` line with text after it: no rule of its own, so no dialog.
+      rule = String.duplicate("─", 120)
+      screen = edit("trust-dialog.txt", rule, rule <> " a notice")
+      refute match?({:ok, %{kind: :trust}}, Screen.read(screen, @release))
     end
 
     test "the menu's third option is read by its label, whatever it is" do
