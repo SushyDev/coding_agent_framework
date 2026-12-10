@@ -334,9 +334,10 @@ defmodule CodingAgentFramework.Mover do
   defp target(s, row, nil) do
     case Usage.readings(s.usage, timeout: @step) do
       {:ok, %{readings: readings}} ->
-        # F-181: among the usable others, the one with the most room.
+        # F-181: among the usable others, the one with the most room; F-564: for the row's model.
         Usage.pick(readings, s.accounts.names -- [row.account], System.os_time(:second),
-          usable: s.usable
+          usable: s.usable,
+          model: Map.get(row, :model)
         )
 
       :unread ->

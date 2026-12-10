@@ -156,9 +156,10 @@
 (*                                                                         *)
 (* Left abstract: time but the reset's order (a reset is one step, and the *)
 (* framework's clock reads it as the record's `resetsAt` passed); the      *)
-(* windows' kinds (five-hour, weekly, a model family's: one window here,   *)
-(* which may close again after its reset); the other accounts, as one      *)
-(* that has room or not and never limits here, and the move as one step    *)
+(* windows' kinds (five-hour, weekly: one window here, which may close    *)
+(* again after its reset, the account's or one model's, `wm`); the other  *)
+(* accounts, as one that has room or not and never limits here, and the   *)
+(* move as one step                                                        *)
 (* (its drain, end, copy and resume are Move.tla's); every row             *)
 (* to the agent but the word (Mailbox holds the others for a limited       *)
 (* agent until the reset, as it holds the word); the statusline's numbers  *)
@@ -175,6 +176,16 @@
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Limit_<value>.cfg that TLC must fail.                       *)
+(*                                                                         *)
+(* A window is the whole account's (five-hour, weekly) or one model's      *)
+(* (F-564: a model's weekly window). A model's window limits only the     *)
+(* agents on that model: their turns hit it, Usage's record of it marks    *)
+(* only them (Mark), only they move off it (Sweepable), and a start on     *)
+(* another model is picked and admitted on the account (Pick, Admit). The  *)
+(* agents on another model are OtherModel, the start's model StartOther;   *)
+(* each window, at its close, is the account's or the model's (`wm`).      *)
+(* ModelHoldsAll is the design before: a model's window holds every agent  *)
+(* and every start on the account, and OwnModelOnly fails.                 *)
 (*                                                                         *)
 (* The boxes' contracts this adds (Boxes.tla composes them): the           *)
 (* Scheduler grants nothing on an account its record says limited          *)
@@ -206,6 +217,8 @@ CONSTANTS
     MaxOutside,   \* a person's acts at the viewer and answers, and stale waits, in all
     MaxRestarts,  \* restarts of the framework
     Starts,       \* a start of new work is asked for in the behavior (F-196)
+    OtherModel,   \* agents on another model than the one a model's window names (F-564)
+    StartOther,   \* the start, and the other request, are on that other model (F-564)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -233,7 +246,8 @@ Breaks == {
     "BlindGoesOn",     \* a screen the reader could not place goes on at its deadline by the witness
     "NoWakeAgain",     \* a prompt past its deadline is not read again: a screen placed later waits
     "KeepForeign",     \* a limit stays the row's whatever conversation or account it runs as now
-    "CopiedMarks"      \* a moved agent's copied record marks the account it was copied to
+    "CopiedMarks",     \* a moved agent's copied record marks the account it was copied to
+    "ModelHoldsAll"    \* a model's window holds every agent and start on the account
 }
 
 ASSUME Break \in Breaks
@@ -243,7 +257,8 @@ ASSUME Pooled \subseteq Mains
 ASSUME Blindable \subseteq Agents \ Headless
 ASSUME Renewed \subseteq Agents
 ASSUME Headless \subseteq Agents /\ Mains \subseteq Agents /\ Others \in BOOLEAN
-ASSUME CanSpend \in BOOLEAN /\ Starts \in BOOLEAN
+ASSUME OtherModel \subseteq Agents
+ASSUME CanSpend \in BOOLEAN /\ Starts \in BOOLEAN /\ StartOther \in BOOLEAN
 ASSUME MaxLimits \in Nat \ {0} /\ Bound \in Nat \ {0} /\ AutoMax \in Nat
 ASSUME MaxOutside \in Nat /\ MaxRestarts \in Nat
 
@@ -282,6 +297,7 @@ VARIABLES
     \* the account's window, the environment
     n,          \* the limits so far: the window closed n times
     win,        \* "open" or "closed"
+    wm,         \* the window is the whole account's ("account") or one model's ("model")
     near,       \* the current limit's reset is under 24 h away
     far,        \* ... and more than `move_after` away (only where Others)
     room,       \* another usable account has room (only where Others)
@@ -348,7 +364,7 @@ ghosts == <<stored, ownGone, pressedOn, streak, grants, moves, wrong>>
 poolVars == <<listed, asked, amoves, due_dl, dlMove>>
 startVars == <<sr, sAt, sp>>
 sessVars == <<conv, limConv, limWhere>>
-vars == <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
+vars == <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
           moveVars, reported, startVars, blind, acct,
           poolVars, sessVars>>
 
@@ -370,8 +386,21 @@ Passed(k) == n > k \/ win = "open"
 \* Usage's record says the account is limited now: until its reset.
 Limited == rec > 0 /\ ~Passed(rec)
 
-\* The Scheduler's gate.
-Admit == ~Limited \/ Break = "NoGate"
+\* A model's window may close where some agent or the start is on another model (F-564).
+ModelWins == OtherModel # {} \/ StartOther
+
+\* The window limits agent a: it is the account's, or a is on its model.
+InScope(a) == wm = "account" \/ a \notin OtherModel
+
+\* ... as the framework holds it: by the window's model, or (ModelHoldsAll) every agent.
+Holds(a) == InScope(a) \/ Break = "ModelHoldsAll"
+
+\* Usage's record limits the start now: the account's window, or the start's own model's.
+LimitsStart == Limited /\ (wm = "account" \/ ~StartOther \/ Break = "ModelHoldsAll")
+
+\* The Scheduler's gate, on the request's model: a start's, or agent a's resume.
+Admit == ~LimitsStart \/ Break = "NoGate"
+AdmitFor(a) == ~(Limited /\ Holds(a)) \/ Break = "NoGate"
 
 \* An ended turn Mailbox may hand a row into: the input box shows and the turn ended,
 \* at a limit for a headless agent (its stream's result).
@@ -399,7 +428,7 @@ AwayReady(a) ==
 \* here, not yet claimed for this limit, its row with no limit or this one, read or waiting.
 Sweepable(a) ==
     /\ a \in Swept /\ Others /\ Limited /\ far /\ room /\ live[a] /\ where[a] = "here"
-    /\ mv[a] # rec
+    /\ Holds(a) /\ mv[a] # rec
     /\ lim[a] = 0 \/ (lim[a] = rec /\ step[a] \in {"look", "idle", "own"})
 
 -----------------------------------------------------------------------------
@@ -409,6 +438,7 @@ Sweepable(a) ==
 Close ==
     /\ win = "open" /\ n < MaxLimits
     /\ win' = "closed" /\ n' = n + 1
+    /\ wm' \in IF ModelWins THEN {"account", "model"} ELSE {"account"}
     /\ near' \in BOOLEAN
     /\ far' \in IF Others THEN BOOLEAN ELSE {FALSE}
     /\ UNCHANGED <<ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts, room,
@@ -420,7 +450,8 @@ Close ==
 Reset ==
     /\ win = "closed" /\ (~far \/ Swept = {})
     /\ win' = "open"
-    /\ UNCHANGED <<n, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts, moveVars>>
+    /\ UNCHANGED <<n, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
+                   moveVars>>
 
 \* Time brings a far reset near (under `move_after`). The framework's steps take seconds and a
 \* far reset is hours away, so this comes only once no delegate waits to be moved (Sweepable,
@@ -429,7 +460,7 @@ Nears ==
     /\ Swept # {} /\ far /\ win = "closed"
     /\ \A a \in Swept : ~Sweepable(a)
     /\ far' = FALSE
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, room, where, mv, mvBy, held>>
 
 \* Usage reads a limit record of another agent on the account, one this spec does not name
@@ -437,13 +468,14 @@ Nears ==
 Elsewhere ==
     /\ Swept # {} /\ win = "closed" /\ rec < n
     /\ rec' = n
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rowVars, due, wkey, req, pend, restarts, ghosts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rowVars, due, wkey, req, pend, restarts, ghosts,
                    moveVars>>
 
 \* A turn that runs while the window is closed ends at the limit, and its record is written.
-\* An interactive session waits by itself where it can, or shows the menu.
+\* An interactive session waits by itself where it can, or shows the menu. A model's window
+\* stops only the turns of its model.
 Hit(a) ==
-    /\ live[a] /\ cc[a] = "working" /\ win = "closed" /\ where[a] = "here"
+    /\ live[a] /\ cc[a] = "working" /\ win = "closed" /\ where[a] = "here" /\ InScope(a)
     /\ cc' = [cc EXCEPT ![a] = "hit"]
     /\ hits' = [hits EXCEPT ![a] = @ + 1]
     /\ hitLim' = [hitLim EXCEPT ![a] = n]
@@ -451,7 +483,7 @@ Hit(a) ==
                 ELSE IF near /\ autos[a] < AutoMax THEN "wait" ELSE "menu"
        IN  /\ screen' = [screen EXCEPT ![a] = s]
            /\ menus' = [menus EXCEPT ![a] = IF s = "menu" THEN @ + 1 ELSE @]
-    /\ UNCHANGED <<n, win, near, live, autos, stale, outside, rec, rowVars, due, wkey, req, pend,
+    /\ UNCHANGED <<n, win, wm, near, live, autos, stale, outside, rec, rowVars, due, wkey, req, pend,
                    restarts, ghosts, moveVars>>
 
 \* A turn ends by itself.
@@ -460,7 +492,7 @@ TurnEnds(a) ==
     /\ cc' = [cc EXCEPT ![a] = "done"]
     /\ autos' = [autos EXCEPT ![a] = 0]
     /\ streak' = [streak EXCEPT ![a] = 0]
-    /\ UNCHANGED <<n, win, near, screen, live, stale, hits, hitLim, menus, outside, rec, rowVars,
+    /\ UNCHANGED <<n, win, wm, near, screen, live, stale, hits, hitLim, menus, outside, rec, rowVars,
                    due, wkey, req, pend, restarts, stored, ownGone, pressedOn, grants, wrong, moveVars, moves>>
 
 \* Claude Code's own wait goes on at the reset: the turn continues, no message resent.
@@ -470,7 +502,7 @@ AutoGo(a) ==
     /\ cc' = [cc EXCEPT ![a] = "working"]
     /\ autos' = [autos EXCEPT ![a] = @ + 1]
     /\ ownGone' = [ownGone EXCEPT ![a] = @ \cup {hitLim[a]}]
-    /\ UNCHANGED <<n, win, near, live, stale, hits, hitLim, menus, outside, rec, rowVars, due, wkey,
+    /\ UNCHANGED <<n, win, wm, near, live, stale, hits, hitLim, menus, outside, rec, rowVars, due, wkey,
                    req, pend, restarts, stored, pressedOn, streak, grants, wrong, moveVars, moves>>
 
 \* The outside: a person's acts and a stale wait, bounded together.
@@ -481,7 +513,7 @@ GoesStale(a) ==
     /\ Outside
     /\ live[a] /\ screen[a] = "wait" /\ ~stale[a]
     /\ stale' = [stale EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<n, win, near, cc, screen, live, autos, hits, hitLim, menus, rec, rowVars, due,
+    /\ UNCHANGED <<n, win, wm, near, cc, screen, live, autos, hits, hitLim, menus, rec, rowVars, due,
                    wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* A person at the viewer presses Esc on the wait: it ends, the turn ended.
@@ -491,7 +523,7 @@ Esc(a) ==
     /\ screen' = [screen EXCEPT ![a] = "input"]
     /\ cc' = [cc EXCEPT ![a] = "idle"]
     /\ stale' = [stale EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<n, win, near, live, autos, hits, hitLim, menus, rec, rowVars, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, live, autos, hits, hitLim, menus, rec, rowVars, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
 
 \* What an option of the menu does, whoever presses it.
@@ -509,7 +541,7 @@ Choose(a, l) ==
     /\ live[a] /\ screen[a] = "menu"
     /\ l = "spend" => CanSpend
     /\ Apply(a, l)
-    /\ UNCHANGED <<n, win, near, live, autos, stale, hits, hitLim, menus, rec, rowVars, due, wkey,
+    /\ UNCHANGED <<n, win, wm, near, live, autos, stale, hits, hitLim, menus, rec, rowVars, due, wkey,
                    req, pend, restarts, ghosts, moveVars>>
 
 \* A person types a prompt into an ended turn.
@@ -517,7 +549,7 @@ Type(a) ==
     /\ Outside
     /\ a \in Interactive /\ live[a] /\ screen[a] = "input" /\ cc[a] \in {"done", "idle"}
     /\ cc' = [cc EXCEPT ![a] = "working"]
-    /\ UNCHANGED <<n, win, near, screen, live, autos, stale, hits, hitLim, menus, rec, rowVars, due,
+    /\ UNCHANGED <<n, win, wm, near, screen, live, autos, stale, hits, hitLim, menus, rec, rowVars, due,
                    wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* The process ends, its turn not running: a person exits, or a headless process ends.
@@ -527,7 +559,7 @@ Exit(a) ==
     /\ live' = [live EXCEPT ![a] = FALSE]
     /\ screen' = [screen EXCEPT ![a] = "input"]
     /\ stale' = [stale EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<n, win, near, cc, autos, hits, hitLim, menus, rec, rowVars, due, wkey, req, pend,
+    /\ UNCHANGED <<n, win, wm, near, cc, autos, hits, hitLim, menus, rec, rowVars, due, wkey, req, pend,
                    restarts, ghosts, moveVars>>
 
 \* The screen reader cannot place what an interactive agent at its limit shows (F-415's new-1):
@@ -539,7 +571,7 @@ Exit(a) ==
 \* blind agent doubles its states there, so a large configuration may leave it to another that
 \* checks it.
 Unplaced ==
-    UNCHANGED <<n, win, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
+    UNCHANGED <<n, win, wm, near, cc, screen, live, autos, stale, hits, hitLim, menus, outside, rec,
                 rowVars, due, wkey, req, pend, restarts, ghosts, moveVars, reported, startVars,
                 acct, poolVars, sessVars>>
 
@@ -557,7 +589,7 @@ Sees(a) ==
 Ask ==
     /\ req = "none"
     /\ req' = "asked"
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, pend, restarts, ghosts, moveVars>>
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, pend, restarts, ghosts, moveVars>>
 
 -----------------------------------------------------------------------------
 (* The framework *)
@@ -582,7 +614,7 @@ Read(a) ==
     \* one's transcript or stream (F-498).
     /\ limConv' = [limConv EXCEPT ![a] = conv[a]]
     /\ limWhere' = [limWhere EXCEPT ![a] = where[a]]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, label, byPerson, pp, goes, noted, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, label, byPerson, pp, goes, noted, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
 
 \* The screen read: Claude Code's own wait is watched; the menu is pressed, or first asked of
@@ -605,7 +637,7 @@ Look(a) ==
               /\ label' = [label EXCEPT ![a] = "stop"]
               /\ byPerson' = [byPerson EXCEPT ![a] = FALSE]
               /\ UNCHANGED cp
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, pp, goes, noted, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, pp, goes, noted, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
 
 \* The screen read is bounded (F-416a): while the reader cannot place a's screen (`blind`), Look
@@ -627,7 +659,7 @@ LookBound(a) ==
            /\ listed' = IF joins THEN listed \cup {a} ELSE listed
            /\ due_dl' = IF joins THEN [due_dl EXCEPT ![a] = FALSE] ELSE due_dl
     /\ UNCHANGED <<asked, amoves, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, far, room, where, mvBy, held>>
 
 \* A person answers the usage_credits prompt.
@@ -638,7 +670,7 @@ AnswerCredits(a, l) ==
     /\ step' = [step EXCEPT ![a] = "press"]
     /\ label' = [label EXCEPT ![a] = l]
     /\ byPerson' = [byPerson EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, pp, goes, noted, due, wkey, req, pend,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, pp, goes, noted, due, wkey, req, pend,
                    restarts, ghosts, moveVars>>
 
 \* Its deadline takes the default, the stop, as the framework's. Under DefaultSpends, credits.
@@ -648,7 +680,7 @@ CreditsDefault(a) ==
     /\ step' = [step EXCEPT ![a] = "press"]
     /\ label' = [label EXCEPT ![a] = IF Break = "DefaultSpends" THEN "spend" ELSE "stop"]
     /\ byPerson' = [byPerson EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, pp, goes, noted, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, pp, goes, noted, due, wkey, req,
                    pend, restarts, ghosts, moveVars>>
 
 \* The menu is gone before the answer (a person at the viewer, an exit): withdrawn, and the
@@ -657,7 +689,7 @@ CreditsGone(a) ==
     /\ step[a] = "credits" /\ ~(live[a] /\ screen[a] = "menu")
     /\ cp' = [cp EXCEPT ![a] = FALSE]
     /\ step' = [step EXCEPT ![a] = "look"]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, pp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, pp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* The checked press, in one step: the screen must show the menu, or nothing goes and the
@@ -679,7 +711,7 @@ Press(a) ==
                   /\ step' = [step EXCEPT ![a] = "unknown"]
        ELSE /\ step' = [step EXCEPT ![a] = "look"]
             /\ UNCHANGED <<cc, screen, pressedOn, wrong>>
-    /\ UNCHANGED <<n, win, near, live, autos, stale, hits, hitLim, menus, outside, rec, seen, lim,
+    /\ UNCHANGED <<n, win, wm, near, live, autos, stale, hits, hitLim, menus, outside, rec, seen, lim,
                    label, byPerson, cp, pp, goes, noted, due, wkey, req, pend, restarts, stored,
                    ownGone, streak, grants, moveVars, moves>>
 
@@ -692,7 +724,7 @@ Unsure(a) ==
             THEN step' = [step EXCEPT ![a] = "press"] /\ UNCHANGED pp
             ELSE step' = [step EXCEPT ![a] = "prompt"] /\ pp' = [pp EXCEPT ![a] = TRUE]
        ELSE step' = [step EXCEPT ![a] = "look"] /\ UNCHANGED pp
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* Claude Code's own wait, watched: ended with no turn (Esc, an exit), it is the menu's stop;
@@ -704,7 +736,7 @@ Abandoned(a) ==
     /\ step[a] = "own" /\ cc[a] \notin {"working", "done"}
     /\ ~live[a] \/ screen[a] # "wait"
     /\ step' = [step EXCEPT ![a] = "look"]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
                    noted, due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 Overdue(a) ==
@@ -712,7 +744,7 @@ Overdue(a) ==
     /\ step[a] = "own" /\ live[a] /\ screen[a] = "wait" /\ Passed(lim[a])
     /\ step' = [step EXCEPT ![a] = "prompt"]
     /\ pp' = [pp EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* At the reset, the agent row says first that a word to go on is owed, and counts it once per
@@ -733,7 +765,7 @@ GoOn(a) ==
             /\ noted' = [noted EXCEPT ![a] = lim[a]]
             /\ streak' = [streak EXCEPT ![a] = IF noted[a] # lim[a] THEN @ + 1 ELSE @]
             /\ UNCHANGED pp
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, due, wkey,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, due, wkey,
                    req, pend, restarts, stored, ownGone, pressedOn, grants, wrong, moveVars, moves>>
 
 \* Mailbox stores the word under a's key for the limit, then the agent row says it is on its
@@ -749,7 +781,7 @@ Send(a) ==
             /\ stored' = [stored EXCEPT ![a][lim[a]] = @ + 1]
        ELSE UNCHANGED <<due, wkey, stored>>
     /\ pend' = [pend EXCEPT ![a] = lim[a]]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, req, restarts, ownGone, pressedOn,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, req, restarts, ownGone, pressedOn,
                    streak, grants, wrong, moveVars, moves>>
 
 \* The word's send fails (F-441): Mailbox or Delegates refused it, its outcome is unknown (it
@@ -766,7 +798,7 @@ WordFails(a) ==
           /\ stored' = [stored EXCEPT ![a][lim[a]] = @ + 1]
     /\ step' = [step EXCEPT ![a] = "prompt"]
     /\ pp' = [pp EXCEPT ![a] = TRUE]
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, goes, noted, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, goes, noted, req,
                    pend, restarts, ownGone, pressedOn, streak, grants, wrong, moveVars, moves>>
 
 \* Mailbox's answer comes back: the row says the word of that limit is on its way.
@@ -774,7 +806,7 @@ Sent(a) ==
     /\ pend[a] > 0
     /\ pend' = [pend EXCEPT ![a] = 0]
     /\ step' = [step EXCEPT ![a] = IF @ = "send" /\ lim[a] = pend[a] THEN "word" ELSE @]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
                    noted, due, wkey, req, restarts, ghosts, moveVars>>
 
 \* Mailbox hands a word into an ended turn; to a process that is gone, by `launch`, as the
@@ -783,14 +815,14 @@ Deliver(a) ==
     /\ due[a] > 0
     /\ \/ /\ TurnOver(a)
           /\ UNCHANGED <<live, grants, wrong>>
-       \/ /\ ~live[a] /\ Admit
+       \/ /\ ~live[a] /\ AdmitFor(a)
           /\ live' = [live EXCEPT ![a] = TRUE]
           /\ grants' = grants + 1
-          /\ wrong' = IF Limited THEN wrong \cup {"resumed while limited"} ELSE wrong
+          /\ wrong' = IF Limited /\ InScope(a) THEN wrong \cup {"resumed while limited"} ELSE wrong
     /\ due' = [due EXCEPT ![a] = @ - 1]
     /\ cc' = [cc EXCEPT ![a] = "working"]
     /\ screen' = [screen EXCEPT ![a] = "input"]
-    /\ UNCHANGED <<n, win, near, autos, stale, hits, hitLim, menus, outside, rec, rowVars, wkey,
+    /\ UNCHANGED <<n, win, wm, near, autos, stale, hits, hitLim, menus, outside, rec, rowVars, wkey,
                    req, pend, restarts, stored, ownGone, pressedOn, streak, moveVars, moves>>
 
 \* A turn ran after the limit: a's own wait, the word, a person. The row is no longer limited,
@@ -806,14 +838,14 @@ Continued(a) ==
     /\ listed' = listed \ {a}
     /\ asked' = [asked EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<amoves, due_dl, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* A turn that ended by itself ends the go-ons in a row.
 Ended(a) ==
     /\ lim[a] = 0 /\ cc[a] = "done" /\ goes[a] > 0
     /\ goes' = [goes EXCEPT ![a] = 0]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, step, label, byPerson, cp, pp,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, step, label, byPerson, cp, pp,
                    noted, due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* A person answers the limit prompt, "go on": the go-ons in a row start again, and the screen
@@ -827,7 +859,7 @@ AnswerLimit(a) ==
     /\ streak' = [streak EXCEPT ![a] = 0]
     /\ step' = [step EXCEPT ![a] = IF @ # "prompt" THEN @ ELSE IF acct[a] THEN "idle" ELSE "look"]
     /\ pressedOn' = [pressedOn EXCEPT ![a] = 0]
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
                    pend, restarts, stored, ownGone, grants, wrong, moveVars, moves>>
 
 \* The transcript's witness (F-441): the newest record of a is its limit record, and no user or
@@ -871,7 +903,7 @@ PromptDeadline(a) ==
        ELSE /\ step' = [step EXCEPT ![a] = "send"]
             /\ goes' = [goes EXCEPT ![a] = @ + 1]
             /\ streak' = [streak EXCEPT ![a] = @ + 1]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, noted,
                    due, wkey, req, pend, restarts, stored, ownGone, pressedOn, grants, wrong,
                    moveVars, moves>>
 
@@ -881,7 +913,7 @@ Tick(a) ==
     /\ a \in listed /\ ~due_dl[a]
     /\ due_dl' = [due_dl EXCEPT ![a] = TRUE]
     /\ UNCHANGED <<listed, asked, amoves, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, moveVars>>
 
 \* The account's prompt at its deadline, for one main it lists (F-441): past `main_move_after`,
@@ -906,7 +938,7 @@ AccountDeadline(a) ==
           /\ UNCHANGED <<mvBy, asked, amoves, dlMove>>
     /\ listed' = listed \ {a}
     /\ UNCHANGED due_dl
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, pp, goes,
                    noted, due, wkey, req, pend, restarts, ghosts, far, room, where, mv, held>>
 
 \* A person answers the limit prompt "leave": the limit is theirs, and nothing acts on it until
@@ -916,7 +948,7 @@ Leave(a) ==
     /\ pp[a] /\ step[a] = "prompt"
     /\ pp' = [pp EXCEPT ![a] = FALSE]
     /\ step' = [step EXCEPT ![a] = "left"]
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, goes, noted, due,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* Another usable account has room, or no longer has: another agent's use, its reset. Its
@@ -924,7 +956,7 @@ Leave(a) ==
 Rooms ==
     /\ Others
     /\ room' = ~room
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, far, where, mv, mvBy, held>>
 
 \* Before the reset, an agent whose limit's reset is more than `move_after` away (`far`), with
@@ -955,7 +987,7 @@ Away(a) ==
             /\ mvBy' = [mvBy EXCEPT ![a] = FALSE]
             /\ UNCHANGED <<pp, listed, due_dl>>
     /\ UNCHANGED <<asked, amoves, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, far, room, where, held>>
 
 \* A person answers a limit prompt "move": the move is theirs, a main's or a delegate's.
@@ -969,7 +1001,7 @@ AnswerMove(a) ==
     /\ UNCHANGED <<listed, amoves, due_dl, dlMove>>
     /\ goes' = [goes EXCEPT ![a] = 0]
     /\ streak' = [streak EXCEPT ![a] = 0]
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, noted, due, wkey, req,
                    pend, restarts, stored, ownGone, pressedOn, grants, wrong, far, room, where, mv,
                    moves, held>>
 
@@ -991,7 +1023,7 @@ AnswerAccount(moving) ==
     /\ streak' = [a \in Agents |-> IF a \in listed THEN 0 ELSE streak[a]]
     /\ listed' = {}
     /\ UNCHANGED <<due_dl, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, rec, seen, lim, label, byPerson, cp, pp, noted, due, wkey,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, seen, lim, label, byPerson, cp, pp, noted, due, wkey,
                    req, pend, restarts, stored, ownGone, pressedOn, grants, wrong, far, room, where,
                    mv, moves, held>>
 
@@ -1006,7 +1038,7 @@ Hold(a) ==
     /\ ~acct[a]
     /\ ~(Break = "RefuseFinished" /\ reported[a])
     /\ held' = [held EXCEPT ![a] = lim[a]]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, far, room, where, mv, mvBy>>
 
 \* The Mover's one move, decided on the newest record: drained, ended, the conversation
@@ -1047,7 +1079,7 @@ MoveAct(a) ==
           /\ step' = [step EXCEPT ![a] = "prompt"]
           /\ pp' = [pp EXCEPT ![a] = TRUE]
           /\ UNCHANGED lim
-    /\ UNCHANGED <<n, win, near, autos, hits, hitLim, menus, outside, rec, seen, label,
+    /\ UNCHANGED <<n, win, wm, near, autos, hits, hitLim, menus, outside, rec, seen, label,
                    byPerson, cp, goes, noted, due, wkey, req, pend, restarts, stored, ownGone,
                    pressedOn, streak, grants, far, room, mv, mvBy, held, limConv, limWhere>>
 
@@ -1057,12 +1089,13 @@ MoveAct(a) ==
 Mark(a) ==
     /\ Break # "WaitTurn"
     /\ a \in Swept /\ lim[a] = 0 /\ live[a] /\ where[a] = "here" /\ Limited /\ Current(a)
+    /\ Holds(a)
     /\ lim' = [lim EXCEPT ![a] = rec]
     /\ step' = [step EXCEPT ![a] = "idle"]
     /\ acct' = [acct EXCEPT ![a] = TRUE]
     /\ limConv' = [limConv EXCEPT ![a] = conv[a]]
     /\ limWhere' = [limWhere EXCEPT ![a] = where[a]]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, cp, pp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, cp, pp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, moveVars>>
 
 \* At the reset a row limited by the account's record alone is not limited any more, and its
@@ -1073,7 +1106,7 @@ AcctEnds(a) ==
     /\ step' = [step EXCEPT ![a] = "none"]
     /\ pp' = [pp EXCEPT ![a] = FALSE]
     /\ acct' = [acct EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, cp, goes, noted,
                    due, wkey, req, pend, restarts, ghosts, moveVars, limConv, limWhere>>
 
 \* A start begins a anew as a new conversation (F-498): its process gone, a person's or a main's
@@ -1086,7 +1119,7 @@ NewSession(a) ==
     /\ Outside
     /\ a \in Renewed /\ ~live[a] /\ step[a] # "move" /\ seen[a] = hits[a]
     /\ \/ Others /\ room /\ where' = [where EXCEPT ![a] = "there"] /\ UNCHANGED grants
-       \/ Admit /\ where' = [where EXCEPT ![a] = "here"] /\ grants' = grants + 1
+       \/ AdmitFor(a) /\ where' = [where EXCEPT ![a] = "here"] /\ grants' = grants + 1
     /\ conv' = [conv EXCEPT ![a] = @ + 1]
     /\ live' = [live EXCEPT ![a] = TRUE]
     /\ cc' = [cc EXCEPT ![a] = "working"]
@@ -1094,7 +1127,7 @@ NewSession(a) ==
     /\ stale' = [stale EXCEPT ![a] = FALSE]
     /\ autos' = [autos EXCEPT ![a] = 0]
     /\ blind' = [blind EXCEPT ![a] = FALSE]
-    /\ UNCHANGED <<n, win, near, hits, hitLim, menus, rec, rowVars, due, wkey, req, pend,
+    /\ UNCHANGED <<n, win, wm, near, hits, hitLim, menus, rec, rowVars, due, wkey, req, pend,
                    restarts, stored, ownGone, pressedOn, streak, moves, wrong, far, room, mv,
                    mvBy, held, reported, startVars, acct, poolVars, limConv, limWhere>>
 
@@ -1113,7 +1146,7 @@ Foreign(a) ==
     /\ listed' = listed \ {a}
     /\ asked' = [asked EXCEPT ![a] = FALSE]
     /\ UNCHANGED <<amoves, due_dl, dlMove>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, label, byPerson, goes, noted, due,
                    wkey, req, pend, restarts, ghosts, moveVars, limConv, limWhere>>
 
 \* Usage reads a moved agent's transcript under the other account, where the move copied it with
@@ -1125,7 +1158,7 @@ ReadCopied(a) ==
     /\ Break = "CopiedMarks"
     /\ where[a] = "there" /\ hits[a] > 0
     /\ wrong' = wrong \cup {"marked another account"}
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, grants, moves, moveVars>>
 
 \* Delegates reads a headless delegate's turn from its stream: the `result` that ends the turn
@@ -1137,7 +1170,7 @@ Report(a) ==
     /\ cc[a] = "done" \/ (Break = "LimitReport" /\ cc[a] = "hit")
     /\ reported' = [reported EXCEPT ![a] = TRUE]
     /\ wrong' = IF cc[a] = "hit" THEN wrong \cup {"reported a limit"} ELSE wrong
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, grants, moves, moveVars, startVars, blind,
                    acct, poolVars, sessVars>>
 
@@ -1146,7 +1179,7 @@ Report(a) ==
 StartAsked ==
     /\ Starts /\ sr = "none"
     /\ sr' = "new"
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, moveVars, reported, sAt, sp, blind, acct, poolVars, sessVars>>
 
 \* Its owner picks its account on Usage's record (Usage.pick): another usable account with
@@ -1157,12 +1190,12 @@ Pick ==
     /\ sr \in {"new", "again"}
     /\ CASE Others /\ room ->
               sr' = "there" /\ UNCHANGED <<sAt, sp, grants>>
-         [] Limited ->
+         [] LimitsStart ->
               /\ sr' = "waiting" /\ sAt' = rec /\ sp' = TRUE
               /\ UNCHANGED grants
          [] OTHER ->
               sr' = "granted" /\ grants' = grants + 1 /\ UNCHANGED <<sAt, sp>>
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, blind,
                    acct, poolVars, sessVars>>
 
@@ -1171,7 +1204,7 @@ AnswerWait ==
     /\ Outside
     /\ sr = "waiting" /\ sp
     /\ sp' = FALSE
-    /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
                    moveVars, reported, sr, sAt, blind, acct, poolVars, sessVars>>
 
 \* ... or "leave": the row is refused, `left`, and nothing starts.
@@ -1179,14 +1212,14 @@ AnswerLeave ==
     /\ Outside
     /\ sr = "waiting" /\ sp
     /\ sr' = "left" /\ sp' = FALSE
-    /\ UNCHANGED <<n, win, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, rec, rowVars, due, wkey, req, pend, restarts, ghosts,
                    moveVars, reported, sAt, blind, acct, poolVars, sessVars>>
 
 \* Its deadline, the reset plus the margin, takes the default, the wait, as the framework's.
 WaitDefault ==
     /\ sr = "waiting" /\ sp /\ Passed(sAt)
     /\ sp' = FALSE
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    ghosts, moveVars, reported, sr, sAt, blind, acct, poolVars, sessVars>>
 
 \* At the reset plus the margin, its prompt answered or its default taken, the owner picks again
@@ -1196,7 +1229,7 @@ StartAtReset ==
     /\ IF Break = "NoRepick"
        THEN sr' = "granted" /\ grants' = grants + 1
        ELSE sr' = "again" /\ UNCHANGED grants
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, req, pend, restarts,
                    stored, ownGone, pressedOn, streak, wrong, moveVars, moves, reported, sAt, sp,
                    blind, acct, poolVars, sessVars>>
 
@@ -1206,7 +1239,7 @@ Answer ==
     /\ IF Admit
        THEN req' = "granted" /\ grants' = grants + 1
        ELSE req' = "refused" /\ UNCHANGED grants
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, rowVars, due, wkey, pend, restarts, stored,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, rowVars, due, wkey, pend, restarts, stored,
                    ownGone, pressedOn, streak, wrong, moveVars, moves>>
 
 \* A restart of the framework: its memory goes, every row stays.
@@ -1221,13 +1254,13 @@ Restart ==
     \* A start's row stays: a waiting one's timer is set again from it, and one picked again
     \* at its reset waits to be picked again. A start whose row was not yet written is cut.
     /\ sr' = CASE sr = "new" -> "cut" [] sr = "again" -> "waiting" [] OTHER -> sr
-    /\ UNCHANGED <<n, win, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
+    /\ UNCHANGED <<n, win, wm, near, ccVars, outside, rec, seen, lim, label, byPerson, cp, goes, noted,
                    due, wkey, req, ghosts, moveVars, reported, sAt, sp, blind, acct, poolVars, sessVars>>
 
 -----------------------------------------------------------------------------
 
 Init ==
-    /\ n = 0 /\ win = "open" /\ near = FALSE /\ far = FALSE
+    /\ n = 0 /\ win = "open" /\ wm = "account" /\ near = FALSE /\ far = FALSE
     /\ room \in IF Others THEN BOOLEAN ELSE {FALSE}
     /\ where = [a \in Agents |-> "here"]
     /\ mv = [a \in Agents |-> 0]
@@ -1337,7 +1370,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* What must hold *)
 
 TypeOK ==
-    /\ n \in Limits /\ win \in {"open", "closed"} /\ near \in BOOLEAN
+    /\ n \in Limits /\ win \in {"open", "closed"} /\ wm \in {"account", "model"}
+    /\ near \in BOOLEAN
     /\ cc \in [Agents -> {"working", "done", "hit", "idle"}]
     /\ screen \in [Agents -> {"input", "menu", "wait"}]
     /\ live \in [Agents -> BOOLEAN] /\ autos \in [Agents -> Nat]
@@ -1375,7 +1409,17 @@ LimitNotReport == "reported a limit" \notin wrong
 NeverSpends == "spent unasked" \notin wrong
 
 \* No start, resume or lease is granted on an account its record says limited.
-NoStartOnLimited == [][grants' > grants => ~Limited]_vars
+NoStartOnLimited ==
+    [][grants' > grants =>
+         \/ ~LimitsStart
+         \* (F-564) a resume of an agent on another model than the window's
+         \/ \E a \in OtherModel : ~live[a] /\ live'[a] /\ ~(Limited /\ InScope(a))]_vars
+
+\* (F-564) A model's window holds no agent and no start on another model: no row of theirs is
+\* marked by it, and no start of theirs waits for it.
+OwnModelOnly ==
+    /\ \A a \in OtherModel : ~(acct[a] /\ lim[a] = n /\ wm = "model")
+    /\ (sr = "waiting" /\ sAt = n /\ wm = "model") => ~StartOther
 
 \* ... and a word's resume is never admitted while the account is limited.
 NoResumeOnLimited == "resumed while limited" \notin wrong

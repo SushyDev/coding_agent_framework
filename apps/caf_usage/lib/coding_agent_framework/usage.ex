@@ -20,7 +20,10 @@ defmodule CodingAgentFramework.Usage do
     one to `take/4`. The `StopFailure` hook's input is not one: it carries no reset (F-181's
     new-1), so it is evidence of the agent's turn only, `Sessions`'. It sets the
     account's `limited_until` (the reset), `limit_window`, `can_spend` and `evidence` (where it
-    came from); a later reset replaces it, and one read late never shortens it.
+    came from); a later reset replaces it, and one read late never shortens it. A model
+    family's limit (`seven_day_opus`) is not the account's: it goes under its family in
+    `model_limits` (F-564), by the same rule, and holds only the agents on that model
+    (`CodingAgentFramework.Usage.Limit.holds?/2`, `Room.room/3`'s `model:`).
 
   Each window comes from the newest source that has it (F-309): a reading that lacks a window
   keeps the row's, and one that has it replaces it unless the row's is newer. The weekly
@@ -61,7 +64,7 @@ defmodule CodingAgentFramework.Usage do
     {:used, :resets_at, :seen_at, :source},
     {:five_used, :five_resets_at, :five_seen_at, :five_source}
   ]
-  @limit ~w(limited_until limit_window can_spend evidence)a
+  @limit ~w(limited_until limit_window can_spend evidence model_limits)a
   # Seconds within which two readings' resets are the same window (F-455).
   @same_window 600
   # Seconds past a reading's time beyond which its reset is not believed: 7 days and 1 (F-455).
@@ -78,7 +81,8 @@ defmodule CodingAgentFramework.Usage do
   Options: `usable:`, a function of an account's name answering `{:ok, _}` or `:ok` for one a
   launch may run on now and anything else for one it may not (the rule they share is
   `CodingAgentFramework.Logins.usable/3`: prepared and logged in), by default every account;
-  `full_at:`, as `Room.room/3`'s.
+  `full_at:` and `model:` (the new work's model, whose own model limits count), as
+  `Room.room/3`'s.
 
   Answers `{:ok, account}`; `{:refused, {:none_usable, reasons}}`, each account's answer, when
   none is usable; `{:refused, {:allowance, retry_at}}` when every usable one is spent,
@@ -198,7 +202,8 @@ defmodule CodingAgentFramework.Usage do
   the weekly window's `used`, `resets_at`, `seen_at` (ms) and `source` (`"status_line"` or
   `"stream"`), the five-hour one's `five_used`, `five_resets_at`, `five_seen_at` and
   `five_source` (all nil once its reset has passed, `Reading.current/2`), `problem`, and its limit, `limited_until`, `limit_window`, `can_spend` (a
-  boolean) and `evidence` (a map, or nil). An account with no fact has no entry.
+  boolean) and `evidence` (a map, or nil), and `model_limits`, each model family's limit in
+  force (`Usage.Limit.models/1`). An account with no fact has no entry.
   """
   @spec readings(GenServer.server(), keyword) ::
           :unread | {:ok, map} | {:refused, term} | {:unknown, term}
@@ -409,6 +414,7 @@ defmodule CodingAgentFramework.Usage do
   defp kept(%{source: "stream"} = cached), do: %{cached | problem: nil}
   defp kept(%{five_source: "stream"} = cached), do: %{cached | problem: nil}
   defp kept(%{limited_until: at} = cached) when is_integer(at), do: %{cached | problem: nil}
+  defp kept(%{model_limits: m} = cached) when is_binary(m), do: %{cached | problem: nil}
   defp kept(_cached), do: :none
 
   defp base(nil),
@@ -479,6 +485,9 @@ defmodule CodingAgentFramework.Usage do
 
   defp take_limit(row, record, evidence, now) do
     case Limit.parse(record) do
+      {:ok, %{model: family} = limit} when is_binary(family) ->
+        {:ok, take_model(row, family, limit, evidence, now)}
+
       {:ok, limit} ->
         new =
           Map.merge(row, %{
@@ -499,6 +508,27 @@ defmodule CodingAgentFramework.Usage do
       {:malformed, reason} ->
         {:refused, {:malformed, reason}}
     end
+  end
+
+  # F-564: a model family's limit is kept under its family, by the account's rule, never as the
+  # account's (`AccountLimit.tla`'s scope). Limits past their reset are dropped as it writes.
+  defp take_model(row, family, limit, evidence, now) do
+    models =
+      for {f, m} <- Limit.models(row[:model_limits]), m["until"] > now, into: %{}, do: {f, m}
+
+    held = with %{"until" => until} <- models[family], do: %{limited_until: until}
+
+    entry = %{
+      "until" => limit.limited_until,
+      "window" => limit.window,
+      "can_spend" => limit.can_spend,
+      "evidence" => evidence
+    }
+
+    models =
+      if Limit.replaces?(limit, held, now), do: Map.put(models, family, entry), else: models
+
+    %{row | model_limits: if(models == %{}, do: nil, else: JSON.encode!(models))}
   end
 
   # Each headless session's latest `rate_limit_event`, once, on the account its transcript is
@@ -585,7 +615,12 @@ defmodule CodingAgentFramework.Usage do
 
     row
     |> Map.take(@windows ++ @limit ++ [:problem])
-    |> Map.merge(%{can_spend: row.can_spend in [1, true], evidence: evidence})
+    |> Map.merge(%{
+      can_spend: row.can_spend in [1, true],
+      evidence: evidence,
+      model_limits:
+        for({f, m} <- Limit.models(row.model_limits), m["until"] > now, into: %{}, do: {f, m})
+    })
     |> Reading.current(now)
   end
 end

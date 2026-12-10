@@ -6210,6 +6210,29 @@ account's reset. Two rules close every path (`AccountLimit.tla`):
 `_DropOlderReading` and `_KeepMark` fail; `Limit.tla`'s `Break_Limit_CopiedMarks` is the design
 before at the agent's level.
 
+Built in F-564 (F-506's new-17, F-545's new-6): a model's limit is the model's, not the
+account's. A window is the whole account's (`five_hour`, `seven_day`) or one model family's
+(`seven_day_opus`, `seven_day_sonnet`; `Usage.Limit.model/1`). `Usage` keeps a family's limit
+under its family in `model_limits`, by the same rule as the account's, and never as
+`limited_until`. A family's limit holds only the agents whose model names it
+(`Usage.Limit.holds?/2`; an agent with no model is held):
+
+- the healer marks a running delegate only with the account's limit or its own model's
+  (`AccountLimit.tla`'s `MarkOwnModel`), the mark naming the family (`model`), and clears it
+  once `Usage` no longer holds that family's limit;
+- a pick (`Usage.pick/4` and `Room.room/3`, option `model:`) counts a family's limit only for
+  new work on that model: a delegate's or a main's start, a waiting start picked again, and the
+  `Mover`'s move, each for its row's model. So an account with only an Opus limit still takes a
+  Sonnet start or a Sonnet move;
+- the `Scheduler`'s gate (`Usage.Allowance`) reads only the account's limit, as it has no model.
+  A start on a limited model is refused by its pick first, and a limited agent's resume waits
+  for its own limit's reset.
+
+`Limit.tla` gains `OtherModel`, `StartOther`, the window's scope `wm`, `InScope`, `Holds`,
+`LimitsStart`, `AdmitFor` and the invariant `OwnModelOnly`; `Break_Limit_ModelHoldsAll` (the
+design before) fails it. `AccountLimit.tla` gains a scope per window, `Models`, `ModelWins`, a
+mark per model row and `MarkOwnModel`; `Break_AccountLimit_ModelMarksAll` fails it.
+
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
 token, and a scratch config directory; `docs/build-notes/F-181.md` keeps each line):

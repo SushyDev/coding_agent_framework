@@ -73,7 +73,8 @@ defmodule CodingAgentFramework.Limits do
     prompt is a person's, with the symptom `stuck_limit`. An answer before then wins.
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
     an account, from any agent's evidence, marks each running delegate on it with no limit of
-    its own `limited` until that reset (`account`, no line), its step `idle`; once its turn
+    its own `limited` until that reset (`account`, no line), its step `idle`; a model family's
+    limit (`model_limits`, F-564) marks only the delegates on that model; once its turn
     reads ended, `away/4` moves it as above with no word, since it has no turn to go on. A
     delegate at `look` whose move is due is moved before its screen is read. Moved, or at the
     reset plus the margin, its mark clears. With no account to move to, its row says why;
@@ -452,21 +453,23 @@ defmodule CodingAgentFramework.Limits do
   # each running delegate on it with no limit of its own `limited` until that reset, its step
   # `idle` and no line of its own (`account`). `Mailbox` then holds its rows until the reset
   # or its move, and `away/4` moves it where the reset is far and another account has room.
+  # A model family's limit marks only the delegates on that model (F-564, `AccountLimit.tla`'s
+  # MarkOwnModel); the row's `model` names the family, nil for the account's own limit.
   # Answers the names it marked.
   defp mark(s, rows) do
     readings = readings(s)
 
     for row <- rows,
         row.kind == "delegate" and Agents.running?(row) and Agents.limit(row) == nil,
-        %{limited_until: until} = r <- [readings[row.account]],
-        is_integer(until) and until * 1000 > now(s) do
+        {family, r} <- [holding(readings[row.account], row, now(s))] do
       kept = Map.take(Limit.of(row) || %{}, ~w(goes noted))
 
       l =
         Map.merge(kept, %{
-          "until" => until,
-          "window" => r[:limit_window],
-          "spend" => r[:can_spend] == true,
+          "until" => r.until,
+          "window" => r.window,
+          "model" => family,
+          "spend" => r.spend,
           "line" => nil,
           "account" => true,
           "read_on" => row.account,
@@ -1190,13 +1193,44 @@ defmodule CodingAgentFramework.Limits do
 
   defp due?(s, l), do: now(s) >= l["until"] * 1000 + s.margin
 
-  # The account's record no longer holds the mark's limit. With no record read, nothing is known,
-  # so the mark stays.
+  # The account's record no longer holds the mark's limit, of the account or of the mark's model.
+  # With no record read, nothing is known, so the mark stays.
   defp dropped?(s, row, l) do
     case s.usage.() do
-      {:ok, %{readings: readings}} -> (readings[row.account] || %{})[:limited_until] != l["until"]
-      _unread -> false
+      {:ok, %{readings: readings}} ->
+        r = readings[row.account] || %{}
+
+        case l["model"] do
+          nil -> r[:limited_until] != l["until"]
+          family -> (Record.models(r[:model_limits])[family] || %{})["until"] != l["until"]
+        end
+
+      _unread ->
+        false
     end
+  end
+
+  # The limit in force at `now` (ms) on the account's reading `r` that holds the row's model,
+  # the account's own or its model family's, whichever resets last: the row waits for both.
+  # Answers `{family, limit}`, family nil for the account's, or nil for none.
+  defp holding(nil, _row, _now), do: nil
+
+  defp holding(r, row, now) do
+    account =
+      if is_integer(r[:limited_until]),
+        do: [
+          {nil, %{until: r.limited_until, window: r[:limit_window], spend: r[:can_spend] == true}}
+        ],
+        else: []
+
+    models =
+      for {family, %{"until" => until} = m} <- Record.models(r[:model_limits]),
+          Record.holds?(family, Map.get(row, :model)),
+          do: {family, %{until: until, window: m["window"], spend: m["can_spend"] == true}}
+
+    (account ++ models)
+    |> Enum.filter(fn {_, l} -> is_integer(l.until) and l.until * 1000 > now end)
+    |> Enum.max_by(fn {_, l} -> l.until end, fn -> nil end)
   end
 
   defp readings(s) do
