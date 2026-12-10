@@ -191,6 +191,11 @@ defmodule CodingAgentFramework.MoverTest do
   @tag take_bound: 60_000
   test "a row in flight when the old process ends by itself settles before the resume", ctx do
     main = main(ctx)
+    # `Mailbox` settles the row at any cue it is routed, the `Registry`'s every 100 ms among
+    # them, and the resume launches at its next step. So the test holds the `Mover` in its own
+    # launch hook, which `resuming` calls before `Mailbox.launch/4`, to read the rows in a known
+    # order whatever the host's load (F-560).
+    held = hold_launch(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d0", "main", "report one")
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :lost)
     assert {2, text} = Task.await(turn, 10_000)
@@ -201,17 +206,21 @@ defmodule CodingAgentFramework.MoverTest do
     WaiterStandIn.take(main.transcript, main.sid, String.trim_trailing(text), :idle)
     assert {:ok, %{status: 0}} = kill(main.pid, "-KILL")
 
-    # Copied, and the resume waits while the row is sending. The reader's own transcript cue
-    # may settle the row by now: a pass no longer holds the call that showed the row sending.
-    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "resuming"))
+    # Copied, and the resume asks for its launch: the session is still stopped on its own
+    # account, and the row is sending, or delivered if a routed cue settled it already.
+    assert_receive {:launch_held, ^held, mover}, scaled(20_000)
+    assert %{move: "resuming", account: "work", status: "stopped"} = row(ctx, "main")
     assert %{status: status, via: "waiter"} = mrow(ctx, one)
     assert status in ["sending", "delivered"]
-    assert %{account: "work", status: "stopped"} = row(ctx, "main")
 
     assert {:ok, %{again: 0}} =
              mrow_when(ctx, one, &(&1.status == "delivered"), "transcripts:test:work")
 
+    # Released after the settle, as a loaded host orders it: the resume launches with no prompt.
+    MoverSetup.set_launch(ctx, &MoverSetup.launch(ctx.dir, &1))
+    send(mover, {:launch_go, held})
     assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert %{status: "delivered", again: 0} = mrow(ctx, one)
     {args, 0} = System.cmd(program!(:ps), ["-ww", "-o", "args=", "-p", "#{moved.pid}"])
     refute args =~ "report one"
   end
@@ -710,6 +719,28 @@ defmodule CodingAgentFramework.MoverTest do
 
   defp moved?(row, account),
     do: row.move == nil and row.status == "running" and row.account == account
+
+  # Makes the `Mover`'s launch hook wait for the test: at its first call the hook, which runs in
+  # the `Mover`'s own process, announces `{:launch_held, ref, mover}` and waits for
+  # `{:launch_go, ref}`. A hook never released answers unknown, so the wait is bounded. Answers
+  # `ref`.
+  defp hold_launch(ctx) do
+    test = self()
+    ref = make_ref()
+    bound = scaled(60_000)
+
+    MoverSetup.set_launch(ctx, fn row ->
+      send(test, {:launch_held, ref, self()})
+
+      receive do
+        {:launch_go, ^ref} -> MoverSetup.launch(ctx.dir, row)
+      after
+        bound -> {:unknown, :held}
+      end
+    end)
+
+    ref
+  end
 
   # The main session on `work`, with a transcript as Claude Code keeps it, and beside it a
   # directory of its own.
