@@ -562,7 +562,12 @@ framework's hooks deciding:
     job reads dead, and only then is its slot freed (`NoRunUnleased`). The run's call and
     `Jobs` may both read the end, the call's write still on its way when its process ended; a
     row that holds an end keeps it, so the end is the row's once (`EndOnce`). A restart of the
-    framework asks no cancel: its row is owed, and the job runs to its own end;
+    framework asks no cancel: its row is owed, and the job runs to its own end. A run followed
+    (below) asks none either once its wrapper was told `followed` (F-559, `RunFollow.tla`'s
+    `Cut` and `CutKeepsJob`): that wrapper does not end when its stream is cut, but reads its
+    run's row, so a failed write ends only the run's process. The job keeps its lease, and the
+    follow reads its end from the host's status file, as after a restart. A Ctrl-C reads the
+    same as a cut there, so such a job runs to its own end;
   - **a stop of the framework** (F-354, `RemoteRun.tla`'s `Drain` and `StopDrained`) answers
     the wrapper before the hooks' listener goes, never a cut. The plug's process that streams
     a run registers with `Runs.Drain` (the plug's `drain:`), a child right after `Jobs`, so
@@ -5431,7 +5436,13 @@ runs) checks the invariants `NoSecondStart` (no two jobs of a run live at once),
 `LostIsGone` (a run is lost only when its host has no record of its job), `EndIsHosts` and the
 bounded `RunBoundHolds`. Breaks: `PushOnly` (only the stream writes the end, so a crash loses
 it), `FollowNewJob` (the boot sends a new job instead of reading the sent one), `RerunUnsafe`
-and `DeadlineIsLost` (a passed deadline alone marks the run lost).
+and `DeadlineIsLost` (a passed deadline alone marks the run lost). Step `Cut` (F-559) cuts a
+sent run's stream while the framework runs: the run's process ends with no cancel and the
+follow reads its end. Every configuration checks `CutKeepsJob` (no followed job is canceled
+by a cut), and Break `CutCancels` (the cut cancels the job, as `RemoteRun.tla`'s gone step does
+for a run nobody follows) fails it. The cut belongs here, not in `RemoteRun.tla`: what reads
+the end after it is the follow, which only this spec models, and `RemoteRun.tla`'s Break
+`NoCancel` keeps showing why a run nobody follows must cancel.
 
 `TurnCost.tla` (F-487) models a turn's cost row: a transcript grows by lines, an API message's
 lines can be cut across two reads, the reader saves its fold and the rows of what it read in

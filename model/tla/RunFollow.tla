@@ -13,15 +13,17 @@
 (* ask, its job named before the start is sent, and `sent` with the fence *)
 (* of its lease once the job reads started), Runs.Plug and                 *)
 (* `caf-run` (the wrapper reads its run's row by run id until it ends),    *)
-(* Runs.Drain (a stop no longer ends a sent run's stream as exit 69), and  *)
+(* Runs.Drain (a stop no longer ends a sent run's stream as exit 69), the  *)
+(* cut of a sent run's stream while the framework runs (F-559: the run's   *)
+(* process ends with no cancel, and the follow reads its end), and         *)
 (* the host's side of CodingAgentFramework.Jobs (the wrapper's status file *)
 (* named by job id and fence, and the fence `mkdir` that settles a start   *)
 (* sent but not landed as never run).                                      *)
 (*                                                                         *)
 (* Durable: the rows (`row`, `fence`, `reruns`, `told`, `dl`), the host's  *)
 (* jobs (`host`) and whether the host answers (`answers`, which no crash   *)
-(* changes). Volatile: the follow, the pushed end, the grace               *)
-(* and `up`. `Crash` resets only the volatile ones, has no fairness, and   *)
+(* changes). Volatile: the follow, the pushed end, the grace,              *)
+(* the stream and `up`. `Crash` resets only the volatile ones, has no fairness, and   *)
 (* comes at most MaxCrashes times; `Recover` is weakly fair. The waiter's  *)
 (* own steps (the wrapper asking again) get no fairness: the run ends and  *)
 (* its waiter is told whether or not the wrapper still asks.               *)
@@ -29,7 +31,16 @@
 (* A job's states on its host, per fence: "none" (nothing sent), "pending" *)
 (* (the start sent, not landed), "live" (its pid runs), "ended" (its       *)
 (* status file holds its exit), "fenced" (the framework took the fence:    *)
-(* it never starts) and "gone" (the host lost it: no pid, no status file). *)
+(* it never starts), "gone" (the host lost it: no pid, no status file)    *)
+(* and "canceled" (the framework ended it on its host, Jobs.cancel/2).     *)
+(*                                                                         *)
+(* A cut (F-559) ends a sent run's stream while the framework runs: a     *)
+(* write to its wrapper fails under load, or the wrapper went. The wrapper *)
+(* was told `followed`, so it reads its run's row (`follow=run-<id>`)      *)
+(* instead of ending. The job is not canceled: the follow reads its end    *)
+(* from the row and the host's status file, as after a restart.            *)
+(* RemoteRun.tla's gone step keeps the cancel for a run nobody follows;    *)
+(* its Break `NoCancel` shows why that run must cancel.                    *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value changes one rule and has *)
 (* a Break_RunFollow_<value>.cfg that TLC must fail.                       *)
@@ -51,7 +62,8 @@ Breaks == {
     "PushOnly",       \* the end is pushed down the stream, never written; no follow at boot
     "FollowNewJob",   \* the boot follow sends a new job beside the live one
     "RerunUnsafe",    \* a rerun of a kind not safe to repeat, or without the host's proof
-    "DeadlineIsLost"  \* a passed deadline marks the run lost while its job lives
+    "DeadlineIsLost", \* a passed deadline marks the run lost while its job lives
+    "CutCancels"      \* a cut stream cancels its job, as for a run nobody follows
 }
 
 ASSUME Break \in Breaks /\ Safe \subseteq Runs
@@ -63,7 +75,8 @@ None == {}
 
 Fences == 1..2
 Open == {"queued", "sent"}
-Final == {"ended", "lost", "refused", "unknown"}
+\* "canceled": the row ends `ended unknown canceled`, a job the framework ended on its host.
+Final == {"ended", "lost", "refused", "unknown", "canceled"}
 NoRecord == {"none", "fenced", "gone"}
 
 VARIABLES
@@ -78,14 +91,15 @@ VARIABLES
     follow,  \* r -> "none", "sending" (the job named, its start not yet sent) or "on"
     pushed,  \* r -> the end was pushed down the stream (PushOnly)
     miss,    \* r -> the host had no record of the job at the last probe (the grace)
+    stream,  \* r -> a request streams the run to its wrapper
     now,     \* the clock
     down,    \* how many ticks the framework has been down
     crashes  \* how many times it crashed
 
 durable == <<row, fence, reruns, told, dl, host, answers>>
-volatile == <<up, follow, pushed, miss>>
-vars == <<row, fence, reruns, told, dl, host, answers, up, follow, pushed, miss, now, down,
-          crashes>>
+volatile == <<up, follow, pushed, miss, stream>>
+vars == <<row, fence, reruns, told, dl, host, answers, up, follow, pushed, miss, stream, now,
+          down, crashes>>
 
 Min(a, b) == IF a < b THEN a ELSE b
 
@@ -104,6 +118,7 @@ Init ==
     /\ follow = [r \in Runs |-> "none"]
     /\ pushed = [r \in Runs |-> FALSE]
     /\ miss = [r \in Runs |-> FALSE]
+    /\ stream = [r \in Runs |-> FALSE]
     /\ now = 0
     /\ down = 0
     /\ crashes = 0
@@ -117,6 +132,7 @@ Ask(r) ==
     /\ row' = [row EXCEPT ![r] = "queued"]
     /\ dl' = [dl EXCEPT ![r] = Min(now + Bound, MaxTime)]
     /\ follow' = [follow EXCEPT ![r] = "on"]
+    /\ stream' = [stream EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<fence, reruns, told, host, answers, up, pushed, miss, now, down, crashes>>
 
 \* The wrapper asks again after a restart (F-414): its row is still queued. A waiter's step.
@@ -125,7 +141,24 @@ Reask(r) ==
     /\ row[r] = "queued"
     /\ follow[r] = "none"
     /\ follow' = [follow EXCEPT ![r] = "on"]
+    /\ stream' = [stream EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<durable, up, pushed, miss, now, down, crashes>>
+
+\* F-559: the stream of a sent run is cut while the framework runs (a write to its wrapper
+\* fails). Its wrapper was told `followed`, so it reads the run's row from now. The run's
+\* process ends with no cancel: the job runs on under its lease, and the follow, which takes
+\* the run at the detach, reads its end (Probe). Under CutCancels the cut cancels the job, as
+\* the gone step of a run nobody follows does (RemoteRun.tla): it is ended on its host.
+Cut(r) ==
+    /\ up
+    /\ stream[r]
+    /\ row[r] = "sent"
+    /\ stream' = [stream EXCEPT ![r] = FALSE]
+    /\ IF Break = "CutCancels" /\ host[r][fence[r]] \in {"pending", "live"}
+         THEN host' = [host EXCEPT ![r][fence[r]] = "canceled"]
+         ELSE UNCHANGED host
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, up, follow, pushed, miss, now, down,
+                   crashes>>
 
 \* The lease came: the row names the job (`Runs.Follow.job/4`) before its start is sent. The
 \* row stays queued: it is written sent only once the job reads started (Probe).
@@ -136,7 +169,7 @@ Send(r) ==
     /\ fence[r] = 0
     /\ fence' = [fence EXCEPT ![r] = 1]
     /\ follow' = [follow EXCEPT ![r] = "sending"]
-    /\ UNCHANGED <<row, reruns, told, dl, host, answers, up, pushed, miss, now, down, crashes>>
+    /\ UNCHANGED <<row, reruns, told, dl, host, answers, up, pushed, miss, stream, now, down, crashes>>
 
 \* The start goes to the host, under the fence the row names.
 Launch(r) ==
@@ -144,7 +177,7 @@ Launch(r) ==
     /\ follow[r] = "sending"
     /\ host' = [host EXCEPT ![r][fence[r]] = "pending"]
     /\ follow' = [follow EXCEPT ![r] = "on"]
-    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, up, pushed, miss, now, down, crashes>>
+    /\ UNCHANGED <<row, fence, reruns, told, dl, answers, up, pushed, miss, stream, now, down, crashes>>
 
 \* The host's steps: a start lands, a job ends and writes its status file, or the host loses it.
 Land(r, f) ==
@@ -207,6 +240,10 @@ Probe(r) ==
                     THEN pushed' = [pushed EXCEPT ![r] = TRUE] /\ UNCHANGED row
                     ELSE row' = [row EXCEPT ![r] = "ended"] /\ UNCHANGED pushed
                /\ UNCHANGED <<fence, reruns, told, host, follow, miss, dl>>
+          \* A job the framework canceled is its run's end, `ended unknown canceled`.
+          [] s = "canceled" ->
+               /\ row' = [row EXCEPT ![r] = "canceled"]
+               /\ UNCHANGED <<fence, reruns, told, host, follow, pushed, miss, dl>>
           [] s = "live" /\ row[r] = "queued" ->
                /\ row' = [row EXCEPT ![r] = "sent"]
                /\ UNCHANGED <<fence, reruns, told, host, follow, pushed, miss, dl>>
@@ -224,7 +261,7 @@ Probe(r) ==
           \* A live sent job is followed on, and a queued row with no record of its job waits
           \* for its deadline: nothing to write.
           [] OTHER -> FALSE
-    /\ UNCHANGED <<answers, up, now, down, crashes>>
+    /\ UNCHANGED <<answers, up, stream, now, down, crashes>>
 
 \* The deadline passed. A queued row with no job, or whose job the host reads no record of, is
 \* refused. A host that does not answer ends the row unknown, so its waiter is never left with
@@ -255,7 +292,7 @@ Sweep(r) ==
               /\ dl' = [dl EXCEPT ![r] = Min(now + Ext, MaxTime)]
               /\ follow' = [follow EXCEPT ![r] = IF @ = "none" THEN "on" ELSE @]
               /\ UNCHANGED row
-    /\ UNCHANGED <<fence, reruns, told, host, answers, pushed, miss, up, now, down, crashes>>
+    /\ UNCHANGED <<fence, reruns, told, host, answers, pushed, miss, stream, up, now, down, crashes>>
 
 \* The framework tells the waiter the run's end: from the row, or under PushOnly from the
 \* pushed end alone, which only then is written. Weakly fair: a tell that fails is told again
@@ -279,6 +316,7 @@ Crash ==
     /\ follow' = [r \in Runs |-> "none"]
     /\ pushed' = [r \in Runs |-> FALSE]
     /\ miss' = [r \in Runs |-> FALSE]
+    /\ stream' = [r \in Runs |-> FALSE]
     /\ crashes' = crashes + 1
     /\ down' = 0
     /\ UNCHANGED <<durable, now>>
@@ -302,7 +340,7 @@ Recover ==
                               THEN [host[r] EXCEPT ![fence[r] + 1] = "pending"]
                               ELSE host[r]]
          ELSE UNCHANGED <<fence, host>>
-    /\ UNCHANGED <<row, reruns, told, dl, answers, pushed, miss, now, down, crashes>>
+    /\ UNCHANGED <<row, reruns, told, dl, answers, pushed, miss, stream, now, down, crashes>>
 
 \* Time passes. While the framework runs, its timer fires at each open row's deadline, so the
 \* clock waits for the sweep there; while it is down, at most RestartBound ticks pass.
@@ -322,11 +360,12 @@ Done ==
 Next ==
     \/ \E r \in Runs :
         \/ Ask(r) \/ Reask(r) \/ Send(r) \/ Launch(r) \/ Probe(r) \/ Sweep(r) \/ Tell(r)
-        \/ Away(r) \/ Back(r)
+        \/ Cut(r) \/ Away(r) \/ Back(r)
         \/ \E f \in Fences : Land(r, f) \/ Exit(r, f) \/ Vanish(r, f)
     \/ Crash \/ Recover \/ Tick \/ Done
 
-\* No fairness on Ask and Reask (the waiter's), Vanish, Away and Back (the host's), or Crash.
+\* No fairness on Ask and Reask (the waiter's), Cut, Vanish, Away and Back (the host's),
+\* or Crash.
 \* Probe and Sweep are strongly fair: a host may stop answering and answer again any number
 \* of times, and the follow reads it again at each interval, so one that answers again and
 \* again is read answering.
@@ -346,12 +385,14 @@ TypeOK ==
     /\ reruns \in [Runs -> 0..1]
     /\ told \in [Runs -> {"none", "rerun", "end"}]
     /\ dl \in [Runs -> 0..MaxTime]
-    /\ host \in [Runs -> [Fences -> {"none", "pending", "live", "ended", "fenced", "gone"}]]
+    /\ host \in [Runs -> [Fences -> {"none", "pending", "live", "ended", "fenced", "gone",
+                                        "canceled"}]]
     /\ answers \in [Runs -> BOOLEAN]
     /\ up \in BOOLEAN
     /\ follow \in [Runs -> {"none", "sending", "on"}]
     /\ pushed \in [Runs -> BOOLEAN]
     /\ miss \in [Runs -> BOOLEAN]
+    /\ stream \in [Runs -> BOOLEAN]
     /\ now \in 0..MaxTime
     /\ down \in 0..RestartBound
     /\ crashes \in 0..MaxCrashes
@@ -368,6 +409,10 @@ LostIsGone == \A r \in Runs : row[r] = "lost" => Proof(r)
 
 \* The end a row holds is its current job's, read from the host.
 EndIsHosts == \A r \in Runs : row[r] = "ended" => host[r][fence[r]] = "ended"
+
+\* F-559: no followed job is canceled by a cut. Nothing else in this spec cancels, so no job
+\* of a run is ever ended on its host by the framework, and the run's end is its job's own.
+CutKeepsJob == \A r \in Runs : \A f \in Fences : host[r][f] # "canceled"
 
 \* An open row's wait never passes its deadline by more than the restart bound.
 RunBoundHolds == \A r \in Runs : row[r] \in Open => now <= dl[r] + RestartBound
