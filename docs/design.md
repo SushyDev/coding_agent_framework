@@ -4729,13 +4729,48 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   findings). Each move is a row of the records' history (`Store`'s `<table>_facts`, "The
   boxes"), with the mover (`event`, `operator`, `main` or `records`) and a reason that is never
   empty (`StatusMovesLegal`, an action property; Breaks `Jump` and `NoReason`).
+- **An app's own table** (decided by the operator, 2026-12-10, F-558). The table above is the
+  default, caf's feature table. "`landed` is final" is that table's rule, not a rule for every
+  app: an embedding app may give its own table, with no final state, and reopen a done item.
+  The rest holds for every table: one store, keys never reused, aliases, typed links, the
+  cycle check in the write, and a history row for every move with its mover and a reason.
+  `Records.tla` takes the table as constants, so `StatusMovesLegal`, `KeysUnique`,
+  `ContainsAcyclic` and `NoLostLink` read no state by name; `Records_AppTable` checks the
+  app's table below, and `FinalStays` that no final state is left. The config's
+  `parts: %{records: %{table: …, guards: …}}`:
+  - **`table`**: `states`, `finals` (possibly none), `create` (the state a create writes),
+    `edges` as `{from, to, :event | :hand}`, and `events` (the state a start's role, or a
+    proof linked `proves`, moves a feature to; an event its table does not name moves
+    nothing). An edge `{state, :left, :hand}` goes back to the state the feature left, so a
+    move into `state` keeps it (`blocked_from`). `Records.Status.new/1` checks it at the
+    start: an unknown state, an edge out of a final state, or a create state not in the table
+    is refused `{:bad, …}`, and the part does not start. No table is caf's table, unchanged.
+  - **`guards`**: `{module, opts}`. `module.guard(record, move, links, opts)` is called in
+    every status move's write, in its transaction, with `move` as `%{from, to, mover, by,
+    reason}` and every link of the record as `get` gives them. It answers `:ok` or
+    `{:refused, reason}`, and a refusal is the move's answer: nothing is written. An event's
+    move the guard refuses is kept `event_not_moved` with the refusal in its reason. A guard
+    checked before the write is not enough: a child linked between the check and the write
+    closes the parent with an open child (`GuardsHeld`; `Break_Records_GuardAtAsk`).
+  - `Records.moves/3` names the states a feature may move to now by the table; the guards are
+    read only by the move.
+
+  The app's table: `backlog`, `active`, `blocked`, `done` and `dropped`, none final, created
+  in `backlog`. A builder's start moves `backlog → active` (its guard asks for a priority;
+  "someday" is a priority value). The app's own call moves an item to `blocked` when it opens
+  a `blocks` link to it from an open item, keeping the state it left, and back to that state
+  once every blocker is closed: caf moves nothing on a link by itself. `done` needs the type's
+  evidence and every child closed, and a drop every child closed (guards). A reopen moves
+  `done` or `dropped` back to `backlog`, refused while anything still runs on the item or
+  while its parent is closed (guards).
 - **Links** are typed and directed, from a fixed set: `contains`, `proves`, `relates`,
   `blocks`, `supersedes`, `split_from`. Any kind links to any kind, its own included, and no
   link is required. A link to the same pair and type twice is one link. The one writer checks a
-  link in the transaction that writes it: both ends there and not deleted, and, for `contains`,
-  no cycle with the links written (`ContainsAcyclic`): nothing contains itself, however
-  indirectly. A check before the write is not enough: two calls that each close half of a cycle
-  both pass it (`Break_Records_CheckAtAsk`). A refused link answers `{:refused, {:cycle,
+  link in the transaction that writes it: both ends there and not deleted, and, for `contains`
+  and `blocks` (F-558), no cycle with the links of its type written (`ContainsAcyclic`,
+  `BlocksAcyclic`): nothing contains or blocks itself, however indirectly. A check before the
+  write is not enough: two calls that each close half of a cycle both pass it
+  (`Break_Records_CheckAtAsk`). A refused link answers `{:refused, {:cycle,
   path}}`, the path as keys.
 - **A deleted record keeps its links** (`NoLostLink`; `Break_Records_DropLinks`). A link whose
   end is a tombstone reads broken, with the tombstone's key and its last title, until someone
@@ -5054,7 +5089,8 @@ links, status moves by hand and the verb. F-430b builds the request's mark (`rec
 sweep after a start. F-431 builds the moves by events on starts and proofs. F-431b keeps the
 branches a landing merged (`Mains.landed/2`); the moves to `landing` and `landed` stay by hand
 until `Stacks` announces them. F-432 imports old keys as aliases, with their records. F-492
-builds the repo acts.
+builds the repo acts. F-558 gives an app its own status table and guards, and checks `blocks`
+links for cycles.
 
 ## State that never lags or lies
 

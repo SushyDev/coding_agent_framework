@@ -16,8 +16,9 @@ defmodule CodingAgentFramework.Records do
   that writes it: both ends there and not deleted, and, for `contains`, no cycle with the links
   written (`ContainsAcyclic`). A delete keeps every link, which then reads broken.
 
-  **A feature's status** moves only along `CodingAgentFramework.Records.Status`'s table, by
-  hand with a reason, each move a row of the history with its mover and reason
+  **A feature's status** moves only along its table (`CodingAgentFramework.Records.Status`:
+  caf's feature table, or the app's own, F-558), when the app's guard holds, by hand with a
+  reason, each move a row of the history with its mover and reason
   (`StatusMovesLegal`). `role:` names who a caller is: `"operator"` and `"main"` move by hand;
   anyone else's move is refused.
 
@@ -69,8 +70,13 @@ defmodule CodingAgentFramework.Records do
   @doc """
   Starts it. Options: `db:` (its SQLite path); optionally `notify:` (a function of one cue),
   `clock:` (a function answering ms), `role:` (a function of a caller's name answering
-  `"operator"`, `"main"` or anything else; everyone is a `"main"` by default) and `prefixes:`
-  (each project's prefix, `%{"app" => "CAT"}`). The request rule (F-430b) reads requests only
+  `"operator"`, `"main"` or anything else; everyone is a `"main"` by default), `prefixes:`
+  (each project's prefix, `%{"app" => "CAT"}`), `table:` (an app's status table,
+  `CodingAgentFramework.Records.Status.new/1`; caf's feature table by default) and `guards:`
+  (`{module, opts}`: `module.guard(record, move, links, opts)` is called in each status move's
+  write, `move` as `%{from, to, mover, by, reason}` and `links` as `get/2`'s, every one, and
+  answers `:ok` or `{:refused, reason}`, the move's answer). A bad table or guards stop the
+  start with `{:bad, why}`. The request rule (F-430b) reads requests only
   when given `intake_db:` and `mailbox_db:` (the files of `Intake`'s and `Mailbox`'s tables),
   `host:`, `agent:` (`fun(account, session_id) -> name | nil`) and optionally `intake:` (a
   function answering the host's `Intake`, which keeps its place in the prompts, reader
@@ -106,7 +112,7 @@ defmodule CodingAgentFramework.Records do
   @doc """
   Writes a record of `fields`: `kind` and `title` (one line), and optionally `body`, `project`,
   `meta` (a map) and, for a feature, `priority` (an integer from 0, lower first). A feature
-  starts in `triage`. Answers `{:ok, record}`, or `{:refused, {:bad, field}}`.
+  starts in the table's `create` state (`triage` by default). Answers `{:ok, record}`, or `{:refused, {:bad, field}}`.
   """
   @spec create(GenServer.server(), String.t(), map) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -149,7 +155,8 @@ defmodule CodingAgentFramework.Records do
   @doc """
   Links `from` to `to` by `type`, checked in the write: `{:ok, :written}`, `{:ok, :already}`,
   `{:refused, {:bad, :type}}`, `{:refused, {:no_record, key}}`, `{:refused, {:deleted, key}}`,
-  or `{:refused, {:cycle, keys}}` for a `contains` that would close a cycle, `keys` its path.
+  or `{:refused, {:cycle, keys}}` for a `contains` or a `blocks` that would close a cycle of
+  its type, `keys` its path.
   """
   @spec link(GenServer.server(), String.t(), String.t(), String.t(), String.t()) ::
           {:ok, :written | :already} | {:refused, term} | {:unknown, term}
@@ -169,6 +176,17 @@ defmodule CodingAgentFramework.Records do
   @spec move(GenServer.server(), String.t(), String.t(), map) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def move(records, by, key, change), do: call(records, {:move, by, key, change})
+
+  @doc """
+  The states `by` may move feature `key` to now, by the table: `{:ok, %{key: key, status: s,
+  to: states}}`. The app's guards are read only by the move itself.
+
+      {:ok, %{status: "triage", to: ["research", "development", "blocked", "dropped"]}} =
+        Records.moves(records, "app-main", "FEAT-1")
+  """
+  @spec moves(GenServer.server(), String.t(), String.t()) ::
+          {:ok, map} | {:refused, term} | {:unknown, term}
+  def moves(records, by, key), do: call(records, {:moves, by, key})
 
   @doc "Deletes a record, the app's act: a tombstone; its links and aliases stay."
   @spec delete(GenServer.server(), String.t(), String.t(), String.t()) ::
@@ -233,7 +251,9 @@ defmodule CodingAgentFramework.Records do
 
   @impl true
   def init(opts) do
-    with {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
+    with {:ok, table} <- Status.new(opts[:table]),
+         {:ok, guards} <- guards(opts[:guards]),
+         {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, requests} <- requests(opts),
          {:ok, events} <- events(opts) do
       s = %{
@@ -242,6 +262,8 @@ defmodule CodingAgentFramework.Records do
         clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
         role: Keyword.get(opts, :role, fn _ -> "main" end),
         prefixes: Keyword.get(opts, :prefixes, %{}),
+        table: table,
+        guards: guards,
         requests: requests,
         events: events,
         intake: Keyword.get(opts, :intake, fn -> nil end),
@@ -254,6 +276,18 @@ defmodule CodingAgentFramework.Records do
       {:refused, reason} -> {:stop, reason}
     end
   end
+
+  # The app's guards (F-558): `{module, opts}`, the module's `guard/4` called in each move's
+  # write.
+  defp guards(nil), do: {:ok, nil}
+
+  defp guards({module, _opts} = guards) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :guard, 4),
+      do: {:ok, guards},
+      else: {:refused, {:bad, :guards}}
+  end
+
+  defp guards(_guards), do: {:refused, {:bad, :guards}}
 
   # The request reader's sources, when the tree gives them: `Intake`'s and `Mailbox`'s files.
   defp requests(opts) do
@@ -334,22 +368,20 @@ defmodule CodingAgentFramework.Records do
   defp handle_request({:get, key}, _from, s) do
     reply =
       with {:ok, r, form} <- find(s, key) do
-        # At most `@max_list` links of each type and direction, with how many there are.
-        groups =
-          s.db
-          |> Table.links_of(r.id)
-          |> Enum.map(fn {f, t, type} ->
-            if f == r.id, do: {type, :out, t}, else: {type, :in, f}
-          end)
-          |> Enum.group_by(fn {type, dir, _} -> {type, dir} end)
-
-        links =
-          for {_, group} <- Enum.sort(groups),
-              {type, dir, other} <- Enum.take(group, @max_list),
-              do: %{type: type, direction: dir, record: view(s, Table.row(s.db, other))}
-
-        counts = Map.new(groups, fn {group, all} -> {group, length(all)} end)
+        counts = Map.new(link_groups(s, r), fn {group, all} -> {group, length(all)} end)
+        links = link_views(s, r, @max_list)
         {:ok, %{record: r, form: form, links: links, link_counts: counts}}
+      end
+
+    {:reply, reply, s}
+  end
+
+  defp handle_request({:moves, by, key}, _from, s) do
+    reply =
+      with {:ok, r} <- live(s, key),
+           true <- r.kind == "feature" or {:refused, {:not_a_feature, r.key}} do
+        to = Status.moves(s.table, r.status, r.blocked_from, mover(s, by))
+        {:ok, %{key: r.key, status: r.status, to: to}}
       end
 
     {:reply, reply, s}
@@ -414,7 +446,7 @@ defmodule CodingAgentFramework.Records do
           project: f[:project],
           title: title,
           body: f[:body],
-          status: if(feature, do: "triage"),
+          status: if(feature, do: s.table.create),
           priority: f[:priority],
           meta: meta,
           created_by: by,
@@ -422,7 +454,7 @@ defmodule CodingAgentFramework.Records do
           updated_at: now
         )
 
-      fact(s, id, by, "created", nil, to_status: if(feature, do: "triage"))
+      fact(s, id, by, "created", nil, to_status: if(feature, do: s.table.create))
       # `asked: true` marks the caller's newest open request with it (`Records.tla`'s Record).
       marked = if f[:asked] == true, do: mark_newest(s, by, record: id)
       {{:ok, Map.put(view(s, Table.row(s.db, id)), :marked, marked)}, [id]}
@@ -437,8 +469,9 @@ defmodule CodingAgentFramework.Records do
          :ok <- acyclic(s, type, a, b) do
       case Table.link(s.db, a.id, b.id, type, by, s.clock.()) do
         :written ->
-          if type == "proves" and a.kind == "proof" and b.kind == "feature",
-            do: event_move(s, b, "test", by, "#{a.key} proves it")
+          if type == "proves" and a.kind == "proof" and b.kind == "feature" and
+               is_binary(s.table.events["proves"]),
+             do: event_move(s, b, s.table.events["proves"], by, "#{a.key} proves it")
 
           {{:ok, :written}, [a.id, b.id]}
 
@@ -471,7 +504,8 @@ defmodule CodingAgentFramework.Records do
          {:ok, r} <- live(s, key),
          true <- r.kind == "feature" or {:refused, {:not_a_feature, r.key}},
          :ok <- priority("feature", change[:priority]),
-         {:ok, fields} <- status_change(r, change, mover) do
+         {:ok, fields} <- status_change(s, r, change, mover),
+         :ok <- guard(s, r, fields[:status], mover, by, change[:reason]) do
       fields =
         if is_integer(change[:priority]),
           do: [{:priority, change[:priority]} | fields],
@@ -589,7 +623,8 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp tied_event(s, start) do
-    with {:ok, key, to} <- Events.tie(start.meta),
+    with {:ok, key, _} <- Events.tie(start.meta),
+         to when is_binary(to) <- s.table.events[start.meta["role"]] || :untied,
          {:ok, r} <- live(s, key),
          true <- r.kind == "feature" do
       reason = "#{start.meta["role"]} #{start.name} started (#{start.source})"
@@ -603,8 +638,19 @@ defmodule CodingAgentFramework.Records do
   # An event's move of feature `r` to `to` (`Records.tla`'s Event): along its edge from the
   # status it reads, or nothing, with a fact `event_not_moved` naming the status and the target.
   defp event_move(s, r, to, by, reason) do
-    if Status.allowed?(r.status, to, r.blocked_from, "event") do
-      Table.update(s.db, r.id, status: to, blocked_from: nil, updated_at: s.clock.())
+    # A guard's refusal moves nothing, and the event is kept as not moved with its reason.
+    {allowed, reason} =
+      if Status.allowed?(s.table, r.status, to, r.blocked_from, "event") do
+        case guard(s, r, to, "event", by, reason) do
+          :ok -> {true, reason}
+          {:refused, why} -> {false, "#{reason}; guard: #{inspect(why)}"}
+        end
+      else
+        {false, reason}
+      end
+
+    if allowed do
+      Table.update(s.db, r.id, status: to, blocked_from: left(s, r, to), updated_at: s.clock.())
 
       fact(s, r.id, by, "moved", "event",
         from_status: r.status,
@@ -743,7 +789,7 @@ defmodule CodingAgentFramework.Records do
         number: Table.next_number(s.db, "feature"),
         title: title(r.text),
         body: r.text,
-        status: "triage",
+        status: s.table.create,
         meta: JSON.encode!(meta),
         created_by: "records",
         created_at: now,
@@ -751,7 +797,7 @@ defmodule CodingAgentFramework.Records do
       )
 
     fact(s, id, "records", "created", "records",
-      to_status: "triage",
+      to_status: s.table.create,
       reason: "unrecorded_request"
     )
 
@@ -780,36 +826,73 @@ defmodule CodingAgentFramework.Records do
     end
   end
 
+  # A record's links grouped by type and direction, each `{type, direction, other_id}`.
+  defp link_groups(s, r) do
+    s.db
+    |> Table.links_of(r.id)
+    |> Enum.map(fn {f, t, type} -> if f == r.id, do: {type, :out, t}, else: {type, :in, f} end)
+    |> Enum.group_by(fn {type, dir, _} -> {type, dir} end)
+  end
+
+  # Its links as `%{type, direction, record}`, at most `limit` of each type and direction
+  # (nil: every one).
+  defp link_views(s, r, limit) do
+    for {_, group} <- Enum.sort(link_groups(s, r)),
+        {type, dir, other} <- if(limit, do: Enum.take(group, limit), else: group),
+        do: %{type: type, direction: dir, record: view(s, Table.row(s.db, other))}
+  end
+
   defp written({_reply, ids} = done) when is_list(ids), do: done
   defp written(refused), do: {refused, []}
 
   # A move of status: along the table, with a reason; nothing when `to` is not given.
-  defp status_change(_r, %{to: nil}, _mover), do: {:ok, []}
+  defp status_change(_s, _r, %{to: nil}, _mover), do: {:ok, []}
 
-  defp status_change(r, %{to: to} = change, mover) do
+  defp status_change(s, r, %{to: to} = change, mover) do
     cond do
       not is_binary(change[:reason]) or String.trim(change[:reason]) == "" ->
         {:refused, {:no_reason, r.key}}
 
-      not Status.allowed?(r.status, to, r.blocked_from, mover) ->
-        allowed = Status.moves(r.status, r.blocked_from, mover)
+      not Status.allowed?(s.table, r.status, to, r.blocked_from, mover) ->
+        allowed = Status.moves(s.table, r.status, r.blocked_from, mover)
         {:refused, {:not_allowed, %{from: r.status, to: to, allowed: allowed}}}
 
       true ->
-        blocked_from = if to == "blocked", do: r.status
-        {:ok, [status: to, blocked_from: blocked_from]}
+        {:ok, [status: to, blocked_from: left(s, r, to)]}
     end
   end
 
-  defp status_change(_r, _change, _mover), do: {:ok, []}
+  defp status_change(_s, _r, _change, _mover), do: {:ok, []}
 
-  # A `contains` from `a` to `b` closes a cycle when `a` is `b` or `b` contains `a`, however
-  # indirectly, by the links written: read here, in the write's transaction.
-  defp acyclic(_s, type, _a, _b) when type != "contains", do: :ok
+  # The state a move into a blocking state leaves, kept so the feature goes back to it.
+  defp left(s, r, to), do: if(Status.keeps_left?(s.table, to), do: r.status)
+
+  # The app's guard on a status move, in the write's transaction, so it reads the links and
+  # the records as this write sees them (`Records.tla`'s GuardOK, GuardsHeld). Its refusal is
+  # the move's answer; nothing is written.
+  defp guard(%{guards: nil}, _r, _to, _mover, _by, _reason), do: :ok
+  defp guard(_s, _r, nil, _mover, _by, _reason), do: :ok
+
+  defp guard(%{guards: {module, opts}} = s, r, to, mover, by, reason) do
+    move = %{from: r.status, to: to, mover: mover, by: by, reason: reason}
+
+    case module.guard(r, move, link_views(s, r, nil), opts) do
+      :ok -> :ok
+      {:refused, _} = refused -> refused
+      other -> {:refused, {:guard, {:bad_answer, other}}}
+    end
+  rescue
+    error -> {:refused, {:guard, {:raised, Exception.message(error)}}}
+  end
+
+  # A `contains` or a `blocks` from `a` to `b` closes a cycle when `a` is `b` or `b` reaches
+  # `a` by links of that type, however indirectly, by the links written: read here, in the
+  # write's transaction.
+  defp acyclic(_s, type, _a, _b) when type not in ~w(contains blocks), do: :ok
   defp acyclic(_s, _type, a, a), do: {:refused, {:cycle, [a.key, a.key]}}
 
-  defp acyclic(s, _type, a, b) do
-    case path(Table.contains(s.db), [[b.id]], MapSet.new([b.id]), a.id) do
+  defp acyclic(s, type, a, b) do
+    case path(Table.links_by_type(s.db, type), [[b.id]], MapSet.new([b.id]), a.id) do
       nil -> :ok
       ids -> {:refused, {:cycle, [a.key | Enum.map(ids, &key(Table.row(s.db, &1)))]}}
     end
@@ -860,7 +943,7 @@ defmodule CodingAgentFramework.Records do
     conds = [{"deleted_at IS NULL", []}]
 
     with {:ok, conds} <- add(conds, filter[:kind], &kind_cond/1),
-         {:ok, conds} <- add(conds, filter[:status], &status_cond/1),
+         {:ok, conds} <- add(conds, filter[:status], &status_cond(s, &1)),
          {:ok, conds} <- add(conds, filter[:project], &project_cond/1),
          {:ok, conds} <- add(conds, text, &text_cond/1),
          {:ok, conds} <- add(conds, filter[:linked], &linked_cond(s, &1)) do
@@ -899,15 +982,15 @@ defmodule CodingAgentFramework.Records do
   defp project_cond(p) when is_binary(p), do: {:ok, {"project = ?", [p]}}
   defp project_cond(_), do: {:refused, {:bad, :project}}
 
-  defp status_cond(status) when is_binary(status), do: status_cond([status])
+  defp status_cond(s, status) when is_binary(status), do: status_cond(s, [status])
 
-  defp status_cond(statuses) when is_list(statuses) and statuses != [] do
-    if Enum.all?(statuses, &(&1 in Status.all())),
+  defp status_cond(s, statuses) when is_list(statuses) and statuses != [] do
+    if Enum.all?(statuses, &(&1 in Status.all(s.table))),
       do: {:ok, {"status IN (#{Enum.map_join(statuses, ",", fn _ -> "?" end)})", statuses}},
       else: {:refused, {:bad, :status}}
   end
 
-  defp status_cond(_), do: {:refused, {:bad, :status}}
+  defp status_cond(_s, _), do: {:refused, {:bad, :status}}
 
   defp text_cond(text) when is_binary(text) and text != "",
     do:

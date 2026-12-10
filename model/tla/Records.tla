@@ -9,21 +9,28 @@
 (* writer and its tables (records, their links, their aliases, the marks   *)
 (* of the prompts asked), the part's sweep at its start, and the rule it   *)
 (* gives a turn's held Stop. Built in F-430 (the part and its verb), F-431 *)
-(* (the moves by framework events) and F-432 (the import of old keys).    *)
+(* (the moves by framework events), F-432 (the import of old keys) and    *)
+(* F-558 (an app's own table and guards): CodingAgentFramework.Records    *)
+(* and Records.Status.                                                    *)
 (*                                                                         *)
 (* A key is a kind and a number. Each kind has one sequence that only      *)
 (* grows, and a delete leaves the record as a tombstone, so its key is     *)
 (* never handed out again and a link to it, or an alias of it, still names *)
 (* it. A link is asked by a call and written by the one writer, which      *)
 (* checks it in the transaction that writes it: both ends there and not    *)
-(* deleted, and, for `contains`, no cycle with the links written so far.   *)
-(* A link to a record deleted later is kept, and reads broken.             *)
+(* deleted, and, for `contains` and `blocks`, no cycle with the links      *)
+(* written so far. A link to a record deleted later is kept, and reads     *)
+(* broken.                                                                 *)
 (*                                                                         *)
-(* A feature's status moves only along Edges below, by a framework event   *)
-(* (only along EventEdges) or by hand (an operator or a main session),     *)
-(* and each move records who moved it and why. A blocked feature goes      *)
-(* back only to the status it was blocked from, or is dropped. `landed` is *)
-(* final; `dropped` is left only by hand, to `triage`.                     *)
+(* The status table is a constant (F-558; `Records.Status`): its states,   *)
+(* its final states (possibly none), the state a create writes, and its    *)
+(* edges, each taken by an event or by hand only. An edge to "left" goes   *)
+(* back to the state left for a blocking state. A feature's status moves   *)
+(* only along the table, by a framework event (only along event edges) or  *)
+(* by hand (an operator or a main session), when the app's guard holds,    *)
+(* read in the write's own transaction; each move records who moved it    *)
+(* and why. DefaultEdges is caf's feature table, where `landed` is final;  *)
+(* AppEdges is an app's table with no final state, where done reopens.     *)
 (*                                                                         *)
 (* The starts of delegates (F-431): a start is a row another part writes,  *)
 (* pending until it settles as started or never; a started one is tied to  *)
@@ -67,67 +74,84 @@ CONSTANTS
     MaxMoves,     \* status moves, by events and by hand
     MaxRestarts,  \* times the framework goes down
     MaxStarts,    \* starts of delegates the other part writes
-    Break        \* "none", or the guard removed (see Breaks)
+    Statuses,     \* the table's states
+    Finals,       \* the states no edge leaves; possibly none
+    Start,        \* the state a create writes
+    TEdges,       \* the table's edges: <<from, to, how>>, `to` "left" for the state left
+    StartTargets, \* the states a delegate's start may name
+    Guarded,      \* the states the example guard reads the links for
+    Closed,       \* the states the example guard counts as closed
+    Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
     "ReuseKey",      \* a create takes the lowest number no live record holds
     "AliasTaken",    \* an import adds an alias another record already has
-    "CycleAllowed",  \* a contains link is written with no cycle check
+    "CycleAllowed",  \* a contains or blocks link is written with no cycle check
     "CheckAtAsk",    \* the cycle check reads the links when the call asks, not in the write
     "DropLinks",     \* a delete removes the record's links
     "Jump",          \* an event moves a feature to its target from any status
     "NoReason",      \* a move by hand is written with no reason
     "NoRecord",      \* a Stop on an unmarked prompt passes with no record written
     "NoSweep",       \* the part's start writes no record for a turn that ended while it was down
-    "NoKept"         \* a start read again is applied again, its kept outcome not checked
+    "NoKept",        \* a start read again is applied again, its kept outcome not checked
+    "GuardAtAsk"     \* a hand move's guard reads the links when the call asks, not in the write
 }
+
+\* How an edge may be taken: "event" by an event or by hand, "hand" by hand only.
+Hows == {"event", "hand"}
 
 ASSUME Break \in Breaks
 ASSUME "feature" \in Kinds
 ASSUME LinkTypes \subseteq {"contains", "proves", "relates", "blocks", "supersedes", "split_from"}
+ASSUME "left" \notin Statuses /\ "none" \notin Statuses
+ASSUME Finals \subseteq Statuses /\ Start \in Statuses
+ASSUME TEdges \subseteq Statuses \X (Statuses \cup {"left"}) \X Hows
+\* The start's check (`Status.new/1`): no edge leaves a final state.
+ASSUME \A e \in TEdges : e[1] \notin Finals
+ASSUME StartTargets \subseteq Statuses /\ Guarded \subseteq Statuses /\ Closed \subseteq Statuses
 
 Keys == Kinds \X (1..MaxPerKind)
 Features == {k \in Keys : k[1] = "feature"}
 NoKey == <<"none", 0>>
 
-Statuses == {"triage", "research", "development", "review", "test", "landing", "landed",
-             "blocked", "dropped"}
+\* The states a move into keeps the state it left: those with an edge back to it.
+Blocking == {e[1] : e \in {x \in TEdges : x[2] = "left"}}
 
-\* The statuses work goes through, before it lands.
-Active == {"triage", "research", "development", "review", "test", "landing"}
+\* The edges as pairs, "left" read as any state (for Jump's targets and TypeOK).
+EventEdges == {<<e[1], e[2]>> : e \in {x \in TEdges : x[3] = "event"}}
 
-Forward == {<<"triage", "research">>, <<"triage", "development">>,
-            <<"research", "development">>, <<"development", "review">>,
-            <<"development", "test">>, <<"review", "test">>, <<"test", "landing">>,
-            <<"landing", "landed">>}
+\* caf's feature table (the default; `Records.Status`). `landed` is final.
+DefaultStatuses == {"triage", "research", "development", "review", "test", "landing",
+                    "landed", "blocked", "dropped"}
+DefaultActive == {"triage", "research", "development", "review", "test", "landing"}
+DefaultEdges ==
+    {<<e[1], e[2], "event">> :
+        e \in {<<"triage", "research">>, <<"triage", "development">>,
+               <<"research", "development">>, <<"development", "review">>,
+               <<"development", "test">>, <<"review", "test">>, <<"test", "landing">>,
+               <<"landing", "landed">>, <<"review", "development">>,
+               <<"test", "development">>, <<"landing", "development">>}}
+    \cup {<<"research", "triage", "hand">>, <<"development", "research", "hand">>}
+    \cup {<<s, "blocked", "hand">> : s \in DefaultActive}
+    \cup {<<"blocked", "left", "hand">>}
+    \cup {<<s, "dropped", "hand">> : s \in DefaultActive \cup {"blocked"}}
+    \cup {<<"dropped", "triage", "hand">>}
 
-Back == {<<"research", "triage">>, <<"development", "research">>,
-         <<"review", "development">>, <<"test", "development">>,
-         <<"landing", "development">>}
-
-Hold == {<<s, "blocked">> : s \in Active} \cup {<<"blocked", s>> : s \in Active}
-
-Drop == {<<s, "dropped">> : s \in Active \cup {"blocked"}} \cup {<<"dropped", "triage">>}
-
-\* The transition table: every move a feature's status may make.
-Edges == Forward \cup Back \cup Hold \cup Drop
-
-\* The moves a framework event makes: a research delegate starts (triage to
-\* research), a builder starts (to development, again after a review, a test
-\* or the gates), a reviewer starts (review), a proof is linked (test), the
-\* lander's gates run (landing), the merge (landed). An event never blocks,
-\* unblocks, drops or revives.
-EventEdges == Forward \cup {<<"review", "development">>, <<"test", "development">>,
-                            <<"landing", "development">>}
+\* An embedding app's table (F-558): no final state, and done and dropped
+\* reopen to the backlog.
+AppStatuses == {"backlog", "active", "blocked", "done", "dropped"}
+AppEdges ==
+    {<<"backlog", "active", "event">>, <<"active", "backlog", "hand">>,
+     <<"backlog", "blocked", "hand">>, <<"active", "blocked", "hand">>,
+     <<"blocked", "left", "hand">>, <<"active", "done", "hand">>,
+     <<"backlog", "dropped", "hand">>, <<"active", "dropped", "hand">>,
+     <<"blocked", "dropped", "hand">>, <<"done", "backlog", "hand">>,
+     <<"dropped", "backlog", "hand">>}
 
 HandMovers == {"operator", "main"}
 Movers == HandMovers \cup {"event", "records"}
 
-ASSUME EventEdges \subseteq Edges
-
-\* The statuses a start's role moves a feature to: research, builder, reviewer.
-StartTargets == {"research", "development", "review"}
 Starts == 1..MaxStarts
 
 VARIABLES
@@ -136,7 +160,7 @@ VARIABLES
     gone,         \* keys deleted: tombstones
     times,        \* key -> how many records were written under it (ghost)
     status,       \* feature -> its status, "none" before it is made
-    blockedFrom,  \* feature -> the status it was blocked from
+    blockedFrom,  \* feature -> the state it left for a blocking state
     last,         \* feature -> its last move: from, to, by, why
     alias,        \* alias -> the keys it resolves to
     links,        \* the links written: <<from, to, type>>
@@ -156,26 +180,41 @@ VARIABLES
     place,        \* the reader's place: the newest start it read in order (durable)
     done,         \* the starts kept with their outcome (durable)
     pendq,        \* the starts kept pending, read again by id (durable)
-    applied       \* start -> how many moves it made (ghost)
+    applied,      \* start -> how many moves it made (ghost)
+    asked         \* hand moves asked and checked, not yet written (GuardAtAsk only)
 
 startVars == <<starts, src, tie, place, done, pendq, applied>>
 
 vars == <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, pending,
           asks, moves, creates, rq, cut, mark, up, restarts, starts, src, tie, place, done,
-          pendq, applied>>
+          pendq, applied, asked>>
 
 Live == made \ gone
 
-\* The keys reached from S by one contains link or more, within n steps.
-Succ(L, S) == {l[2] : l \in {x \in L : x[3] = "contains" /\ x[1] \in S}}
-RECURSIVE Closure(_, _, _)
-Closure(L, S, n) == IF n = 0 THEN S ELSE Closure(L, S \cup Succ(L, S), n - 1)
-Reach0(L, a) == Closure(L, {a}, Cardinality(Keys))
-Reach1(L, a) == Closure(L, Succ(L, {a}), Cardinality(Keys))
+\* The moves feature f may make now by `hows`: "left" is the state it left.
+Taken(f, hows) == {<<e[1], IF e[2] = "left" THEN blockedFrom[f] ELSE e[2]>> :
+                      e \in {x \in TEdges : x[3] \in hows}}
 
-\* Writing l to L would close a contains cycle: its source is reached from
+\* The keys reached from S by one link of type ty or more, within n steps.
+Succ(L, S, ty) == {l[2] : l \in {x \in L : x[3] = ty /\ x[1] \in S}}
+RECURSIVE Closure(_, _, _, _)
+Closure(L, S, ty, n) == IF n = 0 THEN S ELSE Closure(L, S \cup Succ(L, S, ty), ty, n - 1)
+Reach0(L, a, ty) == Closure(L, {a}, ty, Cardinality(Keys))
+Reach1(L, a, ty) == Closure(L, Succ(L, {a}, ty), ty, Cardinality(Keys))
+
+\* The link types the write checks for cycles.
+Acyclic == {"contains", "blocks"}
+
+\* Writing l to L would close a cycle of its type: its source is reached from
 \* its target, itself included.
-MakesCycle(L, l) == l[3] = "contains" /\ l[1] \in Reach0(L, l[2])
+MakesCycle(L, l) == l[3] \in Acyclic /\ l[1] \in Reach0(L, l[2], l[3])
+
+\* The guard (F-558): an app's predicate, read by the write in its own
+\* transaction, on the record, the move and its links. The design's other
+\* rules never read it, so they hold for any guard; this one stands for the
+\* app's "done needs every child closed", so that it reads what links write.
+Children(f) == {l[2] : l \in {x \in links : x[1] = f /\ x[3] = "contains"}}
+GuardOK(f, to) == to \in Guarded => \A c \in Children(f) \cap Features : status[c] \in Closed
 
 -----------------------------------------------------------------------------
 
@@ -206,6 +245,7 @@ Init ==
     /\ done = {}
     /\ pendq = {}
     /\ applied = [s \in Starts |-> 0]
+    /\ asked = {}
 
 \* The number a create of kind k takes: the sequence's next, which only
 \* grows. Under ReuseKey, the lowest number no live record holds.
@@ -227,9 +267,9 @@ Write(k, by) ==
     /\ next' = [next EXCEPT ![k] = Number(k) + 1]
     /\ times' = [times EXCEPT ![key] = @ + 1]
     /\ IF k = "feature"
-       THEN /\ status' = [status EXCEPT ![key] = "triage"]
+       THEN /\ status' = [status EXCEPT ![key] = Start]
             /\ last' = [last EXCEPT ![key] =
-                          [from |-> status[key], to |-> "triage", by |-> by, why |-> TRUE]]
+                          [from |-> status[key], to |-> Start, by |-> by, why |-> TRUE]]
        ELSE UNCHANGED <<status, last>>
 
 \* A create by hand: an operator or a main session.
@@ -241,7 +281,7 @@ Create(k, by) ==
     /\ Write(k, by)
     /\ creates' = creates + 1
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, rq, cut, mark, up,
-                   restarts>>
+                   restarts, asked>>
 
 \* A delete leaves the record as a tombstone, its links kept.
 Delete(k) ==
@@ -253,7 +293,7 @@ Delete(k) ==
        THEN links' = {l \in links : l[1] # k /\ l[2] # k}
        ELSE UNCHANGED links
     /\ UNCHANGED <<next, made, times, status, blockedFrom, last, alias, kept, pending, asks,
-                   moves, creates, rq, cut, mark, up, restarts>>
+                   moves, creates, rq, cut, mark, up, restarts, asked>>
 
 \* An import adds an old key as an alias of a record.
 AddAlias(a, k) ==
@@ -264,7 +304,7 @@ AddAlias(a, k) ==
     /\ Break = "AliasTaken" \/ alias[a] = {}
     /\ alias' = [alias EXCEPT ![a] = @ \cup {k}]
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, links, kept, pending,
-                   asks, moves, creates, rq, cut, mark, up, restarts>>
+                   asks, moves, creates, rq, cut, mark, up, restarts, asked>>
 
 \* A call asks for a link. Under CheckAtAsk the cycle check runs here, on
 \* the links written so far, and not in the write.
@@ -278,7 +318,7 @@ LinkAsk(l) ==
     /\ pending' = pending \cup {l}
     /\ asks' = asks + 1
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, moves,
-                   creates, rq, cut, mark, up, restarts>>
+                   creates, rq, cut, mark, up, restarts, asked>>
 
 \* The writer writes an asked link, or refuses it, in one transaction: both
 \* ends live and, for contains, no cycle with what is written.
@@ -293,7 +333,7 @@ LinkWrite(l) ==
             /\ kept' = kept \cup {l}
        ELSE UNCHANGED <<links, kept>>
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, asks, moves,
-                   creates, rq, cut, mark, up, restarts>>
+                   creates, rq, cut, mark, up, restarts, asked>>
 
 \* An unlink, broken links too. It counts as a link call.
 Unlink(l) ==
@@ -305,12 +345,13 @@ Unlink(l) ==
     /\ kept' = kept \ {l}
     /\ asks' = asks + 1
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, pending, moves,
-                   creates, rq, cut, mark, up, restarts>>
+                   creates, rq, cut, mark, up, restarts, asked>>
 
-\* The writer moves f to `to`, by `by`, with a reason when `why`.
+\* The writer moves f to `to`, by `by`, with a reason when `why`. A move into
+\* a blocking state keeps the state it left.
 MoveTo(f, to, by, why) ==
     /\ status' = [status EXCEPT ![f] = to]
-    /\ blockedFrom' = IF to = "blocked" THEN [blockedFrom EXCEPT ![f] = status[f]]
+    /\ blockedFrom' = IF to \in Blocking THEN [blockedFrom EXCEPT ![f] = status[f]]
                       ELSE blockedFrom
     /\ last' = [last EXCEPT ![f] = [from |-> status[f], to |-> to, by |-> by, why |-> why]]
     /\ moves' = moves + 1
@@ -318,8 +359,8 @@ MoveTo(f, to, by, why) ==
                    mark, up, restarts>>
 
 \* A framework event (F-431) moves a live feature along its edge, from the
-\* status it reads; from any other status it moves nothing. Under Jump it
-\* moves the feature to its target whatever the status.
+\* status it reads, when the guard holds; else it moves nothing. Under Jump
+\* it moves the feature to its target whatever the status.
 Event(f, to) ==
     /\ UNCHANGED startVars
     /\ up
@@ -327,20 +368,50 @@ Event(f, to) ==
     /\ f \in Live
     /\ IF Break = "Jump"
        THEN to \in {e[2] : e \in EventEdges} /\ to # status[f]
-       ELSE <<status[f], to>> \in EventEdges
+       ELSE <<status[f], to>> \in Taken(f, {"event"})
+    /\ GuardOK(f, to)
     /\ MoveTo(f, to, "event", TRUE)
+    /\ UNCHANGED asked
 
-\* A move by hand, through the verb or the app, along any edge of the table;
-\* a blocked feature goes back only where it was blocked from, or is dropped.
+\* A move by hand, through the verb or the app, along any edge of the table,
+\* its guard read in the write.
 HandMove(f, to, by) ==
     /\ UNCHANGED startVars
+    /\ Break # "GuardAtAsk"
     /\ up
     /\ moves < MaxMoves
     /\ f \in Live
-    /\ <<status[f], to>> \in Edges
-    /\ status[f] = "blocked" => to \in {blockedFrom[f], "dropped"}
+    /\ <<status[f], to>> \in Taken(f, Hows)
+    /\ GuardOK(f, to)
     /\ \E why \in IF Break = "NoReason" THEN BOOLEAN ELSE {TRUE} :
           MoveTo(f, to, by, why)
+    /\ UNCHANGED asked
+
+\* Under GuardAtAsk a move by hand is checked when the call asks: its edge
+\* and its guard, on what is written then.
+HandAsk(f, to, by) ==
+    /\ UNCHANGED startVars
+    /\ Break = "GuardAtAsk"
+    /\ up
+    /\ moves < MaxMoves
+    /\ f \in Live
+    /\ <<status[f], to>> \in Taken(f, Hows)
+    /\ GuardOK(f, to)
+    /\ <<f, to, by>> \notin asked
+    /\ asked' = asked \cup {<<f, to, by>>}
+    /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts>>
+
+\* ... and written later along its edge, its guard not read again.
+HandWrite(f, to, by) ==
+    /\ UNCHANGED startVars
+    /\ up
+    /\ moves < MaxMoves
+    /\ <<f, to, by>> \in asked
+    /\ asked' = asked \ {<<f, to, by>>}
+    /\ f \in Live
+    /\ <<status[f], to>> \in Taken(f, Hows)
+    /\ MoveTo(f, to, by, TRUE)
 
 \* A person asks in a chat; the turn starts, whether or not the framework runs.
 Ask(r) ==
@@ -348,7 +419,7 @@ Ask(r) ==
     /\ rq[r] = "idle"
     /\ rq' = [rq EXCEPT ![r] = "open"]
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, cut, mark, up, restarts>>
+                   pending, asks, moves, creates, cut, mark, up, restarts, asked>>
 
 \* The agent marks its prompt with a feature that is there, or a new one.
 Record(r) ==
@@ -363,7 +434,7 @@ Record(r) ==
           /\ Write("feature", "main")
           /\ mark' = [mark EXCEPT ![r] = <<"feature", Number("feature")>>]
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, creates, rq, cut, up,
-                   restarts>>
+                   restarts, asked>>
 
 \* The records part writes a triage feature from the prompt and marks it:
 \* before any pass of a Stop on an unmarked prompt (`Fallback`), and in its
@@ -376,7 +447,7 @@ Kept(r) ==
     /\ Write("feature", "records")
     /\ mark' = [mark EXCEPT ![r] = <<"feature", Number("feature")>>]
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, creates, rq, cut, up,
-                   restarts>>
+                   restarts, asked>>
 
 Fallback(r) == rq[r] = "open" /\ Kept(r)
 
@@ -391,7 +462,7 @@ StopPass(r) ==
     /\ mark[r] # NoKey \/ Break = "NoRecord"
     /\ rq' = [rq EXCEPT ![r] = "ended"]
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, cut, mark, up, restarts>>
+                   pending, asks, moves, creates, cut, mark, up, restarts, asked>>
 
 \* The framework is down: a Stop hook's post fails and the turn ends.
 Cut(r) ==
@@ -401,7 +472,7 @@ Cut(r) ==
     /\ rq' = [rq EXCEPT ![r] = "ended"]
     /\ cut' = [cut EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, mark, up, restarts>>
+                   pending, asks, moves, creates, mark, up, restarts, asked>>
 
 \* The framework goes down; a call under way is lost, the rows stay.
 Crash ==
@@ -410,6 +481,7 @@ Crash ==
     /\ restarts < MaxRestarts
     /\ up' = FALSE
     /\ pending' = {}
+    /\ asked' = {}
     /\ restarts' = restarts + 1
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, asks,
                    moves, creates, rq, cut, mark>>
@@ -421,7 +493,7 @@ Restart ==
     /\ up' = TRUE
     /\ place' \in 0..place
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, rq, cut, mark, restarts>>
+                   pending, asks, moves, creates, rq, cut, mark, restarts, asked>>
     /\ UNCHANGED <<starts, src, tie, done, pendq, applied>>
 
 \* The other part writes a start: pending (its call under way), started, or
@@ -435,7 +507,7 @@ Announce ==
           /\ tie' = [tie EXCEPT ![starts + 1] = <<f, to>>]
     /\ UNCHANGED <<place, done, pendq, applied>>
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, rq, cut, mark, up, restarts>>
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts, asked>>
 
 \* A pending start settles, whether or not the framework runs.
 Settle(s) ==
@@ -443,7 +515,7 @@ Settle(s) ==
     /\ \E state \in {"started", "never"} : src' = [src EXCEPT ![s] = state]
     /\ UNCHANGED <<starts, tie, place, done, pendq, applied>>
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
-                   pending, asks, moves, creates, rq, cut, mark, up, restarts>>
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts, asked>>
 
 \* The reader reads start s, the next past its place or one kept pending, and
 \* keeps it with its move in one step. A start kept is passed over; under
@@ -459,22 +531,24 @@ ReadStart(s) ==
     /\ IF s \in done /\ Break # "NoKept"
        THEN /\ UNCHANGED <<done, pendq, applied, status, blockedFrom, last, moves>>
             /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending, asks,
-                           creates, rq, cut, mark, up, restarts>>
+                           creates, rq, cut, mark, up, restarts, asked>>
        ELSE IF src[s] = "pending"
        THEN /\ pendq' = pendq \cup {s}
             /\ UNCHANGED <<done, applied, status, blockedFrom, last, moves>>
             /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending, asks,
-                           creates, rq, cut, mark, up, restarts>>
+                           creates, rq, cut, mark, up, restarts, asked>>
        ELSE LET f == tie[s][1]
                 to == tie[s][2]
             IN /\ done' = done \cup {s}
                /\ pendq' = pendq \ {s}
-               /\ IF src[s] = "started" /\ f \in Live /\ <<status[f], to>> \in EventEdges
+               /\ IF src[s] = "started" /\ f \in Live /\ <<status[f], to>> \in Taken(f, {"event"})
+                     /\ GuardOK(f, to)
                   THEN /\ MoveTo(f, to, "event", TRUE)
+                       /\ UNCHANGED asked
                        /\ applied' = [applied EXCEPT ![s] = @ + 1]
                   ELSE /\ UNCHANGED <<applied, status, blockedFrom, last, moves>>
                        /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending,
-                                      asks, creates, rq, cut, mark, up, restarts>>
+                                      asks, creates, rq, cut, mark, up, restarts, asked>>
 
 Next ==
     \/ \E k \in Kinds, by \in HandMovers : Create(k, by)
@@ -484,7 +558,8 @@ Next ==
           LinkAsk(<<f, t, ty>>) \/ LinkWrite(<<f, t, ty>>) \/ Unlink(<<f, t, ty>>)
     \/ \E f \in Features, to \in Statuses :
           \/ Event(f, to)
-          \/ \E by \in HandMovers : HandMove(f, to, by)
+          \/ \E by \in HandMovers :
+                HandMove(f, to, by) \/ HandAsk(f, to, by) \/ HandWrite(f, to, by)
     \/ \E r \in Requests :
           Ask(r) \/ Record(r) \/ Fallback(r) \/ Sweep(r) \/ StopPass(r) \/ Cut(r)
     \/ Announce
@@ -506,6 +581,7 @@ LiveSpec ==
 TypeOK ==
     /\ made \subseteq Keys /\ gone \subseteq made
     /\ \A f \in Features : status[f] \in Statuses \cup {"none"}
+    /\ \A f \in Features : blockedFrom[f] \in Statuses \cup {"none"}
     /\ links \subseteq Keys \X Keys \X LinkTypes
     /\ \A r \in Requests : mark[r] \in Features \cup {NoKey}
 
@@ -516,26 +592,38 @@ KeysUnique ==
     /\ \A a \in Aliases : Cardinality(alias[a]) <= 1 /\ alias[a] \subseteq made
 
 \* Nothing contains itself, however indirectly; broken links count.
-ContainsAcyclic == \A k \in Keys : k \notin Reach1(links, k)
+ContainsAcyclic == \A k \in Keys : k \notin Reach1(links, k, "contains")
+
+\* Nothing blocks itself, however indirectly (F-558): an app's blocking reads them.
+BlocksAcyclic == \A k \in Keys : k \notin Reach1(links, k, "blocks")
 
 \* Every link written and not unlinked is there; one whose end is a
 \* tombstone reads broken (Broken), and is never removed by the delete.
 Broken(l) == l[1] \in gone \/ l[2] \in gone
 NoLostLink == kept \subseteq links
 
-\* Every change of a feature's status is its create (to triage) or an edge
-\* of the table, an event's only along EventEdges, out of blocked only to
-\* where it was blocked from or dropped, with its mover and reason recorded.
+\* Every change of a feature's status is its create (to Start) or an edge of
+\* the table, whatever the table: an event's only along an event edge, an
+\* edge to "left" only to the state left, with its mover and reason recorded.
 MoveLegal(f) ==
     status'[f] # status[f] =>
         /\ last'[f] = [from |-> status[f], to |-> status'[f], by |-> last'[f].by, why |-> TRUE]
         /\ last'[f].by \in Movers
-        /\ \/ status[f] = "none" /\ status'[f] = "triage"
-           \/ /\ <<status[f], status'[f]>> \in Edges
-              /\ status[f] = "blocked" => status'[f] \in {blockedFrom[f], "dropped"}
-              /\ last'[f].by = "event" => <<status[f], status'[f]>> \in EventEdges
+        /\ \/ status[f] = "none" /\ status'[f] = Start
+           \/ /\ <<status[f], status'[f]>> \in Taken(f, Hows)
+              /\ last'[f].by = "event" => <<status[f], status'[f]>> \in Taken(f, {"event"})
 
 StatusMovesLegal == [][\A f \in Features : MoveLegal(f)]_vars
+
+\* A final state is never left: `landed` in caf's table; none in an app's
+\* table that reopens.
+FinalStays == [][\A f \in Features : status[f] \in Finals => status'[f] = status[f]]_vars
+
+\* Every move held its guard on the links and statuses as written when it was
+\* written, not as they read when it was asked.
+GuardsHeld ==
+    [][\A f \in Features :
+         status[f] # "none" /\ status'[f] # status[f] => GuardOK(f, status'[f])]_vars
 
 \* A turn that ended through its hold ended with its prompt marked with a
 \* feature record.
