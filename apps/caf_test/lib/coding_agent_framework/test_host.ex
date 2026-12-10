@@ -289,9 +289,19 @@ defmodule CodingAgentFramework.TestHost do
   `timeout` given is taken as it is. The default raises, as `scaled/1` does, in a VM that never
   called `read_load!/0`, such as a `:peer` VM; a wait there passes its bound.
 
-  With no `wanted`, any `{:ok, value}` ends the wait: such a check answers `{:ok, _}` only for
-  the state it waits on, and maps every other state to a not-yet answer. A check that passes a
-  part's answer through (`other -> other`) gives `wanted` instead.
+  With no `wanted`, any `{:ok, value}` ends the wait. Such a check answers `{:ok, _}` only for
+  the state it waits on, and answers every other state with something else, such as
+  `{:not_yet, other}`. A check never hands a read's own answer back unchanged when that read
+  can answer `{:ok, _}` for a state that is not done: the wait would end at its first read,
+  before the state came (F-565, F-568). Three shapes do so:
+
+    * a `case` clause `other -> other` after the done clause;
+    * a `with {:ok, done} <- read` with no `else`, which hands back any other `{:ok, _}`;
+    * a check whose last call is a read, or a helper that itself waits, that answers
+      `{:ok, row}` for a row in any state.
+
+  Write `other -> {:not_yet, other}` (with an `else` for a `with`), or keep the read as it is
+  and give `wanted`.
 
       await(fn -> Holder.state(holder, "alpha") end, &(&1 == :stale))
       await(fn -> Delegates.fix_state(d, "app-main", "app-unit-one") end, &match?(%{held: [_]}, &1), 20_000)
