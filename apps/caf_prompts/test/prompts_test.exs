@@ -411,12 +411,38 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [%{id: ^id}]} = Prompts.read(prompts, subtree: "main")
 
     assert {:refused, {:bad, :choice}} = Prompts.answer(prompts, id, "go_on", "sam")
+
+    # F-569 (`DelegateClaim.tla`'s OneInFlight): the leave claims the state the parent's `end`
+    # claims, so while that end is held in its act the leave is refused; the end then refused
+    # frees the state, and the leave takes it.
+    test = self()
+
+    held = fn _state ->
+      send(test, {:ending, self()})
+      receive do: (:refuse -> {:refused, :held})
+    end
+
+    by = %{
+      state: fn -> Delegates.fix_state(delegates, "main", "app-unit-one") end,
+      check: &Delegates.fix_check(:end, &1),
+      fix: held
+    }
+
+    ending = Task.async(fn -> Acts.fix(ctx.acts, "main", "app-unit-one", "end", by) end)
+    assert_receive {:ending, holder}, scaled(5_000)
+    assert {:refused, {:claimed, "main"}} = Prompts.answer(prompts, id, "leave", "sam")
+    send(holder, :refuse)
+    assert {:refused, :held} = Task.await(ending)
+
     assert {:ok, :left} = Prompts.answer(prompts, id, "leave", "sam")
     assert {:refused, :settled} = Prompts.answer(prompts, id, "wait", "sam")
     assert {:ok, []} = Prompts.read(prompts, kind: "limit")
 
-    assert {:ok, [%{act: "answer", target: "app-unit-one", outcome: "verified"}]} =
-             Acts.rows(ctx.acts, actor: "sam")
+    # The refused answer's row, then the leave's answer row and the claim it took.
+    assert {:ok, [refused, answer, leave]} = Acts.rows(ctx.acts, actor: "sam")
+    assert %{act: "answer", outcome: "failed", reason: ~s(["claimed","main"])} = refused
+    assert %{act: "leave", target: "app-unit-one", outcome: "verified"} = leave
+    assert %{act: "answer", target: "app-unit-one", outcome: "verified"} = answer
   end
 
   # F-181: an account whose login a check refused is a login prompt, with no agent, until a

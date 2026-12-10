@@ -49,6 +49,17 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
   defp prompts(ctx, extra \\ []),
     do: start_supervised!({Prompts, ctx.popts ++ extra})
 
+  # The parent's interrupt of `d1` as MCP's tool takes it (`Acts.fix/6`).
+  defp interrupt(delegates) do
+    alias CodingAgentFramework.Delegates, as: Real
+
+    %{
+      state: fn -> Real.fix_state(delegates, "main", "d1") end,
+      check: &Real.fix_check(:interrupt, &1),
+      fix: &Real.fix(delegates, "main", "d1", :interrupt, &1)
+    }
+  end
+
   # A session whose stand-in draws `stand_in` (the garbled pane, or the unknown dialog), its
   # unreadable prompt opened as `Mailbox` opens it; its id once the inbox lists it.
   defp unreadable(ctx, prompts, name, stand_in, launch \\ []) do
@@ -177,7 +188,9 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
 
   # F-561 (`Claim.tla`'s NoClaim): a person's end of a delegate claims the state it read, as the
   # `end` tool does. While its stop runs, a second end through the prompt and another act on
-  # that state are refused `{:claimed, by}`, and only one stop reaches `Delegates`.
+  # that state are refused `{:claimed, by}`, and only one stop reaches `Delegates`. F-569
+  # (`DelegateClaim.tla`'s OneInFlight): so are the prompt's other ways out and the parent's
+  # interrupt, which claim that one state too.
   test "an end through the prompt is claimed: a second end or act meanwhile is refused", ctx do
     delegates = start_supervised!({__MODULE__.Delegates, self()})
     prompts = prompts(ctx, delegates: delegates)
@@ -187,6 +200,10 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     assert_receive {:fixing, from, state}, scaled(5_000)
 
     assert {:refused, {:claimed, "sam"}} = Prompts.answer(prompts, id, "end", "kim")
+    assert {:refused, {:claimed, "sam"}} = Prompts.answer(prompts, id, "interrupt", "kim")
+    assert {:refused, {:claimed, "sam"}} = Prompts.answer(prompts, id, "redraw", "kim")
+    by = interrupt(delegates)
+    assert {:refused, {:claimed, "sam"}} = Acts.fix(ctx.acts, "main", "d1", "interrupt", by)
     assert {:refused, {:claimed, "sam"}} = Acts.claim(ctx.acts, "main", "d1", state, "resume")
 
     :ok = __MODULE__.Delegates.stopped(delegates, from)
@@ -241,14 +258,14 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
 
   defmodule Delegates do
     @moduledoc """
-    Answers `Delegates.fix_state/4` and `fix/5` for one running delegate whose report was
+    Answers `Delegates.fix_state/3` and `fix/5` for one running delegate whose report was
     taken. A stop is held open, as the real one's runs in a task after its call returns, and
     announced to the test as `{:fixing, from, state}`. The state reads running until the
     test ends the stop with `stopped/2`.
     """
     use GenServer
 
-    @doc "The state of the running delegate, as `fix_state/4` answers it."
+    @doc "The state of the running delegate, as `fix_state/3` answers it."
     def running,
       do: %{status: "running", report: "taken", interactive: true, ended: false, offset: 1}
 
@@ -261,10 +278,10 @@ defmodule CodingAgentFramework.PromptsUnreadableTest do
     def init(test), do: {:ok, {test, running()}}
 
     @impl true
-    def handle_call({:fix_state, "main", "d1", _fix, _ends}, _from, {_, state} = s),
+    def handle_call({:fix_state, "main", "d1", _ends}, _from, {_, state} = s),
       do: {:reply, {:ok, state}, s}
 
-    def handle_call({:fix, "main", "d1", :end, state, _ends}, from, {test, state} = s) do
+    def handle_call({:fix, "main", "d1", _fix, state, _ends}, from, {test, state} = s) do
       send(test, {:fixing, from, state})
       {:noreply, s}
     end

@@ -357,25 +357,24 @@ defmodule CodingAgentFramework.Delegates do
   step}}`, `step` `:stream_rows` or `:acts` (F-355). An interactive delegate's state reads only
   tables, and no process.
 
-  With `fix: :interrupt`, the state of a started delegate also names `interrupted`: the id of
-  the newest row in `Acts` of an interrupt of it, by its parent or the operator, whose act ran
-  and settled (nil for none; `Acts.newest_acted/3`, F-294, as `Mains.fix_state/3`'s). Without
-  `acts:` there is no claim to name, and the key is left out. Escape that reached a screen that went on running writes no hook
-  event, so without it the first interrupt's settled claim would refuse the next as claimed
-  until one came; with it, the next is a new state once the first settled. A claim still under
-  way, or one a restart cut, moves nothing. A read of `Acts` that did not answer is
-  `{:unknown, {:acts, reason}}`.
+  The state of a started delegate also names `interrupted`: the id of the newest row in `Acts`
+  of an interrupt of it, by its parent or the operator, whose act ran and settled (nil for none;
+  `Acts.newest_acted/3`, F-294, as `Mains.fix_state/3`'s). Without `acts:` there is no claim to
+  name, and the key is left out. Escape that reached a screen that went on running writes no
+  hook event, so without it the first interrupt's settled claim would refuse the next as
+  claimed until one came; with it, the next is a new state once the first settled. A claim
+  still under way, or one a restart cut, moves nothing. A read of `Acts` that did not answer is
+  `{:unknown, {:acts, reason}}`. Every fix reads this one state, and so does the delegate's own
+  end, so any two acts on one state of the delegate claim one key in `Acts` (F-569).
 
       Delegates.fix_state(delegates, "app-main", "app-unit-review")
       #=> {:ok, %{id: 1, status: "running", resumes: 0, report: "none", offset: 812,
-      #=>   gone: false, ending: false, held: ["req-…"], ended: false}}
-      Delegates.fix_state(delegates, "app-main", "app-unit-review", fix: :interrupt)
-      #=> {:ok, %{id: 1, …, ended: false, interrupted: 31}}
+      #=>   gone: false, ending: false, held: ["req-…"], ended: false, interrupted: 31}}
   """
-  def fix_state(delegates, parent, name, opts \\ []) do
+  def fix_state(delegates, parent, name) do
     bound = 3 * @step
     ends = now() + bound - @room
-    call(delegates, {:fix_state, parent, name, Keyword.get(opts, :fix), ends}, [], bound)
+    call(delegates, {:fix_state, parent, name, ends}, [], bound)
   end
 
   @doc """
@@ -887,10 +886,10 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp handle_request({:fix_state, parent, name, fix, ends}, _from, s) do
+  defp handle_request({:fix_state, parent, name, ends}, _from, s) do
     reply =
       case child(%{s | ends: ends}, parent, name) do
-        {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold, fix)
+        {:ok, row, agent, fold} -> claimed(%{s | ends: ends}, row, agent, fold)
         {:starting, row} -> {:ok, starting(row)}
         {:waiting, row} -> {:ok, waiting(row)}
         refused -> refused
@@ -907,7 +906,7 @@ defmodule CodingAgentFramework.Delegates do
 
     case child(read, parent, name) do
       {:ok, row, agent, fold} ->
-        case claimed(read, row, agent, fold, fix) do
+        case claimed(read, row, agent, fold) do
           {:ok, now} ->
             if compared(now, fix) == compared(state, fix),
               do: fix_claimed(s, read, {row, agent, fold}, fix, state, from),
@@ -1337,7 +1336,7 @@ defmodule CodingAgentFramework.Delegates do
   # rows. `Team.tla`'s RowWalked and ReadInBound.
   defp serve_fixes(s) do
     receive do
-      {:"$gen_call", from, {:fix_state, _parent, _name, _fix, _ends} = request} ->
+      {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
         serve_fixes(serve(request, from, s))
 
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
@@ -2371,30 +2370,32 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # The end a stop takes: its claim in `Acts`, on the state this process read (its key, when it
-  # first read it and the try, so a restart or a retry claims anew); a headless delegate's log
-  # read again just before, so a turn it began since moves it (as `unmoved/5`); then, in a task,
-  # `Mailbox` read again for any row open to it, queued or sending (`Sessions.stop/3` refuses
-  # only a sending one, and an interactive delegate has no log to read), and `Sessions.stop/3`
-  # only when none is; the agent row `ended` at the cue after, as for a stop. True once the
-  # stop is handed on. A stop not made, or one that did not answer ok, is told back
-  # (`{:own_end_failed, id, key}`), and the end is tried again while the state lasts.
+  # The end a stop takes: its claim in `Acts` on the state a parent's fix claims (`fix_state/3`'s,
+  # read here as there, F-569), so the two refuse each other while one is in flight; a
+  # headless delegate's log read again just before, so a turn it began since moves it (as
+  # `unmoved/4`); then, in a task, `Mailbox` read again for any row open to it, queued or
+  # sending (`Sessions.stop/3` refuses only a sending one, and an interactive delegate has no
+  # log to read), and `Sessions.stop/3` only when none is; the agent row `ended` at the cue
+  # after, as for a stop. True once the stop is handed on. A stop not made, or one that did not
+  # answer ok, is told back (`{:own_end_failed, id, key}`), and the end is tried again while
+  # the state lasts: a stop not asked frees its claim for that try, and one that answered
+  # unknown keeps it, as any fix's does.
   defp end_quiet(s, row, agent, entry, fold) do
     with :ok <- still(s, agent, fold),
-         {:ok, act} <- claim_end(s, row, entry) do
+         {:ok, act} <- claim_end(s, row, agent) do
       Logger.info("Delegates: #{row.name} is finished and quiet past #{s.end_bound} ms; it ends")
       me = self()
       key = entry.key
 
       Task.start(fn ->
-        answer =
+        {answer, asked} =
           case Mailbox.open_to(s.mailbox, row.name, timeout: @step) do
-            {:ok, []} -> Sessions.stop(s.sessions, row.name, timeout: @call)
-            {:ok, ids} -> {:refused, {:open, ids}}
-            other -> other
+            {:ok, []} -> {Sessions.stop(s.sessions, row.name, timeout: @call), true}
+            {:ok, ids} -> {{:refused, {:open, ids}}, false}
+            other -> {other, false}
           end
 
-        if act, do: Acts.answered(s.acts, act, answer)
+        if act, do: settle_end(s.acts, act, answer, asked)
         unless match?({:ok, _}, answer), do: GenServer.cast(me, {:own_end_failed, row.id, key})
         GenServer.cast(me, :cue)
       end)
@@ -2429,11 +2430,21 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp claim_end(%{acts: nil}, _row, _entry), do: {:ok, nil}
+  defp claim_end(%{acts: nil}, _row, _agent), do: {:ok, nil}
 
-  defp claim_end(s, row, entry) do
-    state = %{delegate: row.id, offset: entry.key, since: entry.since, try: entry.tries}
-    Acts.claim(s.acts, actor(s), row.name, state, :end)
+  defp claim_end(s, row, agent) do
+    with {:ok, row, agent, fold} <- child(s, agent.parent, row.name),
+         {:ok, state} <- claimed(s, row, agent, fold),
+         do: Acts.claim(s.acts, actor(s), row.name, state, :end)
+  end
+
+  # Claim.tla's Free: a stop refused, or never asked, acted on nothing.
+  defp settle_end(acts, act, answer, asked) do
+    case answer do
+      {:refused, why} -> Acts.settle(acts, act, :failed, reason: why, free: true)
+      {:unknown, why} when not asked -> Acts.settle(acts, act, :failed, reason: why, free: true)
+      _ -> Acts.answered(acts, act, answer)
+    end
   end
 
   defp open_to(s, row),
@@ -2814,10 +2825,11 @@ defmodule CodingAgentFramework.Delegates do
   defp pending_parent(s, row),
     do: Enum.find_value(Map.values(s.pending), &(&1.id == row.id && &1.parent))
 
-  # Only an interrupt's state names the newest interrupt that acted and settled (F-294), as a
-  # main session's does (F-270): Escape that reached a screen that went on running writes no
-  # hook event, and the next interrupt would be refused as claimed until one came.
-  defp claimed(s, row, agent, fold, fix) do
+  # The state names the newest interrupt that acted and settled (F-294), as a main session's
+  # does (F-270): Escape that reached a screen that went on running writes no hook event, and
+  # the next interrupt would be refused as claimed until one came. Every fix and the own end
+  # read it whole, so they claim one key (F-569).
+  defp claimed(s, row, agent, fold) do
     held = Enum.sort(for {id, %{state: :held}} <- fold.requests, do: id)
     state = Map.take(row, [:id, :status, :resumes, :report])
 
@@ -2832,7 +2844,7 @@ defmodule CodingAgentFramework.Delegates do
     # F-542: named only when it holds, so every other state reads as before.
     state = if orphan_fold?(row, fold), do: Map.put(state, :orphan, true), else: state
 
-    if fix == :interrupt, do: interrupted(s, state, row.name), else: {:ok, state}
+    interrupted(s, state, row.name)
   end
 
   # Any caller's: the parent's and the operator's claims of one state are one claim (`Acts`
@@ -2931,7 +2943,7 @@ defmodule CodingAgentFramework.Delegates do
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
-         :ok <- unmoved(s, row, agent, fold, {:end, force}),
+         :ok <- unmoved(s, row, agent, fold),
          {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, force),
          {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
       if row.report == "none", do: write(s, row, status: "finished", report: "unreported")
@@ -2970,9 +2982,7 @@ defmodule CodingAgentFramework.Delegates do
   # moves the state, and the stop is refused `{:moved, now}` with nothing ended. A read that
   # runs out is `{:unknown, {:timeout, :stream_session}}`, nothing ended. An interactive
   # delegate's stop is checked by Sessions against its session file, read when it ends it.
-  defp unmoved(s, row, agent, fold, {:end, force}) do
-    fix = if force, do: {:end, :force}, else: :end
-
+  defp unmoved(s, row, agent, fold) do
     with true <- Agents.headless?(agent) or :interactive,
          {:ok, now} <-
            bounded(
@@ -2980,8 +2990,8 @@ defmodule CodingAgentFramework.Delegates do
              :stream_session,
              &Stream.read_session(s.stream, agent.session_id, timeout: &1)
            ),
-         {:ok, before} <- claimed(s, row, agent, fold, fix),
-         {:ok, ^before} <- claimed(s, row, agent, now, fix) do
+         {:ok, before} <- claimed(s, row, agent, fold),
+         {:ok, ^before} <- claimed(s, row, agent, now) do
       :ok
     else
       :interactive -> :ok

@@ -2027,8 +2027,9 @@ defmodule CodingAgentFramework.DelegatesTest do
     ended(ctx, name)
 
     assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    # Its claim is on the state a parent's fix claims (F-569).
     assert [%{act: "end", target: ^name, state: state}] = ends(acts)
-    assert %{"delegate" => ^id, "since" => ^since} = JSON.decode!(state)
+    assert %{"id" => ^id, "status" => "finished", "report" => "taken"} = JSON.decode!(state)
   end
 
   # F-437: a message before the bound goes in as before, and its turn starts the bound again.
@@ -2108,6 +2109,39 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = __MODULE__.HeldStop.unknown(standin)
     ended(ctx, name)
     assert %{tries: 2} = retried(ctx, id)
+  end
+
+  # F-569 (`DelegateClaim.tla`'s OneInFlight): the own end claims the state a parent's fix
+  # claims (`fix_state/3`'s). While its stop is held, the parent's `end` through `Acts.fix/6`,
+  # as MCP's tool takes it, is refused as claimed and reaches no stop. A stop that answered
+  # unknown keeps the state, as any fix's does.
+  test "an own end and a parent's end claim one state: the second is refused while one runs",
+       ctx do
+    standin = start_supervised!({__MODULE__.HeldStop, {ctx.sessions, self()}})
+    acts = acts(ctx)
+    restart(ctx, sessions: standin, acts: acts.pid)
+    {id, name} = delivered(ctx)
+    quiet_seen(ctx, id)
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert_receive {:stop_held, ^name}, 10_000
+
+    delegates = current(ctx)
+    {:ok, state} = Delegates.fix_state(delegates, "main", name)
+
+    by = %{
+      state: fn -> Delegates.fix_state(delegates, "main", name) end,
+      check: &Delegates.fix_check(:end, &1),
+      fix: &Delegates.fix(delegates, "main", name, :end, &1)
+    }
+
+    assert {:refused, {:claimed, "delegates:test"}} = Acts.fix(acts.pid, "main", name, "end", by)
+    assert [%{status: "claimed", state: claimed}] = ends(acts)
+    assert claimed == CodingAgentFramework.Store.text(state)
+
+    :ok = __MODULE__.HeldStop.unknown(standin)
+    {:ok, _} = await(fn -> match?([%{status: "settled"}], ends(acts)) and {:ok, 1} end)
+    assert {:refused, {:already_claimed, _}} = Acts.fix(acts.pid, "main", name, "end", by)
   end
 
   # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
