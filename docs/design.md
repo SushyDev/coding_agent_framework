@@ -553,7 +553,12 @@ framework's hooks deciding:
     host, so its slot is held until `Jobs` reads its end there (its row owed), never freed
     before (`NoRunUnleased`); a host away takes no new work meanwhile, so the hold costs
     nothing until it answers again (decided, F-296). Nobody reads that job any more, so it is
-    canceled as below once the host answers (F-308);
+    canceled as below once the host answers (F-308). A run followed (below) keeps its job
+    instead (F-562, `RunFollow.tla`'s `GiveUp`): the operator decided this, and it reverses
+    F-296's cancel for followed runs. Its wrapper is told `follow`, the job keeps its lease,
+    and the follow reads its end from the host's status file once the host answers again,
+    bounded by the job's own timeout, as after a restart. The runs row's `cut` reads
+    `host_away`;
   - **the agent's Ctrl-C** (or Claude Code's own timeout) ends the wrapper; the plug's next
     write fails and it ends the run's process, then cancels the job (`Jobs.cancel/2`, F-308).
     A job not started never starts; one started is ended on its host: `Jobs` takes its exit
@@ -564,10 +569,15 @@ framework's hooks deciding:
     row that holds an end keeps it, so the end is the row's once (`EndOnce`). A restart of the
     framework asks no cancel: its row is owed, and the job runs to its own end. A run followed
     (below) asks none either once its wrapper was told `followed` (F-559, `RunFollow.tla`'s
-    `Cut` and `CutKeepsJob`): that wrapper does not end when its stream is cut, but reads its
-    run's row, so a failed write ends only the run's process. The job keeps its lease, and the
-    follow reads its end from the host's status file, as after a restart. A Ctrl-C reads the
-    same as a cut there, so such a job runs to its own end;
+    `Cut`): that wrapper does not end when its stream is cut, but reads its run's row, so a
+    failed write ends only the run's process. The job keeps its lease, and the follow reads
+    its end from the host's status file, as after a restart. The runs row's `cut` keeps the
+    failed write's reason, `timeout` (the listener's write bound) or `closed`. A Ctrl-C
+    reads the same as a cut there, so the wrapper traps INT and TERM and asks
+    `cancel=run-<id>` with its agent (F-562, `Cancel`). The plug checks the row is that
+    agent's, ends a stream of the run that still runs with its cancel, as for a wrapper gone,
+    or else cancels the row's job; the wrapper exits 130 or 143. A followed job is canceled
+    only so (`CancelOnlyAsked`);
   - **a stop of the framework** (F-354, `RemoteRun.tla`'s `Drain` and `StopDrained`) answers
     the wrapper before the hooks' listener goes, never a cut. The plug's process that streams
     a run registers with `Runs.Drain` (the plug's `drain:`), a child right after `Jobs`, so
@@ -5471,9 +5481,14 @@ bounded `RunBoundHolds`. Breaks: `PushOnly` (only the stream writes the end, so 
 it), `FollowNewJob` (the boot sends a new job instead of reading the sent one), `RerunUnsafe`
 and `DeadlineIsLost` (a passed deadline alone marks the run lost). Step `Cut` (F-559) cuts a
 sent run's stream while the framework runs: the run's process ends with no cancel and the
-follow reads its end. Every configuration checks `CutKeepsJob` (no followed job is canceled
-by a cut), and Break `CutCancels` (the cut cancels the job, as `RemoteRun.tla`'s gone step does
-for a run nobody follows) fails it. The cut belongs here, not in `RemoteRun.tla`: what reads
+follow reads its end. Step `GiveUp` (F-562) ends a sent run's stream once its host is away,
+with no cancel, by the operator's decision reversing F-296 for followed runs, and step
+`Cancel` is the wrapper's explicit cancel (`cancel=run-<id>`), for the runs in `Cancelers`
+(only run 1 in `RunFollow_Design`, to keep its state count down). Every configuration checks
+`CancelOnlyAsked` (a job is canceled on its host only once its run's cancel was asked) and
+`CanceledWasAsked` (a run ends canceled only so). Breaks `CutCancels` (the cut cancels the
+job, as `RemoteRun.tla`'s gone step does for a run nobody follows) and `AwayCancels` (the
+give-up cancels it, as F-296 did) fail `CancelOnlyAsked`. The cut belongs here, not in `RemoteRun.tla`: what reads
 the end after it is the follow, which only this spec models, and `RemoteRun.tla`'s Break
 `NoCancel` keeps showing why a run nobody follows must cancel.
 

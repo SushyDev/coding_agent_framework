@@ -144,6 +144,23 @@ defmodule CodingAgentFramework.Runs.Follow do
   def ended(follow, id, state, line) when state in @final,
     do: call(follow, {:ended, id, state, line})
 
+  @doc """
+  Run `id`'s stream ended before the run, and why (F-562): the failed write's reason, such as
+  `"timeout"` or `"closed"`, or `"host_away"`. An open row keeps it as its `cut`.
+  """
+  @spec cut(GenServer.server(), String.t(), String.t()) ::
+          :ok | {:refused, term} | {:unknown, term}
+  def cut(follow, id, why), do: call(follow, {:cut, id, why})
+
+  @doc """
+  What a cancel of run `id` asked by `agent` ends (F-562): `{:ok, row, stream}`, the run's row
+  and the process that streams it, or nil. `{:refused, :not_yours}` when the row's agent is
+  another, `{:refused, {:no_run, id}}` when there is no row. Changes nothing.
+  """
+  @spec target(GenServer.server(), String.t(), String.t()) ::
+          {:ok, map, pid | nil} | {:refused, term} | {:unknown, term}
+  def target(follow, id, agent), do: call(follow, {:target, id, agent})
+
   @doc "Process `pid` streams run `id`: the run is left to it while it lives, or until `detach/2`."
   @spec attach(GenServer.server(), String.t(), pid) :: :ok | {:unknown, term}
   def attach(follow, id, pid), do: call(follow, {:attach, id, pid})
@@ -322,6 +339,17 @@ defmodule CodingAgentFramework.Runs.Follow do
 
   def handle_call({:detach, id}, _from, s), do: {:reply, :ok, drop_attached(s, id)}
 
+  def handle_call({:cut, id, why}, _from, s), do: with_row(s, id, &%{&1 | cut: why})
+
+  def handle_call({:target, id, agent}, _from, s) do
+    case {Table.get(s.db, id), s.attached[id]} do
+      {nil, _} -> {:reply, {:refused, {:no_run, id}}, s}
+      {%{agent: ^agent} = row, {pid, _ref}} -> {:reply, {:ok, row, pid}, s}
+      {%{agent: ^agent} = row, nil} -> {:reply, {:ok, row, nil}, s}
+      {_other, _} -> {:reply, {:refused, :not_yours}, s}
+    end
+  end
+
   def handle_call({:row, id}, _from, s) do
     case Table.get(s.db, id) do
       nil -> {:reply, {:refused, {:no_run, id}}, s}
@@ -455,8 +483,8 @@ defmodule CodingAgentFramework.Runs.Follow do
        when state in ~w(exited timedout),
        do: {:end, job, Jobs.fetch(jobs, job.id, [])}
 
-  # A job canceled (the agent's interrupt, or its host away, F-308) is its run's end: it never
-  # runs again, and its run is not run again.
+  # A job canceled (its wrapper's cancel, F-562, or a cut before it read started) is its run's
+  # end: it never runs again, and its run is not run again.
   defp read(_jobs, _row, _rows, {:ok, %{state: "canceled"}}), do: :canceled
 
   defp read(_jobs, _row, _rows, other), do: {:unknown, other}
