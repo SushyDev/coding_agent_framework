@@ -6309,6 +6309,23 @@ under its family in `model_limits`, by the same rule as the account's, and never
 design before) fails it. `AccountLimit.tla` gains a scope per window, `Models`, `ModelWins`, a
 mark per model row and `MarkOwnModel`; `Break_AccountLimit_ModelMarksAll` fails it.
 
+Built in F-566: a `limit` prompt opens only while its limit holds, and closes when the session goes
+on by itself. A delegate hit its limit several times before the reset, each a new transcript line.
+The row held an older line than the newest, and `Continued` cleared only on a turn after the row's
+own line. So the delegate went on by itself, its prompt stayed open four hours, and a later one
+waited for a person after the session went on. And the healer's word, decided on a reading taken
+before the session went on, was refused by `Delegates`' newer reading as `{:not_limited, :none}`.
+That refusal opened the prompt. Now:
+
+- `Continued` clears the row on a turn after the newest record, the row's line or a later one.
+- A delegate's word refused `{:not_limited, _}` is no failure. The row waits at `word` for the
+  turn the healer has not read yet, and `Continued` clears it. A refusal whose read failed
+  (`:unread`) is still a prompt.
+
+`Limit.tla`'s `WordFails` acts only while no turn ran after the limit, and the action property
+`PromptOpensLimited` holds: a prompt opens only by the account's mark or before a turn of the
+row's own record. `Break_Limit_StalePrompt` (the refusal taken as a failure) fails it.
+
 **Measured** (F-181, by hand on 2.1.322, against a local endpoint at `ANTHROPIC_BASE_URL` that
 answers 429 with the unified rate-limit headers the pinned binary reads, a dummy subscriber's
 token, and a scratch config directory; `docs/build-notes/F-181.md` keeps each line):
