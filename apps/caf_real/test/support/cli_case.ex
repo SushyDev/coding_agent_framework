@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.CliCase do
   runs as on a subscription and makes its account calls (`docs/cli-screens.md`, Endpoints).
   `launch.claude` is a script in the home that adds the server's variables and turns telemetry
   and error reports off, then runs the pinned CLI. caf's own launch adds the updater's switch.
+  The CLI's `HOME` is a folder in the test's home too (`cli_home/1`), so no path of the host's
+  reaches it; its settings are its account's, caf's `--settings` file and the test's checkout.
 
   A test that asserts a reading caf gets wrong today asserts the right one, and is tagged
   `cli: :known_gap` and `known_gap: "<finding>"`, so `mix test.cli` (`--only cli:true`) leaves
