@@ -10,7 +10,13 @@ defmodule CodingAgentFramework.Records do
   delete leaves a tombstone and the sequence only grows, so a key is never handed out twice
   (`KeysUnique`). A project's prefix is a field: with `prefixes: %{"app" => "CAT"}`,
   `CAT-FEAT-12` is a written form of `FEAT-12` while FEAT-12's project is `app`. An imported key
-  of another form is an alias of one record.
+  of another form is an alias of one record. An instance may give the feature kind more words
+  (F-578, `CodingAgentFramework.Records.Keys`): with `key_word: "WORK"` and `aliases:`,
+  `FEAT-12`, `WORK-12` and each alias word's `-12` name one record, and answers show
+  `WORK-12`.
+
+  **Types** (F-578). A feature may have a type from the instance's `types`; with
+  `type_required: true` a create without one is refused. A record made before has none.
 
   **Links** are typed and directed (`types/0`). The writer checks a link in the transaction
   that writes it: both ends there and not deleted, and, for `contains`, no cycle with the links
@@ -47,12 +53,9 @@ defmodule CodingAgentFramework.Records do
   alias CodingAgentFramework.Intake
   alias CodingAgentFramework.Intake.Table, as: IntakeTable
   alias CodingAgentFramework.Mailbox.Table, as: MailboxTable
-  alias CodingAgentFramework.Records.{Events, Requests, Status, Table}
+  alias CodingAgentFramework.Records.{Events, Keys, Requests, Status, Table}
 
-  @kinds %{"feature" => "FEAT", "knowledge" => "KB", "proof" => "PRF", "release" => "REL"}
-  @words Map.new(@kinds, fn {k, w} -> {w, k} end)
   @types ~w(contains proves relates blocks supersedes split_from)
-  @key ~r/\A(?:([A-Z][A-Z0-9]*)-)?(FEAT|KB|PRF|REL)-([1-9][0-9]*)\z/
   @max_list 50
   # The most a priority or a cursor may be: far inside SQLite's 64-bit integers.
   @max_int 1_000_000_000
@@ -75,7 +78,10 @@ defmodule CodingAgentFramework.Records do
   `CodingAgentFramework.Records.Status.new/1`; caf's feature table by default) and `guards:`
   (`{module, opts}`: `module.guard(record, move, links, opts)` is called in each status move's
   write, `move` as `%{from, to, mover, by, reason}` and `links` as `get/2`'s, every one, and
-  answers `:ok` or `{:refused, reason}`, the move's answer). A bad table or guards stop the
+  answers `:ok` or `{:refused, reason}`, the move's answer), and the feature kind's keys and
+  types (`CodingAgentFramework.Records.Keys.new/1`): `types` (none by default),
+  `type_required` (false by default), `key_word` ("FEAT" by default) and `aliases` (words
+  that also name the feature kind, such as `["WORK"]`). A bad table, guards or keys stop the
   start with `{:bad, why}`. The request rule (F-430b) reads requests only
   when given `intake_db:` and `mailbox_db:` (the files of `Intake`'s and `Mailbox`'s tables),
   `host:`, `agent:` (`fun(account, session_id) -> name | nil`) and optionally `intake:` (a
@@ -101,9 +107,9 @@ defmodule CodingAgentFramework.Records do
   @spec cue(GenServer.server(), map) :: :ok
   def cue(records, %{topic: _}), do: GenServer.cast(records, :events)
 
-  @doc "The kinds, each to its key's word."
+  @doc "The kinds, each to its own key word."
   @spec kinds() :: %{String.t() => String.t()}
-  def kinds, do: @kinds
+  def kinds, do: Keys.kinds()
 
   @doc "The link types."
   @spec types() :: [String.t()]
@@ -111,15 +117,18 @@ defmodule CodingAgentFramework.Records do
 
   @doc """
   Writes a record of `fields`: `kind` and `title` (one line), and optionally `body`, `project`,
-  `meta` (a map) and, for a feature, `priority` (an integer from 0, lower first). A feature
-  starts in the table's `create` state (`triage` by default). Answers `{:ok, record}`, or `{:refused, {:bad, field}}`.
+  `meta` (a map) and, for a feature, `priority` (an integer from 0, lower first) and `type`
+  (one of the instance's `types`). A feature starts in the table's `create` state (`triage` by
+  default). Answers `{:ok, record}`, `{:refused, {:bad, field}}`, or `{:refused, {:missing,
+  :type}}` for a feature with no type when the instance requires one.
   """
   @spec create(GenServer.server(), String.t(), map) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def create(records, by, fields), do: call(records, {:create, by, fields})
 
   @doc """
-  The record `text` names, by key, prefixed key or alias: `{:ok, %{record: record, form: :key |
+  The record `text` names, by key (under any of the feature kind's words), prefixed key or
+  alias: `{:ok, %{record: record, form: :key |
   :prefixed | :alias}}`, or `{:refused, {:no_record, text}}`. A tombstone is answered with its
   `deleted_at`.
   """
@@ -135,7 +144,8 @@ defmodule CodingAgentFramework.Records do
   def get(records, text), do: call(records, {:get, text})
 
   @doc """
-  Live records by `filter`: `kind`, `status` (one or a list), `project`, `linked: %{key: key,
+  Live records by `filter`: `kind`, `status` (one or a list), `type` (one or a list of the
+  instance's types), `project`, `linked: %{key: key,
   type: type, direction: "out" | "in"}` (the records `key` links to, or that link to it),
   `after` (the cursor a previous answer gave) and `limit` (at most #{@max_list}). The backlog's
   order: priority first (none last), then kind and number. Answers `{:ok, %{records: rows,
@@ -168,8 +178,8 @@ defmodule CodingAgentFramework.Records do
   def unlink(records, by, from, type, to), do: call(records, {:unlink, by, from, type, to})
 
   @doc """
-  Moves a feature by hand: `change` holds `to` and `reason` (never empty), or `priority`, or
-  both. Answers `{:ok, record}`; `{:refused, {:not_a_mover, by}}` for a caller `role:` names
+  Moves a feature by hand: `change` holds `to` and `reason` (never empty), `priority`, or
+  `type` (one of the instance's types; its own history row, `typed`), or several. Answers `{:ok, record}`; `{:refused, {:not_a_mover, by}}` for a caller `role:` names
   neither operator nor main; `{:refused, {:not_allowed, %{from: s, to: t, allowed: moves}}}`
   off the table; `{:refused, {:no_reason, key}}`; `{:refused, {:not_a_feature, key}}`.
   """
@@ -253,6 +263,7 @@ defmodule CodingAgentFramework.Records do
   def init(opts) do
     with {:ok, table} <- Status.new(opts[:table]),
          {:ok, guards} <- guards(opts[:guards]),
+         {:ok, keys} <- Keys.new(opts),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, requests} <- requests(opts),
          {:ok, events} <- events(opts) do
@@ -264,6 +275,7 @@ defmodule CodingAgentFramework.Records do
         prefixes: Keyword.get(opts, :prefixes, %{}),
         table: table,
         guards: guards,
+        keys: keys,
         requests: requests,
         events: events,
         intake: Keyword.get(opts, :intake, fn -> nil end),
@@ -426,12 +438,13 @@ defmodule CodingAgentFramework.Records do
   defp write(_s, {:create, _by, f}) when not is_map(f), do: {:refused, {:bad, :fields}}
 
   defp write(s, {:create, by, f}) do
-    with {:ok, kind} <- fetch_in(f, :kind, Map.keys(@kinds)),
+    with {:ok, kind} <- fetch_in(f, :kind, Map.keys(Keys.kinds())),
          {:ok, title} <- line(f[:title], :title),
          :ok <- optional(f[:body], &is_binary/1, :body),
          :ok <- optional(f[:project], &(is_binary(&1) and &1 != ""), :project),
          {:ok, meta} <- meta(f[:meta]),
          :ok <- priority(kind, f[:priority]),
+         {:ok, type} <- Keys.type(s.keys, kind, f[:type], :create),
          true <-
            f[:asked] in [nil, false] or (f[:asked] == true and kind == "feature") or
              {:refused, {:bad, :asked}} do
@@ -449,6 +462,7 @@ defmodule CodingAgentFramework.Records do
           status: if(feature, do: s.table.create),
           priority: f[:priority],
           meta: meta,
+          type: type,
           created_by: by,
           created_at: now,
           updated_at: now
@@ -504,6 +518,7 @@ defmodule CodingAgentFramework.Records do
          {:ok, r} <- live(s, key),
          true <- r.kind == "feature" or {:refused, {:not_a_feature, r.key}},
          :ok <- priority("feature", change[:priority]),
+         {:ok, type} <- Keys.type(s.keys, "feature", change[:type], :update),
          {:ok, fields} <- status_change(s, r, change, mover),
          :ok <- guard(s, r, fields[:status], mover, by, change[:reason]) do
       fields =
@@ -511,7 +526,10 @@ defmodule CodingAgentFramework.Records do
           do: [{:priority, change[:priority]} | fields],
           else: fields
 
-      if fields == [] do
+      typed = type != nil and type != r.type
+      fields = if typed, do: [{:type, type} | fields], else: fields
+
+      if fields == [] and type == nil do
         {{:refused, {:bad, :change}}, []}
       else
         Table.update(s.db, r.id, [{:updated_at, s.clock.()} | fields])
@@ -519,12 +537,17 @@ defmodule CodingAgentFramework.Records do
         # The mover is written on a status move alone: one of `Status.movers/0`.
         moved = fields[:status] != nil
 
-        fact(s, r.id, by, if(moved, do: "moved", else: "prioritized"), if(moved, do: mover),
-          from_status: fields[:status] && r.status,
-          to_status: fields[:status],
-          priority: fields[:priority],
-          reason: change[:reason]
-        )
+        if moved or fields[:priority] != nil do
+          fact(s, r.id, by, if(moved, do: "moved", else: "prioritized"), if(moved, do: mover),
+            from_status: fields[:status] && r.status,
+            to_status: fields[:status],
+            priority: fields[:priority],
+            reason: change[:reason]
+          )
+        end
+
+        # A type change is its own history row, its reason the old type and the new.
+        if typed, do: fact(s, r.id, by, "typed", nil, reason: "#{r.type || "none"} -> #{type}")
 
         {{:ok, view(s, Table.row(s.db, r.id))}, [r.id]}
       end
@@ -547,7 +570,7 @@ defmodule CodingAgentFramework.Records do
     # An alias never has a key's shape, prefixed or not, so aliases and keys stay apart and a
     # lookup has one answer (`Records.tla`'s `KeysUnique`; F-429's new-6).
     with true <-
-           (is_binary(name) and name != "" and not Regex.match?(@key, name)) or
+           (is_binary(name) and name != "" and Keys.parse(s.keys, name) == :none) or
              {:refused, {:bad, :alias}},
          {:ok, r, _} <- find(s, key) do
       case Table.add_alias(s.db, name, r.id, s.clock.()) do
@@ -894,7 +917,7 @@ defmodule CodingAgentFramework.Records do
   defp acyclic(s, type, a, b) do
     case path(Table.links_by_type(s.db, type), [[b.id]], MapSet.new([b.id]), a.id) do
       nil -> :ok
-      ids -> {:refused, {:cycle, [a.key | Enum.map(ids, &key(Table.row(s.db, &1)))]}}
+      ids -> {:refused, {:cycle, [a.key | Enum.map(ids, &key(s, Table.row(s.db, &1)))]}}
     end
   end
 
@@ -944,6 +967,7 @@ defmodule CodingAgentFramework.Records do
 
     with {:ok, conds} <- add(conds, filter[:kind], &kind_cond/1),
          {:ok, conds} <- add(conds, filter[:status], &status_cond(s, &1)),
+         {:ok, conds} <- add(conds, filter[:type], &type_cond(s, &1)),
          {:ok, conds} <- add(conds, filter[:project], &project_cond/1),
          {:ok, conds} <- add(conds, text, &text_cond/1),
          {:ok, conds} <- add(conds, filter[:linked], &linked_cond(s, &1)) do
@@ -974,7 +998,7 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp kind_cond(kind) do
-    if Map.has_key?(@kinds, kind),
+    if Map.has_key?(Keys.kinds(), kind),
       do: {:ok, {"kind = ?", [kind]}},
       else: {:refused, {:bad, :kind}}
   end
@@ -991,6 +1015,16 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp status_cond(_s, _), do: {:refused, {:bad, :status}}
+
+  defp type_cond(s, type) when is_binary(type), do: type_cond(s, [type])
+
+  defp type_cond(s, types) when is_list(types) and types != [] do
+    if Enum.all?(types, &(&1 in s.keys.types)),
+      do: {:ok, {"type IN (#{Enum.map_join(types, ",", fn _ -> "?" end)})", types}},
+      else: {:refused, {:bad, :type}}
+  end
+
+  defp type_cond(_s, _), do: {:refused, {:bad, :type}}
 
   defp text_cond(text) when is_binary(text) and text != "",
     do:
@@ -1045,15 +1079,10 @@ defmodule CodingAgentFramework.Records do
   # alias.
   defp find(s, text) when is_binary(text) do
     found =
-      case Regex.run(@key, text) do
-        [_, "", word, n] ->
-          {Table.by_key(s.db, @words[word], String.to_integer(n)), :key}
-
-        [_, pre, word, n] ->
-          {prefixed(s, Table.by_key(s.db, @words[word], String.to_integer(n)), pre), :prefixed}
-
-        nil ->
-          {nil, nil}
+      case Keys.parse(s.keys, text) do
+        {:ok, nil, kind, n} -> {Table.by_key(s.db, kind, n), :key}
+        {:ok, pre, kind, n} -> {prefixed(s, Table.by_key(s.db, kind, n), pre), :prefixed}
+        :none -> {nil, nil}
       end
 
     case found do
@@ -1082,7 +1111,7 @@ defmodule CodingAgentFramework.Records do
   end
 
   defp view(s, r) do
-    r = Map.merge(r, %{key: key(r), meta: r.meta && JSON.decode!(r.meta)})
+    r = Map.merge(r, %{key: key(s, r), meta: r.meta && JSON.decode!(r.meta)})
 
     case s.prefixes[r.project] do
       nil -> r
@@ -1090,7 +1119,7 @@ defmodule CodingAgentFramework.Records do
     end
   end
 
-  defp key(r), do: "#{@kinds[r.kind]}-#{r.number}"
+  defp key(s, r), do: Keys.key(s.keys, r.kind, r.number)
 
   defp mover(s, by) when is_binary(by), do: to_string(s.role.(by))
   defp mover(_s, _by), do: "unknown"

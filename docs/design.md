@@ -4777,6 +4777,20 @@ knowledge and proofs. `Records.tla` models this section, before its code.
   tombstone or not, and a second import of the alias for another record is refused
   `{:refused, {:alias_taken, key}}` (`KeysUnique`; `Break_Records_AliasTaken`). A lookup takes a
   key, a prefixed key or an alias, and answers the record and which form matched.
+- **A feature's key words and type** (F-578). An embedding app keeps its work items as
+  features, named by its own word and typed. The config's `parts: %{records: %{…}}` gives,
+  per instance (`Records.Keys`): `key_word`, the word shown for the feature kind ("FEAT" by
+  default); `aliases`, more words that name it (`["WORK"]`); `types`, the feature types (none
+  by default); and `type_required` (false by default). `FEAT` always names the feature kind
+  too, so `FEAT-12`, `WORK-12` and `CAT-WORK-12` are one record, every key-taking call takes
+  each, and answers show the key word. A word is never dropped while the instance runs, so a key
+  that resolved once resolves again (`KeyResolvesForever`; `Break_Records_DropAlias`), and a
+  word key is never an alias. No record is renumbered. A feature's `type` is in the set or
+  none (`TypeInSet`; `Break_Records_TypeOutside`): a create outside it is refused `{:bad,
+  :type}`, and with `type_required` a create by a caller without one `{:missing, :type}`
+  (`TypedWhenRequired`). An update (`move` with `type`) sets or changes it, a history row
+  `typed`; `list` filters by it. A record made before types existed has none and stays valid,
+  and so does a request the part files itself, which names no type.
 - **A feature** has a title, a key and a status. The transition table, the one place the
   statuses are listed:
 

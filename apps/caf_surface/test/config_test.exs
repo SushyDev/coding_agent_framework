@@ -633,7 +633,10 @@ defmodule CodingAgentFramework.ConfigTest do
       :open_work => [until_flags: [{"check", "--timeout"}]],
       :status_table => CodingAgentFramework.Records.Status.default(),
       :module_opts => {Enum, []},
-      :boolean => false
+      :boolean => false,
+      :record_types => ["bug", "task"],
+      :key_word => "WORK",
+      :key_words => ["WORK"]
     }
 
     bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " ", :fd => -1}
@@ -642,6 +645,7 @@ defmodule CodingAgentFramework.ConfigTest do
     bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
     bad = Map.put(bad, :boolean, "false")
     bad = Map.merge(bad, %{status_table: %{states: []}, module_opts: "Enum"})
+    bad = Map.merge(bad, %{record_types: ["bug", "bug"], key_word: "work", key_words: ["KB"]})
 
     for {part, options} <- Config.parts(), {option, type} <- options do
       {kind, value} =
