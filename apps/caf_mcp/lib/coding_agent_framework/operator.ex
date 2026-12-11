@@ -320,7 +320,8 @@ defmodule CodingAgentFramework.Operator do
 
   @doc """
   Starts `claude auth login` on `account` in a window of its own (F-482): `{:ok, login_id}`, or
-  refused `:unknown_account`, `:login_running` or `:already_logged_in`.
+  refused `:unknown_account`, `{:login_running, id}` (`login_screen/2` opens login `id`),
+  `:login_starting` or `:already_logged_in`.
 
       Operator.login_start(mcp, "home")
       #=> {:ok, "home-12"}
@@ -331,6 +332,16 @@ defmodule CodingAgentFramework.Operator do
   @doc "Login `id`'s screen: its text, its URL when it shows one, and its state."
   @spec login_screen(GenServer.server(), String.t()) :: answer
   def login_screen(mcp, id), do: MCP.operate(mcp, "login_screen", %{"login" => id})
+
+  @doc """
+  The screen of `account`'s newest login, running or ended, as `login_screen/2` answers;
+  refused `:no_login` when the account has had none, or `:unknown_account`.
+
+      Operator.login_of(mcp, "home")
+      #=> {:ok, %{id: "home-12", account: "home", state: :running, url: "https://…", …}}
+  """
+  @spec login_of(GenServer.server(), String.t()) :: answer
+  def login_of(mcp, account), do: MCP.operate(mcp, "login_screen", %{"account" => account})
 
   @doc "Types `text`, one line, into login `id`, then Enter; the call log keeps no text."
   @spec login_send(GenServer.server(), String.t(), String.t()) :: answer

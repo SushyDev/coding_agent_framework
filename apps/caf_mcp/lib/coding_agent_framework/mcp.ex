@@ -201,10 +201,13 @@ defmodule CodingAgentFramework.MCP do
     `release_host/3`, as they answer: no new grant goes to the pool host until it is
     released, and with `end: true` each job there is ended and its run ends `lost held`.
     Refused `:no_scheduler` without `scheduler:`.
-  - `login_start(account)`, `login_screen(login)` and `login_send(login, text)`: the operator's
-    alone (F-482); any other caller is refused `:operator_only`. `Logins.login_start/3`,
-    `screen/3` and `send/4`, as they answer: a login of `claude auth login` in a window of its
-    own, its screen and URL, and one line typed into it. The call log keeps no sent text, and of a
+  - `login_start(account)`, `login_screen(login | account)` and `login_send(login, text)`: the
+    operator's alone (F-482); any other caller is refused `:operator_only`.
+    `Logins.login_start/3`, `screen/3` and `send/4`, as they answer: a login of `claude auth
+    login` in a window of its own, its screen and URL, and one line typed into it. A start
+    refused `{:login_running, id}` names the login that runs. `login_screen` takes exactly
+    one of `login`, an id, or `account`, that account's newest login; both or neither is
+    refused `{:bad, :login_or_account}`. The call log keeps no sent text, and of a
     login's screen only its `id`, `state` and `reason`: never its text or URL.
     Refused `:no_logins` without `logins:`.
   - `end(agent)` of a main session (F-519; F-143): the operator's alone, a grant, not a tool
@@ -866,8 +869,9 @@ defmodule CodingAgentFramework.MCP do
       name: "login_screen",
       description:
         "The operator's: a login's screen as text, the login URL when it shows one, and its " <>
-          "state: running, done or failed.",
-      inputSchema: %{type: "object", properties: %{login: @str}, required: ["login"]}
+          "state: running, done or failed. Give exactly one: `login`, its id, or `account`, " <>
+          "for that account's newest login.",
+      inputSchema: %{type: "object", properties: %{login: @str, account: @str}}
     },
     %{
       name: "login_send",
@@ -1342,7 +1346,7 @@ defmodule CodingAgentFramework.MCP do
 
       case {what, args} do
         {"start", %{"account" => a}} when is_binary(a) -> mod.login_start(server, a, [])
-        {"screen", %{"login" => id}} when is_binary(id) -> mod.screen(server, id, [])
+        {"screen", args} -> login_screen(mod, server, args)
         {"send", %{"login" => id, "text" => t}} when is_binary(id) -> mod.send(server, id, t, [])
         _ -> {:refused, {:bad, :args}}
       end
@@ -1622,6 +1626,26 @@ defmodule CodingAgentFramework.MCP do
     do: mod.release_host(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+
+  # A login's screen is named by exactly one of its id or its account.
+  defp login_screen(mod, server, args) do
+    case {args["login"], args["account"]} do
+      {id, nil} when is_binary(id) ->
+        mod.screen(server, id, [])
+
+      {nil, account} when is_binary(account) ->
+        mod.screen(server, {:account, account}, [])
+
+      {nil, nil} ->
+        {:refused, {:bad, :login_or_account}}
+
+      {id, account} when is_binary(id) and is_binary(account) ->
+        {:refused, {:bad, :login_or_account}}
+
+      _ ->
+        {:refused, {:bad, :args}}
+    end
+  end
 
   # A look answers what an agent reads to decide (F-435): the state, the open requests and the
   # newest conversation entries. Its answer stays in the caller's context and is read again on
