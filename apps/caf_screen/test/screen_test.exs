@@ -185,6 +185,7 @@ defmodule CodingAgentFramework.ScreenTest do
     "usage-limit-stop-hooks" => %{state: :running},
     "login-expired" => %{state: :logged_out, reason: :expired},
     "not-logged-in" => %{state: :logged_out, reason: :logged_out},
+    "login-interrupted" => %{state: :idle, box: :empty},
     "api-error-500" => %{state: :idle, box: :empty, error: @error_500},
     "api-retrying" => %{state: :running},
     "api-retrying-529" => %{state: :running},

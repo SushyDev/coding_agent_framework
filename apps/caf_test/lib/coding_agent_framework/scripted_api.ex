@@ -89,8 +89,9 @@ defmodule CodingAgentFramework.ScriptedApi do
   end
 
   @doc """
-  The requests served so far, oldest first, each `%{method:, host:, path:, scenario:, status:}`
-  (`host` is nil for the Messages API, `scenario` nil for an account call).
+  The requests served so far, oldest first, each `%{method:, host:, path:, scenario:, status:, token:}`
+  (`host` is nil for the Messages API, `scenario` nil for an account call). `token` is the
+  request's bearer token, or nil: which login the CLI used.
   """
   def requests(api), do: GenServer.call(api, :requests)
 
@@ -184,16 +185,16 @@ defmodule CodingAgentFramework.ScriptedApi do
   def handle_call(:info, _from, s), do: {:reply, Map.take(s, [:port, :ca]), s}
   def handle_call(:requests, _from, s), do: {:reply, Enum.reverse(s.log), s}
 
-  def handle_call({:account, method, host, path}, _from, s) do
+  def handle_call({:account, method, host, path, token}, _from, s) do
     {status, body} = Map.get(s.accounts, {method, host, path}, {404, not_found()})
-    entry = %{method: method, host: host, path: path, scenario: nil, status: status}
+    entry = %{method: method, host: host, path: path, scenario: nil, status: status, token: token}
     {:reply, {status, [], JSON.encode!(body)}, %{s | log: [entry | s.log]}}
   end
 
   def handle_call({:put_accounts, answers}, _from, s),
     do: {:reply, :ok, %{s | accounts: Map.merge(s.accounts, answers)}}
 
-  def handle_call({:messages, request}, _from, s) do
+  def handle_call({:messages, request, token}, _from, s) do
     now = System.os_time(:second)
 
     {name, s} =
@@ -218,7 +219,7 @@ defmodule CodingAgentFramework.ScriptedApi do
 
     entry =
       Map.merge(
-        %{method: "POST", host: nil, path: "/v1/messages", status: elem(answer, 0)},
+        %{method: "POST", host: nil, path: "/v1/messages", status: elem(answer, 0), token: token},
         entry
       )
 
@@ -539,10 +540,12 @@ defmodule CodingAgentFramework.ScriptedApi do
          {:ok, body, rest} <- body(io, rest, String.to_integer(headers["content-length"] || "0")) do
       path = target |> URI.parse() |> Map.fetch!(:path)
 
+      token = bearer(headers["authorization"])
+
       answer =
         if host,
-          do: GenServer.call(server, {:account, method, host, path}),
-          else: GenServer.call(server, {:messages, decode(body)})
+          do: GenServer.call(server, {:account, method, host, path, token}),
+          else: GenServer.call(server, {:messages, decode(body), token})
 
       respond(io, server, host, rest, answer)
     end
@@ -573,6 +576,9 @@ defmodule CodingAgentFramework.ScriptedApi do
       _ -> %{}
     end
   end
+
+  defp bearer("Bearer " <> token), do: token
+  defp bearer(_), do: nil
 
   defp header(line) do
     [name, value] = String.split(line, ":", parts: 2)
