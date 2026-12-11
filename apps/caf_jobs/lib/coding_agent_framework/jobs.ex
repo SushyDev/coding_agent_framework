@@ -255,6 +255,8 @@ defmodule CodingAgentFramework.Jobs do
   @history_keep 20
   # A week, in ms (F-386).
   @template_keep 7 * 24 * 3_600_000
+  # A day, in ms (F-576): `start/6`'s longest timeout.
+  @max_timeout 24 * 3_600_000
 
   @type where :: %{host: String.t(), project: String.t(), name: String.t()}
 
@@ -445,6 +447,7 @@ defmodule CodingAgentFramework.Jobs do
       # The row leaves `asked` only while it is still `asked`: a restart, or the end of this
       # process, that made it `interrupted` ended its lease, so nothing is sent.
       starting = %{state: "starting", start_until: now + start, deadline: deadline, began: now}
+      starting = Map.put(starting, :log, ctx.log)
 
       nice = lowered(config, ctx, id, where.host, nice(config.nice, Keyword.get(opts, :lease)))
 
@@ -468,6 +471,98 @@ defmodule CodingAgentFramework.Jobs do
       Forwards.close(fwd.conn, ctx, settled?(answer))
       owe(answer, jobs, id)
     end
+  end
+
+  @doc """
+  Starts `argv` as a job of key `key` and answers its id at once, before anything is sent
+  (F-576, `model/tla/Job.tla`). The job then runs as `run/6` runs it, in a process of this
+  part's own, under a new id, `job-` and 16 hex digits.
+
+  `key` is the client's opaque string, a non-empty one: while a row of it is not ended the start
+  is refused `{:refused, {:live, id}}`, so one key has at most one live job, and once that row
+  ends the key starts again. The check and the row's write are one step in `Jobs`' process, and
+  the table's index refuses a second live row of a key as well.
+
+  `:timeout` (ms) is required, at most a day (`max_timeout/0`): a day holds the longest checks
+  a client runs, and bounds how long a hung job keeps its key. One out of range is `{:refused,
+  {:bad, :timeout}}`, and a key that is not a non-empty string `{:refused, {:bad, :key}}`.
+  `:starter`, the agent that started it, is kept on the row and handed to `:on_end`. Every
+  other option is `run/6`'s.
+
+  `read/2` reads the job; `cancel/2` ends it. Its end wakes its starter once, through the
+  embedding app's `:on_end` (`start_link/1`).
+
+      Jobs.start(jobs, "check-42", %{host: "box", project: "web", name: "fix-login"}, worktree,
+        ["/usr/bin/make", "check"], timeout: 7_200_000, fetch: ["report.json"],
+        starter: "app-main")
+      #=> {:ok, "job-5f0c3a9e12b4d7c6"}
+  """
+  @spec start(GenServer.server(), String.t(), where, String.t(), [String.t()], keyword) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def start(jobs, key, where, worktree, argv, opts) do
+    timeout = Keyword.get(opts, :timeout)
+
+    cond do
+      not (is_binary(key) and key != "") -> {:refused, {:bad, :key}}
+      not (is_integer(timeout) and timeout in 1..@max_timeout) -> {:refused, {:bad, :timeout}}
+      true -> call(jobs, {:start, key, where, worktree, argv, opts})
+    end
+  end
+
+  @doc "The longest `:timeout` `start/6` takes, in ms: a day."
+  @spec max_timeout() :: pos_integer
+  def max_timeout, do: @max_timeout
+
+  @doc """
+  Job `id` as a client reads it (F-576): `{:ok, %{id, key, starter, state, reason, exit, log,
+  fetch, host}}`, `{:refused, {:no_job, id}}`, or `{:unknown, reason}`. `reason` is nil until
+  the row holds an end, then one of `done` (exit 0), `failed` (another exit, or nothing ran),
+  `timeout`, `canceled` and `host_lost` (no exit file). `exit` is the exit code or nil, `log`
+  the log's path on its host, and `fetch` `%{"fetched" => paths}` or `%{"not_fetched" => why}`
+  once the end was read. No queue position is kept.
+
+      Jobs.read(jobs, "job-5f0c3a9e12b4d7c6")
+      #=> {:ok, %{state: "exited", reason: "done", exit: 0, fetch: %{"fetched" => ["report.json"]},
+      #      key: "check-42", ...}}
+  """
+  @spec read(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def read(jobs, id), do: with({:ok, row} <- row_of(jobs, id), do: {:ok, view(row)})
+
+  @doc """
+  The reason of a row's end (F-576), derived from its state: nil while it has none.
+
+      iex> CodingAgentFramework.Jobs.reason(%{state: "exited", code: 0, cancel: nil})
+      "done"
+      iex> CodingAgentFramework.Jobs.reason(%{state: "lost", code: nil, cancel: nil})
+      "host_lost"
+  """
+  @spec reason(map) :: String.t() | nil
+  def reason(%{state: "exited", code: 0}), do: "done"
+  def reason(%{state: "exited"}), do: "failed"
+  def reason(%{state: "timedout"}), do: "timeout"
+  def reason(%{state: "canceled"}), do: "canceled"
+  def reason(%{state: "lost"}), do: "host_lost"
+  def reason(%{state: "interrupted", cancel: "asked"}), do: "canceled"
+  def reason(%{state: state}) when state in ~w(refused interrupted), do: "failed"
+  def reason(_open), do: nil
+
+  defp view(row) do
+    fetch = if row.fetched, do: JSON.decode!(row.fetched)
+    keep = Map.take(row, [:id, :key, :starter, :state, :log, :host])
+    Map.merge(keep, %{reason: reason(row), exit: row.code, fetch: fetch})
+  end
+
+  # A started job's run, in a process `Jobs` links and watches: its answer names the fetch's
+  # outcome, and a raise is an answer too, so the link never takes `Jobs` down.
+  defp runner(jobs, id, {where, worktree, argv, opts}) do
+    answer =
+      try do
+        run(jobs, id, where, worktree, argv, opts)
+      catch
+        kind, reason -> {:unknown, {kind, reason}}
+      end
+
+    call(jobs, {:ran, id, answer, Keyword.get(opts, :fetch, [])})
   end
 
   @doc """
@@ -1379,6 +1474,7 @@ defmodule CodingAgentFramework.Jobs do
           do: Copies.sweep_fetch(wt)
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
+      s = Map.merge(s, %{on_end: Keyword.get(opts, :on_end), runners: %{}})
       {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :start}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -1400,6 +1496,26 @@ defmodule CodingAgentFramework.Jobs do
   # The caller's process ended with its run under way: a row still `asked` sent nothing and is
   # interrupted, as after a restart; one starting or running is owed its end. Either way its
   # row settles, so the lease it holds is released.
+  # A started job's runner ended (F-576): its row is treated as at any caller's end, and once
+  # it holds its end with no fetch named, its fetch is `not_fetched` and its starter woken.
+  def handle_info({:DOWN, ref, :process, _, _}, s) when is_map_key(s.runners, ref) do
+    {{id, _pid}, runners} = Map.pop(s.runners, ref)
+    s = %{s | runners: runners}
+
+    case Table.get(s.db, id) do
+      %{state: "asked"} = row ->
+        write(s, %{row | state: "interrupted", late: "owed"})
+
+      %{state: st, late: nil} = row when st in ~w(starting running) ->
+        write(s, %{row | late: "owed"})
+
+      _ ->
+        wake(s, id)
+    end
+
+    {:noreply, s, {:continue, {:drop, id}}}
+  end
+
   def handle_info({:DOWN, ref, :process, _, _}, s) do
     {id, callers} = Map.pop(s.callers, ref)
     s = %{s | callers: callers}
@@ -1437,19 +1553,62 @@ defmodule CodingAgentFramework.Jobs do
   defp handle_request({:of_run, run}, _from, s), do: {:reply, Table.of_run(s.db, run), s}
 
   # The copy's check and the row's write are one step here, so two runs `alone` never share it.
+  # A started job's row was written `asked` at its start (F-576): its own runner takes it on,
+  # with its key and starter kept, and is already watched.
   defp handle_request({:ask, %{id: id} = row, caller, alone}, _from, s) do
     other = if alone, do: busy(s.db, row)
+    kept = Table.get(s.db, id)
+    adopt = match?(%{state: "asked"}, kept) and {id, caller} in Map.values(s.runners)
 
     cond do
-      Table.get(s.db, id) ->
+      kept && not adopt ->
         {:reply, {:refused, {:job_exists, id}}, s}
 
       other ->
         {:reply, {:refused, {:copy_busy, other}}, s}
 
+      adopt ->
+        {:reply, put_row(s, Map.merge(kept, row)), s}
+
       true ->
         s = put_in(s.callers[Process.monitor(caller)], id)
         {:reply, put_row(s, row), s}
+    end
+  end
+
+  # F-576, Job.tla's `Start`: the key's check, the row's write and the answer are one step.
+  defp handle_request({:start, key, where, worktree, argv, opts}, _from, s) do
+    case Table.live_key(s.db, key) do
+      %{id: live} ->
+        {:reply, {:refused, {:live, live}}, s}
+
+      nil ->
+        id = "job-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+        pool = match?(%{where: :pool}, Keyword.get(opts, :lease))
+        row = row(id, where, worktree, argv, not pool)
+        row = Map.merge(row, %{key: key, starter: Keyword.get(opts, :starter)})
+        :ok = put_row(s, row)
+        spec = {where, worktree, argv, opts}
+        jobs = self()
+        pid = spawn_link(fn -> runner(jobs, id, spec) end)
+        {:reply, {:ok, id}, put_in(s.runners[Process.monitor(pid)], {id, pid})}
+    end
+  end
+
+  # A started job's run answered (F-576): a row still `asked` was refused before it was sent;
+  # an ended one keeps the fetch's outcome. One still open is owed, its fetch named later.
+  defp handle_request({:ran, id, answer, paths}, _from, s) do
+    case Table.get(s.db, id) do
+      %{state: "asked"} = row ->
+        fetched = %{"not_fetched" => "not_run"}
+        new = %{row | state: "refused", reason: word(answer), fetched: Store.text(fetched)}
+        {:reply, write(s, new), s}
+
+      %{state: state, fetched: nil} = row when state in @ended ->
+        {:reply, put_row(s, %{row | fetched: Store.text(fetched(answer, paths))}), s}
+
+      _ ->
+        {:reply, :ok, s}
     end
   end
 
@@ -1538,8 +1697,10 @@ defmodule CodingAgentFramework.Jobs do
 
       %{state: "asked"} = row ->
         {:reply,
-         with(:ok <- write(s, %{row | state: "interrupted", late: "owed"}), do: {:ok, :asked}), s,
-         {:continue, {:drop, id}}}
+         with(
+           :ok <- write(s, %{row | state: "interrupted", late: "owed", cancel: "asked"}),
+           do: {:ok, :asked}
+         ), s, {:continue, {:drop, id}}}
 
       %{state: state} = row when state in @open ->
         reply = with :ok <- write(s, %{row | cancel: "asked", late: "owed"}), do: {:ok, :asked}
@@ -1600,7 +1761,7 @@ defmodule CodingAgentFramework.Jobs do
   defp busy(db, row) do
     Enum.find_value(Table.all(db), fn r ->
       same = {r.host, r.project, r.name} == {row.host, row.project, row.name}
-      if same and r.state in @open, do: r.id
+      if same and r.state in @open and r.id != row.id, do: r.id
     end)
   end
 
@@ -1618,6 +1779,11 @@ defmodule CodingAgentFramework.Jobs do
       # An end already written, whose hand-on a crash cut.
       with %{late: "owed"} = now <- Table.get(s.db, row.id), do: write(s, now)
     end
+
+    # A started job's end whose wake a restart or a refused tell left (F-576).
+    for %{key: key, woke: nil, state: state, id: id} <- Table.all(s.db),
+        is_binary(key) and state in @ended,
+        do: wake(s, id)
 
     drop_clones(s, fn _ -> true end)
   end
@@ -1800,11 +1966,78 @@ defmodule CodingAgentFramework.Jobs do
 
   defp write(s, row), do: put_row(s, row)
 
+  # A caller's copy of a row read before its wake keeps the wake's fields: they are only ever
+  # set, so a later write of that copy never tells the starter again.
   defp put_row(s, row) do
+    kept = Table.get(s.db, row.id) || %{}
+    row = Map.put(row, :fetched, row[:fetched] || kept[:fetched])
+    row = Map.put(row, :woke, row[:woke] || kept[:woke])
+    :ok = store(s, row)
+    wake(s, row.id)
+  end
+
+  defp store(s, row) do
     :ok = Table.put(s.db, row)
     s.notify.(%{topic: "jobs", ids: [row.id]})
     :ok
   end
+
+  # Job.tla's `Tell` and `Woken` (F-576): a started job's row that holds its end and its
+  # fetch's outcome is handed to `:on_end` until it answers `:ok`, then marked `woke`, so its
+  # starter hears it at least once; the app's Mailbox key, `job:<id>:ended`, drops a repeat.
+  # An end whose runner is gone without naming the fetch (a restart, a late end) fetched
+  # nothing.
+  defp wake(s, id) do
+    case Table.get(s.db, id) do
+      %{key: key, woke: nil, state: state} = row when is_binary(key) and state in @ended ->
+        running = Enum.any?(Map.values(s.runners), &match?({^id, _}, &1))
+
+        cond do
+          row.fetched -> tell(s, row)
+          running -> :ok
+          true -> tell(s, %{row | fetched: Store.text(%{"not_fetched" => "late"})})
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  # With no `:on_end` there is no one to wake: the row keeps its fetch's outcome, once.
+  defp tell(%{on_end: nil} = s, row),
+    do: if(Table.get(s.db, row.id) == row, do: :ok, else: store(s, row))
+
+  defp tell(s, row) do
+    told = %{
+      job: row.id,
+      key: row.key,
+      starter: row.starter,
+      reason: reason(row),
+      read: view(row)
+    }
+
+    case s.on_end.(told) do
+      :ok -> store(s, %{row | woke: "told"})
+      {:unknown, _reason} -> store(s, row)
+    end
+  end
+
+  # What a started job's answer says of its fetch (F-576): the paths it named, fetched, or why
+  # none was.
+  defp fetched({:ok, %{fetch: fetch}}, paths), do: fetch_outcome(fetch, paths)
+  defp fetched({:unknown, {:timeout, %{fetch: fetch}}}, paths), do: fetch_outcome(fetch, paths)
+  defp fetched(answer, _paths), do: %{"not_fetched" => word(answer)}
+
+  defp fetch_outcome(:done, paths), do: %{"fetched" => paths}
+  defp fetch_outcome(:none, _paths), do: %{"fetched" => []}
+  defp fetch_outcome({:conflict, ps}, _paths), do: %{"not_fetched" => "conflict", "paths" => ps}
+  defp fetch_outcome(other, _paths), do: %{"not_fetched" => word(other)}
+
+  # The first word of an outcome's reason: `{:unknown, {:sync, …}}` is `sync`.
+  defp word({kind, reason}) when kind in [:ok, :refused, :unknown], do: word(reason)
+  defp word({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
+  defp word(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp word(_reason), do: "unknown"
 
   defp late_end(%{state: "exited", code: code}), do: {:exit, code}
   defp late_end(%{state: "timedout"}), do: {:unknown, :timeout}
