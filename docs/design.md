@@ -2613,6 +2613,20 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   before anything was sent to the host is handed on once as interrupted, never retried. A
   job's row keeps its worktree's path, so a fetch a restart cut leaves no temporary folder past
   the next start (F-78);
+- a client outside the framework starts a job by key (F-576, `Jobs.start/6`, `Job.tla`): it
+  names an opaque `key` and hears the job's new id at once, before anything is sent; the job
+  then runs as `Jobs.run/6` runs one, in a process `Jobs` links and watches. While a row of
+  that key is not ended, a start of it is refused `{:live, id}`: the check and the row's write
+  are one step, and a partial unique index of the table refuses a second live row as well. The
+  client keeps its own map from its work to its keys and ids, and reads a job by id only, so an
+  end of an older job of a key never answers for a newer one. `:timeout` is required, at most a
+  day. `Jobs.read/2` answers the row with its end's `reason`, derived from its state (`done`,
+  `failed` for a nonzero exit, `not_run` for a job refused or interrupted before it started,
+  `timeout`, `canceled`, `host_lost`), its exit code, its log's path and its
+  fetch's outcome (the paths fetched, or `not_fetched` with why: `late` for an end read after
+  its runner was gone). The end wakes its `starter` through the app's `:on_end`, which the tree
+  stores as a Mailbox notice keyed `job:<id>:ended`: told until the row is marked `woke`, so at
+  least once, and the key drops a repeat;
 - a service on another host is held the same way, and a port it listens on is forwarded to the
   workstation over the host's ssh connection when the service asks for it, so tests on the
   workstation reach it at `127.0.0.1:<port>`;
@@ -5556,6 +5570,16 @@ job, as `RemoteRun.tla`'s gone step does for a run nobody follows) and `AwayCanc
 give-up cancels it, as F-296 did) fail `CancelOnlyAsked`. The cut belongs here, not in `RemoteRun.tla`: what reads
 the end after it is the follow, which only this spec models, and `RemoteRun.tla`'s Break
 `NoCancel` keeps showing why a run nobody follows must cancel.
+
+`Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
+host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the
+wake through a keyed Mailbox. Durable: the rows, their `woke` mark and the Mailbox's keys;
+volatile: the runners. `Job_Start` (two ids, one key, one restart) checks `OneLivePerKey`,
+`AnsweredFirst` (the id is answered before anything runs), `OneEnd` (one end, one reason),
+`EndKept` (every read of a job's end agrees, across a restart), `WakeOnce`, and the liveness
+`EveryRunEnds` (every start ends and wakes its starter). Breaks: `TwoLive` (the start checks
+the runners in memory, not the table) and `LostEnd` (the end is kept in memory and read from
+there, so a restart loses it and the host, its files removed, reads `host_lost`).
 
 `TurnCost.tla` (F-487) models a turn's cost row: a transcript grows by lines, an API message's
 lines can be cut across two reads, the reader saves its fold and the rows of what it read in

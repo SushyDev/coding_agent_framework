@@ -1534,6 +1534,24 @@ defmodule CodingAgentFramework do
   # A run no agent asks for (the app's own) has no waiter to tell.
   defp tell_run(_mailbox, _event), do: :ok
 
+  # A job started by key woke its starter (F-576, `Job.tla`'s `Tell`): the key drops a repeat
+  # after a restart. An agent the tree does not hold any more is never told.
+  defp wake_starter(mailbox, %{job: job, starter: agent, reason: reason, read: read})
+       when is_binary(agent) do
+    text = "job #{job} (key #{read.key}) ended: #{reason}, exit #{inspect(read.exit)}"
+
+    case Mailbox.notify(mailbox.(), agent, text, key: "job:#{job}:ended", kind: :notice) do
+      {:ok, _} -> :ok
+      {:refused, _} -> :ok
+      other -> other
+    end
+  catch
+    :exit, reason -> {:unknown, {:exit, reason}}
+  end
+
+  # A job the app started itself has no starter to wake.
+  defp wake_starter(_mailbox, _told), do: :ok
+
   defp runs_pool(%{beats: nil}), do: []
 
   defp runs_pool(%{c: c}) do
@@ -2131,6 +2149,8 @@ defmodule CodingAgentFramework do
               # A late end is stored in its job's row, which `Jobs` marks told: the app's own
               # caller of the run reads it there, on the `jobs` cue.
               on_late_end: fn _late -> :ok end,
+              # A job started by key wakes its starter once (F-576).
+              on_end: &wake_starter(fn -> pid.(:mailbox) end, &1),
               scheduler: pid.(:scheduler),
               nice: Config.nices(c),
               acts: pid.(:acts)

@@ -24,6 +24,11 @@ defmodule CodingAgentFramework.Jobs.Table do
   `stale`: the end is not handed on.
   `record` is what the sync recorded of the paths the run fetches (F-456): the fetch of an end
   read late, `Jobs.fetch/3`, checks the worktree against it.
+  A job started by key (F-576, `Jobs.start/6`) has `key`, the client's opaque string, unique
+  among the rows `asked`, `starting` or `running` (the index `jobs_live_key`); `starter`, the
+  agent that started it; `log`, its log's path on its host; `fetched`, its fetch's outcome as
+  JSON once its end was read (`{"fetched": paths}` or `{"not_fetched": why}`); and `woke`,
+  `told` once its starter was woken by its end.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -35,7 +40,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
-              retry_at argv cancel history began clone run stale record)a
+              retry_at argv cancel history began clone run stale record key starter log fetched
+              woke)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -49,8 +55,19 @@ defmodule CodingAgentFramework.Jobs.Table do
     "clone TEXT",
     "run TEXT",
     "stale INTEGER",
-    "record TEXT"
+    "record TEXT",
+    "key TEXT",
+    "starter TEXT",
+    "log TEXT",
+    "fetched TEXT",
+    "woke TEXT"
   ]
+  # One live row per key (F-576, `model/tla/Job.tla`'s `OneLivePerKey`): the store refuses a
+  # second, whatever the code above it checks.
+  @live_key """
+  CREATE UNIQUE INDEX IF NOT EXISTS jobs_live_key ON jobs(key)
+    WHERE key IS NOT NULL AND state IN ('asked', 'starting', 'running');
+  """
   @schema """
   CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
@@ -84,7 +101,8 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @doc "Opens (and creates) the file at `path`, with the table and `run_history` (F-369)."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema <> History.schema(), added: [jobs: @added])
+  def open(path),
+    do: Store.open(path, @schema <> History.schema(), added: [jobs: @added], then: @live_key)
 
   @doc "The row of `id`, or nil."
   @spec get(db, String.t()) :: map | nil
@@ -133,6 +151,23 @@ defmodule CodingAgentFramework.Jobs.Table do
         "worktree = ?1 AND state IN ('asked', 'starting', 'running')",
         [worktree]
       )
+
+  @doc """
+  The row of key `key` that is not ended, or nil (F-576).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "key.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", state: "exited", key: "k"}
+      iex> Table.put(db, row)
+      iex> Table.live_key(db, "k")
+      nil
+  """
+  @spec live_key(db, String.t()) :: map | nil
+  def live_key(db, key) do
+    where = "key = ?1 AND state IN ('asked', 'starting', 'running')"
+    List.first(Store.select(db, "jobs", @columns, where, [key]))
+  end
 
   @doc "The rows that name a clone (F-372): one that may still be on its host."
   @spec cloned(db) :: [map]
