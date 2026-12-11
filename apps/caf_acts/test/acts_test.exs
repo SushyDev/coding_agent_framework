@@ -63,6 +63,45 @@ defmodule CodingAgentFramework.ActsTest do
              Acts.get(acts, id)
   end
 
+  # F-589: what an open act waits on, kept on its row while it waits, cleared after.
+  test "a note sets or clears one key of an open act's detail, and an ended act takes none",
+       %{acts: acts} do
+    {:ok, id} = Acts.claim(acts, "operator", "app-main", 1, :move)
+    {:ok, :acted} = Acts.acted(acts, id)
+    assert_received %{ids: [^id]}
+    assert_received %{ids: [^id]}
+
+    # Clearing a key the detail never had writes nothing and cues nothing.
+    assert {:ok, :noted} = Acts.note(acts, id, :waits_on, nil)
+    assert {:ok, %{detail: nil}} = Acts.get(acts, id)
+    refute_received %{ids: [^id]}
+
+    assert {:ok, :noted} = Acts.note(acts, id, :waits_on, %{scope_loaded: "caf-a-main"})
+    assert_received %{topic: "acts:h:i", ids: [^id]}
+    assert {:ok, %{detail: ~s({"waits_on":{"scope_loaded":"caf-a-main"}})}} = Acts.get(acts, id)
+
+    # The same wait again writes nothing; another key keeps the wait.
+    assert {:ok, :noted} = Acts.note(acts, id, "waits_on", %{"scope_loaded" => "caf-a-main"})
+    refute_received %{ids: [^id]}
+    assert {:ok, :noted} = Acts.note(acts, id, :step, "resume")
+    assert {:ok, %{detail: detail}} = Acts.get(acts, id)
+
+    assert JSON.decode!(detail) == %{
+             "step" => "resume",
+             "waits_on" => %{"scope_loaded" => "caf-a-main"}
+           }
+
+    assert {:ok, :noted} = Acts.note(acts, id, :waits_on, nil)
+    assert {:ok, %{detail: ~s({"step":"resume"})}} = Acts.get(acts, id)
+
+    assert {:ok, :verified} = Acts.settle(acts, id, :verified)
+
+    assert Acts.note(acts, id, :waits_on, %{scope_loaded: "x"}) ==
+             {:refused, {:not_open, :settled}}
+
+    assert Acts.note(acts, 999, :waits_on, nil) == {:refused, :unknown_act}
+  end
+
   test "a skipped state is taken over by its claim, and keeps no claim of its own", %{acts: acts} do
     {:ok, id} = Acts.skip(acts, "r", "alpha", "k1", :reopen, {:sample_too_old, 40})
     assert {:ok, ^id} = Acts.skip(acts, "r", "alpha", "k1", :reopen, {:sample_too_old, 50})

@@ -121,6 +121,27 @@ defmodule CodingAgentFramework.Sessions.Turn do
     end
   end
 
+  @doc """
+  Why a headless session's last turn lost its login (F-589): `"expired"` or `"logged_out"` when
+  its fold's last `result` reads the line, as `stream/1` reads `:logged_out`, whatever the row's
+  status; else nil. So a reader still sees why a delegate ended once its row did.
+
+      iex> lost = %{is_error: true, text: "Login expired · Please run /login"}
+      iex> CodingAgentFramework.Sessions.Turn.lost_login(%{gone: true, last_result: lost})
+      "expired"
+      iex> CodingAgentFramework.Sessions.Turn.lost_login(nil)
+      nil
+  """
+  @spec lost_login(map | nil) :: String.t() | nil
+  def lost_login(%{} = fold) do
+    case Fold.logged_out(fold[:last_result]) do
+      nil -> nil
+      reason -> Atom.to_string(reason)
+    end
+  end
+
+  def lost_login(_fold), do: nil
+
   defp held?(%{} = requests), do: Enum.any?(requests, &match?({_, %{state: :held}}, &1))
   defp held?(_), do: false
 

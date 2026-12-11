@@ -233,6 +233,32 @@ defmodule CodingAgentFramework.Sessions.Agents do
 
   def logged_out(_), do: nil
 
+  @doc """
+  Why the row's last start lost its login, kept once the row ended (F-589): the `reason` of its
+  record of the line (`logged_out/1`'s field), `"expired"` or `"logged_out"`. It reads a row
+  of any status, while the record names the row's start. Nil with no record of that start.
+  `logged_out/1` stays the running row's reading, which a write decides by.
+
+      iex> row = %{status: "ended", started_at: 5, logged_out: ~s({"at":9,"start":5,"reason":"expired"})}
+      iex> CodingAgentFramework.Sessions.Agents.lost_login(row)
+      "expired"
+      iex> CodingAgentFramework.Sessions.Agents.logged_out(row)
+      nil
+  """
+  @spec lost_login(row | nil) :: String.t() | nil
+  def lost_login(%{started_at: start, logged_out: text}) when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{"at" => at, "start" => ^start, "reason" => reason}}
+      when is_integer(at) and is_binary(reason) ->
+        reason
+
+      _ ->
+        nil
+    end
+  end
+
+  def lost_login(_), do: nil
+
   @doc "Whether a start or a resume of the row is under way."
   @spec starting?(row | nil) :: boolean
   def starting?(%{status: "starting"}), do: true

@@ -18,7 +18,7 @@ defmodule CodingAgentFramework.SurfaceTest do
   # The whole line a waiting wrapper prints once the drain answers it `retry`.
   @stopping ~r/^caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/m
   alias CodingAgentFramework.Config
-  alias CodingAgentFramework.Sessions.Table
+  alias CodingAgentFramework.Sessions.{Agents, Table}
 
   setup do
     dir = test_dir()
@@ -1818,7 +1818,8 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert {:ok, [row]} = CodingAgentFramework.agent_rows(ctx.i, session_id: two.session_id)
 
-    assert Enum.sort(Map.keys(row)) == Enum.sort([:turn | Map.keys(listed)])
+    assert Enum.sort(Map.keys(row)) == Enum.sort([:turn, :lost_login | Map.keys(listed)])
+    assert row.lost_login == nil
     assert {row.id, row.name, row.turn} == {listed.id, "app-unit-two", "working"}
 
     # Ended: stopped once idle, then ended for good.
@@ -1844,6 +1845,50 @@ defmodule CodingAgentFramework.SurfaceTest do
 
     assert {:refused, :no_instance} = CodingAgentFramework.agent_rows("nope", session_id: "a")
   end
+
+  # F-589, the reads a panel takes: a headless delegate whose turn ended on a lost login reads
+  # `logged_out`, not `idle`, with its reason; once the delegate ended, its row keeps the
+  # reason. The stand-in's process stays after the lost turn (F-570's new-2, either shape).
+  test "an app reads a lost login as the turn logged_out, and its reason once the row ended",
+       ctx do
+    parts = start(ctx.config)
+    File.write!(Path.join(ctx.dir, "logged_out"), "logged_out stays")
+
+    assert started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one"))) ==
+             "app-unit-one"
+
+    sid = Table.get(ctx.sessions, "ws", "app-unit-one").session_id
+
+    read = fn ->
+      with {:ok, [row]} <- CodingAgentFramework.agent_rows(ctx.i, session_id: sid),
+           do: {row.turn, row.lost_login}
+    end
+
+    want = {"logged_out", "logged_out"}
+    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, 20_000)
+
+    failed = fn ->
+      case rows(ctx) do
+        {:ok, %{delegates: [%{status: "failed", reason: reason}]}} -> ok(reason)
+        _not_yet -> nil
+      end
+    end
+
+    assert {:ok, ~s(["logged_out","logged_out"])} = await(failed, 20_000)
+
+    # The parent's end of the failed delegate: its process stopped, and its row done for good.
+    assert {:ok, _} =
+             CodingAgentFramework.Sessions.stop(parts.sessions, "app-unit-one", force: true)
+
+    free = fn -> Agents.free?(Table.get(ctx.sessions, "ws", "app-unit-one")) || nil end
+    assert {:ok, _} = await(fn -> ok(free.()) end, 20_000)
+    assert {:ok, :ended} = CodingAgentFramework.Sessions.ended(parts.sessions, "app-unit-one")
+
+    want = {"ended", "logged_out"}
+    assert {:ok, ^want} = await(fn -> if read.() == want, do: {:ok, want} end, 20_000)
+  end
+
+  defp rows(ctx), do: CodingAgentFramework.agent_rows(ctx.config)
 
   defp ok(nil), do: nil
   defp ok(value), do: {:ok, value}

@@ -16,9 +16,15 @@ defmodule CodingAgentFramework.Tracker.Tree do
     is one read, for a person to see, and never what decides a write (F-113's new-2).
   - **A headless delegate**'s state is its `Stream` row's (by session), as
     `Sessions.Turn.stream/1` reads it: `gone`, `waiting` while a `can_use_tool` request is held
-    (`waits_on` names each), `working` or `idle`; `starting` while its agent row's start or
-    resume is under way, `ended` once no process of it will run again (its start refused, or
-    done for good), `unread` with no `Stream` row.
+    (`waits_on` names each), `working`, `logged_out` once its last `result` reads the account's
+    login lost (F-570), or `idle`; `starting` while its agent row's start or resume is under
+    way, `ended` once no process of it will run again (its start refused, or done for good),
+    `unread` with no `Stream` row.
+  - Each agent's `lost_login` says why its last start lost its login (F-589): `"expired"` or
+    `"logged_out"`, else nil. It stays once the agent ended, so a reader still sees why. A
+    headless delegate's is its `Stream` row's last `result` (`Sessions.Turn.lost_login/1`), and
+    an interactive session's the look's record of the line on its row
+    (`Sessions.Agents.lost_login/1`).
   - **An interactive delegate** (role `parent`) has no `Stream` row: its state is its session
     file's, as a main session's is (F-153's new-6).
   - **A session on a startup dialog** (its row `dialog`, F-140) is `dialog`, never `idle`
@@ -171,6 +177,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
     Map.merge(Map.take(entry, [:name, :kind, :project, :parent, :account, :session_id, :host]), %{
       state: state,
       waits_on: waits,
+      lost_login: lost_login(full, ev),
       session_name: full[:session_name],
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
@@ -481,7 +488,16 @@ defmodule CodingAgentFramework.Tracker.Tree do
   defp word(:waiting), do: "waiting"
   defp word(:gone), do: "gone"
   defp word(:unread), do: "unread"
+  defp word(:logged_out), do: "logged_out"
   defp word(_ended_idle_or_ending), do: "idle"
+
+  # Why the agent's last start lost its login (F-589), on an ended row too: a headless row's
+  # from its stream's last result, an interactive one's from its look's record of the line.
+  defp lost_login(row, ev) do
+    if Agents.headless?(row),
+      do: Turn.lost_login(ev.streams[row[:session_id]]),
+      else: Agents.lost_login(row)
+  end
 
   defp subagents(%{subagents: %{} = agents} = t) do
     tools = if is_map(t[:agent_tools]), do: t.agent_tools, else: %{}
