@@ -43,6 +43,16 @@
 (* `answer` tool, as today; when FALSE only the operator, through the     *)
 (* app, decides.                                                          *)
 (*                                                                         *)
+(* A parent that may answer may deny its delegate's held denial (F-567):  *)
+(* a deny never widens what the agent may do, and the hook returns at    *)
+(* once with the denial standing. Only the operator approves a denial,   *)
+(* so no agent's allow launders a permission (F-382). The parent's       *)
+(* notice of a prompt (`Offered`) names exactly the choices its `answer` *)
+(* takes, under the id its answer looks up. An answer it does not take   *)
+(* is refused with its reason: `operator_only` (a choice the parent may  *)
+(* not make), `claimed` (another decision has the call's key) or         *)
+(* `settled` (the hold ended or its deadline passed).                    *)
+(*                                                                         *)
 (* Rules: one response per hold; one decision per blocked call; a         *)
 (* decision only from a rightful decider, never past the deadline; the   *)
 (* deadline answers as `TimeoutAction` says; `retry` only after the       *)
@@ -53,10 +63,12 @@
 (* `denied` kind F-490d adds) and CodingAgentFramework.Stream's held      *)
 (* request, their answers through CodingAgentFramework.Prompts and the    *)
 (* agents' `answer` tool of CodingAgentFramework.MCP, the claim in        *)
-(* CodingAgentFramework.Acts, and the rules' writer                       *)
-(* CodingAgentFramework.Refusals (`Allow.tla` models its write and        *)
-(* read-back in full; here a write is one step and the read-back a post   *)
-(* after it).                                                             *)
+(* CodingAgentFramework.Acts, the rules' writer                           *)
+(* CodingAgentFramework.Refusals, and the parent's `answer` through       *)
+(* CodingAgentFramework.Delegates and its notice from                     *)
+(* CodingAgentFramework.Prompts (F-567). `Allow.tla` models the rules'   *)
+(* write and read-back in full; here a write is one step and the         *)
+(* read-back a post after it.                                             *)
 (*                                                                         *)
 (* Left abstract: the rule's text; the reason a deny carries and the      *)
 (* `Mailbox` notice that carries a denial's reason (`Delivery.tla`); the  *)
@@ -90,8 +102,12 @@ Breaks == {
     "NoToken",        \* a once rule lets every matching call through
     "TimeoutPasses",  \* a permission hold's deadline answers nothing though
                       \* TimeoutAction is "deny"
-    "NoGiveUp"        \* an approval with no read-back leaves its hold open
+    "NoGiveUp",       \* an approval with no read-back leaves its hold open
                       \* until the hold's deadline
+    "ParentAllowsDenied", \* the parent's approval of a denial is taken
+    "IdMismatch",     \* the parent's answer looks a denial up among the
+                      \* permission holds, by an id its notice did not name
+    "ParentToldToAnswer" \* the parent's notice of a denial offers an allow
 }
 
 ASSUME Break \in Breaks
@@ -117,9 +133,24 @@ Rightful == {"operator", "framework", "person"}
 HoldStates == {"none", "held", "deciding", "answered", "expired", "withdrawn", "lost"}
 Answers == {"none", "allow", "deny", "retry", "noretry", "leave"}
 Choices == {"once", "rule", "deny"}
+Whys == {"operator_only", "claimed", "settled", "not_held"}
+NoRefusal == [c |-> "none", choice |-> "none", why |-> "none", at |-> None]
+
+\* The choices the parent's `answer` takes for a call: none unless it may
+\* answer, and of a denial only a deny.
+ParentMay(c) ==
+    IF ~ParentMayAnswer THEN {}
+    ELSE IF c \in DeniedCalls /\ Break # "ParentAllowsDenied" THEN {"deny"}
+    ELSE Choices
+
+\* The choices the parent's notice of the call's prompt names.
+Offered(c) ==
+    IF Break = "ParentToldToAnswer" /\ ParentMayAnswer /\ c \in DeniedCalls
+      THEN Choices
+      ELSE ParentMay(c)
 
 VARIABLES
-    now,        \* the clock; every step moves it
+    now,        \* the clock; every step but a refusal moves it
     alive,      \* the session runs
     turnOver,   \* the agent's turn ended
     endRead,    \* the framework read the turn's end
@@ -140,11 +171,12 @@ VARIABLES
     writtenAt,  \* c -> when its rule was written, None before
     runs,       \* c -> how many times its call ran through its rule
     token,      \* c -> a once rule's one-use token: "none", "free" or "used"
-    seen        \* c -> the framework read that it ran
+    seen,       \* c -> the framework read that it ran
+    refused     \* the parent's answer the last step refused, or NoRefusal
 
 vars == <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
           responses, dialog, claim, decisions, deciders, mode, file, applied,
-          ever, posts, writtenAt, runs, token, seen>>
+          ever, posts, writtenAt, runs, token, seen, refused>>
 
 -----------------------------------------------------------------------------
 
@@ -171,6 +203,7 @@ Init ==
     /\ runs = [c \in Calls |-> 0]
     /\ token = [c \in Calls |-> "none"]
     /\ seen = [c \in Calls |-> FALSE]
+    /\ refused = NoRefusal
 
 Tick == now' = now + 1
 
@@ -190,16 +223,17 @@ Block(c) ==
                    writtenAt, runs, token, seen>>
 
 \* A decider's answer: the operator's through the app, or the parent's
-\* through the agents' `answer` tool, which is refused unless the parent may
-\* answer. It claims the call's key, then answers the hold. A permission
+\* through the agents' `answer` tool, which takes only a choice the parent
+\* may make (`ParentMay`). It claims the call's key, then answers the hold. A permission
 \* prompt answers allow or deny at once, and a rule is written beside an
 \* allow. A denial's deny answers no retry; its approval writes the rule and
 \* waits for the read-back.
 Decide(c, actor, choice) ==
     /\ alive
     /\ \/ actor = "operator"
-       \/ actor = "parent" /\ c \in PermCalls
-          /\ (ParentMayAnswer \/ Break = "ParentAnswers")
+       \/ actor = "parent" /\ choice \in ParentMay(c)
+          /\ (Break # "IdMismatch" \/ c \in PermCalls)
+       \/ actor = "parent" /\ c \in PermCalls /\ Break = "ParentAnswers"
     /\ \/ hold[c] = "held" /\ now < heldAt[c] + Bound
        \/ Break = "LateAnswer" /\ hold[c] = "expired"
     /\ claim[c] = "none" \/ Break = "NoClaim"
@@ -303,6 +337,30 @@ ScreenAnswer(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
                    claim, mode, file, applied, ever, posts, writtenAt, runs, token, seen>>
+
+\* The parent's answer of an open prompt that is not taken: it answers a
+\* refusal with its reason and changes nothing else, in `Refusals`' order:
+\* a choice the parent may not make is `operator_only`; a hold that ended
+\* is `settled`; an open call another decision claimed is `claimed`; and a
+\* hold past its deadline is `settled`. Under
+\* IdMismatch a denial is looked up among the permission holds, and the
+\* answer is `not_held` though the hold is open. It is the one step that
+\* leaves the clock: it moves no other part, and a tick would only repeat
+\* every later state at a later time.
+ParentRefuse(c, choice) ==
+    /\ hold[c] # "none"
+    /\ LET onTime == hold[c] = "held" /\ now < heldAt[c] + Bound
+           why == IF Break = "IdMismatch" /\ c \in DeniedCalls THEN "not_held"
+                  ELSE IF choice \notin ParentMay(c) THEN "operator_only"
+                  ELSE IF ~Open(c) THEN "settled"
+                  ELSE IF claim[c] # "none" THEN "claimed"
+                  ELSE IF ~onTime THEN "settled"
+                  ELSE "taken"
+       IN /\ why # "taken"
+          /\ refused' = [c |-> c, choice |-> choice, why |-> why, at |-> now]
+    /\ UNCHANGED <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen>>
 
 \* The operator's later allow of the denial's refusal row (F-385): a rule
 \* kept, under the same key, so refused once the call was decided.
@@ -409,17 +467,23 @@ End ==
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen>>
 
+\* Every step but a refusal clears the last one, so `refused` names only the
+\* refusal of the step before.
+Moves ==
+    \/ Restart \/ End
+    \/ \E c \in Calls : Retry(c) \/ GiveUp(c)
+    \/ /\ ~Overdue
+       /\ \/ Detect \/ TurnEnd \/ ReadEnd
+          \/ \E c \in Calls :
+               \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
+               \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
+               \/ \E actor \in {"operator", "parent"}, choice \in Choices :
+                    Decide(c, actor, choice)
+
 Next ==
     /\ now < MaxTime
-    /\ \/ Restart \/ End
-       \/ \E c \in Calls : Retry(c) \/ GiveUp(c)
-       \/ /\ ~Overdue
-          /\ \/ Detect \/ TurnEnd \/ ReadEnd
-             \/ \E c \in Calls :
-                  \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
-                  \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
-                  \/ \E actor \in {"operator", "parent"}, choice \in Choices :
-                       Decide(c, actor, choice)
+    /\ \/ Moves /\ refused' = NoRefusal
+       \/ ~Overdue /\ \E c \in Calls, choice \in Choices : ParentRefuse(c, choice)
 
 Spec == Init /\ [][Next]_vars
 
@@ -437,6 +501,7 @@ TypeOK ==
     /\ token \in [Calls -> {"none", "free", "used"}]
     /\ file \subseteq Calls /\ applied \subseteq Calls
     /\ posts \subseteq 0..MaxTime
+    /\ refused = NoRefusal \/ (refused.c \in Calls /\ refused.why \in Whys)
 
 \* Claude Code reads at most one response per hold.
 OneResponse == \A c \in Calls : responses[c] <= 1
@@ -471,6 +536,23 @@ DecidedSettles ==
 \* A rule only from a decision: each rule the file holds has its call's claim.
 RuleOnlyFromDecision ==
     \A c \in file : mode[c] # "none" /\ claim[c] \in {"operator", "parent"}
+
+\* The parent never approves a denial: a call it claimed has no rule and
+\* is never retried (F-567).
+ParentNeverAllowsDenied ==
+    \A c \in DeniedCalls :
+        claim[c] = "parent" => mode[c] = "none" /\ answer[c] # "retry"
+
+\* The parent's answer is refused only with its true reason: never
+\* `not_held` for a prompt it was told of, `operator_only` only for a
+\* choice its notice did not name, `settled` only once the hold ended or
+\* its deadline passed.
+ParentRefusalNamesWhy ==
+    refused # NoRefusal =>
+        /\ refused.why # "not_held"
+        /\ refused.why = "operator_only" => refused.choice \notin Offered(refused.c)
+        /\ refused.why = "settled" =>
+               hold[refused.c] # "held" \/ refused.at >= heldAt[refused.c] + Bound
 
 \* A call runs only through a rule a decision wrote for it.
 RunOnlyDecided == \A c \in Calls : runs[c] > 0 => mode[c] # "none"

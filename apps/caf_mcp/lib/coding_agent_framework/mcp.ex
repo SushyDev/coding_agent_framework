@@ -656,8 +656,9 @@ defmodule CodingAgentFramework.MCP do
       name: "answer",
       description:
         "Answers your delegate's open permission request (request: its id) with allow or deny, " <>
-          "or its unreadable screen's prompt (request: unreadable:<agent>:<at>) with redraw " <>
-          "or interrupt.",
+          "its auto mode denial (request: denied:<id>) with deny only, since an allow is the " <>
+          "operator's, or its unreadable screen's prompt (request: unreadable:<agent>:<at>) " <>
+          "with redraw or interrupt.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -1537,6 +1538,14 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-567 (BlockedCall.tla's ParentMay): a delegate's held classifier denial, by the id its
+  # parent's notice names. Its parent may deny it through `Refusals`, which claims the call's
+  # key as the operator's answer does; only the operator allows one, from the inbox, so no
+  # agent's allow launders a permission.
+  defp act(ctx, caller, _id, "answer", %{"agent" => agent, "request" => "denied:" <> n} = a)
+       when is_binary(agent),
+       do: denied(ctx, caller, agent, a["request"], n, a["label"])
+
   # Team.tla's ClaimTaken, then FixActs or FixRefused (in `Delegates`, which reads the state
   # again), then the claim settled by the state read after: verified when the fix took and the
   # state moved. A claim left open by an unknown settle is a restart's to close as interrupted.
@@ -1595,6 +1604,31 @@ defmodule CodingAgentFramework.MCP do
          {:ok, force} <- force(a) do
       {mod, server} = ctx.mains
       if force, do: forced(ctx, caller, name), else: mod.end_main(server, name)
+    end
+  end
+
+  # The refusals in BlockedCall.tla's order (`ParentRefuse`): an allow is the operator's, then
+  # Refusals' own (`{:claimed, by}` for a call decided already), and a hold that ended or
+  # passed its deadline is settled, named by the id the caller sent.
+  defp denied(ctx, caller, agent, request, n, label) do
+    with {hold, ""} <- Integer.parse(n),
+         true <- label in ~w(allow deny) or {:refused, {:bad, :args}},
+         true <- label == "deny" or {:refused, {:operator_only, request}},
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         true <- ctx.refusals != nil or {:refused, :no_refusals} do
+      {mod, server} = ctx.refusals
+      denier = if operator?(ctx, caller), do: "The operator", else: "Your parent"
+      deny = {:deny, "the auto mode denial stands."}
+
+      case mod.decide_held(server, caller, agent, hold, deny, denier: denier) do
+        {:refused, :not_held} -> {:refused, {:settled, request}}
+        {:refused, {:not_held, _}} -> {:refused, {:settled, request}}
+        other -> other
+      end
+    else
+      :error -> {:refused, {:bad, :args}}
+      {hold, _rest} when is_integer(hold) -> {:refused, {:bad, :args}}
+      refused -> refused
     end
   end
 
