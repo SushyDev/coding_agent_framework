@@ -1147,7 +1147,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
 | `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
-| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
+| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
 | `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
@@ -1199,7 +1199,11 @@ check found not logged in, id `login:<account>:<the refused check's time>`, as a
 read that found it, so an account refused again after a login is a new prompt with its own id
 (F-205), no agent, answered `check` (`Logins.recheck/3`). F-563 opens it from a session's screen too:
 a look that reads either logged-out line marks the account `lost` (`Logins.lost/4`) once per
-start, the row records it, and nothing is typed into that session while the line shows.
+start, the row records it, and nothing is typed into that session while the line shows. F-570
+reads a headless delegate's result the same way: an error result whose whole text is either line
+(`Stream.Fold.logged_out/1`) marks the account, ends the turn `failed` with reason
+`{:logged_out, reason}` and a notice to its parent, and `Sessions.Turn` reads it `:logged_out`, not
+ended, so nothing is written into it.
 F-186 added the `limit` and `usage_credits` kinds from the agent row's usage limit, opened by
 its healer (`Limits`, not `Sessions` as the table says: `Sessions` is the row's writer), ids
 `limit:<agent>:<until>` and `usage_credits:<agent>:<until>`, answered through

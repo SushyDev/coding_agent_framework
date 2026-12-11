@@ -15,7 +15,13 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     reset in Unix seconds), every message hits a usage limit as Claude Code 2.1.322 does
     headless (F-181's measure): a `rate_limit_event` `rejected` with that reset, the assistant
     line with `api_error: "usage_limit_reached"`, a `result` with `is_error` and the same
-    `api_error` naming the message, and an exit with status 1 at once. `half` ends its turn
+    `api_error` naming the message, and an exit with status 1 at once. While a file
+    `<dir>/logged_out` exists, every message ends on a lost login (F-570): an assistant line
+    with `error: "authentication_failed"`, a `result` with `is_error` whose text is "Login
+    expired · Please run /login" when the file reads `expired`, else "Not logged in · Please
+    run /login", naming the message, and an exit with status 1. That shape is an assumption,
+    not a capture: no headless lost login was captured. It takes the interactive lines (F-545)
+    and the measured headless limit's shape (F-181). `half` ends its turn
     with half a
     `rate_limit_event` line, and the next message finishes it; `self` ends its turn, then
     starts one of its own at once, whose `result` (`on its own`, uuid `r-self-<uuid>`) names no message; `quiet`
@@ -199,6 +205,13 @@ defmodule CodingAgentFramework.HeadlessStandIn do
             ev '{"type":"rate_limit_event","session_id":"'"$sid"'","rate_limit_info":{"status":"rejected","resetsAt":'"$r"',"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":'"$r"',"status":"rejected"}}}}'
             ev '{"type":"assistant","session_id":"'"$sid"'","uuid":"a-'"$u"'","error":"rate_limit","is_api_error_message":true,"api_error_status":429,"api_error":"usage_limit_reached","message":{"model":"<synthetic>","content":[{"type":"text","text":"'"$w"'"}]}}'
             ev '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","terminal_reason":"api_error","result":"'"$w"'","session_id":"'"$sid"'","uuid":"r-'"$u"'","user_message_uuids":["'"$u"'"]}'
+            exit 1
+          fi
+          if [ -e "DIR/logged_out" ]; then
+            w="Not logged in · Please run /login"
+            [ "$(<"DIR/logged_out")" = expired ] && w="Login expired · Please run /login"
+            ev '{"type":"assistant","session_id":"'"$sid"'","uuid":"a-'"$u"'","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"'"$w"'"}]}}'
+            ev '{"type":"result","subtype":"success","is_error":true,"result":"'"$w"'","session_id":"'"$sid"'","uuid":"r-'"$u"'","user_message_uuids":["'"$u"'"]}'
             exit 1
           fi
           [ -e "DIR/hold" ] && line='"content":"ask'

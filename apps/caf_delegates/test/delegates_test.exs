@@ -238,7 +238,8 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, HeadlessStandIn, Holder, Mailbox}
+  alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, HeadlessStandIn, Holder, Logins}
+  alias CodingAgentFramework.Mailbox
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
   alias CodingAgentFramework.ClaudeCLI.Options
   alias CodingAgentFramework.Delegates.{Table, Turn, Work}
@@ -1529,6 +1530,52 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert [%{kind: "resume", from_agent: "framework"}] = Enum.filter(rows(ctx), &(&1.uuid == w))
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{w}"]
     assert {:refused, {:status, "finished"}} = Delegates.go_on(current(ctx), name, "Go on.", key)
+  end
+
+  # F-570, `Login.tla` with `Headless`: Read marks the account once and fails the turn, never a
+  # report (NoReportLoggedOut); its parent is told in a notice. The stand-in plays an assumed
+  # shape: no headless lost login was captured.
+  for reason <- [:expired, :logged_out] do
+    test "a headless turn that ends on a lost login (#{reason}) fails and marks its account once",
+         ctx do
+      me = self()
+      reason = unquote(reason)
+      db = Path.join(ctx.dir, "caf.db")
+      said = {:ok, %{status: 0, output: ~s({"loggedIn": true})}}
+      lopts = [accounts: ctx.dopts[:accounts], host: "test", db: db, run: fn _ -> said end]
+      logins = start_supervised!({Logins, lopts})
+
+      lost = fn account, why ->
+        send(me, {:lost, account, why})
+        Logins.lost(logins, account, why, timeout: 5_000)
+      end
+
+      restart(ctx, logged_out: lost)
+      File.write!(Path.join(ctx.dir, "logged_out"), Atom.to_string(reason))
+      assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+
+      reason_text = ~s(["logged_out","#{reason}"])
+
+      assert {:ok, %{report: "taken", reason: ^reason_text, text: text}} =
+               cue_until(ctx, id, &(&1.status == "failed"))
+
+      assert text =~ "Delegate #{name} stopped: account work lost its login (#{reason})"
+      assert text =~ "No report will come."
+
+      assert {:ok, %{kind: "notice", from: "framework", to: "main"}} =
+               Mailbox.answer_to(ctx.mailbox, u)
+
+      assert_received {:lost, "work", ^reason}
+      {:ok, conn} = Logins.Table.open(db)
+      problem = Atom.to_string(reason)
+      assert [%{account: "work", state: "lost", problem: ^problem}] = Logins.Table.refused(conn)
+
+      # Later cues read the failed row and mark nothing again; nothing more went in.
+      cue(ctx, current(ctx))
+      cue(ctx, current(ctx))
+      refute_received {:lost, _, _}
+      assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
+    end
   end
 
   test "a delegate's own options are checked, kept on its row, and given again on its resume",

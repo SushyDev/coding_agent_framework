@@ -421,6 +421,34 @@ defmodule CodingAgentFramework.Stream.Fold do
 
   defp result(r), do: %{text: r[:text] || "", subtype: r[:subtype], is_error: r[:is_error]}
 
+  # The lines Claude Code ends a turn on when the account's login is lost, as the screen's
+  # reading table holds them for 2.1.322 (F-545's fixtures `login-expired`, `not-logged-in`).
+  @logged_out %{
+    "Login expired · Please run /login" => :expired,
+    "Not logged in · Please run /login" => :logged_out
+  }
+
+  @doc """
+  Reads a `result` (`outcome/2`'s, or a fold's `last_result`) as a lost login (F-570,
+  `Login.tla`'s `Lose` for a headless delegate): `:expired` or `:logged_out` when it is an
+  error (`is_error` true) whose whole text, trimmed, is "Login expired · Please run /login" or
+  "Not logged in · Please run /login"; else nil. A reply that quotes either line among other
+  text is no error result, and reads nil.
+
+      iex> alias CodingAgentFramework.Stream.Fold
+      iex> Fold.logged_out(%{is_error: true, text: "Login expired · Please run /login"})
+      :expired
+      iex> Fold.logged_out(%{is_error: false, text: "Not logged in · Please run /login"})
+      nil
+      iex> Fold.logged_out(nil)
+      nil
+  """
+  @spec logged_out(map | nil) :: :expired | :logged_out | nil
+  def logged_out(%{is_error: true, text: text}) when is_binary(text),
+    do: @logged_out[String.trim(text)]
+
+  def logged_out(_result), do: nil
+
   @doc """
   A message a fold of an earlier build stored has no `result` or `exited`. `Stream.Table` loads
   such a fold through this (F-63): each is filled, the result from the last one when it names

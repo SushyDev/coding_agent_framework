@@ -138,6 +138,11 @@ defmodule CodingAgentFramework.Delegates.Turn do
   F-181 kept no record of whether that result names it. The limit's healer goes on at the
   reset.
 
+  `{:logged_out, reason}` (F-570, `Login.tla`'s `Read` for a headless delegate): the result
+  that names the message is an error that reads the account's login lost
+  (`Stream.Fold.logged_out/1`, `reason` `:expired` or `:logged_out`). It is no report: the
+  turn ends failed, and the account is marked.
+
       iex> alias CodingAgentFramework.Delegates.Turn
       iex> limit = %{text: "You've hit your limit", api_error: "usage_limit_reached"}
       iex> fold = %{gone: true, idle: true, last_result: limit,
@@ -146,14 +151,23 @@ defmodule CodingAgentFramework.Delegates.Turn do
       :limited
       iex> Turn.next(%{brief_uuid: "b1", resume_uuid: "w1"}, fold)
       :limited
+      iex> lost = %{text: "Login expired · Please run /login", is_error: true}
+      iex> fold = %{fold | messages: %{"b1" => %{state: :delivered, result: lost}}}
+      iex> Turn.next(%{brief_uuid: "b1", resume_uuid: nil}, fold)
+      {:logged_out, :expired}
   """
-  @spec next(map, map) :: {:finished, map} | :limited | :exited | :waiting
+  @spec next(map, map) ::
+          {:finished, map} | {:logged_out, :expired | :logged_out} | :limited | :exited | :waiting
   def next(row, fold) do
     uuid = uuid(row)
 
     case Fold.outcome(fold, uuid) do
       {:result, result} ->
-        if limited?(fold.messages[uuid][:result]), do: :limited, else: {:finished, result}
+        cond do
+          limited?(fold.messages[uuid][:result]) -> :limited
+          why = Fold.logged_out(result) -> {:logged_out, why}
+          true -> {:finished, result}
+        end
 
       outcome ->
         cond do

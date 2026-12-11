@@ -5,6 +5,26 @@ defmodule CodingAgentFramework.StreamFoldTest do
 
   alias CodingAgentFramework.Stream.{Fold, Line}
 
+  # F-570: the whole text of an error result, trimmed, is the rule; a line inside any longer
+  # text never is, whatever text surrounds it.
+  property "a lost login is read only from an error result whose whole text is its line" do
+    check all(
+            line <-
+              member_of([
+                "Login expired · Please run /login",
+                "Not logged in · Please run /login"
+              ]),
+            before <- string(:printable, min_length: 1),
+            after_text <- string(:printable),
+            String.trim(before) != ""
+          ) do
+      assert Fold.logged_out(%{is_error: true, text: " #{line}\n"}) in [:expired, :logged_out]
+      assert Fold.logged_out(%{is_error: false, text: line}) == nil
+      assert Fold.logged_out(%{is_error: true, text: before <> line <> after_text}) == nil
+      assert Fold.logged_out(%{is_error: true, text: before <> "\n" <> line}) == nil
+    end
+  end
+
   property "every message is one whole JSON line that decodes to its text" do
     check all(
             text <- one_of([string(:utf8), string(:printable), string([0..0x1F, 0x2028, 0x2029])])
