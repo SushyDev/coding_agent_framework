@@ -239,7 +239,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Accounts, Acts, Delegates, Grants, HeadlessStandIn, Holder, Logins}
-  alias CodingAgentFramework.Mailbox
+  alias CodingAgentFramework.{Mailbox, Mover}
   alias CodingAgentFramework.{Scheduler, Sessions, SessionsSetup, Stream, Transcripts, Usage}
   alias CodingAgentFramework.ClaudeCLI.Options
   alias CodingAgentFramework.Delegates.{Table, Turn, Work}
@@ -2040,6 +2040,86 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = Sessions.Table.update(ctx.table, agent_id, status: "ended", move: nil)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:ok, :already_stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
+  end
+
+  # F-580 (`DelegateClaim.tla`'s MoveAlone and MoveFreesKey; Break MoveOwnKey, MoveKeepsKey): a
+  # move of a delegate claims the key its fixes claim, the state `fix_state/3` reads, and holds
+  # it until its act ends. A stop meanwhile is refused with the move's actor, and stops nothing.
+  # Once the act ended, unknown, moved or refused before it began, the state names that move, so
+  # the next claim of it is taken: the next move's, then the parent's end, which stops it.
+  test "a stop while a move of its delegate runs is refused claimed; each end frees it", ctx do
+    acts = with_acts(ctx)
+    {_id, name} = delivered(ctx)
+    delegates = current(ctx)
+
+    by = %{
+      state: fn -> Delegates.fix_state(delegates, "main", name) end,
+      check: &Delegates.fix_check(:end, &1),
+      fix: &Delegates.fix(delegates, "main", name, :end, &1)
+    }
+
+    # Unknown, then moved: each move's act claimed and settled as `Mover` claims and settles it.
+    first =
+      for answer <- [{:unknown, :stand_in}, {:ok, "side"}], reduce: nil do
+        last ->
+          assert {:ok, %{moved: ^last} = state} = Delegates.fix_state(current(ctx), "main", name)
+          {:ok, act} = Acts.claim(acts.pid, "operator", name, state, :move)
+          {:ok, :acted} = Acts.acted(acts.pid, act)
+          assert {:refused, {:claimed, "operator"}} = Acts.fix(acts.pid, "main", name, "end", by)
+          {:ok, _} = Acts.answered(acts.pid, act, answer)
+          act
+      end
+
+    # A real move, held at its pick: the stop is refused, the delegate's process runs on.
+    test = self()
+
+    usable = fn account ->
+      send(test, {:usable_held, self()})
+      assert_receive :usable_go, scaled(60_000)
+      {:refused, {:not_logged_in, account}}
+    end
+
+    two = two(ctx)
+    {:ok, _} = Accounts.prepare(two, "side", %{})
+
+    mover_opts = [
+      host: "test",
+      sessions: ctx.sessions,
+      sessions_db: Path.join(ctx.dir, "caf.db"),
+      mailbox: mailbox(ctx),
+      accounts: two,
+      usage: nil,
+      acts: acts.pid,
+      launch: fn _row -> {:refused, :not_reached} end,
+      usable: usable
+    ]
+
+    mover = start_supervised!({Mover, mover_opts})
+    {:ok, %{moved: ^first} = key} = Delegates.fix_state(current(ctx), "main", name)
+    %{pid: pid} = session_row(ctx, name)
+    assert {:ok, %{act: act}} = Mover.move(mover, "operator", name, to: "side", key: key)
+    assert_receive {:usable_held, pick}, scaled(10_000)
+
+    claimed = {:refused, {:claimed, "operator"}}
+    assert Delegates.fix_state(current(ctx), "main", name) == claimed
+    assert Acts.fix(acts.pid, "main", name, "end", by) == claimed
+    assert Acts.claim(acts.pid, "main", name, key, :end) == claimed
+    assert Delegates.fix(current(ctx), "main", name, :end, key) == claimed
+    assert %{status: "running", pid: ^pid} = session_row(ctx, name)
+
+    # Refused before it began: the act failed, and the parent's end stops the delegate.
+    send(pick, :usable_go)
+
+    assert {:ok, %{outcome: "failed"}} =
+             await(fn ->
+               case Acts.get(acts.pid, act) do
+                 {:ok, %{status: "settled"}} = settled -> settled
+                 open -> {:open, open}
+               end
+             end)
+
+    assert {:ok, %{moved: ^act}} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:ok, %{done: :stopped}} = Acts.fix(acts.pid, "main", name, "end", by)
   end
 
   # F-461: a free agent row that holds a usage limit may still begin a move, which resumes it

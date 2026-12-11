@@ -1,3 +1,23 @@
+defmodule CodingAgentFramework.MoverTest.UnsureSessions do
+  @moduledoc false
+  # Plays `Sessions` for a move's begin whose phase write gives no answer (F-580): every call
+  # goes to the real `Sessions`, but `begin_move` answers `{:unknown, :stand_in}` and writes
+  # nothing.
+  use GenServer
+
+  def start_link(sessions), do: GenServer.start_link(__MODULE__, sessions)
+
+  @impl true
+  def init(sessions), do: {:ok, sessions}
+
+  @impl true
+  def handle_call({:begin_move, _name, _move}, _from, sessions),
+    do: {:reply, {:unknown, :stand_in}, sessions}
+
+  def handle_call(request, _from, sessions),
+    do: {:reply, GenServer.call(sessions, request, 60_000), sessions}
+end
+
 defmodule CodingAgentFramework.MoverTest do
   @moduledoc """
   `Mover` against `model/tla/Move.tla`, over a real `Sessions`, `Mailbox`, `Intake` behind
@@ -623,6 +643,80 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{status: "settled", outcome: "verified"}} = Acts.get(ctx.acts, act)
   end
 
+  # F-580 (`DelegateClaim.tla`'s MoveClaim, HeldByMove and MoveEnds): a move given the agent's
+  # key claims it as its act, so another act's claim of that key, a stop's, is refused with the
+  # move's actor from the answer, through the drain, the stop and the copy, to the resume. The
+  # act ends however the move ends: refused at its pick, unknown at its begin, and moved.
+  test "a move holds the key it is given until it ends, refused, unknown or moved", ctx do
+    main(ctx)
+    test = self()
+    mode = start_supervised!(Supervisor.child_spec({Agent, fn -> :refuse end}, id: :mode))
+
+    usable = fn
+      "spare" = account ->
+        case Agent.get(mode, & &1) do
+          :refuse ->
+            {:refused, {:not_logged_in, account}}
+
+          :hold ->
+            send(test, {:usable_held, self()})
+            assert_receive :usable_go, scaled(60_000)
+            Accounts.ready(ctx.accounts, account)
+
+          :ok ->
+            Accounts.ready(ctx.accounts, account)
+        end
+
+      account ->
+        Accounts.ready(ctx.accounts, account)
+    end
+
+    opts = Keyword.put(ctx.mover_opts, :usable, usable)
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+
+    # Refused at the pick: the act claimed the key and ends failed.
+    refused = %{id: 1, offset: 10}
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare", key: refused)
+    assert {:ok, %{state: state}} = Acts.get(ctx.acts, act)
+    assert state == ~s({"id":1,"offset":10})
+    assert {:ok, %{outcome: "failed"}} = ended(ctx, act)
+    assert {:ok, []} = open_moves(ctx)
+
+    # Unknown at the begin: `Sessions` gives no answer to the phase's write, nothing begins.
+    sessions = start_supervised!({__MODULE__.UnsureSessions, ctx.sessions})
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(opts, :sessions, sessions)})
+    Agent.update(mode, fn _ -> :ok end)
+    unsure = %{id: 1, offset: 11}
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare", key: unsure)
+    assert {:ok, %{outcome: "unknown"}} = ended(ctx, act)
+    assert {:ok, []} = open_moves(ctx)
+    assert %{account: "work", move: nil, status: "running"} = row(ctx, "main")
+
+    # Moved: the key is held while the pick is held, and still while the resume's launch is.
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+    Agent.update(mode, fn _ -> :hold end)
+    launch = hold_launch(ctx)
+    key = %{id: 1, offset: 12}
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare", key: key)
+    assert_receive {:usable_held, pick}, scaled(10_000)
+    assert {:refused, {:claimed, "operator"}} = Acts.claim(ctx.acts, "sam", "main", key, :end)
+
+    Agent.update(mode, fn _ -> :ok end)
+    send(pick, :usable_go)
+    assert_receive {:launch_held, ^launch, resume}, scaled(20_000)
+    assert %{move: "resuming", move_act: ^act} = row(ctx, "main")
+    assert {:refused, {:claimed, "operator"}} = Acts.claim(ctx.acts, "sam", "main", key, :end)
+    assert {:ok, [%{id: ^act}]} = open_moves(ctx)
+
+    send(resume, {:launch_go, launch})
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert {:ok, []} = open_moves(ctx)
+  end
+
   # F-573: the resume's scope unit is still loaded, a process of the name's last start left in
   # it. `Holder` refuses it by name, and the Mover waits it out as it does the launch's unknown
   # (`Move.tla`'s ResumeWaitEnds), never taking it as the other account's refusal.
@@ -829,6 +923,20 @@ defmodule CodingAgentFramework.MoverTest do
   end
 
   defp mover, do: Process.get(:mover)
+
+  # Act `id` once it is settled.
+  defp ended(ctx, id) do
+    await(fn ->
+      case Acts.get(ctx.acts, id) do
+        {:ok, %{status: "settled"}} = settled -> settled
+        open -> {:open, open}
+      end
+    end)
+  end
+
+  # The moves of the main session whose act is still open in `Acts`.
+  defp open_moves(ctx),
+    do: Acts.rows(ctx.acts, target: "main", act: "move", status: ~w(claimed acted))
 
   defp moved?(row, account),
     do: row.move == nil and row.status == "running" and row.account == account

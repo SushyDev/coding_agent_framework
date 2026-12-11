@@ -137,10 +137,23 @@ defmodule CodingAgentFramework.Mover do
   `act:` is a claim in `Acts` the caller made already (the limit's healer's, once per limit):
   the move takes it in place of its own, marks it acted, and settles it as its own, a refusal
   before the drain included. The caller reads the move's end from that row.
+
+  `key:` is the state the agent's other acts claim (F-580, `DelegateClaim.tla`): for a
+  delegate, `Delegates.fix_state/3`'s, read by the caller just before. The move claims that
+  state as its act, in place of its own (the process, its account and the moves of it ended),
+  so it is refused `{:claimed, by}` while another act on the agent holds it, and holds it from
+  its answer until its act settles, moved, refused or unknown. While the act is open,
+  `Delegates.fix_state/3` answers the move's claim, so every other act on the delegate is
+  refused `{:claimed, by}`.
+
+      Mover.move(mover, "app-main", "app-unit-review", key: state)
+      #=> {:ok, %{act: 14, from: "work", to: nil}}
   """
   @spec move(GenServer.server(), String.t(), String.t(), keyword) :: outcome(map)
-  def move(mover, actor, name, opts \\ []),
-    do: call(mover, {:move, actor, name, Keyword.get(opts, :to), Keyword.get(opts, :act)})
+  def move(mover, actor, name, opts \\ []) do
+    own = {Keyword.get(opts, :act), Keyword.get(opts, :key)}
+    call(mover, {:move, actor, name, Keyword.get(opts, :to), own})
+  end
 
   @doc """
   The account a move of agent `name` would go to now, by the same pick as `move/4`'s with no
@@ -270,7 +283,7 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp late(s, request) do
-    with {:move, _, _, _, given} when is_integer(given) <- request,
+    with {:move, _, _, _, {given, _key}} when is_integer(given) <- request,
          do: Acts.answered(s.acts, given, {:refused, :late})
 
     {:reply, {:refused, :late}, s}
@@ -278,7 +291,7 @@ defmodule CodingAgentFramework.Mover do
 
   # The act is claimed here and the answer carries it; the account's pick, its checks and the
   # row's phase follow in the move's first step, which settles the act when they refuse.
-  defp request({:move, actor, name, to, given}, _from, s) do
+  defp request({:move, actor, name, to, {given, key}}, _from, s) do
     row = Agents.get(s.agents, name)
 
     with %{} <- row || {:refused, :no_session},
@@ -286,7 +299,7 @@ defmodule CodingAgentFramework.Mover do
          false <- Map.has_key?(s.calls, name) and {:refused, {:moving, :begin}},
          true <- movable?(row) or {:refused, {:not_running, row.status}},
          :ok <- named(s, row, to),
-         {:ok, act} <- claim(s, actor, row, given) do
+         {:ok, act} <- claim(s, actor, row, given, key) do
       s = async(s, row, :begin, fn -> begin(s, row, to, act) end)
       {:reply, {:ok, %{act: act, from: row.account, to: to}}, s}
     else
@@ -355,24 +368,28 @@ defmodule CodingAgentFramework.Mover do
   # second press while one is under way is refused, and a press after one ended is new. It is
   # acted before the row's phase is written: a cut between the two is settled at the next start.
   # A claim the caller made (the limit's healer's) is marked acted here, as this move's own.
-  defp claim(s, _actor, _row, given) when is_integer(given) do
+  # A key the caller gave (F-580) is claimed in place of that state, so the move and the
+  # agent's other acts refuse each other.
+  defp claim(s, _actor, _row, given, _key) when is_integer(given) do
     with {:ok, _} <- Acts.acted(s.acts, given), do: {:ok, given}
   end
 
-  defp claim(s, actor, row, nil) do
-    with {:ok, ended} <-
-           Acts.rows(s.acts, target: row.name, act: "move", status: ~w(settled interrupted)),
-         state = %{
-           pid: row.pid,
-           start: row.proc_start,
-           account: row.account,
-           moves: length(ended)
-         },
+  defp claim(s, actor, row, nil, key) do
+    with {:ok, state} <- move_state(s, row, key),
          {:ok, act} <- Acts.claim(s.acts, actor, row.name, state, :move),
          {:ok, _} <- Acts.acted(s.acts, act) do
       {:ok, act}
     end
   end
+
+  defp move_state(s, row, nil) do
+    with {:ok, ended} <-
+           Acts.rows(s.acts, target: row.name, act: "move", status: ~w(settled interrupted)) do
+      {:ok, %{pid: row.pid, start: row.proc_start, account: row.account, moves: length(ended)}}
+    end
+  end
+
+  defp move_state(_s, _row, key), do: {:ok, key}
 
   # What a named account is refused by without asking anything that may wait.
   defp named(_s, _row, nil), do: :ok

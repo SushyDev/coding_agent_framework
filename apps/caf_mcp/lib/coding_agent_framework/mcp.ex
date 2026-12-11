@@ -161,7 +161,9 @@ defmodule CodingAgentFramework.MCP do
   - `move(agent, to)`: `Grants.may_fix?/3`, then the mover's `move/4` (`to` optional: by default
     the usable account with the most room), which claims the act `move` in `Acts` and settles
     it when the move ends. Answers `%{act: id, from: account, to: account}` at once, `to` nil until
-    the pick, which runs after the answer and settles the act with its refusal (F-573).
+    the pick, which runs after the answer and settles the act with its refusal (F-573). A
+    delegate's move claims the state its fixes claim, `Delegates.fix_state/3`'s, read first: a
+    read that refuses or answers unknown is the answer, and the mover is not asked (F-580).
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
     `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
@@ -1238,13 +1240,14 @@ defmodule CodingAgentFramework.MCP do
 
   # A move is a fix's act (`Grants.may_fix?/3`: a parent's of its delegate, the operator's of
   # any agent, never a main session's own), claimed in `Acts` by `Mover`, which settles it when
-  # the move ends.
+  # the move ends. A delegate's move claims the key its other acts claim (F-580).
   defp act(ctx, caller, _id, "move", %{"agent" => agent} = a) when is_binary(agent) do
     with true <- is_nil(a["to"]) or is_binary(a["to"]) or {:refused, {:bad, :args}},
          true <- ctx.mover != nil or {:refused, :no_mover},
-         :ok <- Grants.may_fix?(ctx.grants, caller, agent) do
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         {:ok, key} <- move_key(ctx, caller, agent) do
       {mod, server} = ctx.mover
-      mod.move(server, caller, agent, to: a["to"])
+      mod.move(server, caller, agent, [to: a["to"]] ++ key)
     end
   end
 
@@ -2536,6 +2539,23 @@ defmodule CodingAgentFramework.MCP do
 
   # `Delegates` knows a delegate by its parent: the operator's fix acts as that parent would.
   # A main session's own fixes need `Mains`.
+  # F-580 (`DelegateClaim.tla`'s MoveRead): a delegate's state as its fixes read it, which the
+  # move claims (`key:`); while a move of it is open, the read answers that claim. A main
+  # session's move claims the Mover's own key (F-580's new-2).
+  defp move_key(ctx, caller, agent) do
+    case as_parent(ctx, caller, agent) do
+      {:ok, parent} ->
+        {mod, server} = ctx.delegates
+        with {:ok, state} <- mod.fix_state(server, parent, agent), do: {:ok, [key: state]}
+
+      {:refused, {:not_built, :main_fix}} ->
+        {:ok, []}
+
+      refused ->
+        refused
+    end
+  end
+
   defp as_parent(ctx, caller, agent) do
     if operator?(ctx, caller) do
       case Grants.parent(ctx.grants, agent) do

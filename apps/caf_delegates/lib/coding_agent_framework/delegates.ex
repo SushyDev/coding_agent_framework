@@ -376,9 +376,17 @@ defmodule CodingAgentFramework.Delegates do
   `{:unknown, {:acts, reason}}`. Every fix reads this one state, and so does the delegate's own
   end, so any two acts on one state of the delegate claim one key in `Acts` (F-569).
 
+  A move claims this key too (F-580, `Mover.move/4`'s `key:`), and holds it from its answer
+  until its act settles, while the delegate's process stops and starts under it. So while a
+  move of the delegate's agent has its act open in `Acts`, the state answers `{:refused,
+  {:claimed, by}}`, `by` the move's actor, as a claim of the key would. Once no move is open
+  the state names `moved`, the id of the newest move of it that ended, however it ended (nil
+  for none): the key the move kept is then never the state the next act claims.
+
       Delegates.fix_state(delegates, "app-main", "app-unit-review")
       #=> {:ok, %{id: 1, status: "running", resumes: 0, report: "none", offset: 812,
-      #=>   gone: false, ending: false, held: ["req-…"], ended: false, interrupted: 31}}
+      #=>   gone: false, ending: false, held: ["req-…"], ended: false, interrupted: 31,
+      #=>   moved: nil}}
   """
   def fix_state(delegates, parent, name) do
     bound = 3 * @step
@@ -2927,7 +2935,36 @@ defmodule CodingAgentFramework.Delegates do
     # F-582: named only when it holds too.
     state = if lost_row?(row), do: Map.put(state, :logged_out, true), else: state
 
-    interrupted(s, state, row.name)
+    with {:ok, state} <- interrupted(s, state, row.name), do: by_moves(s, state, row.name)
+  end
+
+  # F-580 (`DelegateClaim.tla`'s HeldByMove and MoveEnds): a move claims this key and holds it
+  # while the state moves under it, so while its act is open the state is its claim, and every
+  # path is refused as a claim of it would be. Once the move ended, however it ended, the state
+  # names it, so the key the move kept is never the one the next path claims.
+  defp by_moves(%{acts: nil}, state, _name), do: {:ok, state}
+
+  defp by_moves(s, state, name) do
+    case bounded(s, :acts, &Acts.rows(s.acts, [target: name, act: "move"], timeout: &1)) do
+      {:ok, rows} ->
+        case Enum.find(rows, &(&1.status in ~w(claimed acted))) do
+          %{actor: by} -> {:refused, {:claimed, by}}
+          nil -> {:ok, Map.put(state, :moved, ended_move(rows))}
+        end
+
+      {:unknown, {:timeout, :acts}} = ran_out ->
+        ran_out
+
+      {_, reason} ->
+        {:unknown, {:acts, reason}}
+    end
+  end
+
+  defp ended_move(rows) do
+    rows
+    |> Enum.filter(&(&1.status in ~w(settled interrupted)))
+    |> Enum.map(& &1.id)
+    |> Enum.max(fn -> nil end)
   end
 
   # Any caller's: the parent's and the operator's claims of one state are one claim (`Acts`
