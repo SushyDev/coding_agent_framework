@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
   # A reading caf gets wrong is a finding of the note, not a fix here.
   use CodingAgentFramework.CliCase, async: true
 
-  alias CodingAgentFramework.ScriptedApi
+  alias CodingAgentFramework.{ScriptedApi, Usage}
 
   @go_on "Your turn stopped at a usage limit"
   @token {"POST", "platform.claude.com", "/v1/oauth/token"}
@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     assert prompts(ctx, kind: "login") == []
   end
 
-  test "a limit on one model only: caf marks the agent and the whole account" do
+  test "a limit on one model only: caf marks the agent and the model, not the account" do
     ctx = start_cli_tree!("limopus", %{"limopus" => [{:limit, "seven_day_opus", 4 * 86_400}]})
     go!(ctx, "limopus", "You've hit your Opus limit", "opus")
     # The menu reads with a bare rule and with the usage warning in it (F-554): the healer
@@ -133,8 +133,17 @@ defmodule CodingAgentFramework.Cli.LifecycleTest do
     record_screen!(ctx, ctx.main, "limit-model-menu", inspect(reading(ctx, ctx.main)))
 
     assert %{"window" => "seven_day_opus"} = await_mark!(ctx)
-    # The account's row holds the model's limit as its own (F-506 new-17).
-    assert %{limit_window: "seven_day_opus"} = usage(ctx, "one")
+    # The account's row keeps the model's limit apart from its own (F-564), so a start or a move
+    # on another model still has room there.
+    assert %{limited_until: nil, model_limits: %{"opus" => %{"window" => "seven_day_opus"}}} =
+             one = usage(ctx, "one")
+
+    # The record alone: ScriptedApi also scripts the account's 7d window full at a model's limit,
+    # which the real server's headers were never measured to do (F-564's new-1).
+    record = %{"one" => Map.take(one, [:limited_until, :model_limits])}
+    now = System.os_time(:second)
+    assert Usage.pick(record, ["one"], now, model: "sonnet") == {:ok, "one"}
+    assert {:refused, {:allowance, _}} = Usage.pick(record, ["one"], now, model: "opus")
   end
 
   test "server errors: 500, overloaded and a timeout end the turn, and caf reads the error" do

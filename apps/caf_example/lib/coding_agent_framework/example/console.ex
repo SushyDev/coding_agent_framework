@@ -488,6 +488,10 @@ defmodule CodingAgentFramework.Example.Console do
 
           if r[:limited_until],
             do: say("  limited (#{r[:limit_window]}) until #{r.limited_until}")
+
+          # F-564: a model's limit holds only the agents on that model.
+          for {family, m} <- Enum.sort(r[:model_limits] || %{}),
+              do: say("  #{family} limited (#{m["window"]}) until #{m["until"]}")
         end
 
         :ok

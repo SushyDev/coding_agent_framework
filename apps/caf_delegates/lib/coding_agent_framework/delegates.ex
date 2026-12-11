@@ -796,7 +796,7 @@ defmodule CodingAgentFramework.Delegates do
          # Move.tla's NoStartWhileDraining: no delegate starts under a parent a move drains.
          false <- Agents.moving?(Agents.get(s.agents, parent)) and {:refused, {:moving, parent}},
          :ok <- within_cap(holding(s, parent, name), name, p.cap),
-         picked = pick(s),
+         picked = pick(s, nil, model: model),
          :ok <- picked_or_limited(picked),
          :ok <- if(again, do: replaced(s, old), else: leftovers(s, name)) do
       row = %{host: s.host, name: name, branch: branch, model: model, effort: effort}
@@ -1417,13 +1417,14 @@ defmodule CodingAgentFramework.Delegates do
     {due, early} =
       Enum.split_with(Table.with_status(s.db, s.host, ["waiting"]), &(&1.deadline <= now))
 
-    if early != [] and match?({:ok, _}, pick(s)), do: due ++ early, else: due
+    room? = fn row -> match?({:ok, _}, pick(s, nil, model: row.model)) end
+    due ++ Enum.filter(early, room?)
   end
 
   defp repick(s, row) do
     with {:ok, start} <- request(row),
          {:ok, p} <- Map.fetch(s.projects, start.project) |> known(start.project),
-         {:ok, account} <- pick(s) do
+         {:ok, account} <- pick(s, nil, model: row.model) do
       # The call's time as `Table.starting/2` stamps it, which the agent row's start is read by.
       now = System.os_time(:millisecond)
       write(s, row, status: "starting", called_at: now, deadline: deadline(s, p))
@@ -3200,12 +3201,16 @@ defmodule CodingAgentFramework.Delegates do
 
   defp streamed(_s, _agent), do: {:unknown, :no_session}
 
-  defp pick(s, among \\ nil) do
+  # F-564: `opts` names the start's `model:`, whose own model limits count.
+  defp pick(s, among, opts \\ []) do
     with {:ok, %{readings: readings}} <- bounded(s, :usage, &Usage.readings(s.usage, timeout: &1)),
          # F-181: among the usable accounts (prepared, logged in), the one with the most room.
          {:ok, name} <-
-           Usage.pick(readings, among || s.accounts.names, div(s.clock.(), 1000),
-             usable: s.usable
+           Usage.pick(
+             readings,
+             among || s.accounts.names,
+             div(s.clock.(), 1000),
+             [usable: s.usable] ++ opts
            ) do
       Accounts.ready(s.accounts, name)
     else

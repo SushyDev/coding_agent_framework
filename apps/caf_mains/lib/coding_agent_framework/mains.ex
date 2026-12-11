@@ -616,7 +616,7 @@ defmodule CodingAgentFramework.Mains do
          :ok <- effort_ok(effort),
          true <- meta == nil or is_map(meta) or {:refused, {:bad, :meta}},
          :ok <- title_ok(title),
-         picked = pick(s),
+         picked = pick(s, nil, model: model),
          :ok <- picked_or_limited(picked) do
       uuid = if brief, do: Stream.uuid()
       start = %{p: p, brief: brief, from: from_name || s.operator, model: model, meta: meta}
@@ -943,8 +943,8 @@ defmodule CodingAgentFramework.Mains do
 
   # A start picks again and declares its agent row; a resume takes its row's account first, as
   # `resume_main/3` does, the agent row read now.
-  defp again_account(s, row, %{resume: nil}) do
-    with {:ok, account} <- pick(s),
+  defp again_account(s, row, %{resume: nil} = start) do
+    with {:ok, account} <- pick(s, nil, model: start.model),
          {:ok, _} <- Sessions.declare(s.sessions, row.name, row.project),
          do: {:ok, account, nil}
   end
@@ -1531,11 +1531,15 @@ defmodule CodingAgentFramework.Mains do
   defp launchable(s, name), do: s.usable.(name)
 
   # F-181: new work picks among the usable accounts, the one with the most room.
-  defp pick(s, among \\ nil) do
+  # F-564: `opts` names the start's `model:` (nil: every model limit counts).
+  defp pick(s, among, opts \\ []) do
     with {:ok, %{readings: readings}} <- Usage.readings(s.usage, timeout: @step),
          {:ok, name} <-
-           Usage.pick(readings, among || s.accounts.names, div(s.clock.(), 1000),
-             usable: &launchable(s, &1)
+           Usage.pick(
+             readings,
+             among || s.accounts.names,
+             div(s.clock.(), 1000),
+             [usable: &launchable(s, &1)] ++ opts
            ) do
       Accounts.ready(s.accounts, name)
     else

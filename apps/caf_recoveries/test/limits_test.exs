@@ -783,6 +783,42 @@ defmodule CodingAgentFramework.LimitsTest do
     refute_received {:move, _, _, _, _}
   end
 
+  # AccountLimit.tla's MarkOwnModel and Limit.tla's OwnModelOnly (F-564): an Opus weekly limit
+  # marks the Opus delegate only; the Sonnet one on the same account goes on. An account window
+  # then holds both, and the Opus mark clears once Usage no longer holds that model's limit.
+  test "a model's limit holds the delegates on that model only; an account's holds both", ctx do
+    far = 1_000_000 + 4 * 86_400
+    agent!(ctx, "app-d1", kind: "delegate", model: "opus")
+    agent!(ctx, "app-d2", kind: "delegate", model: "sonnet")
+    turn!(ctx, "app-d1", true)
+    turn!(ctx, "app-d2", true)
+    opus = %{"opus" => %{"until" => far, "window" => "seven_day_opus", "can_spend" => false}}
+    reading = %{limited_until: nil, limit_window: nil, can_spend: false, model_limits: opus}
+    Agent.update(ctx.world, &Map.put(&1, :usage, {:ok, %{readings: %{"work" => reading}}}))
+    Agent.update(ctx.world, &Map.put(&1, :room, {:refused, {:allowance, 1_000_500_000}}))
+    healer = healer!(ctx)
+
+    assert settle(healer, ctx, "app-d1") == "idle"
+    assert %{"account" => true, "model" => "opus", "until" => ^far} = limit(ctx, "app-d1")
+    assert limit(ctx, "app-d2") == nil
+
+    five = %{reading | limited_until: 1_000_000 + 600, limit_window: "five_hour"}
+    Agent.update(ctx.world, &Map.put(&1, :usage, {:ok, %{readings: %{"work" => five}}}))
+    assert settle(healer, ctx, "app-d2") == "idle"
+    assert %{"account" => true, "model" => nil, "window" => "five_hour"} = limit(ctx, "app-d2")
+    assert %{"model" => "opus"} = limit(ctx, "app-d1")
+
+    Agent.update(
+      ctx.world,
+      &Map.put(&1, :usage, {:ok, %{readings: %{"work" => %{five | model_limits: %{}}}}})
+    )
+
+    assert {:ok, _} = Limits.check(healer)
+    assert limit(ctx, "app-d1") == nil or limit(ctx, "app-d1")["model"] == nil
+    assert %{"window" => "five_hour"} = limit(ctx, "app-d2")
+    refute_received {:move, _, _, _, _}
+  end
+
   # A record near its reset marks the delegates, so rows to them wait for it, and moves none and
   # asks no one; at the reset plus the margin the mark clears with no word.
   test "a limit near its reset moves nothing and clears at the reset", ctx do

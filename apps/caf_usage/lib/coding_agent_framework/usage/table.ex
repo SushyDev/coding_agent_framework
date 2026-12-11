@@ -17,9 +17,10 @@ defmodule CodingAgentFramework.Usage.Table do
   alias CodingAgentFramework.Usage.Reading
 
   @data ~w(used resets_at five_used five_resets_at seen_at problem source limited_until limit_window
-           can_spend evidence five_seen_at five_source)a
+           can_spend evidence five_seen_at five_source model_limits)a
   # A file made before the five-hour window, before the limit (F-181), or before each window kept
-  # its own time (F-309), gains its columns; a newer file already has them.
+  # its own time (F-309), or before model limits (F-564), gains its columns; a newer file already
+  # has them.
   @added [
     usage_readings: [
       "five_used REAL",
@@ -30,7 +31,8 @@ defmodule CodingAgentFramework.Usage.Table do
       "can_spend INTEGER",
       "evidence TEXT",
       "five_seen_at INTEGER",
-      "five_source TEXT"
+      "five_source TEXT",
+      "model_limits TEXT"
     ]
   ]
   # A row written before F-309 has a five-hour window with no time or source of its own: they
@@ -46,7 +48,8 @@ defmodule CodingAgentFramework.Usage.Table do
     id INTEGER PRIMARY KEY, account TEXT NOT NULL UNIQUE,
     used REAL, resets_at INTEGER, five_used REAL, five_resets_at INTEGER, seen_at INTEGER,
     problem TEXT, source TEXT, limited_until INTEGER, limit_window TEXT, can_spend INTEGER,
-    evidence TEXT, five_seen_at INTEGER, five_source TEXT, written_at INTEGER NOT NULL);
+    evidence TEXT, five_seen_at INTEGER, five_source TEXT, model_limits TEXT,
+    written_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS usage_reads (
     one INTEGER PRIMARY KEY CHECK (one = 1), read_at INTEGER NOT NULL);
   """

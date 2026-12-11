@@ -95,6 +95,44 @@ defmodule CodingAgentFramework.UsageTest do
     assert Usage.pick(%{"a" => limited}, ["a"], @now + 60) == {:ok, "a"}
   end
 
+  # AccountLimit.tla's MarkOwnModel (F-564): a model family's limit is kept under its family,
+  # never as the account's, and spends the account only for new work on that model.
+  test "a model's limit is the model's: the account still has room for another model" do
+    %{usage: usage, db: db} = start(~w(a b), clock: fn -> @now end)
+    ev = %{"source" => "transcript", "session" => "s1"}
+    record = &%{"status" => "rejected", "resetsAt" => &2, "rateLimitType" => &1}
+    opus = %{at: @now * 1000, evidence: ev, limit: record.("seven_day_opus", @now + 4 * 86_400)}
+
+    assert {:ok, %{ids: [{"a", _}]}} = Usage.take(usage, "a", opus)
+    {:ok, %{readings: %{"a" => a} = readings}} = Usage.readings(usage)
+    assert %{limited_until: nil, limit_window: nil} = a
+    assert %{"opus" => %{"until" => until, "window" => "seven_day_opus"}} = a.model_limits
+    assert until == @now + 4 * 86_400
+
+    # The gate reads the account's windows; the pick reads the new work's model.
+    {:ok, conn} = Allowance.open(db)
+    assert Allowance.check(conn, "a", now: @now) == :room
+    assert Usage.pick(readings, ["a"], @now, model: "sonnet") == {:ok, "a"}
+
+    assert Usage.pick(readings, ["a"], @now, model: "claude-opus-4-1") ==
+             {:refused, {:allowance, until * 1000}}
+
+    assert Usage.pick(readings, ["a", "b"], @now, model: "opus") == {:ok, "b"}
+
+    # A read of the files with none keeps the row while it holds a model's limit.
+    assert {:ok, _} = Usage.read(usage)
+    assert {:ok, %{readings: %{"a" => %{model_limits: %{"opus" => _}}}}} = Usage.readings(usage)
+    # An account window spends it for every model, the model's limit kept beside it.
+    five = %{at: @now * 1000, evidence: ev, limit: record.("five_hour", @now + 600)}
+    assert {:ok, %{ids: [_]}} = Usage.take(usage, "a", five)
+    {:ok, %{readings: %{"a" => a} = readings}} = Usage.readings(usage)
+    assert %{limited_until: five_until, model_limits: %{"opus" => _}} = a
+    assert five_until == @now + 600
+
+    assert Usage.pick(readings, ["a"], @now, model: "sonnet") ==
+             {:refused, {:allowance, five_until * 1000}}
+  end
+
   test "a limit record is an exact fact: a later reset replaces it, a late earlier one does not" do
     %{usage: usage, db: db} = start(~w(a b), clock: fn -> @now end)
     record = &%{"status" => "rejected", "resetsAt" => &1, "rateLimitType" => "seven_day"}

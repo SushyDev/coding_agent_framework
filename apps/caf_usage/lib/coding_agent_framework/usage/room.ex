@@ -13,7 +13,9 @@ defmodule CodingAgentFramework.Usage.Room do
   reset, or while its limit record (`limited_until`, `CodingAgentFramework.Usage.Limit`) is in
   force: the record is exact where the status line's numbers may be old. A spent account answers
   `{:spent, retry_at}`, `retry_at` in ms the latest of those resets. An account able to spend
-  usage credits is spent all the same: credits are never counted as room.
+  usage credits is spent all the same: credits are never counted as room. A model family's
+  limit (`model_limits`, F-564) spends it only for new work on that model, option `model:`
+  (`CodingAgentFramework.Usage.Limit.holds?/2`); without the option it is not counted.
 
       iex> alias CodingAgentFramework.Usage.Room
       iex> Room.room(%{used: 40.0, resets_at: 9_000, five_used: 70.0, five_resets_at: 2_000}, 1_000)
@@ -24,9 +26,17 @@ defmodule CodingAgentFramework.Usage.Room do
       {:spent, 5_000_000}
       iex> Room.room(nil, 1_000)
       {:room, 100.0}
+      iex> opus = %{model_limits: %{"opus" => %{"until" => 5_000}}}
+      iex> {Room.room(opus, 1_000, model: "opus"), Room.room(opus, 1_000, model: "sonnet")}
+      {{:spent, 5_000_000}, {:room, 100.0}}
   """
 
-  @doc "`reading`'s room at `now` (Unix seconds). Option `full_at:` (percent, default 100)."
+  alias CodingAgentFramework.Usage.Limit
+
+  @doc """
+  `reading`'s room at `now` (Unix seconds). Options `full_at:` (percent, default 100) and
+  `model:` (the model of the new work, whose model limits count).
+  """
   @spec room(map | nil, integer, keyword) :: {:room, float} | {:spent, integer}
   def room(reading, now, opts \\ [])
   def room(nil, _now, _opts), do: {:room, 100.0}
@@ -45,7 +55,9 @@ defmodule CodingAgentFramework.Usage.Room do
         _ -> []
       end
 
-    spent = limit ++ for({used, resets} <- windows, used >= full, do: resets)
+    spent =
+      limit ++
+        models(reading, now, opts) ++ for({used, resets} <- windows, used >= full, do: resets)
 
     case spent do
       [] -> {:room, Enum.min(for {used, _} <- windows, do: max(100.0 - used, 0.0))}
@@ -54,6 +66,18 @@ defmodule CodingAgentFramework.Usage.Room do
   end
 
   def room(_reading, _now, _opts), do: {:room, 100.0}
+
+  defp models(reading, now, opts) do
+    case Keyword.fetch(opts, :model) do
+      {:ok, model} ->
+        for {family, %{"until" => at}} <- Limit.models(reading[:model_limits]),
+            is_integer(at) and at > now and Limit.holds?(family, model),
+            do: at
+
+      :error ->
+        []
+    end
+  end
 
   # A window's share used before its reset, or 0 once it passed or where it is not known.
   defp window(used, resets, now) when is_number(used) and is_integer(resets) and resets > now,
