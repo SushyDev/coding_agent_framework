@@ -1143,15 +1143,24 @@ defmodule CodingAgentFramework.MCPTest do
   # the `Tracker` as before, and an argument of the wrong shape is refused, never ignored.
   test "agents answers short lines with the tree's scoping", %{mcp: mcp, tokens: t} do
     # The stand-in `Tracker`'s tree, which the app's own `full: true` answers unchanged.
-    for {all, names} <- [
-          {false, ~w(app-fix app-main app-other)},
-          {true, ~w(app-fix app-main app-old app-other)}
+    # A page reads the ended agents too, and without `all` counts them in `ended` (F-587).
+    for {all, names, ended} <- [
+          {false, ~w(app-fix app-main app-other), 1},
+          {true, ~w(app-fix app-main app-old app-other), nil}
         ] do
-      %{"ok" => %{"agents" => lines}} = tool(mcp, t["app-fix"], "agents", %{"all" => all})
+      %{"ok" => %{"agents" => lines} = answer} =
+        tool(mcp, t["app-fix"], "agents", %{"all" => all})
+
       assert_receive {:agents_opts, opts}
-      assert opts[:all] == all
+      assert opts[:all] == true
       assert Enum.map(lines, &hd(String.split(&1, " "))) == names
+      assert answer["ended"] == ended
     end
+
+    # One agent's detail reads the ended ones only when asked, as before.
+    tool(mcp, t["app-fix"], "agents", %{"detail" => true, "name" => "app-fix"})
+    assert_receive {:agents_opts, opts}
+    assert opts[:all] == false
 
     # The panel's map has no page, so an agent never reads it.
     assert %{"refused" => "operator_only"} = tool(mcp, t["app-fix"], "agents", %{"full" => true})

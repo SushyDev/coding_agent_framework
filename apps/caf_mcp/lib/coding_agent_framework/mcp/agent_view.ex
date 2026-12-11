@@ -57,7 +57,17 @@ defmodule CodingAgentFramework.MCP.AgentView do
   @page_bytes 20_000
   # F-503b: a hold this old shows on the short line, so one about to go in makes no noise.
   @held_line 120_000
-  @cut %{name: 64, kind: 64, state: 64, parent: 64, project: 64, tool: 40, dialog: 60, held: 120}
+  @cut %{
+    name: 64,
+    kind: 64,
+    state: 64,
+    parent: 64,
+    project: 64,
+    account: 64,
+    tool: 40,
+    dialog: 60,
+    held: 120
+  }
 
   @doc "The tree `Tracker.agents/2` answered, as an agent reads it at `now` (ms)."
   @spec tree(map, integer) :: map
@@ -73,9 +83,11 @@ defmodule CodingAgentFramework.MCP.AgentView do
   as fit in 20,000 bytes of JSON, under Claude Code's tool-output limit.
 
   `filter` holds `name` (`{:exact, name}` or `{:prefix, text}`), `parent`, `project` and
-  `state`, each nil to keep every agent, and `limit` and `after`. The answer has `agents`, one
-  line each (`line/2`), `next` when more agents are left (the name to pass as `after`), and
-  the tree's `stale` and `problems` as `tree/2` shows them. Name order keeps a page stable when
+  `state`, each nil to keep every agent, `limit`, `after`, and `all`. The answer has `agents`,
+  one line each (`line/2`), then only when set: `next` when more agents are left (the name to
+  pass as `after`) with `left`, how many are (F-587); `ended`, how many agents the filters
+  keep that ended and are left out, unless `all` is true; and the tree's `stale` and
+  `problems` as `tree/2` shows them. Name order keeps a page stable when
   the tree changes between calls: a page starts after a name, never at a position. A name is
   unique on a host, but two hosts' trees may share one, so a page never splits the agents of
   one name: it ends after the last of them.
@@ -87,31 +99,41 @@ defmodule CodingAgentFramework.MCP.AgentView do
       iex> filter = %{name: {:prefix, "app-"}, parent: nil, project: nil, state: nil,
       ...>   limit: 1, after: nil}
       iex> AgentView.page(tree, filter, 0)
-      %{agents: ["app-a delegate idle parent=main project=app"], next: "app-a"}
+      %{agents: ["app-a delegate idle parent=main project=app"], next: "app-a", left: 1}
       iex> AgentView.page(tree, %{filter | after: "app-a"}, 0)
       %{agents: ["app-b delegate idle parent=main project=app"]}
+      iex> tree = %{agents: [row.("app-a"), %{row.("app-old") | state: "ended"}]}
+      iex> AgentView.page(tree, %{filter | limit: 25}, 0)
+      %{agents: ["app-a delegate idle parent=main project=app"], ended: 1}
   """
   @spec page(map, map, integer) :: map
   def page(%{agents: agents} = tree, filter, now) when is_integer(now) do
+    kept = Enum.filter(agents, &keep?(&1, filter))
+
+    {ended, kept} =
+      if filter[:all], do: {[], kept}, else: Enum.split_with(kept, &(&1[:state] == "ended"))
+
     groups =
-      agents
-      |> Enum.filter(&keep?(&1, filter))
+      kept
       |> Enum.sort_by(& &1.name)
       |> Enum.drop_while(&(filter.after != nil and &1.name <= filter.after))
       |> Enum.chunk_by(& &1.name)
 
-    {lines, last, left} = fill(groups, filter.limit, now, {[], 0, 0, nil})
+    {lines, last, rest} = fill(groups, filter.limit, now, {[], 0, 0, nil})
 
     %{agents: lines}
-    |> set(:next, if(left, do: last))
+    |> set(:next, if(rest != [], do: last))
+    |> set(:left, count(Enum.concat(rest)))
+    |> set(:ended, count(ended))
     |> set(:stale, stale(Map.get(tree, :sources, %{}), now))
     |> set(:problems, Map.get(tree, :problems, []))
   end
 
   # Takes whole groups of one name while the page holds at most `limit` lines and `@page_bytes`
-  # of JSON; the first group always, so a page is never empty while agents are left.
+  # of JSON; the first group always, so a page is never empty while agents are left. It also
+  # answers the groups after the page, so the page can say how many agents they hold.
   defp fill([], _limit, _now, {lines, _count, _bytes, last}),
-    do: {Enum.reverse(lines), last, false}
+    do: {Enum.reverse(lines), last, []}
 
   defp fill([group | rest], limit, now, {lines, count, bytes, last}) do
     added = Enum.map(group, &line(&1, now))
@@ -125,9 +147,13 @@ defmodule CodingAgentFramework.MCP.AgentView do
         {Enum.reverse(added, lines), count + length(added), bytes + size, hd(group).name}
       )
     else
-      {Enum.reverse(lines), last, true}
+      {Enum.reverse(lines), last, [group | rest]}
     end
   end
+
+  # A count of none is left out of the page, as every unset field is.
+  defp count([]), do: nil
+  defp count(agents), do: length(agents)
 
   defp keep?(a, filter) do
     name?(a.name, filter.name) and
@@ -141,17 +167,17 @@ defmodule CodingAgentFramework.MCP.AgentView do
   defp name?(name, {:prefix, text}), do: String.starts_with?(name, text)
 
   @doc """
-  One agent as one line: its name, kind and state, then `parent=` and `project=`, then only
-  what is set and short: `waits_on=` the count of what it waits on, `dialog=` the startup
-  dialog's id, `tool=` the call it runs with its age, and `last=` the age of its last act.
-  Lists, paths and the account are in `detail: true` (F-489). A name, kind, state, parent or
-  project longer than 64 characters, a tool longer than 40 and a dialog longer than 60 are cut
-  and end in `…`.
+  One agent as one line: its name, kind and state, then `parent=`, `project=` and
+  `account=` (F-587), then only what is set and short: `waits_on=` the count of what it waits
+  on, `dialog=` the startup dialog's id, `tool=` the call it runs with its age, and `last=`
+  the age of its last act. Lists and paths are in `detail: true` (F-489). A name, kind, state,
+  parent, project or account longer than 64 characters, a tool longer than 40 and a dialog
+  longer than 60 are cut and end in `…`.
 
       iex> CodingAgentFramework.MCP.AgentView.line(%{name: "app-fix", kind: "delegate",
-      ...>   state: "working", parent: "main", project: "app",
+      ...>   state: "working", parent: "main", project: "app", account: "work",
       ...>   tool: %{name: "Bash", started_at: 7_000}, last_event_at: 9_000}, 10_000)
-      "app-fix delegate working parent=main project=app tool=Bash(3s) last=1s"
+      "app-fix delegate working parent=main project=app account=work tool=Bash(3s) last=1s"
   """
   @spec line(map, integer) :: String.t()
   def line(a, now) do
@@ -170,6 +196,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
       held_state(cut(a[:state], :state), a[:held], now),
       flag("parent", cut(a[:parent], :parent)),
       flag("project", cut(a[:project], :project)),
+      flag("account", cut(a[:account], :account)),
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
       flag("dialog", cut(dialog(a[:dialog]), :dialog)),
       flag("tool", cut(tool, :tool)),
