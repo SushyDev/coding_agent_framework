@@ -116,7 +116,7 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
           "Permission to use Bash has been denied because Claude Code is running in don't ask mode."
         ),
       kind: Keyword.get(fields, :kind, "permission-rule"),
-      at: System.os_time(:millisecond),
+      at: Keyword.get_lazy(fields, :at, fn -> System.os_time(:millisecond) end),
       own: false
     }
 
@@ -138,6 +138,9 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     line = JSON.encode!(%{"type" => "user", "uuid" => uuid, "message" => %{"content" => text}})
     Port.command(claude, line <> "\n")
   end
+
+  # The time of the post that read rule `id` back.
+  defp read_at(c, id), do: Table.allowed(c.rdb, "h", id).read_at
 
   # The checkout's exclude, "" when git's template made none.
   defp exclude(dir) do
@@ -233,8 +236,8 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert Enum.map(rows, &{&1.actor, &1.target, &1.outcome}) ==
              List.duplicate({"op", "app-unit", "verified"}, 2)
 
-    # The same refusal again, while its rule is in force, is answered by that rule (F-389).
-    assert {:refused, {:allowed, ^one}} =
+    # The same refusal again, while its rule is in force, was decided already (F-389, F-588).
+    assert {:refused, {:already_claimed, "op"}} =
              Refusals.allow_action(c.refusals, "op", "app-unit", first, wait)
 
     # A removal takes the rule out, keeps every other key, and is read back.
@@ -284,8 +287,11 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
            ]
   end
 
-  # F-385's new-5: one command refused twice is two refusals and one text in the file.
-  test "a second allow of a rule in force is refused by its id; after its removal it writes", c do
+  # F-385's new-5: one command refused twice is two refusals and one text in the file. F-588: a
+  # press on the second, once the rule was read back, is decided with nothing written; a
+  # refusal after the read-back came under the rule, so the classifier holds it.
+  test "a refusal of a rule read back: before it, decided already; after it, classifier_holds",
+       c do
     work = checkout(c, "twice")
     agent(c, "app-twice", work, "s3")
     local = Settings.path(work)
@@ -312,14 +318,28 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     held = File.read!(local)
     exclude = exclude(work)
 
-    # Nothing is written and no act is claimed: the file, the exclude, the rows, the acts.
-    assert {:refused, {:allowed, ^one}} =
+    # The second was refused before the read-back: decided by the rule in force, its act
+    # claimed and its notice stored, with nothing written: the file, the exclude, the rows.
+    assert {:ok, %{rule_id: ^one, rule: "Bash(mix test)", already: true}} =
              Refusals.allow_action(c.refusals, "op", "app-twice", second, wait)
 
+    assert_received {:notice, "app-twice", text, key}
+    assert key == "allow:#{second}" and text =~ "Retry that call once"
     assert File.read!(local) == held
     assert exclude(work) == exclude
     assert {:ok, [%{rule_id: ^one}]} = Refusals.allowed(c.refusals, agent: "app-twice")
-    assert {:ok, [_]} = Acts.rows(c.acts, act: "allow_action")
+    {:ok, acts} = Acts.rows(c.acts, act: "allow_action")
+    assert Enum.map(acts, & &1.outcome) == ["verified", "verified"]
+
+    # A third, refused after the read-back, came while the session applied the rule: the
+    # classifier holds it. Nothing is written or claimed, and no notice goes.
+    third = refusal(c, "app-twice", "s3", command: "mix test", at: read_at(c, one) + 1)
+
+    assert {:refused, :classifier_holds} =
+             Refusals.allow_action(c.refusals, "op", "app-twice", third, wait)
+
+    assert File.read!(local) == held
+    assert {:ok, [_, _]} = Acts.rows(c.acts, act: "allow_action")
     refute_received {:notice, _, _, _}
 
     # Once the first is removed, the same text is allowed again, and reads back.
@@ -327,13 +347,64 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
     assert allow_file(local) == []
 
     assert {:ok, %{rule_id: two, rule: "Bash(mix test)"}} =
-             Refusals.allow_action(c.refusals, "op", "app-twice", second, wait)
+             Refusals.allow_action(c.refusals, "op", "app-twice", third, wait)
 
     assert two != one
     assert_received {:notice, "app-twice", _, key}
     assert key == "allow:#{two}"
     assert allow_file(local) == ["Bash(mix test)"]
     assert {:ok, [%{rule_id: ^two, state: "ok"}, _]} = Refusals.allowed(c.refusals)
+    Port.close(claude)
+  end
+
+  # F-588: 2.1.322 matches a Write against `Edit` rules only, so the allow of a Write that auto
+  # mode's classifier refused writes `Edit(//<path>)`, and the retry runs. The stand-in plays
+  # that check: a `Write(//<path>)` rule, as written before, leaves the call refused.
+  test "a classifier's refused Write is allowed by an Edit rule, and its retry runs", c do
+    work = checkout(c, "write")
+    agent(c, "app-write", work, "s5")
+    local = Settings.path(work)
+    target = Path.join([c.dir, "outside", "note.txt"])
+    File.mkdir_p!(Path.dirname(local))
+    File.write!(local, JSON.encode!(%{"permissions" => %{"allow" => ["Write(/#{target})"]}}))
+    path = HeadlessStandIn.write!(c.dir, :on_message, stand_in_idle(), local_settings: true)
+
+    claude =
+      Port.open({:spawn_executable, path}, [
+        :binary,
+        {:line, 65_536},
+        args: ["-p", "--session-id", "s5", "--settings", c.settings],
+        cd: work
+      ])
+
+    # The session applies the Write rule from its start, and the call is refused all the same.
+    say(claude, "u1", "write #{target}")
+    lines = until(claude, ~s("uuid":"r-u1"))
+    assert Enum.any?(lines, &(&1 =~ ~s("decision_reason_type":"classifier")))
+    assert List.last(HeadlessStandIn.taken(c.dir)) == "refused write #{target}"
+
+    refused =
+      refusal(c, "app-write", "s5",
+        tool: "Write",
+        input: JSON.encode!(%{"file_path" => target, "content" => "note\n"}),
+        kind: "automode-blocked",
+        reason: "Permission for this action was denied by the Claude Code auto mode classifier."
+      )
+
+    wait = [wait: scaled(15_000)]
+    rule = "Edit(/#{target})"
+
+    assert {:ok, %{rule_id: _, rule: ^rule}} =
+             Refusals.allow_action(c.refusals, "op", "app-write", refused, wait)
+
+    assert_received {:notice, "app-write", text, _key}
+    assert text =~ "Retry that call once"
+    assert allow_file(local) == ["Write(/#{target})", rule]
+
+    # The retry runs under the Edit rule the session read back.
+    say(claude, "u2", "write #{target}")
+    until(claude, ~s("uuid":"r-u2"))
+    assert List.last(HeadlessStandIn.taken(c.dir)) == "wrote #{target}"
     Port.close(claude)
   end
 

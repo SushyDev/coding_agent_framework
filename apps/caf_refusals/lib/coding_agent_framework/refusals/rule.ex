@@ -13,10 +13,18 @@ defmodule CodingAgentFramework.Refusals.Rule do
   | Tool | Rule | Refused `{:no_narrow_rule, reason}` |
   |---|---|---|
   | `Bash` | `Bash(<exact command>)` | `:empty_command`, a command empty or absent; `:star`, one with any `*`: unescaped it is a wildcard rule, at the end after `:` a prefix rule, and escaped (`\*`) it is held until a real test shows how an exact rule matches it (F-382's new-5, F-514's new-1) |
-  | `Edit`, `Write`, `Read` | `<Tool>(//<absolute path>)` | `:relative_path`, a path that is relative or absent; `:glob_path`, one with a glob character (`*`, `?`, `[`, `]`, `{`, `}`, `\`) |
+  | `Edit`, `Read` | `<Tool>(//<absolute path>)` | `:relative_path`, a path that is relative or absent; `:glob_path`, one with a glob character (`*`, `?`, `[`, `]`, `{`, `}`, `\`) |
+  | `Write` | `Edit(//<absolute path>)` | as `Edit` |
   | an MCP tool, `mcp__<server>__<tool>` | its bare name | `:tool`, a name not of that shape |
   | `Artifact` | `Artifact(url:<url>)` | `:no_url`, a call with no `url` (a first publish): only the bare name covers it, which is wider than the call, so that is the operator's choice, not this function's |
   | any other | — | `:tool`, always |
+
+  A file-writing call's rule is an `Edit` rule (F-588): 2.1.322 checks `Write` against `Edit`
+  rules only, so a `Write(...)` rule matches nothing and the call goes on to auto mode's
+  classifier. The CLI's own check of a settings file says so ("only Edit(path) rules are
+  [matched by file permission checks]... Edit rules cover all file-editing tools"), and
+  `caf_real`'s `ClassifierAllowTest` measures it. The `Edit` rule names the one path, so it is
+  as narrow.
 
   A row whose input was cut (`tool_input_cut`) has no exact call to name, `:input_cut`, and one
   whose input is not a JSON object, or that names no tool, `:not_object`.
@@ -33,7 +41,7 @@ defmodule CodingAgentFramework.Refusals.Rule do
       iex> Rule.text(%{tool_name: "Edit", tool_input: ~s({"file_path":"/w/lib/a.ex"})})
       {:ok, "Edit(//w/lib/a.ex)"}
       iex> Rule.text(%{tool_name: "Write", tool_input: ~s|{"file_path":"/w/notes (1).md"}|})
-      {:ok, "Write(//w/notes \\(1\\).md)"}
+      {:ok, "Edit(//w/notes \\(1\\).md)"}
       iex> Rule.text(%{tool_name: "Read", tool_input: ~s({"file_path":"lib/a.ex"})})
       {:refused, {:no_narrow_rule, :relative_path}}
       iex> Rule.text(%{tool_name: "Read", tool_input: ~s({"file_path":"/w/lib/*.ex"})})
@@ -230,10 +238,14 @@ defmodule CodingAgentFramework.Refusals.Rule do
     # with a glob character would match more, or less, than itself.
     if String.contains?(path, @globs),
       do: {:error, :glob_path},
-      else: {:ok, "#{tool}(/#{escape(path)})"}
+      else: {:ok, "#{rule_tool(tool)}(/#{escape(path)})"}
   end
 
   defp rule(tool, _input) when tool in ~w(Edit Write Read), do: {:error, :relative_path}
+
+  # The bundle's `$n` maps the file-editing check to `Edit` rules alone (F-588).
+  defp rule_tool("Write"), do: "Edit"
+  defp rule_tool(tool), do: tool
 
   defp rule("mcp__" <> rest = tool, _input) do
     if rest =~ ~r/\A[A-Za-z0-9_-]+__[A-Za-z0-9_-]+\z/, do: {:ok, tool}, else: {:error, :tool}

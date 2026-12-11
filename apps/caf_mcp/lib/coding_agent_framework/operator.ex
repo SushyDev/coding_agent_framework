@@ -219,14 +219,17 @@ defmodule CodingAgentFramework.Operator do
   narrowest rule for it goes into the agent's `<cwd>/.claude/settings.local.json`, and once the
   agent's session posts `ConfigChange` for that file the agent is told once, through the
   `Mailbox`, to retry the call it names. One act in `Acts` per refusal, actor the operator.
-  Answers `{:ok, %{rule_id, rule}}`; `{:unknown, :no_read_back}` when no read-back came by the
+  Answers `{:ok, %{rule_id, rule}}`; `{:ok, %{rule_id, rule, already: true}}` when rule
+  `rule_id`, read back after the call was refused, already lets it through (nothing written;
+  the agent is told to retry); `{:unknown, :no_read_back}` when no read-back came by the
   deadline (no notice; the rule stays written and listed); or refused with nothing written:
   `:not_found`, `:ended`, `:denied_by_rule`, `:classifier_only`, `:input_cut`,
   `{:no_narrow_rule, reason}`, `:no_worktree`, `:shared_directory`, `:not_git`, `:tracked`,
   `:bad_settings`, `{:allowed, rule_id}` (rule `rule_id`, not removed, already puts the same
-  text in the same file), `{:removing, rule_id}` (rule `rule_id`'s removal of that text still
-  waits on its read-back), `{:already_claimed, by}`
-  (`CodingAgentFramework.Refusals.allow_action/5`).
+  text in the same file and is not read back), `{:removing, rule_id}` (rule `rule_id`'s
+  removal of that text still waits on its read-back), `:classifier_holds` (the call was
+  refused while its rule was in force, so auto mode's classifier holds it and no rule lets it
+  through), `{:already_claimed, by}` (`CodingAgentFramework.Refusals.allow_action/5`).
 
       Operator.allow_action(mcp, "app-unit", "refusal:work:s1:toolu_1")
       #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}

@@ -411,7 +411,10 @@ defmodule CodingAgentFramework.Prompts do
     read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
     `:shared_directory`) or `"deny"` and `{"deny", message}` (no retry, and the agent reads the
     message). Its text adds the classifier's reason, and that `"allow"`'s rule is kept until removed. Without `refusals:` it is refused
-    `:no_refusals`. Each answer settles the prompt (F-500): `{:ok, %{rule_id, rule}}` allowed,
+    `:no_refusals`. A call whose rule is in force answers `"allow"` with nothing written
+    (F-588): `{:ok, %{rule_id, rule, already: true}}` and a retry, or `{:refused,
+    :classifier_holds}` when the call was denied under its rule, which leaves `"deny"`. Each
+    answer settles the prompt (F-500): `{:ok, %{rule_id, rule}}` allowed,
     `{:ok, :denied}` denied, a refusal with its reason, or `{:unknown, reason}` with the hold
     answered no retry, as `{:unknown, :no_read_back}` when the session never read the rule
     back by `read_back:`. `answered/3` then shows it `answered` or `unknown` with that reason;
