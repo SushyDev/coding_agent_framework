@@ -20,12 +20,15 @@ defmodule CodingAgentFramework.MoverSetup do
   import ExUnit.Callbacks, only: [on_exit: 1, start_supervised!: 1]
 
   alias CodingAgentFramework.{Accounts, Acts, ClaudeStandIn, Cues, Grants}
-  alias CodingAgentFramework.{HeadlessStandIn, Holder, Intake, Mailbox, Mover, Registry}
+  alias CodingAgentFramework.{HeadlessStandIn, Holder, Host, Intake, Mailbox, Mover, Registry}
   alias CodingAgentFramework.{Sessions, Shell, Stream, Tmux, Transcripts}
   alias CodingAgentFramework.Sessions.Agents
   alias CodingAgentFramework.Tmux.CLI
 
-  @doc "An ExUnit setup; `take_bound:` in the test's tags sets `Mailbox`'s (1 s by default)."
+  @doc """
+  An ExUnit setup; `take_bound:` in the test's tags sets `Mailbox`'s (1 s by default). With
+  `scope: true`, `Sessions` holds each process on a scoped host through `scope_stand_in/1`.
+  """
   def mover(ctx) do
     dir = test_dir()
     {:ok, server} = CLI.new(programs(), {:socket, Path.join(dir, "tmux.sock")})
@@ -88,7 +91,7 @@ defmodule CodingAgentFramework.MoverSetup do
     sessions =
       start_supervised!(
         {Sessions,
-         programs: programs(),
+         programs: held_programs(ctx, dir),
          dir: dtach,
          tmux: server,
          registry: registry,
@@ -190,6 +193,41 @@ defmodule CodingAgentFramework.MoverSetup do
 
   @doc "A headless start's first line, as `Delegates` writes its brief: `first:` for `Sessions`."
   def first, do: [first: %{uuid: "b0000000-0000-4000-8000-000000000001", text: "begin"}]
+
+  @doc """
+  The path of the file that makes `scope_stand_in/1` answer as `systemd-run` does for a unit
+  still loaded. Each refusal it answers adds a line to `<dir>/scope-refused`.
+  """
+  def scope_loaded(dir), do: Path.join(dir, "scope-loaded")
+
+  # `systemd-run --scope` for a test: while `scope_loaded/1`'s file exists it fails with
+  # systemd's own words for a unit still loaded; else it runs the command after its options.
+  defp scope_stand_in(dir) do
+    path = Path.join(dir, "systemd-run")
+    refused = Path.join(dir, "scope-refused")
+
+    File.write!(path, """
+    #!#{program!(:sh)}
+    if [ -e "#{scope_loaded(dir)}" ]; then
+      echo "$6" >> "#{refused}"
+      echo "Failed to start transient scope unit: Unit ${6#--unit=}.scope was already loaded or has a fragment file." >&2
+      exit 1
+    fi
+    while [ "${1#--}" != "$1" ]; do shift; done
+    exec "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  defp held_programs(%{scope: true}, dir),
+    do:
+      programs(Host.local("test", program!(:kill), scope: :systemd_user), %{
+        systemd_run: scope_stand_in(dir)
+      })
+
+  defp held_programs(_ctx, _dir), do: programs()
 
   defp shared(dir) do
     env = %{home: dir, path: "/nonexistent", term: "xterm-256color", lang: "C.UTF-8"}

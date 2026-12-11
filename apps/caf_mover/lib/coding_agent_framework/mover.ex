@@ -9,7 +9,7 @@ defmodule CodingAgentFramework.Mover do
       {:ok, mover} = Mover.start_link(host: "laptop", sessions: sessions, sessions_db: db,
         mailbox: mailbox, accounts: accounts, usage: usage, acts: acts, launch: &launch/1)
       Mover.move(mover, "operator", "app-main")
-      #=> {:ok, %{act: 12, from: "work", to: "spare"}}
+      #=> {:ok, %{act: 12, from: "work", to: nil}}
 
   **A move** is an act in `Acts` (act `move`, by the caller, on the session's current process),
   then these phases on the row:
@@ -67,6 +67,11 @@ defmodule CodingAgentFramework.Mover do
     while the row is free, so `Sessions`, which starts no name whose process may live, never
     runs two.
 
+  **Its own process** only answers calls and reads cues (F-573, `Move.tla`'s `Calls`). Every
+  slow step, the pick and its `usable:` check, a phase's reads, the stop, the copy, the
+  launch and the resume, runs in a task, one per row at a time; a cue for a row whose step
+  runs waits for that step's end. So a call is answered within its bound whatever step runs.
+
   `cue/2` takes the cues `reads/0` declares; each answers at once.
   """
 
@@ -75,9 +80,11 @@ defmodule CodingAgentFramework.Mover do
   require Logger
 
   alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Transcripts, Usage}
-  alias CodingAgentFramework.Sessions.Agents
+  alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
+  # The phases a step of the move takes, each in a task of its own.
+  @phases ~w(draining stopping copying resuming)
   # The longest a drain and its stop may take before the move is given up.
   @timeout 1_800_000
   # Each stop's own deadline in `Sessions`.
@@ -113,12 +120,16 @@ defmodule CodingAgentFramework.Mover do
 
   @doc """
   Moves agent `name`, for `actor`, to account `to:` (by default the one `Usage.pick/4` finds
-  among the others that are usable: by `usable:`, the most room). Answers once the drain began: `{:ok, %{act,
-  from, to}}`, the rest following on the row; or `{:refused, reason}`, with nothing begun:
-  `:no_session`, `{:not_running, status}`, `{:moving, phase}`, `{:same_account, to}`,
-  `{:unknown_account, to}`, `{:account, to, reason}` for a named account `usable:` refuses (not
-  logged in, say: F-189's new-3), `Usage`'s or `Accounts`' refusal, or `Acts`' (`{:claimed, by}` for a
-  move of that process already under way). Who may move whom is the caller's check
+  among the others that are usable: by `usable:`, the most room). Answers at once with the
+  act it claimed, `{:ok, %{act, from, to}}` (`to` nil until the pick), the rest following on
+  the act and the row (F-573). The pick runs after the answer: a refusal there settles the act
+  `failed` with its reason, `{:account, to, reason}` for a named account `usable:` refuses
+  (not logged in, say: F-189's new-3), or `Usage`'s or `Accounts`' refusal. Refused with
+  nothing begun: `:no_session`, `{:not_running, status}`, `{:moving, phase}` (`:begin` while
+  the pick runs), `{:same_account, to}`, `{:unknown_account, to}`, `:late` for a call the
+  Mover took after its caller's bound, or `Acts`' (`{:claimed, by}` for a move of that process
+  already under way). `{:unknown, _}` from the call itself (its bound passed) begins nothing,
+  since the Mover refuses the call it takes late. Who may move whom is the caller's check
   (`Grants.may_fix?/3`).
 
   An agent at a usage limit (its row's `usage_limit`, F-191; `Move.tla`'s LimitMove) moves
@@ -133,7 +144,8 @@ defmodule CodingAgentFramework.Mover do
 
   @doc """
   The account a move of agent `name` would go to now, by the same pick as `move/4`'s with no
-  `to:`, and with nothing begun: `{:ok, account}` or the refusal `move/4` would answer
+  `to:`, and with nothing begun, read in a task so the Mover answers other calls meanwhile:
+  `{:ok, account}` or the refusal `move/4`'s pick would settle
   (`{:none_usable, reasons}`, `{:allowance, retry_at}`, `{:usage, :unread}`, `:no_session`).
   The limit's healer asks it before it claims a move, so a limit with no other account that has
   room waits for its reset.
@@ -191,8 +203,11 @@ defmodule CodingAgentFramework.Mover do
   defp evidence?("stream:" <> _), do: true
   defp evidence?(_), do: false
 
+  # The request carries the time its caller stops waiting (F-573, `Move.tla`'s CallerKnowsMove):
+  # one the Mover takes later, or with less than a step left, begins nothing.
   defp call(mover, request) do
-    GenServer.call(mover, request, 3 * @step)
+    by = System.monotonic_time(:millisecond) + 2 * @step
+    GenServer.call(mover, {request, by}, 3 * @step)
   catch
     :exit, {:noproc, _} -> {:refused, :no_mover}
     :exit, {:timeout, _} -> {:unknown, {:timeout, 3 * @step}}
@@ -213,7 +228,9 @@ defmodule CodingAgentFramework.Mover do
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
+          mover: self(),
           calls: %{},
+          pending: %{},
           asks: %{}
         })
 
@@ -242,27 +259,36 @@ defmodule CodingAgentFramework.Mover do
   def handle_cast({:cue, evidence?}, s),
     do: {:noreply, steps(s, if(evidence?, do: :evidence, else: :cue))}
 
+  # Every request is answered from this process's own state, the agent rows and `Acts`; what
+  # can take long (`usable:`, `Usage`, the app's launch, `Sessions`' stop and resume, the copy)
+  # runs in a task, so a busy step never holds a caller (F-573).
   @impl true
-  def handle_call({:move, actor, name, to, given}, _from, s) do
+  def handle_call({request, by}, from, s) do
+    if System.monotonic_time(:millisecond) > by,
+      do: late(s, request),
+      else: request(request, from, s)
+  end
+
+  defp late(s, request) do
+    with {:move, _, _, _, given} when is_integer(given) <- request,
+         do: Acts.answered(s.acts, given, {:refused, :late})
+
+    {:reply, {:refused, :late}, s}
+  end
+
+  # The act is claimed here and the answer carries it; the account's pick, its checks and the
+  # row's phase follow in the move's first step, which settles the act when they refuse.
+  defp request({:move, actor, name, to, given}, _from, s) do
     row = Agents.get(s.agents, name)
 
     with %{} <- row || {:refused, :no_session},
          false <- Agents.moving?(row) and {:refused, {:moving, row.move}},
+         false <- Map.has_key?(s.calls, name) and {:refused, {:moving, :begin}},
          true <- movable?(row) or {:refused, {:not_running, row.status}},
-         {:ok, to} <- target(s, row, to),
-         {:ok, _} <- Accounts.ready(s.accounts, to),
+         :ok <- named(s, row, to),
          {:ok, act} <- claim(s, actor, row, given) do
-      deadline = s.clock.() + s.timeout
-
-      case Sessions.begin_move(s.sessions, name, %{to: to, act: act, deadline: deadline}) do
-        {:ok, row} ->
-          wake(s, deadline)
-          {:reply, {:ok, %{act: act, from: row.move_from, to: to}}, step(s, row, :evidence)}
-
-        not_begun ->
-          Acts.answered(s.acts, act, not_begun)
-          {:reply, not_begun, s}
-      end
+      s = async(s, row, :begin, fn -> begin(s, row, to, act) end)
+      {:reply, {:ok, %{act: act, from: row.account, to: to}}, s}
     else
       refused ->
         # The caller's claim is settled by this move's answer, a refusal as well.
@@ -271,17 +297,18 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  def handle_call({:room, name}, _from, s) do
-    reply =
-      case Agents.get(s.agents, name) do
-        nil -> {:refused, :no_session}
-        row -> target(s, row, nil)
-      end
+  defp request({:room, name}, from, s) do
+    case Agents.get(s.agents, name) do
+      nil ->
+        {:reply, {:refused, :no_session}, s}
 
-    {:reply, reply, s}
+      row ->
+        Task.start(fn -> GenServer.reply(from, target(s, row, nil)) end)
+        {:noreply, s}
+    end
   end
 
-  # A stop or a resume `Sessions` answered.
+  # A step, or a move's begin, has ended. A cue that came meanwhile is taken now.
   @impl true
   def handle_info({ref, answer}, s) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
@@ -291,8 +318,15 @@ defmodule CodingAgentFramework.Mover do
         {:noreply, s}
 
       {name, call} ->
-        s = %{s | calls: Map.delete(s.calls, name)}
-        {:noreply, answered(s, Agents.get(s.agents, name), call.kind, answer)}
+        {why, pending} = Map.pop(s.pending, name)
+        s = %{s | calls: Map.delete(s.calls, name), pending: pending}
+        s = if answer == :again, do: ask_again(s, name), else: s
+        why = stronger(why, next(call.kind, answer))
+
+        case why && Agents.get(s.agents, name) do
+          %{} = row -> {:noreply, step(s, row, why)}
+          _none -> {:noreply, s}
+        end
     end
   end
 
@@ -307,6 +341,15 @@ defmodule CodingAgentFramework.Mover do
       row -> {:noreply, step(s, row, :cue)}
     end
   end
+
+  defp next(:begin, :next), do: :evidence
+  defp next(_kind, :next), do: :cue
+  defp next(_kind, _answer), do: nil
+
+  defp stronger(:evidence, _why), do: :evidence
+  defp stronger(_why, :evidence), do: :evidence
+  defp stronger(nil, why), do: why
+  defp stronger(why, _other), do: why
 
   # The act, claimed on the session's current process and the moves of it already ended, so a
   # second press while one is under way is refused, and a press after one ended is new. It is
@@ -331,6 +374,37 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
+  # What a named account is refused by without asking anything that may wait.
+  defp named(_s, _row, nil), do: :ok
+  defp named(_s, %{account: to}, to), do: {:refused, {:same_account, to}}
+
+  defp named(s, _row, to),
+    do: if(to in s.accounts.names, do: :ok, else: {:refused, {:unknown_account, to}})
+
+  # The move's first step, in a task: the account picked (or the named one read by `usable:`)
+  # and the row's phase written, or the act settled with the refusal. Answers `:next` once
+  # begun, so the drain's step follows at once.
+  defp begin(s, row, to, act) do
+    with {:ok, to} <- target(s, row, to),
+         {:ok, _} <- Accounts.ready(s.accounts, to) do
+      deadline = s.clock.() + s.timeout
+
+      case Sessions.begin_move(s.sessions, row.name, %{to: to, act: act, deadline: deadline}) do
+        {:ok, _} ->
+          wake(s, deadline)
+          :next
+
+        not_begun ->
+          Acts.answered(s.acts, act, not_begun)
+          :ok
+      end
+    else
+      refused ->
+        Acts.answered(s.acts, act, refused)
+        :ok
+    end
+  end
+
   defp target(s, row, nil) do
     case Usage.readings(s.usage, timeout: @step) do
       {:ok, %{readings: readings}} ->
@@ -348,15 +422,12 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp target(_s, %{account: to}, to), do: {:refused, {:same_account, to}}
-
-  # F-189's new-3: a named account is read by `usable:` before the claim, as the pick reads each.
+  # F-189's new-3: a named account is read by `usable:` before the move begins, as the pick
+  # reads each.
   defp target(s, _row, to) do
-    with true <- to in s.accounts.names or {:refused, {:unknown_account, to}} do
-      case s.usable.(to) do
-        {:ok, _} -> {:ok, to}
-        {_, reason} -> {:refused, {:account, to, reason}}
-      end
+    case s.usable.(to) do
+      {:ok, _} -> {:ok, to}
+      {_, reason} -> {:refused, {:account, to, reason}}
     end
   end
 
@@ -369,27 +440,36 @@ defmodule CodingAgentFramework.Mover do
 
   defp steps(s, why), do: Enum.reduce(moving(s), s, &step(&2, &1, why))
 
-  # One step of a row's move, by its phase; a row with a stop or a resume of its own under way
-  # waits for that call's answer.
+  # One step of a row's move, by its phase, in a task of its own (F-573): a row with a step
+  # under way keeps the cue for when that step ends.
   defp step(s, row, why) do
     cond do
-      Map.has_key?(s.calls, row.name) -> s
-      row.move == "draining" -> drain(s, row)
-      row.move == "stopping" -> stopping(s, row, why)
-      row.move == "copying" -> copy(s, row)
-      row.move == "resuming" -> resuming(s, row)
-      true -> s
+      Map.has_key?(s.calls, row.name) ->
+        put_in(s.pending[row.name], stronger(why, s.pending[row.name]))
+
+      row.move in @phases ->
+        async(s, row, :step, fn -> run(s, row, why) end)
+
+      true ->
+        s
     end
   end
+
+  # Each answers what follows the step: `:ok` (a cue or a deadline brings the next), `:next`
+  # (the next step at once) or `:again` (asked again after a step's interval).
+  defp run(s, %{move: "draining"} = row, _why), do: drain(s, row)
+  defp run(s, %{move: "stopping"} = row, why), do: stopping(s, row, why)
+  defp run(s, %{move: "copying"} = row, _why), do: copy(s, row)
+  defp run(s, %{move: "resuming"} = row, _why), do: resuming(s, row)
 
   # Move.tla's Drain and Cleared, then StopAsked.
   defp drain(s, row) do
     cond do
       Agents.free?(row) -> copy(s, row)
-      not Agents.running?(row) -> s
+      not Agents.running?(row) -> :ok
       past?(s, row) -> give_up(s, row, {:timeout, :draining})
       clear?(s, row) -> stop(s, phase(s, row, "stopping"))
-      true -> s
+      true -> :ok
     end
   end
 
@@ -398,18 +478,21 @@ defmodule CodingAgentFramework.Mover do
   defp stopping(s, row, why) do
     cond do
       Agents.free?(row) -> copy(s, row)
-      not Agents.running?(row) -> s
+      not Agents.running?(row) -> :ok
       past?(s, row) -> give_up(s, row, {:timeout, :stopping})
       why == :evidence and clear?(s, row) -> stop(s, row)
-      true -> s
+      true -> :ok
     end
   end
 
-  defp stop(s, row),
-    do:
-      async(s, row, :stop, fn ->
-        Sessions.stop(s.sessions, row.name, for: :move, timeout: s.stop, within: s.stop)
-      end)
+  # Refused (a turn runs), the stop is asked again on a reader's cue; done, the row is free.
+  defp stop(s, row) do
+    with {:refused, why} <-
+           Sessions.stop(s.sessions, row.name, for: :move, timeout: s.stop, within: s.stop),
+         do: Logger.debug("mover: the stop of #{row.name} was refused: #{inspect(why)}")
+
+    :next
+  end
 
   # Copied: the old process is gone, so its transcript is final.
   defp copy(s, row) do
@@ -427,7 +510,7 @@ defmodule CodingAgentFramework.Mover do
     cond do
       Agents.running?(row) and row.account == row.move_to -> done(s, row)
       Agents.free?(row) -> resume(s, row)
-      true -> s
+      true -> :ok
     end
   end
 
@@ -444,7 +527,7 @@ defmodule CodingAgentFramework.Mover do
         resume(s, Agents.get(s.agents, row.name))
 
       _ ->
-        s
+        :again
     end
   end
 
@@ -472,14 +555,14 @@ defmodule CodingAgentFramework.Mover do
       answered(s, row, :resume, {:refused, {:unknown_past_deadline, why}})
     else
       Logger.debug("mover: no resume of #{row.name} on #{row.move_to} yet: #{inspect(why)}")
-      ask_again(s, row)
+      :again
     end
   end
 
-  defp ask_again(s, row) do
-    if Map.has_key?(s.asks, row.name),
+  defp ask_again(s, name) do
+    if Map.has_key?(s.asks, name),
       do: s,
-      else: put_in(s.asks[row.name], Process.send_after(self(), {:ask, row.name}, @step))
+      else: put_in(s.asks[name], Process.send_after(self(), {:ask, name}, @step))
   end
 
   defp resume_on(s, row, account) do
@@ -494,15 +577,11 @@ defmodule CodingAgentFramework.Mover do
           true -> launch ++ [prompt: launched.text]
         end
 
-      mailbox = s.mailbox
+      answer =
+        Sessions.resume(s.sessions, row.name, account, row.session_id, launch, timeout: @resume)
 
-      async(s, row, :resume, fn ->
-        answer =
-          Sessions.resume(s.sessions, row.name, account, row.session_id, launch, timeout: @resume)
-
-        if launched, do: Mailbox.launched(mailbox, launched.id, answer)
-        answer
-      end)
+      if launched, do: Mailbox.launched(s.mailbox, launched.id, answer)
+      answered(s, Agents.get(s.agents, row.name), :resume, answer)
     else
       # Not known yet (a part the launch needs has not started, a row to the session is still
       # in flight, the first line not stored): asked again, up to the resume's deadline.
@@ -586,37 +665,55 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  defp answered(s, nil, _kind, _answer), do: s
-
-  defp answered(s, row, :stop, answer) do
-    with {:refused, why} <- answer,
-         do: Logger.debug("mover: the stop of #{row.name} was refused: #{inspect(why)}")
-
-    step(s, row, :cue)
-  end
+  defp answered(_s, nil, _kind, _answer), do: :ok
 
   defp answered(s, row, :resume, {:ok, _}), do: done(s, row)
+
+  # F-573: the name's last scope is still loaded, a process of the ended one still in it. It is
+  # waited out as the launch's unknown is, up to the resume's deadline, never taken as the other
+  # account's refusal.
+  defp answered(s, row, :resume, {:refused, {:scope_loaded, _} = why}),
+    do: unanswered(s, row, why)
 
   defp answered(s, %{move_to: to, move_from: to} = row, :resume, {:refused, why}) do
     if Agents.limit(row), do: left_gone(s, row, {:resume, why}), else: stranded(s, row, why)
   end
 
   defp answered(s, row, :resume, {:refused, why}), do: back(s, row, {:resume, why})
-  defp answered(s, row, :resume, _unknown), do: step(s, row, :cue)
+  defp answered(_s, _row, :resume, _unknown), do: :next
 
   # The move is done: its act settled first, so a restart before the row is cleared finds the
-  # row on the new account and only clears it.
+  # row on the new account and only clears it. A move phase that could not be cleared is cleared
+  # at the next ask, since `Mailbox` holds every row to it while it stays (F-573).
   defp done(s, row) do
     if row.move_act, do: Acts.answered(s.acts, row.move_act, {:ok, row.account})
-    Sessions.move_phase(s.sessions, row.name, nil)
-    s
+    left_limit(s, row)
+
+    case Sessions.move_phase(s.sessions, row.name, nil) do
+      {:ok, _} -> :ok
+      {:refused, :no_move} -> :ok
+      _ -> :again
+    end
+  end
+
+  # F-573 (`Limit.tla`'s Foreign): a usage limit read on another account than the one the row
+  # now runs on is that account's, not the row's. It is cleared as the move ends, its counts
+  # kept, as `Limits` would at its next check.
+  defp left_limit(s, row) do
+    field = Limit.of(row)
+
+    if is_integer(field["until"]) and field["read_on"] != row.account do
+      Sessions.put_limit(s.sessions, row.name, Limit.cleared(field),
+        from: Limit.step(Agents.limit(row))
+      )
+    end
   end
 
   # Given up before the SIGTERM: the session runs on on its own account.
   defp give_up(s, row, why) do
     if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
     Sessions.move_phase(s.sessions, row.name, nil)
-    s
+    :ok
   end
 
   # The other account refused the copy or the resume: the act failed, and the session goes back
@@ -631,7 +728,7 @@ defmodule CodingAgentFramework.Mover do
     Logger.warning("mover: #{row.name} stays gone at its usage limit: #{inspect(why)}")
     if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
     Sessions.move_phase(s.sessions, row.name, nil)
-    s
+    :ok
   end
 
   defp go_back(s, row, why) do
@@ -643,7 +740,7 @@ defmodule CodingAgentFramework.Mover do
     if row.move == "resuming" do
       case Sessions.move_phase(s.sessions, row.name, "resuming", fields) do
         {:ok, _} -> resume(s, Agents.get(s.agents, row.name))
-        _ -> s
+        _ -> :ok
       end
     else
       resuming_phase(s, row, fields)
@@ -655,7 +752,7 @@ defmodule CodingAgentFramework.Mover do
     Logger.warning("mover: #{row.name} runs on no account: #{inspect(why)}")
     Acts.record(s.acts, actor(s), row.name, :move, :failed, reason: {:stranded, why})
     Sessions.move_phase(s.sessions, row.name, nil)
-    s
+    :ok
   end
 
   defp actor(s), do: "mover:" <> s.host
@@ -679,7 +776,8 @@ defmodule CodingAgentFramework.Mover do
     put_in(s.calls[row.name], %{ref: task.ref, kind: kind})
   end
 
-  defp wake(s, at), do: Process.send_after(self(), :deadline, max(at - s.clock.(), 0) + 1)
+  # Sent to the Mover's own process from a step's task too.
+  defp wake(s, at), do: Process.send_after(s.mover, :deadline, max(at - s.clock.(), 0) + 1)
 
   # The conversation, from the account the move leaves to the one it goes to
   # (`Transcripts.Copy`, which `Mains` copies a resume's with too).

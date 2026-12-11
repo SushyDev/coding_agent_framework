@@ -1322,7 +1322,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     assert Table.get(ctx.sessions, "ws", "app-unit-five") == nil
     assert Table.get(ctx.sessions, "ws", "app-two") == nil
 
-    # A move's named account is read by `usable` before the claim, with nothing begun (F-190).
+    # A move's named account is read by `usable` before the move begins (F-190), after the
+    # answer that carries the act (F-573): the act settles failed with the app's reason.
     {:ok, _} =
       await(
         fn ->
@@ -1334,9 +1335,18 @@ defmodule CodingAgentFramework.SurfaceTest do
         20_000
       )
 
-    assert {:refused, {:account, "side", {:app, "flagged side"}}} =
-             Operator.move(parts.mcp, "app-unit-four", "side")
+    assert {:ok, %{act: act}} = Operator.move(parts.mcp, "app-unit-four", "side")
 
+    assert {:ok, %{outcome: "failed", reason: why}} =
+             await(fn ->
+               case Acts.get(parts.acts, act) do
+                 {:ok, %{status: "settled"}} = settled -> settled
+                 _ -> nil
+               end
+             end)
+
+    assert why =~ "flagged side"
+    assert %{move: nil} = Table.get(ctx.sessions, "ws", "app-unit-four")
     assert account.("app-unit-four") == "work"
   end
 

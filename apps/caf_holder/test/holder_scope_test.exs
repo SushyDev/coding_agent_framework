@@ -55,6 +55,20 @@ defmodule CodingAgentFramework.HolderScopeTest do
     assert {:ok, :absent} = Holder.state(h, "alpha")
   end
 
+  # F-573: systemd's own words for a unit of that name still loaded.
+  test "a unit of the name still loaded refuses the start by its name", %{dir: dir} do
+    loaded =
+      stand_in(dir, "loaded", """
+      echo "Failed to start transient scope unit: Unit ${6#--unit=}.scope was already loaded or has a fragment file." >&2
+      exit 1
+      """)
+
+    {:ok, h} = Holder.new(scoped_programs(loaded), dir)
+    unit = Holder.unit(h, "alpha")
+    assert {:refused, {:scope_loaded, ^unit}} = Holder.hold(h, "alpha", [program!(:cat)])
+    assert {:ok, :absent} = Holder.state(h, "alpha")
+  end
+
   test "under a systemd-run that starts it, the holder holds the process", %{dir: dir} do
     words = Path.join(dir, "words")
 
@@ -135,6 +149,44 @@ defmodule CodingAgentFramework.HolderSystemdTest do
     stop!(systemd, unit)
     assert alive?(child)
     assert {:ok, :live} = Holder.state(h, "alpha")
+  end
+
+  # F-573: the name's last scope still loaded, a process of it left running after its first
+  # process ended, refuses the start by the unit's name; once that process ends, the start goes.
+  test "a scope left loaded by a process of the name's last start refuses the next", ctx do
+    %{dir: dir, systemd: systemd} = ctx
+    host = Host.local("test", program!(:kill), scope: :systemd_user)
+    real = Path.join(dir, "systemd-run")
+
+    File.write!(
+      real,
+      "#!#{program!(:sh)}\nexec #{program!(:env)} XDG_RUNTIME_DIR=#{systemd.runtime} #{systemd.run} \"$@\"\n"
+    )
+
+    File.chmod!(real, 0o755)
+    {:ok, h} = Holder.new(programs(host, %{systemd_run: real}), dir)
+    unit = Holder.unit(h, "alpha")
+    on_exit(fn -> SystemdUser.run(systemd, systemd.ctl, ["--user", "stop", unit <> ".scope"]) end)
+    on_exit(fn -> end_recorded(dir) end)
+
+    left = "#{program!(:sleep)} 600 >/dev/null 2>&1 </dev/null &"
+    scope = ["--user", "--scope", "--collect", "--quiet", "--unit=" <> unit]
+
+    assert {:ok, %{status: 0}} =
+             SystemdUser.run(systemd, systemd.run, scope ++ [program!(:sh), "-c", left])
+
+    assert {:refused, {:scope_loaded, ^unit}} = Holder.hold(h, "alpha", [program!(:cat)])
+    assert {:ok, :absent} = Holder.state(h, "alpha")
+
+    stop!(systemd, unit <> ".scope")
+
+    assert {:ok, _socket} =
+             await(fn ->
+               case Holder.hold(h, "alpha", [program!(:sh), "-c", echo_tail!(dir)]) do
+                 {:ok, socket} -> {:ok, socket}
+                 {:refused, {:scope_loaded, _}} = refused -> refused
+               end
+             end)
   end
 
   # Starts a transient service, standing in for the app's unit, that runs the holder's command

@@ -159,7 +159,8 @@ defmodule CodingAgentFramework.MCP do
     `%{done: value, claim: id, settled: settle's answer}`, or the fix's refusal or unknown.
   - `move(agent, to)`: `Grants.may_fix?/3`, then the mover's `move/4` (`to` optional: by default
     the usable account with the most room), which claims the act `move` in `Acts` and settles
-    it when the move ends. Answers `%{act: id, from: account, to: account}` once the drain began.
+    it when the move ends. Answers `%{act: id, from: account, to: account}` at once, `to` nil until
+    the pick, which runs after the answer and settles the act with its refusal (F-573).
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
     `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by

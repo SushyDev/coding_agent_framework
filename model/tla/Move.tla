@@ -100,7 +100,22 @@
 (* Break: "none" is the design. Every other value removes one guard and   *)
 (* has a Break_Move_<value>.cfg that TLC must fail.                       *)
 (*                                                                         *)
-(* Defense in depth, with no Break: none in this spec.                    *)
+(* Defense in depth, with no Break: a call the Mover takes after its      *)
+(* caller stopped waiting begins nothing (Taken). In the design no call   *)
+(* waits past its bound, so the guard is never needed here.               *)
+(*                                                                         *)
+(* The move's call (Calls, F-573): a person's press, or the limit's       *)
+(* healer's, is a call to the Mover, bounded at the caller. A slow step    *)
+(* (the account's check, which runs `claude auth status`; the copy; the    *)
+(* app's launch) runs in a task of the Mover's, so the Mover takes the     *)
+(* call whatever step runs: it claims the act and answers with it, and the *)
+(* move begins after the answer (CallerKnowsMove, MoveCallAnswered). The   *)
+(* account's pick is the move's first step, so a refusal there settles the *)
+(* act the caller holds. Under StepInCall, the design before F-573, a step *)
+(* runs in the Mover's own process: the caller gives up while it runs,     *)
+(* the call stays queued, and the move it begins later has an act its      *)
+(* caller never read. A restart cuts a call (its caller reads unknown, and *)
+(* an act with no row is settled at the next start): left abstract.       *)
 (*                                                                         *)
 (* Sessions' contract, its move (F-163): one process at a time             *)
 (* (OneAccountAtATime), the whole transcript kept across the move          *)
@@ -165,6 +180,7 @@ CONSTANTS
     Headless,      \* a headless session: each resume needs a first line (F-193)
     Flags,         \* the app's `usable` may flag an account at any time (F-207, F-209)
     Unsure,        \* the check at a move's resume may answer unknown at any time (F-211)
+    Calls,         \* the move begins by a caller's call, and a slow step may run (F-573)
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -186,14 +202,15 @@ Breaks == {
     "ResumeInPlace",     \* a resume runs on its row's account whether or not it is refused
     "PickOnly",          \* a move reads the app's flag at its pick only, not at its resume
     "NoResumeWait",      \* a move's resume has no deadline: an unknown waits for an answer
-    "FlagOnlyWait"       \* the deadline bounds the check's unknown only, not the launch's
+    "FlagOnlyWait",      \* the deadline bounds the check's unknown only, not the launch's
+    "StepInCall"         \* a step runs in the Mover's process, and a call taken late begins
 }
 
 ASSUME Break \in Breaks
 ASSUME Home \in Accounts /\ Cardinality(Accounts) = 2
 ASSUME \A c \in {MaxPrompts, MaxBg, MaxDelegates, MaxMsgs, MaxCrashes, MaxRestarts} : c \in Nat
 ASSUME Resumes \in BOOLEAN /\ Limited \in BOOLEAN /\ Headless \in BOOLEAN /\ Flags \in BOOLEAN
-ASSUME Unsure \in BOOLEAN
+ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -244,7 +261,11 @@ VARIABLES
     flagged,       \* the accounts the app's `usable` refuses now (Flags)
     untold,        \* the accounts the check at a move's resume answers unknown for now (Unsure)
     unlaunched,    \* the move's resume's launch answers unknown for now (Unsure)
-    waited         \* the move's resume's deadline has passed (a field of the row)
+    waited,        \* the move's resume's deadline has passed (a field of the row)
+    \* the move's call (Calls)
+    press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
+    taken,         \* the Mover took the call and claimed its act
+    held           \* a slow step of the Mover runs
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -255,11 +276,15 @@ lvars == <<hitPid, word, ownWord>>
 \* What only the app, its check, its launch and the clock change.
 outer == <<flagged, untold, unlaunched, waited>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer>>
+\* What only the move's call changes.
+cvars == <<press, taken, held>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
-\* only its check and its launch answer, and only the clock passes a deadline.
-Kept(A) == A /\ UNCHANGED <<lvars, outer>>
+\* only its check and its launch answer, only the clock passes a deadline, and only the call
+\* and the Mover's taking it change the call.
+Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars>>
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
@@ -326,6 +351,7 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ wrong = {}
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
+    /\ press = "none" /\ taken = FALSE /\ held = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -436,9 +462,11 @@ Has(i) == \E k \in DOMAIN Read : Read[k] = i
 -----------------------------------------------------------------------------
 (* The move *)
 
-\* Drain: a press, or the session's account at 90 % (Fairness).
+\* Drain: a press, or the session's account at 90 % (Fairness). With Calls, a press is a call
+\* the Mover took (Taken).
 Drain ==
     /\ up /\ phase = "idle" /\ ~AtLimit
+    /\ ~Calls \/ taken \/ level[Here] >= DrainLevel
     /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ target' = a
     /\ phase' = "draining"
     /\ UNCHANGED <<up, restarts, work, transcript, copied, resumedWith, record, readAt, ends,
@@ -615,7 +643,7 @@ ResumeWaitEnds ==
     /\ Unsure /\ phase \in {"stopping", "ending"} /\ copied /\ ~waited
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, cvars>>
 
 -----------------------------------------------------------------------------
 (* A limited session's move (Limited, F-191) *)
@@ -657,6 +685,7 @@ WordStored ==
 \* before). A live process is drained and stopped; one already gone skips both, its row free.
 LimitMove ==
     /\ up /\ Limited /\ AtLimit /\ phase = "idle"
+    /\ ~Calls \/ taken
     /\ word \/ Break = "WordAfter"
     /\ \E a \in Accounts \ {Here} : level[a] = Ok /\ a \notin flagged /\ target' = a
     /\ phase' = IF Current = 0 THEN "ending" ELSE "draining"
@@ -753,14 +782,14 @@ Resume == ResumeHere \/ CopyAsked \/ ResumeCopy \/ ResumeCopied \/ CopyRefused \
 AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited, cvars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
 CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited, cvars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -768,7 +797,45 @@ CheckUnsure ==
 LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited, cvars>>
+
+-----------------------------------------------------------------------------
+(* The move's call (Calls, F-573) *)
+
+\* A person, or the limit's healer, calls for the move while none runs.
+Pressed ==
+    /\ Calls /\ press = "none" /\ phase = "idle"
+    /\ press' = "waiting"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held>>
+
+\* A slow step of the Mover, of this move or another, starts or ends: the account's check, the
+\* copy, the app's launch. In the design it runs in a task and holds that task alone; under
+\* StepInCall it holds the Mover's own process.
+Holds ==
+    /\ Calls
+    /\ held' = ~held
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken>>
+
+InProcess == held /\ Break = "StepInCall"
+
+\* The Mover takes the call: the act claimed and the answer carrying it, or, with a move under
+\* way, the refusal. A call taken after its caller gave up begins nothing (under StepInCall it
+\* claims the act all the same).
+Taken ==
+    /\ up /\ ~InProcess /\ ~taken
+    /\ press = "waiting" \/ (press = "gaveup" /\ Break = "StepInCall")
+    /\ taken' = (phase = "idle")
+    /\ press' = IF press = "waiting" THEN "answered" ELSE press
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held>>
+
+\* The caller's bound passes only while a step holds the Mover's process: the Mover's own work
+\* for a call is shorter than the bound.
+GivesUp ==
+    /\ press = "waiting" /\ InProcess
+    /\ press' = "gaveup"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held>>
+
+CallNext == Pressed \/ Holds \/ Taken \/ GivesUp
 
 \* Sessions ends the row only when the hook names the row's process.
 SessionEndArrives(pid) ==
@@ -801,8 +868,8 @@ OldNext ==
                       \/ Takes(i)
                       \/ Mailbox(D!SettleSeen(i, Has(i)))
 
-Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED outer) \/ AppFlags \/ CheckUnsure
-        \/ LaunchUnsure \/ ResumeWaitEnds
+Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars>>) \/ AppFlags
+        \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -826,8 +893,10 @@ Fairness ==
     /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
     /\ WF_vars(Kept(\E b \in bg : BgEnds(b)))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED outer) /\ WF_vars(LimitMove /\ UNCHANGED outer)
-    /\ WF_vars(OwnWord /\ UNCHANGED outer)
+    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars>>)
+    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars>>)
+    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars>>)
+    /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain))
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -849,6 +918,8 @@ TypeOK ==
     /\ hitPid \in 0..nextPid /\ word \in BOOLEAN /\ ownWord \in BOOLEAN
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN
+    /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
+    /\ held \in BOOLEAN
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -934,6 +1005,14 @@ ResumeEnds ==
 
 \* A limited session's move settles: it runs on the other account, or a person has it.
 LimitMoveSettles == (AtLimit /\ phase # "idle") ~> phase \in {"moved", "failed"}
+
+\* The caller of a move holds its act (F-573): the Mover claims an act only for a call it
+\* answers, so no move begins for a caller that read unknown. Under StepInCall a step holds the
+\* Mover past the caller's bound, and the call, taken later, claims an act no caller holds.
+CallerKnowsMove == taken => press = "answered"
+
+\* Every move call is answered, whatever step of a move runs meanwhile (F-573).
+MoveCallAnswered == press = "waiting" ~> press = "answered"
 
 \* Every row to the session is delivered, held through the move: a row due
 \* at the resume goes in as its prompt, a later one by the waiter or, long as
