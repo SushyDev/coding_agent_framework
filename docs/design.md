@@ -1344,7 +1344,8 @@ operations in F-385). The operator allows a
 refusal from the panel (`allow_action(agent, refusal_id)`), and no agent can, so an allow never
 launders a permission. The rule is the narrowest Claude Code accepts for that call, from the
 row's `tool_name` and `tool_input` (`Refusals.Rule.text/1`, pure): `Bash(<exact command>)`,
-`Edit(//<absolute path>)`, `Write(//…)`, `Read(//…)`, an MCP tool's exact name,
+`Edit(//<absolute path>)` for an `Edit` or a `Write` (2.1.322 checks a file write against `Edit`
+rules only, so a `Write(…)` rule matches nothing: F-588), `Read(//…)`, an MCP tool's exact name,
 `Artifact(url:<url>)` for a call that names a URL. Any other tool is refused `{:no_narrow_rule,
 :tool}`, and the reason names each other call no rule names: a command empty (`:empty_command`) or with any `*` (`:star`; an escaped `\*` until a real test shows how it matches), a relative path (`:relative_path`) or one with a glob character (`:glob_path`),
 an `Artifact` call with no URL (`:no_url`), and an input that was cut (`:input_cut`) or is no JSON object (`:not_object`). It goes
@@ -1371,9 +1372,15 @@ apart from `:no_narrow_rule` so the operator sees why), `{:no_narrow_rule, reaso
 `:shared_directory` (another live agent works in the same directory: F-382's new-2, so main
 sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file),
 `:bad_settings`, and `{:allowed, rule_id}` when a rule not removed already puts the same text in
-the same file (F-389, F-385's new-5: one command refused twice is two refusals and one text, and
-a second write would change nothing, so no `ConfigChange` could read it back; the first rule
-applies, and once it is removed the text may be allowed again), and `{:removing, rule_id}` while
+the same file and is not yet read back (F-389, F-385's new-5: one command refused twice is two
+refusals and one text, and a second write would change nothing, so no `ConfigChange` could read
+it back; the first rule applies, and once it is removed the text may be allowed again). Once
+that rule was read back, the press is decided by when the call was refused (F-588, `Allow.tla`'s
+`PressAgain`): before the read-back's post, the rule in force lets its retry run, so the press
+claims its act, writes nothing, tells the agent to retry and answers `{:ok, %{rule_id, rule,
+already: true}}`; after it, the session applied the rule and auto mode's classifier refused
+the call all the same, so no rule lets it through, and the press answers `{:refused,
+:classifier_holds}` with nothing written or claimed. And `{:removing, rule_id}` while
 that rule's removal still waits on its read-back (F-392, F-389's new-2: Claude Code may fold the
 removal's write and the allow's into one change, so one post would read back both; once the
 removal settles, read back or unknown, the text is written as any allow). Otherwise it claims its act in `Acts` (state `allow:<refusal_id>`, so a
@@ -1405,7 +1412,11 @@ it with the exact rule, or denies it with a reason. Each decision claims, in `Ac
 `allow:refusal:<account>:<session>:<tool_use_id>`, the state a later `allow_action`
 of the call's refusal row claims too, so a blocked call is decided once. A `PreToolUse`
 allow cannot pass the classifier on 2.1.322, so a denial's approval is the exact rule,
-written into the local file as `allow_action` writes it, read back, then `retry`. An
+written into the local file as `allow_action` writes it, read back, then `retry`. A denial
+whose rule is in force and read back is decided with nothing written (F-588, `BlockedCall.tla`'s
+`PressAgain`): denied before the read-back, its hold answers `retry`; denied after it, the
+classifier holds the call under its rule, and the approval answers `{:refused,
+:classifier_holds}`, which leaves the deny. An
 approve-once rule lets its call run once: the framework's `PreToolUse` hook claims the
 rule's one-use token for the first matching call and denies each later identical call,
 "approved once; it already ran", until the rule leaves the file once the framework reads

@@ -243,10 +243,6 @@ defmodule CodingAgentFramework.Refusals.Rule do
 
   defp rule(tool, _input) when tool in ~w(Edit Write Read), do: {:error, :relative_path}
 
-  # The bundle's `$n` maps the file-editing check to `Edit` rules alone (F-588).
-  defp rule_tool("Write"), do: "Edit"
-  defp rule_tool(tool), do: tool
-
   defp rule("mcp__" <> rest = tool, _input) do
     if rest =~ ~r/\A[A-Za-z0-9_-]+__[A-Za-z0-9_-]+\z/, do: {:ok, tool}, else: {:error, :tool}
   end
@@ -257,6 +253,10 @@ defmodule CodingAgentFramework.Refusals.Rule do
   defp rule("Artifact", _input), do: {:error, :no_url}
 
   defp rule(_tool, _input), do: {:error, :tool}
+
+  # The bundle's `$n` maps the file-editing check to `Edit` rules alone (F-588).
+  defp rule_tool("Write"), do: "Edit"
+  defp rule_tool(tool), do: tool
 
   defp escape(content),
     do:
