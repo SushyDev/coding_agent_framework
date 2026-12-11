@@ -46,7 +46,9 @@ defmodule CodingAgentFramework.CliCase do
   """
   def start_cli_tree!(name, script, opts \\ []) do
     %{home: home, api: api, claude: claude} = start_cli_home!(script, opts)
-    launch = %{"user" => TestHost.user(), "claude" => claude}
+    person = cli_home(%{home: home})
+    File.mkdir_p!(person)
+    launch = %{"user" => TestHost.user(), "claude" => claude, "home" => person}
     ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
 
     if keep = System.get_env("CAF_CLI_RECORDS") do
@@ -77,6 +79,9 @@ defmodule CodingAgentFramework.CliCase do
     vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
     %{home: home, api: api, claude: wrapper!(home, vars)}
   end
+
+  @doc "The CLI's `HOME` in a tree `start_cli_tree!/3` started: a folder in the test's home."
+  def cli_home(ctx), do: Path.join(ctx.home, "person")
 
   @doc "Account `account`'s config directory in the test's home."
   def config_dir(ctx, account), do: Path.join([ctx.home, "accounts", account, "claude"])
