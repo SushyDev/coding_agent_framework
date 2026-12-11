@@ -1085,8 +1085,11 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   `systemd-run --user --scope --collect --expand-environment=no --unit=caf-<key>-<name>`, `<key>`
   from the holder's directory so two instances never share a systemd unit, and each tmux client that
   may start the server through a scope of its own. A `systemd-run` that fails (no user bus, no
-  lingering, a systemd unit of that name still running) refuses the start, `{:refused, {:scope,
-  output}}`; it never starts the holder without a scope. `:none` is the default, and macOS has no
+  lingering) refuses the start, `{:refused, {:scope, output}}`; it never starts the holder
+  without a scope. A systemd unit of that name still loaded, a process of the name's last start
+  still in it, refuses it by the unit's name, `{:refused, {:scope_loaded, unit}}` (F-573): the
+  holder never stops that unit, since what runs in it is not its record's. A move's resume
+  waits it out as an unknown, up to the resume's deadline ("How `Mover` does it"). `:none` is the default, and macOS has no
   cgroup to leave. `KillMode=process` on the app's systemd unit is not the fix: it leaves the app's
   own child watchers behind, and it is the app's choice, not the library's.
   - The scope changes nothing for a stop by the framework: `Holder.Process` still signals the
@@ -2973,6 +2976,17 @@ accounts. Go on with your task from where it stopped."), so every headless resum
 line (F-193, `Move.tla`'s `Headless`). The key is the row's `move_deadline`, the resume's
 deadline, which the row keeps on a way back, so one move stores one word whichever account its
 resume goes to.
+The `Mover`'s own process only answers calls and reads cues (F-573, `Move.tla`'s `Calls`).
+Every slow step runs in a task of its own, one per row at a time: the account's pick and its
+`usable:` check (`claude auth status`), the drain's reads, the stop, the copy, the app's launch
+and the resume. A move call checks the row, claims the act, starts the pick and answers at
+once, `{:ok, %{act: id, from: account, to: account}}`, `to` nil while the pick is under way; a
+refusal of the pick settles that act, which the caller reads. A second call while the pick runs
+is refused `{:moving, :begin}`. A call the `Mover` takes after its caller's bound has passed is
+refused `{:refused, :late}` and begins nothing. A cue that comes while a step of its row runs
+waits for that step's end, the strongest one kept. As the move ends, a usage limit read on the
+account it left is cleared, its counts kept (`Limit.tla`'s `Foreign`), so the moved row is not
+shown limited.
 The copy leaves the memory: Claude Code keeps a working directory's agent memory once per
 account, in `<config>/projects/<cwd>/memory/`, and a move would leave it behind. So the memory
 lives once per checkout or worktree in the home, `<home>/memory/<cwd as Claude Code names
@@ -2992,7 +3006,8 @@ Each failure settles on one account:
   included (the app's flag, `{:app, reason}`), or an unknown of the resume past its deadline
   (taken as a refusal, `{:unknown_past_deadline, reason}`, F-211; `reason` names the unknown
   that ran out, `{:usable, _}`, `{:app_launch, _}`, `{:launch, _}`, `{:word, _}` or
-  `:no_first_line`, F-212): the act `failed`, and the
+  `:no_first_line`, F-212; a scope unit still loaded is such an unknown, `{:scope_loaded,
+  unit}`, F-573): the act `failed`, and the
   session is resumed on its own account, where its transcript is, once `usable:` takes that one
   too, an unknown of it past the same deadline a refusal as well;
 - that resume refused too: no process of it runs; its row says why, and the fault ledger has an

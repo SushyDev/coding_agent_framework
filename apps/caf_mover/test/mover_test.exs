@@ -217,7 +217,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     # Copied, and the resume asks for its launch: the session is still stopped on its own
     # account, and the row is sending, or delivered if a routed cue settled it already.
-    assert_receive {:launch_held, ^held, mover}, scaled(20_000)
+    assert_receive {:launch_held, ^held, step}, scaled(20_000)
     assert %{move: "resuming", account: "work", status: "stopped"} = row(ctx, "main")
     assert %{status: status, via: "waiter"} = mrow(ctx, one)
     assert status in ["sending", "delivered"]
@@ -227,7 +227,7 @@ defmodule CodingAgentFramework.MoverTest do
 
     # Released after the settle, as a loaded host orders it: the resume launches with no prompt.
     MoverSetup.set_launch(ctx, &MoverSetup.launch(ctx.dir, &1))
-    send(mover, {:launch_go, held})
+    send(step, {:launch_go, held})
     assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
     assert %{status: "delivered", again: 0} = mrow(ctx, one)
     {args, 0} = System.cmd(program!(:ps), ["-ww", "-o", "args=", "-p", "#{moved.pid}"])
@@ -554,21 +554,93 @@ defmodule CodingAgentFramework.MoverTest do
     Mover.cue(mover(), %{topic: "sessions"})
   end
 
-  # F-189's new-3: a named account is read by `usable:` before the claim, as the pick reads one;
-  # one not logged in is refused, and nothing begins.
+  # F-189's new-3: a named account is read by `usable:` before the move begins, as the pick
+  # reads one; one not logged in settles the move's act failed, and nothing begins. Since F-573
+  # the read is the move's first step, so the answer is the act.
   test "a move to a named account usable: refuses begins nothing", ctx do
     main(ctx)
     usable = fn a -> if a == "spare", do: {:refused, {:not_logged_in, a}}, else: {:ok, a} end
     ctx = %{ctx | mover_opts: Keyword.put(ctx.mover_opts, :usable, usable)}
     MoverSetup.restart(ctx)
 
-    assert {:refused, {:account, "spare", {:not_logged_in, "spare"}}} =
-             Mover.move(mover(), "operator", "main", to: "spare")
+    assert {:ok, %{act: act}} = Mover.move(mover(), "operator", "main", to: "spare")
 
+    assert {:ok, %{status: "settled", outcome: "failed", reason: reason}} =
+             await(fn ->
+               case Acts.get(ctx.acts, act) do
+                 {:ok, %{status: "settled"}} = settled -> settled
+                 open -> {:open, open}
+               end
+             end)
+
+    assert reason =~ "not_logged_in"
     assert %{account: "work", move: nil, status: "running"} = row(ctx, "main")
 
     assert {:refused, {:unknown_account, "nine"}} =
              Mover.move(mover(), "operator", "main", to: "nine")
+  end
+
+  # Move.tla's CallerKnowsMove and MoveCallAnswered (F-573; Break StepInCall): a step the test
+  # holds, the account's `usable:` check here (Logins' `claude auth status` in the app), runs
+  # outside the call, so the move answers its act at once and the Mover answers other calls
+  # meanwhile. Released, the move goes on and settles verified.
+  test "a move answers its act while a step of it is held", ctx do
+    main(ctx)
+    test = self()
+    ref = make_ref()
+    once = start_supervised!(Supervisor.child_spec({Agent, fn -> true end}, id: :once))
+
+    usable = fn
+      "spare" = account ->
+        if Agent.get_and_update(once, &{&1, false}) do
+          send(test, {:usable_held, ref, self()})
+
+          receive do
+            {:usable_go, ^ref} -> :ok
+          after
+            scaled(60_000) -> :ok
+          end
+        end
+
+        Accounts.ready(ctx.accounts, account)
+
+      account ->
+        Accounts.ready(ctx.accounts, account)
+    end
+
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :usable, usable)})
+    mover = mover()
+    call = Task.async(fn -> Mover.move(mover, "operator", "main", to: "spare") end)
+    assert_receive {:usable_held, ^ref, holder}, scaled(10_000)
+
+    # The call answers while the check is held, well within its own bound.
+    assert {:ok, %{act: act, from: "work"}} = Task.await(call, 2_000)
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+    assert {:refused, {:moving, :begin}} = Mover.move(mover(), "operator", "main", to: "spare")
+
+    send(holder, {:usable_go, ref})
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{status: "settled", outcome: "verified"}} = Acts.get(ctx.acts, act)
+  end
+
+  # F-573: the resume's scope unit is still loaded, a process of the name's last start left in
+  # it. `Holder` refuses it by name, and the Mover waits it out as it does the launch's unknown
+  # (`Move.tla`'s ResumeWaitEnds), never taking it as the other account's refusal.
+  @tag scope: true
+  test "a resume whose scope unit is still loaded is asked again, and moves once it is gone",
+       ctx do
+    main(ctx)
+    File.write!(MoverSetup.scope_loaded(ctx.dir), "")
+    assert {:ok, %{act: act}} = move(ctx, "main")
+
+    refused = Path.join(ctx.dir, "scope-refused")
+    assert {:ok, _} = await(fn -> File.read(refused) end, scaled(20_000))
+    assert %{move: "resuming", move_to: "spare"} = row(ctx, "main")
+    assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
+
+    File.rm!(MoverSetup.scope_loaded(ctx.dir))
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{status: "settled", outcome: "verified"}} = Acts.get(ctx.acts, act)
   end
 
   test "a restart of the Mover goes on from the phase on the row", ctx do
@@ -589,8 +661,10 @@ defmodule CodingAgentFramework.MoverTest do
     assert_receive {:launch, old}, 15_000
     assert %{move: "resuming", status: "stopped", account: "work"} = row(ctx, "main")
 
-    # The Mover ends while it asks for the launch; the next one takes the row's step again.
-    Process.exit(old, :kill)
+    # The Mover ends, its step with it, while it asks for the launch; the next one takes the
+    # row's step again.
+    Process.exit(mover(), :kill)
+    assert {:ok, :down} = await(fn -> if Process.alive?(old), do: :alive, else: {:ok, :down} end)
     MoverSetup.set_launch(ctx, &MoverSetup.launch(ctx.dir, &1))
     MoverSetup.restart(ctx)
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
@@ -617,7 +691,7 @@ defmodule CodingAgentFramework.MoverTest do
     me = self()
 
     MoverSetup.set_launch(ctx, fn row ->
-      send(me, :launch)
+      send(me, {:launch, self()})
 
       receive do
         :go -> MoverSetup.launch(ctx.dir, row)
@@ -627,12 +701,12 @@ defmodule CodingAgentFramework.MoverTest do
     end)
 
     assert {:ok, _} = move(ctx, "d1")
-    assert_receive :launch, 15_000
+    assert_receive {:launch, step}, 15_000
     {:ok, {:queued, id}} = Mailbox.notify(ctx.mailbox, "d1", "go on")
     assert %{status: "queued", uuid: uuid} = mrow(ctx, id)
     assert HeadlessStandIn.taken(ctx.dir) == [first_taken()]
 
-    send(mover(), :go)
+    send(step, :go)
     assert {:ok, moved} = row_when(ctx, "d1", &moved?(&1, "spare"))
     assert moved.session_id == sid
     assert "--resume" in HeadlessStandIn.argv(ctx.dir, sid)
@@ -678,7 +752,8 @@ defmodule CodingAgentFramework.MoverTest do
     {:ok, _} = Mailbox.notify(ctx.mailbox, "d1", "work on")
     assert {:ok, gone} = row_when(ctx, "d1", &Agents.free?/1)
     File.rm!(Path.join(ctx.dir, "limit"))
-    limit = %{"until" => reset, "step" => "move", "line" => "stream:x"}
+    limit = %{"until" => reset, "step" => "move", "line" => "stream:x", "goes" => 1}
+    limit = Map.merge(limit, %{"session" => sid, "read_on" => "work"})
     assert {:ok, _} = Sessions.put_limit(ctx.sessions, "d1", limit, from: nil)
     word = "5e1f0c2a-7b3d-5a4e-9c1b-2d3e4f5a6b7c"
     assert {:ok, {:queued, wid}} = Mailbox.go_on(ctx.mailbox, "d1", "go on", word)
@@ -686,7 +761,10 @@ defmodule CodingAgentFramework.MoverTest do
     # Refused there: the act failed, the process still gone, its row on its own account.
     MoverSetup.set_launch(ctx, fn _row -> {:refused, :no_room} end)
     {:ok, act} = Acts.claim(ctx.acts, "limits:test", "d1", %{limit: reset}, :move)
-    assert {:ok, %{act: ^act}} = Mover.move(mover(), "limits:test", "d1", to: "spare", act: act)
+
+    assert {:ok, %{act: ^act}} =
+             begun(ctx, "d1", Mover.move(mover(), "limits:test", "d1", to: "spare", act: act))
+
     assert {:ok, left} = row_when(ctx, "d1", &(&1.move == nil))
     assert %{status: "stopped", account: "work", pid: pid} = left
     assert pid == gone.pid
@@ -698,15 +776,41 @@ defmodule CodingAgentFramework.MoverTest do
     # A second move, a claim of its own: its resume's first line is the word.
     MoverSetup.set_launch(ctx, &MoverSetup.launch(ctx.dir, &1))
     {:ok, act} = Acts.claim(ctx.acts, "sam", "d1", %{limit: reset, by: "sam"}, :move)
-    assert {:ok, %{act: ^act}} = Mover.move(mover(), "sam", "d1", to: "spare", act: act)
+
+    assert {:ok, %{act: ^act}} =
+             begun(ctx, "d1", Mover.move(mover(), "sam", "d1", to: "spare", act: act))
+
     assert {:ok, moved} = row_when(ctx, "d1", &moved?(&1, "spare"))
     assert moved.session_id == sid
     assert {:ok, %{outcome: "verified", actor: "sam"}} = Acts.get(ctx.acts, act)
     assert {:ok, _} = mrow_when(ctx, wid, &(&1.status == "delivered"))
     assert List.last(HeadlessStandIn.taken(ctx.dir)) == "message #{word}"
+
+    # F-573 (`Limit.tla`'s Foreign): the limit read on the account it left is cleared as the
+    # move ends, its counts kept.
+    assert Sessions.Limit.of(row(ctx, "d1")) == %{"goes" => 1}
   end
 
-  defp move(ctx, name), do: Mover.move(mover(), "operator", name, to: other(ctx, name))
+  defp move(ctx, name),
+    do: begun(ctx, name, Mover.move(mover(), "operator", name, to: other(ctx, name)))
+
+  # A move answers its act at once and begins in its first step (F-573): once the row names the
+  # act, or the act is settled (refused, or already done), the move has begun or ended.
+  defp begun(ctx, name, {:ok, %{act: act}} = answer) do
+    {:ok, _} =
+      await(fn ->
+        row = row(ctx, name)
+
+        case Acts.get(ctx.acts, act) do
+          {:ok, %{status: "settled"}} -> {:ok, row}
+          _open -> if row.move_act == act, do: {:ok, row}, else: row
+        end
+      end)
+
+    answer
+  end
+
+  defp begun(_ctx, _name, answer), do: answer
 
   # A headless delegate's start, its first line written after the hold, as `Delegates`' is.
   defp headless(ctx, name, account),
@@ -730,7 +834,7 @@ defmodule CodingAgentFramework.MoverTest do
     do: row.move == nil and row.status == "running" and row.account == account
 
   # Makes the `Mover`'s launch hook wait for the test: at its first call the hook, which runs in
-  # the `Mover`'s own process, announces `{:launch_held, ref, mover}` and waits for
+  # the move's step, a task of the `Mover`, announces `{:launch_held, ref, step}` and waits for
   # `{:launch_go, ref}`. A hook never released answers unknown, so the wait is bounded. Answers
   # `ref`.
   defp hold_launch(ctx) do

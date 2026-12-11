@@ -297,7 +297,8 @@ defmodule CodingAgentFramework.Operator do
   @doc """
   Moves `agent`, a main session or a delegate, to account `to`, or with `nil` to the one with
   the most room among the usable ones: drained, ended once idle, its transcript copied, resumed there under
-  the same name and session (`CodingAgentFramework.Mover`). Answers once the drain began.
+  the same name and session (`CodingAgentFramework.Mover`). Answers at once with the move's act,
+  which settles when the move ends or its pick refuses it.
   """
   @spec move(GenServer.server(), String.t(), String.t() | nil) :: answer
   def move(mcp, agent, to \\ nil) do

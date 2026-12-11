@@ -33,9 +33,11 @@ defmodule CodingAgentFramework.Holder do
   with `systemd-run --user --scope`, so the holder runs in a scope unit of its own and leaves
   the caller's cgroup: a stop of the app's systemd unit does not end it. The unit is
   `caf-<key>-<name>.scope`, `<key>` twelve hex digits of the directory's MD5, so two instances on
-  one host never share a unit (`unit/2`). A `systemd-run` that fails (no user bus, a unit of that
-  name still running) refuses the start, `{:refused, {:scope, output}}`; it never falls back to
-  a start without a scope.
+  one host never share a unit (`unit/2`). A `systemd-run` that fails refuses the start: a unit
+  of that name still loaded (a process of the name's last start still runs in it) as
+  `{:refused, {:scope_loaded, unit}}`, any other failure (no user bus, say) as
+  `{:refused, {:scope, output}}`. It never falls back to a start without a scope, and it never
+  stops the loaded unit.
 
       iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill", scope: :systemd_user)
       iex> paths = %{dtach: "/run/bin/dtach", sh: "/run/bin/sh", env: "/run/bin/env",
@@ -123,7 +125,8 @@ defmodule CodingAgentFramework.Holder do
 
   Returns `{:ok, socket_path}`, `{:refused, {:live, name}}`, `{:refused, {:bad_name, name}}`,
   `{:refused, {:socket_path_too_long, path}}`, `{:refused, {:bad_variable, variable}}`,
-  `{:refused, {:scope, output}}` (a scoped host's `systemd-run` failed), or `{:unknown, reason}`.
+  `{:refused, {:scope_loaded, unit}}` (a scoped host's unit of that name is still loaded),
+  `{:refused, {:scope, output}}` (its `systemd-run` failed otherwise), or `{:unknown, reason}`.
   """
   @spec hold(t, String.t(), [String.t()], keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
@@ -277,11 +280,15 @@ defmodule CodingAgentFramework.Holder do
 
   # dtach exits 1 when the path is already bound: another caller held this name in between.
   # systemd-run exits 1 too when it cannot start the scope, and each of its errors starts
-  # "Failed to", which dtach never prints.
+  # "Failed to", which dtach never prints. A unit still loaded is named apart (F-573): it is the
+  # name's last start whose leftover processes have not ended yet, which a caller may wait out.
   defp started_elsewhere(h, name, path, out) do
+    scoped? = h.host.scope == :systemd_user and out =~ ~r/^Failed to /m
+
     cond do
       String.contains?(out, "Address already in use") -> {:refused, {:live, name}}
-      h.host.scope == :systemd_user and out =~ ~r/^Failed to /m -> {:refused, {:scope, out}}
+      scoped? and out =~ "already loaded" -> {:refused, {:scope_loaded, unit(h, name)}}
+      scoped? -> {:refused, {:scope, out}}
       true -> {:unknown, {:dtach, 1, out, path}}
     end
   end
