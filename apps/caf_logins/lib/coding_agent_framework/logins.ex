@@ -116,6 +116,20 @@ defmodule CodingAgentFramework.Logins do
   def lost(logins, account, reason, opts \\ []) when reason in [:expired, :logged_out],
     do: call(logins, {:lost, account, reason}, opts)
 
+  @doc """
+  Whether `account` is marked lost (`lost/4`), or a check since read it logged out or expired,
+  read from its row with no check:
+  `{:ok, true}` or `{:ok, false}`, or `{:refused, {:unknown_account, name}}`. `Mailbox` holds a
+  session's rows by it, and lets one into a screen that reads logged out only once it reads
+  false (F-582, `Login.tla`'s Pickup). Option `:timeout` (ms).
+
+      Logins.marked(logins, "home")
+      #=> {:ok, false}
+  """
+  @spec marked(GenServer.server(), String.t(), keyword) ::
+          {:ok, boolean} | {:refused, term} | {:unknown, term}
+  def marked(logins, account, opts \\ []), do: call(logins, {:marked, account}, opts)
+
   @doc "As `check/3`, but checked now whatever the last check said: a `login` prompt's answer."
   @spec recheck(GenServer.server(), String.t(), keyword) ::
           :ok | {:refused, term} | {:unknown, term}
@@ -265,6 +279,12 @@ defmodule CodingAgentFramework.Logins do
     else
       refused -> {:reply, refused, s}
     end
+  end
+
+  defp handle_request({:marked, account}, _from, s) do
+    if account in s.accounts.names,
+      do: {:reply, {:ok, marked?(s, account)}, s},
+      else: {:reply, {:refused, {:unknown_account, account}}, s}
   end
 
   # The first mark keeps its row's refusal time, and a second changes nothing.
@@ -671,4 +691,9 @@ defmodule CodingAgentFramework.Logins do
   defp outcome(%{problem: problem}), do: {:unknown, {:login_check, problem}}
 
   defp lost?(s, account), do: match?(%{state: "lost"}, Table.rows(s.db)[account])
+
+  # Any refusal on record keeps a logged-out screen shut: a recheck that reads the account
+  # logged out or expired replaces the mark, and only a login clears it (F-582).
+  defp marked?(s, account),
+    do: match?(%{state: state} when state != "logged_in", Table.rows(s.db)[account])
 end

@@ -203,6 +203,8 @@ defmodule CodingAgentFramework.Delegates do
   # ... and how soon an own end not handed on, or one whose stop did not answer ok, is tried again.
   @end_retry 60_000
   @twice "The delegate was killed twice before its last reply; it is not resumed again."
+  # The word a delegate failed on a lost login goes on with, once its parent resumes it (F-582).
+  @login_back "The account is logged in again. Go on with your task where it stopped."
 
   @doc """
   Starts a `Delegates`. Options: `host:` (the name of the host `sessions:` and `stream:` run
@@ -402,7 +404,12 @@ defmodule CodingAgentFramework.Delegates do
     a cue takes, which counts its one resume first: `{:ok, :resuming}`. A live one is refused
     as `:live`, one already resumed as `:resumed_once`, one whose agent row may still hold a
     process as `:session_running`, and one the path finished instead (its transcript ends with
-    its last reply) with its status;
+    its last reply) with its status. A headless row failed `{:logged_out, reason}` (F-582,
+    `Login.tla`'s Resume) is resumed too, once, on its own account: refused as `usable:`
+    refuses it while the account is marked lost, `{:login, :lost}`, with nothing written. Else
+    the row runs again with no report, and goes on with a word as `go_on/5` does: into its live
+    process's ended turn, or as the first line of a resume of a gone one. caf never resumes it
+    by itself;
   - `:end`: `Sessions.stop/3`, which writes `end_session` through
     `Stream`, only once `Mailbox` has the report delivered and no row to the delegate still
     `queued` or `sending`; else `{:refused, {:report, status}}` or `{:refused, {:open, ids}}`.
@@ -474,6 +481,13 @@ defmodule CodingAgentFramework.Delegates do
   # Only a stop reaches it, and the act settles the row.
   def fix_check(fix, %{orphan: true}) when fix not in [:end, {:end, :force}],
     do: {:refused, :no_session}
+
+  # F-582 (`Login.tla`'s Resume): a row failed on a lost login, resumed once, its process live
+  # or gone; the act reads the rest in its own step.
+  def fix_check(:resume, %{logged_out: true, resumes: n}) when n > 0,
+    do: {:refused, :resumed_once}
+
+  def fix_check(:resume, %{logged_out: true}), do: :ok
 
   def fix_check(:resume, state) do
     cond do
@@ -1757,12 +1771,42 @@ defmodule CodingAgentFramework.Delegates do
         text =
           "Delegate #{row.name} stopped: account #{agent.account} lost its login " <>
             "(#{why}), and its turn ended on \"Please run /login\". No report will come. " <>
-            "Log the account in, then start the delegate again." <> mark_note(marked)
+            "Once the account is logged in again, resume it, once, to go on." <> mark_note(marked)
 
         write(s, row, reason: {:logged_out, why})
         finish(s, row, "failed", {:notice, text})
     end
   end
+
+  # The parent's resume of a delegate failed on a lost login (F-582, `Login.tla`'s Resume), the
+  # only way back: caf resumes nothing by itself. Its own account only, read now: while the
+  # account is marked, `usable:` refuses `{:login, :lost}` and nothing is written. Else the row
+  # runs again with no report, its one resume counted, and its turn moves to a word to go on,
+  # as a limit's healer's (`go_on/5`): a live process takes the word into its ended turn, whose
+  # request reads the new login; a gone one is resumed with it as its first line.
+  defp resume_lost(s, row, agent, fold, from) do
+    # Its stream says whether the process is still there; an agent row may still read running.
+    live? = Agents.running?(agent) and not fold.gone
+    uuid = Turn.word_uuid("login:#{s.host}:#{row.id}")
+
+    with {:ok, _account} <- s.usable.(agent.account),
+         true <- live? or Agents.free?(agent) or {:refused, :session_running},
+         {:ok, _} <- Mailbox.go_on(s.mailbox, row.name, @login_back, uuid) do
+      redo = [status: "running", reason: nil, report: "none", text: nil, taken_by: nil]
+      write(s, row, redo ++ [resumes: row.resumes + 1, resume_uuid: uuid])
+
+      if live?,
+        do: {:reply, {:ok, :resuming}, s},
+        else: went_on(s, Table.get(s.db, row.id), agent, from)
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  defp lost_row?(%{status: "failed", reason: reason}) when is_binary(reason),
+    do: match?({:ok, ["logged_out", _]}, JSON.decode(reason))
+
+  defp lost_row?(_row), do: false
 
   defp mark_lost(nil, _account, _why), do: :none
   defp mark_lost(fun, account, why), do: fun.(account, why)
@@ -2880,6 +2924,8 @@ defmodule CodingAgentFramework.Delegates do
 
     # F-542: named only when it holds, so every other state reads as before.
     state = if orphan_fold?(row, fold), do: Map.put(state, :orphan, true), else: state
+    # F-582: named only when it holds too.
+    state = if lost_row?(row), do: Map.put(state, :logged_out, true), else: state
 
     interrupted(s, state, row.name)
   end
@@ -2953,6 +2999,9 @@ defmodule CodingAgentFramework.Delegates do
   # The resume path a cue takes once the process is gone and the agent row is free (fix_check/2,
   # on the state read in this step). A wedged delegate, alive but stuck, is not stopped first:
   # F-100's build note, new-1.
+  defp act(s, %{status: "failed"} = row, agent, fold, :resume, from),
+    do: resume_lost(s, row, agent, fold, from)
+
   defp act(s, row, agent, fold, :resume, _from),
     do: resumed(exited(s, row, agent, fold), row.id)
 

@@ -106,6 +106,13 @@ defmodule CodingAgentFramework.Mailbox do
   handed in would start a turn into the limit. Once the reset passed, its turn is read as any
   row's, and its rows go into its ended turn.
 
+  While an interactive addressee's look recorded its screen logged out (`Agents.logged_out/1`,
+  F-563) and `marked:` does not read its account unmarked, no row is marked either (F-582,
+  `Login.tla`'s Type). A check that clears the mark is cued on `logins:<host>`, and the rows go
+  in at that cue: the `Inlet` types into the logged-out screen once `logged_out:` reads the line
+  recorded and the mark cleared, and the turn's own request takes up the new login (F-571's
+  new-1). Nothing is typed into the pane to log it in.
+
   While a finished delegate's seat is not held (F-301, `seated:`, `Delegate.tla`'s `Gated`), no
   row to it is marked either: its lease was released, and a row handed in would start a turn
   with none. The seat is read in the step that marks. Its rows stay `queued` until `Delegates`
@@ -249,7 +256,9 @@ defmodule CodingAgentFramework.Mailbox do
   whose forced end of an agent settles its rows left `sending` at `Mailbox`'s own settle
   (F-172; without it only `ended_while_sending/3` settles them); `seated:`, a function of an
   agent's name that answers whether a row may go in to it now (`Delegates.Work.seated?/2`,
-  F-301; every row may by default); `sessions:`, the host's `Sessions`, which writes a switch's
+  F-301; every row may by default); `marked:`, a function of an account that answers
+  `Logins.marked/3`'s `{:ok, boolean}` (F-582; without it, a row to a session whose screen
+  reads logged out waits until a look reads another screen); `sessions:`, the host's `Sessions`, which writes a switch's
   confirmed model or effort on the agent row (`set_model/4`, `set_effort/4`), with that switch's
   bounds in ms, `switch_wait:` (60 000), `switch_read_back:` (10 000) and `switch_fresh:` (30 000),
   which a config's `parts` may set; `notify_asks:` (true by default), whether an ask has its
@@ -808,7 +817,7 @@ defmodule CodingAgentFramework.Mailbox do
   @spec reads() :: %{topics: [String.t()], cue: (pid, map -> :ok)}
   def reads do
     %{
-      topics: ~w(stream sessions delegates transcripts intake:*:*:waiters),
+      topics: ~w(stream sessions delegates transcripts logins intake:*:*:waiters),
       cue: &cue/2
     }
   end
@@ -973,6 +982,7 @@ defmodule CodingAgentFramework.Mailbox do
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
+      s = Map.put(s, :marked, opts[:marked])
 
       s =
         Map.put(s, :switch, %{
@@ -1806,7 +1816,7 @@ defmodule CodingAgentFramework.Mailbox do
       for {to, g} <- groups, not Enum.any?(g, &in_flight?/1), carrier(g) != nil, do: to
 
     ended = if s.acts, do: for({to, g} <- groups, sending?(g), do: to), else: []
-    r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first])
+    r = Map.take(s, [:agents, :stream, :acts, :typed, :waiter, :first, :marked])
     task = Task.async(fn -> guarded(fn -> reads(r, seen, looks, ended) end) end)
     %{s | pass: task.ref, first: false}
   end
@@ -2349,6 +2359,11 @@ defmodule CodingAgentFramework.Mailbox do
       not seated?(s, to) ->
         :unseated
 
+      # A screen the look read logged out, its account still marked (F-582, `Login.tla`'s
+      # Type): held, never handed to the Inlet, until a check clears the mark.
+      lost_held?(s, srow) ->
+        :logged_out
+
       Agents.headless?(srow) and is_binary(srow.session_id) ->
         {:stream, srow, folds[srow.session_id]}
 
@@ -2419,6 +2434,7 @@ defmodule CodingAgentFramework.Mailbox do
       Agents.moving?(srow) -> "a move of it under way"
       limit != nil -> limit_cause(limit)
       not seated?(s, to) -> "its seat is not held: it is finished, and waits for a lease"
+      lost_held?(s, srow) -> "account #{srow.account} lost its login, and waits for a login"
       is_binary(oldest.attempt) -> "its last try was refused: #{oldest.attempt}"
       true -> "its turn has not ended"
     end
@@ -2437,6 +2453,28 @@ defmodule CodingAgentFramework.Mailbox do
   defp seated?(%{seated: seated}, to), do: seated.(to)
   defp seated?(_r, _to), do: true
 
+  # An interactive row whose screen a look read logged out (`Agents.logged_out/1`), its account
+  # not read unmarked. With no `marked:` nothing clears it but a look that reads another screen.
+  defp lost_held?(s, srow) do
+    srow != nil and not Agents.headless?(srow) and Agents.logged_out(srow) != nil and
+      marked(s, srow.account) != {:ok, false}
+  end
+
+  defp marked(%{marked: marked}, account) when is_function(marked, 1), do: marked.(account)
+  defp marked(_s, _account), do: {:refused, :no_marked}
+
+  # The Inlet's `logged_out:` (`Login.tla`'s Pickup): read in the write's step, once the screen
+  # reads logged out. Only a line the look recorded, on an account now read unmarked, takes it.
+  defp pickup(reads, name) do
+    row = Agents.get(reads.agents, name)
+
+    cond do
+      Agents.logged_out(row) == nil -> {:refused, :unread}
+      marked(reads, row.account) == {:ok, false} -> :ok
+      true -> {:refused, :marked}
+    end
+  end
+
   defp deliver(s, rows, :none) do
     for %{status: "queued"} = m <- rows,
         m.attempt != "no_delivery",
@@ -2448,6 +2486,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp deliver(s, _rows, :not_started), do: s
   defp deliver(s, _rows, :moving), do: s
   defp deliver(s, _rows, :limited), do: s
+  defp deliver(s, _rows, :logged_out), do: s
   defp deliver(s, _rows, :unseated), do: s
 
   # An agent that ended takes nothing: no process of it runs again (EndedNotDelivered). A row
@@ -2601,10 +2640,12 @@ defmodule CodingAgentFramework.Mailbox do
   defp wake(s, m, srow) do
     write(s, m, woke_at: now())
     wait_timer(s, Table.get(s.db, m.id))
-    reads = Map.take(s, [:agents, :typed, :waiter])
+    reads = Map.take(s, [:agents, :typed, :waiter, :marked])
     turn = fn -> turn_now(reads, srow.name, srow.pid) end
     inlet = s.typed.inlet
+    lost = fn -> pickup(reads, srow.name) end
     opts = [release: srow.release, turn: turn, buffer: "caf-wake-#{m.uuid}", timeout: @inlet]
+    opts = [logged_out: lost] ++ opts
     # Its answer writes nothing: the row stays queued, and the waiter or the bound settles it.
     # A redraw that left the screen unrecognized tells the parent, as a row's does.
     hand_on(
@@ -2967,7 +3008,7 @@ defmodule CodingAgentFramework.Mailbox do
     ride(s, m, rides)
     mark = [status: "sending", via: "typed", session_id: srow.session_id, at: srow.pid]
     write(s, m, mark ++ [from_byte: nil, sent_at: now() + @inlet])
-    reads = Map.take(s, [:agents, :typed, :waiter])
+    reads = Map.take(s, [:agents, :typed, :waiter, :marked])
     turn = fn -> turn_now(reads, srow.name, srow.pid) end
     inlet = s.typed.inlet
 
@@ -2977,6 +3018,7 @@ defmodule CodingAgentFramework.Mailbox do
       fn ->
         from = offset(reads, srow)
         opts = [release: srow.release, turn: turn, buffer: "caf-#{m.uuid}", timeout: @inlet]
+        opts = [logged_out: fn -> pickup(reads, srow.name) end] ++ opts
         {from, Inlet.type(inlet, srow.name, text, opts)}
       end,
       &sent/3
