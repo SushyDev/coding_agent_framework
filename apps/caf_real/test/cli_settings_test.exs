@@ -7,12 +7,16 @@ defmodule CodingAgentFramework.Cli.SettingsTest do
   use CodingAgentFramework.CliCase, async: true
 
   alias CodingAgentFramework.Example.Run
+  alias CodingAgentFramework.Intake.Background
 
   # A foreground call, then F-575's background command twice: as written, which caf's own
   # `PreToolUse` check (`Intake.Background`) refuses, and as that check asks, after
   # `exec </dev/null; `. The command writes `ran-background` when it runs.
+  defp background(marks),
+    do: "touch '#{Path.join(marks, "ran-background")}'; timeout 5 tail -f /dev/null"
+
   defp script(marks) do
-    background = "touch '#{Path.join(marks, "ran-background")}'; timeout 5 tail -f /dev/null"
+    background = background(marks)
     call = &%{"command" => &1, "description" => "Wait five seconds", "run_in_background" => true}
 
     %{
@@ -84,6 +88,13 @@ defmodule CodingAgentFramework.Cli.SettingsTest do
     screen = capture(ctx, ctx.main)
     assert length(String.split(screen, "permission denied")) == 2
     assert screen =~ "Send exactly this command: exec </dev/null; touch"
+
+    # The session's transcript, in the test's own config directory, holds the whole reason:
+    # word for word the one this build's `Intake.Background` gives, from the test's own intake.
+    reason = background(marks) |> Background.reason() |> JSON.encode!() |> String.trim("\"")
+    pattern = Path.join([config_dir(ctx, "one"), "projects", "*", "*.jsonl"])
+    transcripts = Enum.map_join(Path.wildcard(pattern), &File.read!/1)
+    assert String.contains?(transcripts, reason)
   end
 
   # A `SessionStart` and a Bash `PreToolUse` hook that each write `<where>-<event>`. The test's
