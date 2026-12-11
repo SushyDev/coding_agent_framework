@@ -83,7 +83,9 @@ defmodule CodingAgentFramework.LoginsTest do
     assert_receive {:ran, "work"}
     assert_receive %{topic: "logins:h"}
 
+    assert Logins.marked(logins, "work") == {:ok, false}
     assert Logins.lost(logins, "work", :expired) == :ok
+    assert Logins.marked(logins, "work") == {:ok, true}
     assert_receive %{topic: "logins:h", ids: [_]}
 
     assert [%{account: "work", state: "lost", problem: "expired", refused_at: at}] =
@@ -101,10 +103,14 @@ defmodule CodingAgentFramework.LoginsTest do
 
     Agent.update(said, &Map.put(&1, "work", {:ok, %{status: 1, output: @logged_out}}))
     assert Logins.recheck(logins, "work") == {:refused, {:login, :logged_out}}
+    # F-582: only a login clears what keeps a logged-out screen shut.
+    assert Logins.marked(logins, "work") == {:ok, true}
     assert [%{state: "logged_out", refused_at: ^at}] = Table.refused(conn)
 
     Agent.update(said, &Map.put(&1, "work", {:ok, %{status: 0, output: @logged_in}}))
     assert Logins.recheck(logins, "work") == :ok
+    assert Logins.marked(logins, "work") == {:ok, false}
+    assert Logins.marked(logins, "nope") == {:refused, {:unknown_account, "nope"}}
     assert Table.refused(conn) == []
   end
 

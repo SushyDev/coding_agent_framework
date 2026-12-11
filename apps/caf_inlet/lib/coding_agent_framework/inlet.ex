@@ -194,10 +194,17 @@ defmodule CodingAgentFramework.Inlet do
   write's step, `:ok` when the turn has ended), `buffer:` (required: the tmux buffer's name,
   this write's alone; `Mailbox` names it for the row's uuid), `see:` and `timeout:` (ms).
 
+  **A screen that reads logged out** (F-563) takes nothing, unless option `logged_out:`, a
+  function read in the write's step once the screen reads so, answers `:ok`: the account's mark
+  was cleared since the session's look read the line (F-582, `Login.tla`'s Pickup). The text
+  then goes into it as into an empty box, and its turn's request takes up the login on disk
+  (F-571's new-1). Its box is empty: `Screen` reads the line only above an empty box.
+
   Refusals: `Tmux.paste_text/1`'s (`{:bad_text, :empty | :invalid | :control}`, `{:too_long,
   max}`), `{:bad_buffer, name}`, `:no_release`, `{:unknown_release, release}`, `{:turn,
-  reason}`, `{:screen, reading}` (the screen read but not idle with an empty box, or
-  `:unrecognized`), and `Tmux`'s (`:no_pane`, `{:tagged_for, other}`, `:no_server`, `{:load,
+  reason}`, `{:logged_out, reason}` (the screen reads logged out, `reason` `Screen`'s, and no
+  `logged_out:` answered `:ok`), `{:screen, reading}` (the screen read but not idle with an
+  empty box, or `:unrecognized`), and `Tmux`'s (`:no_pane`, `{:tagged_for, other}`, `:no_server`, `{:load,
   reason}`, `:no_buffer`). Unknown: `{:screen, :unrecognized}` (the screen still unrecognized
   after the redraw key, or with no key to send; nothing pasted), `{:redraw, reason}` (the
   key's outcome not known), `{:not_seen, reading}` (pasted, and the box never showed it; no
@@ -206,7 +213,7 @@ defmodule CodingAgentFramework.Inlet do
   """
   @spec type(GenServer.server(), String.t(), String.t(), keyword) :: outcome
   def type(inlet, session, text, opts) do
-    checks = {Keyword.fetch!(opts, :release), Keyword.fetch!(opts, :turn)}
+    checks = {Keyword.fetch!(opts, :release), Keyword.fetch!(opts, :turn), opts[:logged_out]}
     request = {:type, session, text, checks, Keyword.fetch!(opts, :buffer)}
     call(inlet, request, Keyword.get(opts, :see), opts)
   end
@@ -593,7 +600,7 @@ defmodule CodingAgentFramework.Inlet do
   defp spelled(spells, {:open, session}), do: MapSet.put(spells, session)
   defp spelled(spells, {:close, session}), do: MapSet.delete(spells, session)
 
-  defp type_write({:type, session, text, {release, turn}, buffer}, see, tmux, spent?) do
+  defp type_write({:type, session, text, {release, turn, lost}, buffer}, see, tmux, spent?) do
     with :ok <- Tmux.paste_text(text),
          :ok <- if(is_binary(release), do: :ok, else: {:refused, :no_release}),
          {:ok, pane} <- pane(tmux, session),
@@ -601,7 +608,7 @@ defmodule CodingAgentFramework.Inlet do
       {box, spell} = redrawn_box(tmux, pane, session, release, spent?, see)
 
       answer =
-        with {:ok, _width} <- box,
+        with {:ok, _width} <- picked_up(box, lost),
              {:ok, :sent} <- Tmux.write(tmux, pane, session, {:paste, buffer, text}) do
           case pasted(tmux, pane, session, release, now() + see) do
             :seen -> enter(tmux, pane, session)
@@ -614,6 +621,16 @@ defmodule CodingAgentFramework.Inlet do
       other -> {other, nil}
     end
   end
+
+  # A logged-out screen's box is empty, and takes the text only once the caller's `logged_out:`,
+  # read now, after the screen, answers `:ok` (`Login.tla`'s Pickup). A paste reads no width.
+  defp picked_up({:refused, {:screen, %{state: :logged_out, reason: why}}}, lost) do
+    if is_function(lost, 0) and lost.() == :ok,
+      do: {:ok, :logged_out},
+      else: {:refused, {:logged_out, why}}
+  end
+
+  defp picked_up(box, _lost), do: box
 
   # The box read empty, with at most one redraw key per spell between two reads (F-548,
   # `Inlet.tla`'s FirstRead and SecondRead). A recognized read closes the session's spell; the

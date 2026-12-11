@@ -649,7 +649,7 @@ defmodule CodingAgentFramework.PromptsTest do
       assert p.text =~ "its plan may also have lapsed"
       assert_received {:lost, "work", ^reason}
 
-      assert {:refused, {:screen, %{state: :logged_out, reason: ^reason}}} =
+      assert {:refused, {:logged_out, ^reason}} =
                Inlet.type(ctx.inlet, "alpha", "go on", type)
 
       # The look records the line on the row once the mark answered, so later looks leave it.

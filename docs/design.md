@@ -1147,7 +1147,7 @@ by label, a default, a deadline, its owner and its status (`open`, `answering`, 
 | `elicitation` | `Sessions`, from an MCP server's request for input, held by its hook | `Intake`'s hold |
 | `limit` | the start's owner (`Delegates`, `Mains`), for a start or resume every usable account refuses at a usage limit: its row `waiting` for the soonest reset, `wait` (its default at its deadline, the reset plus a margin) or `leave` (F-196); `Sessions`, with no deadline, for a `limited` agent past its bound of go-ons, a menu still shown after a press whose outcome is unknown, or a wait still shown past its reset ("Usage limits"); for a main session limited past `move_after` with another account that has room, offering "move to <account>" beside "wait" (F-181), one prompt per account and limit for all its mains (`limit:account:<account>:<until>`, each main ticked; F-416c) | the owner's row: it waits and picks its account again at its deadline, or is refused `left`; `Sessions`: go on now (the press cleared, the bound started again), move (a main's, only by this answer), or leave it; the account's: the mains to move, each once, or `wait` (none), with no deadline |
 | `usage_credits` | `Sessions`, at Claude Code's limit menu, only where the account's record allows credits | `Sessions`' checked press of the label answered: "stop and wait" (its default at the deadline) or the credits |
-| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in |
+| `login` | `Logins`, from an account whose `claude auth status`, read before a start or a resume, says it is not logged in (F-181), or whose session's screen, or headless delegate's result (F-570), ended a turn on "Login expired" or "Not logged in" (F-563, `Login.tla`); its text then says the plan may have lapsed, which draws the same line | a person, at `bin/caf-login` or from the panel (`login_start`, F-482), then `check`: the login is checked again, and the prompt closes once a check finds it logged in, and rows held to a session that shows the line then go in (F-582) |
 | `exit` | `Sessions`, from Claude Code's own exit prompt read on the pane | `Sessions`' checked press |
 | `unreadable` | `Sessions`, on its running row, when `Mailbox`'s typed write answers that the screen still reads unrecognized after the `Inlet`'s one redraw (F-503c, `Inlet.tla`); one per agent, kept while open, no default and no deadline | `redraw` and `interrupt`: `Inlet.mend/4`, a read first and a key only over an unrecognized one; `end`: the agent's end by its kind |
 | `remedy` | the `Watch`, for a symptom state its healer leaves to a person (F-182) | the `Watch`: "approve" puts the kind's remedy back on the allow-list; "leave"; for a state asked for its bound, "act" (the remedy once, under the person's claim, F-190) in place of "approve" |
@@ -1203,7 +1203,15 @@ start, the row records it, and nothing is typed into that session while the line
 reads a headless delegate's result the same way: an error result whose whole text is either line
 (`Stream.Fold.logged_out/1`) marks the account, ends the turn `failed` with reason
 `{:logged_out, reason}` and a notice to its parent, and `Sessions.Turn` reads it `:logged_out`, not
-ended, so nothing is written into it.
+ended, so nothing is written into it. F-582 brings both back without typing `/login` or a key.
+`Mailbox` holds a row to a session whose look recorded the line while `Logins.marked/3` reads its
+account marked; a `done` panel login or a recheck that reads it logged in clears the mark and is
+cued on `logins:<host>`, and at that cue the row goes in: the `Inlet` types into the logged-out
+screen only when its `logged_out:` reads the record and the mark cleared, and the turn's own
+request takes up the new login (F-571's new-1). The look then reads the turn's screen and clears
+the record. A headless delegate failed on a lost login comes back only by its parent's resume,
+once, on its own account: refused `{:login, :lost}` while the account is marked, else its row
+runs again and goes on with a word, as a limit's healer's does (`Login.tla`'s Resume).
 F-186 added the `limit` and `usage_credits` kinds from the agent row's usage limit, opened by
 its healer (`Limits`, not `Sessions` as the table says: `Sessions` is the row's writer), ids
 `limit:<agent>:<until>` and `usage_credits:<agent>:<until>`, answered through
@@ -1742,7 +1750,7 @@ write fails its tests; an app's default routes it as any other. A cue of each to
 |---|---|---|
 | `registry:<host>:<account>` | `Registry` | `Sessions`, `Mover` (a move's stop is asked again only on this cue and the stream's) |
 | `stream:<host>` | `Stream` | `Sessions`, `Delegates`, `Mailbox`, `Mover`, `Usage` (a headless session's windows and limit), `Limits` (a headless agent's limit) |
-| `logins:<host>` | `Logins` | `Prompts` (a `login` prompt opened or closed) |
+| `logins:<host>` | `Logins` | `Prompts` (a `login` prompt opened or closed), `Mailbox` (a mark cleared: rows held at a logged-out screen go in, F-582) |
 | `tmux:<host>:<server>` | `TmuxSampler` | `Sessions`, `Recoveries` |
 | `watch` | `Watch` | `Prompts` (a `remedy` prompt opened or closed), the healers (`Recoveries`, `AbsentMains`, `StuckBackgrounds`, `Limits`: an answer is their clear) |
 | `sessions:<host>` | `Sessions` | `Delegates`, `Mailbox`, `Mover`, `Scheduler`, `Mains` (a start that runs or is refused), `Prompts`, `AbsentMains`, `Limits` (a limit's phase moved, or a person's answer), the app's end of an owner's services |

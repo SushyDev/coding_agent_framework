@@ -1870,6 +1870,7 @@ defmodule CodingAgentFramework do
            {Scheduler.Drain, scheduler: pid.(:scheduler), timeout: drain_timeout(c)}
          end},
         # Before `Delegates`, which stores each brief and report in it.
+        # `marked:` lets rows into a screen that reads logged out once a login cleared the mark.
         {:mailbox,
          fn pid ->
            {Mailbox,
@@ -1888,6 +1889,7 @@ defmodule CodingAgentFramework do
             acts: pid.(:acts),
             sessions: pid.(:sessions),
             seated: &Delegates.Work.seated?(w.seats, &1),
+            marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
             notify: notify}
          end},
         {:delegates,

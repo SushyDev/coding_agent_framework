@@ -102,7 +102,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
     Please run /login" and a `done` line; with `logged_out: :logged_out`, "● Stop hook feedback"
     and its result "Not logged in · Please run /login" (F-545's captures, F-563). An Enter of
-    `/login` clears what was drawn, and the turns after it end as usual.
+    `/login` clears what was drawn, and the turns after it end as usual. So does a turn once
+    `$CLAUDE_CONFIG_DIR/.credentials.json` holds other bytes than at its start: a new login
+    written outside it, which 2.1.322 takes up on its next request (F-571's new-1, F-582). The
+    real CLI compares the file's modification time; the stand-in compares its bytes.
 
   - its arguments, one to a line, go to `<dir>/argv/<pid>` (`argvs/1`), so a test reads the
     launch line a start gave it, as `HeadlessStandIn.argv/2` does for a headless delegate.
@@ -752,6 +755,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # With the login lost, each turn ends on its line.
     lost='#{lost}'
     lose() { shown="$shown$(#{program!(:cat)} "#{screens}/lost-$lost")"$'\\n'"✻ Baked for 0s · done"$'\\n'; }
+    # The login on disk, read again before each turn's request (F-571's new-1, F-582).
+    creds() { local c="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.credentials.json}"; [ -n "$c" ] && [ -e "$c" ] && printf '%s' "$(<"$c")"; }
+    login_seen=$(creds)
     { [ $screen = idle ] || [ $screen = garbled ] || [ $screen = unknown_dialog ]; } && first
     [ $screen = running ] && announce busy && statusline
     [ $screen = limit_wait ] && announce busy
@@ -905,6 +911,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
         # capture shows (F-563's new-2); any other turn ends on the line again.
         if [ -n "$lost" ] && [ "$box" = /login ]; then
           shown='' lost=''
+        elif [ -n "$lost" ] && [ "$(creds)" != "$login_seen" ]; then
+          # A login written since: this turn's request takes it up, and the turn ends on a reply.
+          lost='' shown="$shown● Done."$'\\n'"✻ Baked for 0s · done"$'\\n'
         elif [ -n "$lost" ]; then
           lose
         fi

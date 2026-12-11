@@ -1578,6 +1578,39 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-582, `Login.tla`'s Resume with `Headless`: the parent's resume is the way back, and caf
+  # resumes nothing by itself. While the account is marked, the resume is refused and nothing
+  # changes; once a check clears the mark, it resumes once, and its word runs on the new login.
+  test "a delegate failed on a lost login resumes once, by its parent, after the mark clears",
+       ctx do
+    db = Path.join(ctx.dir, "caf.db")
+    said = {:ok, %{status: 0, output: ~s({"loggedIn": true})}}
+    accounts = ctx.dopts[:accounts]
+    lopts = [accounts: accounts, host: "test", db: db, run: fn _ -> said end]
+    logins = start_supervised!({Logins, lopts})
+    lost = &Logins.lost(logins, &1, &2, timeout: 5_000)
+    restart(ctx, logged_out: lost, usable: &Logins.usable(logins, accounts, &1))
+    File.write!(Path.join(ctx.dir, "logged_out"), "expired")
+    assert {:ok, %{id: id, name: name, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    assert {:ok, %{text: text}} = cue_until(ctx, id, &(&1.status == "failed"))
+    assert text =~ "Once the account is logged in again, resume it, once, to go on."
+
+    # The stand-in's process exits after its lost turn; the parent resumes once it is free.
+    assert {:ok, %{logged_out: true} = state} = await(fn -> freed(ctx, name) end, 10_000)
+    assert {:refused, {:login, :lost}} = Delegates.fix(current(ctx), "main", name, :resume, state)
+    assert %{status: "failed", resumes: 0} = Table.get(ctx.dtable, id)
+
+    # The new login: the check reads it, and the stand-in's next request takes it up.
+    assert :ok = Logins.recheck(logins, "work")
+    File.rm!(Path.join(ctx.dir, "logged_out"))
+    assert {:ok, _} = Delegates.fix(current(ctx), "main", name, :resume, state)
+
+    assert {:ok, %{resumes: 1, reason: nil}} = cue_until(ctx, id, &(&1.status == "finished"))
+    assert ["message " <> ^u, _word] = HeadlessStandIn.taken(ctx.dir)
+    assert {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
+    assert {:refused, _} = Delegates.fix(current(ctx), "main", name, :resume, state)
+  end
+
   test "a delegate's own options are checked, kept on its row, and given again on its resume",
        ctx do
     start = &Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Go.", &1)
@@ -2894,6 +2927,19 @@ defmodule CodingAgentFramework.DelegatesTest do
     cued(mailbox(ctx), %{topic: "stream:test", ids: []})
     Delegates.cue(delegates, %{topic: "stream:test", ids: []})
     :sys.get_state(delegates)
+  end
+
+  # The fix state of delegate `name` once its process is gone and its agent row free. Sessions
+  # settles the row on a stream cue, as the tree cues it; a read answers once that is handled.
+  defp freed(ctx, name) do
+    Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+    Sessions.viewer_argv(ctx.sessions, name)
+    cue(ctx, current(ctx))
+
+    case Delegates.fix_state(current(ctx), "main", name) do
+      {:ok, %{ended: true} = state} -> {:ok, state}
+      other -> {:not_yet, other}
+    end
   end
 
   # Reads Stream and cues Delegates until its row satisfies `ready?`.
