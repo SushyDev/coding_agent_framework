@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.Records.Table do
     `release`) and `number` are its key (`FEAT-12`), unique together; `project`, `title`,
     `body`; a feature's `status`, `blocked_from` and `priority` (a small integer, lower first);
     `meta`, a JSON object the app keeps for fields of its own (an imported record's state,
-    date or files), read back as it was written; `created_by`, `created_at`, `updated_at` (ms)
+    date or files), read back as it was written; a feature's `type` (F-578: one of the
+    instance's `types`, or nil, as every row made before it is); `created_by`, `created_at`, `updated_at` (ms)
     and `deleted_at` (ms, a tombstone; nil while live).
   - `records_facts`: the records' history, one row per create, status move, priority change
     and delete: `record`, `fact`, `from_status`, `to_status`, `priority`, `mover` (on a status
@@ -66,14 +67,17 @@ defmodule CodingAgentFramework.Records.Table do
     WHERE outcome = 'pending';
   """
 
-  @columns ~w(id kind number project title body status blocked_from priority meta created_by
-              created_at updated_at deleted_at)a
+  @columns ~w(id kind number project title body status blocked_from priority meta type
+              created_by created_at updated_at deleted_at)a
+
+  # The columns a later version added: a file made before gains them at its open (F-578).
+  @added ["type TEXT"]
 
   @type db :: Store.db()
 
   @doc "Opens (and creates) the file at `path` with the tables."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: [records: @added])
 
   @doc "The columns of a record's row."
   @spec columns() :: [atom]

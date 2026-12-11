@@ -10,8 +10,8 @@
 (* of the prompts asked), the part's sweep at its start, and the rule it   *)
 (* gives a turn's held Stop. Built in F-430 (the part and its verb), F-431 *)
 (* (the moves by framework events), F-432 (the import of old keys) and    *)
-(* F-558 (an app's own table and guards): CodingAgentFramework.Records    *)
-(* and Records.Status.                                                    *)
+(* F-558 (an app's own table and guards) and F-578 (a feature's type and *)
+(* its key words): CodingAgentFramework.Records and Records.Status.       *)
 (*                                                                         *)
 (* A key is a kind and a number. Each kind has one sequence that only      *)
 (* grows, and a delete leaves the record as a tombstone, so its key is     *)
@@ -50,6 +50,16 @@
 (* (RequestKept), and every request asked has one in the end               *)
 (* (RequestEventuallyKept).                                                *)
 (*                                                                         *)
+(* A feature's key words (F-578): the words that name the feature kind,  *)
+(* `FEAT` always, the instance's shown word and its aliases (`WORK`).     *)
+(* Every word names the same record for a number, and a key that resolved *)
+(* once always resolves to it (KeyResolvesForever). A feature's type is   *)
+(* in the instance's declared set or none (TypeInSet); when the instance  *)
+(* requires one, a create by hand without it is refused                   *)
+(* (TypedWhenRequired). The part's own filing of a request writes no      *)
+(* type, and a feature made before the instance declared types has none:  *)
+(* both stay valid.                                                       *)
+(*                                                                         *)
 (* Left abstract: titles, bodies and the project prefix, a field read by a *)
 (* pure function at each lookup (`CAT-FEAT-12` resolves to FEAT-12 only   *)
 (* while FEAT-12's project has the prefix CAT); which prompt is a request  *)
@@ -81,6 +91,10 @@ CONSTANTS
     StartTargets, \* the states a delegate's start may name
     Guarded,      \* the states the example guard reads the links for
     Closed,       \* the states the example guard counts as closed
+    FeatureWords, \* the words that name the feature kind: "FEAT", the shown one, aliases
+    Types,        \* the feature types the instance declares; possibly none
+    AskTypes,     \* the types a call may name: Types and some outside it
+    TypeRequired, \* a create by hand must name a type
     Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -95,7 +109,9 @@ Breaks == {
     "NoRecord",      \* a Stop on an unmarked prompt passes with no record written
     "NoSweep",       \* the part's start writes no record for a turn that ended while it was down
     "NoKept",        \* a start read again is applied again, its kept outcome not checked
-    "GuardAtAsk"     \* a hand move's guard reads the links when the call asks, not in the write
+    "GuardAtAsk",    \* a hand move's guard reads the links when the call asks, not in the write
+    "DropAlias",     \* a create drops the alias words, so a key that resolved stops resolving
+    "TypeOutside"    \* a create or an update writes a type outside the declared set
 }
 
 \* How an edge may be taken: "event" by an event or by hand, "hand" by hand only.
@@ -109,6 +125,8 @@ ASSUME Finals \subseteq Statuses /\ Start \in Statuses
 ASSUME TEdges \subseteq Statuses \X (Statuses \cup {"left"}) \X Hows
 \* The start's check (`Status.new/1`): no edge leaves a final state.
 ASSUME \A e \in TEdges : e[1] \notin Finals
+ASSUME "FEAT" \in FeatureWords /\ Types \subseteq AskTypes /\ "none" \notin AskTypes
+ASSUME TypeRequired \in BOOLEAN
 ASSUME StartTargets \subseteq Statuses /\ Guarded \subseteq Statuses /\ Closed \subseteq Statuses
 
 Keys == Kinds \X (1..MaxPerKind)
@@ -181,13 +199,18 @@ VARIABLES
     done,         \* the starts kept with their outcome (durable)
     pendq,        \* the starts kept pending, read again by id (durable)
     applied,      \* start -> how many moves it made (ghost)
-    asked         \* hand moves asked and checked, not yet written (GuardAtAsk only)
+    asked,        \* hand moves asked and checked, not yet written (GuardAtAsk only)
+    words,        \* the words a lookup reads as the feature kind now
+    ftype,        \* feature -> its type, or "none"
+    maker         \* feature -> "hand" or "records", who created it (ghost)
 
 startVars == <<starts, src, tie, place, done, pendq, applied>>
 
 vars == <<next, made, gone, times, status, blockedFrom, last, alias, links, kept, pending,
           asks, moves, creates, rq, cut, mark, up, restarts, starts, src, tie, place, done,
-          pendq, applied, asked>>
+          pendq, applied, asked, words, ftype, maker>>
+
+typeVars == <<words, ftype, maker>>
 
 Live == made \ gone
 
@@ -246,6 +269,9 @@ Init ==
     /\ pendq = {}
     /\ applied = [s \in Starts |-> 0]
     /\ asked = {}
+    /\ words = FeatureWords
+    /\ ftype = [f \in Features |-> "none"]
+    /\ maker = [f \in Features |-> "none"]
 
 \* The number a create of kind k takes: the sequence's next, which only
 \* grows. Under ReuseKey, the lowest number no live record holds.
@@ -260,7 +286,7 @@ CanCreate(k) == Number(k) <= MaxPerKind
 
 \* The writer's create of a record of kind k by mover `by`, under the key it
 \* answers; the other variables are the caller's.
-Write(k, by) ==
+Write(k, by, ty) ==
     LET key == <<k, Number(k)>> IN
     /\ made' = made \cup {key}
     /\ gone' = gone \ {key}
@@ -270,7 +296,21 @@ Write(k, by) ==
        THEN /\ status' = [status EXCEPT ![key] = Start]
             /\ last' = [last EXCEPT ![key] =
                           [from |-> status[key], to |-> Start, by |-> by, why |-> TRUE]]
-       ELSE UNCHANGED <<status, last>>
+            /\ ftype' = [ftype EXCEPT ![key] = ty]
+            /\ maker' = [maker EXCEPT ![key] = IF by \in HandMovers THEN "hand" ELSE by]
+       ELSE UNCHANGED <<status, last, ftype, maker>>
+    \* Under DropAlias a create after the first leaves only the word "FEAT".
+    /\ words' = IF Break = "DropAlias" /\ made # {} THEN {"FEAT"} ELSE words
+
+\* The types a create or an update may write: one in the declared set; under
+\* TypeOutside, any a call names.
+Writable == IF Break = "TypeOutside" THEN AskTypes ELSE Types
+
+\* A create of kind k may take type ty: a feature's is in the set, or none
+\* when the instance does not require one; another kind takes none.
+CreateType(k, ty) ==
+    IF k = "feature" THEN ty \in Writable \cup (IF TypeRequired THEN {} ELSE {"none"})
+    ELSE ty = "none"
 
 \* A create by hand: an operator or a main session.
 Create(k, by) ==
@@ -278,7 +318,7 @@ Create(k, by) ==
     /\ up
     /\ creates < MaxCreates
     /\ CanCreate(k)
-    /\ Write(k, by)
+    /\ \E ty \in AskTypes \cup {"none"} : CreateType(k, ty) /\ Write(k, by, ty)
     /\ creates' = creates + 1
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, rq, cut, mark, up,
                    restarts, asked>>
@@ -413,6 +453,18 @@ HandWrite(f, to, by) ==
     /\ <<status[f], to>> \in Taken(f, Hows)
     /\ MoveTo(f, to, by, TRUE)
 
+\* An update sets or changes a live feature's type, to one in the set (F-578).
+SetType(f, ty) ==
+    /\ up
+    /\ f \in Live
+    /\ ty \in Writable
+    /\ ty # ftype[f]
+    /\ ftype' = [ftype EXCEPT ![f] = ty]
+    /\ UNCHANGED <<words, maker>>
+    /\ UNCHANGED startVars
+    /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
+                   pending, asks, moves, creates, rq, cut, mark, up, restarts, asked>>
+
 \* A person asks in a chat; the turn starts, whether or not the framework runs.
 Ask(r) ==
     /\ UNCHANGED startVars
@@ -429,9 +481,9 @@ Record(r) ==
     /\ mark[r] = NoKey
     /\ \/ \E f \in Live \cap Features :
              /\ mark' = [mark EXCEPT ![r] = f]
-             /\ UNCHANGED <<next, made, gone, times, status, last>>
+             /\ UNCHANGED <<next, made, gone, times, status, last, typeVars>>
        \/ /\ CanCreate("feature")
-          /\ Write("feature", "main")
+          /\ \E ty \in AskTypes \cup {"none"} : CreateType("feature", ty) /\ Write("feature", "main", ty)
           /\ mark' = [mark EXCEPT ![r] = <<"feature", Number("feature")>>]
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, creates, rq, cut, up,
                    restarts, asked>>
@@ -444,7 +496,7 @@ Kept(r) ==
     /\ up
     /\ mark[r] = NoKey
     /\ CanCreate("feature")
-    /\ Write("feature", "records")
+    /\ Write("feature", "records", "none")
     /\ mark' = [mark EXCEPT ![r] = <<"feature", Number("feature")>>]
     /\ UNCHANGED <<blockedFrom, alias, links, kept, pending, asks, moves, creates, rq, cut, up,
                    restarts, asked>>
@@ -495,6 +547,7 @@ Restart ==
     /\ UNCHANGED <<next, made, gone, times, status, blockedFrom, last, alias, links, kept,
                    pending, asks, moves, creates, rq, cut, mark, restarts, asked>>
     /\ UNCHANGED <<starts, src, tie, done, pendq, applied>>
+    /\ UNCHANGED typeVars
 
 \* The other part writes a start: pending (its call under way), started, or
 \* never (refused), tied by its meta to a feature and a target.
@@ -550,8 +603,14 @@ ReadStart(s) ==
                        /\ UNCHANGED <<next, made, gone, times, alias, links, kept, pending,
                                       asks, creates, rq, cut, mark, up, restarts, asked>>
 
-Next ==
+\* The steps that write a type or the key words: creates and updates.
+TypeNext ==
     \/ \E k \in Kinds, by \in HandMovers : Create(k, by)
+    \/ \E r \in Requests : Record(r) \/ Fallback(r) \/ Sweep(r)
+    \/ \E f \in Features, ty \in AskTypes : SetType(f, ty)
+
+\* Every other step leaves them as they are.
+OtherNext ==
     \/ \E k \in Keys : Delete(k)
     \/ \E a \in Aliases, k \in Keys : AddAlias(a, k)
     \/ \E f \in Keys, t \in Keys, ty \in LinkTypes :
@@ -561,11 +620,13 @@ Next ==
           \/ \E by \in HandMovers :
                 HandMove(f, to, by) \/ HandAsk(f, to, by) \/ HandWrite(f, to, by)
     \/ \E r \in Requests :
-          Ask(r) \/ Record(r) \/ Fallback(r) \/ Sweep(r) \/ StopPass(r) \/ Cut(r)
+          Ask(r) \/ StopPass(r) \/ Cut(r)
     \/ Announce
     \/ \E s \in Starts : Settle(s) \/ ReadStart(s)
     \/ Crash
     \/ Restart
+
+Next == TypeNext \/ (OtherNext /\ UNCHANGED typeVars)
 
 Spec == Init /\ [][Next]_vars
 
@@ -635,6 +696,28 @@ MarkIsRecord == \A r \in Requests : mark[r] # NoKey => mark[r] \in made
 \* Each start of a delegate moves its feature at most once, however often its
 \* row is read: again after a restart from an older place, or while pending.
 EventOnce == \A s \in Starts : applied[s] <= 1
+
+\* The record a key `word-n` names: the feature of number n while `word` is
+\* one of the words, a tombstone included; none otherwise.
+Resolve(w, n) == IF w \in words /\ <<"feature", n>> \in made THEN <<"feature", n>> ELSE NoKey
+
+\* Every word names the same record for a number.
+WordsOneRecord ==
+    \A w1, w2 \in words, n \in 1..MaxPerKind :
+        Resolve(w1, n) # NoKey => Resolve(w2, n) = Resolve(w1, n)
+
+\* A key that resolved once resolves to the same record ever after (F-578).
+KeyResolvesForever ==
+    [][\A w \in FeatureWords, n \in 1..MaxPerKind :
+         Resolve(w, n) # NoKey => Resolve(w, n)' = Resolve(w, n)]_vars
+
+\* A feature's type is one the instance declares, or none.
+TypeInSet == \A f \in Features : ftype[f] \in Types \cup {"none"}
+
+\* When the instance requires a type, every feature created by hand has one;
+\* the part's own filing of a request ("records") may have none.
+TypedWhenRequired ==
+    TypeRequired => \A f \in Features : maker[f] = "hand" => ftype[f] # "none"
 
 \* Every request asked is a feature record in the end, a turn that ended
 \* while the framework was down included.

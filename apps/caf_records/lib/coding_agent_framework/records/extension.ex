@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Records.Extension do
   any other (option `scope:`); the tree starts the part it calls, `:records`.
 
   **Token-light answers** (F-428): a record is one line, `[[FEAT-12]] Title (triage, p1)`, with
-  only the fields that are set; a list or a search is such lines, at most 50, and a last line
+  only the fields that are set (a feature's type as `type bug`, F-578); a list or a search is such lines, at most 50, and a last line
   `<shown> of <count>; after: <cursor>` only when more match; a `get` is the record's line, who
   made it and how long ago, and its links as lines grouped by type (`in` before a link to it,
   `broken` on one whose end is deleted), its body only with `body: true`; a search's match is
@@ -18,6 +18,8 @@ defmodule CodingAgentFramework.Records.Extension do
       "[[FEAT-3]] Dark mode (triage, p1)"
       iex> Extension.line(%{key: "KB-2", title: "Themes", kind: "knowledge", status: nil, priority: nil, deleted_at: nil})
       "[[KB-2]] Themes"
+      iex> Extension.line(%{key: "WORK-4", title: "Login fails", kind: "feature", status: "backlog", priority: nil, type: "bug", deleted_at: nil})
+      "[[WORK-4]] Login fails (backlog, type bug)"
   """
 
   @behaviour CodingAgentFramework.Extension
@@ -32,10 +34,11 @@ defmodule CodingAgentFramework.Records.Extension do
   Records: features (FEAT-n), knowledge articles (KB-n), proofs (PRF-n), releases (REL-n), and \
   typed links between them. Write a record in chat as [[KEY]], never its title. \
   An operator's request is a feature: create one with asked: true, or mark it. \
-  act: create (kind, title; body, project, priority, asked) | get (key; body: true) | \
-  list (kind, status, project, linked {key, type, direction in|out}, after, limit) | \
+  A feature may have a type, when the instance declares types. \
+  act: create (kind, title; body, project, priority, type, asked) | get (key; body: true) | \
+  list (kind, status, type, project, linked {key, type, direction in|out}, after, limit) | \
   link, unlink (from, type, to; type contains|proves|relates|blocks|supersedes|split_from) | \
-  move (key; status and reason, or priority) | search (text; kind, after) | \
+  move (key; status and reason, priority, or type) | search (text; kind, after) | \
   mark (key: a feature filed to, or none with a reason) | \
   repo (repo, op: an act the repo declares or next_number, args; then: {op, args} runs after \
   the first succeeds; next_number takes args folder and prefix).\
@@ -74,7 +77,8 @@ defmodule CodingAgentFramework.Records.Extension do
         status: %{type: ["string", "array"], items: str},
         reason: str,
         from: str,
-        type: %{type: "string", enum: Records.types()},
+        # A link's type for link and unlink; a feature's type for create, move and list.
+        type: str,
         to: str,
         text: str,
         linked: %{
@@ -150,6 +154,7 @@ defmodule CodingAgentFramework.Records.Extension do
       body: if(is_binary(a["body"]), do: a["body"]),
       project: a["project"],
       priority: a["priority"],
+      type: a["type"],
       asked: a["asked"] == true
     }
 
@@ -197,6 +202,7 @@ defmodule CodingAgentFramework.Records.Extension do
     filter = %{
       kind: a["kind"],
       status: a["status"],
+      type: a["type"],
       project: a["project"],
       linked: linked(a["linked"]),
       after: a["after"],
@@ -224,7 +230,7 @@ defmodule CodingAgentFramework.Records.Extension do
   end
 
   defp act(r, by, "move", a) do
-    change = %{to: a["status"], reason: a["reason"], priority: a["priority"]}
+    change = %{to: a["status"], reason: a["reason"], priority: a["priority"], type: a["type"]}
     with {:ok, rec} <- Records.move(r, by, a["key"] || "", change), do: {:ok, line(rec)}
   end
 
@@ -233,13 +239,21 @@ defmodule CodingAgentFramework.Records.Extension do
          do: {:ok, "marked: #{key || "none"}"}
   end
 
-  @doc "A record as one line: `[[KEY]] title`, and its status, priority or tombstone when set."
+  @doc """
+  A record as one line: `[[KEY]] title`, and its status, priority, type or tombstone when set.
+  """
   @spec line(map) :: String.t()
   def line(rec) do
+    type = Map.get(rec, :type)
+
     marks =
       if rec.deleted_at,
         do: ["deleted"],
-        else: Enum.reject([rec.status, rec.priority && "p#{rec.priority}"], &is_nil/1)
+        else:
+          Enum.reject(
+            [rec.status, rec.priority && "p#{rec.priority}", type && "type #{type}"],
+            &is_nil/1
+          )
 
     "[[#{rec.key}]] #{rec.title}" <> if(marks == [], do: "", else: " (#{Enum.join(marks, ", ")})")
   end

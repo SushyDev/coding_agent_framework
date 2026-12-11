@@ -370,8 +370,9 @@ defmodule CodingAgentFramework.Config do
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
     the resource for runs estimated under `under` ms (`Scheduler.Short`);
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
-    F-430), `table` (an app's status table, `Records.Status.new/1`) and `guards` (`{module,
-    opts}`, F-558); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
+    F-430), `table` (an app's status table, `Records.Status.new/1`), `guards` (`{module,
+    opts}`, F-558), and the feature kind's `types`, `type_required`, `key_word` and `aliases`
+    (`Records.Keys.new/1`, F-578); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
     its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
     `delegates`
     `idle_bound` (none by default: an idle delegate is not told to its parent) and `end_bound`
@@ -984,7 +985,15 @@ defmodule CodingAgentFramework.Config do
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
     scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil, short: :short],
     logins: [max_age: :ms],
-    records: [prefixes: :prefixes, table: :status_table, guards: :module_opts],
+    records: [
+      prefixes: :prefixes,
+      table: :status_table,
+      guards: :module_opts,
+      types: :record_types,
+      type_required: :boolean,
+      key_word: :key_word,
+      aliases: :key_words
+    ],
     mailbox: [
       take_bound: :ms,
       switch_wait: :ms,
@@ -1074,6 +1083,11 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:status_table, v), do: match?({:ok, _}, CodingAgentFramework.Records.Status.new(v))
   defp typed?(:module_opts, {module, _opts}), do: is_atom(module) and module != nil
   defp typed?(:module_opts, _v), do: false
+
+  # F-578: the feature kind's types and words, checked as `Records` checks them at its start.
+  defp typed?(:record_types, v), do: CodingAgentFramework.Records.Keys.types?(v)
+  defp typed?(:key_word, v), do: CodingAgentFramework.Records.Keys.word?(v)
+  defp typed?(:key_words, v), do: CodingAgentFramework.Records.Keys.words?(v)
 
   # F-446: `Tracker`'s `open_work` holds only `until_flags`, each a program's base name and the
   # flag that takes its whole seconds, neither empty.

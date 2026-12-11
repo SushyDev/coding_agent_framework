@@ -31,16 +31,18 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     Map.put(ctx, :records, start(ctx, :first))
   end
 
-  defp start(ctx, id) do
-    opts = [
-      db: ctx.db,
-      intake_db: ctx.db,
-      mailbox_db: ctx.db,
-      host: "test",
-      clock: fn -> Agent.get(ctx.clock, & &1) end,
-      role: &Map.get(@roles, &1, "delegate"),
-      agent: fn "work", sid -> @sessions[sid] end
-    ]
+  defp start(ctx, id, more \\ []) do
+    opts =
+      more ++
+        [
+          db: ctx.db,
+          intake_db: ctx.db,
+          mailbox_db: ctx.db,
+          host: "test",
+          clock: fn -> Agent.get(ctx.clock, & &1) end,
+          role: &Map.get(@roles, &1, "delegate"),
+          agent: fn "work", sid -> @sessions[sid] end
+        ]
 
     records = start_supervised!(Supervisor.child_spec({Records, opts}, id: id))
     # Its sweep has run once this call answers.
@@ -151,6 +153,22 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
     assert :pass = stop(ctx, ctx.records)
     assert [%{key: "FEAT-1"}] = features(ctx.records)
     assert {:refused, :no_open_request} = Records.mark(ctx.records, "app-main", %{key: "FEAT-1"})
+  end
+
+  # F-578: an alias word of the feature kind marks a request as its FEAT key does.
+  test "a request is marked by WORK-n as by FEAT-n", ctx do
+    stop_supervised!(:first)
+    records = start(ctx, :work, key_word: "WORK", aliases: ["WORK"])
+    {:ok, %{key: "WORK-1"}} = Records.create(records, "app-main", %{kind: "feature", title: "T"})
+
+    prompt(ctx, "s1", "Also the footer.")
+    assert {:ok, %{record: "WORK-1"}} = Records.mark(records, "app-main", %{key: "FEAT-1"})
+    prompt(ctx, "s1", "And the header.")
+
+    assert {:ok, "marked: WORK-1"} =
+             Verb.call(records, "app-main", %{"act" => "mark", "key" => "WORK-1"})
+
+    assert :pass = stop(ctx, records)
   end
 
   test "a peer's message, a brief, a report and the framework's own turns are never counted",
