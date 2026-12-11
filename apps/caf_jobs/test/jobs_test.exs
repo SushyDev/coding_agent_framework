@@ -528,7 +528,7 @@ defmodule CodingAgentFramework.JobsTest do
     {:ok, timeout} = start(c, "t", ["wait"], timeout: 500)
     assert %{reason: "timeout", read: %{exit: nil}} = ended(timeout)
     {:ok, never} = start(c, "n", ~w(exit 0), host: "nowhere")
-    assert %{reason: "failed", read: %{state: "refused", fetch: fetch}} = ended(never)
+    assert %{reason: "not_run", read: %{state: "refused", fetch: fetch}} = ended(never)
     assert %{"not_fetched" => _} = fetch
   end
 

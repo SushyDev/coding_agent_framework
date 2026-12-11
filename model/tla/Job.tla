@@ -11,7 +11,7 @@
 (* cancel) or loses it (a host restart: no exit file). Reading the end    *)
 (* writes it to the row, once, with one reason; the client reads the row  *)
 (* only. A restart of the framework loses every runner: an `asked` row    *)
-(* ends `failed` (interrupted, nothing sent), and a `running` row is      *)
+(* ends `not_run` (interrupted, nothing sent), and a `running` row is     *)
 (* settled from the host later. The wake is a Mailbox message keyed by    *)
 (* the job: told until the row is marked woken, so at least once, and    *)
 (* the key drops a repeat, so the starter is woken exactly once.          *)
@@ -40,7 +40,7 @@ CONSTANTS
 
 ASSUME Break \in {"none", "TwoLive", "LostEnd"}
 
-Reasons == {"done", "failed", "timeout", "canceled", "host_lost"}
+Reasons == {"done", "failed", "timeout", "canceled", "host_lost", "not_run"}
 None == "none"
 
 VARIABLES
@@ -166,7 +166,7 @@ Woken(j) ==
                    restarts>>
 
 \* A restart loses every runner and what is in memory. An `asked` row sent nothing: it ends
-\* `failed` (interrupted). A running row stays, owed its end, read from the host later.
+\* `not_run` (interrupted). A running row stays, owed its end, read from the host later.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
@@ -174,7 +174,7 @@ Restart ==
     /\ cache' = [j \in Ids |-> None]
     /\ row' = [j \in Ids |->
                  IF row[j].state = "asked"
-                    THEN [row[j] EXCEPT !.state = "ended", !.reason = "failed"]
+                    THEN [row[j] EXCEPT !.state = "ended", !.reason = "not_run"]
                     ELSE row[j]]
     /\ ends' = [j \in Ids |-> IF row[j].state = "asked" THEN ends[j] + 1 ELSE ends[j]]
     /\ UNCHANGED <<host, hostEnd, answered, seen, mailbox, delivered>>

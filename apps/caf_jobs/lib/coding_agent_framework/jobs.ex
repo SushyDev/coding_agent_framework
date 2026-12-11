@@ -516,9 +516,9 @@ defmodule CodingAgentFramework.Jobs do
   @doc """
   Job `id` as a client reads it (F-576): `{:ok, %{id, key, starter, state, reason, exit, log,
   fetch, host}}`, `{:refused, {:no_job, id}}`, or `{:unknown, reason}`. `reason` is nil until
-  the row holds an end, then one of `done` (exit 0), `failed` (another exit, or nothing ran),
-  `timeout`, `canceled` and `host_lost` (no exit file). `exit` is the exit code or nil, `log`
-  the log's path on its host, and `fetch` `%{"fetched" => paths}` or `%{"not_fetched" => why}`
+  the row holds an end, then one of `done` (exit 0), `failed` (another exit), `not_run`
+  (refused or interrupted before it started), `timeout`, `canceled` and `host_lost` (no exit
+  file). `exit` is the exit code or nil, `log` the log's path on its host, and `fetch` `%{"fetched" => paths}` or `%{"not_fetched" => why}`
   once the end was read. No queue position is kept.
 
       Jobs.read(jobs, "job-5f0c3a9e12b4d7c6")
@@ -543,7 +543,7 @@ defmodule CodingAgentFramework.Jobs do
   def reason(%{state: "canceled"}), do: "canceled"
   def reason(%{state: "lost"}), do: "host_lost"
   def reason(%{state: "interrupted", cancel: "asked"}), do: "canceled"
-  def reason(%{state: state}) when state in ~w(refused interrupted), do: "failed"
+  def reason(%{state: state}) when state in ~w(refused interrupted), do: "not_run"
   def reason(_open), do: nil
 
   defp view(row) do

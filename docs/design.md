@@ -2620,8 +2620,9 @@ the least of those and `MemAvailable`. An entry without `pool: true` has no beat
   are one step, and a partial unique index of the table refuses a second live row as well. The
   client keeps its own map from its work to its keys and ids, and reads a job by id only, so an
   end of an older job of a key never answers for a newer one. `:timeout` is required, at most a
-  day. `Jobs.read/2` answers the row with its end's `reason` (`done`, `failed`, `timeout`,
-  `canceled`, `host_lost`, derived from its state), its exit code, its log's path and its
+  day. `Jobs.read/2` answers the row with its end's `reason`, derived from its state (`done`,
+  `failed` for a nonzero exit, `not_run` for a job refused or interrupted before it started,
+  `timeout`, `canceled`, `host_lost`), its exit code, its log's path and its
   fetch's outcome (the paths fetched, or `not_fetched` with why: `late` for an end read after
   its runner was gone). The end wakes its `starter` through the app's `:on_end`, which the tree
   stores as a Mailbox notice keyed `job:<id>:ended`: told until the row is marked `woke`, so at
