@@ -45,13 +45,8 @@ defmodule CodingAgentFramework.CliCase do
   there at its end, so its captures outlive the test VM's directory and can become fixtures.
   """
   def start_cli_tree!(name, script, opts \\ []) do
-    home = TestHost.test_dir()
-    server = [dir: Path.join(home, "api"), script: script, accounts: opts[:accounts] || %{}]
-    {:ok, api} = ExUnit.Callbacks.start_supervised({ScriptedApi, server})
-
-    for account <- ~w(one two), do: seed!(Path.join([home, "accounts", account, "claude"]))
-    vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
-    launch = %{"user" => TestHost.user(), "claude" => wrapper!(home, vars)}
+    %{home: home, api: api, claude: claude} = start_cli_home!(script, opts)
+    launch = %{"user" => TestHost.user(), "claude" => claude}
     ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
 
     if keep = System.get_env("CAF_CLI_RECORDS") do
@@ -59,6 +54,28 @@ defmodule CodingAgentFramework.CliCase do
     end
 
     Map.put(ctx, :api, api)
+  end
+
+  @doc """
+  Starts the scripted server with `script` and makes a new home for the pinned CLI, with no
+  tree: accounts `one` and `two` seeded, and `bin/claude` the launch script. Answers
+  `%{home:, api:, claude:}`, `claude` that script's path. `script` may be a function of the
+  home, for a script that names paths in it. Options as `start_cli_tree!/3`'s.
+  """
+  def start_cli_home!(script, opts \\ []) do
+    home = TestHost.test_dir()
+
+    server = [
+      dir: Path.join(home, "api"),
+      script: if(is_function(script, 1), do: script.(home), else: script),
+      accounts: opts[:accounts] || %{}
+    ]
+
+    {:ok, api} = ExUnit.Callbacks.start_supervised({ScriptedApi, server})
+
+    for account <- ~w(one two), do: seed!(Path.join([home, "accounts", account, "claude"]))
+    vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
+    %{home: home, api: api, claude: wrapper!(home, vars)}
   end
 
   @doc "Account `account`'s config directory in the test's home."

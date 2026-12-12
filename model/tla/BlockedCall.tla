@@ -11,6 +11,15 @@
 (*   answer is `retry`. No hook answer lets the call through the          *)
 (*   classifier, so an approval is a rule written into the settings file *)
 (*   the session watches, read back by its `ConfigChange`, then `retry`.  *)
+(*   The rule is in a form the session's check matches before the        *)
+(*   classifier: `Edit(//<path>)` for a file-writing call, since 2.1.322  *)
+(*   matches no `Write(...)` rule (F-588). So the retry runs, unless the  *)
+(*   classifier holds the call whatever the rules say (`Holds`: whether  *)
+(*   it does is not known before the retry). Then the retry is denied   *)
+(*   and held again, and the operator's press on it writes nothing and  *)
+(*   answers `classifier_holds`; a deny still decides it. A press on a  *)
+(*   retry denied before the session read the rule back answers         *)
+(*   `already`, and the hold `retry`.                                    *)
 (*                                                                         *)
 (* A decision is one of: approve once, approve with a rule the operator   *)
 (* picks, or deny with a reason. Each claims the call's key in `Acts`     *)
@@ -57,14 +66,17 @@
 (* decision only from a rightful decider, never past the deadline; the   *)
 (* deadline answers as `TimeoutAction` says; `retry` only after the       *)
 (* session read the rule back; a rule only from a decision; a once rule  *)
-(* gone once its run or the turn's end is read.                          *)
+(* gone once its run or the turn's end is read; a retry under its rule   *)
+(* denied again only when the classifier holds it, and a press on it     *)
+(* says `classifier_holds` only then.                                    *)
 (*                                                                         *)
 (* Models the holds of CodingAgentFramework.Intake (`permission`, and the *)
 (* `denied` kind F-490d adds) and CodingAgentFramework.Stream's held      *)
 (* request, their answers through CodingAgentFramework.Prompts and the    *)
 (* agents' `answer` tool of CodingAgentFramework.MCP, the claim in        *)
 (* CodingAgentFramework.Acts, the rules' writer                           *)
-(* CodingAgentFramework.Refusals, and the parent's `answer` through       *)
+(* CodingAgentFramework.Refusals with Refusals.Rule, and the parent's     *)
+(* `answer` through                                                       *)
 (* CodingAgentFramework.Delegates and its notice from                     *)
 (* CodingAgentFramework.Prompts (F-567). `Allow.tla` models the rules'   *)
 (* write and read-back in full; here a write is one step and the         *)
@@ -85,6 +97,7 @@ EXTENDS Integers, FiniteSets, TLC
 CONSTANTS
     PermCalls,        \* blocked calls that are permission prompts
     DeniedCalls,      \* blocked calls the classifier denied
+    Holds,            \* denied calls the classifier may hold whatever the rules say
     TimeoutAction,    \* "deny" or "leave": a permission hold at its deadline
     ParentMayAnswer,  \* the agent's parent may answer a permission hold
     Bound,            \* steps of the clock a hold waits for a decision
@@ -107,7 +120,8 @@ Breaks == {
     "ParentAllowsDenied", \* the parent's approval of a denial is taken
     "IdMismatch",     \* the parent's answer looks a denial up among the
                       \* permission holds, by an id its notice did not name
-    "ParentToldToAnswer" \* the parent's notice of a denial offers an allow
+    "ParentToldToAnswer", \* the parent's notice of a denial offers an allow
+    "WriteForm"       \* the rule is in a form the call's check does not match
 }
 
 ASSUME Break \in Breaks
@@ -115,6 +129,7 @@ ASSUME TimeoutAction \in {"deny", "leave"}
 ASSUME ParentMayAnswer \in BOOLEAN
 ASSUME ReadBackBound \in Nat \ {0}
 ASSUME PermCalls \cap DeniedCalls = {}
+ASSUME Holds \subseteq DeniedCalls
 
 Calls == PermCalls \cup DeniedCalls
 None == -1
@@ -172,11 +187,19 @@ VARIABLES
     runs,       \* c -> how many times its call ran through its rule
     token,      \* c -> a once rule's one-use token: "none", "free" or "used"
     seen,       \* c -> the framework read that it ran
-    refused     \* the parent's answer the last step refused, or NoRefusal
+    refused,    \* the parent's answer the last step refused, or NoRefusal
+    held,       \* the calls of Holds the classifier holds in this behavior
+    again,      \* c -> its retry's hold: "none", "held", "retry", "denied", "lost"
+    againAt,    \* c -> when its retry was denied again, None before
+    said        \* the answers of presses on a retry denied again: [c, answer]
 
 vars == <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
           responses, dialog, claim, decisions, deciders, mode, file, applied,
-          ever, posts, writtenAt, runs, token, seen, refused>>
+          ever, posts, writtenAt, runs, token, seen, refused, held, again,
+          againAt, said>>
+
+\* The variables F-588 adds, unchanged by the steps that came before it.
+f588 == <<held, again, againAt, said>>
 
 -----------------------------------------------------------------------------
 
@@ -204,6 +227,10 @@ Init ==
     /\ token = [c \in Calls |-> "none"]
     /\ seen = [c \in Calls |-> FALSE]
     /\ refused = NoRefusal
+    /\ held \in SUBSET Holds
+    /\ again = [c \in Calls |-> "none"]
+    /\ againAt = [c \in Calls |-> None]
+    /\ said = {}
 
 Tick == now' = now + 1
 
@@ -221,6 +248,7 @@ Block(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, decidedAt, answer, responses, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* A decider's answer: the operator's through the app, or the parent's
 \* through the agents' `answer` tool, which takes only a choice the parent
@@ -259,9 +287,13 @@ Decide(c, actor, choice) ==
          ELSE UNCHANGED <<mode, file, writtenAt, token>>
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, applied, ever, posts, runs, seen>>
+    /\ UNCHANGED f588
 
 \* A post that reads the rule back: from this session, after the write.
 ReadBack(c) == \E p \in posts : p > writtenAt[c]
+
+\* The session's check of the call matches its rule as written.
+Matches == Break # "WriteForm"
 
 \* A denial's approval answers retry once its rule is read back.
 Retry(c) ==
@@ -276,6 +308,7 @@ Retry(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, dialog, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* The read-back bound passed with no read-back (F-500): the approval
 \* answers its hold no retry at once. The call stays decided under its
@@ -293,6 +326,7 @@ GiveUp(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, dialog, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* An approval whose read-back bound has passed: its timer fires before any
 \* other step of the framework, so only its own answer (a retry on a
@@ -324,6 +358,7 @@ Timeout(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, mode, file, applied,
                    ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* A person answers the dialog on the pane. The hold, if still open, is
 \* withdrawn, and the framework's later answer is refused.
@@ -337,6 +372,7 @@ ScreenAnswer(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
                    claim, mode, file, applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* The parent's answer of an open prompt that is not taken: it answers a
 \* refusal with its reason and changes nothing else, in `Refusals`' order:
@@ -361,6 +397,7 @@ ParentRefuse(c, choice) ==
     /\ UNCHANGED <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
                    applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* The operator's later allow of the denial's refusal row (F-385): a rule
 \* kept, under the same key, so refused once the call was decided.
@@ -378,6 +415,7 @@ LaterAllow(c) ==
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, applied, ever, posts, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* Claude Code's watcher applies the file and posts ConfigChange, which may
 \* never reach the framework.
@@ -392,6 +430,7 @@ Detect ==
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
                    writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* The agent makes the denied call again, after its result, and it runs
 \* through the rule the session applies. It may do so more than once. Under
@@ -401,7 +440,7 @@ Run(c) ==
     /\ alive /\ ~turnOver
     /\ c \in DeniedCalls
     /\ hold[c] \in {"answered", "expired", "lost"}
-    /\ c \in applied
+    /\ c \in applied /\ Matches /\ c \notin held
     /\ \/ mode[c] # "once" /\ UNCHANGED token
        \/ mode[c] = "once" /\ token[c] = "free"
           /\ token' = [token EXCEPT ![c] = "used"]
@@ -411,6 +450,57 @@ Run(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
                    applied, ever, posts, writtenAt, seen>>
+    /\ UNCHANGED f588
+
+\* The agent makes the denied call again under the rule the session
+\* applies, and it is denied and held again: the classifier holds it, or
+\* the session's check does not match the rule. Once per call, to keep the
+\* state space finite.
+DenyAgain(c) ==
+    /\ alive /\ ~turnOver
+    /\ c \in DeniedCalls
+    /\ hold[c] \in {"answered", "expired", "lost"}
+    /\ c \in applied /\ (c \in held \/ ~Matches)
+    /\ again[c] = "none"
+    /\ again' = [again EXCEPT ![c] = "held"]
+    /\ againAt' = [againAt EXCEPT ![c] = now]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen, held, said>>
+
+\* The first post after the rule's write: the read-back's time.
+ReadAt(c) == CHOOSE p \in posts : p > writtenAt[c] /\ \A q \in posts : q > writtenAt[c] => p <= q
+
+\* The operator's press on the retry's hold, under the rule in force and
+\* read back: it writes nothing and decides nothing new. Denied after the
+\* read-back, the session applied the rule then, so the classifier holds
+\* the call: `classifier_holds`, and the hold stays for a deny. Denied
+\* before it, `already`, and the hold answers `retry`.
+PressAgain(c) ==
+    /\ alive
+    /\ again[c] = "held"
+    /\ mode[c] # "none" /\ c \in file /\ ReadBack(c)
+    /\ IF againAt[c] > ReadAt(c)
+         THEN /\ said' = said \cup {[c |-> c, answer |-> "classifier_holds"]}
+              /\ UNCHANGED again
+         ELSE /\ said' = said \cup {[c |-> c, answer |-> "already"]}
+              /\ again' = [again EXCEPT ![c] = "retry"]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen, held, againAt>>
+
+\* The operator's deny of the retry's hold: answered no retry.
+DenyHeldAgain(c) ==
+    /\ alive
+    /\ again[c] = "held"
+    /\ again' = [again EXCEPT ![c] = "denied"]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen, held,
+                   againAt, said>>
 
 \* The framework reads the run in the transcript; a once rule leaves the
 \* file in the same step of its one writer.
@@ -422,16 +512,18 @@ ReadRun(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, applied,
                    ever, posts, writtenAt, runs, token>>
+    /\ UNCHANGED f588
 
 \* The agent's turn ends; it cannot end while a hold keeps a call waiting.
 TurnEnd ==
     /\ alive /\ ~turnOver
-    /\ \A c \in Calls : ~Open(c)
+    /\ \A c \in Calls : ~Open(c) /\ again[c] # "held"
     /\ turnOver' = TRUE
     /\ Tick
     /\ UNCHANGED <<alive, endRead, hold, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, file, applied, ever,
                    posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 \* The framework reads the turn's end; every once rule leaves the file.
 ReadEnd ==
@@ -443,29 +535,34 @@ ReadEnd ==
     /\ UNCHANGED <<alive, turnOver, hold, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, applied, ever, posts,
                    writtenAt, runs, token, seen>>
+    /\ UNCHANGED f588
 
 LoseOpen == [c \in Calls |-> IF Open(c) THEN "lost" ELSE hold[c]]
+
+LoseAgain == [c \in Calls |-> IF again[c] = "held" THEN "lost" ELSE again[c]]
 
 \* The framework restarts: every open hold ends with no response, and its
 \* dialog stays. Claims and rules outlive it.
 Restart ==
-    /\ \E c \in Calls : Open(c)
+    /\ \E c \in Calls : Open(c) \/ again[c] = "held"
     /\ hold' = LoseOpen
+    /\ again' = LoseAgain
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, file, applied, ever,
-                   posts, writtenAt, runs, token, seen>>
+                   posts, writtenAt, runs, token, seen, held, againAt, said>>
 
 \* The session ends: its holds are lost and its dialogs gone.
 End ==
     /\ alive
     /\ alive' = FALSE
     /\ hold' = LoseOpen
+    /\ again' = LoseAgain
     /\ dialog' = [c \in Calls |-> FALSE]
     /\ Tick
     /\ UNCHANGED <<turnOver, endRead, heldAt, decidedAt, answer, responses, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
-                   writtenAt, runs, token, seen>>
+                   writtenAt, runs, token, seen, held, againAt, said>>
 
 \* Every step but a refusal clears the last one, so `refused` names only the
 \* refusal of the step before.
@@ -477,6 +574,7 @@ Moves ==
           \/ \E c \in Calls :
                \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
                \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
+               \/ DenyAgain(c) \/ PressAgain(c) \/ DenyHeldAgain(c)
                \/ \E actor \in {"operator", "parent"}, choice \in Choices :
                     Decide(c, actor, choice)
 
@@ -502,6 +600,9 @@ TypeOK ==
     /\ file \subseteq Calls /\ applied \subseteq Calls
     /\ posts \subseteq 0..MaxTime
     /\ refused = NoRefusal \/ (refused.c \in Calls /\ refused.why \in Whys)
+    /\ held \subseteq Holds
+    /\ again \in [Calls -> {"none", "held", "retry", "denied", "lost"}]
+    /\ said \subseteq [c : Calls, answer : {"already", "classifier_holds"}]
 
 \* Claude Code reads at most one response per hold.
 OneResponse == \A c \in Calls : responses[c] <= 1
@@ -563,5 +664,13 @@ OnceRunsOnce == \A c \in Calls : mode[c] = "once" => runs[c] <= 1
 \* A once rule is gone once its run or the turn's end is read.
 OnceGone ==
     \A c \in Calls : mode[c] = "once" /\ (seen[c] \/ endRead) => c \notin file
+
+\* A retry under its applied rule is denied again only when the classifier
+\* holds the call (F-588): the rule is in a form the call's check matches.
+DeniedAgainOnlyHeld == \A c \in Calls : again[c] # "none" => c \in held
+
+\* A press on it says the classifier holds the call only when it does.
+ClassifierHoldsTrue ==
+    \A s \in said : s.answer = "classifier_holds" => s.c \in held
 
 =============================================================================

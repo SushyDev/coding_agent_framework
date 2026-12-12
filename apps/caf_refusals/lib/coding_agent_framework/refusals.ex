@@ -135,15 +135,24 @@ defmodule CodingAgentFramework.Refusals do
   (another live agent works there, so the rule would reach it too), `:not_git`, `:tracked` (git
   tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
   `{:allowed, rule_id}` (a rule not removed, `rule_id`, already puts the same text in the same
-  file, as when one command was refused twice; it applies, and writing it again would change
-  nothing to read back), `{:removing, rule_id}` (rule `rule_id`'s removal of the same text from
-  the same file still waits on its read-back, and one change could read back both writes; once
-  it settles, read back or unknown, the text may be written), or `Acts`' `{:already_claimed,
-  by}` for a refusal allowed before.
-  Otherwise answers `{:ok,
-  %{rule_id: id, rule: text}}` once the session read the rule back and the retry notice is
-  stored, or `{:unknown, :no_read_back}` with no notice by `wait:` ms (#{@read_back} by
-  default): the rule stays written and listed. The act in `Acts` is settled by that answer.
+  file and its session has not read it back: writing it again would change nothing to read
+  back), `{:removing, rule_id}` (rule `rule_id`'s removal of the same text from the same file
+  still waits on its read-back, and one change could read back both writes; once it settles,
+  read back or unknown, the text may be written), `:classifier_holds` (F-588: rule `rule_id`
+  puts the same text in the same file, its session read it back, and the call was refused
+  after that, so the rule was in force and auto mode's classifier refused the call all the
+  same; no rule lets it through, and nothing is written), or `Acts`' `{:already_claimed, by}`
+  for a refusal allowed before.
+  Otherwise answers `{:ok, %{rule_id: id, rule: text}}` once the session read the rule back
+  and the retry notice is stored, or `{:unknown, :no_read_back}` with no notice by `wait:` ms
+  (#{@read_back} by default): the rule stays written and listed. The act in `Acts` is settled
+  by that answer.
+
+  A refusal of a call whose rule is in force, read back after the refusal, is decided with
+  nothing written (F-588): the act is claimed, the retry notice stored under its key, and it
+  answers `{:ok, %{rule_id: id, rule: text, already: true}}`, `id` the rule's row, or
+  `{:unknown, {:notice, reason}}` when the notice was not stored. The same command refused
+  twice before the read-back is one such case.
 
       Refusals.allow_action(refusals, "operator", "app-unit", "refusal:work:s1:toolu_1")
       #=> {:ok, %{rule_id: 3, rule: "Bash(mix test --only unit)"}}
@@ -171,6 +180,10 @@ defmodule CodingAgentFramework.Refusals do
     read the rule back by `wait:`. Then the hold answers no retry at once (F-500,
     `BlockedCall.tla`'s `GiveUp`): the denial stands, the rule stays written and listed, and the
     call is decided, so neither a second decision nor an allow of its refusal row is taken.
+    A call whose rule is in force and was read back is decided as `allow_action/5` decides
+    it, with nothing written: denied before the read-back, the hold answers `retry` at once
+    and the answer is `{:ok, %{rule_id: id, rule: text, already: true}}`; denied after it,
+    `{:refused, :classifier_holds}`, the hold left for a deny.
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
     `Mailbox.notify/4`, under the key `deny:<refusal_id>`, after who denied it: option
     `denier:`, "The operator" unless given (a parent's deny through `MCP`, F-567, names its
@@ -429,7 +442,7 @@ defmodule CodingAgentFramework.Refusals do
          {:ok, git} <- Settings.git(cwd),
          path = Settings.path(cwd),
          {:ok, _} <- Settings.read(path),
-         :ok <- not_allowed(s, path, rule),
+         :ok <- not_allowed(s, path, rule, refusal),
          refusal_id = refusal.refusal_id,
          detail = %{refusal_id: refusal_id, rule: rule, hold: hold},
          act_name = if(hold, do: "allow_held", else: "allow_action"),
@@ -468,8 +481,53 @@ defmodule CodingAgentFramework.Refusals do
           {:reply, failed, s}
       end
     else
+      {:in_force, allowed} -> {:reply, already(s, by, agent, refusal, hold, allowed), s}
       {:refused, _} = refused -> {:reply, refused, s}
       {:unknown, _} = unknown -> {:reply, unknown, s}
+    end
+  end
+
+  # Allow.tla's PressAgain and BlockedCall.tla's PressAgain answering `already`: the call was
+  # refused before its rule, in force, was read back, so its retry runs. The act is claimed and
+  # nothing is written; the agent is told to retry, by the notice or by the hold's `retry`. A
+  # hold that ended before its answer leaves the call undecided, as `deny_held/6`'s does.
+  defp already(s, by, agent, refusal, hold, allowed) do
+    ok = {:ok, %{rule_id: allowed.id, rule: allowed.rule, already: true}}
+
+    detail = %{
+      refusal_id: refusal.refusal_id,
+      rule: allowed.rule,
+      hold: hold,
+      rule_id: allowed.id
+    }
+
+    act_name = if(hold, do: "allow_held", else: "allow_action")
+    key = "allow:" <> refusal.refusal_id
+
+    with {:ok, act} <- Acts.claim(s.acts, by, agent, key, act_name, detail: detail) do
+      answer =
+        if hold do
+          case Intake.answer(s.intake, hold, :retry, by: by, timeout: @timeout) do
+            {:ok, :sent} -> ok
+            {:refused, _} = refused -> {:free, refused}
+            {_, reason} -> {:unknown, {:retry, reason}}
+          end
+        else
+          case notify(s, agent, notice(Map.put(refusal, :rule, allowed.rule)), key) do
+            {:ok, _} -> ok
+            {_, reason} -> {:unknown, {:notice, reason}}
+          end
+        end
+
+      case answer do
+        {:free, refused} ->
+          Acts.settle(s.acts, act, :not_verified, answer: refused, free: true)
+          refused
+
+        answer ->
+          Acts.answered(s.acts, act, answer)
+          answer
+      end
     end
   end
 
@@ -521,6 +579,7 @@ defmodule CodingAgentFramework.Refusals do
          refusal_id: "refusal:#{row.account}:#{row.session_id}:#{tool_use_id}",
          account: row.account,
          session_id: row.session_id,
+         at: row.held_at || row.written_at,
          tool_name: event["tool_name"],
          tool_input: input,
          tool_input_cut: cut
@@ -660,10 +719,16 @@ defmodule CodingAgentFramework.Refusals do
 
   # F-385's new-5: the file holds a text once, so writing it again changes nothing, Claude Code
   # posts no `ConfigChange`, and the act could only expire. The live row that wrote it answers.
+  # F-588: once that row was read back, the press is decided by when the call was refused. A
+  # refusal after the read-back's post came while the session applied the rule (it applies a
+  # change before it posts), so the classifier holds the call. One before it may be the same
+  # call refused before the rule applied: `in_force`, and its retry runs. The call the row
+  # allowed is `in_force` too, and its claim answers that it was decided. Both times are the
+  # host's wall-clock ms: the transcript's, or the hold's, and the post's receipt.
   # F-389's new-2: while a removal of the text still waits on its read-back, Claude Code may
   # fold that write and this one into one change, and one post would read back both; the
   # removal answers until it settles.
-  defp not_allowed(s, path, rule) do
+  defp not_allowed(s, path, rule, refusal) do
     rows =
       s.db
       |> Table.allowed_rows(s.host, nil, nil)
@@ -673,9 +738,19 @@ defmodule CodingAgentFramework.Refusals do
     removing = Enum.filter(rows, &(&1.removed_at != nil and &1.remove_state == "waiting"))
 
     case {List.last(live), List.last(removing)} do
-      {%{id: id}, _} -> {:refused, {:allowed, id}}
-      {nil, %{id: id}} -> {:refused, {:removing, id}}
-      {nil, nil} -> :ok
+      {%{read_at: read} = row, _} when is_integer(read) ->
+        if refusal.refusal_id != row.refusal_id and is_integer(refusal.at) and refusal.at > read,
+          do: {:refused, :classifier_holds},
+          else: {:in_force, row}
+
+      {%{id: id}, _} ->
+        {:refused, {:allowed, id}}
+
+      {nil, %{id: id}} ->
+        {:refused, {:removing, id}}
+
+      {nil, nil} ->
+        :ok
     end
   end
 

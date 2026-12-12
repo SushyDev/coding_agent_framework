@@ -195,6 +195,8 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     say(claude, "u1", "bash mix test --only unit")
     until(claude, ~s("uuid":"r-u1"))
     {task, hold} = deny(c, "toolu_7", "mix test --only unit")
+    # The same command denied again before the approval, as a second subagent's call would be.
+    {before_task, before} = deny(c, "toolu_10", "mix test --only unit")
 
     assert {:ok, %{rule_id: rule_id, rule: "Bash(mix test --only unit)"}} =
              Refusals.decide_held(c.refusals, "op", "app-unit", hold, :allow,
@@ -216,8 +218,8 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     until(claude, ~s("uuid":"r-u2"))
     assert "ran mix test --only unit" in HeadlessStandIn.taken(c.dir)
 
-    # The refusal row the transcript shows next is the same call: its rule is there already.
-    assert {:refused, {:allowed, ^rule_id}} =
+    # The refusal row the transcript shows next is the same call: it was decided.
+    assert {:refused, {:already_claimed, "op"}} =
              Refusals.allow_action(
                c.refusals,
                "op",
@@ -225,8 +227,29 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
                refusal(c, "toolu_7", "mix test --only unit")
              )
 
+    # F-588: the hold denied before the read-back is decided by the rule in force, with nothing
+    # written, and answers retry.
+    assert {:ok, %{rule_id: ^rule_id, already: true}} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", before, :allow)
+
+    assert output(before_task)["hookSpecificOutput"]["retry"] == true
+
+    # A hold denied after the read-back was denied under the rule: the classifier holds it. The
+    # allow writes nothing and leaves the hold, and a deny decides it.
+    {after_task, later} = deny(c, "toolu_11", "mix test --only unit")
+
+    assert {:refused, :classifier_holds} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", later, :allow)
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", later, {:deny, "Held."})
+
+    assert output(after_task)["hookSpecificOutput"]["retry"] == false
+    assert_received {:notice, "app-unit", _, "deny:refusal:work:s1:toolu_11"}
+
     {:ok, rows} = Acts.rows(c.acts, act: "allow_held")
-    assert [%{actor: "op", target: "app-unit", outcome: "verified"}] = rows
+    assert [%{outcome: "verified"}, %{outcome: "verified"}] = rows
+    assert Enum.all?(rows, &(&1.actor == "op" and &1.target == "app-unit"))
 
     assert get_in(JSON.decode!(File.read!(Settings.path(c.work))), ["permissions", "allow"]) ==
              ["Bash(mix test --only unit)"]

@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
              {:ok, "Bash(mix test --only real)"}
 
     assert Rule.text(row("Edit", %{"file_path" => "/w/a.ex"})) == {:ok, "Edit(//w/a.ex)"}
-    assert Rule.text(row("Write", %{"file_path" => "/w/b.md"})) == {:ok, "Write(//w/b.md)"}
+    # A Write's rule is an Edit rule: 2.1.322 matches no `Write(...)` rule (F-588).
+    assert Rule.text(row("Write", %{"file_path" => "/w/b.md"})) == {:ok, "Edit(//w/b.md)"}
 
     assert Rule.text(row("Read", %{"file_path" => "/w/c (2).txt"})) ==
              {:ok, ~S"Read(//w/c \(2\).txt)"}
@@ -114,23 +115,25 @@ defmodule CodingAgentFramework.Refusals.RuleTest do
               url <- text(),
               server <- string(:alphanumeric, min_length: 1),
               name <- string(:alphanumeric, min_length: 1) do
+      # Each case: the call's tool, its input, the rule's tool and the rule's content. A Write
+      # call's rule is an Edit rule (F-588).
       cases = [
-        {"Bash", %{"command" => command}, command},
-        {"Edit", %{"file_path" => "/" <> path}, "//" <> path},
-        {"Write", %{"file_path" => "/" <> path}, "//" <> path},
-        {"Read", %{"file_path" => "/" <> path}, "//" <> path},
-        {"Artifact", %{"url" => url}, "url:" <> url},
-        {"mcp__#{server}__#{name}", %{"x" => command}, nil}
+        {"Bash", %{"command" => command}, "Bash", command},
+        {"Edit", %{"file_path" => "/" <> path}, "Edit", "//" <> path},
+        {"Write", %{"file_path" => "/" <> path}, "Edit", "//" <> path},
+        {"Read", %{"file_path" => "/" <> path}, "Read", "//" <> path},
+        {"Artifact", %{"url" => url}, "Artifact", "url:" <> url},
+        {"mcp__#{server}__#{name}", %{"x" => command}, "mcp__#{server}__#{name}", nil}
       ]
 
-      for {tool, input, content} <- cases do
-        case Rule.text(row(tool, input)) do
+      for {call, input, tool, content} <- cases do
+        case Rule.text(row(call, input)) do
           {:ok, rule} ->
             assert Rule.parse(rule) == {:ok, {tool, content}}, rule
 
           {:refused, {:no_narrow_rule, :glob_path}} ->
             # Only a path with `\` is refused here: the text holds no other glob or star.
-            assert tool in ~w(Edit Write Read) and String.contains?(path, "\\")
+            assert call in ~w(Edit Write Read) and String.contains?(path, "\\")
         end
       end
     end

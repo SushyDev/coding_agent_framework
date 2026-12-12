@@ -38,6 +38,12 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     <command>` in `taken`, unless the session applies an allow rule `Bash(<command>)`, written
     as `Refusals.Rule.text/1` writes it, when it runs (`ran <command>`); either way the turn
     ends;
+  - a message whose text is `write <absolute path>` is a `Write` of that path, refused as auto
+    mode's classifier refuses it (`decision_reason_type` `classifier`, `refused write <path>`
+    in `taken`) unless the session applies the allow rule `Edit(/<path>)`, when it runs
+    (`wrote <path>`). As in 2.1.322, only an `Edit` rule lets a Write past the classifier: a
+    `Write(/<path>)` rule changes nothing (F-588, `caf_real`'s `ClassifierAllowTest`). The
+    stand-in plays no classifier that holds a call under its rule; either way the turn ends;
   - written with `local_settings: true` (F-384), it watches `<cwd>/.claude/settings.local.json`
     as Claude Code 2.1.322 does (F-382): it reads the file at its start, and once the file has
     changed and then been still for 1 s (`awaitWriteFinish:{stabilityThreshold:n,
@@ -257,6 +263,17 @@ defmodule CodingAgentFramework.HeadlessStandIn do
               else
                 ev '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"tu-'"$u"'","decision_reason_type":"rule","message":"Permission to use Bash with command '"$c"' has been denied.","session_id":"'"$sid"'"}'
                 rec "refused $c"
+              fi
+              turn_end "$u" ;;
+            *'"content":"write /'*|*'"content":"From '*'): write /'*)
+              # A Write: run under an applied Edit rule, the one form 2.1.322's file check
+              # matches (F-588), else refused as auto mode's classifier refuses it.
+              p=$(field content); p=${p#From *): }; p=${p#write }
+              if allowed "Edit(/$(esc "$p"))"; then
+                rec "wrote $p"
+              else
+                ev '{"type":"system","subtype":"permission_denied","tool_name":"Write","tool_use_id":"tu-'"$u"'","decision_reason_type":"classifier","message":"Permission for this action was denied by the Claude Code auto mode classifier. Reason: the stand-in holds it.","session_id":"'"$sid"'"}'
+                rec "refused write $p"
               fi
               turn_end "$u" ;;
             *) turn_end "$u" ;;
