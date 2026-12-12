@@ -482,6 +482,20 @@ defmodule CodingAgentFramework.RepoActsTest do
       end
     end
 
+    test "a holder's land over a record written by hand answers exists, never replaces it", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+
+      # Another session took 8 by hand: through the act it is refused, and its push outside
+      # the framework reaches origin anyway.
+      assert land(c, repos, "m2", "K-8-hand.md") == {:refused, {:reserved_by, "m1", "K-8"}}
+      File.write!(Path.join(c.work, "facts/K-8-hand.md"), "by hand")
+      commit!(c.git, c.work, "by hand")
+
+      assert land(c, repos, "m1", "K-8.md") == {:refused, {:exists, "facts/K-8-hand.md"}}
+      assert at_origin(c, "facts/K-8-hand.md") == "by hand"
+    end
+
     test "a land of a number never handed out is refused", c do
       repos = c.start.(%{})
 
