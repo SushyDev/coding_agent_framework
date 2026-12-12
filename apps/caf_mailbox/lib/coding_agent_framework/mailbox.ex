@@ -139,8 +139,9 @@ defmodule CodingAgentFramework.Mailbox do
   handed on by itself, so it starts no turn. The next waking row to the same addressee carries
   it, by any transport but `call`: its text goes ahead of that row's, with its own delivery
   mark, in the order the rows are picked. It is marked `sending`, `via` `"ride"`, `at` that
-  row's id, and settles as that row settles: delivered, `unknown`, or else due again, first. It
-  asks for no answer and holds no end (`open_to/3` leaves it out while `queued`).
+  row's id, and settles as that row settles: delivered, `unknown`, or else due again, first. A
+  quiet `now` row is also taken by a tool call's context (F-591). It asks for no answer and
+  holds no end (`open_to/3` leaves it out while `queued`).
 
   **Answers.** A delivered message's turn ends with a `result` that names its uuid; that
   result's text is stored as a reply from the delegate to the message's sender (to its parent,
@@ -335,8 +336,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   Option `:wake`: a boolean, true by default, else `{:refused, {:bad, :wake}}`. A message sent
   with `wake: false` is quiet (F-488): it never starts a turn by itself. It rides the next row
-  that wakes its addressee, ahead of that row's text, and no turn answers it. A tool call's
-  context never takes it, whatever its mode.
+  that wakes its addressee, ahead of that row's text, and no turn answers it. A quiet `now` row
+  also goes into a running turn at its next tool call, as any `now` row (F-591): a tool call
+  starts no turn, so a turn of the addressee's own, or a person's, takes it.
 
       Mailbox.message(mailbox, "app-fix", "app-main", "Done.", key: "done")
       #=> {:ok, {:queued, 6}}
@@ -2507,7 +2509,7 @@ defmodule CodingAgentFramework.Mailbox do
     cond do
       # EndedFirst: queued rows only; a sending one is settled first.
       match?(%{gone: true, ending: true}, fold) ->
-        for %{status: "queued"} = m <- rows, do: end_row(s, m, "its session ended")
+        for %{status: "queued"} = m <- rows, do: end_row(s, m, session_ended(srow))
         s
 
       # One row in flight per addressee, and a quiet row never by itself (F-488).
@@ -2570,8 +2572,24 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   defp ended_why(%{status: "refused"}), do: "its start was refused"
-  defp ended_why(%{reason: reason}) when is_binary(reason), do: "it ended (#{reason})"
-  defp ended_why(_srow), do: "it ended"
+
+  defp ended_why(%{reason: reason} = srow) when is_binary(reason),
+    do: "#{session_ended(srow)} (#{reason})"
+
+  defp ended_why(srow), do: session_ended(srow)
+
+  # The session the notice is about, by its id and the time it ended (F-591): a later start of
+  # the same name runs another session, so "it ended" alone reads as that one's end.
+  defp session_ended(srow) do
+    id = if is_binary(srow.session_id), do: " #{srow.session_id}", else: ""
+
+    at =
+      if is_integer(srow.ended_at),
+        do: " at #{srow.ended_at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()}",
+        else: ""
+
+    "its session#{id} ended#{at}"
+  end
 
   # F-556: a message to a delegate that ended is refused at send, so its sender learns at once
   # that it must start it again. A brief stored since the end is a later start's, under way:
@@ -2880,13 +2898,12 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The `now` rows to take, each with its text as a waiter's, in order while they fit in `room`
   # with a blank line between: the first that does not fit, whose frame is refused, or that a
-  # hand-on holds, stops the take, so none goes before a row stored earlier. A quiet row is
-  # left for a waking row to carry (F-488).
+  # hand-on holds, stops the take, so none goes before a row stored earlier. A quiet row is taken
+  # too (F-591): a tool call starts no turn, and a delegate that only takes turns of its own
+  # would else never get it.
   defp now_rows(s, rows, handing, room) do
     rows
-    |> Enum.filter(
-      &(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg" and not quiet?(&1))
-    )
+    |> Enum.filter(&(&1.status == "queued" and &1.mode == "now" and &1.kind == "msg"))
     |> Enum.reduce_while({[], -2}, fn m, {taken, used} ->
       with false <- MapSet.member?(handing, m.id),
            {:ok, framed} <- framed(s, m),

@@ -300,6 +300,13 @@
 (* quiet row waits for the next carrier (F-488's findings). QuietWakes     *)
 (* marks a quiet row alone, and its turn starts with it; QuietDropped       *)
 (* settles the rides at the mark but leaves them out of the text.          *)
+(*                                                                         *)
+(* A quiet now row (F-591) is also taken by a tool call's context, as any  *)
+(* now row: a turn that runs, its own or a person's, takes it at its next  *)
+(* tool call. A tool call starts no turn, so the row stays quiet. Before   *)
+(* F-591 the take left it for a waking row, and a delegate that took turns *)
+(* of its own but got no waking row never got it (QuietSkipped: the take  *)
+(* skips quiet rows, and QuietByToolCall and WorkingGets fail).            *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -374,7 +381,8 @@ Breaks == {
     "UnknownUnread",         \* an unknown now row is due again once its turn ended, its marker unread (F-458)
     "ScreenAgain",           \* a typed write the screen refused is typed again, with no bound (F-540)
     "QuietWakes",            \* a quiet row is marked by itself, and starts a turn (F-488)
-    "QuietDropped"           \* a quiet row is settled at its carrier's mark, its text left out (F-488)
+    "QuietDropped",          \* a quiet row is settled at its carrier's mark, its text left out (F-488)
+    "QuietSkipped"           \* a tool call's context skips quiet now rows, as before F-591
 }
 
 ASSUME Break \in Breaks
@@ -863,8 +871,11 @@ Expire(i) ==
 -----------------------------------------------------------------------------
 (* Now rows (F-458) *)
 
-\* The now rows due to a, which a's held PostToolUse hook may take.
-ToolContextDue(a) == {i \in To(a) : i \in NowIds /\ row[i].st = "due"}
+\* The now rows due to a, which a's held PostToolUse hook may take, quiet
+\* or not (F-591). QuietSkipped leaves the quiet ones for a waking row.
+ToolContextDue(a) ==
+    {i \in To(a) : /\ i \in NowIds /\ row[i].st = "due"
+                   /\ ~(row[i].quiet /\ Break = "QuietSkipped")}
 
 \* The rows of a set, in the order of their ids.
 InIdOrder(S) == [k \in 1..Cardinality(S) |-> CHOOSE i \in S : Cardinality({j \in S : j <= i}) = k]
@@ -1370,13 +1381,13 @@ Init ==
 Mailbox(A) == A /\ UNCHANGED <<avars, alone>>
 
 \* A sender stores a row; the first to a headless session is its brief. A
-\* message may be quiet (F-488), a brief never. A quiet row is never a now row:
-\* a tool call's context takes none, so it waits for a waking row as any.
+\* message may be quiet (F-488), a brief never. A quiet row may be a now row
+\* (F-591): a tool call's context takes it, and else a waking row carries it.
 Sends(i, s, a) ==
     LET kind == IF a \in Headless \cup Launched /\ To(a) = {} THEN "brief" ELSE "msg" IN
     /\ i <= MaxSent /\ ~over[a]
     /\ up /\ row[i].st = "none" /\ i = NextId
-    /\ \E quiet \in IF Quiets /\ kind = "msg" /\ i \notin NowIds THEN BOOLEAN ELSE {FALSE} :
+    /\ \E quiet \in IF Quiets /\ kind = "msg" THEN BOOLEAN ELSE {FALSE} :
           row' = [row EXCEPT ![i] = [NoRow EXCEPT !.from = s, !.to = a, !.kind = kind, !.re = i,
                                                   !.src = NoResult, !.st = "due",
                                                   !.quiet = quiet]]
@@ -1807,8 +1818,11 @@ UndeliveredTold ==
 WakeOnce == \A i \in Ids : row[i].wakes <= 1
 
 \* Quiet rows (F-488). A quiet row is delivered exactly once: a delivered
-\* one is in its addressee's transcript once. QuietDropped breaks it.
-QuietOnce == \A i \in Ids : row[i].quiet /\ row[i].st = "delivered" => Count(i) = 1
+\* one is in its addressee's transcript once, or, as any now row, its hook's
+\* answer was lost after its write (F-591). QuietDropped breaks it.
+QuietOnce ==
+    \A i \in Ids : row[i].quiet /\ row[i].st = "delivered" =>
+        Count(i) = 1 \/ (Count(i) = 0 /\ <<i, "hook">> \in lost)
 
 \* A quiet row never starts a turn: no take hands it on by itself.
 \* QuietWakes breaks it.
@@ -1817,20 +1831,35 @@ QuietNeverWakes == "quiet woke" \notin wrong
 \* A quiet row goes in no later than the start of the next turn Mailbox
 \* hands its addressee: while a waking row is in flight to it, by any
 \* transport but a call, no quiet row it could carry is left due ahead of it.
+\* A tool call's context starts no turn: QuietByToolCall is its rule.
 QuietByNextTurn ==
     \A c \in Ids :
-        row[c].st = "sending" /\ row[c].via \notin {"ride", "call"} /\ ~row[c].quiet
+        row[c].st = "sending" /\ row[c].via \notin {"ride", "call", "tool_context"}
+          /\ ~row[c].quiet
           => ~\E q \in To(row[c].to) :
                  /\ row[q].st = "due" /\ row[q].quiet /\ Ahead(q, c)
                  /\ ~\E j \in To(row[c].to) : row[j].st = "due" /\ ~row[j].quiet /\ Precedes(j, q)
 
 \* A quiet row is never dropped: ended only once its addressee ended,
-\* unknown only by a forced end, and never given up on.
+\* unknown only by a forced end or as a now row whose write is not known
+\* (its marker settles it, F-591), and never given up on.
 QuietKept ==
     \A i \in Ids : row[i].quiet =>
         /\ row[i].st = "ended" => over[row[i].to]
-        /\ row[i].st = "unknown" => row[i].to \in forced
+        /\ row[i].st = "unknown" => row[i].to \in forced \/ ToolContextUnknown(i)
         /\ row[i].st # "undelivered"
+
+\* A quiet now row goes in with its addressee's next tool call (F-591): a
+\* take of a tool call's context leaves no quiet now row to it due ahead of
+\* a row it takes. A step, not a state: a row taken with it may be due again
+\* later (a lost write, then its marker unread) while the other still reads
+\* sending. QuietSkipped breaks it.
+QuietByToolCall ==
+    [][\A c \in Ids :
+         (/\ row[c].st = "due"
+          /\ row'[c].st \in {"sending", "delivered"} /\ row'[c].via = "tool_context")
+           => ~\E q \in To(row[c].to) :
+                  q \in NowIds /\ row'[q].quiet /\ row'[q].st = "due" /\ q < c]_vars
 
 \* A quiet row due while a waking row its addressee will take is due, one
 \* that does not go before it, goes in or ends with its addressee.

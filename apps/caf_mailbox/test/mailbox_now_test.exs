@@ -205,21 +205,27 @@ defmodule CodingAgentFramework.MailboxNowTest do
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
   end
 
-  # A quiet row waits for a waking row to carry it (F-488): a tool call's context takes none,
-  # whatever its mode, and takes the `now` row behind it.
-  test "a take leaves a quiet row for a waking row", ctx do
+  # Delivery.tla's QuietByToolCall (F-591): a quiet `now` row goes into a running turn at its
+  # next tool call, as any `now` row, though no waking row ever comes; the turn need not be one
+  # Mailbox started. It goes in once and asks for no answer. A quiet `next_turn` row still waits
+  # for a waking row.
+  test "a quiet `now` row goes in at a running turn's next tool call", ctx do
     main = main(ctx)
 
     {:ok, {:queued, quiet}} =
       Mailbox.message(ctx.mailbox, "d1", "main", "Quiet.", mode: :now, wake: false)
 
-    assert {:ok, :none} = Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
-    {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "Now.", mode: :now)
+    {:ok, {:queued, later}} =
+      Mailbox.message(ctx.mailbox, "d1", "main", "Later.", mode: :next_turn, wake: false)
 
-    assert {:ok, %{ids: [^one]}} =
-             Mailbox.tool_context(ctx.mailbox, "main", main.sid, 10_000, later())
+    %{uuid: uuid} = Table.get(ctx.mtable, quiet)
+    assert tool_call(ctx, main, "t1") == "From d1 (message): Quiet.\n\n[delivery #{uuid}]"
+    assert {:ok, %{via: "tool_context"}} = until(ctx, quiet, &(&1.status == "delivered"))
+    assert tool_call(ctx, main, "t2") == nil
+    assert %{status: "queued", via: nil, wake: 0} = Table.get(ctx.mtable, later)
 
-    assert %{status: "queued", wake: 0} = Table.get(ctx.mtable, quiet)
+    assert {:refused, :not_a_message} =
+             Mailbox.answered(ctx.mailbox, "main", uuid, {:reply, "Ok."})
   end
 
   # ToolContextTake's guard: no row to the agent in flight, a `now` row taken or a queued row a

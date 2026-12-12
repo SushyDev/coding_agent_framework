@@ -395,7 +395,9 @@ defmodule CodingAgentFramework.MCP do
           "comes; to an idle agent it goes at once) or `next_turn`: it waits for the agent's " <>
           "turn to end. A null `mode` is the default. A message to an agent whose process " <>
           "runs never expires. Set `wake: false` when no reply is needed: the message never " <>
-          "starts the recipient's turn and goes in with its next one.",
+          "starts the recipient's turn. With `now` it goes into the recipient's next running " <>
+          "turn at a tool call; else it goes in with the next message that wakes it. If the " <>
+          "recipient ends first, it is not delivered, and you are told.",
       inputSchema: %{
         type: "object",
         properties: %{

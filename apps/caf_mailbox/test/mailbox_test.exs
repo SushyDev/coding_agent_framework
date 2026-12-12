@@ -224,7 +224,7 @@ defmodule CodingAgentFramework.MailboxTest do
     assert %{from_agent: "framework", to_agent: "main", kind: "notice", text: text} =
              Table.answer(ctx.mtable, "key:ended:" <> late)
 
-    assert text =~ "not delivered: message #{id} to d1: its session ended"
+    assert text =~ "not delivered: message #{id} to d1: its session #{sid} ended"
     assert text =~ "Start d1 again"
 
     # A start that was refused: Delegates says so, and its brief never goes.
@@ -350,7 +350,9 @@ defmodule CodingAgentFramework.MailboxTest do
     assert %{to_agent: "main", kind: "notice", text: text} =
              Table.answer(ctx.mtable, "key:ended:" <> stranded.uuid)
 
-    assert text =~ "not delivered: message #{lost} to d1: it ended"
+    # F-591: it names the session that ended and when, so a later start of d1 reads apart.
+    ended = at |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+    assert text =~ "not delivered: message #{lost} to d1: its session #{sid} ended at #{ended}"
   end
 
   # Sessions settles the stopped row at a cue; until then the end is refused.
