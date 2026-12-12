@@ -186,9 +186,14 @@ section. An app shows its own words; across the seam it uses these.
   one key, `Delegates.fix_state/3`'s state, read the same way by each path: its parent's or
   the operator's fixes, the inbox's `end`, way out and `leave`, and its own end. While one is in
   flight, any other is refused `{:claimed, by}` (F-569, `DelegateClaim.tla`). Each path takes it
-  through `Acts.fix/6`, but the own end, which claims it inside `Delegates`. A move still claims
-  its own key (F-569's new-1): once it began, a stop of its delegate is refused `{:moving,
-  phase}` by `Delegates`'s check instead.
+  through `Acts.fix/6`, but the own end, which claims it inside `Delegates`. A move of a
+  delegate claims that key too (F-580): MCP's `move` reads it and `Mover` claims it as the
+  move's act (`key:`), refused `{:claimed, by}` while another path holds it. The move holds it
+  from its answer until its act settles, while the process stops and starts under it: while
+  the act is open, `fix_state/3` answers `{:claimed, by}`, the move's actor, to every path.
+  Once the act settled, moved, refused or unknown, the state names that move (`moved`), so the
+  key the move kept is never the one the next act claims. A main session's move, and the limit
+  healer's of any agent, still claim a key of their own (F-580's new-1 and new-2).
 - **Delivery**: text the framework hands an agent (a message, a reply, a notice, a report, a
   delegate's brief and its word to go on after a resume, the app's word), one row in `Mailbox`,
   marked before it goes and settled from evidence after (F-122's new-4). A message's row is
@@ -5433,7 +5438,12 @@ and `Break_Claim_FreeActed` (a row that acted freed too) breaks `OneActPerState`
 did) breaks `OneActPerState` too. `DelegateClaim.tla` (F-569) models the paths that act on one
 delegate, each claiming its state and acting only while it is current: `OneInFlight` holds,
 and `Break_DelegateClaim_TwoKeys` (the own end keyed on its own state, as before F-569) breaks
-it.
+it. Its move (F-580, `DelegateClaim_Move`) claims the same state, read one step before, and
+holds it while the state moves: `MoveAlone` (no other act runs while a move holds the
+delegate) and `MoveFreesKey` (once no move holds it, no key a move kept is the state read)
+hold. `Break_DelegateClaim_MoveOwnKey` (the move on a key of its own, as before F-580) breaks
+`MoveAlone`, and `Break_DelegateClaim_MoveKeepsKey` (a settled move leaves the state as it was)
+breaks `MoveFreesKey`.
 
 `Menu.tla` (F-198) models a numbered menu no rule names on a running interactive session's
 screen: the pane read into the row's menu, a person's answer by a label or `esc` marked before

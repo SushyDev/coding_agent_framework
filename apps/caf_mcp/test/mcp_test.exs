@@ -164,10 +164,14 @@ defmodule CodingAgentFramework.MCPTest do
       end
     end
 
-    # A `Delegates` too busy to read a fix's state within its bound (F-269's new-2).
+    # A `Delegates` too busy to read a fix's state within its bound (F-269's new-2), but for
+    # `app-moving`, whose state reads (F-580).
     def fix_state(test, parent, agent) do
       send(test, {:fix_state, parent, agent})
-      {:unknown, {:timeout, 15_000}}
+
+      if agent == "app-moving",
+        do: {:ok, %{id: 4, offset: 7}},
+        else: {:unknown, {:timeout, 15_000}}
     end
 
     # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
@@ -982,11 +986,16 @@ defmodule CodingAgentFramework.MCPTest do
   end
 
   # A move is a fix's act: a parent's of its delegate, never an agent's of a main session or of
-  # itself; the mover claims and settles it.
+  # itself; the mover claims and settles it. A delegate's move claims the key its fixes claim,
+  # its state as `Delegates` reads it (F-580): one whose state does not read is not asked of the
+  # mover, and its unknown is the answer.
   test "move reaches the mover only by Grants' fix check", %{mcp: mcp, tokens: t} do
     assert tool(mcp, t["app-main"], "move", %{agent: "app-fix"}) == %{"refused" => "no_mover"}
 
-    tree = [%{name: "app-main", parent: nil}, %{name: "app-fix", parent: "app-main"}]
+    tree =
+      [%{name: "app-main", parent: nil}] ++
+        for(a <- ~w(app-fix app-moving), do: %{name: a, parent: "app-main"})
+
     stand_in = {StandIn, self()}
 
     opts =
@@ -998,10 +1007,16 @@ defmodule CodingAgentFramework.MCPTest do
     moving = start_supervised!(Supervisor.child_spec({MCP, opts}, id: :moving))
     [main, fix] = for a <- ~w(app-main app-fix), do: token(elem(MCP.issue(moving, a), 1))
 
-    assert tool(moving, main, "move", %{agent: "app-fix", to: "spare"}) ==
+    assert tool(moving, main, "move", %{agent: "app-moving", to: "spare"}) ==
              %{"ok" => %{"act" => 3, "to" => "spare"}}
 
-    assert_received {:move, "app-main", "app-fix", [to: "spare"]}
+    assert_received {:fix_state, "app-main", "app-moving"}
+    assert_received {:move, "app-main", "app-moving", [to: "spare", key: %{id: 4, offset: 7}]}
+
+    assert tool(moving, main, "move", %{agent: "app-fix", to: "spare"}) ==
+             %{"unknown" => ["timeout", 15_000]}
+
+    assert_received {:fix_state, "app-main", "app-fix"}
 
     assert tool(moving, fix, "move", %{agent: "app-main"}) ==
              %{"refused" => "main_fixed_by_operator_only"}
