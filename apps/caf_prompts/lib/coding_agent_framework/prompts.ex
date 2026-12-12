@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.Prompts do
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
-  tool_name, tool_input, tool_input_cut, rule, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
+  tool_name, tool_input, tool_input_cut, rule, symptom, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
   (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`, `"denied:<intake id>"`,
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
@@ -72,6 +72,17 @@ defmodule CodingAgentFramework.Prompts do
 
       %{kind: "permission", text: "Bash ls -la", tool_name: "Bash",
         tool_input: ~s({"command":"ls -la"}), tool_input_cut: false}
+
+  **A remedy's symptom** (F-590). A `remedy` prompt's `text` is for a person, in plain
+  sentences (`CodingAgentFramework.Watch.Words`): what the symptom is, and why the healer left it
+  to a person, a time as a UTC clock time. Its `symptom` is the `Watch` row's raw `kind`,
+  `target`, `reason` (as `Store.text/1` stored it) and `remedy`, so a tool matches on those and
+  never on the text. Every other kind's `symptom` is `nil`, and so is a closed prompt's whose
+  `opened` fact was written before F-590.
+
+      %{kind: "remedy", text: "main-a is not running. Resuming it was refused: …",
+        symptom: %{kind: "absent_main", target: "main-a", remedy: "resume",
+          reason: ~s(["refused",["lease",["deadline",1797078600000]]])}}
 
   **A denial's rule** (F-514). A `denied` prompt's `"allow"` writes the call's exact rule, so
   its `rule` is that allow's verdict before the press, `Refusals.Rule.verdict/1` of its three
@@ -191,6 +202,7 @@ defmodule CodingAgentFramework.Prompts do
   alias CodingAgentFramework.Refusals.Rule
   alias CodingAgentFramework.{Sessions, Stream}
   alias CodingAgentFramework.{Store, Watch}
+  alias CodingAgentFramework.Watch.Words
   alias CodingAgentFramework.Sessions.{Agents, Dialog, Limit, Menu}
 
   @timeout 5_000
@@ -220,9 +232,18 @@ defmodule CodingAgentFramework.Prompts do
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
           rule: Rule.verdict() | nil,
+          symptom: symptom | nil,
           opened_at: integer | nil,
           deadline: integer | nil,
           hidden: %{by: String.t(), at: integer} | nil
+        }
+
+  @typedoc "A remedy prompt's raw symptom, as the `Watch` row keeps it (F-590)."
+  @type symptom :: %{
+          kind: String.t(),
+          target: String.t(),
+          reason: String.t() | nil,
+          remedy: String.t() | nil
         }
 
   @typedoc "A closed prompt, as `answered/3` says."
@@ -239,6 +260,7 @@ defmodule CodingAgentFramework.Prompts do
           tool_name: String.t() | nil,
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
+          symptom: symptom | nil,
           opened_at: integer | nil,
           choice: term,
           by: String.t() | {:framework, atom},
@@ -751,10 +773,17 @@ defmodule CodingAgentFramework.Prompts do
       tool_name: d["tool_name"],
       tool_input: d["tool_input"],
       tool_input_cut: d["tool_input_cut"],
+      # A fact written before F-590 has none: it reads `nil`.
+      symptom: fact_symptom(d["symptom"]),
       opened_at: d["opened_at"],
       deadline: d["deadline"]
     }
   end
+
+  defp fact_symptom(%{} = d),
+    do: %{kind: d["kind"], target: d["target"], reason: d["reason"], remedy: d["remedy"]}
+
+  defp fact_symptom(_none), do: nil
 
   # F-297 (`Inbox.tla`'s Rebuilt): the first read after a start knows again each prompt of this
   # host whose answer's row is open, or taken or interrupted with no `closed` fact yet: what the
@@ -903,7 +932,7 @@ defmodule CodingAgentFramework.Prompts do
         # deadline, by which a close found late is named (F-270).
         asked =
           Map.take(p, [:kind, :agent, :parent, :project, :subagent, :text, :options, :deadline])
-          |> Map.merge(Map.take(p, Map.keys(@no_tool)))
+          |> Map.merge(Map.take(p, [:symptom | Map.keys(@no_tool)]))
 
         detail = [detail: Map.merge(asked, %{prompt: p.id, opened_at: at})]
         key = [state: "opened:#{s.host}:#{p.id}"]
@@ -1183,8 +1212,9 @@ defmodule CodingAgentFramework.Prompts do
         logins(s) ++
         limits(rows) ++ starts(s)
 
-    # Only a permission names a tool (F-345); every other kind has the fields, `nil`.
-    prompts = Enum.map(prompts, &Map.merge(Map.put(@no_tool, :rule, nil), &1))
+    # Only a permission names a tool (F-345), and only a remedy a symptom (F-590); every other
+    # kind has the fields, `nil`.
+    prompts = Enum.map(prompts, &Map.merge(Map.merge(@no_tool, %{rule: nil, symptom: nil}), &1))
     prompts = prompts ++ answering(s, prompts)
     marks = marks(s, Enum.map(prompts, & &1.id))
     prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
@@ -1442,7 +1472,8 @@ defmodule CodingAgentFramework.Prompts do
         kind: "remedy",
         status: "open",
         subagent: nil,
-        text: "#{sym.kind} of #{sym.target}: #{sym.reason}; its remedy: #{sym.remedy}",
+        text: Words.remedy(sym),
+        symptom: symptom(sym),
         options: Watch.choices(sym),
         opened_at: sym.asked_at,
         deadline: nil
@@ -1464,14 +1495,13 @@ defmodule CodingAgentFramework.Prompts do
     for sym <- Watch.Table.select(s.wdb, answered, []),
         act <- [person_act(s, sym)],
         if(act, do: act.status in ["claimed", "acted"], else: sym.status == "answered") do
-      now = if act, do: "its #{act.act} is #{act.status}", else: "its healer takes it next"
-
       fields = %{
         id: "remedy:#{sym.id}",
         kind: "remedy",
         status: "answering",
         subagent: nil,
-        text: "#{sym.kind} of #{sym.target}: #{sym.answered_by} answered act; " <> now,
+        text: Words.acting(sym, act && act.status),
+        symptom: symptom(sym),
         options: Watch.choices(sym),
         opened_at: sym.asked_at,
         deadline: nil
@@ -1480,6 +1510,10 @@ defmodule CodingAgentFramework.Prompts do
       Map.merge(of(by_name[sym.target]), fields)
     end
   end
+
+  # A remedy prompt's raw symptom (F-590): the `Watch` row's kind, target, reason as stored and
+  # remedy, so a tool matches on them while `text` is for a person.
+  defp symptom(sym), do: Map.take(sym, [:kind, :target, :reason, :remedy])
 
   # The person's act of an answered state, one read of the rows (F-193's new-2): its row in
   # `Acts` by its actor and target whose detail's `symptom` is the state.

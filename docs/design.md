@@ -1202,7 +1202,10 @@ delegate's prompt opens, its parent gets one notice through `Mailbox` (kind `pro
 delegate, keyed by the prompt). The operator's `answer_startup` and `withdraw` go through it.
 F-182 added the `remedy` kind: the `Watch`'s symptom row the healer asked, open while it is
 `asked`, answered by `Watch.answer/5`; it is not told to the agent's parent, since it is the
-`Watch`'s wait, not the agent's. F-181 added the `login` kind: `Logins`' row of an account a
+`Watch`'s wait, not the agent's. F-590 writes its text in plain sentences (`Watch.Words`, a
+pure module): what the symptom is and why the healer left it, a time as a UTC clock time, and
+a reason it does not know as a generic sentence, never the raw term. The raw kind, target,
+reason and remedy stay on the prompt as `symptom`, for tools to match on. F-181 added the `login` kind: `Logins`' row of an account a
 check found not logged in, id `login:<account>:<the refused check's time>`, as a menu's id names the
 read that found it, so an account refused again after a login is a new prompt with its own id
 (F-205), no agent, answered `check` (`Logins.recheck/3`). F-563 opens it from a session's screen too:
