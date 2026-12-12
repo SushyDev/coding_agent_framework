@@ -68,7 +68,8 @@ Breaks == {
     "NoClean",       \* the turn fetches and checks out, but keeps what an act left
     "NoReaper",      \* a cut turn's program runs on
     "DropEarly",     \* a reservation ends before its deadline with no land
-    "LandAny"        \* a land runs with no check of the numbers it names
+    "LandAny",       \* a land runs with no check of the numbers it names
+    "LandUnreserved" \* the check refuses only another caller's number, not one never handed out
 }
 
 ASSUME Break \in Breaks
@@ -92,7 +93,7 @@ VARIABLES
     want,      \* c -> the number its land names, None for a next number
     owner,     \* n -> the caller it was handed to, "" before (the table's `by`)
     wrote,     \* n -> how many lands put n on the remote, at most 2
-    taken      \* the numbers a caller landed that were handed to another
+    taken      \* the numbers a caller landed that were not handed to it
 
 vars == <<now, pc, op, inside, running, checkout, dirty, remote, res, top, given, held, ends,
           want, owner, wrote, taken>>
@@ -170,7 +171,10 @@ Floor ==
 
 \* The land's check, on the remote as fetched: the number is not there yet,
 \* and it was handed to this caller, its reservation live or past its deadline.
-Owns(c, n) == Break = "LandAny" \/ (n \notin checkout /\ owner[n] = c)
+Owns(c, n) ==
+    CASE Break = "LandAny" -> TRUE
+      [] Break = "LandUnreserved" -> n \notin checkout /\ owner[n] \in {c, ""}
+      [] OTHER -> n \notin checkout /\ owner[n] = c
 
 \* The act's work: a next number, or a land, which puts the number on the
 \* remote and ends its reservation. A land the check refuses runs nothing,
@@ -193,7 +197,7 @@ Work(c) ==
                  /\ ends' = ends \cup {[how |-> "land", early |-> now < r.until] : r \in gone}
                  /\ held' = [held EXCEPT ![c] = None]
                  /\ wrote' = [wrote EXCEPT ![n] = IF @ < 2 THEN @ + 1 ELSE 2]
-                 /\ taken' = IF owner[n] \notin {"", c} THEN taken \cup {n} ELSE taken
+                 /\ taken' = IF owner[n] # c THEN taken \cup {n} ELSE taken
                  /\ UNCHANGED <<top, given, owner>>
             ELSE /\ held' = [held EXCEPT ![c] = None]
                  /\ UNCHANGED <<remote, res, ends, top, given, owner, wrote, taken>>
@@ -300,7 +304,7 @@ HeldOnce == \A n \in 1..MaxNum : given[n] <= 1
 EndsByLandOrDeadline == \A e \in ends : e.how = "land" \/ ~e.early
 
 \* A number lands once, by the caller it was handed to: no land replaces a
-\* record on the remote, and none takes another caller's number.
+\* record on the remote, and none lands a number it was not handed.
 LandsOwn == \A n \in 1..MaxNum : wrote[n] <= 1 /\ n \notin taken
 
 =============================================================================
