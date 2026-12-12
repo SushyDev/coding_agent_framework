@@ -10,6 +10,8 @@ defmodule CodingAgentFramework.CliCase do
   runs as on a subscription and makes its account calls (`docs/cli-screens.md`, Endpoints).
   `launch.claude` is a script in the home that adds the server's variables and turns telemetry
   and error reports off, then runs the pinned CLI. caf's own launch adds the updater's switch.
+  The CLI's `HOME` is a folder in the test's home too (`cli_home/1`), so no path of the host's
+  reaches it; its settings are its account's, caf's `--settings` file and the test's checkout.
 
   A test that asserts a reading caf gets wrong today asserts the right one, and is tagged
   `cli: :known_gap` and `known_gap: "<finding>"`, so `mix test.cli` (`--only cli:true`) leaves
@@ -46,7 +48,9 @@ defmodule CodingAgentFramework.CliCase do
   """
   def start_cli_tree!(name, script, opts \\ []) do
     %{home: home, api: api, claude: claude} = start_cli_home!(script, opts)
-    launch = %{"user" => TestHost.user(), "claude" => claude}
+    person = cli_home(%{home: home})
+    File.mkdir_p!(person)
+    launch = %{"user" => TestHost.user(), "claude" => claude, "home" => person}
     ctx = RealCase.start_tree!(name, & &1, %{"home" => home, "launch" => launch})
 
     if keep = System.get_env("CAF_CLI_RECORDS") do
@@ -77,6 +81,9 @@ defmodule CodingAgentFramework.CliCase do
     vars = ScriptedApi.env(api) ++ Keyword.get(opts, :env, [])
     %{home: home, api: api, claude: wrapper!(home, vars)}
   end
+
+  @doc "The CLI's `HOME` in a tree `start_cli_tree!/3` started: a folder in the test's home."
+  def cli_home(ctx), do: Path.join(ctx.home, "person")
 
   @doc "Account `account`'s config directory in the test's home."
   def config_dir(ctx, account), do: Path.join([ctx.home, "accounts", account, "claude"])

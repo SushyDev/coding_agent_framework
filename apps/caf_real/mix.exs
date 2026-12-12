@@ -29,6 +29,7 @@ defmodule CafReal.MixProject do
       {:caf_example, in_umbrella: true, only: :test},
       {:caf_surface, in_umbrella: true, only: :test},
       {:caf_mcp, in_umbrella: true, only: :test},
+      {:caf_intake, in_umbrella: true, only: :test},
       {:caf_mailbox, in_umbrella: true, only: :test},
       {:caf_mains, in_umbrella: true, only: :test},
       {:caf_sessions, in_umbrella: true, only: :test},

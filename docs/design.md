@@ -6722,7 +6722,8 @@ reads no credential and calls no API.
   `HTTPS_PROXY`, ending their TLS with an authority it makes; nothing is forwarded. Its script
   is data, and the step a request is at depends only on the script and the clock. The `:cli`
   tests live in `caf_real` and start the example app's tree through `CliCase`. Each has a home
-  under the test VM's directory, its own tmux server and placeholder credentials. Its
+  under the test VM's directory, which is also the CLI's `HOME` (F-586), its own tmux server and
+  placeholder credentials. Its
   `launch.claude` is a script that sets the server's variables, then runs the pinned CLI. Each
   asserts what caf reads: the screen, the agent's limit mark, the account's usage row and the
   prompts. A test of a reading caf gets wrong today asserts the right one and is tagged
