@@ -12,8 +12,6 @@ defmodule CodingAgentFramework.RunsRestartTest do
 
   alias CodingAgentFramework.{Runs, Scheduler, Shell}
 
-  @secret "s3cret"
-
   # The whole line a waiting wrapper prints once the drain answers it `retry`.
   @stopping ~r/^caf-run: not granted yet \(stopping\); asking again for up to \d+ s\n/m
 
@@ -22,7 +20,11 @@ defmodule CodingAgentFramework.RunsRestartTest do
     {:ok, runs} = Runs.new(dir, programs(), [%{match: ~r/^make\b/, class: :heavy}])
     # The plug finds the `Scheduler` here: nil while the node is down.
     current = start_supervised!({Agent, fn -> nil end})
-    {:ok, dir: dir, runs: runs, current: current}
+    # A secret of this test's own. While the node is down its port is free, and another
+    # listener, of this VM or of another suite, may take it; with another secret its answer is
+    # a 401, which the wrapper reads as no answer, as from a node that is down (F-592).
+    secret = Base.url_encode64(:crypto.strong_rand_bytes(12))
+    {:ok, dir: dir, runs: runs, current: current, secret: secret}
   end
 
   # The node as the app's tree starts it: the listener, then the `Scheduler` on the ledger in
@@ -32,12 +34,12 @@ defmodule CodingAgentFramework.RunsRestartTest do
       {Runs.Plug,
        scheduler: fn -> Agent.get(ctx.current, & &1) end,
        units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
-       secret: @secret}
+       secret: ctx.secret}
 
     bandit = {Bandit, plug: plug, ip: {127, 0, 0, 1}, port: port, startup_log: false}
     server = listen(Supervisor.child_spec(bandit, id: {:listener, n}), port)
     {:ok, {_, bound}} = ThousandIsland.listener_info(server)
-    if port == 0, do: :ok = Runs.prepare(ctx.runs, programs(), bound, @secret)
+    if port == 0, do: :ok = Runs.prepare(ctx.runs, programs(), bound, ctx.secret)
 
     opts = [db: Path.join(ctx.dir, "leases.db"), host: "ws", resources: %{"slot" => 1}]
     opts = opts ++ [holders: %{"run" => &Runs.state(ctx.runs, &1)}, interval: 50]
@@ -103,7 +105,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
 
   test "a wrapper waiting through a stop of the node asks again, is granted once, runs once",
        ctx do
-    {s1, port} = up(ctx, 1)
+    {s1, _port} = up(ctx, 1)
     {h, gate} = held(ctx)
     {b, err} = wrapper(ctx, "toolu_b", "echo second")
     {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
@@ -125,7 +127,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
   end
 
   test "two waiting wrappers keep their order through a stop of the node", ctx do
-    {s1, port} = up(ctx, 1)
+    {s1, _port} = up(ctx, 1)
     {h, gate} = held(ctx)
     order = Path.join(ctx.dir, "order")
     {a, a_err} = wrapper(ctx, "toolu_a", "echo a >> #{order}")
@@ -151,7 +153,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
   # b, which first asked after a1. Through the stop its `retry` line carries the place's time
   # and count, and it is granted first again.
   test "a wrapper queued in a kept place keeps it through a stop of the node", ctx do
-    {s1, port} = up(ctx, 1)
+    {s1, _port} = up(ctx, 1)
     {h, gate} = held(ctx)
     order = Path.join(ctx.dir, "order")
     place = "--place fix-1.run-42"
@@ -207,7 +209,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     plug =
       Runs.Plug.init(
         scheduler: fn -> Agent.get(ctx.current, & &1) end,
-        secret: @secret,
+        secret: ctx.secret,
         units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end
       )
 
@@ -215,7 +217,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
       body = "class=heavy&id=toolu_a&agent=fix-1&pid=#{pid}&start=x" <> more
 
       Plug.Test.conn(:post, "/runs", body)
-      |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+      |> Plug.Conn.put_req_header("x-caf-secret", ctx.secret)
       |> Runs.Plug.call(plug)
       |> Map.fetch!(:resp_body)
     end

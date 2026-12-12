@@ -71,13 +71,15 @@ defmodule CodingAgentFramework.MailboxHeldTest do
 
     {:ok, [_, told]} = held_notices_until(ctx, "main", 2)
     assert told.text =~ "message #{unseated} to d1"
-    Agent.update(ctx.seat, fn _ -> true end)
 
     # The session's own usage limit, then the account's mark: each names whose, and the reset.
+    # The seat comes back only once the limit holds the row: a pass between the two, such as
+    # the held bound's, would otherwise deliver it (F-592).
     until = System.os_time(:second) + 3600
     iso = until |> DateTime.from_unix!() |> DateTime.to_iso8601()
     limit = %{"until" => until, "window" => "five_hour", "step" => "idle"}
     {:ok, _} = Sessions.put_limit(ctx.sessions, "d1", limit)
+    Agent.update(ctx.seat, fn _ -> true end)
     {:ok, _} = cue(ctx)
     assert {:ok, %{"d1" => %{why: why}}} = Mailbox.held(ctx.mailbox)
     assert why == "its session's usage limit until #{iso}"

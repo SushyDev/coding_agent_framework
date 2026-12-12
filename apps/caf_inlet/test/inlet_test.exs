@@ -93,6 +93,19 @@ defmodule CodingAgentFramework.InletTest do
     assert {:ok, ["hello there"]} = submitted(ctx, 1)
   end
 
+  # The stand-in takes the redraw key as Claude Code does: at an idle screen Ctrl-L draws again
+  # and types nothing. `Inlet` sends it at a screen read mid-draw, which a loaded host shows; a
+  # stand-in that typed it left a box no later write could use (F-592).
+  test "the redraw key at an idle stand-in types nothing, and the next write lands", ctx do
+    open(ctx, "alpha")
+    {:ok, pane} = pane(ctx, "alpha")
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["C-l"]})
+
+    opts = [release: @release, buffer: "caf-u9", turn: fn -> :ok end]
+    assert {:ok, :sent} = Inlet.type(ctx.inlet, "alpha", "after", opts)
+    assert {:ok, ["after"]} = submitted(ctx, 1)
+  end
+
   # IntoRunningTurn's guard, and a person's draft left alone (F-113's new-2: never one read).
   test "types nothing when the turn reads otherwise, into a running turn, or over a draft",
        ctx do
