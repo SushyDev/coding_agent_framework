@@ -299,7 +299,13 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [%{id: ^id, agent: "d1", parent: "main", options: ["approve", "leave"]} = p]} =
              Prompts.read(ctx.prompts, kind: "remedy")
 
-    assert p.text == "lost_viewer of d1: not_on_list; its remedy: reopen"
+    # F-590: the text is for a person, and the raw symptom stays a field a tool matches on.
+    assert p.text ==
+             "d1's viewer is gone. Its remedy, reopening its viewer, is off the allowed list, " <>
+               "so the healer does not take it alone."
+
+    raw = %{kind: "lost_viewer", target: "d1", reason: "not_on_list", remedy: "reopen"}
+    assert p.symptom == raw
     # The Watch's prompt about a delegate is not the delegate's own wait: no notice.
     assert notices(ctx, "main") == []
 
@@ -310,6 +316,11 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:refused, :no_prompt} = Prompts.answer(ctx.prompts, "remedy:999", "leave", "sam")
     # Its answer's cue, once its row settled (F-295), is read.
     quiet(ctx)
+    # Closed, it keeps its text and its raw symptom, from its `opened` fact.
+    assert {:ok, %{prompts: [%{id: ^id, symptom: ^raw, text: text}]}} =
+             Prompts.answered(ctx.prompts, agent: "d1")
+
+    assert text == p.text
 
     # Asked for its bound (F-189's new-7): the act once, or leave; approve widens nothing there.
     capped = %{sym | state: "k2"}
@@ -328,10 +339,13 @@ defmodule CodingAgentFramework.PromptsTest do
 
     # F-196: answered `act`, it shows `answering` while the act is the healer's to take and while
     # it runs, and leaves once the act's row has ended; its outcome is that row, a fault here.
-    assert {:ok, [%{id: ^id, status: "answering", text: text}]} =
+    assert {:ok, [%{id: ^id, status: "answering", text: text, symptom: symptom}]} =
              Prompts.read(ctx.prompts, kind: "remedy")
 
-    assert text == "lost_viewer of d1: sam answered act; its healer takes it next"
+    assert text ==
+             "d1's viewer is gone. sam chose to act once: the healer takes it at its next check."
+
+    assert symptom.reason == ~s(["cap",10,3600000])
     assert {:refused, :settled} = Prompts.answer(ctx.prompts, id, "leave", "sam")
     # Another act of the target, or another person's, is not this one.
     {:ok, _} = Acts.claim(ctx.acts, "sam", "d1", "k1", :reopen, detail: %{symptom: "k1"})
@@ -340,7 +354,7 @@ defmodule CodingAgentFramework.PromptsTest do
     assert {:ok, [%{id: ^id, status: "answering", text: text}]} =
              Prompts.read(ctx.prompts, kind: "remedy")
 
-    assert text =~ "its reopen is claimed"
+    assert text =~ "sam chose to act once: reopening its viewer is under way."
     {:ok, :failed} = Acts.settle(ctx.acts, act, :failed, reason: :no_pane)
     assert {:ok, []} = Prompts.read(ctx.prompts, kind: "remedy")
     assert {:ok, [%{id: ^act, outcome: "failed"}]} = Acts.faults(ctx.acts)
