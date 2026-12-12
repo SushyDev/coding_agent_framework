@@ -152,12 +152,12 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     lines = AgentView.page(tree(), @all, @now).agents
 
     assert lines == [
-             "app-api delegate idle parent=main project=app last=10m",
-             "app-db delegate starting parent=main project=app last=10m",
-             "app-docs delegate working parent=main project=app tool=Agent(1m) last=10m",
-             "app-fix delegate working parent=main project=app tool=Bash(3s) last=3s",
-             "app-ui delegate waiting parent=main project=app waits_on=1 last=10m",
-             "main main working project=app last=10m"
+             "app-api delegate idle parent=main project=app account=third last=10m",
+             "app-db delegate starting parent=main project=app account=third last=10m",
+             "app-docs delegate working parent=main project=app account=spare tool=Agent(1m) last=10m",
+             "app-fix delegate working parent=main project=app account=work tool=Bash(3s) last=3s",
+             "app-ui delegate waiting parent=main project=app account=work waits_on=1 last=10m",
+             "main main working project=app account=work last=10m"
            ]
 
     dialog = %{id: "dialog:app-x:trust", kind: "trust", text: "Trust?", options: ["Yes"]}
@@ -166,13 +166,13 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
              agent("app-x", %{state: "dialog", dialog: dialog, last_event_at: nil}),
              @now
            ) ==
-             "app-x delegate dialog parent=main project=app dialog=dialog:app-x:trust"
+             "app-x delegate dialog parent=main project=app account=work dialog=dialog:app-x:trust"
 
     assert AgentView.line(
              agent("app-y", %{dialog: {:refused, :no_prompts}, last_event_at: nil}),
              @now
            ) ==
-             "app-y delegate idle parent=main project=app dialog=refused:no_prompts"
+             "app-y delegate idle parent=main project=app account=work dialog=refused:no_prompts"
 
     timeout = agent("app-z", %{dialog: {:unknown, {:timeout, 5_000}}, last_event_at: nil})
     assert AgentView.line(timeout, @now) =~ ~r/ dialog=unknown:timeout$/
@@ -283,13 +283,14 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
         state: long,
         parent: long,
         project: long,
+        account: long,
         tool: %{name: long, started_at: @now - 3_000},
         dialog: %{id: long}
       })
 
     line = AgentView.line(row, @now)
     words = String.split(line, " ")
-    assert length(words) == 8
+    assert length(words) == 9
 
     assert Enum.all?(
              Enum.take(words, 3),
@@ -298,9 +299,11 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
 
     assert "parent=" <> parent = Enum.at(words, 3)
     assert String.length(parent) == 64
-    assert "dialog=" <> dialog = Enum.at(words, 5)
+    assert "account=" <> account = Enum.at(words, 5)
+    assert String.length(account) == 64 and String.ends_with?(account, "…")
+    assert "dialog=" <> dialog = Enum.at(words, 6)
     assert String.length(dialog) == 60 and String.ends_with?(dialog, "…")
-    assert "tool=" <> tool = Enum.at(words, 6)
+    assert "tool=" <> tool = Enum.at(words, 7)
     assert String.length(tool) == 40 and String.ends_with?(tool, "…")
 
     tree = %{agents: for(i <- 1..100, do: %{row | name: "#{i}-" <> long})}
@@ -357,7 +360,7 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     tree = %{agents: Enum.map(1..200, busy), sources: %{}, problems: []}
     size = &byte_size(JSON.encode!(MCP.json({:ok, &1})))
 
-    # The default page, then the cursor's next page: the whole tree in two answers.
+    # A page of 100, the most, then the cursor's next page: the whole tree in two answers.
     first = AgentView.page(tree, @all, @now)
     second = AgentView.page(tree, %{@all | after: first.next}, @now)
     assert length(first.agents) == 100 and length(second.agents) == 100
@@ -373,6 +376,54 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     # A token holds at least one character, so 25,000 characters stay under Claude Code's
     # default limit of 25,000 tokens for an MCP answer (docs/build-notes/F-489.md).
     assert size.(first) < 25_000 and size.(second) < 25_000
+  end
+
+  # F-587: a busy host's tree, 300 agents on six projects and three accounts, a third of them
+  # ended and some held by a usage limit. `docs/build-notes/F-587.md` measures this fixture.
+  defp many do
+    for i <- 1..300 do
+      project = "project-#{rem(i, 6)}"
+      held = %{why: "its session's usage limit until 2026-12-11T21:00:00Z", since: @now - 600_000}
+
+      agent("#{project}-#{project}-u-#{String.pad_leading("#{i}", 3, "0")}-a-topic-of-words", %{
+        project: project,
+        parent: "#{project}-main",
+        account: Enum.at(~w(primary second third), rem(i, 3)),
+        state: if(i > 200, do: "ended", else: Enum.at(~w(idle working), rem(i, 2))),
+        tool: if(rem(i, 4) == 2, do: %{name: "Bash", started_at: @now - 60_000}),
+        held: if(rem(i, 4) == 0, do: held)
+      })
+    end
+  end
+
+  test "the default page of a many-agent tree is short and counts what it leaves out" do
+    tree = %{agents: many(), sources: %{}, problems: []}
+    size = &byte_size(JSON.encode!(MCP.json({:ok, &1})))
+    default = Map.merge(@all, %{limit: 25, all: false})
+
+    page = AgentView.page(tree, default, @now)
+    assert length(page.agents) == 25
+    # 200 agents have not ended: 25 shown, 175 left; the 100 that ended are counted only.
+    assert %{left: 175, ended: 100} = page
+    refute Enum.any?(page.agents, &(&1 =~ " ended "))
+    assert hd(page.agents) =~ ~r/ account=(primary|second|third) /
+    assert Enum.any?(page.agents, &(&1 =~ " · message waiting 10m: its session's usage limit"))
+
+    # The last page has no `next` and no `left`; `ended` shows on every page.
+    last = AgentView.page(tree, %{default | after: "project-5-project-5-u-1"}, @now)
+    assert length(last.agents) == 17
+    refute Map.has_key?(last, :next) or Map.has_key?(last, :left)
+    assert last.ended == 100
+
+    # `all` shows the ended agents and counts none; a filter counts only its own.
+    assert %{left: 275} = everything = AgentView.page(tree, %{default | all: true}, @now)
+    refute Map.has_key?(everything, :ended)
+    assert %{ended: 17} = AgentView.page(tree, %{default | project: "project-0"}, @now)
+
+    if System.get_env("CAF_F587_SIZES"),
+      do: IO.puts("agents, 300-agent tree, default page: #{size.(page)} bytes")
+
+    assert size.(page) < 5_000
   end
 
   # F-443: what a session waits on between its messages, as ages and a time left.
