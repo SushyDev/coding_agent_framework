@@ -3288,9 +3288,10 @@ is not used. A row with no report whose process is gone does not count as runnin
 goes on as a new row, under the cap that already counts the name, and the old row is history,
 never resumed (its `reason` says `replaced`); its brief and word to go on are settled `ended`
 in `Mailbox` first, so the new process takes only its own, and the start is refused `in_flight`
-while one is still in flight. A start or resume under way refuses it (`starting`), as does
-another parent's delegate (`other_parent`) and one neither live nor gone (a report on its way,
-a stop or a move under way).
+while one is still in flight. A start or resume under way refuses it, `{:starting, name,
+deadline}`, the row's wall-clock deadline in ms, by which the row settles and the name may start
+again (F-593). Another parent's delegate refuses it (`other_parent`), as does one neither live
+nor gone (a report on its way, a stop or a move under way).
 
 **A delegate idle with no report** (F-150, `Delegate.tla`'s `IdleToldOnce` and `IdleNoticed`):
 a running row with no call under way, whose turn has ended by its kind's rule (a headless
@@ -3505,6 +3506,22 @@ and a move may begin from that row in the meantime (F-461's new-3).
   (`Delegate.tla`'s `Called`, `RefusedHoldsNothing`, `Break_Delegate_TakeStale`). One taken in
   time writes its agent row within seconds, long before the row's deadline. A refused resume is
   failed, and the refusal is its report.
+- A start a restart of the whole framework cut settles at once, not at its deadline (F-593,
+  `Delegate.tla`'s `CutSettled`, `CutNeverReached`, `Break_Delegate_SettleEager`). Each call of
+  a start writes the framework's start id (`Acts`' `start_id`, made once per start of the tree)
+  into its row. A `starting` row whose start id is not the current one, with no agent row of its
+  call, is refused `interrupted` at `Delegates`' start. That evidence is sound: the tree gives
+  `Delegates` the pid of `Sessions`, and a new start id means that process ended, its mailbox
+  with it, and the task that would send the request died with the `Delegates` that started it.
+  `Sessions` writes its agent row before it holds any process, so no agent row means no process
+  of that call. A restart of `Delegates` or `Sessions` alone keeps the start id: a request may
+  still wait in a live mailbox, so the row keeps its deadline. A row with no start id, or a
+  resuming or going_on row, keeps its deadline too. Before it refuses the row, `Delegates` tells
+  `Mailbox` no start comes (`launch_lost/3`), which undoes the brief's mark that an earlier
+  `Mailbox` made, unless a start answered it (`Delivery.tla`'s `NoStart`, reached by the
+  caller's word in place of the deadline). Without that, the next start of the name would find
+  the brief sending until the deadline. When `Mailbox` does not answer, the row waits for the
+  next settle, and at the latest for its deadline.
 - A headless delegate's Stop is the `result` that ends the turn its message began, read from
   its event log; its text is the report. The log's offset persists, so a restart does not lose
   it; a kill before its line is written does, and the transcript's last reply stands in.
@@ -4491,7 +4508,7 @@ box. The launch needs no screen: since the pointer it is the quicker path, not t
 delegate's brief, or its word to go on, or the brief again, at a resume; the first row due at a
 move's resume, F-142) is marked `sending`
 by `launch` before the start (`Mailbox.launch/4`, by the part that starts it, by the start's
-deadline), and the start's answer is told to `Mailbox` (`launched/3`). A caller whose `launch/4` call answered unknown (it timed out while `Mailbox` was busy, which may still make the mark) makes no start, and its next call is `Mailbox.launch_lost/4`, which undoes that mark as a refused start's: `Mailbox` takes one process's calls in the order sent, so the mark is made or never will be by then, and the caller's settle of a refused start (`Mailbox.ended/3`) comes after it (F-284, `Delivery.tla`'s `MarkLost`, `Break_Delivery_LostMark`). A mark is read by no evidence until the start's answer, and no longer than the start's deadline, past which `Sessions` takes no call of it. A delegate's new start ends any row still queued to its name before it stores its brief: it is an earlier start's that never ran, and the launch would carry it in the new brief's place. Every later row goes by
+deadline), and the start's answer is told to `Mailbox` (`launched/3`). A caller whose `launch/4` call answered unknown (it timed out while `Mailbox` was busy, which may still make the mark) makes no start, and its next call is `Mailbox.launch_lost/4`, which undoes that mark as a refused start's: `Mailbox` takes one process's calls in the order sent, so the mark is made or never will be by then, and the caller's settle of a refused start (`Mailbox.ended/3`) comes after it (F-284, `Delivery.tla`'s `MarkLost`, `Break_Delivery_LostMark`). The same call undoes a mark an earlier `Mailbox` made, unless a start answered it: `Delegates` makes it for a start a restart of the whole tree cut (F-593). A mark is read by no evidence until the start's answer, and no longer than the start's deadline, past which `Sessions` takes no call of it. A delegate's new start ends any row still queued to its name before it stores its brief: it is an earlier start's that never ran, and the launch would carry it in the new brief's place. Every later row goes by
 the waiter, or by `typed` when no waiter is connected: a row within the paste's bound pasted
 whole, a longer one as a pointer to the file that holds it ("A session with no waiter",
 F-142), so no row waits for a person's typed input after a bare resume, a restart that cut the

@@ -107,11 +107,11 @@ defmodule CodingAgentFramework.Delegates.TurnTest do
     assert Turn.again(%{row | status: "finished", report: "taken"}, agent, "m") == :already
     assert Turn.again(row, %{agent | status: "stopped"}, "m") == :again
 
-    assert Turn.again(%{row | status: "starting"}, nil, "m") ==
-             {:refused, {:starting, "app-unit-a"}}
+    assert Turn.again(Map.merge(row, %{status: "starting", deadline: 9}), nil, "m") ==
+             {:refused, {:starting, "app-unit-a", 9}}
 
-    assert Turn.again(%{row | status: "resuming"}, agent, "m") ==
-             {:refused, {:starting, "app-unit-a"}}
+    assert Turn.again(Map.merge(row, %{status: "resuming", deadline: 9}), agent, "m") ==
+             {:refused, {:starting, "app-unit-a", 9}}
 
     assert Turn.again(row, agent, "n") == {:refused, {:other_parent, "app-unit-a"}}
 
