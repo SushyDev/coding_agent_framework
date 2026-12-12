@@ -727,7 +727,8 @@ defmodule CodingAgentFramework do
   `"logged_out"` for a headless turn that ended on a lost login, `"dialog"`, `"starting"`,
   `"gone"`, `"ended"`, or `"unread"` for a row the tree has not read), and `lost_login`: why its
   last start lost its login, `"expired"` or `"logged_out"`, kept once it ended, else nil
-  (`Tracker.Tree`'s).
+  (`Tracker.Tree`'s), and `subagents`: its transcript's subagents as the tree gives them, each
+  with `ended_at`, the ms it ended, nil while it runs (F-594; `Tracker.Tree` says more).
 
   Answers `{:ok, rows}`, oldest first (`{:ok, []}` for no match); `{:refused, {:bad, key}}` for
   a key of no read or a value out of shape (`{:bad, :by}` for a `by` that is not one pair);
@@ -751,7 +752,12 @@ defmodule CodingAgentFramework do
       {:ok,
        Enum.map(rows, fn row ->
          agent = Map.get(read, {row.host, row.name}, %{})
-         Map.merge(row, %{turn: Map.get(agent, :state, "unread"), lost_login: agent[:lost_login]})
+
+         Map.merge(row, %{
+           turn: Map.get(agent, :state, "unread"),
+           lost_login: agent[:lost_login],
+           subagents: Map.get(agent, :subagents, [])
+         })
        end)}
     end
   end

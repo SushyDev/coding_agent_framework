@@ -233,6 +233,71 @@ defmodule CodingAgentFramework.Tracker.ToolsTest do
     assert %{agents: [%{partial: false}]} = Tree.agents(view(fold(file)))
   end
 
+  # A background `Agent` call and its launch, and the end notice Claude Code 2.1.322 writes
+  # into the parent's file once the subagent ended (F-237's shapes, most fields cut).
+  defp launched(at) do
+    use_line("tu-b", "Agent", at) <>
+      result_line("tu-b", at, %{toolUseResult: %{status: "async_launched", agentId: "ag-2"}})
+  end
+
+  defp notice(at) do
+    text =
+      "<task-notification>\n<task-id>ag-2</task-id>\n<status>completed</status>\n" <>
+        "<usage><subagent_tokens>812</subagent_tokens></usage>"
+
+    JSON.encode!(%{type: "user", isMeta: true, timestamp: at, message: %{content: text}}) <> "\n"
+  end
+
+  defp subagent(fold), do: hd(hd(Tree.agents(view(fold)).agents).subagents)
+
+  # Folds `new`, written after `main`, as the next read of the parent's file gives it.
+  defp on(fold, main, new) do
+    file = main <> new
+    from = Fold.read_from(fold)
+    {:ok, fold} = Fold.take(fold, binary_part(file, from, byte_size(file) - from))
+    fold
+  end
+
+  test "a subagent's ended_at: nil while it runs, its notice's time once ended (F-594)" do
+    main = launched(@t0)
+    fold = more(fold(main), "ag-2", use_line("tu-9", "Grep", @t1, sub("ag-2")))
+    assert %{state: :background, ended_at: nil} = subagent(fold)
+
+    fold = on(fold, launched(@t0), notice(@t3))
+    assert %{state: :ended, status: "completed", tokens: 812} = subagent(fold)
+    assert subagent(fold).ended_at == ms(@t3)
+
+    # The meta's flag read after the notice moves nothing: the notice was the first end.
+    {:ok, flagged} = Fold.file_meta(fold, "ag-2", ~s({"toolUseId":"tu-b","finished":true}))
+    assert flagged.subagents == fold.subagents
+  end
+
+  test "the meta's finished ends a subagent before its notice; the notice moves nothing (F-594)" do
+    file = use_line("tu-9", "Grep", @t1, sub("ag-2")) <> result_line("tu-9", @t2, sub("ag-2"))
+    fold = more(fold(launched(@t0)), "ag-2", file)
+    {:ok, fold} = Fold.file_meta(fold, "ag-2", ~s({"toolUseId":"tu-b"}))
+    assert %{state: :background, ended_at: nil} = subagent(fold)
+
+    # The flag ends it at its own file's last entry; no source has said how yet.
+    {:ok, fold} = Fold.file_meta(fold, "ag-2", ~s({"toolUseId":"tu-b","finished":true}))
+    assert %{state: :ended, status: nil, tokens: nil} = subagent(fold)
+    assert subagent(fold).ended_at == ms(@t2)
+    assert %{agents: [%{subagents_open: []}]} = Tree.agents(view(fold))
+
+    # The notice, read after, fills what the flag lacked and keeps the end and its time.
+    fold = on(fold, launched(@t0), notice(@t3))
+    assert %{state: :ended, status: "completed", tokens: 812} = subagent(fold)
+    assert subagent(fold).ended_at == ms(@t2)
+
+    # So does the meta read again, and a `TaskStop` of it.
+    {:ok, again} = Fold.file_meta(fold, "ag-2", ~s({"toolUseId":"tu-b","finished":true}))
+    assert again.subagents == fold.subagents
+    stop = use_line("tu-s", "TaskStop", @t3) <> result_line("tu-s", @t3)
+    stop = String.replace(stop, ~s("input":{}), ~s("input":{"task_id":"ag-2"}))
+    stopped = on(fold, launched(@t0) <> notice(@t3), stop)
+    assert stopped.subagents == fold.subagents
+  end
+
   test "the bound holds: at most 200 calls per agent, and limit: answers fewer" do
     bytes =
       for i <- 1..250, into: "" do

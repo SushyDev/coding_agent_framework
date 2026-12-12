@@ -40,6 +40,11 @@ defmodule CodingAgentFramework.Tracker.Tree do
     call of its own file not yet ended while it runs (`state` `:open` or `:background`);
     `not_read` is `:finished` for one whose file was not read, it having ended before the
     first read, and `partial` is true when the first read took only the file's last part.
+    A subagent's `ended_at` is when it ended (ms): the time of the first end its transcript
+    read, from its call's result, its end notice, a `TaskStop` or its meta's `finished`
+    (`Transcripts.Fold.file_meta/3`, F-594). It is nil while it runs, and nil for an end no
+    read entry dated, such as one whose file was not read. A subagent row has no other time:
+    its agent's `last_event_at` is its parent's own last entry, never the subagent's end.
   - **What it does now** (F-235): `tool`, the call it runs now (`%{name, id, started_at}`),
     the newest call its transcript started and has not ended while it is `working`, else nil;
     and `last_event_at`, the newer of its transcript's last entry and its newest `Intake` row
@@ -509,6 +514,7 @@ defmodule CodingAgentFramework.Tracker.Tree do
       file = if is_map(files[a[:agent_id]]), do: files[a[:agent_id]], else: %{}
 
       Map.merge(Map.take(a, @subagent), %{
+        ended_at: ms(a[:ended_at]),
         tool: running(a, tools),
         not_read: file[:not_read],
         partial: file[:partial] == true

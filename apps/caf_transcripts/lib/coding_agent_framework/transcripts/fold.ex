@@ -1088,7 +1088,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp entry(fold, line, at, agent) do
     case JSON.decode(line) do
       {:ok, %{"type" => type} = e} when type in @read ->
-        fold = costed(fold, type, e, agent)
+        fold = fold |> costed(type, e, agent) |> stamp(agent, e)
         e = if agent, do: Map.merge(e, %{"isSidechain" => true, "agentId" => agent}), else: e
         fold |> seen(e) |> read(type, e, at)
 
@@ -1382,6 +1382,14 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       {nil, _} ->
         fold
 
+      # Its meta's `finished` ended it first (F-594): the result only fills what is missing.
+      {%{state: :ended} = agent, %{"status" => status} = r} ->
+        status = if status == "async_launched", do: nil, else: status
+        put_agent(fold, id, fill(agent, status, r["totalTokens"], r["agentId"]))
+
+      {%{state: :ended}, _} ->
+        fold
+
       {agent, %{"status" => "async_launched"} = r} ->
         put_agent(fold, id, %{agent | agent_id: r["agentId"], state: :background})
 
@@ -1422,9 +1430,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
           end
 
         case agent do
-          # A later notification, such as `killed` after a `TaskStop`, keeps the first end.
-          %{state: :ended, tokens: nil} -> put_agent(fold, id, %{agent | tokens: tokens})
-          %{state: :ended} -> fold
+          # A later notification, such as `killed` after a `TaskStop`, or one after the meta's
+          # `finished` (F-594), keeps the first end and only fills what that end lacks.
+          %{state: :ended} -> put_agent(fold, id, fill(agent, tag(text, "status"), tokens, task))
           _ -> put_agent(fold, id, close(agent, tag(text, "status"), tokens, e, task))
         end
     end
@@ -1566,7 +1574,24 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     }
   end
 
+  # A source read after the subagent ended: its end and its `ended_at` stay the first source's.
+  defp fill(agent, status, tokens, agent_id) do
+    %{
+      agent
+      | status: agent.status || status,
+        tokens: agent.tokens || if(is_integer(tokens), do: tokens),
+        agent_id: agent.agent_id || agent_id
+    }
+  end
+
   defp put_agent(fold, id, agent), do: %{fold | subagents: Map.put(fold.subagents, id, agent)}
+
+  # A subagent's file keeps its last entry's time: the end its meta's `finished` gives has no
+  # time of its own (F-594).
+  defp stamp(fold, agent, %{"timestamp" => at}) when is_binary(agent) and is_binary(at),
+    do: %{fold | files: Map.put(fold.files, agent, %{file(fold, agent) | last_at: at})}
+
+  defp stamp(fold, _agent, _e), do: fold
 
   # The session's own entries alone say when it last did anything.
   defp seen(fold, %{"isSidechain" => true}), do: fold
@@ -1777,7 +1802,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         inner = lines(inner, rest, agent)
         name = "agent-#{agent}.jsonl"
         problems = Enum.map(inner.problems, &Map.put(&1, :file, name))
-        file = %{file | offset: inner.offset, seam: inner.seam, problem: nil}
+        file = %{file(inner, agent) | offset: inner.offset, seam: inner.seam, problem: nil}
 
         {:ok,
          %{
@@ -1878,12 +1903,20 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   Reads subagent `agent`'s `agent-<agent>.meta.json`, which Claude Code 2.1.322 writes when the
   subagent starts (F-237's measurement): its `toolUseId` is the parent's `Agent` call that
   started it, so that call's row in `subagents` has the subagent's `agent_id` while it runs,
-  before its result names it, and its `finished` (true once the subagent ended) is kept in the
-  file's entry. A call the fold does not hold, one a bounded first read began after (F-244),
-  gets a row from the meta alone: its ids, `type` and `description` from its `agentType` and
-  `description`, `state` `:ended` if the meta says `finished` and `:open` if not, and
-  `started_at` nil. `:unreadable` for bytes
-  without one, such as a file not yet whole.
+  before its result names it. Its `finished` (true once the subagent ended) and its size
+  (`meta_size`) are kept in the file's entry. A call the fold does not hold, one a bounded first
+  read began after (F-244), gets a row from the meta alone: its ids, `type` and `description`
+  from its `agentType` and `description`, `state` `:ended` if the meta says `finished` and
+  `:open` if not, and `started_at` nil. `:unreadable` for bytes without one, such as a file not
+  yet whole.
+
+  **The first end wins** (F-594): a subagent ends at the first of these the fold reads: its
+  `Agent` call's result, its end notice in the parent's file, a `TaskStop` of it, or its meta's
+  `finished`. Claude Code writes the flag when the subagent ends, and a background subagent's
+  notice can reach the parent's file seconds later. An end from the flag has `ended_at` the
+  time of the last entry of the subagent's own file (`last_at` in its entry), nil when none
+  was read, and `status` and `tokens` nil. A source read after the end fills only a nil
+  `status`, `tokens` or `agent_id`: it never moves `ended_at` or ends the row again.
 
       iex> alias CodingAgentFramework.Transcripts.Fold
       iex> call = ~s({"type":"assistant","message":{"id":"m1","content":) <>
@@ -1892,18 +1925,29 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       iex> {:ok, fold} = Fold.file_meta(fold, "a1", ~s({"toolUseId":"tu-1"}))
       iex> fold.subagents["tu-1"].agent_id
       "a1"
+      iex> last = ~s({"type":"assistant","timestamp":"2026-11-21T09:00:07.000Z",) <>
+      ...>   ~s("message":{"id":"m2","content":[{"type":"text","text":"done"}]}}\\n)
+      iex> {:ok, fold} = Fold.take_file(fold, "a1", last)
+      iex> {:ok, fold} = Fold.file_meta(fold, "a1", ~s({"toolUseId":"tu-1","finished":true}))
+      iex> Map.take(fold.subagents["tu-1"], [:state, :ended_at])
+      %{state: :ended, ended_at: "2026-11-21T09:00:07.000Z"}
   """
   @spec file_meta(t, String.t(), binary) :: {:ok, t} | :unreadable
   def file_meta(fold, agent, bytes) do
     case JSON.decode(bytes) do
       {:ok, %{"toolUseId" => id} = meta} when is_binary(id) ->
-        file = %{file(fold, agent) | tool_use_id: id, finished: meta["finished"] == true}
+        file = %{
+          file(fold, agent)
+          | tool_use_id: id,
+            finished: meta["finished"] == true,
+            meta_size: byte_size(bytes)
+        }
+
         fold = %{fold | files: Map.put(fold.files, agent, file)}
 
         case fold.subagents[id] do
-          %{agent_id: nil} = a -> {:ok, put_agent(fold, id, %{a | agent_id: agent})}
-          nil -> {:ok, put_agent(fold, id, unseen(id, agent, meta))}
-          _ -> {:ok, fold}
+          nil -> {:ok, put_agent(fold, id, unseen(id, agent, meta, file))}
+          a -> {:ok, put_agent(fold, id, meta_end(%{a | agent_id: a.agent_id || agent}, file))}
         end
 
       _ ->
@@ -1911,9 +1955,17 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     end
   end
 
+  # Claude Code writes `finished` when the subagent ends, which can be seconds before its end
+  # notice reaches the parent's file (F-594): the flag ends a row no source ended yet.
+  defp meta_end(%{state: state} = agent, %{finished: true, last_at: at})
+       when state in [:open, :background],
+       do: %{agent | state: :ended, ended_at: at}
+
+  defp meta_end(agent, _file), do: agent
+
   # The row of a subagent whose `Agent` call the fold does not hold, a bounded first read
   # having started after it (F-244): only what its meta says is known, not when it started.
-  defp unseen(id, agent, meta) do
+  defp unseen(id, agent, meta, file) do
     %{
       tool_use_id: id,
       agent_id: agent,
@@ -1924,14 +1976,15 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       status: nil,
       tokens: nil,
       started_at: nil,
-      ended_at: nil
+      ended_at: if(file.finished, do: file.last_at)
     }
   end
 
   defp text(t) when is_binary(t), do: t
   defp text(_), do: nil
 
-  defp file(fold, agent), do: Map.get(fold.files, agent, new_file())
+  # An entry an earlier build stored lacks the newer keys: the new entry's defaults fill them.
+  defp file(fold, agent), do: Map.merge(new_file(), Map.get(fold.files, agent, %{}))
 
   defp new_file,
     do: %{
@@ -1942,7 +1995,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       finished: false,
       not_read: nil,
       partial: false,
-      size: nil
+      size: nil,
+      meta_size: nil,
+      last_at: nil
     }
 
   # The subagent whose meta names the call `id`, for a call folded after its file was read.

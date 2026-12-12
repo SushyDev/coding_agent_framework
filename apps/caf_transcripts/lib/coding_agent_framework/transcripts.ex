@@ -38,7 +38,9 @@ defmodule CodingAgentFramework.Transcripts do
   own stored offset, and folds it into the session's fold (`Fold.take_file/3`), so its calls are
   in `agent_tools` under its agent id; a new file's meta gives the subagent's `agent_id` while
   it runs. A file never read whose meta says `finished: true` is not read: its calls are absent
-  and its entry says `not_read: :finished`. The first read of a running one takes at most its
+  and its entry says `not_read: :finished`. A known file's meta is read again when the listing
+  finds its size changed, so a meta that now says `finished` ends the subagent before its end
+  notice reaches the parent's file (`Fold.file_meta/3`, F-594). The first read of a running one takes at most its
   last `first_read:` bytes, from a whole line, and its entry says `partial: true`. A file that disappears keeps what was read of it, and its `files` entry says
   `no_file`; a line of it the fold cannot read is a problem naming the file.
 
@@ -97,13 +99,15 @@ defmodule CodingAgentFramework.Transcripts do
   printf 'file%s\n' "$f"
   "$2" -c "+$((f + 1))" "$1" 2>/dev/null | "$5" -c "$(($s - $f))"
   """
-  # `$1` is a session's `subagents/` directory, `$2` the host's wc. Each subagent's file with its
-  # size, in one run however many there are. A file removed between the glob and wc is left out
-  # (its complaint goes to /dev/null), so the reader sees it gone, as on its next read.
+  # `$1` is a session's `subagents/` directory, `$2` the host's wc. Each subagent's file and meta
+  # with its size, in one run however many there are. A file removed between the glob and wc is
+  # left out (its complaint goes to /dev/null), so the reader sees it gone, as on its next read.
+  # A meta grows when Claude Code adds `finished: true` to it, so its size says to read it again.
   @list ~S"""
   d="$1"; w="$2"
   set -- "$d"/agent-*.jsonl
   [ -f "$1" ] || { printf 'none'; exit 0; }
+  set -- "$@" "$d"/agent-*.meta.json
   printf 'list\n'
   "$w" -c -- "$@" 2>/dev/null
   exit 0
@@ -691,7 +695,7 @@ defmodule CodingAgentFramework.Transcripts do
   defp subagents_from_end(state, path, read, count) do
     dir = Path.join(Path.rootname(path), "subagents")
 
-    with {:ok, listed} <- list(state, dir) do
+    with {:ok, {listed, _metas}} <- list(state, dir) do
       Enum.reduce_while(Enum.sort(listed), {:ok, %{}, %{}, []}, fn {agent, size}, acc ->
         {:ok, files, agents, got} = acc
         left = read.limit - count - length(got)
@@ -1003,7 +1007,7 @@ defmodule CodingAgentFramework.Transcripts do
   defp read_subagents(state, path, files, read, count) do
     dir = Path.join(Path.rootname(path), "subagents")
 
-    with {:ok, listed} <- list(state, dir) do
+    with {:ok, {listed, _metas}} <- list(state, dir) do
       Enum.reduce_while(Enum.sort(listed), {:ok, files, []}, fn {agent, size},
                                                                 {:ok, files, got} ->
         left = read.limit - count - length(got)
@@ -1197,8 +1201,8 @@ defmodule CodingAgentFramework.Transcripts do
   defp subagent_files(state, s) do
     dir = Path.join(Path.rootname(s.path), "subagents")
 
-    with {:ok, listed} <- list(state, dir),
-         {:ok, fold} <- read_files(state, dir, s.fold, listed) do
+    with {:ok, {listed, metas}} <- list(state, dir),
+         {:ok, fold} <- read_files(state, dir, s.fold, listed, metas) do
       gone =
         for {agent, f} <- fold.files,
             f.problem != "no_file",
@@ -1209,9 +1213,9 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  defp read_files(state, dir, fold, listed) do
+  defp read_files(state, dir, fold, listed, metas) do
     Enum.reduce_while(Enum.sort(listed), {:ok, fold}, fn {agent, size}, {:ok, fold} ->
-      case read_file(state, dir, fold, agent, size) do
+      case read_file(state, dir, fold, agent, size, metas[agent]) do
         {:ok, fold} -> {:cont, {:ok, fold}}
         other -> {:halt, other}
       end
@@ -1220,9 +1224,10 @@ defmodule CodingAgentFramework.Transcripts do
 
   # A new file's meta is read first, so a subagent that finished before the fold read its file
   # is not read; one marked so is looked at again only once it grows. A file whose size is its
-  # offset has nothing new; a running one's meta is read again while it grows and names no
-  # call yet, so a meta not yet whole is tried again.
-  defp read_file(state, dir, fold, agent, size) do
+  # offset has nothing new. A known file's meta is read again, after its file, when its size
+  # differs from the one last folded: a meta not yet whole, or one that now says `finished`,
+  # which ends the subagent before its end notice reaches the parent's file (F-594).
+  defp read_file(state, dir, fold, agent, size, meta_size) do
     path = Path.join(dir, "agent-#{agent}.jsonl")
     meta = Path.join(dir, "agent-#{agent}.meta.json")
 
@@ -1234,9 +1239,9 @@ defmodule CodingAgentFramework.Transcripts do
         with {:ok, fold} <- meta(state, meta, fold, agent),
              do: first(state, path, fold, agent, size)
 
-      known ->
+      _known ->
         with {:ok, fold} <- grow(state, path, fold, agent, size) do
-          if size != known.offset and fold.files[agent].tool_use_id == nil,
+          if is_integer(meta_size) and meta_size != fold.files[agent][:meta_size],
             do: meta(state, meta, fold, agent),
             else: {:ok, fold}
         end
@@ -1309,22 +1314,25 @@ defmodule CodingAgentFramework.Transcripts do
     end
   end
 
-  # `%{agent_id => bytes}` of each `agent-<id>.jsonl` in `dir`; none without the directory.
+  # `{files, metas}`, each `%{agent_id => bytes}`, of the `agent-<id>.jsonl` and
+  # `agent-<id>.meta.json` files in `dir`; none without the directory.
   defp list(state, dir) do
     case run(state, ["-c", @list, "sh", dir, state.programs.wc]) do
       {:ok, %{status: 0, output: "none"}} ->
-        {:ok, %{}}
+        {:ok, {%{}, %{}}}
 
       {:ok, %{status: 0, output: "list\n" <> out}} ->
         sizes =
           for line <- String.split(out, "\n", trim: true),
               [size, file] <- [String.split(String.trim_leading(line), " ", parts: 2)],
-              [_, agent] <- [Regex.run(~r/^agent-(.+)\.jsonl$/, Path.basename(file))],
+              [_, agent, kind] <-
+                [Regex.run(~r/^agent-(.+)\.(jsonl|meta\.json)$/, Path.basename(file))],
               {n, ""} <- [Integer.parse(size)],
-              into: %{},
-              do: {agent, n}
+              do: {kind, agent, n}
 
-        {:ok, sizes}
+        {:ok,
+         {for({"jsonl", agent, n} <- sizes, into: %{}, do: {agent, n}),
+          for({"meta.json", agent, n} <- sizes, into: %{}, do: {agent, n})}}
 
       {:ok, %{status: status, output: out}} ->
         {:unknown, {:sh, status, String.slice(out, 0, 200)}}
