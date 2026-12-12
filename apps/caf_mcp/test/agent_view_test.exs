@@ -108,6 +108,18 @@ defmodule CodingAgentFramework.MCP.AgentViewTest do
     for a <- view.agents, do: refute(Map.has_key?(a, :transcript) or Map.has_key?(a, :partial))
   end
 
+  test "an ended subagent shows the age of its end; a running one has none (F-594)" do
+    sub = %{agent_id: "a1", type: "Explore", state: :ended, status: "completed", ended_at: nil}
+    done = %{sub | ended_at: @now - 40_000}
+    running = %{sub | agent_id: "a2", state: :background, status: nil}
+    tree = %{agents: [agent("app-docs", %{subagents: [done, running]})], sources: %{}}
+
+    assert %{agents: [%{subagents: [one, two]}]} = AgentView.tree(tree, @now)
+    assert %{agent_id: "a1", state: :ended, ended: "40s"} = one
+    assert %{agent_id: "a2", state: :background} = two
+    refute Map.has_key?(two, :ended)
+  end
+
   test "the agent's view is under half the panel's map, as JSON" do
     full = JSON.encode!(MCP.json({:ok, tree()}))
     slim = JSON.encode!(MCP.json({:ok, AgentView.tree(tree(), @now)}))

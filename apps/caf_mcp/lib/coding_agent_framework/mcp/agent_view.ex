@@ -24,7 +24,8 @@ defmodule CodingAgentFramework.MCP.AgentView do
     its `summary` or `description`, `since` as an age, and `until`, the end its call names, as
     a time left (`"in 4m"`) or past (`"over 2m"`), when it names one.
   - `partial: true` when its transcript's first read took only the file's end.
-  - `subagents`, each with its set fields and its `tool` as `"Read 2s"`.
+  - `subagents`, each with its set fields, its `tool` as `"Read 2s"`, and `ended`, the age of
+    its end (`"40s"`) once it ended at a known time (the tree's `ended_at`).
 
   The tree's `stale` names only the sources unread or read more than a minute ago, each with its
   age, and `problems` shows only when a row had the wrong shape.
@@ -275,6 +276,7 @@ defmodule CodingAgentFramework.MCP.AgentView do
     |> Map.take(@subagent)
     |> Map.reject(fn {_, v} -> v in [nil, false] end)
     |> set(:tool, call(s[:tool], now))
+    |> set(:ended, ago(s[:ended_at], now))
     |> set(:partial, s[:partial] == true)
   end
 

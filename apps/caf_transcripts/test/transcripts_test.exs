@@ -448,6 +448,37 @@ defmodule CodingAgentFramework.TranscriptsTest do
       refute Map.has_key?(row.agent_tools, "g1")
     end
 
+    test "a subagent ends when its meta says finished, before its notice, which moves nothing (F-594)",
+         ctx do
+      dir = Path.join([ctx.dir, "s1", "subagents"])
+      File.mkdir_p!(dir)
+      launch = agent_result("t1", %{status: "async_launched", agentId: "g1"})
+      File.write!(ctx.path, agent_call("m1", "t1") <> "\n" <> launch <> "\n")
+      File.write!(Path.join(dir, "agent-g1.meta.json"), meta("t1"))
+      File.write!(Path.join(dir, "agent-g1.jsonl"), side_lines("g1", "c1"))
+      {:ok, t} = Transcripts.start_link(ctx.opts)
+
+      assert {:ok, %{failed: []}} = Transcripts.read(t, [{"a", "s1", ctx.path}])
+      assert {:ok, row} = Transcripts.session(t, "a", "s1")
+      assert %{state: :background, ended_at: nil} = row.subagents["t1"]
+
+      # Its last entry, then the flag: Claude Code writes the meta again with `finished: true`.
+      File.write!(Path.join(dir, "agent-g1.jsonl"), side_result("g1", "c1") <> "\n", [:append])
+      File.write!(Path.join(dir, "agent-g1.meta.json"), meta("t1", true))
+      assert {:ok, %{failed: []}} = Transcripts.read(t)
+      assert {:ok, row} = Transcripts.session(t, "a", "s1")
+      ended = %{state: :ended, ended_at: "2026-11-24T03:53:30.000Z", status: nil, tokens: nil}
+      assert Map.take(row.subagents["t1"], Map.keys(ended)) == ended
+      assert %{"g1" => %{finished: true}} = row.files
+
+      # The notice reaches the parent's file later: it fills the end's status and tokens only.
+      File.write!(ctx.path, notice("g1", 812) <> "\n", [:append])
+      assert {:ok, %{failed: []}} = Transcripts.read(t)
+      assert {:ok, row} = Transcripts.session(t, "a", "s1")
+      notified = %{ended | status: "completed", tokens: 812}
+      assert Map.take(row.subagents["t1"], Map.keys(notified)) == notified
+    end
+
     test "a long main file's first read takes its last part; a short one is read whole (F-244)",
          ctx do
       dir = Path.join([ctx.dir, "s1", "subagents"])
