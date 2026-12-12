@@ -105,7 +105,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
 
   test "a wrapper waiting through a stop of the node asks again, is granted once, runs once",
        ctx do
-    {s1, _port} = up(ctx, 1)
+    {s1, port} = up(ctx, 1)
     {h, gate} = held(ctx)
     {b, err} = wrapper(ctx, "toolu_b", "echo second")
     {:ok, _} = read_when(err, "caf-run: queued (position 1)\n")
@@ -127,7 +127,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
   end
 
   test "two waiting wrappers keep their order through a stop of the node", ctx do
-    {s1, _port} = up(ctx, 1)
+    {s1, port} = up(ctx, 1)
     {h, gate} = held(ctx)
     order = Path.join(ctx.dir, "order")
     {a, a_err} = wrapper(ctx, "toolu_a", "echo a >> #{order}")
@@ -153,7 +153,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
   # b, which first asked after a1. Through the stop its `retry` line carries the place's time
   # and count, and it is granted first again.
   test "a wrapper queued in a kept place keeps it through a stop of the node", ctx do
-    {s1, _port} = up(ctx, 1)
+    {s1, port} = up(ctx, 1)
     {h, gate} = held(ctx)
     order = Path.join(ctx.dir, "order")
     place = "--place fix-1.run-42"
