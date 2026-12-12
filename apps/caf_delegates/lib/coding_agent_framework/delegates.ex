@@ -558,15 +558,16 @@ defmodule CodingAgentFramework.Delegates do
   @doc """
   The launch of delegate `name`'s next process, for a resume another part makes (`Mover`'s, on
   another account): its role, its worktree in its project, its model and what every launch
-  shares, as its own resume has them. Not its options, which its agent row keeps and a resume
-  takes again, nor its MCP config, which the caller issues. Answers `{:ok, launch}`,
-  `{:refused, {:no_delegate, name}}` or `{:refused, {:unknown_project, project}}`.
+  shares, as its own resume has them, within `timeout:` (ms, 5 s by default). Not its options,
+  which its agent row keeps and a resume takes again, nor its MCP config, which the caller
+  issues. Answers `{:ok, launch}`, `{:refused, {:no_delegate, name}}` or `{:refused,
+  {:unknown_project, project}}`.
 
       Delegates.launch(delegates, "app-unit-review")
       #=> {:ok, [role: :delegate, worktree: %{project: p, branch: "unit/review"}, model: "opus",
       #=>   claude: claude, env: env, tool_timeout: 3_600_000]}
   """
-  def launch(delegates, name), do: call(delegates, {:launch, name}, [], @step)
+  def launch(delegates, name, opts \\ []), do: call(delegates, {:launch, name}, opts, @step)
 
   @doc """
   Goes on with delegate `name`'s turn after a usage limit, for the limit's healer at the reset

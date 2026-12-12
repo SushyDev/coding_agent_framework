@@ -2993,22 +2993,25 @@ gone by pid and start time and its socket dead); `resuming` reads the other acco
 deadline). An unknown (`claude auth status` cannot tell, say) decides nothing: it is asked
 again at the `Mover`'s step (5 s) and each cue, up to the resume's own deadline (`resume_wait:`,
 5 minutes by default; F-211), which the row's `move_deadline` holds from the phase `resuming`
-on, so a restart reads it and a way back keeps it. The same deadline bounds every other
-unknown of the resume (F-212): the app's launch (a part it needs has not started),
-`Mailbox.launch/4`'s mark, the own word's store, and no first line for a headless resume. A
+on, so a restart reads it; a way back writes one of its own (F-581). The same deadline bounds
+every other unknown of the resume (F-212): the app's launch (a part it needs has not started),
+`Mailbox.launch/4`'s mark, the own word's store, no first line for a headless resume, and a
+`Sessions.resume` answered unknown whose row then reads free, `{:resume, why}` (F-581). A
 row still `sending` is asked again but never taken as a refusal: `Mailbox` settles it once the
 row is free. Then the resume is `Sessions.resume` on it
 with the same session id and the app's launch for the agent (a delegate's from
-`Delegates.launch/2`), the row's own options and model taken again. An interactive session's
+`Delegates.launch/3`), the row's own options and model taken again. The app's launch is given
+the `Mover`'s bound, `launch_timeout:` (30 s by default, F-581), which the delegate's launch and
+`MCP.issue/3` share: a busy host held `MCP.issue/2` past a fixed 5 s. An interactive session's
 first due row goes in as the resume's prompt (`launch`, "Delivery"; F-137's new-1), since the
 resumed process has no waiter until a turn of it ends; a row still `sending` settles first. A
 headless one's goes as its first line by stream, which Claude Code headless needs before it
 writes its init (F-152); with no row due, the move first stores a word of its own, a notice
 from `framework` under `move:<agent>:<deadline>` ("This session was moved between Claude
 accounts. Go on with your task from where it stopped."), so every headless resume has a first
-line (F-193, `Move.tla`'s `Headless`). The key is the row's `move_deadline`, the resume's
-deadline, which the row keeps on a way back, so one move stores one word whichever account its
-resume goes to.
+line (F-193, `Move.tla`'s `Headless`). The key is the row's `move_deadline`, so one resume
+stores one word; a word stored for the target's resume and not delivered is due again, and the
+way back carries it.
 The `Mover`'s own process only answers calls and reads cues (F-573, `Move.tla`'s `Calls`).
 Every slow step runs in a task of its own, one per row at a time: the account's pick and its
 `usable:` check (`claude auth status`), the drain's reads, the stop, the copy, the app's launch
@@ -3041,11 +3044,16 @@ Each failure settles on one account:
   that ran out, `{:usable, _}`, `{:app_launch, _}`, `{:launch, _}`, `{:word, _}` or
   `:no_first_line`, F-212; a scope unit still loaded is such an unknown, `{:scope_loaded,
   unit}`, F-573, and while it is waited out the act's detail names it, `waits_on`, F-589): the
-  act `failed`, and the
-  session is resumed on its own account, where its transcript is, once `usable:` takes that one
-  too, an unknown of it past the same deadline a refusal as well;
-- that resume refused too: no process of it runs; its row says why, and the fault ledger has an
-  act `move` `failed`, reason `stranded`, for a person;
+  act `failed`, its `answer` the account that refused it, and the way back
+  (F-581, `Move.tla`'s `MoveBack`) resumes the session on its own account, where its transcript
+  is, under a `resume_wait:` deadline of its own, an unknown of it past that deadline a refusal
+  as well;
+- that resume refused too: no process of it runs. The fault ledger has an act `move` `failed`,
+  reason `{:stranded, why}`, its detail naming whom it told (F-581, `MoveEndsKnown`): a
+  delegate's parent gets a notice once, naming the agent, both accounts and both reasons
+  ("Delegate app-unit runs on no account. Its move from work to spare failed: …. Its resume back
+  on work failed too: …. Its conversation is on work."); a main session's word is that row
+  alone, since `Mailbox` delivers nothing to the operator;
 - an agent at a usage limit (F-191, "Usage limits"): its copy or resume refused leaves its
   process gone, never resumed on its own account, which is at its limit; the act `failed` is
   the limit's healer's `limit` prompt, and at the reset its word resumes it.
@@ -5338,6 +5346,10 @@ removal act a restart cut or git did not answer is removed by a later sweep).
      `Break_Move_NoResumeWait` has no deadline and fails it. The resume's launch may answer
      unknown too (F-212, `LaunchUnsure`), under the same deadline (`ResumeRefused`);
      `Break_Move_FlagOnlyWait` bounds the check's unknown alone and fails `ResumeEnds`.
+   - The spec settles (F-581, `MoveEndsKnown`, in `Move_Unsure` and `Move_Flags`): a move that
+     fails off a limit has gone back (`MoveBack`, under a deadline of its own) and, left down,
+     has told someone (`Stranded`'s `told`). `Break_Move_NoWayBack` leaves the row down at the
+     target's refusal and `Break_Move_Untold` tells no one; each fails it.
 3. **`Delegate.tla`**: a main session, its delegates and restarts of the framework.
    - Invariants: each report is delivered once, and only to a running process of the main
      session whose turn has ended; a delegate ends only after its report is delivered; a report

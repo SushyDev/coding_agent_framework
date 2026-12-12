@@ -57,13 +57,15 @@ defmodule CodingAgentFramework.Mover do
   - a copy or a resume refused on the other account, `usable:` refusing it at the resume
     included, or an unknown of the resume past its deadline (the reason
     `{:unknown_past_deadline, why}`, `why` naming it: `{:usable, _}`, `{:app_launch, _}`,
-    `Mailbox.launch/4`'s `{:launch, _}`, the own word's `{:word, _}`, `:no_first_line`; a row
-    still `sending` is never taken so, as `Mailbox` settles it once the row is free): the act
-    `failed`, and the session is resumed on its own
-    account, where its transcript is, once `usable:` takes that one (by the same deadline,
-    which a way back keeps);
-  - that resume refused too: the session runs on no account. Its row says why and the fault
-    ledger has an act `move` `failed` with reason `stranded`, for a person;
+    `Mailbox.launch/4`'s `{:launch, _}`, the own word's `{:word, _}`, `:no_first_line`,
+    `Sessions.resume/6`'s `{:resume, _}` once the row reads free; a row still `sending` is
+    never taken so, as `Mailbox` settles it once the row is free): the act `failed`, its
+    `answer` the account that refused it, and the way back (F-581) resumes the session on its
+    own account, where its transcript is, under a `resume_wait:` deadline of its own;
+  - that resume refused too, or unknown past its own deadline: the session runs on no account.
+    The fault ledger has an act `move` `failed` with reason `{:stranded, why}`, its detail
+    naming whom it told: a delegate's parent gets a notice that names the agent, both accounts
+    and both reasons; a main session's word is that row alone;
   - an agent at a usage limit (F-191): its copy or resume refused leaves its process gone, the
     act `failed`, never resumed on its own account, which is at its limit; the limit's healer
     asks a person, and its word at the reset resumes it;
@@ -83,7 +85,7 @@ defmodule CodingAgentFramework.Mover do
 
   require Logger
 
-  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Transcripts, Usage}
+  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -97,6 +99,8 @@ defmodule CodingAgentFramework.Mover do
   @resume 30_000
   # The longest a move's resume asks `usable:` while it answers unknown (F-211).
   @resume_wait 300_000
+  # The bound the app's launch is given (F-581): a busy host held `MCP.issue/2` past 5 s.
+  @launch_timeout 30_000
   # The word a headless session moved with nothing due goes on with (F-193).
   @moved "This session was moved between Claude accounts. Go on with your task from where it stopped."
 
@@ -105,11 +109,12 @@ defmodule CodingAgentFramework.Mover do
   @doc """
   Starts a `Mover`. Options: `host:`, `sessions:` (the host's `Sessions`), `sessions_db:` (its
   file, read through `Sessions.Agents`), `mailbox:`, `accounts:` (an `Accounts`), `usage:`,
-  `acts:`, and `launch:`, a function of an agent row that answers `{:ok, launch}` for its
-  resume on another account (`Sessions.resume/6`'s: its role and its `cwd:` or `worktree:`,
-  `claude:`, `env:`, `tool_timeout:`, `mcp:`; with no `model:` the row's is taken), a refusal (the move then goes back, as
-  for a refused resume), or `{:unknown, reason}` (asked again, as `usable:`'s unknown is, up to
-  the resume's deadline). Optionally `timeout:`
+  `acts:`, and `launch:`, a function of an agent row and `[timeout: ms]` that answers
+  `{:ok, launch}` within that bound for its resume on another account (`Sessions.resume/6`'s:
+  its role and its `cwd:` or `worktree:`, `claude:`, `env:`, `tool_timeout:`, `mcp:`; with no
+  `model:` the row's is taken), a refusal (the move then goes back, as for a refused resume), or
+  `{:unknown, reason}` (asked again, as `usable:`'s unknown is, up to the resume's deadline).
+  Optionally `launch_timeout:` (ms, 30 s by default: the bound `launch:` is given), `timeout:`
   (ms, 30 min by default), `stop:` (ms, each stop's own deadline, 30 s by default),
   `resume_wait:` (ms, 5 min by default: how long a move's resume asks again while `usable:` or
   its launch answers unknown, before it takes the unknown as a refusal), `usable:` (a
@@ -243,6 +248,7 @@ defmodule CodingAgentFramework.Mover do
           timeout: Keyword.get(opts, :timeout, @timeout),
           stop: Keyword.get(opts, :stop, @stop),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
+          launch_timeout: Keyword.get(opts, :launch_timeout, @launch_timeout),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           mover: self(),
@@ -537,8 +543,7 @@ defmodule CodingAgentFramework.Mover do
 
   # The phase `resuming` with the resume's own deadline (F-211), then the resume. The deadline
   # goes in `move_deadline`, which the drain and the stop read only before the copy. It is
-  # written once per move, at the copy or at a way back from a copy refused, so a way back from
-  # the resume keeps it and a restart reads it from the row.
+  # written at the copy and again at a way back (F-581), and a restart reads it from the row.
   defp resuming_phase(s, row, fields) do
     deadline = s.clock.() + s.resume_wait
 
@@ -629,7 +634,7 @@ defmodule CodingAgentFramework.Mover do
 
   # The app's `launch:`, its unknown named as its own.
   defp app_launch(s, row) do
-    case s.launch.(row) do
+    case s.launch.(row, timeout: s.launch_timeout) do
       {:unknown, why} -> {:unknown, {:app_launch, why}}
       answer -> answer
     end
@@ -691,8 +696,9 @@ defmodule CodingAgentFramework.Mover do
     end
   end
 
-  # A notice no turn answers, under the move's key: one per move, whatever account its resume
-  # goes to (the move's deadline stays on the row through a way back, which clears its act).
+  # A notice no turn answers, under the key of its resume deadline: one per resume, the target's
+  # and the way back's (F-581). A word is stored only when no row is due or in flight, so a
+  # word the target's resume did not deliver is due again and the way back carries it.
   defp own_word(s, row) do
     key = "move:#{row.name}:#{row.move_deadline}"
 
@@ -722,15 +728,25 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp resumed(s, row, {:refused, why}), do: back(s, row, {:resume, why})
-  defp resumed(_s, _row, _unknown), do: :next
+
+  # F-581: `Sessions` answered unknown and the row is free, so no process of it runs there. That
+  # is an unknown of the resume like the launch's: asked again up to the deadline, then a
+  # refusal. A row not free yet is `Sessions`' to settle; its cue brings the next step.
+  defp resumed(s, row, {:unknown, why}) do
+    if Agents.free?(row), do: unanswered(s, row, {:resume, why}), else: :next
+  end
 
   # The move is done: its act settled first, so a restart before the row is cleared finds the
   # row on the new account and only clears it. A move phase that could not be cleared is cleared
   # at the next ask, since `Mailbox` holds every row to it while it stays (F-573). A resume that
-  # ran before a restart reached `answered/4` may leave a wait on the act, cleared here first.
+  # ran before a restart reached `answered/4` may leave a wait on the act, cleared here first. A
+  # way back's act was settled `failed` as it went back (F-581).
   defp done(s, row) do
     waits_on(s, row, nil)
-    if row.move_act, do: Acts.answered(s.acts, row.move_act, {:ok, row.account})
+
+    if row.move_act && row.move_to != row.move_from,
+      do: Acts.answered(s.acts, row.move_act, {:ok, row.account})
+
     left_limit(s, row)
 
     case Sessions.move_phase(s.sessions, row.name, nil) do
@@ -775,28 +791,62 @@ defmodule CodingAgentFramework.Mover do
     :ok
   end
 
+  # F-581 (`Move.tla`'s MoveBack): the act settles `failed` with the reason, its `answer` the
+  # account that refused it, and stays on the row, so a way back that fails too can name both.
+  # The way back writes a deadline of its own: the target's may have passed, and its first
+  # unknown would then leave the row down at once.
   defp go_back(s, row, why) do
     Logger.warning("mover: #{row.name} goes back to #{row.move_from}: #{inspect(why)}")
-    if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
 
-    fields = [to: row.move_from, act: nil]
+    if row.move_act,
+      do: Acts.settle(s.acts, row.move_act, :failed, reason: why, answer: row.move_to)
 
-    if row.move == "resuming" do
-      case Sessions.move_phase(s.sessions, row.name, "resuming", fields) do
-        {:ok, _} -> resume(s, Agents.get(s.agents, row.name))
-        _ -> :ok
-      end
-    else
-      resuming_phase(s, row, fields)
+    resuming_phase(s, row, to: row.move_from)
+  end
+
+  # Its own account refused it too: no process of it runs. The fault ledger shows it, with
+  # whom the move told (`Move.tla`'s MoveEndsKnown).
+  defp stranded(s, row, why) do
+    Logger.warning("mover: #{row.name} runs on no account: #{inspect(why)}")
+    told = tell(s, row, why)
+    detail = %{told: told}
+
+    Acts.record(s.acts, actor(s), row.name, :move, :failed,
+      reason: {:stranded, why},
+      detail: detail
+    )
+
+    Sessions.move_phase(s.sessions, row.name, nil)
+    :ok
+  end
+
+  # A delegate's parent gets a notice that names the agent, both accounts and both reasons, once
+  # per way back (its deadline is in the key). A main session's operator gets no message
+  # (`Mailbox` delivers none to the operator): the fault ledger's row is its word.
+  defp tell(s, %{kind: "delegate", parent: parent} = row, why) when is_binary(parent) do
+    {to, first} = first_failure(s, row)
+
+    text =
+      "Delegate #{row.name} runs on no account. Its move from #{row.move_from} to #{to} " <>
+        "failed: #{first}. Its resume back on #{row.move_from} failed too: " <>
+        "#{Store.text(why)}. Its conversation is on #{row.move_from}."
+
+    key = "move:stranded:#{row.name}:#{row.move_deadline}"
+
+    case Mailbox.notify(s.mailbox, parent, text, key: key, kind: :notice) do
+      {:ok, _} -> parent
+      {_, reason} -> {:not_told, parent, reason}
     end
   end
 
-  # Its own account refused it too: no process of it runs. The fault ledger shows it.
-  defp stranded(s, row, why) do
-    Logger.warning("mover: #{row.name} runs on no account: #{inspect(why)}")
-    Acts.record(s.acts, actor(s), row.name, :move, :failed, reason: {:stranded, why})
-    Sessions.move_phase(s.sessions, row.name, nil)
-    :ok
+  defp tell(_s, _row, _why), do: :ledger
+
+  # The account the move was refused on and why, from the act the way back settled.
+  defp first_failure(s, row) do
+    case row.move_act && Acts.get(s.acts, row.move_act) do
+      {:ok, %{answer: to, reason: reason}} when is_binary(to) -> {to, reason}
+      _ -> {"another account", "unread"}
+    end
   end
 
   defp actor(s), do: "mover:" <> s.host

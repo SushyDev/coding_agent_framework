@@ -459,6 +459,14 @@ defmodule CodingAgentFramework.MCPTest do
     assert MCP.issue(mcp, "../app-fix") == {:refused, {:bad, :agent}}
   end
 
+  # F-581: a move's resume gives `issue/3` its own bound; past it the answer is unknown.
+  test "an issue held past its timeout answers unknown with that bound", %{mcp: mcp} do
+    :ok = :sys.suspend(mcp)
+    assert MCP.issue(mcp, "app-fix", timeout: 50) == {:unknown, {:timeout, 50}}
+    :ok = :sys.resume(mcp)
+    assert {:ok, _path} = MCP.issue(mcp, "app-fix", timeout: 5_000)
+  end
+
   test "a call is written before it acts and again with its outcome", %{mcp: mcp, tokens: t} do
     args = %{"to" => "app-fix", "text" => "hold"}
     call = Task.async(fn -> tool(mcp, t["app-main"], "message", args) end)

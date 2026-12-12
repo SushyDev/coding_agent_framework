@@ -16,7 +16,8 @@
 (* a limited agent's move, F-191, with Limits, the healer that asks it;   *)
 (* a headless resume's own word, F-193; a resume's account and the app's  *)
 (* flag, F-209; a move's resume reads the flag again, F-210; the           *)
-(* resume's own deadline, F-211, which bounds its launch too, F-212):      *)
+(* resume's own deadline, F-211, which bounds its launch too, F-212; the  *)
+(* way back's own deadline and the parent told when it fails, F-581):     *)
 (*   Usage    each account's allowance: below 90 %, at 90 % (drain), at    *)
 (*            the limit;                                                   *)
 (*   Mover    drains the session, asks Sessions to stop it, waits for the  *)
@@ -29,9 +30,13 @@
 (*            is left down with the reason (Stranded); a limited one's    *)
 (*            is Back. With Unsure the check may answer unknown (F-211):   *)
 (*            it waits, asked again, until the resume's deadline           *)
-(*            (`resume_wait:`, one for the resume and its way back) has    *)
-(*            passed, then takes the unknown as a refusal: MoveBack or     *)
-(*            Stranded (ResumeEnds). The resume's launch may answer        *)
+(*            (`resume_wait:`) has passed, then takes the unknown as a     *)
+(*            refusal: MoveBack or Stranded (ResumeEnds). The way back     *)
+(*            writes a deadline of its own (F-581), so an unknown there    *)
+(*            waits as long as the target's did. Stranded tells the        *)
+(*            parent, naming both accounts' reasons (`told`); a main       *)
+(*            session's word is the fault ledger's row (left abstract).    *)
+(*            The resume's launch may answer                               *)
 (*            unknown too (F-212: the app's `launch:`, Mailbox.launch, the *)
 (*            own word): it marks no row and resumes nothing, and past the *)
 (*            same deadline it is a refusal as the check's is. Other       *)
@@ -203,7 +208,9 @@ Breaks == {
     "PickOnly",          \* a move reads the app's flag at its pick only, not at its resume
     "NoResumeWait",      \* a move's resume has no deadline: an unknown waits for an answer
     "FlagOnlyWait",      \* the deadline bounds the check's unknown only, not the launch's
-    "StepInCall"         \* a step runs in the Mover's process, and a call taken late begins
+    "StepInCall",        \* a step runs in the Mover's process, and a call taken late begins
+    "NoWayBack",         \* a resume refused on the target leaves the row down at once
+    "Untold"             \* a row left down tells no one (the design before F-581)
 }
 
 ASSUME Break \in Breaks
@@ -265,7 +272,10 @@ VARIABLES
     \* the move's call (Calls)
     press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
     taken,         \* the Mover took the call and claimed its act
-    held           \* a slow step of the Mover runs
+    held,          \* a slow step of the Mover runs
+    \* the way back (F-581), ghosts
+    back,          \* the move went back to its own account after the target refused it
+    told           \* the parent was told that no process of the session runs, and why
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -279,12 +289,15 @@ outer == <<flagged, untold, unlaunched, waited>>
 \* What only the move's call changes.
 cvars == <<press, taken, held>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars>>
+\* What only the way back changes.
+wvars == <<back, told>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
-Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars>>
+Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars>>
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
@@ -352,6 +365,7 @@ Init ==
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
     /\ press = "none" /\ taken = FALSE /\ held = FALSE
+    /\ back = FALSE /\ told = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -606,25 +620,30 @@ ResumedBare ==
 Resumed == ResumedBare \/ \E i \in Ids : ResumedWith(i)
 
 \* The target flagged since the pick, or its check or its launch unknown past the resume's
-\* deadline: the move goes back to its own account, where its transcript is, as for a copy or a resume refused there (the Mover's back/3). A limited
-\* session's is Back. The move's target is its own account from then (`move_to`).
+\* deadline: the move goes back to its own account, where its transcript is, as for a copy or a
+\* resume refused there (the Mover's back/3). A limited session's is Back. The move's target is
+\* its own account from then (`move_to`), and the way back writes a deadline of its own (F-581):
+\* the target's has passed, so its first unknown would otherwise leave the row down at once.
+\* Under NoWayBack there is none: Stranded takes the target's refusal.
 MoveBack ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit
-    /\ target # Here /\ ResumeRefused(target) /\ Break # "PickOnly"
-    /\ target' = Here
+    /\ target # Here /\ ResumeRefused(target) /\ Break \notin {"PickOnly", "NoWayBack"}
+    /\ target' = Here /\ back' = TRUE /\ waited' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
-                   ends, lost, turned, dvars>>
+                   ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, cvars, told>>
 
-\* Its own account flagged too, or its check or its launch unknown past the deadline: no process
-\* of it runs, the row left down with the reason (the unknown that ran out) and an act `move`
-\* failed `stranded` in the fault ledger.
+\* Its own account flagged too, or its check or its launch unknown past the way back's deadline:
+\* no process of it runs, the row left down with the reason (the unknown that ran out), an act
+\* `move` failed `stranded` in the fault ledger, and the parent told, the message naming both
+\* accounts and both reasons (F-581; under Untold no one is).
 Stranded ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit
-    /\ target = Here /\ ResumeRefused(Here) /\ Break # "PickOnly"
+    /\ target = Here \/ Break = "NoWayBack"
+    /\ ResumeRefused(target) /\ Break # "PickOnly"
     /\ ~\E i \in Ids : row[i].st = "sending"
-    /\ phase' = "failed"
+    /\ phase' = "failed" /\ told' = (Break # "Untold")
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
-                   ends, lost, turned, dvars>>
+                   ends, lost, turned, dvars, lvars, outer, cvars, back>>
 
 \* A headless resume with no row due or in flight (F-193): the Mover stores a word of its own
 \* first, a notice under the move's key, once per move; the resume then carries it.
@@ -643,7 +662,8 @@ ResumeWaitEnds ==
     /\ Unsure /\ phase \in {"stopping", "ending"} /\ copied /\ ~waited
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched, cvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched,
+                   cvars, wvars>>
 
 -----------------------------------------------------------------------------
 (* A limited session's move (Limited, F-191) *)
@@ -782,14 +802,16 @@ Resume == ResumeHere \/ CopyAsked \/ ResumeCopy \/ ResumeCopied \/ CopyRefused \
 AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited, cvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited,
+                   cvars, wvars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
 CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited, cvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited,
+                   cvars, wvars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -797,7 +819,8 @@ CheckUnsure ==
 LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited, cvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited,
+                   cvars, wvars>>
 
 -----------------------------------------------------------------------------
 (* The move's call (Calls, F-573) *)
@@ -806,7 +829,7 @@ LaunchUnsure ==
 Pressed ==
     /\ Calls /\ press = "none" /\ phase = "idle"
     /\ press' = "waiting"
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, wvars>>
 
 \* A slow step of the Mover, of this move or another, starts or ends: the account's check, the
 \* copy, the app's launch. In the design it runs in a task and holds that task alone; under
@@ -814,7 +837,7 @@ Pressed ==
 Holds ==
     /\ Calls
     /\ held' = ~held
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, wvars>>
 
 InProcess == held /\ Break = "StepInCall"
 
@@ -826,14 +849,14 @@ Taken ==
     /\ press = "waiting" \/ (press = "gaveup" /\ Break = "StepInCall")
     /\ taken' = (phase = "idle")
     /\ press' = IF press = "waiting" THEN "answered" ELSE press
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held, wvars>>
 
 \* The caller's bound passes only while a step holds the Mover's process: the Mover's own work
 \* for a call is shorter than the bound.
 GivesUp ==
     /\ press = "waiting" /\ InProcess
     /\ press' = "gaveup"
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, wvars>>
 
 CallNext == Pressed \/ Holds \/ Taken \/ GivesUp
 
@@ -856,7 +879,6 @@ OldNext ==
     \/ \E d \in Delegates : DelegateReports(d)
     \/ \E s \in Senders : MessageSent(s)
     \/ Drain \/ Cleared \/ StopAsked \/ IdleRead \/ Term \/ Copied \/ Resumed
-    \/ MoveBack \/ Stranded
     \/ \E p \in procs : EndsAlone(p)
     \/ Resume
     \/ \E pid \in ends : SessionEndArrives(pid)
@@ -868,8 +890,9 @@ OldNext ==
                       \/ Takes(i)
                       \/ Mailbox(D!SettleSeen(i, Has(i)))
 
-Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars>>) \/ AppFlags
-        \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
+Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars>>)
+        \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
+        \/ MoveBack \/ Stranded
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -884,8 +907,8 @@ Fairness ==
     /\ WF_vars(Kept(Cleared)) /\ WF_vars(Kept(StopAsked)) /\ WF_vars(Kept(IdleRead))
     /\ WF_vars(Kept(Term))
     /\ WF_vars(Kept(Copied)) /\ WF_vars(Kept(Resumed))
-    /\ WF_vars(Kept(MoveBack)) /\ WF_vars(Kept(Stranded))
-    /\ WF_vars(Kept(Resumed \/ MoveBack \/ Stranded \/ \E i \in Ids : LaunchMarked(i)))
+    /\ WF_vars(MoveBack) /\ WF_vars(Stranded)
+    /\ WF_vars(Kept(Resumed) \/ MoveBack \/ Stranded \/ Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(ResumeWaitEnds)
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
@@ -893,9 +916,9 @@ Fairness ==
     /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
     /\ WF_vars(Kept(\E b \in bg : BgEnds(b)))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars>>)
-    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars>>)
-    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars>>)
+    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars>>)
+    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars>>)
+    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars>>)
     /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain))
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
@@ -920,6 +943,7 @@ TypeOK ==
     /\ waited \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN
+    /\ back \in BOOLEAN /\ told \in BOOLEAN
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -1002,6 +1026,12 @@ HeadlessResumeHasLine ==
 \* Under NoResumeWait an unknown holds it, and under FlagOnlyWait an unknown launch.
 ResumeEnds ==
     (phase \in {"stopping", "ending"} /\ copied /\ procs = {}) ~> phase \in {"moved", "failed"}
+
+\* A move that ends leaves the session running on one account, or tells its parent why not
+\* (F-581): a row left down, not at a limit, went back to its own account first, and its parent
+\* was told both accounts' reasons. Under NoWayBack the target's refusal leaves it down with no
+\* way back, and under Untold no one is told.
+MoveEndsKnown == (phase = "failed" /\ ~AtLimit) => (back /\ told)
 
 \* A limited session's move settles: it runs on the other account, or a person has it.
 LimitMoveSettles == (AtLimit /\ phase # "idle") ~> phase \in {"moved", "failed"}
