@@ -321,12 +321,12 @@ defmodule CodingAgentFramework.RemoteHostTest do
   end
 
   describe "an agent's heavy command on the other host (F-296, RemoteRun.tla)" do
-    @secret "s3cret"
-
     # The wrapper and its plug as the tree serves them, on the tree's `Jobs` and `Scheduler`:
     # `mix test` is placed on the other host, `make` stays on the workstation. The agent works
     # in the test's repository.
     setup c do
+      secret = secret()
+
       heavy = [
         %{match: ~r/^mix test\b/, class: :heavy, host: "mac"},
         %{match: ~r/^make\b/, class: :heavy}
@@ -337,7 +337,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       opts = [
         scheduler: fn -> c.scheduler end,
         units: fn class, _agent, _place -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
-        secret: @secret,
+        secret: secret,
         host: "ws",
         policy: runs,
         jobs: fn -> c.jobs end,
@@ -353,7 +353,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         )
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
-      :ok = Runs.prepare(runs, programs(), port, @secret)
+      :ok = Runs.prepare(runs, programs(), port, secret)
       %{runs: runs}
     end
 
@@ -564,13 +564,13 @@ defmodule CodingAgentFramework.RemoteHostTest do
   end
 
   describe "the app's own heavy run, and hosts in order (F-304, RemotePlace.tla)" do
-    @secret "s3cret"
-
     # The plug as the tree serves it: no agent asks here, so a run is placed by its folder
     # (`Runs.folder/2`), the test's repository standing as project `app`'s checkout; and what
     # `Hosts` keeps of a host is read with no ssh (`Hosts.held/2`). `make` runs on the other
     # host alone; `mix test` there, else on the workstation.
     setup c do
+      secret = secret()
+
       heavy = [
         %{match: ~r/^mix test\b/, class: :heavy, host: ["mac", "ws"]},
         %{match: ~r/^make\b/, class: :heavy, host: "mac"}
@@ -583,7 +583,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
       opts = [
         scheduler: fn -> c.scheduler end,
         units: fn class, _agent, _place -> {:ok, Map.fetch!(%{heavy: %{"slot" => 1}}, class)} end,
-        secret: @secret,
+        secret: secret,
         host: "ws",
         policy: runs,
         jobs: fn -> c.jobs end,
@@ -600,7 +600,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
         )
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
-      :ok = Runs.prepare(runs, programs(), port, @secret)
+      :ok = Runs.prepare(runs, programs(), port, secret)
       %{runs: runs, root: root}
     end
 

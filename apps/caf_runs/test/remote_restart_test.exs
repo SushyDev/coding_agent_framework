@@ -17,11 +17,11 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Programs, Runs, Scheduler, Shell}
   alias CodingAgentFramework.TestSshd
 
-  @secret "s3cret"
   @gb 1_000_000_000
 
   setup do
     dir = test_dir()
+    secret = secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
@@ -64,7 +64,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       "a" => %{hosts: hosts, dir: Path.join(dir, "a")}
     }
 
-    %{dir: dir, wt: wt, runs: runs, work: work, world: world, tab: tab, on: on}
+    %{dir: dir, wt: wt, runs: runs, work: work, world: world, tab: tab, on: on, secret: secret}
   end
 
   defp part(tab, key) do
@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
       scheduler: fn -> find.(:scheduler) end,
       # The pool asks for no unit of this host; a run on `box` takes its slot.
       units: fn :heavy, _agent, _place -> {:ok, :ets.lookup_element(c.tab, :units, 2)} end,
-      secret: @secret,
+      secret: c.secret,
       host: "ws",
       policy: c.runs,
       jobs: fn -> find.(:jobs) end,
@@ -159,7 +159,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
     case start_tree(c, port) do
       {:ok, _sup} ->
-        :ok = Runs.prepare(c.runs, programs(), port, @secret)
+        :ok = Runs.prepare(c.runs, programs(), port, c.secret)
         port
 
       {:error, _} when tries > 1 ->

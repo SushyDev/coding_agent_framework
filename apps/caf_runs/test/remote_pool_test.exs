@@ -12,11 +12,11 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   alias CodingAgentFramework.{Copies, Host, Hosts, Jobs, Runs, Scheduler, Shell}
   alias CodingAgentFramework.{TestHost, TestPostgres, TestSshd}
 
-  @secret "s3cret"
   @gb 1_000_000_000
 
   setup do
     dir = test_dir()
+    secret = secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
@@ -109,7 +109,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     plug = [
       scheduler: fn -> scheduler end,
       units: fn :heavy, _agent, _place -> {:ok, %{}} end,
-      secret: @secret,
+      secret: secret,
       host: "ws",
       policy: runs,
       jobs: fn -> jobs end,
@@ -127,7 +127,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    :ok = Runs.prepare(runs, programs(), port, @secret)
+    :ok = Runs.prepare(runs, programs(), port, secret)
 
     c = %{
       dir: dir,
