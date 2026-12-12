@@ -2877,12 +2877,16 @@ defmodule CodingAgentFramework.DelegatesTest do
 
   # Waits for agent `name`'s row to be `ended`, with no cue from the test.
   # A delegate stopped after its report, its row `finished` and its agent row `ended` (F-461).
+  # `Stream`'s row is read until it says the process is gone: the agent row may say `ended`
+  # before `Stream`'s next read folds the exit, and a fix's state read before that read, then
+  # compared after it, is refused `{:moved, now}` (F-592).
   defp stopped_and_ended(ctx) do
     {id, name} = delivered(ctx)
     stream_row(ctx, id, & &1.idle)
     {:ok, state} = Delegates.fix_state(current(ctx), "main", name)
     assert {:ok, :stopped} = Delegates.fix(current(ctx), "main", name, :end, state)
     ended(ctx, name)
+    stream_row(ctx, id, & &1.gone)
     assert %{status: "finished"} = Table.get(ctx.dtable, id)
     {id, name}
   end

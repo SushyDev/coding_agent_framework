@@ -17,6 +17,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - at Enter it appends the box's text, as one line with each newline written `\n`, to
     `<dir>/submitted` (`submitted/2`), and runs a turn that ends at once: its session file
     says `busy`, then `idle`;
+  - idle or running, Ctrl-L draws the screen again and leaves the box as it is, as the redraw
+    key does in Claude Code; it is not recorded in `<dir>/redraws`;
   - started with `--screen running`, it draws `turn-running`'s screen, its session file `busy`,
     until Escape, which ends the turn: it writes `<dir>/interrupted`, says `idle` and draws the
     idle screen; with `--ignore-escapes n` too, the turn goes on past its first `n` Escapes,
@@ -891,6 +893,10 @@ defmodule CodingAgentFramework.ScreenStandIn do
         screen=idle
         : > "#{dir}/interrupted"
         announce idle
+      elif [ "$key" = $'\\f' ]; then
+        # Ctrl-L, the redraw key: Claude Code draws again and types nothing. `Inlet` sends it at
+        # a screen read mid-draw, which a loaded host shows; typed, it left the box unreadable.
+        :
       elif [ "$key" = $'\\n' ] || [ "$key" = $'\\r' ]; then
         [ $screen = running ] && continue
         printf '%s\\n' "${box//$'\\n'/\\\\n}" >> "#{dir}/submitted"

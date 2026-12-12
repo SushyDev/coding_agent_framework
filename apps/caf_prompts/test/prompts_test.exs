@@ -74,6 +74,10 @@ defmodule CodingAgentFramework.PromptsTest do
     popts = [host: "test", intake: intake, intake_db: db, sessions: sessions, sessions_db: db]
     popts = popts ++ [mailbox: mailbox, mailbox_db: db, watch: watch, watch_db: db]
     popts = popts ++ [acts: acts, acts_db: db, notify: &send(me, {:prompts, &1})]
+    prompts = start_supervised!({Prompts, popts})
+    # `Prompts` reads once as it starts. A test acts only after that read, so no row it stores
+    # is found by that read in place of the read the test cues (F-592).
+    _ = :sys.get_state(prompts, scaled(5_000))
 
     {:ok,
      intake: intake,
@@ -84,7 +88,7 @@ defmodule CodingAgentFramework.PromptsTest do
      mtable: mtable,
      sessions: sessions,
      popts: popts,
-     prompts: start_supervised!({Prompts, popts})}
+     prompts: prompts}
   end
 
   # A hook's post held by `Intake`, as its plug holds it: the decision it gets back is written.
