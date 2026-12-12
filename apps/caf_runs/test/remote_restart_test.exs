@@ -21,7 +21,7 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   setup do
     dir = test_dir()
-    secret = secret()
+    secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]

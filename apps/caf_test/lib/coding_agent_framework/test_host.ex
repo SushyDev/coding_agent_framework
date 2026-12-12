@@ -50,9 +50,9 @@ defmodule CodingAgentFramework.TestHost do
   it goes down, and another test's listener may take it. With one shared secret, that listener
   answers the first test's wrapper; with its own, it answers 401, as no node does (F-592).
 
-      secret() #=> "q2Vx0d8Hn1yLwE3a"
+      runs_secret() #=> "q2Vx0d8Hn1yLwE3a"
   """
-  def secret, do: Base.url_encode64(:crypto.strong_rand_bytes(12))
+  def runs_secret, do: Base.url_encode64(:crypto.strong_rand_bytes(12))
 
   @doc """
   A tree's `pressure:` option that reads stall times from files under `dir` that never grow,

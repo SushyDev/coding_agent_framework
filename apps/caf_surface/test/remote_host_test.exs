@@ -325,7 +325,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # `mix test` is placed on the other host, `make` stays on the workstation. The agent works
     # in the test's repository.
     setup c do
-      secret = secret()
+      secret = runs_secret()
 
       heavy = [
         %{match: ~r/^mix test\b/, class: :heavy, host: "mac"},
@@ -569,7 +569,7 @@ defmodule CodingAgentFramework.RemoteHostTest do
     # `Hosts` keeps of a host is read with no ssh (`Hosts.held/2`). `make` runs on the other
     # host alone; `mix test` there, else on the workstation.
     setup c do
-      secret = secret()
+      secret = runs_secret()
 
       heavy = [
         %{match: ~r/^mix test\b/, class: :heavy, host: ["mac", "ws"]},

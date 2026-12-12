@@ -236,7 +236,7 @@ defmodule CodingAgentFramework.RunsTest do
     setup do
       dir = test_dir()
       runs = runs(dir)
-      {:ok, dir: dir, runs: runs, secret: secret()}
+      {:ok, dir: dir, runs: runs, secret: runs_secret()}
     end
 
     # A Scheduler on one slot, its owner of a run's lease the process itself, read every 50 ms.
@@ -1043,7 +1043,7 @@ defmodule CodingAgentFramework.RunsTest do
   end
 
   test "the endpoint refuses a wrong secret and a request out of shape" do
-    secret = secret()
+    secret = runs_secret()
 
     opts =
       Runs.Plug.init(
