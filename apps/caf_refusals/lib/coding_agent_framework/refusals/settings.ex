@@ -111,10 +111,19 @@ defmodule CodingAgentFramework.Refusals.Settings do
   @doc """
   The checkout of `cwd` as the write needs it: `{:ok, %{exclude: path, pattern: line}}`, the
   `info/exclude` of its common git directory and the line that names the file from its root.
-  Refused `:not_git` for a directory no git checkout holds, and `:tracked` when git tracks the
-  file already, so the rule would be committed with it.
+  Refused `{:not_git, cwd, why}` when `git -C cwd rev-parse` fails: `cwd` is the folder it ran
+  in and `why` is git's own message, or why git did not run. A folder outside any checkout and
+  a folder that is gone are both refused this way, and `why` tells them apart. Refused
+  `:tracked` when git tracks the file already, so the rule would be committed with it.
+
+      iex> alias CodingAgentFramework.Refusals.Settings
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> {:refused, {:not_git, ^dir, why}} = Settings.git(dir)
+      iex> why =~ "not a git repository"
+      true
   """
-  @spec git(String.t()) :: {:ok, map} | {:refused, :not_git | :tracked}
+  @spec git(String.t()) ::
+          {:ok, map} | {:refused, {:not_git, String.t(), String.t()} | :tracked}
   def git(cwd) do
     with {:ok, [common | prefix]} <- git(cwd, ~w(rev-parse --git-common-dir --show-prefix)),
          {:untracked, {:refused, _}} <-
@@ -123,7 +132,7 @@ defmodule CodingAgentFramework.Refusals.Settings do
       {:ok, %{exclude: exclude, pattern: "/" <> Enum.join(prefix) <> rel()}}
     else
       {:untracked, {:ok, _}} -> {:refused, :tracked}
-      {:refused, _} -> {:refused, :not_git}
+      {:refused, why} -> {:refused, {:not_git, cwd, why}}
     end
   end
 
@@ -135,7 +144,7 @@ defmodule CodingAgentFramework.Refusals.Settings do
       {out, _} -> {:refused, String.trim(out)}
     end
   rescue
-    e in ErlangError -> {:refused, e.original}
+    e in ErlangError -> {:refused, "git did not run: #{inspect(e.original)}"}
   end
 
   @doc "Adds `pattern` as a line of the `exclude` file when no line is it already."

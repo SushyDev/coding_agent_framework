@@ -132,8 +132,9 @@ defmodule CodingAgentFramework.Refusals do
   refused it, and deny rules win), `:classifier_only` (`Rule.classifier_only?/1`),
   `:input_cut` (the row's input was cut, so no rule names the call) or `{:no_narrow_rule,
   reason}` (`Rule.text/1` names the reason), `:no_worktree` (the row has no working directory), `:shared_directory`
-  (another live agent works there, so the rule would reach it too), `:not_git`, `:tracked` (git
-  tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
+  (another live agent works there, so the rule would reach it too), `{:not_git, cwd, why}`
+  (`git rev-parse` failed in the agent's folder `cwd`, with git's message `why`:
+  `Settings.git/1`), `:tracked` (git tracks the file), `:bad_settings` (the file is not one a write could keep as it was),
   `{:allowed, rule_id}` (a rule not removed, `rule_id`, already puts the same text in the same
   file and its session has not read it back: writing it again would change nothing to read
   back), `{:removing, rule_id}` (rule `rule_id`'s removal of the same text from the same file
