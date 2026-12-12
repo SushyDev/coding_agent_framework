@@ -87,8 +87,7 @@ defmodule CodingAgentFramework.RepoActs.Table do
 
     ids =
       for r <- live,
-          held = r.prefix <> Integer.to_string(r.number),
-          Enum.any?(names, &names?(&1, held)),
+          Enum.any?(names, &begins?(&1, key(r))),
           do: r.id
 
     for id <- ids,
@@ -97,7 +96,41 @@ defmodule CodingAgentFramework.RepoActs.Table do
     length(ids)
   end
 
-  defp names?(name, held) do
+  @doc """
+  The row of `repo` in `folder` whose key begins `name`, live or ended, or nil when no number
+  was ever handed out for it. A land checks it before it runs (`RepoActs.tla`'s `LandsOwn`).
+  """
+  @spec holding(db, String.t(), String.t(), String.t()) :: map | nil
+  def holding(db, repo, folder, name) do
+    db
+    |> Store.select("repo_reservations", @columns, "repo = ?1 AND folder = ?2 ORDER BY id", [
+      repo,
+      folder
+    ])
+    |> Enum.filter(&begins?(name, key(&1)))
+    |> List.last()
+  end
+
+  @doc """
+  A row's key, its prefix and number: `K-12`.
+
+      iex> CodingAgentFramework.RepoActs.Table.key(%{prefix: "K-", number: 12})
+      "K-12"
+  """
+  @spec key(map) :: String.t()
+  def key(row), do: row.prefix <> Integer.to_string(row.number)
+
+  @doc """
+  Whether a path's last part `name` begins with `key`, and no digit follows it: `K-12` begins
+  `K-12.md` and `K-12-title.md`, not `K-123.md`.
+
+      iex> CodingAgentFramework.RepoActs.Table.begins?("K-12-title.md", "K-12")
+      true
+      iex> CodingAgentFramework.RepoActs.Table.begins?("K-123.md", "K-12")
+      false
+  """
+  @spec begins?(String.t(), String.t()) :: boolean
+  def begins?(name, held) do
     case String.split_at(name, String.length(held)) do
       {^held, <<next, _::binary>>} -> next not in ?0..?9
       {^held, ""} -> true
