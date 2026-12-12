@@ -21,7 +21,9 @@ defmodule CodingAgentFramework.HeadlessStandIn do
     expired · Please run /login" when the file reads `expired`, else "Not logged in · Please
     run /login", naming the message, and an exit with status 1. That shape is an assumption,
     not a capture: no headless lost login was captured. It takes the interactive lines (F-545)
-    and the measured headless limit's shape (F-181). `half` ends its turn
+    and the measured headless limit's shape (F-181). When the file's text ends in ` stays`
+    (`expired stays`), the process stays and reads the next line instead of exiting, the
+    other shape F-570's new-2 leaves open (F-589). `half` ends its turn
     with half a
     `rate_limit_event` line, and the next message finishes it; `self` ends its turn, then
     starts one of its own at once, whose `result` (`on its own`, uuid `r-self-<uuid>`) names no message; `quiet`
@@ -214,10 +216,11 @@ defmodule CodingAgentFramework.HeadlessStandIn do
             exit 1
           fi
           if [ -e "DIR/logged_out" ]; then
-            w="Not logged in · Please run /login"
-            [ "$(<"DIR/logged_out")" = expired ] && w="Login expired · Please run /login"
+            w="Not logged in · Please run /login" lost=$(<"DIR/logged_out")
+            case $lost in expired*) w="Login expired · Please run /login" ;; esac
             ev '{"type":"assistant","session_id":"'"$sid"'","uuid":"a-'"$u"'","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"'"$w"'"}]}}'
             ev '{"type":"result","subtype":"success","is_error":true,"result":"'"$w"'","session_id":"'"$sid"'","uuid":"r-'"$u"'","user_message_uuids":["'"$u"'"]}'
+            case $lost in *' stays') continue ;; esac
             exit 1
           fi
           [ -e "DIR/hold" ] && line='"content":"ask'

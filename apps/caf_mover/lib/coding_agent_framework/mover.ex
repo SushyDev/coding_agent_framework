@@ -32,7 +32,11 @@ defmodule CodingAgentFramework.Mover do
   4. `resuming`: `usable:` reads the other account again (the app may have flagged it during
      the drain and the stop: F-210). While it, or the resume's launch below, answers
      `{:unknown, _}`, the resume is asked again at each step (5 s) and cue, up to the resume's
-     own deadline (`resume_wait:`, F-211, F-212), written on the row with the phase. Then
+     own deadline (`resume_wait:`, F-211, F-212), written on the row with the phase. A resume
+     refused because the name's scope unit is still loaded, `{:scope_loaded, unit}`, waits the
+     same way (F-573). While it waits, the move's act names the unit in its detail,
+     `"waits_on": {"scope_loaded": unit}` (`Acts.note/5`), and any other answer of the resume
+     clears it before the act settles (F-589). Then
      `Sessions.resume/6` on it with the same session id
      and name, the launch the app gives (`launch:`, without options, so the row's own are taken again),
      and so Remote Control and the waiter's hook of that account. An interactive session's
@@ -571,10 +575,26 @@ defmodule CodingAgentFramework.Mover do
     if past?(s, row) and not match?({:sending, _}, why) do
       answered(s, row, :resume, {:refused, {:unknown_past_deadline, why}})
     else
+      waits_on(s, row, why)
       Logger.debug("mover: no resume of #{row.name} on #{row.move_to} yet: #{inspect(why)}")
       :again
     end
   end
+
+  # F-589: while the resume waits out a loaded scope, its act names the unit in its detail
+  # (`waits_on`), so a reader sees what the move waits on. Any other answer of the resume
+  # clears it, before the act settles. It records the wait and decides nothing.
+  defp waits_on(s, %{move_act: act}, why) when is_integer(act) do
+    wait =
+      case why do
+        {:scope_loaded, unit} -> %{scope_loaded: unit}
+        _other -> nil
+      end
+
+    Acts.note(s.acts, act, :waits_on, wait)
+  end
+
+  defp waits_on(_s, _row, _why), do: :ok
 
   defp ask_again(s, name) do
     if Map.has_key?(s.asks, name),
@@ -684,25 +704,32 @@ defmodule CodingAgentFramework.Mover do
 
   defp answered(_s, nil, _kind, _answer), do: :ok
 
-  defp answered(s, row, :resume, {:ok, _}), do: done(s, row)
-
   # F-573: the name's last scope is still loaded, a process of the ended one still in it. It is
   # waited out as the launch's unknown is, up to the resume's deadline, never taken as the other
   # account's refusal.
   defp answered(s, row, :resume, {:refused, {:scope_loaded, _} = why}),
     do: unanswered(s, row, why)
 
-  defp answered(s, %{move_to: to, move_from: to} = row, :resume, {:refused, why}) do
+  defp answered(s, row, :resume, answer) do
+    waits_on(s, row, nil)
+    resumed(s, row, answer)
+  end
+
+  defp resumed(s, row, {:ok, _}), do: done(s, row)
+
+  defp resumed(s, %{move_to: to, move_from: to} = row, {:refused, why}) do
     if Agents.limit(row), do: left_gone(s, row, {:resume, why}), else: stranded(s, row, why)
   end
 
-  defp answered(s, row, :resume, {:refused, why}), do: back(s, row, {:resume, why})
-  defp answered(_s, _row, :resume, _unknown), do: :next
+  defp resumed(s, row, {:refused, why}), do: back(s, row, {:resume, why})
+  defp resumed(_s, _row, _unknown), do: :next
 
   # The move is done: its act settled first, so a restart before the row is cleared finds the
   # row on the new account and only clears it. A move phase that could not be cleared is cleared
-  # at the next ask, since `Mailbox` holds every row to it while it stays (F-573).
+  # at the next ask, since `Mailbox` holds every row to it while it stays (F-573). A resume that
+  # ran before a restart reached `answered/4` may leave a wait on the act, cleared here first.
   defp done(s, row) do
+    waits_on(s, row, nil)
     if row.move_act, do: Acts.answered(s.acts, row.move_act, {:ok, row.account})
     left_limit(s, row)
 

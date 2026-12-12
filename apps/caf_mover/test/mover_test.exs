@@ -730,11 +730,32 @@ defmodule CodingAgentFramework.MoverTest do
     refused = Path.join(ctx.dir, "scope-refused")
     assert {:ok, _} = await(fn -> File.read(refused) end, scaled(20_000))
     assert %{move: "resuming", move_to: "spare"} = row(ctx, "main")
+
+    # F-589: while it waits, the act names the unit it waits on, the one `systemd-run` refused.
+    assert {:ok, %{"scope_loaded" => unit}} =
+             await(fn -> waits_on(ctx, act) end, scaled(20_000))
+
+    assert "--unit=" <> ^unit = refused |> File.read!() |> String.split("\n") |> hd()
     assert {:ok, %{status: "acted"}} = Acts.get(ctx.acts, act)
 
     File.rm!(MoverSetup.scope_loaded(ctx.dir))
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
-    assert {:ok, %{status: "settled", outcome: "verified"}} = Acts.get(ctx.acts, act)
+
+    # The wait ended: the act settled with no wait left on it.
+    assert {:ok, %{status: "settled", outcome: "verified", detail: detail}} =
+             Acts.get(ctx.acts, act)
+
+    refute detail && Map.has_key?(JSON.decode!(detail), "waits_on")
+  end
+
+  # The act's `waits_on`, `{:ok, wait}` once its detail holds one, else nil (for `await`).
+  defp waits_on(ctx, act) do
+    with {:ok, %{detail: detail}} when is_binary(detail) <- Acts.get(ctx.acts, act),
+         {:ok, %{"waits_on" => wait}} <- JSON.decode(detail) do
+      {:ok, wait}
+    else
+      _ -> nil
+    end
   end
 
   test "a restart of the Mover goes on from the phase on the row", ctx do

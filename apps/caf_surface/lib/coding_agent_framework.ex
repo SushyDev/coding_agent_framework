@@ -724,7 +724,10 @@ defmodule CodingAgentFramework do
   app's process never holds the other rows. Each row is as `agent_rows/1` gives it, plus
   `turn`: the agent's state in the tree, as `Tracker.agents/2` reads it from the same view
   (`Tracker.Tree`'s words: `"idle"`, `"working"`, `"waiting"` while a prompt is open,
-  `"dialog"`, `"starting"`, `"gone"`, `"ended"`, or `"unread"` for a row the tree has not read).
+  `"logged_out"` for a headless turn that ended on a lost login, `"dialog"`, `"starting"`,
+  `"gone"`, `"ended"`, or `"unread"` for a row the tree has not read), and `lost_login`: why its
+  last start lost its login, `"expired"` or `"logged_out"`, kept once it ended, else nil
+  (`Tracker.Tree`'s).
 
   Answers `{:ok, rows}`, oldest first (`{:ok, []}` for no match); `{:refused, {:bad, key}}` for
   a key of no read or a value out of shape (`{:bad, :by}` for a `by` that is not one pair);
@@ -743,8 +746,13 @@ defmodule CodingAgentFramework do
          {:ok, tracker} <- part(instance, :tracker),
          {:ok, rows} <- Sessions.Agents.read_only(Config.path(c, "caf.db"), c.workstation, by),
          {:ok, %{agents: tree}} <- turns(rows, tracker) do
-      turns = Map.new(tree, &{{&1.host, &1.name}, &1.state})
-      {:ok, Enum.map(rows, &Map.put(&1, :turn, Map.get(turns, {&1.host, &1.name}, "unread")))}
+      read = Map.new(tree, &{{&1.host, &1.name}, &1})
+
+      {:ok,
+       Enum.map(rows, fn row ->
+         agent = Map.get(read, {row.host, row.name}, %{})
+         Map.merge(row, %{turn: Map.get(agent, :state, "unread"), lost_login: agent[:lost_login]})
+       end)}
     end
   end
 

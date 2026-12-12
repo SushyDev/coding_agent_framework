@@ -186,6 +186,43 @@ defmodule CodingAgentFramework.Tracker.TreeTest do
     assert y.state == "ended"
   end
 
+  # F-589: a headless turn that ended on a lost login shows as `logged_out`, not `idle`, and each
+  # agent's `lost_login` stays once its row ended: a headless one's from its stream's last result,
+  # an interactive one's from the look's record of the line for the row's own start.
+  test "a lost login shows as logged_out, and its reason stays on the row once it ended" do
+    m = Map.merge(@main, %{status: "running", session_id: nil})
+    d = %{id: 2, host: "h", name: "a-x", kind: "delegate", role: "delegate", parent: "m"}
+    d = Map.merge(d, %{project: "a", account: "w", status: "running", session_id: "s"})
+    record = ~s({"at":9,"start":5,"reason":"expired"})
+    i = %{d | id: 3, name: "a-y", role: "parent", session_id: "s3"}
+    i = Map.merge(i, %{started_at: 5, logged_out: record})
+    lost = %{is_error: true, text: "Not logged in · Please run /login"}
+
+    view = fn rows, stream ->
+      agents = for {r, k} <- Enum.with_index(rows), do: %{key: k, row: r}
+      stream = [%{key: 1, row: Map.merge(%{session: "s", idle: true, gone: false}, stream)}]
+      %{{"h", "agents"} => %{agents: agents}, {"h", "stream"} => %{stream: stream}}
+    end
+
+    assert %{agents: [main, x, y]} = Tree.agents(view.([m, d, i], %{last_result: lost}))
+    assert {x.state, x.lost_login} == {"logged_out", "logged_out"}
+    assert y.lost_login == "expired"
+    assert main.lost_login == nil
+
+    # Ended, both keep the reason; the process gone, the stream says so, its result kept.
+    ended = [m, %{d | status: "ended"}, %{i | status: "ended"}]
+
+    assert %{agents: [_, %{state: "ended", lost_login: "logged_out"}, %{lost_login: "expired"}]} =
+             Tree.agents(view.(ended, %{gone: true, last_result: lost}), all: true)
+
+    # A turn that ended on anything else, and a record of an earlier start, give none.
+    done = %{is_error: false, text: "done"}
+    later = %{i | started_at: 6}
+
+    assert %{agents: [_, %{state: "idle", lost_login: nil}, %{lost_login: nil}]} =
+             Tree.agents(view.([m, d, later], %{last_result: done}))
+  end
+
   # One read of the session file, for a person to see; the view holds no waiter. The files are
   # the `Registry` rows as the fold shows them (F-153's new-6: a view drawn in another shape
   # read every main session `unread` in the first end-to-end run). An interactive delegate is

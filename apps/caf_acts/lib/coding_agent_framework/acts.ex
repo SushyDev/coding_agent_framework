@@ -195,6 +195,33 @@ defmodule CodingAgentFramework.Acts do
   def acted(acts, id, fields \\ [], opts \\ []), do: call(acts, {:acted, id, dump(fields)}, opts)
 
   @doc """
+  Sets `key` of an open row's detail to `value`, or removes it when `value` is nil (F-589): what
+  the act waits on now, kept on its row while it waits, such as a move's resume waiting out a
+  loaded scope. The other keys stay. A write that changes nothing makes no write and no cue.
+  Answers `{:ok, :noted}`; refused `{:not_open, status}` for an ended row, `:unknown_act` for
+  none.
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> alias CodingAgentFramework.Acts
+      iex> {:ok, acts} = Acts.start_link(db: Path.join(dir, "note.db"), start_id: "s1",
+      ...>   host: "laptop", instance: "a")
+      iex> {:ok, id} = Acts.claim(acts, "operator", "app-main", 1, :move, detail: %{to: "work"})
+      iex> Acts.note(acts, id, :waits_on, %{scope_loaded: "caf-0a1b2c3d4e5f-app-main"})
+      {:ok, :noted}
+      iex> {:ok, %{detail: detail}} = Acts.get(acts, id)
+      iex> detail
+      ~s({"to":"work","waits_on":{"scope_loaded":"caf-0a1b2c3d4e5f-app-main"}})
+      iex> Acts.note(acts, id, :waits_on, nil)
+      {:ok, :noted}
+      iex> {:ok, %{detail: detail}} = Acts.get(acts, id)
+      iex> detail
+      ~s({"to":"work"})
+  """
+  @spec note(GenServer.server(), id, atom | String.t(), term, keyword) :: answer(:noted)
+  def note(acts, id, key, value, opts \\ []),
+    do: call(acts, {:note, id, to_string(key), value}, opts)
+
+  @doc """
   Ends an open row (`claimed` or `acted`) with `outcome`, one of #{inspect(@outcomes)}, and
   `fields` (`reason`, `answer`, `detail`; `acted: true` stamps the act's time on a row that had
   none). Refused `{:not_open, status}` for an ended row, `:unknown_act` for none.
@@ -448,6 +475,24 @@ defmodule CodingAgentFramework.Acts do
     {:reply, reply, s}
   end
 
+  defp handle_request({:note, id, key, value}, _from, s) do
+    reply =
+      case fetch(s.db, id) do
+        nil ->
+          {:refused, :unknown_act}
+
+        %{status: status} = row when status in @open ->
+          noted = noted(row.detail, key, value)
+          if noted != row.detail, do: write(s, id, detail: noted)
+          {:ok, :noted}
+
+        %{status: status} ->
+          {:refused, {:not_open, String.to_existing_atom(status)}}
+      end
+
+    {:reply, reply, s}
+  end
+
   defp handle_request({:record, row, outcome, fields}, _from, s) do
     at = now(s)
 
@@ -595,6 +640,17 @@ defmodule CodingAgentFramework.Acts do
   end
 
   defp object(other), do: %{"text" => other}
+
+  # One key of a detail set or removed (`note/5`); a removal that finds no key keeps the text.
+  defp noted(nil, _key, nil), do: nil
+
+  defp noted(detail, key, nil) do
+    map = object(detail)
+    if Map.has_key?(map, key), do: Store.text(Map.delete(map, key)), else: detail
+  end
+
+  defp noted(nil, key, value), do: Store.text(%{key => value})
+  defp noted(detail, key, value), do: Store.text(Map.put(object(detail), key, value))
 
   defp write(s, id, fields) do
     Store.update(s.db, "acts", id, fields)

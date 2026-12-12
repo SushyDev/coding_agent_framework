@@ -1220,6 +1220,9 @@ request takes up the new login (F-571's new-1). The look then reads the turn's s
 the record. A headless delegate failed on a lost login comes back only by its parent's resume,
 once, on its own account: refused `{:login, :lost}` while the account is marked, else its row
 runs again and goes on with a word, as a limit's healer's does (`Login.tla`'s Resume).
+The tree shows a headless turn read `:logged_out` as `logged_out`, and each agent's
+`lost_login` (`"expired"` or `"logged_out"`) stays once its row ended, so a reader still sees
+why it ended (F-589).
 F-186 added the `limit` and `usage_credits` kinds from the agent row's usage limit, opened by
 its healer (`Limits`, not `Sessions` as the table says: `Sessions` is the row's writer), ids
 `limit:<agent>:<until>` and `usage_credits:<agent>:<until>`, answered through
@@ -3037,7 +3040,8 @@ Each failure settles on one account:
   (taken as a refusal, `{:unknown_past_deadline, reason}`, F-211; `reason` names the unknown
   that ran out, `{:usable, _}`, `{:app_launch, _}`, `{:launch, _}`, `{:word, _}` or
   `:no_first_line`, F-212; a scope unit still loaded is such an unknown, `{:scope_loaded,
-  unit}`, F-573): the act `failed`, and the
+  unit}`, F-573, and while it is waited out the act's detail names it, `waits_on`, F-589): the
+  act `failed`, and the
   session is resumed on its own account, where its transcript is, once `usable:` takes that one
   too, an unknown of it past the same deadline a refusal as well;
 - that resume refused too: no process of it runs; its row says why, and the fault ledger has an
