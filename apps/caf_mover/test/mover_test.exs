@@ -1,21 +1,21 @@
 defmodule CodingAgentFramework.MoverTest.UnsureSessions do
   @moduledoc false
-  # Plays `Sessions` for a move's begin whose phase write gives no answer (F-580): every call
-  # goes to the real `Sessions`, but `begin_move` answers `{:unknown, :stand_in}` and writes
-  # nothing.
+  # Plays `Sessions` for a call whose answer is lost: every call goes to the real `Sessions`,
+  # but one that `unsure?` names answers `{:unknown, :stand_in}` and does nothing (F-580: a
+  # move's begin; F-581: a resume on one account).
   use GenServer
 
-  def start_link(sessions), do: GenServer.start_link(__MODULE__, sessions)
+  def start_link({sessions, unsure?}), do: GenServer.start_link(__MODULE__, {sessions, unsure?})
 
   @impl true
-  def init(sessions), do: {:ok, sessions}
+  def init(state), do: {:ok, state}
 
   @impl true
-  def handle_call({:begin_move, _name, _move}, _from, sessions),
-    do: {:reply, {:unknown, :stand_in}, sessions}
-
-  def handle_call(request, _from, sessions),
-    do: {:reply, GenServer.call(sessions, request, 60_000), sessions}
+  def handle_call(request, _from, {sessions, unsure?} = state) do
+    if unsure?.(request),
+      do: {:reply, {:unknown, :stand_in}, state},
+      else: {:reply, GenServer.call(sessions, request, 60_000), state}
+  end
 end
 
 defmodule CodingAgentFramework.MoverTest do
@@ -283,19 +283,22 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, back} = row_when(ctx, "main", &(moved?(&1, "work") and &1.pid != main.pid))
     assert back.session_id == main.sid
     refute alive?(main.pid)
-    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    # F-581: the act names the account that refused it.
+    assert {:ok, %{outcome: "failed", reason: why, answer: "spare"}} = Acts.get(ctx.acts, act)
     assert why =~ "no_room"
 
-    # Both refuse: no process of it runs, its row says so, and the fault ledger shows it.
+    # Both refuse: no process of it runs, its row says so, and the fault ledger shows it. A main
+    # session's word is that row: `Mailbox` delivers nothing to the operator.
     MoverSetup.set_launch(ctx, fn _row -> {:refused, :no_room} end)
     assert {:ok, %{act: _}} = move(ctx, "main")
     assert {:ok, %{status: "stopped"}} = row_when(ctx, "main", &(&1.move == nil))
     refute alive?(back.pid)
 
-    assert {:ok, [%{outcome: "failed", reason: why}]} =
+    assert {:ok, [%{outcome: "failed", reason: why, detail: detail}]} =
              Acts.rows(ctx.acts, actor: "mover:test", act: "move")
 
     assert why =~ "stranded"
+    assert detail == ~s({"told":"ledger"})
   end
 
   # Move.tla's restart: the phase is a row, so a new Mover goes on from it; an act cut before
@@ -426,8 +429,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
     assert why =~ "unknown_past_deadline" and why =~ "cannot tell spare"
 
-    # Neither account can be told: past the deadline no process of it runs, and the fault ledger
-    # names the unknown that ran out.
+    # Neither account can be told: past the deadline, and past the way back's own (F-581), no
+    # process of it runs, and the fault ledger names the unknown that ran out.
     Agent.update(untold, fn _ -> {[], []} end)
     req = held.()
     assert {:ok, %{to: "spare"}} = move(ctx, "d1")
@@ -436,6 +439,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = Stream.write(ctx.stream, sid, {:answer, req, :allow})
     assert {:ok, _} = row_when(ctx, "d1", &(&1.move == "resuming"))
     past_deadline.()
+    past_way_back(ctx, "d1")
 
     assert {:ok, %{status: "stopped", account: "work"}} = row_when(ctx, "d1", &(&1.move == nil))
     refute alive?(back.pid)
@@ -465,6 +469,8 @@ defmodule CodingAgentFramework.MoverTest do
       end)
     end
 
+    # The delegate's parent runs, so the notice below has someone to reach.
+    main(ctx)
     d1 = moving_with(ctx, &Keyword.put(&1, :resume_wait, 1_000))
     unknown_on.(["spare"])
     assert {:ok, %{act: act, to: "spare"}} = move(ctx, "d1")
@@ -480,27 +486,44 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
     assert why =~ "unknown_past_deadline" and why =~ "app_launch" and why =~ "for spare"
 
-    # Both accounts' launches unknown: past the deadline no process of it runs.
+    # F-581, `Move.tla`'s MoveEndsKnown: both accounts' launches unknown, as a loaded host's
+    # `MCP.issue/2` was. Past the target's deadline the move goes back under a deadline of its
+    # own, so the own account's first unknown waits; past that one, no process of it runs and
+    # its parent is told.
     assert {:ok, _} = stream_when(ctx, d1.sid, & &1.idle)
     unknown_on.(["spare", "work"])
-    assert {:ok, %{to: "spare"}} = move(ctx, "d1")
-    assert {:ok, _} = row_when(ctx, "d1", &(&1.move == "resuming"))
+    assert {:ok, %{act: act, to: "spare"}} = move(ctx, "d1")
+    assert {:ok, first} = row_when(ctx, "d1", &(&1.move == "resuming"))
+    Agent.update(asked, fn _ -> [] end)
+    past_deadline(ctx)
+
+    assert {:ok, way_back} = row_when(ctx, "d1", &(&1.move_to == "work"))
+    assert way_back.move_deadline > first.move_deadline and way_back.move_act == act
+    assert {:ok, _} = await(fn -> if "work" in Agent.get(asked, & &1), do: {:ok, :asked} end)
+    assert %{move: "resuming", move_to: "work"} = row(ctx, "d1")
     past_deadline(ctx)
 
     assert {:ok, %{status: "stopped", account: "work"}} = row_when(ctx, "d1", &(&1.move == nil))
     refute alive?(back.pid)
 
-    assert {:ok, [%{outcome: "failed", reason: why}]} =
+    assert {:ok, [%{outcome: "failed", reason: why, detail: detail}]} =
              Acts.rows(ctx.acts, actor: "mover:test", act: "move")
 
     assert why =~ "stranded" and why =~ "app_launch" and why =~ "for work"
+    assert detail == ~s({"told":"main"})
+
+    assert [notice] = Enum.filter(Mailbox.Table.rows(ctx.mtable), &(&1.to_agent == "main"))
+    assert notice.kind == "notice"
+    assert notice.text =~ "Delegate d1 runs on no account"
+    assert notice.text =~ "from work to spare" and notice.text =~ "for spare"
+    assert notice.text =~ "back on work failed" and notice.text =~ "for work"
   end
 
   # F-212: `Mailbox`'s unknowns at a headless resume with nothing due, each held to the resume's
   # deadline and then taken as a refusal that names it: `Mailbox.launch/4` cannot mark, the own
   # word cannot be stored, or the word was stored before and no row is due for the first line.
-  # Each account answers the same, so the move goes back and is left down at once (F-211's
-  # new-2), the gate asked again before the deadline.
+  # Each account answers the same, so the move goes back and is left down past the way back's
+  # own deadline (F-581), the gate asked again before the first.
   for {kind, request, reply, named} <- [
         {"Mailbox.launch/4", :launch, {:unknown, {:timeout, 5_000}}, "launch\\W+timeout"},
         {"the own word", :notify, {:refused, :cannot_store}, "word\\W+cannot_store"},
@@ -538,6 +561,7 @@ defmodule CodingAgentFramework.MoverTest do
                end)
 
       past_deadline(ctx)
+      past_way_back(ctx, "d1")
 
       assert {:ok, %{status: "stopped", account: "work"}} =
                row_when(ctx, "d1", &(&1.move == nil))
@@ -552,6 +576,64 @@ defmodule CodingAgentFramework.MoverTest do
 
       assert why =~ "stranded" and why =~ named
     end
+  end
+
+  # F-581 (`Move.tla`'s MoveBack): `Sessions` answers the resume on the target unknown and the
+  # row reads free, so no process of it runs there. It is asked again up to the deadline, then
+  # the move goes back and the session runs on its own account; the act names the target.
+  test "a resume unknown and not running on the target goes back to its own account", ctx do
+    main = main(ctx)
+    asked = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: :asked))
+
+    unsure? = fn
+      {{:start, "main", %{name: "spare"}, _launch, sid, _by}, _timeout} when is_binary(sid) ->
+        Agent.update(asked, &(&1 + 1))
+        true
+
+      _request ->
+        false
+    end
+
+    sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, unsure?}})
+    opts = ctx.mover_opts |> Keyword.put(:sessions, sessions) |> Keyword.put(:resume_wait, 1_000)
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+
+    assert {:ok, _} =
+             await(fn ->
+               Mover.cue(mover(), %{topic: "sessions"})
+               if Agent.get(asked, & &1) >= 2, do: {:ok, :asked}
+             end)
+
+    assert %{move: "resuming", move_to: "spare"} = waiting = row(ctx, "main")
+    assert Agents.free?(waiting)
+    past_deadline(ctx)
+
+    assert {:ok, back} = row_when(ctx, "main", &(moved?(&1, "work") and &1.pid != main.pid))
+    assert back.session_id == main.sid
+    refute alive?(main.pid)
+    assert {:ok, %{outcome: "failed", reason: why, answer: "spare"}} = Acts.get(ctx.acts, act)
+    assert why =~ "unknown_past_deadline" and why =~ "resume" and why =~ "stand_in"
+  end
+
+  # F-581: the app's launch is given the `Mover`'s bound, `launch_timeout:`, 30 s by default.
+  test "the app's launch is given the Mover's launch bound", ctx do
+    assert :sys.get_state(mover()).launch_timeout == 30_000
+    test = self()
+    main(ctx)
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :launch_timeout, 1_234)})
+
+    MoverSetup.set_launch(ctx, fn row, opts ->
+      send(test, {:launch_opts, opts})
+      MoverSetup.launch(ctx.dir, row)
+    end)
+
+    assert {:ok, _} = move(ctx, "main")
+    assert_receive {:launch_opts, [timeout: 1_234]}, scaled(20_000)
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
   end
 
   # A headless delegate on `work`, idle, under a `Mover` restarted with `opts` changed.
@@ -572,6 +654,13 @@ defmodule CodingAgentFramework.MoverTest do
   defp past_deadline(ctx) do
     Agent.update(ctx.clock, &(&1 + 2_000))
     Mover.cue(mover(), %{topic: "sessions"})
+  end
+
+  # F-581: past the target's deadline the move goes back to `work` under a deadline of its own,
+  # which the test's clock then passes too, once the row shows it.
+  defp past_way_back(ctx, name) do
+    assert {:ok, _} = row_when(ctx, name, &(&1.move == "resuming" and &1.move_to == "work"))
+    past_deadline(ctx)
   end
 
   # F-189's new-3: a named account is read by `usable:` before the move begins, as the pick
@@ -684,7 +773,8 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, []} = open_moves(ctx)
 
     # Unknown at the begin: `Sessions` gives no answer to the phase's write, nothing begins.
-    sessions = start_supervised!({__MODULE__.UnsureSessions, ctx.sessions})
+    begin? = &match?({:begin_move, _name, _move}, &1)
+    sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, begin?}})
     GenServer.stop(mover())
     MoverSetup.restart(%{ctx | mover_opts: Keyword.put(opts, :sessions, sessions)})
     Agent.update(mode, fn _ -> :ok end)

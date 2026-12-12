@@ -2090,7 +2090,7 @@ defmodule CodingAgentFramework.DelegatesTest do
       accounts: two,
       usage: nil,
       acts: acts.pid,
-      launch: fn _row -> {:refused, :not_reached} end,
+      launch: fn _row, _opts -> {:refused, :not_reached} end,
       usable: usable
     ]
 

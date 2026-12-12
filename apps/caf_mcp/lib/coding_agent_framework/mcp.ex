@@ -1035,13 +1035,17 @@ defmodule CodingAgentFramework.MCP do
 
   @doc """
   Makes `agent` a new token, in place of any earlier one, and writes its MCP config. Answers
-  `{:ok, path}`, `{:refused, {:bad, :agent}}`, or `{:unknown, reason}` when the write fails.
+  `{:ok, path}`, `{:refused, {:bad, :agent}}`, or `{:unknown, reason}` when the write fails or
+  the call outlives `timeout:` (ms, 5 s by default; a move's resume gives its own, F-581).
+
+      MCP.issue(mcp, "app-fix", timeout: 30_000)
+      #=> {:ok, "/srv/caf/mcp/app-fix.json"}
   """
-  @spec issue(GenServer.server(), String.t()) ::
+  @spec issue(GenServer.server(), String.t(), keyword) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
-  def issue(mcp, agent) do
+  def issue(mcp, agent, opts \\ []) do
     if is_binary(agent) and agent =~ @agent,
-      do: ask(mcp, {:issue, agent}),
+      do: ask(mcp, {:issue, agent}, Keyword.get(opts, :timeout, @step)),
       else: {:refused, {:bad, :agent}}
   end
 
@@ -2596,11 +2600,11 @@ defmodule CodingAgentFramework.MCP do
   defp strings?([s | rest]) when is_binary(s), do: strings?(rest)
   defp strings?(_), do: false
 
-  defp ask(mcp, request) do
-    GenServer.call(mcp, request, @step)
+  defp ask(mcp, request, timeout \\ @step) do
+    GenServer.call(mcp, request, timeout)
   catch
     :exit, {:noproc, _} -> {:refused, :no_mcp}
-    :exit, {:timeout, _} -> {:unknown, {:timeout, @step}}
+    :exit, {:timeout, _} -> {:unknown, {:timeout, timeout}}
     :exit, {reason, _} -> {:unknown, {:exit, reason}}
   end
 

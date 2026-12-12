@@ -25,6 +25,7 @@ defmodule CafMover.MixProject do
       {:caf_acts, in_umbrella: true},
       {:caf_mailbox, in_umbrella: true},
       {:caf_sessions, in_umbrella: true},
+      {:caf_store, in_umbrella: true},
       {:caf_transcripts, in_umbrella: true},
       {:caf_usage, in_umbrella: true},
       {:bandit, "~> 1.14", only: :test},

@@ -121,7 +121,7 @@ defmodule CodingAgentFramework.MoverSetup do
       accounts: accounts,
       usage: nil,
       acts: acts,
-      launch: fn row -> (Agent.get(launches, & &1) || (&launch(dir, &1))).(row) end,
+      launch: fn row, opts -> launch_with(Agent.get(launches, & &1), dir, row, opts) end,
       clock: now,
       timeout: 60_000,
       stop: 5_000
@@ -169,8 +169,15 @@ defmodule CodingAgentFramework.MoverSetup do
     Tmux.write(ctx.server, pane, name, {:line, line})
   end
 
-  @doc "The `Mover`'s launch from now on: a function of the agent row."
+  @doc """
+  The `Mover`'s launch from now on: a function of the agent row, or of the row and the options
+  the `Mover` gives it (`[timeout: ms]`, F-581).
+  """
   def set_launch(ctx, fun), do: Agent.update(ctx.launches, fn _ -> fun end)
+
+  defp launch_with(nil, dir, row, _opts), do: launch(dir, row)
+  defp launch_with(fun, _dir, row, _opts) when is_function(fun, 1), do: fun.(row)
+  defp launch_with(fun, _dir, row, opts), do: fun.(row, opts)
 
   @doc "The default launch: the interactive stand-in for a main session, the headless for a delegate."
   def launch(dir, %{kind: "delegate"}), do: {:ok, headless(dir)}

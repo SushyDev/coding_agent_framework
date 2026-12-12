@@ -1960,7 +1960,7 @@ defmodule CodingAgentFramework do
             usage: pid.(:usage),
             acts: pid.(:acts),
             usable: usable(c, w, pid),
-            launch: &launch(c, pid, &1)}
+            launch: &launch(c, pid, &1, &2)}
          end},
         # After `Sessions`, `Mailbox` and the `Scheduler`, and before `MCP`, whose `start_main`
         # it serves: it declares the config's main sessions before it answers its start.
@@ -2358,14 +2358,18 @@ defmodule CodingAgentFramework do
 
   # A moved agent's launch on its new account: a delegate's as `Delegates` keeps it, a main
   # session's from the config, each with a new MCP config. The row's own options are its own.
-  defp launch(c, pid, row) do
+  # Both calls share the `Mover`'s one bound (`timeout:`, F-581).
+  defp launch(c, pid, row, timeout: timeout) do
+    by = System.monotonic_time(:millisecond) + timeout
+
     base =
       if row.kind == "delegate",
-        do: Delegates.launch(pid.(:delegates), row.name),
+        do: Delegates.launch(pid.(:delegates), row.name, timeout: timeout),
         else: {:ok, [role: :parent, cwd: row.cwd, claude: c.claude, env: c.env]}
 
+    left = [timeout: max(by - System.monotonic_time(:millisecond), 0)]
     # `MCP` starts after `Mover`: a resume a restart left waits for it, and is not refused.
-    mcp = if mcp = pid.(:mcp), do: issue(mcp, row.name), else: {:unknown, :no_mcp}
+    mcp = if mcp = pid.(:mcp), do: issue(mcp, row.name, left), else: {:unknown, :no_mcp}
 
     with {:ok, launch} <- base,
          {:ok, mcp} <- mcp,
@@ -2535,8 +2539,9 @@ defmodule CodingAgentFramework do
     end
   end
 
-  defp issue(nil, _agent), do: {:refused, :no_mcp}
-  defp issue(mcp, agent), do: MCP.issue(mcp, agent)
+  defp issue(mcp, agent, opts \\ [])
+  defp issue(nil, _agent, _opts), do: {:refused, :no_mcp}
+  defp issue(mcp, agent, opts), do: MCP.issue(mcp, agent, opts)
 
   defp owner_ended(services, owner) do
     case Services.owner_ended(services, owner) do
