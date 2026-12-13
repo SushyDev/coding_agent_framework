@@ -1381,7 +1381,8 @@ refuses, writing nothing, `:not_found`, `:ended` (the agent's row ended or runs 
 session), `:denied_by_rule` (deny is checked first), `:classifier_only`, `:input_cut` (kept
 apart from `:no_narrow_rule` so the operator sees why), `{:no_narrow_rule, reason}`, `:no_worktree`,
 `:shared_directory` (another live agent works in the same directory: F-382's new-2, so main
-sessions of one checkout cannot share a rule), `:not_git`, `:tracked` (git tracks the file),
+sessions of one checkout cannot share a rule), `{:not_git, cwd, why}` (`git rev-parse` failed in
+the agent's folder `cwd`; `why` is git's own message, F-598), `:tracked` (git tracks the file),
 `:bad_settings`, and `{:allowed, rule_id}` when a rule not removed already puts the same text in
 the same file and is not yet read back (F-389, F-385's new-5: one command refused twice is two
 refusals and one text, and a second write would change nothing, so no `ConfigChange` could read
@@ -1412,7 +1413,8 @@ new-3).
 as `rule`, after a deny rule's `{:refused, :denied_by_rule}`, and so does each `denied` prompt,
 whose `"allow"` writes the same rule (`nil` for every other kind). It is computed at each read,
 never stored. An app grays the button and names the reason; an allow it still presses may be
-refused for the agent's state (`:ended`, `:shared_directory`, `:not_git`, `:tracked`, …).
+refused for the agent's state (`:ended`, `:shared_directory`, `{:not_git, cwd, why}`, `:tracked`,
+…).
 
 **A blocked call** (F-490, `BlockedCall.tla`; the research is `docs/research/F-490.md`). The
 operator decides, from the panel, a tool call Claude Code blocked: a permission prompt

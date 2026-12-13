@@ -294,6 +294,28 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     assert output(other_task)["hookSpecificOutput"]["retry"] == false
   end
 
+  # F-598: the agent's folder stopped being a checkout while its session ran, as a worktree
+  # removed behind the framework's back. Allow names the folder and git's message, decides
+  # nothing, and Deny still answers the same hold.
+  test "an allow in a folder git cannot read names it, and a deny of the hold still answers",
+       c do
+    File.rm_rf!(Path.join(c.work, ".git"))
+    {task, hold} = deny(c, "toolu_11", "mix test")
+    work = c.work
+
+    assert {:refused, {:not_git, ^work, why}} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", hold, :allow)
+
+    assert why =~ "not a git repository"
+    refute File.exists?(Settings.path(c.work))
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "Not here."})
+
+    assert output(task)["hookSpecificOutput"]["retry"] == false
+    assert_received {:notice, "app-unit", _text, "deny:refusal:work:s1:toolu_11"}
+  end
+
   test "a deny whose hold ended before its answer frees its claim, so its row may be allowed",
        c do
     # An `Intake` whose hold has just ended: it refuses every answer, as at a deadline that

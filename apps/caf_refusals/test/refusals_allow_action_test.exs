@@ -539,10 +539,18 @@ defmodule CodingAgentFramework.RefusalsAllowActionTest do
       {:not_git, "app-plain", refusal(c, "app-plain", "sp", [])}
     ]
 
-    for {reason, agent, id} <- cases do
+    for {reason, agent, id} <- cases, reason != :not_git do
       assert {reason, {:refused, reason}} ==
                {reason, Refusals.allow_action(c.refusals, "op", agent, id, wait: 1_000)}
     end
+
+    # F-598: the refusal names the folder and keeps git's message.
+    {:not_git, _, plain_id} = List.keyfind(cases, :not_git, 0)
+
+    assert {:refused, {:not_git, ^plain, why}} =
+             Refusals.allow_action(c.refusals, "op", "app-plain", plain_id, wait: 1_000)
+
+    assert why =~ "not a git repository"
 
     # The row the app reads carries the verdict before the press (F-514): a refusal the row
     # alone decides is the allow's own; one the agent's state decides leaves the rule.
