@@ -3317,12 +3317,20 @@ latest row and its agent row before anything is written. While the parent's dele
 branch has a live session, the start answers that delegate with `already: true`, and its brief
 is not used. A row with no report whose process is gone does not count as running: the start
 goes on as a new row, under the cap that already counts the name, and the old row is history,
-never resumed (its `reason` says `replaced`); its brief and word to go on are settled `ended`
+never resumed (its `reason` says `replaced`). Its brief and word to go on are settled `ended`
 in `Mailbox` first, so the new process takes only its own, and the start is refused `in_flight`
 while one is still in flight. A start or resume under way refuses it, `{:starting, name,
 deadline}`, the row's wall-clock deadline in ms, by which the row settles and the name may start
 again (F-593). Another parent's delegate refuses it (`other_parent`), as does one neither live
 nor gone (a report on its way, a stop or a move under way).
+
+A `running` row whose agent row ended is history too once its name starts again. In the step
+that writes the new row, either old row stops: `finished`, report `unreported`, as a parent's
+stop of a delegate with no report leaves it (F-454). No settle walks a row that is not its
+name's latest, so one left `running` held its lease, its seat, for good (F-608, `Delegate.tla`'s
+ReplacedStops and HistorySeatsFree; `Break_Delegate_ReplacedRuns`). The first settle after
+`Delegates` starts stops each such row an earlier build left running, with a log line naming
+it (RowsRepaired; `Break_Delegate_NoRepair`).
 
 **A delegate idle with no report** (F-150, `Delegate.tla`'s `IdleToldOnce` and `IdleNoticed`):
 a running row with no call under way, whose turn has ended by its kind's rule (a headless
@@ -4615,6 +4623,10 @@ under the cap for good.
   session its process ran: none, or a headless one `Stream` never followed. An agent row
   `stopping` or `orphan` is F-461's `not_settled`; one free whose session ran is a kill's, for
   the resume path.
+- An agent row `Sessions` ended itself counts too, session or not, as an end of its owner ends
+  what it owns (F-608, `Delegate.tla`'s AgentRowEnded; `Break_Delegate_EndedRuns`). `Sessions`
+  refuses its resume, so the row ran for ever and held its seat. Its notice says the agent row
+  was ended, and a log line names the row.
 - A stop of it, forced or not, settles it the same way and answers `{:ok, :already_stopped}`.
   Any other fix of it is `{:refused, :no_session}`. The row is read again before it is written,
   so a stop and a settle never both write it.

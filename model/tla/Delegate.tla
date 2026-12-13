@@ -293,6 +293,26 @@
 (* abstract: a resuming row, which keeps its deadline. SettleEager settles *)
 (* at once with the start id unread, so a request Sessions' live mailbox  *)
 (* still holds is taken after its row was refused.                         *)
+(*                                                                         *)
+(* A row a start again made history (F-608). StartAgain stands for both    *)
+(* starts of a name over a running row whose process is gone: `again`     *)
+(* (its agent row free) and `new` (its agent row ended). The old row keeps *)
+(* its own start lease (`hist`), apart from the new row's, and is no      *)
+(* longer its name's latest, so no settle walks it again. Delegates writes *)
+(* it stopped in the step that writes the new row: finished, unreported,   *)
+(* reason replaced. Its owner then says its work ended, and the Scheduler  *)
+(* releases its lease (ReleaseHistory). ReplacedRuns leaves it running, as *)
+(* the code did before: its lease is live for ever, and its seat leaks.   *)
+(* Rows an earlier build left so (Leaked) are settled by Delegates' first  *)
+(* settle after each start (RowsRepaired). NoRepair never settles them.    *)
+(* ReplacedStops and HistorySeatsFree.                                     *)
+(*                                                                         *)
+(* A running row whose agent row Sessions ended itself (F-608), as an end  *)
+(* of the agent that owns it ends what it owns (AgentRowEnded, for a       *)
+(* delegate in Taken). Sessions refuses its resume, so it is an orphan as  *)
+(* a taken one is (Orphaned): OrphanSettled settles it failed, with its    *)
+(* notice, and its seat frees (OrphanSettles). EndedRuns settles only a    *)
+(* taken one, as the code did before: the row runs for ever.               *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -312,7 +332,9 @@ CONSTANTS
     Queued,          \* the delegates whose start's lease is queued, the caller not waiting (F-170)
     Seats,           \* the delegates whose seat frees once finished (F-301)
     MaxMsgs,         \* rows stored to a finished delegate in Seats
-    Taken,           \* the delegates whose name a later refused start takes (F-542)
+    Taken,           \* the delegates whose agent row a later refused start takes (F-542), or
+                     \*   Sessions ends while the row runs (F-608)
+    Leaked,          \* the delegates with a history row an earlier build left running (F-608)
     Break            \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -349,7 +371,10 @@ Breaks == {
     "NoSelfEnd",             \* a finished delegate ends only by a parent's stop (F-437)
     "EndsWithMessage",       \* its own end comes with a row to it in flight or a turn running
     "EndedSilent",           \* a row its end strands is written ended and its sender not told
-    "NoOrphanSettle"         \* a running row whose agent row another start took is never settled
+    "NoOrphanSettle",        \* a running row whose agent row another start took is never settled
+    "ReplacedRuns",          \* a row a start again made history stays running (F-608)
+    "NoRepair",              \* a history row an earlier build left running is never settled
+    "EndedRuns"              \* a running row whose agent row Sessions ended is never settled
 }
 
 ASSUME Break \in Breaks
@@ -360,6 +385,7 @@ ASSUME Stalls \subseteq Delegates /\ MaxAgain \in Nat /\ MaxWakes \in Nat
 ASSUME Queued \subseteq Delegates
 ASSUME Seats \subseteq Delegates /\ MaxMsgs \in Nat
 ASSUME Taken \subseteq Delegates
+ASSUME Leaked \subseteq Delegates
 
 Parent == "parent"
 
@@ -397,7 +423,8 @@ VARIABLES
                   \*           (written, under way), "held" (a headless process held,
                   \*           its init not read), "running", "refused" (free), "orphan"
                   \*           (a process held with no line, for Recoveries), "taken"
-                  \*           (free, written anew by another start refused, F-542)
+                  \*           (free, written anew by another start refused, F-542), "ended"
+                  \*           (ended by Sessions itself, F-608)
     marked,       \* Stream's table: d -> the turn's message is marked under the row's uuid
     pipe,         \* d -> message lines in the current process's FIFO, not yet taken
     taken,        \* d -> turn messages the delegate's processes took
@@ -438,6 +465,11 @@ VARIABLES
     \* F-593: a start a whole restart cut
     prior,        \* table: d -> the row's call was made under an earlier start id
     early,        \* ghost: d -> its start was settled at once, before its deadline
+    \* F-608: the rows a start again made history
+    hist,         \* the Scheduler's table: d -> history rows' start leases not released
+    histRun,      \* table: d -> history rows still running
+    repair,       \* in memory: Delegates' first settle since its start has not run yet, and
+                  \*   finds a history row running
     \* Delivery's, for the reports: row d is d's report
     row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong
 
@@ -453,8 +485,10 @@ dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
 endVars == <<bound, cut, unrep, endRead, answered, silent>>
 cutVars == <<prior, early>>
-vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
-          endVars, reportTurn, cutVars>>
+histVars == <<hist, histRun, repair>>
+notHist == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
+             endVars, reportTurn, cutVars>>
+vars == <<notHist, histVars>>
 
 \* The parent's process Mailbox sees: one number per process.
 ParentProc == IF parentRuns THEN parentStops + 1 ELSE 0
@@ -516,7 +550,10 @@ IdleKey(d) == IF Break = "IdlePerDelegate" THEN <<d, 0>> ELSE <<d, idles[d]>>
 \* new-1): ended once the row never called (none) or ended, or once it is
 \* refused, finished or failed and Sessions' row of it is free, so no
 \* process of it may live. Under StatusEndsWork the status alone answers.
-SessionsFree(d) == sess[d] \in {"none", "refused", "taken"}
+SessionsFree(d) == sess[d] \in {"none", "refused", "taken", "ended"}
+\* F-542, F-608: the name's agent row is free with no process of this row to come: another
+\* start wrote it anew, or Sessions ended it.
+Orphaned(d) == sess[d] \in {"taken", "ended"}
 WorkEnded(d) ==
     \/ status[d] \in {"none", "ended"}
     \/ status[d] \in {"refused", "finished", "failed"} /\ (SessionsFree(d) \/ Break = "StatusEndsWork")
@@ -589,6 +626,9 @@ Init ==
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
     /\ reportTurn = [d \in Delegates |-> "none"]
     /\ prior = [d \in Delegates |-> FALSE] /\ early = [d \in Delegates |-> FALSE]
+    /\ hist = [d \in Delegates |-> IF d \in Leaked THEN 1 ELSE 0]
+    /\ histRun = hist
+    /\ repair = (Leaked # {})
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -765,7 +805,9 @@ LeaseAnswered(d) ==
 \* with no report whose process is gone does not count as running, so the
 \* start goes on, as a new row with its own brief, under the cap that
 \* counts it already; the old row is history, and its resume never comes.
-\* StartOverLive goes on while the process lives.
+\* StartOverLive goes on while the process lives. F-608: the old row's start lease
+\* stays its own; the new row's is granted at once. The old row is written stopped
+\* in this step, so no history row is left running; ReplacedRuns leaves it so.
 StartAgain(d) ==
     /\ up /\ parentRuns /\ turn /\ status[d] = "running" /\ call[d] = "none"
     /\ reply[d] = "none" /\ againStarts < MaxAgain
@@ -780,8 +822,11 @@ StartAgain(d) ==
     /\ marked' = [marked EXCEPT ![d] = MarkedFirst(d)]
     /\ taken' = [taken EXCEPT ![d] = 0]
     /\ resumed' = [resumed EXCEPT ![d] = 0]
+    /\ hist' = [hist EXCEPT ![d] = @ + IF startRel[d] THEN 0 ELSE 1]
+    /\ histRun' = [histRun EXCEPT ![d] = IF Break = "ReplacedRuns" THEN @ + 1 ELSE @]
     /\ UNCHANGED <<up, restarts, parentVars, stops, idles, overdue, told, keys, woken, ownDone,
-                   ownTold, leaseVars, dvars, held, reply, kills, shell, persons, rsrc, pipe>>
+                   ownTold, leaseVars, dvars, held, reply, kills, shell, persons, rsrc, pipe,
+                   repair>>
 
 \* Sessions takes the request from its mailbox, whether Delegates runs or
 \* not. In the caller's time it writes its own row first (Start.tla). Past
@@ -1055,7 +1100,7 @@ StopHandled(d) ==
     /\ up /\ d \in stops
     /\ status[d] = "running" => ReportReady(d) /\ ReportTurnEnded(d)
     \* F-542: the event is read through the session, which a taken agent row no longer names.
-    /\ status[d] = "running" => sess[d] # "taken"
+    /\ status[d] = "running" => ~Orphaned(d)
     /\ stops' = stops \ {d}
     /\ IF status[d] = "running"
          THEN status' = [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
@@ -1067,7 +1112,7 @@ StopHandled(d) ==
 TranscriptRead(d) ==
     /\ up /\ Break # "NoTranscriptFallback"
     /\ status[d] = "running" /\ ReportReady(d) /\ d \notin stops /\ ReportTurnEnded(d)
-    /\ sess[d] # "taken"
+    /\ ~Orphaned(d)
     /\ status'= [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
                    callVars, policyVars>>
@@ -1100,7 +1145,7 @@ HeldStored(d) ==
 \* one, by stream for a headless one). A second kill is the report.
 KillSeen(d) ==
     /\ up /\ status[d] = "running" /\ call[d] = "none" /\ proc[d] = "dead" /\ reply[d] = "none"
-    /\ sess[d] # "taken"
+    /\ ~Orphaned(d)
     /\ IF resumes[d] = 0 \/ Break = "ResumeAgain"
          THEN /\ Request(d, "resume")
               /\ sess' = [sess EXCEPT ![d] = "none"]
@@ -1222,13 +1267,24 @@ NameTaken(d) ==
     /\ sess' = [sess EXCEPT ![d] = "taken"]
     /\ UNCHANGED <<others, delegateVars, call, queue, late, marked, pipe, taken, resumed>>
 
+\* F-608: Sessions ends the name's agent row by itself, as an end of the agent that owns it
+\* ends what it owns, once no process of it lives. Sessions refuses a resume of an ended row.
+\* Sessions' step, so whether Delegates runs or not.
+AgentRowEnded(d) ==
+    /\ d \in Taken /\ status[d] = "running" /\ proc[d] = "dead"
+    /\ sess[d] \in {"running", "refused"}
+    /\ sess' = [sess EXCEPT ![d] = "ended"]
+    /\ UNCHANGED <<others, delegateVars, call, queue, late, marked, pipe, taken, resumed>>
+
 \* F-542: a running row whose agent row is free with no session of its process: no report can
 \* be read and no resume made. Delegates settles it failed on the cue that shows the agent row,
 \* or at the next settle, as a refused resume is: its notice, which names the agent row's
-\* status and reason, is the report. NoOrphanSettle never settles it.
+\* status and reason, is the report. NoOrphanSettle never settles it. F-608: one whose agent
+\* row ended is settled the same way. EndedRuns settles only a taken one, as the code did.
 OrphanSettled(d) ==
     /\ up /\ Break # "NoOrphanSettle"
-    /\ status[d] = "running" /\ call[d] = "none" /\ sess[d] = "taken"
+    /\ status[d] = "running" /\ call[d] = "none"
+    /\ IF Break = "EndedRuns" THEN sess[d] = "taken" ELSE Orphaned(d)
     /\ status' = [status EXCEPT ![d] = "failed"]
     /\ Report(d, "none")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
@@ -1358,6 +1414,21 @@ Release(d) ==
     /\ turnHeld' = [turnHeld EXCEPT ![d] = 0]
     /\ UNCHANGED <<oldVars, seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant>>
 
+\* F-608: the Scheduler releases a history row's lease once its owner says its work ended: a
+\* row no longer its name's latest has ended unless it is still running.
+ReleaseHistory(d) ==
+    /\ hist[d] > histRun[d]
+    /\ hist' = [hist EXCEPT ![d] = @ - 1]
+    /\ UNCHANGED <<notHist, histRun, repair>>
+
+\* F-608: Delegates' first settle after its start writes every history row still running
+\* stopped, as a start again now does, and logs each. NoRepair leaves them running.
+RowsRepaired ==
+    /\ up /\ repair /\ Break # "NoRepair"
+    /\ repair' = FALSE
+    /\ histRun' = [d \in Delegates |-> 0]
+    /\ UNCHANGED <<notHist, hist>>
+
 Seat(d) ==
     \/ MessageStored(d) \/ MessageMarked(d) \/ MessageTaken(d) \/ MessageTurnEnds(d)
     \/ SeatCloses(d) \/ SeatFrees(d) \/ SeatAsked(d) \/ SeatAskedAgain(d)
@@ -1407,14 +1478,14 @@ Steps ==
     \/ FrameworkStarts \/ RestartParent
     \/ PromptSent \/ TurnEnds \/ ParentStops \/ ParentRuns
     \/ Mailbox(D!Connects(Parent))
-    \/ \E d \in Delegates : StartAsked(d) \/ StartAgain(d) \/ Called(d) \/ CallerLate(d)
+    \/ \E d \in Delegates : StartAsked(d) \/ Called(d) \/ CallerLate(d)
                             \/ LeaseAnswered(d)
                             \/ SessionsDecides(d) \/ Confirmed(d)
                             \/ InputTaken(d) \/ PersonTypes(d) \/ DelegateFinishes(d)
                             \/ TurnEndsBare(d) \/ DelegateKilled(d) \/ BackgroundEnds(d)
                             \/ RestartAgent(d) \/ OrphanEnded(d)
                             \/ OwnWakes(d) \/ OwnTurnEnds(d)
-                            \/ StopUnreported(d) \/ NameTaken(d)
+                            \/ StopUnreported(d) \/ NameTaken(d) \/ AgentRowEnded(d)
                             \/ Framework(d)
                             \/ Mailboxes(d)
 
@@ -1472,20 +1543,27 @@ EndsKept ==
 
 \* F-593: the settle at once, which keeps the seat's state as a step before F-301 does.
 C(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
+        /\ UNCHANGED histVars
 
 \* The steps before F-301 leave the seat's state as it is; a restart of the
 \* framework takes Delegates' memory of it too.
 Next ==
     \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
        /\ UNCHANGED <<cut, unrep, reportTurn, endRead, answered, silent>>
+       \* A repair that finds no history row running writes nothing: it is no step.
+       /\ repair' = (\E d \in Delegates : histRun[d] > 0) /\ UNCHANGED <<hist, histRun>>
     \/ Steps /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
-       /\ StartIdKept
+       /\ StartIdKept /\ UNCHANGED histVars
     \/ \E d \in Delegates : C(CutSettled(d))
     \/ \E d \in Delegates : Seat(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
-                            /\ UNCHANGED cutVars
-    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars>>
-    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED <<reportTurn, cutVars>>
-    \/ \E d \in Delegates : Strand(d) /\ EndsKept /\ TurnKept /\ UNCHANGED cutVars
+                            /\ UNCHANGED <<cutVars, histVars>>
+    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>
+    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>
+    \/ \E d \in Delegates : Strand(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<cutVars, histVars>>
+    \/ \E d \in Delegates : StartAgain(d) /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept
+                            /\ UNCHANGED <<answered, silent>> /\ StartIdKept
+    \/ \E d \in Delegates : ReleaseHistory(d)
+    \/ RowsRepaired
 
 \* Sessions decides a call it took, and a delegate reads its stdin. A call
 \* that waits is taken or reaches its deadline. The agent's call and the
@@ -1493,8 +1571,8 @@ Next ==
 \* the seat's state as it is; E is a seat's step. Each keeps F-437's bound as
 \* Next does.
 K(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
-        /\ StartIdKept
-E(A) == A /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent, cutVars>>
+        /\ StartIdKept /\ UNCHANGED histVars
+E(A) == A /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent, cutVars, histVars>>
 
 Fairness ==
     /\ WF_vars(K(FrameworkStarts)) /\ WF_vars(K(ParentRuns)) /\ WF_vars(K(TurnEnds))
@@ -1524,10 +1602,13 @@ Fairness ==
          /\ WF_vars(E(MessageMarked(d))) /\ WF_vars(E(MessageTaken(d)))
          /\ WF_vars(E(MessageTurnEnds(d)))
          \* F-437: Delegates' wake at the bound.
-         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars>>)
+         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>)
          \* F-556: the own end's read, and Mailbox's pass over an ended delegate's rows.
-         /\ WF_vars(EndRead(d) /\ UNCHANGED <<reportTurn, cutVars>>)
-         /\ WF_vars(RowsEnded(d) /\ EndsKept /\ TurnKept /\ UNCHANGED cutVars)
+         /\ WF_vars(EndRead(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>)
+         /\ WF_vars(RowsEnded(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<cutVars, histVars>>)
+         \* F-608: the Scheduler's release of a history row's lease.
+         /\ WF_vars(ReleaseHistory(d))
+    /\ WF_vars(RowsRepaired)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1559,7 +1640,7 @@ TypeOK ==
     /\ late \in [Delegates -> BOOLEAN]
     /\ \A d \in Delegates : queue[d] # "none" => sess[d] = "none"
     /\ sess \in [Delegates -> {"none", "start", "resume", "held", "running", "refused", "orphan",
-                               "taken"}]
+                               "taken", "ended"}]
     /\ stops \subseteq Delegates
     /\ idles \in [Delegates -> Nat] /\ overdue \in [Delegates -> BOOLEAN]
     /\ told \in [Delegates -> Nat] /\ againStarts \in Nat
@@ -1571,6 +1652,8 @@ TypeOK ==
     /\ endRead \in [Delegates -> BOOLEAN]
     /\ answered \in [Delegates -> Nat] /\ silent \in [Delegates -> Nat]
     /\ prior \in [Delegates -> BOOLEAN] /\ early \in [Delegates -> BOOLEAN]
+    /\ hist \in [Delegates -> Nat] /\ histRun \in [Delegates -> Nat] /\ repair \in BOOLEAN
+    /\ \A d \in Delegates : histRun[d] <= hist[d]
     /\ D!TypeOK
 
 \* Delivery's, on the reports: each in the parent's transcript once (but a
@@ -1598,7 +1681,7 @@ NoReportLost == \A d \in unrep : reply[d] = "none" /\ ~Stored(d)
 \* not retried. A row failed with no resume is one whose agent row was taken (F-542).
 ResumedAtMostOnce == \A d \in Delegates : resumes[d] <= 1 /\ resumed[d] <= 1
 SecondKillNotRetried ==
-    \A d \in Delegates : status[d] = "failed" => (resumes[d] = 1 \/ sess[d] = "taken")
+    \A d \in Delegates : status[d] = "failed" => (resumes[d] = 1 \/ Orphaned(d))
                                                  /\ proc[d] = "dead"
 
 CapHeld == Cardinality(Working) <= Cap
@@ -1689,8 +1772,15 @@ EndedRowsAnswered ==
 \* F-542: a running row whose agent row another start took, free with no session of its
 \* process, settles, and its lease's owner then says its work ended, so its seat frees.
 OrphanSettles ==
-    \A d \in Delegates : (status[d] = "running" /\ sess[d] = "taken")
+    \A d \in Delegates : (status[d] = "running" /\ Orphaned(d))
                            ~> (status[d] # "running" /\ WorkEnded(d))
+
+\* F-608: a start again never leaves the row it made history running; only a row an earlier
+\* build left so is, until Delegates' first settle ...
+ReplacedStops == \A d \in Delegates : histRun[d] <= IF d \in Leaked THEN 1 ELSE 0
+
+\* ... and every history row's lease is released, so its seat frees.
+HistorySeatsFree == \A d \in Delegates : hist[d] > 0 ~> hist[d] = 0
 
 \* Every start and resume settles.
 CallSettles ==
