@@ -27,7 +27,22 @@ defmodule CodingAgentFramework.RepoActs do
   `origin/<remote_branch>`, or the highest ever handed out there, plus one, so numbers only
   grow and none is given twice (`HeldOnce`). The number is reserved (`RepoActs.Table`) until an
   act declared `lands: folder` names a path holding it in that folder, or until `hold` ms pass
-  (`ReservedOnce`, `EndsByLandOrDeadline`).
+  (`ReservedOnce`, `EndsByLandOrDeadline`). A folder has one spelling: `facts/` or `./facts`
+  is refused `{:bad_folder, folder}`.
+
+  **A land's check** (F-600, F-612, `LandsOwn`) runs before a `lands:` act's argv, after the
+  clean or the turn's first act, on each file the land writes in its folder. A path arg outside
+  the checkout lands as `folder/<last part>`, and a file in the folder as itself. A path arg
+  that names the folder, or a folder inside it, lands every file there that differs from
+  `origin/<remote_branch>` as the checkout holds it: untracked ones git does not ignore, and
+  tracked ones added or changed. A file already at origin is an edit and passes, unless the
+  land is its holder's first: then someone else put that number there, and the land is refused
+  `{:taken_at_origin, path}`. A new file must begin with a number handed out to its caller: else
+  it is refused `{:not_reserved, name}`, or `{:reserved_by, other, key}` for another caller's
+  number. A path in the checkout outside the folder is refused `{:outside_folder, path}`, and
+  a folder outside the checkout `{:unchecked_folder, path}`, as the check cannot tell where its
+  files land. A refused land runs nothing. A holder may land its number past its deadline, as
+  no one else is ever handed it.
 
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
@@ -41,7 +56,7 @@ defmodule CodingAgentFramework.RepoActs do
 
   use GenServer
 
-  alias CodingAgentFramework.{Acts, Programs, Shell}
+  alias CodingAgentFramework.{Acts, PhysicalPath, Programs, Shell}
   alias CodingAgentFramework.RepoActs.{Spec, Table}
 
   # The longest last line an answer carries: a reason, not a log.
@@ -253,8 +268,9 @@ defmodule CodingAgentFramework.RepoActs do
         with {:ok, act} <- s.repo.acts |> Map.fetch(op) |> found(op),
              {:ok, words} <- Spec.fill(act, args),
              :ok <- if(lines == [], do: clean(s), else: :ok),
+             {:ok, names} <- own_numbers(s, caller, act, args),
              {:ok, line} <- act(s, act, words) do
-          if act[:lands], do: Table.land(s.db, s.name, act.lands, landed(act, args), s.clock.())
+          if act[:lands], do: Table.land(s.db, s.name, act.lands, names, caller, s.clock.())
           {:ok, line}
         end
 
@@ -268,16 +284,122 @@ defmodule CodingAgentFramework.RepoActs do
     end
   end
 
+  # A land's check (`LandsOwn`), on each file the land writes in its folder (`writes/4`), before
+  # its act runs: the act's own program pushes, so a refusal after it would come too late. A
+  # file already at origin is an edit and passes, unless the land is its holder's first: then
+  # someone else wrote that number, and the land would replace it. A new file must hold a number
+  # handed to its caller, which its holder may land past its deadline, as no one else is ever
+  # handed it. Answers the names whose reservations the land ends.
+  defp own_numbers(s, caller, %{lands: folder} = act, args) when is_binary(folder) do
+    with {:ok, listed} <-
+           git(s, ["ls-tree", "-r", "-z", "--name-only", origin(s), "--", folder <> "/"]),
+         {:ok, files} <- writes(s, folder, act, args) do
+      at_origin = String.split(listed, <<0>>, trim: true)
+
+      case Enum.find_value(files, &own_number(s, caller, folder, at_origin, &1)) do
+        nil -> {:ok, Enum.map(files, &Path.basename/1)}
+        refused -> refused
+      end
+    end
+  end
+
+  defp own_numbers(_s, _caller, _act, _args), do: {:ok, []}
+
+  # Nil when `file`, its path in the checkout, may land, else the refusal.
+  defp own_number(s, caller, folder, at_origin, file) do
+    name = Path.basename(file)
+    row = Table.holding(s.db, s.name, folder, name)
+    key = row && Table.key(row)
+    first = row != nil and row.by == caller and row.ended_by != "land"
+    taken = first && Enum.find(at_origin, &Table.begins?(Path.basename(&1), key))
+
+    cond do
+      taken -> {:refused, {:taken_at_origin, taken}}
+      file in at_origin -> nil
+      row == nil -> {:refused, {:not_reserved, name}}
+      row.by != caller -> {:refused, {:reserved_by, row.by, key}}
+      true -> nil
+    end
+  end
+
+  # The files a land writes in its folder, each as its path in the checkout (F-612). A file
+  # outside the checkout lands as `folder/<last part>`, and one in the folder as itself. A
+  # folder, the land's own or one inside it, lands each file in it that differs from origin
+  # (`changed/2`). Refused: a path in the checkout outside the land's folder, and a folder
+  # outside the checkout, whose files the act may put anywhere.
+  defp writes(s, folder, act, args) do
+    with {:ok, checkout} <- physical(s.repo.path) do
+      act.args
+      |> Enum.flat_map(fn {name, type} -> if path?(type), do: List.wrap(args[name]), else: [] end)
+      |> Enum.reduce_while({:ok, []}, fn path, {:ok, files} ->
+        case written(s, checkout, folder, path) do
+          {:ok, more} -> {:cont, {:ok, Enum.uniq(files ++ more)}}
+          refused -> {:halt, refused}
+        end
+      end)
+    end
+  end
+
+  defp path?(type), do: match?({:path, _}, type) or match?({:list, {:path, _}}, type)
+
+  defp written(s, checkout, folder, path) do
+    with {:ok, real} <- physical(path) do
+      inside = if real == checkout, do: "", else: in_checkout(real, checkout)
+
+      cond do
+        inside == nil and File.dir?(real) -> {:refused, {:unchecked_folder, path}}
+        inside == nil -> {:ok, [Path.join(folder, Path.basename(real))]}
+        inside != folder and not String.starts_with?(inside, folder <> "/") -> outside(path)
+        inside == folder or File.dir?(real) -> changed(s, inside)
+        true -> {:ok, [inside]}
+      end
+    end
+  end
+
+  defp outside(path), do: {:refused, {:outside_folder, path}}
+
+  defp in_checkout(real, checkout) do
+    case String.split_at(real, byte_size(checkout) + 1) do
+      {^checkout <> "/", inside} -> inside
+      _ -> nil
+    end
+  end
+
+  defp physical(path) do
+    case PhysicalPath.resolve(path) do
+      {:ok, real} -> {:ok, real}
+      {:error, why} -> {:refused, {why, path}}
+    end
+  end
+
+  # The files under `dir` that differ from origin as the checkout holds them: untracked ones git
+  # does not ignore, which the act's `git add -A` would take, and tracked ones added or changed
+  # since origin. A deleted file holds no new number. Pathspecs are literal, so a name with `*`
+  # names itself.
+  defp changed(s, dir) do
+    env = Shell.git_env([{"GIT_LITERAL_PATHSPECS", "1"}])
+    untracked = ["ls-files", "-z", "--others", "--exclude-standard", "--", dir]
+
+    tracked = [
+      "diff",
+      "--name-only",
+      "-z",
+      "--no-renames",
+      "--diff-filter=d",
+      origin(s),
+      "--",
+      dir
+    ]
+
+    with {:ok, new} <- git(s, env, untracked),
+         {:ok, edited} <- git(s, env, tracked) do
+      {:ok,
+       Enum.uniq(String.split(new, <<0>>, trim: true) ++ String.split(edited, <<0>>, trim: true))}
+    end
+  end
+
   defp found(:error, op), do: {:refused, {:no_act, op}}
   defp found(ok, _op), do: ok
-
-  # The last part of each path arg of a land, which names the numbers it holds.
-  defp landed(act, args) do
-    for {name, type} <- act.args,
-        match?({:path, _}, type) or match?({:list, {:path, _}}, type),
-        path <- List.wrap(args[name]),
-        do: Path.basename(path)
-  end
 
   defp act(s, %{argv: [program | _]}, words) do
     path = Path.expand(program, s.repo.path)
