@@ -129,6 +129,15 @@ defmodule CodingAgentFramework.Runs do
   wrapper then prints `caf-run: fetch done`, `none`, or `not_fetched <why>`. A run on the
   workstation ignores them.
 
+  **Siblings beside** (F-611, `model/tla/Beside.tla`). `caf-run --beside <checkout>`, repeated,
+  names absolute paths of checkouts on this machine that the command's build reads beside its
+  own top level. Before the job, each is synced into the copy named by its last folder, beside
+  the run's copy on the host (`Jobs.run/6`'s `beside:`). One out of shape, named as the run's
+  own copy, or named twice ends the run `refused bad_beside:<why> -`; a sibling whose take or
+  sync is refused ends it `refused beside:<name>:<why> -`. Either way nothing ran, and the
+  wrapper prints `caf-run: not run (<reason>)` and exits 75. A run on the workstation ignores
+  them, since the checkouts are already there.
+
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). An entry may name several hosts,
   `host: ["mac", "ws"]`, the workstation by its config name; the rewrite names the first. The
   plug takes the first of them that `Hosts` does not hold away or lacking, from what it keeps,
@@ -238,7 +247,7 @@ defmodule CodingAgentFramework.Runs do
   # path of an ask nobody answered.
   @wrapper ~S"""
   exec 3>&1
-  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= unleased=${CAF_RUN_UNLEASED-}
+  w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
   while [ "$#" -ge 2 ]; do
     case $1 in
       --wait) w=$2; shift 2 ;;
@@ -247,11 +256,13 @@ defmodule CodingAgentFramework.Runs do
       --pool) pool=1; shift ;;
       --fetch) fetch="$fetch$2
   "; shift 2 ;;
+      --beside) beside="$beside$2
+  "; shift 2 ;;
       *) break ;;
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -268,7 +279,7 @@ defmodule CodingAgentFramework.Runs do
   if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
-      --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch"
+      --data-urlencode "cwd=$PWD" --data-urlencode "fetch=$fetch" --data-urlencode "beside=$beside"
   elif [ "$class" = landing ]; then
     # F-315: the app's list grants a landing by its command, and a run with no agent takes its
     # project from its folder.
@@ -1110,7 +1121,7 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  first, place_key, host, pool, command, cwd, fetch}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  first, place_key, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `first` is the
   wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `place_key` is the
@@ -1123,16 +1134,17 @@ defmodule CodingAgentFramework.Runs do
   (`cwd`) and the paths its `--fetch` names, one a line (`fetch`, F-304), relative to the
   worktree: an absolute one or one with `..` is `{:bad, :fetch}`. `pool` is true for a wrapper
   given `--pool` (F-388), which sends the same fields with no host; both is `{:bad, :pool}`.
-  A run on the plug's own host
-  fetches nothing, since its files are already there; it sends its command and its directory
-  only for class `landing` (F-315), and each is nil when not sent.
+  `beside` is the checkouts its `--beside` names, one a line (F-611), which `Jobs.run/6`
+  checks and syncs beside the run's copy. A run on the plug's own host fetches nothing and
+  syncs no sibling, since its files are already there (`fetch` and `beside` nil); it sends its
+  command and its directory only for class `landing` (F-315), and each is nil when not sent.
 
       iex> CodingAgentFramework.Runs.ask(%{"class" => "heavy", "id" => "toolu_1",
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
         holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, place_key: nil,
-        taken: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil}}
+        taken: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
   def ask(fields) do
@@ -1191,7 +1203,10 @@ defmodule CodingAgentFramework.Runs do
         host = if fields["host"] != "", do: fields["host"]
         remote = %{host: host, pool: fields["pool"] == "1", command: fields["cmd"]}
         remote = Map.put(remote, :cwd, fields["cwd"])
-        {:ok, Map.merge(asked(fields, start), Map.put(remote, :fetch, fetch(fields["fetch"])))}
+        remote = Map.put(remote, :fetch, fetch(fields["fetch"]))
+        # F-611: checked by `Jobs.run/6`, which knows the run's own copy, before any row.
+        beside = String.split(fields["beside"] || "", "\n", trim: true)
+        {:ok, Map.merge(asked(fields, start), Map.put(remote, :beside, beside))}
     end
   end
 
@@ -1208,7 +1223,7 @@ defmodule CodingAgentFramework.Runs do
         {:refused, {:bad, :cwd}}
 
       true ->
-        local = %{host: nil, pool: false, command: cmd, cwd: cwd, fetch: nil}
+        local = %{host: nil, pool: false, command: cmd, cwd: cwd, fetch: nil, beside: nil}
         {:ok, Map.merge(asked(fields, start), local)}
     end
   end

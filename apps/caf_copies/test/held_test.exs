@@ -222,4 +222,111 @@ defmodule CodingAgentFramework.Copies.HeldTest do
     refute File.exists?(ctx.dir)
     assert File.ls!(Path.join(c.dir, "pids")) == []
   end
+
+  describe "siblings beside the copy (F-611, Beside.tla)" do
+    # A sibling checkout of the test's own, with one commit and one file.
+    defp checkout(c, name, text) do
+      path = Path.join([c.dir, "checkouts", name])
+      env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+      File.mkdir_p!(path)
+      {_, 0} = System.cmd(program!(:git), ["-C", path, "init", "-q"], env: env)
+      File.write!(Path.join(path, "lib.txt"), text)
+      {_, 0} = System.cmd(program!(:git), ["-C", path, "add", "lib.txt"], env: env)
+      ident = ["-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false"]
+      {_, 0} = System.cmd(program!(:git), ident ++ ["-C", path, "commit", "-qm", "one"], env: env)
+      path
+    end
+
+    defp ready_beside(c, ctx, paths) do
+      test = self()
+      {:ok, beside} = Copies.beside(paths, ctx.copy.name)
+      opts = [sync_timeout: 10_000, lock_wait: 5_000, beside: beside]
+      Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
+    end
+
+    defp row(c, name), do: Enum.find(Copies.turns(c.copies), &(&1.name == name))
+
+    defp head(path) do
+      env = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+      {out, 0} = System.cmd(program!(:git), ["-C", path, "rev-parse", "HEAD"], env: env)
+      String.trim(out)
+    end
+
+    test "StartsAfterSiblings: each sibling is a checkout beside the run's copy on the host",
+         c do
+      a = checkout(c, "lib_a", "a\n")
+      b = checkout(c, "lib_b", "b\n")
+      ctx = context(c, "box", "b1")
+
+      assert {:ok, %{files: 1}} = ready_beside(c, ctx, [a, b])
+      # A build resolves a sibling as the copy's top level's parent and the sibling's name.
+      beside = Path.dirname(ctx.path)
+      assert File.read!(Path.join([beside, "lib_a", "lib.txt"])) == "a\n"
+      assert File.read!(Path.join([beside, "lib_b", "lib.txt"])) == "b\n"
+      assert head(Path.join(beside, "lib_a")) == head(a)
+      # Each sibling's turn went back once synced; the run holds its own copy's alone.
+      assert %{state: "free", holder: nil} = row(c, "lib_a")
+      assert %{state: "free", holder: nil} = row(c, "lib_b")
+      assert %{state: "starting", holder: "run:b1"} = turn(c)
+      refute_received {:refused, _}
+    end
+
+    test "a later run's sync brings a sibling's edits, under its own turn", c do
+      a = checkout(c, "lib_a", "a\n")
+      assert {:ok, _} = ready_beside(c, context(c, "box", "b2"), [a])
+      File.write!(Path.join(a, "lib.txt"), "edited\n")
+      File.write!(Path.join(a, "new.txt"), "untracked\n")
+
+      ctx = context(c, "box", "b3")
+      assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, "run:b2")
+      assert {:ok, _} = ready_beside(c, ctx, [a])
+      beside = Path.dirname(ctx.path)
+      assert File.read!(Path.join([beside, "lib_a", "lib.txt"])) == "edited\n"
+      assert File.read!(Path.join([beside, "lib_a", "new.txt"])) == "untracked\n"
+    end
+
+    test "a sibling whose turn is held refuses the run, named, before its own copy is taken",
+         c do
+      a = checkout(c, "lib_a", "a\n")
+      ctx = context(c, "box", "b4")
+      sibling = %{ctx.copy | name: "lib_a"}
+      assert {:ok, :taken} = Copies.take(c.copies, sibling, "other")
+
+      assert {:refused, {:beside, "lib_a", {:turn_held, "other"}}} =
+               refused = ready_beside(c, ctx, [a])
+
+      assert_received {:refused, ^refused}
+      assert turn(c) == nil
+      assert %{state: "taken", holder: "other"} = row(c, "lib_a")
+    end
+
+    test "TurnsGoBack: a sibling refused before its sync began gives its turn back", c do
+      plain = Path.join([c.dir, "checkouts", "plain"])
+      File.mkdir_p!(plain)
+      File.write!(Path.join(plain, "x.txt"), "x\n")
+      ctx = context(c, "box", "b5")
+
+      assert {:refused, {:beside, "plain", {:git, _}}} = refused = ready_beside(c, ctx, [plain])
+      assert_received {:refused, ^refused}
+      assert %{state: "free", holder: nil} = row(c, "plain")
+      assert turn(c) == nil
+
+      # The copy is free for the next run, once the folder is a checkout.
+      File.rm_rf!(plain)
+      plain = checkout(c, "plain", "p\n")
+      assert {:ok, _} = ready_beside(c, context(c, "box", "b6"), [plain])
+    end
+
+    test "WritesUnderTurn: a cut sibling sync keeps its turn, and the run is refused", c do
+      a = checkout(c, "lib_a", "a\n")
+      ctx = context(c, "box", "b7")
+      File.write!(Path.join(c.dir, "down"), "")
+
+      assert {:refused, {:beside, "lib_a", {:sync, _}}} = refused = ready_beside(c, ctx, [a])
+      assert_received {:refused, ^refused}
+      assert %{state: "cut", holder: "run:b7", until: until} = row(c, "lib_a")
+      assert until > now()
+      assert turn(c) == nil
+    end
+  end
 end

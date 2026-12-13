@@ -122,6 +122,9 @@ defmodule CodingAgentFramework.Copies do
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
+  # A sibling's copy name (F-611): one folder, never a nested checkout's `+…` name, and one
+  # word, since a refusal names it in the run's one-line answer.
+  @sibling ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,249}\z/
 
   @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
   @type run :: String.t()
@@ -155,6 +158,55 @@ defmodule CodingAgentFramework.Copies do
       {:refused, {:bad_name, project, name}}
     end
   end
+
+  @doc """
+  The sibling copies a run names (F-611, `model/tla/Beside.tla`), checked before anything runs.
+  Each of `paths` is the absolute path of a checkout on this machine, and its copy is named by
+  the path's last folder, so it lands at `<dir>/copies/<project>/<name>`, beside the run's own
+  copy `own`. Pure. Answers `{:ok, [%{name: name, path: path}]}` in the order given, or
+  `{:refused, {:bad_beside, path, why}}` for the first that is not one: `:path`, a path that
+  is not absolute or has a `.` or `..` part; `:name`, a last folder that is not letters,
+  digits, `_`, `.` and `-` starting with a letter, digit or `_` (a `+` names a nested
+  checkout's copy); `:own`, the name of the run's own copy; `:duplicate`, a name given twice.
+
+      iex> CodingAgentFramework.Copies.beside(["/src/lib_a", "/src/lib_b"], "fix-1")
+      {:ok, [%{name: "lib_a", path: "/src/lib_a"}, %{name: "lib_b", path: "/src/lib_b"}]}
+      iex> CodingAgentFramework.Copies.beside(["/src/fix-1"], "fix-1")
+      {:refused, {:bad_beside, "/src/fix-1", :own}}
+      iex> CodingAgentFramework.Copies.beside(["/a/lib", "/b/lib"], "fix-1")
+      {:refused, {:bad_beside, "/b/lib", :duplicate}}
+  """
+  @spec beside([String.t()], String.t() | nil) ::
+          {:ok, [%{name: String.t(), path: String.t()}]} | {:refused, term}
+  def beside(paths, own) when is_list(paths) do
+    Enum.reduce_while(paths, {:ok, []}, fn path, {:ok, siblings} ->
+      name = if is_binary(path), do: Path.basename(path)
+
+      why =
+        cond do
+          not plain_absolute?(path) -> :path
+          not (name =~ @sibling) -> :name
+          name == own -> :own
+          Enum.any?(siblings, &(&1.name == name)) -> :duplicate
+          true -> nil
+        end
+
+      if why,
+        do: {:halt, {:refused, {:bad_beside, path, why}}},
+        else: {:cont, {:ok, [%{name: name, path: path} | siblings]}}
+    end)
+    |> case do
+      {:ok, siblings} -> {:ok, Enum.reverse(siblings)}
+      refused -> refused
+    end
+  end
+
+  def beside(_paths, _own), do: {:refused, {:bad_beside, nil, :path}}
+
+  defp plain_absolute?(path) when is_binary(path),
+    do: Path.type(path) == :absolute and Enum.all?(Path.split(path), &(&1 not in [".", ".."]))
+
+  defp plain_absolute?(_), do: false
 
   @doc "Takes the copy's turn for `run`: `{:ok, :taken}` or `{:refused, {:turn_held, holder}}`."
   @spec take(GenServer.server(), copy, run) :: {:ok, :taken} | {:refused, term} | {:unknown, term}

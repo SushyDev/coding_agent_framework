@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   doctest CodingAgentFramework.Copies.Table
   doctest CodingAgentFramework.Copies.GitConfig
-  doctest CodingAgentFramework.Copies, only: [git_env: 1]
+  doctest CodingAgentFramework.Copies, only: [git_env: 1, beside: 2]
 
   import CodingAgentFramework.TestHost
 
