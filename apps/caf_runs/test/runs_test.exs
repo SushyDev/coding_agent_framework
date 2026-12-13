@@ -166,7 +166,7 @@ defmodule CodingAgentFramework.RunsTest do
         entry.needs
       end
 
-      default = %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0}
+      default = %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}
       {:ok, [plain]} = Runs.heavy([%{match: "^mix test", class: :heavy}])
       assert plain.needs == default
 
@@ -176,11 +176,12 @@ defmodule CodingAgentFramework.RunsTest do
             host: "mac",
             whole: true,
             cores: 8,
-            mem_per_core: 2_147_483_648
+            mem_per_core: 2_147_483_648,
+            has: ["browser", "postgres"]
           ],
           do: assert(read.(%{field => value}) == Map.put(default, field, value))
 
-      all = %{os: "darwin", host: "mac", whole: true, cores: 4, mem_per_core: 1024}
+      all = %{os: "darwin", host: "mac", whole: true, cores: 4, mem_per_core: 1024, has: ["pg"]}
       assert read.(all) == all
     end
 
@@ -198,6 +199,9 @@ defmodule CodingAgentFramework.RunsTest do
             %{cores: "2"},
             %{mem_per_core: -1},
             %{mem_per_core: 1.5},
+            %{has: "browser"},
+            %{has: [""]},
+            %{has: [:browser]},
             %{gpu: 1},
             [cores: 2],
             "linux"

@@ -7,12 +7,15 @@ defmodule CodingAgentFramework.Pool.Place do
 
   **A run's needs** (`needs/1`, which `Runs.heavy/1` checks each heavy entry's `needs:` by):
   `%{os: "linux" | "darwin" | nil, host: name | nil, whole: boolean, cores: n, mem_per_core:
-  bytes}`. Each is optional; by default any OS, any host, not whole, one core, and no memory.
-  A `whole` run takes a host with nothing else of the pool on it.
+  bytes, has: [label]}`. Each is optional; by default any OS, any host, not whole, one core, no
+  memory and no label. A `whole` run takes a host with nothing else of the pool on it. A label
+  is a non-empty string, such as `"browser"` or `"postgres"`, and a run goes only to a host
+  that declares every label it names (F-613, `Pool.tla`'s `Covers`).
 
   **A host** is a map with the fields of its last beat:
 
     * `name`, `os` (`"linux"` or `"darwin"`), `cores` and `mem` (bytes): what it has;
+    * `has` (optional, none by default): the labels its config entry declares;
     * `free_cores` and `free_mem` (bytes): what its last beat measured free;
     * `veto`: nil or false, or why its pressure bars new work;
     * `granted` (optional, none by default): `%{cores: n, mem: bytes, runs: n, whole: boolean}`,
@@ -29,7 +32,7 @@ defmodule CodingAgentFramework.Pool.Place do
   """
 
   @os ["linux", "darwin"]
-  @defaults %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0}
+  @defaults %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}
   @none %{cores: 0, mem: 0, runs: 0, whole: false}
 
   @type needs :: %{
@@ -37,7 +40,8 @@ defmodule CodingAgentFramework.Pool.Place do
           host: String.t() | nil,
           whole: boolean,
           cores: pos_integer,
-          mem_per_core: non_neg_integer
+          mem_per_core: non_neg_integer,
+          has: [String.t()]
         }
   @type host :: %{required(:name) => String.t(), optional(atom) => term}
 
@@ -46,12 +50,16 @@ defmodule CodingAgentFramework.Pool.Place do
   does not know. nil is no needs.
 
       iex> CodingAgentFramework.Pool.Place.needs(%{os: "darwin", cores: 2})
-      {:ok, %{os: "darwin", host: nil, whole: false, cores: 2, mem_per_core: 0}}
+      {:ok, %{os: "darwin", host: nil, whole: false, cores: 2, mem_per_core: 0, has: []}}
       iex> CodingAgentFramework.Pool.Place.needs(nil)
-      {:ok, %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0}}
+      {:ok, %{os: nil, host: nil, whole: false, cores: 1, mem_per_core: 0, has: []}}
+      iex> CodingAgentFramework.Pool.Place.needs(%{has: ["browser"]}) |> elem(1) |> Map.get(:has)
+      ["browser"]
       iex> CodingAgentFramework.Pool.Place.needs(%{os: "windows"})
       :bad
       iex> CodingAgentFramework.Pool.Place.needs(%{gpu: 1})
+      :bad
+      iex> CodingAgentFramework.Pool.Place.needs(%{has: [""]})
       :bad
   """
   @spec needs(term) :: {:ok, needs} | :bad
@@ -72,13 +80,29 @@ defmodule CodingAgentFramework.Pool.Place do
   defp field?({:whole, whole}), do: is_boolean(whole)
   defp field?({:cores, n}), do: is_integer(n) and n > 0
   defp field?({:mem_per_core, n}), do: is_integer(n) and n >= 0
+  defp field?({:has, labels}), do: labels?(labels)
+
+  @doc """
+  Whether `labels` is a list of labels, each a non-empty string: the shape of a need's `has`
+  and of a pool host's (F-613).
+
+      iex> CodingAgentFramework.Pool.Place.labels?(["browser", "postgres"])
+      true
+      iex> CodingAgentFramework.Pool.Place.labels?(["browser", ""])
+      false
+      iex> CodingAgentFramework.Pool.Place.labels?("browser")
+      false
+  """
+  @spec labels?(term) :: boolean
+  def labels?(labels),
+    do: is_list(labels) and Enum.all?(labels, &(is_binary(&1) and &1 != ""))
 
   @doc """
   The hosts run `needs` may go to, best first, each `{name, estimate}`, `estimate` the run's
   expected time there in ms, or nil with no history to go by.
 
-  A host is out unless it fits the needs (its `os`, the named `host`, and the cores and memory
-  it has), is not vetoed, keeps a `whole` run alone (nothing granted there for a whole run, and
+  A host is out unless it fits the needs (its `os`, the named `host`, the cores and memory it
+  has, and every label the needs name among its `has`), is not vetoed, keeps a `whole` run alone (nothing granted there for a whole run, and
   nothing beside a whole one), and has room: the cores and memory granted there and the run's
   within what it has, and the run's within what its beat measured free less what was granted
   since. The rest go by estimate: the median of the host's own durations; with none there,
@@ -97,6 +121,8 @@ defmodule CodingAgentFramework.Pool.Place do
       iex> Place.rank(%{needs | os: "darwin"}, [mac, linux], [])
       [{"b", nil}]
       iex> Place.rank(needs, [mac, %{linux | veto: :cpu}], [])
+      [{"b", nil}]
+      iex> Place.rank(%{needs | has: ["browser"]}, [Map.put(mac, :has, ["browser"]), linux], [])
       [{"b", nil}]
   """
   @spec rank(needs, [host], [map]) :: [{String.t(), non_neg_integer | nil}]
@@ -130,7 +156,13 @@ defmodule CodingAgentFramework.Pool.Place do
 
   defp fits?(needs, host) do
     needs.os in [nil, host.os] and needs.host in [nil, host.name] and
-      needs.cores <= host.cores and mem(needs) <= host.mem
+      needs.cores <= host.cores and mem(needs) <= host.mem and covers?(needs, host)
+  end
+
+  # Pool.tla's Covers: the host declares every label the run needs.
+  defp covers?(needs, host) do
+    has = Map.get(host, :has) || []
+    Enum.all?(needs.has, &(&1 in has))
   end
 
   defp vetoed?(host), do: Map.get(host, :veto) not in [nil, false]

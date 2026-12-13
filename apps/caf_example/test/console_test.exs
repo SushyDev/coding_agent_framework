@@ -328,6 +328,17 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     host = fn changes -> put_in(data, ["hosts", "pi"], Map.merge(pi, changes)) end
     pool = fn changes -> Map.put(data, "pool", Map.merge(beat, changes)) end
 
+    needs = fn has ->
+      entry = %{"match" => "^mix test", "class" => "heavy", "pool" => true}
+      put_in(data, ["scheduler", "heavy"], [Map.put(entry, "needs", %{"has" => has})])
+    end
+
+    # F-613: the pool host's labels read into its entry, and a run's needs name one of them.
+    labeled = put_in(needs.(["browser"]), ["hosts", "pi"], Map.put(pi, "has", ["browser"]))
+    assert {:ok, c} = ConfigFile.read(write!(ctx, labeled), ctx.env)
+    assert c.hosts["pi"].has == ["browser"]
+    assert [%{needs: %{has: ["browser"]}}] = c.heavy
+
     cases = [
       {host.(%{"pool" => "yes"}), {"hosts.pi.pool", :not_a_boolean}},
       {host.(%{"postgres" => "etc/pg"}), {"hosts.pi.postgres", :not_absolute}},
@@ -348,7 +359,10 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {pool.(%{"cpu" => -1}), {:bad, :pool, :cpu}},
       {pool.(%{"expiry" => 10_000}), {:bad, :pool, :expiry}},
       # F-398: the file's pool entry with no pool host left to grant it.
-      {host.(%{"pool" => false}), {:bad, :heavy, {:no_pool_host, 0}}}
+      {host.(%{"pool" => false}), {:bad, :heavy, {:no_pool_host, 0}}},
+      # F-613: a pool host's labels out of shape, and a needed label no pool host declares.
+      {host.(%{"has" => "browser"}), {:bad, :hosts, {"pi", :has}}},
+      {needs.(["browser"]), {:bad, :heavy, {:unmet, "browser", 0}}}
     ]
 
     for {data, refusal} <- cases,

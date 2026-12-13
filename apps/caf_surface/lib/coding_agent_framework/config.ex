@@ -58,7 +58,11 @@ defmodule CodingAgentFramework.Config do
     takes no request that names it by `where: %{host: name}`. An entry without it has no beat.
     A pool entry reached as `caf` (`Hosts.declare/1`) keeps its `dir` in caf's home
     (`Host.in_caf_home?/1`), or is refused `{:bad, :hosts, {name, {:dir_outside_caf_home,
-    dir}}}`: the module gives caf its home alone (F-375);
+    dir}}}`: the module gives caf its home alone (F-375). A pool entry may declare `has:`, the
+    labels of what it offers a run, such as `["browser", "postgres"]`, each a non-empty string,
+    none by default (F-613); a run whose `needs` name labels goes only to a host that declares
+    each one. Labels out of shape, or on a host without `pool: true`, are `{:bad, :hosts,
+    {name, :has}}`;
 
         iex> mac = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
@@ -254,8 +258,10 @@ defmodule CodingAgentFramework.Config do
     {reason, i}}`, `i` its index from 0 and `reason` `:entry`, `:regex`, `:unanchored`,
     `:host`, `:forwards`, `:needs` or `:name`, as that function says; a list that is not a
     list is `{:bad, :heavy}`. An entry may carry `needs:`, what its run needs of a pool host
-    (`%{os:, host:, whole:, cores:, mem_per_core:}`, each optional), and `name:`, the key its
-    runs' history goes by (F-369); both pass through to `Runs`. An entry with `pool: true` and
+    (`%{os:, host:, whole:, cores:, mem_per_core:, has:}`, each optional), and `name:`, the key
+    its runs' history goes by (F-369); both pass through to `Runs`. A label in `needs.has` that
+    no pool host declares in its `has:` is `{:bad, :heavy, {:unmet, label, i}}` (F-613): no
+    run of the entry could be granted. An entry with `pool: true` and
     no `host` goes to the pool's grant and may carry `db:`, its job's database (F-388); with a
     `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. It needs
     a pool host, a host of `hosts` with `pool: true`: without one it is `{:bad, :heavy,
@@ -522,6 +528,7 @@ defmodule CodingAgentFramework.Config do
   }
 
   alias CodingAgentFramework.Mains.Checkout
+  alias CodingAgentFramework.Pool.Place
   alias CodingAgentFramework.Scheduler.{Queue, Short}
   alias CodingAgentFramework.Sessions.Dialog
 
@@ -755,6 +762,10 @@ defmodule CodingAgentFramework.Config do
       # new-1), so the config is refused at start.
       (i = no_pool_host(fields)) != nil ->
         {:refused, {:bad, :heavy, {:no_pool_host, i}}}
+
+      (unmet = unmet(fields)) != nil ->
+        {label, i} = unmet
+        {:refused, {:bad, :heavy, {:unmet, label, i}}}
 
       Watch.check_remedies(Map.get(fields, :remedies, %{})) != :ok ->
         {:refused, {:bad, :remedies}}
@@ -1228,7 +1239,7 @@ defmodule CodingAgentFramework.Config do
 
       {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
       when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
-        outside_caf_home(name, Hosts.declare(decl))
+        bad_has(name, decl) || outside_caf_home(name, Hosts.declare(decl))
 
       {name, _} ->
         {:not_a_host, name}
@@ -1242,6 +1253,13 @@ defmodule CodingAgentFramework.Config do
   end
 
   defp outside_caf_home(_name, _decl), do: nil
+
+  # F-613: only the pool's grant reads a host's labels, so a host outside the pool names none.
+  defp bad_has(_name, decl) when not is_map_key(decl, :has), do: nil
+
+  defp bad_has(name, decl) do
+    if Map.get(decl, :pool) != true or not Place.labels?(decl.has), do: {name, :has}
+  end
 
   # The beat's bounds are checked whenever they are given, and needed once a host is a pool
   # host (F-368); `Hosts.pool/1` says what each is.
@@ -1265,6 +1283,22 @@ defmodule CodingAgentFramework.Config do
     if Hosts.pool_hosts(Map.get(fields, :hosts, %{})) == [] do
       Enum.find_index(heavy, & &1.pool)
     end
+  end
+
+  # F-613: a label no pool host declares would leave each run that needs it waiting for its
+  # deadline, so the config is refused at start: `{label, i}` for the first such need.
+  defp unmet(fields) do
+    {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
+
+    declared =
+      fields |> Map.get(:hosts, %{}) |> Hosts.pool_has() |> Map.values() |> List.flatten()
+
+    heavy
+    |> Enum.with_index()
+    |> Enum.find_value(fn {entry, i} ->
+      with label when label != nil <- Enum.find(entry.needs.has, &(&1 not in declared)),
+           do: {label, i}
+    end)
   end
 
   # A name with no control character; on macOS a tree that runs agents must have it (see `user`

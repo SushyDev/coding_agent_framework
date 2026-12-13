@@ -269,6 +269,19 @@ defmodule CodingAgentFramework.Hosts do
   def pool_hosts(decls), do: for({name, %{pool: true}} <- decls, do: name) |> Enum.sort()
 
   @doc """
+  The labels each pool host among `decls` declares in its `has:` (F-613), by name: what a run's
+  `needs: %{has: [...]}` is matched against at the pool's grant. A pool host with no `has:`
+  declares none.
+
+      iex> CodingAgentFramework.Hosts.pool_has(%{"a" => %{pool: true, has: ["browser"]},
+      ...>   "b" => %{pool: true}, "c" => %{}})
+      %{"a" => ["browser"], "b" => []}
+  """
+  @spec pool_has(map) :: %{String.t() => [String.t()]}
+  def pool_has(decls),
+    do: for({name, %{pool: true} = decl} <- decls, into: %{}, do: {name, Map.get(decl, :has, [])})
+
+  @doc """
   What pool host `name`'s beat runs with: `{:ok, %{host: host, path: path, interval: ms,
   timeout: ms}}`, `path` the `PATH` its entry's `env` names or nil; `{:refused, {:not_pool,
   name}}` for a host without `pool: true`, `{:refused, {:no_host, name}}` for one not declared.

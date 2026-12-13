@@ -100,7 +100,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_place ON leases (module, class, place) WHERE place IS NOT NULL;
   """
-  @needs [:os, :host, :whole, :cores, :mem_per_core]
+  @needs [:os, :host, :whole, :cores, :mem_per_core, :has]
 
   @type db :: Store.db()
 

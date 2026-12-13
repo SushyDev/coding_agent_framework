@@ -34,6 +34,33 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
 
   defp names(ranked), do: Enum.map(ranked, &elem(&1, 0))
 
+  # F-613, Pool.tla's Covers: a host takes a run only when it declares every label the run needs.
+  test "a run that needs labels goes only to a host that declares each one" do
+    hosts = [
+      host("plain", "linux", 16),
+      host("web", "linux", 8, %{has: ["browser"]}),
+      host("both", "linux", 4, %{has: ["postgres", "browser"]}),
+      host("nil", "linux", 2, %{has: nil})
+    ]
+
+    assert names(Place.rank(needs(%{has: ["browser"]}), hosts, [])) == ["web", "both"]
+    assert names(Place.rank(needs(%{has: ["browser", "postgres"]}), hosts, [])) == ["both"]
+    assert names(Place.rank(needs(%{has: ["gpu"]}), hosts, [])) == []
+    assert names(Place.rank(needs(%{}), hosts, [])) == ["plain", "web", "both", "nil"]
+
+    # The labels stand beside every other need: a darwin need still skips the Linux host.
+    refute Place.takes?(needs(%{os: "darwin", has: ["browser"]}), hd(tl(hosts)))
+    assert Place.takes?(needs(%{has: ["browser"]}), hd(tl(hosts)))
+  end
+
+  test "a need's labels are a list of non-empty strings" do
+    assert {:ok, %{has: []}} = Place.needs(%{})
+    assert {:ok, %{has: ["a", "b"]}} = Place.needs(%{has: ["a", "b"]})
+
+    for bad <- [nil, "browser", [""], [:browser], ["a", 1], %{}],
+        do: assert(Place.needs(%{has: bad}) == :bad)
+  end
+
   test "a darwin need skips the Linux hosts" do
     hosts = [host("l1", "linux", 16), host("m1", "darwin", 8), host("l2", "linux", 4)]
     assert names(Place.rank(needs(%{os: "darwin"}), hosts, [])) == ["m1"]
@@ -136,10 +163,12 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
           runs <- integer(0..3),
           whole <- boolean(),
           s_cores <- integer(0..cores),
-          s_mem <- integer(0..mem)
+          s_mem <- integer(0..mem),
+          has <- uniq_list_of(member_of(~w(browser postgres)), max_length: 2)
         ) do
       %{
         name: nil,
+        has: has,
         os: os,
         cores: cores,
         mem: mem,
@@ -158,9 +187,10 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
           host <- member_of([nil, "a", "b"]),
           whole <- boolean(),
           cores <- integer(1..8),
-          per <- integer(0..4)
+          per <- integer(0..4),
+          has <- uniq_list_of(member_of(~w(browser postgres)), max_length: 2)
         ) do
-      %{os: os, host: host, whole: whole, cores: cores, mem_per_core: per}
+      %{os: os, host: host, whole: whole, cores: cores, mem_per_core: per, has: has}
     end
   end
 
@@ -184,6 +214,7 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
 
         assert needs.os in [nil, h.os]
         assert needs.host in [nil, h.name]
+        assert Enum.all?(needs.has, &(&1 in h.has))
         assert h.veto in [nil, false]
         assert h.granted.cores + needs.cores <= h.cores
         assert h.granted.mem + mem <= h.mem
