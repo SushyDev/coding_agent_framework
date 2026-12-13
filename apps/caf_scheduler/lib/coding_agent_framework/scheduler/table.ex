@@ -24,7 +24,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   owner gave the `Scheduler`, kept in the row so a restart does not start the line again.
   `kept` (F-452) is how many times its request's time was a kept place's, for a request under a
   place key, and `taken_by` the id of the request that took the place this row's ended wait
-  kept, written once (`take/3`). `end_asked` (F-465) is `"held"` once an operator's hold that
+  kept, written once (`take/3`). `place` (F-607) is the place key of a refused row whose ended
+  wait kept its place, nil on every other row: the kept place is this row, so a restart keeps
+  it (`place/4`). `end_asked` (F-465) is `"held"` once an operator's hold that
   asked `end` marked the lease: its job is to end, and `Jobs` reads the mark on its lease.
 
   `host_holds` (F-465, `Pool.tla`'s `held`): one row per pool host an operator holds, with its
@@ -54,7 +56,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun unknown_since kept taken_by end_asked)a
+              estimate short overrun unknown_since kept taken_by end_asked place)a
   @holds ~w(host why since end_work)a
 
   @schema """
@@ -88,10 +90,16 @@ defmodule CodingAgentFramework.Scheduler.Table do
     "kept INTEGER",
     "taken_by TEXT",
     # F-465: why a hold asked this lease's work to end.
-    "end_asked TEXT"
+    "end_asked TEXT",
+    # F-607: the place key an ended wait kept its place under.
+    "place TEXT"
   ]
-  # A request asked again is looked up by the place it took (F-452).
-  @then "CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;"
+  # A request asked again is looked up by the place it took (F-452), and a new request under a
+  # place key by the place its unit kept (F-607).
+  @then """
+  CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS leases_place ON leases (module, class, place) WHERE place IS NOT NULL;
+  """
   @needs [:os, :host, :whole, :cores, :mem_per_core]
 
   @type db :: Store.db()
@@ -293,6 +301,21 @@ defmodule CodingAgentFramework.Scheduler.Table do
   def taken(db, request_id), do: List.last(select(db, "taken_by = ?1", [request_id]))
 
   @doc """
+  The latest refused row whose ended wait kept its place under `key` for `module`'s requests of
+  `class` (F-607), taken or not, or nil. One key holds one place: a later ended wait's row
+  stands for the key, so an earlier one is never taken after it.
+  """
+  @spec place(db, String.t(), atom, String.t()) :: map | nil
+  def place(db, module, class, key) do
+    where = "module = ?1 AND class = ?2 AND place = ?3 ORDER BY id DESC LIMIT 1"
+
+    db
+    |> Store.select("leases", @columns, where, [module, Atom.to_string(class), key])
+    |> Enum.map(&load/1)
+    |> List.first()
+  end
+
+  @doc """
   Holds pool host `host` (F-465, `Pool.tla`'s `Hold`): one immediate transaction writes its row
   and, when `end_work`, marks each unreleased lease on it `end_asked = "held"`. Answers
   `{:held, ids}`, the ids marked, or `:already_held` when a row is there, which it leaves as it
@@ -353,10 +376,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
     |> Enum.map(&%{&1 | end_work: &1.end_work == 1})
   end
 
-  @doc "Records `request`'s refusal: it holds nothing. Answers the row."
-  @spec refuse(db, map, term, integer | nil, integer) :: map
-  def refuse(db, request, reason, retry_at, now),
-    do: insert(db, request, "refused", now, reason: reason, retry_at: retry_at)
+  @doc """
+  Records `request`'s refusal: it holds nothing. Answers the row. `place`, a place key, says
+  its ended wait kept its place under that key (F-607).
+  """
+  @spec refuse(db, map, term, integer | nil, integer, String.t() | nil) :: map
+  def refuse(db, request, reason, retry_at, now, place \\ nil),
+    do: insert(db, request, "refused", now, reason: reason, retry_at: retry_at, place: place)
 
   @doc """
   The release, a compare-and-set on the lease id: `:released` when this call released it,

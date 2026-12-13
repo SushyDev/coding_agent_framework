@@ -368,7 +368,11 @@ defmodule CodingAgentFramework.Config do
     for every class by default, the `landing` class's included, and an app whose landing gates
     queue behind long runs raises the landing's), `age` (or nil), and `short` (F-438, none by
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
-    the resource for runs estimated under `under` ms (`Scheduler.Short`);
+    the resource for runs estimated under `under` ms (`Scheduler.Short`), and `place_keeps`
+    and `place_grace` (F-607): how many times in a row an ended wait's place is kept for an
+    ask again under its place key (24 by default, a day of hour-long waits; 0 keeps none) and
+    for how long after each wait ends (1 800 000 ms by default). An app that asks again
+    itself, as a wrapper looping on `caf-run`, sets `place_keeps` to the same count it loops;
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
     F-430), `table` (an app's status table, `Records.Status.new/1`), `guards` (`{module,
     opts}`, F-558), and the feature kind's `types`, `type_required`, `key_word` and `aliases`
@@ -983,7 +987,14 @@ defmodule CodingAgentFramework.Config do
     ],
     sessions: [look: :ms, poll: :ms],
     recoveries: [max_age: :ms, window: :ms, end_grace: :ms],
-    scheduler: [queue_bound: :by_class, max_wait: :by_class, age: :ms_or_nil, short: :short],
+    scheduler: [
+      queue_bound: :by_class,
+      max_wait: :by_class,
+      age: :ms_or_nil,
+      short: :short,
+      place_keeps: :count_or_zero,
+      place_grace: :ms
+    ],
     logins: [max_age: :ms],
     records: [
       prefixes: :prefixes,
@@ -1064,6 +1075,7 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:ms, v), do: is_integer(v) and v > 0
   defp typed?({:ms, below}, v), do: typed?(:ms, v) and v < below
   defp typed?(:count, v), do: is_integer(v) and v > 0
+  defp typed?(:count_or_zero, v), do: is_integer(v) and v >= 0
   defp typed?(:boolean, v), do: is_boolean(v)
   # `:gen_tcp` reads a negative fd as none and opens a socket of its own (F-413).
   defp typed?(:fd, v), do: is_integer(v) and v >= 0
