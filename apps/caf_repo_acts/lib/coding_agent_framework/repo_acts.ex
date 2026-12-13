@@ -27,16 +27,7 @@ defmodule CodingAgentFramework.RepoActs do
   `origin/<remote_branch>`, or the highest ever handed out there, plus one, so numbers only
   grow and none is given twice (`HeldOnce`). The number is reserved (`RepoActs.Table`) until an
   act declared `lands: folder` names a path holding it in that folder, or until `hold` ms pass
-  (`ReservedOnce`, `EndsByLandOrDeadline`). A folder has one spelling: `facts/` or `./facts`
-  is refused `{:bad_folder, folder}`.
-
-  **A land's check** (F-600, `LandsOwn`) runs after the clean and before a `lands:` act's argv,
-  on each path arg's last part in that folder. A path already at `origin/<remote_branch>` is an
-  edit and passes, unless the land is its holder's first: then someone else put that number
-  there, and the land is refused `{:taken_at_origin, path}`. A new path must begin with a
-  number handed out to its caller: else it is refused `{:not_reserved, name}`, or
-  `{:reserved_by, other, key}` for another caller's number. A refused land runs nothing. A
-  holder may land its number past its deadline, as no one else is ever handed it.
+  (`ReservedOnce`, `EndsByLandOrDeadline`).
 
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
@@ -262,11 +253,8 @@ defmodule CodingAgentFramework.RepoActs do
         with {:ok, act} <- s.repo.acts |> Map.fetch(op) |> found(op),
              {:ok, words} <- Spec.fill(act, args),
              :ok <- if(lines == [], do: clean(s), else: :ok),
-             :ok <- own_numbers(s, caller, act, args),
              {:ok, line} <- act(s, act, words) do
-          if act[:lands],
-            do: Table.land(s.db, s.name, act.lands, landed(act, args), caller, s.clock.())
-
+          if act[:lands], do: Table.land(s.db, s.name, act.lands, landed(act, args), s.clock.())
           {:ok, line}
         end
 
@@ -277,35 +265,6 @@ defmodule CodingAgentFramework.RepoActs do
         {refused, []} -> refused
         {{kind, why}, [first]} -> {kind, {:then_failed, first, why}}
       end
-    end
-  end
-
-  # A land's check (`LandsOwn`). A path already at origin is an edit and passes, unless the
-  # land is its holder's first: then someone else wrote that number, and the land would replace
-  # it. A new path must hold a number handed to its caller, which its holder may land past its
-  # deadline, as no one else is ever handed it.
-  defp own_numbers(s, caller, %{lands: folder} = act, args) when is_binary(folder) do
-    with {:ok, listed} <- git(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
-      at_origin = String.split(listed, <<0>>, trim: true)
-      Enum.find_value(landed(act, args), :ok, &own_number(s, caller, folder, at_origin, &1))
-    end
-  end
-
-  defp own_numbers(_s, _caller, _act, _args), do: :ok
-
-  # Nil when `name` may land, else the refusal.
-  defp own_number(s, caller, folder, at_origin, name) do
-    row = Table.holding(s.db, s.name, folder, name)
-    key = row && Table.key(row)
-    first = row != nil and row.by == caller and row.ended_by != "land"
-    taken = first && Enum.find(at_origin, &Table.begins?(Path.basename(&1), key))
-
-    cond do
-      taken -> {:refused, {:taken_at_origin, taken}}
-      Path.join(folder, name) in at_origin -> nil
-      row == nil -> {:refused, {:not_reserved, name}}
-      row.by != caller -> {:refused, {:reserved_by, row.by, key}}
-      true -> nil
     end
   end
 
