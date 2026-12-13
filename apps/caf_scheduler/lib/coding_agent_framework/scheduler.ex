@@ -38,20 +38,22 @@ defmodule CodingAgentFramework.Scheduler do
       The row's `reason` is the atom's name, or the pressure refusal as JSON,
       `["pressure","severe",{"at":…}]`.
 
-  **A place kept after a wait** (F-451, `Schedule.tla`'s shapes `Place` and `Chain`). A request
-  with a `place` key refused `:caller_gone` at its own `wait`, or `:deadline` at its class's
-  `max_wait` (F-452), keeps its first ask's time under `{module, place}` for `place_grace:` ms,
-  and its requester is told `{:lease, id, {:refused, {reason, retry_at, %{place: key, until:
+  **A place kept after a wait** (F-451, `Schedule.tla`'s shapes `Place`, `Chain` and
+  `Requeue`). A queued request with a `place` key whose wait ends keeps its first ask's time
+  under its unit, `{module, class, place}`, for `place_grace:` ms: refused `:caller_gone` at its
+  own `wait` or at its caller's death (F-607), or `:deadline` at its class's `max_wait` (F-452).
+  Its requester is told `{:lease, id, {:refused, {reason, retry_at, %{place: key, until:
   ms}}}}`, the one refusal with three elements. A
-  new request of that module under that key within the grace takes that time when it is queued:
-  it goes before the requests first asked after it, and the place goes, so one ended wait's
-  place is kept once. Its own deadline runs from its ask. A chain of such asks keeps a place at
-  most `place_keeps:` times: a request whose time was kept that often keeps none when its wait
-  ends. A count, not an age, since waits run from seconds to an hour. A caller whose death the
-  `Scheduler` saw first keeps no place, but a dead caller seen only at its wait's end keeps one,
-  which is safe: nobody asks under its key, or its own caller asks again. One key holds one
-  place, so the later of two ended waits under it wins: a key names a run, not a kind of run.
-  A place not taken is memory: a restart loses it, as it loses the queue.
+  new request of that module and class under that key within the grace takes that time when it
+  is queued: it goes before the requests first asked after it, and the place goes, so one ended
+  wait's place is kept once. Its own deadline runs from its ask. A chain of such asks keeps a
+  place at most `place_keeps:` times: a request whose time was kept that often keeps none when
+  its wait ends. A count, not an age, since waits run from seconds to an hour. A caller that
+  died keeps its place too: a builder that stops its queued run to merge its trunk asks again
+  from the same worktree, and its app's key names the worktree and the command, never the
+  head. One key holds one place, so the later of two ended waits under it wins: a key names a
+  run, not a kind of run. The kept place is the ended wait's refused row, which names its key
+  (`Scheduler.Table.place/4`), so a restart keeps it.
 
   **A taken place through a restart** (F-452, `Schedule.tla`'s shapes `PlaceStop` and
   `PlaceCrash`). Every row keeps its request's count, `kept`, and the take is written in the
@@ -205,11 +207,11 @@ defmodule CodingAgentFramework.Scheduler do
   # (F-442): a placeholder, which must pass the longest an owner cannot read live work.
   @unknown_bound 3_600_000
   @reasons [:queue_full, :deadline, :allowance, :caller_gone, :stopping, :place_unknown]
-  # F-451: how long an ended wait's place is kept, how many times a chain of asks keeps one, and
-  # the most places kept at once (the one that ends first goes when a new one would pass it).
-  @place_grace 120_000
-  @place_keeps 2
-  @places 256
+  # F-451, F-607: how long an ended wait's place is kept, and how many times a chain of asks
+  # keeps one. The grace covers a builder's merge of its trunk and its gates before it asks
+  # again; 24 keeps of an hour's wait cover a day, and still end a stuck caller's chain.
+  @place_grace 1_800_000
+  @place_keeps 24
 
   @doc """
   Starts the `Scheduler`. Options: `db:` (its file), `host:` (its own host, and its topic's),
@@ -231,9 +233,10 @@ defmodule CodingAgentFramework.Scheduler do
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
-  integer or nil. And `place_grace:` (F-451, ms, 120 000 by default), which stops it
-  `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (2 by default),
-  which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps no place.
+  integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
+  `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
+  F-607), which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps
+  no place.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -489,9 +492,6 @@ defmodule CodingAgentFramework.Scheduler do
         draining: false,
         # After a restart every unreleased row is read again by the reclaimer.
         reclaim: MapSet.new(Table.unreleased(db), & &1.id),
-        # F-451: each `{module, place key}` whose wait ended, to its first ask's time, how many
-        # times that time was kept before, and the end of its grace.
-        places: %{},
         place_grace: place_grace,
         place_keeps: place_keeps
       }
@@ -666,11 +666,11 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   # The caller died while it waited: its request is refused, so a row says so, and its place
-  # frees.
+  # in the queue frees; under a place key its place is kept (F-607).
   def handle_info({:DOWN, ref, :process, _, _}, s) do
     case Enum.find(s.entries, &(&1.ref == ref)) do
       nil -> {:noreply, s}
-      e -> {:noreply, serve(refuse_queued(s, e, :caller_gone, now(s)))}
+      e -> {:noreply, serve(died(s, e))}
     end
   end
 
@@ -759,10 +759,12 @@ defmodule CodingAgentFramework.Scheduler do
   defp asked_at(%{first: first}, s) when is_integer(first), do: min(first, now(s))
   defp asked_at(_req, s), do: now(s)
 
-  # F-451, `Schedule.tla`'s Ask in shape "Place": a new request under a place key its module's
-  # ended wait kept, within the grace, takes that wait's first ask time and its count, one more,
-  # and the place goes, so one ended wait's place is kept once (`PlaceOnce`). Its deadline
-  # still runs from this ask: the caller chose to wait again.
+  # F-451, `Schedule.tla`'s Ask in shape "Place": a new request under a place key its unit's
+  # ended wait kept (its module and class, SameUnit, F-607), within the grace, takes that
+  # wait's first ask time and its count, one more, and the place goes, so one ended wait's
+  # place is kept once (`PlaceOnce`). Its deadline still runs from this ask: the caller chose
+  # to wait again. The place is the ended wait's row (F-607), so a restart keeps it
+  # (RestartKeepsPlace), and the row's compare-and-set takes it once.
   # F-452, `Schedule.tla`'s Reask and Ordered: the take is written in the ended wait's row
   # (`taken_by`), so a restart keeps it, and a request whose id took a place is ordered by that
   # row, whether or not it carried `taken`. A request that took none takes a place only when
@@ -772,25 +774,19 @@ defmodule CodingAgentFramework.Scheduler do
     do: {Map.merge(req, %{asked_at: at, kept: kept}), s}
 
   defp take_place(s, %{place: key} = req) when is_binary(key) do
-    at = {req.module, key}
-    t = now(s)
     req = Map.put(req, :kept, 0)
+    since = now(s) - s.place_grace
 
-    case s.places do
-      %{^at => %{until: until}} when until <= t ->
-        {req, %{s | places: Map.delete(s.places, at)}}
-
-      %{^at => %{first: first, kept: kept, row: row}} when first < req.asked_at ->
+    case Table.place(s.db, req.module, req.class, key) do
+      %{taken_by: nil, decided_at: at, asked_at: first, kept: kept, id: row}
+      when at > since and first < req.asked_at ->
         # A row's place is taken once: one taken already is no place.
         case Table.take(s.db, row, req.id) do
-          :taken ->
-            {%{req | asked_at: first, kept: kept + 1}, %{s | places: Map.delete(s.places, at)}}
-
-          :already ->
-            {req, %{s | places: Map.delete(s.places, at)}}
+          :taken -> {%{req | asked_at: first, kept: (kept || 0) + 1}, s}
+          :already -> {req, s}
         end
 
-      _later_or_none ->
+      _taken_past_later_or_none ->
         {req, s}
     end
   end
@@ -816,26 +812,23 @@ defmodule CodingAgentFramework.Scheduler do
   # orders the request (`take_place/2`). Only a request under a place key carries one.
   defp taken?(req), do: req[:taken] == nil or req[:taken] == req[:took]
 
-  # F-451, `Schedule.tla`'s Expire: a request under a place key refused `caller_gone` at its own
-  # wait keeps its first ask's time under the key for the grace, while its count is under
-  # `place_keeps` (`KeepsBounded`), and its requester is told until when. A caller seen dead
-  # first keeps none, but one that died unseen keeps one, as the model's Expire allows on any
-  # gone. Places past their grace go first, and at `@places` a new key evicts the one whose
-  # grace ends first, so the map stays bounded; a key that has a place replaces its own.
+  # F-451, `Schedule.tla`'s Expire: a request under a place key whose wait ended, at its own
+  # wait, its class's or its caller's death (F-607), keeps its first ask's time under the key
+  # for the grace, while its count is under `place_keeps` (`KeepsBounded`), and its requester
+  # is told until when. The place is its refused row, which names the key (F-607).
   defp keep_place(s, e, reason) do
     t = now(s)
-    until = t + s.place_grace
-    live = Map.reject(s.places, fn {_at, place} -> place.until <= t end)
+    refused(s, e.req, reason, t, e.req.place)
+    tell(e, {:refused, {reason, t, %{place: e.req.place, until: t + s.place_grace}}})
+    drop(s, e)
+  end
 
-    live =
-      if map_size(live) >= @places and not Map.has_key?(live, {e.req.module, e.req.place}),
-        do: Map.delete(live, live |> Enum.min_by(fn {_at, place} -> place.until end) |> elem(0)),
-        else: live
-
-    row = refused(s, e.req, reason, t)
-    tell(e, {:refused, {reason, t, %{place: e.req.place, until: until}}})
-    place = %{first: e.asked_at, kept: Map.get(e.req, :kept, 0), until: until, row: row.id}
-    drop(%{s | places: Map.put(live, {e.req.module, e.req.place}, place)}, e)
+  # A caller that died while queued (F-607, `Schedule.tla`'s Expire on `gone`): a builder
+  # stopped it to merge its trunk, and asks again under the same key.
+  defp died(s, e) do
+    if keeps?(s, e),
+      do: keep_place(s, e, :caller_gone),
+      else: refuse_queued(s, e, :caller_gone, now(s))
   end
 
   # Pressure refuses nothing here: a request it bars queues and keeps its place (F-276).
@@ -993,7 +986,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp expire_gone(e, s) do
     cond do
       mono() >= e.due -> expire(s, e)
-      gone?(e.pid) -> refuse_queued(s, e, :caller_gone, now(s))
+      gone?(e.pid) -> died(s, e)
       true -> s
     end
   end
@@ -1022,9 +1015,9 @@ defmodule CodingAgentFramework.Scheduler do
   defp tell(%{pid: nil}, _answer), do: :ok
   defp tell(e, answer), do: send(e.pid, {:lease, e.req.id, answer})
 
-  defp refused(s, req, reason, retry_at)
+  defp refused(s, req, reason, retry_at, place \\ nil)
        when reason in @reasons or (is_tuple(reason) and elem(reason, 0) == :pressure) do
-    row = Table.refuse(s.db, req, reason, retry_at, now(s))
+    row = Table.refuse(s.db, req, reason, retry_at, now(s), place)
     meta = %{class: req.class, module: req.module, account: req[:account], reason: kind(reason)}
     :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
     announce(s, row.id)

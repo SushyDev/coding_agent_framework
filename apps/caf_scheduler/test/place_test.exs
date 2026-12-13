@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
   request under a place key refused `caller_gone` at its own wait, or `deadline` at its class's
   (F-452), keeps its first ask's time for the grace, and a new request under that key takes it
   once. A taken place survives a stop and a lost answer (F-452, shapes `PlaceStop` and
-  `PlaceCrash`). The clock is the test's, so
+  `PlaceCrash`). A caller that died keeps its place for an ask again by the same unit, and a
+  kept place is a row, so a restart keeps it (F-607, shape `Requeue`). The clock is the test's, so
   the grace passes when the test says; the waits are real timers of a few ms.
   """
   use ExUnit.Case, async: true
@@ -24,7 +25,9 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
       holders: %{"work" => fn key -> Agent.get(work, &Map.get(&1, key, :live)) end},
       clock: fn -> Agent.get(clock, & &1) end,
       queue_bound: 4,
-      max_wait: 60_000
+      max_wait: 60_000,
+      place_grace: 120_000,
+      place_keeps: 2
     ]
 
     %{opts: opts, clock: clock, work: work}
@@ -96,8 +99,7 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     assert {:queued, %{position: 2}} = Scheduler.request(s, req("a3", place: "fix-1.run-42"))
   end
 
-  test "a chain at the default place_keeps keeps a place twice, and the third re-ask is new",
-       ctx do
+  test "a chain at place_keeps 2 keeps a place twice, and the third re-ask is new", ctx do
     s = start(ctx)
     ended_wait(ctx, s)
 
@@ -124,7 +126,34 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     end
   end
 
-  test "a caller seen dead keeps no place", ctx do
+  test "the defaults keep a place 24 times for half an hour", ctx do
+    s = start_supervised!({Scheduler, Keyword.drop(ctx.opts, [:place_grace, :place_keeps])})
+    {:ok, _} = Scheduler.request(s, req("held"))
+
+    # Each ask takes the place the last one's ended wait kept, 30 minutes less 1 ms later.
+    for n <- 0..23 do
+      id = "a#{n}"
+
+      assert {:queued, %{position: 1, taken: taken}} =
+               Scheduler.request(s, req(id, place: "fix-1.run-42", wait: 30))
+
+      assert taken == if(n > 0, do: %{at: 1_000_000, kept: n})
+      assert_receive {:lease, ^id, {:refused, {:caller_gone, _, place}}}
+      assert place == %{place: "fix-1.run-42", until: Agent.get(ctx.clock, & &1) + 1_800_000}
+      later(ctx, 1_799_999)
+    end
+
+    # The 24th ask again takes the place a 24th time, and its ended wait keeps none.
+    assert {:queued, %{taken: %{kept: 24}}} =
+             Scheduler.request(s, req("a24", place: "fix-1.run-42", wait: 30))
+
+    assert_receive {:lease, "a24", {:refused, {:caller_gone, _}}}
+    assert {:queued, %{taken: nil}} = Scheduler.request(s, req("a25", place: "fix-1.run-42"))
+  end
+
+  # F-607, `Schedule.tla`'s shape "Requeue": a builder stops its queued run to merge its trunk,
+  # and asks again from the same worktree, under the same key, at a new head.
+  test "a caller seen dead keeps its place for an ask again by the same unit", ctx do
     s = start(ctx)
     {:ok, _} = Scheduler.request(s, req("held"))
     caller = Task.async(fn -> Scheduler.request(s, req("a1", place: "fix-1.run-42")) end)
@@ -135,12 +164,72 @@ defmodule CodingAgentFramework.Scheduler.PlaceTest do
     {:ok, _} =
       await(fn ->
         case Enum.find(Scheduler.leases(s), &(&1.request_id == "a1")) do
-          %{reason: "caller_gone"} = row -> {:ok, row}
+          %{reason: "caller_gone", place: "fix-1.run-42"} = row -> {:ok, row}
           other -> {:no, other}
         end
       end)
 
-    assert {:queued, %{position: 2}} = Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+    later(ctx, 60_000)
+
+    # Another class under the key is another unit: it takes no place.
+    assert {:queued, %{taken: nil}} =
+             Scheduler.request(s, req("d", class: :delegate, place: "fix-1.run-42"))
+
+    assert {:queued, %{position: 1, taken: %{at: 1_000_000, kept: 1}}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "d", {:ok, %{id: d}}}
+    ended(ctx, s, "d")
+    assert_receive {:lease, "a2", {:ok, %{id: a2}}}
+    assert a2 > d
+    refute_received {:lease, "b", {:ok, _}}
+  end
+
+  # F-607, `Schedule.tla`'s RestartKeepsPlace: the kept place is the ended wait's row.
+  test "a kept place not yet taken survives a restart", ctx do
+    s = start(ctx)
+    ended_wait(ctx, s)
+    stop_supervised!(Scheduler)
+    s = start(ctx)
+
+    assert {:queued, %{position: 1}} = Scheduler.request(s, req("held2", first: 999_000))
+    assert {:queued, %{position: 2}} = Scheduler.request(s, req("b", first: 1_000_010))
+
+    assert {:queued, %{position: 2, taken: %{at: 1_000_000, kept: 1}}} =
+             Scheduler.request(s, req("a2", place: "fix-1.run-42"))
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "held2", {:ok, _}}
+    ended(ctx, s, "held2")
+    assert_receive {:lease, "a2", {:ok, _}}
+    refute_received {:lease, "b", {:ok, _}}
+  end
+
+  # F-412, F-607: a waiter the drain refused `stopping` asks again after the restart with its
+  # first ask's time, and keeps its place before a request first asked after it, though that
+  # one asked again first.
+  test "a waiter refused stopping keeps its place when it asks again after the restart", ctx do
+    s = start(ctx)
+    {:ok, _} = Scheduler.request(s, req("held"))
+    first = Agent.get(ctx.clock, & &1)
+    {:queued, _} = Scheduler.request(s, req("a", place: "fix-1.run-42", first: first))
+    later(ctx, 10)
+    {:queued, _} = Scheduler.request(s, req("b", first: first + 10))
+
+    assert {:ok, %{refused: 2}} = Scheduler.drain(s)
+    assert_receive {:lease, "a", {:refused, {:stopping, nil}}}
+    stop_supervised!(Scheduler)
+    s = start(ctx)
+
+    assert {:queued, %{position: 1}} = Scheduler.request(s, req("b", first: first + 10))
+
+    assert {:queued, %{position: 1, taken: nil}} =
+             Scheduler.request(s, req("a", place: "fix-1.run-42", first: first))
+
+    ended(ctx, s, "held")
+    assert_receive {:lease, "a", {:ok, _}}
+    refute_received {:lease, "b", {:ok, _}}
   end
 
   test "a place key out of shape is refused by name", ctx do

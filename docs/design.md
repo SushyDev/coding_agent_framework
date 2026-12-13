@@ -1972,23 +1972,31 @@ any reply does (new-4).
     the workstation's slot does, of any class it asks for, not only `heavy`. A key names one
     run, such as `fix-1.run-42`, not a kind of run: one key holds one place, so of two queued
     runs under one key the later ended wait's place replaces the earlier's. A request with the
-    key refused `caller_gone` at its own wait, or `deadline` at its class's `max_wait` (F-452:
-    it is refused, final, and never runs, as a caller gone never does),
-    keeps its first ask's time in the `Scheduler` under `{module, key}` for `place_grace:`
-    (120 s), and the plug answers `refused caller_gone <time> place <key> until <time>`, which
+    key refused `caller_gone` at its own wait or at its caller's death (F-607), or `deadline`
+    at its class's `max_wait` (F-452: it is refused, final, and never runs, as a caller gone
+    never does), keeps its first ask's time in the `Scheduler` under its unit, `{module,
+    class, key}`, for `place_grace:` (30 min), and the plug answers `refused caller_gone
+    <time> place <key> until <time>`, which
     the wrapper prints as `caf-run: its place is kept until <time> for an ask with --place
-    <key>`. A new request of that module under that key within the grace takes that time when
-    it is queued, so it goes before the requests first asked after it, and the place goes:
-    one ended wait's place is kept once. Outside the grace, or under another key, the ask is
-    new. A chain of such asks keeps a place at most `place_keeps:` (2) times, so no key holds
-    an old time for ever. The bound is a count, not an age: waits run from seconds to an hour,
-    so one fixed age would cut one run's first ask again and let another ask many times. At
-    most 256 places are kept; past that, a new key evicts the one whose grace ends first.
-    `place_keeps: 0` turns keeping off, and a grace must be above 0. A caller whose death the
-    `Scheduler` saw first keeps none; one killed within the plug's last beat before its wait's
-    end is seen gone only then and keeps one, which is safe, as the model's `Expire` keeps on
-    any end of a caller. A place not yet taken is the `Scheduler`'s memory, lost at a restart
-    as the queue is. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from
+    <key>`. A new request of that module and class under that key within the grace takes that
+    time when it is queued, so it goes before the requests first asked after it, and the place
+    goes: one ended wait's place is kept once. Outside the grace, under another key or of
+    another class, the ask is new. A chain of such asks keeps a place at most `place_keeps:`
+    (24, a day of hour-long waits) times, so a live but stuck caller holds no old time for
+    ever. The bound is a count, not an age: waits run from seconds to an hour,
+    so one fixed age would cut one run's first ask again and let another ask many times. Both
+    are the instance's, `parts.scheduler.place_keeps` and `place_grace` (F-607), and an app
+    whose wrapper asks again in a loop sets `place_keeps` to the count it loops.
+    `place_keeps: 0` turns keeping off, and a grace must be above 0.
+    **A requeue keeps its place** (F-607, `Schedule.tla`'s shape `Requeue`, `PlaceSameUnit`,
+    `RestartKeepsPlace`). A builder that merges its trunk stops its queued run and asks again
+    from the same worktree at a new head. Its caller's death ends its wait as its own wait's
+    end does, so it keeps its place too. The same unit is the same module, class and key: the
+    app forms the key from the worktree and the command, never the head, so a run asked again
+    at a new head is the same unit. The grace covers its merge and its gates. The kept place is
+    the ended wait's refused row, which names its key (the row's `place`), so a restart keeps
+    it, as every landing of the app restarts the node; only its grace, its take or a later
+    ended wait under the key ends it. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from
     the first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the
     wait ended and the caller chose to wait again.
   - **A taken place survives a stop** (F-452, `Schedule.tla`'s shapes `PlaceStop` and
