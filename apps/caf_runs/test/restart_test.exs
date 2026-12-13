@@ -23,7 +23,7 @@ defmodule CodingAgentFramework.RunsRestartTest do
     # A secret of this test's own. While the node is down its port is free, and another
     # listener, of this VM or of another suite, may take it; with another secret its answer is
     # a 401, which the wrapper reads as no answer, as from a node that is down (F-592).
-    secret = Base.url_encode64(:crypto.strong_rand_bytes(12))
+    secret = runs_secret()
     {:ok, dir: dir, runs: runs, current: current, secret: secret}
   end
 

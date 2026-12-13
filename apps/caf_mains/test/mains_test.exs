@@ -1122,12 +1122,16 @@ defmodule CodingAgentFramework.MainsTest do
     subagent = Path.join([Path.rootname(copy), "subagents", "a.jsonl"])
 
     # The copy writes the session's file and its subagents' files in turn, so wait for both:
-    # the session's file can match before the subagent's file is there (F-477).
+    # the session's file can match before the subagent's file is there (F-477). Its act is
+    # recorded `verified` only after the files, so wait for that row too (F-599).
+    copies = fn -> for %{act: "copy"} = row <- elem(Acts.rows(acts), 1), do: row end
+
     starting = fn ->
       case List.last(Starts.rows(ctx.starts, "test")) do
         %{status: "starting", account: "spare", resume: "s-epic"} = row ->
-          if File.read(copy) == File.read(transcript) and File.exists?(subagent),
-            do: {:ok, row}
+          if File.read(copy) == File.read(transcript) and File.exists?(subagent) and
+               match?([_, %{outcome: "verified"}], copies.()),
+             do: {:ok, row}
 
         _ ->
           nil
@@ -1137,9 +1141,7 @@ defmodule CodingAgentFramework.MainsTest do
     assert {:ok, _} = await(starting)
     assert File.read!(copy) == File.read!(transcript)
     assert File.exists?(subagent)
-
-    assert [%{outcome: "failed"}, %{outcome: "verified"}] =
-             for(%{act: "copy"} = row <- elem(Acts.rows(acts), 1), do: row)
+    assert [%{outcome: "failed"}, %{outcome: "verified"}] = copies.()
 
     Task.shutdown(resume, :brutal_kill)
   end

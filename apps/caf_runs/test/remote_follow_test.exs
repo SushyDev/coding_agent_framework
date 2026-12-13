@@ -13,10 +13,9 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Scheduler, Shell, TestSshd}
 
-  @secret "s3cret"
-
   setup do
     dir = test_dir()
+    secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
@@ -39,7 +38,17 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     follow = [interval: 100, grace: 300, tell: tell]
-    %{dir: dir, wt: wt, runs: runs, work: work, tab: tab, hosts: hosts, follow: follow}
+
+    %{
+      dir: dir,
+      wt: wt,
+      runs: runs,
+      work: work,
+      tab: tab,
+      hosts: hosts,
+      follow: follow,
+      secret: secret
+    }
   end
 
   defp part(tab, key) do
@@ -58,7 +67,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
         [
           scheduler: fn -> find.(:scheduler) end,
           units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-          secret: @secret,
+          secret: c.secret,
           host: "ws",
           policy: c.runs,
           jobs: fn -> find.(:jobs) end,
@@ -128,7 +137,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     case start_tree(c, port) do
       {:ok, _sup} ->
-        :ok = Runs.prepare(c.runs, programs(), port, @secret)
+        :ok = Runs.prepare(c.runs, programs(), port, c.secret)
         port
 
       {:error, _} when tries > 1 ->
@@ -182,7 +191,7 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     test = self()
     acceptor = spawn_link(fn -> accept(listen, port, marker, test) end)
     :ok = :gen_tcp.controlling_process(listen, acceptor)
-    :ok = Runs.prepare(c.runs, programs(), through, @secret)
+    :ok = Runs.prepare(c.runs, programs(), through, c.secret)
   end
 
   defp accept(listen, port, marker, test) do
@@ -406,14 +415,14 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       Runs.Plug.init(
         scheduler: fn -> nil end,
         units: fn _, _, _ -> {:ok, %{}} end,
-        secret: @secret,
+        secret: c.secret,
         follow: fn -> part(c.tab, :follow) end,
         jobs: fn -> part(c.tab, :jobs) end
       )
 
     other =
       Plug.Test.conn(:post, "/runs", "cancel=run-toolu_f12&agent=fix-2")
-      |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+      |> Plug.Conn.put_req_header("x-caf-secret", c.secret)
       |> Runs.Plug.call(plug)
 
     assert other.resp_body == "refused not_yours -\n"

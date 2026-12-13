@@ -15,8 +15,6 @@ defmodule CodingAgentFramework.RunsTest do
   doctest Runs.Follow
   doctest Runs.Table
 
-  @secret "s3cret"
-
   defp runs(dir, heavy \\ [%{match: ~r/^make\b/, class: :heavy}]) do
     {:ok, runs} = Runs.new(dir, programs(), heavy)
     runs
@@ -238,11 +236,11 @@ defmodule CodingAgentFramework.RunsTest do
     setup do
       dir = test_dir()
       runs = runs(dir)
-      {:ok, dir: dir, runs: runs}
+      {:ok, dir: dir, runs: runs, secret: runs_secret()}
     end
 
     # A Scheduler on one slot, its owner of a run's lease the process itself, read every 50 ms.
-    defp serve(%{dir: dir, runs: runs}, opts \\ []) do
+    defp serve(%{dir: dir, runs: runs} = ctx, opts \\ []) do
       {plug_opts, opts} = Keyword.pop(opts, :plug, [])
       {prepare_opts, opts} = Keyword.pop(opts, :prepare, [])
 
@@ -257,29 +255,29 @@ defmodule CodingAgentFramework.RunsTest do
           ] ++ opts
         )
 
-      listen(runs, fn -> s end, plug_opts, prepare_opts)
+      listen(ctx, fn -> s end, plug_opts, prepare_opts)
       s
     end
 
-    defp listen(runs, scheduler, plug_opts, prepare_opts \\ []) do
+    defp listen(%{runs: runs, secret: secret}, scheduler, plug_opts, prepare_opts \\ []) do
       plug =
         {Runs.Plug,
          [
            scheduler: scheduler,
            units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
-           secret: @secret
+           secret: secret
          ] ++ plug_opts}
 
       server =
         start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
-      :ok = Runs.prepare(runs, programs(), port, @secret, prepare_opts)
+      :ok = Runs.prepare(runs, programs(), port, secret, prepare_opts)
     end
 
     # F-350: the `Scheduler` under the test's own supervisor, found by the plug the way the
     # app's tree finds it, by asking the supervisor, so a restart hands it a new pid.
-    defp tree(%{dir: dir, runs: runs}, restart, plug_opts) do
+    defp tree(%{dir: dir, runs: runs} = ctx, restart, plug_opts) do
       opts = [
         db: Path.join(dir, "leases.db"),
         host: "ws",
@@ -299,7 +297,7 @@ defmodule CodingAgentFramework.RunsTest do
         end
       end
 
-      :ok = listen(runs, find, plug_opts)
+      :ok = listen(ctx, find, plug_opts)
       find
     end
 
@@ -370,7 +368,7 @@ defmodule CodingAgentFramework.RunsTest do
       assert niceness(System.pid()) == vm
 
       assert {:refused, :bad_nice} =
-               Runs.prepare(ctx.runs, programs(), 4790, @secret, nice: %{heavy: 20})
+               Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, nice: %{heavy: 20})
     end
 
     test "queued: one line while it waits, then it runs once the slot is free", ctx do
@@ -449,7 +447,7 @@ defmodule CodingAgentFramework.RunsTest do
         Runs.Plug.init(
           scheduler: fn -> Agent.get(current, & &1) end,
           units: fn :heavy, _, _ -> {:ok, %{"slot" => 1}} end,
-          secret: @secret,
+          secret: ctx.secret,
           beat: 60_000,
           rejoin: 10_000
         )
@@ -458,7 +456,7 @@ defmodule CodingAgentFramework.RunsTest do
         body = "class=heavy&id=#{id}&agent=fix-1&pid=#{pid}&start=x&again=0"
 
         Plug.Test.conn(:post, "/runs", body)
-        |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+        |> Plug.Conn.put_req_header("x-caf-secret", ctx.secret)
         |> Runs.Plug.call(plug)
       end
 
@@ -749,13 +747,13 @@ defmodule CodingAgentFramework.RunsTest do
            nil
          end,
          units: fn _, _, _ -> {:ok, %{"slot" => 1}} end,
-         secret: @secret}
+         secret: ctx.secret}
 
       server =
         start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false})
 
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
-      :ok = Runs.prepare(ctx.runs, programs(), port, @secret, unanswered: 2_000)
+      :ok = Runs.prepare(ctx.runs, programs(), port, ctx.secret, unanswered: 2_000)
       mark = Path.join(ctx.dir, "ran-n")
 
       assert {:ok, %{status: 75, output: out}} =
@@ -786,7 +784,7 @@ defmodule CodingAgentFramework.RunsTest do
 
       {:ok, port} = :inet.port(listener)
       spawn_link(fn -> hang_up(listener) end)
-      :ok = Runs.prepare(ctx.runs, programs(), port, @secret, unanswered: 2_000)
+      :ok = Runs.prepare(ctx.runs, programs(), port, ctx.secret, unanswered: 2_000)
 
       from = System.monotonic_time(:millisecond)
       assert {:ok, %{status: 75, output: out}} = wrapped(ctx.runs, "toolu_d", "echo ran")
@@ -808,7 +806,7 @@ defmodule CodingAgentFramework.RunsTest do
       test = self()
       spawn_link(fn -> stall(listener, test, []) end)
       # A bound of 1 s and the 5 s past it: 6 s an ask.
-      :ok = Runs.prepare(ctx.runs, programs(), port, @secret, wait: 1_000, unanswered: 1_000)
+      :ok = Runs.prepare(ctx.runs, programs(), port, ctx.secret, wait: 1_000, unanswered: 1_000)
 
       from = System.monotonic_time(:millisecond)
 
@@ -832,19 +830,21 @@ defmodule CodingAgentFramework.RunsTest do
     end
 
     test "the wrapper's ask bound is the plug's wait and 5 s; a bad wait is refused", ctx do
-      :ok = Runs.prepare(ctx.runs, programs(), 4790, @secret)
+      :ok = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret)
       assert File.read!(Runs.wrapper(ctx.runs)) =~ "asked='605.000'\n"
 
-      :ok = Runs.prepare(ctx.runs, programs(), 4790, @secret, wait: 1_500)
+      :ok = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: 1_500)
       assert File.read!(Runs.wrapper(ctx.runs)) =~ "asked='6.500'\n"
 
-      assert {:refused, :bad_wait} = Runs.prepare(ctx.runs, programs(), 4790, @secret, wait: 0)
-      assert {:refused, :bad_wait} = Runs.prepare(ctx.runs, programs(), 4790, @secret, wait: 1.5)
+      assert {:refused, :bad_wait} = Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: 0)
+
+      assert {:refused, :bad_wait} =
+               Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, wait: 1.5)
     end
 
     test "a bound that is not a positive integer is refused", ctx do
       assert {:refused, :bad_unanswered} =
-               Runs.prepare(ctx.runs, programs(), 4790, @secret, unanswered: 0)
+               Runs.prepare(ctx.runs, programs(), 4790, ctx.secret, unanswered: 0)
     end
   end
 
@@ -1043,11 +1043,13 @@ defmodule CodingAgentFramework.RunsTest do
   end
 
   test "the endpoint refuses a wrong secret and a request out of shape" do
+    secret = runs_secret()
+
     opts =
       Runs.Plug.init(
         scheduler: fn -> nil end,
         units: fn _, _, _ -> {:ok, %{}} end,
-        secret: @secret
+        secret: secret
       )
 
     post = fn body, secret ->
@@ -1058,7 +1060,7 @@ defmodule CodingAgentFramework.RunsTest do
     end
 
     assert post.("class=heavy", "wrong").status == 401
-    assert %{status: 200, resp_body: "refused bad_class -\n"} = post.("class=main", @secret)
+    assert %{status: 200, resp_body: "refused bad_class -\n"} = post.("class=main", secret)
   end
 
   defp await(fun) do

@@ -46,6 +46,15 @@ defmodule CodingAgentFramework.TestHost do
   def instance_name(label), do: "#{label}-#{System.unique_integer([:positive])}"
 
   @doc """
+  A `Runs` secret of the calling test's own, drawn at random. A test's node frees its port when
+  it goes down, and another test's listener may take it. With one shared secret, that listener
+  answers the first test's wrapper; with its own, it answers 401, as no node does (F-592).
+
+      runs_secret() #=> "q2Vx0d8Hn1yLwE3a"
+  """
+  def runs_secret, do: Base.url_encode64(:crypto.strong_rand_bytes(12))
+
+  @doc """
   A tree's `pressure:` option that reads stall times from files under `dir` that never grow,
   so its `Scheduler` stays at `:ok`. Without it a tree reads the host's own `/proc/pressure`,
   and a loaded host bars delegates' leases, so their starts queue in tests that do not

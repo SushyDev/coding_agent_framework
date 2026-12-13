@@ -11,12 +11,12 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Scheduler, Shell, TestSshd}
 
-  @secret "s3cret"
   # The listener's own bound at a stop: the stop must end well inside it.
   @bound 20_000
 
   setup do
     dir = test_dir()
+    secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
@@ -31,7 +31,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
     {:ok, work} = Jobs.Work.open(Path.join(dir, "jobs"))
     tab = :ets.new(:parts, [:public])
     hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
-    %{dir: dir, wt: wt, runs: runs, work: work, tab: tab, hosts: hosts}
+    %{dir: dir, wt: wt, runs: runs, work: work, tab: tab, hosts: hosts, secret: secret}
   end
 
   defp part(tab, key) do
@@ -47,7 +47,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
     plug = [
       scheduler: fn -> find.(:scheduler) end,
       units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-      secret: @secret,
+      secret: c.secret,
       host: "ws",
       policy: c.runs,
       jobs: fn -> find.(:jobs) end,
@@ -98,7 +98,7 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
     start = {Supervisor, :start_link, [children, [strategy: :rest_for_one]]}
     sup = start_supervised!(%{id: :tree, type: :supervisor, start: start})
     {:ok, {_, port}} = ThousandIsland.listener_info(part(c.tab, :listener))
-    :ok = Runs.prepare(c.runs, programs(), port, @secret)
+    :ok = Runs.prepare(c.runs, programs(), port, c.secret)
     sup
   end
 

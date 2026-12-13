@@ -10,10 +10,9 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
 
   alias CodingAgentFramework.{Copies, Jobs, Programs, Runs, Shell, TestSshd}
 
-  @secret "s3cret"
-
   setup do
     dir = test_dir()
+    secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
     wt = Path.join(dir, "wt")
     git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
@@ -54,7 +53,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
     plug = [
       scheduler: fn -> nil end,
       units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
-      secret: @secret,
+      secret: secret,
       host: "ws",
       policy: runs,
       jobs: fn -> jobs end,
@@ -70,7 +69,7 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
       )
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
-    :ok = Runs.prepare(runs, programs(), port, @secret)
+    :ok = Runs.prepare(runs, programs(), port, secret)
     %{dir: dir, wt: wt, jobs: jobs, runs: runs, db: db}
   end
 
