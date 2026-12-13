@@ -537,6 +537,44 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{}} = new(hosts: plain, heavy: [hd(heavy)])
   end
 
+  # F-613: a label is met by some pool host's `has:`, or the config is refused at start, as no
+  # run of the entry could ever be granted.
+  test "heavy: a needed label is declared by a pool host, and labels are in shape" do
+    mac = Host.ssh("mac", "/usr/bin/ssh", "me@mac.local", "/bin/kill")
+    box = Host.ssh("box", "/usr/bin/ssh", "me@box", "/bin/kill")
+
+    at = fn mac_has ->
+      [
+        pool: %{revision: "abc"},
+        hosts: %{
+          "mac" => Map.merge(%{host: mac, dir: "/Users/me/caf", pool: true}, mac_has),
+          "box" => %{host: box, dir: "/srv/caf", pool: true, has: ["postgres"]}
+        }
+      ]
+    end
+
+    entry = fn has -> %{match: "^mix test", class: :heavy, pool: true, needs: %{has: has}} end
+    heavy = [%{match: "^make", class: :heavy}, entry.(["postgres", "browser"])]
+
+    assert new(at.(%{}) ++ [heavy: heavy]) == {:refused, {:bad, :heavy, {:unmet, "browser", 1}}}
+    assert {:ok, %Config{}} = new(at.(%{has: ["browser"]}) ++ [heavy: heavy])
+    assert {:ok, %Config{}} = new(at.(%{has: []}) ++ [heavy: [entry.(["postgres"])]])
+
+    # A label on a host's own entry out of shape, or on a host outside the pool.
+    for has <- [[""], "browser", [:browser]] do
+      assert new(at.(%{has: has}) ++ [heavy: []]) == {:refused, {:bad, :hosts, {"mac", :has}}}
+    end
+
+    plain = %{"mac" => %{host: mac, dir: "/Users/me/caf", has: ["browser"]}}
+    assert new(hosts: plain) == {:refused, {:bad, :hosts, {"mac", :has}}}
+
+    # A label out of shape in the needs is the entry's own refusal.
+    assert new(at.(%{}) ++ [heavy: [entry.([""])]]) == {:refused, {:bad, :heavy, {:needs, 0}}}
+
+    assert new(at.(%{}) ++ [heavy: [entry.("postgres")]]) ==
+             {:refused, {:bad, :heavy, {:needs, 0}}}
+  end
+
   # F-375, F-380's new-5: caf writes only in its home, so a pool entry reached as caf keeps its
   # dir there; an entry that names another user, or is no pool host, is not caf's.
   test "a pool entry reached as caf is refused a dir outside caf's home" do

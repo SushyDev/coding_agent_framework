@@ -500,9 +500,13 @@ framework's hooks deciding:
     the socket is already there;
   - **its needs and its history** (F-369, ahead of the pool's grant, F-370): an entry may say
     what a run needs of a pool host, `needs: %{os: "linux" | "darwin", host: name, whole:
-    boolean, cores: n, mem_per_core: bytes}`, each optional (any OS, any host, not whole, one
-    core, no memory by default), and a `name:`, its history key (its pattern's source without
-    one); either out of shape is `{:bad, :heavy, {:needs, i}}` or `{:name, i}`. The plug passes
+    boolean, cores: n, mem_per_core: bytes, has: [label]}`, each optional (any OS, any host, not
+    whole, one core, no memory, no label by default), and a `name:`, its history key (its
+    pattern's source without one); either out of shape is `{:bad, :heavy, {:needs, i}}` or
+    `{:name, i}`. A run that needs labels goes only to a pool host whose `has:` declares each
+    one (F-613, `Pool.tla`'s `GrantCoversLabels`), and a label no configured pool host declares
+    is `{:bad, :heavy, {:unmet, label, i}}` when the config is checked, since no run of the
+    entry could be granted. The plug passes
     the key to the job, and `Jobs` writes one `run_history` row (key, host, time from start
     sent to end read, exit) when the run's own call reads an exit or a timeout, keeping the last
     `history_keep` (20) of each key and host; a canceled or lost job and an end read late write
@@ -2229,7 +2233,8 @@ any reply does (new-4).
     capacity units, if any, are shared ones, such as a landing's lock). The grant comes first and
     the placement after it, on the host the grant chose: the `Scheduler` reads the pool hosts'
     beat rows on a connection of its own (only a fresh beat, before its `late_at`), then one
-    transaction reads the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the key's history, and
+    transaction reads the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the
+    key's history and each host's labels from the config (F-613), and
     writes the lease on the first with its `host` and `needs`; its id is the fence the job's
     result is later written under. Room is counted both ways the model asks: by the leases
     against what the host has (granted and not yet running included, lost ones included) and
@@ -2460,6 +2465,11 @@ whether its revision is the expected one. The `Scheduler` grants pool requests f
 ("The pool", under "A lease"; F-370). On Linux the beat also reads the room of each cgroup
 above its shell that caps memory (`memory.max` less `memory.current`), and its free memory is
 the least of those and `MemAvailable`. An entry without `pool: true` has no beat and no row.
+A pool host's entry may declare `has:`, labels of what it offers a run, `["browser",
+"postgres"]`, each a non-empty string, none by default (F-613, `Pool.tla`'s `Covers`). They are
+the app's word, not measured: the beat does not read them, and the grant reads them from the
+config (`Hosts.pool_has/1`, the `Scheduler`'s `pool: [has: ...]`). Labels out of shape, or on
+an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`.
 
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
@@ -5776,6 +5786,12 @@ restart too), `KeptUnlessEnded` (a lease is marked to end only by a hold that as
 `LostOnlyByHold` (a waiter is told `lost held` only for a job a hold ended); liveness `StopEnds`
 (a job whose lease is marked to end does end) beside `QueuedIsAnswered`. Breaks:
 `GrantWhileHeld` (the grant does not read the hold) and `HoldInMemory` (a restart loses it).
+Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
+some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
+one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a
+declares, so b fits run 1 in every other need. Action property `GrantCoversLabels` (a grant
+goes only to a host whose labels cover its run's); break `LabelsIgnored` (the grant reads the
+other needs but not the labels).
 
 `Clone.tla` (F-372, F-386, F-408, F-411) models one `Jobs` instance's databases on a pool host
 (`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests or an empty

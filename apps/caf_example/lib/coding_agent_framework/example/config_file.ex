@@ -56,7 +56,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     the leading anchor, `:host`, `:forwards` or `:needs` for those keys out of shape, `:name`
     for a `name` that is not a non-empty string. An entry may carry `needs`, what its run needs
     of a pool host (F-369), `{"os": "linux" | "darwin", "host": <name>, "whole": <boolean>,
-    "cores": <n>, "mem_per_core": <bytes>}`, each optional, and `name`, the key its runs'
+    "cores": <n>, "mem_per_core": <bytes>, "has": [<label>]}`, each optional, and `name`, the
+    key its runs'
     history goes by (its expression by default). A
     landing's lock `land:<project>` is the app's, so no resource may take that name.
     An entry may name `host`, the host its match runs on (the workstation or one of `hosts`), or
@@ -100,8 +101,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     true` is a pool host (F-368), which a pool entry's run is granted (F-370), reached as `caf`
     with caf's `PATH` unless its `ssh` names a user (`Hosts.declare/1`, F-380), and `postgres`
     names the file that says where its PostgreSQL server is, an absolute path
-    (`/etc/caf-host/postgres` on a pool host by default, F-387). A `pool` that is not a boolean
-    is `{key, :not_a_boolean}`, and a `postgres` that is not absolute `{key, :not_absolute}`.
+    (`/etc/caf-host/postgres` on a pool host by default, F-387). A pool host may name `has`,
+    the labels it offers a run, `["browser", "postgres"]` (F-613), which a pool entry's
+    `needs.has` is matched against; `Config.new/1` refuses labels out of shape as `{:bad,
+    :hosts, {name, :has}}` and a needed label no pool host names as `{:bad, :heavy, {:unmet,
+    label, i}}`. A `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
+    that is not absolute `{key, :not_absolute}`.
   - `pool`: the pool hosts' beat (F-368), `Hosts.pool/1`'s keys: `revision`, the flake
     revision every pool host should run (required once a host is a pool host), and the bounds
     `interval`, `timeout`, `expiry` and `lost` (ms), `cpu` and `memory` (percent) and `level`
@@ -164,7 +169,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   @git ~w(name email signing_key)
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
-  @host ~w(ssh dir locale slots pool postgres)
+  @host ~w(ssh dir locale slots pool postgres has)
   # The pool hosts' beat (F-368), `Hosts.pool/1`'s keys: each key's atom.
   @pool Map.new(
           ~w(revision interval timeout expiry cpu memory level lost)a,
@@ -174,7 +179,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   # A pool entry's database (F-372, F-388).
   @db ~w(template migrate)
   # A run's needs (F-369): each key's atom.
-  @needs Map.new(~w(os host whole cores mem_per_core)a, &{Atom.to_string(&1), &1})
+  @needs Map.new(~w(os host whole cores mem_per_core has)a, &{Atom.to_string(&1), &1})
   @forward ~w(unix tcp env)
   # A forward's `env` value: one of these words is its atom, any other string is itself.
   @words %{"dir" => :dir, "path" => :path, "host" => :host, "port" => :port}
@@ -383,7 +388,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, slots} <- positive(h, "slots", 1, at),
          {:ok, pool} <- pool(Map.get(h, "pool"), at <> "pool"),
          {:ok, postgres} <- postgres(h, at) do
+      # F-613: a pool host's labels; `Config.new/1` checks their shape.
+      has = if Map.has_key?(h, "has"), do: %{has: h["has"]}, else: %{}
       decl = Map.merge(%{ssh: ssh, dir: dir, slots: slots}, Map.merge(pool, postgres))
+      decl = Map.merge(decl, has)
 
       case Map.get(h, "locale") do
         nil -> {:ok, Map.put(decl, :opts, [])}
@@ -436,7 +444,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp host(name, h, home, programs) do
     opts = [options: ToolHome.ssh_options(home)] ++ h.opts
     decl = %{host: Host.ssh(name, programs.ssh, h.ssh, programs.kill, opts), dir: h.dir}
-    Map.merge(decl, Map.take(h, [:pool, :postgres]))
+    Map.merge(decl, Map.take(h, [:pool, :postgres, :has]))
   end
 
   # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292).

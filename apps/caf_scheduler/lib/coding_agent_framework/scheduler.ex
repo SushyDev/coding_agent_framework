@@ -101,7 +101,9 @@ defmodule CodingAgentFramework.Scheduler do
   the hosts by `Pool.Place.rank/3` with the key's history (`Scheduler.Pool` maps each row onto
   its fields), and writes the lease on the first with its `host` and `needs`; its id is its
   fence. With no host that takes it, it waits in the queue like any request and is refused
-  `:deadline` at its `max_wait`. Its veto is its host's beat's, never this host's pressure,
+  `:deadline` at its `max_wait`. A host's labels are the pool's `has:` for it (F-613), so a
+  request whose `needs` name labels goes only to a host that declares each one. Its veto is
+  its host's beat's, never this host's pressure,
   which still gates the requests on this host. A pool host takes only pool requests: one
   named by `where: %{host: name}` is refused `{:pool_host, name}`, so no host is counted by
   both. At each check a lease on a pool host whose beat expired is marked `lost_at` and keeps
@@ -228,8 +230,10 @@ defmodule CodingAgentFramework.Scheduler do
   at cues), `notify:`, `clock:` (wall-clock ms, which the beats' times are on too), and `pool:`
   (F-370): `hosts:` (the pool hosts' names), `beats:` (a function answering their
   `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
-  `history:` (a function of a key answering its `run_history` rows) and `lost:` (ms, one hour
-  by default); out of shape it stops `{:bad, :pool}`. And `short:` (F-438, above; none by
+  `history:` (a function of a key answering its `run_history` rows), `has:` (F-613, each pool
+  host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
+  none by default) and `lost:` (ms, one hour by default); out of shape it stops `{:bad,
+  :pool}`. And `short:` (F-438, above; none by
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
@@ -923,7 +927,11 @@ defmodule CodingAgentFramework.Scheduler do
   defp place(s, req, beats, {leases, holds}, t) do
     own = Map.take(req, [:run, :copy, :alone])
     open = s.pool.hosts -- holds
-    hosts = Pool.hosts(beats, leases, open, t, s.away, own)
+    has = s.pool.has
+
+    hosts =
+      for host <- Pool.hosts(beats, leases, open, t, s.away, own),
+          do: Map.put(host, :has, Map.get(has, host.name, []))
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] -> name
@@ -1363,15 +1371,21 @@ defmodule CodingAgentFramework.Scheduler do
   defp pool(nil), do: {:ok, nil}
 
   defp pool(opts) when is_list(opts) or is_map(opts) do
-    p = Map.merge(%{history: fn _ -> [] end, lost: @lost}, Map.new(opts))
+    p = Map.merge(%{history: fn _ -> [] end, lost: @lost, has: %{}}, Map.new(opts))
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
-         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0,
-       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost])},
+         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has),
+       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost, :has])},
        else: {:stop, {:bad, :pool}}
   end
 
   defp pool(_opts), do: {:stop, {:bad, :pool}}
+
+  # Each pool host's labels (F-613), by its name.
+  defp has?(has),
+    do:
+      is_map(has) and
+        Enum.all?(has, fn {name, labels} -> key?(name) and Place.labels?(labels) end)
 
   # The other hosts it leases for: those of a `{name, host}` resource, checked by `capacity/2`.
   defp hosts(resources, host),

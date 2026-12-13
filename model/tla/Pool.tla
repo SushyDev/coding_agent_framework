@@ -27,7 +27,8 @@
 (* CodingAgentFramework.Scheduler.Pool                                     *)
 (* (the beat rows and the leases read as each host's room, fresh beats     *)
 (* only, not marked away, and which leases are lost or past the bound),    *)
-(* CodingAgentFramework.Pool.Place (the needs, the filters `Fits`,         *)
+(* CodingAgentFramework.Pool.Place (the needs, the filters `Fits`, with   *)
+(* its labels `Covers` (F-613),                                            *)
 (* `Alone`, `DeclaredRoom` and the measure, and the ranking among the      *)
 (* hosts left), CodingAgentFramework.Hosts (registration, the beat, the    *)
 (* expiry, the measured room and veto), CodingAgentFramework.Jobs (the     *)
@@ -82,9 +83,13 @@
 (* never released while its job may run (`RunningKeepsLease`).             *)
 (*                                                                         *)
 (* What it abstracts. A run's needs are its `os`, a named `host` or any,   *)
-(* `whole` (a host with nothing else of the pool on it), its cores and its *)
-(* memory per core; a host has an `os`, cores and memory. Two hosts and    *)
-(* two runs, fixed below, keep it small; `Shape` sets whether run 2 takes  *)
+(* `whole` (a host with nothing else of the pool on it), its cores, its    *)
+(* memory per core and the labels it needs (`has`, F-613); a host has an   *)
+(* `os`, cores, memory and the labels it declares. A host covers a run's   *)
+(* labels when it declares every one (`Covers`). The config is refused at  *)
+(* start for a label no pool host declares (CodingAgentFramework.Config,   *)
+(* not modeled), so no run waits on such a label. Two hosts and two runs,  *)
+(* fixed below, keep it small; `Shape` sets whether run 2 takes            *)
 (* host a whole or needs what run 1 does, and whether it shares run 1's    *)
 (* copy, and whether run 1 is alone (below). Ranking by estimated          *)
 (* completion time from run history is a choice: the grant takes any       *)
@@ -157,7 +162,8 @@ CONSTANTS
     MaxGrants, \* the last lease id the model gives out
     Shape      \* "whole": run 2 takes host a whole; "shared": it needs what run 1 does;
                \* "copy": it needs what run 1 does, in run 1's copy; "mixed": as "copy",
-               \* with run 1 not alone
+               \* with run 1 not alone; "held": run 1 only, host a may be held; "labels":
+               \* as "shared", with run 1 needing a label only host a declares (F-613)
 
 Breaks == {
     "none",
@@ -175,12 +181,13 @@ Breaks == {
     "RunOnly",          \* the grant reads only the run's own leases, not its copy's (F-399's rule)
     "CopyUnwritten",    \* a lease of a run not alone carries no copy (F-400's rule)
     "GrantWhileHeld",   \* the grant does not read whether the host is held (F-465)
-    "HoldInMemory"      \* the hold is in the Scheduler's memory only, lost at a restart
+    "HoldInMemory",     \* the hold is in the Scheduler's memory only, lost at a restart
+    "LabelsIgnored"     \* the grant reads the run's other needs but not its labels (F-613)
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held"}
+ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels"}
 
 \* The shape "held" (F-465): host a may be held by the operator.
 HeldShape == Shape = "held"
@@ -189,6 +196,8 @@ Hosts == {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
 CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
 MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
+\* The labels each host declares (F-613): a database on a, a browser on b.
+HasOf == [h \in Hosts |-> IF h = "a" THEN {"postgres"} ELSE {"browser"}]
 
 \* Run 1 needs one core and two units of memory per core, on any host: a or b. A second lease of
 \* run 1 on a, beside its lost one, fits a's room: only the run's own lease there keeps it off
@@ -199,7 +208,10 @@ MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
 \* leases of the two runs share a host, and only the copy's lease keeps run 2 off a host where
 \* run 1's job is (Break_Pool_RunOnly). "mixed" is "copy" with run 1 not alone (F-402): run 2,
 \* alone, is kept off a host where run 1's job holds their copy only by the copy run 1's lease
-\* carries (Break_Pool_CopyUnwritten), while run 1 may be granted beside run 2's lease.
+\* carries (Break_Pool_CopyUnwritten), while run 1 may be granted beside run 2's lease. In
+\* "labels" the runs need what they do in "shared", and run 1 also needs the label only host a
+\* declares (F-613): b fits run 1 in every other need, so only the labels keep it off b
+\* (Break_Pool_LabelsIgnored).
 Runs == 1..2
 WholeShape == Shape = "whole"
 CopyOf == [r \in Runs |-> IF Shape \in {"copy", "mixed"} THEN 1 ELSE r]
@@ -210,6 +222,7 @@ Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
+NeedHas == [r \in Runs |-> IF r = 1 /\ Shape = "labels" THEN {"postgres"} ELSE {}]
 
 \* idle: not asked; queued; granted: holds a lease, its placement not yet sent; sent: its job
 \* was sent to its host; done: a result was written; refused: at its caller's deadline, or its
@@ -258,12 +271,18 @@ CoresIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
 MemIn(S) == IF S = {} THEN 0 ELSE LET l == CHOOSE l \in S : TRUE IN
             NeedMem(l.r) + MemIn(S \ {l})
 
-\* What host h has, against what run r needs.
-Fits(r, h) ==
+\* Host h declares every label run r needs (F-613).
+Covers(r, h) == NeedHas[r] \subseteq HasOf[h]
+
+\* What host h has, against what run r needs, the labels aside.
+FitsBare(r, h) ==
     /\ NeedOs[r] \in {"any", OsOf[h]}
     /\ NeedHost[r] \in {"any", h}
     /\ NeedCores[r] <= CoresOf[h]
     /\ NeedMem(r) <= MemOf[h]
+
+\* What host h has, against what run r needs.
+Fits(r, h) == FitsBare(r, h) /\ Covers(r, h)
 
 \* The declared room: the host's unreleased leases, lost ones included, leave room for r.
 DeclaredRoom(r, h) ==
@@ -381,7 +400,8 @@ Grant(r, h) ==
     /\ waits[r]
     /\ next <= MaxGrants
     /\ (hs[h] = "live" /\ age[h] = 0) \/ Break = "GrantExpired"
-    /\ Fits(r, h) \/ Break = "NeedsIgnored"
+    /\ FitsBare(r, h) \/ Break = "NeedsIgnored"
+    /\ Covers(r, h) \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
     /\ ~veto[h] \/ Break = "VetoIgnored"
     /\ ~away[h]
     /\ ~seen[h] \/ Break = "GrantWhileHeld"
@@ -565,6 +585,9 @@ NoDoubleGrant == \A r \in Runs : Cardinality({l \in leases : l.r = r /\ ~l.lost}
 \* The leases a step adds as granted: a grant's, a fence no lease had before (a hold's mark
 \* changes a lease, and adds none).
 New == {l \in leases' : l.st = "granted" /\ ~\E m \in leases : m.f = l.f}
+
+\* A grant goes only to a host whose labels cover every label its run needs (F-613).
+GrantCoversLabels == [][\A l \in New : NeedHas[l.r] \subseteq HasOf[l.h]]_vars
 
 \* No grant goes to a host that is not registered or has expired.
 NoGrantToExpired == [][\A l \in New : hs[l.h] = "live"]_vars

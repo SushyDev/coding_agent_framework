@@ -1517,7 +1517,9 @@ defmodule CodingAgentFramework do
 
     hosts = Hosts.pool_hosts(c.hosts)
     read = fn -> read_beats(beats) end
-    [pool: [hosts: hosts, beats: read, history: &Jobs.Work.history(work, &1), lost: p.lost]]
+    history = &Jobs.Work.history(work, &1)
+    has = Hosts.pool_has(c.hosts)
+    [pool: [hosts: hosts, beats: read, history: history, has: has, lost: p.lost]]
   end
 
   # A pool job whose start and timeout outlast the pool's `lost` is refused (F-387).

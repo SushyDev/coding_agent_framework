@@ -117,6 +117,37 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     assert next > fence
   end
 
+  # F-613, Pool.tla's GrantCoversLabels: the grant reads each host's labels from the pool's `has`.
+  test "a request that needs a label goes only to the host that declares it", ctx do
+    beat(ctx, "a", free_cores: 4)
+    beat(ctx, "b", free_cores: 1)
+    pool = Keyword.put(ctx.opts[:pool], :has, %{"b" => ["browser"], "a" => []})
+    s = start(ctx, pool: pool)
+
+    # By free cores a comes first; only b declares the label, so the grant takes b.
+    assert {:ok, %{host: "b", needs: %{has: ["browser"]}}} =
+             Scheduler.request(s, pool("r1", %{has: ["browser"]}, key: nil))
+
+    # b's one core is taken: the next run that needs the label waits, though a has room.
+    assert {:queued, %{id: "r2"}} = Scheduler.request(s, pool("r2", %{has: ["browser"]}))
+    assert {:ok, %{host: "a"}} = Scheduler.request(s, pool("r3", %{}, key: nil))
+
+    # b beats again with room, and the waiting run is granted there.
+    beat(ctx, "b", free_cores: 2, cores: 2)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lease, "r2", {:ok, %{host: "b"}}}
+  end
+
+  test "a pool's labels out of shape stop it", ctx do
+    Process.flag(:trap_exit, true)
+
+    for has <- [%{"a" => [""]}, %{"a" => "browser"}, ["browser"]] do
+      pool = Keyword.put(ctx.opts[:pool], :has, has)
+      opts = Keyword.put(ctx.opts, :pool, pool)
+      assert {:error, {:bad, :pool}} = Scheduler.start_link(opts)
+    end
+  end
+
   test "a vetoed, a late and a full host are passed over", ctx do
     beat(ctx, "a", free_cores: 4, veto: [{:cpu, 80.0, 50.0}])
     beat(ctx, "b", free_cores: 4, late_at: now(ctx))
