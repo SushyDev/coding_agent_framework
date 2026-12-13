@@ -153,8 +153,13 @@ defmodule CodingAgentFramework.Delegates do
   read again in the same step, and through the part that owns the act: `Stream` for an
   interrupt or an answer, the resume path above for a resume, `Sessions.stop/3` for a stop.
 
-  Only each name's latest row moves; an older one is history. It reads every row again when it
-  starts and at each `cue/2`: `Cues` hands it the topics `reads/0` declares. A row that can no
+  Only each name's latest row moves; an older one is history. A start over a `running` row
+  writes that row `finished`, report `unreported`, reason `replaced`, in the same step, so its
+  lease's work has ended and its seat is released (F-608). The first settle after a start does
+  the same to each such row an earlier build left `running`, and logs each.
+
+  It reads every row again when it starts and at each `cue/2`: `Cues` hands it the topics
+  `reads/0` declares. A row that can no
   longer move, its agent ended and its report taken (or a refused one), is not read (F-344).
   Between two rows a settle answers a `fix_state/4` and a stop's `fix/5` already waiting, so
   they wait for one row, not the whole settle; every other call waits for its end. After each write `notify` gets `%{topic:
@@ -445,8 +450,9 @@ defmodule CodingAgentFramework.Delegates do
     report will never come is ended, its row `finished` with report `unreported` when it had
     none, once its turn reads ended (else `{:refused, {:not_idle, "busy"}}`); a held report
     stays held and is delivered as before. A refusal means the delegate may still run: a report not delivered, a
-    row open to it, a move under way. One exception: a `running` row whose agent row ended (its
-    process died, not resumed yet) is refused `{:status, "ended"}`, and is the resume path's.
+    row open to it, a move under way. One exception: a `running` row whose agent row ended is
+    refused `{:status, "ended"}`. `Sessions` refuses its resume, so the next cue settles it
+    `failed` with a notice (F-608), as below.
     A `running` row whose agent row another start of its name took, free with no session its
     process ran (F-542), is a process gone with no report to come: a stop, forced or not,
     settles it `failed` as a cue does, and answers `{:ok, :already_stopped}`; any other fix of
@@ -718,7 +724,10 @@ defmodule CodingAgentFramework.Delegates do
           own: %{},
           # The messages an interactive delegate's turns answered, Mailbox settled: row id to
           # their uuids. Mailbox holds the keys, as for `turns`.
-          answered: %{}
+          answered: %{},
+          # F-608: the rows an earlier build left running behind a newer start are not yet
+          # stopped (`repair/1`).
+          repair: true
         })
 
       # A start waiting for its lease when the Scheduler ends is refused: its queue is gone.
@@ -851,8 +860,7 @@ defmodule CodingAgentFramework.Delegates do
             )
 
           announce(s, id)
-          # StartAgain: the old row is history now, never resumed; it says why.
-          if again, do: write(s, old, reason: "replaced")
+          superseded(s, old)
           leased(s, Table.get(s.db, id), Map.put(start, :account, account), from, wait)
 
         # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the row
@@ -862,7 +870,7 @@ defmodule CodingAgentFramework.Delegates do
           fields = %{until: until, deadline: until + s.margin, tell: parent, start: kept}
           id = Table.waiting(s.db, Map.merge(row, fields))
           announce(s, id)
-          if again, do: write(s, old, reason: "replaced")
+          superseded(s, old)
           row = Table.get(s.db, id)
           wake(s, row)
           answer = %{started(row, nil) | account: nil}
@@ -1200,6 +1208,39 @@ defmodule CodingAgentFramework.Delegates do
     end)
   end
 
+  # F-608 (`Delegate.tla`'s StartAgain and ReplacedStops): a start over a running row, whose
+  # process is gone (`:again`) or whose agent row ended (`:new`), makes that row history: no
+  # settle walks it again, as it is no longer its name's latest. Left running, its owner
+  # answered its lease live for ever and its seat leaked. So it stops in the step that writes
+  # the new row: finished with no report, its reason `replaced`, its lease's work ended.
+  defp superseded(s, %{status: "running"} = old),
+    do: write(s, old, status: "finished", report: "unreported", reason: "replaced")
+
+  defp superseded(_s, _old), do: :ok
+
+  # F-608 (`Delegate.tla`'s RowsRepaired): the first settle after a start stops each row an
+  # earlier build left running behind a newer start of its name, as a start again now does,
+  # and logs it. A busy store stops it there, and the next settle goes on.
+  defp repair(%{repair: false} = s), do: {:ok, s}
+
+  defp repair(s) do
+    latest = MapSet.new(Table.latest(s.db, s.host), & &1.id)
+    rows = Enum.reject(Table.with_status(s.db, s.host, ["running"]), &(&1.id in latest))
+
+    with {:ok, s} <- steps(s, rows, &repaired(&2, &1)), do: {:ok, %{s | repair: false}}
+  end
+
+  defp repaired(s, row) do
+    superseded(s, row)
+
+    Logger.warning(
+      "Delegates: row #{row.id} (#{row.name}) was left running behind a newer start of its " <>
+        "name; it is stopped as replaced, and its seat is released"
+    )
+
+    s
+  end
+
   # A new start of a name (F-284): no process of it runs or will, so a row still queued to it is
   # an earlier start's that never ran (a brief a restart made due again after that start was
   # refused). It ends here, before this start's brief is stored: the launch marks the first row
@@ -1352,7 +1393,8 @@ defmodule CodingAgentFramework.Delegates do
   # step, a write after an outside act still goes back to the state before that row.
   defp settle(s) do
     settled =
-      with {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
+      with {:ok, s} <- repair(s),
+           {:ok, s} <- steps(s, waits(s), &repick(&2, &1)),
            {rows, done} = movable(s),
            s = forget(s, done),
            {:ok, s} <- steps(s, rows, &serve_fixes(walk_row(&2, &1))) do
@@ -1871,9 +1913,15 @@ defmodule CodingAgentFramework.Delegates do
   # followed. A running row's own agent row names the session its process ran, which `Stream`
   # keeps in its table, so nothing reads this row's report or resumes it again. An agent row
   # stopping or orphan is not free (F-461's `not_settled`), and one free whose session ran is a
-  # kill's, which the resume path takes: neither counts. Nor does a move under way.
-  defp orphan?(s, %{status: "running"}, agent), do: agent == nil or sessionless?(s, agent)
+  # kill's, which the resume path takes: neither counts. Nor does a move under way. F-608
+  # (`Delegate.tla`'s AgentRowEnded): an agent row `Sessions` ended itself, as an end of its
+  # owner ends what it owns, counts too: `Sessions` refuses its resume, so the row ran for ever.
+  defp orphan?(s, %{status: "running"}, agent),
+    do: agent == nil or agent_ended?(agent) or sessionless?(s, agent)
+
   defp orphan?(_s, _row, _agent), do: false
+
+  defp agent_ended?(agent), do: agent.status == "ended" and not Agents.moving?(agent)
 
   defp sessionless?(s, agent) do
     Agents.free?(agent) and not Agents.moving?(agent) and
@@ -1896,18 +1944,34 @@ defmodule CodingAgentFramework.Delegates do
       %{status: "running"} = row ->
         {status, why} = if agent, do: {agent.status, decoded(agent.reason)}, else: {"gone", nil}
 
-        text =
-          "Delegate #{row.name} has no process and no session: its agent row is #{status}" <>
-            if(why, do: " (#{JSON.encode!(why)})", else: "") <>
-            ", written by a later start or resume of its name. No report will come."
-
+        text = orphan_text(row, status, why)
         fields = [status: "failed", report: "held", text: text, reason: {:agent, status, why}]
         write(s, row, fields)
+
+        # F-608: a row left running so held its seat until now, so each is named once.
+        if status == "ended",
+          do:
+            Logger.warning(
+              "Delegates: row #{row.id} (#{row.name}) ran with its agent ended; " <>
+                "it is settled failed, and its seat is released"
+            )
+
         hand(s, Table.get(s.db, row.id), {:notice, text})
 
       _settled ->
         s
     end
+  end
+
+  defp orphan_text(row, "ended", _why),
+    do:
+      "Delegate #{row.name} has no process: its agent row was ended, and an ended agent is " <>
+        "never resumed. No report will come."
+
+  defp orphan_text(row, status, why) do
+    "Delegate #{row.name} has no process and no session: its agent row is #{status}" <>
+      if(why, do: " (#{JSON.encode!(why)})", else: "") <>
+      ", written by a later start or resume of its name. No report will come."
   end
 
   # An agent row's reason as `Sessions` stored it: JSON text, or a plain word.

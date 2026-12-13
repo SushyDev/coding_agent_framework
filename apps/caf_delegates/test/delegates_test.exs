@@ -601,7 +601,10 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert two != id
     assert {:ok, %{report: "taken", text: text}} = cue_until(ctx, two, &(&1.status == "finished"))
     assert text == "done #{u2}"
-    assert %{status: "running", resumes: 0, reason: "replaced"} = Table.get(ctx.dtable, id)
+
+    assert %{status: "finished", report: "unreported", resumes: 0, reason: "replaced"} =
+             Table.get(ctx.dtable, id)
+
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}", "message #{u2}"]
   end
 
@@ -970,6 +973,123 @@ defmodule CodingAgentFramework.DelegatesTest do
       assert {:ok, :already_stopped} = Delegates.fix(delegates, "main", name, :end, state)
       assert [_] = orphan_notices(ctx)
     end
+  end
+
+  # F-608 (`Delegate.tla`'s StartAgain, RowsRepaired, ReplacedStops and HistorySeatsFree): a
+  # start over a running row whose process is gone makes that row history. It stops in the same
+  # step, so its owner says its work ended, and the Scheduler releases its seat. A row an
+  # earlier build left running is stopped by the first settle after a start, and logged.
+  describe "a row a start again made history (F-608)" do
+    test "a start again over a row whose process is gone stops it, and its seat frees", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 2)
+      {id, _name} = gone(ctx)
+
+      assert {:ok, %{id: two}} = begin(ctx, "unit/one", wait: false)
+      assert two != id
+      assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+      assert {:ok, _} = released(scheduler, id)
+      assert_seat_free(ctx)
+    end
+
+    # `Delegate.tla`'s AgentRowEnded and OrphanSettled: Sessions ends the agent row of a row
+    # whose process is gone, with no newer row. Delegates is down meanwhile, so its own resume
+    # does not come first.
+    test "a running row whose agent row ended settles failed, logged, and its seat frees",
+         ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 2)
+      hold(ctx)
+      {:ok, %{id: id, name: name, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+      Process.exit(current(ctx), :kill)
+      kill_delegate(ctx, id, [])
+
+      {:ok, _} =
+        await(fn ->
+          Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+          if session_row(ctx, name).status == "stopped", do: {:ok, 1}
+        end)
+
+      assert {:ok, :ended} = Sessions.ended(ctx.sessions, name)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          restart(ctx, scheduler: scheduler)
+          assert {:ok, _} = cue_until(ctx, id, &(&1.status == "failed"))
+        end)
+
+      assert log =~ "row #{id} (#{name}) ran with its agent ended"
+      assert ["agent", "ended", _why] = JSON.decode!(Table.get(ctx.dtable, id).reason)
+      assert [%{to_agent: "main"}] = Enum.filter(rows(ctx), &(&1.text =~ "agent row was ended"))
+      assert {:ok, _} = released(scheduler, id)
+      assert_seat_free(ctx)
+    end
+
+    test "a row an earlier build left running is stopped at a start, logged, its seat freed",
+         ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 2)
+      hold(ctx)
+      {:ok, %{id: id, name: name, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+      Process.exit(current(ctx), :kill)
+      kill_delegate(ctx, id, [])
+
+      # A newer start of its name, written as an earlier build wrote it: the old row left
+      # running, which its owner answers live, so the Scheduler keeps its lease.
+      start = %{host: "test", name: name, branch: "unit/one", model: "opus", deadline: 0}
+      Table.starting(ctx.dtable, Map.put(start, :brief_uuid, Stream.uuid()))
+      Scheduler.cue(scheduler, %{topic: "delegates:test"})
+      key = {"delegate", "test:#{id}"}
+      assert [%{released_at: nil}] = for(%{holder: ^key} = l <- granted(scheduler), do: l)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          restart(ctx, scheduler: scheduler)
+          :sys.get_state(current(ctx))
+        end)
+
+      assert log =~ "row #{id} (#{name}) was left running behind a newer start of its name"
+
+      assert %{status: "finished", report: "unreported", reason: "replaced"} =
+               Table.get(ctx.dtable, id)
+
+      assert {:ok, _} = released(scheduler, id)
+    end
+  end
+
+  # A running delegate of `main` whose process was killed, its agent row settled stopped
+  # before Delegates resumes it. Answers its row's id and its name.
+  defp gone(ctx) do
+    hold(ctx)
+    {:ok, %{id: id, name: name, brief_uuid: u}} = begin(ctx, "unit/one")
+    stream_row(ctx, id, &(&1.messages[u].state == :delivered))
+    kill_delegate(ctx, id, [])
+
+    {:ok, _} =
+      await(fn ->
+        Sessions.cue(ctx.sessions, %{topic: "stream:test", ids: []})
+        Sessions.viewer_argv(ctx.sessions, name)
+        if session_row(ctx, name).status == "stopped", do: {:ok, 1}
+      end)
+
+    File.rm!(Path.join(ctx.dir, "hold"))
+    {id, name}
+  end
+
+  # Cues the Scheduler, as the app's wiring would at the row's write, until no lease of row
+  # `id` is held.
+  defp released(scheduler, id) do
+    key = {"delegate", "test:#{id}"}
+
+    await(fn ->
+      Scheduler.cue(scheduler, %{topic: "delegates:test"})
+      if for(%{holder: ^key, released_at: nil} <- granted(scheduler), do: 1) == [], do: {:ok, id}
+    end)
+  end
+
+  # Of two seats, the new row holds one; a start of another branch takes the other at once.
+  defp assert_seat_free(ctx) do
+    assert {:ok, %{session_id: sid} = three} = begin(ctx, "unit/two", wait: false)
+    assert is_binary(sid) and not Map.has_key?(three, :queued)
   end
 
   test "a running row whose agent row another start took takes only a stop" do
