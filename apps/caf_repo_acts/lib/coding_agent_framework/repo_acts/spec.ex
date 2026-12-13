@@ -13,8 +13,10 @@ defmodule CodingAgentFramework.RepoActs.Spec do
     reserved, in ms;
   - `projects`: the projects whose main sessions reach the repo; `delegates: true` lets their
     delegates reach it too;
-  - `acts`: name to `%{argv, args}`, and optionally `lands: folder` (a land: its path args end
-    the reservations they name in that folder, relative to the checkout). `argv` is a list of
+  - `acts`: name to `%{argv, args}`, and optionally `lands: folder` (a land: each new path
+    arg must name a number its caller was handed in that folder, relative to the checkout,
+    and ends that reservation; a path already at origin is an edit;
+    `CodingAgentFramework.RepoActs`). `argv` is a list of
     words: its first is the program, absolute or relative to the checkout; every other is a
     string, or a hole `{:arg, name}` that names one of `args`. `args` is name to a type:
     `:string` (one that begins with `-` is refused `:option`), `{:path, roots}` (an absolute
@@ -76,17 +78,23 @@ defmodule CodingAgentFramework.RepoActs.Spec do
   end
 
   @doc """
-  Whether `folder` names a folder inside the checkout: relative, with no `..` and no NUL.
+  Whether `folder` names a folder inside the checkout in its one spelling: relative, with no
+  `..`, `.`, empty part, trailing `/` or NUL. Reservations are keyed by the folder as written,
+  so `facts/` beside `facts` would hand out a number twice (F-600).
 
       iex> CodingAgentFramework.RepoActs.Spec.folder?("facts/2026")
       true
       iex> CodingAgentFramework.RepoActs.Spec.folder?("../etc")
       false
+      iex> CodingAgentFramework.RepoActs.Spec.folder?("facts/")
+      false
   """
   @spec folder?(term) :: boolean
   def folder?(folder) when is_binary(folder) and folder != "" do
-    Path.type(folder) == :relative and ".." not in Path.split(folder) and
-      not String.contains?(folder, <<0>>)
+    parts = String.split(folder, "/")
+
+    Path.type(folder) == :relative and not String.contains?(folder, <<0>>) and
+      Enum.all?(parts, &(&1 not in ["", ".", ".."]))
   end
 
   def folder?(_folder), do: false
