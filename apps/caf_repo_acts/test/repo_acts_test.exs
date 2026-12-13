@@ -465,44 +465,60 @@ defmodule CodingAgentFramework.RepoActsTest do
       assert Enum.count(rows, &(&1.outcome == "verified")) == 2
     end
 
-    test "a land over a record already at origin is refused, in both orders", c do
+    test "a record already at origin is an edit, by anyone; a new path still needs its number",
+         c do
       repos = c.start.(%{})
 
       for {first, second} <- [{"m1", "m2"}, {"m2", "m1"}] do
         {:ok, n} = RepoActs.next_number(repos, first, "facts", "K-")
         assert land(c, repos, first, "K-#{n}.md") == {:ok, ["landed 1"]}
 
-        # The same path, and another path of the same number.
-        for name <- ["K-#{n}.md", "K-#{n}-other.md"] do
-          assert land(c, repos, second, name) == {:refused, {:exists, "facts/K-#{n}.md"}}
-          assert land(c, repos, first, name) == {:refused, {:exists, "facts/K-#{n}.md"}}
-        end
+        assert land(c, repos, second, "K-#{n}.md") == {:ok, ["landed 1"]}
+        assert at_origin(c, "facts/K-#{n}.md") == "#{second} K-#{n}.md"
 
-        assert at_origin(c, "facts/K-#{n}.md") == "#{first} K-#{n}.md"
+        assert land(c, repos, second, "K-#{n}-other.md") ==
+                 {:refused, {:reserved_by, first, "K-#{n}"}}
+
+        assert land(c, repos, first, "K-#{n}-more.md") == {:ok, ["landed 1"]}
       end
     end
 
-    test "a holder's land over a record written by hand answers exists, never replaces it", c do
+    test "a holder's first land over a record pushed by hand is refused, never replaces it", c do
       repos = c.start.(%{})
+
+      # Case 1's order: 8 reserved, the same path pushed by hand, edited through the act by
+      # another caller, and then the holder's land.
       assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
-
-      # Another session took 8 by hand: through the act it is refused, and its push outside
-      # the framework reaches origin anyway.
-      assert land(c, repos, "m2", "K-8-hand.md") == {:refused, {:reserved_by, "m1", "K-8"}}
-      File.write!(Path.join(c.work, "facts/K-8-hand.md"), "by hand")
+      File.write!(Path.join(c.work, "facts/K-8.md"), "by hand")
       commit!(c.git, c.work, "by hand")
+      assert land(c, repos, "m2", "K-8.md") == {:ok, ["landed 1"]}
+      {:ok, rows} = RepoActs.reservations(repos)
+      assert [%{number: 8, by: "m1", ended_by: nil}] = rows
 
-      assert land(c, repos, "m1", "K-8.md") == {:refused, {:exists, "facts/K-8-hand.md"}}
-      assert at_origin(c, "facts/K-8-hand.md") == "by hand"
+      assert land(c, repos, "m1", "K-8.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
+      assert at_origin(c, "facts/K-8.md") == "m2 K-8.md"
+
+      # Another path of the holder's number, pushed by hand.
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 9}
+      run!(c.git, ["pull", "-q", "--ff-only", "origin", "main"], c.work)
+      File.write!(Path.join(c.work, "facts/K-9-hand.md"), "by hand")
+      commit!(c.git, c.work, "by hand too")
+
+      assert land(c, repos, "m1", "K-9.md") ==
+               {:refused, {:taken_at_origin, "facts/K-9-hand.md"}}
     end
 
-    test "a land of a number never handed out is refused", c do
+    test "a new path of a number never handed out is refused", c do
       repos = c.start.(%{})
 
-      for name <- ["K-30.md", "notes.md", "K-1.md"],
+      for name <- ["K-30.md", "draft.md"],
           do: assert(land(c, repos, "m1", name) == {:refused, {:not_reserved, name}})
 
-      # A path of a land names its number: one unchecked path refuses the whole land.
+      # Records at origin that no one reserved are edits.
+      for name <- ["K-1.md", "notes.md"],
+          do: assert(land(c, repos, "m1", name) == {:ok, ["landed 1"]})
+
+      # One unchecked path refuses the whole land.
       assert {:ok, 8} = RepoActs.next_number(repos, "m1", "facts", "K-")
       mine = Path.join(c.drafts, "K-8.md")
       File.write!(mine, "eight")
@@ -521,6 +537,12 @@ defmodule CodingAgentFramework.RepoActsTest do
 
       assert land(c, repos, "m2", "K-8.md") == {:refused, {:reserved_by, "m1", "K-8"}}
       assert land(c, repos, "m1", "K-8.md") == {:ok, ["landed 1"]}
+
+      # The late land is the holder's land: its next one is an edit.
+      File.write!(Path.join(c.drafts, "K-8.md"), "amended")
+
+      assert RepoActs.run(repos, "m1", [{"land", %{"files" => [Path.join(c.drafts, "K-8.md")]}}]) ==
+               {:ok, ["landed 1"]}
     end
 
     test "a folder written another way is refused, so its numbers cannot pass the check", c do
@@ -536,7 +558,7 @@ defmodule CodingAgentFramework.RepoActsTest do
       assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
     end
 
-    test "a second instance with its own table hands out the same number; origin refuses the second land",
+    test "a second instance with its own table hands out the same number; origin refuses the later land",
          c do
       kb2 = Path.join(c.dir, "kb2")
       run!(c.git, ["clone", "-q", c.origin, kb2], c.dir)
@@ -547,7 +569,7 @@ defmodule CodingAgentFramework.RepoActsTest do
       assert RepoActs.next_number(two, "m2", "facts", "K-") == {:ok, 8}
 
       assert land(c, two, "m2", "K-8.md") == {:ok, ["landed 1"]}
-      assert land(c, one, "m1", "K-8-title.md") == {:refused, {:exists, "facts/K-8.md"}}
+      assert land(c, one, "m1", "K-8-title.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
     end
   end
 end

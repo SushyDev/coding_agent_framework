@@ -13,9 +13,10 @@ defmodule CodingAgentFramework.RepoActs.Spec do
     reserved, in ms;
   - `projects`: the projects whose main sessions reach the repo; `delegates: true` lets their
     delegates reach it too;
-  - `acts`: name to `%{argv, args}`, and optionally `lands: folder` (a land: each of its path
-    args must name a number its caller was handed in that folder, relative to the checkout,
-    and ends that reservation; `CodingAgentFramework.RepoActs`). `argv` is a list of
+  - `acts`: name to `%{argv, args}`, and optionally `lands: folder` (a land: each new path
+    arg must name a number its caller was handed in that folder, relative to the checkout,
+    and ends that reservation; a path already at origin is an edit;
+    `CodingAgentFramework.RepoActs`). `argv` is a list of
     words: its first is the program, absolute or relative to the checkout; every other is a
     string, or a hole `{:arg, name}` that names one of `args`. `args` is name to a type:
     `:string` (one that begins with `-` is refused `:option`), `{:path, roots}` (an absolute

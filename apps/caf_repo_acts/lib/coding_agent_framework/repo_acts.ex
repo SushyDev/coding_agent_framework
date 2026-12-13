@@ -30,12 +30,13 @@ defmodule CodingAgentFramework.RepoActs do
   (`ReservedOnce`, `EndsByLandOrDeadline`). A folder has one spelling: `facts/` or `./facts`
   is refused `{:bad_folder, folder}`.
 
-  **A land's check** (F-600, `LandsOwn`) runs after the clean and before a `lands:` act's argv.
-  Each of its path args' last part must begin with a number handed out to its caller in that
-  folder, and no file at `origin/<remote_branch>` may begin with it yet. Else the land runs
-  nothing and is refused: `{:not_reserved, name}` for a number never handed out, `{:exists,
-  path}` for a record already at origin, and `{:reserved_by, other, key}` for another caller's
-  number. A holder may land its number past its deadline, as no one else is ever handed it.
+  **A land's check** (F-600, `LandsOwn`) runs after the clean and before a `lands:` act's argv,
+  on each path arg's last part in that folder. A path already at `origin/<remote_branch>` is an
+  edit and passes, unless the land is its holder's first: then someone else put that number
+  there, and the land is refused `{:taken_at_origin, path}`. A new path must begin with a
+  number handed out to its caller: else it is refused `{:not_reserved, name}`, or
+  `{:reserved_by, other, key}` for another caller's number. A refused land runs nothing. A
+  holder may land its number past its deadline, as no one else is ever handed it.
 
   Each act is a row in `Acts` before it runs, with the caller, the repo, the act and its
   args, settled with its outcome. Who may call: the operator; a main session whose project is
@@ -263,7 +264,9 @@ defmodule CodingAgentFramework.RepoActs do
              :ok <- if(lines == [], do: clean(s), else: :ok),
              :ok <- own_numbers(s, caller, act, args),
              {:ok, line} <- act(s, act, words) do
-          if act[:lands], do: Table.land(s.db, s.name, act.lands, landed(act, args), s.clock.())
+          if act[:lands],
+            do: Table.land(s.db, s.name, act.lands, landed(act, args), caller, s.clock.())
+
           {:ok, line}
         end
 
@@ -277,8 +280,10 @@ defmodule CodingAgentFramework.RepoActs do
     end
   end
 
-  # A land's paths each hold a number handed to its caller and not yet at origin (`LandsOwn`).
-  # Its holder may land it past its deadline, as no one else is ever handed it.
+  # A land's check (`LandsOwn`). A path already at origin is an edit and passes, unless the
+  # land is its holder's first: then someone else wrote that number, and the land would replace
+  # it. A new path must hold a number handed to its caller, which its holder may land past its
+  # deadline, as no one else is ever handed it.
   defp own_numbers(s, caller, %{lands: folder} = act, args) when is_binary(folder) do
     with {:ok, listed} <- git(s, ["ls-tree", "-z", "--name-only", origin(s), "--", folder <> "/"]) do
       at_origin = String.split(listed, <<0>>, trim: true)
@@ -288,15 +293,17 @@ defmodule CodingAgentFramework.RepoActs do
 
   defp own_numbers(_s, _caller, _act, _args), do: :ok
 
-  # Nil when `name` holds the caller's own number, else the refusal.
+  # Nil when `name` may land, else the refusal.
   defp own_number(s, caller, folder, at_origin, name) do
     row = Table.holding(s.db, s.name, folder, name)
     key = row && Table.key(row)
-    existing = key && Enum.find(at_origin, &Table.begins?(Path.basename(&1), key))
+    first = row != nil and row.by == caller and row.ended_by != "land"
+    taken = first && Enum.find(at_origin, &Table.begins?(Path.basename(&1), key))
 
     cond do
+      taken -> {:refused, {:taken_at_origin, taken}}
+      Path.join(folder, name) in at_origin -> nil
       row == nil -> {:refused, {:not_reserved, name}}
-      existing -> {:refused, {:exists, existing}}
       row.by != caller -> {:refused, {:reserved_by, row.by, key}}
       true -> nil
     end

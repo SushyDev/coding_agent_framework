@@ -70,23 +70,25 @@ defmodule CodingAgentFramework.RepoActs.Table do
   end
 
   @doc """
-  Ends, by `land`, `repo`'s live rows in `folder` whose prefix and number begin one of `names`
-  (a path's last part): `K-12` begins `K-12.md` and `K-12-title.md`, not `K-123.md`. Answers
-  how many.
+  Ends, by `land`, `by`'s rows in `repo`'s `folder` whose prefix and number begin one of
+  `names` (a path's last part): `K-12` begins `K-12.md` and `K-12-title.md`, not `K-123.md`.
+  A live row ends now; one its deadline ended is landed late, and its end becomes the land's.
+  Another caller's rows stay as they are, so an edit of a record never ends a reservation.
+  Answers how many.
   """
-  @spec land(db, String.t(), String.t(), [String.t()], integer) :: non_neg_integer
-  def land(db, repo, folder, names, now) do
-    live =
+  @spec land(db, String.t(), String.t(), [String.t()], String.t(), integer) :: non_neg_integer
+  def land(db, repo, folder, names, by, now) do
+    open =
       Store.select(
         db,
         "repo_reservations",
         @columns,
-        "repo = ?1 AND folder = ?2 AND ended_at IS NULL",
-        [repo, folder]
+        "repo = ?1 AND folder = ?2 AND by = ?3 AND (ended_by IS NULL OR ended_by = 'deadline')",
+        [repo, folder, by]
       )
 
     ids =
-      for r <- live,
+      for r <- open,
           Enum.any?(names, &begins?(&1, key(r))),
           do: r.id
 
