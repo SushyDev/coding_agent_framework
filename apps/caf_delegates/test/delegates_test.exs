@@ -1860,6 +1860,90 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert {:ok, %{reason: "interrupted"}} = row_when(ctx, lost, &(&1.status == "refused"))
   end
 
+  # Delegate.tla's CutSettled (F-593): the earlier tree's Sessions, a stand-in that never takes
+  # the call, ends with its mailbox, and the new tree's start id frees the name at once.
+  test "a start a restart of the whole tree cut before Sessions settles at once", ctx do
+    earlier = spawn(fn -> receive do: (:end -> :ok) end)
+    first = restart(ctx, sessions: earlier, start_id: "first")
+    cut = Task.async(fn -> start(%{ctx | delegates: first}, "app", "unit/one") end)
+    assert {:ok, _} = await(fn -> queued(earlier) end)
+    [%{id: id, status: "starting", start_id: "first"}] = Table.latest(ctx.dtable, "test")
+
+    # The whole tree ends: Delegates, the Sessions it called, and Mailbox, whose mark of the
+    # brief for that start is now out of hand.
+    Process.exit(current(ctx), :kill)
+    assert {:unknown, {:exit, :killed}} = Task.await(cut)
+    Process.exit(earlier, :kill)
+    :ok = stop_supervised(:mailbox)
+    Process.put(:mailbox, start_mailbox(ctx))
+
+    # The restart's first settle is done once the process answers a call; no clock moved.
+    :sys.get_state(restart(ctx, start_id: "second"))
+    assert %{status: "refused", reason: "interrupted", brief_uuid: u} = Table.get(ctx.dtable, id)
+    assert session_row(ctx, "app-unit-one") == nil
+    assert [%{status: "ended"}] = Enum.filter(rows(ctx), &(&1.uuid == u))
+
+    assert {:ok, %{id: again, name: "app-unit-one"}} = start(ctx, "app", "unit/one")
+    assert %{start_id: "second"} = Table.get(ctx.dtable, again)
+  end
+
+  # Delegate.tla's Settled: a start whose agent row Sessions wrote keeps its hold across a new
+  # start id, and a second start is refused with the row's deadline.
+  test "a start that reached Sessions keeps its hold across a restart of the tree", ctx do
+    first = restart(ctx, start_id: "first")
+    task = Task.async(fn -> start(%{ctx | delegates: first}, "slow", "unit/slow") end)
+
+    {:ok, %{id: id, deadline: deadline}} =
+      await(fn -> List.first(Table.with_status(ctx.dtable, "test", ~w(starting))) |> ok() end)
+
+    {:ok, _} = await(fn -> ok(session_row(ctx, "slow-unit-slow")) end)
+    Process.exit(current(ctx), :kill)
+    assert {:unknown, {:exit, :killed}} = Task.await(task)
+
+    delegates = restart(ctx, start_id: "second")
+    :sys.get_state(delegates)
+    assert %{status: "starting"} = Table.get(ctx.dtable, id)
+
+    assert start(ctx, "slow", "unit/slow") ==
+             {:refused, {:starting, "slow-unit-slow", deadline}}
+
+    File.write!(ctx.fifo, "go\n")
+
+    {:ok, _} =
+      await(
+        fn -> if session_row(ctx, "slow-unit-slow").status == "running", do: {:ok, 1} end,
+        10_000
+      )
+
+    Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
+    assert {:ok, _} = cue_until(ctx, id, &(&1.status == "finished"))
+  end
+
+  # F-593: with the same start id, or none, a request may still wait in Sessions' live mailbox,
+  # so the row keeps its deadline; the refusal names it, and past it the row settles.
+  test "a restart that cannot show a start never reached Sessions keeps its deadline", ctx do
+    deadline = Agent.get(ctx.clock, & &1) + 600_000
+    row = %{host: "test", model: "opus", brief_uuid: "x", deadline: deadline}
+
+    same =
+      Table.starting(ctx.dtable, Map.merge(row, %{branch: "unit/same", name: "app-unit-same"}))
+
+    :ok = Table.update(ctx.dtable, same, start_id: "first")
+
+    none =
+      Table.starting(ctx.dtable, Map.merge(row, %{branch: "unit/none", name: "app-unit-none"}))
+
+    :sys.get_state(restart(ctx, start_id: "first"))
+    assert %{status: "starting"} = Table.get(ctx.dtable, same)
+    assert %{status: "starting"} = Table.get(ctx.dtable, none)
+    assert start(ctx, "app", "unit/same") == {:refused, {:starting, "app-unit-same", deadline}}
+
+    tick(ctx, 600_000)
+    cue(ctx, current(ctx))
+    assert %{status: "refused", reason: "interrupted"} = Table.get(ctx.dtable, same)
+    assert %{status: "refused", reason: "interrupted"} = Table.get(ctx.dtable, none)
+  end
+
   # Delivery.tla's call transport, as run_delegate takes a report: Told; past its deadline the
   # report stays due for its parent's other transport.
   test "a report a waiting call takes is delivered by its word; past its deadline it stays due",

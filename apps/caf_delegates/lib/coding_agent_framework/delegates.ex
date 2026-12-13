@@ -42,7 +42,8 @@ defmodule CodingAgentFramework.Delegates do
   then settles its row), or `refused`, and `Mailbox` ends the rows to it. A row a restart left
   `starting` is settled by the agent row of its call, once that row is settled; with no such
   row by the row's deadline, the call never reached `Sessions`, and the row is refused as
-  `interrupted`. That reading holds because the call carries a caller's deadline before the
+  `interrupted`; one called under an earlier start id (`start_id:`) with no such row is refused
+  so at once (F-593). That reading holds because the call carries a caller's deadline before the
   row's (`Sessions.start/5`'s `:caller_deadline`, the row's deadline less the slack): a call
   still in `Sessions`' mailbox past it, after its task gave up or this process restarted, is
   refused there `caller_gone` and makes nothing (F-166). A row still `starting` takes one fix, `:end` (`Sessions.stop/3` ends its held
@@ -256,7 +257,11 @@ defmodule CodingAgentFramework.Delegates do
   `logged_out:`, `fn account, :expired | :logged_out -> :ok | refusal end` (the app's
   `Logins.lost/4`), a headless turn that ends on a lost login marks its account (F-570): a
   `{:unknown, _}` answer leaves the row running, to mark again at the next cue; with none, the
-  row fails all the same and nothing is marked.
+  row fails all the same and nothing is marked. With `start_id:` (the framework's start id,
+  `Acts`' own, F-593), each start's row names the start id its call of `Sessions` was made
+  under. A `starting` row of another start id with no agent row of its call is refused
+  `interrupted` at once, not at its deadline: the `Sessions` it called has ended, its mailbox
+  with it. With no `start_id:`, such a row waits for its deadline.
 
   It reads `Stream`'s rows as `Stream` last folded them and never asks it to read every log
   (`Stream.read/2`), a restart's first settle included (F-360): the `stream:` it is given reads
@@ -286,8 +291,9 @@ defmodule CodingAgentFramework.Delegates do
   writes nothing (its brief and options are not used). A row with no report whose process is
   gone does not count as running: the start goes on as a new row, the old one is never resumed,
   and its brief and word to go on are settled `ended` in `Mailbox` first (`{:refused,
-  {:in_flight, name}}` while one is still in flight). It refuses `{:starting, name}` while a
-  start or resume of the name is under way, `{:other_parent, name}` for another parent's
+  {:in_flight, name}}` while one is still in flight). It refuses `{:starting, name, deadline}`
+  while a start or resume of the name is under way, `deadline` the row's (wall-clock ms), when
+  it settles and frees the name (F-593); `{:other_parent, name}` for another parent's
   delegate, and `{:delegate, %{name, status, session}}` for one neither live nor gone.
   Options: `:timeout`, what the caller waits (default 300 000 ms; the start goes on past it),
   and `:options` (`ClaudeCLI.Options`), checked before the row and kept on the agent row,
@@ -670,6 +676,7 @@ defmodule CodingAgentFramework.Delegates do
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           acts: Keyword.get(opts, :acts),
+          start_id: Keyword.get(opts, :start_id),
           scheduler: Keyword.get(opts, :scheduler),
           lease: Keyword.get(opts, :lease, %{"seat" => 1}),
           margin: Keyword.get(opts, :limit_margin, @margin),
@@ -837,7 +844,12 @@ defmodule CodingAgentFramework.Delegates do
       case picked do
         {:ok, account} ->
           # StartAsked: the row first, as starting, with its brief's uuid; then the brief's row.
-          id = Table.starting(s.db, Map.put(row, :deadline, deadline(s, p)))
+          id =
+            Table.starting(
+              s.db,
+              Map.merge(row, %{deadline: deadline(s, p), start_id: s.start_id})
+            )
+
           announce(s, id)
           # StartAgain: the old row is history now, never resumed; it says why.
           if again, do: write(s, old, reason: "replaced")
@@ -1458,7 +1470,14 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, account} <- pick(s, nil, model: row.model) do
       # The call's time as `Table.starting/2` stamps it, which the agent row's start is read by.
       now = System.os_time(:millisecond)
-      write(s, row, status: "starting", called_at: now, deadline: deadline(s, p))
+
+      write(s, row,
+        status: "starting",
+        called_at: now,
+        deadline: deadline(s, p),
+        start_id: s.start_id
+      )
+
       start = Map.merge(start, %{p: p, account: account})
       {:noreply, s} = began(leased(s, Table.get(s.db, row.id), start, nil, false), nil)
       s
@@ -1707,6 +1726,11 @@ defmodule CodingAgentFramework.Delegates do
       s.clock.() >= row.deadline ->
         elem(answered(s, row, {:refused, "interrupted"}), 1)
 
+      # F-593 (`Delegate.tla`'s CutSettled): a start called under an earlier start id called a
+      # `Sessions` that has ended, so no request of it waits; with no agent row, none was taken.
+      status == "starting" and cut?(s, row) ->
+        cut(s, row)
+
       true ->
         s
     end
@@ -1747,6 +1771,22 @@ defmodule CodingAgentFramework.Delegates do
   # a kill, and nothing of the row moves until the move is done.
   defp settle_row(s, row, agent) do
     if orphan?(s, row, agent), do: orphaned(s, row, agent), else: live_row(s, row, agent)
+  end
+
+  # The tree gives this process `Sessions`' pid, and a new start id means that whole tree
+  # restarted: the `Sessions` the row's call went to ended, and the task that would have sent
+  # it died with the `Delegates` that started it. A row with no start id was not stamped: unsure.
+  defp cut?(%{start_id: now}, %{start_id: then}),
+    do: is_binary(now) and is_binary(then) and now != then
+
+  # The brief's mark for that start is undone first (`Delivery.tla`'s NoStart), or the next start
+  # of the name would find it sending until the deadline. Not undone, the row waits for the next
+  # settle, and at the latest for its deadline.
+  defp cut(s, row) do
+    case Mailbox.launch_lost(s.mailbox, row.name, row.deadline) do
+      {:ok, _} -> elem(answered(s, row, {:refused, "interrupted"}), 1)
+      _not_undone -> s
+    end
   end
 
   defp live_row(s, row, agent) do

@@ -162,6 +162,24 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     assert {:ok, %{id: ^one}} = Mailbox.launch(m, "main", deadline)
   end
 
+  # F-593, Delivery.tla's NoStart: a start a restart of the whole tree cut leaves a mark this
+  # process never held. Its caller's word that no start comes undoes it; a started mark stays.
+  test "a mark an earlier process made is undone by the word that no start comes", ctx do
+    {:ok, {:queued, one}} = Mailbox.message(mailbox(ctx), "d1", "main", "Review it.")
+    deadline = System.os_time(:millisecond) + 30_000
+    {:ok, %{id: ^one}} = Mailbox.launch(mailbox(ctx), "main", deadline)
+    GenServer.stop(mailbox(ctx))
+    Process.put(:mailbox, restart(ctx.mopts))
+
+    assert {:ok, [^one]} = Mailbox.launch_lost(mailbox(ctx), "main", deadline)
+    assert %{status: "queued", via: nil, attempt: "launch_lost"} = Table.get(ctx.mtable, one)
+
+    {:ok, %{id: ^one}} = Mailbox.launch(mailbox(ctx), "main", deadline + 1)
+    {:ok, "sending"} = Mailbox.launched(mailbox(ctx), one, {:ok, %{session_id: "s1", pid: 7}})
+    assert {:ok, []} = Mailbox.launch_lost(mailbox(ctx), "main", deadline + 1)
+    assert %{status: "sending"} = Table.get(ctx.mtable, one)
+  end
+
   # F-284, Delivery.tla's NoStart: a brief marked for a start whose answer never came, while
   # no agent row of it is written, ends at the start's deadline: nothing of it went in, and a
   # later start stores a brief of its own. The deadline's own timer reads it, with no cue.

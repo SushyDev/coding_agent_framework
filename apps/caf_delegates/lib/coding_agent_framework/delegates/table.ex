@@ -33,6 +33,8 @@ defmodule CodingAgentFramework.Delegates.Table do
   turn. `seats` counts its asks for a seat (each asks under a request id of its number), and
   `asked_for` is the id of the newest `Mailbox` row to it when it last asked. `keep` is 1 for
   an interactive delegate its start kept (F-437): it never ends by itself once finished.
+  `start_id` is the framework's start id a start's call of `Sessions` was made under (F-593), or
+  NULL when `Delegates` was given none.
 
   **Migration** (F-129): a file an earlier build made also has `parent`, `project`, `account`,
   `brief`, `session_id`, `mark` and `options`, and the status `ended`. `old_tree/1` reads what
@@ -50,7 +52,7 @@ defmodule CodingAgentFramework.Delegates.Table do
 
   @columns ~w(id host name branch model brief_uuid resume_uuid status reason resumes report
               text called_at deadline created_at updated_at tell effort until waited start taken_by
-              seat seats asked_for keep)a
+              seat seats asked_for keep start_id)a
 
   @create """
   (id INTEGER PRIMARY KEY, host TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL,
@@ -58,11 +60,11 @@ defmodule CodingAgentFramework.Delegates.Table do
     reason TEXT, resumes INTEGER NOT NULL, report TEXT NOT NULL, text TEXT,
     called_at INTEGER NOT NULL, deadline INTEGER NOT NULL, created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL, tell TEXT, effort TEXT, until INTEGER, waited TEXT, start BLOB,
-    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER)
+    taken_by TEXT, seat TEXT, seats INTEGER, asked_for INTEGER, keep INTEGER, start_id TEXT)
   """
   @schema "CREATE TABLE IF NOT EXISTS delegates #{@create};"
   # Added after a file's table may have been made (`tell`, F-170; `effort`, F-200; the wait at
-  # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437).
+  # a limit, F-196; `taken_by`, F-202; the seat, F-301; `keep`, F-437; `start_id`, F-593).
   @added [
     delegates: [
       "tell TEXT",
@@ -74,7 +76,8 @@ defmodule CodingAgentFramework.Delegates.Table do
       "seat TEXT",
       "seats INTEGER",
       "asked_for INTEGER",
-      "keep INTEGER"
+      "keep INTEGER",
+      "start_id TEXT"
     ]
   ]
 
@@ -197,7 +200,7 @@ defmodule CodingAgentFramework.Delegates.Table do
   @spec starting(db, map) :: integer
   def starting(db, start) do
     now = System.os_time(:millisecond)
-    keys = ~w(host name branch model effort brief_uuid deadline keep)a
+    keys = ~w(host name branch model effort brief_uuid deadline keep start_id)a
     first = [status: "starting", resumes: 0, report: "none", called_at: now, created_at: now]
     fields = Enum.map(keys, &{&1, start[&1]}) ++ first ++ [updated_at: now]
     [[id]] = Store.insert(db, "delegates", fields, "RETURNING id")

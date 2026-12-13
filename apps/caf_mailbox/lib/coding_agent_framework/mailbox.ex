@@ -576,7 +576,9 @@ defmodule CodingAgentFramework.Mailbox do
   caller settles it as for any start it refused (`ended/3`). `Mailbox` takes calls from one
   process in the order sent, so this call, sent after the `launch/4` call from the same process,
   always finds that call's mark made or never to be made: the caller may go on whatever this
-  call answers. Answers `{:ok, ids}`, the rows it undid.
+  call answers. Answers `{:ok, ids}`, the rows it undid. A mark an earlier `Mailbox` process
+  made is undone too, unless a start answered it: `Delegates` calls this for a start a restart of
+  the whole tree cut before `Sessions` took it (F-593), so its name is free before the deadline.
 
       Mailbox.launch_lost(mailbox, "app-unit-review", deadline)
       #=> {:ok, [3]}
@@ -1390,11 +1392,14 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  # Delivery.tla's MarkLost: the mark's caller never got its answer and starts nothing.
+  # Delivery.tla's MarkLost: the mark's caller never got its answer and starts nothing. A mark
+  # an earlier process made is out of hand (NoStart's case, F-593): the caller's word that no
+  # start comes stands for the deadline that would say so. A start's ok answer sets a launch
+  # row's `at` and clears a stream row's `sent_at`, so a started row never matches.
   defp handle_request({:launch_lost, to, deadline}, _from, s) do
     rows =
       for %{to_agent: ^to, status: "sending", sent_at: ^deadline} = m <- Table.open_rows(s.db),
-          m.via in ["launch", "stream"] and MapSet.member?(s.launching, m.id),
+          m.via in ["launch", "stream"] and m.at == nil,
           do: m
 
     lost = fn m, s ->

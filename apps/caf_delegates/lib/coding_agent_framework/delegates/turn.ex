@@ -67,7 +67,9 @@ defmodule CodingAgentFramework.Delegates.Turn do
   - `:already`: its session is live, so the start answers that delegate and writes nothing;
   - `:again`: a row with no report whose process is gone does not count as running, so a new
     start goes on, and the old row is history, never resumed;
-  - `{:refused, reason}` otherwise: `{:starting, name}` while a call of `Sessions` is under way,
+  - `{:refused, reason}` otherwise: `{:starting, name, deadline}` while a call of `Sessions` is
+    under way, `deadline` the row's (wall-clock ms), by which it settles and the name is free
+    to start again (F-593),
     `{:waiting, name}` while its start waits at a usage limit (F-196),
     `{:other_parent, name}` for another parent's delegate, and `{:delegate, %{name, status,
     session}}` for one neither live nor gone (a report on its way, a stop under way, a move).
@@ -89,7 +91,7 @@ defmodule CodingAgentFramework.Delegates.Turn do
   def again(row, agent, parent) do
     cond do
       row.status in Table.calling() ->
-        {:refused, {:starting, row.name}}
+        {:refused, {:starting, row.name, row.deadline}}
 
       row.status == "waiting" ->
         {:refused, {:waiting, row.name}}

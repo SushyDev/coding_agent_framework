@@ -649,6 +649,10 @@ MarkLost(i) ==
 \* of it went in, and nothing will, since a later start stores a brief of
 \* its own. So it is ended rather than due again to an agent no start runs
 \* (F-284). Another row waits for the next start, due again (SettleSeen).
+\* The code knows no start comes by the deadline, or earlier by the word of
+\* the mark's caller (`launch_lost/3`) for a start a restart of the whole
+\* tree cut before `Sessions` took it (F-593, Delegate.tla's CutSettled);
+\* the step here is the same either way.
 NoStart(i) ==
     /\ up /\ row[i].st = "sending" /\ ForStart(i) /\ i \notin hand /\ row[i].at = 0
     /\ wire[i] = 0 /\ row[i].kind = "brief"

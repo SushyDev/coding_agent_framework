@@ -275,6 +275,24 @@
 (* with no session counts: one stopping or orphan (F-461's not_settled),   *)
 (* or one free with its session (a kill, the resume path's), never does.   *)
 (* NoOrphanSettle never settles it, and the row holds its seat for ever.   *)
+(*                                                                         *)
+(* A start a restart of the whole framework cut (F-593). FrameworkDies is  *)
+(* either Delegates' restart alone, Sessions' process and its mailbox      *)
+(* running on, or the whole tree's (`whole`), with a new start id. The     *)
+(* tree gives Delegates Sessions' pid, and a whole restart ends that       *)
+(* process: every request in its mailbox goes, and the task that would    *)
+(* send one died with the Delegates that started it. Each call writes the  *)
+(* start id it was made under into its row (`prior` is FALSE then, TRUE   *)
+(* once a whole restart made a new one). So a starting row whose start id *)
+(* is not the current one, with no call of it in memory and no Sessions    *)
+(* row of its call, never reached Sessions and never will: it is settled  *)
+(* refused at once (CutSettled), not at its deadline. With the same start  *)
+(* id, Delegates cannot tell a request still queued from none, and the     *)
+(* row waits for its deadline (Settled). CutNeverReached: a start settled *)
+(* at once (`early`) has no request waiting and no Sessions row. Left      *)
+(* abstract: a resuming row, which keeps its deadline. SettleEager settles *)
+(* at once with the start id unread, so a request Sessions' live mailbox  *)
+(* still holds is taken after its row was refused.                         *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -307,6 +325,7 @@ Breaks == {
     "NoCap",                 \* a start does not check the cap
     "CapSkipsStarting",      \* the cap counts no start still under way
     "SettleEarly",           \* after a restart, a row is settled while Sessions' call still runs
+    "SettleEager",           \* after a restart, a start is settled at once with its start id unread
     "ResumeBeforeRow",       \* the resume is asked before the row counts it
     "NewUuid",               \* the turn's message is written again under a new uuid
     "LastReply",             \* an interactive delegate's report is its transcript's last reply
@@ -416,6 +435,9 @@ VARIABLES
     \* F-543: the report's turn
     reportTurn,        \* the transcript: d -> the first turn of its report's chain that ended with
                   \*   no background work open: "none", "brief" or "own"
+    \* F-593: a start a whole restart cut
+    prior,        \* table: d -> the row's call was made under an earlier start id
+    early,        \* ghost: d -> its start was settled at once, before its deadline
     \* Delivery's, for the reports: row d is d's report
     row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong
 
@@ -430,8 +452,9 @@ leaseVars == <<sched, owed, atOnce, startTold>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong>>
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
 endVars == <<bound, cut, unrep, endRead, answered, silent>>
+cutVars == <<prior, early>>
 vars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
-          endVars, reportTurn>>
+          endVars, reportTurn, cutVars>>
 
 \* The parent's process Mailbox sees: one number per process.
 ParentProc == IF parentRuns THEN parentStops + 1 ELSE 0
@@ -565,6 +588,7 @@ Init ==
     /\ endRead = [d \in Delegates |-> FALSE]
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
     /\ reportTurn = [d \in Delegates |-> "none"]
+    /\ prior = [d \in Delegates |-> FALSE] /\ early = [d \in Delegates |-> FALSE]
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -574,9 +598,17 @@ Init ==
 \* the reports not yet stored go with the memory. The wake at an idle
 \* delegate's bound is in memory, so the bound starts again; under
 \* IdleInMemory the notices' marks go too, and under TurnInMemory the own
-\* turns' notices' marks.
+\* turns' notices' marks. A restart of the whole tree (F-593) also ends
+\* Sessions' process, whose mailbox goes with it, and makes a new start id,
+\* which no row's call was made under. Sessions' rows stay, adopted as before.
 FrameworkDies ==
     /\ up /\ restarts < MaxRestarts
+    /\ \E whole \in BOOLEAN :
+         IF whole
+           THEN /\ queue' = [d \in Delegates |-> "none"]
+                /\ prior' = [d \in Delegates |-> TRUE]
+           ELSE UNCHANGED <<queue, prior>>
+    /\ UNCHANGED early
     /\ up' = FALSE /\ restarts' = restarts + 1
     /\ stops' = {}
     /\ call' = [d \in Delegates |-> "none"]
@@ -590,7 +622,7 @@ FrameworkDies ==
     /\ owed' = IF Break = "StartOwedInMemory" THEN [d \in Delegates |-> FALSE] ELSE owed
     /\ D!Restart
     /\ UNCHANGED <<parentVars, status, resumes, proc, reply, kills, shell, persons, rsrc,
-                   queue, late, sess, marked, pipe, taken, resumed, idles, told, againStarts,
+                   late, sess, marked, pipe, taken, resumed, idles, told, againStarts,
                    woken, ownDone, ownTold, sched, atOnce, startTold>>
 
 FrameworkStarts ==
@@ -881,6 +913,23 @@ Settled(d) ==
     /\ Settle(d, sess[d])
     /\ UNCHANGED <<up, restarts, parentVars, stops, resumes, proc, reply, kills, shell, persons,
                    callVars, policyVars>>
+
+\* F-593: at Delegates' start, or any settle after, a starting row whose
+\* call was made under an earlier start id, with no call of it in memory and
+\* no Sessions row of its call, is refused at once: no request of it waits
+\* and none will come. SettleEager reads no start id.
+CutSettled(d) ==
+    /\ up /\ call[d] = "none" /\ status[d] = "starting" /\ sess[d] = "none"
+    /\ prior[d] \/ Break = "SettleEager"
+    /\ Settle(d, "none")
+    /\ early' = [early EXCEPT ![d] = TRUE]
+    /\ UNCHANGED <<up, restarts, parentVars, stops, resumes, proc, reply, kills, shell, persons,
+                   callVars, policyVars, prior>>
+
+\* Every other step: a call made in it is made under the current start id.
+StartIdKept ==
+    /\ prior' = [d \in Delegates |-> prior[d] /\ call'[d] \in {"none", call[d]}]
+    /\ UNCHANGED early
 
 \* A headless delegate's message goes in through Stream under the uuid the
 \* row holds, which Stream refuses a second time. Under NewUuid each write
@@ -1421,16 +1470,22 @@ EndsKept ==
                           /\ ~Idles(d)}
     /\ unrep' = unrep \cup {d \in Delegates : status'[d] = "ended" /\ status[d] = "running"}
 
+\* F-593: the settle at once, which keeps the seat's state as a step before F-301 does.
+C(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
+
 \* The steps before F-301 leave the seat's state as it is; a restart of the
 \* framework takes Delegates' memory of it too.
 Next ==
     \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
        /\ UNCHANGED <<cut, unrep, reportTurn, endRead, answered, silent>>
     \/ Steps /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
+       /\ StartIdKept
+    \/ \E d \in Delegates : C(CutSettled(d))
     \/ \E d \in Delegates : Seat(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
-    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED reportTurn
-    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED reportTurn
-    \/ \E d \in Delegates : Strand(d) /\ EndsKept /\ TurnKept
+                            /\ UNCHANGED cutVars
+    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars>>
+    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED <<reportTurn, cutVars>>
+    \/ \E d \in Delegates : Strand(d) /\ EndsKept /\ TurnKept /\ UNCHANGED cutVars
 
 \* Sessions decides a call it took, and a delegate reads its stdin. A call
 \* that waits is taken or reaches its deadline. The agent's call and the
@@ -1438,7 +1493,8 @@ Next ==
 \* the seat's state as it is; E is a seat's step. Each keeps F-437's bound as
 \* Next does.
 K(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
-E(A) == A /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
+        /\ StartIdKept
+E(A) == A /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent, cutVars>>
 
 Fairness ==
     /\ WF_vars(K(FrameworkStarts)) /\ WF_vars(K(ParentRuns)) /\ WF_vars(K(TurnEnds))
@@ -1448,6 +1504,7 @@ Fairness ==
          /\ WF_vars(K(OrphanEnded(d)))
          /\ WF_vars(K(CallAnswered(d)))
          /\ WF_vars(K(Settled(d))) /\ WF_vars(K(InputWritten(d))) /\ WF_vars(K(InputTaken(d)))
+         /\ WF_vars(C(CutSettled(d)))
          /\ WF_vars(K(StopHandled(d))) /\ WF_vars(K(TranscriptRead(d)))
          /\ WF_vars(K(OpenBound(d)))
          /\ WF_vars(K(HeldStored(d)))
@@ -1467,10 +1524,10 @@ Fairness ==
          /\ WF_vars(E(MessageMarked(d))) /\ WF_vars(E(MessageTaken(d)))
          /\ WF_vars(E(MessageTurnEnds(d)))
          \* F-437: Delegates' wake at the bound.
-         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED reportTurn)
+         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars>>)
          \* F-556: the own end's read, and Mailbox's pass over an ended delegate's rows.
-         /\ WF_vars(EndRead(d) /\ UNCHANGED reportTurn)
-         /\ WF_vars(RowsEnded(d) /\ EndsKept /\ TurnKept)
+         /\ WF_vars(EndRead(d) /\ UNCHANGED <<reportTurn, cutVars>>)
+         /\ WF_vars(RowsEnded(d) /\ EndsKept /\ TurnKept /\ UNCHANGED cutVars)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -1513,6 +1570,7 @@ TypeOK ==
     /\ bound \in [Delegates -> BOOLEAN] /\ cut \subseteq Delegates /\ unrep \subseteq Delegates
     /\ endRead \in [Delegates -> BOOLEAN]
     /\ answered \in [Delegates -> Nat] /\ silent \in [Delegates -> Nat]
+    /\ prior \in [Delegates -> BOOLEAN] /\ early \in [Delegates -> BOOLEAN]
     /\ D!TypeOK
 
 \* Delivery's, on the reports: each in the parent's transcript once (but a
@@ -1553,6 +1611,11 @@ ReportAnswersTheBrief == \A d \in Delegates : rsrc[d] # "person"
 \* always has a row that reports it.
 RefusedHoldsNothing ==
     \A d \in Delegates : status[d] = "refused" => proc[d] \in {"none", "dead"}
+
+\* F-593: a start that may have reached Sessions is never settled before its
+\* deadline. One settled at once has no request in Sessions' mailbox and no
+\* Sessions row, and a refused row is never called again.
+CutNeverReached == \A d \in Delegates : early[d] => queue[d] = "none" /\ sess[d] = "none"
 
 \* The owner's promise the Scheduler's release rests on (Schedule.tla's
 \* `work`, Boxes.tla's SeatsHold): work it says ended has no process. A

@@ -1947,6 +1947,7 @@ defmodule CodingAgentFramework do
              projects: c.projects,
              mcp: &issue(pid.(:mcp), &1),
              acts: pid.(:acts),
+             start_id: w.start_id,
              scheduler: pid.(:scheduler),
              lease: c.lease,
              usable: usable(c, w, pid),
