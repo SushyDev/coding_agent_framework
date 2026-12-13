@@ -40,15 +40,12 @@ defmodule CodingAgentFramework.HomeMoveTest do
     git.(["worktree", "add", "-q", "-b", "two", w2])
 
     db(Path.join(old, "caf.db"), [
-      "CREATE TABLE agents (name TEXT PRIMARY KEY, pid INTEGER, proc_start TEXT, cwd TEXT, options TEXT, status TEXT)",
-      "CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, worktree TEXT)",
-      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, ?3, 'idle')",
+      "CREATE TABLE agents (name TEXT PRIMARY KEY, pid INTEGER, proc_start TEXT, cwd TEXT, options TEXT, status TEXT, session_id TEXT)",
+      "CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, worktree TEXT, host TEXT, run TEXT, deadline INTEGER)",
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, ?3, 'stopped', 's-1')",
        ["builder", w1, JSON.encode!(%{"repo" => repo, "n" => 1})]},
-      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'stopped')", ["other", w2]},
-      # An ended agent's folder is long gone, and the verify does not ask for it.
-      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'ended')",
-       ["gone", Path.join(old, "worktrees/gone")]},
-      {"INSERT INTO jobs VALUES ('j1', 'exited', ?1)", [w1]}
+      {"INSERT INTO agents VALUES (?1, NULL, NULL, ?2, NULL, 'stopped', NULL)", ["other", w2]},
+      {"INSERT INTO jobs VALUES ('j1', 'exited', ?1, 'laptop', NULL, NULL)", [w1]}
     ])
 
     File.write!(
@@ -153,7 +150,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
     assert {:link, Path.join(c.old, "repo-link"), c.repo, Path.join(c.new, "projects/repo")} in actions
 
-    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "cwd", 3} in actions
+    assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "cwd", 2} in actions
     assert {:sqlite, Path.join(c.old, "caf.db"), "agents", "options", 1} in actions
     assert {:sqlite, Path.join(c.old, "caf.db"), "jobs", "worktree", 1} in actions
 
@@ -257,16 +254,22 @@ defmodule CodingAgentFramework.HomeMoveTest do
       )
 
     db(Path.join(c.old, "caf.db"), [
-      {"INSERT INTO agents VALUES ('live', ?1, ?2, NULL, NULL, 'idle')",
+      {"INSERT INTO agents VALUES ('live', ?1, ?2, NULL, NULL, 'running', 's-2')",
        [String.to_integer(System.pid()), start]},
-      "INSERT INTO jobs VALUES ('j2', 'running', NULL)"
+      "INSERT INTO jobs VALUES ('j2', 'running', NULL, 'pool-1', 'run-7', 1700000000000)"
     ])
 
     before = Files.digest(c.root)
     pid = String.to_integer(System.pid())
 
     assert HomeMove.run(c.move) ==
-             {:refused, {:not_drained, [{:agent, "live", pid}, {:job, "j2", "running"}]}}
+             {:refused,
+              {:not_drained,
+               [
+                 {:agent, "live", pid},
+                 {:job, "j2", "running",
+                  %{host: "pool-1", run: "run-7", deadline: 1_700_000_000_000, ends: :cancel}}
+               ]}}
 
     # The run takes the old home's lock before it judges the rows, which makes the lock's empty
     # file, as an app does.
@@ -489,6 +492,131 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, _} = HomeMove.run(c.move)
     new_line = "cd #{Path.join(c.new, "worktrees/w1")}\n"
     assert File.read!(Path.join(c.new, "big.log")) == String.duplicate(new_line, n)
+  end
+
+  test "the verify holds only rows that may run or resume, inside the trees, to their folder",
+       c do
+    gone = &Path.join(c.old, "worktrees/gone-#{&1}")
+
+    # A long-used home: rows that never resume, whose worktrees were removed on purpose, and a
+    # row of another host's folder.
+    db(Path.join(c.old, "caf.db"), [
+      {"INSERT INTO agents VALUES ('e', NULL, NULL, ?1, NULL, 'ended', 's-e')", [gone.(1)]},
+      {"INSERT INTO agents VALUES ('r', NULL, NULL, ?1, NULL, 'refused', NULL)", [gone.(2)]},
+      {"INSERT INTO agents VALUES ('d', NULL, NULL, ?1, NULL, 'declared', NULL)", [gone.(3)]},
+      {"INSERT INTO agents VALUES ('s', NULL, NULL, ?1, NULL, 'stopped', NULL)", [gone.(4)]},
+      "INSERT INTO agents VALUES ('far', NULL, NULL, '/elsewhere/w', NULL, 'stopped', 's-f')",
+      {"INSERT INTO agents VALUES ('keep', NULL, NULL, ?1, NULL, 'stopped', 's-k')", [gone.(5)]}
+    ])
+
+    {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+
+    assert Enum.filter(actions, &match?({:cwd_missing, _, _}, &1)) == [
+             {:cwd_missing, "keep", gone.(5)}
+           ]
+
+    new_gone = Path.join(c.new, "worktrees/gone-5")
+
+    assert HomeMove.run(c.move) ==
+             {:refused, {"verify", {:verify_failed, [{:cwd_missing, "keep", new_gone}]}}}
+
+    # The operator ends that agent, as the app's end does; the verify then passes.
+    db(Path.join(c.new, "caf.db"), ["UPDATE agents SET status = 'ended' WHERE name = 'keep'"])
+    assert {:ok, steps} = HomeMove.run(c.move)
+    assert {"verify", :passed} in steps
+  end
+
+  test "an open job refuses the move, and the refusal says how to end it", c do
+    db(Path.join(c.old, "caf.db"), [
+      "INSERT INTO jobs VALUES ('j3', 'asked', NULL, '', 'run-9', NULL)",
+      "INSERT INTO jobs VALUES ('j4', 'starting', NULL, 'pool-2', 'run-8', 1700000000000)"
+    ])
+
+    assert {:refused, {:not_drained, running}} = refused = HomeMove.run(c.move)
+
+    assert running == [
+             {:job, "j3", "asked", %{host: "", run: "run-9", deadline: nil, ends: :app_start}},
+             {:job, "j4", "starting",
+              %{host: "pool-2", run: "run-8", deadline: 1_700_000_000_000, ends: :cancel}}
+           ]
+
+    assert [asked, starting] = Mix.Tasks.Caf.Move.not_drained(refused)
+    assert asked =~ "end job j3 (asked, run run-9): start the app once and stop it"
+    assert starting =~ "end job j4 (starting, host pool-2, run run-8, deadline 1700000000000)"
+    assert starting =~ "cancel it"
+    refute File.exists?(c.new)
+  end
+
+  test "a binary file that holds the old path is listed, kept and journaled", c do
+    beam = Path.join(c.w1, "_build/dev/lib/app/ebin/app.beam")
+    File.mkdir_p!(Path.dirname(beam))
+    # The old path across the first megabyte's end, where a read in pieces must still find it.
+    content = <<"FOR1", 0>> <> String.duplicate("x", 1_048_560) <> <<0>> <> c.w1 <> <<0>>
+    File.write!(beam, content)
+    File.write!(Path.join(c.w1, "plain.bin"), <<0, 1, 2>>)
+
+    {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+
+    assert Enum.filter(actions, &match?({:binary, _, _}, &1)) == [
+             {:binary, Path.join(c.w1, "_build"), 1}
+           ]
+
+    assert {:ok, steps} = HomeMove.run(c.move)
+    new_build = Path.join(c.new, "worktrees/w1/_build")
+    {"rewrite", rewrite} = List.keyfind(steps, "rewrite", 0)
+    assert rewrite.binary_left == [{:binary, new_build, 1}]
+    assert {"verify", :passed} in steps
+    assert File.read!(Path.join(new_build, "dev/lib/app/ebin/app.beam")) == content
+
+    {:ok, %{entries: entries}} = Journal.read(Journal.path(c.new))
+    assert %{"kind" => "binary", "path" => ^new_build, "n" => 1} = List.last(entries)
+
+    assert Mix.Tasks.Caf.Move.line({:binary, new_build, 1}) =~ "mix compile --force"
+  end
+
+  test "the repair repacks a checkout whose objects are hard-linked, and the verify reads owners",
+       c do
+    source = Path.join(c.root, "source")
+    clone = Path.join(c.old, "checkouts/clone")
+
+    git = fn dir, args ->
+      {_, 0} = System.cmd(program!(:git), ["-C", dir | args], env: @git_env)
+    end
+
+    File.mkdir_p!(source)
+    git.(source, ["init", "-q", "-b", "main"])
+    File.write!(Path.join(source, "README"), "a source\n")
+    git.(source, ["add", "README"])
+    git.(source, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"])
+    git.(c.root, ["clone", "-q", source, clone])
+    linked = Files.linked_objects(clone)
+    assert linked > 0
+
+    {:ok, %{actions: actions}} = HomeMove.plan(c.move)
+    assert {:repack, clone, linked} in actions
+    objects = Path.join(clone, ".git/objects")
+
+    refute Enum.any?(
+             actions,
+             &(match?({:hardlinked, _}, &1) and String.starts_with?(elem(&1, 1), objects))
+           )
+
+    assert {:ok, steps} = HomeMove.run(c.move)
+    new_clone = Path.join(c.new, "projects/clone")
+    {"repair", repaired} = List.keyfind(steps, "repair", 0)
+    assert {new_clone, 0, linked} in repaired
+    assert Files.linked_objects(new_clone) == 0
+    assert Files.linked_objects(source) == 0
+    git.(new_clone, ["fsck", "--no-progress"])
+    git.(source, ["fsck", "--no-progress"])
+
+    # The verify reads each entry's owner: this VM's user and group own them all, and another
+    # owner would be named.
+    move = %{c.move | chown: true}
+    assert HomeMove.problems(move) == {:ok, []}
+    {uid, gid} = ids()
+    readme = Path.join(new_clone, "README")
+    assert {:not_owned, readme, uid, gid} in Files.not_owned([new_clone], uid + 1, gid)
   end
 
   defp fifo(path, modes, fun), do: File.open!(path, [:raw, :binary | modes], fun)

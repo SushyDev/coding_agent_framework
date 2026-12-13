@@ -140,6 +140,7 @@ defmodule Mix.Tasks.Caf.Move do
         Mix.shell().info("")
         Mix.shell().info("counts: " <> counts(actions))
         Mix.shell().info("check: " <> inspect(check))
+        Enum.each(not_drained(check), &Mix.shell().info(&1))
         Mix.shell().info("dry run: nothing changed; --apply runs it")
 
       other ->
@@ -152,7 +153,12 @@ defmodule Mix.Tasks.Caf.Move do
       {:ok, steps} ->
         Enum.each(steps, fn {step, what} -> Mix.shell().info("#{step}: #{inspect(what)}") end)
 
+        for {"rewrite", %{binary_left: binaries}} <- steps,
+            binary <- binaries,
+            do: Mix.shell().info(line(binary))
+
       other ->
+        Enum.each(not_drained(other), &Mix.shell().info(&1))
         Mix.raise("caf.move: #{inspect(other, limit: 1_000)}")
     end
   end
@@ -179,8 +185,49 @@ defmodule Mix.Tasks.Caf.Move do
   def line({:hardlinked, path}), do: "leave #{path} alone: another name links to it"
   def line({:mount_skipped, path}), do: "skip #{path}: a mount point, not walked"
 
+  def line({:binary, folder, n}),
+    do:
+      "leave #{folder}: #{n} binary files hold an old path, not rewritten; " <>
+        "rebuild it as the user (mix deps.get, mix compile --force)"
+
+  def line({:repack, repo, n}),
+    do: "repack #{repo}: #{n} git objects have another name, by hard links"
+
+  def line({:cwd_missing, name, cwd}),
+    do: "agent #{name}: its folder #{cwd} is gone, and the verify refuses it; end the agent first"
+
   def line({:chown_skipped, tree}), do: "chown #{tree} skipped"
   def line({:remove, old}), do: "remove #{old} (only with --remove-old, after a verify passed)"
+
+  @doc """
+  What to end before the move, one line each, from a `{:not_drained, running}` refusal, a run's
+  or the dry run's check; nothing for any other answer.
+  """
+  def not_drained({:refused, {:not_drained, running}}), do: Enum.map(running, &ending/1)
+  def not_drained(_other), do: []
+
+  defp ending({:job, id, state, %{ends: :app_start} = job}),
+    do:
+      "end job #{id} (#{state}#{on(job)}): start the app once and stop it; " <>
+        "its start marks the job interrupted, as nothing of it reached a host"
+
+  defp ending({:job, id, state, %{ends: :cancel} = job}),
+    do:
+      "end job #{id} (#{state}#{on(job)}): with the app started, cancel it " <>
+        "(Jobs.cancel/2, or its run's cancel) or let it reach its deadline; " <>
+        "stop the app once its row reads ended"
+
+  defp ending({:home_held, lock}), do: "stop the app that holds #{lock}"
+  defp ending({kind, name, pid}), do: "stop #{kind} #{name} (pid #{pid})"
+
+  defp ending({kind, name, pid, :unknown}),
+    do: "stop #{kind} #{name} (pid #{pid}), or show that it does not run: ps could not judge it"
+
+  defp on(job) do
+    [host: job.host, run: job.run, deadline: job.deadline]
+    |> Enum.reject(&(elem(&1, 1) in [nil, ""]))
+    |> Enum.map_join(fn {key, value} -> ", #{key} #{value}" end)
+  end
 
   @doc false
   def counts(actions) do

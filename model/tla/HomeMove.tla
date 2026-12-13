@@ -27,6 +27,14 @@
 (* run does it again, and a path already rewritten holds no old prefix to  *)
 (* rewrite. The repair and the chown are each one idempotent step.         *)
 (*                                                                         *)
+(* Hard links (F-601): a checkout cloned from a local path shares git's    *)
+(* objects by hard links, maybe with a folder outside the trees, and the   *)
+(* chown leaves a file another name links to alone. So the repair also     *)
+(* repacks each checkout that has them, which gives each object one name.  *)
+(* The verify reads every entry's owner: another hard-linked file, which   *)
+(* no repack reaches, refuses it until the operator gives it to caf by     *)
+(* hand (OwnByHand).                                                       *)
+(*                                                                         *)
 (* The hold: a run takes both homes' `home.lock` at its check and keeps    *)
 (* it to its end; a run that dies gives it back with its process. An app   *)
 (* takes the same lock to start, so the tree cannot start (Wake) under a   *)
@@ -58,7 +66,9 @@ Breaks == {
     "RemoveUnverified", \* the old place is removed before a verify passed
     "CheckOnce",        \* the check runs only on the first start, not on each resume
     "NoHold",           \* the run checks the lock and lets it go, not holding it to its end
-    "RemoveBlind"       \* the remove deletes the old place whole, a later write in it included
+    "RemoveBlind",      \* the remove deletes the old place whole, a later write in it included
+    "NoRepack",         \* the repair does not repack: hard-linked objects keep their old owner
+    "VerifyBlind"       \* the verify reads that the chown ran, not each entry's owner
 }
 
 ASSUME Break \in Breaks
@@ -81,7 +91,8 @@ VARIABLES
     loc,      \* t -> one of Places
     rw,       \* the rewrite: "no", "part" or "yes"
     fixed,    \* git's worktrees repaired
-    owned,    \* the trees given to caf
+    linked,   \* the files another name links to: git's "objects", or "other" files
+    owned,    \* the chown: "no", "part" (it left a hard-linked file alone) or "yes"
     journal,  \* the steps whose end the journal holds (and "check" under CheckOnce)
     pc,       \* "idle" (no run), "check", or the step the run does
     held,     \* the run holds both homes' `home.lock`
@@ -92,8 +103,8 @@ VARIABLES
     wakes,    \* how many times the operator started the tree again
     writes    \* how many writes at an old place
 
-vars == <<fs, loc, rw, fixed, owned, journal, pc, held, live, extra, lostWrite, crashes, wakes,
-          writes>>
+vars == <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite, crashes,
+          wakes, writes>>
 
 Moved(t) == loc[t] \in {"both", "new"}
 
@@ -102,13 +113,22 @@ Whole ==
     /\ \A t \in Trees : Moved(t)
     /\ rw = "yes"
     /\ fixed
-    /\ owned
+    /\ owned = "yes"
+
+\* What the verify finds whole. VerifyBlind: it reads that the chown ran, not each owner.
+Verified ==
+    IF Break = "VerifyBlind"
+    THEN /\ \A t \in Trees : Moved(t)
+         /\ rw = "yes"
+         /\ fixed
+         /\ owned # "no"
+    ELSE Whole
 
 \* What each step's end means, as the files show it.
 Holds(s) ==
     CASE s = "rewrite" -> rw = "yes"
       [] s = "repair" -> fixed
-      [] s = "chown" -> owned
+      [] s = "chown" -> owned # "no"
       [] s = "verify" -> Whole
       [] s = "remove" -> \A t \in Trees : loc[t] = "new" /\ ~extra[t]
       [] OTHER -> \E t \in Trees : s = MoveOf[t] /\ Moved(t)
@@ -122,6 +142,9 @@ NextStep(j) ==
 
 Finished == "remove" \in journal
 
+\* What the step's own check finds: the verify's is `Verified`.
+Passes(s) == IF s = "verify" THEN Verified ELSE Holds(s)
+
 \* The run ends: its process lets go of the locks.
 End == /\ pc' = "idle"
        /\ held' = FALSE
@@ -133,7 +156,8 @@ Init ==
     /\ loc = [t \in Trees |-> "old"]
     /\ rw = "no"
     /\ fixed = FALSE
-    /\ owned = FALSE
+    /\ linked \in SUBSET {"objects", "other"}
+    /\ owned = "no"
     /\ journal = {}
     /\ pc = "idle"
     /\ held = FALSE
@@ -148,8 +172,8 @@ Init ==
 Start ==
     /\ pc = "idle"
     /\ pc' = "check"
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, held, live, extra, lostWrite, crashes,
-                   wakes, writes>>
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, held, live, extra, lostWrite,
+                   crashes, wakes, writes>>
 
 \* The check: the run takes both homes' locks, which a live tree holds, and the tree is drained.
 \* Refused otherwise, having changed nothing. Under CheckOnce, a journal that holds "check"
@@ -164,7 +188,8 @@ Check ==
                THEN End
                ELSE /\ pc' = NextStep(journal)
                     /\ held' = (Break # "NoHold")
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
 \* A move's work: a rename within one filesystem, else a copy under a partial name, then (once
 \* compared with the old) renamed into place.
@@ -173,28 +198,32 @@ Move(t) ==
     /\ \/ loc[t] = "old" /\ fs[t] = "same" /\ loc' = [loc EXCEPT ![t] = "new"]
        \/ loc[t] = "old" /\ fs[t] = "cross" /\ loc' = [loc EXCEPT ![t] = "partial"]
        \/ loc[t] = "partial" /\ loc' = [loc EXCEPT ![t] = "both"]
-    /\ UNCHANGED <<fs, rw, fixed, owned, journal, pc, held, live, extra, lostWrite, crashes,
-                   wakes, writes>>
+    /\ UNCHANGED <<fs, rw, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
+                   crashes, wakes, writes>>
 
 Rewrite ==
     /\ pc = "rewrite"
     /\ rw # "yes"
     /\ rw' = IF rw = "no" THEN "part" ELSE "yes"
-    /\ UNCHANGED <<fs, loc, fixed, owned, journal, pc, held, live, extra, lostWrite, crashes,
-                   wakes, writes>>
+    /\ UNCHANGED <<fs, loc, fixed, linked, owned, journal, pc, held, live, extra, lostWrite,
+                   crashes, wakes, writes>>
 
+\* `git worktree repair`, and a repack of each checkout whose objects are hard-linked (NoRepack:
+\* no repack), in one idempotent step.
 Repair ==
     /\ pc = "repair"
     /\ ~fixed
     /\ fixed' = TRUE
-    /\ UNCHANGED <<fs, loc, rw, owned, journal, pc, held, live, extra, lostWrite, crashes,
-                   wakes, writes>>
+    /\ linked' = IF Break = "NoRepack" THEN linked ELSE linked \ {"objects"}
+    /\ UNCHANGED <<fs, loc, rw, owned, journal, pc, held, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
+\* The chown leaves a file another name links to alone.
 Chown ==
     /\ pc = "chown"
-    /\ ~owned
-    /\ owned' = TRUE
-    /\ UNCHANGED <<fs, loc, rw, fixed, journal, pc, held, live, extra, lostWrite, crashes,
+    /\ owned = "no"
+    /\ owned' = IF linked = {} THEN "yes" ELSE "part"
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, journal, pc, held, live, extra, lostWrite, crashes,
                    wakes, writes>>
 
 \* The remove, after the verify again in the same run. The old place of a tree copied across
@@ -203,7 +232,7 @@ Chown ==
 \* rename left no old place, but a write may make one again. RemoveUnverified: at any step.
 Remove(t) ==
     /\ IF Break = "RemoveUnverified" THEN pc \notin {"idle", "check"}
-                                     ELSE pc = "remove" /\ Holds("verify")
+                                     ELSE pc = "remove" /\ Verified
     /\ loc[t] \in {"partial", "both"} \/ extra[t]
     /\ IF extra[t] /\ Break # "RemoveBlind"
        THEN /\ End
@@ -214,14 +243,14 @@ Remove(t) ==
             /\ extra' = [extra EXCEPT ![t] = FALSE]
             /\ lostWrite' = (lostWrite \/ extra[t])
             /\ UNCHANGED <<pc, held>>
-    /\ UNCHANGED <<fs, rw, fixed, owned, journal, live, crashes, wakes, writes>>
+    /\ UNCHANGED <<fs, rw, fixed, linked, owned, journal, live, crashes, wakes, writes>>
 
 \* A step whose work is done writes its end to the journal, and the run goes on to the next
 \* (JournalFirst: written before the work). The verify that finds the trees not whole is
 \* refused, and the run ends with the journal as it was.
 Mark ==
     /\ pc \in Steps
-    /\ IF Holds(pc) \/ (Break = "JournalFirst" /\ pc # "verify")
+    /\ IF Passes(pc) \/ (Break = "JournalFirst" /\ pc # "verify")
        THEN /\ journal' = journal \cup {pc}
             /\ IF NextStep(journal') = "done"
                THEN End
@@ -230,7 +259,8 @@ Mark ==
        ELSE /\ pc = "verify"
             /\ End
             /\ UNCHANGED journal
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, live, extra, lostWrite, crashes, wakes, writes>>
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
 \* The run dies anywhere: what it wrote stays, a partial copy and a rewrite half done included.
 Crash ==
@@ -238,7 +268,8 @@ Crash ==
     /\ crashes < MaxCrash
     /\ End
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, live, extra, lostWrite, wakes, writes>>
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, live, extra, lostWrite, wakes,
+                   writes>>
 
 \* The operator starts the tree again, at any time: the app takes the lock a run holds, and is
 \* refused while it does. At any time, the operator stops it.
@@ -249,13 +280,13 @@ Wake ==
     /\ ~live
     /\ live' = TRUE
     /\ wakes' = wakes + 1
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, pc, held, extra, lostWrite, crashes,
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite, crashes,
                    writes>>
 
 Drain ==
     /\ live
     /\ live' = FALSE
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, pc, held, extra, lostWrite, crashes,
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, pc, held, extra, lostWrite, crashes,
                    wakes, writes>>
 
 \* Something is written at a tree's old place after the tree moved.
@@ -265,7 +296,7 @@ WriteOld(t) ==
     /\ writes < MaxWrite
     /\ extra' = [extra EXCEPT ![t] = TRUE]
     /\ writes' = writes + 1
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, pc, held, live, lostWrite, crashes,
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite, crashes,
                    wakes>>
 
 \* The operator deals with what the remove refused: moves it away, by hand.
@@ -273,8 +304,17 @@ Clear(t) ==
     /\ extra[t]
     /\ pc = "idle"
     /\ extra' = [extra EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<fs, loc, rw, fixed, owned, journal, pc, held, live, lostWrite, crashes,
+    /\ UNCHANGED <<fs, loc, rw, fixed, linked, owned, journal, pc, held, live, lostWrite, crashes,
                    wakes, writes>>
+
+\* The operator gives the files the verify named to caf, by hand.
+OwnByHand ==
+    /\ pc = "idle"
+    /\ owned = "part"
+    /\ owned' = "yes"
+    /\ linked' = {}
+    /\ UNCHANGED <<fs, loc, rw, fixed, journal, pc, held, live, extra, lostWrite, crashes, wakes,
+                   writes>>
 
 Done ==
     /\ Finished
@@ -283,11 +323,12 @@ Done ==
 
 Next ==
     \/ Start \/ Check \/ Rewrite \/ Repair \/ Chown \/ Mark \/ Crash \/ Wake \/ Drain \/ Done
+    \/ OwnByHand
     \/ \E t \in Trees : Move(t) \/ Remove(t) \/ WriteOld(t) \/ Clear(t)
 
 \* The operator starts the tool again while the move is not finished; a second apply after it
-\* is a no-op, which the spec shows as Start and Check alone. The operator's Clear is strong:
-\* a run that starts again keeps it from being enabled for good.
+\* is a no-op, which the spec shows as Start and Check alone. The operator's Clear and
+\* OwnByHand are strong: a run that starts again keeps them from being enabled for good.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(~Finished /\ Start)
@@ -295,6 +336,7 @@ Spec ==
     /\ WF_vars(Drain)
     /\ WF_vars(Rewrite) /\ WF_vars(Repair) /\ WF_vars(Chown) /\ WF_vars(Mark)
     /\ \A t \in Trees : WF_vars(Move(t)) /\ WF_vars(Remove(t)) /\ SF_vars(Clear(t))
+    /\ SF_vars(OwnByHand)
 
 -----------------------------------------------------------------------------
 
@@ -303,7 +345,8 @@ TypeOK ==
     /\ loc \in [Trees -> Places]
     /\ rw \in {"no", "part", "yes"}
     /\ fixed \in BOOLEAN
-    /\ owned \in BOOLEAN
+    /\ linked \subseteq {"objects", "other"}
+    /\ owned \in {"no", "part", "yes"}
     /\ journal \subseteq Steps \cup {"check"}
     /\ pc \in Steps \cup {"idle", "check"}
     /\ held \in BOOLEAN
@@ -329,9 +372,15 @@ CopyOnlyAcross == \A t \in Trees : loc[t] \in {"partial", "both"} => fs[t] = "cr
 \* The remove never deletes what was written at an old place after the move.
 NoLostWrite == ~lostWrite
 
+\* A verify that passed found every file given to caf, a hard-linked one included.
+VerifiedOwned == "verify" \in journal => owned = "yes"
+
+\* The chown never meets a hard-linked git object: the repair repacked it.
+ObjectsRepacked == owned # "no" => "objects" \notin linked
+
 \* Once finished, a run changes nothing.
 SecondRunNoOp ==
-    [][Finished => UNCHANGED <<loc, rw, fixed, owned, journal>>]_vars
+    [][Finished => UNCHANGED <<loc, rw, fixed, linked, owned, journal>>]_vars
 
 \* The move finishes: every tree at its new place alone, verified and the old removed.
 Finishes == <>(Finished /\ \A t \in Trees : loc[t] = "new")
