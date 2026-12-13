@@ -2408,6 +2408,20 @@ host lost while the run made it, before any step: the operator removes it and ru
 other is one edited by hand: the operator puts back its `plan` line, as the dry run of the same
 move would write it, and keeps its other lines.
 
+A dry run can also run on a snapshot, so whoever reads its report never reads the live trees
+(F-602). The operator's user runs `mix caf.move.snapshot` with the move's config and an `--out`
+folder outside every tree (`HomeMove.Snapshot`). It copies `caf.db` through `VACUUM INTO` from
+a read-only connection, git's `.git` files, `HEAD`, `index`, `commondir`, `gitdir` and the
+`[core]` and `[extensions]` sections of `config`, and makes every other entry a placeholder of
+its type: a text file holds one line per old prefix it holds, another SQLite file as many rows
+per column. A Claude Code config folder gives only its `.claude.json`'s project keys and the
+names in its `projects/`; no credential, transcript or other field is copied. A manifest lists
+every entry, and `snapshot.json` the mapping and what the snapshot cannot hold: each move's
+rename or copy, the mount points, and what is at each new place. Then `mix caf.move --snapshot
+DIR` with the same config runs the plan there, maps each path back, and prints the report
+(`HomeMove.Report`): the mapping, each problem with its path, its row or file and what the run
+would do or refuse, notes on what it cannot see, and the actions.
+
 A pool host is beaten (F-368; `Pool.tla`'s `Register`, `Beat`, `Late` and `Expire`). The app
 marks an entry of `hosts:` with `pool: true`, and the tree starts one `Hosts.Beat` for it after
 `Hosts`. The framework pulls the beat: no listener runs on the host. Each `pool.interval` the

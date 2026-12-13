@@ -29,7 +29,10 @@ defmodule Mix.Tasks.Caf.Move do
     * `--remove-old`: with `--apply`, remove what is left at the old places once a verify has
       passed;
     * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …);
-      a name that is no step is refused, `{:unknown_step, name}`.
+      a name that is no step is refused, `{:unknown_step, name}`;
+    * `--snapshot DIR`: dry-run on a snapshot `mix caf.move.snapshot` took of the same move, and
+      print the report of `CodingAgentFramework.HomeMove.Report`, also written to
+      `DIR/report.txt`; refused with `--apply`.
 
   `git`, `id`, `ps`, `chown` and `sync` are found on `PATH`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
@@ -50,7 +53,8 @@ defmodule Mix.Tasks.Caf.Move do
     config: :string,
     apply: :boolean,
     remove_old: :boolean,
-    until: :string
+    until: :string,
+    snapshot: :string
   ]
 
   @impl Mix.Task
@@ -61,18 +65,24 @@ defmodule Mix.Tasks.Caf.Move do
       do: Mix.raise("caf.move: unknown arguments #{inspect(rest ++ invalid)}")
 
     if opts[:remove_old] && !opts[:apply], do: Mix.raise("caf.move: --remove-old needs --apply")
+    if opts[:snapshot] && opts[:apply], do: Mix.raise("caf.move: --snapshot is a dry run")
 
     with {:ok, fields} <- fields(opts),
          {:ok, programs} <- programs(),
          {:ok, move} <- HomeMove.new(fields ++ [programs: programs]) do
-      if opts[:apply], do: apply_move(move, opts), else: dry_run(move)
+      cond do
+        opts[:snapshot] -> report(move, opts[:snapshot])
+        opts[:apply] -> apply_move(move, opts)
+        true -> dry_run(move)
+      end
     else
       other -> Mix.raise("caf.move: #{inspect(other)}")
     end
   end
 
-  defp fields(opts) do
-    flags = Keyword.drop(opts, [:config, :apply, :remove_old, :until])
+  @doc false
+  def fields(opts) do
+    flags = Keyword.drop(opts, [:config, :apply, :remove_old, :until, :snapshot, :out])
 
     case opts[:config] do
       nil -> {:ok, from_flags(opts)}
@@ -121,7 +131,8 @@ defmodule Mix.Tasks.Caf.Move do
   defp tree(old, new, %{"group_read" => false}), do: {old, new, group_read: false}
   defp tree(old, new, _json), do: {old, new}
 
-  defp programs do
+  @doc false
+  def programs do
     found =
       for name <- [:git, :id, :ps, :chown, :sync],
           into: %{},
@@ -141,6 +152,18 @@ defmodule Mix.Tasks.Caf.Move do
         Mix.shell().info("counts: " <> counts(actions))
         Mix.shell().info("check: " <> inspect(check))
         Mix.shell().info("dry run: nothing changed; --apply runs it")
+
+      other ->
+        Mix.raise("caf.move: #{inspect(other)}")
+    end
+  end
+
+  defp report(move, dir) do
+    case HomeMove.Report.dry_run(move, Path.expand(dir)) do
+      {:ok, report} ->
+        text = HomeMove.Report.format(report, &line/1)
+        File.write!(Path.join(Path.expand(dir), "report.txt"), text)
+        Mix.shell().info(text <> "dry run on the snapshot: nothing changed at the real places")
 
       other ->
         Mix.raise("caf.move: #{inspect(other)}")
