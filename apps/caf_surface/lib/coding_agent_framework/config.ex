@@ -1071,15 +1071,32 @@ defmodule CodingAgentFramework.Config do
   The options the tree starts part `key` with: its own wiring `opts`, and over it the
   config's `parts` for that key.
 
+  The order is fixed: the wiring `opts` the config does not set, in their own order, then the
+  config's options in the order `parts/0` declares them for the part, then any it does not
+  declare, sorted by name. A map lists atom keys in the order the VM made the atoms, so the
+  order is never taken from the map.
+
       iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
       ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
       ...>   env: %{path: "/bin"}, user: "me", parts: %{sampler: %{interval: 500}})
       iex> CodingAgentFramework.Config.options(c, :sampler, db: "caf.db", interval: 2_000)
       [db: "caf.db", interval: 500]
+      iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
+      ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+      ...>   env: %{path: "/bin"}, user: "me", parts: %{mover: %{resume_wait: 3, timeout: 1}})
+      iex> CodingAgentFramework.Config.options(c, :mover, db: "caf.db")
+      [db: "caf.db", timeout: 1, resume_wait: 3]
   """
   @spec options(t, atom, keyword) :: keyword
-  def options(%__MODULE__{parts: parts}, key, opts),
-    do: Keyword.merge(opts, Map.to_list(Map.get(parts, key, %{})))
+  def options(%__MODULE__{parts: parts}, key, opts) do
+    declared = Keyword.keys(Map.get(@parts, key, []))
+    # Declared options sort by their place in `parts/0`, the rest after them by name.
+    place = fn {name, _value} ->
+      {Enum.find_index(declared, &(&1 == name)) || length(declared), name}
+    end
+
+    Keyword.merge(opts, Enum.sort_by(Map.get(parts, key, %{}), place))
+  end
 
   # The first part or `{part, option}` out of shape, or nil.
   defp bad_part(parts) do
