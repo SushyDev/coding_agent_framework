@@ -5272,16 +5272,7 @@ The repo and its acts are the app's config, never the framework's code:
   (`HeldOnce`). The number is reserved (`repo_reservations`) until an act with `lands:
   folder`, for that folder, names a path whose last part begins with it (`K-12` begins
   `K-12-title.md`, not `K-123.md`), or until `hold` ms pass (`ReservedOnce`,
-  `EndsByLandOrDeadline`). A folder has one spelling, as reservations are keyed by it:
-  `facts/` or `./facts` is refused `{:bad_folder, folder}`.
-- **A land's check** (F-600, `LandsOwn`). After the clean, before a `lands:` act runs, each
-  of its path args' last part is checked in that folder. A path already at
-  `origin/<remote_branch>` is an edit, by any caller, and passes. A holder's first land of its
-  number is refused `{:taken_at_origin, path}` when a file of that number is already at origin:
-  someone else wrote it, and the land would replace it. A new path must begin with a number
-  handed out to its caller: else `{:not_reserved, name}`, or `{:reserved_by, other, key}` for
-  another caller's number. A refused land runs nothing. A holder may land its number past its
-  deadline, as no one else is ever handed it. A land ends only its caller's reservations.
+  `EndsByLandOrDeadline`).
 - **Rows and reach.** Each act, and each next number, is a row in `Acts` before it runs, with
   the caller, the repo, the act and its args, settled with its outcome. The operator reaches
   every repo, a main session the repos of its project, and a delegate only with `delegates:
