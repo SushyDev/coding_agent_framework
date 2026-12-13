@@ -200,13 +200,22 @@ defmodule CodingAgentFramework.Copies.Held do
   directory is handed to `refused` first, which marks the caller's row; a refused directory
   gives the turn back. Options: `:sync_timeout` (60 s), `:lock_wait` (30 s), `:reaper` and
   `:fetch` for the sync; `:clear`, paths on the host.
+
+  `:beside` (F-611, `model/tla/Beside.tla`), as `Copies.beside/2` answers it: sibling
+  checkouts, each synced first, in order, into its own copy of the project on the host,
+  `%{ctx.copy | name: name}`, under that copy's turn and lock as any sync, with the same
+  timeout and lock wait. A sibling's turn goes back once its sync completed, since nothing
+  starts in it; a cut sync keeps it as `Copies` does. A sibling whose take or sync is refused
+  refuses the run `{:refused, {:beside, name, reason}}`, handed to `refused` first, before the
+  run's own copy is taken; a sync refused before it began gives the turn back at once.
   """
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def ready(ctx, worktree, opts, refused) do
     sync_opts = copy_opts(opts) ++ [fetch: Keyword.get(opts, :fetch, [])]
 
-    with {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
+    with :ok <- siblings(ctx, Keyword.get(opts, :beside, []), copy_opts(opts), refused),
+         {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
          {:ok, synced} <-
            refuse(refused, Copies.sync(ctx.copies, ctx.copy, ctx.run, worktree, sync_opts)),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
@@ -229,6 +238,36 @@ defmodule CodingAgentFramework.Copies.Held do
       reaper: Keyword.get(opts, :reaper)
     ]
     |> Enum.reject(&is_nil(elem(&1, 1)))
+  end
+
+  # Each sibling in turn; the first refused or unknown ends the run, named.
+  defp siblings(ctx, beside, opts, refused) do
+    Enum.reduce_while(beside, :ok, fn %{name: name, path: path}, :ok ->
+      case sibling(ctx, %{ctx.copy | name: name}, path, opts) do
+        :ok -> {:cont, :ok}
+        {:refused, why} -> {:halt, refuse(refused, {:refused, {:beside, name, why}})}
+        {:unknown, why} -> {:halt, {:unknown, {:beside, name, why}}}
+      end
+    end)
+  end
+
+  # A sync's own refusal (`{:sync, _}`) has settled the turn: freed, or kept while its host side
+  # may still take the lock. Any other came before the sync began, so the turn is still `taken`
+  # and goes back here (Beside.tla's Unready): a sibling is every run's of the project.
+  defp sibling(ctx, copy, path, opts) do
+    with {:ok, :taken} <- Copies.take(ctx.copies, copy, ctx.run) do
+      case Copies.sync(ctx.copies, copy, ctx.run, path, opts ++ [fetch: []]) do
+        {:ok, _} ->
+          with {:ok, :given} <- Copies.give_back(ctx.copies, copy, ctx.run), do: :ok
+
+        {:refused, {:sync, _}} = refused ->
+          refused
+
+        other ->
+          Copies.give_back(ctx.copies, copy, ctx.run)
+          other
+      end
+    end
   end
 
   defp refuse(refused, {:refused, _} = refusal) do

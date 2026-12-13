@@ -10,7 +10,9 @@ defmodule CodingAgentFramework.Runs.Remote do
   <command>` there, with the host's environment. Nothing is fetched back but the paths the
   wrapper's `--fetch` names (F-304), relative to the worktree, which `Jobs.run/6` brings back
   once the end is read (its `fetch:`); the end line says how, `fetch done`, `fetch none` or
-  `fetch not_fetched <why>`, and `ended unknown` means nothing came back. A run no agent asks
+  `fetch not_fetched <why>`, and `ended unknown` means nothing came back. The checkouts the
+  wrapper's `--beside` names (F-611) go to the job as its `beside:`, synced beside the copy
+  before it. A run no agent asks
   for (the app's own, F-304) is placed by the wrapper's directory instead, when that is a
   folder the framework knows (`Runs.folder/2`), and refused `no_worktree` elsewhere.
 
@@ -177,6 +179,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       lease = %{class: ask.class, module: ask.agent, units: units}
       run_opts = [fetch: Map.get(ask, :fetch) || [], alone: true, first: ask[:first]]
       run_opts = run_opts ++ [forwards: Map.get(ask, :forwards, []), history: ask[:history]]
+      run_opts = run_opts ++ [beside: Map.get(ask, :beside) || []]
       job = %{where: where, worktree: place.worktree, argv: argv, lease: lease, opts: run_opts}
 
       st = %{conn: conn, jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil}
@@ -510,10 +513,22 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, {:bad, :forwards}} ->
         done(st, "refused bad_forwards -")
 
+      # F-611: a sibling out of shape, or one whose take or sync was refused; nothing ran. The
+      # reason is one word, so the wrapper prints it whole.
+      {:refused, {:bad_beside, _path, why}} ->
+        done(st, "refused bad_beside:#{why} -")
+
+      {:refused, {:beside, name, why}} ->
+        done(st, "refused beside:#{name}:#{beside_word(why)} -")
+
       {:refused, why} ->
         done(st, "refused #{Runs.Plug.word(why)} -")
     end
   end
+
+  # A sibling's refusal as one word: a cut sync says how (`sync_lock`, `sync_status`, …).
+  defp beside_word({:sync, why}), do: "sync_" <> Runs.Plug.word(why)
+  defp beside_word(why), do: Runs.Plug.word(why)
 
   # The run asks the pool again, as its next job (F-366's new-5, F-371's new-3): never once the
   # run has its end, which is then the wrapper's, and never past the caller's deadline. A job

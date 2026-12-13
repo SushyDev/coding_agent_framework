@@ -330,6 +330,14 @@ defmodule CodingAgentFramework.Jobs do
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
   :run}}` before any row.
 
+  `:beside` (F-611, `model/tla/Beside.tla`): absolute paths of sibling checkouts on this
+  machine, which a build in the copy reads beside its own top level. Each is synced into the
+  copy of the project named by its last folder, `<dir>/copies/<project>/<name>` on the job's
+  host, before the job's own copy (`CodingAgentFramework.Copies.Held.ready/4`). One out of
+  shape, named as the job's own copy, or named twice is `{:refused, {:bad_beside, path, why}}`
+  before any row (`CodingAgentFramework.Copies.beside/2`); a sibling whose take or sync is
+  refused refuses the job `{:refused, {:beside, name, reason}}`, and nothing ran.
+
   `:forwards` (F-330, `CodingAgentFramework.Jobs.Forwards`): sockets of this machine the job
   reaches on its host, each `%{unix: path, env: env}` or `%{tcp: {host, port}, env: env}`,
   `env` the `{name, value}` pairs the job reads it from (`:path`, `:dir`, `:host`, `:port`, or
@@ -408,6 +416,7 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.check(db),
          :ok <- history_key(history),
          :ok <- run_name(run),
+         {:ok, beside} <- Copies.beside(Keyword.get(opts, :beside, []), where.name),
          {:ok, config} <- call(jobs, :config),
          {:ok, digest} <- digest(db, config.instance, id, worktree),
          {:ok, ask} <- lease_request(config, id, where, opts),
@@ -420,7 +429,8 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
-         {:ok, %{record: record}} <- Held.ready(ctx, worktree, opts, refused),
+         ready = Keyword.put(opts, :beside, beside),
+         {:ok, %{record: record}} <- Held.ready(ctx, worktree, ready, refused),
          :ok <- keep_record(jobs, id, record),
          {:ok, db_env} <- database(jobs, config, ctx, {id, where}, {db, digest}, opts),
          :ok <- fence(jobs, ctx, id, lease),

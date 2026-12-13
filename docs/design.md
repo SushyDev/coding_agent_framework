@@ -546,7 +546,8 @@ framework's hooks deciding:
     (`caf_shell`): each symlink followed as the kernel does, `..` taken out against the physical
     folder reached, and a link loop `{:error, :loop}`. The directory is the wrapper's `$PWD`, a form field the plug cannot check,
     but only a process that reads the secret asks, and the plug syncs the known folder, never
-    the one named, so a caller cannot make it copy any other. The command runs
+    the one named, so a caller cannot make it copy any other as the run's tree. The checkouts
+    `--beside` names are synced as named (below, F-611's new-4). The command runs
     as `sh -c` at the wrapper's directory relative to the worktree, with the host's
     environment. Nothing is fetched back but the paths the wrapper names, `caf-run --fetch
     out/events.json …` (repeated, F-304), relative to the worktree, an absolute one or one with
@@ -554,6 +555,16 @@ framework's hooks deciding:
     is read (`fetch:`), and the wrapper prints `caf-run: fetch done`, `none` or `not_fetched
     <why>` (a conflict, a cut, an end unknown). A run on the workstation fetches nothing: its
     files are already there. The job's lease is that host's slot, its row the holder;
+  - **siblings beside** (F-611, `Beside.tla`): a build may read sibling checkouts beside its
+    own top level. `caf-run --beside <checkout>` (repeated) names absolute paths of checkouts
+    on the workstation, and before the job each is synced by `Copies.sync/5` into the copy
+    named by its last folder, `copies/<project>/<name>`, beside the run's own copy on that
+    host: under that copy's turn and lock, with the same push, reset and rsync, the turn given
+    back once its sync completed. One out of shape, named as the run's own copy, or named
+    twice is refused `bad_beside:<why>` before any row; a sibling whose take or sync is refused
+    refuses the run `beside:<name>:<why>`, and nothing ran. A sibling copy is every run's of
+    the project on that host, so a sibling whose turn another run holds refuses the run
+    `turn_held` at once, as a run's own copy does. A run on the workstation ignores them;
   - **the stream**: the plug reads the job's log from an offset every second (one ssh
     connection each) and sends it line by line, and the wrapper prints it on its output (the
     job's output and errors as one).
@@ -5455,6 +5466,13 @@ from the host once the connection comes back. Its second part (F-72) adds the fe
 against edits made during the job, the host side of a sync under the copy's lock, and the
 wrapper's end of a job's group: no edit is lost, one sync writes the copy at a time, and nothing
 of a job writes in the copy once its end is read.
+
+`Beside.tla` (F-611) models a run's sibling copies, synced before its job: two runs that meet
+on one sibling, a drop that cuts a sync, a sync refused before it began, the lock's deadline and
+a restart. Invariants: `StartsAfterSiblings` (a job starts only once the run synced each of its
+siblings and its own copy), `WritesUnderTurn` (only the turn's holder writes a copy on the host,
+so a cut sibling sync's host side never writes under another run's turn) and `OneTurnPerRun`;
+properties `RunsEnd` and `TurnsGoBack` (a turn taken, cut or synced is free again later).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's
