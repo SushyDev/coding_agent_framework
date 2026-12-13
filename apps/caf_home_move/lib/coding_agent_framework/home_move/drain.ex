@@ -12,8 +12,13 @@ defmodule CodingAgentFramework.HomeMove.Drain do
       is `{:agent, name, pid}` or `{:service, name, pid}`; one `ps` cannot judge (no start time,
       a failed read) is the same with `:unknown` added, as it may run. A pid another program
       took since is not the row's.
-    * **Jobs**, by their row: a job `asked`, `starting` or `running` is `{:job, id, state}`. A
-      job's row names no pid, and it may run on another host.
+    * **Jobs**, by their row: a job `asked`, `starting` or `running` is `{:job, id, state,
+      facts}`, as a job's row names no pid, and it may run on another host. `facts` holds the
+      row's `host`, `run` and `deadline` (wall-clock ms), and `ends`, what ends it: `:app_start`
+      for a job `asked`, as nothing of it reached a host and an app's start marks the row
+      `interrupted`; `:cancel` for one `starting` or `running`, which an app ends by
+      `CodingAgentFramework.Jobs.cancel/2` (a run's own cancel, `cancel=run-<id>`), or which
+      ends at its deadline, its end read from its host by an app. The move ends no job itself.
 
       CodingAgentFramework.HomeMove.Drain.check("/home/me/agents", "/run/current-system/sw/bin/ps")
       #=> :ok, or {:refused, {:not_drained, [{:agent, "builder", 4242}]}}
@@ -132,15 +137,36 @@ defmodule CodingAgentFramework.HomeMove.Drain do
              []
            ),
          {:ok, jobs} <-
-           select(
+           maps(
              db,
              "jobs",
-             "SELECT id, state FROM jobs WHERE state IN (?1, ?2, ?3)",
+             "SELECT * FROM jobs WHERE state IN (?1, ?2, ?3)",
              @open_jobs
            ) do
       {:ok, %{agents: agents, services: services, jobs: jobs}}
     else
       {:error, reason} -> {:unknown, {:sqlite, reason}}
+    end
+  end
+
+  # A job's rows as maps by their columns, as an older file lacks some of them.
+  defp maps(db, table, sql, args) do
+    case select(db, table, sql, args) do
+      {:ok, []} ->
+        {:ok, []}
+
+      {:ok, rows} ->
+        with {:ok, stmt} <- Sqlite3.prepare(db, sql) do
+          try do
+            with {:ok, columns} <- Sqlite3.columns(db, stmt),
+                 do: {:ok, Enum.map(rows, &Map.new(Enum.zip(columns, &1)))}
+          after
+            Sqlite3.release(db, stmt)
+          end
+        end
+
+      error ->
+        error
     end
   end
 
@@ -176,7 +202,18 @@ defmodule CodingAgentFramework.HomeMove.Drain do
           state in [:live, :unknown],
           do: if(state == :live, do: {kind, name, pid}, else: {kind, name, pid, :unknown})
 
-    running ++ for [id, state] <- jobs, do: {:job, id, state}
+    running ++ for job <- jobs, do: job(job)
+  end
+
+  defp job(%{"id" => id, "state" => state} = row) do
+    facts = %{
+      host: row["host"],
+      run: row["run"],
+      deadline: row["deadline"],
+      ends: if(state == "asked", do: :app_start, else: :cancel)
+    }
+
+    {:job, id, state, facts}
   end
 
   defp liveness([], _ps), do: %{}

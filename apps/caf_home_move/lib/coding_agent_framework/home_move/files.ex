@@ -795,6 +795,120 @@ defmodule CodingAgentFramework.HomeMove.Files do
   end
 
   @doc """
+  The binary files under `roots` that hold an old prefix of `mapping` as bytes, which the move
+  neither rewrites nor verifies (F-601): a compiled build's files and manifests, or a native
+  library. Grouped by the nearest folder named `_build` or `deps`, as `{:binary, folder, n}`
+  with how many of its files hold one (rebuilt by `mix deps.get` and `mix compile --force`);
+  any other is `{:binary, path, 1}`. `skip` names paths not read. Reads each file a megabyte at
+  a time and stops at the first prefix found; `.git/objects` is not read.
+
+      CodingAgentFramework.HomeMove.Files.binaries(["/var/lib/caf/agents"], mapping)
+      #=> [{:binary, "/var/lib/caf/agents/projects/app/_build", 412}]
+  """
+  @spec binaries([String.t()], mapping, [String.t()]) :: [{:binary, String.t(), pos_integer}]
+  def binaries(roots, mapping, skip \\ []) do
+    pattern = regex(expand(mapping))
+    longest = mapping |> expand() |> Enum.map(&byte_size(elem(&1, 0))) |> Enum.max(fn -> 0 end)
+
+    found =
+      for root <- roots, reduce: [] do
+        acc ->
+          walk(
+            root,
+            acc,
+            fn path, stat, acc ->
+              if stat.type == :regular and kind(path) == :binary and
+                   bytes_hold?(path, pattern, longest),
+                 do: [path | acc],
+                 else: acc
+            end,
+            skip: skip
+          )
+      end
+
+    found
+    |> Enum.reverse()
+    |> Enum.group_by(&build_folder/1)
+    |> Enum.map(fn {folder, paths} -> {:binary, folder, length(paths)} end)
+    |> Enum.sort()
+  end
+
+  # A match may cross a megabyte's end: each read keeps the last bytes before it, as many as the
+  # longest prefix and its two boundary bytes.
+  defp bytes_hold?(path, pattern, longest) do
+    File.open!(path, [:read, :binary], fn io -> bytes_hold?(io, pattern, longest + 2, "") end)
+  end
+
+  defp bytes_hold?(io, pattern, keep, carry) do
+    case IO.binread(io, @chunk) do
+      data when is_binary(data) ->
+        buffer = carry <> data
+
+        Regex.match?(pattern, buffer) or bytes_hold?(io, pattern, keep, tail(buffer, keep))
+
+      :eof ->
+        false
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "read", path: inspect(io)
+    end
+  end
+
+  defp tail(buffer, keep) when byte_size(buffer) <= keep, do: buffer
+  defp tail(buffer, keep), do: binary_part(buffer, byte_size(buffer) - keep, keep)
+
+  defp build_folder(path) do
+    parts = Path.split(path)
+
+    case Enum.find_index(Enum.reverse(parts), &(&1 in ["_build", "deps"])) do
+      nil -> path
+      i -> Path.join(Enum.take(parts, length(parts) - i))
+    end
+  end
+
+  @doc """
+  Every entry under `roots` (`.git/objects` included, a link as itself) whose owner is not `uid`
+  and `gid`, as `{:not_owned, path, uid, gid}` with the entry's own: what the chown left alone,
+  or what was made after it. `skip` names paths not read.
+  """
+  @spec not_owned([String.t()], non_neg_integer, non_neg_integer, [String.t()]) :: [
+          {:not_owned, String.t(), non_neg_integer, non_neg_integer}
+        ]
+  def not_owned(roots, uid, gid, skip \\ []) do
+    for root <- roots,
+        found <-
+          Enum.reverse(
+            walk(
+              root,
+              [],
+              fn path, stat, acc ->
+                if stat.uid == uid and stat.gid == gid,
+                  do: acc,
+                  else: [{:not_owned, path, stat.uid, stat.gid} | acc]
+              end,
+              objects: true,
+              skip: skip
+            )
+          ),
+        do: found
+  end
+
+  @doc """
+  How many files under `repo`'s `.git/objects` another name links to: a checkout cloned from a
+  local path shares its objects so, with a folder the move may not own. `git repack -a -d` gives
+  each object one name again.
+  """
+  @spec linked_objects(String.t()) :: non_neg_integer
+  def linked_objects(repo) do
+    walk(
+      Path.join([repo, ".git", "objects"]),
+      0,
+      fn _path, stat, n -> if stat.type == :regular and stat.links > 1, do: n + 1, else: n end,
+      objects: true
+    )
+  end
+
+  @doc """
   Every git checkout under `roots` (a directory with a `.git` directory) with the worktrees its
   `.git/worktrees/*/gitdir` names, each worktree's folder.
   """

@@ -2397,15 +2397,25 @@ again and goes on. A run holds both homes' `home.lock` from its check to its end
 starts under it; the old home's lock stays at the old place. At every start it checks that it
 runs as root, that the user exists with the group as its primary group, and that each home is
 drained: no tree holds `home.lock`, no agent or service of `caf.db` runs by pid and start time,
-and no job is open. Then it moves each
+and no job is open. A refused job is named with its host, run and deadline and what ends it:
+an app's start for a job `asked`, a cancel or its deadline for one that may run. Then it moves each
 tree (a rename, or across filesystems a copy compared before it is renamed into place), renames
 the folders, and rewrites every old prefix in the new trees' text files, links and SQLite
 values, found by a scan of every text column and never by a list of columns; Claude Code's
-project folders are renamed when their name is exactly a moved folder's encoded path. It runs
-`git worktree repair` in each checkout, gives the trees to the user with the group's read (a
+project folders are renamed when their name is exactly a moved folder's encoded path. A
+binary file that holds an old path, such as a build's `_build` or `deps`, is never rewritten: the
+dry run and the rewrite list it by its build folder and the journal records it, and the user
+rebuilds it. It runs `git worktree repair` in each checkout, and `git repack -a -d
+--keep-unreachable` in each checkout whose git objects another name links to (a clone from a
+local path), so each object has one name the chown reaches. It gives the trees to the user with the group's read (a
 tree marked `group_read: false`, such as the agents' database's data directory, keeps the
-owner's bits alone), and verifies: no old prefix left, no prunable worktree, and the `cwd` of
-every agent row not ended or failed there. A verify that cannot read `caf.db` or run git is
+owner's bits alone), and verifies: no old prefix left, no prunable worktree, every entry the
+user's and the group's, and the `cwd` of every agent row that may run or resume there when it
+lies inside the trees. A row `ended`, `refused` or `declared`, or `stopped` with no session, is
+never resumed, and its worktree may have been removed on purpose; the dry run names a row that
+holds to a folder already gone, so the operator ends that agent first. A file the chown left
+alone, as a name outside the trees links to it, refuses the verify by name until the operator
+gives it to the user by hand. A verify that cannot read `caf.db` or run git is
 unknown, never a pass. Only with `--remove-old` does it remove the old places: it verifies
 again, deletes only what its journal records (a copy's old place while it is as it was copied,
 and the old home's lock files), then removes each old place with `rmdir`; anything else there
@@ -5768,17 +5778,20 @@ another run of its prefix holds one).
 `HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place
 or not, moved by a rename or by a copy under a partial name then renamed; the rewrite done in
-part by a run that dies; the repair, the chown, the verify and the removal; runs that die
+part by a run that dies; the repair with its repack of hard-linked git objects, the chown that leaves another
+hard-linked file alone, the verify of every owner, and the removal; runs that die
 anywhere; the run's hold of the homes' locks, and the operator who starts the tree again at any
 time the hold allows and stops it; a write at an old place after its tree moved, which the
 operator deals with when the remove refuses it. Invariants `NoLoss` (each tree is whole at one
 place or the other), `JournalTrue` (the journal never holds a step not done), `ActsDrained` (no
 step works while the tree runs), `CopyOnlyAcross` and `NoLostWrite` (the remove never deletes
-such a write); properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place
+such a write), `VerifiedOwned` (a verify passed only with every file owned) and
+`ObjectsRepacked` (the chown never meets a hard-linked git object); properties `SecondRunNoOp` and `Finishes` (each tree ends at its new place
 alone). Breaks: `JournalFirst` (a step's end journaled before its work), `RemoveUnverified` (the
 old place removed before a verify passed), `CheckOnce` (the drain checked only at the first
-start), `NoHold` (the lock checked and let go, not held) and `RemoveBlind` (the old place
-deleted whole).
+start), `NoHold` (the lock checked and let go, not held), `RemoveBlind` (the old place
+deleted whole), `NoRepack` (the repair repacks nothing) and `VerifyBlind` (the verify reads that
+the chown ran, not each owner).
 
 `Boxes.tla` (F-163) composes the seven boxes by their contracts ("Contracts and one composed
 spec"). Each box is only what it promises and what it assumes: `Sessions`' agent row, its

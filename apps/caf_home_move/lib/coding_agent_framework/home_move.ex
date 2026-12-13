@@ -28,15 +28,23 @@ defmodule CodingAgentFramework.HomeMove do
        journal records each copy with its fingerprint.
     2. `rename <folder>`: a folder inside the new home renamed, `checkouts` to `projects`.
     3. `rewrite`: every old prefix in the new trees' text files, links and SQLite values
-       replaced, and each Claude Code project folder renamed (`Files.rewrite/3`).
-    4. `repair`: `git worktree repair` in each checkout, with its worktrees inside the trees.
+       replaced, and each Claude Code project folder renamed (`Files.rewrite/3`). A binary
+       file that holds an old prefix is left as it is and listed (`Files.binaries/3`), in the
+       step's answer and the journal: a build's `_build` and `deps` are rebuilt by their user,
+       and nothing is removed.
+    4. `repair`: `git worktree repair` in each checkout, with its worktrees inside the trees;
+       and `git repack -a -d --keep-unreachable` in each checkout whose objects another name
+       links to (a clone from a local path), so each object has one name the chown reaches.
+       It loses no object, an unreachable one included. A file still linked after it refuses
+       the step, `{:still_linked, checkout, n}`.
     5. `chown`: each tree given to the user and group, with the group's read unless the tree
        says not (`Files.own/4`); each file it leaves alone is recorded in the journal. It comes
        after the rewrite and the repair, which write as root.
     6. `verify`: no old prefix under the new trees (`Files.scan/3`), no prunable worktree in any
-       checkout, and the `cwd` of every agent row that can still resume (not `ended` or
-       `failed`) is there. A verify that fails is refused, and not journaled; one that cannot
-       read `caf.db` or run git is `{:unknown, …}`, never a pass.
+       checkout, every entry the user's and the group's (unless `chown: false`), and the `cwd`
+       of every agent row that may run or resume is there (`problems/1`). A verify that fails
+       is refused, and not journaled; one that cannot read `caf.db` or run git is `{:unknown,
+       …}`, never a pass.
     7. `remove`: only with `remove_old: true`. The verify runs again first. It deletes only
        what the journal records: each copy's old place, while its fingerprint is still the one
        recorded, and the old home's lock files. Then each old place, which must be empty, is removed
@@ -49,8 +57,8 @@ defmodule CodingAgentFramework.HomeMove do
   one: it was written for this same move.
 
   **The dry run** (`plan/1`) runs the check and lists every move, rename, rewrite (a text file
-  git tracks marked so), repair, chown, file the chown leaves alone, mount point skipped, and
-  removal, changing nothing.
+  git tracks marked so), binary file left, repair, repack, chown, file the chown leaves alone,
+  mount point skipped, agent row the verify will refuse, and removal, changing nothing.
 
       {:ok, move} =
         HomeMove.new(home: {"/home/me/agents", "/var/lib/caf/agents"},
@@ -65,7 +73,7 @@ defmodule CodingAgentFramework.HomeMove do
   """
 
   alias CodingAgentFramework.HomeMove.{Drain, Files, Journal}
-  alias CodingAgentFramework.Store
+  alias CodingAgentFramework.{Sessions, Store}
 
   @programs [:git, :id, :ps, :chown, :sync]
 
@@ -231,7 +239,11 @@ defmodule CodingAgentFramework.HomeMove do
   `:done`), `{:rename, from, to}`, what `Files.scan/3` finds (a text file git tracks as
   `{:text, path, n, :tracked}`), `{:repair, checkout, worktrees}`, `{:chown, tree, user, group,
   entries, group_read}` (`{:chown_skipped, tree}` with `chown: false`), `{:hardlinked, path}`
-  for a file the chown leaves alone, `{:mount_skipped, path}`, and `{:remove, old}`.
+  for a file the chown leaves alone, `{:mount_skipped, path}`, and `{:remove, old}`. It also
+  lists `{:binary, folder, n}` (`Files.binaries/3`); `{:repack, checkout, n}` for a checkout
+  with `n` hard-linked objects, whose files are then not listed as `:hardlinked`; and
+  `{:cwd_missing, agent, cwd}` for an agent row whose folder is gone already, which the
+  verify would refuse, so the operator ends that agent first.
   """
   @spec plan(t) :: {:ok, %{check: term, actions: list}} | {:unknown, term}
   def plan(%__MODULE__{} = move) do
@@ -252,7 +264,9 @@ defmodule CodingAgentFramework.HomeMove do
     sources = for {old, new} <- pairs(move), do: if(Files.exists?(old), do: old, else: new)
 
     with {:ok, found} <- Files.scan(sources, mapping(move), skips(move)),
-         {:ok, tracked} <- tracked(move, sources) do
+         {:ok, tracked} <- tracked(move, sources),
+         {:ok, missing} <-
+           missing_cwds(Path.join(hd(sources), "caf.db"), sources ++ news(move), move) do
       found =
         Enum.map(found, fn
           {:text, path, n} = text ->
@@ -263,6 +277,15 @@ defmodule CodingAgentFramework.HomeMove do
         end)
 
       repairs = for {repo, worktrees} <- Files.checkouts(sources), do: {:repair, repo, worktrees}
+
+      repacks =
+        for {repo, _} <- Files.checkouts(sources),
+            n = Files.linked_objects(repo),
+            n > 0,
+            do: {:repack, repo, n}
+
+      objects = for {:repack, repo, _} <- repacks, do: Path.join([repo, ".git", "objects"])
+      hardlinked = Enum.reject(Files.hardlinked(sources), &inside?(elem(&1, 1), objects))
 
       chowns =
         for {source, {_, new}} <- Enum.zip(sources, pairs(move)) do
@@ -281,8 +304,10 @@ defmodule CodingAgentFramework.HomeMove do
            moves ++
              renames ++
              found ++
+             Files.binaries(sources, mapping(move), skips(move)) ++
              repairs ++
-             chowns ++ Files.hardlinked(sources) ++ Files.mounts(sources) ++ removes
+             repacks ++
+             chowns ++ hardlinked ++ Files.mounts(sources) ++ missing ++ removes
        }}
     end
   end
@@ -480,8 +505,14 @@ defmodule CodingAgentFramework.HomeMove do
 
   defp step(move, "rewrite") do
     with {:ok, done} <- Files.rewrite(news(move), mapping(move), skips(move)),
-         :ok <- synced(move, Enum.flat_map(done, &written_dirs/1)),
-         do: {:ok, summary(done)}
+         :ok <- synced(move, Enum.flat_map(done, &written_dirs/1)) do
+      binaries = Files.binaries(news(move), mapping(move), skips(move))
+
+      for {:binary, path, n} <- binaries,
+          do: Journal.record(journal(move), %{step: "rewrite", kind: "binary", path: path, n: n})
+
+      {:ok, Map.put(summary(done), :binary_left, binaries)}
+    end
   end
 
   defp step(move, "repair") do
@@ -491,8 +522,11 @@ defmodule CodingAgentFramework.HomeMove do
     |> Enum.reduce_while({:ok, []}, fn {repo, worktrees}, {:ok, acc} ->
       inside = Enum.filter(worktrees, &inside?(&1, roots))
 
-      case git(move, repo, ["worktree", "repair" | inside]) do
-        {_, 0} -> {:cont, {:ok, acc ++ [{repo, length(inside)}]}}
+      with {_, 0} <- git(move, repo, ["worktree", "repair" | inside]),
+           {:ok, linked} <- repack(move, repo) do
+        {:cont, {:ok, acc ++ [{repo, length(inside), linked}]}}
+      else
+        {:refused, _} = refused -> {:halt, refused}
         {out, status} -> {:halt, {:refused, {:git, repo, status, out}}}
       end
     end)
@@ -553,6 +587,23 @@ defmodule CodingAgentFramework.HomeMove do
           do: {:ok, copied ++ locks ++ removed},
           else: {:refused, {:left_at_old, left}}
       end
+    end
+  end
+
+  # A repack writes every object anew in one pack and removes this checkout's names of the old
+  # ones; another name, outside the trees, keeps its own. Answers how many files were linked.
+  defp repack(move, repo) do
+    case Files.linked_objects(repo) do
+      0 ->
+        {:ok, 0}
+
+      linked ->
+        with {_, 0} <- git(move, repo, ["repack", "-a", "-d", "-q", "--keep-unreachable"]) do
+          case Files.linked_objects(repo) do
+            0 -> {:ok, linked}
+            left -> {:refused, {:still_linked, repo, left}}
+          end
+        end
     end
   end
 
@@ -639,8 +690,18 @@ defmodule CodingAgentFramework.HomeMove do
 
   @doc """
   What the verify finds wrong under the new trees: `{:old_prefix, found}` (`Files.scan/3`),
-  `{:prunable, checkout, lines}`, `{:cwd_missing, agent, cwd}` for an agent row that can still
-  resume. Answers `{:ok, problems}`, or `{:unknown, reason}` when it cannot tell: `caf.db` cannot
+  `{:prunable, checkout, lines}`, `{:not_owned, path, uid, gid}` (`Files.not_owned/4`, unless
+  `chown: false`), and `{:cwd_missing, agent, cwd}`.
+
+  **Which rows hold to their `cwd`** (F-601): a row that may run or resume, and whose `cwd`
+  lies inside the trees. That is every status but those `CodingAgentFramework.Sessions.Table.free/0`
+  names (no process may hold the row), and `stopped` with a session id, which `resume` takes.
+  An `ended` or `refused` row, or a `declared` one, or one `stopped` with no session, is never
+  resumed: a home in use for weeks has many whose worktree was removed on purpose. A `cwd`
+  outside the trees, such as another host's, is not the move's. A row whose folder was gone
+  before the move is in the dry run already, so the operator ends that agent first.
+
+  Answers `{:ok, problems}`, or `{:unknown, reason}` when it cannot tell: `caf.db` cannot
   be read (`{:sqlite, path, reason}`, `{:no_db, path}`), or git fails (`{:git, checkout, status,
   output}`).
   """
@@ -650,10 +711,33 @@ defmodule CodingAgentFramework.HomeMove do
 
     with {:ok, found} <- Files.scan(roots, mapping(move), skips(move)),
          {:ok, prunable} <- prunable(move, roots),
-         {:ok, cwds} <- agent_cwds(Path.join(home, "caf.db")) do
+         {:ok, owners} <- owners(move, roots),
+         {:ok, missing} <- missing_cwds(Path.join(home, "caf.db"), roots, move) do
       prefix = if found == [], do: [], else: [{:old_prefix, found}]
-      missing = for [name, cwd] <- cwds, not File.dir?(cwd), do: {:cwd_missing, name, cwd}
-      {:ok, prefix ++ prunable ++ missing}
+      {:ok, prefix ++ prunable ++ owners ++ missing}
+    end
+  end
+
+  defp owners(%__MODULE__{chown: false}, _roots), do: {:ok, []}
+
+  defp owners(move, roots) do
+    with {:ok, %{uid: uid, gid: gid}} <- ids(move),
+         do: {:ok, Files.not_owned(roots, uid, gid, skips(move))}
+  end
+
+  # The rows that hold to their `cwd` (see `problems/1`) whose folder is not there, at its own
+  # path or at the one the move maps it to.
+  defp missing_cwds(db, roots, move) do
+    with {:ok, rows} <- agent_cwds(db) do
+      missing =
+        for [name, cwd, status, session] <- rows,
+            status not in Sessions.Table.free() or (status == "stopped" and is_binary(session)),
+            inside?(cwd, roots),
+            not File.dir?(cwd),
+            not File.dir?(Files.replace(cwd, mapping(move))),
+            do: {:cwd_missing, name, cwd}
+
+      {:ok, missing}
     end
   end
 
@@ -671,10 +755,8 @@ defmodule CodingAgentFramework.HomeMove do
     end)
   end
 
-  # The rows of agents that can still resume: an ended or failed one's folder may be long gone.
   defp agent_cwds(path) do
-    sql =
-      "SELECT name, cwd FROM agents WHERE cwd IS NOT NULL AND status NOT IN ('ended', 'failed')"
+    sql = "SELECT name, cwd, status, session_id FROM agents WHERE cwd IS NOT NULL"
 
     with true <- File.exists?(path) || {:unknown, {:no_db, path}},
          {:ok, db} <- Exqlite.Sqlite3.open(path, mode: :readonly) do
