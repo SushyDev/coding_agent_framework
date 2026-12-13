@@ -54,6 +54,17 @@ defmodule CodingAgentFramework.RepoActsTest do
         for f; do cp "$f" facts/; done
         #{git} add facts && #{git} -c user.name=t -c user.email=t@t commit -q -m land &&
           #{git} push -q origin HEAD:main && echo "landed $#" ;;
+      file)
+        shift
+        for f; do
+          case "$f" in */*) #{mkdir} -p "facts/${f%/*}" ;; esac
+          printf '%s\\n' "$f" >> "facts/$f"
+        done
+        echo "filed $#" ;;
+      add)
+        shift
+        #{git} add -A -- "$@" && #{git} -c user.name=t -c user.email=t@t commit -q -m add &&
+          #{git} push -q origin HEAD:main && echo "added" ;;
     esac
     """)
 
@@ -74,6 +85,14 @@ defmodule CodingAgentFramework.RepoActsTest do
       "land" => %{
         argv: [script, "land", {:arg, "files"}],
         args: %{"files" => {:list, {:path, [drafts]}}},
+        lands: "facts"
+      },
+      # As an app's filing act and its land: the first writes records into the checkout, and
+      # the second stages its paths, files or folders, with `git add -A` and pushes them.
+      "file" => %{argv: [script, "file", {:arg, "names"}], args: %{"names" => {:list, :string}}},
+      "add" => %{
+        argv: [script, "add", {:arg, "paths"}],
+        args: %{"paths" => {:list, {:path, [dir]}}},
         lands: "facts"
       }
     }
@@ -105,12 +124,15 @@ defmodule CodingAgentFramework.RepoActsTest do
       kb: kb,
       origin: origin,
       start: fn changes -> start(dir, Map.merge(repo, changes), {ledger, reaper}, clock) end,
-      start_env: fn env -> start(dir, repo, {ledger, reaper}, clock, env) end
+      start_env: fn env -> start(dir, repo, {ledger, reaper}, clock, env) end,
+      start_db: fn changes, db ->
+        start(dir, Map.merge(repo, changes), {ledger, reaper}, clock, nil, db)
+      end
     }
   end
 
   # The fetch's environment is git's PATH and the test's HOME, unless a test names `env`.
-  defp start(dir, repo, {ledger, reaper}, clock, env \\ nil) do
+  defp start(dir, repo, {ledger, reaper}, clock, env \\ nil, db \\ "repo.db") do
     env = env || %{"HOME" => dir, "PATH" => Path.dirname(TestHost.program!(:git))}
 
     roles = %{"op" => "operator", "d1" => "delegate", "boom" => :raise}
@@ -120,7 +142,7 @@ defmodule CodingAgentFramework.RepoActsTest do
       {RepoActs,
        name: "kb",
        repo: repo,
-       db: Path.join(dir, "repo.db"),
+       db: Path.join(dir, db),
        acts: ledger,
        programs: TestHost.programs(),
        reaper: reaper,
@@ -254,6 +276,7 @@ defmodule CodingAgentFramework.RepoActsTest do
   test "then runs a second act in the same turn after the first succeeds", c do
     repos = c.start.(%{})
     draft = Path.join(c.drafts, "K-8-title.md")
+    assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
 
     assert RepoActs.run(repos, "m1", [
              {"write", %{"name" => "K-8-title.md"}},
@@ -305,13 +328,15 @@ defmodule CodingAgentFramework.RepoActsTest do
     assert RepoActs.next_number(repos, "m1", nil, "K-") == {:refused, {:bad_folder, nil}}
   end
 
-  test "a land ends only the reservations of the folder it declares", c do
+  test "a land reads only the reservations of the folder it declares", c do
     repos = c.start.(%{})
     assert RepoActs.next_number(repos, "m1", "other", "K-") == {:ok, 51}
 
     draft = Path.join(c.drafts, "K-51.md")
     File.write!(draft, "fifty-one")
-    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) == {:ok, ["landed 1"]}
+
+    assert RepoActs.run(repos, "m1", [{"land", %{"files" => [draft]}}]) ==
+             {:refused, {:not_reserved, "K-51.md"}}
 
     {:ok, rows} = RepoActs.reservations(repos)
     assert for(r <- rows, do: {r.folder, r.number, r.ended_by}) == [{"other", 51, nil}]
@@ -430,5 +455,234 @@ defmodule CodingAgentFramework.RepoActsTest do
 
     open = c.start.(%{delegates: true})
     assert RepoActs.run(open, "d1", echo) == {:ok, ["hi"]}
+  end
+
+  describe "a land's check of its numbers (F-600)" do
+    # Writes a draft of `name` and lands it as `caller`.
+    defp land(c, repos, caller, name) do
+      draft = Path.join(c.drafts, name)
+      File.write!(draft, "#{caller} #{name}")
+      RepoActs.run(repos, caller, [{"land", %{"files" => [draft]}}])
+    end
+
+    defp at_origin(c, path),
+      do: run!(c.git, ["-C", c.kb, "show", "origin/main:" <> path], c.dir)
+
+    test "a land of a number reserved for another caller is refused, in both orders", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
+
+      assert land(c, repos, "m2", "K-8-mine.md") == {:refused, {:reserved_by, "m1", "K-8"}}
+      assert land(c, repos, "m1", "K-9.md") == {:refused, {:reserved_by, "m2", "K-9"}}
+
+      # Each still lands its own, and the refused ones ran nothing.
+      assert land(c, repos, "m1", "K-8-title.md") == {:ok, ["landed 1"]}
+      assert land(c, repos, "m2", "K-9.md") == {:ok, ["landed 1"]}
+      assert at_origin(c, "facts/K-9.md") == "m2 K-9.md"
+      assert {:ok, rows} = Acts.rows(c.ledger, act: "repo:land")
+      assert Enum.count(rows, &(&1.outcome == "verified")) == 2
+    end
+
+    test "a record already at origin is an edit, by anyone; a new path still needs its number",
+         c do
+      repos = c.start.(%{})
+
+      for {first, second} <- [{"m1", "m2"}, {"m2", "m1"}] do
+        {:ok, n} = RepoActs.next_number(repos, first, "facts", "K-")
+        assert land(c, repos, first, "K-#{n}.md") == {:ok, ["landed 1"]}
+
+        assert land(c, repos, second, "K-#{n}.md") == {:ok, ["landed 1"]}
+        assert at_origin(c, "facts/K-#{n}.md") == "#{second} K-#{n}.md"
+
+        assert land(c, repos, second, "K-#{n}-other.md") ==
+                 {:refused, {:reserved_by, first, "K-#{n}"}}
+
+        assert land(c, repos, first, "K-#{n}-more.md") == {:ok, ["landed 1"]}
+      end
+    end
+
+    test "a holder's first land over a record pushed by hand is refused, never replaces it", c do
+      repos = c.start.(%{})
+
+      # Case 1's order: 8 reserved, the same path pushed by hand, edited through the act by
+      # another caller, and then the holder's land.
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      File.write!(Path.join(c.work, "facts/K-8.md"), "by hand")
+      commit!(c.git, c.work, "by hand")
+      assert land(c, repos, "m2", "K-8.md") == {:ok, ["landed 1"]}
+      {:ok, rows} = RepoActs.reservations(repos)
+      assert [%{number: 8, by: "m1", ended_by: nil}] = rows
+
+      assert land(c, repos, "m1", "K-8.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
+      assert at_origin(c, "facts/K-8.md") == "m2 K-8.md"
+
+      # Another path of the holder's number, pushed by hand.
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 9}
+      run!(c.git, ["pull", "-q", "--ff-only", "origin", "main"], c.work)
+      File.write!(Path.join(c.work, "facts/K-9-hand.md"), "by hand")
+      commit!(c.git, c.work, "by hand too")
+
+      assert land(c, repos, "m1", "K-9.md") ==
+               {:refused, {:taken_at_origin, "facts/K-9-hand.md"}}
+    end
+
+    test "a new path of a number never handed out is refused", c do
+      repos = c.start.(%{})
+
+      for name <- ["K-30.md", "draft.md"],
+          do: assert(land(c, repos, "m1", name) == {:refused, {:not_reserved, name}})
+
+      # Records at origin that no one reserved are edits.
+      for name <- ["K-1.md", "notes.md"],
+          do: assert(land(c, repos, "m1", name) == {:ok, ["landed 1"]})
+
+      # One unchecked path refuses the whole land.
+      assert {:ok, 8} = RepoActs.next_number(repos, "m1", "facts", "K-")
+      mine = Path.join(c.drafts, "K-8.md")
+      File.write!(mine, "eight")
+
+      assert RepoActs.run(repos, "m1", [
+               {"land", %{"files" => [mine, Path.join(c.drafts, "K-30.md")]}}
+             ]) ==
+               {:refused, {:not_reserved, "K-30.md"}}
+    end
+
+    test "the holder lands its number past its deadline, and no one else does", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      Agent.update(c.clock, &(&1 + 60_000))
+      assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
+
+      assert land(c, repos, "m2", "K-8.md") == {:refused, {:reserved_by, "m1", "K-8"}}
+      assert land(c, repos, "m1", "K-8.md") == {:ok, ["landed 1"]}
+
+      # The late land is the holder's land: its next one is an edit.
+      File.write!(Path.join(c.drafts, "K-8.md"), "amended")
+
+      assert RepoActs.run(repos, "m1", [{"land", %{"files" => [Path.join(c.drafts, "K-8.md")]}}]) ==
+               {:ok, ["landed 1"]}
+    end
+
+    test "a folder written another way is refused, so its numbers cannot pass the check", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+
+      for folder <- ["facts/", "./facts", "facts//", "facts/."],
+          do:
+            assert(
+              RepoActs.next_number(repos, "m2", folder, "K-") == {:refused, {:bad_folder, folder}}
+            )
+
+      assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 9}
+    end
+
+    test "a second instance with its own table hands out the same number; origin refuses the later land",
+         c do
+      kb2 = Path.join(c.dir, "kb2")
+      run!(c.git, ["clone", "-q", c.origin, kb2], c.dir)
+      one = c.start.(%{})
+      two = c.start_db.(%{path: kb2}, "repo2.db")
+
+      assert RepoActs.next_number(one, "m1", "facts", "K-") == {:ok, 8}
+      assert RepoActs.next_number(two, "m2", "facts", "K-") == {:ok, 8}
+
+      assert land(c, two, "m2", "K-8.md") == {:ok, ["landed 1"]}
+      assert land(c, one, "m1", "K-8-title.md") == {:refused, {:taken_at_origin, "facts/K-8.md"}}
+    end
+  end
+
+  describe "a land given its folder (F-612)" do
+    # Files `names` under the checkout's `facts` and lands `paths` in the same turn, as `caller`.
+    defp file_and_add(c, repos, caller, names, paths) do
+      RepoActs.run(repos, caller, [
+        {"file", %{"names" => names}},
+        {"add", %{"paths" => Enum.map(paths, &Path.join(c.kb, &1))}}
+      ])
+    end
+
+    defp listed(c),
+      do: run!(c.git, ["-C", c.kb, "ls-tree", "-r", "--name-only", "origin/main", "facts"], c.dir)
+
+    test "lands the caller's own numbers, where the first check read the folder as a number", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 9}
+
+      assert file_and_add(c, repos, "m1", ["K-8.md", "sub/K-9-title.md"], ["facts"]) ==
+               {:ok, ["filed 2", "added"]}
+
+      assert at_origin(c, "facts/sub/K-9-title.md") == "sub/K-9-title.md\n"
+      {:ok, rows} = RepoActs.reservations(repos)
+      assert for(r <- rows, do: {r.number, r.ended_by}) == [{8, "land"}, {9, "land"}]
+
+      # The files already at origin it leaves alone are not its; one it changes is an edit.
+      assert file_and_add(c, repos, "m2", ["K-1.md", "K-8.md"], ["facts"]) ==
+               {:ok, ["filed 2", "added"]}
+
+      assert at_origin(c, "facts/K-8.md") == "K-8.md\nK-8.md\n"
+
+      # A named file in the folder, and a folder inside it, are checked the same way.
+      assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 10}
+
+      assert file_and_add(c, repos, "m2", ["K-10.md"], ["facts/K-10.md"]) ==
+               {:ok, ["filed 1", "added"]}
+
+      assert file_and_add(c, repos, "m2", ["sub/K-30.md"], ["facts/sub"]) ==
+               {:refused, {:then_failed, "filed 1", {:not_reserved, "K-30.md"}}}
+    end
+
+    test "refuses a file of a number no one handed out, or another's, and lands nothing", c do
+      repos = c.start.(%{})
+      before = listed(c)
+
+      # A filing act that numbers its records itself, as the app's did.
+      assert file_and_add(c, repos, "m1", ["K-8.md"], ["facts"]) ==
+               {:refused, {:then_failed, "filed 1", {:not_reserved, "K-8.md"}}}
+
+      assert RepoActs.next_number(repos, "m2", "facts", "K-") == {:ok, 8}
+
+      assert file_and_add(c, repos, "m1", ["K-8-mine.md"], ["facts"]) ==
+               {:refused, {:then_failed, "filed 1", {:reserved_by, "m2", "K-8"}}}
+
+      # One file of a number no one handed out refuses the whole folder.
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 9}
+
+      assert file_and_add(c, repos, "m1", ["K-9.md", "K-30.md"], ["facts"]) ==
+               {:refused, {:then_failed, "filed 2", {:not_reserved, "K-30.md"}}}
+
+      run!(c.git, ["-C", c.kb, "fetch", "-q", "origin"], c.dir)
+      assert listed(c) == before
+      {:ok, rows} = RepoActs.reservations(repos)
+      assert for(r <- rows, do: {r.number, r.ended_by}) == [{8, nil}, {9, nil}]
+    end
+
+    test "refuses a holder's first land over a record pushed by hand", c do
+      repos = c.start.(%{})
+      assert RepoActs.next_number(repos, "m1", "facts", "K-") == {:ok, 8}
+      File.write!(Path.join(c.work, "facts/K-8.md"), "by hand\n")
+      commit!(c.git, c.work, "by hand")
+
+      assert file_and_add(c, repos, "m1", ["K-8.md"], ["facts"]) ==
+               {:refused, {:then_failed, "filed 1", {:taken_at_origin, "facts/K-8.md"}}}
+
+      assert at_origin(c, "facts/K-8.md") == "by hand\n"
+    end
+
+    test "refuses a path in the checkout outside its folder, and a folder it cannot read", c do
+      repos = c.start.(%{})
+      sub = Path.join(c.drafts, "sub")
+      File.mkdir_p!(sub)
+
+      for path <- [c.kb, Path.join(c.kb, "other"), Path.join(c.kb, "other/K-50.md")],
+          do:
+            assert(
+              RepoActs.run(repos, "m1", [{"add", %{"paths" => [path]}}]) ==
+                {:refused, {:outside_folder, path}}
+            )
+
+      assert RepoActs.run(repos, "m1", [{"add", %{"paths" => [sub]}}]) ==
+               {:refused, {:unchecked_folder, sub}}
+    end
   end
 end

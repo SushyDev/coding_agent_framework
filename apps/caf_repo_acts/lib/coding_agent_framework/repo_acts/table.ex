@@ -70,25 +70,26 @@ defmodule CodingAgentFramework.RepoActs.Table do
   end
 
   @doc """
-  Ends, by `land`, `repo`'s live rows in `folder` whose prefix and number begin one of `names`
-  (a path's last part): `K-12` begins `K-12.md` and `K-12-title.md`, not `K-123.md`. Answers
-  how many.
+  Ends, by `land`, `by`'s rows in `repo`'s `folder` whose prefix and number begin one of
+  `names` (a path's last part): `K-12` begins `K-12.md` and `K-12-title.md`, not `K-123.md`.
+  A live row ends now; one its deadline ended is landed late, and its end becomes the land's.
+  Another caller's rows stay as they are, so an edit of a record never ends a reservation.
+  Answers how many.
   """
-  @spec land(db, String.t(), String.t(), [String.t()], integer) :: non_neg_integer
-  def land(db, repo, folder, names, now) do
-    live =
+  @spec land(db, String.t(), String.t(), [String.t()], String.t(), integer) :: non_neg_integer
+  def land(db, repo, folder, names, by, now) do
+    open =
       Store.select(
         db,
         "repo_reservations",
         @columns,
-        "repo = ?1 AND folder = ?2 AND ended_at IS NULL",
-        [repo, folder]
+        "repo = ?1 AND folder = ?2 AND by = ?3 AND (ended_by IS NULL OR ended_by = 'deadline')",
+        [repo, folder, by]
       )
 
     ids =
-      for r <- live,
-          held = r.prefix <> Integer.to_string(r.number),
-          Enum.any?(names, &names?(&1, held)),
+      for r <- open,
+          Enum.any?(names, &begins?(&1, key(r))),
           do: r.id
 
     for id <- ids,
@@ -97,7 +98,41 @@ defmodule CodingAgentFramework.RepoActs.Table do
     length(ids)
   end
 
-  defp names?(name, held) do
+  @doc """
+  The row of `repo` in `folder` whose key begins `name`, live or ended, or nil when no number
+  was ever handed out for it. A land checks it before it runs (`RepoActs.tla`'s `LandsOwn`).
+  """
+  @spec holding(db, String.t(), String.t(), String.t()) :: map | nil
+  def holding(db, repo, folder, name) do
+    db
+    |> Store.select("repo_reservations", @columns, "repo = ?1 AND folder = ?2 ORDER BY id", [
+      repo,
+      folder
+    ])
+    |> Enum.filter(&begins?(name, key(&1)))
+    |> List.last()
+  end
+
+  @doc """
+  A row's key, its prefix and number: `K-12`.
+
+      iex> CodingAgentFramework.RepoActs.Table.key(%{prefix: "K-", number: 12})
+      "K-12"
+  """
+  @spec key(map) :: String.t()
+  def key(row), do: row.prefix <> Integer.to_string(row.number)
+
+  @doc """
+  Whether a path's last part `name` begins with `key`, and no digit follows it: `K-12` begins
+  `K-12.md` and `K-12-title.md`, not `K-123.md`.
+
+      iex> CodingAgentFramework.RepoActs.Table.begins?("K-12-title.md", "K-12")
+      true
+      iex> CodingAgentFramework.RepoActs.Table.begins?("K-123.md", "K-12")
+      false
+  """
+  @spec begins?(String.t(), String.t()) :: boolean
+  def begins?(name, held) do
     case String.split_at(name, String.length(held)) do
       {^held, <<next, _::binary>>} -> next not in ?0..?9
       {^held, ""} -> true

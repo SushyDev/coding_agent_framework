@@ -5305,7 +5305,24 @@ The repo and its acts are the app's config, never the framework's code:
   (`HeldOnce`). The number is reserved (`repo_reservations`) until an act with `lands:
   folder`, for that folder, names a path whose last part begins with it (`K-12` begins
   `K-12-title.md`, not `K-123.md`), or until `hold` ms pass (`ReservedOnce`,
-  `EndsByLandOrDeadline`).
+  `EndsByLandOrDeadline`). A folder has one spelling, as reservations are keyed by it:
+  `facts/` or `./facts` is refused `{:bad_folder, folder}`.
+- **A land's check** (F-600, F-612, `LandsOwn`, `RefusesOnlyForeign`). Before a `lands:` act
+  runs, after the clean or the turn's first act, each file the land writes in its folder is
+  checked. The act's own program pushes, so before it runs is the last point a refusal lands
+  nothing. A path arg outside the checkout lands as `folder/<last part>`, and a file in the
+  folder as itself. A path arg that names the folder, or a folder inside it, lands every file
+  there that differs from `origin/<remote_branch>` as the checkout holds it: untracked ones git
+  does not ignore, and tracked ones added or changed. A file already at origin is an edit, by
+  any caller, and passes. A holder's first land of its number is refused `{:taken_at_origin,
+  path}` when a file of that number is already at origin: someone else wrote it, and the land
+  would replace it. A new file must begin with a number handed out to its caller: else
+  `{:not_reserved, name}`, or `{:reserved_by, other, key}` for another caller's number. A path
+  in the checkout outside the folder is refused `{:outside_folder, path}`, and a folder outside
+  the checkout `{:unchecked_folder, path}`: the check cannot tell where its files land. A
+  refused land runs nothing. A holder may land its number past its deadline, as no one else is
+  ever handed it. A land ends only its caller's reservations. Every new record's number comes
+  from `next_number`: without a reservation the check knows no prefix to read a number by.
 - **Rows and reach.** Each act, and each next number, is a row in `Acts` before it runs, with
   the caller, the repo, the act and its args, settled with its outcome. The operator reaches
   every repo, a main session the repos of its project, and a delegate only with `delegates:
