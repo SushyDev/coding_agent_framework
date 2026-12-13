@@ -84,7 +84,14 @@ defmodule CodingAgentFramework.JobsTest do
     File.chmod!(Path.join(dir, "ssh"), 0o755)
     box = Host.ssh("box", Path.join(dir, "ssh"), "box", program!(:kill))
     {:ok, remote} = Programs.new(box, programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"),
+         programs: programs(),
+         checkouts: %{"p" => "/src/app_alpha", "web" => "/src/web"}}
+      )
 
     hosts = %{
       "test" => %{programs: programs(), dir: Path.join(dir, "ws")},
@@ -227,7 +234,7 @@ defmodule CodingAgentFramework.JobsTest do
     File.write!(Path.join(c.dir, "fifo"), "0\n")
     assert {:ok, %{exit: 0, fetch: {:conflict, ["a.txt"]}}} = Task.await(task, 15_000)
     assert File.read!(Path.join(c.wt, "a.txt")) == "edit\n"
-    assert File.read!(Path.join(c.dir, "box/copies/p/w/a.txt")) == "job\n"
+    assert File.read!(Path.join(c.dir, "box/copies/p/w/app_alpha/a.txt")) == "job\n"
     assert leftovers(c) == []
   end
 

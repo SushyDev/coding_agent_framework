@@ -5,10 +5,15 @@ defmodule CodingAgentFramework.Copies do
   with no name, started by the embedding app, which owns the `copies` table
   (`CodingAgentFramework.Copies.Table`) in its directory.
 
-  A copy lives at `<dir>/copies/<project>/<name>` on its host, where `dir` is the host's
-  framework directory: the workstation has copies too, under the framework home. A copy is a
-  map: `%{programs: programs, dir: dir, project: project, name: name}`, whose `programs` are the
-  host's own (`sh`, `mkdir`, `flock`, `rsync`, `git`, `env`, `rm`) and name the host.
+  A copy is a group of trees at `<dir>/copies/<project>/<name>` on its host, where `dir` is the
+  host's framework directory: the workstation has copies too, under the framework home. A sync
+  writes one tree of the group, `<group>/<tree>` (`tree/1`, F-615): the worktree's own tree is
+  named as the project's checkout folder (`own_tree/2`), and each sibling checkout a run names
+  by its own folder (`beside/2`), so a build finds each repository at its checkout's name, as
+  on the workstation. The group has one turn and one lock, which every sync of its trees takes.
+  A copy is a map: `%{programs: programs, dir: dir, project: project, name: name, tree: tree}`,
+  whose `programs` are the host's own (`sh`, `mkdir`, `flock`, `rsync`, `git`, `env`, `rm`) and
+  name the host. `tree` is needed only to sync or fetch.
   Every git it starts, here or on the host, runs under `env` with `Shell.git_env/1` (F-339), so
   a `GIT_DIR` or an ssh the VM's environment names for git never reaches it.
 
@@ -58,7 +63,7 @@ defmodule CodingAgentFramework.Copies do
   through the same host side.
 
       {:ok, copies} = Copies.start_link(dir: dir, programs: programs)
-      copy = %{programs: host_programs, dir: "/srv/caf", project: "web", name: "fix-login"}
+      copy = %{programs: host_programs, dir: "/srv/caf", project: "web", name: "fix-login", tree: "web"}
       {:ok, :taken} = Copies.take(copies, copy, "job-7")
       {:ok, %{record: _}} = Copies.sync(copies, copy, "job-7", worktree, timeout: 60_000, lock_wait: 30_000)
       {:ok, :given} = Copies.give_back(copies, copy, "job-7")
@@ -122,11 +127,17 @@ defmodule CodingAgentFramework.Copies do
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
-  # A sibling's copy name (F-611): one folder, never a nested checkout's `+…` name, and one
-  # word, since a refusal names it in the run's one-line answer.
-  @sibling ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,249}\z/
+  # A tree's name in its group (F-611, F-615): one folder, never a nested checkout's `+…` name,
+  # and one word, since a refusal names it in the run's one-line answer.
+  @tree ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,249}\z/
 
-  @type copy :: %{programs: Programs.t(), dir: String.t(), project: String.t(), name: String.t()}
+  @type copy :: %{
+          required(:programs) => Programs.t(),
+          required(:dir) => String.t(),
+          required(:project) => String.t(),
+          required(:name) => String.t(),
+          optional(:tree) => String.t()
+        }
   @type run :: String.t()
 
   @doc """
@@ -135,8 +146,10 @@ defmodule CodingAgentFramework.Copies do
   optionally `:notify`, a function of one cue: after each write of a row it gets `%{topic:
   "copies"}`, with no ids, since a copy is keyed by three columns (`Copies.Table.meta/0`);
   `:git_config`, the global git config file this machine's jobs read, which each sync to
-  another host copies there (F-358; without it, the host's file names no keys); and `:homes`,
-  the directories of this machine a copied value may not name (`Copies.GitConfig`).
+  another host copies there (F-358; without it, the host's file names no keys); `:homes`,
+  the directories of this machine a copied value may not name (`Copies.GitConfig`); and
+  `:checkouts`, each project's checkout path, whose last folder names the project's own tree in
+  each of its groups (`own_tree/2`; without it, no project has one).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -148,8 +161,13 @@ defmodule CodingAgentFramework.Copies do
   @spec writes() :: [String.t()]
   def writes, do: ~w(copies)
 
-  @doc "The copy's path and its lock's path on its host. Pure."
-  @spec place(copy) :: {:ok, {String.t(), String.t()}} | {:refused, term}
+  @doc """
+  The copy's group folder and its lock's path on its host, the group's whole. Pure.
+
+      iex> CodingAgentFramework.Copies.place(%{dir: "/srv/caf", project: "app_alpha", name: "fix-1"})
+      {:ok, {"/srv/caf/copies/app_alpha/fix-1", "/srv/caf/copies/app_alpha/fix-1.lock"}}
+  """
+  @spec place(map) :: {:ok, {String.t(), String.t()}} | {:refused, term}
   def place(%{dir: dir, project: project, name: name}) do
     if Enum.all?([project, name], &(&1 not in ["", ".", ".."] and not (&1 =~ "/"))) do
       path = Path.join([dir, "copies", project, name])
@@ -160,21 +178,55 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @doc """
-  The sibling copies a run names (F-611, `model/tla/Beside.tla`), checked before anything runs.
-  Each of `paths` is the absolute path of a checkout on this machine, and its copy is named by
-  the path's last folder, so it lands at `<dir>/copies/<project>/<name>`, beside the run's own
-  copy `own`. Pure. Answers `{:ok, [%{name: name, path: path}]}` in the order given, or
-  `{:refused, {:bad_beside, path, why}}` for the first that is not one: `:path`, a path that
-  is not absolute or has a `.` or `..` part; `:name`, a last folder that is not letters,
-  digits, `_`, `.` and `-` starting with a letter, digit or `_` (a `+` names a nested
-  checkout's copy); `:own`, the name of the run's own copy; `:duplicate`, a name given twice.
+  The folder of the copy's tree in its group, `<group>/<tree>`, and the group's lock (F-615,
+  `model/tla/Beside.tla`'s `Place`). A job or service runs in the own tree; a sync or a fetch
+  writes the tree it names, under the group's lock. Pure.
 
-      iex> CodingAgentFramework.Copies.beside(["/src/lib_a", "/src/lib_b"], "fix-1")
-      {:ok, [%{name: "lib_a", path: "/src/lib_a"}, %{name: "lib_b", path: "/src/lib_b"}]}
-      iex> CodingAgentFramework.Copies.beside(["/src/fix-1"], "fix-1")
-      {:refused, {:bad_beside, "/src/fix-1", :own}}
-      iex> CodingAgentFramework.Copies.beside(["/a/lib", "/b/lib"], "fix-1")
-      {:refused, {:bad_beside, "/b/lib", :duplicate}}
+      iex> CodingAgentFramework.Copies.tree(
+      ...>   %{dir: "/srv/caf", project: "app_alpha", name: "fix-1", tree: "app_alpha"})
+      {:ok, {"/srv/caf/copies/app_alpha/fix-1/app_alpha", "/srv/caf/copies/app_alpha/fix-1.lock"}}
+      iex> CodingAgentFramework.Copies.tree(
+      ...>   %{dir: "/srv/caf", project: "app_alpha", name: "fix-1", tree: ".."})
+      {:refused, {:bad_tree, ".."}}
+  """
+  @spec tree(copy) :: {:ok, {String.t(), String.t()}} | {:refused, term}
+  def tree(%{tree: tree} = copy) do
+    with {:ok, {group, lock}} <- place(copy) do
+      if is_binary(tree) and tree =~ @tree,
+        do: {:ok, {Path.join(group, tree), lock}},
+        else: {:refused, {:bad_tree, tree}}
+    end
+  end
+
+  def tree(_copy), do: {:refused, {:bad_tree, nil}}
+
+  @doc """
+  The name of `project`'s own tree in each of its groups: the last folder of the project's
+  checkout path, as `:checkouts` names it (F-615). Answers `{:ok, name}`, or `{:refused,
+  {:no_checkout, project}}` for a project with none, or `{:refused, {:bad_checkout, project}}`
+  for a checkout whose last folder is not a tree's name (`beside/2`'s `:name`).
+  """
+  @spec own_tree(GenServer.server(), String.t()) ::
+          {:ok, String.t()} | {:refused, term} | {:unknown, term}
+  def own_tree(copies, project), do: call(copies, {:own_tree, project})
+
+  @doc """
+  The sibling trees a run names (F-611, F-615, `model/tla/Beside.tla`), checked before
+  anything runs. Each of `paths` is the absolute path of a checkout on this machine, and its
+  tree is named by the path's last folder, so it lands at `<group>/<name>`, beside the run's
+  own tree `own` (`own_tree/2`). Pure. Answers `{:ok, [%{name: name, path: path}]}` in the
+  order given, or `{:refused, {:bad_beside, path, why}}` for the first that is not one:
+  `:path`, a path that is not absolute or has a `.` or `..` part; `:name`, a last folder that
+  is not letters, digits, `_`, `.` and `-` starting with a letter, digit or `_` (a `+` names a
+  nested checkout's copy); `:own`, the name of the run's own tree; `:duplicate`, a name given
+  twice.
+
+      iex> CodingAgentFramework.Copies.beside(["/src/lib_beta", "/src/lib_gamma"], "app_alpha")
+      {:ok, [%{name: "lib_beta", path: "/src/lib_beta"}, %{name: "lib_gamma", path: "/src/lib_gamma"}]}
+      iex> CodingAgentFramework.Copies.beside(["/elsewhere/app_alpha"], "app_alpha")
+      {:refused, {:bad_beside, "/elsewhere/app_alpha", :own}}
+      iex> CodingAgentFramework.Copies.beside(["/a/lib_beta", "/b/lib_beta"], "app_alpha")
+      {:refused, {:bad_beside, "/b/lib_beta", :duplicate}}
   """
   @spec beside([String.t()], String.t() | nil) ::
           {:ok, [%{name: String.t(), path: String.t()}]} | {:refused, term}
@@ -185,7 +237,7 @@ defmodule CodingAgentFramework.Copies do
       why =
         cond do
           not plain_absolute?(path) -> :path
-          not (name =~ @sibling) -> :name
+          not (name =~ @tree) -> :name
           name == own -> :own
           Enum.any?(siblings, &(&1.name == name)) -> :duplicate
           true -> nil
@@ -229,7 +281,9 @@ defmodule CodingAgentFramework.Copies do
   def turns(copies), do: call(copies, :turns)
 
   @doc """
-  Brings the copy in step with `worktree`, for `run`, which holds the turn. Options: `:timeout`
+  Brings the copy's tree (`tree/1`) in step with `worktree`, for `run`, which holds the group's
+  turn. A run that holds the turn may sync several trees of its group, one after another
+  (F-615): a sync begins on a turn `taken` or `synced`. Options: `:timeout`
   (ms) of the whole sync (push, reset and rsync share it), `:lock_wait` (ms) each host side
   waits for the lock, `:fetch` the paths to record, `:reaper` a `Shell.Reaper`. Answers
   `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
@@ -250,7 +304,7 @@ defmodule CodingAgentFramework.Copies do
     until = System.os_time(:millisecond) + timeout + wait
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    with {:ok, {path, lock}} <- place(copy),
+    with {:ok, {path, lock}} <- tree(copy),
          {:ok, _} <- Programs.take(copy.programs, host_needs(copy.programs.host)),
          {:ok, %{local: local, dir: dir, shim: shim} = config} <- call(copies, :config),
          {:ok, git_config} <- git_config(copy, config),
@@ -258,7 +312,7 @@ defmodule CodingAgentFramework.Copies do
          {:ok, index} <- index(local, worktree, head, dir),
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
-         {:ok, previous} <- call(copies, {:begin, key(copy), run, until, current}) do
+         {:ok, previous} <- call(copies, {:begin, key(copy), run, until, copy.tree, current}) do
       gone = for p <- previous -- current, not exists?(Path.join(worktree, p)), do: p
       reach = reach(copy.programs.host, shim)
       at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
@@ -463,7 +517,7 @@ defmodule CodingAgentFramework.Copies do
   @spec fetch(GenServer.server(), copy, String.t(), map, keyword) ::
           :done | {:conflict, [String.t()]} | {:unknown, term}
   def fetch(copies, copy, worktree, record, opts) do
-    with {:ok, {path, lock}} <- place(copy),
+    with {:ok, {path, lock}} <- tree(copy),
          {:ok, %{local: local, dir: dir, shim: shim}} <- call(copies, :config) do
       n = System.unique_integer([:positive])
       temp = Path.join(worktree, "#{@fetch_prefix}#{n}")
@@ -576,7 +630,7 @@ defmodule CodingAgentFramework.Copies do
         {how, reason} -> {how, {:refused, {:sync, reason}}}
       end
 
-    with :ok <- call(copies, {:finish, key(copy), run, how, current}), do: answer
+    with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, current}), do: answer
   end
 
   # The worktree's head commit, or `:none` for a head with no commit yet.
@@ -735,7 +789,9 @@ defmodule CodingAgentFramework.Copies do
       notify = Keyword.get(opts, :notify, fn _ -> :ok end)
       cue(notify)
       git = %{git_config: Keyword.get(opts, :git_config), homes: Keyword.get(opts, :homes, [])}
-      {:ok, Map.merge(%{db: db, local: local, dir: dir, shim: shim, notify: notify}, git)}
+      checkouts = Keyword.get(opts, :checkouts, %{})
+      state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
+      {:ok, Map.merge(state, git)}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
       refused -> {:stop, refused}
@@ -775,21 +831,42 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
-  defp handle_request({:begin, key, run, until, current}, _from, s) do
-    with_turn(s, key, run, ["taken"], fn row ->
-      previous = String.split(row.sent, <<0>>, trim: true)
-      sent = Enum.join(Enum.uniq(previous ++ current), <<0>>)
+  defp handle_request({:own_tree, project}, _from, s) do
+    answer =
+      case Map.fetch(s.checkouts, project) do
+        {:ok, path} when is_binary(path) ->
+          name = Path.basename(path)
+          if name =~ @tree, do: {:ok, name}, else: {:refused, {:bad_checkout, project}}
+
+        _ ->
+          {:refused, {:no_checkout, project}}
+      end
+
+    {:reply, answer, s}
+  end
+
+  defp handle_request({:begin, key, run, until, tree, current}, _from, s) do
+    with_turn(s, key, run, ["taken", "synced"], fn row ->
+      {previous, others} = sent(row.sent, tree)
+      sent = Enum.join(others ++ in_tree(tree, Enum.uniq(previous ++ current)), <<0>>)
       put(s, key, %{row | state: "syncing", until: until, sent: sent})
       {:ok, previous}
     end)
   end
 
-  defp handle_request({:finish, key, run, how, current}, _from, s) do
+  defp handle_request({:finish, key, run, how, tree, current}, _from, s) do
     with_turn(s, key, run, ["syncing"], fn row ->
       case how do
-        :synced -> put(s, key, %{row | state: "synced", sent: Enum.join(current, <<0>>)})
-        :cut -> put(s, key, %{row | state: "cut"})
-        :free -> put(s, key, %{row | state: "free", holder: nil, until: nil})
+        :synced ->
+          {_previous, others} = sent(row.sent, tree)
+          sent = Enum.join(others ++ in_tree(tree, current), <<0>>)
+          put(s, key, %{row | state: "synced", sent: sent})
+
+        :cut ->
+          put(s, key, %{row | state: "cut"})
+
+        :free ->
+          put(s, key, %{row | state: "free", holder: nil, until: nil})
       end
     end)
   end
@@ -810,6 +887,18 @@ defmodule CodingAgentFramework.Copies do
       {:ok, :removed}
     end)
   end
+
+  # `sent` names each path relative to the group, `<tree>/<path>`, so each tree's sync reads and
+  # writes its own and leaves the others' (F-615). A row an earlier flat copy wrote named its
+  # files relative to the same folder, so its paths keep their meaning.
+  defp sent(sent, tree) do
+    prefix = tree <> "/"
+    paths = String.split(sent, <<0>>, trim: true)
+    {own, others} = Enum.split_with(paths, &String.starts_with?(&1, prefix))
+    {Enum.map(own, &String.replace_prefix(&1, prefix, "")), others}
+  end
+
+  defp in_tree(tree, paths), do: Enum.map(paths, &(tree <> "/" <> &1))
 
   # Each write of a row, then its cue. A copy's key is three columns, so the cue names no ids.
   defp put(s, key, fields) do

@@ -432,6 +432,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   test "a tree with agents: false starts the lease parts alone, and a job takes its lease",
        ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
+    # Project `app`, whose checkout's folder names the tree its jobs run in (F-615).
+    projects = [projects: ctx.fields[:projects]]
 
     fields = [
       home: ctx.home,
@@ -441,7 +443,9 @@ defmodule CodingAgentFramework.SurfaceTest do
       user: user()
     ]
 
-    {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
+    {:ok, config} =
+      Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]] ++ projects)
+
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     assert Enum.sort(Map.keys(parts)) == Enum.sort([:home_keeper, :home | Config.agentless()])
 
@@ -526,6 +530,8 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-266: an app's panel of what holds the machine, read through the facade.
   test "holds reads two leases with their jobs, the copies and the pressure", ctx do
     programs = Map.drop(ctx.fields[:programs], [:gh, :ssh, :ssh_keygen])
+    # Project `app`, whose checkout's folder names the tree its jobs run in (F-615).
+    projects = [projects: ctx.fields[:projects]]
 
     fields = [
       home: ctx.home,
@@ -535,7 +541,9 @@ defmodule CodingAgentFramework.SurfaceTest do
       user: user()
     ]
 
-    {:ok, config} = Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]])
+    {:ok, config} =
+      Config.new(fields ++ [agents: false, pressure: ctx.fields[:pressure]] ++ projects)
+
     parts = CodingAgentFramework.parts(start_supervised!({CodingAgentFramework, config}))
     {:ok, units} = CodingAgentFramework.job_units(config, :heavy, "app")
     lease = %{class: :heavy, module: "app", units: units}
@@ -572,7 +580,7 @@ defmodule CodingAgentFramework.SurfaceTest do
       assert %{class: "heavy", module: "app", released_at: nil, holder: {"job", ^n}} = l
       assert is_integer(l.since) and l.request == "job:" <> n
       assert job.argv == command.(n)
-      assert job.dir == Path.join([ws, "copies", "app", "app-" <> n])
+      assert job.dir == Path.join([ws, "copies", "app", "app-" <> n, "repo"])
       assert %{host: "ws", worktree: ^repo} = job
     end
 

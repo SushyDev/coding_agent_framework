@@ -67,6 +67,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
         env: %{path: "/nonexistent"},
         user: user(),
         agents: false,
+        # Project `app`: its checkout's folder names its tree in each copy (F-615).
+        projects: %{"app" => %{origin: repo, trunk: "main", dir: "app_alpha"}},
         hosts: %{"mac" => entry},
         # The workstation's one heavy slot, and two on the other host (F-292).
         resources: %{"seat" => 4, "slot" => 1, {"slot", "mac"} => 2},

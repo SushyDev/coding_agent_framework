@@ -524,8 +524,11 @@ framework's hooks deciding:
     the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run;
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
-    synced from its worktree by `Jobs.run/6` before each run, as a job's is. A run no agent
-    asks for (the app's own lander or script, F-304) is placed by the wrapper's directory
+    synced from its worktree by `Jobs.run/6` before each run, as a job's is. The copy is a group
+    folder, `copies/<project>/<copy>` (F-615), and the worktree's tree sits in it at the
+    project's checkout folder name (`Copies.own_tree/2`, from the project's configured checkout
+    path), so the run's directory there is `<group>/<checkout name>/<relative directory>`. A
+    run no agent asks for (the app's own lander or script, F-304) is placed by the wrapper's directory
     (`Runs.folder/2`): at or under a configured project's checkout, the copy `+checkout` of that
     project, a name no agent can have; at or under `<home>/worktrees/<project>/<name>`, that
     worktree's copy, the one an agent working there has. Any other folder is refused
@@ -559,16 +562,19 @@ framework's hooks deciding:
     is read (`fetch:`), and the wrapper prints `caf-run: fetch done`, `none` or `not_fetched
     <why>` (a conflict, a cut, an end unknown). A run on the workstation fetches nothing: its
     files are already there. The job's lease is that host's slot, its row the holder;
-  - **siblings beside** (F-611, `Beside.tla`): a build may read sibling checkouts beside its
-    own top level. `caf-run --beside <checkout>` (repeated) names absolute paths of checkouts
-    on the workstation, and before the job each is synced by `Copies.sync/5` into the copy
-    named by its last folder, `copies/<project>/<name>`, beside the run's own copy on that
-    host: under that copy's turn and lock, with the same push, reset and rsync, the turn given
-    back once its sync completed. One out of shape, named as the run's own copy, or named
-    twice is refused `bad_beside:<why>` before any row; a sibling whose take or sync is refused
-    refuses the run `beside:<name>:<why>`, and nothing ran. A sibling copy is every run's of
-    the project on that host, so a sibling whose turn another run holds refuses the run
-    `turn_held` at once, as a run's own copy does. A run on the workstation ignores them;
+  - **siblings beside** (F-611, F-615, `Beside.tla`): a build may read sibling checkouts beside
+    its own top level, each by its checkout's folder name. `caf-run --beside <checkout>`
+    (repeated) names absolute paths of checkouts on the workstation. The run's group takes its
+    one turn, then each sibling is synced by `Copies.sync/5` into the group's tree named by its
+    last folder, `<group>/<name>`, beside the run's own tree, and then the own tree: each under
+    the group's lock, with the same push, reset and rsync. So every repository sits at its
+    checkout name, as on the workstation, and a sibling's build finds the own tree at
+    `../<checkout name>`. Each run syncs its siblings into its own group, so two runs never
+    share a sibling's folder or turn; a repeated sync of an unchanged sibling sends little. One
+    out of shape, named as the project's checkout folder, or named twice is refused
+    `bad_beside:<why>` before any row; a sibling whose sync is refused refuses the run
+    `beside:<name>:<why>`, and nothing ran. A sync refused before it began gives the group's
+    turn back. A run on the workstation ignores them;
   - **the stream**: the plug reads the job's log from an offset every second (one ssh
     connection each) and sends it line by line, and the wrapper prints it on its output (the
     job's output and errors as one).
@@ -2599,7 +2605,10 @@ an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`.
   reached as `caf` (F-380) gets no copy: the module gives caf its own git config, a fixed identity
   alone (`caf`, `caf@localhost`), so its jobs and gits run with `GIT_CONFIG_NOSYSTEM=1` alone and
   read that, and no `<dir>/git/config` is written there. An entry that names another user keeps the copy;
-- a job or service runs in a copy of the worktree it names. Before a job or a service starts,
+- a job or service runs in a copy of the worktree it names. The copy is a group folder on the
+  host, `copies/<project>/<copy>`, with one turn and one lock, and the worktree's tree sits in it
+  at the project's checkout folder name, beside the sibling trees a run names (F-615, "siblings
+  beside" above); the job or service runs in that tree. Before a job or a service starts,
   `Copies` brings the copy in step with the worktree by rsync, over every file git does not
   ignore, edits not yet committed included; it compares a file by its size and its modification
   time to the nanosecond, not to the second, because an edit of the same size made in the same
@@ -5506,12 +5515,19 @@ against edits made during the job, the host side of a sync under the copy's lock
 wrapper's end of a job's group: no edit is lost, one sync writes the copy at a time, and nothing
 of a job writes in the copy once its end is read.
 
-`Beside.tla` (F-611) models a run's sibling copies, synced before its job: two runs that meet
-on one sibling, a drop that cuts a sync, a sync refused before it began, the lock's deadline and
-a restart. Invariants: `StartsAfterSiblings` (a job starts only once the run synced each of its
-siblings and its own copy), `WritesUnderTurn` (only the turn's holder writes a copy on the host,
-so a cut sibling sync's host side never writes under another run's turn) and `OneTurnPerRun`;
-properties `RunsEnd` and `TurnsGoBack` (a turn taken, cut or synced is free again later).
+`Beside.tla` (F-611, F-615) models a run's group: its own tree and its sibling trees, synced
+under the group's one turn before its job. Two runs in two worktrees of one project name one
+sibling, a third run shares the first's worktree, and a drop cuts a sync, a sync is refused
+before it began, the lock's deadline passes and the framework restarts. Invariants:
+`StartsAfterSiblings` (a job starts only once the run synced each of its trees),
+`ResolvesInGroup` (each tree of a started run sits in its group, and from any of them `../<name>`
+is the tree of that checkout name the run synced), `WritesUnderTurn` (only the turn's holder
+writes in a group on the host, so a cut sync's host side never writes under another run's turn)
+and `OneRunPerGroup` (two runs never hold one group); properties `RunsEnd` and `TurnsGoBack` (a
+turn taken, cut or synced is free again later). Its breaks: `SkipRefused`, `GiveBackAtCut`,
+`KeepTaken`, `SharedSibling` (a sibling in one folder every group shares, as F-611 had it) and
+`OwnAtWorktreeName` (the own tree at its worktree's name, where a sibling's build cannot find
+it).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's

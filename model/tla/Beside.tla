@@ -1,24 +1,30 @@
 ------------------------------- MODULE Beside -------------------------------
 (***************************************************************************)
-(* A run's sibling copies, synced before its job (F-611). A project's      *)
-(* build may read sibling checkouts beside its own top level. A run that   *)
-(* names them (`caf-run --beside <checkout>`) syncs each into a copy of    *)
-(* its own on the job's host, `copies/<project>/<basename>`, beside the    *)
-(* run's own copy, before it syncs its own copy and starts its job. Each   *)
-(* sibling sync is a sync as Copy.tla models it: the copy's turn taken     *)
-(* first, its host side under the copy's lock, a cut sync's turn kept      *)
-(* until its host side can no longer take the lock. A sibling copy is      *)
-(* shared by every run of the project on that host, so two runs meet on    *)
-(* it; once a sibling's sync completed, its turn goes back at once, since  *)
-(* nothing starts in that copy.                                            *)
+(* A run's group of trees on its job's host (F-611, F-615). A project's    *)
+(* build may read sibling checkouts beside its own top level, each by its  *)
+(* checkout's folder name. A run's copy is a group,                        *)
+(* `copies/<project>/<copy name>/`: its own tree sits in it at its         *)
+(* checkout's folder name, and each sibling the run names (`caf-run        *)
+(* --beside <checkout>`) at its own folder name, so every repository is at *)
+(* its checkout name, as on the workstation. The group has one turn and    *)
+(* one lock: the run takes the turn once, then syncs each sibling and its  *)
+(* own tree in turn under it, each a sync as Copy.tla models it, its host  *)
+(* side under the group's lock, a cut sync's turn kept until its host side *)
+(* can no longer take the lock. The job starts in its own tree.            *)
+(*                                                                         *)
+(* Two runs of one project in two worktrees have two groups, so they never *)
+(* share a sibling's folder. Two runs of one worktree share its group, and *)
+(* the turn keeps them apart.                                              *)
 (*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
-(*   Copies.Held  ready/4: each sibling taken, synced and given back, in   *)
-(*                turn, before the run's own copy is taken; a sibling      *)
-(*                whose take or sync is refused refuses the run;           *)
-(*   Copies       take/3, sync/5 and give_back/3 as they are; the turn's   *)
-(*                row (durable) and its settle at a restart;               *)
-(*   the host's side of a sync: the copy's lock, which a side may wait     *)
+(*   Copies.Held  ready/4: the group's turn taken, each sibling then its   *)
+(*                own tree synced, in order; a refusal of any refuses the  *)
+(*                run; one refused before its sync began gives the turn    *)
+(*                back;                                                    *)
+(*   Copies       take/3, sync/5 and give_back/3 as they are, tree/1 for   *)
+(*                a tree's folder in its group; the turn's row (durable)   *)
+(*                and its settle at a restart;                             *)
+(*   the host's side of a sync: the group's lock, which a side may wait    *)
 (*                for until its deadline and hold past its caller's end.   *)
 (*                                                                         *)
 (* Left abstract (Copy.tla checks them): the push, the reset and the rsync *)
@@ -26,10 +32,8 @@
 (* connection, whose drop is one step that cuts a sync's call. A cut side  *)
 (* that holds the lock either completes or stops partway. Time is the      *)
 (* lock's deadline, which passes at any step for a side still waiting.     *)
-(*                                                                         *)
-(* Allowed by the design, not checked (Copy.tla's F-70 new-1): a later     *)
-(* run's sync of a sibling changes its files under a job that started on   *)
-(* it, as a later sync of the run's own copy does.                         *)
+(* The name check (`Copies.beside/2`) is assumed: no sibling is named as   *)
+(* the run's own checkout, and none twice.                                 *)
 (*                                                                         *)
 (* Fairness: the framework's and the host's steps happen while they stay   *)
 (* possible, and the lock's deadline comes. Asks, drops and restarts       *)
@@ -46,28 +50,47 @@ CONSTANTS
 
 Breaks == {
     "none",
-    "SkipRefused",   \* a sibling whose sync was refused is passed over and the job starts
-    "GiveBackAtCut", \* a cut sibling sync gives its turn back at once
-    "KeepTaken"      \* a sibling sync refused before it began keeps the turn taken
+    "SkipRefused",      \* a tree whose sync was refused is passed over and the job starts
+    "GiveBackAtCut",    \* a cut sync gives the group's turn back at once
+    "KeepTaken",        \* a sync refused before it began keeps the group's turn taken
+    "SharedSibling",    \* a sibling goes to one folder every group shares, as before F-615
+    "OwnAtWorktreeName" \* the run's own tree sits at its worktree's name, not its checkout's
 }
 
 ASSUME Break \in Breaks /\ MaxRestarts \in Nat
 
-Runs == {"r1", "r2"}
-Own == [r \in Runs |-> IF r = "r1" THEN "o1" ELSE "o2"]
-\* r1 names two sibling checkouts, r2 one of the same: they meet on "s".
-Sibs == [r \in Runs |-> IF r = "r1" THEN {"s", "t"} ELSE {"s"}]
-Copies == {"o1", "o2", "s", "t"}
+\* r1 and r2 work in two worktrees of one project, w1 and w2; r3 is a second run in w1.
+Runs == {"r1", "r2", "r3"}
+Groups == {"w1", "w2"}
+Group == [r \in Runs |-> IF r = "r2" THEN "w2" ELSE "w1"]
+\* The project's checkout's folder name, the one its siblings' builds look for.
+Checkout == "app"
+\* r1 names two sibling checkouts, r2 one of the same: in one shared folder they would meet.
+Sibs == [r \in Runs |-> CASE r = "r1" -> {"s", "t"} [] r = "r2" -> {"s"} [] OTHER -> {}]
+Names == {Checkout, "s", "t"}
+\* A folder on the host: a group and a name inside it.
+Folders == Groups \X (Names \cup Groups)
 None == "none"
+NoFolder == <<None, None>>
 
-\* A sibling is never the run's own copy: the name check refuses that before anything runs.
-ASSUME \A r \in Runs : Own[r] \notin Sibs[r]
+\* The name check refused a sibling named as the run's own checkout.
+ASSUME \A r \in Runs : Checkout \notin Sibs[r]
 
-\* idle: not asked; sibs: syncing its siblings; own: syncing its own copy; started: its job
+\* Where run r's sync of tree n writes (`Copies.tree/1`): in its group, at the tree's name.
+Place(r, n) ==
+    CASE Break = "SharedSibling" /\ n # Checkout -> <<"w1", n>>
+      [] Break = "OwnAtWorktreeName" /\ n = Checkout -> <<Group[r], Group[r]>>
+      [] OTHER -> <<Group[r], n>>
+
+\* The group a folder is in, whose turn and lock guard it.
+GroupOf(f) == f[1]
+
+\* idle: not asked; sibs: syncing its siblings; own: syncing its own tree; ready: its own tree
+\* synced, the start being sent; started: its job
 \* was sent; refused: nothing ran; gone: a restart ended its call before it started.
-Pcs == {"idle", "sibs", "own", "started", "refused", "gone"}
+Pcs == {"idle", "sibs", "own", "ready", "started", "refused", "gone"}
 Ends == {"started", "refused", "gone"}
-\* The turn's row: Copies.Table's state.
+\* The group's row: Copies.Table's state.
 Rows == {"free", "taken", "syncing", "synced", "cut"}
 \* A sync call's view of its host side: busy, done (completed), lockless (it never took the
 \* lock and has exited: the turn goes back at once), cut (a drop cut the call).
@@ -76,16 +99,17 @@ Locals == {"none", "busy", "done", "lockless", "cut"}
 VARIABLES
     pc,        \* r -> one of Pcs
     todo,      \* r -> the siblings r has still to sync
-    cur,       \* r -> the copy r's call syncs now, or None
+    cur,       \* r -> the tree r's call syncs now, or None
     local,     \* r -> one of Locals
-    turn,      \* c -> the run whose turn the row holds, or None (durable)
-    row,       \* c -> one of Rows (durable)
-    side,      \* c -> r -> "none", "waiting" for the lock, or "holding" it, on the host
-    lock,      \* c -> the run whose host side holds the copy's lock, or None
+    turn,      \* g -> the run whose turn the group's row holds, or None (durable)
+    row,       \* g -> one of Rows (durable)
+    side,      \* r -> r's host side: "none", "waiting" for the lock, or "holding" it
+    dest,      \* r -> the folder r's host side writes, or NoFolder
+    lock,      \* g -> the run whose host side holds the group's lock, or None
     restarts,  \* restarts so far
-    synced     \* ghost: r -> the copies whose sync by r completed
+    synced     \* ghost: r -> the folders whose sync by r completed
 
-vars == <<pc, todo, cur, local, turn, row, side, lock, restarts, synced>>
+vars == <<pc, todo, cur, local, turn, row, side, dest, lock, restarts, synced>>
 
 -----------------------------------------------------------------------------
 
@@ -94,225 +118,231 @@ Init ==
     /\ todo = [r \in Runs |-> {}]
     /\ cur = [r \in Runs |-> None]
     /\ local = [r \in Runs |-> "none"]
-    /\ turn = [c \in Copies |-> None]
-    /\ row = [c \in Copies |-> "free"]
-    /\ side = [c \in Copies |-> [r \in Runs |-> "none"]]
-    /\ lock = [c \in Copies |-> None]
+    /\ turn = [g \in Groups |-> None]
+    /\ row = [g \in Groups |-> "free"]
+    /\ side = [r \in Runs |-> "none"]
+    /\ dest = [r \in Runs |-> NoFolder]
+    /\ lock = [g \in Groups |-> None]
     /\ restarts = 0
     /\ synced = [r \in Runs |-> {}]
 
-\* A run is asked for, once: it syncs its siblings first, each in turn.
+\* A run is asked for, once, and takes its group's turn (Copies.take/3): a free row is taken; a
+\* held one refuses the run at once (turn_held).
 Ask(r) ==
+    LET g == Group[r] IN
     /\ pc[r] = "idle"
-    /\ pc' = [pc EXCEPT ![r] = "sibs"]
-    /\ todo' = [todo EXCEPT ![r] = Sibs[r]]
-    /\ UNCHANGED <<cur, local, turn, row, side, lock, restarts, synced>>
-
-\* The copy r takes next: a sibling still to sync, or, once none is left, its own.
-Next(r) ==
-    IF pc[r] = "sibs" THEN todo[r] ELSE IF pc[r] = "own" THEN {Own[r]} ELSE {}
-
-\* Copies.take/3: a free row is taken; a held one refuses the run at once (turn_held). The
-\* refusal of a sibling's take refuses the run, as its own copy's does.
-Take(r, c) ==
-    /\ cur[r] = None
-    /\ c \in Next(r)
-    /\ c \notin synced[r]
-    /\ IF row[c] = "free"
-       THEN /\ row' = [row EXCEPT ![c] = "taken"]
-            /\ turn' = [turn EXCEPT ![c] = r]
-            /\ cur' = [cur EXCEPT ![r] = c]
-            /\ UNCHANGED pc
+    /\ IF row[g] = "free"
+       THEN /\ pc' = [pc EXCEPT ![r] = IF Sibs[r] = {} THEN "own" ELSE "sibs"]
+            /\ todo' = [todo EXCEPT ![r] = Sibs[r]]
+            /\ row' = [row EXCEPT ![g] = "taken"]
+            /\ turn' = [turn EXCEPT ![g] = r]
        ELSE /\ pc' = [pc EXCEPT ![r] = "refused"]
-            /\ UNCHANGED <<row, turn, cur>>
-    /\ UNCHANGED <<todo, local, side, lock, restarts, synced>>
+            /\ UNCHANGED <<todo, row, turn>>
+    /\ UNCHANGED <<cur, local, side, dest, lock, restarts, synced>>
 
-\* Copies.sync/5 begins: its row says syncing, and its host side is sent; it waits for the lock.
-Begin(r) ==
-    /\ cur[r] # None
-    /\ row[cur[r]] = "taken" /\ turn[cur[r]] = r
-    /\ local[r] = "none"
-    /\ row' = [row EXCEPT ![cur[r]] = "syncing"]
-    /\ side' = [side EXCEPT ![cur[r]][r] = "waiting"]
+\* The tree r syncs next: a sibling still to sync, or, once none is left, its own.
+Next(r) ==
+    IF pc[r] = "sibs" THEN todo[r] ELSE IF pc[r] = "own" THEN {Checkout} ELSE {}
+
+\* Copies.sync/5 begins on tree n: the row says syncing, and its host side is sent to n's
+\* folder; it waits for the group's lock.
+Begin(r, n) ==
+    LET g == Group[r] IN
+    /\ cur[r] = None
+    /\ n \in Next(r)
+    /\ row[g] \in {"taken", "synced"} /\ turn[g] = r
+    /\ side[r] = "none"
+    /\ cur' = [cur EXCEPT ![r] = n]
+    /\ row' = [row EXCEPT ![g] = "syncing"]
+    /\ side' = [side EXCEPT ![r] = "waiting"]
+    /\ dest' = [dest EXCEPT ![r] = Place(r, n)]
     /\ local' = [local EXCEPT ![r] = "busy"]
-    /\ UNCHANGED <<pc, todo, cur, turn, lock, restarts, synced>>
+    /\ UNCHANGED <<pc, todo, turn, lock, restarts, synced>>
 
 \* Copies.sync/5 refuses before it begins (no git on the host, a folder that is not a
-\* checkout, an index git cannot write): nothing was sent, so the turn goes back at once.
+\* checkout, an index git cannot write): nothing was sent, so the group's turn goes back.
 Unready(r) ==
-    LET c == cur[r]
-        keep == Break = "KeepTaken" /\ c \in Sibs[r]
-    IN
-    /\ c # None
-    /\ row[c] = "taken" /\ turn[c] = r
-    /\ local[r] = "none"
+    LET g == Group[r] IN
+    /\ cur[r] = None
+    /\ pc[r] \in {"sibs", "own"}
+    /\ row[g] \in {"taken", "synced"} /\ turn[g] = r
     /\ pc' = [pc EXCEPT ![r] = "refused"]
-    /\ cur' = [cur EXCEPT ![r] = None]
-    /\ row' = IF keep THEN row ELSE [row EXCEPT ![c] = "free"]
-    /\ turn' = IF keep THEN turn ELSE [turn EXCEPT ![c] = None]
-    /\ UNCHANGED <<todo, local, side, lock, restarts, synced>>
+    /\ row' = IF Break = "KeepTaken" THEN row ELSE [row EXCEPT ![g] = "free"]
+    /\ turn' = IF Break = "KeepTaken" THEN turn ELSE [turn EXCEPT ![g] = None]
+    /\ UNCHANGED <<todo, cur, local, side, dest, lock, restarts, synced>>
 
-\* The host side takes the copy's lock, while it is free, and writes.
-SideLock(c, r) ==
-    /\ side[c][r] = "waiting"
-    /\ lock[c] = None
-    /\ side' = [side EXCEPT ![c][r] = "holding"]
-    /\ lock' = [lock EXCEPT ![c] = r]
-    /\ UNCHANGED <<pc, todo, cur, local, turn, row, restarts, synced>>
+\* The host side takes the group's lock, while it is free, and writes its folder.
+SideLock(r) ==
+    LET g == Group[r] IN
+    /\ side[r] = "waiting"
+    /\ lock[g] = None
+    /\ side' = [side EXCEPT ![r] = "holding"]
+    /\ lock' = [lock EXCEPT ![g] = r]
+    /\ UNCHANGED <<pc, todo, cur, local, turn, row, dest, restarts, synced>>
 
 \* The host side completes and lets the lock go. Its call, if it still waits, reads it done.
-SideDone(c, r) ==
-    /\ side[c][r] = "holding"
-    /\ side' = [side EXCEPT ![c][r] = "none"]
-    /\ lock' = [lock EXCEPT ![c] = None]
-    /\ local' = IF cur[r] = c /\ local[r] = "busy"
-                THEN [local EXCEPT ![r] = "done"] ELSE local
+SideDone(r) ==
+    /\ side[r] = "holding"
+    /\ side' = [side EXCEPT ![r] = "none"]
+    /\ lock' = [lock EXCEPT ![Group[r]] = None]
+    /\ dest' = [dest EXCEPT ![r] = NoFolder]
+    /\ local' = IF local[r] = "busy" THEN [local EXCEPT ![r] = "done"] ELSE local
     /\ UNCHANGED <<pc, todo, cur, turn, row, restarts, synced>>
 
 \* A host side whose call was cut or ended notices, and stops partway.
-SideStops(c, r) ==
-    /\ side[c][r] = "holding"
-    /\ ~(cur[r] = c /\ local[r] = "busy")
-    /\ side' = [side EXCEPT ![c][r] = "none"]
-    /\ lock' = [lock EXCEPT ![c] = None]
+SideStops(r) ==
+    /\ side[r] = "holding"
+    /\ local[r] # "busy"
+    /\ side' = [side EXCEPT ![r] = "none"]
+    /\ lock' = [lock EXCEPT ![Group[r]] = None]
+    /\ dest' = [dest EXCEPT ![r] = NoFolder]
     /\ UNCHANGED <<pc, todo, cur, local, turn, row, restarts, synced>>
 
 \* The lock's deadline passes for a side still waiting: it exits, never having taken it, and
 \* says so to its call if that still waits (`caf-copies: lock not taken`).
-SideExpires(c, r) ==
-    /\ side[c][r] = "waiting"
-    /\ side' = [side EXCEPT ![c][r] = "none"]
-    /\ local' = IF cur[r] = c /\ local[r] = "busy"
-                THEN [local EXCEPT ![r] = "lockless"] ELSE local
+SideExpires(r) ==
+    /\ side[r] = "waiting"
+    /\ side' = [side EXCEPT ![r] = "none"]
+    /\ dest' = [dest EXCEPT ![r] = NoFolder]
+    /\ local' = IF local[r] = "busy" THEN [local EXCEPT ![r] = "lockless"] ELSE local
     /\ UNCHANGED <<pc, todo, cur, turn, row, lock, restarts, synced>>
 
 \* A drop cuts the sync's call; its host side may still wait for the lock or write.
 Cut(r) ==
     /\ local[r] = "busy"
     /\ local' = [local EXCEPT ![r] = "cut"]
-    /\ UNCHANGED <<pc, todo, cur, turn, row, side, lock, restarts, synced>>
+    /\ UNCHANGED <<pc, todo, cur, turn, row, side, dest, lock, restarts, synced>>
 
-\* Copies' finish, then Held.ready's next step. A sibling synced gives its turn back at once
-\* and the run goes on; its own copy synced waits for the start. A lockless sync's turn goes
-\* back at once and a cut one's is kept (`cut`); either refuses the run.
+\* Copies' finish, then Held.ready's next step. A tree synced leaves the row synced, under the
+\* run's turn, and the run goes on to its next tree. A lockless sync's turn goes back at once
+\* and a cut one's is kept (`cut`); either refuses the run.
 Finish(r) ==
-    LET c == cur[r]
-        sib == c \in Sibs[r]
+    LET g == Group[r]
+        n == cur[r]
         refusedOn == local[r] \in {"lockless", "cut"}
-        goOn == local[r] = "done" \/ (refusedOn /\ sib /\ Break = "SkipRefused")
-        left == todo[r] \ {c}
+        goOn == local[r] = "done" \/ (refusedOn /\ n # Checkout /\ Break = "SkipRefused")
+        left == todo[r] \ {n}
     IN
-    /\ c # None
+    /\ n # None
     /\ local[r] \in {"done", "lockless", "cut"}
-    /\ row[c] = "syncing" /\ turn[c] = r
-    /\ synced' = IF local[r] = "done" THEN [synced EXCEPT ![r] = @ \cup {c}] ELSE synced
+    /\ row[g] = "syncing" /\ turn[g] = r
+    /\ synced' = IF local[r] = "done"
+                 THEN [synced EXCEPT ![r] = @ \cup {Place(r, n)}] ELSE synced
     /\ local' = [local EXCEPT ![r] = "none"]
-    /\ row' = [row EXCEPT ![c] =
-                 IF local[r] = "cut" /\ Break # "GiveBackAtCut" THEN "cut"
-                 ELSE IF local[r] = "done" /\ ~sib THEN "synced"
-                 ELSE "free"]
-    /\ turn' = [turn EXCEPT ![c] =
-                  IF (local[r] = "cut" /\ Break # "GiveBackAtCut")
-                     \/ (local[r] = "done" /\ ~sib)
-                  THEN r ELSE None]
-    /\ IF ~goOn
-       THEN /\ pc' = [pc EXCEPT ![r] = "refused"]
-            /\ cur' = [cur EXCEPT ![r] = None]
+    /\ cur' = [cur EXCEPT ![r] = None]
+    /\ IF goOn
+       THEN /\ row' = [row EXCEPT ![g] = "synced"]
+            /\ UNCHANGED turn
+            /\ todo' = [todo EXCEPT ![r] = left]
+            /\ pc' = [pc EXCEPT ![r] =
+                    IF n = Checkout THEN "ready" ELSE IF left = {} THEN "own" ELSE "sibs"]
+       ELSE /\ row' = [row EXCEPT ![g] =
+                         IF local[r] = "cut" /\ Break # "GiveBackAtCut" THEN "cut" ELSE "free"]
+            /\ turn' = [turn EXCEPT ![g] =
+                          IF local[r] = "cut" /\ Break # "GiveBackAtCut" THEN r ELSE None]
+            /\ pc' = [pc EXCEPT ![r] = "refused"]
             /\ UNCHANGED todo
-       ELSE IF sib
-       THEN /\ todo' = [todo EXCEPT ![r] = left]
-            /\ cur' = [cur EXCEPT ![r] = None]
-            /\ pc' = [pc EXCEPT ![r] = IF left = {} THEN "own" ELSE "sibs"]
-       ELSE UNCHANGED <<pc, todo, cur>>
-    /\ UNCHANGED <<side, lock, restarts>>
+    /\ UNCHANGED <<side, dest, lock, restarts>>
 
-\* The job's start, on its own copy synced; the turn goes back once the start is settled
+\* The job's start, in its own tree synced; the turn goes back once the start is settled
 \* (Copy.tla checks the settle; here it is one step).
 Start(r) ==
-    /\ pc[r] = "own"
-    /\ cur[r] = Own[r]
-    /\ row[Own[r]] = "synced" /\ turn[Own[r]] = r
+    LET g == Group[r] IN
+    /\ pc[r] = "ready"
+    /\ row[g] = "synced" /\ turn[g] = r
     /\ pc' = [pc EXCEPT ![r] = "started"]
-    /\ cur' = [cur EXCEPT ![r] = None]
-    /\ row' = [row EXCEPT ![Own[r]] = "free"]
-    /\ turn' = [turn EXCEPT ![Own[r]] = None]
-    /\ UNCHANGED <<todo, local, side, lock, restarts, synced>>
+    /\ row' = [row EXCEPT ![g] = "free"]
+    /\ turn' = [turn EXCEPT ![g] = None]
+    /\ UNCHANGED <<todo, cur, local, side, dest, lock, restarts, synced>>
 
 \* A cut sync's turn frees itself once its host side can no longer take the lock.
-CutFree(c) ==
-    /\ row[c] = "cut"
-    /\ turn[c] # None
-    /\ side[c][turn[c]] = "none"
-    /\ row' = [row EXCEPT ![c] = "free"]
-    /\ turn' = [turn EXCEPT ![c] = None]
-    /\ UNCHANGED <<pc, todo, cur, local, side, lock, restarts, synced>>
+CutFree(g) ==
+    /\ row[g] = "cut"
+    /\ turn[g] # None
+    /\ side[turn[g]] = "none"
+    /\ row' = [row EXCEPT ![g] = "free"]
+    /\ turn' = [turn EXCEPT ![g] = None]
+    /\ UNCHANGED <<pc, todo, cur, local, side, dest, lock, restarts, synced>>
 
 \* A restart ends every call: a run not started is gone. Copies' settle: a sync under way is
 \* cut, its turn kept; a row taken or synced goes back. Host sides live on.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
-    /\ pc' = [r \in Runs |-> IF pc[r] \in {"sibs", "own"} THEN "gone" ELSE pc[r]]
+    /\ pc' = [r \in Runs |-> IF pc[r] \in {"sibs", "own", "ready"} THEN "gone" ELSE pc[r]]
     /\ cur' = [r \in Runs |-> None]
     /\ local' = [r \in Runs |-> "none"]
-    /\ row' = [c \in Copies |->
-                 IF row[c] = "syncing" THEN "cut"
-                 ELSE IF row[c] \in {"taken", "synced"} THEN "free" ELSE row[c]]
-    /\ turn' = [c \in Copies |->
-                  IF row[c] \in {"syncing", "cut"} THEN turn[c] ELSE None]
-    /\ UNCHANGED <<todo, side, lock, synced>>
+    /\ row' = [g \in Groups |->
+                 IF row[g] = "syncing" THEN "cut"
+                 ELSE IF row[g] \in {"taken", "synced"} THEN "free" ELSE row[g]]
+    /\ turn' = [g \in Groups |->
+                  IF row[g] \in {"syncing", "cut"} THEN turn[g] ELSE None]
+    /\ UNCHANGED <<todo, side, dest, lock, synced>>
 
 Step ==
-    \/ \E r \in Runs : Ask(r) \/ Begin(r) \/ Unready(r) \/ Cut(r) \/ Finish(r) \/ Start(r)
-    \/ \E r \in Runs, c \in Copies :
-          Take(r, c) \/ SideLock(c, r) \/ SideDone(c, r) \/ SideStops(c, r) \/ SideExpires(c, r)
-    \/ \E c \in Copies : CutFree(c)
+    \/ \E r \in Runs :
+          \/ Ask(r) \/ Unready(r) \/ Cut(r) \/ Finish(r) \/ Start(r)
+          \/ SideLock(r) \/ SideDone(r) \/ SideStops(r) \/ SideExpires(r)
+          \/ \E n \in Names : Begin(r, n)
+    \/ \E g \in Groups : CutFree(g)
     \/ Restart
 
 Spec ==
     /\ Init /\ [][Step]_vars
     /\ \A r \in Runs :
-          /\ WF_vars(\E c \in Copies : Take(r, c))
-          /\ WF_vars(Begin(r)) /\ WF_vars(Finish(r)) /\ WF_vars(Start(r))
-    /\ \A r \in Runs, c \in Copies :
-          /\ WF_vars(SideLock(c, r) \/ SideExpires(c, r))
-          /\ WF_vars(SideDone(c, r) \/ SideStops(c, r))
-    /\ \A c \in Copies : WF_vars(CutFree(c))
+          /\ WF_vars(\E n \in Names : Begin(r, n))
+          /\ WF_vars(Finish(r)) /\ WF_vars(Start(r))
+          /\ WF_vars(SideLock(r) \/ SideExpires(r))
+          /\ WF_vars(SideDone(r) \/ SideStops(r))
+    /\ \A g \in Groups : WF_vars(CutFree(g))
 
 -----------------------------------------------------------------------------
 
 TypeOK ==
     /\ pc \in [Runs -> Pcs]
     /\ \A r \in Runs : todo[r] \subseteq Sibs[r]
-    /\ cur \in [Runs -> Copies \cup {None}]
+    /\ cur \in [Runs -> Names \cup {None}]
     /\ local \in [Runs -> Locals]
-    /\ turn \in [Copies -> Runs \cup {None}]
-    /\ row \in [Copies -> Rows]
-    /\ side \in [Copies -> [Runs -> {"none", "waiting", "holding"}]]
-    /\ lock \in [Copies -> Runs \cup {None}]
+    /\ turn \in [Groups -> Runs \cup {None}]
+    /\ row \in [Groups -> Rows]
+    /\ side \in [Runs -> {"none", "waiting", "holding"}]
+    /\ dest \in [Runs -> Folders \cup {NoFolder}]
+    /\ lock \in [Groups -> Runs \cup {None}]
     /\ restarts \in 0..MaxRestarts
-    /\ \A r \in Runs : synced[r] \subseteq Copies
+    /\ \A r \in Runs : synced[r] \subseteq Folders
 
-\* A run's job starts only once each of its siblings, and its own copy, was synced by it.
+\* A run's job starts only once each of its siblings, and its own tree, was synced by it.
 StartsAfterSiblings ==
-    \A r \in Runs : pc[r] = "started" => Sibs[r] \cup {Own[r]} \subseteq synced[r]
-
-\* Only the run that holds a copy's turn writes it on the host: a cut sync's host side never
-\* writes under the next run's turn, on a sibling shared by two runs as on a run's own copy.
-WritesUnderTurn ==
-    \A c \in Copies : lock[c] # None => turn[c] = lock[c]
-
-\* A run holds at most one copy's turn at a time, and no sibling's once it started.
-OneTurnPerRun ==
     \A r \in Runs :
-        /\ Cardinality({c \in Copies : turn[c] = r /\ row[c] # "cut"}) <= 1
-        /\ pc[r] = "started" => \A c \in Sibs[r] : turn[c] # r
+        pc[r] = "started" => \A n \in Sibs[r] \cup {Checkout} : Place(r, n) \in synced[r]
+
+\* Each tree of a started run sits in the run's own group, and from any of them a build finds
+\* every other at `../<its checkout name>`: the own tree by the project's checkout name, each
+\* sibling by its own, all synced by that run.
+ResolvesInGroup ==
+    \A r \in Runs :
+        pc[r] = "started" =>
+            \A a, b \in Sibs[r] \cup {Checkout} :
+                /\ GroupOf(Place(r, a)) = Group[r]
+                /\ <<GroupOf(Place(r, a)), b>> \in synced[r]
+
+\* Only the run that holds a group's turn writes in it on the host: a cut sync's host side
+\* never writes under the next run's turn, and no run writes in another run's group.
+WritesUnderTurn ==
+    /\ \A g \in Groups : lock[g] # None => turn[g] = lock[g]
+    /\ \A r \in Runs : side[r] = "holding" => turn[GroupOf(dest[r])] = r
+
+\* Two runs never hold one group: neither its turn nor a host side writing in it at once.
+OneRunPerGroup ==
+    \A r1, r2 \in Runs, g \in Groups :
+        LET holds(r) == turn[g] = r \/ (side[r] # "none" /\ GroupOf(dest[r]) = g)
+        IN r1 # r2 => ~(holds(r1) /\ holds(r2))
 
 \* Every run ends: its job started, or it was refused, or a restart ended its call.
 RunsEnd == <>(\A r \in Runs : pc[r] \in Ends \cup {"idle"})
 
-\* No turn is kept for ever: a refused, cut or ended run's turn goes back, so a sibling shared
-\* by every run of the project is never left held.
-TurnsGoBack == \A c \in Copies : row[c] # "free" ~> row[c] = "free"
+\* No turn is kept for ever: a refused, cut or ended run's turn goes back, so the group is
+\* never left held.
+TurnsGoBack == \A g \in Groups : row[g] # "free" ~> row[g] = "free"
 
 =============================================================================

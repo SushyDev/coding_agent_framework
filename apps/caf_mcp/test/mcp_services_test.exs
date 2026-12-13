@@ -33,7 +33,12 @@ defmodule CodingAgentFramework.MCPServicesTest do
     grants = Grants.new(fn -> tree end)
     acts_db = Path.join(dir, "acts.db")
     acts = start_supervised!({Acts, db: acts_db, start_id: "t", host: "ws", instance: "s"})
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"), programs: programs(), checkouts: %{"app" => "/src/app"}}
+      )
 
     services =
       start_supervised!(

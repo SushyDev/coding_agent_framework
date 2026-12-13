@@ -22,7 +22,15 @@ defmodule CodingAgentFramework.Runs.RemoteForwardsTest do
 
     sshd = TestSshd.start(Path.join(dir, "sshd"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"),
+         programs: programs(),
+         checkouts: %{"p" => "/src/app_alpha"}}
+      )
+
     hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
     late = fn _late_end -> :ok end
     opts = [dir: Path.join(dir, "jobs"), copies: copies, hosts: hosts, on_late_end: late]

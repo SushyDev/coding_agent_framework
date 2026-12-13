@@ -128,7 +128,12 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
        pool_lost: 600_000}
     end
 
-    copies = fn -> {Copies, dir: Path.join(c.dir, "copies"), programs: programs()} end
+    copies = fn ->
+      {Copies,
+       dir: Path.join(c.dir, "copies"),
+       programs: programs(),
+       checkouts: %{"p" => "/src/app_alpha"}}
+    end
 
     children = [
       # Its stop waits for its connections, so the port is free once the tree is stopped.
