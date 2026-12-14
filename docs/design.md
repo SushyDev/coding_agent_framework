@@ -3876,11 +3876,12 @@ carries goes as a pointer to its file (F-155, "The launch").
   agent's answer: Claude Code wakes it with that work's `<task-notification>`, and it goes on in
   a new turn (F-543). The report is the reply of the first turn of its chain that ended with no
   such work open; the chain is the brief's turn, then each turn a task's notification began. A
-  person's or a message's turn is not in the chain, and the chain goes on after it. A later turn
-  that holds a delivery mark is that row's, though the waiter's text begins it with a
-  `<task-notification>` too, and a row queued into a turn of the chain makes that turn the
-  row's: its reply answers the row, never the report (F-627, `Delegate.tla`'s
-  `MessageReplyNotReport`). A text queued into the brief's own turn joins it. The reply of
+  person's or a message's turn is not in the chain, and the chain goes on after it. A turn the
+  waiter's text begins is that row's, though that text begins with a `<task-notification>` too:
+  its first line holds the row's delivery mark, and its reply answers the row, never the report
+  (F-627, `Delegate.tla`'s `MessageReplyNotReport`). A row queued into a turn of the chain, the
+  brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
+  message in the turn that ends its work still reports (`OwnTurnReports`). The reply of
   a chain's turn that ended with work open goes to the parent at once as progress, under its
   turn's key. The wait has a bound: past `open_bound:` (default 4 h) from `Delegates`'s first
   read of the latest such turn, or at once when its process is gone with the work open, the row

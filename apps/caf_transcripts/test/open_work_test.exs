@@ -324,17 +324,17 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
 
       assert {:ok, %{reply: "Still running.", at: nil, ended_outside: true}} =
                Fold.reply_to(bytes, "[delivery b-1]")
+    end
 
-      # A row queued into a turn its command's end began makes that turn the row's too, and the
-      # work ended outside the chain.
+    test "a row queued into the delegate's own report turn leaves that turn the chain's" do
       queued = %{"type" => "queued_command", "prompt" => "Is it green?\n\n[delivery m-2]"}
       into = line(%{"type" => "attachment", "attachment" => queued})
 
       bytes =
         waited() <> notice("b1", "tu-1") <> into <> said("m2", "Green.", "r-m") <> turn_end()
 
-      assert {:ok, %{reply: "Still running.", at: nil, ended_outside: true}} =
-               Fold.reply_to(bytes, "[delivery b-1]")
+      assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
+      assert %{reply: "Green.", ended: true, open: [], at: 1, ended_outside: false} = turn
     end
   end
 end
