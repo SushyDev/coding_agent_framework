@@ -173,6 +173,21 @@
 (* CodingAgentFramework.Jobs (a grant there handed back with nothing run)  *)
 (* and CodingAgentFramework.Runs.Remote (its `granted` line).              *)
 (*                                                                         *)
+(* A pool request takes no unit of the workstation's own (F-623). A grant  *)
+(* on a remote member writes a lease that holds no workstation unit        *)
+(* (`ws`), and only a grant on the workstation takes one: so the units in  *)
+(* use there are its local leases and its own pool grants, no more         *)
+(* (`WsUnitsOwn`). Models CodingAgentFramework.Runs.Plug (a pool run's     *)
+(* units, the app's `pool_units:`) and CodingAgentFramework's              *)
+(* `pool_units/3` (the class's units less its host's room).                *)
+(*                                                                         *)
+(* A slot request that names a pool host (F-623's question, the shape      *)
+(* "named"): a host-ordered entry's run asks for host b's own slot, beside *)
+(* the pool, which grants b by its own room alone. The Scheduler refuses   *)
+(* it `{:pool_host, b}` (F-370), so b's room is counted by the pool only.  *)
+(* Its Break NamedOnPool grants it, and the two pass b's room together.    *)
+(* Models CodingAgentFramework.Scheduler (its `host_of` refusal).          *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -185,7 +200,8 @@ CONSTANTS
                \* "copy": it needs what run 1 does, in run 1's copy; "mixed": as "copy",
                \* with run 1 not alone; "held": run 1 only, host a may be held; "labels":
                \* as "shared", with run 1 needing a label only host a declares (F-613);
-               \* "ws": the workstation is a member beside host b (F-619)
+               \* "ws": the workstation is a member beside host b (F-619); "named": as
+               \* "ws", with a slot request naming host b (F-623)
 
 Breaks == {
     "none",
@@ -206,18 +222,22 @@ Breaks == {
     "HoldInMemory",     \* the hold is in the Scheduler's memory only, lost at a restart
     "LabelsIgnored",    \* the grant reads the run's other needs but not its labels (F-613)
     "WsApart",          \* the workstation's pool grants and local leases each count only their own
-    "LandingRoomTaken"  \* a pool grant on the workstation does not read the units a landing holds
+    "LandingRoomTaken", \* a pool grant on the workstation does not read the units a landing holds
+    "RemoteTakesWs",    \* a grant on a remote member also takes a workstation unit (F-619's new-2)
+    "NamedOnPool"       \* a slot request naming a pool host is granted, by that host's slot alone
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws"}
+ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws", "named"}
 
 \* The shape "held" (F-465): host a may be held by the operator.
 HeldShape == Shape = "held"
 
 \* The shape "ws" (F-619): the workstation is a member, and host b the one remote member.
-WsShape == Shape = "ws"
+\* The shape "named" (F-623) is "ws" with a slot request naming host b.
+WsShape == Shape \in {"ws", "named"}
+NamedShape == Shape = "named"
 
 \* The remote members, which beat. The workstation is none of them.
 Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
@@ -250,14 +270,18 @@ Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
-NeedHas == [r \in Runs |-> IF r = 1 /\ Shape \in {"labels", "ws"} THEN {"postgres"} ELSE {}]
+NeedHas == [r \in Runs |-> IF r = 1 /\ (Shape = "labels" \/ WsShape) THEN {"postgres"} ELSE {}]
 
 \* The workstation (F-619): one heavy slot, the label "postgres", which b lacks, so run 1 goes
 \* only to it and run 2 to either. Its local requests: a landing and a heavy run, each one unit.
+\* Beside them, in the shape "named", a slot request naming host b (F-623): one heavy run there,
+\* one core, under b's own slot, which only it leases. They are the requests outside the pool.
 WsRoom == 1
 WsHas == {"postgres"}
-Locals == {"land", "heavy"}
-LocalStates == {"idle", "queued", "held", "done"}
+WsLocals == {"land", "heavy"}
+Locals == WsLocals \cup {"named"}
+NamedHost == "b"
+LocalStates == {"idle", "queued", "held", "done", "refused"}
 
 \* idle: not asked; queued; granted: holds a lease, its placement not yet sent; sent: its job
 \* was sent to its host; done: a result was written; refused: at its caller's deadline, or its
@@ -275,9 +299,10 @@ HostStates == {"none", "live", "expired", "gone"}
 
 \* A lease: its run, host and fence; `st` granted (nothing sent), running (its job runs on the
 \* host) or ended (its job ended there, its end not yet read); `lost` once its host expired
-\* after its job was sent; `stop` once a hold that asked `end` marked it (F-465).
+\* after its job was sent; `stop` once a hold that asked `end` marked it (F-465); `ws` when it
+\* holds a unit of the workstation's too, which only the break RemoteTakesWs writes (F-623).
 Leases == [r : Runs, h : Hosts, f : 1..MaxGrants, st : {"granted", "running", "ended"},
-           lost : BOOLEAN, stop : BOOLEAN]
+           lost : BOOLEAN, stop : BOOLEAN, ws : BOOLEAN]
 
 VARIABLES
     rq,      \* r -> one of States
@@ -295,7 +320,7 @@ VARIABLES
     held,    \* h -> one of Holds: the operator's hold, its `host_holds` row (F-465)
     seen,    \* h -> the grant reads h held: rebuilt from the rows at a restart
     wsp,     \* the runs whose pool lease on the workstation is unreleased (F-619)
-    lq,      \* n -> one of LocalStates: the workstation's local requests
+    lq,      \* n -> one of LocalStates: the requests outside the pool, the workstation's and b's
     wsveto   \* the workstation's pressure bars the heavy class
 
 vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen,
@@ -348,6 +373,14 @@ CopyFree(r, h) ==
 
 \* The lease that is r's current grant.
 Current(r) == {l \in leases : l.r = r /\ l.f = fence[r]}
+
+\* The workstation's local leases held, and every lease holding one of its units (F-619): its
+\* own pool grants, and a remote member's, which only RemoteTakesWs writes (F-623).
+LocalHeld == Cardinality({n \in WsLocals : lq[n] = "held"})
+WsUsed == Cardinality(wsp) + LocalHeld + Cardinality({l \in leases : l.ws})
+
+\* The units the queue's hold keeps for a class below the landing: one per landing waiting.
+Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
 
 \* A beat's measure: any free cores up to what the host has, and a veto or none.
 Measure(h) ==
@@ -453,11 +486,13 @@ Grant(r, h) ==
     /\ DeclaredRoom(r, h) \/ Break = "RoomIgnored"
     /\ Alone(r, h) \/ Break = "WholeShared"
     /\ CopyFree(r, h) \/ Break = "BesideOwn"
+    \* Under RemoteTakesWs the request carries a workstation unit, which the queue checks too.
+    /\ Break = "RemoteTakesWs" => WsUsed + 1 + Reserved <= WsRoom
     /\ rq' = [rq EXCEPT ![r] = "granted"]
     /\ fence' = [fence EXCEPT ![r] = next]
     /\ next' = next + 1
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE,
-                                stop |-> FALSE]}
+                                stop |-> FALSE, ws |-> Break = "RemoteTakesWs"]}
     /\ meas' = [meas EXCEPT ![h] = @ - NeedCores[r]]
     /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, result, hs, age, veto, away, tried>>
 
@@ -578,19 +613,16 @@ Tell(r) ==
 -----------------------------------------------------------------------------
 \* The workstation as a member (F-619).
 
-\* Its local leases held, and every lease on it. Under WsApart each grant counts only its own
-\* kind: a pool grant the pool's leases there, a local one the local leases.
-LocalHeld == Cardinality({n \in Locals : lq[n] = "held"})
-WsUsed == Cardinality(wsp) + LocalHeld
+\* Under WsApart each grant counts only its own kind: a pool grant the pool's leases there, a
+\* local one the local leases.
 PoolCounts == IF Break = "WsApart" THEN Cardinality(wsp) ELSE WsUsed
 LocalCounts == IF Break = "WsApart" THEN LocalHeld ELSE WsUsed
 
-\* The units the queue's hold keeps for a class below the landing: one per landing waiting.
-Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
-
-\* A local request is asked for on the workstation, into the same queue.
+\* A local request is asked for on the workstation, into the same queue; in the shape "named",
+\* the slot request naming b too.
 AskLocal(n) ==
     /\ WsShape
+    /\ n = "named" => NamedShape
     /\ lq[n] = "idle"
     /\ lq' = [lq EXCEPT ![n] = "queued"]
     /\ UNCHANGED <<wsp, wsveto>>
@@ -600,6 +632,7 @@ AskLocal(n) ==
 \* A local lease: the landing within the room; the heavy run within the room less the landing's
 \* hold, and only while the pressure does not bar the heavy class.
 GrantLocal(n) ==
+    /\ n \in WsLocals
     /\ lq[n] = "queued"
     /\ n = "heavy" => ~wsveto
     /\ LocalCounts + 1 + (IF n = "heavy" THEN Reserved ELSE 0) <= WsRoom
@@ -612,6 +645,25 @@ GrantLocal(n) ==
 EndLocal(n) ==
     /\ lq[n] = "held"
     /\ lq' = [lq EXCEPT ![n] = "done"]
+    /\ UNCHANGED <<wsp, wsveto>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+\* The slot request naming b (F-623): refused `{:pool_host, b}`, since b is a pool host, and
+\* under NamedOnPool granted by b's own slot, which no pool lease counts, as the pool's room
+\* counts no slot lease. Its run ends at `EndLocal`.
+GrantNamed ==
+    /\ lq["named"] = "queued"
+    /\ Break = "NamedOnPool"
+    /\ lq' = [lq EXCEPT !["named"] = "held"]
+    /\ UNCHANGED <<wsp, wsveto>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+RefuseNamed ==
+    /\ lq["named"] = "queued"
+    /\ Break # "NamedOnPool"
+    /\ lq' = [lq EXCEPT !["named"] = "refused"]
     /\ UNCHANGED <<wsp, wsveto>>
     /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
                    seen>>
@@ -654,6 +706,7 @@ WsPressure ==
 WsNext ==
     \/ \E n \in Locals : AskLocal(n) \/ GrantLocal(n) \/ EndLocal(n)
     \/ \E r \in Runs : GrantWs(r) \/ WsEnd(r)
+    \/ GrantNamed \/ RefuseNamed
     \/ WsPressure
 
 Next ==
@@ -704,9 +757,15 @@ FitsNeeds == \A l \in leases : Fits(l.r, l.h)
 \* A whole run's lease is the only one on its host.
 WholeAlone == \A l \in leases : Whole[l.r] => On(l.h) = {l}
 
-\* The leases on a host, lost ones included, never pass what it declared it has.
+\* The run of a slot request naming host h, as one core on h while its lease is held (F-623).
+NamedOn(h) == IF h = NamedHost /\ lq["named"] = "held" THEN 1 ELSE 0
+
+\* The leases on a host, lost ones included, and a slot lease naming it (F-623), never pass
+\* what it declared it has.
 RoomHolds ==
-    \A h \in Hosts : CoresIn(On(h)) <= CoresOf[h] /\ MemIn(On(h)) <= MemOf[h]
+    \A h \in Hosts :
+        /\ CoresIn(On(h)) + NamedOn(h) <= CoresOf[h]
+        /\ MemIn(On(h)) <= MemOf[h]
 
 \* A run has at most one lease it still counts as its grant.
 NoDoubleGrant ==
@@ -768,6 +827,10 @@ StopEnds ==
 
 \* The workstation's leases, pool and local together, never pass its room (F-619).
 WsRoomHolds == WsUsed <= WsRoom
+
+\* The workstation's units in use are its local leases and its own pool grants: a grant on a
+\* remote member takes none of them (F-623).
+WsUnitsOwn == WsUsed = LocalHeld + Cardinality(wsp)
 
 \* A grant on the workstation goes only to a run whose labels it covers, under no veto.
 WsGrantFits == [][\A r \in wsp' \ wsp : NeedHas[r] \subseteq WsHas /\ ~wsveto]_vars

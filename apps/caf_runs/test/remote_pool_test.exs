@@ -114,7 +114,9 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     plug = [
       scheduler: fn -> scheduler end,
-      units: fn :heavy, _agent, _place -> {:ok, %{}} end,
+      # The tree's units: a heavy run's slot, and none for a pool run (F-623).
+      units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+      pool_units: fn :heavy, _agent, _place -> {:ok, %{}} end,
       secret: secret,
       host: "ws",
       policy: runs,
@@ -212,6 +214,29 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     pid = c.dir |> Path.join("sshd-#{host}/sshd.pid") |> File.read!() |> String.trim()
     {_, 0} = System.cmd(program!(:kill), ["-#{sig}", pid])
     :ok
+  end
+
+  # F-623, `Pool.tla`'s `WsUnitsOwn`: the plug asks with the app's `pool_units:`, not its
+  # `units:` (the workstation's one slot here), so a run granted host a holds no unit of the
+  # workstation's, and a local heavy run takes its one slot while the pool run runs.
+  test "WsUnitsOwn: a pool run granted a remote member leaves the workstation's slot free", c do
+    beat(c, "a", free_cores: 8)
+    t = Task.async(fn -> wrapped(c, "toolu_u1", waits_on_a(c, "suite")) end)
+
+    assert {:ok, _} = await_row(c, "run-toolu_u1-1", &(&1.state == "running"))
+    assert %{host: "a", lease: fence} = row(c, "run-toolu_u1-1")
+
+    assert %{host: "a", units: units} =
+             Enum.find(Scheduler.leases(c.scheduler), &(&1.id == fence))
+
+    assert units == %{}
+
+    local = %{id: "l1", class: :heavy, module: "m", units: %{"slot" => 1}, holder: {"job", "l1"}}
+    assert {:ok, %{units: %{"slot" => 1}}} = Scheduler.request(c.scheduler, local)
+
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    assert out =~ "on #{c.dir}/a/"
   end
 
   test "PoolGrant, Place: an unpinned run goes to the host the ranking puts first, and the wrapper gets its end",

@@ -2225,7 +2225,8 @@ any reply does (new-4).
     heavy runs are bounded already). A host away refuses a job at its placement, before any
     request, so it never queues and never holds a slot. A pool host (below) takes no such
     request: one that names it is refused `{:pool_host, name}`, so the slots and the pool never
-    count one host twice (decided, F-370), until F-376 removes the slots.
+    count one host twice (decided, F-370; `Pool.tla`'s shape "named" checks it, F-623), until
+    F-376 removes the slots.
   - **A slot a long run cannot take** (decided, F-438, `ShortSlot.tla`). Full-suite runs of
     seven hours held every heavy slot while a 13-minute landing suite was refused at its
     one-hour deadline. The `Scheduler`'s `short:` option (the config's `parts.scheduler.short`,
@@ -2256,7 +2257,11 @@ any reply does (new-4).
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
     (F-375). A request `where: :pool` carries its run's
     `needs:` (F-369's shape) and its history `key:`, and no capacity unit of a host's (its
-    capacity units, if any, are shared ones, such as a landing's lock). The grant comes first and
+    capacity units, if any, are shared ones, such as a landing's lock). `Runs.Plug` asks with
+    the app's `pool_units:`, the tree's `pool_units/3`: a job's units less its class's
+    `job_lease`, which is a host's room. So a grant on a remote member holds no workstation
+    slot, and a tree whose slots are per host grants the request (F-623, `Pool.tla`'s
+    `WsUnitsOwn`). The grant comes first and
     the placement after it, on the host the grant chose: the `Scheduler` reads the pool hosts'
     beat rows on a connection of its own (only a fresh beat, before its `late_at`), then one
     transaction reads the unreleased leases, ranks the hosts by `Pool.Place.rank/3` with the

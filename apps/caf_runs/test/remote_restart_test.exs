@@ -80,8 +80,9 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
     plug = [
       scheduler: fn -> find.(:scheduler) end,
-      # The pool asks for no unit of this host; a run on `box` takes its slot.
-      units: fn :heavy, _agent, _place -> {:ok, :ets.lookup_element(c.tab, :units, 2)} end,
+      # The tree's units: a run on `box` takes its slot, and a pool run none (F-623).
+      units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+      pool_units: fn :heavy, _agent, _place -> {:ok, %{}} end,
       secret: c.secret,
       host: "ws",
       policy: c.runs,
@@ -319,7 +320,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   test "Reask: a pool run waiting for its grant through a stop asks again, is granted once and runs once",
        c do
-    :ets.insert(c.tab, {:units, %{}})
     port = first_tree(c)
     marker = Path.join(c.dir, "ran")
     # No beat of the pool host yet: the run waits in the queue for its grant.
@@ -346,7 +346,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   test "Reask: a --host run waiting for its slot through a stop asks again, in its first ask's place",
        c do
-    :ets.insert(c.tab, {:units, %{"slot" => 1}})
     :ets.insert(c.tab, {:hold, true})
     port = first_tree(c)
 
@@ -386,7 +385,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   test "SchedulerEnds: a pool run waiting for its grant when only the Scheduler ends asks again, once",
        c do
     c = Map.put(c, :follow, false)
-    :ets.insert(c.tab, {:units, %{}})
     first_tree(c)
     marker = Path.join(c.dir, "ran")
     # No beat of the pool host yet: the run waits in the queue for its grant.
@@ -425,7 +423,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # (`:sys.suspend/1`) so the call is surely in it when it ends. No drain is followed, as above.
   test "a pool run whose Scheduler ends during its lease request asks again, once", c do
     c = Map.put(c, :follow, false)
-    :ets.insert(c.tab, {:units, %{}})
     first_tree(c)
     marker = Path.join(c.dir, "ran")
     scheduler = part(c.tab, :scheduler)
@@ -443,7 +440,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
   # its pid, as in the moment before `rest_for_one` restarts `Jobs` after it. Only the
   # `Scheduler` is stopped, so `Jobs` answers `no_scheduler`; then both come back.
   test "a pool run asked while its Scheduler is already gone asks again, once", c do
-    :ets.insert(c.tab, {:units, %{}})
     first_tree(c)
     sup = part(c.tab, :sup)
     :ok = Supervisor.terminate_child(sup, :scheduler)
@@ -460,7 +456,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   test "a pool run whose job was sent is not asked again: its end is the run's, as F-371 reads it",
        c do
-    :ets.insert(c.tab, {:units, %{}})
     beat(c)
     port = first_tree(c)
     gate = Path.join(c.dir, "gate")
@@ -489,7 +484,6 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
 
   test "a run on another host asked with no live drain is told to ask again, and ends at its wait",
        c do
-    :ets.insert(c.tab, {:units, %{"slot" => 1}})
     first_tree(c)
     :ok = Supervisor.terminate_child(part(c.tab, :sup), :drain)
     marker = Path.join(c.dir, "ran")

@@ -58,7 +58,9 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
 
     plug = [
       scheduler: fn -> scheduler end,
-      units: fn :heavy, _agent, _place -> {:ok, %{}} end,
+      # The tree's units: a heavy run's slot, and none for a pool run (F-623).
+      units: fn :heavy, _agent, _place -> {:ok, %{"slot" => 1}} end,
+      pool_units: fn :heavy, _agent, _place -> {:ok, %{}} end,
       secret: secret,
       host: "ws",
       policy: runs,
