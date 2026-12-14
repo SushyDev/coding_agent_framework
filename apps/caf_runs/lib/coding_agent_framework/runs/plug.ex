@@ -97,6 +97,10 @@ defmodule CodingAgentFramework.Runs.Plug do
   entry in `policy:` is a pool entry, and refused `bad_pool` otherwise; its job's timeout is
   `pool_timeout:` (ms, `Runs.remote_timeout/0` by default; the tree passes one that fits the
   pool's `lost`), and `lease_read:` (ms, or nil for `Jobs`' own) bounds each wait on its host.
+  Its units come from the app's `pool_units:` function, of the same arguments as `units:`:
+  only the shared units beside a host's room, such as a landing's lock, since the grant takes
+  the room itself (F-623, `Pool.tla`'s `WsUnitsOwn`). A plug with no `pool_units:` refuses a
+  pool run `bad_pool`.
 
   **At a stop** (F-354, `RemoteRun.tla`'s `Drain`). With a `drain:`, each run on another host
   is followed by that drain while it streams, and a stop ends its stream `ended unknown
@@ -171,6 +175,8 @@ defmodule CodingAgentFramework.Runs.Plug do
     %{
       scheduler: Keyword.fetch!(opts, :scheduler),
       units: Keyword.fetch!(opts, :units),
+      # A pool run's units, without a host's room (F-623); nil refuses a pool run.
+      pool_units: Keyword.get(opts, :pool_units),
       # Kept behind a function, so a crash report or `inspect` of the options never shows it.
       secret: fn -> secret end,
       beat: Keyword.get(opts, :beat, @beat),
@@ -333,7 +339,7 @@ defmodule CodingAgentFramework.Runs.Plug do
         place = if ask.cwd, do: opts.where.(ask.agent, ask.cwd)
         ask = Map.merge(ask, %{wait: wait, first: first, total: total, place: place})
 
-        case opts.units.(ask.class, ask.agent, place) do
+        case units(opts, ask, place) do
           {:ok, units} when ask.pool -> pool(conn, opts, ask, units)
           {:ok, units} when ask.host != nil -> remote(conn, opts, ask, units)
           {:ok, units} -> request(conn, opts, ask, units)
@@ -341,6 +347,13 @@ defmodule CodingAgentFramework.Runs.Plug do
         end
     end
   end
+
+  # A pool run asks for no unit of a host's room: its grant takes the room of the host it
+  # chooses, so a run granted a remote member holds no workstation slot (F-623).
+  defp units(%{pool_units: nil}, %{pool: true}, _place), do: {:refused, :bad_pool}
+  defp units(opts, %{pool: true} = ask, place), do: opts.pool_units.(ask.class, ask.agent, place)
+
+  defp units(opts, ask, place), do: opts.units.(ask.class, ask.agent, place)
 
   # The landing class is the app's word, never the asker's alone (F-315): its command must
   # match an entry of class `:landing` in the app's list, the first match deciding, as the

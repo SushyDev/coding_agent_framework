@@ -1806,13 +1806,15 @@ defmodule CodingAgentFramework do
        fn pid ->
          # Its wrappers run on the workstation, so their slot is its (F-292); a command the
          # app's list places on another host runs there as a job, in the agent's copy (F-296).
-         units = &run_units(c, w, &1, &2, &3)
+         units = fn class, agent, place -> run_units(:job, c, w, class, agent, place) end
          known = run_known(c)
 
          runs =
            [
              scheduler: fn -> pid.(:scheduler) end,
              units: units,
+             # A pool run's grant takes its host's room itself (F-623).
+             pool_units: fn class, agent, place -> run_units(:pool, c, w, class, agent, place) end,
              host: host,
              policy: w.runs,
              jobs: fn -> pid.(:jobs) end,
@@ -2465,16 +2467,39 @@ defmodule CodingAgentFramework do
     end
   end
 
+  @doc """
+  The units a pool run asks for (F-623, `Pool.tla`'s `WsUnitsOwn`): a job's units less its
+  class's `job_lease`, which is a host's room. So a heavy pool run asks for none, and a pool
+  landing for its project's landing lock alone. The grant takes the room itself: none of the
+  workstation's on a remote member, and its `job_lease.heavy` on the workstation (F-619).
+
+      iex> {:ok, c} = CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a",
+      ...>   programs: %{}, accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+      ...>   env: %{path: "/bin"}, user: "me", projects: %{"web" => %{}})
+      iex> CodingAgentFramework.pool_units(c, :heavy, "web")
+      {:ok, %{}}
+      iex> CodingAgentFramework.pool_units(c, :landing, "web")
+      {:ok, %{"land:web" => 1}}
+  """
+  @spec pool_units(Config.t(), atom, String.t() | nil) :: {:ok, map} | {:refused, term}
+  def pool_units(%Config{} = c, class, project) do
+    with {:ok, units} <- job_units(c, class, project),
+         do: {:ok, Map.drop(units, Map.keys(Map.fetch!(c.job_lease, class)))}
+  end
+
   # A heavy command's units, by its class and its project, as a job's are: its agent's, or for
   # a run no agent asks for, its folder's, the place `Runs.Plug` read once from `run_place/4`
   # (F-315). A landing from a folder the framework does not know is refused with the folder's
-  # reason; other classes need no project.
-  defp run_units(c, w, class, agent, place) do
+  # reason; other classes need no project. `kind` is `:job`, the units of `job_units/3`, or
+  # `:pool`, those of `pool_units/3`.
+  defp run_units(kind, c, w, class, agent, place) do
+    units_of = if kind == :pool, do: &pool_units/3, else: &job_units/3
+
     case {Sessions.Agents.get(w.agents, agent), place} do
-      {nil, {:ok, %{project: project}}} -> job_units(c, class, project)
+      {nil, {:ok, %{project: project}}} -> units_of.(c, class, project)
       {nil, {:refused, why}} when class == :landing -> {:refused, why}
-      {nil, _none} -> job_units(c, class, nil)
-      {row, _place} -> job_units(c, class, Map.get(row, :project))
+      {nil, _none} -> units_of.(c, class, nil)
+      {row, _place} -> units_of.(c, class, Map.get(row, :project))
     end
   end
 
