@@ -2207,6 +2207,36 @@ defmodule CodingAgentFramework.SurfaceTest do
     start_supervised!({CodingAgentFramework, ctx.config})
   end
 
+  # F-626: both listeners serve HTTP/1 only. A connection that opens with the HTTP/2 preface
+  # ("prior knowledge" on plain TCP) is closed with no answer, so no HPACK decoder reads it.
+  test "the listeners close an HTTP/2 preface unanswered and still serve HTTP/1.1", ctx do
+    start_supervised!({CodingAgentFramework, ctx.config})
+    %{intake: intake, mcp: mcp} = ctx.config.ports
+
+    for {name, port, status} <- [{"intake", intake, "401"}, {"mcp", mcp, "404"}] do
+      {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+      :ok = :gen_tcp.send(socket, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+      # With HTTP/2 on, Bandit answers the preface with its SETTINGS frame here.
+      assert :gen_tcp.recv(socket, 0, 5_000) == {:error, :closed}
+      api_example(name, "HTTP/2 preface", "closed, no bytes")
+
+      assert {:ok, "HTTP/1.1 " <> ^status <> " " <> _} = no_secret_hook(port)
+      api_example(name, "POST /hooks/work HTTP/1.1", "HTTP/1.1 #{status}")
+    end
+  end
+
+  # One exchange as a line the proof's reader finds in the run's log.
+  defp api_example(listener, request, answer) do
+    exchange = %{
+      "name" => "#{listener}: #{request}",
+      "request" => "#{request} to the #{listener} listener",
+      "response" => %{"body" => answer},
+      "at" => "apps/caf_surface/test/surface_test.exs"
+    }
+
+    IO.puts("api_example: " <> JSON.encode!(exchange))
+  end
+
   # A listening socket on 127.0.0.1 that this test holds open, and its port.
   defp loopback_socket do
     {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false)
