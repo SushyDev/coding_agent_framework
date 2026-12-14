@@ -65,10 +65,12 @@ defmodule CodingAgentFramework.Runs.Remote do
   A job refused before its command ran on its host says so before its end line or its ask
   again (F-629, `RemotePlace.tla`'s `StatedEnd`): the stage that refused it (`ssh` for the
   host's find, `sync` for the copy's turn and sync, `setup` for a setup step, `start` for the
-  start's own steps), the reason as the end line gives it, and up to five last lines of what
-  that stage printed:
+  start's own steps), the reason as the end line gives it, whether asking again unchanged may
+  pass (`wait`) or not (`final`, `Jobs.refusal_class/1`), and up to five last lines of what
+  that stage printed. A refused sync's end line names what cut it: `sync:lock`,
+  `sync:status` (the rsync's), `sync:git_push`, `sync:git_reset` or `sync:timeout`.
 
-      note run-toolu_01-1 on host_b: setup failed (setup:app_alpha:exit)
+      note run-toolu_01-1 on host_b: setup failed (setup:app_alpha:exit); final
       note run-toolu_01-1 on host_b: | npm error 404 Not Found
       note run-toolu_01-1 on host_b: | caf-setup: failed 3
       refused setup:app_alpha:exit -
@@ -550,15 +552,22 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, {:setup, tree, why}} ->
         done(st, "refused setup:#{tree}:#{Runs.Plug.word(why)} -")
 
+      # F-629: a sync says what cut it, as a setup does.
+      {:refused, {:sync, why}} ->
+        done(st, "refused sync:#{sync_word(why)} -")
+
       {:refused, why} ->
         done(st, "refused #{Runs.Plug.word(why)} -")
     end
   end
 
-  # F-629, `RemotePlace.tla`'s `StatedEnd`: a job that ends before its command ran on its host
-  # says so before its end line or its ask again: the stage, the host and the reason, then the
-  # last lines of what that stage printed, `note <job> on <host>: | <line>`. A refusal of the
-  # lease itself names no host and is the end line's alone.
+  # F-629, `RemotePlace.tla`'s `StatedEnd`: a pool job that ends before its command ran on its
+  # host says so before its end line or its ask again: the stage, the host, the reason and its
+  # class, then the last lines of what that stage printed, `note <job> on <host>: | <line>`. A
+  # refusal of the lease itself names no host and is the end line's alone. An entry that names
+  # its hosts says its own `<host> away; running on <next>` line instead.
+  defp said(%{pool: nil} = st, _answer), do: st
+
   defp said(st, {:refused, why}) do
     case stage(why) do
       nil ->
@@ -567,8 +576,9 @@ defmodule CodingAgentFramework.Runs.Remote do
       stage ->
         on = "note #{st.id} on #{host(st)}: "
         tail = Enum.map_join(tail(why), "", &(on <> "| " <> &1 <> "\n"))
+        class = Jobs.refusal_class(why)
 
-        case send_text(st, on <> "#{stage} failed (#{reason(why)})\n" <> tail) do
+        case send_text(st, on <> "#{stage} failed (#{reason(why)}); #{class}\n" <> tail) do
           {:ok, st} -> st
           {:gone, st} -> st
         end
@@ -586,7 +596,6 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp stage({:placement, :host_away}), do: "ssh"
   defp stage({:placement, {:unknown, _}}), do: "ssh"
   defp stage({:placement, _}), do: "placement"
-  defp stage({:host_away, _}), do: "ssh"
   defp stage({:beside, _, _}), do: "sync"
   defp stage({:setup, _, _}), do: "setup"
   defp stage({:db, {:no_files, _}}), do: nil
@@ -599,11 +608,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   defp reason({:placement, why}), do: "placement:" <> Runs.Plug.word(why)
   defp reason({:setup, tree, why}), do: "setup:#{tree}:#{Runs.Plug.word(why)}"
   defp reason({:beside, name, why}), do: "beside:#{name}:#{beside_word(why)}"
+  defp reason({:sync, why}), do: "sync:#{sync_word(why)}"
   defp reason(why), do: Runs.Plug.word(why)
 
   # A pool job's host is its grant's, on its row; a placement's find has no other.
-  defp host(%{pool: nil} = st), do: st.host
-
   defp host(st) do
     case Jobs.row(st.jobs, st.id) do
       {:ok, %{host: host}} when host not in [nil, ""] -> host
@@ -628,11 +636,19 @@ defmodule CodingAgentFramework.Runs.Remote do
     end
   end
 
-  defp text(out) when is_binary(out), do: out
+  # Output is a shell answer's `output`, a marker's tail, or the text after a status or a step
+  # (`{:exit, 3, out}`, `{:git, :reset, 1, out}`). A text that ends a pair is a name, never
+  # output: `{:turn_held, "run-7"}`, `{:no_key, path}`.
   defp text(%{output: out}) when is_binary(out), do: out
+  defp text({:marker, out}) when is_binary(out), do: out
 
-  defp text(why) when is_tuple(why) and tuple_size(why) > 1,
-    do: text(elem(why, tuple_size(why) - 1))
+  defp text(why) when is_tuple(why) and tuple_size(why) > 1 do
+    case elem(why, tuple_size(why) - 1) do
+      out when is_binary(out) and tuple_size(why) > 2 -> out
+      out when is_binary(out) -> nil
+      inner -> text(inner)
+    end
+  end
 
   defp text(_), do: nil
 
@@ -645,8 +661,14 @@ defmodule CodingAgentFramework.Runs.Remote do
   end
 
   # A sibling's refusal as one word: a cut sync says how (`sync_lock`, `sync_status`, …).
-  defp beside_word({:sync, why}), do: "sync_" <> Runs.Plug.word(why)
+  defp beside_word({:sync, why}), do: "sync_" <> sync_word(why)
   defp beside_word(why), do: Runs.Plug.word(why)
+
+  # What cut a sync, as one word (F-629): the host side's lock (`lock`), the rsync's status
+  # (`status`), the git step that failed (`git_push`, `git_reset`), or the answer's own first
+  # word, such as `timeout`.
+  defp sync_word({:git, step, _status, _out}) when is_atom(step), do: "git_#{step}"
+  defp sync_word(why), do: Runs.Plug.word(why)
 
   # The run asks the pool again, as its next job (F-366's new-5, F-371's new-3): never once the
   # run has its end, which is then the wrapper's, and never past the caller's deadline. A job

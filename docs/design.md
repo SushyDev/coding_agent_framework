@@ -527,8 +527,10 @@ framework's hooks deciding:
     the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
     (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
     before its command ran on its granted host says why first (F-629, `StatedEnd`): `caf-run:
-    <job> on <host>: <stage> failed (<reason>)`, the stage `ssh`, `sync`, `setup` or `start`,
+    <job> on <host>: <stage> failed (<reason>); <final | wait>`, the stage `ssh`, `sync`,
+    `setup` or `start`, `wait` when asking again unchanged may pass (`Jobs.refusal_class/1`),
     then up to five lines of what that stage printed, `caf-run: <job> on <host>: | <line>`.
+    A refused sync names what cut it, `sync:lock`, `sync:status`, `sync:git_reset`, ….
     The job's row keeps the same reason. Neither `caf-run` nor the plug runs a pool command
     anywhere but on the granted host, or in the wrapper's worktree when the pool grants the
     workstation (F-619);

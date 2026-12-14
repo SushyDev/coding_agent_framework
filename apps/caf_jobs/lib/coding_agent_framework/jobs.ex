@@ -551,6 +551,58 @@ defmodule CodingAgentFramework.Jobs do
   def read(jobs, id), do: with({:ok, row} <- row_of(jobs, id), do: {:ok, view(row)})
 
   @doc """
+  Says whether a job refused before its command ran may pass when asked again unchanged
+  (`:wait`), or needs a change first (`:final`). It reads the `why` of `{:refused, why}` from
+  `run/6` (F-629). Nothing asks again on its own: the caller decides.
+
+  `:wait`, since what refused it ends by itself:
+
+    * the copy's turn: `{:turn_held, holder}` (another run holds it), `{:cut, until}` (a cut
+      sync's turn, free at `until`), `{:turn, holder, state}`, `{:copy_busy, job}`;
+    * a host-side lock held past the wait: `{:sync, {:lock, wait}}`, `{:setup, tree, {:lock,
+      wait}}`;
+    * an answer that never came or a lost connection (ssh's status 255): `{:sync, {:git, step,
+      255, out}}`, `{:sync, {:status, 255, out}}`, `{:setup, tree, {:status, 255, out}}`, a sync
+      or setup `{:timeout, ms}`, `{:host, {:unknown, why}}`;
+    * the pool: `{:placement, :host_away | :copy_busy | :held | {:unknown, why}}`, `{:lease,
+      why}`, `{:fence, other}`, `{:start, :not_held}`;
+    * a sibling's sync refused for one of these, `{:beside, name, why}`.
+
+  `:final` for any other: a git or rsync step that failed with its own status (`{:sync, {:git,
+  step, status, out}}`, `{:sync, {:status, status, out}}`), a setup step that failed (`{:exit,
+  status, out}`), lacks a key file (`{:no_key, path}`) or ended without its verdict, as when it
+  was killed (`{:status, status, out}`), the start's own steps (`{:host, …}`, `{:forward, …}`,
+  `{:db, …}`), the worktree's own git (`{:index, …}`, `{:git, …}`), and a run that already
+  ended (`{:run_ended, job}`).
+
+      iex> CodingAgentFramework.Jobs.refusal_class({:turn_held, "run-7"})
+      :wait
+      iex> CodingAgentFramework.Jobs.refusal_class({:setup, "app_alpha", {:exit, 3, "npm error\\n"}})
+      :final
+      iex> CodingAgentFramework.Jobs.refusal_class({:sync, {:lock, 30_000}})
+      :wait
+  """
+  @spec refusal_class(term) :: :final | :wait
+  def refusal_class(why) when elem(why, 0) in [:turn_held, :cut, :turn, :copy_busy], do: :wait
+  def refusal_class({:sync, why}), do: step_class(why)
+  def refusal_class({:setup, _tree, why}), do: step_class(why)
+  def refusal_class({:beside, _name, {:sync, why}}), do: step_class(why)
+  def refusal_class({:beside, _name, why}), do: refusal_class(why)
+  def refusal_class({:placement, why}) when why in [:host_away, :copy_busy, :held], do: :wait
+  def refusal_class({:placement, {:unknown, _}}), do: :wait
+  def refusal_class({:host, {:unknown, _}}), do: :wait
+  def refusal_class(why) when elem(why, 0) in [:lease, :fence], do: :wait
+  def refusal_class({:start, :not_held}), do: :wait
+  def refusal_class(_why), do: :final
+
+  defp step_class({:lock, _wait}), do: :wait
+  defp step_class({:timeout, _ms}), do: :wait
+  defp step_class({:git, _step, 255, _out}), do: :wait
+  defp step_class({:status, 255, _out}), do: :wait
+  defp step_class(why) when is_tuple(why), do: refusal_class(why)
+  defp step_class(_why), do: :final
+
+  @doc """
   The reason of a row's end (F-576), derived from its state: nil while it has none.
 
       iex> CodingAgentFramework.Jobs.reason(%{state: "exited", code: 0, cancel: nil})

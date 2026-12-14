@@ -281,7 +281,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
     # F-629: the stage and the host are said before the ask again.
-    assert out =~ "caf-run: run-toolu_p2-1 on b: ssh failed (placement:host_away)\n"
+    assert out =~ "caf-run: run-toolu_p2-1 on b: ssh failed (placement:host_away); wait\n"
     assert out =~ "caf-run: run-toolu_p2-1 placement host_away; asking the pool again\n"
     assert out =~ ~r/caf-run: started on a \(job run-toolu_p2-\d+\)\n/
     assert out =~ "on #{c.dir}/a/"
@@ -381,11 +381,11 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   end
 
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do
-    # The own tree's folder is a file on b, so the push into it fails there.
+    # The own tree's folder is a file on b, so the reset there cannot make it.
     group = Path.join([c.dir, "b", "copies", "p", "fix-1"])
     File.mkdir_p!(group)
     File.write!(Path.join(group, "app_alpha"), "")
-    stated(c, "toolu_f_sync", "sync", "sync", "app_alpha")
+    stated(c, "toolu_f_sync", "sync", "sync:git_reset", "app_alpha")
   end
 
   test "StatedEnd: a start whose job folder cannot be made says its stage and tail", c do
@@ -403,7 +403,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     assert {:ok, %{status: 75, output: out}} = wrapped(c, id, ~s(: suite; : > "#{ran}"))
     assert out =~ "caf-run: not run (#{reason})\n"
-    assert out =~ "caf-run: #{job} on b: #{stage} failed (#{reason})\n"
+    assert out =~ "caf-run: #{job} on b: #{stage} failed (#{reason}); final\n"
     assert out =~ ~r/^caf-run: #{job} on b: \| .*#{Regex.escape(tail)}/m
     refute out =~ "started on"
     refute File.exists?(ran)
