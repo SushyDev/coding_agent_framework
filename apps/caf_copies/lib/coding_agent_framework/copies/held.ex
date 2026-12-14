@@ -27,6 +27,7 @@ defmodule CodingAgentFramework.Copies.Held do
   """
 
   alias CodingAgentFramework.{Copies, Holder, Hosts, Shell}
+  alias CodingAgentFramework.Copies.Setup
 
   @call 5_000
   # $1 mkdir, $2 rm, $3 the directory; then files an earlier start of the name left.
@@ -212,15 +213,24 @@ defmodule CodingAgentFramework.Copies.Held do
   `{:refused, {:beside, name, reason}}`, handed to `refused` first, before the run's own tree
   is synced. A sync of any tree refused before it began gives the group's turn back at once
   (`Beside.tla`'s `Unready`); a cut one keeps it as `Copies` does.
+
+  Setup steps (F-617, `model/tla/CopySetup.tla`): once every tree is synced, each step the
+  project declares (`Copies.setup_of/2`) runs in turn by `Copies.setup/5`, each sibling's first,
+  in the order of `:beside`, then the own tree's. Each runs in the host's environment
+  (`ctx.env`), under the group's turn and lock, and is skipped when its marker holds the
+  digest. The first step refused refuses the run `{:refused, {:setup, tree, reason}}`, handed
+  to `refused` first, and nothing starts.
   """
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def ready(ctx, worktree, opts, refused) do
     sync_opts = copy_opts(opts) ++ [fetch: Keyword.get(opts, :fetch, [])]
+    beside = Keyword.get(opts, :beside, [])
 
     with {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
-         :ok <- siblings(ctx, Keyword.get(opts, :beside, []), copy_opts(opts), refused),
+         :ok <- siblings(ctx, beside, copy_opts(opts), refused),
          {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
+         :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          :ok <- Copies.starting(ctx.copies, ctx.copy, ctx.run),
          do: {:ok, synced}
@@ -269,6 +279,49 @@ defmodule CodingAgentFramework.Copies.Held do
       other ->
         Copies.give_back(ctx.copies, ctx.copy, ctx.run)
         other
+    end
+  end
+
+  # The project's setup steps (F-617, CopySetup.tla), each in turn once every tree is synced;
+  # the first refused or unknown ends the run, named by its tree.
+  defp setups(ctx, siblings, opts, refused) do
+    case Copies.setup_of(ctx.copies, ctx.copy.project) do
+      {:ok, nil} ->
+        :ok
+
+      {:ok, setup} ->
+        step_opts =
+          [timeout: setup.timeout, lock_wait: Keyword.get(opts, :lock_wait, 30_000), env: ctx.env] ++
+            Keyword.take(opts, [:reaper])
+
+        setup
+        |> Setup.plan(ctx.copy.tree, siblings)
+        |> Enum.reduce_while(:ok, fn step, :ok ->
+          case setup_step(ctx, step, step_opts) do
+            :ok -> {:cont, :ok}
+            other -> {:halt, refuse(refused, other)}
+          end
+        end)
+
+      unknown ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        unknown
+    end
+  end
+
+  # A step's own refusal has settled the turn, as a sync's does; one before it began has not,
+  # so the turn goes back here.
+  defp setup_step(ctx, step, opts) do
+    case Copies.setup(ctx.copies, %{ctx.copy | tree: step.tree}, ctx.run, step, opts) do
+      {:ok, _} ->
+        :ok
+
+      {:refused, {:setup, _, _}} = refused ->
+        refused
+
+      {kind, why} ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        {kind, {:setup, step.tree, why}}
     end
   end
 

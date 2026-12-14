@@ -87,6 +87,34 @@ defmodule CodingAgentFramework.ConfigTest do
              Config.new([projects: apart] ++ fields)
   end
 
+  # F-617: a project's copy setup steps are checked at start, each refusal naming the project.
+  test "a project's copy setup is checked, and one out of shape is refused by name" do
+    step = %{dir: "e2e", argv: ["/usr/bin/npm", "ci"], key: ["e2e/package-lock.json"]}
+    project = %{origin: "git@github.com:me/app_alpha.git", trunk: "main"}
+    fields = [user: "me"] ++ @fields
+    with_setup = &Config.new([projects: %{"app" => Map.put(project, :copy_setup, &1)}] ++ fields)
+
+    setup = %{timeout: 600_000, own: [step], beside: %{"lib_beta" => [step]}}
+    assert {:ok, %Config{projects: %{"app" => %{copy_setup: ^setup}}}} = with_setup.(setup)
+
+    for {bad, why} <- [
+          {%{own: [step]}, :shape},
+          {%{timeout: 600_000, own: step}, :shape},
+          {%{timeout: 600_000, other: []}, :shape},
+          {%{timeout: 0, own: [step]}, :timeout},
+          {%{timeout: 600_000, beside: %{"app_alpha" => [step]}}, {:tree, "app_alpha"}},
+          {%{timeout: 600_000, beside: %{"../x" => [step]}}, {:tree, "../x"}},
+          {%{timeout: 600_000, own: [Map.put(step, :env, [])]}, {:step, :own, 0, :shape}},
+          {%{timeout: 600_000, own: [step, %{step | dir: "/abs"}]}, {:step, :own, 1, :dir}},
+          {%{timeout: 600_000, own: [%{step | argv: ["npm", "ci"]}]}, {:step, :own, 0, :argv}},
+          {%{timeout: 600_000, beside: %{"lib_beta" => [%{step | key: []}]}},
+           {:step, "lib_beta", 0, :key}},
+          {%{timeout: 600_000, own: [%{step | key: ["../package-lock.json"]}]},
+           {:step, :own, 0, :key}}
+        ],
+        do: assert(with_setup.(bad) == {:refused, {:bad, :copy_setup, {"app", why}}})
+  end
+
   # F-188: every setting the tree reads is a key, checked here, each refusal naming it.
   defmodule Board do
     @behaviour CodingAgentFramework.Extension

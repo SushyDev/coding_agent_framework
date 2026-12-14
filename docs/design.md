@@ -575,6 +575,23 @@ framework's hooks deciding:
     `bad_beside:<why>` before any row; a sibling whose sync is refused refuses the run
     `beside:<name>:<why>`, and nothing ran. A sync refused before it began gives the group's
     turn back. A run on the workstation ignores them;
+  - **setup steps** (F-617, `CopySetup.tla`): a tree may need a step after its sync before a
+    build can use it, such as `npm ci` in a sibling's folder for its untracked packages. The
+    app declares them per project as `copy_setup` (`Copies.Setup`): a `timeout` and steps for
+    the own tree (`own`) and for each sibling by its folder name (`beside`), each `%{dir: dir,
+    argv: argv, key: paths}`. Once every tree of the group is synced, under the group's turn,
+    `Held.ready/4` runs each step of the run's trees (each sibling's in `--beside` order, then
+    the own tree's) through `Copies.setup/5`, as one host side under the group's lock, in the
+    host's environment. The side reads the digest of the `key` files in the synced tree with
+    the host's `git hash-object`, never the workstation's, which may have changed since the
+    sync. It skips the step when the step's marker holds that digest, and otherwise removes
+    the marker, runs `argv` in `<tree>/<dir>`, and writes the marker only on exit 0. The
+    marker, `<group>/.caf-setup/<tree>/<n>`, sits in the group outside every tree, so no sync
+    writes or deletes it. A step that fails, finds no key file, or misses the lock refuses the
+    run `setup:<tree>:<why>` and gives the turn back; one cut at its `timeout` keeps the turn
+    as a cut sync does. No marker is written, so the next run tries again. A shape out of
+    order is refused when the config is checked, `{:bad, :copy_setup, {project, why}}`. A job
+    or a service in a copy on any host, the workstation's included, runs the steps;
   - **the stream**: the plug reads the job's log from an offset every second (one ssh
     connection each) and sends it line by line, and the wrapper prints it on its output (the
     job's output and errors as one).
@@ -5528,6 +5545,18 @@ turn taken, cut or synced is free again later). Its breaks: `SkipRefused`, `Give
 `KeepTaken`, `SharedSibling` (a sibling in one folder every group shares, as F-611 had it) and
 `OwnAtWorktreeName` (the own tree at its worktree's name, where a sibling's build cannot find
 it).
+
+`CopySetup.tla` (F-617) models a group's setup steps: after the trees are synced, each step's
+host side runs under the group's turn and lock, reads the digest of its key files in the synced
+tree, skips the step when the marker holds it, and otherwise removes the marker, runs the step
+and writes the marker only when the step exits 0. Two runs share one group with a step in each
+of two trees, the workstation's key files are edited twice, a step may fail, and a drop cuts a
+step's call. Invariants: `StartsSetUp` (a job starts only once every step of its group
+succeeded at the digest of the keys synced into its tree), `MarkerTrue` (a marker never claims
+a step's outputs that the tree does not hold) and `StepsUnderTurn`; properties `RunsEnd` and
+`TurnsGoBack`. Its breaks: `StartBeforeSetup`, `MarkOnFailure`, `KeepOldMarker` (a failure
+keeps an older marker, so a key changed back skips a step that broke) and `WorkstationDigest`
+(the digest read from the workstation, which may differ from the synced tree).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's

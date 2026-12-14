@@ -87,7 +87,10 @@ defmodule CodingAgentFramework.Config do
     the repository's name, F-156). Its `name`, `dir` and `repo`, the checkout
     `<home>/checkouts/<dir>`, are filled in, so `Sessions` and `Delegates` read it as
     `Mains.project/3` answers it; two projects naming one directory are refused, `{:bad,
-    :projects, {:same_dir, dir, names}}`;
+    :projects, {:same_dir, dir, names}}`. A project may also declare `copy_setup`, the steps
+    that run in a copy's trees after each sync on a job's host, such as `npm ci` in a sibling's
+    folder (F-617, its shape in `CodingAgentFramework.Copies.Setup`); one out of shape is
+    `{:bad, :copy_setup, {project, why}}`, `why` as `Copies.Setup.check/2` answers it;
   - `mains`: the main sessions the app declares, name to project, through `Mains`: the tree
     holds each as a root (no parent), so it can start its first delegate. A project may have
     several. None by default;
@@ -513,6 +516,7 @@ defmodule CodingAgentFramework.Config do
 
   alias CodingAgentFramework.{
     ClaudeCLI,
+    Copies,
     Host,
     Hosts,
     Mains,
@@ -817,12 +821,24 @@ defmodule CodingAgentFramework.Config do
           projects = Map.new(c.projects, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
 
           # Two projects in one checkout directory (F-156).
-          case Checkout.same_dir(projects) do
-            nil -> {:ok, %{c | projects: projects}}
-            {dir, names} -> {:refused, {:bad, :projects, {:same_dir, dir, names}}}
+          case {Checkout.same_dir(projects), bad_copy_setup(projects)} do
+            {nil, nil} -> {:ok, %{c | projects: projects}}
+            {{dir, names}, _} -> {:refused, {:bad, :projects, {:same_dir, dir, names}}}
+            {nil, bad} -> {:refused, {:bad, :copy_setup, bad}}
           end
         end
     end
+  end
+
+  # The first project, by name, whose `copy_setup` is out of shape (F-617), against its own
+  # tree's name, the checkout folder `Mains.project/3` fills in.
+  defp bad_copy_setup(projects) do
+    Enum.find_value(Enum.sort(projects), fn {name, project} ->
+      case Copies.Setup.check(Map.get(project, :copy_setup), project.dir) do
+        :ok -> nil
+        {:bad, why} -> {name, why}
+      end
+    end)
   end
 
   @doc """
