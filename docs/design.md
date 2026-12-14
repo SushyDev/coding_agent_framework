@@ -533,7 +533,18 @@ framework's hooks deciding:
     A refused sync names what cut it, `sync:lock`, `sync:status`, `sync:git_reset`, ….
     The job's row keeps the same reason. Neither `caf-run` nor the plug runs a pool command
     anywhere but on the granted host, or in the wrapper's worktree when the pool grants the
-    workstation (F-619);
+    workstation (F-619). Whether asking again unchanged may pass, by the refusal's `why`:
+
+    | `why` | class |
+    |---|---|
+    | the copy's turn: `{:turn_held, holder}`, `{:cut, until}`, `{:turn, …}`, `{:copy_busy, job}` | wait |
+    | a host-side lock: `{:sync, {:lock, _}}`, `{:setup, tree, {:lock, _}}` | wait |
+    | no answer: a sync or setup step's `{:timeout, ms}` or status 255 (ssh's), `{:host, {:unknown, _}}` | wait |
+    | the pool: `{:placement, :host_away \| :copy_busy \| :held \| {:unknown, _}}`, `{:lease, _}`, `{:fence, _}`, `{:start, :not_held}` | wait |
+    | a sibling's `{:beside, name, why}` | as its `why` |
+    | a sync step's own failure: `{:sync, {:git, step, status, _}}`, `{:sync, {:status, status, _}}`, `{:sync, {:git_config, …}}` | final |
+    | a setup step's: `{:setup, tree, {:exit \| :status, status, _}}`, `{:no_key, path}`, `{:marker, _}` | final |
+    | the start's own steps (`{:host, …}`, `{:forward, …}`, `{:db, …}`), the worktree's git (`{:index, …}`, `{:git, …}`), `{:run_ended, job}`, any other | final |
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. The copy is a group
     folder, `copies/<project>/<copy>` (F-615), and the worktree's tree sits in it at the
