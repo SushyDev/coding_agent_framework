@@ -1377,7 +1377,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
   # an atom this build never saw (written by hand, so this test never makes the atom).
   test "a waiting start whose kept request does not read is refused for that", ctx do
-    name = "f391_an_atom_this_build_never_saw"
+    name = "f391_an_atom_this_vm_never_saw_#{System.unique_integer([:positive])}"
     unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
     assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
     bad = [:erlang.term_to_binary([:not, :a, :map]), unseen]
@@ -1402,14 +1402,23 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # A waiting row due now, with no parent to tell, whose `start` column holds `bytes` as they
-  # are.
+  # are. `Table.waiting/2` writes a request it encodes itself, so the bytes go in by a second
+  # write; the running Delegates is suspended across both, or a pass that comes between reads
+  # the empty request and refuses the row `{:unknown_project, nil}`.
   defp kept(ctx, branch, bytes) do
     name = "app-" <> String.replace(branch, "/", "-")
     keys = %{host: "test", name: name, branch: branch, model: "sonnet", brief_uuid: name}
     row = Map.merge(keys, %{deadline: 0, until: 0, start: %{}})
-    id = Table.waiting(ctx.dtable, row)
-    :ok = Table.update(ctx.dtable, id, start: {:blob, bytes})
-    id
+    delegates = current(ctx)
+    :ok = :sys.suspend(delegates)
+
+    try do
+      id = Table.waiting(ctx.dtable, row)
+      :ok = Table.update(ctx.dtable, id, start: {:blob, bytes})
+      id
+    after
+      :ok = :sys.resume(delegates)
+    end
   end
 
   # F-391: a kept request read back whole is unchanged; one with a key `Table` does not list

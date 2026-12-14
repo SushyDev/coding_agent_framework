@@ -572,7 +572,7 @@ defmodule CodingAgentFramework.MainsTest do
   # `{:unknown_project, nil}`. Two such rows: a term that is not a map, and a map whose key is
   # an atom this build never saw (written by hand, so this test never makes the atom).
   test "a waiting start whose kept request does not read is refused for that", ctx do
-    name = "f390_an_atom_this_build_never_saw"
+    name = "f390_an_atom_this_vm_never_saw_#{System.unique_integer([:positive])}"
     unseen = <<131, 116, 1::32, 119, byte_size(name), name::binary, 97, 1>>
     assert {_, [:unreadable]} = CodingAgentFramework.Store.load(unseen, %{})
     rows = for bytes <- [:erlang.term_to_binary([:not, :a, :map]), unseen], do: kept(ctx, bytes)
