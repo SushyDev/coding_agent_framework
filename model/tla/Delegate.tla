@@ -100,6 +100,13 @@
 (* then ends it as unreported, at once (EndHasWayOut); StopNoReply refuses *)
 (* it for ever, as the code did before.                                    *)
 (*                                                                         *)
+(* A stop is served between two rows of a settle (F-344), and an          *)
+(* unreported one writes its row ended there (F-454). The settle walks     *)
+(* each row as it reads it at that row's step, so it never walks an ended  *)
+(* row as running (EndedStays). StaleWalk walks the copy the settle read   *)
+(* at its start (`copy`): its process gone, the row reads killed, and      *)
+(* KillSeen resumes a delegate its parent's end answered ok (F-622).      *)
+(*                                                                         *)
 (* A delegate idle with no report (F-150, item 14): a turn of its may end *)
 (* with nothing the framework reads as its report (TurnEndsBare: an       *)
 (* interactive turn with no reply text, say), and nothing is due to it.   *)
@@ -369,6 +376,7 @@ Breaks == {
     "none",
     "StopUnread",            \* a parent's stop of a delegate with no report ignores a turn not yet read
     "StopNoReply",           \* that stop needs no reply, so progress alone refuses it (F-622)
+    "StaleWalk",             \* a settle walks the copy of a row it read at its start (F-622)
     "EndBeforeDelivery",     \* a finished delegate is ended before its report is delivered
     "ResumeAgain",           \* every kill is resumed, the second too
     "HeldInMemory",          \* a report not yet stored is kept in memory, not in the table
@@ -487,6 +495,8 @@ VARIABLES
     bound,        \* in memory: d -> the bound passed since Delegates read it quiet
     cut,          \* ghost: delegates ended while their live process had something due
     unrep,        \* ghost: delegates a parent's stop ended with no report (F-454)
+    copy,         \* in memory: delegates a settle under way read running, ended since by a
+                  \*   stop served between two rows: StaleWalk only (F-622)
     endRead,      \* d -> the own end's task read no row open to d, and has not stopped it (F-556)
     answered,     \* d -> rows to d answered to their sender as not delivered (F-556)
     silent,       \* ghost: d -> rows to d written ended with no answer to their sender
@@ -516,7 +526,7 @@ policyVars == <<idles, overdue, told, keys, againStarts, woken, ownDone, ownTold
 leaseVars == <<sched, owed, atOnce, startTold>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong>>
 seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
-endVars == <<bound, cut, unrep, endRead, answered, silent>>
+endVars == <<bound, cut, unrep, copy, endRead, answered, silent>>
 cutVars == <<prior, early>>
 histVars == <<hist, histRun, repair>>
 notHist == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars,
@@ -654,7 +664,7 @@ Init ==
     /\ askedFor = [d \in Delegates |-> 0] /\ ask = [d \in Delegates |-> "none"]
     /\ waitAsk = [d \in Delegates |-> FALSE] /\ askGrant = [d \in Delegates |-> FALSE]
     /\ startRel = [d \in Delegates |-> FALSE] /\ turnHeld = [d \in Delegates |-> 0]
-    /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {}
+    /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {} /\ copy = {}
     /\ endRead = [d \in Delegates |-> FALSE]
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
     /\ reportTurn = [d \in Delegates |-> "none"] /\ absorbed = {}
@@ -1204,7 +1214,10 @@ HeldStored(d) ==
 \* message under a uuid of its own (marked by launch for an interactive
 \* one, by stream for a headless one). A second kill is the report.
 KillSeen(d) ==
-    /\ up /\ status[d] = "running" /\ call[d] = "none" /\ proc[d] = "dead" /\ reply[d] = "none"
+    /\ up /\ call[d] = "none" /\ reply[d] = "none"
+    /\ \/ status[d] = "running" /\ proc[d] = "dead"
+       \* StaleWalk: the copy reads running; its process is gone, as a killed one's is.
+       \/ d \in copy /\ proc[d] = "none"
     /\ ~Orphaned(d)
     /\ IF resumes[d] = 0 \/ Break = "ResumeAgain"
          THEN /\ Request(d, "resume")
@@ -1564,7 +1577,7 @@ Steps ==
 BoundPasses437(d) ==
     /\ up /\ EndQuiet(d) /\ ~bound[d]
     /\ bound' = [bound EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<oldVars, seatVars, cut, unrep, endRead, answered, silent>>
+    /\ UNCHANGED <<oldVars, seatVars, cut, unrep, copy, endRead, answered, silent>>
 
 \* F-556: past the bound, the own end's task reads Mailbox and finds no row open to d. Its stop
 \* comes in a later step (DelegateEnds), so a row may be stored in between. The task is not
@@ -1572,7 +1585,7 @@ BoundPasses437(d) ==
 EndRead(d) ==
     /\ up /\ Break # "NoSelfEnd" /\ EndQuiet(d) /\ bound[d] /\ ~endRead[d]
     /\ endRead' = [endRead EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<oldVars, seatVars, bound, cut, unrep, answered, silent>>
+    /\ UNCHANGED <<oldVars, seatVars, bound, cut, unrep, copy, answered, silent>>
 
 \* F-556: Mailbox writes the rows to an ended delegate ended, and first answers each to its
 \* sender as not delivered, with the reason, under a key of the row's own. EndedSilent tells
@@ -1607,6 +1620,10 @@ EndsKept ==
                           /\ proc[d] \notin {"none", "dead"}
                           /\ ~Idles(d)}
     /\ unrep' = unrep \cup {d \in Delegates : status'[d] = "ended" /\ status[d] = "running"}
+    \* StaleWalk: a row a settle under way read running keeps that copy until its walk.
+    /\ copy' = IF Break = "StaleWalk"
+                THEN {d \in Delegates : status'[d] = "ended" /\ (d \in copy \/ status[d] = "running")}
+                ELSE {}
 
 \* F-593: the settle at once, which keeps the seat's state as a step before F-301 does.
 C(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
@@ -1617,6 +1634,8 @@ C(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered,
 Next ==
     \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
        /\ UNCHANGED <<cut, unrep, reportTurn, absorbed, endRead, answered, silent>>
+       \* The settle under way ends with the process, and its copy of the rows.
+       /\ copy' = {}
        \* A repair that finds no history row running writes nothing: it is no step.
        /\ repair' = (\E d \in Delegates : histRun[d] > 0) /\ UNCHANGED <<hist, histRun>>
     \/ Steps /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
@@ -1717,6 +1736,7 @@ TypeOK ==
     /\ woken \in [Delegates -> Nat] /\ ownDone \subseteq Turns /\ ownTold \in [Turns -> Nat]
     /\ turn => parentRuns
     /\ bound \in [Delegates -> BOOLEAN] /\ cut \subseteq Delegates /\ unrep \subseteq Delegates
+    /\ copy \subseteq Delegates
     /\ endRead \in [Delegates -> BOOLEAN]
     /\ answered \in [Delegates -> Nat] /\ silent \in [Delegates -> Nat]
     /\ prior \in [Delegates -> BOOLEAN] /\ early \in [Delegates -> BOOLEAN]
@@ -1758,6 +1778,10 @@ Wedged(d) ==
     /\ ~Stored(d) /\ d \notin held
     /\ d \in absorbed /\ reportTurn[d] = "none"
 EndHasWayOut == \A d \in Delegates : Wedged(d) => ENABLED StopUnreported(d)
+
+\* F-622: an ended delegate stays ended: no resume, start or settle takes a delegate whose
+\* end its parent was answered ok, reported or unreported.
+EndedStays == [][\A d \in Delegates : status[d] = "ended" => status'[d] = "ended"]_vars
 
 \* A killed delegate is resumed at most once, and a second kill is reported,
 \* not retried. A row failed with no resume is one whose agent row was taken (F-542).

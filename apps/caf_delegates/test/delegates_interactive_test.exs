@@ -12,6 +12,40 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.NoWaiter do
   def handle_call({:waiter?, _account, _session}, _from, s), do: {:reply, {:ok, false}, s}
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldCut do
+  @moduledoc false
+  # Plays `Mailbox` for a settle's walk (F-622): every call goes to the real `Mailbox` but
+  # `launch_lost`, the call a cut start's step makes, which it refuses itself, so that row stays
+  # as it is. Armed with a name, it holds that name's call and tells the test, which releases it.
+  use GenServer
+
+  def start_link({mailbox, test}), do: GenServer.start_link(__MODULE__, {mailbox, test})
+
+  def arm(standin, name), do: GenServer.call(standin, {:arm, name})
+  def release(standin), do: GenServer.call(standin, :release)
+
+  @impl true
+  def init({mailbox, test}), do: {:ok, %{mailbox: mailbox, test: test, hold: nil, held: nil}}
+
+  @impl true
+  def handle_call({:arm, name}, _from, s), do: {:reply, :ok, %{s | hold: name}}
+
+  def handle_call(:release, _from, s) do
+    GenServer.reply(s.held, {:refused, :stand_in})
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call({:launch_lost, name, _deadline}, from, %{hold: name} = s) do
+    send(s.test, {:holding, name})
+    {:noreply, %{s | hold: nil, held: from}}
+  end
+
+  def handle_call({:launch_lost, _name, _deadline}, _from, s),
+    do: {:reply, {:refused, :stand_in}, s}
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Held do
   @moduledoc false
   # Plays `Intake` with a waiter held: each text handed to it goes to the test, which writes the
@@ -873,6 +907,82 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # F-461: a stop after it ended is answered the same way.
     assert_already_stopped(ctx, id, name)
+  end
+
+  # F-622, `Delegate.tla`'s EndedStays: a settle serves a stop between two of its rows (F-344),
+  # and the stop of a delegate with no report writes its row `finished` there. The settle then
+  # walked the row as it read it at its start, `running`; its process gone, it read as killed,
+  # and the delegate its parent had ended was resumed. Here two starts a restart cut come first
+  # in the walk: the stop is served after the first, and the second's step is held until the
+  # stop has answered and the process is gone.
+  test "a parent's stop served within a settle is not resumed by that settle", ctx do
+    standin = start_supervised!({__MODULE__.HeldCut, {ctx.mailbox, self()}})
+    :ok = stop_supervised(Delegates)
+    opts = Keyword.merge(ctx.dopts, mailbox: standin, start_id: "now")
+    child = Supervisor.child_spec({Delegates, opts}, id: :held_cut, restart: :temporary)
+    ctx = Map.put(ctx, :delegates, start_supervised!(child))
+
+    for name <- ["cut-1", "cut-2"] do
+      start = %{host: "test", name: name, branch: "unit/" <> name, model: "opus"}
+
+      start =
+        Map.merge(start, %{
+          brief_uuid: CodingAgentFramework.Stream.uuid(),
+          deadline: 4_000_000_000_000_000,
+          start_id: "then"
+        })
+
+      Table.starting(ctx.dtable, start)
+    end
+
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text), user("Is it green?"), reply("m1", "Green.")])
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).marks, {sid, u}), do: {:ok, true}
+      end)
+
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert :ok = Delegates.fix_check(:end, state)
+
+    # The cue first, then the stop, so the stop waits in the settle's queue.
+    :ok = __MODULE__.HeldCut.arm(standin, "cut-2")
+    :ok = :sys.suspend(ctx.delegates)
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    {:ok, _} = await(fn -> queued(ctx.delegates, 1) end)
+    stop = Task.async(fn -> Delegates.fix(ctx.delegates, "main", name, :end, state) end)
+    {:ok, _} = await(fn -> queued(ctx.delegates, 2) end)
+    :ok = :sys.resume(ctx.delegates)
+
+    assert_receive {:holding, "cut-2"}, scaled(10_000)
+    assert {:ok, :stopped} = Task.await(stop, scaled(60_000))
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+
+    assert {:ok, _} =
+             await(fn -> if Agents.free?(Agents.get(ctx.agents, name)), do: {:ok, 1} end)
+
+    # The settle walks the delegate's row next, its process gone: it is not resumed.
+    :ok = __MODULE__.HeldCut.release(standin)
+    :sys.get_state(ctx.delegates)
+    assert %{status: "finished", report: "unreported", resumes: 0} = Table.get(ctx.dtable, id)
+    assert Agents.free?(Agents.get(ctx.agents, name))
+    assert {:ok, [^text]} = {:ok, ScreenStandIn.prompts(ctx.dir)}
+  end
+
+  defp queued(pid, n) do
+    with {:message_queue_len, len} when len >= n <- Process.info(pid, :message_queue_len),
+         do: {:ok, len}
   end
 
   # F-516, `StopClaim.tla`'s ForcedStops and StopChecks: the brief's turn holds no reply and no

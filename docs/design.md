@@ -4437,8 +4437,11 @@ are answered by one settle, as `Interventions`' and `HooksSilent`'s queued check
 check (F-261) and `Prompts`' queued cues by one read (F-316): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between
 two rows the settle serves a fix's state read (`fix_state/4`) and a stop's act already queued,
-which write no row, so such a call waits one row at most, however many rows there are. Every
-other call and cue waits for the settle's end. A settle walks no row that can no longer move: a
+so such a call waits one row at most, however many rows there are. A stop of a delegate with no
+report writes its row `finished` there, so the walk reads each row again at its own step: it
+never walks a row as `running` that a stop has ended, which would read its gone process as a
+kill and resume it (F-622, `Delegate.tla`'s EndedStays). Every other call and cue waits for
+the settle's end. A settle walks no row that can no longer move: a
 finished or failed one whose report is taken, or a refused one, once its agent row has ended
 (`Walked`). Its status stays, so the delegate list and the cap read it as before. One row is
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,

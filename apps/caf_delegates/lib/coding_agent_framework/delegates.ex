@@ -1418,11 +1418,11 @@ defmodule CodingAgentFramework.Delegates do
   # F-344: a settle walks every row that may move, and each row's reads are bounded at a step
   # each, so on a busy host with many finished delegates one settle ran past the 15 s a fix's
   # state read waits, and a stop always answered unknown. Between two rows the settle serves a
-  # fix's state read and a stop already queued, as `handle_call/3` would; a stop's act only
-  # reads and hands `Sessions.stop/3` to a task, so neither writes a row or changes this
-  # process's state, and a row the settle walks later is read at its own step. Every other
-  # message waits for the settle's end, as before: a cue, a start, or a resume, which writes
-  # rows. `Team.tla`'s RowWalked and ReadInBound.
+  # fix's state read and a stop already queued, as `handle_call/3` would. A stop's act hands
+  # `Sessions.stop/3` to a task, and a stop with no report writes its row `finished` first
+  # (F-454), so a row the settle walks later is read again at its own step (`walk_row/2`).
+  # Every other message waits for the settle's end, as before: a cue, a start, or a resume,
+  # which writes rows. `Team.tla`'s RowWalked and ReadInBound.
   defp serve_fixes(s) do
     receive do
       {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
@@ -1453,7 +1453,11 @@ defmodule CodingAgentFramework.Delegates do
   # and answers as one that timed out, which every read here may already answer, so the step
   # decides nothing more and the row keeps what this process last folded of it (`own`,
   # `marks`, `turns`). The next cue walks it again.
+  # F-622 (`Delegate.tla`'s EndedStays): the row is read at its step, not as the settle read it
+  # at its start. A stop served between two rows writes it `finished`; walked as `running`,
+  # with its process gone, it read as killed and was resumed.
   defp walk_row(s, row) do
+    row = Table.get(s.db, row.id)
     {_, s} = budgeted(s, row, "", &{:walked, settle_row(&1, row, agent(&1, row))})
     s
   end
