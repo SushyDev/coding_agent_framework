@@ -525,7 +525,13 @@ framework's hooks deciding:
     the run holds no end (F-366's new-5, F-371's new-3); the run's end is `Jobs.result/2`'s, a
     lost job's late end stale under the newer fence. A pool run is never ended `host_away` at
     the plug's `away:`: it waits for its job's answer. Past the wait it exits 75 `not run
-    (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run;
+    (pool_deadline)`, or 69 `no end (lost)` once a job of it may still run. A job refused
+    before its command ran on its granted host says why first (F-629, `StatedEnd`): `caf-run:
+    <job> on <host>: <stage> failed (<reason>)`, the stage `ssh`, `sync`, `setup` or `start`,
+    then up to five lines of what that stage printed, `caf-run: <job> on <host>: | <line>`.
+    The job's row keeps the same reason. Neither `caf-run` nor the plug runs a pool command
+    anywhere but on the granted host, or in the wrapper's worktree when the pool grants the
+    workstation (F-619);
   - **the tree** is the agent's copy on that host (its project, the agent's name as the copy's),
     synced from its worktree by `Jobs.run/6` before each run, as a job's is. The copy is a group
     folder, `copies/<project>/<copy>` (F-615), and the worktree's tree sits in it at the
@@ -5868,7 +5874,12 @@ lost lease. Invariant `OneGrant` (at most one lease the run counts as its grant)
 properties `SentUnderCurrent` (a placement never sends after the run was granted again) and
 `MovedOnlyWhenLost`; liveness `RunEnds` and `SlotFreed`. Breaks: `PlaceKeepsLease`,
 `RegrantUnsent` (granted again on the lost mark alone) and `RegrantEarly` (granted again while
-the host is only away). The order shape stays until F-376 removes it.
+the host is only away). A stage after the grant may also fail on a host that answers (F-629,
+`Fail`): the copy's sync, a setup step, or the start's own steps, with nothing sent. The lease
+is released and the run ends refused. Invariant `StatedEnd` holds that a granted job either
+runs its command there or, once its lease is gone, the run's stream named the stage that ended
+it. Break `SilentStage` ends it with no stage named. The order shape stays until F-376
+removes it.
 
 `Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of the
 placement's code (F-371, F-373); until they land, `HostSlots.tla` and `RemotePlace.tla` model

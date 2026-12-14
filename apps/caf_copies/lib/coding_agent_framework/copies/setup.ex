@@ -49,8 +49,11 @@ defmodule CodingAgentFramework.Copies.Setup do
   @needs [:sh, :env, :mkdir, :flock, :git, :rm, :mv]
 
   # $1..$7: mkdir, flock, sh, the group's lock, the wait in seconds, the step's script, its
-  # marker; then the step's own arguments. The marker's folder is made before the lock.
+  # marker; then the step's own arguments. The marker's folder is made before the lock. Its
+  # errors go to its output (F-629): ssh carries the two apart, so a step's last error could
+  # come after the side's own last line, which `outcome/2` reads.
   @host_side ~S"""
+  exec 2>&1
   m=$1 f=$2 s=$3 l=$4 w=$5 x=$6 k=$7; shift 7
   "$m" -p "${k%/*}" || exit 4
   "$f" -E 75 -w "$w" "$l" "$s" -c "$x" caf-setup "$k" "$@"; e=$?
@@ -230,7 +233,8 @@ defmodule CodingAgentFramework.Copies.Setup do
   `{:ok, :ran | :skipped}`; `{:free, reason}` when the side has exited and holds no lock
   (`{:lock, wait}`, `{:exit, status, tail}` for the command's own failure, `{:no_key, path}`,
   `{:marker, tail}`, or a refusal before it started); or `{:cut, reason}` when it may still run
-  on the host (a timeout, a dropped connection, any end it did not print).
+  on the host (a timeout, a dropped connection, any end it did not print). The side writes its
+  errors to its output, so a step's own last error never follows the side's last line.
 
       iex> alias CodingAgentFramework.Copies.Setup
       iex> Setup.outcome({:ok, %{status: 0, output: "added 3 packages\\ncaf-setup: ran\\n"}}, 1_000)

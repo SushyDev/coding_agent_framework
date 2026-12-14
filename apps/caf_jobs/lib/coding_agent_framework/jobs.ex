@@ -39,6 +39,10 @@ defmodule CodingAgentFramework.Jobs do
       start (F-465), or the host's own refusal), and nothing ran (F-387,
       below).
 
+  A job refused after its row was written keeps the refusal on the row's `reason` column, with
+  what the refusing stage printed in it (F-629): `{:sync, {:git, :reset, 1, "mkdir: …"}}`, or
+  `{:setup, "app_alpha", {:exit, 3, "npm error 404 Not Found\\ncaf-setup: failed 3\\n"}}`.
+
   **A pool job** (F-387, `model/tla/RemotePlace.tla`'s `PoolSpec`). A lease `where: :pool`
   names no host: the row is written `asked` with none (an empty `host`), the request asks the
   `Scheduler` for the pool, and the grant's host is written on the row with the lease, in the
@@ -435,7 +439,8 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
          :ok <- not_local(jobs, id, ask, lease),
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
-         refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
+         # F-629: the row keeps why, with the end of what the stage printed.
+         refused = fn {:refused, why} -> put(jobs, id, refused_row(why)) end,
          ready = Keyword.put(opts, :beside, beside),
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, ready, refused),
          :ok <- keep_record(jobs, id, record),
@@ -987,6 +992,10 @@ defmodule CodingAgentFramework.Jobs do
     {:refused, {:lease, {reason, retry_at}}}
   end
 
+  # F-629: a job refused before its command ran keeps why on its row, with the end of what the
+  # stage printed, so the run's status says what its stream said.
+  defp refused_row(why), do: %{state: "refused", reason: reason_text(why), retry_at: nil}
+
   defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
   # The level and the reading are the lease row's; the job's row names the gate.
   defp reason_text({:pressure, _level, _reading}), do: "pressure"
@@ -1007,7 +1016,7 @@ defmodule CodingAgentFramework.Jobs do
         :ok
 
       other ->
-        put(jobs, id, %{state: "refused"})
+        put(jobs, id, refused_row({:fence, other}))
         Copies.give_back(ctx.copies, ctx.copy, ctx.run)
         {:refused, {:fence, other}}
     end
@@ -1104,8 +1113,8 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp refuse_start(jobs, ctx, id, refused) do
-    put(jobs, id, %{state: "refused"})
+  defp refuse_start(jobs, ctx, id, {_kind, why} = refused) do
+    put(jobs, id, refused_row(why))
     Copies.give_back(ctx.copies, ctx.copy, ctx.run)
     refused
   end
@@ -1255,13 +1264,13 @@ defmodule CodingAgentFramework.Jobs do
 
   # The row a settled start makes: live, or ended with an exit file, the job ran; dtach's
   # refusal, or a dead socket with no exit file, nothing ran.
-  defp started(put, {:refused, _} = refused) do
-    put.(%{state: "refused"})
+  defp started(put, {:refused, why} = refused) do
+    put.(refused_row(why))
     refused
   end
 
   defp started(put, {:ok, {:end, "none"}}) do
-    put.(%{state: "refused"})
+    put.(refused_row({:start, :not_held}))
     {:refused, {:start, :not_held}}
   end
 
