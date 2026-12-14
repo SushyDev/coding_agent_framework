@@ -105,7 +105,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     the labels it offers a run, `["browser", "postgres"]` (F-613), which a pool entry's
     `needs.has` is matched against; `Config.new/1` refuses labels out of shape as `{:bad,
     :hosts, {name, :has}}` and a needed label no pool host names as `{:bad, :heavy, {:unmet,
-    label, i}}`. A `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
+    label, i}}`, and labels, or a named host, that no one pool host meets together as
+    `{:bad, :heavy, {:no_fit, %{host:, has:}, i}}` (F-618). A `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
     that is not absolute `{key, :not_absolute}`.
   - `pool`: the pool hosts' beat (F-368), `Hosts.pool/1`'s keys: `revision`, the flake
     revision every pool host should run (required once a host is a pool host), and the bounds

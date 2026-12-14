@@ -506,7 +506,10 @@ framework's hooks deciding:
     `{:name, i}`. A run that needs labels goes only to a pool host whose `has:` declares each
     one (F-613, `Pool.tla`'s `GrantCoversLabels`), and a label no configured pool host declares
     is `{:bad, :heavy, {:unmet, label, i}}` when the config is checked, since no run of the
-    entry could be granted. The plug passes
+    entry could be granted. A pool entry whose named `host` and labels no one pool host meets
+    together, though some host declares each label, is `{:bad, :heavy, {:no_fit, %{host:, has:},
+    i}}` (F-618), by `Pool.Place.declared?/2`, which the grant reads too. The config does not
+    check the OS, cores or memory: they come from a host's beat. The plug passes
     the key to the job, and `Jobs` writes one `run_history` row (key, host, time from start
     sent to end read, exit) when the run's own call reads an exit or a timeout, keeping the last
     `history_keep` (20) of each key and host; a canceled or lost job and an end read late write
