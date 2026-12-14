@@ -565,6 +565,33 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{}} = new(hosts: plain, heavy: [hd(heavy)])
   end
 
+  # F-624, from F-623's new-1: a pool host takes only pool requests, so a host order or a
+  # host's resource naming one would be refused `pool_host` at every lease.
+  test "heavy and resources: a host order or a host's resource may not name a pool host" do
+    host_a = Host.ssh("host_a", "/usr/bin/ssh", "me@host_a", "/bin/kill")
+    host_b = Host.ssh("host_b", "/usr/bin/ssh", "me@host_b", "/bin/kill")
+
+    hosts = %{
+      "host_a" => %{host: host_a, dir: "/srv/caf"},
+      "host_b" => %{host: host_b, dir: "/srv/caf", pool: true}
+    }
+
+    pooled = [hosts: hosts, pool: %{revision: "abc"}]
+    ok = %{match: "^make", class: :heavy, host: ["host_a", "ws"]}
+
+    assert {:ok, %Config{}} = new(pooled ++ [heavy: [ok], resources: %{{"slot", "host_a"} => 1}])
+
+    for order <- [["host_b", "ws"], ["host_a", "host_b"], "host_b"] do
+      heavy = [ok, %{ok | host: order}]
+
+      assert new(pooled ++ [heavy: heavy]) ==
+               {:refused, {:bad, :heavy, {:pool_host, "host_b", 1}}}
+    end
+
+    assert new(pooled ++ [resources: %{"slot" => 1, {"slot", "host_b"} => 1}]) ==
+             {:refused, {:bad, :resources, {:pool_host, {"slot", "host_b"}}}}
+  end
+
   # F-613: a label is met by some pool host's `has:`, or the config is refused at start, as no
   # run of the entry could ever be granted.
   test "heavy: a needed label is declared by a pool host, and labels are in shape" do

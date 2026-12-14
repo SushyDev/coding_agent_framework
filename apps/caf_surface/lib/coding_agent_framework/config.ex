@@ -197,7 +197,9 @@ defmodule CodingAgentFramework.Config do
     `%{"seat" => 4, "slot" => 2}`, an agent's seat and a heavy run's slot. Placeholders until
     they are measured on the workstation. Another host's is `{name, host}`, as
     `{"slot", "mac"} => 2`; a job on a host with no slot declared is refused
-    `{:lease, {{:unknown_host, host}, _}}` (`Scheduler`, F-292);
+    `{:lease, {{:unknown_host, host}, _}}` (`Scheduler`, F-292). A pool host's room is the
+    pool's alone (F-370), so `{name, host}` for a pool host is `{:bad, :resources, {:pool_host,
+    {name, host}}}` (F-624);
   - `lease`: the units a delegate's start asks for; `%{"seat" => 1}` by default;
   - `job_lease`: the units a job asks for, by the class its caller names (`heavy`, `delegate`,
     `landing`); a heavy slot each by default. A landing also takes its project's landing lock,
@@ -302,8 +304,10 @@ defmodule CodingAgentFramework.Config do
     under that host's slot (`{"slot", name}` in `resources`), its output streamed back and its
     exit code the wrapper's (F-296); a host not declared is `{:bad, :heavy, {:no_host,
     name}}`. `host: ["mac", "ws"]` names hosts in order of preference, the workstation by its
-    `workstation` name: the run goes to the first that `Hosts` does not hold away or lacking,
-    and to the next once when its placement finds the host away (F-304). Such an entry may
+    `workstation` name: the run goes to the first that the operator does not hold and `Hosts`
+    does not hold away or lacking, and to the next once when its placement finds the host away
+    (F-304, F-624). A host it names may not be a pool host, which takes only pool requests:
+    such an entry is `{:bad, :heavy, {:pool_host, name, i}}` (F-624). Such an entry may
     name `forwards:`, its job's forwards, as `Jobs.run/6` takes them (F-334); a shape it cannot
     read is `{:bad, :heavy, {:forwards, i}}`. None by default;
   - `extensions`: the app's bundles as data, each `{module, opts}` (F-188): the tree calls the
@@ -798,6 +802,15 @@ defmodule CodingAgentFramework.Config do
       # A heavy command placed on a host runs only on one the config declares (F-296).
       (bad = heavy_host(fields)) != nil ->
         {:refused, {:bad, :heavy, {:no_host, bad}}}
+
+      # A pool host takes only pool requests (F-370), so a host order or a host's resource
+      # naming one would be refused `pool_host` at every lease (F-623's new-1, F-624).
+      (bad = heavy_pool_host(fields)) != nil ->
+        {name, i} = bad
+        {:refused, {:bad, :heavy, {:pool_host, name, i}}}
+
+      (bad = pool_host_resource(fields)) != nil ->
+        {:refused, {:bad, :resources, {:pool_host, bad}}}
 
       # A pool entry with no pool host to grant it would be refused at every run (F-396's
       # new-1), so the config is refused at start.
@@ -1403,6 +1416,37 @@ defmodule CodingAgentFramework.Config do
     known = [Map.get(fields, :workstation, "ws") | Map.keys(Map.get(fields, :hosts, %{}))]
     {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
     Enum.find_value(heavy, fn %{hosts: hosts} -> Enum.find(hosts || [], &(&1 not in known)) end)
+  end
+
+  # `{name, i}` for the first host-ordered entry that names a pool host.
+  defp heavy_pool_host(fields) do
+    pool = Hosts.pool_hosts(Map.get(fields, :hosts, %{}))
+    {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
+
+    heavy
+    |> Enum.with_index()
+    |> Enum.find_value(fn {%{hosts: hosts}, i} ->
+      with name when name != nil <- Enum.find(hosts || [], &(&1 in pool)), do: {name, i}
+    end)
+  end
+
+  # The first `{name, host}` resource whose host is a pool host.
+  defp pool_host_resource(fields) do
+    pool = Hosts.pool_hosts(Map.get(fields, :hosts, %{}))
+
+    case Map.get(fields, :resources, %{}) do
+      %{} = resources ->
+        resources
+        |> Map.keys()
+        |> Enum.sort()
+        |> Enum.find(fn
+          {_name, host} -> host in pool
+          _name -> false
+        end)
+
+      _not_a_map ->
+        nil
+    end
   end
 
   defp no_pool_host(fields) do

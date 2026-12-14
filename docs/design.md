@@ -483,10 +483,16 @@ framework's hooks deciding:
     that host, else refuses it `bad_host`, so a wrapper never names a host the app did not;
   - **hosts in order** (F-304, `RemotePlace.tla`): an entry may name a list, `host: ["mac",
     "ws"]`, the workstation by its `workstation` name, and the rewrite names the first. The run
-    goes to the first host from the wrapper's on that `Hosts` does not hold away or lacking
-    (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due is not held), or
-    to the first when every one is held, as before. A placement there refused `host_away`
-    with no job row, so nothing was sent, goes to the next such host once, and the wrapper
+    goes to the first host from the wrapper's on that the operator does not hold
+    (`Scheduler.held_hosts/2`, F-624, the workstation's hold too) and `Hosts` does not hold
+    away or lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due
+    is not held). When every host not held is away or lacking, it goes to the first of them,
+    as before. A held host is never placed (`RemotePlace.tla`'s `NoPlaceOnHeld`): with every
+    host held the run is refused `held`, and the wrapper prints `caf-run: not run (held)`. A
+    passed-over host prints `caf-run: mac held; running on ws`. A host order may not name a
+    pool host, which takes only pool requests (`Config`'s `{:pool_host, name, i}`). A
+    placement there refused `host_away` with no job row, so nothing was sent, goes to the next
+    host not held once, and the wrapper
     prints `caf-run: mac away; running on ws`; on the workstation it then runs as any local
     heavy command, under that slot. A job that was sent is never moved, and a run holds one
     host's slot at a time, since a placement comes before its lease (a pool request's grant
@@ -2334,7 +2340,12 @@ any reply does (new-4).
     `NoGrantWhileHeld`): a beat vetoes a host only for its revision or its own pressure, so the
     operator, whose own machine may be a pool host, has `Scheduler.hold_host/4` and
     `release_host/3`, through the operator's MCP tools of the same names (operator-only, as a
-    forced stop is). A held host gets no new grant of any class until it is released. The hold
+    forced stop is). A held host gets no new grant of any class until it is released. Any host
+    the `Scheduler` leases for may be held (F-624): a pool host, the workstation, and a host a
+    `{name, host}` resource names; the host order reads the holds too ("hosts in order" under
+    "Runs"), and a request that names its host is still granted, since the hold keeps a host
+    order off it, not this host's own local runs. `end: true` is a remote pool host's alone,
+    `{:no_end, host}` elsewhere: only a pool grant writes its lease's host. The hold
     is a `host_holds` row with its `why` and `since`, which the grant reads in its own
     transaction, so a restart keeps it; `Scheduler.held_hosts/2` is the hosts' view's read.
     Work already granted there goes on, unless the hold asks `end: true`: then each unreleased
@@ -2429,7 +2440,9 @@ any reply does (new-4).
     it: `Runs.Remote` asks so, the lease is written under that holder, `Jobs.run/6` ends the
     job's row `refused` `local` (it took the run's fence) and answers `{:ok, %{local: lease}}`,
     and the wrapper reads `granted <lease id>` and runs the command in its own worktree. Nothing
-    is synced, copied or forwarded, and no ssh is made.
+    is synced, copied or forwarded, and no ssh is made. The operator's hold of the workstation
+    keeps every pool grant off it, as a hold keeps one off a remote member (F-624,
+    `RemotePlace.tla`'s `PoolGrantWs`).
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
@@ -6069,7 +6082,14 @@ the host is only away). A stage after the grant may also fail on a host that ans
 is released and the run ends refused. Invariant `StatedEnd` holds that a granted job either
 runs its command there or, once its lease is gone, the run's stream named the stage that ended
 it. Break `SilentStage` ends it with no stage named. The order shape stays until F-376
-removes it.
+removes it. The operator's holds
+(F-624) are in both shapes: the operator holds and releases any host at any step, the choice
+and the fallback pass a held host over, and the pool shape's workstation member
+(`PoolGrantWs`) is granted only when not held. Action properties `NoPlaceOnHeld` (no new
+placement goes to a held host) and `HeldOnlyWhenAllHeld` (a run is refused `held` only with
+every host held); a hold that lands after the choice lets its run go on, as work already
+granted does. Breaks: `HoldIgnored` (the choice reads no hold) and `WsHoldIgnored` (the pool
+grants a held workstation).
 
 `Pool.tla` (F-366) models the pool the later units build (F-368 to F-376), ahead of the
 placement's code (F-371, F-373); until they land, `HostSlots.tla` and `RemotePlace.tla` model

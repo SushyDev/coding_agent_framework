@@ -154,7 +154,8 @@ defmodule CodingAgentFramework.Scheduler do
   a local request. It needs no beat and is never lost: its liveness is the app's. Only a
   request that names `local:`, the holder its wrapper holds a local run's lease by, may be
   granted it: the lease is written with that holder, so the run is held as a local run is,
-  and the wrapper runs it in its own worktree.
+  and the wrapper runs it in its own worktree. An operator's hold on this host (`hold_host/4`,
+  F-624) keeps every pool grant off it, as a hold keeps one off a remote member.
 
   **A slot a long run cannot take** (F-438, `model/tla/ShortSlot.tla`). With `short:
   %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
@@ -364,17 +365,24 @@ defmodule CodingAgentFramework.Scheduler do
   def away(scheduler, id, opts \\ []), do: call(scheduler, {:away, id}, opts)
 
   @doc """
-  Holds pool host `host` for the operator (F-465, `Pool.tla`'s `Hold`, `NoGrantWhileHeld`):
-  no new grant of any class goes there until `release_host/3`. `why` is a non-empty string the
-  hosts' read shows. The hold is a row, so a restart keeps it. Work already granted there goes
-  on, unless `end: true`: then each unreleased lease on the host is marked to end (its row's
-  `end_asked`), and `Jobs` ends its job on the host at its next read of the lease, and answers
-  its caller `{:unknown, {:held, fence}}`. The lease is released once that end is read, as any.
+  Holds `host` for the operator (F-465, `Pool.tla`'s `Hold`, `NoGrantWhileHeld`; F-624,
+  `RemotePlace.tla`'s `NoPlaceOnHeld`): no new placement goes there until `release_host/3`.
+  `host` is any host this `Scheduler` leases for: a pool host, this host, or a host a `{name,
+  host}` resource names. The pool's grant passes over a held member, this host included, and
+  `Runs.Plug`'s host order reads the holds with `held_hosts/2` and passes a held host over.
+  A request that names its host is still granted: the hold keeps a host order off the host,
+  not this host's own local runs. `why` is a non-empty string the hosts' read shows. The hold
+  is a row, so a restart keeps it. Work already granted there goes on, unless `end: true`, which
+  only a remote pool host takes: then each unreleased lease on the host is marked to end (its
+  row's `end_asked`), and `Jobs` ends its job on the host at its next read of the lease, and
+  answers its caller `{:unknown, {:held, fence}}`. The lease is released once that end is read,
+  as any.
 
   Answers `{:ok, :held}`, `{:ok, :already_held}` (the first hold's row is kept, and nothing is
-  marked), `{:refused, {:unknown_host, host}}` for a host that is not one of the pool's, or
-  `{:refused, {:bad, :why}}`, or `{:refused, {:bad, :end}}`. Options: `end:` (a boolean, false by default) and `timeout:` (ms,
-  default 5 000).
+  marked), `{:refused, {:unknown_host, host}}` for a host it does not lease for, `{:refused,
+  {:no_end, host}}` for `end: true` on a host that is not a remote pool host, since nothing
+  there reads the mark, or `{:refused, {:bad, :why}}`, or `{:refused, {:bad, :end}}`. Options:
+  `end:` (a boolean, false by default) and `timeout:` (ms, default 5 000).
 
       Scheduler.hold_host(s, "laptop", "the operator works on it", end: true)
       #=> {:ok, :held}
@@ -617,18 +625,26 @@ defmodule CodingAgentFramework.Scheduler do
 
   # Pool.tla's Hold: the row, and with `end` each lease's mark, in one transaction that the
   # grant's own transaction is ordered with.
+  # F-624: any host it leases for; only a remote pool host's leases are read for the end mark.
   defp handle_request({:hold, host, why, end_work}, _from, s) do
-    if s.pool != nil and host in s.pool.hosts do
-      case Table.hold(s.db, host, why, now(s), end_work) do
-        {:held, ids} ->
-          Enum.each(ids, &announce(s, &1))
-          {:reply, {:ok, :held}, s}
+    pool_hosts = if s.pool, do: s.pool.hosts, else: []
 
-        :already_held ->
-          {:reply, {:ok, :already_held}, s}
-      end
-    else
-      {:reply, {:refused, {:unknown_host, host}}, s}
+    cond do
+      host not in [s.host | s.hosts ++ pool_hosts] ->
+        {:reply, {:refused, {:unknown_host, host}}, s}
+
+      end_work and host not in pool_hosts ->
+        {:reply, {:refused, {:no_end, host}}, s}
+
+      true ->
+        case Table.hold(s.db, host, why, now(s), end_work) do
+          {:held, ids} ->
+            Enum.each(ids, &announce(s, &1))
+            {:reply, {:ok, :held}, s}
+
+          :already_held ->
+            {:reply, {:ok, :already_held}, s}
+        end
     end
   end
 
@@ -1027,7 +1043,15 @@ defmodule CodingAgentFramework.Scheduler do
         end
       end
 
-    remote ++ member(s, req, leases, own, room, quiet)
+    remote ++ held_member(member(s, req, leases, own, room, quiet), holds)
+  end
+
+  # F-624 (`RemotePlace.tla`'s `NoPlaceOnHeld`): an operator's hold on this host passes it over
+  # as a hold passes over a remote member, ahead of its quiet window and its room.
+  defp held_member(members, holds) do
+    for m <- members do
+      if Map.has_key?(holds, m.name), do: Map.put(m, :out, {:held, holds[m.name]}), else: m
+    end
   end
 
   # Pool.tla's GrantWs: this host, for a request whose wrapper can run it here (`local:`),

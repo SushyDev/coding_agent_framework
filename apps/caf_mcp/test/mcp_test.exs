@@ -220,10 +220,10 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, [%{rule_id: 3, rule: "Bash(mix test)", removed: nil}]}
     end
 
-    # A `Scheduler` that holds every host but "ws", which is not the pool's (F-465).
+    # A `Scheduler` that holds every host but "zz", which it does not lease for (F-465, F-624).
     def hold_host(test, host, why, opts) do
       send(test, {:hold_host, host, why, opts})
-      if host == "ws", do: {:refused, {:unknown_host, host}}, else: {:ok, :held}
+      if host == "zz", do: {:refused, {:unknown_host, host}}, else: {:ok, :held}
     end
 
     def release_host(test, host, _opts) do
@@ -936,7 +936,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert_received {:hold_host, "a", "the operator works on it", [end: true]}
     assert {:ok, :held} = Operator.hold_host(operator, "a", "again")
     assert_received {:hold_host, "a", "again", [end: false]}
-    assert {:refused, {:unknown_host, "ws"}} = Operator.hold_host(operator, "ws", "no")
+    assert {:refused, {:unknown_host, "zz"}} = Operator.hold_host(operator, "zz", "no")
     assert {:refused, {:bad, {:option, :now}}} = Operator.hold_host(operator, "a", "x", now: 1)
 
     assert {:refused, {:bad, :args}} =

@@ -266,10 +266,11 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
-  Holds pool host `host` (F-465, `Scheduler.hold_host/4`): no new grant of any class goes there
-  until `release_host/2`, a restart too. `why` is shown with the host. With `end: true` each job
-  running there is ended on its host, and its run ends `lost held`; otherwise it goes on.
-  Answers `{:ok, :held}`, `{:ok, :already_held}`, or refused `{:unknown_host, host}`,
+  Holds `host` (F-465, F-624, `Scheduler.hold_host/4`): a pool host, the workstation, or a host
+  a resource names. No new run is placed there until `release_host/2`, a restart too. `why` is
+  shown with the host. With `end: true`, on a pool host only, each job running there is ended
+  on its host, and its run ends `lost held`; otherwise it goes on. Answers `{:ok, :held}`,
+  `{:ok, :already_held}`, or refused `{:unknown_host, host}`, `{:no_end, host}`,
   `:no_scheduler`, or `{:bad, {:option, key}}` for any other option, with no call made.
 
       Operator.hold_host(mcp, "laptop", "the operator works on it", end: true)
@@ -282,7 +283,7 @@ defmodule CodingAgentFramework.Operator do
   end
 
   @doc """
-  Releases pool host `host`'s hold (F-465): grants go there again. Answers `{:ok, :released}`
+  Releases `host`'s hold (F-465): runs go there again. Answers `{:ok, :released}`
   or `{:ok, :not_held}`.
 
       Operator.release_host(mcp, "laptop")

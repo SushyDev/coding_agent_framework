@@ -112,11 +112,15 @@ defmodule CodingAgentFramework.Runs.Plug do
   `exec`s its command once granted.
 
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). The wrapper's host must be one the
-  command's entry names; the run goes to the first host from it on that `held:` does not
-  refuse (the workstation is never held), or to the first when every one is held. A placement
-  there refused `host_away`, with no job row, goes to the next such host once. Each move is
-  one line before the run's own, `note mac away; running on ws`; on the workstation the run
-  is then a local one, `granted <lease id>` or queued under the workstation's slot.
+  command's entry names; the run goes to the first host from it on that the operator does not
+  hold (`Scheduler.held_hosts/2`, F-624, `RemotePlace.tla`'s `NoPlaceOnHeld`) and `held:` does
+  not refuse (the workstation is never away, but it may be held). When every host not held is
+  away or lacking, the run goes to the first of them, as F-304 places the first. A held host is
+  never placed: with every host held the run is refused `refused held -`. A placement there
+  refused `host_away`, with no job row, goes to the next host not held once. Each move is one
+  line before the run's own, `note mac away; running on ws` or `note mac held; running on ws`;
+  on the workstation the run is then a local one, `granted <lease id>` or queued under the
+  workstation's slot.
 
   **A run followed** (F-456, `model/tla/RunFollow.tla`). With `follow:` (a function answering
   the app's `Runs.Follow`, or nil) a run on another host is a durable row from its first ask
@@ -375,13 +379,19 @@ defmodule CodingAgentFramework.Runs.Plug do
       # The workstation by its config name, the plug's own host, as the entry names it.
       own = opts.host || policy.host.name
 
-      {:ok, host, skipped, rest} = choose(opts, own, order)
       # The job's forwards are the entry's, the app's word alone (F-334).
       ask = Map.put(ask, :forwards, Runs.forwards(policy, ask.command))
       # Its time is kept under the entry's key once `Jobs` reads its end (F-369).
       {:ok, %{key: key}} = Runs.entry(policy, ask.command)
       ask = Map.put(ask, :history, key)
-      conn |> chunked() |> note(skipped, host) |> go(opts, own, ask, units, host, rest)
+
+      case choose(opts, own, order) do
+        {:ok, host, skipped, rest} ->
+          conn |> chunked() |> note(skipped, host) |> go(opts, own, ask, units, host, rest)
+
+        not_chosen ->
+          answer(conn, line(not_chosen, ask))
+      end
     else
       _ -> answer(conn, "refused bad_host -")
     end
@@ -401,31 +411,69 @@ defmodule CodingAgentFramework.Runs.Plug do
     end
   end
 
-  # The first host of `order` that `Hosts` does not hold away or lacking, read from what it
-  # keeps: no ssh here, so a host held away costs the run nothing. The workstation is never
-  # away. Answers the host, the first skipped one and why, and the hosts after it. When every
-  # host is held, the first is placed as before F-304: its placement finds it again, so a host
-  # that came back joins at once.
-  defp choose(opts, own, order), do: choose(opts, own, order, order, nil)
-
-  defp choose(_opts, _own, [first | rest], [], _skipped), do: {:ok, first, nil, rest}
-  defp choose(_opts, own, _order, [own | rest], skipped), do: {:ok, own, skipped, rest}
-
-  defp choose(opts, own, order, [host | rest], skipped) do
-    case opts.held.(host) do
-      {:refused, why} -> choose(opts, own, order, rest, skipped || {host, why})
-      _ready_or_unknown -> {:ok, host, skipped, rest}
+  # The first host of `order` that the operator does not hold (`Scheduler.held_hosts/2`, F-624)
+  # and `Hosts` does not hold away or lacking, read from what it keeps: no ssh here, so a host
+  # held away costs the run nothing. The workstation is never away, but it may be held.
+  # Answers the host, the first skipped one and why, and the hosts after it. When every host
+  # not held is away or lacking, the first of them is placed as before F-304: its placement
+  # finds it again, so a host that came back joins at once. A held host is never placed, so
+  # with every host held the run is refused `{:held, hosts}`; holds that cannot be read are
+  # the `Scheduler`'s answer, and nothing is placed.
+  defp choose(opts, own, order) do
+    with {:ok, held} <- holds(opts) do
+      case Enum.reject(order, &(&1 in held)) do
+        [] -> {:refused, {:held, order}}
+        [first | _] -> choose(opts, own, held, order, nil) || first_open(order, first)
+      end
     end
   end
+
+  defp choose(_opts, _own, _held, [], _skipped), do: nil
+
+  defp choose(opts, own, held, [host | rest], skipped) do
+    why =
+      cond do
+        host in held -> :held
+        host == own -> nil
+        true -> with {:refused, why} <- opts.held.(host), do: why, else: (_ -> nil)
+      end
+
+    if why == nil,
+      do: {:ok, host, skipped, rest},
+      else: choose(opts, own, held, rest, skipped || {host, why})
+  end
+
+  # Every host not held is away or lacking: the first of them, after the held hosts before it.
+  defp first_open(order, first) do
+    {before, [^first | rest]} = Enum.split_while(order, &(&1 != first))
+    {:ok, first, with([held | _] <- before, do: {held, :held}, else: (_ -> nil)), rest}
+  end
+
+  # A tree with no `Scheduler` keeps no hold, as it keeps no lease: its remote jobs run
+  # unleased. A `Scheduler` that does not answer is its answer, and nothing is placed.
+  defp holds(opts) do
+    case opts.scheduler.() do
+      nil -> {:ok, []}
+      scheduler -> with {:ok, rows} <- Scheduler.held_hosts(scheduler), do: {:ok, hosts(rows)}
+    end
+  end
+
+  defp hosts(rows), do: Enum.map(rows, & &1.host)
 
   defp go(conn, opts, own, ask, units, own, _rest),
     do: request(conn, opts, %{ask | host: nil}, units)
 
   defp go(conn, opts, own, ask, units, host, rest) do
-    # A placement refused `host_away` with nothing sent: the next host, once.
+    # A placement refused `host_away` with nothing sent: the next host not held, once, the
+    # holds read again.
     fallback = fn conn ->
-      {:ok, next, _skipped, _rest} = choose(opts, own, rest)
-      conn |> note({host, {:host_away, host}}, next) |> go(opts, own, ask, units, next, [])
+      case choose(opts, own, rest) do
+        {:ok, next, _skipped, _rest} ->
+          conn |> note({host, {:host_away, host}}, next) |> go(opts, own, ask, units, next, [])
+
+        not_chosen ->
+          answer(conn, line(not_chosen, ask))
+      end
     end
 
     fallback = if rest == [], do: nil, else: fallback
@@ -435,7 +483,12 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp note(conn, nil, _host), do: conn
 
   defp note(conn, {skipped, why}, host) do
-    state = if match?({:host_away, _}, why), do: "away", else: "lacking"
+    state =
+      case why do
+        :held -> "held"
+        {:host_away, _} -> "away"
+        _lacking -> "lacking"
+      end
 
     case chunk(conn, "note #{skipped} #{state}; running on #{host}\n") do
       {:ok, conn} -> conn
