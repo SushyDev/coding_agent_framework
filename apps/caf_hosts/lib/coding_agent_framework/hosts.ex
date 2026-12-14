@@ -282,6 +282,20 @@ defmodule CodingAgentFramework.Hosts do
     do: for({name, %{pool: true} = decl} <- decls, into: %{}, do: {name, Map.get(decl, :has, [])})
 
   @doc """
+  The quiet windows each pool host among `decls` declares in its `quiet:` (F-621), by name: the
+  spans of local time in which the pool's grant passes it over (`Pool.Quiet`'s shape). A pool
+  host with no `quiet:` is left out.
+
+      iex> night = %{from: "00:00", to: "08:30", tz: "Etc/UTC"}
+      iex> CodingAgentFramework.Hosts.pool_quiet(%{"a" => %{pool: true, quiet: [night]},
+      ...>   "b" => %{pool: true}, "c" => %{quiet: [night]}})
+      %{"a" => [%{from: "00:00", to: "08:30", tz: "Etc/UTC"}]}
+  """
+  @spec pool_quiet(map) :: %{String.t() => [map]}
+  def pool_quiet(decls),
+    do: for({name, %{pool: true, quiet: quiet}} <- decls, into: %{}, do: {name, quiet})
+
+  @doc """
   What pool host `name`'s beat runs with: `{:ok, %{host: host, path: path, interval: ms,
   timeout: ms}}`, `path` the `PATH` its entry's `env` names or nil; `{:refused, {:not_pool,
   name}}` for a host without `pool: true`, `{:refused, {:no_host, name}}` for one not declared.

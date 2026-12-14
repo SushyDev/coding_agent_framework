@@ -2308,7 +2308,24 @@ any reply does (new-4).
     ended, or a restart cut it) has its row owed, and each settle of that row reads its lease:
     marked, the job is ended the same way. A job marked before its start is not started: its
     lease is read once more just before, and its placement is refused `held`, so the run asks
-    the pool again. The lease is released once that end is read, as any (`RunningKeepsLease`). **A run is not granted a host where its older job still holds
+    the pool again. The lease is released once that end is read, as any (`RunningKeepsLease`).
+    **A member may have a quiet window** (F-621, `HostQuiet.tla`'s `NoGrantClosed`,
+    `WindowKeepsWork`, `WakeAfterWindow`): a pool host's entry, or the workstation's as a member,
+    names windows of local time, `quiet: [%{from: "00:00", to: "08:30", tz: "Area/City"}]`, a
+    window from `from` up to `to`, crossing midnight when `from` is later. Inside one the member
+    is passed over by every grant, as a held host is (the `Scheduler`'s `pool: [quiet: ...]`,
+    `Pool.Quiet`), and `held_hosts/2` lists it with `why: :quiet`. The grant reads the window
+    from the `Scheduler`'s own `clock:`, and keeps no state of it. Work already granted there
+    goes on: the owner asked for no new runs, not for runs to end. Nothing marks a window's
+    end, so a request waiting only on it is granted at the first `interval:` tick after it,
+    and a pool with a quiet window and no `interval:` stops the `Scheduler` at its start
+    (`{:bad, :quiet, {name, :no_interval}}`). The library takes no zone data: the zone is
+    resolved by the `time_zone_database:` module its caller passes the pool, per instance and
+    never as `Calendar`'s global one, and with none only `Etc/UTC` resolves (`{:bad, :quiet,
+    {name, :no_tz_database}}`). The tree passes `Tz.TimeZoneDatabase`, from the `tz` package
+    in `caf_surface` alone, and `Config` checks each window's zone against it at the start. A
+    host order does not read the window yet; F-624 adds it, with the operator's hold.
+    **A run is not granted a host where its older job still holds
     the copy** (F-399, `Pool.tla`'s `NoGrantBesideOwn`): the request carries the job's `run:`,
     written on its lease, and the grant passes over a host where an unreleased lease of the same
     run is (a lost one, its job not yet read ended), since one job per copy would refuse the
@@ -2517,7 +2534,11 @@ A pool host's entry may declare `has:`, labels of what it offers a run, `["brows
 "postgres"]`, each a non-empty string, none by default (F-613, `Pool.tla`'s `Covers`). They are
 the app's word, not measured: the beat does not read them, and the grant reads them from the
 config (`Hosts.pool_has/1`, the `Scheduler`'s `pool: [has: ...]`). Labels out of shape, or on
-an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`.
+an entry without `pool: true`, are `{:bad, :hosts, {name, :has}}`. A pool host's entry, and
+the workstation's as a member, may declare `quiet:`, windows of local time in which the pool
+grants it no new run (F-621, "The pool", under "A lease"): `[%{from: "00:00", to: "08:30", tz:
+"Area/City"}]`, none by default. Out of shape, on an entry without `pool: true`, or in a zone
+the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
 
 
 - the workstation has the framework's node, its one tmux server, its dtach directory for agents,
@@ -5879,6 +5900,19 @@ one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the labe
 declares, so b fits run 1 in every other need. Action property `GrantCoversLabels` (a grant
 goes only to a host whose labels cover its run's); break `LabelsIgnored` (the grant reads the
 other needs but not the labels).
+
+`HostQuiet.tla` (F-621) models a pool member's quiet window: a remote member a, which the
+operator may hold, and the workstation as a member, each with room for one run and one window
+that comes, holds and passes as time does; one run that asks, and one that may already run on a
+when a window starts there. The `Scheduler` serves its queue only at a cue that an event sets
+(an ask, a lease's end, the `interval:` tick), and a window's end sets none. Action properties
+`NoGrantClosed` (no new grant goes to a member held or inside its window) and
+`WindowKeepsWork` (a window's start ends no work); liveness `WakeAfterWindow` (a request with a
+member whose window passed, neither held nor full, is granted at the next serve, which the tick
+brings, unless its deadline comes first). Breaks: `QuietIgnored` (the grant does not read the
+window), `NoTick` (a pool with a window and no `interval:`: the wake after the window is lost)
+and `EndAtStart` (a window's start ends the work on its host). Whether a window holds a given
+time, in its zone and across midnight, is `Pool.Quiet`'s pure function and its tests'.
 
 `Clone.tla` (F-372, F-386, F-408, F-411) models one `Jobs` instance's databases on a pool host
 (`Jobs.run/6`'s `db:`, `Jobs.Database`): three runs over two migrations digests or an empty

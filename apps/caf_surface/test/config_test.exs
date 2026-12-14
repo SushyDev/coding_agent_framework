@@ -711,6 +711,46 @@ defmodule CodingAgentFramework.ConfigTest do
     assert {:ok, %Config{}} = new(labeled ++ [heavy: named, workstation_pool: %{has: ["gpu"]}])
   end
 
+  # F-621: a pool member's quiet windows, the workstation's too, are checked with the zone
+  # database the tree passes the `Scheduler`, so a zone it cannot resolve stops the start.
+  test "quiet: a member's windows are checked, their zones by the tree's database" do
+    host_a = Host.ssh("host_a", "/usr/bin/ssh", "me@host_a", "/bin/kill")
+    host_b = Host.ssh("host_b", "/usr/bin/ssh", "me@host_b", "/bin/kill")
+    night = %{from: "00:00", to: "08:30", tz: "Asia/Tokyo"}
+
+    at = fn quiet, pool ->
+      [
+        pool: %{revision: "abc"},
+        hosts: %{
+          "host_a" => %{host: host_a, dir: "/srv/caf", pool: true},
+          "host_b" => %{host: host_b, dir: "/srv/caf", pool: pool, quiet: quiet}
+        }
+      ]
+    end
+
+    assert {:ok, %Config{hosts: %{"host_b" => %{quiet: [^night]}}}} = new(at.([night], true))
+
+    assert {:ok, %Config{workstation_pool: %{quiet: [^night]}}} =
+             new(at.([], true) ++ [workstation_pool: %{quiet: [night]}])
+
+    cases = [
+      {[%{night | tz: "Nowhere/Zone"}], {:unknown_tz, "Nowhere/Zone"}},
+      {[%{night | from: "25:00"}], :time},
+      {[%{night | to: "00:00"}], :empty},
+      {[Map.delete(night, :tz)], :shape},
+      {night, :shape}
+    ]
+
+    for {quiet, why} <- cases do
+      assert new(at.(quiet, true)) == {:refused, {:bad, :quiet, {"host_b", why}}}
+
+      assert new(at.([], true) ++ [workstation_pool: %{quiet: quiet}]) ==
+               {:refused, {:bad, :quiet, {"ws", why}}}
+    end
+
+    assert new(at.([night], false)) == {:refused, {:bad, :quiet, {"host_b", :not_member}}}
+  end
+
   # F-375, F-380's new-5: caf writes only in its home, so a pool entry reached as caf keeps its
   # dir there; an entry that names another user, or is no pool host, is not caf's.
   test "a pool entry reached as caf is refused a dir outside caf's home" do

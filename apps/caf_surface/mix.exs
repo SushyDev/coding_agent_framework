@@ -60,6 +60,9 @@ defmodule CafSurface.MixProject do
       {:caf_watch, in_umbrella: true},
       {:bandit, "~> 1.14"},
       {:plug, "~> 1.20"},
+      # The IANA zones a pool member's quiet window names (F-621), passed to the `Scheduler`
+      # per instance, never as the global `Calendar` database. Pure Elixir, no NIF.
+      {:tz, "~> 0.28.4"},
       {:caf_test, in_umbrella: true, only: :test}
     ]
   end
