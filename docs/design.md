@@ -1683,7 +1683,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `projects`, `mains` | the projects, and the main sessions declared on them | none |
 | `main_model`, `operator` | a main session's model; the operator's name | `"opus"`, `"operator"` |
 | `permission_modes` | each role's `--permission-mode` (`main`, `interactive`, `headless`), pinned, not the account's own default; `manual` asks before a tool runs, so the request reaches the inbox (F-227) | `auto`, `auto`, `manual` |
-| `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused | required, unless `agents: false` |
+| `ports` | `%{intake, mcp}` on 127.0.0.1: the listeners bind it, or take the app's own socket for it (`parts`' `fd`, F-413), read before each start to be 127.0.0.1 on that port or the start is refused. They serve HTTP/1 only and close a connection that opens with the HTTP/2 preface (F-626) | required, unless `agents: false` |
 | `git` | the author agents commit as, and each project's override | no author |
 | `claude`, `env`, `user` | what every launch shares; the OS user (required on macOS), the one the tree runs as and its home's owner, or every start is refused `not_caf_user` (F-467) | required, `env` with its `path` for every tree (F-203); with `agents: false` only `env` (F-201) |
 | `operator_user` | the operator's own OS user, which the tree's tmux server admits to attach and type, its socket opened to the group (F-467) | none: no other user is admitted |

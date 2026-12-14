@@ -1419,8 +1419,13 @@ defmodule CodingAgentFramework do
   # server ends them itself before its supervisor would kill it. With the app's own socket
   # (`parts`' `fd`, F-413) it listens on that socket instead, which the app keeps open across a
   # restart of its node; `:gen_tcp` takes an fd only with port 0 and no `ip`.
+  #
+  # Every client of the listeners (the hooks, curl, the MCP config) speaks HTTP/1. With HTTP/2
+  # off, Bandit closes a connection that opens with the HTTP/2 preface, so no HPACK decoder
+  # runs on bytes from a peer that has not yet shown its secret or token (F-625).
   defp listener(c, key, opts) do
     tcp = [shutdown_timeout: listener_timeout(c, key)]
+    opts = opts ++ [http_2_options: [enabled: false]]
 
     case listener_fd(c, key) do
       {:ok, nil} ->
