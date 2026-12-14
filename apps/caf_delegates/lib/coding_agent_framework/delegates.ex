@@ -1357,6 +1357,10 @@ defmodule CodingAgentFramework.Delegates do
   # unknown answer leaves the row as it is, for Settled to decide.
   defp answered(s, row, {:ok, %{session_id: sid}}) do
     write(s, row, status: "running", reason: nil)
+    # F-620 (`Delegate.tla`'s Wakes): a turn that ended before this answer had its cue spent
+    # on a row still starting or busy with its call, and no part may write again. A cue to
+    # this process makes the next settle read the row as running.
+    GenServer.cast(self(), :cue)
     {{:ok, %{started(row, agent(s, row)) | session_id: sid}}, s}
   end
 

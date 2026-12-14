@@ -195,6 +195,53 @@ defmodule CodingAgentFramework.DelegatesTest.HeldStart do
   end
 end
 
+defmodule CodingAgentFramework.DelegatesTest.HeldAnswer do
+  @moduledoc false
+  # Plays `Sessions` for a start whose answer comes late (F-620; F-592's new-4): every call goes
+  # to the real `Sessions`, and so does the first start, but its answer is held once given and
+  # announced to the test, which releases it. The delegate's turn may end meanwhile.
+  use GenServer
+
+  def start_link({sessions, test}), do: GenServer.start_link(__MODULE__, {sessions, test})
+
+  def release(standin), do: GenServer.call(standin, :release)
+
+  @impl true
+  def init({sessions, test}), do: {:ok, %{sessions: sessions, test: test, held: nil, armed: true}}
+
+  @impl true
+  def handle_call(:release, _from, %{held: {from, answer}} = s) do
+    GenServer.reply(from, answer)
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  # The start runs in a process of its own, so this one serves every other call meanwhile.
+  def handle_call({{:start, name, _, _, _, _}, _timeout} = request, from, %{armed: true} = s) do
+    me = self()
+
+    call = fn ->
+      send(me, {:answered, name, from, GenServer.call(s.sessions, request, 60_000)})
+    end
+
+    spawn_link(call)
+    {:noreply, %{s | armed: false}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.sessions, request)
+    {:noreply, s}
+  end
+
+  @impl true
+  def handle_info({:answered, name, from, answer}, s) do
+    send(s.test, {:answer_held, name, answer})
+    {:noreply, %{s | held: {from, answer}}}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.OpenOnce do
   @moduledoc false
   # Plays `Mailbox` for an own end (F-437): every call goes to the real `Mailbox`, but once armed,
@@ -350,8 +397,12 @@ defmodule CodingAgentFramework.DelegatesTest do
              Enum.filter(rows(ctx), &(&1.kind == "brief"))
 
     # The cap counts a delegate until it ends: a finished one holds its report and its tree.
-    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :active}]}} =
+    # The start's answer wakes a settle (F-620), so the report may be read already: the row
+    # holds as `:active` before that read and as `:busy_after_report` after it.
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: why}]}} =
              start(ctx, "app", "unit/two")
+
+    assert why in [:active, :busy_after_report]
 
     assert {:ok, %{report: "taken", text: text, taken_by: "result"}} =
              cue_until(ctx, id, &(&1.status == "finished"))
@@ -431,6 +482,33 @@ defmodule CodingAgentFramework.DelegatesTest do
 
     :ok = __MODULE__.HeldStart.release(standin)
     assert {:ok, %{name: "app-unit-one"}} = Task.await(first, 30_000)
+  end
+
+  # F-620 (`Delegate.tla`'s Wakes and StartedSettles; F-592's new-4): the delegate's turn ends,
+  # and `Stream` folds its result, before its start's answer reaches `Delegates`. Nothing cues
+  # `Delegates` after that answer: this test sends no cue, and no part here cues it. The
+  # answer's own wake settles the row, so its report is read. Mailbox's take of it needs a cue
+  # of Mailbox's, which is not this test's.
+  test "a start whose turn ended before its answer is settled with no cue after it", ctx do
+    standin = start_supervised!({__MODULE__.HeldAnswer, {ctx.sessions, self()}})
+    delegates = restart(ctx, sessions: standin)
+
+    first =
+      Task.async(fn ->
+        Delegates.start_delegate(delegates, "main", "app", "unit/one", "opus", "Review it.")
+      end)
+
+    assert_receive {:answer_held, "app-unit-one", {:ok, _}}, 30_000
+    [%{id: id, status: "starting", brief_uuid: u}] = Table.latest(ctx.dtable, "test")
+    stream_row(ctx, id, &match?({:result, _}, Stream.Fold.outcome(&1, u)))
+
+    :ok = __MODULE__.HeldAnswer.release(standin)
+    assert {:ok, %{id: ^id}} = Task.await(first, 30_000)
+
+    text = "done #{u}"
+
+    assert {:ok, %{text: ^text, taken_by: "result"}} =
+             row_when(ctx, id, &(&1.status == "finished"))
   end
 
   # Delegate.tla's TurnEndsBare, BoundPasses and IdleTold: IdleToldOnce and IdleNoticed.

@@ -313,6 +313,25 @@
 (* a taken one is (Orphaned): OrphanSettled settles it failed, with its    *)
 (* notice, and its seat frees (OrphanSettles). EndedRuns settles only a    *)
 (* taken one, as the code did before: the row runs for ever.               *)
+(*                                                                         *)
+(* The wake that reads a report (F-620). Delegates reads a running row's   *)
+(* report only in a settle, and a settle runs only when something wakes   *)
+(* it (`wake`, in memory): its own start, which settles every row, a cue   *)
+(* of a part that wrote, or the row's own write. The Stop event is such a  *)
+(* cue. Its settle passes a row still starting, whose call is under way    *)
+(* (StopHandled takes it and writes nothing), so a delegate whose turn     *)
+(* ended before its start's answer came has had its only cue. The answer   *)
+(* that writes the row running therefore wakes a settle of it, and so      *)
+(* does Settled's, which writes the same answer (CallAnswered, Settled).   *)
+(* TranscriptRead, the read a settle makes, waits for a wake. A restart of *)
+(* the agent's process loses a Stop event, not the cue of the read that    *)
+(* showed it (RestartAgent). StartedSettles: a row whose report is ready  *)
+(* is settled with no wake but its own; no stutter holds it. AnswerUncued  *)
+(* sends no wake with the answer, as the code did before: the row waits    *)
+(* for an unrelated cue that may never come. Left abstract: a settle that *)
+(* finds nothing ready keeps the wake; the cue of the turn's end comes     *)
+(* after the report is ready on every path, so this hides no lost wake.    *)
+(* The other steps a settle makes keep their fairness without a wake.      *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -374,7 +393,8 @@ Breaks == {
     "NoOrphanSettle",        \* a running row whose agent row another start took is never settled
     "ReplacedRuns",          \* a row a start again made history stays running (F-608)
     "NoRepair",              \* a history row an earlier build left running is never settled
-    "EndedRuns"              \* a running row whose agent row Sessions ended is never settled
+    "EndedRuns",             \* a running row whose agent row Sessions ended is never settled
+    "AnswerUncued"           \* a start's or resume's running answer wakes no settle (F-620)
 }
 
 ASSUME Break \in Breaks
@@ -414,6 +434,7 @@ VARIABLES
     rsrc,         \* table: d -> the turn its report was read from: "none" (a notice),
                   \*          "brief", "person"
     stops,        \* in memory: delegates whose Stop event Intake holds, not yet handled
+    wake,         \* in memory: delegates whose row a settle is owed, for its report (F-620)
     call,         \* in memory: d -> "none", "start", "resume": Delegates' call of Sessions;
                   \*            "lease": its wait for a queued lease's one more answer
     queue,        \* Sessions' mailbox: d -> the request of the latest call not yet taken:
@@ -486,8 +507,8 @@ seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, star
 endVars == <<bound, cut, unrep, endRead, answered, silent>>
 cutVars == <<prior, early>>
 histVars == <<hist, histRun, repair>>
-notHist == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars, seatVars,
-             endVars, reportTurn, cutVars>>
+notHist == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars,
+             seatVars, endVars, reportTurn, cutVars>>
 vars == <<notHist, histVars>>
 
 \* The parent's process Mailbox sees: one number per process.
@@ -593,7 +614,7 @@ Init ==
     /\ kills = 0 /\ persons = 0
     /\ shell = {}
     /\ rsrc = [d \in Delegates |-> "none"]
-    /\ stops = {}
+    /\ stops = {} /\ wake = {}
     /\ call = [d \in Delegates |-> "none"]
     /\ queue = [d \in Delegates |-> "none"]
     /\ late = [d \in Delegates |-> FALSE]
@@ -650,7 +671,7 @@ FrameworkDies ==
            ELSE UNCHANGED <<queue, prior>>
     /\ UNCHANGED early
     /\ up' = FALSE /\ restarts' = restarts + 1
-    /\ stops' = {}
+    /\ stops' = {} /\ wake' = {}
     /\ call' = [d \in Delegates |-> "none"]
     /\ held' = {}
     /\ overdue' = [d \in Delegates |-> FALSE]
@@ -665,8 +686,10 @@ FrameworkDies ==
                    late, sess, marked, pipe, taken, resumed, idles, told, againStarts,
                    woken, ownDone, ownTold, sched, atOnce, startTold>>
 
+\* F-620: Delegates' first settle reads every row.
 FrameworkStarts ==
     /\ ~up /\ up' = TRUE
+    /\ wake' = Delegates
     /\ UNCHANGED <<restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars>>
 
 \* A delegate's agent process crashes and its supervisor starts it again
@@ -687,6 +710,8 @@ RestartAgent(d) ==
     /\ call' = [call EXCEPT ![d] = IF @ = "lease" THEN @ ELSE "none"]
     /\ queue' = [queue EXCEPT ![d] = "none"]
     /\ stops' \in {stops, stops \ {d}}
+    \* F-620: the event is lost, not the cue of the read that showed it.
+    /\ wake' = wake \cup (stops \ stops')
     /\ \/ UNCHANGED <<sess, proc, resumed>>
        \/ /\ sess[d] \in {"start", "resume"} /\ d \notin Interactive
           /\ sess' = [sess EXCEPT ![d] = "orphan"]
@@ -702,7 +727,7 @@ RestartParent ==
     /\ up /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
     /\ \E went \in BOOLEAN : D!AgentCut(Parent, went)
-    /\ UNCHANGED <<up, parentVars, delegateVars, stops, callVars, policyVars>>
+    /\ UNCHANGED <<up, parentVars, delegateVars, stops, wake, callVars, policyVars>>
 
 \* Recoveries ends an orphan's process by its record, or finds it gone;
 \* Sessions' row is then stopped, free.
@@ -710,7 +735,7 @@ OrphanEnded(d) ==
     /\ up /\ sess[d] = "orphan"
     /\ sess' = [sess EXCEPT ![d] = "refused"]
     /\ proc' = [proc EXCEPT ![d] = "dead"]
-    /\ UNCHANGED <<up, restarts, parentVars, stops, policyVars, dvars, status, held, resumes,
+    /\ UNCHANGED <<up, restarts, parentVars, stops, wake, policyVars, dvars, status, held, resumes,
                    reply, kills, shell, persons, rsrc, call, queue, late, marked, pipe, taken,
                    resumed>>
 
@@ -719,30 +744,30 @@ OrphanEnded(d) ==
 
 PromptSent ==
     /\ parentRuns /\ ~turn /\ turn' = TRUE
-    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, parentTurned, delegateVars, stops,
+    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, parentTurned, delegateVars, stops, wake,
                    callVars, policyVars, dvars>>
 
 TurnEnds ==
     /\ turn /\ turn' = FALSE /\ parentTurned' = TRUE
-    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, delegateVars, stops, callVars,
+    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, delegateVars, stops, wake, callVars,
                    policyVars, dvars>>
 
 ParentStops ==
     /\ parentRuns /\ parentStops < MaxParentStops
     /\ parentRuns' = FALSE /\ turn' = FALSE /\ parentStops' = parentStops + 1
     /\ D!Exited(Parent, FALSE)
-    /\ UNCHANGED <<up, restarts, parentTurned, delegateVars, stops, callVars, policyVars>>
+    /\ UNCHANGED <<up, restarts, parentTurned, delegateVars, stops, wake, callVars, policyVars>>
 
 ParentRuns ==
     /\ ~parentRuns /\ parentRuns' = TRUE
     /\ parentTurned' = FALSE
-    /\ UNCHANGED <<up, restarts, turn, parentStops, delegateVars, stops, callVars, policyVars,
+    /\ UNCHANGED <<up, restarts, turn, parentStops, delegateVars, stops, wake, callVars, policyVars,
                    dvars>>
 
 -----------------------------------------------------------------------------
 (* A delegate's start, its resume, and Sessions' part in them *)
 
-others == <<up, restarts, parentVars, stops, policyVars, dvars>>
+others == <<up, restarts, parentVars, stops, wake, policyVars, dvars>>
 
 \* Delegates calls Sessions: its call waits in memory, and the request, in
 \* Sessions' mailbox, carries the caller's deadline, not yet passed.
@@ -776,7 +801,7 @@ StartAsked(d) ==
           /\ owed' = [owed EXCEPT ![d] = TRUE]
           /\ atOnce' = [atOnce EXCEPT ![d] = TRUE]
           /\ UNCHANGED <<queue, late, marked, startTold>>
-    /\ UNCHANGED <<up, restarts, parentVars, stops, idles, overdue, told, keys, againStarts,
+    /\ UNCHANGED <<up, restarts, parentVars, stops, wake, idles, overdue, told, keys, againStarts,
                    woken, ownDone, ownTold, dvars, held, resumes, proc, reply, kills, shell,
                    persons, rsrc, sess, pipe, taken, resumed>>
 
@@ -796,7 +821,7 @@ LeaseAnswered(d) ==
                  /\ call' = [call EXCEPT ![d] = "none"]
                  /\ UNCHANGED <<queue, late, marked>>
          ELSE UNCHANGED <<status, call, queue, late, marked>>
-    /\ UNCHANGED <<up, restarts, parentVars, stops, idles, overdue, told, keys, againStarts,
+    /\ UNCHANGED <<up, restarts, parentVars, stops, wake, idles, overdue, told, keys, againStarts,
                    woken, ownDone, ownTold, owed, atOnce, startTold, dvars, held, resumes, proc,
                    reply, kills, shell, persons, rsrc, sess, pipe, taken, resumed>>
 
@@ -824,9 +849,9 @@ StartAgain(d) ==
     /\ resumed' = [resumed EXCEPT ![d] = 0]
     /\ hist' = [hist EXCEPT ![d] = @ + IF startRel[d] THEN 0 ELSE 1]
     /\ histRun' = [histRun EXCEPT ![d] = IF Break = "ReplacedRuns" THEN @ + 1 ELSE @]
-    /\ UNCHANGED <<up, restarts, parentVars, stops, idles, overdue, told, keys, woken, ownDone,
-                   ownTold, leaseVars, dvars, held, reply, kills, shell, persons, rsrc, pipe,
-                   repair>>
+    /\ UNCHANGED <<up, restarts, parentVars, stops, wake, idles, overdue, told, keys, woken,
+                   ownDone, ownTold, leaseVars, dvars, held, reply, kills, shell, persons, rsrc,
+                   pipe, repair>>
 
 \* Sessions takes the request from its mailbox, whether Delegates runs or
 \* not. In the caller's time it writes its own row first (Start.tla). Past
@@ -931,6 +956,11 @@ Settle(d, s) ==
     /\ status' = [status EXCEPT ![d] = Outcome(d, s)]
     /\ IF Outcome(d, s) = "failed" THEN Report(d, "none") ELSE NoReport
 
+\* F-620: an answer that runs the row wakes a settle of it, which reads its report. The cue
+\* of a turn that ended before the answer met the row starting, and was spent. AnswerUncued
+\* wakes none.
+Wakes(d, s) == wake' = IF s = "running" /\ Break # "AnswerUncued" THEN wake \cup {d} ELSE wake
+
 \* Sessions answered the call under way: its row settled, or, with no row, a
 \* request taken past the caller's deadline while the call still waited.
 CallAnswered(d) ==
@@ -943,6 +973,7 @@ CallAnswered(d) ==
          \* ResumeBeforeRow: the row learns of the resume only now.
          ELSE /\ resumes' = [resumes EXCEPT ![d] = @ + 1]
               /\ UNCHANGED status /\ NoReport
+    /\ Wakes(d, sess[d])
     /\ UNCHANGED <<up, restarts, parentVars, stops, proc, reply, kills, shell, persons, queue,
                    late, sess, marked, pipe, taken, resumed, policyVars>>
 
@@ -955,7 +986,7 @@ Settled(d) ==
     /\ \/ sess[d] \in {"running", "refused"}
        \/ sess[d] = "none" /\ (queue[d] = "none" \/ late[d])
        \/ Break = "SettleEarly"
-    /\ Settle(d, sess[d])
+    /\ Settle(d, sess[d]) /\ Wakes(d, sess[d])
     /\ UNCHANGED <<up, restarts, parentVars, stops, resumes, proc, reply, kills, shell, persons,
                    callVars, policyVars>>
 
@@ -968,8 +999,8 @@ CutSettled(d) ==
     /\ prior[d] \/ Break = "SettleEager"
     /\ Settle(d, "none")
     /\ early' = [early EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<up, restarts, parentVars, stops, resumes, proc, reply, kills, shell, persons,
-                   callVars, policyVars, prior>>
+    /\ UNCHANGED <<up, restarts, parentVars, stops, wake, resumes, proc, reply, kills, shell,
+                   persons, callVars, policyVars, prior>>
 
 \* Every other step: a call made in it is made under the current start id.
 StartIdKept ==
@@ -1024,7 +1055,7 @@ DelegateFinishes(d) ==
     /\ stops' = IF up THEN stops \cup {d} ELSE stops
     /\ shell' \in IF d \in Interactive THEN {shell, shell \cup {d}} ELSE {shell}
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, kills, persons, rsrc, callVars,
-                   policyVars, dvars>>
+                   policyVars, dvars, wake>>
 
 \* That background command ends. A hung one (a server, a watcher) never does,
 \* so this step has no fairness.
@@ -1044,8 +1075,8 @@ TurnEndsBare(d) ==
     /\ overdue' = [overdue EXCEPT ![d] = FALSE]
     /\ told' = [told EXCEPT ![d] = 0]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
-                   rsrc, stops, callVars, keys, againStarts, woken, ownDone, ownTold, leaseVars,
-                   dvars>>
+                   rsrc, stops, wake, callVars, keys, againStarts, woken, ownDone, ownTold,
+                   leaseVars, dvars>>
 
 \* A background command of its own ends and wakes it: a turn that answers no
 \* message (F-155). Its row may still be running, its report not yet read.
@@ -1054,8 +1085,8 @@ OwnWakes(d) ==
     /\ proc' = [proc EXCEPT ![d] = "own"]
     /\ woken' = [woken EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
-                   rsrc, stops, callVars, idles, overdue, told, keys, againStarts, ownDone, ownTold,
-                   leaseVars, dvars>>
+                   rsrc, stops, wake, callVars, idles, overdue, told, keys, againStarts, ownDone,
+                   ownTold, leaseVars, dvars>>
 
 \* That turn ends with its last reply and its result, which the log or the
 \* transcript keeps, and its Stop event comes. An interactive one may end
@@ -1070,7 +1101,7 @@ OwnTurnEnds(d) ==
     /\ stops' = IF up THEN stops \cup {d} ELSE stops
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, kills, persons, rsrc,
                    callVars, idles, overdue, told, keys, againStarts, woken, ownTold, leaseVars,
-                   dvars>>
+                   dvars, wake>>
 
 DelegateKilled(d) ==
     /\ proc[d] \in {"waiting", "working", "person", "idle", "stalled", "own", "msg"}
@@ -1096,23 +1127,29 @@ ReportReady(d) == IF Break = "OpenTaken" THEN reply[d] # "none" ELSE reportTurn[
 
 \* The Stop event is the cue to read the report. Only a running delegate's
 \* row changes, so the event and the transcript fallback give one report.
+\* F-620: its settle serves every wake queued before it, and passes a row
+\* whose call is under way: the cue is spent, and the row keeps no wake.
 StopHandled(d) ==
     /\ up /\ d \in stops
     /\ status[d] = "running" => ReportReady(d) /\ ReportTurnEnded(d)
     \* F-542: the event is read through the session, which a taken agent row no longer names.
     /\ status[d] = "running" => ~Orphaned(d)
     /\ stops' = stops \ {d}
+    /\ wake' = wake \ {d}
     /\ IF status[d] = "running"
          THEN status' = [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
          ELSE UNCHANGED status /\ NoReport
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, callVars,
                    policyVars>>
 
-\* A restart lost the Stop event: the transcript's reply is the report.
+\* A restart lost the Stop event, or its cue was spent on a row still
+\* starting: the transcript's reply is the report. F-620: a settle reads it,
+\* so the step waits for a wake.
 TranscriptRead(d) ==
     /\ up /\ Break # "NoTranscriptFallback"
     /\ status[d] = "running" /\ ReportReady(d) /\ d \notin stops /\ ReportTurnEnded(d)
-    /\ ~Orphaned(d)
+    /\ ~Orphaned(d) /\ d \in wake
+    /\ wake' = wake \ {d}
     /\ status'= [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
                    callVars, policyVars>>
@@ -1128,7 +1165,7 @@ OpenBound(d) ==
     /\ reply[d] # "none" /\ reportTurn[d] = "none"
     /\ status' = [status EXCEPT ![d] = "finished"] /\ Report(d, "bound")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
-                   callVars, policyVars>>
+                   wake, callVars, policyVars>>
 
 \* Under HeldInMemory: the report waits in memory, then is stored.
 HeldStored(d) ==
@@ -1136,8 +1173,8 @@ HeldStored(d) ==
     /\ held' = held \ {d}
     /\ D!StoreRow(d, d, Parent, "reply", d, d)
     /\ UNCHANGED <<up, restarts, parentVars, status, resumes, proc, reply, kills, shell, persons,
-                   rsrc, stops, callVars, policyVars, hand, claimed, wire, waiter, dcall, tx, fold,
-                   rmem, last, unsure, lost, wrong>>
+                   rsrc, stops, wake, callVars, policyVars, hand, claimed, wire, waiter, dcall, tx,
+                   fold, rmem, last, unsure, lost, wrong>>
 
 \* A process killed before its last reply is resumed once: the row counts
 \* the resume, as resuming, before Sessions is asked, with the next turn's
@@ -1158,15 +1195,15 @@ KillSeen(d) ==
          ELSE /\ status' = [status EXCEPT ![d] = "failed"]
               /\ Report(d, "none")
               /\ UNCHANGED <<resumes, call, queue, late, sess, marked>>
-    /\ UNCHANGED <<up, restarts, parentVars, proc, reply, kills, shell, persons, stops, pipe, taken,
-                   resumed, policyVars>>
+    /\ UNCHANGED <<up, restarts, parentVars, proc, reply, kills, shell, persons, stops, wake, pipe,
+                   taken, resumed, policyVars>>
 
 \* Delegates' wake at the bound the app sets, from when it first read the
 \* idle state: kept in memory, so a restart starts it again.
 BoundPasses(d) ==
     /\ up /\ Idle(d) /\ ~overdue[d]
     /\ overdue' = [overdue EXCEPT ![d] = TRUE]
-    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, told, keys,
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, told, keys,
                    againStarts, woken, ownDone, ownTold, leaseVars, dvars>>
 
 \* Past the bound, the parent is told once per idle state: a notice stored
@@ -1176,7 +1213,7 @@ IdleTold(d) ==
     /\ up /\ Idle(d) /\ overdue[d] /\ IdleKey(d) \notin keys
     /\ keys' = keys \cup {IdleKey(d)}
     /\ told' = [told EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue,
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, overdue,
                    againStarts, woken, ownDone, ownTold, leaseVars, dvars>>
 
 \* An own turn's last reply goes to the parent once the report is handed
@@ -1188,8 +1225,8 @@ TurnTold(d, n) ==
     /\ Stored(d) \/ (status[d] = "running" /\ reportTurn[d] = "none")
     /\ keys' = keys \cup {TurnKey(d, n)}
     /\ ownTold' = [ownTold EXCEPT ![<<d, n>>] = @ + 1]
-    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue, told,
-                   againStarts, woken, ownDone, leaseVars, dvars>>
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, overdue,
+                   told, againStarts, woken, ownDone, leaseVars, dvars>>
 
 \* A queued start's outcome, once its row has left starting: a notice to the
 \* parent stored under the row's key, which Mailbox takes once. StartNoKey
@@ -1199,16 +1236,17 @@ StartTold(d) ==
     /\ StartKey(d) \notin keys \/ Break = "StartNoKey"
     /\ keys' = keys \cup {StartKey(d)}
     /\ startTold' = [startTold EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue, told,
-                   againStarts, woken, ownDone, ownTold, sched, owed, atOnce, dvars>>
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, overdue,
+                   told, againStarts, woken, ownDone, ownTold, sched, owed, atOnce, dvars>>
 
 \* The row's mark cleared once Mailbox has the notice: a write of its own, so
 \* a restart may fall between the two.
 StartCleared(d) ==
     /\ up /\ owed[d] /\ StartKey(d) \in keys
     /\ owed' = [owed EXCEPT ![d] = FALSE]
-    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, idles, overdue, told,
-                   keys, againStarts, woken, ownDone, ownTold, sched, atOnce, startTold, dvars>>
+    /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, overdue,
+                   told, keys, againStarts, woken, ownDone, ownTold, sched, atOnce, startTold,
+                   dvars>>
 
 \* F-437: nothing due to a finished delegate: its process idles in an ended turn, and no row
 \* to it is stored or written in. What a stop's guard reads (no row to it open).
@@ -1288,12 +1326,12 @@ OrphanSettled(d) ==
     /\ status' = [status EXCEPT ![d] = "failed"]
     /\ Report(d, "none")
     /\ UNCHANGED <<up, restarts, parentVars, resumes, proc, reply, kills, shell, persons, stops,
-                   callVars, policyVars>>
+                   wake, callVars, policyVars>>
 
 -----------------------------------------------------------------------------
 (* A finished delegate's seat (F-301) *)
 
-oldVars == <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars, dvars>>
+oldVars == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars>>
 
 \* Delegates' memory goes with a restart: its wait for a seat ask's answer.
 \* Under SeatInMemory the seat goes too, and reads held after.
@@ -1324,14 +1362,14 @@ MessageTaken(d) ==
     /\ mpipe' = [mpipe EXCEPT ![d] = @ - 1]
     /\ proc' = [proc EXCEPT ![d] = "msg"]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
-                   rsrc, stops, callVars, policyVars, dvars, seat, inbox, stored, askedFor, ask,
-                   waitAsk, askGrant, startRel, turnHeld>>
+                   rsrc, stops, wake, callVars, policyVars, dvars, seat, inbox, stored, askedFor,
+                   ask, waitAsk, askGrant, startRel, turnHeld>>
 
 MessageTurnEnds(d) ==
     /\ proc[d] = "msg"
     /\ proc' = [proc EXCEPT ![d] = "idle"]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
-                   rsrc, stops, callVars, policyVars, dvars, seatVars>>
+                   rsrc, stops, wake, callVars, policyVars, dvars, seatVars>>
 
 \* Delegates closes the gate first: closing, durable, which Mailbox reads as
 \* not held and the Scheduler's owner as live. Under NoClosing the check is
@@ -1437,12 +1475,13 @@ Seat(d) ==
 -----------------------------------------------------------------------------
 (* Mailbox: the report into the parent (Delivery.tla) *)
 
-Mailbox(A) == A /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, callVars, policyVars>>
+Mailbox(A) ==
+    A /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars>>
 
 \* Claude Code takes the report: a turn of the parent starts with it.
 Takes(d) ==
     /\ D!Take(d) /\ turn' = TRUE
-    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, parentTurned, delegateVars, stops,
+    /\ UNCHANGED <<up, restarts, parentRuns, parentStops, parentTurned, delegateVars, stops, wake,
                    callVars, policyVars>>
 
 \* In a turn, the agent calls run_delegate on a delegate it started, whose
@@ -1641,7 +1680,7 @@ TypeOK ==
     /\ \A d \in Delegates : queue[d] # "none" => sess[d] = "none"
     /\ sess \in [Delegates -> {"none", "start", "resume", "held", "running", "refused", "orphan",
                                "taken", "ended"}]
-    /\ stops \subseteq Delegates
+    /\ stops \subseteq Delegates /\ wake \subseteq Delegates
     /\ idles \in [Delegates -> Nat] /\ overdue \in [Delegates -> BOOLEAN]
     /\ told \in [Delegates -> Nat] /\ againStarts \in Nat
     /\ keys \subseteq (Delegates \X Nat) \cup ({"turn"} \X Delegates \X Nat)
@@ -1781,6 +1820,13 @@ ReplacedStops == \A d \in Delegates : histRun[d] <= IF d \in Leaked THEN 1 ELSE 
 
 \* ... and every history row's lease is released, so its seat frees.
 HistorySeatsFree == \A d \in Delegates : hist[d] > 0 ~> hist[d] = 0
+
+\* F-620: a started row whose report is ready is settled with no wake but its own: its Stop
+\* event's, its answer's, Delegates' start, or a restart's read. No row waits for an
+\* unrelated cue, and no stutter holds it while its report is ready.
+ReportPending(d) ==
+    status[d] = "running" /\ ReportReady(d) /\ ReportTurnEnded(d) /\ ~Orphaned(d)
+StartedSettles == \A d \in Delegates : ReportPending(d) ~> status[d] # "running"
 
 \* Every start and resume settles.
 CallSettles ==
