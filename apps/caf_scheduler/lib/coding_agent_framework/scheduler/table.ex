@@ -212,12 +212,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @doc """
   A pool request's grant (F-370, `Pool.tla`'s `Grant`): in one immediate transaction, its shared
-  units fit as in `grant/5`, then `choose` gets every unreleased lease and answers the host to
-  grant on, or nil, and the lease is written with that host and the request's `needs`, `run`
-  and `copy`. Answers
-  `{:ok, lease}`, or `{:full, resource}` with `:pool` when no host was chosen.
+  units fit as in `grant/5`, then `choose` gets every unreleased lease and the units they hold,
+  and answers where to grant, `%{host: name, units: units, holder: holder}`, or nil. The lease
+  is written with that host, units and holder (the workstation's own, F-619) and the
+  request's `needs`, `run` and `copy`. Answers `{:ok, lease}`, or `{:full, resource}` with
+  `:pool` when no host was chosen.
   """
-  @spec grant_pool(db, map, map, map, integer, ([map] -> String.t() | nil)) ::
+  @spec grant_pool(db, map, map, map, integer, ([map], map -> map | nil)) ::
           {:ok, map} | {:full, String.t() | :pool}
   def grant_pool(db, request, capacity, reserved, now, choose) do
     Store.transaction(db, fn ->
@@ -228,19 +229,20 @@ defmodule CodingAgentFramework.Scheduler.Table do
           Map.get(held, r, 0) + Map.get(reserved, r, 0) + n > Map.get(capacity, r, 0)
         end)
 
-      host = if full == nil, do: choose.(unreleased(db))
+      place = if full == nil, do: choose.(unreleased(db), held)
 
       cond do
         full != nil ->
           {:full, elem(full, 0)}
 
-        host == nil ->
+        place == nil ->
           {:full, :pool}
 
         true ->
+          request = %{request | units: place.units, holder: place.holder}
           own = [run: request[:run], copy: request[:copy]]
-          extra = [waited: now - request.asked_at, host: host, needs: request.needs] ++ own
-          {:ok, insert(db, request, "granted", now, extra)}
+          extra = [waited: now - request.asked_at, host: place.host, needs: request.needs]
+          {:ok, insert(db, request, "granted", now, extra ++ own)}
       end
     end)
   end

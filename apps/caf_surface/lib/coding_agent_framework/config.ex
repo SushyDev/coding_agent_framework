@@ -70,6 +70,18 @@ defmodule CodingAgentFramework.Config do
         ...>   hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf", pool: true}})
         {:refused, {:bad, :hosts, {"mac", {:dir_outside_caf_home, "/Users/me/caf"}}}}
 
+  - `workstation_pool` (F-619): the workstation as a pool member, `%{has: labels}` (`has`
+    optional, none by default), or nil, the default. Its entry is not in `hosts`: it is
+    reached with no ssh and has no beat. A pool run may then be granted the workstation, which
+    takes its `job_lease`'s heavy units from the same ledger as its local heavy runs, and its
+    wrapper runs it in its own worktree (`Scheduler`'s "The workstation as a member"). Refused
+    `{:bad, :workstation_pool, why}`: `:shape`, `:has` for labels out of shape, or
+    `:no_pool_host` with no pool host beside it, as it alone is only its local runs;
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false, workstation_pool: %{has: ["gpu"]})
+        {:refused, {:bad, :workstation_pool, :no_pool_host}}
+
   - `pool`: the pool hosts' beat, `Hosts.pool/1`'s map: `revision`, the flake revision each
     pool host should run (required once a host has `pool: true`; a host behind it is vetoed),
     and the bounds `interval`, `timeout`, `expiry`, `cpu`, `memory`, `level` and `lost`, each
@@ -267,8 +279,9 @@ defmodule CodingAgentFramework.Config do
     run of the entry could be granted. A pool entry whose `needs.host` and `needs.has` no one
     pool host meets together, though each label is declared by some host, is `{:bad, :heavy,
     {:no_fit, %{host: name | nil, has: labels}, i}}` (F-618), checked by `Pool.Place.declared?/2`
-    as the grant does; the OS, cores and memory come from a host's beat, so the config does not
-    check them. An entry with `pool: true` and
+    as the grant does, the workstation among them once it is a member (F-619); the OS, cores
+    and memory come from a host's beat, so the config does not check them. An entry with
+    `pool: true` and
     no `host` goes to the pool's grant and may carry `db:`, its job's database (F-388); with a
     `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. It needs
     a pool host, a host of `hosts` with `pool: true`: without one it is `{:bad, :heavy,
@@ -586,6 +599,7 @@ defmodule CodingAgentFramework.Config do
     workstation: "ws",
     scope: :none,
     hosts: %{},
+    workstation_pool: nil,
     pool: nil,
     projects: %{},
     mains: %{},
@@ -761,6 +775,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_pool(fields)) != nil ->
         {:refused, {:bad, :pool, bad}}
+
+      (bad = bad_workstation_pool(fields)) != nil ->
+        {:refused, {:bad, :workstation_pool, bad}}
 
       # A heavy command placed on a host runs only on one the config declares (F-296).
       (bad = heavy_host(fields)) != nil ->
@@ -1312,6 +1329,25 @@ defmodule CodingAgentFramework.Config do
     end
   end
 
+  # F-619: the workstation's labels, and a pool beside it: alone it is only its local runs.
+  defp bad_workstation_pool(fields) do
+    case Map.get(fields, :workstation_pool) do
+      nil ->
+        nil
+
+      %{} = ws ->
+        cond do
+          Map.keys(ws) -- [:has] != [] -> :shape
+          not Place.labels?(Map.get(ws, :has, [])) -> :has
+          Hosts.pool_hosts(Map.get(fields, :hosts, %{})) == [] -> :no_pool_host
+          true -> nil
+        end
+
+      _ ->
+        :shape
+    end
+  end
+
   defp heavy_host(fields) do
     known = [Map.get(fields, :workstation, "ws") | Map.keys(Map.get(fields, :hosts, %{}))]
     {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
@@ -1334,6 +1370,9 @@ defmodule CodingAgentFramework.Config do
     declared =
       fields |> Map.get(:hosts, %{}) |> Hosts.pool_has() |> Map.values() |> List.flatten()
 
+    # F-619: the workstation's labels count once it is a member.
+    declared = declared ++ (get_in(fields, [:workstation_pool, :has]) || [])
+
     heavy
     |> Enum.with_index()
     |> Enum.find_value(fn {entry, i} ->
@@ -1350,6 +1389,13 @@ defmodule CodingAgentFramework.Config do
   defp no_fit(fields) do
     {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
     pool = fields |> Map.get(:hosts, %{}) |> Hosts.pool_has()
+
+    # F-619: the workstation, once a member, is judged by its labels as a pool host is.
+    pool =
+      case Map.get(fields, :workstation_pool) do
+        %{} = ws -> Map.put(pool, Map.get(fields, :workstation, "ws"), Map.get(ws, :has, []))
+        nil -> pool
+      end
 
     heavy
     |> Enum.with_index()

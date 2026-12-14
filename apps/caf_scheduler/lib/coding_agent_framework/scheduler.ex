@@ -123,6 +123,20 @@ defmodule CodingAgentFramework.Scheduler do
   (`hold_host/4`, F-465) is passed over by every grant until it is released; the hold is a
   `host_holds` row, read in the grant's own transaction, so a restart keeps it.
 
+  **The workstation as a member** (F-619, `Pool.tla`'s shape "ws"). With the pool's
+  `workstation: %{os: os, cores: n, mem: bytes, has: labels, units: units}`, this host is a
+  member too, under its own name, ranked by `Pool.Place.rank/3` as any member is: its `os`,
+  `cores`, `mem` and `has` are what it offers a run. Its room is not a beat's: a grant there
+  takes `units` (its heavy slot), over the request's own, from the same ledger as every local
+  lease, in the grant's one transaction, beside the units held and the units a waiting
+  request of a higher class holds (the hold above). So a local heavy lease and a pool grant
+  never pass its capacity together, and a landing waiting on it is never passed by a pool
+  grant asked after it. This host's pressure vetoes it for the request's class, as it vetoes
+  a local request. It needs no beat and is never lost: its liveness is the app's. Only a
+  request that names `local:`, the holder its wrapper holds a local run's lease by, may be
+  granted it: the lease is written with that holder, so the run is held as a local run is,
+  and the wrapper runs it in its own worktree.
+
   **A slot a long run cannot take** (F-438, `model/tla/ShortSlot.tla`). With `short:
   %{resource: "slot", reserve: 1, under: 1_800_000}`, `reserve` units of this host's
   `resource` are kept for short runs. A request may carry its history `key:` (a string; the
@@ -232,7 +246,8 @@ defmodule CodingAgentFramework.Scheduler do
   `host_beats` rows, as `Hosts.Beats.all/1` reads them; any other answer is no beat),
   `history:` (a function of a key answering its `run_history` rows), `has:` (F-613, each pool
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
-  none by default) and `lost:` (ms, one hour by default); out of shape it stops `{:bad,
+  none by default), `lost:` (ms, one hour by default) and `workstation:` (F-619, "The
+  workstation as a member" above; nil by default); out of shape it stops `{:bad,
   :pool}`. And `short:` (F-438, above; none by
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
@@ -453,6 +468,7 @@ defmodule CodingAgentFramework.Scheduler do
 
     with {:ok, {capacity, per_host}} <- capacity(Keyword.fetch!(opts, :resources), host),
          {:ok, pool} <- pool(Keyword.get(opts, :pool)),
+         :ok <- member_units(pool, capacity),
          {:ok, short} <- short(Keyword.get(opts, :short), capacity),
          {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
          {:ok, place_grace} <- place_grace(Keyword.get(opts, :place_grace, @place_grace)),
@@ -885,11 +901,12 @@ defmodule CodingAgentFramework.Scheduler do
   defp serve_next(s) do
     held = Table.held(s.db, s.capacity)
     t = now(s)
-    beats = if Enum.any?(s.entries, &(&1.req.host == :pool)), do: beats(s), else: []
-    leases = if beats != [], do: Table.unreleased(s.db), else: []
+    pool? = Enum.any?(s.entries, &(&1.req.host == :pool))
+    beats = if pool?, do: beats(s), else: []
+    leases = if pool?, do: Table.unreleased(s.db), else: []
     # Read once for every request this pass weighs; the grant's transaction reads it again.
-    holds = if beats != [], do: held_names(s), else: []
-    admitted? = &admitted?(s, &1.req, {beats, leases, holds}, t)
+    holds = if pool?, do: held_names(s), else: []
+    admitted? = &admitted?(s, &1.req, {beats, leases, holds, held}, t)
 
     case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age) do
       :none ->
@@ -904,27 +921,33 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # A pool request is vetoed by its host's own beat, inside `place/5`, never by this host's
-  # pressure (F-370): it is admitted while some fresh pool host takes it.
-  defp admitted?(s, %{host: :pool} = req, {beats, leases, holds}, t),
-    do: place(s, req, beats, {leases, holds}, t) != nil
+  # A pool request is vetoed by its host's own beat, inside `place/6`, and by this host's
+  # pressure only for this host as a member (F-370, F-619): it is admitted while some member
+  # takes it. This host's room counts the units the higher classes hold, as `Queue.next/7`
+  # reads them for the request's class.
+  defp admitted?(s, %{host: :pool} = req, {beats, leases, holds, held}, t) do
+    reserved = Queue.reserved(s.entries, req.class, held, s.capacity)
+    place(s, req, beats, {leases, holds}, t, {held, reserved}) != nil
+  end
 
   defp admitted?(s, req, _read, _t), do: not bars?(s, req)
 
-  # Pool.tla's Grant: the beats read just before, then one transaction that reads the leases,
-  # ranks the hosts and writes the lease on the first, with its host; its id is the fence.
+  # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
+  # the leases and the units they hold, ranks the members and writes the lease on the first,
+  # with its host; its id is the fence.
   defp grant(s, %{host: :pool} = req, reserved, beats, t),
     do:
-      Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases ->
-        place(s, req, beats, {leases, held_names(s)}, t)
+      Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases, held ->
+        place(s, req, beats, {leases, held_names(s)}, t, {held, reserved})
       end)
 
   defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
 
-  # The first host `Pool.Place.rank/3` gives among the fresh pool hosts not held (F-465, the
+  # The first member `Pool.Place.rank/3` gives among the fresh pool hosts not held (F-465, the
   # rows read in the grant's transaction), not marked away and holding no lease of the
-  # request's run (F-399) or, alone, its copy (F-400, F-402), or nil.
-  defp place(s, req, beats, {leases, holds}, t) do
+  # request's run (F-399) or, alone, its copy (F-400, F-402), and this host when it is a
+  # member with room (F-619), or nil. Answers the lease's host, units and holder.
+  defp place(s, req, beats, {leases, holds}, t, room) do
     own = Map.take(req, [:run, :copy, :alone])
     open = s.pool.hosts -- holds
     has = s.pool.has
@@ -933,11 +956,35 @@ defmodule CodingAgentFramework.Scheduler do
       for host <- Pool.hosts(beats, leases, open, t, s.away, own),
           do: Map.put(host, :has, Map.get(has, host.name, []))
 
+    hosts = hosts ++ member(s, req, leases, own, room)
+
     case Place.rank(req.needs, hosts, history(s, req.key)) do
-      [{name, _estimate} | _] -> name
+      [{name, _estimate} | _] when name == s.host -> on_member(s, req)
+      [{name, _estimate} | _] -> %{host: name, units: req.units, holder: req.holder}
       [] -> nil
     end
   end
+
+  # Pool.tla's GrantWs: this host, for a request whose wrapper can run it here (`local:`),
+  # while its units fit beside every lease held here and the units the higher classes hold,
+  # and its pressure does not bar the request's class.
+  defp member(%{pool: %{workstation: nil}}, _req, _leases, _own, _room), do: []
+  defp member(_s, %{local: nil}, _leases, _own, _room), do: []
+
+  defp member(s, req, leases, own, {held, reserved}) do
+    %{units: units} = on_member(s, req)
+    check = Short.check(%{units: units, short: false}, s.short)
+    veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
+
+    if Queue.fits?(check, held, reserved, s.capacity),
+      do: Pool.member(s.host, s.pool.workstation, veto, leases, own),
+      else: []
+  end
+
+  # A grant on this host takes its member's units over the request's own, under the holder the
+  # wrapper runs it by.
+  defp on_member(s, req),
+    do: %{host: s.host, units: Map.merge(req.units, s.pool.workstation.units), holder: req.local}
 
   defp held_names(s), do: Enum.map(Table.held_hosts(s.db), & &1.host)
 
@@ -1262,6 +1309,7 @@ defmodule CodingAgentFramework.Scheduler do
   # its run's name (F-399), its copy's key (F-400) and whether it is alone (F-402).
   defp pool_fields(req, :pool) do
     {run, copy, alone} = {req[:run], req[:copy], Map.get(req, :alone, false)}
+    local = req[:local]
 
     case {Place.needs(req[:needs]), req[:key]} do
       {:bad, _} ->
@@ -1281,8 +1329,12 @@ defmodule CodingAgentFramework.Scheduler do
           not is_boolean(alone) ->
             {:refused, {:bad, :alone}}
 
+          not (local == nil or match?({k, v} when is_binary(k) and is_binary(v), local)) ->
+            {:refused, {:bad, :local}}
+
           true ->
-            {:ok, Map.merge(req, %{needs: needs, key: key, run: run, copy: copy, alone: alone})}
+            fields = %{needs: needs, key: key, run: run, copy: copy, alone: alone, local: local}
+            {:ok, Map.merge(req, fields)}
         end
     end
   end
@@ -1371,15 +1423,37 @@ defmodule CodingAgentFramework.Scheduler do
   defp pool(nil), do: {:ok, nil}
 
   defp pool(opts) when is_list(opts) or is_map(opts) do
-    p = Map.merge(%{history: fn _ -> [] end, lost: @lost, has: %{}}, Map.new(opts))
+    defaults = %{history: fn _ -> [] end, lost: @lost, has: %{}, workstation: nil}
+    p = Map.merge(defaults, Map.new(opts))
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
-         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has),
-       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost, :has])},
+         is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
+         member?(p.workstation),
+       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost, :has, :workstation])},
        else: {:stop, {:bad, :pool}}
   end
 
   defp pool(_opts), do: {:stop, {:bad, :pool}}
+
+  # This host as a member (F-619): what it offers a run, and the units a grant here takes.
+  defp member?(nil), do: true
+
+  defp member?(%{os: os, cores: cores, mem: mem, has: has, units: units}),
+    do:
+      os in ["linux", "darwin"] and is_integer(cores) and cores > 0 and is_integer(mem) and
+        mem >= 0 and Place.labels?(has) and is_map(units) and map_size(units) > 0 and
+        Enum.all?(units, fn {r, n} -> key?(r) and is_integer(n) and n > 0 end)
+
+  defp member?(_ws), do: false
+
+  # The member's units are this host's resources, by their plain names.
+  defp member_units(%{workstation: %{units: units}}, capacity) do
+    if Enum.all?(Map.keys(units), &is_map_key(capacity, &1)),
+      do: :ok,
+      else: {:stop, {:bad, :pool}}
+  end
+
+  defp member_units(_pool, _capacity), do: :ok
 
   # Each pool host's labels (F-613), by its name.
   defp has?(has),

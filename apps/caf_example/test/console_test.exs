@@ -339,6 +339,13 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert c.hosts["pi"].has == ["browser"]
     assert [%{needs: %{has: ["browser"]}}] = c.heavy
 
+    # F-619: the workstation's own entry makes it a member, its labels meeting a run's needs.
+    ws = put_in(needs.(["gpu"]), ["hosts", "ws"], %{"pool" => true, "has" => ["gpu"]})
+    assert {:ok, c} = ConfigFile.read(write!(ctx, ws), ctx.env)
+    assert c.workstation_pool == %{has: ["gpu"]}
+    refute Map.has_key?(c.hosts, "ws")
+    ws_entry = fn entry -> put_in(data, ["hosts", "ws"], entry) end
+
     cases = [
       {host.(%{"pool" => "yes"}), {"hosts.pi.pool", :not_a_boolean}},
       {host.(%{"postgres" => "etc/pg"}), {"hosts.pi.postgres", :not_absolute}},
@@ -362,7 +369,11 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {host.(%{"pool" => false}), {:bad, :heavy, {:no_pool_host, 0}}},
       # F-613: a pool host's labels out of shape, and a needed label no pool host declares.
       {host.(%{"has" => "browser"}), {:bad, :hosts, {"pi", :has}}},
-      {needs.(["browser"]), {:bad, :heavy, {:unmet, "browser", 0}}}
+      {needs.(["browser"]), {:bad, :heavy, {:unmet, "browser", 0}}},
+      # F-619: the workstation's entry names only `pool: true` and its labels.
+      {ws_entry.(%{"pool" => true, "ssh" => "ws"}), {"hosts.ws", :workstation}},
+      {ws_entry.(%{"pool" => false}), {"hosts.ws", :workstation}},
+      {ws_entry.(%{"pool" => true, "has" => [""]}), {:bad, :workstation_pool, :has}}
     ]
 
     for {data, refusal} <- cases,

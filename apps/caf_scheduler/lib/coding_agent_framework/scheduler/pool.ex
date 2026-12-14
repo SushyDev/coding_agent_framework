@@ -81,6 +81,40 @@ defmodule CodingAgentFramework.Scheduler.Pool do
     end
   end
 
+  @doc """
+  The workstation as a member (F-619), `[host]` as `Pool.Place.rank/3` reads it, or `[]` where
+  an unreleased lease of `own`'s run or copy is (as `hosts/6` reads them). `ws` is what it
+  offers: its `os`, `cores`, `mem` and `has`. It has no beat: its room is its slots, which the
+  `Scheduler` checks, so nothing here bars it but `veto`, its pressure's reasons or nil.
+
+      iex> ws = %{os: "linux", cores: 8, mem: 32, has: ["postgres"], units: %{"slot" => 1}}
+      iex> CodingAgentFramework.Scheduler.Pool.member("ws", ws, nil, [], %{})
+      [%{name: "ws", os: "linux", cores: 8, mem: 32, free_cores: 8, free_mem: 32, veto: nil,
+         has: ["postgres"]}]
+      iex> lease = %{host: "ws", run: "r"}
+      iex> CodingAgentFramework.Scheduler.Pool.member("ws", ws, nil, [lease], %{run: "r"})
+      []
+  """
+  @spec member(String.t(), map, [term] | nil, [map], own) :: [map]
+  def member(name, ws, veto, leases, own) do
+    if Enum.any?(leases, &(&1[:host] == name and mine?(&1, own))) do
+      []
+    else
+      [
+        %{
+          name: name,
+          os: ws.os,
+          cores: ws.cores,
+          mem: ws.mem,
+          free_cores: ws.cores,
+          free_mem: ws.mem,
+          veto: veto,
+          has: ws.has
+        }
+      ]
+    end
+  end
+
   # The run's own lease (F-399), or, for a request alone, one of its copy (F-400, F-402), as
   # one job per copy refuses only a job alone. The run's check stays beside the copy's: it keeps
   # a run not alone, which reads no copy, off its older job's host, and reads a lease written
