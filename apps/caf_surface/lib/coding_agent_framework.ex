@@ -1523,8 +1523,15 @@ defmodule CodingAgentFramework do
     history = &Jobs.Work.history(work, &1)
     has = Hosts.pool_has(c.hosts)
     pool = [hosts: hosts, beats: read, history: history, has: has, lost: p.lost]
+    # F-621: each member's quiet windows, the workstation's too, by the zones `tz` holds.
+    pool = pool ++ [quiet: quiet(c), time_zone_database: Config.time_zone_database()]
     [pool: pool ++ [workstation: member(c)]]
   end
+
+  defp quiet(%{workstation_pool: %{quiet: windows}} = c),
+    do: Map.put(Hosts.pool_quiet(c.hosts), c.workstation, windows)
+
+  defp quiet(c), do: Hosts.pool_quiet(c.hosts)
 
   # F-619: the workstation as a pool member: what this machine offers a run, read once at the
   # start, and the units a grant here takes, a local heavy run's.

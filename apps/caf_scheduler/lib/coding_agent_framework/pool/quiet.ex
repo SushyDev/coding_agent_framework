@@ -1,0 +1,106 @@
+defmodule CodingAgentFramework.Pool.Quiet do
+  @moduledoc """
+  A pool member's quiet windows (F-621, `model/tla/HostQuiet.tla`): spans of local time in which
+  the `Scheduler` grants the member no new pool run. A pure module: the `Scheduler` checks the
+  windows when it starts (`check/2`) and reads them at each grant with its own clock
+  (`quiet?/3`).
+
+  **A window** is `%{from: "HH:MM", to: "HH:MM", tz: zone}`: from `from`, included, to `to`, not
+  included, in the IANA zone `tz`. A window whose `from` is after its `to` crosses midnight, so
+  `%{from: "22:00", to: "06:00", tz: "Etc/UTC"}` holds 23:00 and 05:59, not 06:00. A member
+  declares a list of them, none by default.
+
+  **The zone database** is a module that implements `Calendar.TimeZoneDatabase`, passed on
+  each call and never set as the global one. With nil, only `"Etc/UTC"` resolves, by Elixir's
+  own `Calendar.UTCOnlyTimeZoneDatabase`.
+  """
+
+  @utc "Etc/UTC"
+  @time ~r/\A([01]\d|2[0-3]):([0-5]\d)\z/
+
+  @type window :: %{from: String.t(), to: String.t(), tz: String.t()}
+
+  @doc """
+  Checks a member's windows: `:ok`, or `{:bad, why}` naming the first one out of shape.
+  `why` is `:shape` (not a list of windows with exactly `from`, `to` and `tz`), `:time` (a
+  time not `"HH:MM"` from 00:00 to 23:59), `:empty` (`from` equals `to`), `:no_tz_database`
+  (a zone other than `"Etc/UTC"` with no database) or `{:unknown_tz, zone}` (a zone the database
+  cannot resolve).
+
+      iex> alias CodingAgentFramework.Pool.Quiet
+      iex> Quiet.check([%{from: "00:00", to: "08:30", tz: "Etc/UTC"}], nil)
+      :ok
+      iex> Quiet.check([%{from: "00:00", to: "24:00", tz: "Etc/UTC"}], nil)
+      {:bad, :time}
+      iex> Quiet.check([%{from: "00:00", to: "08:30", tz: "Area/City"}], nil)
+      {:bad, :no_tz_database}
+  """
+  @spec check(term, module | nil) :: :ok | {:bad, term}
+  def check(windows, db) when is_list(windows) do
+    Enum.find_value(windows, :ok, fn window ->
+      case bad(window, db) do
+        nil -> nil
+        why -> {:bad, why}
+      end
+    end)
+  end
+
+  def check(_windows, _db), do: {:bad, :shape}
+
+  defp bad(%{from: from, to: to, tz: tz} = window, db) when map_size(window) == 3 do
+    cond do
+      not (is_binary(from) and is_binary(to) and is_binary(tz)) -> :shape
+      minute(from) == nil or minute(to) == nil -> :time
+      from == to -> :empty
+      db == nil and tz != @utc -> :no_tz_database
+      not match?({:ok, _}, local(0, tz, db)) -> {:unknown_tz, tz}
+      true -> nil
+    end
+  end
+
+  defp bad(_window, _db), do: :shape
+
+  @doc """
+  Whether a window of `windows` holds `ms`, wall-clock ms since the epoch, in its zone. The
+  windows are ones `check/2` passed with the same database. A window whose zone fails to
+  resolve here, as with another database than the checked one, holds every time: a member
+  is kept quiet rather than given work its owner did not want.
+
+      iex> alias CodingAgentFramework.Pool.Quiet
+      iex> night = [%{from: "22:00", to: "06:00", tz: "Etc/UTC"}]
+      iex> at = fn iso -> {:ok, t, 0} = DateTime.from_iso8601(iso); DateTime.to_unix(t, :millisecond) end
+      iex> Quiet.quiet?(night, at.("2026-12-14T23:00:00Z"), nil)
+      true
+      iex> Quiet.quiet?(night, at.("2026-12-14T05:59:59Z"), nil)
+      true
+      iex> Quiet.quiet?(night, at.("2026-12-14T06:00:00Z"), nil)
+      false
+  """
+  @spec quiet?([window], integer, module | nil) :: boolean
+  def quiet?(windows, ms, db) do
+    Enum.any?(windows, fn %{from: from, to: to, tz: tz} ->
+      case local(ms, tz, db) do
+        {:ok, local} -> inside?(minute(from), minute(to), local.hour * 60 + local.minute)
+        {:error, _} -> true
+      end
+    end)
+  end
+
+  # A window that crosses midnight holds the time from its start to midnight and from midnight
+  # to its end.
+  defp inside?(from, to, now) when from < to, do: now >= from and now < to
+  defp inside?(from, to, now), do: now >= from or now < to
+
+  defp local(ms, tz, db) do
+    ms
+    |> DateTime.from_unix!(:millisecond)
+    |> DateTime.shift_zone(tz, db || Calendar.UTCOnlyTimeZoneDatabase)
+  end
+
+  defp minute(time) do
+    case Regex.run(@time, time) do
+      [_, hours, minutes] -> String.to_integer(hours) * 60 + String.to_integer(minutes)
+      nil -> nil
+    end
+  end
+end

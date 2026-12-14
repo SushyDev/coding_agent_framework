@@ -62,7 +62,18 @@ defmodule CodingAgentFramework.Config do
     labels of what it offers a run, such as `["browser", "postgres"]`, each a non-empty string,
     none by default (F-613); a run whose `needs` name labels goes only to a host that declares
     each one. Labels out of shape, or on a host without `pool: true`, are `{:bad, :hosts,
-    {name, :has}}`;
+    {name, :has}}`. A pool entry may declare `quiet:`, windows of local time in which the
+    pool grants it no new run, `[%{from: "00:00", to: "08:30", tz: "Area/City"}]` (F-621,
+    `Pool.Quiet`; a window may cross midnight), none by default. Its zone is resolved by
+    `time_zone_database/0`. A window out of shape, or on a host without `pool: true`, is
+    `{:bad, :quiet, {name, why}}`, `why` as `Pool.Quiet.check/2` names it, or `:not_member`;
+
+        iex> host_a = CodingAgentFramework.Host.ssh("host_a", "/bin/ssh", "host_a", "/bin/kill")
+        iex> night = %{from: "00:00", to: "08:30", tz: "Etc/UTC"}
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   env: %{path: "/bin"}, agents: false,
+        ...>   hosts: %{"host_a" => %{host: host_a, dir: "/caf", quiet: [night]}})
+        {:refused, {:bad, :quiet, {"host_a", :not_member}}}
 
         iex> mac = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
@@ -70,8 +81,9 @@ defmodule CodingAgentFramework.Config do
         ...>   hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf", pool: true}})
         {:refused, {:bad, :hosts, {"mac", {:dir_outside_caf_home, "/Users/me/caf"}}}}
 
-  - `workstation_pool` (F-619): the workstation as a pool member, `%{has: labels}` (`has`
-    optional, none by default), or nil, the default. Its entry is not in `hosts`: it is
+  - `workstation_pool` (F-619): the workstation as a pool member, `%{has: labels, quiet:
+    windows}` (each optional, none by default; `quiet` as a pool host's, F-621, checked the
+    same way under the workstation's name), or nil, the default. Its entry is not in `hosts`: it is
     reached with no ssh and has no beat. A pool run may then be granted the workstation, which
     takes its `job_lease`'s heavy units from the same ledger as its local heavy runs, and its
     wrapper runs it in its own worktree (`Scheduler`'s "The workstation as a member"). Refused
@@ -549,7 +561,7 @@ defmodule CodingAgentFramework.Config do
   }
 
   alias CodingAgentFramework.Mains.Checkout
-  alias CodingAgentFramework.Pool.Place
+  alias CodingAgentFramework.Pool.{Place, Quiet}
   alias CodingAgentFramework.Scheduler.{Queue, Short}
   alias CodingAgentFramework.Sessions.Dialog
 
@@ -584,6 +596,7 @@ defmodule CodingAgentFramework.Config do
   }
   # Claude Code 2.1.322 takes no smaller window (its schema's floor, and the docs').
   @least_window 100_000
+  @time_zone_database Tz.TimeZoneDatabase
   defstruct [
     :home,
     :instance,
@@ -778,6 +791,9 @@ defmodule CodingAgentFramework.Config do
 
       (bad = bad_workstation_pool(fields)) != nil ->
         {:refused, {:bad, :workstation_pool, bad}}
+
+      (bad = bad_quiet(fields)) != nil ->
+        {:refused, {:bad, :quiet, bad}}
 
       # A heavy command placed on a host runs only on one the config declares (F-296).
       (bad = heavy_host(fields)) != nil ->
@@ -1337,7 +1353,7 @@ defmodule CodingAgentFramework.Config do
 
       %{} = ws ->
         cond do
-          Map.keys(ws) -- [:has] != [] -> :shape
+          Map.keys(ws) -- [:has, :quiet] != [] -> :shape
           not Place.labels?(Map.get(ws, :has, [])) -> :has
           Hosts.pool_hosts(Map.get(fields, :hosts, %{})) == [] -> :no_pool_host
           true -> nil
@@ -1347,6 +1363,41 @@ defmodule CodingAgentFramework.Config do
         :shape
     end
   end
+
+  # F-621: only the pool's grant reads a quiet window, so only a member declares one, and its
+  # zone must resolve in the database the tree passes the `Scheduler`.
+  defp bad_quiet(fields) do
+    hosts =
+      for {name, %{quiet: windows} = decl} <- Enum.sort(Map.get(fields, :hosts, %{})),
+          do: {name, windows, Map.get(decl, :pool) == true}
+
+    ws =
+      case Map.get(fields, :workstation_pool) do
+        %{quiet: windows} -> [{Map.get(fields, :workstation, "ws"), windows, true}]
+        _ -> []
+      end
+
+    Enum.find_value(hosts ++ ws, fn
+      {name, _windows, false} ->
+        {name, :not_member}
+
+      {name, windows, true} ->
+        case Quiet.check(windows, @time_zone_database) do
+          :ok -> nil
+          {:bad, why} -> {name, why}
+        end
+    end)
+  end
+
+  @doc """
+  The zone database the tree resolves a quiet window's zone by (F-621): `Tz.TimeZoneDatabase`,
+  passed to the `Scheduler` per instance, never set as `Calendar`'s global one.
+
+      iex> CodingAgentFramework.Config.time_zone_database()
+      Tz.TimeZoneDatabase
+  """
+  @spec time_zone_database() :: module
+  def time_zone_database, do: @time_zone_database
 
   defp heavy_host(fields) do
     known = [Map.get(fields, :workstation, "ws") | Map.keys(Map.get(fields, :hosts, %{}))]

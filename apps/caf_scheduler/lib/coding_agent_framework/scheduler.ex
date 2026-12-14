@@ -123,6 +123,13 @@ defmodule CodingAgentFramework.Scheduler do
   (`hold_host/4`, F-465) is passed over by every grant until it is released; the hold is a
   `host_holds` row, read in the grant's own transaction, so a restart keeps it.
 
+  **A quiet window** (F-621, `model/tla/HostQuiet.tla`). A member, a pool host or this host as a
+  member, may have windows of local time (`Pool.Quiet`) in which every grant passes it over, as
+  if it were held. The grant reads them with the `clock:` it reads everything else by. Work
+  already granted there goes on. Nothing marks a window's end, so the `interval:` tick serves the
+  queue then: a request waiting only on a window is granted at the first tick after it ends, and
+  a pool with a quiet window and no `interval:` stops the `Scheduler` at its start.
+
   **The workstation as a member** (F-619, `Pool.tla`'s shape "ws"). With the pool's
   `workstation: %{os: os, cores: n, mem: bytes, has: labels, units: units}`, this host is a
   member too, under its own name, ranked by `Pool.Place.rank/3` as any member is: its `os`,
@@ -212,7 +219,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   require Logger
 
-  alias CodingAgentFramework.Pool.Place
+  alias CodingAgentFramework.Pool.{Place, Quiet}
   alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Short, Table}
 
   @call 5_000
@@ -248,7 +255,12 @@ defmodule CodingAgentFramework.Scheduler do
   host's name to its labels, `Pool.Place.labels?/1`'s shape; a host left out has none, and
   none by default), `lost:` (ms, one hour by default) and `workstation:` (F-619, "The
   workstation as a member" above; nil by default); out of shape it stops `{:bad,
-  :pool}`. And `short:` (F-438, above; none by
+  :pool}`. The pool may also name `quiet:` (F-621, each member's name to its windows,
+  `Pool.Quiet`'s shape; none by default) and `time_zone_database:` (a module that implements
+  `Calendar.TimeZoneDatabase`, which resolves the windows' zones; nil by default, which
+  resolves `"Etc/UTC"` alone). A window out of shape stops it `{:bad, :quiet, {name, why}}`,
+  `why` as `Pool.Quiet.check/2` names it, or `:not_member` for a name that is no member, or
+  `:no_interval` without `interval:`. And `short:` (F-438, above; none by
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
   or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
@@ -379,11 +391,14 @@ defmodule CodingAgentFramework.Scheduler do
 
   @doc """
   The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work}]}`,
-  `since` in wall-clock ms on the `clock:`. Option `timeout:` (ms, default 5 000).
+  `since` in wall-clock ms on the `clock:`. A member in a quiet window now and held by no row
+  follows the rows, with `why: :quiet`, `since: nil` and `end_work: false` (F-621). Option
+  `timeout:` (ms, default 5 000).
 
       Scheduler.held_hosts(s)
       #=> {:ok, [%{host: "laptop", why: "the operator works on it", since: 1_796_000_000_000,
-      #=>          end_work: true}]}
+      #=>          end_work: true},
+      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false}]}
   """
   @spec held_hosts(GenServer.server(), keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -469,6 +484,7 @@ defmodule CodingAgentFramework.Scheduler do
     with {:ok, {capacity, per_host}} <- capacity(Keyword.fetch!(opts, :resources), host),
          {:ok, pool} <- pool(Keyword.get(opts, :pool)),
          :ok <- member_units(pool, capacity),
+         :ok <- quiet(pool, host, Keyword.get(opts, :interval)),
          {:ok, short} <- short(Keyword.get(opts, :short), capacity),
          {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
          {:ok, place_grace} <- place_grace(Keyword.get(opts, :place_grace, @place_grace)),
@@ -611,7 +627,17 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp handle_request(:held_hosts, _from, s), do: {:reply, {:ok, Table.held_hosts(s.db)}, s}
+  defp handle_request(:held_hosts, _from, s) do
+    rows = Table.held_hosts(s.db)
+    held = Enum.map(rows, & &1.host)
+
+    quiet =
+      for host <- quiet_now(s, now(s)),
+          host not in held,
+          do: %{host: host, why: :quiet, since: nil, end_work: false}
+
+    {:reply, {:ok, rows ++ quiet}, s}
+  end
 
   defp handle_request(:pressure, _from, s) do
     source = with {:level, _} <- s.source, do: s.source_name
@@ -946,17 +972,19 @@ defmodule CodingAgentFramework.Scheduler do
   # The first member `Pool.Place.rank/3` gives among the fresh pool hosts not held (F-465, the
   # rows read in the grant's transaction), not marked away and holding no lease of the
   # request's run (F-399) or, alone, its copy (F-400, F-402), and this host when it is a
-  # member with room (F-619), or nil. Answers the lease's host, units and holder.
+  # member with room (F-619), or nil. A member whose quiet window holds `t` is passed over as a
+  # held one is (F-621, `HostQuiet.tla`'s `Open`). Answers the lease's host, units and holder.
   defp place(s, req, beats, {leases, holds}, t, room) do
     own = Map.take(req, [:run, :copy, :alone])
-    open = s.pool.hosts -- holds
+    quiet = quiet_now(s, t)
+    open = s.pool.hosts -- (holds ++ quiet)
     has = s.pool.has
 
     hosts =
       for host <- Pool.hosts(beats, leases, open, t, s.away, own),
           do: Map.put(host, :has, Map.get(has, host.name, []))
 
-    hosts = hosts ++ member(s, req, leases, own, room)
+    hosts = hosts ++ if(s.host in quiet, do: [], else: member(s, req, leases, own, room))
 
     case Place.rank(req.needs, hosts, history(s, req.key)) do
       [{name, _estimate} | _] when name == s.host -> on_member(s, req)
@@ -987,6 +1015,12 @@ defmodule CodingAgentFramework.Scheduler do
     do: %{host: s.host, units: Map.merge(req.units, s.pool.workstation.units), holder: req.local}
 
   defp held_names(s), do: Enum.map(Table.held_hosts(s.db), & &1.host)
+
+  # The members whose quiet window holds `t` (F-621), read on each grant, never kept.
+  defp quiet_now(%{pool: %{quiet: quiet, time_zone_database: db}}, t),
+    do: for({name, windows} <- quiet, Quiet.quiet?(windows, t, db), do: name)
+
+  defp quiet_now(_s, _t), do: []
 
   # What cannot be read counts as nothing: no beat is no fresh host, no history no estimate.
   defp beats(s), do: with(rows when is_list(rows) <- s.pool.beats.(), do: rows, else: (_ -> []))
@@ -1423,17 +1457,47 @@ defmodule CodingAgentFramework.Scheduler do
   defp pool(nil), do: {:ok, nil}
 
   defp pool(opts) when is_list(opts) or is_map(opts) do
-    defaults = %{history: fn _ -> [] end, lost: @lost, has: %{}, workstation: nil}
+    defaults = %{
+      history: fn _ -> [] end,
+      lost: @lost,
+      has: %{},
+      workstation: nil,
+      quiet: %{},
+      time_zone_database: nil
+    }
+
     p = Map.merge(defaults, Map.new(opts))
+    keys = [:hosts, :beats, :history, :lost, :has, :workstation, :quiet, :time_zone_database]
 
     if is_list(p[:hosts]) and Enum.all?(p.hosts, &key?/1) and is_function(p[:beats], 0) and
          is_function(p.history, 1) and is_integer(p.lost) and p.lost > 0 and has?(p.has) and
-         member?(p.workstation),
-       do: {:ok, Map.take(p, [:hosts, :beats, :history, :lost, :has, :workstation])},
+         member?(p.workstation) and is_map(p.quiet) and is_atom(p.time_zone_database),
+       do: {:ok, Map.take(p, keys)},
        else: {:stop, {:bad, :pool}}
   end
 
   defp pool(_opts), do: {:stop, {:bad, :pool}}
+
+  # F-621: each member's windows, by the zone database given, and an `interval:`: nothing cues a
+  # window's end, so the tick is what grants a request that waited only on it
+  # (`HostQuiet.tla`'s `WakeAfterWindow`, `Break_HostQuiet_NoTick`).
+  defp quiet(nil, _host, _interval), do: :ok
+
+  defp quiet(pool, host, interval) do
+    members = pool.hosts ++ if(pool.workstation, do: [host], else: [])
+
+    Enum.find_value(pool.quiet, :ok, fn {name, windows} ->
+      why =
+        cond do
+          name not in members -> :not_member
+          (bad = Quiet.check(windows, pool.time_zone_database)) != :ok -> elem(bad, 1)
+          windows != [] and interval == nil -> :no_interval
+          true -> nil
+        end
+
+      if why, do: {:stop, {:bad, :quiet, {name, why}}}
+    end)
+  end
 
   # This host as a member (F-619): what it offers a run, and the units a grant here takes.
   defp member?(nil), do: true
