@@ -28,7 +28,10 @@ defmodule CodingAgentFramework.MailboxWidgetsTest do
       account: "work",
       cwd: ctx.dir,
       project: "app",
-      socket: "d1"
+      socket: "d1",
+      # No process runs for this row. Its deadline lies ahead, or any `Sessions` pass that comes
+      # (a cue, a poll) finds a starting row past its deadline with a dead socket and refuses it.
+      deadline: System.os_time(:millisecond) + 3_600_000
     })
 
     mopts = [db: db, grants: grants, stream: ctx.stream, sessions_db: db, host: "test"]
