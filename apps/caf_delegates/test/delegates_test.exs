@@ -397,8 +397,12 @@ defmodule CodingAgentFramework.DelegatesTest do
              Enum.filter(rows(ctx), &(&1.kind == "brief"))
 
     # The cap counts a delegate until it ends: a finished one holds its report and its tree.
-    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: :active}]}} =
+    # The start's answer wakes a settle (F-620), so the report may be read already: the row
+    # holds as `:active` before that read and as `:busy_after_report` after it.
+    assert {:refused, {:cap, 1, [%{name: "app-unit-one", why: why}]}} =
              start(ctx, "app", "unit/two")
+
+    assert why in [:active, :busy_after_report]
 
     assert {:ok, %{report: "taken", text: text, taken_by: "result"}} =
              cue_until(ctx, id, &(&1.status == "finished"))
