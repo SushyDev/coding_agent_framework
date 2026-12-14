@@ -413,7 +413,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   end
 
   # One exchange as a line the proof's reader finds in the run's log: the wrapper's stream and
-  # exit for a pool run refused at `stage`, and its job row's reason.
+  # exit for a pool run refused at `stage`, and its job row's reason. It starts a line of its
+  # own, since ExUnit's progress dots end with no newline.
   defp api_example(stage, reason, out, why) do
     exchange = %{
       "name" => "pool run refused at #{stage}: #{reason}",
@@ -422,7 +423,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       "at" => "apps/caf_runs/test/remote_pool_test.exs"
     }
 
-    IO.puts("api_example: " <> JSON.encode!(exchange))
+    IO.puts("\napi_example: " <> JSON.encode!(exchange))
   end
 
   test "an entry with a host keeps its path; the pool's entry rules", c do
