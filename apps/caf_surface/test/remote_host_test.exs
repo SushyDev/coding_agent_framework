@@ -194,7 +194,8 @@ defmodule CodingAgentFramework.RemoteHostTest do
       agents: false,
       hosts: %{"mac" => entry, "box" => box},
       pool: %{revision: "abc"},
-      resources: c.config.resources,
+      # A pool host's room is the pool's: the tree's slot on mac is no resource here (F-624).
+      resources: Map.delete(c.config.resources, {"slot", "mac"}),
       pressure: c.config.pressure
     ]
 

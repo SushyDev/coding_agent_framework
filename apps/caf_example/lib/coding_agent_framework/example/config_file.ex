@@ -97,8 +97,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     jobs (F-337): name to `ssh`, the destination ssh reaches it by with the home's ssh config,
     `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
     its commands run in when it lacks `C.UTF-8`, and `slots`, the capacity of its `{"slot",
-    name}` resource (1). A host may not take the workstation's name, but for the workstation's
-    own entry, `{"pool": true}` with optionally `has`, and nothing else: the workstation is
+    name}` resource (1). A pool host has no slot, since its room is the pool's, and a `slots`
+    key on one is refused `{"hosts.<name>.slots", :pool_host}` (F-624). A host may not take the
+    workstation's name, but for the workstation's own entry, `{"pool": true}` with optionally `has`, and nothing else: the workstation is
     then a pool member too (F-619, `Config`'s `workstation_pool`). A host with `"pool":
     true` is a pool host (F-368), which a pool entry's run is granted (F-370), reached as `caf`
     with caf's `PATH` unless its `ssh` names a user (`Hosts.declare/1`, F-380), and `postgres`
@@ -411,6 +412,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, dir} <- absolute(h, "dir", at),
          {:ok, slots} <- positive(h, "slots", 1, at),
          {:ok, pool} <- pool(Map.get(h, "pool"), at <> "pool"),
+         :ok <- pool_slots(h, pool, at),
          {:ok, postgres} <- postgres(h, at) do
       # F-613: a pool host's labels; `Config.new/1` checks their shape.
       has = if Map.has_key?(h, "has"), do: %{has: h["has"]}, else: %{}
@@ -471,8 +473,22 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     Map.merge(decl, Map.take(h, [:pool, :postgres, :has]))
   end
 
-  # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292).
-  defp slots(hosts), do: Map.new(hosts, fn {name, h} -> {{"slot", name}, h.slots} end)
+  # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292). A pool host has
+  # none: its room is the pool's, and `Config.new/1` refuses a slot on it (F-624).
+  defp slots(hosts),
+    do:
+      for(
+        {name, h} <- hosts,
+        not Map.get(h, :pool, false),
+        into: %{},
+        do: {{"slot", name}, h.slots}
+      )
+
+  # A pool host takes no `slots` (F-624): a slot there is never leased.
+  defp pool_slots(h, %{pool: true}, at) when is_map_key(h, "slots"),
+    do: {:refused, {at <> "slots", :pool_host}}
+
+  defp pool_slots(_h, _pool, _at), do: :ok
 
   # Each entry as `CodingAgentFramework.Runs` takes it; `Config.new/1` checks its expression,
   # and `Runs.heavy/1` its forwards.
