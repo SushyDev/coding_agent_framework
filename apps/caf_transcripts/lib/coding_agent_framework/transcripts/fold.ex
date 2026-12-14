@@ -331,7 +331,9 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
   began: a turn that ended while a background command or subagent of it still ran is not the
   agent's answer, since that work's end wakes it. Another turn (a person's prompt, a waiter's
-  message) is not in the chain, and the chain goes on after it. Work is open at a turn's end
+  message) is not in the chain, and the chain goes on after it. A later turn that holds a
+  `[delivery <uuid>]` mark is that row's, as `turns/2` reads it, even when a
+  `<task-notification>` began it, as the waiter's text does (F-627). Work is open at a turn's end
   when the fold holds it in `shells`, or a subagent in state `:background`.
 
   - `reply`: the last reply that ended a message of the chain's current turn (`stop_reason`
@@ -409,7 +411,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                 do: {:halt, c},
                 else: {:cont, next_turn(c, l)}
             else
-              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended)}}
+              in? = c.in and not row_line?(c, l)
+              {:cont, %{c | fold: line(c.fold, l), ended: turn_end(l, c.ended), in: in?}}
             end
           end)
 
@@ -445,9 +448,20 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   # so the work it holds stays open across turns; each turn has a reply of its own.
   defp next_turn(c, l) do
     fold = line(%{c.fold | last_reply: nil}, l)
-    own = Enum.any?(line_texts(l), &notification/1)
+    texts = line_texts(l)
+    own = Enum.any?(texts, &notification/1) and not Enum.any?(texts, &delivery?/1)
     %{c | fold: fold, i: c.i + 1, in: own, ended: false}
   end
+
+  # F-627 (`Delegate.tla`'s MessageReplyNotReport): a row queued into a later turn of the chain
+  # makes it that row's, so its reply answers the row and is never the report. A text queued
+  # into the brief's own turn joins it, as Claude Code takes it there.
+  defp row_line?(%{i: 0}, _line), do: false
+  defp row_line?(_c, line), do: Enum.any?(line_texts(line), &delivery?/1)
+
+  # A framework row's mark, read as `Transport.Waiter.marks/1` reads it for `turns/2`.
+  defp delivery?(text) when is_binary(text), do: Regex.match?(~r/\[delivery [^\]\s]+\]/, text)
+  defp delivery?(_), do: false
 
   defp chain_answer(c) do
     c = if c.done, do: c, else: turn_over(c, false)

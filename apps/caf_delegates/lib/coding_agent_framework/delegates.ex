@@ -1685,6 +1685,11 @@ defmodule CodingAgentFramework.Delegates do
   # holds a call one row at most. Not read from the walk's steps: a running row's step reads
   # neither `Mailbox`'s rows open to it nor, for an interactive one, its session files, and the
   # pass must read the rows as the walk left them, a row it finished being no longer running.
+  #
+  # F-627 (`Delegate.tla`'s IdleToldRunning): each row is read again at its step, as the walk's
+  # is (`walk_row/2`). A stop served after an earlier row writes it `finished` while its
+  # process still runs idle; stepped from the pass's copy, its parent was told "idle with no
+  # report" of the delegate it had just ended. A row no longer running has no idle state.
   defp idle(%{idle_bound: nil} = s, _rows), do: s
 
   defp idle(s, rows) do
@@ -1692,13 +1697,18 @@ defmodule CodingAgentFramework.Delegates do
 
     {seen, s} =
       Enum.reduce(rows, {%{}, s}, fn row, {seen, s} ->
-        {entry, s} = budgeted(s, row, " in the idle pass", &{idle_row(&1, row, now), &1})
+        {entry, s} = idle_step(s, Table.get(s.db, row.id), now)
         seen = if entry, do: Map.put(seen, row.id, entry), else: seen
         {seen, serve_fixes(s)}
       end)
 
     %{s | idle: seen}
   end
+
+  defp idle_step(s, %{status: "running"} = row, now),
+    do: budgeted(s, row, " in the idle pass", &{idle_row(&1, row, now), &1})
+
+  defp idle_step(s, _ended, _now), do: {nil, s}
 
   defp idle_row(s, row, now) do
     agent = agent(s, row)
