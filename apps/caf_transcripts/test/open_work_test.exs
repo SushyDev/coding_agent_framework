@@ -282,8 +282,30 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
           turn_end() <>
           notice("b1", "tu-1") <> said("m3", "All pass.", "r-3") <> turn_end()
 
-      assert {:ok, %{reply: "All pass.", at: 2, open: []}} =
+      assert {:ok, %{reply: "All pass.", at: 2, open: [], ended_outside: false}} =
                Fold.reply_to(bytes, "[delivery b-1]")
+    end
+
+    # F-622: the command ended while a person's turn ran, so its notification joined that turn.
+    # No turn of the chain wakes for it: the chain's work ended outside it, with no report.
+    test "work whose end a turn outside the chain read leaves the chain with no report" do
+      person = line(%{"type" => "user", "message" => %{"content" => "How is it going?"}})
+
+      bytes =
+        waited() <>
+          person <>
+          queued_notice("b1", "tu-1", "completed") <> said("m2", "All pass.", "r-p") <> turn_end()
+
+      assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
+      assert %{reply: "Still running.", at: nil, open: ["mix test"], closed: true} = turn
+      assert %{ended_outside: true, progress: [%{uuid: "r-1"}]} = turn
+
+      # Its end not read yet, a turn of the chain will still wake for it.
+      assert {:ok, %{ended_outside: false}} =
+               Fold.reply_to(
+                 waited() <> person <> said("m2", "Soon.", "r-p") <> turn_end(),
+                 "[delivery b-1]"
+               )
     end
   end
 end

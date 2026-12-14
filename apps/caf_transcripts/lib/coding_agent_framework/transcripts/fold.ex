@@ -325,7 +325,7 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @doc """
   The reply to the first prompt holding `mark`, in `bytes` (whole lines of a transcript): an
   interactive delegate's report, the reply to its brief (F-137). Answers `:absent` while no
-  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress}}`.
+  prompt holds `mark`, else `{:ok, %{reply, closed, ended, open, at, progress, ended_outside}}`.
 
   The report is the reply of the first turn of its chain that ended with no background work
   open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
@@ -344,7 +344,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   - `at`: the index of the report's turn among the turns from `mark` (`turns/2`'s), or nil
     while the chain is open;
   - `progress`: the chain's turns that ended with work open, oldest first, each `%{uuid,
-    text}` of its last reply: progress, never a report.
+    text}` of its last reply: progress, never a report;
+  - `ended_outside`: whether the work the chain's last turn left open has all ended in a turn
+    outside the chain, by its notification queued into that turn (F-622). No turn of the chain
+    wakes for it, so none will end to give a report.
 
   A text queued into the running turn (a waiter's `queued_command` attachment) joins it, as
   Claude Code takes it there.
@@ -376,7 +379,8 @@ defmodule CodingAgentFramework.Transcripts.Fold do
                ended: boolean,
                open: [String.t()],
                at: non_neg_integer | nil,
-               progress: [%{uuid: String.t() | nil, text: String.t()}]
+               progress: [%{uuid: String.t() | nil, text: String.t()}],
+               ended_outside: boolean
              }}
   def reply_to(bytes, mark) do
     lines = bytes |> String.split("\n") |> Enum.drop(-1)
@@ -454,7 +458,10 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         %{last: %{} = last} -> last
       end
 
-    Map.put(answer, :progress, c.progress)
+    # The fold goes on through turns outside the chain, so work the chain left open that the
+    # fold no longer holds ended in one of them: a turn of the chain would have closed it.
+    outside = answer.open != [] and open_work(c.fold) == []
+    Map.merge(answer, %{progress: c.progress, ended_outside: outside})
   end
 
   # The background work a fold holds open: its commands and its subagents in the background.

@@ -1418,11 +1418,11 @@ defmodule CodingAgentFramework.Delegates do
   # F-344: a settle walks every row that may move, and each row's reads are bounded at a step
   # each, so on a busy host with many finished delegates one settle ran past the 15 s a fix's
   # state read waits, and a stop always answered unknown. Between two rows the settle serves a
-  # fix's state read and a stop already queued, as `handle_call/3` would; a stop's act only
-  # reads and hands `Sessions.stop/3` to a task, so neither writes a row or changes this
-  # process's state, and a row the settle walks later is read at its own step. Every other
-  # message waits for the settle's end, as before: a cue, a start, or a resume, which writes
-  # rows. `Team.tla`'s RowWalked and ReadInBound.
+  # fix's state read and a stop already queued, as `handle_call/3` would. A stop's act hands
+  # `Sessions.stop/3` to a task, and a stop with no report writes its row `finished` first
+  # (F-454), so a row the settle walks later is read again at its own step (`walk_row/2`).
+  # Every other message waits for the settle's end, as before: a cue, a start, or a resume,
+  # which writes rows. `Team.tla`'s RowWalked and ReadInBound.
   defp serve_fixes(s) do
     receive do
       {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
@@ -1453,7 +1453,11 @@ defmodule CodingAgentFramework.Delegates do
   # and answers as one that timed out, which every read here may already answer, so the step
   # decides nothing more and the row keeps what this process last folded of it (`own`,
   # `marks`, `turns`). The next cue walks it again.
+  # F-622 (`Delegate.tla`'s EndedStays): the row is read at its step, not as the settle read it
+  # at its start. A stop served between two rows writes it `finished`; walked as `running`,
+  # with its process gone, it read as killed and was resumed.
   defp walk_row(s, row) do
+    row = Table.get(s.db, row.id)
     {_, s} = budgeted(s, row, "", &{:walked, settle_row(&1, row, agent(&1, row))})
     s
   end
@@ -3334,6 +3338,7 @@ defmodule CodingAgentFramework.Delegates do
          {:ok, rows} <- idle_or_unreadable(s, row, agent) do
       {:ok, %{status: "delivered", rows: rows}}
     else
+      {:unknown, _reason} = unknown -> unknown
       _not_now -> none
     end
   end
@@ -3341,23 +3346,25 @@ defmodule CodingAgentFramework.Delegates do
   defp unreported(report, _s, _row, _agent), do: report
 
   # Idle with its turns closed, any open row refusing; or, idle or not, a screen the reader
-  # cannot place with no reply in its turns, only a row `sending` refusing.
+  # cannot place with no reply in its turns, only a row `sending` refusing. A turn the
+  # transcript cannot give is unknown with its reason, never a refusal that lasts (F-622).
   defp idle_or_unreadable(s, row, agent) do
-    cond do
-      match?({:idle, _key}, idle_state(s, row, agent)) and no_replies?(s, row, agent, true) ->
-        {:ok, :open}
+    idle? = match?({:idle, _key}, idle_state(s, row, agent))
 
-      unreadable?(s, row, agent) and no_replies?(s, row, agent, false) ->
-        {:ok, :sending}
-
-      true ->
-        :busy
+    case idle? and no_replies(s, row, agent, true) do
+      false -> way_out(unreadable?(s, row, agent) and no_replies(s, row, agent, false), :sending)
+      found -> way_out(found, :open)
     end
   end
 
-  defp no_replies?(s, row, agent, closed) do
-    no_reply?(s, agent, row.brief_uuid, closed) and
-      (row.resume_uuid == nil or no_reply?(s, agent, row.resume_uuid, closed))
+  defp way_out(true, rows), do: {:ok, rows}
+  defp way_out(false, _rows), do: :busy
+  defp way_out({:unread, reason}, _rows), do: {:unknown, {:turn_unread, reason}}
+
+  defp no_replies(s, row, agent, closed) do
+    with true <- no_reply(s, agent, row.brief_uuid, closed) do
+      row.resume_uuid == nil or no_reply(s, agent, row.resume_uuid, closed)
+    end
   end
 
   defp unreadable?(%{inlet: nil}, _row, _agent), do: false
@@ -3369,12 +3376,19 @@ defmodule CodingAgentFramework.Delegates do
 
   # The turn is over in the transcript itself, not by the session file alone (which may still
   # read idle from before the prompt): a later turn closed it, with no reply. An unreadable
-  # screen's turn needs only no reply.
-  defp no_reply?(s, agent, uuid, true),
-    do: match?({{:ok, {:ok, %{reply: nil, closed: true}}}, _s}, turn_of(s, agent, uuid))
-
-  defp no_reply?(s, agent, uuid, false),
-    do: match?({{:ok, {:ok, %{reply: nil}}}, _s}, turn_of(s, agent, uuid))
+  # screen's turn needs only no reply. A chain whose work ended in a turn outside it holds
+  # progress only, and no turn of it will end to give a report (F-622). A turn whose line the
+  # transcript lacks, or a transcript not read, is `{:unread, reason}`.
+  defp no_reply(s, agent, uuid, closed) do
+    case turn_of(s, agent, uuid) do
+      {{:ok, {:ok, %{ended_outside: true}}}, _s} -> true
+      {{:ok, {:ok, %{reply: nil, closed: true}}}, _s} -> true
+      {{:ok, {:ok, %{reply: nil}}}, _s} -> not closed
+      {{:ok, {:ok, %{}}}, _s} -> false
+      {{:ok, :absent}, _s} -> {:unread, :no_line}
+      {{:unread, reason}, _s} -> {:unread, reason}
+    end
+  end
 
   defp open_before_stop(_s, _row, true, _which), do: {:ok, []}
 

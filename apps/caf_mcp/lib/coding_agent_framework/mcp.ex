@@ -691,7 +691,9 @@ defmodule CodingAgentFramework.MCP do
         "Ends your delegate for good once its report is delivered, under a claim. One already " <>
           "stopped answers ok{already_stopped}; one refused moving waits for its move. Ask an " <>
           "unknown{not_settled} again after the next cue; an end that stays unsettled is the " <>
-          "operator's. Only the operator ends a main session.",
+          "operator's. One idle with no report it can still give ends unreported; " <>
+          "unknown{turn_unread} says its transcript's turn could not be read, which is the " <>
+          "operator's too. Only the operator ends a main session.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force},

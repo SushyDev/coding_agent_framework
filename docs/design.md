@@ -3446,6 +3446,20 @@ of its work is lost. A headless delegate's turn always ends with a result, its r
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
 
+**A chain whose work ended outside it** (F-622, `Delegate.tla`'s `absorbed` and
+`EndHasWayOut`). A brief's turn may end with background work open and a progress reply. When
+that work ends while a turn outside the chain runs (a typed row's, or a person's), Claude Code
+queues its notification into that turn, so no turn of the chain wakes for it. The chain then
+holds progress only, and no turn of it will end to give a report
+(`Transcripts.Fold.reply_to/2`'s `ended_outside`). Only `open_bound:` would settle it, and each
+turn of the chain starts that bound again (a row the waiter brings begins one). So a parent's
+stop treats such a chain as one with no reply: while the delegate is idle, its stop ends it,
+`finished` with report `unreported`, as above. A chain whose work is still open, or whose work
+ended with no line of it read yet (its own turn is about to wake), is refused as before. A stop
+that cannot read the turn answers `{:unknown, {:turn_unread, reason}}`, never a refusal that
+lasts: `:no_line` when the transcript holds no line with the brief's mark, or the read's own
+answer (a transcript not read, a path refused).
+
 **A stop at an unreadable screen** (F-503b, `Stall.tla`'s `Stop`). A delegate with no report
 whose screen no fixture matches (`Inlet.look/4` answers `{:unknown, {:unrecognized, _}}`) is
 never read idle, so the rule above never let its parent stop it, and finished delegates held
@@ -4423,8 +4437,11 @@ are answered by one settle, as `Interventions`' and `HooksSilent`'s queued check
 check (F-261) and `Prompts`' queued cues by one read (F-316): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between
 two rows the settle serves a fix's state read (`fix_state/4`) and a stop's act already queued,
-which write no row, so such a call waits one row at most, however many rows there are. Every
-other call and cue waits for the settle's end. A settle walks no row that can no longer move: a
+so such a call waits one row at most, however many rows there are. A stop of a delegate with no
+report writes its row `finished` there, so the walk reads each row again at its own step: it
+never walks a row as `running` that a stop has ended, which would read its gone process as a
+kill and resume it (F-622, `Delegate.tla`'s EndedStays). Every other call and cue waits for
+the settle's end. A settle walks no row that can no longer move: a
 finished or failed one whose report is taken, or a refused one, once its agent row has ended
 (`Walked`). Its status stays, so the delegate list and the cap read it as before. One row is
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
