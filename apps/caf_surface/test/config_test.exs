@@ -585,7 +585,9 @@ defmodule CodingAgentFramework.ConfigTest do
     heavy = [%{match: "^make", class: :heavy}, entry.(["postgres", "browser"])]
 
     assert new(at.(%{}) ++ [heavy: heavy]) == {:refused, {:bad, :heavy, {:unmet, "browser", 1}}}
-    assert {:ok, %Config{}} = new(at.(%{has: ["browser"]}) ++ [heavy: heavy])
+
+    # Each label is declared by some host; one host declares them all (F-618 refuses a split).
+    assert {:ok, %Config{}} = new(at.(%{has: ["browser", "postgres"]}) ++ [heavy: heavy])
     assert {:ok, %Config{}} = new(at.(%{has: []}) ++ [heavy: [entry.(["postgres"])]])
 
     # A label on a host's own entry out of shape, or on a host outside the pool.
@@ -601,6 +603,71 @@ defmodule CodingAgentFramework.ConfigTest do
 
     assert new(at.(%{}) ++ [heavy: [entry.("postgres")]]) ==
              {:refused, {:bad, :heavy, {:needs, 0}}}
+  end
+
+  # F-618: every label is declared by some pool host, yet no one host meets the entry's static
+  # needs together, so no run of it could be granted: refused at start, as one explicit reason.
+  # The config checks only what a host declares (its name and `has`); its OS, cores and memory
+  # come from its beat, so the grant alone judges them.
+  test "heavy: one pool host meets a pool entry's declared needs together" do
+    mac = Host.ssh("mac", "/usr/bin/ssh", "me@mac.local", "/bin/kill")
+    box = Host.ssh("box", "/usr/bin/ssh", "me@box", "/bin/kill")
+
+    at = fn mac_has, box_has ->
+      [
+        pool: %{revision: "abc"},
+        hosts: %{
+          "mac" => %{host: mac, dir: "/Users/me/caf", pool: true, has: mac_has},
+          "box" => %{host: box, dir: "/srv/caf", pool: true, has: box_has}
+        }
+      ]
+    end
+
+    entry = fn needs -> %{match: "^mix test", class: :heavy, pool: true, needs: needs} end
+    both = %{has: ["browser", "postgres"]}
+
+    # Split labels: each is declared, no host declares both.
+    assert new(at.(["browser"], ["postgres"]) ++ [heavy: [entry.(both)]]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: nil, has: ["browser", "postgres"]}, 0}}}
+
+    # The reason names the first such entry by its index, and the needs the config judged.
+    heavy = [%{match: "^make", class: :heavy}, entry.(%{has: ["browser"]}), entry.(both)]
+
+    assert new(at.(["browser"], ["postgres"]) ++ [heavy: heavy]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: nil, has: ["browser", "postgres"]}, 2}}}
+
+    # One host covers them all: it passes, whichever host that is.
+    assert {:ok, %Config{}} = new(at.(["browser", "postgres"], []) ++ [heavy: [entry.(both)]])
+
+    assert {:ok, %Config{}} =
+             new(at.(["postgres"], ["postgres", "browser"]) ++ [heavy: [entry.(both)]])
+
+    # A label no host declares keeps its own reason, ahead of this one.
+    assert new(at.(["browser"], ["postgres"]) ++ [heavy: [entry.(%{has: ["gpu", "browser"]})]]) ==
+             {:refused, {:bad, :heavy, {:unmet, "gpu", 0}}}
+
+    # `os` is a need the config cannot judge, so it neither refuses nor saves an entry: labels
+    # split across hosts are still refused, and labels one host covers still pass.
+    split_os = Map.put(both, :os, "darwin")
+
+    assert new(at.(["browser"], ["postgres"]) ++ [heavy: [entry.(split_os)]]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: nil, has: ["browser", "postgres"]}, 0}}}
+
+    assert {:ok, %Config{}} = new(at.(["browser", "postgres"], []) ++ [heavy: [entry.(split_os)]])
+
+    # A named host must itself declare the labels, though another host does.
+    named = Map.put(%{has: ["browser"]}, :host, "box")
+
+    assert new(at.(["browser"], ["postgres"]) ++ [heavy: [entry.(named)]]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: "box", has: ["browser"]}, 0}}}
+
+    assert {:ok, %Config{}} = new(at.([], ["browser"]) ++ [heavy: [entry.(named)]])
+
+    # A named host outside the pool never takes a run.
+    ghost = %{host: "ghost"}
+
+    assert new(at.([], []) ++ [heavy: [entry.(ghost)]]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: "ghost", has: []}, 0}}}
   end
 
   # F-375, F-380's new-5: caf writes only in its home, so a pool entry reached as caf keeps its

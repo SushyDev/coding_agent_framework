@@ -155,8 +155,33 @@ defmodule CodingAgentFramework.Pool.Place do
   end
 
   defp fits?(needs, host) do
-    needs.os in [nil, host.os] and needs.host in [nil, host.name] and
-      needs.cores <= host.cores and mem(needs) <= host.mem and covers?(needs, host)
+    declared?(needs, host) and needs.os in [nil, host.os] and needs.cores <= host.cores and
+      mem(needs) <= host.mem
+  end
+
+  @doc """
+  Whether a host's declared fields meet a run's needs: the named `host` is its `name`, and its
+  `has` holds every needed label (F-618). The rest of a fit, the OS, cores and memory, comes
+  from a host's beat, so only the grant can read it.
+
+  The grant (through `rank/3` and `takes?/2`) and the config check (which asks whether any one
+  configured pool host meets a heavy entry's needs) both ask this one function, so what the
+  config refuses and what the grant would never grant cannot drift apart. `host` needs only
+  `name` and, optionally, `has`.
+
+      iex> alias CodingAgentFramework.Pool.Place
+      iex> {:ok, needs} = Place.needs(%{host: "box", has: ["browser", "postgres"]})
+      iex> Place.declared?(needs, %{name: "box", has: ["browser", "postgres"]})
+      true
+      iex> Place.declared?(needs, %{name: "box", has: ["browser"]})
+      false
+      iex> Place.declared?(needs, %{name: "mac", has: ["browser", "postgres"]})
+      false
+  """
+  @spec declared?(needs, host) :: boolean
+  def declared?(needs, host) do
+    needs = Map.merge(@defaults, needs)
+    needs.host in [nil, host.name] and covers?(needs, host)
   end
 
   # Pool.tla's Covers: the host declares every label the run needs.

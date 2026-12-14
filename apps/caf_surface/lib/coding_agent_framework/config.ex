@@ -264,7 +264,11 @@ defmodule CodingAgentFramework.Config do
     (`%{os:, host:, whole:, cores:, mem_per_core:, has:}`, each optional), and `name:`, the key
     its runs' history goes by (F-369); both pass through to `Runs`. A label in `needs.has` that
     no pool host declares in its `has:` is `{:bad, :heavy, {:unmet, label, i}}` (F-613): no
-    run of the entry could be granted. An entry with `pool: true` and
+    run of the entry could be granted. A pool entry whose `needs.host` and `needs.has` no one
+    pool host meets together, though each label is declared by some host, is `{:bad, :heavy,
+    {:no_fit, %{host: name | nil, has: labels}, i}}` (F-618), checked by `Pool.Place.declared?/2`
+    as the grant does; the OS, cores and memory come from a host's beat, so the config does not
+    check them. An entry with `pool: true` and
     no `host` goes to the pool's grant and may carry `db:`, its job's database (F-388); with a
     `host` it is `{:bad, :heavy, {:pool_and_host, i}}`, and a `db` elsewhere `{:db, i}`. It needs
     a pool host, a host of `hosts` with `pool: true`: without one it is `{:bad, :heavy,
@@ -770,6 +774,10 @@ defmodule CodingAgentFramework.Config do
       (unmet = unmet(fields)) != nil ->
         {label, i} = unmet
         {:refused, {:bad, :heavy, {:unmet, label, i}}}
+
+      (no_fit = no_fit(fields)) != nil ->
+        {needs, i} = no_fit
+        {:refused, {:bad, :heavy, {:no_fit, needs, i}}}
 
       Watch.check_remedies(Map.get(fields, :remedies, %{})) != :ok ->
         {:refused, {:bad, :remedies}}
@@ -1333,6 +1341,26 @@ defmodule CodingAgentFramework.Config do
            do: {label, i}
     end)
   end
+
+  # F-618: a pool entry whose static needs no one pool host meets together would leave each run
+  # waiting for its deadline though every label is declared somewhere, so the config is refused
+  # at start: `{needs, i}` for the first such entry, `needs` its `host` and `has`. The test is
+  # `Place.declared?/2`, the one the grant reads. The OS, cores and memory come from beats, so
+  # the grant alone judges them.
+  defp no_fit(fields) do
+    {:ok, heavy} = Runs.heavy(Map.get(fields, :heavy, []))
+    pool = fields |> Map.get(:hosts, %{}) |> Hosts.pool_has()
+
+    heavy
+    |> Enum.with_index()
+    |> Enum.find_value(fn {entry, i} ->
+      needs = Map.take(entry.needs, [:host, :has])
+
+      if entry.pool and not Enum.any?(pool, &meets?(needs, &1)), do: {needs, i}
+    end)
+  end
+
+  defp meets?(needs, {name, has}), do: Place.declared?(needs, %{name: name, has: has})
 
   # A name with no control character; on macOS a tree that runs agents must have it (see `user`
   # above).
