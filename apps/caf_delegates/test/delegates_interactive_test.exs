@@ -46,6 +46,50 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest.HeldCut do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesInteractiveTest.Hold do
+  @moduledoc false
+  # Plays a server (`Mailbox`, `Sessions`) for the idle pass (F-627): every call goes to the real
+  # one in a task of its own, so a slow call holds no other, and every cast goes as it is. Armed
+  # with a test of a request, it holds the first call that passes it and tells the test, which
+  # releases it to the real server.
+  use GenServer
+
+  def start_link({server, test}), do: GenServer.start_link(__MODULE__, {server, test})
+
+  def arm(standin, wanted), do: GenServer.call(standin, {:hold_arm, wanted})
+  def release(standin), do: GenServer.call(standin, :hold_release)
+
+  @impl true
+  def init({server, test}), do: {:ok, %{server: server, test: test, wanted: nil, held: nil}}
+
+  @impl true
+  def handle_call({:hold_arm, wanted}, _from, s), do: {:reply, :ok, %{s | wanted: wanted}}
+
+  def handle_call(:hold_release, _from, %{held: {request, from}} = s) do
+    pass(s.server, request, from)
+    {:reply, :ok, %{s | held: nil}}
+  end
+
+  def handle_call(request, from, s) do
+    if s.wanted && s.wanted.(request) do
+      send(s.test, {:holding, request})
+      {:noreply, %{s | wanted: nil, held: {request, from}}}
+    else
+      pass(s.server, request, from)
+      {:noreply, s}
+    end
+  end
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.server, request)
+    {:noreply, s}
+  end
+
+  defp pass(server, request, from),
+    do: Task.start(fn -> GenServer.reply(from, GenServer.call(server, request, 120_000)) end)
+end
+
 defmodule CodingAgentFramework.DelegatesInteractiveTest.Held do
   @moduledoc false
   # Plays `Intake` with a waiter held: each text handed to it goes to the test, which writes the
@@ -980,6 +1024,92 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, [^text]} = {:ok, ScreenStandIn.prompts(ctx.dir)}
   end
 
+  # F-627, `Delegate.tla`'s IdleToldRunning: the idle pass after the walk serves a stop between
+  # two of its rows (F-360), and the stop of a delegate with no report writes its row `finished`
+  # there while its process still runs idle. The pass stepped the row as it read it at its
+  # start, `running`, and told the parent that its ended delegate was idle with no report.
+  # Here the pass is held at an earlier delegate's row until the stop is queued, and the stop's
+  # end of the process is held until the pass is done.
+  test "a parent's stop served within the idle pass is not told idle by that pass", ctx do
+    alias __MODULE__.Hold
+    mailbox = start_supervised!({Hold, {ctx.mailbox, self()}}, id: :hold_mailbox)
+    sessions = start_supervised!({Hold, {ctx.dopts[:sessions], self()}}, id: :hold_sessions)
+    :ok = stop_supervised(Delegates)
+    projects = %{"app" => %{ctx.dopts[:projects]["app"] | cap: 2}}
+    held = [mailbox: mailbox, sessions: sessions, idle_bound: 60_000, projects: projects]
+
+    child =
+      Supervisor.child_spec({Delegates, Keyword.merge(ctx.dopts, held)},
+        id: :held,
+        restart: :temporary
+      )
+
+    delegates = start_supervised!(child)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+
+    # The first only idles; the second's brief turn was closed by a prompt's, with no report.
+    [first, last] =
+      for {branch, later} <- [
+            {"unit/one", []},
+            {"unit/two", [user("Green?"), reply("m1", "Yes.")]}
+          ] do
+        assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+                 Delegates.start_delegate(delegates, "main", "app", branch, "opus", "Look.",
+                   interactive: true
+                 )
+
+        text = "Look.\n\n[delivery #{u}]"
+        {:ok, _} = await(fn -> if text in ScreenStandIn.prompts(ctx.dir), do: {:ok, text} end)
+        {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+        lines(path, [user(text) | later])
+        {:ok, _} = await(fn -> delivered_among(ctx, u) end)
+        %{id: id, name: name}
+      end
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(delegates, %{topic: "transcripts:test:work"})
+        idle = :sys.get_state(delegates).idle
+        if idle[first.id] && idle[last.id], do: {:ok, idle}
+      end)
+
+    {:ok, state} = Delegates.fix_state(delegates, "main", last.name)
+    assert :ok = Delegates.fix_check(:end, state)
+
+    # Past the idle bound, the pass reaches the first row and is held there.
+    {one, two} = {first.name, last.name}
+    :ok = Hold.arm(mailbox, &match?({:open_to, ^one, _}, &1))
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    Delegates.cue(delegates, %{topic: "transcripts:test:work"})
+    assert_receive {:holding, {:open_to, ^one, _}}, scaled(10_000)
+
+    # The stop waits in the pass's queue; served after the first row, its end is held.
+    :ok = Hold.arm(sessions, &match?({{:stop, ^two, _, _, _}, _}, &1))
+    stop = Task.async(fn -> Delegates.fix(delegates, "main", two, :end, state) end)
+    {:ok, _} = await(fn -> queued_stop(delegates, two) end)
+    :ok = Hold.release(mailbox)
+    assert_receive {:holding, {{:stop, ^two, _, _, _}, _}}, scaled(10_000)
+
+    # The pass steps the second row with its process still idle: it was ended, so no notice.
+    :sys.get_state(delegates)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, last.id)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
+    told = for %{from_agent: "framework", kind: "msg", text: text} <- rows, do: text
+    assert Enum.any?(told, &(&1 =~ "Delegate #{one} is idle with no report"))
+    refute Enum.any?(told, &(&1 =~ "Delegate #{two} is idle"))
+
+    :ok = Hold.release(sessions)
+    assert {:ok, :stopped} = Task.await(stop, scaled(60_000))
+  end
+
+  defp queued_stop(pid, name) do
+    {:messages, messages} = Process.info(pid, :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_call", _, {:fix, _, ^name, :end, _, _}}, &1)),
+      do: {:ok, name}
+  end
+
   defp queued(pid, n) do
     with {:message_queue_len, len} when len >= n <- Process.info(pid, :message_queue_len),
          do: {:ok, len}
@@ -1604,6 +1734,21 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         %{status: "sending"} -> :sending
         %{} = row -> {:ok, row}
         nil -> :none
+      end
+    end)
+  end
+
+  # Brief `u` among several, once delivered.
+  defp delivered_among(ctx, u) do
+    Mailbox.cue(ctx.mailbox, %{topic: "transcripts:test:work", ids: []})
+
+    Enum.find_value(1..20, fn id ->
+      case Mailbox.status(ctx.mailbox, id) do
+        {:ok, %{kind: "brief", status: "delivered"}} = found ->
+          if uuid_of(ctx, found) == u, do: found
+
+        _other ->
+          nil
       end
     end)
   end

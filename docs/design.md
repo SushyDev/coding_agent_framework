@@ -3452,7 +3452,7 @@ that work ends while a turn outside the chain runs (a typed row's, or a person's
 queues its notification into that turn, so no turn of the chain wakes for it. The chain then
 holds progress only, and no turn of it will end to give a report
 (`Transcripts.Fold.reply_to/2`'s `ended_outside`). Only `open_bound:` would settle it, and each
-turn of the chain starts that bound again (a row the waiter brings begins one). So a parent's
+turn of the chain starts that bound again. So a parent's
 stop treats such a chain as one with no reply: while the delegate is idle, its stop ends it,
 `finished` with report `unreported`, as above. A chain whose work is still open, or whose work
 ended with no line of it read yet (its own turn is about to wake), is refused as before. A stop
@@ -3876,7 +3876,12 @@ carries goes as a pointer to its file (F-155, "The launch").
   agent's answer: Claude Code wakes it with that work's `<task-notification>`, and it goes on in
   a new turn (F-543). The report is the reply of the first turn of its chain that ended with no
   such work open; the chain is the brief's turn, then each turn a task's notification began. A
-  person's or a message's turn is not in the chain, and the chain goes on after it. The reply of
+  person's or a message's turn is not in the chain, and the chain goes on after it. A turn the
+  waiter's text begins is that row's, though that text begins with a `<task-notification>` too:
+  its first line holds the row's delivery mark, and its reply answers the row, never the report
+  (F-627, `Delegate.tla`'s `MessageReplyNotReport`). A row queued into a turn of the chain, the
+  brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
+  message in the turn that ends its work still reports (`OwnTurnReports`). The reply of
   a chain's turn that ended with work open goes to the parent at once as progress, under its
   turn's key. The wait has a bound: past `open_bound:` (default 4 h) from `Delegates`'s first
   read of the latest such turn, or at once when its process is gone with the work open, the row
@@ -4449,8 +4454,10 @@ also bounded in time (F-355): a row's step has one budget for all its reads (`ro
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
 goes on to the next row. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
-same budget, with a fix's call served after each, so it too holds a call one row at most. A
-read there that fails or runs out keeps the row's idle state as it was. A restarted `Delegates`
+same budget, with a fix's call served after each, so it too holds a call one row at most. As
+the walk does, it reads each row again at its step and skips one no longer running, so a stop
+served after an earlier row is never told idle with no report (F-627, `Delegate.tla`'s
+`IdleToldRunning`). A read there that fails or runs out keeps the row's idle state as it was. A restarted `Delegates`
 asks `Stream` for no read before its first settle: it reads `Stream`'s rows as last folded,
 `Stream` reads each log on its own interval, and the cue of what it writes settles again.
 A fix's state read asks no fresh read of `Stream`'s logs: a headless

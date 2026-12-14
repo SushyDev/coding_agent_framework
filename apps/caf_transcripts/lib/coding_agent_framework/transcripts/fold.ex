@@ -331,8 +331,11 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   open (F-543). The chain is the turn `mark` began, then each turn a `<task-notification>`
   began: a turn that ended while a background command or subagent of it still ran is not the
   agent's answer, since that work's end wakes it. Another turn (a person's prompt, a waiter's
-  message) is not in the chain, and the chain goes on after it. Work is open at a turn's end
-  when the fold holds it in `shells`, or a subagent in state `:background`.
+  message) is not in the chain, and the chain goes on after it. A turn the waiter's text began
+  is that row's, though its first line holds a `<task-notification>`: that line also holds a
+  `[delivery <uuid>]` mark (F-627). A row queued into a turn of the chain leaves the turn in it,
+  so its reply can still be the report. Work is open at a turn's end when the fold holds it in
+  `shells`, or a subagent in state `:background`.
 
   - `reply`: the last reply that ended a message of the chain's current turn (`stop_reason`
     `end_turn`), or nil;
@@ -443,11 +446,21 @@ defmodule CodingAgentFramework.Transcripts.Fold do
 
   # A later turn: in the chain when a background task's notification began it. The fold goes on,
   # so the work it holds stays open across turns; each turn has a reply of its own.
+  #
+  # F-627 (`Delegate.tla`'s MessageReplyNotReport): the waiter's text begins with a notification
+  # too, and holds a row's mark in the same line; that turn answers the row and is never the
+  # report. A row queued into a turn the agent's own work began is not its first line, so that
+  # turn stays the chain's (OwnTurnReports): a delegate's report turn often takes a message.
   defp next_turn(c, l) do
     fold = line(%{c.fold | last_reply: nil}, l)
-    own = Enum.any?(line_texts(l), &notification/1)
+    texts = line_texts(l)
+    own = Enum.any?(texts, &notification/1) and not Enum.any?(texts, &delivery?/1)
     %{c | fold: fold, i: c.i + 1, in: own, ended: false}
   end
+
+  # A framework row's mark, read as `Transport.Waiter.marks/1` reads it for `turns/2`.
+  defp delivery?(text) when is_binary(text), do: Regex.match?(~r/\[delivery [^\]\s]+\]/, text)
+  defp delivery?(_), do: false
 
   defp chain_answer(c) do
     c = if c.done, do: c, else: turn_over(c, false)

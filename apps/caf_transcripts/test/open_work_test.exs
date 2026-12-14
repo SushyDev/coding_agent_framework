@@ -307,5 +307,34 @@ defmodule CodingAgentFramework.Transcripts.OpenWorkTest do
                  "[delivery b-1]"
                )
     end
+
+    # F-627 (F-622's new-2): the waiter's text begins a turn with a `<task-notification>`, as a
+    # command's end does, but its mark makes the turn that row's, and its reply answers the row.
+    test "a row's turn the waiter began is not the chain's, so its reply is never the report" do
+      waiter =
+        "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n" <>
+          "<system-reminder>\nIs it green?\n\n[delivery m-1]\n</system-reminder>"
+
+      row = line(%{"type" => "user", "message" => %{"content" => waiter}})
+
+      bytes =
+        waited() <>
+          row <>
+          queued_notice("b1", "tu-1", "completed") <> said("m2", "Green.", "r-m") <> turn_end()
+
+      assert {:ok, %{reply: "Still running.", at: nil, ended_outside: true}} =
+               Fold.reply_to(bytes, "[delivery b-1]")
+    end
+
+    test "a row queued into the delegate's own report turn leaves that turn the chain's" do
+      queued = %{"type" => "queued_command", "prompt" => "Is it green?\n\n[delivery m-2]"}
+      into = line(%{"type" => "attachment", "attachment" => queued})
+
+      bytes =
+        waited() <> notice("b1", "tu-1") <> into <> said("m2", "Green.", "r-m") <> turn_end()
+
+      assert {:ok, turn} = Fold.reply_to(bytes, "[delivery b-1]")
+      assert %{reply: "Green.", ended: true, open: [], at: 1, ended_outside: false} = turn
+    end
   end
 end

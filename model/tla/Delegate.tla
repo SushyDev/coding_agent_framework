@@ -106,6 +106,20 @@
 (* row as running (EndedStays). StaleWalk walks the copy the settle read   *)
 (* at its start (`copy`): its process gone, the row reads killed, and      *)
 (* KillSeen resumes a delegate its parent's end answered ok (F-622).      *)
+(* The idle pass after the walk serves stops between its rows too, and   *)
+(* reads each row again at its step, so it tells no idle notice of an     *)
+(* ended delegate (IdleToldRunning). StaleIdle tells from the copy the    *)
+(* pass read at its start: the parent hears "idle with no report" of a    *)
+(* delegate it has just ended (F-627).                                    *)
+(* A turn the waiter's text begins (a person's turn stands for it) is      *)
+(* never the chain's, though that text begins with a                      *)
+(* `<task-notification>`, as an own wake's does: its reply answers the    *)
+(* row and is never the report (MessageReplyNotReport). MessageJoins      *)
+(* counts it in the chain (F-627). A row queued into an own turn leaves   *)
+(* that turn the chain's, so an own turn that ends with no work open is   *)
+(* the report's (OwnTurnReports): the model's own turn stands for one     *)
+(* with a queued row too. QueuedLeaves gives every own turn a queued row  *)
+(* and takes the turn out of the chain, so the report is never read.      *)
 (*                                                                         *)
 (* A delegate idle with no report (F-150, item 14): a turn of its may end *)
 (* with nothing the framework reads as its report (TurnEndsBare: an       *)
@@ -377,6 +391,9 @@ Breaks == {
     "StopUnread",            \* a parent's stop of a delegate with no report ignores a turn not yet read
     "StopNoReply",           \* that stop needs no reply, so progress alone refuses it (F-622)
     "StaleWalk",             \* a settle walks the copy of a row it read at its start (F-622)
+    "StaleIdle",             \* the idle pass tells from the copy of a row it read at its start (F-627)
+    "MessageJoins",          \* a turn the waiter's text began joins the brief's chain (F-627)
+    "QueuedLeaves",          \* an own turn a row was queued into leaves the chain (F-627)
     "EndBeforeDelivery",     \* a finished delegate is ended before its report is delivered
     "ResumeAgain",           \* every kill is resumed, the second too
     "HeldInMemory",          \* a report not yet stored is kept in memory, not in the table
@@ -496,7 +513,7 @@ VARIABLES
     cut,          \* ghost: delegates ended while their live process had something due
     unrep,        \* ghost: delegates a parent's stop ended with no report (F-454)
     copy,         \* in memory: delegates a settle under way read running, ended since by a
-                  \*   stop served between two rows: StaleWalk only (F-622)
+                  \*   stop served between two rows: StaleWalk and StaleIdle only (F-622, F-627)
     endRead,      \* d -> the own end's task read no row open to d, and has not stopped it (F-556)
     answered,     \* d -> rows to d answered to their sender as not delivered (F-556)
     silent,       \* ghost: d -> rows to d written ended with no answer to their sender
@@ -978,7 +995,10 @@ Absorbs(d) ==
 \* closes it: the brief's (proc working) or its own (proc own).
 TurnKept ==
     /\ reportTurn' = [d \in Delegates |->
-                     IF /\ proc[d] \in {"working", "own"} /\ proc'[d] = "idle"
+                     IF /\ \/ proc[d] = "working"
+                           \/ proc[d] = "own" /\ Break # "QueuedLeaves"
+                           \/ Break = "MessageJoins" /\ proc[d] = "person"
+                        /\ proc'[d] = "idle"
                         /\ Closes(d, shell')
                        THEN reply'[d] ELSE reportTurn[d]]
     /\ absorbed' = {d \in Delegates : (d \in absorbed \/ Absorbs(d)) /\ d \notin shell'}
@@ -1217,7 +1237,7 @@ KillSeen(d) ==
     /\ up /\ call[d] = "none" /\ reply[d] = "none"
     /\ \/ status[d] = "running" /\ proc[d] = "dead"
        \* StaleWalk: the copy reads running; its process is gone, as a killed one's is.
-       \/ d \in copy /\ proc[d] = "none"
+       \/ Break = "StaleWalk" /\ d \in copy /\ proc[d] = "none"
     /\ ~Orphaned(d)
     /\ IF resumes[d] = 0 \/ Break = "ResumeAgain"
          THEN /\ Request(d, "resume")
@@ -1246,7 +1266,9 @@ BoundPasses(d) ==
 \* in Mailbox under the state's key, which Mailbox takes once. Nothing is
 \* done to the delegate.
 IdleTold(d) ==
-    /\ up /\ Idle(d) /\ overdue[d] /\ IdleKey(d) \notin keys
+    \* StaleIdle: the pass's copy reads running, and the bound passed before the stop.
+    /\ up /\ (Idle(d) \/ (Break = "StaleIdle" /\ d \in copy)) /\ overdue[d]
+    /\ IdleKey(d) \notin keys
     /\ keys' = keys \cup {IdleKey(d)}
     /\ told' = [told EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<up, restarts, parentVars, delegateVars, stops, wake, callVars, idles, overdue,
@@ -1620,8 +1642,8 @@ EndsKept ==
                           /\ proc[d] \notin {"none", "dead"}
                           /\ ~Idles(d)}
     /\ unrep' = unrep \cup {d \in Delegates : status'[d] = "ended" /\ status[d] = "running"}
-    \* StaleWalk: a row a settle under way read running keeps that copy until its walk.
-    /\ copy' = IF Break = "StaleWalk"
+    \* StaleWalk, StaleIdle: a row a settle under way read running keeps that copy until its step.
+    /\ copy' = IF Break \in {"StaleWalk", "StaleIdle"}
                 THEN {d \in Delegates : status'[d] = "ended" /\ (d \in copy \/ status[d] = "running")}
                 ELSE {}
 
@@ -1908,6 +1930,19 @@ IdleToldOnce == \A d \in Delegates : told[d] <= 1
 \* ... and always once the bound passes while the state lasts: it is told,
 \* or the state ends (a turn starts, a report, or the delegate ends).
 IdleNoticed == \A d \in Delegates : Idle(d) ~> (told[d] >= 1 \/ ~Idle(d))
+
+\* F-627: an idle notice is told only of a running delegate, never of one its parent's stop
+\* ended between two rows of the idle pass.
+IdleToldRunning == [][\A d \in Delegates : told'[d] > told[d] => status[d] = "running"]_vars
+
+\* F-627: a turn the waiter's text began never closes the brief's chain, so its reply is
+\* never the report ...
+MessageReplyNotReport == \A d \in Delegates : reportTurn[d] # "person"
+
+\* ... but an own turn that ends with no work open closes it, a row queued into it or not.
+OwnTurnReports ==
+    [][\A d \in Delegates : proc[d] = "own" /\ proc'[d] = "idle" /\ Closes(d, shell')
+                               => reportTurn'[d] = "own"]_vars
 
 \* A delegate's own turn is told to its parent at most once, whatever
 \* restarts come (F-155) ...
