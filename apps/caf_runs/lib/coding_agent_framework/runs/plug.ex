@@ -114,7 +114,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). The wrapper's host must be one the
   command's entry names; the run goes to the first host from it on that the operator does not
   hold (`Scheduler.held_hosts/2`, F-624, `RemotePlace.tla`'s `NoPlaceOnHeld`) and `held:` does
-  not refuse (the workstation is never away, but it may be held). When every host not held is
+  not refuse (the workstation is never away, but it may be held). A pool member in its quiet
+  window (F-621) is in that read too, so it is passed over as a held host is. When every host
+  not held is
   away or lacking, the run goes to the first of them, as F-304 places the first. A held host is
   never placed: with every host held the run is refused `refused held -`. A placement there
   refused `host_away`, with no job row, goes to the next host not held once. Each move is one

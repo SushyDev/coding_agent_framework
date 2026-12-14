@@ -484,8 +484,8 @@ framework's hooks deciding:
   - **hosts in order** (F-304, `RemotePlace.tla`): an entry may name a list, `host: ["mac",
     "ws"]`, the workstation by its `workstation` name, and the rewrite names the first. The run
     goes to the first host from the wrapper's on that the operator does not hold
-    (`Scheduler.held_hosts/2`, F-624, the workstation's hold too) and `Hosts` does not hold
-    away or lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due
+    (`Scheduler.held_hosts/2`, F-624, the workstation's hold too, and a member in its quiet
+    window, F-621) and `Hosts` does not hold away or lacking (`Hosts.held/2`, from what it keeps, no ssh; a host whose `retry` is due
     is not held). When every host not held is away or lacking, it goes to the first of them,
     as before. A held host is never placed (`RemotePlace.tla`'s `NoPlaceOnHeld`): with every
     host held the run is refused `held`, and the wrapper prints `caf-run: not run (held)`. A
