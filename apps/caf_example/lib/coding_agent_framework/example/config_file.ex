@@ -97,7 +97,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     jobs (F-337): name to `ssh`, the destination ssh reaches it by with the home's ssh config,
     `dir`, the framework's absolute directory there, and optionally `locale`, the UTF-8 locale
     its commands run in when it lacks `C.UTF-8`, and `slots`, the capacity of its `{"slot",
-    name}` resource (1). A host may not take the workstation's name. A host with `"pool":
+    name}` resource (1). A host may not take the workstation's name, but for the workstation's
+    own entry, `{"pool": true}` with optionally `has`, and nothing else: the workstation is
+    then a pool member too (F-619, `Config`'s `workstation_pool`). A host with `"pool":
     true` is a pool host (F-368), which a pool entry's run is granted (F-370), reached as `caf`
     with caf's `PATH` unless its `ssh` names a user (`Hosts.declare/1`, F-380), and `postgres`
     names the file that says where its PostgreSQL server is, an absolute path
@@ -217,7 +219,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, ports} <- ports(data["ports"]),
          {:ok, launch} <- launch(Map.get(data, "launch", %{}), env),
          {:ok, workstation} <- name(data, "workstation", "ws", @agent),
-         {:ok, hosts} <- hosts(Map.get(data, "hosts", %{}), workstation),
+         {:ok, ws_pool, others} <- workstation_pool(Map.get(data, "hosts", %{}), workstation),
+         {:ok, hosts} <- hosts(others, workstation),
          known = [workstation | Map.keys(hosts)],
          {:ok, scheduler} <- scheduler(Map.get(data, "scheduler", %{}), known),
          {:ok, pool} <- pool_beat(Map.get(data, "pool")),
@@ -250,6 +253,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         operator_user: operator_user,
         interval: interval,
         workstation: workstation,
+        workstation_pool: ws_pool,
         hosts: Map.new(hosts, fn {n, h} -> {n, host(n, h, home, programs)} end),
         resources: Map.merge(scheduler.resources, slots(hosts)),
         lease: scheduler.lease,
@@ -365,6 +369,25 @@ defmodule CodingAgentFramework.Example.ConfigFile do
       {:ok, %{resources: resources, lease: lease, job_lease: job_lease, heavy: heavy}}
     end
   end
+
+  # F-619: the workstation's own entry makes it a pool member, and names nothing else: it is
+  # reached with no ssh. `Config.new/1` checks its labels.
+  defp workstation_pool(hosts, workstation) when is_map(hosts) do
+    case Map.pop(hosts, workstation) do
+      {nil, others} ->
+        {:ok, nil, others}
+
+      {%{"pool" => true} = h, others} ->
+        if Map.keys(h) -- ["pool", "has"] == [],
+          do: {:ok, %{has: Map.get(h, "has", [])}, others},
+          else: {:refused, {"hosts." <> workstation, :workstation}}
+
+      {_, _} ->
+        {:refused, {"hosts." <> workstation, :workstation}}
+    end
+  end
+
+  defp workstation_pool(hosts, _workstation), do: {:ok, nil, hosts}
 
   # The other hosts (F-337), each checked for its shape here; `Config.new/1` checks the rest.
   defp hosts(hosts, workstation) when is_map(hosts) do

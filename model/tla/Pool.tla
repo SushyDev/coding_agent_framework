@@ -152,6 +152,27 @@
 (* expiries, placements, other jobs' ends and reads, holds, releases,      *)
 (* restarts and a caller's going get none.                                 *)
 (*                                                                         *)
+(* The workstation as a pool member (F-619, the shape "ws"). Its room is   *)
+(* its heavy slots (`WsRoom`), one ledger with the local heavy leases it   *)
+(* already holds: a pool grant there and a local lease each count every    *)
+(* lease on it, pool and local, in the one step that writes theirs         *)
+(* (`WsRoomHolds`). It has no beat and never expires: its liveness is the  *)
+(* app's. Its veto is the workstation's pressure, which bars the heavy     *)
+(* class, pool runs included, and not a landing. A landing on it is a      *)
+(* local lease of a higher class, and the queue's hold keeps its unit:     *)
+(* while it waits, no heavy grant there, local or pool, takes the unit it  *)
+(* needs (`LandingNotPassed`). A grant there runs the job in the run's     *)
+(* own worktree under the wrapper's own holder, as a local heavy run does: *)
+(* nothing is placed or sent, so it is never refused away nor lost, and   *)
+(* it ends when the wrapper's run ends (`WsEnd`). It writes a fence as any *)
+(* grant does, so a lost job's late result elsewhere is still dropped.     *)
+(* Models CodingAgentFramework.Scheduler (the workstation's member, its    *)
+(* room from the slot's capacity, the leases held and the units reserved,  *)
+(* its pressure veto, and the grant's holder there), its Queue (the hold), *)
+(* CodingAgentFramework.Pool.Place (the workstation ranked as any member), *)
+(* CodingAgentFramework.Jobs (a grant there handed back with nothing run)  *)
+(* and CodingAgentFramework.Runs.Remote (its `granted` line).              *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_Pool_<value>.cfg that TLC must fail.                        *)
 (***************************************************************************)
@@ -163,7 +184,8 @@ CONSTANTS
     Shape      \* "whole": run 2 takes host a whole; "shared": it needs what run 1 does;
                \* "copy": it needs what run 1 does, in run 1's copy; "mixed": as "copy",
                \* with run 1 not alone; "held": run 1 only, host a may be held; "labels":
-               \* as "shared", with run 1 needing a label only host a declares (F-613)
+               \* as "shared", with run 1 needing a label only host a declares (F-613);
+               \* "ws": the workstation is a member beside host b (F-619)
 
 Breaks == {
     "none",
@@ -182,17 +204,23 @@ Breaks == {
     "CopyUnwritten",    \* a lease of a run not alone carries no copy (F-400's rule)
     "GrantWhileHeld",   \* the grant does not read whether the host is held (F-465)
     "HoldInMemory",     \* the hold is in the Scheduler's memory only, lost at a restart
-    "LabelsIgnored"     \* the grant reads the run's other needs but not its labels (F-613)
+    "LabelsIgnored",    \* the grant reads the run's other needs but not its labels (F-613)
+    "WsApart",          \* the workstation's pool grants and local leases each count only their own
+    "LandingRoomTaken"  \* a pool grant on the workstation does not read the units a landing holds
 }
 
 ASSUME Break \in Breaks
 ASSUME MaxGrants \in Nat
-ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels"}
+ASSUME Shape \in {"whole", "shared", "copy", "mixed", "held", "labels", "ws"}
 
 \* The shape "held" (F-465): host a may be held by the operator.
 HeldShape == Shape = "held"
 
-Hosts == {"a", "b"}
+\* The shape "ws" (F-619): the workstation is a member, and host b the one remote member.
+WsShape == Shape = "ws"
+
+\* The remote members, which beat. The workstation is none of them.
+Hosts == IF WsShape THEN {"b"} ELSE {"a", "b"}
 OsOf == [h \in Hosts |-> IF h = "a" THEN "linux" ELSE "macos"]
 CoresOf == [h \in Hosts |-> IF h = "a" THEN 2 ELSE 1]
 MemOf == [h \in Hosts |-> IF h = "a" THEN 4 ELSE 2]
@@ -222,13 +250,21 @@ Whole == [r \in Runs |-> r = 2 /\ WholeShape]
 NeedCores == [r \in Runs |-> 1]
 NeedMemPerCore == [r \in Runs |-> IF r = 1 \/ ~WholeShape THEN 2 ELSE 1]
 NeedMem(r) == NeedCores[r] * NeedMemPerCore[r]
-NeedHas == [r \in Runs |-> IF r = 1 /\ Shape = "labels" THEN {"postgres"} ELSE {}]
+NeedHas == [r \in Runs |-> IF r = 1 /\ Shape \in {"labels", "ws"} THEN {"postgres"} ELSE {}]
+
+\* The workstation (F-619): one heavy slot, the label "postgres", which b lacks, so run 1 goes
+\* only to it and run 2 to either. Its local requests: a landing and a heavy run, each one unit.
+WsRoom == 1
+WsHas == {"postgres"}
+Locals == {"land", "heavy"}
+LocalStates == {"idle", "queued", "held", "done"}
 
 \* idle: not asked; queued; granted: holds a lease, its placement not yet sent; sent: its job
 \* was sent to its host; done: a result was written; refused: at its caller's deadline, or its
 \* placement refused once its caller was gone; lost: its job was ended by a hold that asked
-\* `end`, and its waiter was told `lost held`.
-States == {"idle", "queued", "granted", "sent", "done", "refused", "lost"}
+\* `end`, and its waiter was told `lost held`; local: granted the workstation, where it runs
+\* under its wrapper (F-619).
+States == {"idle", "queued", "granted", "sent", "done", "refused", "lost", "local"}
 
 \* A host's hold: none, held keeping its work, or held with its work ended.
 Holds == {"no", "keep", "end"}
@@ -257,9 +293,14 @@ VARIABLES
     away,    \* h -> a placement found it away since its last beat (the Scheduler's mark)
     tried,   \* h -> the runs whose placement there was refused away since its last beat (a record)
     held,    \* h -> one of Holds: the operator's hold, its `host_holds` row (F-465)
-    seen     \* h -> the grant reads h held: rebuilt from the rows at a restart
+    seen,    \* h -> the grant reads h held: rebuilt from the rows at a restart
+    wsp,     \* the runs whose pool lease on the workstation is unreleased (F-619)
+    lq,      \* n -> one of LocalStates: the workstation's local requests
+    wsveto   \* the workstation's pressure bars the heavy class
 
-vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen>>
+vars == <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held, seen,
+          wsp, lq, wsveto>>
+wsvars == <<wsp, lq, wsveto>>
 
 -----------------------------------------------------------------------------
 
@@ -334,6 +375,9 @@ Init ==
     /\ tried = [h \in Hosts |-> {}]
     /\ held = [h \in Hosts |-> "no"]
     /\ seen = [h \in Hosts |-> FALSE]
+    /\ wsp = {}
+    /\ lq = [n \in Locals |-> "idle"]
+    /\ wsveto = FALSE
 
 \* A run is asked for with its needs, into the one queue. The shape "held" asks run 1 only.
 Ask(r) ==
@@ -341,7 +385,7 @@ Ask(r) ==
     /\ ~HeldShape \/ r = 1
     /\ rq' = [rq EXCEPT ![r] = "queued"]
     /\ waits' = [waits EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* A host registers, first or after it expired, with a first beat.
 Register(h) ==
@@ -350,7 +394,7 @@ Register(h) ==
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
     /\ Cleared(h)
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, leases>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, leases>>
 
 \* The framework beats a live host: renewed, with a new measure.
 Beat(h) ==
@@ -358,14 +402,14 @@ Beat(h) ==
     /\ age' = [age EXCEPT ![h] = 0]
     /\ Measure(h)
     /\ Cleared(h)
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, leases, hs>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, leases, hs>>
 
 \* A beat period passes with no beat.
 Late(h) ==
     /\ hs[h] = "live"
     /\ age[h] = 0
     /\ age' = [age EXCEPT ![h] = 1]
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, leases, hs, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, leases, hs, meas, veto, away, tried>>
 
 \* The next period passes with no beat: the host expires, and every lease whose job was sent
 \* there is lost to its run.
@@ -375,7 +419,7 @@ Expire(h) ==
     /\ hs' = [hs EXCEPT ![h] = "expired"]
     /\ leases' = {IF l.h = h /\ l.st # "granted" THEN [l EXCEPT !.lost = TRUE] ELSE l :
                     l \in leases}
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, age, meas, veto, away, tried>>
 
 \* The expired host passes the bound. Every job sent there has ended on it by then, by its own
 \* timeout, which is the environment's promise the bound rests on.
@@ -383,7 +427,7 @@ Gone(h) ==
     /\ hs[h] = "expired"
     /\ \A l \in On(h) : l.st # "running"
     /\ hs' = [hs EXCEPT ![h] = "gone"]
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, leases, age, meas, veto, away, tried>>
 
 \* A lost lease of a host past the bound is released (`host_lost`), its end never read.
 ReleaseLost(l) ==
@@ -391,7 +435,7 @@ ReleaseLost(l) ==
     /\ l.lost
     /\ hs[l.h] = "gone" \/ Break = "ReleaseEarly"
     /\ leases' = leases \ {l}
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* The grant: one step that reads the host's state and last beat, the run's needs, and the
 \* host's leases, and writes the lease with its host and a new fence. Only a fresh beat counts.
@@ -415,7 +459,7 @@ Grant(r, h) ==
     /\ leases' = leases \cup {[r |-> r, h |-> h, f |-> next, st |-> "granted", lost |-> FALSE,
                                 stop |-> FALSE]}
     /\ meas' = [meas EXCEPT ![h] = @ - NeedCores[r]]
-    /\ UNCHANGED <<held, seen, waits, result, hs, age, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, result, hs, age, veto, away, tried>>
 
 \* The placement on the granted host, sent once the host answers while it is live and its
 \* lease is not marked to end (F-465: Jobs reads the mark just before the start).
@@ -427,7 +471,7 @@ Place(l) ==
     /\ ~l.stop
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "running"]}
     /\ rq' = [rq EXCEPT ![l.r] = "sent"]
-    /\ UNCHANGED <<held, seen, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* The placement refused, nothing sent: `why` "away" when the host did not answer at the send or
 \* is no longer live, which marks it away to the grant until its next beat (not under
@@ -444,14 +488,14 @@ Refuse(l, why) ==
          THEN /\ away' = [away EXCEPT ![l.h] = Break # "AwayUnmarked"]
               /\ tried' = [tried EXCEPT ![l.h] = @ \cup {l.r}]
          ELSE UNCHANGED <<away, tried>>
-    /\ UNCHANGED <<held, seen, waits, fence, result, next, hs, age, meas, veto>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, fence, result, next, hs, age, meas, veto>>
 
 \* A job ends on its host, whether or not the host answers.
 End(l) ==
     /\ l \in leases
     /\ l.st = "running"
     /\ leases' = (leases \ {l}) \cup {[l EXCEPT !.st = "ended"]}
-    /\ UNCHANGED <<held, seen, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* A job's end is read from its host once it answers, and the lease is released. Its result
 \* is written only when its fence is the run's current one; else it is dropped. A run refused
@@ -464,7 +508,7 @@ Read(l) ==
          THEN /\ result' = [result EXCEPT ![l.r] = l.f]
               /\ rq' = [rq EXCEPT ![l.r] = IF @ \in {"queued", "sent"} THEN "done" ELSE @]
          ELSE UNCHANGED <<result, rq>>
-    /\ UNCHANGED <<held, seen, waits, fence, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, fence, next, hs, age, meas, veto, away, tried>>
 
 \* A run whose current lease was lost goes back to the queue while its caller waits, to be
 \* granted again. Under RegrantEarly a host only late is taken as lost.
@@ -475,21 +519,21 @@ Requeue(r) ==
         \/ l.lost
         \/ Break = "RegrantEarly" /\ hs[l.h] = "live" /\ age[l.h] = 1
     /\ rq' = [rq EXCEPT ![r] = "queued"]
-    /\ UNCHANGED <<held, seen, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* A queued run's caller reaches its deadline, or goes: refused, holding nothing.
 Deadline(r) ==
     /\ rq[r] = "queued"
     /\ rq' = [rq EXCEPT ![r] = "refused"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The caller of a granted or sent run stops waiting; its run goes on, and is not granted again.
 Leave(r) ==
     /\ rq[r] \in {"granted", "sent"}
     /\ waits[r]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<held, seen, rq, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, rq, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The operator holds host a (F-465): one write of its row, read by every grant after it.
 \* `how` "end" also marks to end every lease on the host not yet released (every one `leases`
@@ -502,7 +546,7 @@ Hold(h, how) ==
     /\ leases' = IF how = "end"
                    THEN {IF l.h = h THEN [l EXCEPT !.stop = TRUE] ELSE l : l \in leases}
                    ELSE leases
-    /\ UNCHANGED <<rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, hs, age, meas, veto, away, tried>>
 
 \* The operator releases the host: its row goes, and grants go there again. A lease marked to
 \* end stays so.
@@ -510,7 +554,7 @@ Release(h) ==
     /\ held[h] # "no"
     /\ held' = [held EXCEPT ![h] = "no"]
     /\ seen' = [seen EXCEPT ![h] = FALSE]
-    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried>>
 
 \* The Scheduler restarts and reads the hold rows again. Under HoldInMemory nothing is read
 \* back, and the hold is lost. (The away mark's loss at a restart is F-394's, and not modeled
@@ -518,7 +562,7 @@ Release(h) ==
 Restart ==
     /\ HeldShape
     /\ seen' = [h \in Hosts |-> held[h] # "no" /\ Break # "HoldInMemory"]
-    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried,
+    /\ UNCHANGED <<wsp, lq, wsveto, rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried,
                    held>>
 
 \* Jobs reads its lease marked to end while its job runs: it cancels the job (`End`, fair for
@@ -529,7 +573,88 @@ Tell(r) ==
     /\ \E l \in Current(r) : l.stop /\ l.st = "running"
     /\ rq' = [rq EXCEPT ![r] = "lost"]
     /\ waits' = [waits EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+    /\ UNCHANGED <<wsp, lq, wsveto, held, seen, fence, result, next, leases, hs, age, meas, veto, away, tried>>
+
+-----------------------------------------------------------------------------
+\* The workstation as a member (F-619).
+
+\* Its local leases held, and every lease on it. Under WsApart each grant counts only its own
+\* kind: a pool grant the pool's leases there, a local one the local leases.
+LocalHeld == Cardinality({n \in Locals : lq[n] = "held"})
+WsUsed == Cardinality(wsp) + LocalHeld
+PoolCounts == IF Break = "WsApart" THEN Cardinality(wsp) ELSE WsUsed
+LocalCounts == IF Break = "WsApart" THEN LocalHeld ELSE WsUsed
+
+\* The units the queue's hold keeps for a class below the landing: one per landing waiting.
+Reserved == IF lq["land"] = "queued" THEN 1 ELSE 0
+
+\* A local request is asked for on the workstation, into the same queue.
+AskLocal(n) ==
+    /\ WsShape
+    /\ lq[n] = "idle"
+    /\ lq' = [lq EXCEPT ![n] = "queued"]
+    /\ UNCHANGED <<wsp, wsveto>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+\* A local lease: the landing within the room; the heavy run within the room less the landing's
+\* hold, and only while the pressure does not bar the heavy class.
+GrantLocal(n) ==
+    /\ lq[n] = "queued"
+    /\ n = "heavy" => ~wsveto
+    /\ LocalCounts + 1 + (IF n = "heavy" THEN Reserved ELSE 0) <= WsRoom
+    /\ lq' = [lq EXCEPT ![n] = "held"]
+    /\ UNCHANGED <<wsp, wsveto>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+\* A local lease's holder ends, which releases it.
+EndLocal(n) ==
+    /\ lq[n] = "held"
+    /\ lq' = [lq EXCEPT ![n] = "done"]
+    /\ UNCHANGED <<wsp, wsveto>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+\* The pool grants run r the workstation: one step that reads every lease on it and the units the
+\* landing holds, and writes the lease with a new fence. Its pressure vetoes it, as a beat's
+\* veto does a remote member's. Nothing is placed: the run's wrapper runs it.
+GrantWs(r) ==
+    /\ WsShape
+    /\ rq[r] = "queued"
+    /\ waits[r]
+    /\ next <= MaxGrants
+    /\ NeedHas[r] \subseteq WsHas \/ Break \in {"NeedsIgnored", "LabelsIgnored"}
+    /\ ~wsveto \/ Break = "VetoIgnored"
+    /\ PoolCounts + 1 + (IF Break = "LandingRoomTaken" THEN 0 ELSE Reserved) <= WsRoom
+    /\ rq' = [rq EXCEPT ![r] = "local"]
+    /\ fence' = [fence EXCEPT ![r] = next]
+    /\ next' = next + 1
+    /\ wsp' = wsp \cup {r}
+    /\ UNCHANGED <<lq, wsveto>>
+    /\ UNCHANGED <<held, seen, waits, result, leases, hs, age, meas, veto, away, tried>>
+
+\* The run's wrapper ends: its lease is released and its end is the run's, under its fence.
+WsEnd(r) ==
+    /\ r \in wsp
+    /\ wsp' = wsp \ {r}
+    /\ result' = [result EXCEPT ![r] = fence[r]]
+    /\ rq' = [rq EXCEPT ![r] = "done"]
+    /\ UNCHANGED <<lq, wsveto>>
+    /\ UNCHANGED <<held, seen, waits, fence, next, leases, hs, age, meas, veto, away, tried>>
+
+\* The workstation's pressure rises past the heavy class's level, or falls back.
+WsPressure ==
+    /\ WsShape
+    /\ wsveto' = ~wsveto
+    /\ UNCHANGED <<wsp, lq>>
+    /\ UNCHANGED <<rq, waits, fence, result, next, leases, hs, age, meas, veto, away, tried, held,
+                   seen>>
+
+WsNext ==
+    \/ \E n \in Locals : AskLocal(n) \/ GrantLocal(n) \/ EndLocal(n)
+    \/ \E r \in Runs : GrantWs(r) \/ WsEnd(r)
+    \/ WsPressure
 
 Next ==
     \/ \E r \in Runs : Ask(r) \/ Requeue(r) \/ Deadline(r) \/ Leave(r) \/ Tell(r)
@@ -540,10 +665,11 @@ Next ==
     \/ \E h \in Hosts, how \in {"keep", "end"} : Hold(h, how)
     \/ \E h \in Hosts : Release(h)
     \/ Restart
+    \/ WsNext
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ \A r \in Runs : WF_vars(\E h \in Hosts : Grant(r, h)) /\ WF_vars(Deadline(r))
+    /\ \A r \in Runs : WF_vars((\E h \in Hosts : Grant(r, h)) \/ GrantWs(r)) /\ WF_vars(Deadline(r))
     /\ \A r \in Runs : WF_vars(Tell(r))
     /\ \A f \in 1..MaxGrants : WF_vars(\E l \in leases : l.f = f /\ l.stop /\ End(l))
 
@@ -564,6 +690,9 @@ TypeOK ==
     /\ tried \in [Hosts -> SUBSET Runs]
     /\ held \in [Hosts -> Holds]
     /\ seen \in [Hosts -> BOOLEAN]
+    /\ wsp \subseteq Runs
+    /\ lq \in [Locals -> LocalStates]
+    /\ wsveto \in BOOLEAN
 
 \* A result written is the run's current grant's: a lost host's late result never overwrites
 \* a newer one.
@@ -580,7 +709,9 @@ RoomHolds ==
     \A h \in Hosts : CoresIn(On(h)) <= CoresOf[h] /\ MemIn(On(h)) <= MemOf[h]
 
 \* A run has at most one lease it still counts as its grant.
-NoDoubleGrant == \A r \in Runs : Cardinality({l \in leases : l.r = r /\ ~l.lost}) <= 1
+NoDoubleGrant ==
+    \A r \in Runs :
+        Cardinality({l \in leases : l.r = r /\ ~l.lost}) + (IF r \in wsp THEN 1 ELSE 0) <= 1
 
 \* The leases a step adds as granted: a grant's, a fence no lease had before (a hold's mark
 \* changes a lease, and adds none).
@@ -634,6 +765,17 @@ StopEnds ==
     \A f \in 1..MaxGrants :
         (\E l \in leases : l.f = f /\ l.stop /\ l.st = "running")
             ~> ~\E l \in leases : l.f = f /\ l.st = "running"
+
+\* The workstation's leases, pool and local together, never pass its room (F-619).
+WsRoomHolds == WsUsed <= WsRoom
+
+\* A grant on the workstation goes only to a run whose labels it covers, under no veto.
+WsGrantFits == [][\A r \in wsp' \ wsp : NeedHas[r] \subseteq WsHas /\ ~wsveto]_vars
+
+\* A landing waiting on the workstation is never queued behind a pool grant there that came
+\* after it: once such a grant is written, the landing's unit is still free.
+LandingNotPassed ==
+    [][\A r \in wsp' \ wsp : lq["land"] = "queued" => WsUsed' + 1 <= WsRoom]_vars
 
 \* A waiter told `lost held` was told so only for a job a hold ended.
 LostOnlyByHold ==

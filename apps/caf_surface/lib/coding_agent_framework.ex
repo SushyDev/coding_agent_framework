@@ -1522,7 +1522,37 @@ defmodule CodingAgentFramework do
     read = fn -> read_beats(beats) end
     history = &Jobs.Work.history(work, &1)
     has = Hosts.pool_has(c.hosts)
-    [pool: [hosts: hosts, beats: read, history: history, has: has, lost: p.lost]]
+    pool = [hosts: hosts, beats: read, history: history, has: has, lost: p.lost]
+    [pool: pool ++ [workstation: member(c)]]
+  end
+
+  # F-619: the workstation as a pool member: what this machine offers a run, read once at the
+  # start, and the units a grant here takes, a local heavy run's.
+  defp member(%{workstation_pool: nil}), do: nil
+
+  defp member(%{workstation_pool: ws} = c) do
+    %{
+      os: os_name(:os.type()),
+      cores: System.schedulers_online(),
+      mem: total_memory(),
+      has: Map.get(ws, :has, []),
+      units: c.job_lease.heavy
+    }
+  end
+
+  defp os_name({:unix, :darwin}), do: "darwin"
+  defp os_name({:unix, :linux}), do: "linux"
+  defp os_name({_family, name}), do: Atom.to_string(name)
+
+  # Its memory in bytes, `MemTotal` of `/proc/meminfo`; where there is none (macOS), 0, so a
+  # run that declares memory is not granted here (F-619's new-3).
+  defp total_memory do
+    with {:ok, text} <- File.read("/proc/meminfo"),
+         [_, kb] <- Regex.run(~r/^MemTotal:\s+(\d+) kB$/m, text) do
+      String.to_integer(kb) * 1024
+    else
+      _ -> 0
+    end
   end
 
   # A pool job whose start and timeout outlast the pool's `lost` is refused (F-387).

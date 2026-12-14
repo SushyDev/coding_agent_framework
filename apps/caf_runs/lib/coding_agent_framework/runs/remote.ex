@@ -57,6 +57,11 @@ defmodule CodingAgentFramework.Runs.Remote do
     * `{:unknown, {:lost, fence}}` (`Regrant`: the lease lost, its job's row owed, its end the
       row's own, stale once a newer grant holds the run's fence).
 
+  The job asks with `local:`, the wrapper's own holder (F-619): when the pool grants the
+  workstation, a member too, `Jobs.run/6` answers `{:ok, %{local: lease}}` with nothing sent,
+  and the stream ends `granted <lease id>`, as for a local run: the wrapper runs the command
+  in its own worktree under that lease, with no ssh, copy or forwards.
+
   `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
   ends the run `ended unknown lost held` (69), and it is not asked again.
   `{:refused, {:run_ended, job}}`, or a run that has its end before it asks again, ends with
@@ -271,6 +276,8 @@ defmodule CodingAgentFramework.Runs.Remote do
           left = max(st.deadline - now(), 1)
           timeout = Map.get(opts, :pool_timeout, opts.remote_timeout)
           more = [timeout: timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
+          # F-619: a grant on the workstation is held as the wrapper's local run is.
+          more = [local: {"run", st.ask.holder}] ++ more
           read = Map.get(opts, :lease_read)
           more = if read, do: [lease_read: read] ++ more, else: more
           {"#{pool.run}-#{pool.n}", Map.delete(where, :host), more}
@@ -448,6 +455,11 @@ defmodule CodingAgentFramework.Runs.Remote do
     pool = st.pool
 
     case answer do
+      # F-619, `Pool.tla`'s `GrantWs`: the pool granted the workstation, under the wrapper's own
+      # holder. Nothing was sent; the wrapper runs the command here, as a local run.
+      {:ok, %{local: lease}} when pool != nil ->
+        local(st, lease)
+
       # A pool run (F-388, `RemotePlace.tla`'s `Refuse` and `Regrant`): a placement refused after
       # the grant sent nothing, and a lost lease leaves its job to its row; either asks again.
       {:refused, {:placement, why}} when pool != nil ->
@@ -529,6 +541,14 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, why} ->
         done(st, "refused #{Runs.Plug.word(why)} -")
     end
+  end
+
+  # The wrapper's line for a lease of its own, as `Runs.Plug` answers a local run. Its row in
+  # `Runs.Follow` ends with that line: nothing of the run is left to follow there.
+  defp local(st, lease) do
+    line = "granted #{lease.id}"
+    if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
+    last(st.conn, line)
   end
 
   # A sibling's refusal as one word: a cut sync says how (`sync_lock`, `sync_status`, …).

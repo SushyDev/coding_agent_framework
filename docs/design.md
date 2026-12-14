@@ -2336,6 +2336,23 @@ any reply does (new-4).
     `run_ended`. Both compares are one step in `Jobs`' process, so no grant follows the run's
     end, and a late end under the current fence (its caller gone, the run queued again, or its
     new request refused at its deadline) is the run's, handed to `on_late_end` as any late end.
+  - **The workstation as a pool member** (F-619, `Pool.tla`'s shape "ws", `GrantWs`,
+    `WsRoomHolds`, `LandingNotPassed`). The config's workstation entry may say `pool: true`, with
+    `has:` labels (`Config`'s `workstation_pool`), beside at least one pool host. The grant then
+    ranks the workstation with the pool hosts by `Pool.Place.rank/3`, by the same history and
+    labels, and the config's labels and one-host checks (F-613, F-618) count it as a member;
+    its facts are this machine's, read once at the start. Its room is not a beat's: a
+    grant there takes the units of a local heavy run (`job_lease.heavy`), in the grant's one
+    transaction, from the same ledger as every local lease, beside the units a waiting request
+    of a higher class holds. So a local heavy lease and a pool grant never pass its capacity
+    together, and a landing queued on it is never passed by a pool grant asked after it: the
+    hold that keeps a landing ahead of a local heavy run keeps it ahead of the pool too. It has
+    no beat and is never marked lost; its veto is the workstation's pressure check, for the
+    request's class. Only a request that names `local:`, its wrapper's holder, may be granted
+    it: `Runs.Remote` asks so, the lease is written under that holder, `Jobs.run/6` ends the
+    job's row `refused` `local` (it took the run's fence) and answers `{:ok, %{local: lease}}`,
+    and the wrapper reads `granted <lease id>` and runs the command in its own worktree. Nothing
+    is synced, copied or forwarded, and no ssh is made.
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.

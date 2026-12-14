@@ -328,7 +328,10 @@ defmodule CodingAgentFramework.Jobs do
   non-empty string is `{:refused, {:bad, :history}}` before any row. `:run` (F-371): the run the
   job is a grant of, a non-empty string, when its caller grants a run again as a new job ("A
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
-  :run}}` before any row.
+  :run}}` before any row. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
+  caller holds a run on the workstation by. The pool may then grant the workstation, under
+  that holder: nothing is placed or sent, the row ends `refused` with reason `local` (it took
+  the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run.
 
   `:beside` (F-611, F-615, `model/tla/Beside.tla`): absolute paths of sibling checkouts on
   this machine, which a build in the copy reads beside its own top level. The job's copy is a
@@ -430,6 +433,7 @@ defmodule CodingAgentFramework.Jobs do
          # A pool job's copy is known only once the grant names its host: checked there.
          :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
+         :ok <- not_local(jobs, id, ask, lease),
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
          refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
          ready = Keyword.put(opts, :beside, beside),
@@ -788,6 +792,8 @@ defmodule CodingAgentFramework.Jobs do
            # F-400: nor, alone, where another job holds this one's copy, alone or not (F-402).
            copy: copy_key(where),
            alone: Keyword.get(opts, :alone, false) == true,
+           # F-619: the holder a grant on the workstation is written with, its caller's own.
+           local: Keyword.get(opts, :local),
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}
 
@@ -835,6 +841,20 @@ defmodule CodingAgentFramework.Jobs do
         leased(answer, jobs, id, place)
     end
   end
+
+  # F-619, `Pool.tla`'s `GrantWs`: a pool grant on the workstation is held by the caller's own
+  # holder (`:local`), not this row, and its caller runs it there itself. Nothing is placed or
+  # sent: the row, which took the grant and so the run's fence, ends `refused` `local`, and
+  # the lease goes back to the caller.
+  defp not_local(jobs, id, %{where: :pool, local: local}, %{holder: local} = lease)
+       when local != nil do
+    case put(jobs, id, %{state: "refused", reason: "local", retry_at: nil}) do
+      :ok -> {:ok, %{local: lease}}
+      other -> other
+    end
+  end
+
+  defp not_local(_jobs, _id, _ask, _lease), do: :ok
 
   # F-370's new-1: a pool lease is released `host_lost` once its host has been expired for the
   # pool's `lost`; a job that could still run past that would run unleased.

@@ -670,6 +670,47 @@ defmodule CodingAgentFramework.ConfigTest do
              {:refused, {:bad, :heavy, {:no_fit, %{host: "ghost", has: []}, 0}}}
   end
 
+  # F-619: the workstation as a pool member names labels too, which meet a run's needs, and it
+  # needs a pool host beside it.
+  test "workstation_pool: its labels meet a run's needs, beside a pool host" do
+    host_b = Host.ssh("host_b", "/usr/bin/ssh", "me@host_b", "/bin/kill")
+
+    pooled = [
+      pool: %{revision: "abc"},
+      hosts: %{"host_b" => %{host: host_b, dir: "/srv/caf", pool: true}}
+    ]
+
+    heavy = [%{match: "^mix test", class: :heavy, pool: true, needs: %{has: ["gpu"]}}]
+
+    assert new(pooled ++ [heavy: heavy]) == {:refused, {:bad, :heavy, {:unmet, "gpu", 0}}}
+
+    assert {:ok, %Config{workstation_pool: %{has: ["gpu"]}}} =
+             new(pooled ++ [heavy: heavy, workstation_pool: %{has: ["gpu"]}])
+
+    assert {:ok, %Config{}} = new(pooled ++ [workstation_pool: %{}])
+
+    for {ws, why} <- [{%{has: [""]}, :has}, {%{dir: "/x"}, :shape}, {[], :shape}] do
+      assert new(pooled ++ [workstation_pool: ws]) == {:refused, {:bad, :workstation_pool, why}}
+    end
+
+    assert new(workstation_pool: %{}) == {:refused, {:bad, :workstation_pool, :no_pool_host}}
+
+    # F-618's fit check counts the workstation as a member: only it may cover an entry's needs
+    # together, and with neither it nor any one remote host covering them the entry is refused.
+    labeled = put_in(pooled, [:hosts, "host_b", :has], ["browser"])
+    both = [%{match: "^mix test", class: :heavy, pool: true, needs: %{has: ["gpu", "browser"]}}]
+
+    assert {:ok, %Config{}} =
+             new(labeled ++ [heavy: both, workstation_pool: %{has: ["gpu", "browser"]}])
+
+    assert new(labeled ++ [heavy: both, workstation_pool: %{has: ["gpu"]}]) ==
+             {:refused, {:bad, :heavy, {:no_fit, %{host: nil, has: ["gpu", "browser"]}, 0}}}
+
+    # An entry may name the workstation as its host, by the config's name for it.
+    named = [%{match: "^mix test", class: :heavy, pool: true, needs: %{host: "ws", has: ["gpu"]}}]
+    assert {:ok, %Config{}} = new(labeled ++ [heavy: named, workstation_pool: %{has: ["gpu"]}])
+  end
+
   # F-375, F-380's new-5: caf writes only in its home, so a pool entry reached as caf keeps its
   # dir there; an entry that names another user, or is no pool host, is not caf's.
   test "a pool entry reached as caf is refused a dir outside caf's home" do
