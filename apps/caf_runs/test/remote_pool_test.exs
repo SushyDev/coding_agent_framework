@@ -71,7 +71,13 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
          ]}
       )
 
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"),
+         programs: programs(),
+         checkouts: %{"p" => "/src/app_alpha"}}
+      )
 
     on = %{
       "a" => %{hosts: hosts, dir: Path.join(dir, "a")},

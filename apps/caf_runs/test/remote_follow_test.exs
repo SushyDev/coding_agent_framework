@@ -108,7 +108,12 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
        interval: 100}
     end
 
-    copies = fn -> {Copies, dir: Path.join(c.dir, "copies"), programs: programs()} end
+    copies = fn ->
+      {Copies,
+       dir: Path.join(c.dir, "copies"),
+       programs: programs(),
+       checkouts: %{"p" => "/src/app_alpha"}}
+    end
 
     follow = fn ->
       {Runs.Follow, [dir: Path.join(c.dir, "follow"), jobs: find.(:jobs)] ++ c.follow}

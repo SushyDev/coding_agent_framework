@@ -129,14 +129,16 @@ defmodule CodingAgentFramework.Runs do
   wrapper then prints `caf-run: fetch done`, `none`, or `not_fetched <why>`. A run on the
   workstation ignores them.
 
-  **Siblings beside** (F-611, `model/tla/Beside.tla`). `caf-run --beside <checkout>`, repeated,
-  names absolute paths of checkouts on this machine that the command's build reads beside its
-  own top level. Before the job, each is synced into the copy named by its last folder, beside
-  the run's copy on the host (`Jobs.run/6`'s `beside:`). One out of shape, named as the run's
-  own copy, or named twice ends the run `refused bad_beside:<why> -`; a sibling whose take or
-  sync is refused ends it `refused beside:<name>:<why> -`. Either way nothing ran, and the
-  wrapper prints `caf-run: not run (<reason>)` and exits 75. A run on the workstation ignores
-  them, since the checkouts are already there.
+  **Siblings beside** (F-611, F-615, `model/tla/Beside.tla`). `caf-run --beside <checkout>`,
+  repeated, names absolute paths of checkouts on this machine that the command's build reads
+  beside its own top level. The run's copy on the host is a group: the command runs in its own
+  tree, named as the project's checkout folder, and before the job each sibling is synced into
+  the tree named by its last folder beside it (`Jobs.run/6`'s `beside:`). One out of shape,
+  named as the project's checkout folder, or named twice ends the run
+  `refused bad_beside:<why> -`; a sibling whose sync is refused ends it
+  `refused beside:<name>:<why> -`. Either way nothing ran, and the wrapper prints
+  `caf-run: not run (<reason>)` and exits 75. A run on the workstation ignores them, since the
+  checkouts are already there.
 
   **Hosts in order** (F-304, `model/tla/RemotePlace.tla`). An entry may name several hosts,
   `host: ["mac", "ws"]`, the workstation by its config name; the rewrite names the first. The

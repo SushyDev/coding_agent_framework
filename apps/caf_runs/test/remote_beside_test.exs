@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Runs.RemoteBesideTest do
-  # Sibling checkouts beside a run's copy (F-611, Beside.tla), end to end: the agent's wrapper
+  # Sibling checkouts in a run's group (F-611, F-615, Beside.tla), end to end: the agent's wrapper
   # names them with `--beside`, the plug runs the command on the other host as a job, and each
-  # sibling is synced beside the run's copy before the job starts. The host is a test sshd of
+  # sibling is synced beside the run's own tree before the job starts. The host is a test sshd of
   # this test's own on 127.0.0.1 (TestSshd), whose "remote host" is this machine.
   use ExUnit.Case, async: true
 
@@ -22,7 +22,15 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
     sshd = TestSshd.start(Path.join(dir, "sshd"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"),
+         programs: programs(),
+         checkouts: %{"p" => "/src/app_alpha"}}
+      )
+
     hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
     late = fn _late_end -> :ok end
     opts = [dir: Path.join(dir, "jobs"), copies: copies, hosts: hosts, on_late_end: late]
@@ -37,7 +45,8 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
       host: "ws",
       policy: runs,
       jobs: fn -> jobs end,
-      where: fn "fix-1", _cwd -> {:ok, %{project: "p", name: "fix-1", worktree: wt}} end,
+      # Each agent's copy is named as the agent, so two agents have two groups.
+      where: fn agent, _cwd -> {:ok, %{project: "p", name: agent, worktree: wt}} end,
       away: 5_000,
       poll: 50,
       beat: 200
@@ -67,9 +76,9 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
   # The call as Claude Code runs it once the policy rewrote it, with `--beside` for each of
   # `beside`, in the agent's worktree.
-  defp wrapped(c, id, command, beside) do
+  defp wrapped(c, id, command, beside, agent \\ "fix-1") do
     pre = Runs.pre_tool_use(c.runs, nil)
-    event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: id}
+    event = %{agent: agent, tool_name: "Bash", tool_use_id: id}
 
     {:allow, updated_input: %{"command" => line}} =
       pre.(Map.put(event, :tool_input, %{"command" => command}))
@@ -81,24 +90,49 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     Shell.run(host(), program!(:sh), ["-c", sh], timeout: 60_000)
   end
 
+  # The run's group on the host: the agent's copy of project "p".
+  defp group(c, agent), do: Path.join([c.dir, "box", "copies", "p", agent])
+
   test "the wrapper's argument loop takes --beside as a case arm", c do
     assert File.read!(Runs.wrapper(c.runs)) =~ ~r/\n\s+--beside\) /
   end
 
-  test "StartsAfterSiblings: the command on the host reads each sibling beside its copy", c do
-    a = checkout(c, "lib_a", "from a\n")
-    b = checkout(c, "lib_b", "from b\n")
-    command = ": mix test; #{program!(:cat)} ../lib_a/lib.txt ../lib_b/lib.txt"
+  test "StartsAfterSiblings: the command on the host reads each sibling beside its tree", c do
+    a = checkout(c, "lib_beta", "from beta\n")
+    b = checkout(c, "lib_gamma", "from gamma\n")
+    command = ": mix test; #{program!(:cat)} ../lib_beta/lib.txt ../lib_gamma/lib.txt"
 
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_b1", command, [a, b])
     assert out =~ "caf-run: started on box (job run-toolu_b1)\n"
-    assert out =~ "from a\nfrom b\n"
+    assert out =~ "from beta\nfrom gamma\n"
     assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_b1")
+    # One turn, the group's, given back; no row per sibling.
+    assert [%{name: "fix-1", state: "free", holder: nil}] = Copies.turns(c.copies)
+  end
 
-    for name <- ["lib_a", "lib_b"] do
-      assert %{state: "free", holder: nil} =
-               Enum.find(Copies.turns(c.copies), &(&1.name == name))
+  test "ResolvesInGroup: a sibling's build finds the own tree at ../<checkout name>", c do
+    a = checkout(c, "lib_beta", "from beta\n")
+    # As a sibling's build does: it changes into its own checkout and reads its neighbor by the
+    # project's checkout name, which is not the worktree's.
+    command = ": mix test; cd ../lib_beta && #{program!(:cat)} ../app_alpha/a.txt lib.txt"
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_b6", command, [a])
+    assert out =~ "one\nfrom beta\n"
+    assert File.ls!(group(c, "fix-1")) |> Enum.sort() == ["app_alpha", "lib_beta"]
+  end
+
+  test "OneRunPerGroup: two runs of one project get two groups, each with its sibling", c do
+    a = checkout(c, "lib_beta", "from beta\n")
+    command = ": mix test; #{program!(:cat)} ../lib_beta/lib.txt"
+
+    for {agent, id} <- [{"fix-1", "toolu_b7"}, {"fix-2", "toolu_b8"}] do
+      assert {:ok, %{status: 0, output: out}} = wrapped(c, id, command, [a], agent)
+      assert out =~ "from beta\n"
+      assert File.read!(Path.join([group(c, agent), "lib_beta", "lib.txt"])) == "from beta\n"
+      assert File.read!(Path.join([group(c, agent), "app_alpha", "a.txt"])) == "one\n"
     end
+
+    assert ["fix-1", "fix-2"] = Copies.turns(c.copies) |> Enum.map(& &1.name) |> Enum.sort()
   end
 
   test "a sibling that is not a checkout refuses the run, named, and nothing ran", c do
@@ -113,16 +147,18 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     refute out =~ "started on"
     refute File.exists?(marker)
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_b2")
+    # The group's turn went back, so the next run of the worktree is not refused.
+    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
   end
 
-  test "a sibling named as the run's copy, a relative one or a duplicate is refused before any row",
+  test "a sibling named as the own checkout, a relative one or a duplicate is refused before any row",
        c do
-    a = checkout(c, "lib_a", "a\n")
-    other = Path.join([c.dir, "elsewhere", "lib_a"])
+    a = checkout(c, "lib_beta", "a\n")
+    other = Path.join([c.dir, "elsewhere", "lib_beta"])
 
     for {beside, why, id} <- [
-          {[Path.join(c.dir, "fix-1")], "own", "toolu_b3"},
-          {["lib_a"], "path", "toolu_b4"},
+          {[Path.join(c.dir, "app_alpha")], "own", "toolu_b3"},
+          {["lib_beta"], "path", "toolu_b4"},
           {[a, other], "duplicate", "toolu_b5"}
         ] do
       assert {:ok, %{status: 75, output: out}} = wrapped(c, id, ": mix test", beside)

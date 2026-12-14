@@ -85,7 +85,12 @@ defmodule CodingAgentFramework.Runs.RemoteStopTest do
        interval: 100}
     end
 
-    copies = fn -> {Copies, dir: Path.join(c.dir, "copies"), programs: programs()} end
+    copies = fn ->
+      {Copies,
+       dir: Path.join(c.dir, "copies"),
+       programs: programs(),
+       checkouts: %{"p" => "/src/app_alpha"}}
+    end
 
     children = [
       child(c.tab, :listener, fn -> listener end, @bound + 5_000),

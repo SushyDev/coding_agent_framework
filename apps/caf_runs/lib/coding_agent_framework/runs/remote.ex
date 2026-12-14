@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.Runs.Remote do
   wrapper's `--fetch` names (F-304), relative to the worktree, which `Jobs.run/6` brings back
   once the end is read (its `fetch:`); the end line says how, `fetch done`, `fetch none` or
   `fetch not_fetched <why>`, and `ended unknown` means nothing came back. The checkouts the
-  wrapper's `--beside` names (F-611) go to the job as its `beside:`, synced beside the copy
+  wrapper's `--beside` names (F-611) go to the job as its `beside:`, synced beside its own tree
   before it. A run no agent asks
   for (the app's own, F-304) is placed by the wrapper's directory instead, when that is a
   folder the framework knows (`Runs.folder/2`), and refused `no_worktree` elsewhere.

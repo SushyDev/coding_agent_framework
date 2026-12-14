@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   doctest CodingAgentFramework.Copies.Table
   doctest CodingAgentFramework.Copies.GitConfig
-  doctest CodingAgentFramework.Copies, only: [git_env: 1, beside: 2]
+  doctest CodingAgentFramework.Copies, only: [git_env: 1, beside: 2, place: 1, tree: 1]
 
   import CodingAgentFramework.TestHost
 
@@ -53,7 +53,13 @@ defmodule CodingAgentFramework.CopiesTest do
     copies = start_supervised!({Copies, dir: Path.join(dir, "local"), programs: programs()})
 
     copy = fn programs, name ->
-      %{programs: programs, dir: Path.join(dir, programs.host.name), project: "p", name: name}
+      %{
+        programs: programs,
+        dir: Path.join(dir, programs.host.name),
+        project: "p",
+        name: name,
+        tree: "p"
+      }
     end
 
     %{
@@ -80,7 +86,7 @@ defmodule CodingAgentFramework.CopiesTest do
       )
 
   defp files(copy) do
-    {:ok, {path, _}} = Copies.place(copy)
+    {:ok, {path, _}} = Copies.tree(copy)
 
     for f <- Path.wildcard(Path.join(path, "**"), match_dot: true),
         File.regular?(f),
@@ -109,7 +115,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   # The copy is a checkout of the worktree: its head and its status are the worktree's.
   defp assert_checkout(c, copy) do
-    {:ok, {path, _}} = Copies.place(copy)
+    {:ok, {path, _}} = Copies.tree(copy)
     assert git_in(c, path, ["rev-parse", "HEAD"]) == git_in(c, c.wt, ["rev-parse", "HEAD"])
     status = git_in(c, c.wt, ["status", "--porcelain"])
     assert git_in(c, path, ["status", "--porcelain"]) == status
@@ -118,7 +124,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   # A stand-in that holds the copy's lock on its host, as the host side of another sync would.
   defp hold_lock(c, copy) do
-    {:ok, {path, lock}} = Copies.place(copy)
+    {:ok, {path, lock}} = Copies.tree(copy)
     File.mkdir_p!(Path.dirname(path))
     holder = Path.join(c.dir, "holder")
     File.mkdir_p!(holder)
@@ -140,7 +146,7 @@ defmodule CodingAgentFramework.CopiesTest do
       file = Path.join(c.wt, "a.txt")
       assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
       assert {:ok, _} = sync(c, copy, "r1")
-      {:ok, {path, _}} = Copies.place(copy)
+      {:ok, {path, _}} = Copies.tree(copy)
       assert File.read!(Path.join(path, "a.txt")) == "one\n"
       assert {:ok, :given} = Copies.give_back(c.copies, copy, "r1")
 
@@ -168,7 +174,7 @@ defmodule CodingAgentFramework.CopiesTest do
       assert {:ok, %{record: record}} = sync(c, copy, "r1", fetch: ["a.txt", "none.txt"])
       assert %{"a.txt" => %{size: 7, hash: _, mtime: _}, "none.txt" => :absent} = record
       assert files(copy) == MapSet.new(~w(.gitignore a.txt lib/b.txt u.txt))
-      {:ok, {path, _}} = Copies.place(copy)
+      {:ok, {path, _}} = Copies.tree(copy)
       assert File.read!(Path.join(path, "a.txt")) == "edited\n"
       assert {:ok, :given} = Copies.give_back(c.copies, copy, "r1")
 
@@ -197,7 +203,7 @@ defmodule CodingAgentFramework.CopiesTest do
       commit(c, "second")
       synced(c, copy, "r2")
       assert assert_checkout(c, copy) == ""
-      {:ok, {path, _}} = Copies.place(copy)
+      {:ok, {path, _}} = Copies.tree(copy)
       assert git_in(c, path, ["rev-parse", "HEAD~1"]) == before
       assert git_in(c, path, ["log", "--format=%s"]) == "second\nfirst\n"
     end
@@ -219,7 +225,7 @@ defmodule CodingAgentFramework.CopiesTest do
       # The worktree's own index is read, never written.
       assert File.read!(index) == before
       assert assert_checkout(c, copy) == "M  a.txt\n M lib/b.txt\nA  n.txt\n?? u.txt\n"
-      {:ok, {path, _}} = Copies.place(copy)
+      {:ok, {path, _}} = Copies.tree(copy)
       assert git_in(c, path, ["diff", "--cached"]) == git_in(c, c.wt, ["diff", "--cached"])
       assert git_in(c, path, ["diff"]) == git_in(c, c.wt, ["diff"])
     end
@@ -238,7 +244,7 @@ defmodule CodingAgentFramework.CopiesTest do
 
   test "StartsOnCheckout: an index equal to the head pushes no index commit", c do
     synced(c, c.remote, "r1")
-    {:ok, {path, _}} = Copies.place(c.remote)
+    {:ok, {path, _}} = Copies.tree(c.remote)
     assert commits(c, path) == 1
     refute index_ref?(c, path)
 
@@ -274,7 +280,7 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
     assert {:refused, {:index, 128, out}} = sync(c, c.remote, "r1")
     assert out =~ "a.txt"
-    {:ok, {path, _}} = Copies.place(c.remote)
+    {:ok, {path, _}} = Copies.tree(c.remote)
     refute File.exists?(path)
   end
 
@@ -285,7 +291,7 @@ defmodule CodingAgentFramework.CopiesTest do
     File.write!(Path.join(wt, "x.txt"), "x\n")
     assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
     assert {:ok, _} = Copies.sync(c.copies, c.remote, "r1", wt, timeout: 10_000, lock_wait: 5_000)
-    {:ok, {path, _}} = Copies.place(c.remote)
+    {:ok, {path, _}} = Copies.tree(c.remote)
     assert git_in(c, path, ["status", "--porcelain"]) == "?? x.txt\n"
 
     assert {_, 1} =
@@ -313,7 +319,7 @@ defmodule CodingAgentFramework.CopiesTest do
                sync(c, c.remote, "r2", timeout: scaled(2_000), lock_wait: scaled(200))
 
       assert elem(reason, 0) in [:git, :status]
-      {:ok, {path, _}} = Copies.place(c.remote)
+      {:ok, {path, _}} = Copies.tree(c.remote)
 
       refute File.exists?(Path.join(path, "lib/new.txt"))
 
@@ -332,7 +338,7 @@ defmodule CodingAgentFramework.CopiesTest do
     synced(c, c.remote, "r1")
     File.rm!(Path.join(c.wt, "lib/b.txt"))
     synced(c, c.remote, "r2")
-    {:ok, {path, _}} = Copies.place(c.remote)
+    {:ok, {path, _}} = Copies.tree(c.remote)
     refute File.exists?(Path.join(path, "lib/b.txt"))
     assert File.dir?(Path.join(path, ".git"))
     assert assert_checkout(c, c.remote) == " D lib/b.txt\n"
@@ -352,7 +358,7 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :taken} = Copies.take(c.copies, copy, "r1")
     assert {:refused, {:sync, {:git, :push, _, out}}} = sync(c, copy, "r1")
     assert out =~ "unknown command"
-    {:ok, {path, _}} = Copies.place(copy)
+    {:ok, {path, _}} = Copies.tree(copy)
     refute File.exists?(Path.join(path, "a.txt"))
 
     {:ok, none} = Programs.new(c.remote_programs.host, Map.delete(paths, :git))
@@ -469,7 +475,7 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:refused, {:turn_held, "r1"}} = Copies.remove(c.copies, c.remote, timeout: 5_000)
     {:ok, :given} = Copies.give_back(c.copies, c.remote, "r1")
     assert {:ok, :removed} = Copies.remove(c.copies, c.remote, timeout: 5_000)
-    {:ok, {path, _}} = Copies.place(c.remote)
+    {:ok, {path, _}} = Copies.tree(c.remote)
     refute File.exists?(path)
     assert Copies.turns(c.copies) == []
   end

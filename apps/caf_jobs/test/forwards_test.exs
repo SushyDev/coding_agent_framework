@@ -23,7 +23,15 @@ defmodule CodingAgentFramework.Jobs.ForwardsTest do
 
     sshd = TestSshd.start(Path.join(dir, "sshd"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"),
+         programs: programs(),
+         checkouts: %{"p" => "/src/app_alpha"}}
+      )
+
     hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
     test = self()
 

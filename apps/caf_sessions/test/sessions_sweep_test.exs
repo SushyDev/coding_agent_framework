@@ -241,7 +241,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
           nested = %{copy | name: name}
           if name != "c5", do: synced!(ctx, nested, path)
           {:ok, {folder, _lock}} = Copies.place(nested)
-          assert File.exists?(Path.join(folder, ".gitignore"))
+          assert File.exists?(Path.join([folder, "app_alpha", ".gitignore"]))
           folder
         end
 
@@ -259,7 +259,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     test "the sweep removes the tree, then its copy on the other host, each an act", ctx do
       {path, copy} = copied!(ctx, "c1", "unit/c1")
       {:ok, {folder, _lock}} = Copies.place(copy)
-      assert File.exists?(Path.join(folder, ".gitignore"))
+      assert File.exists?(Path.join([folder, "app_alpha", ".gitignore"]))
 
       assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c1"])
       assert {:ok, [tree]} = settled(ctx, 1)
@@ -274,9 +274,10 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     test "a host that refuses keeps the copy, failed; the next sweep removes it", ctx do
       {path, copy} = copied!(ctx, "c2", "unit/c2")
       {:ok, {folder, _lock}} = Copies.place(copy)
-      # A folder its files cannot leave: rm runs and refuses.
-      File.chmod!(folder, 0o555)
-      on_exit(fn -> File.chmod(folder, 0o755) end)
+      # A tree its files cannot leave: rm runs and refuses.
+      tree = Path.join(folder, "app_alpha")
+      File.chmod!(tree, 0o555)
+      on_exit(fn -> File.chmod(tree, 0o755) end)
 
       assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
       assert {:ok, [%{outcome: "verified"}]} = settled(ctx, 1)
@@ -284,10 +285,10 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert %{outcome: "failed", reason: reason} = act
       assert ["rm", 1 | _] = JSON.decode!(reason)
       refute File.exists?(path)
-      assert File.exists?(Path.join(folder, ".gitignore"))
+      assert File.exists?(Path.join(tree, ".gitignore"))
 
       # The cause cleared, the next sweep finds the tree absent and tries the copy again.
-      File.chmod!(folder, 0o755)
+      File.chmod!(tree, 0o755)
       assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
       assert {:ok, [_, %{outcome: "verified"}]} = settled(ctx, 2, "remove_copy")
       assert {:ok, [_]} = settled(ctx, 1)
@@ -333,7 +334,9 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       launch = tree_launch(ctx, branch)
       assert {:ok, _} = Sessions.start(ctx.copier, name, ctx.account, launch)
       path = Path.join(ctx.root, name)
+      # The copy is a group; the tree synced into it is the checkout's, by its folder name.
       copy = %{programs: ctx.mac, dir: Path.join(ctx.dir, "mac"), project: "app", name: name}
+      copy = Map.put(copy, :tree, "app_alpha")
       assert {:ok, :taken} = Copies.take(ctx.copies, copy, "job-" <> name)
       sync = [timeout: 10_000, lock_wait: 5_000]
       assert {:ok, _} = Copies.sync(ctx.copies, copy, "job-" <> name, path, sync)

@@ -55,8 +55,8 @@ defmodule CodingAgentFramework.Copies.GitEnvTest do
       wt: wt,
       other: other,
       copies: copies,
-      local: Map.merge(copy.(programs()), %{project: "p", name: "w"}),
-      remote: Map.merge(copy.(remote), %{project: "p", name: "w"})
+      local: Map.merge(copy.(programs()), %{project: "p", name: "w", tree: "p"}),
+      remote: Map.merge(copy.(remote), %{project: "p", name: "w", tree: "p"})
     }
   end
 
@@ -69,7 +69,7 @@ defmodule CodingAgentFramework.Copies.GitEnvTest do
       assert {:ok, %{files: 1}} = sync(c, copy, "r1")
       assert {:ok, :given} = Copies.give_back(c.copies, copy, "r1")
 
-      {:ok, {path, _}} = Copies.place(copy)
+      {:ok, {path, _}} = Copies.tree(copy)
       assert git(path, ["rev-parse", "HEAD"]) == git(c.wt, ["rev-parse", "HEAD"])
       assert git(path, ["status", "--porcelain"]) == ""
       assert File.read!(Path.join(path, "wt.txt")) == "wt\n"

@@ -575,9 +575,9 @@ defmodule CodingAgentFramework do
       its `released_at` is when its process was seen ended.
     * `job`: for a lease whose holder is a job, nil otherwise or when its row is gone: `%{id,
       host, argv, worktree, dir, log, state, code, reason}`. `argv` is the command (nil for a
-      row written before it was kept), `dir` the copy it runs in and `log` its log, both paths
-      on `host`, which `Jobs.log/4` reads. `state` and `code` are `Jobs.Table`'s: its end is
-      `exited` with `code`, `timedout`, `canceled` or `lost`.
+      row written before it was kept), `dir` the tree it runs in (its project's checkout name in
+      its copy) and `log` its log, both paths on `host`, which `Jobs.log/4` reads. `state` and
+      `code` are `Jobs.Table`'s: its end is `exited` with `code`, `timedout`, `canceled` or `lost`.
     * `copies`: the first 200 copies by host, project and name, `%{host, project, name, path,
       state, holder}`; `holder` is the run that holds its turn.
     * `resources`: each resource's `%{capacity: n, held: n, waiting: n}`, keyed as the config
@@ -698,10 +698,13 @@ defmodule CodingAgentFramework do
 
   defp job_of(_c, _lease, _jobs), do: nil
 
-  # A path on the row's host, as `Copies.place/1` and `Copies.Held.context/3` make it.
+  # The job's own tree on the row's host, as `Copies.Held.context/4` makes it: the copy's group
+  # holds each tree at its checkout's folder name.
   defp copy_path(c, %{host: host, project: project, name: name}) do
     with d when is_binary(d) <- host_dir(c, host),
-         {:ok, {path, _lock}} <- Copies.place(%{dir: d, project: project, name: name}),
+         {:ok, repo} when is_binary(repo) <- Map.fetch(checkouts(c), project),
+         copy = %{dir: d, project: project, name: name, tree: Path.basename(repo)},
+         {:ok, {path, _lock}} <- Copies.tree(copy),
          do: path,
          else: (_ -> nil)
   end
@@ -2154,7 +2157,9 @@ defmodule CodingAgentFramework do
          fn _ -> {Hosts, hosts: c.hosts, dir: Config.path(c, "parts/hosts"), pool: c.pool} end},
         {:copies,
          fn _ ->
-           {Copies, [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++ git(c)}
+           {Copies,
+            [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
+              [checkouts: checkouts(c)] ++ git(c)}
          end},
         {:jobs,
          fn pid ->
@@ -2451,6 +2456,11 @@ defmodule CodingAgentFramework do
       nil -> Runs.folder(known, cwd)
       _agent -> Sessions.Agents.place(w.agents, agent)
     end
+  end
+
+  # Each project's checkout path, whose last folder names its own tree in every copy (F-615).
+  defp checkouts(c) do
+    for {name, data} <- c.projects, into: %{}, do: {name, Mains.project(c.home, name, data).repo}
   end
 
   # The folders a run no agent asks for may be placed by, each root resolved once (F-307).

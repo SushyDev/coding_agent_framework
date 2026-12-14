@@ -47,7 +47,8 @@ defmodule CodingAgentFramework.Copies.Held do
         }
 
   @doc """
-  The context of the program `where` names: its host's programs, its copy and the copy's path,
+  The context of the program `where` names: its host's programs, its copy (the group `where.copy`
+  with the project's own tree, `Copies.own_tree/2`) and `path`, the own tree's folder (F-615),
   a `Holder` of `<dir>/<kind>` on the host whose shell runs wait `timeout` ms and its records
   (`procs`, a `Holder.Process`; the host's programs then name ps, kill and sleep), `dir` and `base`
   (`<dir>/<kind>/<name>`, for the caller's own files). `config` holds `:hosts`, each host's
@@ -70,11 +71,14 @@ defmodule CodingAgentFramework.Copies.Held do
           {:ok, ctx} | {:refused, term} | {:unknown, term}
   def context(%{hosts: hosts, copies: copies}, where, timeout, mode \\ :reach) do
     with {:ok, %{programs: programs, dir: dir} = on} <- host(hosts, where.host, mode, timeout),
-         copy = %{programs: programs, dir: dir, project: where.project, name: where.copy},
-         {:ok, {path, _lock}} <- Copies.place(copy),
+         group = %{programs: programs, dir: dir, project: where.project, name: where.copy},
+         {:ok, _group} <- Copies.place(group),
          kind_dir = Path.join(dir, where.kind),
          {:ok, holder} <- Holder.new(programs, kind_dir, timeout: timeout),
-         {:ok, procs} <- Holder.Process.new(programs, holder) do
+         {:ok, procs} <- Holder.Process.new(programs, holder),
+         {:ok, tree} <- Copies.own_tree(copies, where.project),
+         copy = Map.put(group, :tree, tree),
+         {:ok, {path, _lock}} <- Copies.tree(copy) do
       {:ok,
        %{
          copies: copies,
@@ -201,23 +205,22 @@ defmodule CodingAgentFramework.Copies.Held do
   gives the turn back. Options: `:sync_timeout` (60 s), `:lock_wait` (30 s), `:reaper` and
   `:fetch` for the sync; `:clear`, paths on the host.
 
-  `:beside` (F-611, `model/tla/Beside.tla`), as `Copies.beside/2` answers it: sibling
-  checkouts, each synced first, in order, into its own copy of the project on the host,
-  `%{ctx.copy | name: name}`, under that copy's turn and lock as any sync, with the same
-  timeout and lock wait. A sibling's turn goes back once its sync completed, since nothing
-  starts in it; a cut sync keeps it as `Copies` does. A sibling whose take or sync is refused
-  refuses the run `{:refused, {:beside, name, reason}}`, handed to `refused` first, before the
-  run's own copy is taken; a sync refused before it began gives the turn back at once.
+  `:beside` (F-611, F-615, `model/tla/Beside.tla`), as `Copies.beside/2` answers it: sibling
+  checkouts, each synced first, in order, into its own tree of the run's group on the host,
+  `%{ctx.copy | tree: name}`, beside the run's own tree, under the group's one turn and lock,
+  with the same timeout and lock wait. A sibling whose sync is refused refuses the run
+  `{:refused, {:beside, name, reason}}`, handed to `refused` first, before the run's own tree
+  is synced. A sync of any tree refused before it began gives the group's turn back at once
+  (`Beside.tla`'s `Unready`); a cut one keeps it as `Copies` does.
   """
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def ready(ctx, worktree, opts, refused) do
     sync_opts = copy_opts(opts) ++ [fetch: Keyword.get(opts, :fetch, [])]
 
-    with :ok <- siblings(ctx, Keyword.get(opts, :beside, []), copy_opts(opts), refused),
-         {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
-         {:ok, synced} <-
-           refuse(refused, Copies.sync(ctx.copies, ctx.copy, ctx.run, worktree, sync_opts)),
+    with {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
+         :ok <- siblings(ctx, Keyword.get(opts, :beside, []), copy_opts(opts), refused),
+         {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          :ok <- Copies.starting(ctx.copies, ctx.copy, ctx.run),
          do: {:ok, synced}
@@ -240,11 +243,12 @@ defmodule CodingAgentFramework.Copies.Held do
     |> Enum.reject(&is_nil(elem(&1, 1)))
   end
 
-  # Each sibling in turn; the first refused or unknown ends the run, named.
+  # Each sibling in turn, in the group whose turn the run holds; the first refused or unknown
+  # ends the run, named.
   defp siblings(ctx, beside, opts, refused) do
     Enum.reduce_while(beside, :ok, fn %{name: name, path: path}, :ok ->
-      case sibling(ctx, %{ctx.copy | name: name}, path, opts) do
-        :ok -> {:cont, :ok}
+      case sync(ctx, %{ctx.copy | tree: name}, path, opts ++ [fetch: []]) do
+        {:ok, _} -> {:cont, :ok}
         {:refused, why} -> {:halt, refuse(refused, {:refused, {:beside, name, why}})}
         {:unknown, why} -> {:halt, {:unknown, {:beside, name, why}}}
       end
@@ -252,21 +256,19 @@ defmodule CodingAgentFramework.Copies.Held do
   end
 
   # A sync's own refusal (`{:sync, _}`) has settled the turn: freed, or kept while its host side
-  # may still take the lock. Any other came before the sync began, so the turn is still `taken`
-  # and goes back here (Beside.tla's Unready): a sibling is every run's of the project.
-  defp sibling(ctx, copy, path, opts) do
-    with {:ok, :taken} <- Copies.take(ctx.copies, copy, ctx.run) do
-      case Copies.sync(ctx.copies, copy, ctx.run, path, opts ++ [fetch: []]) do
-        {:ok, _} ->
-          with {:ok, :given} <- Copies.give_back(ctx.copies, copy, ctx.run), do: :ok
+  # may still take the lock. Any other came before the sync began, so the turn is still the
+  # run's and goes back here (Beside.tla's Unready), as nothing started.
+  defp sync(ctx, copy, worktree, opts) do
+    case Copies.sync(ctx.copies, copy, ctx.run, worktree, opts) do
+      {:ok, _} = synced ->
+        synced
 
-        {:refused, {:sync, _}} = refused ->
-          refused
+      {:refused, {:sync, _}} = refused ->
+        refused
 
-        other ->
-          Copies.give_back(ctx.copies, copy, ctx.run)
-          other
-      end
+      other ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        other
     end
   end
 

@@ -6,7 +6,8 @@ defmodule CodingAgentFramework.Copies.Table do
   `state` is `free`, or the turn's: `taken`, `syncing` (until the sync's answer), `synced`,
   `starting` (the caller is sending its start), or `cut` (a cut sync's turn, kept until `until`,
   wall-clock ms, when its host side can no longer take the lock). `holder` names the run that
-  holds the turn. `sent` is every path a sync may have written into the copy, NUL-separated.
+  holds the turn. `sent` is every path a sync may have written into the copy, NUL-separated, each
+  relative to the group's folder: `<tree>/<path>` (F-615).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Copies.Table.open(path)

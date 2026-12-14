@@ -85,7 +85,12 @@ defmodule CodingAgentFramework.ServicesTest do
     File.chmod!(Path.join(dir, "ssh"), 0o755)
     box = Host.ssh("box", Path.join(dir, "ssh"), "box", program!(:kill))
     {:ok, remote} = Programs.new(box, programs().paths)
-    copies = start_supervised!({Copies, dir: Path.join(dir, "copies"), programs: programs()})
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"), programs: programs(), checkouts: %{"web" => "/src/web"}}
+      )
 
     hosts = %{
       "test" => %{programs: programs(), dir: Path.join(dir, "ws")},

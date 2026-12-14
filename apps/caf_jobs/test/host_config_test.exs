@@ -64,7 +64,8 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
          dir: Path.join(dir, "copies"),
          programs: programs(),
          git_config: Path.join(dir, "work.gitconfig"),
-         homes: [work_home]}
+         homes: [work_home],
+         checkouts: %{"p" => "/src/app_alpha"}}
       )
 
     hosts = %{

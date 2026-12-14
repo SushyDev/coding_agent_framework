@@ -330,13 +330,16 @@ defmodule CodingAgentFramework.Jobs do
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
   :run}}` before any row.
 
-  `:beside` (F-611, `model/tla/Beside.tla`): absolute paths of sibling checkouts on this
-  machine, which a build in the copy reads beside its own top level. Each is synced into the
-  copy of the project named by its last folder, `<dir>/copies/<project>/<name>` on the job's
-  host, before the job's own copy (`CodingAgentFramework.Copies.Held.ready/4`). One out of
-  shape, named as the job's own copy, or named twice is `{:refused, {:bad_beside, path, why}}`
-  before any row (`CodingAgentFramework.Copies.beside/2`); a sibling whose take or sync is
-  refused refuses the job `{:refused, {:beside, name, reason}}`, and nothing ran.
+  `:beside` (F-611, F-615, `model/tla/Beside.tla`): absolute paths of sibling checkouts on
+  this machine, which a build in the copy reads beside its own top level. The job's copy is a
+  group, `<dir>/copies/<project>/<copy>` on its host, and the job runs in its own tree there,
+  named as the project's checkout folder (`CodingAgentFramework.Copies.own_tree/2`). Each
+  sibling is synced into the tree of the group named by its last folder, before the job's own
+  tree, under the group's turn (`CodingAgentFramework.Copies.Held.ready/4`). One out of shape,
+  named as the project's own tree, or named twice is `{:refused, {:bad_beside, path, why}}`
+  before any row (`CodingAgentFramework.Copies.beside/2`), and so is a project with no
+  checkout, `{:refused, {:no_checkout, project}}`; a sibling whose sync is refused refuses the
+  job `{:refused, {:beside, name, reason}}`, and nothing ran.
 
   `:forwards` (F-330, `CodingAgentFramework.Jobs.Forwards`): sockets of this machine the job
   reaches on its host, each `%{unix: path, env: env}` or `%{tcp: {host, port}, env: env}`,
@@ -416,8 +419,8 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.check(db),
          :ok <- history_key(history),
          :ok <- run_name(run),
-         {:ok, beside} <- Copies.beside(Keyword.get(opts, :beside, []), where.name),
          {:ok, config} <- call(jobs, :config),
+         {:ok, beside} <- beside(config, where, Keyword.get(opts, :beside, [])),
          {:ok, digest} <- digest(db, config.instance, id, worktree),
          {:ok, ask} <- lease_request(config, id, where, opts),
          :ok <- pool_bound(config, ask, start + timeout),
@@ -1144,6 +1147,13 @@ defmodule CodingAgentFramework.Jobs do
   defp run_name(nil), do: :ok
   defp run_name(run) when is_binary(run) and run != "", do: :ok
   defp run_name(_), do: {:refused, {:bad, :run}}
+
+  # F-615: a sibling is checked against the project's own tree, the name it would take in the
+  # group, before any row; a project with no checkout has no group and is refused here.
+  defp beside(config, where, paths) do
+    with {:ok, own} <- Copies.own_tree(config.copies, where.project),
+         do: Copies.beside(paths, own)
+  end
 
   # Each named path is relative and stays inside the worktree.
   defp named(paths) do
