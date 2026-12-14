@@ -409,6 +409,20 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     refute File.exists?(ran)
     assert %{state: "refused", host: "b", reason: why} = row(c, job)
     assert why =~ tail
+    api_example(stage, reason, out, why)
+  end
+
+  # One exchange as a line the proof's reader finds in the run's log: the wrapper's stream and
+  # exit for a pool run refused at `stage`, and its job row's reason.
+  defp api_example(stage, reason, out, why) do
+    exchange = %{
+      "name" => "pool run refused at #{stage}: #{reason}",
+      "request" => "caf-run --pool heavy <id> fix-1 -- ': suite', granted b, #{stage} failing",
+      "response" => %{"exit" => 75, "stream" => out, "row_reason" => why},
+      "at" => "apps/caf_runs/test/remote_pool_test.exs"
+    }
+
+    IO.puts("api_example: " <> JSON.encode!(exchange))
   end
 
   test "an entry with a host keeps its path; the pool's entry rules", c do
