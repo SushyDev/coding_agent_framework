@@ -73,7 +73,7 @@ defmodule CodingAgentFramework.Copies do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Host, Programs, Shell}
-  alias CodingAgentFramework.Copies.{GitConfig, Table}
+  alias CodingAgentFramework.Copies.{GitConfig, Setup, Table}
 
   @call 5_000
   @fetch_prefix ".caf-fetch-"
@@ -147,9 +147,10 @@ defmodule CodingAgentFramework.Copies do
   "copies"}`, with no ids, since a copy is keyed by three columns (`Copies.Table.meta/0`);
   `:git_config`, the global git config file this machine's jobs read, which each sync to
   another host copies there (F-358; without it, the host's file names no keys); `:homes`,
-  the directories of this machine a copied value may not name (`Copies.GitConfig`); and
+  the directories of this machine a copied value may not name (`Copies.GitConfig`);
   `:checkouts`, each project's checkout path, whose last folder names the project's own tree in
-  each of its groups (`own_tree/2`; without it, no project has one).
+  each of its groups (`own_tree/2`; without it, no project has one); and `:setups`, each
+  project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -209,6 +210,56 @@ defmodule CodingAgentFramework.Copies do
   @spec own_tree(GenServer.server(), String.t()) ::
           {:ok, String.t()} | {:refused, term} | {:unknown, term}
   def own_tree(copies, project), do: call(copies, {:own_tree, project})
+
+  @doc """
+  The setup steps `:setups` declares for `project` (F-617, `Copies.Setup`): `{:ok, setup}`, or
+  `{:ok, nil}` for a project with none.
+  """
+  @spec setup_of(GenServer.server(), String.t()) :: {:ok, map | nil} | {:unknown, term}
+  def setup_of(copies, project), do: call(copies, {:setup_of, project})
+
+  @doc """
+  Runs one setup step (`Copies.Setup.plan/3`'s) in the copy's tree, for `run`, which holds the
+  group's turn after its trees are synced (F-617, `model/tla/CopySetup.tla`). The step's host
+  side runs under the group's lock, as a sync's does, and the turn's row reads `syncing` while
+  it is under way. Options: `:timeout` (ms), the step's bound; `:lock_wait` (ms); `:env`, the
+  host's variables (`Held.context/4`'s `env`); `:reaper`.
+
+  Answers `{:ok, :ran}` or `{:ok, :skipped}` (its marker held the digest), the turn still the
+  run's. Otherwise `{:refused, {:setup, tree, reason}}`, the turn settled as after a sync: a
+  side that has exited (`{:exit, status, tail}`, `{:no_key, path}`, `{:lock, ms}`, `{:marker,
+  tail}`) gives it back, and one that may still run (`{:timeout, ms}` or another cut) keeps it
+  until it can no longer take the lock. A copy with no tree, or a host that lacks a program
+  (`{:no_program, names}`), is refused before anything is sent, the turn left as it was.
+
+      {:ok, :ran} = Copies.setup(copies, %{copy | tree: "lib_beta"}, "job-7", step,
+        timeout: 600_000, lock_wait: 30_000, env: [])
+  """
+  @spec setup(GenServer.server(), copy, run, Setup.planned(), keyword) ::
+          {:ok, :ran | :skipped} | {:refused, term} | {:unknown, term}
+  def setup(copies, copy, run, step, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+    wait = Keyword.fetch!(opts, :lock_wait)
+    # As a sync's: the side is sent now and waits at most `wait` for the lock.
+    until = System.os_time(:millisecond) + timeout + wait
+
+    with {:ok, {path, lock}} <- tree(copy),
+         {:ok, {group, _lock}} <- place(copy),
+         {:ok, paths} <- Programs.take(copy.programs, Setup.needs()),
+         {:ok, _} <- call(copies, {:begin, key(copy), run, until, copy.tree, :keep}) do
+      at = %{tree: path, group: group, lock: lock}
+      words = Setup.words(paths, step, at, wait, Keyword.get(opts, :env, []))
+      run_opts = [timeout: timeout] ++ Keyword.take(opts, [:reaper])
+
+      {how, answer} =
+        case copy.programs.host |> Shell.run(paths.env, words, run_opts) |> Setup.outcome(wait) do
+          {:ok, done} -> {:synced, {:ok, done}}
+          {how, reason} -> {how, {:refused, {:setup, copy.tree, reason}}}
+        end
+
+      with :ok <- call(copies, {:finish, key(copy), run, how, copy.tree, :keep}), do: answer
+    end
+  end
 
   @doc """
   The sibling trees a run names (F-611, F-615, `model/tla/Beside.tla`), checked before
@@ -791,6 +842,7 @@ defmodule CodingAgentFramework.Copies do
       git = %{git_config: Keyword.get(opts, :git_config), homes: Keyword.get(opts, :homes, [])}
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
+      state = Map.put(state, :setups, Keyword.get(opts, :setups, %{}))
       {:ok, Map.merge(state, git)}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -845,6 +897,17 @@ defmodule CodingAgentFramework.Copies do
     {:reply, answer, s}
   end
 
+  # A setup step (F-617) begins only once the trees are synced, and changes no sent paths.
+  defp handle_request({:setup_of, project}, _from, s),
+    do: {:reply, {:ok, Map.get(s.setups, project)}, s}
+
+  defp handle_request({:begin, key, run, until, _tree, :keep}, _from, s) do
+    with_turn(s, key, run, ["synced"], fn row ->
+      put(s, key, %{row | state: "syncing", until: until})
+      {:ok, []}
+    end)
+  end
+
   defp handle_request({:begin, key, run, until, tree, current}, _from, s) do
     with_turn(s, key, run, ["taken", "synced"], fn row ->
       {previous, others} = sent(row.sent, tree)
@@ -857,6 +920,9 @@ defmodule CodingAgentFramework.Copies do
   defp handle_request({:finish, key, run, how, tree, current}, _from, s) do
     with_turn(s, key, run, ["syncing"], fn row ->
       case how do
+        :synced when current == :keep ->
+          put(s, key, %{row | state: "synced"})
+
         :synced ->
           {_previous, others} = sent(row.sent, tree)
           sent = Enum.join(others ++ in_tree(tree, current), <<0>>)

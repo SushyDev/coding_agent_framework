@@ -2159,7 +2159,7 @@ defmodule CodingAgentFramework do
          fn _ ->
            {Copies,
             [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
-              [checkouts: checkouts(c)] ++ git(c)}
+              [checkouts: checkouts(c), setups: setups(c)] ++ git(c)}
          end},
         {:jobs,
          fn pid ->
@@ -2461,6 +2461,11 @@ defmodule CodingAgentFramework do
   # Each project's checkout path, whose last folder names its own tree in every copy (F-615).
   defp checkouts(c) do
     for {name, data} <- c.projects, into: %{}, do: {name, Mains.project(c.home, name, data).repo}
+  end
+
+  # Each project's setup steps in its copies (F-617), as `Config.new/1` checked them.
+  defp setups(c) do
+    for {name, %{copy_setup: setup}} when setup != nil <- c.projects, into: %{}, do: {name, setup}
   end
 
   # The folders a run no agent asks for may be placed by, each root resolved once (F-307).

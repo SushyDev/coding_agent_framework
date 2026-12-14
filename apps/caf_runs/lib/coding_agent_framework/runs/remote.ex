@@ -521,6 +521,11 @@ defmodule CodingAgentFramework.Runs.Remote do
       {:refused, {:beside, name, why}} ->
         done(st, "refused beside:#{name}:#{beside_word(why)} -")
 
+      # F-617: a setup step that failed (`exit`), found no key file (`no_key`), missed the lock
+      # (`lock`) or was cut (`timeout`, …); nothing of the job ran.
+      {:refused, {:setup, tree, why}} ->
+        done(st, "refused setup:#{tree}:#{Runs.Plug.word(why)} -")
+
       {:refused, why} ->
         done(st, "refused #{Runs.Plug.word(why)} -")
     end

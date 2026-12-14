@@ -23,12 +23,27 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     sshd = TestSshd.start(Path.join(dir, "sshd"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
 
+    # F-617: a sibling `lib_delta` whose step installs, and `lib_bad` whose step fails.
+    install = [program!(:sh), "-c", "echo installed > installed"]
+    fail = [program!(:sh), "-c", "echo no registry; exit 3"]
+
+    setups = %{
+      "p" => %{
+        timeout: 30_000,
+        beside: %{
+          "lib_delta" => [%{dir: ".", argv: install, key: ["lib.txt"]}],
+          "lib_bad" => [%{dir: ".", argv: fail, key: ["lib.txt"]}]
+        }
+      }
+    }
+
     copies =
       start_supervised!(
         {Copies,
          dir: Path.join(dir, "copies"),
          programs: programs(),
-         checkouts: %{"p" => "/src/app_alpha"}}
+         checkouts: %{"p" => "/src/app_alpha"},
+         setups: setups}
       )
 
     hosts = %{"box" => %{programs: remote, dir: Path.join(dir, "box")}}
@@ -148,6 +163,31 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     refute File.exists?(marker)
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_b2")
     # The group's turn went back, so the next run of the worktree is not refused.
+    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
+  end
+
+  test "StartsSetUp: a sibling's setup step runs before the command, which reads what it made",
+       c do
+    a = checkout(c, "lib_delta", "from delta\n")
+    command = ": mix test; #{program!(:cat)} ../lib_delta/installed"
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_s1", command, [a])
+    assert out =~ "installed\n"
+    assert File.exists?(Path.join([group(c, "fix-1"), ".caf-setup", "lib_delta", "0"]))
+    assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
+  end
+
+  test "a sibling's failing setup step refuses the run, named, and nothing ran", c do
+    a = checkout(c, "lib_bad", "from bad\n")
+    marker = Path.join(c.dir, "ran")
+
+    assert {:ok, %{status: 75, output: out}} =
+             wrapped(c, "toolu_s2", ~s(: mix test; : > "#{marker}"), [a])
+
+    assert out =~ "caf-run: not run (setup:lib_bad:exit)\n"
+    refute File.exists?(marker)
+    refute File.exists?(Path.join([group(c, "fix-1"), ".caf-setup", "lib_bad", "0"]))
+    assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_s2")
     assert [%{name: "fix-1", state: "free"}] = Copies.turns(c.copies)
   end
 
