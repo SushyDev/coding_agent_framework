@@ -91,6 +91,15 @@
 (* longer reads `shell`, which an own turn after the report's may hold for *)
 (* ever (ReportArrives fails).                                             *)
 (*                                                                         *)
+(* The chain's work may end while a turn outside the chain runs (F-622):   *)
+(* a person's, which stands here for a typed row's. Its notification joins *)
+(* that turn, so no turn of its own wakes, and no turn of the chain ends   *)
+(* to close it (`absorbed`). Its replies are all progress, never a report, *)
+(* and only the app's bound settles it, which each turn of the chain       *)
+(* starts again (a row the waiter brought begins one). A parent's stop     *)
+(* then ends it as unreported, at once (EndHasWayOut); StopNoReply refuses *)
+(* it for ever, as the code did before.                                    *)
+(*                                                                         *)
 (* A delegate idle with no report (F-150, item 14): a turn of its may end *)
 (* with nothing the framework reads as its report (TurnEndsBare: an       *)
 (* interactive turn with no reply text, say), and nothing is due to it.   *)
@@ -359,6 +368,7 @@ CONSTANTS
 Breaks == {
     "none",
     "StopUnread",            \* a parent's stop of a delegate with no report ignores a turn not yet read
+    "StopNoReply",           \* that stop needs no reply, so progress alone refuses it (F-622)
     "EndBeforeDelivery",     \* a finished delegate is ended before its report is delivered
     "ResumeAgain",           \* every kill is resumed, the second too
     "HeldInMemory",          \* a report not yet stored is kept in memory, not in the table
@@ -483,6 +493,8 @@ VARIABLES
     \* F-543: the report's turn
     reportTurn,        \* the transcript: d -> the first turn of its report's chain that ended with
                   \*   no background work open: "none", "brief" or "own"
+    absorbed,     \* the transcript: delegates whose chain's background work ended in a turn outside
+                  \*   the chain (F-622), so no turn of the chain will close it
     \* F-593: a start a whole restart cut
     prior,        \* table: d -> the row's call was made under an earlier start id
     early,        \* ghost: d -> its start was settled at once, before its deadline
@@ -508,7 +520,7 @@ endVars == <<bound, cut, unrep, endRead, answered, silent>>
 cutVars == <<prior, early>>
 histVars == <<hist, histRun, repair>>
 notHist == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars,
-             seatVars, endVars, reportTurn, cutVars>>
+             seatVars, endVars, reportTurn, absorbed, cutVars>>
 vars == <<notHist, histVars>>
 
 \* The parent's process Mailbox sees: one number per process.
@@ -645,7 +657,7 @@ Init ==
     /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {}
     /\ endRead = [d \in Delegates |-> FALSE]
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
-    /\ reportTurn = [d \in Delegates |-> "none"]
+    /\ reportTurn = [d \in Delegates |-> "none"] /\ absorbed = {}
     /\ prior = [d \in Delegates |-> FALSE] /\ early = [d \in Delegates |-> FALSE]
     /\ hist = [d \in Delegates |-> IF d \in Leaked THEN 1 ELSE 0]
     /\ histRun = hist
@@ -944,13 +956,22 @@ Closes(d, sh) ==
     /\ status[d] \in {"starting", "running", "resuming"} /\ reportTurn[d] = "none"
     /\ d \notin sh
 
+\* F-622: the chain's background work ends while a turn outside the chain runs
+\* (a person's here, which stands for a typed row's too): its notification joins
+\* that turn, so no turn of its own wakes for it, and no turn of the chain will
+\* end to close it. The state holds until a turn leaves work open again.
+Absorbs(d) ==
+    /\ status[d] = "running" /\ reportTurn[d] = "none"
+    /\ d \in shell /\ d \notin shell' /\ proc[d] = "person" /\ proc'[d] = "person"
+
 \* F-543: each step keeps `reportTurn`, but a turn of the chain that ends and
 \* closes it: the brief's (proc working) or its own (proc own).
 TurnKept ==
-    reportTurn' = [d \in Delegates |->
-                IF /\ proc[d] \in {"working", "own"} /\ proc'[d] = "idle"
-                   /\ Closes(d, shell')
-                  THEN reply'[d] ELSE reportTurn[d]]
+    /\ reportTurn' = [d \in Delegates |->
+                     IF /\ proc[d] \in {"working", "own"} /\ proc'[d] = "idle"
+                        /\ Closes(d, shell')
+                       THEN reply'[d] ELSE reportTurn[d]]
+    /\ absorbed' = {d \in Delegates : (d \in absorbed \/ Absorbs(d)) /\ d \notin shell'}
 
 Settle(d, s) ==
     /\ status' = [status EXCEPT ![d] = Outcome(d, s)]
@@ -1080,8 +1101,10 @@ TurnEndsBare(d) ==
 
 \* A background command of its own ends and wakes it: a turn that answers no
 \* message (F-155). Its row may still be running, its report not yet read.
+\* A command whose end another turn read wakes nothing (F-622).
 OwnWakes(d) ==
     /\ proc[d] = "idle" /\ status[d] \in {"running", "finished"} /\ woken[d] < MaxWakes
+    /\ d \notin absorbed
     /\ proc' = [proc EXCEPT ![d] = "own"]
     /\ woken' = [woken EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
@@ -1285,11 +1308,16 @@ DelegateEnds(d) ==
 \* event held): never a turn's report not yet read. StopUnread drops that last guard, and
 \* the stop then drops a report the framework was about to read (NoReportLost). A parent's
 \* choice, so the step has no fairness.
+\* F-622: a chain whose work ended in a turn outside it (`absorbed`) has replies, but each is
+\* progress, and no turn of it will end to give a report: the stop ends it too. StopNoReply
+\* keeps F-454's guard alone, and the stop is refused for ever (EndHasWayOut).
 StopUnreported(d) ==
     /\ up /\ status[d] = "running" /\ call[d] = "none"
     /\ proc[d] \in {"idle", "stalled"} /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
     /\ ~Stored(d) /\ d \notin held
-    /\ (reply[d] = "none" /\ d \notin stops) \/ Break = "StopUnread"
+    /\ \/ reply[d] = "none" /\ d \notin stops
+       \/ Break # "StopNoReply" /\ d \in absorbed /\ reportTurn[d] = "none"
+       \/ Break = "StopUnread"
     /\ status' = [status EXCEPT ![d] = "ended"]
     /\ proc' = [proc EXCEPT ![d] = "none"]
     /\ shell' = shell \ {d}
@@ -1588,7 +1616,7 @@ C(A) == A /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered,
 \* framework takes Delegates' memory of it too.
 Next ==
     \/ FrameworkDies /\ SeatRestart /\ bound' = [d \in Delegates |-> FALSE]
-       /\ UNCHANGED <<cut, unrep, reportTurn, endRead, answered, silent>>
+       /\ UNCHANGED <<cut, unrep, reportTurn, absorbed, endRead, answered, silent>>
        \* A repair that finds no history row running writes nothing: it is no step.
        /\ repair' = (\E d \in Delegates : histRun[d] > 0) /\ UNCHANGED <<hist, histRun>>
     \/ Steps /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
@@ -1596,8 +1624,9 @@ Next ==
     \/ \E d \in Delegates : C(CutSettled(d))
     \/ \E d \in Delegates : Seat(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<answered, silent>>
                             /\ UNCHANGED <<cutVars, histVars>>
-    \/ \E d \in Delegates : BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>
-    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>
+    \/ \E d \in Delegates : BoundPasses437(d)
+                            /\ UNCHANGED <<reportTurn, absorbed, cutVars, histVars>>
+    \/ \E d \in Delegates : EndRead(d) /\ UNCHANGED <<reportTurn, absorbed, cutVars, histVars>>
     \/ \E d \in Delegates : Strand(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<cutVars, histVars>>
     \/ \E d \in Delegates : StartAgain(d) /\ UNCHANGED seatVars /\ EndsKept /\ TurnKept
                             /\ UNCHANGED <<answered, silent>> /\ StartIdKept
@@ -1641,9 +1670,9 @@ Fairness ==
          /\ WF_vars(E(MessageMarked(d))) /\ WF_vars(E(MessageTaken(d)))
          /\ WF_vars(E(MessageTurnEnds(d)))
          \* F-437: Delegates' wake at the bound.
-         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>)
+         /\ WF_vars(BoundPasses437(d) /\ UNCHANGED <<reportTurn, absorbed, cutVars, histVars>>)
          \* F-556: the own end's read, and Mailbox's pass over an ended delegate's rows.
-         /\ WF_vars(EndRead(d) /\ UNCHANGED <<reportTurn, cutVars, histVars>>)
+         /\ WF_vars(EndRead(d) /\ UNCHANGED <<reportTurn, absorbed, cutVars, histVars>>)
          /\ WF_vars(RowsEnded(d) /\ EndsKept /\ TurnKept /\ UNCHANGED <<cutVars, histVars>>)
          \* F-608: the Scheduler's release of a history row's lease.
          /\ WF_vars(ReleaseHistory(d))
@@ -1671,7 +1700,7 @@ TypeOK ==
     /\ startRel \in [Delegates -> BOOLEAN] /\ turnHeld \in [Delegates -> Nat]
     /\ reply \in [Delegates -> {"none", "brief", "person", "own"}]
     /\ rsrc \in [Delegates -> {"none", "brief", "person", "own", "open", "bound"}]
-    /\ reportTurn \in [Delegates -> {"none", "brief", "own"}]
+    /\ reportTurn \in [Delegates -> {"none", "brief", "own"}] /\ absorbed \subseteq Delegates
     /\ call \in [Delegates -> {"none", "start", "resume", "lease"}]
     /\ sched \in [Delegates -> {"none", "queued"}] /\ owed \in [Delegates -> BOOLEAN]
     /\ atOnce \in [Delegates -> BOOLEAN] /\ startTold \in [Delegates -> Nat]
@@ -1713,8 +1742,22 @@ ReportKept ==
                                                                            \/ d \in unrep
 
 \* F-454: a parent's stop of a delegate with no report never drops a report: no turn of it
-\* had ended with a reply the framework could still read, and none is stored after.
-NoReportLost == \A d \in unrep : reply[d] = "none" /\ ~Stored(d)
+\* had ended with a reply the framework could still read, and none is stored after. F-622:
+\* a chain whose work another turn's end read had replies, all progress, never a report.
+NoReportLost ==
+    \A d \in unrep : /\ \/ reply[d] = "none"
+                        \/ d \in absorbed /\ reportTurn[d] = "none"
+                     /\ ~Stored(d)
+
+\* F-622: a parent's end of an idle delegate whose chain no turn will close goes at once, as
+\* unreported: never refused for ever. Its report cannot come, so the end has no other way
+\* out but the app's bound, which a turn of the chain starts again (a row the waiter brought).
+Wedged(d) ==
+    /\ up /\ status[d] = "running" /\ call[d] = "none"
+    /\ proc[d] \in {"idle", "stalled"} /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
+    /\ ~Stored(d) /\ d \notin held
+    /\ d \in absorbed /\ reportTurn[d] = "none"
+EndHasWayOut == \A d \in Delegates : Wedged(d) => ENABLED StopUnreported(d)
 
 \* A killed delegate is resumed at most once, and a second kill is reported,
 \* not retried. A row failed with no resume is one whose agent row was taken (F-542).
@@ -1775,15 +1818,16 @@ OneMessagePerProcess == \A d \in Delegates : taken[d] <= resumed[d] + 1
 
 \* Every finished delegate's report, and a second kill's report too, reaches
 \* the parent's transcript: as a call's answer or by the waiter or the typed
-\* write. The one exception is a call's write to a client that gave up by
-\* its own limit, under ClientLeaves.
+\* write. The exceptions: a call's write to a client that gave up by
+\* its own limit, under ClientLeaves, and a delegate its parent's stop ended unreported,
+\* which has none to send: its replies were all progress (F-622).
 ReportArrives ==
     \A d \in Delegates : (reply[d] # "none" \/ status[d] = "failed")
-                           ~> (D!InTx(d) \/ <<d, "left">> \in lost)
+                           ~> (D!InTx(d) \/ <<d, "left">> \in lost \/ d \in unrep)
 
-\* With the cap (no ClientLeaves), there is no exception.
+\* With the cap (no ClientLeaves), there is no other exception.
 ReportArrivesUnderCap ==
-    \A d \in Delegates : (reply[d] # "none" \/ status[d] = "failed") ~> D!InTx(d)
+    \A d \in Delegates : (reply[d] # "none" \/ status[d] = "failed") ~> (D!InTx(d) \/ d \in unrep)
 
 \* A delegate whose report is delivered ends by itself, with no stop (F-437), unless something
 \* is due to it or a turn runs: a row to it (which goes in first or, refused a seat, waits for
@@ -1848,8 +1892,9 @@ TurnToldOnce == \A t \in Turns : ownTold[t] <= 1
 \* ... never as its report, unless it closed the report's chain (F-543) ...
 TurnNotReport == \A d \in Delegates : rsrc[d] = "own" => reportTurn[d] = "own"
 
-\* ... and always: every own turn that ended is told.
-TurnNoticed == \A t \in Turns : t \in ownDone ~> ownTold[t] >= 1
+\* ... and always: every own turn that ended is told, but a progress turn of a delegate its
+\* parent's stop ended unreported first, which the stop does not wait for (F-622).
+TurnNoticed == \A t \in Turns : t \in ownDone ~> (ownTold[t] >= 1 \/ t[1] \in unrep)
 
 \* F-543: a report is never the reply of a turn that ended with background
 \* work open ...

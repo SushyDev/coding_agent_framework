@@ -48,6 +48,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox}
   alias CodingAgentFramework.ScreenStandIn
   alias CodingAgentFramework.{Sessions, SessionsSetup, Tmux, Transcripts, Usage}
+  alias CodingAgentFramework.Transcripts.Fold
   alias CodingAgentFramework.Delegates.{Table, Turn}
   alias CodingAgentFramework.Sessions.{Agents, Dialog}
   alias CodingAgentFramework.Sessions.Turn, as: SessionsTurn
@@ -472,6 +473,74 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
     assert text =~ "its process is gone while background work it started was still open"
+  end
+
+  # F-622, `Delegate.tla`'s `absorbed` and EndHasWayOut. The brief's turn ended with its work
+  # open, then the work ended while a turn outside the chain ran (a typed message's or a
+  # person's prompt, which start no chain turn). Its notice joined that turn, so no turn of the
+  # chain will end to give a report: the chain holds progress only. The parent's stop was
+  # refused `{:report, "none"}` until the bound; now it ends the delegate unreported.
+  test "a parent's stop ends a delegate whose work ended in a message's turn", ctx do
+    {id, name, u, path} = open_turn(ctx)
+
+    {:ok, [_progress]} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        nonempty(turn_notices(ctx))
+      end)
+
+    # Its work runs on, and its end will wake a turn of the chain: the stop is refused.
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:report, "none"}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    queued = %{"type" => "attachment", "attachment" => %{"type" => "queued_command"}}
+
+    lines(path, [
+      user("Is it green?"),
+      put_in(queued, ["attachment", "prompt"], task_done("b-1", "tu-1")),
+      reply("m2", "Green: all 12 tests pass."),
+      turn_end()
+    ])
+
+    # The fold reads the work's end in the message's turn, outside the chain.
+    assert {:ok, %{reply: "The suite is still running; I'll continue when it ends."} = turn} =
+             Fold.reply_to(File.read!(path), "[delivery #{u}]")
+
+    assert %{open: ["mix test"], closed: true, ended_outside: true} = turn
+
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, u)
+    assert_already_stopped(ctx, id, name)
+  end
+
+  # F-622: a stop that cannot read the brief's turn answers why, as unknown, never a refusal
+  # that lasts. Here the transcript was written again after the brief was delivered, and holds
+  # no line with the brief's mark.
+  test "a parent's stop of a delegate whose brief's line is not read is unknown", ctx do
+    assert {:ok, %{name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+    File.write!(path, "")
+    lines(path, [user("Hello."), reply("m1", "Hi."), turn_end()])
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:unknown, {:turn_unread, :no_line}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
   end
 
   # The brief's turn of an interactive delegate: a `Bash` call in the background, its result

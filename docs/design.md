@@ -3446,6 +3446,20 @@ of its work is lost. A headless delegate's turn always ends with a result, its r
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
 
+**A chain whose work ended outside it** (F-622, `Delegate.tla`'s `absorbed` and
+`EndHasWayOut`). A brief's turn may end with background work open and a progress reply. When
+that work ends while a turn outside the chain runs (a typed row's, or a person's), Claude Code
+queues its notification into that turn, so no turn of the chain wakes for it. The chain then
+holds progress only, and no turn of it will end to give a report
+(`Transcripts.Fold.reply_to/2`'s `ended_outside`). Only `open_bound:` would settle it, and each
+turn of the chain starts that bound again (a row the waiter brings begins one). So a parent's
+stop treats such a chain as one with no reply: while the delegate is idle, its stop ends it,
+`finished` with report `unreported`, as above. A chain whose work is still open, or whose work
+ended with no line of it read yet (its own turn is about to wake), is refused as before. A stop
+that cannot read the turn answers `{:unknown, {:turn_unread, reason}}`, never a refusal that
+lasts: `:no_line` when the transcript holds no line with the brief's mark, or the read's own
+answer (a transcript not read, a path refused).
+
 **A stop at an unreadable screen** (F-503b, `Stall.tla`'s `Stop`). A delegate with no report
 whose screen no fixture matches (`Inlet.look/4` answers `{:unknown, {:unrecognized, _}}`) is
 never read idle, so the rule above never let its parent stop it, and finished delegates held
