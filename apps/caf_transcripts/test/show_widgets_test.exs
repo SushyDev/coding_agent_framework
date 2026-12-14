@@ -310,7 +310,7 @@ defmodule CodingAgentFramework.ShowWidgetsTest do
     {:ok, %{next: next}} = read(ctx)
     cursor = next |> Base.url_decode64!(padding: false) |> :erlang.binary_to_term()
     assert %{open: %{"tu-1" => open}} = cursor.main
-    assert Map.keys(open) == [:name, :started_at]
+    assert Enum.sort(Map.keys(open)) == [:name, :started_at]
 
     # The agent holds the cursor: it names the call a show call under the real id.
     forged =
