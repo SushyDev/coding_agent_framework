@@ -311,7 +311,12 @@ defmodule CodingAgentFramework.Copies do
 
   defp plain_absolute?(_), do: false
 
-  @doc "Takes the copy's turn for `run`: `{:ok, :taken}` or `{:refused, {:turn_held, holder}}`."
+  @doc """
+  Takes the copy's turn for `run`: `{:ok, :taken}` or `{:refused, {:turn_held, holder, until}}`.
+  `until` (ms, OS time) is when a sync or setup side holding the turn, or cut there, can no
+  longer take the group's lock, so the turn is free by then. It is `nil` when `holder` holds the
+  turn between its steps: the turn frees when that run gives it back.
+  """
   @spec take(GenServer.server(), copy, run) :: {:ok, :taken} | {:refused, term} | {:unknown, term}
   def take(copies, copy, run), do: call(copies, {:take, key(copy), run})
 
@@ -879,7 +884,7 @@ defmodule CodingAgentFramework.Copies do
       put(s, key, %{holder: run, state: "taken", sent: row && row.sent})
       {:reply, {:ok, :taken}, s}
     else
-      {:reply, {:refused, {:turn_held, row.holder}}, s}
+      {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
     end
   end
 
@@ -991,6 +996,11 @@ defmodule CodingAgentFramework.Copies do
       true -> {:reply, {:refused, {:turn, row && row.holder, row && row.state}}, s}
     end
   end
+
+  # F-647: a turn under a sync or setup side, or cut there, frees by `until` at the latest; one a
+  # run holds between its steps frees when that run gives it back, at no time known here.
+  defp held_until(%{state: state, until: until}) when state in ~w(syncing cut), do: until
+  defp held_until(_row), do: nil
 
   # A cut sync's turn is free once its host side can no longer take the lock.
   defp free?(nil), do: true
