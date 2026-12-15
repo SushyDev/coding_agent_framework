@@ -100,6 +100,13 @@
 (* then ends it as unreported, at once (EndHasWayOut); StopNoReply refuses *)
 (* it for ever, as the code did before.                                    *)
 (*                                                                         *)
+(* A parent's stop of an idle delegate whose report is ready but not yet   *)
+(* read (F-641, StopTakes) takes the report itself, as the walk would, and *)
+(* ends the process at once; the agent row ends once the report is         *)
+(* delivered. StopWaitsWalk leaves the report to the walk alone, so the    *)
+(* stop is refused until the walk reads it, for ever if it never does      *)
+(* (EndTakesReport).                                                       *)
+(*                                                                         *)
 (* A stop is served between two rows of a settle (F-344), and an          *)
 (* unreported one writes its row ended there (F-454). The settle walks     *)
 (* each row as it reads it at that row's step, so it never walks an ended  *)
@@ -390,6 +397,7 @@ Breaks == {
     "none",
     "StopUnread",            \* a parent's stop of a delegate with no report ignores a turn not yet read
     "StopNoReply",           \* that stop needs no reply, so progress alone refuses it (F-622)
+    "StopWaitsWalk",         \* a stop of an idle delegate waits for the walk to read its report
     "StaleWalk",             \* a settle walks the copy of a row it read at its start (F-622)
     "StaleIdle",             \* the idle pass tells from the copy of a row it read at its start (F-627)
     "MessageJoins",          \* a turn the waiter's text began joins the brief's chain (F-627)
@@ -1358,6 +1366,26 @@ StopUnreported(d) ==
     /\ shell' = shell \ {d}
     /\ UNCHANGED <<others, held, resumes, reply, kills, persons, rsrc, callVars>>
 
+\* F-641: a parent's stop of an idle delegate whose report is ready but not yet read. A turn of
+\* its chain ended with no work open, it idles with nothing due to it and its session file reads
+\* idle, but the walk has not read the report yet: a slow walk held such a stop for hours. The
+\* stop takes the report itself, from that turn, as the walk would; the row is then finished, so
+\* the walk's later read of it hands nothing again. It ends the process at once (Sessions' stop),
+\* with the report stored but not yet delivered, and the agent row ends only once it is
+\* (DelegateEnds, EndsAfterDelivery). StopWaitsWalk leaves the report to the walk alone, so the
+\* stop is refused until the walk reads it, for ever if the walk never does (EndTakesReport). A
+\* parent's choice, so the step has no fairness.
+StopTakes(d) ==
+    /\ up /\ Break # "StopWaitsWalk" /\ d \in Interactive
+    /\ status[d] = "running" /\ call[d] = "none" /\ ~Orphaned(d)
+    /\ proc[d] \in {"idle", "stalled"} /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
+    /\ d \notin shell /\ ~Stored(d) /\ d \notin held
+    /\ ReportReady(d) /\ ReportTurnEnded(d)
+    /\ status' = [status EXCEPT ![d] = "finished"] /\ Report(d, ReplyTurn(d))
+    /\ proc' = [proc EXCEPT ![d] = "dead"]
+    /\ UNCHANGED <<up, restarts, parentVars, resumes, reply, kills, shell, persons, stops, wake,
+                   callVars, policyVars>>
+
 \* F-542: another caller's start or resume of the name (a move's resume, a start elsewhere),
 \* which Sessions refused. Sessions takes a start of a name only once no process of it may
 \* live, so only after the kill. It writes the name's one agent row anew: refused, free, with
@@ -1587,7 +1615,8 @@ Steps ==
                             \/ TurnEndsBare(d) \/ DelegateKilled(d) \/ BackgroundEnds(d)
                             \/ RestartAgent(d) \/ OrphanEnded(d)
                             \/ OwnWakes(d) \/ OwnTurnEnds(d)
-                            \/ StopUnreported(d) \/ NameTaken(d) \/ AgentRowEnded(d)
+                            \/ StopUnreported(d) \/ StopTakes(d)
+                            \/ NameTaken(d) \/ AgentRowEnded(d)
                             \/ Framework(d)
                             \/ Mailboxes(d)
 
@@ -1800,6 +1829,16 @@ Wedged(d) ==
     /\ ~Stored(d) /\ d \notin held
     /\ d \in absorbed /\ reportTurn[d] = "none"
 EndHasWayOut == \A d \in Delegates : Wedged(d) => ENABLED StopUnreported(d)
+
+\* F-641: a parent's end of an idle interactive delegate whose report is ready, its turn ended
+\* and its session file idle, goes at once, whether the walk has read the report or not: the
+\* end takes it. Never refused until a walk that may never come.
+ReportUnread(d) ==
+    /\ up /\ d \in Interactive /\ status[d] = "running" /\ call[d] = "none" /\ ~Orphaned(d)
+    /\ proc[d] \in {"idle", "stalled"} /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
+    /\ d \notin shell /\ ~Stored(d) /\ d \notin held
+    /\ ReportReady(d) /\ ReportTurnEnded(d)
+EndTakesReport == \A d \in Delegates : ReportUnread(d) => ENABLED StopTakes(d)
 
 \* F-622: an ended delegate stays ended: no resume, start or settle takes a delegate whose
 \* end its parent was answered ok, reported or unreported.

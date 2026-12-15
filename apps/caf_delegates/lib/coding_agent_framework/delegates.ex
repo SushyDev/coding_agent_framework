@@ -432,9 +432,13 @@ defmodule CodingAgentFramework.Delegates do
   - `:end`: `Sessions.stop/3`, which writes `end_session` through
     `Stream`, only once `Mailbox` has the report delivered and no row to the delegate still
     `queued` or `sending`; else `{:refused, {:report, status}}` or `{:refused, {:open, ids}}`.
-    An interactive delegate idle with no report, whose brief's turn holds no reply to read, is
-    stopped too, its row `finished` with report `unreported` (F-454). So is one whose screen the
-    `Inlet` cannot place, while no reply of its turn can be read (F-503b): rows `queued` to it
+    An interactive delegate idle with its report not read yet (its turn ended, nothing due to
+    it) has its report taken by the stop itself, as the walk would take it, and is stopped at
+    once, `{:ok, {:stopped, :report_taken}}`; its agent row ends once the report is delivered
+    (F-641). An interactive delegate idle with no report, whose brief's turn holds no reply to
+    read, is stopped too, its row `finished` with report `unreported`, `{:ok, {:stopped,
+    :unreported}}` (F-454), as any stop that writes `unreported` answers. So is one whose
+    screen the `Inlet` cannot place, while no reply of its turn can be read (F-503b): rows `queued` to it
     then end with it, and only a row `sending` refuses the stop. Its branch and worktree stay.
     While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
     nothing a second time. A stop is idempotent (F-461): a delegate already stopped, its row
@@ -3258,15 +3262,24 @@ defmodule CodingAgentFramework.Delegates do
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
-         :ok <- unmoved(s, row, agent, fold),
-         {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, force),
+         :ok <- unmoved(s, row, agent, fold) do
+      {s, row, took} = take_report(s, row, agent, force)
+      stop_checked(s, row, agent, fold, from, force, took)
+    else
+      other -> {:reply, other, s}
+    end
+  end
+
+  defp stop_checked(s, row, agent, fold, from, force, took) do
+    with {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, force, took),
          {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
-      if row.report == "none", do: write(s, row, status: "finished", report: "unreported")
+      said = if row.report == "none", do: :unreported, else: took
+      if said == :unreported, do: write(s, row, status: "finished", report: "unreported")
       me = self()
 
       Task.start(fn ->
         reply = Sessions.stop(s.sessions, row.name, timeout: @call, force: force)
-        GenServer.reply(from, reply)
+        GenServer.reply(from, stopped(reply, said))
         # The process is gone once Sessions answers: the row is read again for its end.
         GenServer.cast(me, :cue)
       end)
@@ -3381,7 +3394,7 @@ defmodule CodingAgentFramework.Delegates do
   # report that refuses it. A forced stop skips it (F-516). Its row with no report is written
   # `unreported` before Sessions ends it, so it reads the turn ended first: a turn that runs
   # keeps its row as it is, and Sessions would refuse it anyway.
-  defp reported(s, row, agent, fold, true) do
+  defp reported(s, row, agent, fold, true, _took) do
     case row.report == "none" and ended_turn(s, agent, fold) do
       {:ok, false} -> {:refused, {:not_idle, "busy"}}
       :unread -> {:unknown, :turn_unread}
@@ -3389,7 +3402,37 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp reported(s, row, agent, _fold, false), do: report(s, row) |> unreported(s, row, agent)
+  # F-641: a report this stop took is stored in `Mailbox` and is delivered as any other; the
+  # agent row ends only once it is, as after a forced stop.
+  defp reported(_s, _row, _agent, _fold, false, :report_taken), do: {:ok, %{status: "delivered"}}
+
+  defp reported(s, row, agent, _fold, false, nil),
+    do: report(s, row) |> unreported(s, row, agent)
+
+  # F-641 (`Delegate.tla`'s StopTakes): a parent's stop of an interactive delegate idle with its
+  # report not read yet. Its turn ended and nothing is due to it (`idle_state/3`), but the walk
+  # has not reached its row: on a slow walk a finished builder's stop was refused `{:report,
+  # "none"}` for hours. So the stop reads the report now, by the walk's own read of the row
+  # (`settle_interactive/3`), which takes it only from a turn of its chain that ended with no
+  # work open. Answers the state, the row as read after, and `:report_taken` when it was taken
+  # (stored in `Mailbox`); a report it could not store stays held and refuses the stop. With
+  # none to take, the stop goes on as before (F-454's unreported rules). A forced stop skips it.
+  defp take_report(s, %{status: "running", report: "none"} = row, agent, false) do
+    if Agents.headless?(agent) or Agents.free?(agent) or
+         not match?({:idle, _key}, idle_state(s, row, agent)) do
+      {s, row, nil}
+    else
+      s = settle_interactive(s, row, agent)
+      now = Table.get(s.db, row.id)
+      {s, now, if(now.report == "taken", do: :report_taken)}
+    end
+  end
+
+  defp take_report(s, row, _agent, _force), do: {s, row, nil}
+
+  # The stop says what it wrote of the report: one it took (F-641), or none (`unreported`).
+  defp stopped({:ok, :stopped}, said) when said != nil, do: {:ok, {:stopped, said}}
+  defp stopped(reply, _said), do: reply
 
   defp report(s, row) do
     case Mailbox.answer_to(s.mailbox, row.brief_uuid) do

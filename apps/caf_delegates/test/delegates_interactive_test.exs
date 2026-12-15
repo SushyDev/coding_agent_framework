@@ -553,6 +553,42 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "its process is gone while background work it started was still open"
   end
 
+  # F-641, `Delegate.tla`'s StopTakes and EndTakesReport. The brief's turn ended with its reply
+  # and the session file reads idle, but no walk has read the report yet (no cue came). The
+  # parent's stop was refused `{:report, "none"}` until a walk did; now it takes the report
+  # itself and ends the delegate at once. Its agent row ends once the report is delivered.
+  test "a parent's stop takes a report the walk has not read, and ends the delegate", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+    lines(path, [reply("m1", "Done: all green."), turn_end()])
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:ok, {:stopped, :report_taken}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert %{status: "finished", report: "taken", taken_by: "turn_end", text: "Done: all green."} =
+             Table.get(ctx.dtable, id)
+
+    assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
+    assert {:ok, _} = await(fn -> if Agents.free?(Agents.get(ctx.agents, name)), do: {:ok, 1} end)
+
+    # A cue reads the row again: it is not resumed, and its report stays as the stop took it.
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+    assert %{status: "finished", report: "taken", resumes: 0} = Table.get(ctx.dtable, id)
+  end
+
   # F-622, `Delegate.tla`'s `absorbed` and EndHasWayOut. The brief's turn ended with its work
   # open, then the work ended while a turn outside the chain ran (a typed message's or a
   # person's prompt, which start no chain turn). Its notice joined that turn, so no turn of the
@@ -592,7 +628,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :sys.get_state(ctx.delegates)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
     assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, u)
     assert_already_stopped(ctx, id, name)
@@ -928,7 +967,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # with no reply. Now the stop ends it.
     lines(path, [user("Is it green?"), reply("m1", "Green.")])
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
 
     assert {:ok, _} =
@@ -1010,7 +1052,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     :ok = :sys.resume(ctx.delegates)
 
     assert_receive {:holding, "cut-2"}, scaled(10_000)
-    assert {:ok, :stopped} = Task.await(stop, scaled(60_000))
+    assert {:ok, {:stopped, :unreported}} = Task.await(stop, scaled(60_000))
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
 
     assert {:ok, _} =
@@ -1100,7 +1142,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     refute Enum.any?(told, &(&1 =~ "Delegate #{two} is idle"))
 
     :ok = Hold.release(sessions)
-    assert {:ok, :stopped} = Task.await(stop, scaled(60_000))
+    assert {:ok, {:stopped, :unreported}} = Task.await(stop, scaled(60_000))
   end
 
   defp queued_stop(pid, name) do
@@ -1146,7 +1188,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     assert :ok = Delegates.fix_check({:end, :force}, state)
 
-    assert {:ok, :stopped} =
+    assert {:ok, {:stopped, :unreported}} =
              Delegates.fix(ctx.delegates, "main", name, {:end, :force}, state)
 
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
@@ -1201,7 +1243,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
-    assert {:ok, :stopped} = Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
     assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
     assert File.dir?(cwd)
     assert {_, 0} = System.cmd("git", ["-C", cwd, "rev-parse", "--verify", "unit/one"])
