@@ -164,7 +164,7 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
           whole <- boolean(),
           s_cores <- integer(0..cores),
           s_mem <- integer(0..mem),
-          has <- uniq_list_of(member_of(~w(browser postgres)), max_length: 2)
+          has <- gen_labels()
         ) do
       %{
         name: nil,
@@ -181,6 +181,12 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
     end
   end
 
+  # Every label list over two labels, in both orders. `uniq_list_of/2` over two values gives up
+  # after ten repeated draws, so some seeds failed before the property was checked (F-637).
+  defp gen_labels do
+    member_of([[], ["browser"], ["postgres"], ["browser", "postgres"], ["postgres", "browser"]])
+  end
+
   defp gen_needs do
     gen all(
           os <- member_of([nil, "linux", "darwin"]),
@@ -188,7 +194,7 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
           whole <- boolean(),
           cores <- integer(1..8),
           per <- integer(0..4),
-          has <- uniq_list_of(member_of(~w(browser postgres)), max_length: 2)
+          has <- gen_labels()
         ) do
       %{os: os, host: host, whole: whole, cores: cores, mem_per_core: per, has: has}
     end
