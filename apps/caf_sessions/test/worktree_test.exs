@@ -23,10 +23,26 @@ defmodule CodingAgentFramework.Sessions.WorktreeTest do
     assert {:refused, {:missing, :project, [:env]}} = Worktree.project(Map.delete(good, :env))
   end
 
-  test "Remove keeps anything that is not a clean tree on the row's branch, held by no one" do
-    assert Worktree.removal(:absent, nil, "b", false) == {:keep, "absent"}
-    assert Worktree.removal({:branch, "b"}, "", "b", true) == {:keep, "held"}
-    assert Worktree.removal({:branch, "c"}, "", "b", false) == {:keep, "not on the branch"}
-    assert Worktree.removal(:detached, nil, "b", false) == {:keep, "not on the branch"}
+  test "a kept start takes its name's tree as it is, and adds one when none is listed" do
+    for how <- [:new, :resume, :kept] do
+      assert Worktree.decide({:branch, "b"}, "", "b", how) == :reuse
+      assert Worktree.decide({:branch, "c"}, "", "b", how) == {:refused, {:worktree, {:on, "c"}}}
+      assert Worktree.decide(:detached, nil, "b", how) == {:refused, {:worktree, :detached}}
+    end
+
+    assert Worktree.decide({:branch, "b"}, "?? log\n", "b", :resume) == :reuse
+    assert Worktree.decide({:branch, "b"}, "?? log\n", "b", :kept) == :reuse
+    assert Worktree.decide(:absent, nil, "b", :kept) == :add
+  end
+
+  test "a branch checked out at another path refuses the start with that path" do
+    out = "worktree /r\0HEAD 1\0branch refs/heads/main\0\0worktree /w/a\0HEAD 2\0detached\0\0"
+    assert Worktree.branch_free(out, "/w/b", "b") == :ok
+
+    assert Worktree.branch_free(out, "/w/b", "main") ==
+             {:refused, {:worktree, {:branch_in, "/r"}}}
+
+    # A prefix of the branch is another branch.
+    assert Worktree.branch_free(out, "/w/b", "mai") == :ok
   end
 end

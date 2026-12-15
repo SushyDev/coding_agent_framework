@@ -127,6 +127,13 @@ defmodule CodingAgentFramework.MCPTest do
       end
     end
 
+    # A `Sessions` whose release of an agent's worktree (F-640) answers as it would:
+    # `app-idle` has not ended.
+    def release_worktree(test, agent, []) do
+      send(test, {:release, agent})
+      if agent == "app-idle", do: {:refused, {:not_ended, "running"}}, else: {:ok, :released}
+    end
+
     # A `Mailbox` whose reload of an interactive session's plugins (F-233) answers as the
     # `Inlet` would: `app-fix` is a headless delegate, `app-busy` runs a turn.
     def reload_plugins(test, agent, _opts) do
@@ -366,7 +373,7 @@ defmodule CodingAgentFramework.MCPTest do
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-               ~w(interrupt answer resume end move ask reload_tools)
+               ~w(interrupt answer resume end release move ask reload_tools)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
     for %{"name" => name} = tool <- listed, name in ~w(start_delegate run_delegate) do
@@ -1059,13 +1066,37 @@ defmodule CodingAgentFramework.MCPTest do
     opts =
       [dir: dir, port: 4793, grants: Grants.new(tree, operator: "op"), acts: acts] ++
         Enum.map(
-          ~w(mailbox delegates services tracker stream mains prompts refusals scheduler)a,
+          ~w(mailbox delegates services tracker stream mains prompts refusals scheduler sessions)a,
           &{&1, stand_in}
         ) ++
         [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 
     start_supervised!(Supervisor.child_spec({MCP, opts}, id: :operating))
+  end
+
+  # F-640: a release is a fix's grant (a parent's of its delegate, the operator's of any), and
+  # an act of its own in `Acts`, settled by `Sessions`' answer.
+  test "a main releases its ended delegate's worktree, each release an act", ctx do
+    assert tool(ctx.mcp, ctx.tokens["app-main"], "release", %{"agent" => "app-fix"}) ==
+             %{"refused" => "no_sessions"}
+
+    releasing = operating(ctx)
+    acts = Process.get(:acts)
+    [main, fix] = for a <- ~w(app-main app-fix), do: token(elem(MCP.issue(releasing, a), 1))
+
+    assert tool(releasing, main, "release", %{"agent" => "app-fix"}) == %{"ok" => "released"}
+    assert_received {:release, "app-fix"}
+
+    assert tool(releasing, main, "release", %{"agent" => "app-idle"}) ==
+             %{"refused" => ["not_ended", "running"]}
+
+    assert %{"refused" => _} = tool(releasing, fix, "release", %{"agent" => "app-main"})
+    refute_received {:release, "app-main"}
+
+    {:ok, rows} = Acts.rows(acts, act: "release_worktree")
+    assert [%{actor: "app-main", target: "app-fix", outcome: "verified"}, failed] = rows
+    assert %{target: "app-idle", outcome: "failed"} = failed
   end
 
   # A move is a fix's act: a parent's of its delegate, never an agent's of a main session or of
@@ -1199,7 +1230,7 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-                   ~w(interrupt answer resume end move ask merge reload_tools)
+                   ~w(interrupt answer resume end release move ask merge reload_tools)
              }
            }
 

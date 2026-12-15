@@ -5,7 +5,7 @@
 (* checked or added and its setup run, the process held by dtach, the      *)
 (* viewer, the session file Claude Code writes (perhaps late), the start   *)
 (* confirmed or unknown at its deadline, and after a restart the adoption  *)
-(* of a starting row (with the removal of its worktree), the settling of a *)
+(* of a starting row (its worktree kept, F-640), the settling of a       *)
 (* stopping row and the reading again of an unknown one, and at any time   *)
 (* the settling of a running row whose process exited by itself. A socket  *)
 (* ends apart from its process (F-64): dtach exits a moment after it, or   *)
@@ -19,7 +19,8 @@
 (*             exited (F-61); the settles of running and stopping rows     *)
 (*             with no call under way run only at a cue (F-64); the sweep  *)
 (*             of an ended row's worktree (F-311), which Ends cues, and    *)
-(*             then of its copies on the hosts (F-323);                    *)
+(*             then of its copies on the hosts (F-323), once the row's     *)
+(*             main released it (F-640, `release_worktree/3`);                      *)
 (*   Copies    remove/3, a copy's removal from its host, which the host    *)
 (*             refuses or does not answer (F-323);                         *)
 (*   Acts      the sweep's act on a tree's state: claimed once, closed     *)
@@ -279,8 +280,7 @@ Breaks == {
     "ReuseOther",         \* a start reuses a path that is not a worktree on its branch
     "ReuseSkipsSetup",    \* a start that reuses a worktree does not run the setup
     "BranchAsWorktree",   \* a failed add is taken as done because its branch exists
-    "RemoveDirty",        \* the removal after a restart does not check that the tree is clean
-    "RemoveOrphan",       \* the removal also takes an orphan's worktree
+    "RemoveInterrupted",  \* F-640: a restart removes the clean tree of a start it cut
     "SetupOutlives",      \* the setup runs without the reaper, so a restart leaves it running
     \* F-64: a socket apart from its process
     "SettleRunningBySocket",   \* a running row is settled by its socket alone
@@ -302,6 +302,7 @@ Breaks == {
     "SweepOffBranch",     \* the sweep removes a path that is not a tree on its branch
     "NoSweepHold",        \* a start writes its row at a path a sweep is under way at
     "ResumeAbsent",       \* a resume at a removed tree goes on to the setup
+    "SweepKept",          \* F-640: the sweep takes an ended row's tree its main has not released
     \* F-323: a swept tree's copies
     "CopyWhileKept",      \* the sweep removes the copy of a tree it kept
     "NoCopyRetry",        \* a sweep that finds the tree absent leaves its copy
@@ -358,6 +359,7 @@ VARIABLES
     offTree,     \* ghost: a setup or a process ran in a path that is not a tree
     removedDirty, \* ghost: a tree with changes was removed
     reusedDirty, \* ghost: a new start (not a resume) reused a tree with changes
+    removedKept, \* ghost: a tree was removed while a row that ran in it was not released
     busy,        \* s -> the process's turn runs: its session file reads busy
     pidFile,     \* s -> the record the wrapper of s's last hold wrote, or NoProc
     cutTurns,    \* ghost: a SIGTERM reached a process in the middle of a turn
@@ -378,6 +380,7 @@ VARIABLES
     sweeping,    \* in memory: the rows whose path a sweep has taken and not ended
     removedOff,  \* ghost: a sweep removed a path that was not a tree on its branch
     sweptUsable, \* ghost: a sweep removed a tree a row that may run again was at
+    released,    \* table: s -> the main released the tree of s's row that ended (F-640)
     \* F-323: a swept tree's copies
     copy,        \* host: p -> a copy of p's tree is on a host (Copies' row and folder)
     stuck,       \* host: p -> the host refuses the copy's removal or does not answer
@@ -395,9 +398,9 @@ trunk == <<remote, fetched, staleBase>>
 trees == <<wt, dirty, ready, branch, setupRuns, outside, trunk>>
 copyVars == <<copy, stuck, copying, copyEarly>>
 cutVars == <<rmAct, removing>>
-sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable, copyVars, cutVars>>
+sweepVars == <<sweepCue, sweeping, removedOff, sweptUsable, released, copyVars, cutVars>>
 socks == <<sock, cued, hardKills>>
-treeGhosts == <<touched, offTree, removedDirty, reusedDirty>>
+treeGhosts == <<touched, offTree, removedDirty, reusedDirty, removedKept>>
 records == <<busy, pidFile, cutTurns, names>>
 claimVars == <<claims, acting, done, acted, twice, cutOff>>
 endVars == <<clears, claimVars>>
@@ -429,6 +432,10 @@ Busy(p) == (\E t \in S : PathOf(t) = p /\ Live(t)) \/ setupRuns[p]
 ForGood(s) == row[s] = "ended" \/ (Break = "SweepFinished" /\ row[s] \in Ended)
 \* A row at path p may use its tree again: it has not ended for good.
 UsableAt(p) == \E t \in S : PathOf(t) = p /\ row[t] \notin {"none", "ended"}
+\* F-640: a row at path p ended for good and its main has not released its
+\* tree, which stays for that main: it may read the files, or start the name
+\* again in it.
+KeptAt(p) == \E t \in S : PathOf(t) = p /\ row[t] = "ended" /\ ~released[t]
 \* A sweep is under way at path p: at its tree, or at its copies (F-323).
 SweptAt(p) == \E t \in sweeping \cup copying : PathOf(t) = p
 
@@ -479,6 +486,7 @@ Init ==
          /\ ~Worktrees => ~branch[p]
     /\ setupRuns = [p \in Paths |-> FALSE] /\ outside = 0
     /\ touched = FALSE /\ offTree = FALSE /\ removedDirty = FALSE /\ reusedDirty = FALSE
+    /\ removedKept = FALSE /\ released = [s \in S |-> FALSE]
     /\ sock = [s \in S |-> FALSE] /\ cued = [s \in S |-> FALSE] /\ hardKills = 0
     /\ busy = [s \in S |-> FALSE] /\ pidFile = [s \in S |-> NoProc] /\ cutTurns = FALSE
     /\ names = [s \in S |-> [yielded |-> FALSE, holder |-> NoProc]]
@@ -519,18 +527,20 @@ Signal(s, q0, brk, final) ==
        /\ wrongKills' = wrongKills \cup (hit \ {proc[s]})
        /\ cutTurns' = (cutTurns \/ (proc[s] \in hit /\ busy[s]))
 
-\* The worktree at s's path is removed, after a restart, when it is a tree
-\* on s's branch, clean, and no other row holds it; the branch stays.
+\* F-640: a restart keeps the worktree of a start it cut, as any end does;
+\* only its main's release lets the sweep take it. Under RemoveInterrupted
+\* the restart removes it, as F-55 did, when it is a tree on s's branch,
+\* clean, and no other row holds it: a resume's tree, whose main still
+\* needs it, goes with the start that was cut.
 Remove(s) ==
     LET p == PathOf(s) IN
-    IF /\ Worktrees /\ wt[p] = "tree"
-       /\ (~dirty[p] \/ Break = "RemoveDirty")
-       /\ ~HeldByOther(s)
+    IF /\ Break = "RemoveInterrupted" /\ Worktrees /\ wt[p] = "tree"
+       /\ ~dirty[p] /\ ~HeldByOther(s)
       THEN /\ wt' = [wt EXCEPT ![p] = "none"]
            /\ dirty' = [dirty EXCEPT ![p] = FALSE] /\ ready' = [ready EXCEPT ![p] = FALSE]
-           /\ removedDirty' = (removedDirty \/ dirty[p])
            /\ touched' = (touched \/ Busy(p))
-           /\ UNCHANGED <<branch, setupRuns, outside, offTree, reusedDirty, trunk>>
+           /\ removedKept' = TRUE
+           /\ UNCHANGED <<branch, setupRuns, outside, offTree, removedDirty, reusedDirty, trunk>>
       ELSE UNCHANGED <<trees, treeGhosts>>
 
 -----------------------------------------------------------------------------
@@ -548,7 +558,7 @@ FrameworkDies ==
     \* F-324: Acts' next start closes an open removal interrupted.
     /\ removing' = {}
     /\ rmAct' = [p \in Paths |-> IF rmAct[p] = "open" THEN "cut" ELSE rmAct[p]]
-    /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
+    /\ UNCHANGED <<removedOff, sweptUsable, released, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, row, rowProc, starts, resume, past, proc, file, foreign, clock, onTime,
                    ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, clears, trunk>>
@@ -559,7 +569,7 @@ FrameworkStarts ==
     /\ ~up /\ up' = TRUE
     /\ cued' = [s \in S |-> Cueable(s)]
     /\ sweepCue' = IF Sweep THEN {s \in S : ForGood(s) /\ row[s] # "none"} ELSE {}
-    /\ UNCHANGED <<sweeping, removedOff, sweptUsable, copyVars, cutVars>>
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable, released, copyVars, cutVars>>
     /\ UNCHANGED <<late, restarts, row, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, sock, hardKills,
                    records, endVars>>
@@ -583,7 +593,7 @@ RestartAgent(s) ==
     \* F-324: its init closes the removal it held (`healer:`), interrupted.
     /\ removing' = removing \ {s}
     /\ rmAct' = IF s \in removing THEN [rmAct EXCEPT ![PathOf(s)] = "cut"] ELSE rmAct
-    /\ UNCHANGED <<removedOff, sweptUsable, copy, stuck, copyEarly>>
+    /\ UNCHANGED <<removedOff, sweptUsable, released, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, row, rowProc, starts, resume, past, proc, file, foreign, clock,
                    onTime, ends, wrongKills, wt, dirty, ready, branch, outside, treeGhosts, sock,
                    hardKills, records, endVars, trunk>>
@@ -758,7 +768,7 @@ Checked(s) ==
              /\ call' = [call EXCEPT ![s] = IF Break = "ReuseSkipsSetup" THEN "hold" ELSE "setup"]
              /\ touched' = (touched \/ Busy(p))
              /\ reusedDirty' = (reusedDirty \/ (dirty[p] /\ ~resume[s]))
-             /\ UNCHANGED <<row, ends, offTree, removedDirty, fetched>>
+             /\ UNCHANGED <<row, ends, offTree, removedDirty, removedKept, fetched>>
           \/ /\ ~reuse /\ (wt[p] # "none" \/ resume[s])
              /\ SetRow(s, "refused") /\ call' = [call EXCEPT ![s] = "none"]
              /\ UNCHANGED <<treeGhosts, fetched>>
@@ -801,7 +811,7 @@ SetupStarts(s) ==
     /\ call' = [call EXCEPT ![s] = "setting"]
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, wt, dirty, branch, outside, trunk, removedDirty,
-                   reusedDirty, socks, records, endVars>>
+                   reusedDirty, removedKept, socks, records, endVars>>
 
 \* The setup finishes, and the start goes on to the hold; or it fails or
 \* passes its deadline, and the start is refused, the tree left as it is.
@@ -844,8 +854,8 @@ Held(s) ==
           /\ pidFile' = [pidFile EXCEPT ![s] = NoProc]
           /\ UNCHANGED <<proc, clock, offTree, sock>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, past, file, foreign, onTime,
-                   wrongKills, trees, touched, removedDirty, reusedDirty, cued, hardKills, busy,
-                   cutTurns, names, endVars>>
+                   wrongKills, trees, touched, removedDirty, reusedDirty, removedKept, cued,
+                   hardKills, busy, cutTurns, names, endVars>>
 
 \* The viewer opens, or fails and leaves the process running (Agent.tla).
 ViewerOpened(s) ==
@@ -873,8 +883,8 @@ StartDecided(s) ==
 \* otherwise, once the start's deadline has passed, an orphan row for a live
 \* socket, with the record its wrapper wrote (Holder.Process), and one with
 \* the file's pid and start time for a dead socket while the file names a
-\* live process (dtach killed hard); refused{interrupted} for the rest, whose
-\* worktree is removed when clean and held by no one.
+\* live process (dtach killed hard); refused{interrupted} for the rest. Each
+\* keeps its worktree (F-640; Remove under RemoveInterrupted).
 Adopt(s) ==
     /\ up /\ call[s] = "none" /\ row[s] = "starting"
     /\ \/ /\ Confirms(s)
@@ -887,8 +897,7 @@ Adopt(s) ==
                   THEN /\ SetRow(s, "orphan")
                        /\ rowProc' = [rowProc EXCEPT ![s] = IF unheld THEN file[s]
                                                                           ELSE pidFile[s]]
-                       /\ IF Break = "RemoveOrphan" THEN Remove(s)
-                          ELSE UNCHANGED <<trees, treeGhosts>>
+                       /\ UNCHANGED <<trees, treeGhosts>>
                   ELSE SetRow(s, "refused") /\ Remove(s) /\ UNCHANGED rowProc
     /\ UNCHANGED <<late, up, restarts, starts, resume, call, past, proc, file, foreign, clock,
                    onTime, wrongKills, socks, records, endVars>>
@@ -1060,22 +1069,38 @@ CueIdle(s) ==
 EndForGood(s) ==
     /\ Sweep /\ up /\ call[s] = "none" /\ row[s] \in {"stopped", "refused"}
     /\ row' = [row EXCEPT ![s] = "ended"]
+    \* F-640: its tree is kept until its main releases it.
+    /\ released' = [released EXCEPT ![s] = FALSE]
     /\ sweepCue' = sweepCue \cup {s}
     /\ UNCHANGED <<sweeping, removedOff, sweptUsable, copyVars, cutVars>>
     /\ UNCHANGED <<late, up, restarts, rowProc, starts, resume, call, past, proc, file, foreign,
                    clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records, endVars>>
 
+\* F-640: the row's main releases its tree (`release_worktree/3`), once the row
+\* ended for good, and the release asks for its sweep. Never by itself: a
+\* main may keep a tree for as long as it wants it.
+Release(s) ==
+    /\ Sweep /\ up /\ row[s] = "ended" /\ ~released[s]
+    /\ released' = [released EXCEPT ![s] = TRUE]
+    /\ sweepCue' = sweepCue \cup {s}
+    /\ UNCHANGED <<sweeping, removedOff, sweptUsable, copyVars, cutVars>>
+    /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
+                   foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
+                   endVars>>
+
 \* Sessions takes a sweep's cue in its own process: the path is taken when
-\* the row ended for good, no row at the path may use it and no sweep of it
-\* is under way, and the cue is dropped otherwise. The tree is read later.
+\* the row ended for good, no row at the path may use it, every row there
+\* that ended was released by its main (F-640) and no sweep of it is under
+\* way, and the cue is dropped otherwise. The tree is read later.
 SweepBegins(s) ==
     /\ up /\ s \in sweepCue
     /\ sweepCue' = sweepCue \ {s}
     /\ LET p == PathOf(s)
            takes == /\ ForGood(s) /\ ~SweptAt(p)
                     /\ ~UsableAt(p) \/ Break = "SweepFinished"
+                    /\ ~KeptAt(p) \/ Break = "SweepKept"
        IN sweeping' = IF takes THEN sweeping \cup {s} ELSE sweeping
-    /\ UNCHANGED <<removedOff, sweptUsable, copyVars, cutVars>>
+    /\ UNCHANGED <<removedOff, sweptUsable, released, copyVars, cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
@@ -1107,7 +1132,7 @@ SweepClaims(s) ==
                  /\ copying' = IF gone /\ copy[p] THEN copying \cup {s} ELSE copying
                  /\ rmAct' = IF wt[p] = "none" THEN [rmAct EXCEPT ![p] = "none"] ELSE rmAct
                  /\ UNCHANGED removing
-    /\ UNCHANGED <<sweepCue, removedOff, sweptUsable, copy, stuck, copyEarly>>
+    /\ UNCHANGED <<sweepCue, removedOff, sweptUsable, released, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
@@ -1133,6 +1158,7 @@ SweepRemoves(s) ==
                       /\ removedOff' = (removedOff \/ wt[p] # "tree")
                       /\ touched' = (touched \/ Busy(p))
                       /\ sweptUsable' = (sweptUsable \/ UsableAt(p))
+                      /\ removedKept' = (removedKept \/ KeptAt(p))
                       /\ UNCHANGED <<branch, setupRuns, offTree, reusedDirty, trunk>>
            Kept == UNCHANGED <<wt, dirty, ready, branch, setupRuns, trunk, treeGhosts, removedOff,
                                sweptUsable>>
@@ -1145,7 +1171,7 @@ SweepRemoves(s) ==
           /\ rmAct' = [rmAct EXCEPT ![p] = "cut"] /\ UNCHANGED copying
           /\ \/ removes /\ Removed
              \/ Kept
-    /\ UNCHANGED <<sweepCue, copy, stuck, copyEarly>>
+    /\ UNCHANGED <<sweepCue, released, copy, stuck, copyEarly>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, socks, records, endVars>>
 
@@ -1158,7 +1184,7 @@ CopyRemoved(s) ==
        IF stuck[p] THEN UNCHANGED <<copy, copyEarly>>
        ELSE /\ copy' = [copy EXCEPT ![p] = FALSE]
             /\ copyEarly' = (copyEarly \/ wt[p] = "tree")
-    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, stuck, cutVars>>
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, released, stuck, cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
@@ -1168,8 +1194,8 @@ CopySynced(p) ==
     /\ Sweep /\ up /\ wt[p] = "tree" /\ ~copy[p]
     /\ \E t \in S : PathOf(t) = p /\ row[t] = "running"
     /\ copy' = [copy EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, stuck, copying, copyEarly,
-                   cutVars>>
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, released, stuck, copying,
+                   copyEarly, cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
@@ -1179,23 +1205,23 @@ CopySynced(p) ==
 CopyStuck(p) ==
     /\ Sweep /\ outside < MaxOutside /\ copy[p] /\ ~stuck[p]
     /\ stuck' = [stuck EXCEPT ![p] = TRUE] /\ outside' = outside + 1
-    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, copy, copying, copyEarly,
-                   cutVars>>
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, released, copy, copying,
+                   copyEarly, cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, wt, dirty, ready, branch, setupRuns,
                    trunk, treeGhosts, socks, records, endVars>>
 
 CopyCleared(p) ==
     /\ stuck[p] /\ stuck' = [stuck EXCEPT ![p] = FALSE]
-    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, copy, copying, copyEarly,
-                   cutVars>>
+    /\ UNCHANGED <<sweepCue, sweeping, removedOff, sweptUsable, released, copy, copying,
+                   copyEarly, cutVars>>
     /\ UNCHANGED <<late, up, restarts, row, rowProc, starts, resume, call, past, proc, file,
                    foreign, clock, onTime, ends, wrongKills, trees, treeGhosts, socks, records,
                    endVars>>
 
 Sweeps ==
-    \/ \E s \in S : EndForGood(s) \/ SweepBegins(s) \/ SweepClaims(s) \/ SweepRemoves(s)
-                    \/ CopyRemoved(s)
+    \/ \E s \in S : EndForGood(s) \/ Release(s) \/ SweepBegins(s) \/ SweepClaims(s)
+                    \/ SweepRemoves(s) \/ CopyRemoved(s)
     \/ \E p \in Paths : CopySynced(p) \/ CopyStuck(p) \/ CopyCleared(p)
 
 -----------------------------------------------------------------------------
@@ -1251,6 +1277,7 @@ TypeOK ==
     /\ row \in [S -> {"none", "starting", "running", "stopping", "stopped", "refused",
                       "unknown", "orphan", "ended"}]
     /\ sweepCue \subseteq S /\ sweeping \subseteq S /\ copying \subseteq S
+    /\ released \in [S -> BOOLEAN] /\ removedKept \in BOOLEAN
     /\ copy \in [Paths -> BOOLEAN] /\ stuck \in [Paths -> BOOLEAN] /\ copyEarly \in BOOLEAN
     /\ rmAct \in [Paths -> {"none", "open", "cut"}] /\ removing \subseteq sweeping
     \* An open removal act is the act of a sweep under way at its path.
@@ -1336,14 +1363,20 @@ RemovedWasOnBranch == ~removedOff
 \* every row there ended for good, none merely stopped and resumable.
 SweepsOnlyUnusable == ~sweptUsable
 
+\* F-640: a tree is removed only once every row that ended in it was
+\* released by its main: no end removes a tree its main still needs, not the
+\* walk's, the main's, nor a restart's of a start it cut.
+KeptUntilReleased == ~removedKept
+
 \* F-311: a clean tree of a row ended for good is removed, once restarts
 \* are over (a restart loses the cue until the tree's next start), unless
 \* a start of its name took it first or it changed, or git did not answer
 \* its removal (F-324): the act is cut, and the tree waits for a next cue.
+\* Only a tree every main released (F-640): a kept one stays.
 EndedTreeSwept ==
     \A s \in S :
       LET p == PathOf(s) IN
-      (row[s] = "ended" /\ s \in sweepCue /\ wt[p] = "tree" /\ ~dirty[p]
+      (row[s] = "ended" /\ s \in sweepCue /\ wt[p] = "tree" /\ ~dirty[p] /\ ~KeptAt(p)
          /\ restarts = MaxRestarts)
         ~> (wt[p] # "tree" \/ row[s] # "ended" \/ dirty[p] \/ (rmAct[p] = "cut" /\ ~SweptAt(p)))
 
@@ -1355,7 +1388,7 @@ CutTreeSwept ==
     \A s \in S :
       LET p == PathOf(s) IN
       (row[s] = "ended" /\ s \in sweepCue /\ rmAct[p] = "cut" /\ wt[p] = "tree" /\ ~dirty[p]
-         /\ restarts = MaxRestarts /\ outside = MaxOutside)
+         /\ ~KeptAt(p) /\ restarts = MaxRestarts /\ outside = MaxOutside)
         ~> (wt[p] # "tree" \/ row[s] # "ended" \/ dirty[p])
 
 \* F-323: a copy is removed only after its worktree is: never while the
@@ -1369,10 +1402,13 @@ SweptCopyRemoved ==
     \A s \in S :
       LET p == PathOf(s) IN
       (row[s] = "ended" /\ s \in sweepCue /\ wt[p] = "none" /\ copy[p] /\ ~stuck[p]
-         /\ restarts = MaxRestarts)
+         /\ ~KeptAt(p) /\ restarts = MaxRestarts)
         ~> (~copy[p] \/ stuck[p] \/ wt[p] # "none" \/ row[s] # "ended")
 
 \* A new start reuses only a clean worktree; a resume takes its own as it is.
+\* F-640: `resume` also stands for a start of a name whose own row ended with
+\* its tree kept: it takes that tree as it is, and adds one when none is
+\* listed (the choice of `resume` at RowWritten is the code's at Checked).
 ReusedWasClean == ~reusedDirty
 
 \* A setup or a held process runs only in a worktree on its branch: a branch

@@ -126,8 +126,10 @@ defmodule CodingAgentFramework.Sessions do
   says what the add did), and runs the project's setup in it, each command through `Shell` with
   the host's reaper, so `Sessions`' death ends them. Then the start holds and waits as above.
   The row's deadline covers the setup's. git runs with an empty environment, the setup with the
-  project's. After a restart, a row refused as interrupted has its worktree removed when it is
-  on the branch, clean and held by no other row; the row's `worktree` says what was done.
+  project's. A row that ends, refused as interrupted after a restart too, keeps its worktree, and
+  its `worktree` says `kept` until its main releases it (`release_worktree/3`, F-640). A start
+  of the name after its own `ended` row takes that tree as it is; a branch listed at another
+  path refuses the start `{:worktree, {:branch_in, path}}`.
 
   **A stop** (`docs/design.md`, "Ending a session"; `Start.tla`'s `StopAsked`) of an interactive
   session reads the account's `Registry` and sends SIGTERM to the process the row names, by its
@@ -775,14 +777,35 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:ended, name}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  The release of agent `name`'s worktree by its main (F-640, `Start.tla`'s Release). An agent
+  that ended keeps its worktree and its branch, whatever ended it (the walk, its main, a lost
+  process, a restart that cut its start), and its row's `worktree` says `kept`. Only this
+  release lets the sweep take the tree: it sets the row's `released_at` and asks for the
+  tree's sweep (`sweep/3`), which removes it once every row at its path is released, it is
+  clean, and nothing uses it. A tree the sweep keeps is tried again by the next release or
+  sweep. Answers `{:ok, :released}`, `{:ok, :already}` for a row released before (its sweep
+  asked again), `{:refused, :no_session}`, or `{:refused, {:not_ended, status}}` while the agent
+  has not ended. A sweep that cannot be asked (`:no_uses`, `:no_acts`) leaves the release
+  written. Option: `:timeout`.
+
+      Sessions.release_worktree(sessions, "app-fix")
+      #=> {:ok, :released}
+  """
+  @spec release_worktree(GenServer.server(), String.t(), keyword) ::
+          outcome(:released | :already)
+  def release_worktree(sessions, name, opts \\ []),
+    do: call(sessions, {:release, name}, Keyword.get(opts, :timeout, @read))
+
+  @doc """
   Asks for the sweep of the worktrees of `names`, or of every row (`:all`), whose agent ended
-  for good (F-311, `Start.tla`'s SweepBegins and SweepRemoves). `Ends` asks it at the tree's
-  start and at each agent's end, after that agent's services ended. The sweeps run one at a
-  time, in a task. A name's turn is taken in this process: its row ended
+  for good and whose main released its tree (F-311, F-640, `Start.tla`'s SweepBegins and
+  SweepRemoves). `Ends` asks it at the tree's start and at each agent's end, after that agent's
+  services ended, and `release_worktree/3` at the release. The sweeps run one at a time, in a
+  task. A name's turn is taken in this process: its row ended
   (`Sessions.Agents.ended?/1`), its `cwd` is the worktree the framework made for it, every row
-  at that path ended, and no call of the name is under way. The path is then taken, so a start
-  or resume there is refused `{:worktree, :removing}` until the sweep ends. Any other name is
-  dropped, and a path outside the worktrees is never read.
+  at that path ended and released, and no call of the name is under way. The path is then
+  taken, so a start or resume there is refused `{:worktree, :removing}` until the sweep ends.
+  Any other name is dropped, and a path outside the worktrees is never read.
 
   The sweep reads `git worktree list`; a path not listed is left with no act. Otherwise it is
   an act in `Acts` first (actor `framework`, act `remove_worktree`, detail: the path, the branch,
@@ -1082,6 +1105,8 @@ defmodule CodingAgentFramework.Sessions do
          launch = title(state, name, launch),
          :ok <- free(state, name),
          {:ok, place} <- place(state, name, launch),
+         # Read before the row is written over: what the name's last row left at the path.
+         how = start_kind(state, name, place, resume),
          {:ok, role} <- Keyword.fetch(launch, :role) |> required(:role),
          {:ok, agent} <- agent(state, name, role, launch, place, resume),
          {:ok, trust} <- trust(state, name, launch, place, agent),
@@ -1127,7 +1152,7 @@ defmodule CodingAgentFramework.Sessions do
         tree ->
           run = runner(state)
           trust = if Map.has_key?(way, :stream), do: nil, else: account
-          task = Task.async(fn -> prepare(run, tree, place.cwd, resume != nil, trust) end)
+          task = Task.async(fn -> prepare(run, tree, place.cwd, how, trust) end)
 
           {:noreply,
            put_in(state.pending[name], %{pending | kind: :tree} |> Map.put(:task, task.ref))}
@@ -1437,7 +1462,7 @@ defmodule CodingAgentFramework.Sessions do
 
         row ->
           if Agents.free?(row) and not Map.has_key?(state.pending, name) do
-            write(state, row, status: "ended")
+            write(state, row, status: "ended", worktree: kept(row))
             {:ok, :ended}
           else
             {:refused, {:not_free, row.status}}
@@ -1445,6 +1470,18 @@ defmodule CodingAgentFramework.Sessions do
       end
 
     {:reply, reply, state}
+  end
+
+  defp handle_request({:release, name}, from, state) do
+    with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
+         true <- Agents.ended?(row) or {:refused, {:not_ended, row.status}} do
+      answer = if row.released_at, do: :already, else: :released
+      if answer == :released, do: write(state, row, released_at: System.os_time(:millisecond))
+      {:reply, _asked, state} = handle_request({:sweep, [name]}, from, state)
+      {:reply, {:ok, answer}, state}
+    else
+      refused -> {:reply, refused, state}
+    end
   end
 
   defp handle_request({:adopt_tree, entries}, _from, state) do
@@ -2775,10 +2812,9 @@ defmodule CodingAgentFramework.Sessions do
       {:unheld, file} when past? ->
         orphan(state, row, file)
 
-      # Remove first: a restart in between leaves the row starting, decided again.
+      # Its tree is kept, as at any end (F-640): only its main's release lets the sweep take it.
       {:dead, _} when past? ->
-        worktree = remove(state, row)
-        write(state, row, status: "refused", reason: "interrupted", worktree: worktree)
+        write(state, row, status: "refused", reason: "interrupted", worktree: kept(row))
 
       _unknown_or_early ->
         :ok
@@ -3618,11 +3654,12 @@ defmodule CodingAgentFramework.Sessions do
   # the setup passed (`Trust.tla`). Runs in the start's task. Answers what the start did with
   # the tree (nil before it had one) and the setup's outcome. A mark not written leaves the
   # trust dialog to a press; the row's `worktree` says which.
-  defp prepare(run, %{project: project, branch: branch} = tree, path, resume?, account) do
+  defp prepare(run, %{project: project, branch: branch} = tree, path, kind, account) do
     with {:ok, list} <- git(run, project, :list),
          listed = Worktree.listed(list, path),
          {:ok, status} <- status(run, project, listed, branch, path),
-         how when how in [:add, :reuse] <- Worktree.decide(listed, status, branch, resume?),
+         how when how in [:add, :reuse] <- Worktree.decide(listed, status, branch, kind),
+         :ok <- Worktree.branch_free(list, path, branch),
          :ok <- add(run, project, how, path, branch) do
       how = if how == :add, do: "added", else: "reused"
 
@@ -3709,28 +3746,33 @@ defmodule CodingAgentFramework.Sessions do
     end)
   end
 
-  # Remove, after a restart: the tree of a row refused as interrupted, when it is listed on the
-  # row's branch, clean and held by no other row. `git worktree remove` without --force refuses
-  # a dirty tree itself. Any read that fails keeps the tree. Answers what the row says of it.
-  defp remove(state, %{branch: branch, repo: repo, cwd: path} = row) when is_binary(branch) do
-    project = %{repo: repo}
+  # The start's kind for `Worktree.decide/4`: a resume; `:kept`, when the name's own last row
+  # is `ended` at this path and branch, so the tree there is the one kept for it (F-640); or
+  # a new start.
+  defp start_kind(_state, _name, _place, resume) when resume != nil, do: :resume
+  defp start_kind(_state, _name, %{tree: nil}, nil), do: :new
 
-    with {:ok, _} <- state.git,
-         run = runner(state),
-         {:ok, list} <- git(run, project, :list),
-         listed = Worktree.listed(list, path),
-         {:ok, status} <- status(run, project, listed, branch, path),
-         held? = Table.holding(state.db, state.host.name, path, row.name) != [],
-         :remove <- Worktree.removal(listed, status, branch, held?),
-         {:ok, _} <- git(run, project, {:remove, path}) do
-      "removed"
-    else
-      {:keep, why} -> "kept: #{why}"
-      {_, reason} -> "kept: " <> Store.text(reason)
+  defp start_kind(state, name, %{cwd: path, tree: tree}, nil) do
+    case Table.get(state.db, state.host.name, name) do
+      %{cwd: ^path, branch: branch, status: "ended"} when branch == tree.branch ->
+        :kept
+
+      _ ->
+        :new
     end
   end
 
-  defp remove(_state, _row), do: nil
+  # What a row's `worktree` says once its agent ended with its tree (F-640): kept, until its
+  # main releases it. An end written again says it once.
+  defp kept(%{branch: branch, worktree: worktree}) when is_binary(branch) do
+    cond do
+      worktree in [nil, ""] -> "kept"
+      worktree == "kept" or String.ends_with?(worktree, "; kept") -> worktree
+      true -> worktree <> "; kept"
+    end
+  end
+
+  defp kept(%{worktree: worktree}), do: worktree
 
   # SweepBegins (F-311): one sweep at a time. A name's turn is taken here, in this process, so
   # no row is written at its path between the check and the take.
@@ -3754,7 +3796,8 @@ defmodule CodingAgentFramework.Sessions do
   defp next_sweep(state), do: state
 
   # The row, when its agent ended for good, its cwd is the tree the framework made for it, every
-  # row at that path ended too (none stopped and resumable), and no call of it is under way.
+  # row at that path ended too (none stopped and resumable) and was released by its main
+  # (F-640, `Start.tla`'s KeptAt), and no call of it is under way.
   defp sweepable(state, name) do
     {:ok, root} = state.worktrees
     row = Table.get(state.db, state.host.name, name)
@@ -3762,9 +3805,11 @@ defmodule CodingAgentFramework.Sessions do
     if Agents.ended?(row) and Worktree.made?(root, row.project, row.name, row.cwd) and
          is_binary(row.branch) and is_binary(row.repo) and
          not Map.has_key?(state.pending, name) and
-         Enum.all?(Table.at(state.db, state.host.name, row.cwd), &Agents.ended?/1),
+         Enum.all?(Table.at(state.db, state.host.name, row.cwd), &released?/1),
        do: row
   end
+
+  defp released?(row), do: Agents.ended?(row) and is_integer(row.released_at)
 
   # SweepRemoves, in the sweep's task: a path git does not list is left with no act; any other
   # is an act first, then the checks and the removal, then the act's outcome. A tree gone,

@@ -164,6 +164,11 @@ defmodule CodingAgentFramework.MCP do
     the pick, which runs after the answer and settles the act with its refusal (F-573). A
     delegate's move claims the state its fixes claim, `Delegates.fix_state/3`'s, read first: a
     read that refuses or answers unknown is the answer, and the mover is not asked (F-580).
+  - `release(agent)` (F-640): `Grants.may_fix?/3`, then `Sessions.release_worktree/3` of the
+    agent: an agent that ended keeps its worktree and branch until this release, which lets the
+    sweep remove the tree once it is clean and unused. Each call is an act of its own in `Acts`,
+    written before it acts and settled by the answer: `{:ok, :released}`, `{:ok, :already}`,
+    `{:refused, {:not_ended, status}}`. Refused `:no_sessions` without `sessions:`.
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
     `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
@@ -699,6 +704,14 @@ defmodule CodingAgentFramework.MCP do
         properties: %{agent: @str, force: @force},
         required: ["agent"]
       }
+    },
+    %{
+      name: "release",
+      description:
+        "Releases your ended delegate's worktree. An ended delegate keeps its worktree and " <>
+          "branch, so you can read its files or start its name again in it, until you release " <>
+          "it; the sweep then removes the tree once it is clean and unused. The branch stays.",
+      inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
       name: "move",
@@ -1256,6 +1269,20 @@ defmodule CodingAgentFramework.MCP do
          {:ok, key} <- move_key(ctx, caller, agent) do
       {mod, server} = ctx.mover
       mod.move(server, caller, agent, [to: a["to"]] ++ key)
+    end
+  end
+
+  # F-640: a parent's release of its ended delegate's worktree (the operator's of any agent's).
+  # It moves no state a claim could hold and may be made again, so it claims none: each call is
+  # an act of its own, written before it acts and settled by its answer, as a reload's.
+  defp act(ctx, caller, _id, "release", %{"agent" => agent}) when is_binary(agent) do
+    with true <- ctx.sessions != nil or {:refused, :no_sessions},
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
+         {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "release_worktree") do
+      {mod, server} = ctx.sessions
+      outcome = mod.release_worktree(server, agent, [])
+      Acts.answered(ctx.acts, act, outcome)
+      outcome
     end
   end
 
@@ -2643,6 +2670,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.merge(ctx, %{step: step, cap: cap, tool_timeout: tool_timeout, margin: margin})
       ctx = Map.put(ctx, :tools, tools(efforts))
       ctx = Map.put(ctx, :mover, Keyword.get(opts, :mover))
+      ctx = Map.put(ctx, :sessions, Keyword.get(opts, :sessions))
       ctx = Map.put(ctx, :costs, Keyword.get(opts, :costs))
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))

@@ -168,7 +168,16 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
     assert Table.get(ctx.table, "test", "w6") == nil
   end
 
-  test "Remove: a restart ends the setup; then a clean tree is removed, a dirty one kept", ctx do
+  test "Checked: a branch checked out at another path refuses with that path, before an add",
+       ctx do
+    other = Path.join(ctx.root, "elsewhere")
+    git!(ctx, ["-C", ctx.repo, "worktree", "add", "-q", "-b", "unit/nine", other])
+
+    assert {:refused, {:worktree, {:branch_in, ^other}}} = start(ctx, "w9", "unit/nine")
+    refute File.exists?(Path.join(ctx.root, "w9"))
+  end
+
+  test "Adopt: a restart ends the setup, and keeps the cut start's tree, clean or not", ctx do
     clean = task(ctx, "w7", "unit/seven", waiting(ctx, "w7", ""))
     dirty = task(ctx, "w8", "unit/eight", waiting(ctx, "w8", "echo x > work.txt; "))
     pids = for name <- ["w7", "w8"], do: setup_pid(ctx, name)
@@ -181,10 +190,10 @@ defmodule CodingAgentFramework.SessionsWorktreeTest do
 
     Agent.update(ctx.clock, &(&1 + 600_000))
     start_supervised!(Supervisor.child_spec({Sessions, ctx.opts}, id: :again))
-    assert {:ok, %{worktree: "removed"}} = row_when(ctx, "w7", &(&1.status == "refused"))
-    assert {:ok, %{worktree: "kept: dirty"}} = row_when(ctx, "w8", &(&1.status == "refused"))
-    refute File.exists?(Path.join(ctx.root, "w7"))
-    assert {_, 0} = git(ctx, ["-C", ctx.repo, "show-ref", "--verify", "refs/heads/unit/seven"])
+    # F-640: a cut start's tree may be a resume's, which its main still needs.
+    assert {:ok, %{worktree: "kept"}} = row_when(ctx, "w7", &(&1.status == "refused"))
+    assert {:ok, %{worktree: "kept"}} = row_when(ctx, "w8", &(&1.status == "refused"))
+    assert File.dir?(Path.join(ctx.root, "w7"))
     assert File.exists?(Path.join([ctx.root, "w8", "work.txt"]))
   end
 
