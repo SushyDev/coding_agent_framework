@@ -4534,7 +4534,7 @@ An interactive delegate's turn writes no `result`, so its reply is read from its
 (`Transcripts.Fold.turns/2`), and each turn that has ended (a later turn began, its session
 reads idle, or its process is gone) answers every message whose mark is in it. The mark is in
 the user line the waiter's text began a turn with, or, for a message handed to the waiter while
-a turn ran, in the `queued_command` attachment that joined that turn. `Mailbox.answered/4`
+a turn ran, in the `queued_command` attachment that joined that turn. `Mailbox.answered/5`
 stores the turn's last reply as the reply, or with the process gone in that turn and no reply,
 the notice, under the message's uuid, so one goes in per message as for a headless delegate. A
 turn a later one closed with no reply answers nothing.
@@ -4552,7 +4552,15 @@ the parent and goes in with the parent's next waking row. A later turn a deliver
 began answers that row as its reply, which wakes the parent, as any reply does. A person's turn in an interactive delegate is not told. A
 turn with no reply text tells nothing. An interactive delegate's turns, its own and those that
 answer messages, are read again only once its transcript's reader (`Transcripts.offset/4`) has
-moved since the last read; between, that read stands. Cues queued while `Delegates` settles
+moved since the last read; between, that read stands. A report or a reply reaches the parent once, and never
+after a later one that names another head (F-642, `Reply.tla`'s OneCopy and
+StaleNeverDelivered). `Delegates` names on each the head the delegate's worktree has as it hands
+it over, through the app's `head:`. `Mailbox` stores it `carried` when a message or reply of the
+delegate's to the same agent already holds its text, whitespace aside, since the brief or the
+message it answers went in. A report or reply naming a head supersedes each earlier one of the
+delegate's to that agent, not yet delivered, that names another head. A `carried` or
+`superseded` row is never delivered; its `replaced_by` names the row that holds its word, and a
+report answers as that row (`Mailbox.answer_to/3`), so its stop waits for that row's delivery. Cues queued while `Delegates` settles
 are answered by one settle, as `Interventions`' and `HooksSilent`'s queued checks are by one
 check (F-261) and `Prompts`' queued cues by one read (F-316): each reads afresh, so a fix's call never waits behind a backlog of reads.
 Nor does it wait behind one whole settle (F-344, `Team.tla`'s RowWalked and ReadInBound): between

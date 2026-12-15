@@ -36,6 +36,11 @@ defmodule CodingAgentFramework.Mailbox.Table do
   one row has one answer, and a
   row stored twice under one uuid is stored once.
 
+  A delegate's report or reply names the `head` its worktree had as it was stored (F-642). It
+  is `carried` from its store when a row of the delegate's to the same agent already holds its
+  text, and `superseded` once a later one naming another head is stored before it went. Both
+  are never delivered, and `replaced_by` names the row that holds the word in their place.
+
   `messages_version` holds the table's version in one row; a file an earlier build made has
   none. `open/1` brings the file to this build's version before it reads or writes a row
   (`rename_reset/1`). Version 1 is a one-time reset of the values an earlier build stored under
@@ -56,7 +61,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
 
   @columns ~w(id from_agent to_agent text uuid status session_id attempt reply_to subtype
               is_error kind via at again sent_at from_byte answer created_at updated_at
-              delivered_at woke_at ref quiet answered_by mode wake)a
+              delivered_at woke_at ref quiet answered_by mode wake head replaced_by)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS messages (
@@ -77,7 +82,7 @@ defmodule CodingAgentFramework.Mailbox.Table do
   ]
 
   # Added after a file's table may have been made (F-79, F-81, R7, F-142, F-202, F-240, F-449,
-  # F-458, F-468, F-488), so each is added if missing.
+  # F-458, F-468, F-488, F-642), so each is added if missing.
   @added [
     "reply_to TEXT",
     "subtype TEXT",
@@ -95,7 +100,9 @@ defmodule CodingAgentFramework.Mailbox.Table do
     "quiet INTEGER NOT NULL DEFAULT 0",
     "answered_by TEXT",
     "mode TEXT NOT NULL DEFAULT 'next_turn'",
-    "wake INTEGER NOT NULL DEFAULT 1"
+    "wake INTEGER NOT NULL DEFAULT 1",
+    "head TEXT",
+    "replaced_by INTEGER"
   ]
   @indexes """
   CREATE UNIQUE INDEX IF NOT EXISTS messages_reply_to ON messages (reply_to);
@@ -181,8 +188,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   Stores a row as `queued` (or as its `status`, `kept` for one to the operator) and returns its
   id; or nil, storing nothing, when a row with its `uuid`, or an answer with its `reply_to`, is
   stored already. `row` holds `from`, `to`, `text`, `uuid` and `kind`, and may hold `ref`,
-  `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by` and a result's
-  `subtype` and `is_error`.
+  `quiet`, `mode`, `wake`, `status`, `reply_to`, `again`, `answer`, `answered_by`, `head`,
+  `replaced_by` and a result's `subtype` and `is_error`.
   """
   @spec store(db, map) :: integer | nil
   def store(db, row) do
@@ -206,6 +213,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
       quiet: if(row[:quiet], do: 1, else: 0),
       mode: row[:mode] || "next_turn",
       wake: if(row[:wake] == false, do: 0, else: 1),
+      head: row[:head],
+      replaced_by: row[:replaced_by],
       created_at: now,
       updated_at: now
     ]
@@ -318,6 +327,40 @@ defmodule CodingAgentFramework.Mailbox.Table do
       asked_at: m.created_at,
       answer: answer
     }
+  end
+
+  @doc """
+  The id of the first row from `from` to `to` stored at or after `since` (wall-clock ms) that
+  holds `text`, whitespace aside, and that went or may still go: a message or a reply, `queued`,
+  `sending` or `delivered`. Nil for none (F-642).
+  """
+  @spec carrier(db, String.t(), String.t(), String.t(), integer) :: integer | nil
+  def carrier(db, from, to, text, since) do
+    where =
+      "from_agent = ?1 AND to_agent = ?2 AND created_at >= ?3 AND " <>
+        "IFNULL(kind, 'msg') IN ('msg', 'reply') AND " <>
+        "status IN ('queued', 'sending', 'delivered') ORDER BY id"
+
+    text = String.trim(text)
+
+    Enum.find_value(select(db, where, [from, to, since]), fn m ->
+      if String.trim(m.text) == text, do: m.id
+    end)
+  end
+
+  @doc """
+  Writes `superseded`, replaced by row `id`, each row from `from` to `to` stored before it,
+  still `queued`, that names a head other than `head` (F-642). Answers their ids.
+  """
+  @spec supersede(db, String.t(), String.t(), String.t(), integer) :: [integer]
+  def supersede(db, from, to, head, id) do
+    sql =
+      "UPDATE messages SET status = 'superseded', replaced_by = ?5, updated_at = ?6 " <>
+        "WHERE from_agent = ?1 AND to_agent = ?2 AND status = 'queued' AND " <>
+        "head IS NOT NULL AND head != ?3 AND id < ?4 RETURNING id"
+
+    now = System.os_time(:millisecond)
+    for [superseded] <- Store.query(db, sql, [from, to, head, id, id, now]), do: superseded
   end
 
   @doc "The row stored under `uuid`, or nil."

@@ -1995,6 +1995,7 @@ defmodule CodingAgentFramework do
              launch: [claude: c.claude, env: c.env, tool_timeout: c.tool_timeout],
              projects: c.projects,
              mcp: &issue(pid.(:mcp), &1),
+             head: &worktree_head(w, &1, &2),
              acts: pid.(:acts),
              start_id: w.start_id,
              scheduler: pid.(:scheduler),
@@ -2581,6 +2582,18 @@ defmodule CodingAgentFramework do
            :ok <- Usable.check(c.usable, name, pid) do
         {:ok, account}
       end
+    end
+  end
+
+  # F-642: the commit a delegate's worktree is at as its report or reply goes, which the row
+  # names. Through `env`, with the git variables unset, so the caller's own repository is never
+  # the one read.
+  defp worktree_head(w, path, timeout) do
+    with {:ok, %{env: env, git: git}} <- Programs.take(w.programs, [:env, :git]),
+         args = Shell.git_env() ++ [git, "-C", path, "rev-parse", "--verify", "-q", "HEAD"],
+         {:ok, %{status: 0, output: out}} <-
+           Shell.run(w.programs.host, env, args, timeout: timeout) do
+      {:ok, String.trim(out)}
     end
   end
 
