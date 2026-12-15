@@ -2906,6 +2906,18 @@ The spec settles (F-72):
 - a job's end is read only once its group is gone: the wrapper ends the group when the command
   exits, at the timeout, and when it is itself killed (assumed of the host, not built).
 
+The spec settles (F-652):
+
+- the copy's turn follows the process that holds it: `Copies` monitors the process that took
+  the turn, then the one that begins each sync or setup step. When that process ends with the
+  framework alive, as when its client is stopped, the turn settles as at a restart, for that
+  run alone. A turn taken or synced is free at once. A sync under way is cut, and frees at its
+  `until`, once its host side can no longer take the lock. A start being sent is kept for its
+  row's settle by a read of the host. A turn that only a restart frees blocks every later run
+  of its copy (`Break_Copy_HolderUnwatched`);
+- a turn still `syncing` past its `until` is free, as a cut one is: every host side of the sync
+  was sent before `until` less its lock wait, so none can take the lock after it.
+
 ## Main sessions
 
 A project may have several main sessions, each named by the app, with the project as one of

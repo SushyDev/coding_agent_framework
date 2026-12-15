@@ -470,6 +470,169 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:ok, :given} = Copies.give_back(copies, starting, "t")
   end
 
+  # F-652: a `Copies` of its own that tells this test of each row it writes.
+  defp cued(c) do
+    me = self()
+    opts = [dir: Path.join(c.dir, "cued"), programs: programs(), notify: &send(me, &1)]
+    copies = start_supervised!({Copies, opts}, id: :cued)
+    assert_receive %{topic: "copies"}
+    copies
+  end
+
+  # A run's caller as a process of its own: it does `steps` with the copy's turn, tells the test,
+  # then waits to be killed, as a client stopped in the middle of its run.
+  defp holder(steps) do
+    me = self()
+
+    spawn(fn ->
+      send(me, {:held, self(), steps.()})
+
+      receive do
+        :never -> :ok
+      end
+    end)
+  end
+
+  # Every cue `copies` sent before this call is in the mailbox once `turns/1` answers: one
+  # sender's messages arrive in order. They are dropped, so the next cue is a new write's.
+  defp drop_cues(copies) do
+    Copies.turns(copies)
+    drop_cues()
+  end
+
+  defp drop_cues do
+    receive do
+      %{topic: "copies"} -> drop_cues()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp state_of(copies, copy) do
+    case Enum.find(Copies.turns(copies), &(&1.name == copy.name)) do
+      %{state: state} -> state
+      nil -> nil
+    end
+  end
+
+  test "TurnFreesWithHolder: a turn taken or synced is free at once when its holder ends", c do
+    copies = cued(c)
+    [taken, synced] = for n <- ~w(taken synced), do: c.copy.(programs(), n)
+    opts = [timeout: 10_000, lock_wait: 5_000]
+
+    held =
+      holder(fn ->
+        {:ok, :taken} = Copies.take(copies, taken, "r1")
+        {:ok, :taken} = Copies.take(copies, synced, "r2")
+        Copies.sync(copies, synced, "r2", c.wt, opts)
+      end)
+
+    assert_receive {:held, ^held, {:ok, _}}, scaled(15_000)
+    assert {state_of(copies, taken), state_of(copies, synced)} == {"taken", "synced"}
+    # Held between its steps: no time is known when it frees.
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.take(copies, taken, "x")
+    drop_cues(copies)
+    Process.exit(held, :kill)
+    # One write for each turn the process held, and no other.
+    assert_receive %{topic: "copies"}, scaled(5_000)
+    assert_receive %{topic: "copies"}, scaled(5_000)
+    assert {:ok, :taken} = Copies.take(copies, taken, "x")
+    assert {:ok, :taken} = Copies.take(copies, synced, "y")
+  end
+
+  test "TurnFreesWithHolder: a sync under way is cut at its holder's end, free at its until", c do
+    copies = cued(c)
+    hold_lock(c, c.remote)
+    reaper = start_supervised!({CodingAgentFramework.Shell.Reaper, programs: programs()})
+    # The push's host side waits for the lock the stand-in holds, past the holder's end.
+    opts = [timeout: scaled(2_000), lock_wait: scaled(2_000), reaper: reaper]
+
+    held =
+      holder(fn ->
+        {:ok, :taken} = Copies.take(copies, c.remote, "r1")
+        Copies.sync(copies, c.remote, "r1", c.wt, opts)
+      end)
+
+    syncing = fn ->
+      case state_of(copies, c.remote) do
+        "syncing" -> {:ok, :syncing}
+        other -> {:not_yet, other}
+      end
+    end
+
+    assert {:ok, :syncing} = await(syncing)
+    drop_cues(copies)
+    Process.exit(held, :kill)
+    assert_receive %{topic: "copies"}, scaled(5_000)
+    assert state_of(copies, c.remote) == "cut"
+    assert {:refused, {:turn_held, "r1", until}} = Copies.take(copies, c.remote, "r2")
+    assert is_integer(until)
+    wait = max(until - System.os_time(:millisecond), 0) + scaled(5_000)
+    assert {:ok, :taken} = await(fn -> Copies.take(copies, c.remote, "r2") end, wait)
+    assert System.os_time(:millisecond) >= until
+  end
+
+  test "TurnFreesWithHolder: a start being sent is kept at its holder's end", c do
+    copies = cued(c)
+    opts = [timeout: 10_000, lock_wait: 5_000]
+
+    held =
+      holder(fn ->
+        {:ok, :taken} = Copies.take(copies, c.local, "r1")
+        {:ok, _} = Copies.sync(copies, c.local, "r1", c.wt, opts)
+        Copies.starting(copies, c.local, "r1")
+      end)
+
+    assert_receive {:held, ^held, :ok}, scaled(15_000)
+    Process.exit(held, :kill)
+    # Its end writes nothing, so the wait is on `Copies` having taken it in.
+    seen = fn -> if :sys.get_state(copies).watched == %{}, do: {:ok, :seen}, else: :watched end
+    assert {:ok, :seen} = await(seen)
+    # The start may have reached the host: the run's row is settled by a read of it.
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.take(copies, c.local, "x")
+    assert {:ok, :given} = Copies.give_back(copies, c.local, "r1")
+    assert {:ok, :taken} = Copies.take(copies, c.local, "x")
+  end
+
+  test "TurnFreesWithHolder: a holder's end that meets a busy store is settled at the next take",
+       c do
+    held = holder(fn -> Copies.take(c.copies, c.local, "r1") end)
+    assert_receive {:held, ^held, {:ok, :taken}}, scaled(15_000)
+    {:ok, hold} = CodingAgentFramework.Store.hold(Path.join([c.dir, "local", "copies.db"]))
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Process.exit(held, :kill)
+      key = {c.local.programs.host.name, c.local.project, c.local.name}
+      # The end is kept, and `Copies` lives on. A state read waits out a busy write under way.
+      kept = fn ->
+        case :sys.get_state(c.copies, 30_000) do
+          %{ended: %{^key => "r1"}} = s -> {:ok, s}
+          _ -> :not_yet
+        end
+      end
+
+      assert {:ok, %{busy: %{skipped: 1}}} = await(kept, scaled(30_000))
+      assert {:unknown, :store_busy} = Copies.take(c.copies, c.local, "r2")
+    end)
+
+    :ok = CodingAgentFramework.Store.let_go(hold)
+    assert {:ok, :taken} = Copies.take(c.copies, c.local, "r2")
+    assert %{ended: ended} = :sys.get_state(c.copies)
+    assert ended == %{}
+  end
+
+  test "a turn syncing past its until is free, as a cut one is", c do
+    alias CodingAgentFramework.Copies.Table
+    {:ok, db} = Table.open(Path.join([c.dir, "local", "copies.db"]))
+    key = {c.local.programs.host.name, c.local.project, c.local.name}
+    now = System.os_time(:millisecond)
+    :ok = Table.put(db, key, %{holder: "r1", state: "syncing", until: now + 60_000})
+    assert {:refused, {:turn_held, "r1", until}} = Copies.take(c.copies, c.local, "r2")
+    assert until == now + 60_000
+    :ok = Table.put(db, key, %{holder: "r1", state: "syncing", until: now - 1})
+    assert {:ok, :taken} = Copies.take(c.copies, c.local, "r2")
+  end
+
   test "a copy is removed with its worktree, and not while its turn is held", c do
     {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
     {:ok, _} = sync(c, c.remote, "r1")

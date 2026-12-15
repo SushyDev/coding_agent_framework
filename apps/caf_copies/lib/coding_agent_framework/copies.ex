@@ -24,6 +24,15 @@ defmodule CodingAgentFramework.Copies do
   turn whose sync was under way is taken as cut; one taken or synced is freed (its run's call
   ended with the restart and nothing started); one starting is kept for its caller to settle.
 
+  **The turn's holder** (F-652, `Copy.tla`'s `CallerEnds`): `Copies` monitors the process that
+  takes a turn, and then the one that begins each sync or setup step of that run. When that
+  process ends, its turn settles as at a restart, for that run alone: `taken` or `synced` is
+  free at once, as nothing of the run is on the host; `syncing` is cut and keeps its `until`,
+  since the host side may still take the lock until then. `starting` is kept: the start may
+  have reached the host, and the run's row is settled by a read of the host (`Jobs`' owed
+  settle, `Held.settle_cut/4`), which gives the turn back. A turn `syncing` past its `until`
+  is free, as a cut one is: no host side can take the lock after it.
+
   **The sync** (`sync/5`) leaves the copy a git checkout of the worktree's head (F-329), in
   three commands, each on the host under the copy's lock, while the run holds the turn: a
   `git push` of the head commit into the copy's own `.git` (made by `git init` on its first
@@ -315,7 +324,8 @@ defmodule CodingAgentFramework.Copies do
   Takes the copy's turn for `run`: `{:ok, :taken}` or `{:refused, {:turn_held, holder, until}}`.
   `until` (ms, OS time) is when a sync or setup side holding the turn, or cut there, can no
   longer take the group's lock, so the turn is free by then. It is `nil` when `holder` holds the
-  turn between its steps: the turn frees when that run gives it back.
+  turn between its steps: the turn frees when that run gives it back, or when the process that
+  took it ends.
   """
   @spec take(GenServer.server(), copy, run) :: {:ok, :taken} | {:refused, term} | {:unknown, term}
   def take(copies, copy, run), do: call(copies, {:take, key(copy), run})
@@ -848,6 +858,9 @@ defmodule CodingAgentFramework.Copies do
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
       state = Map.put(state, :setups, Keyword.get(opts, :setups, %{}))
+      # `watched`: each held turn's key to the monitor of its holder's process and its run;
+      # `ended`: a holder's end whose write met a busy store, settled at the copy's next take.
+      state = Map.merge(state, %{watched: %{}, ended: %{}})
       {:ok, Map.merge(state, git)}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -877,12 +890,13 @@ defmodule CodingAgentFramework.Copies do
 
   defp handle_request(:turns, _from, s), do: {:reply, Table.all(s.db), s}
 
-  defp handle_request({:take, key, run}, _from, s) do
+  defp handle_request({:take, key, run}, {pid, _}, s) do
+    s = settle_ended(s, key)
     row = Table.get(s.db, key)
 
     if free?(row) do
       put(s, key, %{holder: run, state: "taken", sent: row && row.sent})
-      {:reply, {:ok, :taken}, s}
+      {:reply, {:ok, :taken}, watch(s, key, run, pid)}
     else
       {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
     end
@@ -906,24 +920,31 @@ defmodule CodingAgentFramework.Copies do
   defp handle_request({:setup_of, project}, _from, s),
     do: {:reply, {:ok, Map.get(s.setups, project)}, s}
 
-  defp handle_request({:begin, key, run, until, _tree, :keep}, _from, s) do
-    with_turn(s, key, run, ["synced"], fn row ->
+  # The process that begins a step holds the turn from now on: it is the one a cut follows.
+  defp handle_request({:begin, key, run, until, _tree, :keep}, {pid, _}, s) do
+    s
+    |> with_turn(key, run, ["synced"], fn row ->
       put(s, key, %{row | state: "syncing", until: until})
       {:ok, []}
     end)
+    |> watch_on_ok(key, run, pid)
   end
 
-  defp handle_request({:begin, key, run, until, tree, current}, _from, s) do
-    with_turn(s, key, run, ["taken", "synced"], fn row ->
+  defp handle_request({:begin, key, run, until, tree, current}, {pid, _}, s) do
+    s
+    |> with_turn(key, run, ["taken", "synced"], fn row ->
       {previous, others} = sent(row.sent, tree)
       sent = Enum.join(others ++ in_tree(tree, Enum.uniq(previous ++ current)), <<0>>)
       put(s, key, %{row | state: "syncing", until: until, sent: sent})
       {:ok, previous}
     end)
+    |> watch_on_ok(key, run, pid)
   end
 
+  # A cut or freed turn no longer follows its holder's process.
   defp handle_request({:finish, key, run, how, tree, current}, _from, s) do
-    with_turn(s, key, run, ["syncing"], fn row ->
+    s
+    |> with_turn(key, run, ["syncing"], fn row ->
       case how do
         :synced when current == :keep ->
           put(s, key, %{row | state: "synced"})
@@ -940,23 +961,102 @@ defmodule CodingAgentFramework.Copies do
           put(s, key, %{row | state: "free", holder: nil, until: nil})
       end
     end)
+    |> unwatch_on(:ok, key, how in [:cut, :free])
   end
 
+  # A start being sent is kept at its holder's end, so its holder's end changes nothing: the
+  # watch from the take or the last step stays, and finds the row `starting`.
   defp handle_request({:starting, key, run}, _from, s),
     do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting"}))
 
   defp handle_request({:give_back, key, run}, _from, s) do
-    with_turn(s, key, run, ~w(taken synced starting), fn row ->
+    s
+    |> with_turn(key, run, ~w(taken synced starting), fn row ->
       put(s, key, %{row | state: "free", holder: nil, until: nil})
       {:ok, :given}
     end)
+    |> unwatch_on({:ok, :given}, key, true)
   end
 
   defp handle_request({:delete, key}, _from, s) do
-    with_turn(s, key, @removal, ["taken"], fn _ ->
+    s
+    |> with_turn(key, @removal, ["taken"], fn _ ->
       delete(s, key)
       {:ok, :removed}
     end)
+    |> unwatch_on({:ok, :removed}, key, true)
+  end
+
+  # F-652: the process that ended held `key`'s turn for `run`. Its end is kept in `ended` until
+  # its row is written, so a busy store leaves it for the copy's next take, never lost.
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, s) do
+    case Enum.find(s.watched, fn {_key, {watch, _run}} -> watch == ref end) do
+      {key, {_ref, run}} ->
+        s = %{s | watched: Map.delete(s.watched, key), ended: Map.put(s.ended, key, run)}
+
+        case Skip.write(__MODULE__, s, fn -> holder_ended(s, key, run) end) do
+          {:ok, :ok} -> {:noreply, %{s | ended: Map.delete(s.ended, key)}}
+          {:busy, s} -> {:noreply, s}
+        end
+
+      nil ->
+        {:noreply, s}
+    end
+  end
+
+  # As at a restart, for this run alone: nothing of a turn taken or synced is on the host; a
+  # sync under way is cut, its host side may still take the lock until its `until`; a start
+  # being sent is its row's to settle by reading the host.
+  defp holder_ended(s, key, run) do
+    case Table.get(s.db, key) do
+      %{holder: ^run, state: state} = row when state in ~w(taken synced) ->
+        put(s, key, %{row | state: "free", holder: nil, until: nil})
+
+      %{holder: ^run, state: "syncing"} = row ->
+        put(s, key, %{row | state: "cut"})
+
+      _other ->
+        :ok
+    end
+  end
+
+  # A holder's end whose write met a busy store is written before the copy's next take reads
+  # its row. A busy store again answers that take `{:unknown, :store_busy}`, the end still kept.
+  defp settle_ended(s, key) do
+    case Map.pop(s.ended, key) do
+      {nil, _} ->
+        s
+
+      {run, ended} ->
+        holder_ended(s, key, run)
+        %{s | ended: ended}
+    end
+  end
+
+  # One watch per turn, on the process of its take or of its latest step.
+  defp watch(s, key, run, pid) do
+    s = unwatch(s, key)
+    %{s | watched: Map.put(s.watched, key, {Process.monitor(pid), run})}
+  end
+
+  defp watch_on_ok({:reply, {:ok, _} = answer, s}, key, run, pid),
+    do: {:reply, answer, watch(s, key, run, pid)}
+
+  defp watch_on_ok(reply, _key, _run, _pid), do: reply
+
+  defp unwatch_on({:reply, answer, s}, answer, key, true), do: {:reply, answer, unwatch(s, key)}
+  defp unwatch_on(reply, _answer, _key, _settled), do: reply
+
+  defp unwatch(s, key) do
+    case Map.pop(s.watched, key) do
+      {{ref, _run}, watched} ->
+        Process.demonitor(ref, [:flush])
+        %{s | watched: watched}
+
+      {nil, _} ->
+        s
+    end
   end
 
   # `sent` names each path relative to the group, `<tree>/<path>`, so each tree's sync reads and
@@ -1002,9 +1102,13 @@ defmodule CodingAgentFramework.Copies do
   defp held_until(%{state: state, until: until}) when state in ~w(syncing cut), do: until
   defp held_until(_row), do: nil
 
-  # A cut sync's turn is free once its host side can no longer take the lock.
+  # A cut sync's turn is free once its host side can no longer take the lock. So is one still
+  # `syncing` past its `until` (F-652): every side was sent before `until` less its lock wait.
   defp free?(nil), do: true
   defp free?(%{state: "free"}), do: true
-  defp free?(%{state: "cut", until: until}), do: until <= System.os_time(:millisecond)
+
+  defp free?(%{state: state, until: until}) when state in ~w(syncing cut) and is_integer(until),
+    do: until <= System.os_time(:millisecond)
+
   defp free?(_), do: false
 end
