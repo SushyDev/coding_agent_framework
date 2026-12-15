@@ -3481,12 +3481,28 @@ alone, which may still read idle from before the prompt. The row is written `fin
 report `unreported` first, so a cue after the process ends does not resume it, and its agent
 row is ended once free (no report to wait for), which frees its place under the cap. A stop
 cut or refused after that write leaves the row so while its process runs; the parent's next
-stop ends it. A delegate whose report is still to be read, or
-whose turn runs, is refused as before. The operator's `force` skips the report checks too
+stop ends it. A delegate whose turn runs is refused as before, and one whose report is still
+to be read has it taken by the stop (below). The operator's `force` skips the report checks too
 ("A forced end", below). Its replies to its parent were already delivered as replies, so nothing
 of its work is lost. A headless delegate's turn always ends with a result, its report, so
 this applies to interactive delegates only. Taking a later turn's reply as the report is a
 separate unit (F-454's findings).
+
+**A parent's stop of a delegate whose report is not read yet** (F-641, `Delegate.tla`'s
+`StopTakes` and `EndTakesReport`; `Break_Delegate_StopWaitsWalk`). The walk reads each row in
+turn, and on a busy host it reached a finished delegate's row only hours after its turn ended.
+Until then the parent's stop was refused `{:report, "none"}`, so the delegate held its place
+under its parent's cap, and its parent asked the operator to force its end. So a parent's stop
+of an interactive delegate that is idle, with nothing due to it, reads the report itself, by
+the walk's own read of that row: the reply of the first turn of its chain that ended with no
+work open. The row is written `finished` with that report, handed to `Mailbox` as the walk
+hands it (`taken_by` `turn_end`), and the stop ends the process at once. The report is stored,
+not yet delivered, so the agent row ends only once it is delivered, as after a forced stop. The
+stop answers `{:ok, {:stopped, :report_taken}}`. With no report to take, the stop goes on by the
+rules above and below, and a stop that writes `unreported` answers `{:ok, {:stopped,
+:unreported}}`, so its parent knows which. A delegate whose turn runs, or whose session file
+does not read idle, is refused as before. A report the stop read but `Mailbox` did not store
+stays `held`, is handed again at the next cue, and refuses the stop until then.
 
 **A chain whose work ended outside it** (F-622, `Delegate.tla`'s `absorbed` and
 `EndHasWayOut`). A brief's turn may end with background work open and a progress reply. When
@@ -4430,7 +4446,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
-| `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
+| `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `move(agent, to)` | parent | moves a delegate to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a main session is moved by the operator only |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
