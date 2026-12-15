@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.MailboxBoundTest do
 
     db = Path.join(ctx.dir, "caf.db")
     {:ok, seat} = Agent.start_link(fn -> true end)
-    seated = fn _name -> Agent.get(seat, & &1) end
+    delegate = fn _name -> %{seated: Agent.get(seat, & &1)} end
 
     mopts = [
       db: db,
@@ -36,7 +36,7 @@ defmodule CodingAgentFramework.MailboxBoundTest do
       sessions_db: db,
       host: "test",
       deliver_bound: @bound,
-      seated: seated
+      delegate: delegate
     ]
 
     {:ok, mtable} = Table.open(db)

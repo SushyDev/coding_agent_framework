@@ -364,7 +364,18 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, agents} = Agents.open(db, "test")
     tree = fn -> [%{name: "main", project: "app", parent: nil} | Agents.read_tree(agents)] end
 
-    mopts = [db: db, grants: Grants.new(tree), stream: ctx.stream, sessions_db: db, host: "test"]
+    # The Mailbox reads each delegate's latest row, as the embedding app wires it (F-639).
+    {:ok, work} = Work.open(db, db, "test")
+
+    mopts = [
+      db: db,
+      grants: Grants.new(tree),
+      stream: ctx.stream,
+      sessions_db: db,
+      host: "test",
+      delegate: &Work.delegate(work, &1)
+    ]
+
     mailbox = start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :mailbox))
     opts = [{:mailbox, mailbox} | opts]
     delegates = start_supervised!(Supervisor.child_spec({Delegates, opts}, restart: :temporary))
@@ -1249,7 +1260,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   defp with_seats(ctx, n, more \\ []) do
     {:ok, work} = Work.open(ctx.dopts[:db], ctx.dopts[:db], "test")
     :ok = stop_supervised(:mailbox)
-    mopts = [{:seated, &Work.seated?(work, &1)} | ctx.mopts]
+    mopts = [{:delegate, &Work.delegate(work, &1)} | ctx.mopts]
     Process.put(:mailbox, start_supervised!(Supervisor.child_spec({Mailbox, mopts}, id: :seats)))
     projects = Map.update!(ctx.dopts[:projects], "app", &%{&1 | cap: 3})
     ctx = %{ctx | dopts: Keyword.put(ctx.dopts, :projects, projects)}
@@ -2596,7 +2607,7 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # F-556, `Delegate.tla`'s MessageRefused: once its own end has ended a delegate, a parent's
-  # message to it is refused at send with the reason to start it again, and stores no row.
+  # message to it is refused at send with what to do next, and stores no row.
   test "a message to a delegate its own end ended is refused, to start it again", ctx do
     {id, name} = delivered(ctx)
     quiet_seen(ctx, id)
@@ -2604,8 +2615,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     cue(ctx, current(ctx))
     ended(ctx, name)
 
-    assert {:refused, {:ended, :start_again}} =
+    # F-639: the refusal names the delegate's last status and its report's state.
+    assert {:refused, {:ended, said}} =
              Mailbox.message(ctx.mailbox, "main", name, "Rebase on main.")
+
+    assert %{status: "finished", report: "taken", session: "ended", next: next} = said
+    assert next =~ "start #{name} again"
 
     assert {:ok, []} = Mailbox.open_to(ctx.mailbox, name)
   end

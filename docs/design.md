@@ -4487,16 +4487,32 @@ them. Each is a delivery ("Delivery"), the same row a report and a reply are: on
 when the target's turn has ended, marked before it goes, settled from the target's replay or
 transcript after a restart, never resent blind. Messages are kept in order per sender and addressee. A message is refused when its addressee is
 not along an edge of the sender, or is a name the framework does not hold; one to a dead agent
-is held until it is resumed or ends. A message to a delegate that has ended is refused at send,
-`{:refused, {:ended, :start_again}}`, and stores no row: no process of it will take one, so its
-sender starts it again first (F-556). Its name keeps its place in the tree, so the message is
-not refused as an unknown agent. A brief stored since the end is a later start's, under way,
-and a message sent after it waits for that start with it. A row stored before its addressee
-ended, which it never took, is settled `ended`, and its sender is told first by a notice from
+is held until it is resumed or ends. A message that no process of its addressee will take is
+refused at send, stores no row, and says what to do next (F-556, F-639; `Delegate.tla`'s
+MessageRefused and NeverUnreached). `{:refused, {:ended, said}}`: the agent row ended, or the
+addressee is a delegate finished or failed whose agent row is `stopping` or free, so its end
+is under way or its process exited, and such a delegate is never resumed. `{:refused,
+{:finished, said}}`: a message with `wake: false` to a finished delegate whose seat is closing
+or free (F-301), with no waking row to it. No lease is asked for a quiet row, so nothing would
+carry it, and the delegate ends by itself while quiet; a waking message to the same delegate is
+stored and takes it up again. `said` is `%{status, report, session, next}`: the delegate's last
+`Delegates` status and its report's state (`taken`, `held` or `unreported`), the agent row's
+status as `session`, and `next`, what its sender does: start it again, or send with `wake:
+true`. With no `Delegates` row (a main session), `status` is the agent row's and `report` nil.
+`Mailbox` reads the row through its `delegate:` function, `Delegates.Work.delegate/2`, which
+the surface wires; with none, only an agent row's end refuses. This shape replaced F-556's
+`{:refused, {:ended, :start_again}}`, so an app that matched that answer matches `{:ended, _}`
+now. Its name keeps its place in the tree, so the message is not refused as an unknown agent.
+A brief stored since the end is a later start's, under way, and a message sent after it waits
+for that start with it. A row stored before its addressee's process ended, which it never
+took, is settled `ended`, and its sender is told first by a notice from
 `framework`: ``not delivered: message <id> to <agent>: <why>, …``, which says to start it
 again. Its why names the session that ended, by its id and the time it ended, ``its session
 <uuid> ended at <time> (<reason>)``, so a notice read after a later start of the same name does
-not read as that start's end (F-591). The notice's key is the row's own, so it is told once. A reply, a notice or an answer
+not read as that start's end (F-591). A finished or failed delegate's rows are settled so as
+soon as its agent row is free, ``its session <uuid> stopped (<reason>)``, not when a later
+settle of `Delegates` writes that row `ended`, which took ten minutes in the field (F-639).
+The notice's key is the row's own, so it is told once. A reply, a notice or an answer
 tells no one, as at the deliver bound. Ended rows are kept; no retention rule drops them yet.
 
 A message into a delegate starts a turn of its own after its report; that turn's `result` is

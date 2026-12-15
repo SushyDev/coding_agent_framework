@@ -1969,7 +1969,7 @@ defmodule CodingAgentFramework do
             os: Programs.os(p),
             acts: pid.(:acts),
             sessions: pid.(:sessions),
-            seated: &Delegates.Work.seated?(w.seats, &1),
+            delegate: &Delegates.Work.delegate(w.seats, &1),
             marked: &Logins.marked(pid.(:logins), &1, timeout: 5_000),
             notify: notify}
          end},
