@@ -232,6 +232,43 @@ defmodule CodingAgentFramework.ActsTest do
              Acts.claim(acts, "recoveries", "app-api", %{lost: 3}, :reopen)
   end
 
+  # F-631 (`StopClaim.tla`'s Over): `over: :unverified` takes over a settled row of the same act
+  # whose stop was not confirmed, `over: :settled` any settled row. An open row still refuses
+  # `claimed`, and a row a restart cut still refuses `already_claimed`.
+  test "an end takes a settled claim of its state over, never an open or cut one", ctx do
+    acts = ctx.acts
+    {:ok, lost} = Acts.claim(acts, "app-main", "app-unit", 1, :end)
+
+    assert Acts.claim(acts, "app-main", "app-unit", 1, :end, over: :settled) ==
+             {:refused, {:claimed, "app-main"}}
+
+    assert {:ok, :not_verified} = Acts.settle(acts, lost, :not_verified, acted: true)
+    assert {:ok, again} = Acts.claim(acts, "app-main", "app-unit", 1, :end, over: :unverified)
+    assert {:ok, %{state: nil, detail: ~s({"state":"1"})}} = Acts.get(acts, lost)
+
+    # Not a verified row, nor another act's: those wait for the state to move, or the operator.
+    assert {:ok, :verified} = Acts.settle(acts, again, :verified, acted: true)
+    {:ok, answer} = Acts.claim(acts, "app-main", "app-unit", 2, :answer)
+    assert {:ok, :not_verified} = Acts.settle(acts, answer, :not_verified, acted: true)
+
+    for state <- [1, 2] do
+      assert {:refused, {:already_claimed, "app-main"}} =
+               Acts.claim(acts, "app-main", "app-unit", state, :end, over: :unverified)
+
+      assert {:ok, _} = Acts.claim(acts, "operator", "app-unit", state, :end, over: :settled)
+    end
+
+    {:ok, _cut} = Acts.claim(acts, "app-main", "app-unit", 3, :end)
+    GenServer.stop(acts)
+    acts = start!(ctx.opts, "s2")
+
+    assert Acts.claim(acts, "operator", "app-unit", 3, :end, over: :settled) ==
+             {:refused, {:already_claimed, "app-main"}}
+
+    assert Acts.claim(acts, "operator", "app-unit", 4, :end, over: :all) ==
+             {:refused, {:bad, :over}}
+  end
+
   test "an answer that does not come is unknown, and a missing Acts refused", %{acts: acts} do
     :sys.suspend(acts)
     assert {:unknown, {:timeout, 50}} = Acts.rows(acts, [], timeout: 50)

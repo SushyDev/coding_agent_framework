@@ -169,9 +169,25 @@ defmodule CodingAgentFramework.MCPTest do
     def fix_state(test, parent, agent) do
       send(test, {:fix_state, parent, agent})
 
-      if agent == "app-moving",
-        do: {:ok, %{id: 4, offset: 7}},
-        else: {:unknown, {:timeout, 15_000}}
+      case agent do
+        "app-moving" -> {:ok, %{id: 4, offset: 7}}
+        "app-idle" -> {:ok, %{id: 5, status: "finished", report: "unreported", offset: 40}}
+        _ -> {:unknown, {:timeout, 15_000}}
+      end
+    end
+
+    # A delegate, `app-idle`, whose session stays up and idle whatever a stop does (F-631): its
+    # state reads the same after every act, and the test gives each act's answer.
+    def fix_check(_fix, _state), do: :ok
+
+    def fix(test, parent, "app-idle", fix, _state) do
+      send(test, {:fix, self(), parent, fix})
+
+      receive do
+        {:answer, answer} -> answer
+      after
+        5_000 -> {:unknown, :no_answer}
+      end
     end
 
     # A `Refusals` that allows every refusal as rule 3 (F-385), so the test sees who reached it.
@@ -967,9 +983,68 @@ defmodule CodingAgentFramework.MCPTest do
     end
   end
 
+  # F-631's field case (`StopClaim.tla`'s LostAct, Over and WayOut): a parent's end acted, its
+  # stop answered unknown and the session stayed up and idle, so its claim settled
+  # not_verified on a state that does not move. The parent's next end and the operator's forced
+  # end each act on that state, and while one acts every other end is refused claimed.
+  test "an end that acted but could not confirm its stop leaves a way out", ctx do
+    operating = operating(ctx)
+    acts = Process.get(:acts)
+    main = token(elem(MCP.issue(operating, "app-main"), 1))
+    end_by_parent = fn -> tool(operating, main, "end", %{"agent" => "app-idle"}) end
+
+    acted = fn answer ->
+      assert_receive {:fix, pid, "app-main", fix}, 5_000
+      send(pid, {:answer, answer})
+      fix
+    end
+
+    first = Task.async(end_by_parent)
+    assert acted.({:unknown, {:exit, :shutdown}}) == :end
+    assert Task.await(first) == %{"unknown" => ["exit", "shutdown"]}
+
+    assert {:ok, [%{actor: "app-main", outcome: "not_verified"} = lost]} =
+             Acts.rows(acts, act: "end")
+
+    assert lost.acted_at != nil
+
+    # The parent's second end acts; while it does, neither end is taken a second time.
+    second = Task.async(end_by_parent)
+    assert_receive {:fix, pid, "app-main", :end}, 5_000
+    assert end_by_parent.() == %{"refused" => ["claimed", "app-main"]}
+
+    assert Operator.end(operating, "app-idle", force: true) ==
+             {:refused, {:claimed, "app-main"}}
+
+    refute_received {:fix, _, _, _}
+    send(pid, {:answer, {:unknown, {:exit, :shutdown}}})
+    assert Task.await(second) == %{"unknown" => ["exit", "shutdown"]}
+
+    # The operator's forced end takes over the parent's settled claim and acts.
+    forced = Task.async(fn -> Operator.end(operating, "app-idle", force: true) end)
+    assert acted.({:ok, :stopped}) == {:end, :force}
+    assert {:ok, %{done: :stopped, settled: {:ok, :not_verified}}} = Task.await(forced)
+
+    assert {:ok, rows} = Acts.rows(acts, act: "end", target: "app-idle")
+
+    assert Enum.map(rows, &{&1.actor, &1.outcome}) ==
+             [{"app-main", "not_verified"}, {"app-main", "not_verified"}, {"op", "not_verified"}]
+
+    # Only the newest row holds the state; each earlier one keeps it in its detail.
+    assert [nil, nil, state] = Enum.map(rows, & &1.state)
+    assert state != nil
+  end
+
   # An `MCP` with an operator, real `Acts` and the stand-in `Mains`, beside the setup's.
   defp operating(ctx) do
-    tree = fn -> [%{name: "app-main", parent: nil}, %{name: "app-fix", parent: "app-main"}] end
+    tree = fn ->
+      [
+        %{name: "app-main", parent: nil},
+        %{name: "app-fix", parent: "app-main"},
+        %{name: "app-idle", parent: "app-main"}
+      ]
+    end
+
     stand_in = {StandIn, self()}
     dir = Path.join(ctx[:dir] || test_dir(), "operating")
     File.mkdir_p!(dir)

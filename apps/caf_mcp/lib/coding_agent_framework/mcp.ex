@@ -1606,7 +1606,7 @@ defmodule CodingAgentFramework.MCP do
         fix: &by.fix.(fix, &1)
       }
 
-      case Acts.fix(ctx.acts, caller, agent, tool, by, forced_detail(fix)) do
+      case Acts.fix(ctx.acts, caller, agent, tool, by, claim_opts(fix)) do
         {:ok, %{done: _} = done} when fix == {:end, :force} ->
           with {:ok, ids} <- unknown_rows(ctx, caller, agent),
                do: {:ok, Map.put(done, :unknown, ids)}
@@ -1944,9 +1944,12 @@ defmodule CodingAgentFramework.MCP do
   defp forced_by(_ctx, _caller, _fix), do: :ok
 
   # A forced act says so on its claim, before it acts: `Mailbox` reads it as the evidence that
-  # settles the rows left sending unknown, at its own settle (F-172).
-  defp forced_detail({:end, :force}), do: [detail: %{force: true}]
-  defp forced_detail(_fix), do: []
+  # settles the rows left sending unknown, at its own settle (F-172). An end takes a settled
+  # claim of its state over (F-631, `StopClaim.tla`'s Over): a parent's end, one that acted but
+  # was not confirmed, and the operator's forced end, the last way out, any settled claim.
+  defp claim_opts({:end, :force}), do: [detail: %{force: true}, over: :settled]
+  defp claim_opts(:end), do: [over: :unverified]
+  defp claim_opts(_fix), do: []
 
   # The operator's forced end of a main session (F-170, `Team.tla`'s MainEnds with `f`): the act
   # is a row in `Acts` before it acts, with no state to claim (each call is an act of its own);
@@ -1958,7 +1961,7 @@ defmodule CodingAgentFramework.MCP do
     {mod, server} = ctx.mains
 
     with {:ok, act} <-
-           Acts.claim(ctx.acts, caller, name, nil, "end", forced_detail({:end, :force})) do
+           Acts.claim(ctx.acts, caller, name, nil, "end", detail: %{force: true}) do
       outcome = mod.end_main(server, name, force: true)
       outcome = with {:ok, done} <- outcome, do: with_unknown(ctx, caller, name, done, act)
       Acts.answered(ctx.acts, act, outcome)

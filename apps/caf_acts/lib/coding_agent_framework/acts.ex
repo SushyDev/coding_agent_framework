@@ -22,6 +22,8 @@ defmodule CodingAgentFramework.Acts do
   nothing to repeat or guard, so a later claim of its state is taken, and the old row stays as
   a record, its state moved into its detail as `state`. A refusal that waits on a person
   (`Recoveries`' `repeating`) keeps its state, so the next sample does not act and ask again.
+  An end is the one act that takes a settled row of its state over (`claim/6`'s `over:`,
+  F-631): a stop that ran but was not confirmed must not leave a delegate that nothing ends.
 
   **A restart** opens the table with a new `start_id` (made once per framework start by the
   embedding app): every row still `claimed` that another start wrote is closed `interrupted`.
@@ -88,14 +90,34 @@ defmodule CodingAgentFramework.Acts do
   `healer`, beside a map `detail:`, so that process's restart closes the claim it cut
   (`interrupt/2`).
 
+  Option `over:` takes a settled row of the state over, so an end always has a way out (F-631,
+  `StopClaim.tla`'s Over): `:unverified`, a row of the same act settled `not_verified` or
+  `unknown` (an end that acted but could not confirm its stop); `:settled`, any settled row
+  (the operator's forced end). That row stays as a record, its state moved into its detail as
+  `state`, and the claim is taken. An open row still refuses `{:claimed, by}`, so two acts never
+  run at once, and an `interrupted` row still refuses `{:already_claimed, by}`.
+
       Acts.claim(acts, "sam", "app-main", "absent_main:app-main:7", :resume,
         healer: "absent_mains:laptop")
       #=> {:ok, 12}
+
+      iex> dir = CodingAgentFramework.TestHost.test_dir()
+      iex> alias CodingAgentFramework.Acts
+      iex> {:ok, acts} = Acts.start_link(db: Path.join(dir, "over.db"), start_id: "s1",
+      ...>   host: "laptop", instance: "a")
+      iex> {:ok, id} = Acts.claim(acts, "app-main", "app-unit", %{offset: 9}, :end)
+      iex> Acts.settle(acts, id, :not_verified, acted: true)
+      {:ok, :not_verified}
+      iex> Acts.claim(acts, "app-main", "app-unit", %{offset: 9}, :end)
+      {:refused, {:already_claimed, "app-main"}}
+      iex> {:ok, _} = Acts.claim(acts, "app-main", "app-unit", %{offset: 9}, :end,
+      ...>   over: :unverified)
   """
   @spec claim(GenServer.server(), String.t(), String.t(), term, atom | String.t(), keyword) ::
           answer(id)
   def claim(acts, actor, target, state, act, opts \\ []) do
     row = row(actor, target, state, act)
+    over = Keyword.get(opts, :over)
 
     detail =
       case {opts[:detail], opts[:healer]} do
@@ -104,7 +126,10 @@ defmodule CodingAgentFramework.Acts do
       end
 
     row = if detail, do: Map.put(row, :detail, Store.text(detail)), else: row
-    call(acts, {:claim, row}, opts)
+
+    if over in [nil, :unverified, :settled],
+      do: call(acts, {:claim, row, over}, opts),
+      else: {:refused, {:bad, :over}}
   end
 
   @doc """
@@ -119,7 +144,7 @@ defmodule CodingAgentFramework.Acts do
 
   `by` holds three functions: `state` (no argument; `{:ok, state}`), `check` (the state; `:ok`
   or the answer to give instead) and `fix` (the state; the act's answer). `opts` go to
-  `claim/6` (`detail:`). Answers `{:ok, %{done: done, claim: id, settled: settled}}` for the
+  `claim/6` (`detail:`, and an end's `over:`). Answers `{:ok, %{done: done, claim: id, settled: settled}}` for the
   act's `{:ok, done}`, else the answer of the step that stopped: a refused claim is
   `{:refused, {:claimed, by}}` or `{:refused, {:already_claimed, by}}`.
 
@@ -425,12 +450,23 @@ defmodule CodingAgentFramework.Acts do
   def handle_call(request, from, state),
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
-  defp handle_request({:claim, row}, _from, s) do
+  defp handle_request({:claim, row, over}, _from, s) do
     taken =
       "actor = excluded.actor, act = excluded.act, start_id = excluded.start_id, " <>
         "status = 'claimed', reason = NULL, claimed_at = excluded.claimed_at"
 
-    {:reply, insert(s, row, "claimed", nil, taken), s}
+    # One process writes the table, so nothing claims the state between the row set aside and
+    # the second insert.
+    reply =
+      case insert(s, row, "claimed", nil, taken) do
+        {:refused, {:already_claimed, _}} = refused when over != nil ->
+          if over(s, row, over) == [], do: refused, else: insert(s, row, "claimed", nil, taken)
+
+        other ->
+          other
+      end
+
+    {:reply, reply, s}
   end
 
   defp handle_request({:skip, row, reason}, _from, s),
@@ -608,6 +644,30 @@ defmodule CodingAgentFramework.Acts do
   # on nothing, so it has nothing to repeat or guard. It stays as a record, its state moved into
   # its detail (`state`), and the state takes the next claim.
   defp free(s, id) do
+    aside(
+      s,
+      "id = ?1 AND status = 'settled' AND outcome IN ('failed', 'not_verified') " <>
+        "AND acted_at IS NULL",
+      [id]
+    )
+  end
+
+  # `claim/6`'s `over:` (F-631, `StopClaim.tla`'s Over): the settled row of the state that a
+  # later end takes over. Answers the ids set aside.
+  defp over(s, row, :unverified) do
+    aside(
+      s,
+      "target = ?1 AND state = ?2 AND status = 'settled' AND act = ?3 " <>
+        "AND outcome IN ('not_verified', 'unknown')",
+      [row.target, row.state, row.act]
+    )
+  end
+
+  defp over(s, row, :settled),
+    do: aside(s, "target = ?1 AND state = ?2 AND status = 'settled'", [row.target, row.state])
+
+  # A row's state moved into its detail: the row stays as a record, and its state is free.
+  defp aside(s, where, args) do
     object =
       "CASE WHEN detail IS NULL THEN '{}' " <>
         "WHEN json_valid(detail) AND json_type(detail) = 'object' THEN detail " <>
@@ -618,13 +678,13 @@ defmodule CodingAgentFramework.Acts do
             Store.query(
               s.db,
               "UPDATE acts SET detail = json_set(#{object}, '$.state', state), state = NULL " <>
-                "WHERE id = ?1 AND state IS NOT NULL AND status = 'settled' " <>
-                "AND outcome IN ('failed', 'not_verified') AND acted_at IS NULL RETURNING id",
-              [id]
+                "WHERE state IS NOT NULL AND #{where} RETURNING id",
+              args
             ),
           do: id
 
     if ids != [], do: cue(s, ids)
+    ids
   end
 
   # The act's detail into the claim's, the claim's keys kept (`acted/4`).

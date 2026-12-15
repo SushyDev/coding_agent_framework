@@ -4328,7 +4328,12 @@ framework's tools, which are strict in how they act and narrow in whom they reac
   is refused (`{:already_claimed, by}`), so a fix acts once per state; a unique index on the
   target's state keeps it so, with no scan. One end frees it (F-231, `Claim.tla`'s Free): a fix
   refused when it acts acted on nothing, so the MCP settles its claim with `free: true` and the
-  state takes the next fix. A refusal that waits on a person keeps its state. A caller whose
+  state takes the next fix. A refusal that waits on a person keeps its state. An end always has
+  a way out (F-631, `StopClaim.tla`'s Over and WayOut): a parent's end takes over a settled end
+  of its state whose stop was not confirmed (`not_verified` or `unknown`), and the operator's
+  forced end takes over any settled claim of its state (`Acts.claim/6`'s `over:`). The old row
+  stays as a record. An open claim still refuses both `{:claimed, by}`, so two ends never act
+  at once, and a stop of a delegate already stopped acts on nothing. A caller whose
   claim was answered unknown reads the
   act's row before it decides anything (F-75). What a fix's arguments name is checked against
   the state read before the claim, never after it, since a claim refused later keeps its state
