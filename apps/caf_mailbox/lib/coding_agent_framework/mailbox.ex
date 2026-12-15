@@ -480,20 +480,26 @@ defmodule CodingAgentFramework.Mailbox do
   person (F-179, `Prompts`): the addressee reads it as `From <from> (prompt): <text>`, and no
   turn answers it either; or `:notify`, the framework's word to a main session to push an ask
   to the operator's phone (F-483, `ask/4`), which no turn answers. Option `:wake`: false stores
-  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Answers
-  `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row
-  (`{:bad, :kind}` for another kind, `{:bad, :wake}` for a wake that is no boolean).
+  it quiet, as `message/5`'s does (F-488): it rides the addressee's next waking row. Option
+  `:quiet`: true marks it as its sender's progress, as `message/5`'s does (F-449); it changes
+  only its widget. Answers `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or
+  `{:refused, reason}` with no row (`{:bad, :kind}` for another kind, `{:bad, :wake}` or
+  `{:bad, :quiet}` for one that is no boolean).
 
       Mailbox.notify(mailbox, "app-main", "Job mcp-a-7 ended: exit 0.", key: "job:mcp-a-7")
       #=> {:ok, {:queued, 9}}
       Mailbox.notify(mailbox, "app-main", "waiting on a permission: Bash", key: "prompt:p",
         kind: :prompt, from: "app-unit")
       #=> {:ok, {:queued, 10}}
+      Mailbox.notify(mailbox, "app-main", "Delegate app-unit, in progress: …", key: "turn:h:u",
+        kind: :notice, wake: false, quiet: true)
+      #=> {:ok, {:queued, 11}}
   """
   def notify(mailbox, to, text, opts \\ []) do
     {key, kind} = {Keyword.get(opts, :key), Keyword.get(opts, :kind, :msg)}
     {from, wake} = {Keyword.get(opts, :from, @framework), Keyword.get(opts, :wake, true)}
-    call(mailbox, {:notify, to, text, key, kind, from, wake}, opts)
+    quiet = Keyword.get(opts, :quiet, false)
+    call(mailbox, {:notify, to, text, key, kind, from, wake, quiet}, opts)
   end
 
   @doc """
@@ -529,9 +535,18 @@ defmodule CodingAgentFramework.Mailbox do
   one of `from`'s to `to`, not yet delivered, that names another head: that one is
   `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
 
-      Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}},
-        head: "9f3c2a1b")
+  Option `:drops` (F-644, `Progress.tla`): the keys of the chain's progress notices, which the
+  report replaces. In the step that stores the report, each row from `framework` to `to` under
+  one of those keys that is still `queued`, quiet and in no hand is written `undelivered`, with
+  attempt `{:replaced, key}`, so no later turn takes it. One already riding a carrier settles
+  with it. Answers `{:refused, {:bad, :drops}}` with no row for a value that is no list of
+  strings.
+
+      Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}})
       #=> {:ok, {:queued, 5}}
+      Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid,
+        {:reply, "Rebased; done.", %{}}, head: "9f3c2a1b", drops: ["turn:h:u"])
+      #=> {:ok, {:queued, 6}}
   """
   def report(mailbox, from, to, key, answer, opts \\ []) do
     row =
@@ -544,7 +559,8 @@ defmodule CodingAgentFramework.Mailbox do
           %{from: @framework, kind: "notice", text: text}
       end
 
-    call(mailbox, {:report, Map.merge(row, %{to: to, uuid: Stream.uuid(), reply_to: key})}, [])
+    row = Map.merge(row, %{to: to, uuid: Stream.uuid(), reply_to: key})
+    call(mailbox, {:report, row, Keyword.get(opts, :drops, [])}, [])
   end
 
   @doc """
@@ -1189,9 +1205,10 @@ defmodule CodingAgentFramework.Mailbox do
 
   # The key goes in `reply_to`, whose unique index takes one row per key; a key is never a
   # row's uuid, since it carries its own prefix, nor a message's key, whose prefix is `msg:`.
-  defp handle_request({:notify, to, text, key, kind, from, wake}, _from, s) do
+  defp handle_request({:notify, to, text, key, kind, from, wake, quiet}, _from, s) do
     with true <- kind in [:msg, :notice, :prompt, :notify] or {:refused, {:bad, :kind}},
          true <- is_boolean(wake) or {:refused, {:bad, :wake}},
+         true <- is_boolean(quiet) or {:refused, {:bad, :quiet}},
          true <-
            (Enum.all?([to, text], &(is_binary(&1) and &1 != "")) and
               (is_nil(key) or is_binary(key))) or {:refused, {:bad, :message}},
@@ -1207,7 +1224,8 @@ defmodule CodingAgentFramework.Mailbox do
         text: text,
         uuid: Stream.uuid(),
         kind: Atom.to_string(kind),
-        wake: wake
+        wake: wake,
+        quiet: quiet
       }
 
       stored(s, put(s, Map.put(row, :reply_to, key && "key:" <> key)))
@@ -1320,6 +1338,24 @@ defmodule CodingAgentFramework.Mailbox do
     else
       %{} -> {:reply, {:refused, :no_ask}, s}
       refused -> {:reply, refused, s}
+    end
+  end
+
+  # F-644 (`Progress.tla`'s Report): the drop is in the report's own step, so no mark comes
+  # between and carries a replaced notice in with the report.
+  defp handle_request({:report, row, drops}, _from, s) do
+    cond do
+      not (is_list(drops) and Enum.all?(drops, &is_binary/1)) ->
+        {:reply, {:refused, {:bad, :drops}}, s}
+
+      not Enum.all?([row.from, row.to, row.text, row.uuid], &(is_binary(&1) and &1 != "")) ->
+        {:reply, {:refused, {:bad, :message}}, s}
+
+      true ->
+        since = with %{created_at: at} <- Table.by_uuid(s.db, row.reply_to), do: at
+        id = walk_put(s, row, since || 0)
+        replaced(s, row.to, drops, row.reply_to)
+        stored(s, id)
     end
   end
 
@@ -1573,14 +1609,6 @@ defmodule CodingAgentFramework.Mailbox do
     end
   end
 
-  defp handle_request({:report, row}, _from, s) do
-    since = with %{created_at: at} <- Table.by_uuid(s.db, row.reply_to), do: at
-
-    if Enum.all?([row.from, row.to, row.text, row.uuid], &(is_binary(&1) and &1 != "")),
-      do: stored(s, walk_put(s, row, since || 0)),
-      else: {:reply, {:refused, {:bad, :message}}, s}
-  end
-
   defp handle_request({:answer_to, key}, _from, s),
     do: {:reply, shown(holder(s, Table.answer(s.db, key), 16) || {:refused, :no_answer}), s}
 
@@ -1832,6 +1860,19 @@ defmodule CodingAgentFramework.Mailbox do
       _ ->
         :ok
     end
+  end
+
+  # A replaced notice still queued is written undelivered, as `unpushed/2` ends a settled ask's
+  # push. A ride's text is in its carrier's already, so it is left to settle with it.
+  defp replaced(s, to, drops, key) do
+    keys = MapSet.new(drops, &("key:" <> &1))
+    handing = handing(s)
+
+    for %{to_agent: ^to, from_agent: @framework, status: "queued"} = m <- Table.open_rows(s.db),
+        quiet?(m) and MapSet.member?(keys, m.reply_to) and not MapSet.member?(handing, m.id),
+        do: write(s, m, status: "undelivered", attempt: {:replaced, key})
+
+    :ok
   end
 
   defp stored(s, nil), do: {:reply, {:ok, :stored_before}, s}

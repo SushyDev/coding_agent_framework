@@ -488,6 +488,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   # background command and ended, waiting on it, with its turn-end line. That turn is not the
   # report: its reply goes to the parent as progress. The command's end began a turn of its own,
   # which ended with no work open: its reply is the report, and it is not told as its own.
+  # F-644, `Progress.tla`: the progress is quiet, so it waits for a row that wakes the parent,
+  # and the report drops it while it still waits.
   test "a turn that ended with background work open is progress; the report comes after",
        ctx do
     {id, name, u, path} = open_turn(ctx)
@@ -499,6 +501,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
       end)
 
     assert %{to_agent: "main", reply_to: "key:turn:test:r-wait", text: told} = progress
+    assert %{status: "queued", wake: 0, quiet: 1} = progress
     assert told =~ "Delegate #{name}, in progress"
     assert told =~ "The suite is still running; I'll continue when it ends."
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
@@ -515,7 +518,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
     Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
     :sys.get_state(ctx.delegates)
-    assert [%{reply_to: "key:turn:test:r-wait"}] = turn_notices(ctx)
+    replaced = ~s(["replaced","#{u}"])
+
+    assert [%{reply_to: "key:turn:test:r-wait", status: "undelivered", attempt: ^replaced}] =
+             turn_notices(ctx)
   end
 
   # F-543, `Delegate.tla`'s OpenBound: the command never ends, so no turn closes the chain. Past
@@ -539,6 +545,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "Delegate #{name} has no report: its turn ended with background work"
     assert text =~ "(mix test)"
     assert text =~ "which is not a report:\n\nThe suite is still running"
+    # F-644: the notice in the report's place replaces the progress too.
+    assert [%{status: "undelivered", attempt: "[\"replaced\"," <> _}] = turn_notices(ctx)
   end
 
   # F-543: its process gone while the work its turn left open ran, no turn will close the chain:
