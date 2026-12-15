@@ -1421,9 +1421,18 @@ defmodule CodingAgentFramework.Delegates do
   # fix's state read and a stop already queued, as `handle_call/3` would. A stop's act hands
   # `Sessions.stop/3` to a task, and a stop with no report writes its row `finished` first
   # (F-454), so a row the settle walks later is read again at its own step (`walk_row/2`).
-  # Every other message waits for the settle's end, as before: a cue, a start, or a resume,
-  # which writes rows. `Team.tla`'s RowWalked and ReadInBound.
+  # F-636: a start waited for the whole settle too, and on a host with some 26 live delegates
+  # whose steps each ran to their budget, a settle took minutes; with a cue queued ahead, a
+  # start's call passed its caller's 300 s and the caller found no row at all. A start is now
+  # served between two rows as well, and so are the answers that finish one: its queued
+  # lease's (`{:lease, …}`) and its call of `Sessions` (`{ref, answer}` of a task in
+  # `pending`, which a stop's act also is). A start writes only its own row and ends at most
+  # the row it supersedes, which the settle reads again at that row's step. A resume, a cue
+  # and any other message still wait for the settle's end. `Team.tla`'s RowWalked,
+  # ReadInBound and StartQueues.
   defp serve_fixes(s) do
+    pending = s.pending
+
     receive do
       {:"$gen_call", from, {:fix_state, _parent, _name, _ends} = request} ->
         serve_fixes(serve(request, from, s))
@@ -1431,10 +1440,21 @@ defmodule CodingAgentFramework.Delegates do
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
       when stop in [:end, {:end, :force}] ->
         serve_fixes(serve(request, from, s))
+
+      {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} ->
+        serve_fixes(serve(request, from, s))
+
+      {ref, _answer} = message when is_reference(ref) and is_map_key(pending, ref) ->
+        serve_fixes(served(handle_info(message, s)))
+
+      {:lease, request, _answer} = message when is_map_key(pending, request) ->
+        serve_fixes(served(handle_info(message, s)))
     after
       0 -> s
     end
   end
+
+  defp served({:noreply, s}), do: s
 
   defp serve(request, from, s) do
     case handle_call(request, from, s) do
@@ -1484,12 +1504,18 @@ defmodule CodingAgentFramework.Delegates do
   # a bounded step (`ends` nil) the read takes a step's 5 s and answers as it always has.
   defp bounded(%{ends: nil}, _step, read), do: read.(@step)
 
+  # F-636: a read that runs out is named in the log with the time it was given, so a row's step
+  # that ran to its budget says which read held it: the one given most of the budget.
   defp bounded(%{ends: ends}, step, read) do
     case ends - now() do
       left when left > 0 ->
         case read.(left) do
-          {:unknown, {:timeout, ms}} when is_integer(ms) -> {:unknown, {:timeout, step}}
-          answer -> answer
+          {:unknown, {:timeout, ms}} when is_integer(ms) ->
+            Logger.warning("Delegates: its read #{step} ran out of the #{left} ms it was given")
+            {:unknown, {:timeout, step}}
+
+          answer ->
+            answer
         end
 
       _none ->
