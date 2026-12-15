@@ -212,8 +212,8 @@ defmodule CodingAgentFramework.Pool.Place do
       iex> Place.final?({:held, "the operator works on it"}, nil)
       false
       iex> Place.final?(:full, 1_000)
-      iex> Place.final?(:no_beat, 1_000)
       false
+      iex> Place.final?(:no_beat, 1_000)
       false
   """
   @spec final?(term, integer | nil) :: boolean
