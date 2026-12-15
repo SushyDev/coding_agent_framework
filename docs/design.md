@@ -3838,18 +3838,31 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   ends it with the call. The row's deadline covers the setup's.
 - A resume takes its name's worktree as it is, changes and all (the work of the delegate that
   was killed), refuses one that is not there, and runs the setup.
-- After a restart, the worktree of a row refused as interrupted is removed when it is on the
-  branch, clean and held by no other row, with `git worktree remove` without `--force`, which
-  refuses a dirty one itself. The branch stays. An orphan's worktree stays with its process.
+- After a restart, a row refused as interrupted keeps its worktree, as any end does (F-640): it
+  may be a resume's tree, whose main still needs it. An orphan's worktree stays with its process.
+- **An ended agent's worktree stays until its main releases it** (F-640, `Start.tla`'s `Release`
+  and `KeptUntilReleased`). Whatever ended it, the walk, its main or a lost process, the tree and
+  its branch stay, and its row's `worktree` says `kept`: its main may read the files, or start
+  the name again in the tree. A start of the name whose own row `ended` at that path and branch
+  takes the tree as it is, changes and all, as a resume does, and adds one when none is listed.
+  A start whose branch git lists at another path, most often a tree kept for another name, is
+  refused `{:worktree, {:branch_in, path}}` before any add; the path's last part names that
+  agent, whose main starts it again or releases it. The release is its own call,
+  `Sessions.release_worktree/3`, the MCP tool `release(agent)` (a parent's of its delegate, the
+  operator's of any agent), not an option of `end`: an end runs through a delegate's walk and
+  claims, and a tree may need releasing after an end the main did not ask for. It sets the row's
+  `released_at` and asks for the tree's sweep. A new start of the name clears it.
 - **A worktree no one needs is removed** (F-311, `Start.tla`'s `Sweep`). An agent that ended for
   good (`Sessions.Agents.ended?/1`: a delegate `ended` once its report went in and no process
   of it may live, or whose start was refused; a main session its operator ended) is never
-  resumed, so its worktree is swept: at the tree's start and at each such end, the cue `Ends`
-  takes, after the agent's services ended (`Sessions.sweep/3`). No timer. A row merely
+  resumed, so its worktree is swept once its main released it: at the tree's start, at each
+  such end, the cue `Ends` takes, after the agent's services ended (`Sessions.sweep/3`), and at
+  the release. No timer. A row merely
   `stopped`, as a finished delegate's whose report is not delivered yet, or one killed before
   its last reply, may still be resumed into its tree as it is, and is never swept. One sweep runs
   at a time. Its turn is taken in `Sessions`' process: only a path that is the worktree the
-  framework made for that name, with every row at it ended and no call of the name under way;
+  framework made for that name, with every row at it ended and released, and no call of the
+  name under way;
   the path is then taken, so a start or resume there is refused `{:worktree, :removing}` until
   the sweep ends. A path outside `<home>/worktrees`, such as a tool's `.claude/worktrees/*`, is
   never read. A path git does not list is left with no act. Any other is an act in `Acts` first
@@ -4396,6 +4409,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
+| `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `move(agent, to)` | parent | moves a delegate to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a main session is moved by the operator only |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
@@ -5551,7 +5565,9 @@ worktree on its branch whose setup finished; with `Sweep`, F-311, a sweep remove
 when no row at it may run again, only clean and on its branch, and no start writes a row at a
 path a sweep has taken, so a resume never runs in a removed tree; F-323, a copy is removed
 only after its tree is, and a copy a sweep left is removed by a later one; F-324, a tree whose
-removal act a restart cut or git did not answer is removed by a later sweep).
+removal act a restart cut or git did not answer is removed by a later sweep; F-640, a tree is
+removed only once every row that ended in it was released by its main, Breaks `SweepKept` and
+`RemoveInterrupted`).
 
 1. **`Agent.tla`**: one host's tmux server, sessions, panes, dtach sockets, Claude Code processes
    and viewers. Events: the server dies and restarts, so pane ids restart at `%0`; a viewer dies

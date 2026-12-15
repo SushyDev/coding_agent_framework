@@ -21,7 +21,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   (`socket_live`). `deadline` is the current start's or stop's deadline in wall-clock
   milliseconds, so a restart does not move it. A start in a worktree keeps its project's `repo`
   and its `branch`, with `cwd` the worktree's path, and `worktree` says what the start did with
-  it (`added`, `reused`) and, after a restart, whether it was `removed` or why it was kept.
+  it (`added`, `reused`), then `kept` once its agent ended (F-640): the tree stays until its
+  main releases it, and `released_at` is that release's wall-clock time, NULL until then.
   `options` is the agent's own launch options as JSON (`ClaudeCLI.Options.encode/1`), or NULL
   for none. `model` is the model the start launched (`--model`), or NULL when its launch named
   none; a resume whose launch names none takes it again, as it takes `options`, so a move or a
@@ -109,7 +110,8 @@ defmodule CodingAgentFramework.Sessions.Table do
               viewer pid session_id proc_start started_at updated_at deadline repo branch
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
-              effort_source model_id claude session_name name_source unreadable logged_out)a
+              effort_source model_id claude session_name name_source unreadable logged_out
+              released_at)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -122,7 +124,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
-    UNIQUE (host, name));
+    released_at INTEGER, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -143,7 +145,7 @@ defmodule CodingAgentFramework.Sessions.Table do
   # start launched (F-346), and where the effort came from (F-347), and the model id a switch
   # confirmed (F-357), and the program a start launched (F-424), and the
   # name Claude Code gave the session (F-427b), and its screen's unreadable prompt (F-503c), and
-  # its screen's logged-out line (F-563).
+  # its screen's logged-out line (F-563), and when its main released its worktree (F-640).
   @added [
     agents: [
       "release TEXT",
@@ -169,7 +171,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "session_name TEXT",
       "name_source TEXT",
       "unreadable TEXT",
-      "logged_out TEXT"
+      "logged_out TEXT",
+      "released_at INTEGER"
     ]
   ]
 
@@ -287,7 +290,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :session_name,
                :name_source,
                :unreadable,
-               :logged_out
+               :logged_out,
+               :released_at
              ])
 
       Store.transaction(db, fn ->
@@ -339,7 +343,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     reset =
       "reason = NULL, viewer = NULL, pid = NULL, proc_start = NULL, worktree = NULL, " <>
         "dialog = NULL, answers = NULL, end_asked = NULL, ended_at = NULL, " <>
-        "session_name = NULL, name_source = NULL"
+        "session_name = NULL, name_source = NULL, released_at = NULL"
 
     sets =
       Enum.map_join(keys -- [:host, :name], ",", &"#{&1} = excluded.#{&1}") <>

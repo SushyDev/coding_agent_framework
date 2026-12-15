@@ -2,15 +2,16 @@ defmodule CodingAgentFramework.SessionsSweepTest do
   @moduledoc """
   The sweep of a worktree no one needs (F-311, `Start.tla`'s SweepBegins and SweepRemoves), on
   a real git repository in this test's own directory with the interactive stand-in for Claude
-  Code. A delegate is stopped, then ended for good (`Sessions.ended/3`, as `Delegates` asks),
-  or only stopped, which a resume may still take. Each test waits on an act settling, never a
-  sleep, and counts act rows.
+  Code. A delegate is stopped, then ended for good (`Sessions.ended/3`, as `Delegates` asks)
+  and released by its main (F-640), or only stopped, which a resume may still take. Each test
+  waits on an act settling, never a sleep, and counts act rows.
   """
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Copies, Host, Programs, Sessions, SessionsSetup}
+  alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
 
@@ -58,6 +59,54 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     refute File.exists?(path)
     refute git!(ctx, ["-C", ctx.repo, "worktree", "list"]) =~ path
     assert String.trim(git!(ctx, ["-C", ctx.repo, "rev-parse", "unit/one"])) == head
+  end
+
+  test "KeptUntilReleased: an ended delegate's tree stays until its main releases it", ctx do
+    path = kept!(ctx, "k1", "unit/k-one")
+    File.write!(Path.join(path, "built.log"), "the builder's log\n")
+    assert %{worktree: "added; " <> _, released_at: nil} = Table.get(ctx.table, "test", "k1")
+    assert Table.get(ctx.table, "test", "k1").worktree =~ ~r/; kept\z/
+
+    # The end's sweep and the tree's start pass it: no act, no read of its uses.
+    assert {:ok, 1} = Sessions.sweep(ctx.sweeper, ["k1"])
+    assert {:ok, 1} = Sessions.sweep(ctx.sweeper, :all)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "remove_worktree")
+    refute_received {:uses, %{name: "k1"}}
+    assert File.read!(Path.join(path, "built.log")) == "the builder's log\n"
+
+    # The release lets its sweep take it; the branch stays. A second release asks again.
+    head = String.trim(git!(ctx, ["-C", path, "rev-parse", "HEAD"]))
+    assert {:ok, :released} = Sessions.release_worktree(ctx.sweeper, "k1")
+    assert {:ok, [%{target: "k1", outcome: "verified"}]} = settled(ctx, 1)
+    refute File.exists?(path)
+    assert String.trim(git!(ctx, ["-C", ctx.repo, "rev-parse", "unit/k-one"])) == head
+    assert %{released_at: at} = Table.get(ctx.table, "test", "k1")
+    assert is_integer(at)
+    assert {:ok, :already} = Sessions.release_worktree(ctx.sweeper, "k1")
+  end
+
+  test "a release is refused while the agent has not ended", ctx do
+    stopped!(ctx, "k2", "unit/k-two")
+    assert {:refused, {:not_ended, "stopped"}} = Sessions.release_worktree(ctx.sweeper, "k2")
+    assert {:refused, :no_session} = Sessions.release_worktree(ctx.sweeper, "nobody")
+    assert %{released_at: nil} = Table.get(ctx.table, "test", "k2")
+  end
+
+  test "a start of the name takes its kept tree as it is, changes and all", ctx do
+    path = kept!(ctx, "k3", "unit/k-three")
+    File.write!(Path.join(path, "notes.txt"), "not committed\n")
+
+    assert {:ok, _} =
+             Sessions.start(ctx.sweeper, "k3", ctx.account, tree_launch(ctx, "unit/k-three"))
+
+    assert File.read!(Path.join(path, "notes.txt")) == "not committed\n"
+    assert %{worktree: "reused" <> _, released_at: nil} = Table.get(ctx.table, "test", "k3")
+
+    # Another name on that branch is refused with the kept tree's path, which names its agent.
+    other = tree_launch(ctx, "unit/k-three")
+
+    assert {:refused, {:worktree, {:branch_in, ^path}}} =
+             Sessions.start(ctx.sweeper, "k4", ctx.account, other)
   end
 
   test "SweepsOnlyUnusable: a stopped delegate that may be resumed keeps its tree", ctx do
@@ -140,6 +189,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     assert {:ok, _} = Sessions.start(ctx.sweeper, "d7", ctx.account, launch)
     assert {:ok, :stopped} = Sessions.stop(ctx.sweeper, "d7")
     assert {:ok, :ended} = Sessions.ended(ctx.sweeper, "d7")
+    released!(ctx, "d7")
     swept = ended!(ctx, "d8", "unit/eight")
 
     assert {:ok, 2} = Sessions.sweep(ctx.sweeper, ["d7", "d8"])
@@ -343,12 +393,28 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert {:ok, :given} = Copies.give_back(ctx.copies, copy, "job-" <> name)
       assert {:ok, :stopped} = Sessions.stop(ctx.copier, name)
       assert {:ok, :ended} = Sessions.ended(ctx.copier, name)
+      released!(ctx, name)
       {path, copy}
     end
   end
 
-  # A delegate's tree, started, stopped and ended for good. Answers its path.
+  # A delegate's tree, started, stopped, ended for good and released by its main, as
+  # `release_worktree/3` writes it, but without the sweep that release asks: each test asks
+  # its own.
+  # Answers its path.
   defp ended!(ctx, name, branch) do
+    path = kept!(ctx, name, branch)
+    released!(ctx, name)
+    path
+  end
+
+  defp released!(ctx, name) do
+    %{id: id} = Table.get(ctx.table, "test", name)
+    Table.update(ctx.table, id, released_at: System.os_time(:millisecond))
+  end
+
+  # A delegate's tree, started, stopped and ended for good: kept for its main (F-640).
+  defp kept!(ctx, name, branch) do
     path = stopped!(ctx, name, branch)
     assert {:ok, :ended} = Sessions.ended(ctx.sweeper, name)
     path

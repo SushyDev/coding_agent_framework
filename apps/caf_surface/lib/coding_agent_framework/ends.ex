@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.Ends do
   `Services.owner_ended/3`) ends the services it owns, which waits on hosts, and a cue runs in
   the part that sends it, so the cue only hands the ids on. Then `sweep` (the app's call of
   `Sessions.sweep/3`) is handed the names, so each one's worktree is removed once no one needs
-  it (F-311): after its services ended, so a service it owned no longer keeps the tree.
+  it and its main released it (F-311, F-640): after its services ended, so a service it owned no
+  longer keeps the tree.
 
   `ended` is a function of `:all` or a list of agent row ids (`Sessions`' cue) that answers the
   names of the agents among them that have ended (`Sessions.Agents.ended_names/2`). At its start it acts on every agent that has ended,

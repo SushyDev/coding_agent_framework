@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.Sessions.Worktree do
   @moduledoc """
   The checks of a start's worktree (`docs/design.md`, "The worktree"; `model/tla/Start.tla`'s
-  `Checked`, `Added` and `Remove`), as pure functions of what git prints. `Sessions` runs the
+  `Checked`, `Added` and `SweepRemoves`), as pure functions of what git prints. `Sessions` runs the
   commands through `Shell` and decides with these.
 
   A project is data: `%{name, repo, trunk, remote, setup, setup_timeout, env}`. The worktree of
@@ -192,39 +192,56 @@ defmodule CodingAgentFramework.Sessions.Worktree do
 
   @doc """
   `Checked`: what a start does at its path. `status` is `git status`'s output for a listed path
-  (nil when not listed). A free path is added; a tree on the branch is reused when clean, or for
-  a resume, which takes it as it is; anything else is refused. A resume needs its tree.
+  (nil when not listed). `how` is the start's kind: `:new`; `:resume`; or `:kept`, a start of a
+  name whose own row ended with its tree kept (F-640). A free path is added, except for a resume,
+  which needs its tree. A tree on the branch is reused when clean; a resume or a kept start takes
+  it as it is, changes and all, since it holds the name's own work. Anything else is refused.
 
-      iex> CodingAgentFramework.Sessions.Worktree.decide(:absent, nil, "b", false)
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.decide(:absent, nil, "b", :new)
       :add
-      iex> CodingAgentFramework.Sessions.Worktree.decide({:branch, "b"}, " M x\\n", "b", false)
+      iex> Worktree.decide({:branch, "b"}, " M x\\n", "b", :new)
       {:refused, {:worktree, :dirty}}
-      iex> CodingAgentFramework.Sessions.Worktree.decide({:branch, "b"}, " M x\\n", "b", true)
+      iex> Worktree.decide({:branch, "b"}, " M x\\n", "b", :kept)
       :reuse
+      iex> Worktree.decide(:absent, nil, "b", :resume)
+      {:refused, {:worktree, :absent}}
   """
-  @spec decide(listed, String.t() | nil, String.t(), boolean) :: :add | :reuse | {:refused, term}
-  def decide(:absent, _status, _branch, false), do: :add
-  def decide(:absent, _status, _branch, true), do: {:refused, {:worktree, :absent}}
-  def decide({:branch, b}, status, b, resume?) when status == "" or resume?, do: :reuse
-  def decide({:branch, b}, _status, b, _resume?), do: {:refused, {:worktree, :dirty}}
-  def decide({:branch, other}, _status, _b, _resume?), do: {:refused, {:worktree, {:on, other}}}
-  def decide(:detached, _status, _b, _resume?), do: {:refused, {:worktree, :detached}}
+  @spec decide(listed, String.t() | nil, String.t(), :new | :resume | :kept) ::
+          :add | :reuse | {:refused, term}
+  def decide(:absent, _status, _branch, :resume), do: {:refused, {:worktree, :absent}}
+  def decide(:absent, _status, _branch, _how), do: :add
+  def decide({:branch, b}, status, b, how) when status == "" or how != :new, do: :reuse
+  def decide({:branch, b}, _status, b, _how), do: {:refused, {:worktree, :dirty}}
+  def decide({:branch, other}, _status, _b, _how), do: {:refused, {:worktree, {:on, other}}}
+  def decide(:detached, _status, _b, _how), do: {:refused, {:worktree, :detached}}
 
   @doc """
-  `Remove`'s check after a restart: only a tree listed on the row's branch, clean, and held by no
-  other row is removed; anything else is kept, and the answer says why.
+  Whether `branch` is free for a tree at `path`. git checks a branch out in one worktree only, so
+  a tree at another path on it refuses the start with that path, before any add (F-640). Such a
+  tree is most often one kept for an ended agent, and the last part of its path is that agent's
+  name: its main starts that name again, which takes the tree, or releases it.
 
-      iex> CodingAgentFramework.Sessions.Worktree.removal({:branch, "b"}, "", "b", false)
-      :remove
-      iex> CodingAgentFramework.Sessions.Worktree.removal({:branch, "b"}, "?? new\\n", "b", false)
-      {:keep, "dirty"}
+      iex> out = "worktree /w/a\\0HEAD 1\\0branch refs/heads/b\\0\\0"
+      iex> CodingAgentFramework.Sessions.Worktree.branch_free(out, "/w/c", "b")
+      {:refused, {:worktree, {:branch_in, "/w/a"}}}
+      iex> CodingAgentFramework.Sessions.Worktree.branch_free(out, "/w/a", "b")
+      :ok
   """
-  @spec removal(listed, String.t() | nil, String.t(), boolean) :: :remove | {:keep, String.t()}
-  def removal(:absent, _status, _branch, _held?), do: {:keep, "absent"}
-  def removal({:branch, b}, "", b, false), do: :remove
-  def removal({:branch, b}, "", b, true), do: {:keep, "held"}
-  def removal({:branch, b}, _status, b, _held?), do: {:keep, "dirty"}
-  def removal(_listed, _status, _branch, _held?), do: {:keep, "not on the branch"}
+  @spec branch_free(String.t(), String.t(), String.t()) :: :ok | {:refused, term}
+  def branch_free(output, path, branch) do
+    output
+    |> String.split("\0\0", trim: true)
+    |> Enum.map(&String.split(&1, "\0", trim: true))
+    |> Enum.find_value(:ok, fn
+      ["worktree " <> other | fields] when other != path ->
+        if ("branch refs/heads/" <> branch) in fields,
+          do: {:refused, {:worktree, {:branch_in, other}}}
+
+      _ ->
+        nil
+    end)
+  end
 
   @doc """
   The commit `git worktree list --porcelain -z` says `path` is at, or nil when it is not listed.

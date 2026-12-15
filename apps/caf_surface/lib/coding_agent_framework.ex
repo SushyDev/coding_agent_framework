@@ -2294,6 +2294,7 @@ defmodule CodingAgentFramework do
               efforts: ClaudeCLI.efforts(),
               acts: pid.(:acts),
               mover: {Mover, pid.(:mover)},
+              sessions: {Sessions, pid.(:sessions)},
               costs: {TurnCosts, Config.path(c, "caf.db")},
               prompts: {Prompts, pid.(:prompts)},
               mains: {Mains, pid.(:mains)},
