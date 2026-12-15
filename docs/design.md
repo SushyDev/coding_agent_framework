@@ -537,7 +537,7 @@ framework's hooks deciding:
 
     | `why` | class |
     |---|---|
-    | the copy's turn: `{:turn_held, holder}`, `{:cut, until}`, `{:turn, …}`, `{:copy_busy, job}` | wait |
+    | the copy's turn: `{:turn_held, holder, until}`, `{:cut, until}`, `{:turn, …}`, `{:copy_busy, job}` | wait |
     | a host-side lock: `{:sync, {:lock, _}}`, `{:setup, tree, {:lock, _}}` | wait |
     | no answer: a sync or setup step's `{:timeout, ms}` or status 255 (ssh's), `{:host, {:unknown, _}}` | wait |
     | the pool: `{:placement, :host_away \| :copy_busy \| :held \| {:unknown, _}}`, `{:lease, _}`, `{:fence, _}`, `{:start, :not_held}` | wait |
@@ -611,9 +611,14 @@ framework's hooks deciding:
     marker, `<group>/.caf-setup/<tree>/<n>`, sits in the group outside every tree, so no sync
     writes or deletes it. A step that fails, finds no key file, or misses the lock refuses the
     run `setup:<tree>:<why>` and gives the turn back; one cut at its `timeout` keeps the turn
-    as a cut sync does. No marker is written, so the next run tries again. A shape out of
-    order is refused when the config is checked, `{:bad, :copy_setup, {project, why}}`. A job
-    or a service in a copy on any host, the workstation's included, runs the steps;
+    as a cut sync does. No marker is written, so the next run tries again. A why with a status
+    carries it (F-647): `exit_<n>` is the step's own, `status_<n>` the side's when it ended
+    with no verdict, 255 being ssh's. The run's stream says it with the side's last lines
+    (`StatedEnd`, below). A run that asks while another run holds the copy's turn ends
+    `refused turn_held - by <run>`, then `until <time>` when a sync or setup side holds the
+    turn or was cut there; the turn is free by then. A shape out of order is refused when the
+    config is checked, `{:bad, :copy_setup, {project, why}}`. A job or a service in a copy on
+    any host, the workstation's included, runs the steps;
   - **the stream**: the plug reads the job's log from an offset every second (one ssh
     connection each) and sends it line by line, and the wrapper prints it on its output (the
     job's output and errors as one).

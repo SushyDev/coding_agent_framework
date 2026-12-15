@@ -73,10 +73,16 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     # F-629: the own tree's setup step fails as the worktree's file says: `fail-exit` exits 3
     # with a line on its errors, and `fail-status` kills its host side, as a host that ran out of
-    # memory does. With neither, it does nothing.
+    # memory does. F-647: `fail-ssh` kills the side's outer shell, three parents up (the step's
+    # shell, `flock`, the side), so ssh ends 255 with what was printed before it. With none, it
+    # does nothing.
+    ps = program!(:ps)
+    up = "p=$PPID; for _ in 1 2; do p=$(#{ps} -o ppid= -p $p); done"
+
     step =
       "if [ -e fail-exit ]; then echo 'npm error 404 Not Found' >&2; exit 3; fi; " <>
-        "if [ -e fail-status ]; then echo 'Killed: out of memory' >&2; kill -9 $PPID; fi"
+        "if [ -e fail-status ]; then echo 'Killed: out of memory' >&2; kill -9 $PPID; fi; " <>
+        "if [ -e fail-ssh ]; then echo 'Connection to b closed'; #{up}; kill -9 $p; fi"
 
     setups = %{
       "p" => %{
@@ -370,14 +376,40 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   # ran there says at which stage, on which host, and how what that stage printed ends, before
   # the wrapper's own end line. Its row keeps the reason with that tail.
   for {stage, file, reason, tail} <- [
-        {"setup", "fail-exit", "setup:app_alpha:exit", "npm error 404 Not Found"},
-        {"setup", "fail-status", "setup:app_alpha:status", "Killed: out of memory"}
+        {"setup", "fail-exit", "setup:app_alpha:exit_3", "npm error 404 Not Found"},
+        {"setup", "fail-status", "setup:app_alpha:status_137", "Killed: out of memory"}
       ] do
     test "StatedEnd: #{file} in the setup step ends the run refused #{reason}, its tail said",
          c do
       File.write!(Path.join(c.wt, unquote(file)), "")
       stated(c, "toolu_f_#{unquote(file)}", unquote(stage), unquote(reason), unquote(tail))
     end
+  end
+
+  # F-647: the host side ends 255, as when ssh loses its connection, after a line of output. The
+  # end line and the note carry the number, and the tail carries the line. The cut keeps the
+  # copy's turn for the step's window, so a rerun is refused `turn_held` with the run that
+  # holds it and the time it is free by.
+  test "StatedEnd: a setup side that ends 255 says its status and tail; a rerun names its until",
+       c do
+    File.write!(Path.join(c.wt, "fail-ssh"), "")
+    reason = "setup:app_alpha:status_255"
+    stated(c, "toolu_f_ssh", "setup", reason, "Connection to b closed", "wait")
+
+    File.rm!(Path.join(c.wt, "fail-ssh"))
+    job = "run-toolu_f_ssh2-1"
+    asked = System.os_time(:millisecond)
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_f_ssh2", ": suite")
+    held = ~r/^caf-run: not run \(turn_held by run-toolu_f_ssh-1 until (\S+)\)$/m
+    assert [_, until] = Regex.run(held, out)
+
+    assert out =~
+             "caf-run: #{job} on b: sync failed (turn_held by run-toolu_f_ssh-1 until #{until}); wait\n"
+
+    # The window is the step's timeout (30 s here) and its lock wait, from the cut step's send.
+    {:ok, at, 0} = DateTime.from_iso8601(until)
+    assert DateTime.to_unix(at, :millisecond) > asked + 20_000
+    refute out =~ "started on"
   end
 
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do
@@ -396,20 +428,21 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
   # Granted b alone, the run ends `refused <reason>` (75) with nothing run; the notes before it
   # name the stage and host, and the last lines of what the stage printed.
-  defp stated(c, id, stage, reason, tail) do
+  defp stated(c, id, stage, reason, tail, class \\ "final") do
     no_beat(c, "a")
     job = "run-#{id}-1"
     ran = Path.join(c.dir, "ran")
 
     assert {:ok, %{status: 75, output: out}} = wrapped(c, id, ~s(: suite; : > "#{ran}"))
     assert out =~ "caf-run: not run (#{reason})\n"
-    assert out =~ "caf-run: #{job} on b: #{stage} failed (#{reason}); final\n"
+    assert out =~ "caf-run: #{job} on b: #{stage} failed (#{reason}); #{class}\n"
     assert out =~ ~r/^caf-run: #{job} on b: \| .*#{Regex.escape(tail)}/m
     refute out =~ "started on"
     refute File.exists?(ran)
     assert %{state: "refused", host: "b", reason: why} = row(c, job)
     assert why =~ tail
     api_example(stage, reason, out, why)
+    out
   end
 
   # One exchange as a line the proof's reader finds in the run's log: the wrapper's stream and

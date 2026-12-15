@@ -659,7 +659,9 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp answer(conn, line),
     do: conn |> put_resp_content_type("text/plain") |> send_resp(200, line <> "\n")
 
-  defp time(ms) do
+  # An OS time in ms as the wrapper prints it, to the second.
+  @doc false
+  def time(ms) do
     ms |> DateTime.from_unix!(:millisecond) |> DateTime.truncate(:second) |> DateTime.to_iso8601()
   end
 

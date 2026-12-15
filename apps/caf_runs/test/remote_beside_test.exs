@@ -184,7 +184,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     assert {:ok, %{status: 75, output: out}} =
              wrapped(c, "toolu_s2", ~s(: mix test; : > "#{marker}"), [a])
 
-    assert out =~ "caf-run: not run (setup:lib_bad:exit)\n"
+    assert out =~ "caf-run: not run (setup:lib_bad:exit_3)\n"
     refute File.exists?(marker)
     refute File.exists?(Path.join([group(c, "fix-1"), ".caf-setup", "lib_bad", "0"]))
     assert {:ok, %{state: "refused"}} = Jobs.row(c.jobs, "run-toolu_s2")

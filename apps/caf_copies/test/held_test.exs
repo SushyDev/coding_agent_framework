@@ -150,7 +150,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
     assert_received {:read, :cut, _}
     refute_received {:wrote, _}
     assert %{state: "starting", holder: "run:s3"} = turn(c)
-    assert {:refused, {:turn_held, "run:s3"}} = Copies.take(c.copies, ctx.copy, "other")
+    assert {:refused, {:turn_held, "run:s3", nil}} = Copies.take(c.copies, ctx.copy, "other")
 
     File.rm!(Path.join(c.dir, "down"))
     later = now() + 60_000
@@ -313,7 +313,8 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       end
 
       # A second run in one group is refused while the first holds its turn.
-      assert {:refused, {:turn_held, "run:b2"}} = ready_beside(c, in_group(c, "w1", "b4"), [a])
+      assert {:refused, {:turn_held, "run:b2", nil}} =
+               ready_beside(c, in_group(c, "w1", "b4"), [a])
     end
 
     test "a later run's sync brings a sibling's edits into its tree", c do

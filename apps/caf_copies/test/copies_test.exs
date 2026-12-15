@@ -396,11 +396,11 @@ defmodule CodingAgentFramework.CopiesTest do
 
   test "NoTurn: a second take is refused, naming the holder", c do
     assert {:ok, :taken} = Copies.take(c.copies, c.local, "r1")
-    assert {:refused, {:turn_held, "r1"}} = Copies.take(c.copies, c.local, "r2")
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.take(c.copies, c.local, "r2")
     assert {:refused, {:turn, "r1", "taken"}} = sync(c, c.local, "r2")
     assert {:ok, _} = sync(c, c.local, "r1")
     assert :ok = Copies.starting(c.copies, c.local, "r1")
-    assert {:refused, {:turn_held, "r1"}} = Copies.take(c.copies, c.local, "r2")
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.take(c.copies, c.local, "r2")
     assert {:ok, :given} = Copies.give_back(c.copies, c.local, "r1")
     assert {:ok, :taken} = Copies.take(c.copies, c.local, "r2")
   end
@@ -433,8 +433,8 @@ defmodule CodingAgentFramework.CopiesTest do
     assert {:refused, {:sync, {:git, :push, _, _}}} =
              sync(c, c.remote, "r1", timeout: scaled(1_000), lock_wait: scaled(1_000))
 
-    assert {:refused, {:turn_held, "r1"}} = Copies.take(c.copies, c.remote, "r2")
-    assert {:refused, {:cut, _}} = Copies.give_back(c.copies, c.remote, "r1")
+    assert {:refused, {:turn_held, "r1", until}} = Copies.take(c.copies, c.remote, "r2")
+    assert {:refused, {:cut, ^until}} = Copies.give_back(c.copies, c.remote, "r1")
     assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r2") end, scaled(10_000))
   end
 
@@ -463,8 +463,9 @@ defmodule CodingAgentFramework.CopiesTest do
     Task.shutdown(task, :brutal_kill)
     copies = start_supervised!({Copies, dir: Path.join(c.dir, "local"), programs: programs()})
     assert {:ok, :taken} = Copies.take(copies, synced, "x")
-    assert {:refused, {:turn_held, "t"}} = Copies.take(copies, starting, "x")
-    assert {:refused, {:turn_held, "r"}} = Copies.take(copies, c.remote, "x")
+    assert {:refused, {:turn_held, "t", nil}} = Copies.take(copies, starting, "x")
+    assert {:refused, {:turn_held, "r", until}} = Copies.take(copies, c.remote, "x")
+    assert is_integer(until)
     assert %{state: "cut"} = Enum.find(Copies.turns(copies), &(&1.holder == "r"))
     assert {:ok, :given} = Copies.give_back(copies, starting, "t")
   end
@@ -472,7 +473,7 @@ defmodule CodingAgentFramework.CopiesTest do
   test "a copy is removed with its worktree, and not while its turn is held", c do
     {:ok, :taken} = Copies.take(c.copies, c.remote, "r1")
     {:ok, _} = sync(c, c.remote, "r1")
-    assert {:refused, {:turn_held, "r1"}} = Copies.remove(c.copies, c.remote, timeout: 5_000)
+    assert {:refused, {:turn_held, "r1", nil}} = Copies.remove(c.copies, c.remote, timeout: 5_000)
     {:ok, :given} = Copies.give_back(c.copies, c.remote, "r1")
     assert {:ok, :removed} = Copies.remove(c.copies, c.remote, timeout: 5_000)
     {:ok, {path, _}} = Copies.tree(c.remote)

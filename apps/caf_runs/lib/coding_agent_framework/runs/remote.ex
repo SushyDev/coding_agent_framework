@@ -68,12 +68,17 @@ defmodule CodingAgentFramework.Runs.Remote do
   start's own steps), the reason as the end line gives it, whether asking again unchanged may
   pass (`wait`) or not (`final`, `Jobs.refusal_class/1`), and up to five last lines of what
   that stage printed. A refused sync's end line names what cut it: `sync:lock`,
-  `sync:status` (the rsync's), `sync:git_push`, `sync:git_reset` or `sync:timeout`.
+  `sync:status` (the rsync's), `sync:git_push`, `sync:git_reset` or `sync:timeout`. A refused
+  setup step's word carries its status (F-647): `exit_<n>`, the step's own status, or
+  `status_<n>`, the host side's when it ended with no verdict (255 is ssh's).
 
-      note run-toolu_01-1 on host_b: setup failed (setup:app_alpha:exit); final
+      note run-toolu_01-1 on host_b: setup failed (setup:app_alpha:exit_3); final
       note run-toolu_01-1 on host_b: | npm error 404 Not Found
       note run-toolu_01-1 on host_b: | caf-setup: failed 3
-      refused setup:app_alpha:exit -
+      refused setup:app_alpha:exit_3 -
+
+  A copy's turn held by another run ends `refused turn_held - by <holder>`, then `until <time>`
+  when a sync or setup side holds it or was cut there: the turn is free by that time (F-647).
 
   `{:unknown, {:held, fence}}` (an operator's hold of the host asked its work to end, F-465)
   ends the run `ended unknown lost held` (69), and it is not asked again.
@@ -550,7 +555,12 @@ defmodule CodingAgentFramework.Runs.Remote do
       # F-617: a setup step that failed (`exit`), found no key file (`no_key`), missed the lock
       # (`lock`) or was cut (`timeout`, …); nothing of the job ran.
       {:refused, {:setup, tree, why}} ->
-        done(st, "refused setup:#{tree}:#{Runs.Plug.word(why)} -")
+        done(st, "refused setup:#{tree}:#{step_word(why)} -")
+
+      # F-647: the copy's turn is another run's; the words after `-` say whose and, when known,
+      # by when it is free, so the caller knows when to ask again.
+      {:refused, {:turn_held, _holder, _until} = why} ->
+        done(st, "refused turn_held -" <> held(why))
 
       # F-629: a sync says what cut it, as a setup does.
       {:refused, {:sync, why}} ->
@@ -606,7 +616,8 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # The reason as the end line gives it, or `placement:<why>` for one asked again.
   defp reason({:placement, why}), do: "placement:" <> Runs.Plug.word(why)
-  defp reason({:setup, tree, why}), do: "setup:#{tree}:#{Runs.Plug.word(why)}"
+  defp reason({:setup, tree, why}), do: "setup:#{tree}:#{step_word(why)}"
+  defp reason({:turn_held, _holder, _until} = why), do: "turn_held" <> held(why)
   defp reason({:beside, name, why}), do: "beside:#{name}:#{beside_word(why)}"
   defp reason({:sync, why}), do: "sync:#{sync_word(why)}"
   defp reason(why), do: Runs.Plug.word(why)
@@ -638,7 +649,7 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # Output is a shell answer's `output`, a marker's tail, or the text after a status or a step
   # (`{:exit, 3, out}`, `{:git, :reset, 1, out}`). A text that ends a pair is a name, never
-  # output: `{:turn_held, "run-7"}`, `{:no_key, path}`.
+  # output: `{:no_key, path}`, `{:copy_busy, job}`.
   defp text(%{output: out}) when is_binary(out), do: out
   defp text({:marker, out}) when is_binary(out), do: out
 
@@ -659,6 +670,17 @@ defmodule CodingAgentFramework.Runs.Remote do
     if st.follow, do: Follow.ended(st.follow, st.run, "ended", line)
     last(st.conn, line)
   end
+
+  # A setup step's refusal as one word (F-647): a status the side ended with goes in it, since
+  # `exit` alone or `status` alone does not say what failed (`exit_1`, `status_255`).
+  defp step_word({kind, status, _out}) when kind in [:exit, :status] and is_integer(status),
+    do: "#{kind}_#{status}"
+
+  defp step_word(why), do: Runs.Plug.word(why)
+
+  # Whose the turn is and, when a sync or setup side holds it, the time it is free by.
+  defp held({:turn_held, holder, nil}), do: " by #{holder}"
+  defp held({:turn_held, holder, until}), do: " by #{holder} until #{Runs.Plug.time(until)}"
 
   # A sibling's refusal as one word: a cut sync says how (`sync_lock`, `sync_status`, …).
   defp beside_word({:sync, why}), do: "sync_" <> sync_word(why)

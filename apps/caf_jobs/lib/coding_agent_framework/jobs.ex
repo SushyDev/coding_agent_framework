@@ -557,8 +557,8 @@ defmodule CodingAgentFramework.Jobs do
 
   `:wait`, since what refused it ends by itself:
 
-    * the copy's turn: `{:turn_held, holder}` (another run holds it), `{:cut, until}` (a cut
-      sync's turn, free at `until`), `{:turn, holder, state}`, `{:copy_busy, job}`;
+    * the copy's turn: `{:turn_held, holder, until}` (another run holds it), `{:cut, until}`
+      (a cut sync's turn, free at `until`), `{:turn, holder, state}`, `{:copy_busy, job}`;
     * a host-side lock held past the wait: `{:sync, {:lock, wait}}`, `{:setup, tree, {:lock,
       wait}}`;
     * an answer that never came or a lost connection (ssh's status 255): `{:sync, {:git, step,
@@ -575,7 +575,7 @@ defmodule CodingAgentFramework.Jobs do
   `{:db, …}`), the worktree's own git (`{:index, …}`, `{:git, …}`), and a run that already
   ended (`{:run_ended, job}`).
 
-      iex> CodingAgentFramework.Jobs.refusal_class({:turn_held, "run-7"})
+      iex> CodingAgentFramework.Jobs.refusal_class({:turn_held, "run-7", nil})
       :wait
       iex> CodingAgentFramework.Jobs.refusal_class({:setup, "app_alpha", {:exit, 3, "npm error\\n"}})
       :final
