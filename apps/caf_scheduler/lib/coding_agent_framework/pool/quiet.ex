@@ -86,6 +86,53 @@ defmodule CodingAgentFramework.Pool.Quiet do
     end)
   end
 
+  @doc """
+  The first wall-clock ms at or after `ms` that no window of `windows` holds: when a quiet
+  member takes work again (F-635). nil when that cannot be told: a zone fails to resolve, so
+  `quiet?/3` holds every time, or windows that touch end to end still hold after a week.
+
+      iex> alias CodingAgentFramework.Pool.Quiet
+      iex> night = [%{from: "22:00", to: "06:00", tz: "Etc/UTC"}]
+      iex> at = fn iso -> {:ok, t, 0} = DateTime.from_iso8601(iso); DateTime.to_unix(t, :millisecond) end
+      iex> Quiet.until(night, at.("2026-12-14T23:00:00Z"), nil) == at.("2026-12-15T06:00:00Z")
+      true
+      iex> Quiet.until(night, at.("2026-12-15T12:00:00Z"), nil) == at.("2026-12-15T12:00:00Z")
+      true
+  """
+  @spec until([window], integer, module | nil) :: integer | nil
+  def until(windows, ms, db), do: until(windows, ms, db, 7)
+
+  # Each round moves to the latest end among the windows that hold the time, and a window that
+  # starts there is read in the next round.
+  defp until(_windows, _ms, _db, 0), do: nil
+
+  defp until(windows, ms, db, rounds) do
+    ends = for %{tz: tz} = w <- windows, quiet?([w], ms, db), do: ends(w, local(ms, tz, db), db)
+
+    cond do
+      ends == [] -> ms
+      nil in ends -> nil
+      true -> until(windows, Enum.max(ends), db, rounds - 1)
+    end
+  end
+
+  # The window's `to` on the local day it is in, or the next day when `to` is not after the
+  # time; a `to` that a clock change skips or repeats is taken at the later or the first time.
+  defp ends(%{to: to, tz: tz}, {:ok, local}, db) do
+    day = if minute(to) > local.hour * 60 + local.minute, do: 0, else: 1
+    {:ok, time} = Time.from_iso8601(to <> ":00")
+    naive = NaiveDateTime.new!(Date.add(DateTime.to_date(local), day), time)
+
+    case DateTime.from_naive(naive, tz, db || Calendar.UTCOnlyTimeZoneDatabase) do
+      {:ok, at} -> DateTime.to_unix(at, :millisecond)
+      {:ambiguous, first, _} -> DateTime.to_unix(first, :millisecond)
+      {:gap, _, later} -> DateTime.to_unix(later, :millisecond)
+      {:error, _} -> nil
+    end
+  end
+
+  defp ends(_window, {:error, _}, _db), do: nil
+
   # A window that crosses midnight holds the time from its start to midnight and from midnight
   # to its end.
   defp inside?(from, to, now) when from < to, do: now >= from and now < to

@@ -25,7 +25,8 @@ defmodule CodingAgentFramework.Pool.Place do
       granted but not yet running (F-366's new-2).
 
   The hosts given are the live ones: whether a beat is fresh, late or expired is the grant's
-  read, not this module's.
+  read, not this module's. A member the grant already passed over (held, quiet, no fresh beat)
+  is a map with its `name`, its `has` and `out`, the reason (`why_not/2`, F-635).
 
   **A history row** is `%{host: name, duration: ms}` and may carry more (`Jobs.history/2`'s
   rows): the run's own entry's finished runs, one key.
@@ -128,11 +129,12 @@ defmodule CodingAgentFramework.Pool.Place do
   @spec rank(needs, [host], [map]) :: [{String.t(), non_neg_integer | nil}]
   def rank(needs, hosts, history) do
     needs = Map.merge(@defaults, needs)
-    cores = Map.new(hosts, &{&1.name, &1.cores})
+    # A member the grant marked out is not given for its history, as before F-635.
+    cores = for h <- hosts, h[:out] == nil, into: %{}, do: {h.name, h.cores}
     scaled = for %{host: h, duration: d} <- history, c = cores[h], do: d * c
 
     hosts
-    |> Enum.filter(&takes?(needs, &1))
+    |> Enum.filter(&(why_not(needs, &1) == nil))
     |> Enum.map(fn host -> {host, estimate(host, history, scaled)} end)
     |> Enum.sort_by(fn {host, est} -> {est == nil, est || 0, -free_cores(host), host.name} end)
     |> Enum.map(fn {host, est} -> {host.name, est} end)
@@ -149,15 +151,104 @@ defmodule CodingAgentFramework.Pool.Place do
       false
   """
   @spec takes?(needs, host) :: boolean
-  def takes?(needs, host) do
+  def takes?(needs, host), do: why_not(needs, host) == nil
+
+  @doc """
+  Why `host` cannot take a run with `needs`, or nil when it can (F-635). The one filter: `rank/3`
+  and `takes?/2` keep a host exactly when this is nil, so the reasons a waiting request names
+  are the ones the ranking passed it over for. In this order:
+
+    * `{:lacks, what}`: what it lacks of the needs, each of `:host` (another host is named),
+      `:os`, `:cores`, `:mem` and the labels it does not declare. A member with no beat is
+      read for the named host and the labels alone;
+    * the member's `out`, which the grant set before (`{:held, why}`, `{:quiet, until_ms}`,
+      `:no_beat`, `:busy`, `:full`, `{:lacks, [:local]}`);
+    * `{:vetoed, veto}` for a veto that names `{:revision, read, expected}`, which no time
+      clears, or `{:pressure, veto}` for any other veto;
+    * `:full`: no room by its leases or its measure, or a whole run's rule.
+
+      iex> alias CodingAgentFramework.Pool.Place
+      iex> {:ok, needs} = Place.needs(%{has: ["browser"]})
+      iex> host = %{name: "a", os: "linux", cores: 2, mem: 8, free_cores: 2, free_mem: 8,
+      ...>   veto: nil, has: ["browser"]}
+      iex> Place.why_not(needs, host)
+      nil
+      iex> Place.why_not(needs, %{host | has: []})
+      {:lacks, ["browser"]}
+      iex> Place.why_not(needs, %{host | veto: [{:revision, nil, "abc"}]})
+      {:vetoed, [{:revision, nil, "abc"}]}
+      iex> Place.why_not(needs, %{host | veto: [{:cpu, 40.0, 25.0}]})
+      {:pressure, [{:cpu, 40.0, 25.0}]}
+      iex> Place.why_not(needs, %{host | free_cores: 0})
+      :full
+      iex> Place.why_not(needs, %{name: "b", has: ["browser"], out: :no_beat})
+      :no_beat
+  """
+  @spec why_not(needs, host) :: term | nil
+  def why_not(needs, host) do
     needs = Map.merge(@defaults, needs)
-    fits?(needs, host) and not vetoed?(host) and alone?(needs, host) and room?(needs, host)
+
+    cond do
+      (lacks = lacks(needs, host)) != [] -> {:lacks, lacks}
+      out = host[:out] -> out
+      vetoed?(host) -> veto(host.veto)
+      not (alone?(needs, host) and room?(needs, host)) -> :full
+      true -> nil
+    end
   end
 
-  defp fits?(needs, host) do
-    declared?(needs, host) and needs.os in [nil, host.os] and needs.cores <= host.cores and
-      mem(needs) <= host.mem
+  @doc """
+  Whether a member out for `why` (`why_not/2`) cannot take the run before `deadline`, wall-clock
+  ms or nil for none (F-635). With a deadline: a window that opens after it, a revision
+  veto, a hold and a lack. Without one, only what no time clears: a revision veto and a lack.
+  Full, busy, pressure and no fresh beat never: room frees, pressure falls, and the next beat,
+  the app's start or a `Scheduler` restart may bring a member back.
+
+      iex> alias CodingAgentFramework.Pool.Place
+      iex> Place.final?({:quiet, 2_000}, 1_000)
+      true
+      iex> Place.final?({:quiet, 500}, 1_000)
+      false
+      iex> Place.final?({:held, "the operator works on it"}, nil)
+      false
+      iex> Place.final?(:full, 1_000)
+      iex> Place.final?(:no_beat, 1_000)
+      false
+      false
+  """
+  @spec final?(term, integer | nil) :: boolean
+  def final?({:quiet, until}, deadline),
+    do: deadline != nil and (until == nil or until > deadline)
+
+  def final?({kind, _}, _deadline) when kind in [:vetoed, :lacks], do: true
+  def final?({:held, _}, deadline), do: deadline != nil
+  def final?(_why, _deadline), do: false
+
+  # Pool.tla's Fits: the declared needs, then those a beat measures, when the member has one.
+  defp lacks(needs, host) do
+    has = Map.get(host, :has) || []
+    measured = if Map.has_key?(host, :os), do: measured(needs, host), else: []
+    named = if needs.host in [nil, host.name], do: [], else: [:host]
+    named ++ measured ++ Enum.reject(needs.has, &(&1 in has))
   end
+
+  defp measured(needs, host) do
+    for {what, false} <- [
+          os: needs.os in [nil, host.os],
+          cores: needs.cores <= host.cores,
+          mem: mem(needs) <= host.mem
+        ],
+        do: what
+  end
+
+  # Only a revision outlasts any wait: the host runs behind until its owner updates it.
+  defp veto(veto) when is_list(veto) do
+    if Enum.any?(veto, &match?({:revision, _, _}, &1)),
+      do: {:vetoed, veto},
+      else: {:pressure, veto}
+  end
+
+  defp veto(veto), do: {:pressure, veto}
 
   @doc """
   Whether a host's declared fields meet a run's needs: the named `host` is its `name`, and its

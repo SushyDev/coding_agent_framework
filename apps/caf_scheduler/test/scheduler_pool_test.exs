@@ -100,7 +100,7 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
     s = start(ctx)
 
     # By free cores alone a comes first; by its history b does, and the grant takes b.
-    hosts = Pool.hosts(Agent.get(ctx.world, &Map.values(&1.beats)), [], ["a", "b"], now(ctx))
+    hosts = Pool.members(Agent.get(ctx.world, &Map.values(&1.beats)), [], ["a", "b"], now(ctx))
     {:ok, needs} = Place.needs(%{cores: 2})
     assert [{"b", 300}, {"a", 800}] = Place.rank(needs, hosts, history)
 

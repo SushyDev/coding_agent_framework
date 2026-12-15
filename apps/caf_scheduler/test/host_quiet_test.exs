@@ -167,9 +167,10 @@ defmodule CodingAgentFramework.HostQuietTest do
 
   test "WakeAfterWindow: a request waiting only on a window is granted at the first tick after it",
        ctx do
-    # No beat of host_b: the workstation is the one member, and it is in its window.
+    # No beat of host_b: the workstation is the one member, and it is in its window, which
+    # opens before the request's deadline, so it waits (F-635).
     now(ctx, at("07:00"))
-    s = start(ctx, interval: 50)
+    s = start(ctx, interval: 50, max_wait: 3_600_000)
     assert {:queued, _} = Scheduler.request(s, pool("w1"))
 
     # Nothing cues the window's end: the `interval:` tick serves the queue.

@@ -2344,6 +2344,24 @@ any reply does (new-4).
     {name, :no_tz_database}}`). The tree passes `Tz.TimeZoneDatabase`, from the `tz` package
     in `caf_surface` alone, and `Config` checks each window's zone against it at the start. A
     host order does not read the window yet; F-624 adds it, with the operator's hold.
+    **A request no member can take before its deadline is refused at once** (F-635,
+    `Pool.tla`'s shape "member", `AskedInTime`, `NoSilentWait`, `NoMemberOnlyNoneInTime`): at
+    its ask and at each pass of the queue while it waits, `{:refused, {:no_member, reasons}}`,
+    and its row's `reason` holds the same. `reasons` names each member with why it cannot take
+    the run, from the one filter the ranking uses (`Pool.Place.why_not/2`): `{:lacks, what}`,
+    `{:held, why}`, `{:quiet, until_ms}`, `:no_beat`, `:busy` (a lease of the run's copy is
+    there), `{:vetoed, veto}` (a revision veto), `{:pressure, veto}` or `:full`. A pool with no
+    member refuses `{:no_member, []}`. The deadline is the caller's `wait` or the class's
+    `max_wait`, whichever ends first. **The rule** (`Pool.Place.final?/2`): with a deadline, a
+    member cannot take the run in time when it lacks a need, has a revision veto, is held, or
+    is in a window that opens after the deadline. Without one, only what no time clears counts:
+    a lack or a revision veto, since a hold ends by a person and a window by time. A member only
+    full, busy, under pressure, quiet until before the deadline, or with no fresh beat keeps the
+    request waiting: a missing beat is transient, and the next beat, the app's start or a
+    `Scheduler` restart brings it back, so a run whose host was found away still waits for its
+    next beat (F-394). The queued answer's `members` lists every reason
+    (`Scheduler.Pool.line/1`: `host_b quiet until 07:30Z; ws full`). Every request has a
+    deadline today, since `max_wait` is always a number.
     **A run is not granted a host where its older job still holds
     the copy** (F-399, `Pool.tla`'s `NoGrantBesideOwn`): the request carries the job's `run:`,
     written on its lease, and the grant passes over a host where an unreleased lease of the same
@@ -5952,7 +5970,17 @@ some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Poo
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a
 declares, so b fits run 1 in every other need. Action property `GrantCoversLabels` (a grant
 goes only to a host whose labels cover its run's); break `LabelsIgnored` (the grant reads the
-other needs but not the labels).
+other needs but not the labels). The shape `"member"` (F-635, `Pool_Member`, `MemberSpec`)
+asks run 1 alone, needing the label only a declares, lets the operator hold a and a quiet
+window start there that opens before run 1's deadline (`quiet` `"soon"`) or after it
+(`"late"`). `InTime` is the rule above: a member may still take the run when it fits, is not
+held, and is in no window that opens after the deadline; a missing beat or an away mark does
+not bar it. Only this shape reads it, and in it the deadline is not fair: it may be an hour off.
+Action properties `AskedInTime` (a run asked with no member in time is refused at once, never
+queued) and `NoMemberOnlyNoneInTime` (a run is refused `no_member` only when no member is in
+time); liveness `NoSilentWait` (a run is never left waiting with no member in time). Breaks:
+`SilentWait` (such a run waits for its deadline, as the field case's did) and `EarlyRefuse`
+(a run is refused as soon as no member takes it now).
 
 `HostQuiet.tla` (F-621) models a pool member's quiet window: a remote member a, which the
 operator may hold, and the workstation as a member, each with room for one run and one window

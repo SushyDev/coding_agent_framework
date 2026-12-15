@@ -229,4 +229,38 @@ defmodule CodingAgentFramework.Pool.PlaceTest do
       for h <- hosts, not MapSet.member?(kept, h.name), do: refute(Place.takes?(needs, h))
     end
   end
+
+  # F-635: a waiting request's reasons and the ranking come from one filter, so they agree.
+  property "rank/3 keeps exactly the hosts why_not/2 gives no reason for" do
+    check all(
+            needs <- gen_needs(),
+            hosts <- list_of(gen_host(), max_length: 5),
+            outs <-
+              list_of(member_of([nil, :no_beat, :busy, {:held, "x"}, {:quiet, 1}]), length: 5),
+            vetoes <-
+              list_of(member_of([nil, [{:revision, nil, "r"}], [{:cpu, 1.0, 0.5}]]), length: 5)
+          ) do
+      hosts =
+        for {{h, name}, {out, veto}} <-
+              Enum.zip(Enum.zip(hosts, ~w(a b c d e)), Enum.zip(outs, vetoes)) do
+          h = %{h | name: name, veto: veto || h.veto}
+          if out, do: Map.put(h, :out, out), else: h
+        end
+
+      kept = needs |> Place.rank(hosts, []) |> names() |> MapSet.new()
+
+      for h <- hosts do
+        why = Place.why_not(needs, h)
+        assert MapSet.member?(kept, h.name) == (why == nil), inspect({h, why})
+
+        cond do
+          why == nil -> :ok
+          match?({:lacks, [_ | _]}, why) -> :ok
+          h[:out] -> assert why == h.out
+          is_list(h.veto) -> assert elem(why, 1) == h.veto
+          true -> assert why in [:full, {:pressure, :cpu}]
+        end
+      end
+    end
+  end
 end
