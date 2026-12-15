@@ -4487,14 +4487,19 @@ two rows the settle serves a fix's state read (`fix_state/4`) and a stop's act a
 so such a call waits one row at most, however many rows there are. A stop of a delegate with no
 report writes its row `finished` there, so the walk reads each row again at its own step: it
 never walks a row as `running` that a stop has ended, which would read its gone process as a
-kill and resume it (F-622, `Delegate.tla`'s EndedStays). Every other call and cue waits for
-the settle's end. A settle walks no row that can no longer move: a
+kill and resume it (F-622, `Delegate.tla`'s EndedStays). A start's call is served there too,
+with the answers that finish it: its queued lease's and its call of `Sessions`' (F-636, the
+break `StartQueues`). Behind a whole settle of some 26 rows that each ran to their budget, a
+start passed its caller's 300 s with no row written. A start writes only its own row and ends at
+most the row it supersedes, which the walk reads again at that row's step. Every other call and
+cue waits for the settle's end. A settle walks no row that can no longer move: a
 finished or failed one whose report is taken, or a refused one, once its agent row has ended
 (`Walked`). Its status stays, so the delegate list and the cap read it as before. One row is
 also bounded in time (F-355): a row's step has one budget for all its reads (`row_budget:`,
 7.5 s by default, half a state read's bound), each read taking what is left of it; past it the
 step ends as a read that failed ends it, deciding nothing more, is logged once, and the settle
-goes on to the next row. The idle pass after the walk, which reads each running row for an
+goes on to the next row. A read that runs out is logged by its name with the time it was given
+(F-636), so the log says which read held a step. The idle pass after the walk, which reads each running row for an
 idle delegate with no report, is rows of the same settle (F-360): one row a step, within the
 same budget, with a fix's call served after each, so it too holds a call one row at most. As
 the walk does, it reads each row again at its step and skips one no longer running, so a stop

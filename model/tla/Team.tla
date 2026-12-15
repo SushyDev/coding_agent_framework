@@ -67,7 +67,8 @@
 (*             interrupt reads, which names the newest interrupt that     *)
 (*             acted and settled (`Delegates.fix_state/4`, F-294); its    *)
 (*             settle's walk of the rows, which skips an ended one, and   *)
-(*             a fix's call served between two rows (F-344, Settling);    *)
+(*             a fix's call or a start's served between two rows (F-344,  *)
+(*             F-636, Settling);                                          *)
 (*   MCP       the calls: message, interrupt, answer, resume, end,         *)
 (*             service_start, service_restart, service_stop, service_hand  *)
 (*             and ask, each with its caller's fixed identity; the         *)
@@ -255,13 +256,17 @@ Breaks == {
     "RefusedKept",           \* a delegate whose start was refused is never ended (F-153)
     "ForceByAgent",          \* a main session may force another main session's end (F-170)
     "RetryBlocked",          \* an interrupt that did not end the turn keeps its state (F-270, F-294)
-    "ReadQueues"             \* a fix's state read waits behind a whole settle (F-344)
+    "ReadQueues",            \* a fix's state read waits behind a whole settle (F-344)
+    "StartQueues"            \* a start's call waits behind a whole settle (F-636)
 }
 
 Agents == UNION Projects
 Delegates == Agents \ Mains
 Actors == Agents \cup Operators   \* who calls: an agent, or the operator
 Fixers == Mains \cup Operators    \* who fixes a delegate: its main session, or the operator
+\* F-636: who calls Delegates while a settle walks: a fixer, or a start's caller. A start's
+\* call, and the answers that finish it, are served between two rows as a fix's are.
+Callers == Fixers \cup {"start"}
 Forces == IF Forcing THEN BOOLEAN ELSE {FALSE}   \* whether an end is forced
 
 ASSUME Break \in Breaks
@@ -437,7 +442,7 @@ Init ==
     /\ rmem = {} /\ last = [a \in Agents |-> D!NoResult]
     /\ unsure = {} /\ dlost = {} /\ dwrong = {}
     /\ qst = [i \in Ids |-> "none"] /\ qclaims = {}
-    /\ walk = {} /\ asking = [c \in Fixers |-> -1]
+    /\ walk = {} /\ asking = [c \in Callers |-> -1]
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -795,13 +800,17 @@ Cued ==
     /\ walk' = {d \in Delegates : Walked(d)} /\ walk' # {}
     /\ UNCHANGED asking
 
+\* A call served only once the settle is done: every one under ReadQueues, a start's under
+\* StartQueues (the code before F-636).
+Queues(c) == Break = "ReadQueues" \/ (Break = "StartQueues" /\ c = "start")
+
 \* One row's step. A call that waited out the row before is served first;
-\* ReadQueues walks on and serves calls only between settles.
+\* one that queues is walked past.
 RowWalked(d) ==
     /\ up /\ d \in walk
-    /\ \A c \in Fixers : asking[c] < 1 \/ Break = "ReadQueues"
+    /\ \A c \in Callers : asking[c] < 1 \/ Queues(c)
     /\ walk' = walk \ {d}
-    /\ asking' = [c \in Fixers |-> IF asking[c] >= 0 THEN asking[c] + 1 ELSE -1]
+    /\ asking' = [c \in Callers |-> IF asking[c] >= 0 THEN asking[c] + 1 ELSE -1]
 
 \* A fix's state read (`Delegates.fix_state/4`) or its act (`fix/5`'s stop) is asked.
 ReadAsked(c) ==
@@ -809,10 +818,10 @@ ReadAsked(c) ==
     /\ asking' = [asking EXCEPT ![c] = 0]
     /\ UNCHANGED walk
 
-\* It is served, between two rows; ReadQueues only once the settle is done.
+\* It is served, between two rows; one that queues only once the settle is done.
 ReadAnswered(c) ==
     /\ up /\ asking[c] >= 0
-    /\ walk = {} \/ Break # "ReadQueues"
+    /\ walk = {} \/ ~Queues(c)
     /\ asking' = [asking EXCEPT ![c] = -1]
     /\ UNCHANGED walk
 
@@ -831,7 +840,7 @@ SettleCut ==
 SettleSteps ==
     \/ Cued \/ SettleCut
     \/ \E d \in Delegates : RowWalked(d)
-    \/ \E c \in Fixers : ReadAsked(c) \/ ReadAnswered(c) \/ ReadCut(c)
+    \/ \E c \in Callers : ReadAsked(c) \/ ReadAnswered(c) \/ ReadCut(c)
 
 -----------------------------------------------------------------------------
 TeamNext ==
@@ -874,7 +883,7 @@ Fairness ==
     \* Delegates' process walks its rows, and serves each call.
     /\ \A d \in Delegates : WF_vars(InProc(RowWalked(d)))
     /\ WF_vars(InProc(SettleCut))
-    /\ \A c \in Fixers : WF_vars(InProc(ReadAnswered(c) \/ ReadCut(c)))
+    /\ \A c \in Callers : WF_vars(InProc(ReadAnswered(c) \/ ReadCut(c)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -895,7 +904,7 @@ TypeOK ==
     /\ forcedEnd \subseteq Mains
     /\ qst \in [Ids -> Q!Statuses]
     /\ walk \subseteq Delegates
-    /\ asking \in [Fixers -> -1..Cardinality(Delegates)]
+    /\ asking \in [Callers -> -1..Cardinality(Delegates)]
     /\ \A i \in Ids : row[i].st # "none" => row[i].from \in Actors \cup {D!Framework} \cup Agents
     /\ D!TypeOK
 
@@ -1051,7 +1060,8 @@ ReplyOrNoticeComes == D!AnswerComes
 \* F-344: a fix's call waits one row of a settle at most, whatever the number
 \* of rows, so its bound (three of Delegates' read steps) holds on a settle of
 \* any length; and it is always answered, or ended by a restart.
-ReadInBound == \A c \in Fixers : asking[c] <= 1
-ReadAnswers == \A c \in Fixers : asking[c] >= 0 ~> asking[c] = -1
+\* F-636: a start's call too, which behind a settle of many rows passed its caller's 300 s.
+ReadInBound == \A c \in Callers : asking[c] <= 1
+ReadAnswers == \A c \in Callers : asking[c] >= 0 ~> asking[c] = -1
 
 =============================================================================

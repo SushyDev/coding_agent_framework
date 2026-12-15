@@ -2692,6 +2692,33 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert Agents.children(ctx.agents, "main") == length(running)
   end
 
+  # F-636: a start's call waited for the whole settle, and the settle's answers to its lease and
+  # its call of `Sessions` with it, so on a host with many rows whose steps ran to their budget a
+  # start passed its caller's 300 s with no row written. Here the settle holds at each of six
+  # running rows in turn. The start is asked at the first hold, and its row is written and its
+  # answer comes while rows are still left to walk.
+  test "a start is answered between two rows of a settle", ctx do
+    projects = Map.update!(ctx.dopts[:projects], "app", &%{&1 | cap: 10})
+    running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
+    standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
+    # A budget past every hold, so only the test lets a held row go.
+    delegates = restart(ctx, transcripts: standin, projects: projects, row_budget: 120_000)
+    assert_receive {:holding, ^standin}, @hold
+
+    task =
+      Task.async(fn ->
+        Delegates.start_delegate(delegates, "main", "app", "unit/new", "opus", "Go.")
+      end)
+
+    {:ok, _} = await(fn -> queued(delegates) end)
+    assert {:ok, %{id: id, name: name}, rows} = answered_between(task, standin, 1)
+    # Its call at one boundary, the answer of its call of `Sessions` at a later one.
+    assert rows <= 3 and rows < length(running)
+    assert %{name: ^name, status: status} = Table.get(ctx.dtable, id)
+    assert status in ~w(starting running)
+    :ok = __MODULE__.HeldTranscripts.release(standin, false)
+  end
+
   # F-355 (F-344's new-2): a stop's state read began with a read of `Stream`, bounded at 5 s, and
   # on a loaded host a lone one took 6.6 s, so the stop answered unknown with no settle in its
   # way. The state needs only `Stream`'s rows as it last folded them. Here `Stream` holds every
@@ -2797,6 +2824,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert ["sid-" <> held, "sid-" <> next] = [first, second]
     assert Enum.sort([held, next]) == names
     assert [_] = Regex.scan(~r/\(#{held}\) took \d+ ms of its 1000 ms budget/, log)
+    # F-636: the read that held it is named, with the time it was given.
+    assert log =~ ~r/its read transcript_read ran out of the \d+ ms it was given/
     refute log =~ "(#{next})"
   end
 
@@ -3040,6 +3069,25 @@ defmodule CodingAgentFramework.DelegatesTest do
     case Task.await(task, 70_000) do
       {:unknown, {:timeout, _}} when tries > 1 -> between(delegates, standin, call, tries - 1)
       answer -> answer
+    end
+  end
+
+  # Lets the held row go, one at a time, until the task's call is answered: the answer and how
+  # many rows were let go first. A call that waited behind the whole settle is not answered
+  # while a row is held, so it would run out of the six rows.
+  defp answered_between(task, standin, rows) do
+    :ok = __MODULE__.HeldTranscripts.release(standin, true)
+
+    receive do
+      {:holding, ^standin} ->
+        case Task.yield(task, 5_000) do
+          {:ok, {:ok, answer}} -> {:ok, answer, rows}
+          {:ok, other} -> {:not_started, other}
+          nil when rows < 6 -> answered_between(task, standin, rows + 1)
+          nil -> {:not_answered_while_held, Task.shutdown(task, :brutal_kill)}
+        end
+    after
+      @hold -> {:settle_done, Task.await(task, 70_000)}
     end
   end
 
