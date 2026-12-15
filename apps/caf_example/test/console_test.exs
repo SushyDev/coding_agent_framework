@@ -499,13 +499,15 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     Process.group_leader(self(), io)
     out = fn -> elem(StringIO.contents(io), 1) end
 
-    # Runs `act` until the output shows `text`.
-    see = fn act, text ->
-      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, scaled(20_000)) do
+    # Runs `act` until the output shows `text`, for at most `bound` ms.
+    see_within = fn act, text, bound ->
+      case await(fn -> (act.() && out.() =~ text && {:ok, text}) || nil end, bound) do
         {:ok, _} -> :ok
         _ -> flunk("no #{inspect(text)} in:\n" <> out.())
       end
     end
+
+    see = fn act, text -> see_within.(act, text, scaled(20_000)) end
 
     # A new home: no account has a reading, so each counts as assumed at 0 % (F-146's new-1),
     # and a start picks the first.
@@ -514,7 +516,9 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     {:ok, server} = CodingAgentFramework.server(config)
     on_exit(fn -> Tmux.kill_server(server) end)
     on_exit(fn -> end_recorded(ctx.dir) end)
-    {:ok, caf} = Console.start(path, ctx.env)
+    # The tree reads still stall files, as `calm_pressure/1` writes them: from the file alone it
+    # reads the host's own, and a loaded host's memory stall bars a delegate's lease (F-331).
+    {:ok, caf} = Run.start(%{config | pressure: calm_pressure(ctx.dir)})
     on_exit(fn -> Run.stop(caf) end)
 
     see.(fn -> Console.checkout(caf) end, "app: ready, on main")
@@ -550,8 +554,10 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
     # The operator's run_delegate prints the report once it comes, from a process of its own.
     # Its bound covers a whole delegate's start and turn, which load lengthens (F-320).
+    # The test's wait outlasts the tool's own bound, so the tool's answer prints, whatever it is.
     :ok = Console.run_delegate(caf, "app-main", "app", "unit/two", "Go.", timeout: scaled(20_000))
-    see.(fn -> :ok end, ~s|run_delegate unit/two: ok: %{|)
+    see_within.(fn -> :ok end, ~r/run_delegate unit\/two: (ok|refused|unknown): /, scaled(30_000))
+    assert out.() =~ ~s|run_delegate unit/two: ok: %{|
     assert out.() =~ ~s|delegate: "app-unit-two"|
 
     see.(
