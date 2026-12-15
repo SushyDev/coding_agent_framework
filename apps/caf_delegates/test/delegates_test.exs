@@ -2719,6 +2719,29 @@ defmodule CodingAgentFramework.DelegatesTest do
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
   end
 
+  # F-638: a free seat was asked for only at its own row's step of a settle, so on a host with
+  # many rows four messages to finished delegates waited about 107 s for their seats, though
+  # each was then granted at once. Here the settle holds at each of six running rows in turn.
+  # The message comes at the first hold, and its seat is asked for while rows are left to walk.
+  test "a free seat is asked for between two rows of a settle", ctx do
+    ctx = with_seats(ctx, 2)
+    one = finished(ctx, "unit/one")
+    %{name: name} = Table.get(ctx.dtable, one)
+    running = for i <- 1..6, do: finished_row(ctx, "app-live-#{i}", "running")
+    standin = start_supervised!({__MODULE__.HeldTranscripts, self()})
+    more = [transcripts: standin, scheduler: ctx.scheduler, row_budget: 120_000]
+    delegates = restart(ctx, more)
+    assert_receive {:holding, ^standin}, @hold
+
+    {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+    # As the app's wiring cues Delegates at Mailbox's write.
+    Delegates.cue(delegates, %{topic: "mailbox", ids: [mid]})
+    assert {:ok, rows} = asked_between(ctx, standin, one, mid, 1)
+    assert rows < length(running)
+    :ok = __MODULE__.HeldTranscripts.release(standin, false)
+    {:ok, _} = mailbox_until(ctx, mid, &(&1.status == "delivered"))
+  end
+
   # F-355 (F-344's new-2): a stop's state read began with a read of `Stream`, bounded at 5 s, and
   # on a loaded host a lone one took 6.6 s, so the stop answered unknown with no settle in its
   # way. The state needs only `Stream`'s rows as it last folded them. Here `Stream` holds every
@@ -3088,6 +3111,24 @@ defmodule CodingAgentFramework.DelegatesTest do
         end
     after
       @hold -> {:settle_done, Task.await(task, 70_000)}
+    end
+  end
+
+  # Lets the held row go, one at a time, until row `id` has asked for its seat for row `mid`:
+  # how many rows were let go first. An ask that waited for the row's own step, or for the
+  # settle's end, would run out of the six rows.
+  defp asked_between(ctx, standin, id, mid, rows) do
+    :ok = __MODULE__.HeldTranscripts.release(standin, true)
+
+    receive do
+      {:holding, ^standin} ->
+        case Table.get(ctx.dtable, id) do
+          %{asked_for: ^mid} -> {:ok, rows}
+          _ when rows < 6 -> asked_between(ctx, standin, id, mid, rows + 1)
+          row -> {:not_asked_while_held, row}
+        end
+    after
+      @hold -> {:settle_done, Table.get(ctx.dtable, id)}
     end
   end
 

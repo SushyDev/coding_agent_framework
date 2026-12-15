@@ -253,6 +253,24 @@ defmodule CodingAgentFramework.Mailbox.Table do
     select(db, where, [session_id | uuids])
   end
 
+  @doc """
+  The waking messages `delivered` riding a row that went into session `session_id` under one of
+  `uuids` (F-638), with no reply or notice yet, oldest first. A ride's `at` names its carrier,
+  whose turn answers it too.
+  """
+  @spec unanswered_rides(db, String.t(), [String.t()]) :: [map]
+  def unanswered_rides(_db, _session_id, []), do: []
+
+  def unanswered_rides(db, session_id, uuids) do
+    where =
+      "status = 'delivered' AND IFNULL(kind, 'msg') = 'msg' AND via = 'ride' AND " <>
+        "IFNULL(wake, 1) != 0 AND at IN (SELECT c.id FROM messages c WHERE c.session_id = ?1 " <>
+        "AND c.uuid IN (#{Store.marks(length(uuids), 2)})) AND NOT EXISTS " <>
+        "(SELECT 1 FROM messages a WHERE a.reply_to = messages.uuid) ORDER BY id"
+
+    select(db, where, [session_id | uuids])
+  end
+
   @doc "The latest brief to `to`, or nil: its sender is `to`'s parent."
   @spec brief(db, String.t()) :: map | nil
   def brief(db, to),

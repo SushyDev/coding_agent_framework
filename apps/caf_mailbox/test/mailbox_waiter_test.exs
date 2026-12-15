@@ -97,9 +97,10 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   end
 
   # OnlyIntoEndedTurn (the waiter's: into an ended turn, or queued into the running one),
-  # InOrder, AtMostOnce, SettleSeen: each row goes to a waiter only, one at a time, and is
-  # delivered by its own lines in the transcript, whichever shape Claude Code took it in.
-  test "into the waiter only, one at a time, settled by the transcript's lines", ctx do
+  # InOrder, AtMostOnce, SettleSeen: rows go to a waiter only, one hand-on at a time, and each
+  # is delivered by its own lines in the transcript, whichever shape Claude Code took it in.
+  # AllInOneTurn (F-638): the rows due when a waiter comes go to it together, in one turn.
+  test "into the waiter only, one hand-on at a time, settled by the transcript's lines", ctx do
     main = main(ctx)
     m = mailbox(ctx)
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "report one")
@@ -108,31 +109,41 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     # No waiter yet (no turn has ended): the rows stay due, and say why.
     assert {:ok, %{status: "queued", attempt: "no_waiter"}} = until(ctx, one, & &1.attempt)
 
-    # The first turn ends; its waiter comes, and the first row goes to it.
+    # The first turn ends; its waiter comes, and both rows go to it, in one text.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
     assert {2, text} = Task.await(turn, 10_000)
-    %{uuid: u1} = Table.get(ctx.mtable, one)
-    assert text == "From d1 (message): report one\n\n[delivery #{u1}]"
+    [u1, u2] = Enum.map([one, two], &Table.get(ctx.mtable, &1).uuid)
+
+    assert text ==
+             "From d1 (message): report one\n\nFrom d1 (message): report two\n\n" <>
+               "[delivery #{u2}]\n\n[delivery #{u1}]"
+
     # The waiter's going cue may settle it from the lines before this read: sending or taken.
     assert %{status: status, via: "waiter", at: pid} = Table.get(ctx.mtable, one)
     assert status in ~w(sending delivered) and pid == main.pid
-    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+    assert %{via: "ride", at: ^one} = Table.get(ctx.mtable, two)
 
-    # The turn it started ends: the next waiter's cue settles the first from its lines, and the
-    # second goes, this time queued by Claude Code into a person's running turn.
+    # A row stored while they are in flight waits for the next turn's waiter.
+    {:ok, {:queued, three}} = Mailbox.message(m, "d1", "main", "report three")
+    cue(ctx)
+    assert %{status: "queued"} = Table.get(ctx.mtable, three)
+
+    # The turn they started ends: the next waiter's cue settles them from their lines, and the
+    # third goes, this time queued by Claude Code into a person's running turn.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :busy)
-    assert {2, "From d1 (message): report two\n\n[delivery " <> _} = Task.await(turn, 10_000)
+    assert {2, "From d1 (message): report three\n\n[delivery " <> _} = Task.await(turn, 10_000)
     assert %{status: "delivered", attempt: nil, delivered_at: at} = Table.get(ctx.mtable, one)
     assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
-    assert %{via: "waiter", again: 0} = Table.get(ctx.mtable, two)
+    assert {:ok, %{status: "delivered"}} = until(ctx, three, &(&1.status == "delivered"))
+    assert %{via: "waiter", again: 0} = Table.get(ctx.mtable, three)
 
     # Its delivery's time is written once, with `delivered` (F-202), and a later write of the
     # row leaves it.
     assert is_integer(at) and at >= Table.get(ctx.mtable, one).created_at
     Table.update(ctx.mtable, one, attempt: "a later write")
     assert %{delivered_at: ^at} = Table.get(ctx.mtable, one)
-    assert %{delivered_at: two_at} = Table.get(ctx.mtable, two)
-    assert is_integer(two_at)
+    assert %{delivered_at: three_at} = Table.get(ctx.mtable, three)
+    assert is_integer(three_at)
   end
 
   # Delivery.tla's QuietNeverWakes, QuietByNextTurn and QuietOnce by the waiter (F-488): a
@@ -178,7 +189,6 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
   test "due again only past the take bound with no line, or with its process gone", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(mailbox(ctx), "d1", "main", "lost one")
-    {:ok, {:queued, two}} = Mailbox.message(mailbox(ctx), "d1", "main", "after it")
 
     # Written to a connection that had died unseen: no line, so past the bound it is due again.
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :lost)
@@ -189,11 +199,17 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     assert {:ok, %{uuid: ^u1, again: 1, via: nil}} =
              until(ctx, one, &(&1.status == "queued" and &1.again == 1))
 
-    # It goes again first, before the row stored after it, under its same uuid. Enqueued, it
-    # waits past the bound for its take, across a restart of Mailbox.
+    # It goes again first, the row stored after it riding behind it (F-638), under its same
+    # uuid. Enqueued, it waits past the bound for its take, across a restart of Mailbox.
+    {:ok, {:queued, two}} = Mailbox.message(mailbox(ctx), "d1", "main", "after it")
     turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :enqueued)
-    assert {2, "From d1 (message): lost one\n\n[delivery " <> rest} = Task.await(turn, 10_000)
-    assert rest == u1 <> "]"
+    assert {2, text} = Task.await(turn, 10_000)
+    %{uuid: u2} = Table.get(ctx.mtable, two)
+
+    assert text ==
+             "From d1 (message): lost one\n\nFrom d1 (message): after it\n\n" <>
+               "[delivery #{u2}]\n\n[delivery #{u1}]"
+
     GenServer.stop(mailbox(ctx))
     %{sent_at: sent_at} = Table.get(ctx.mtable, one)
     Process.put(:mailbox, restart(ctx))
@@ -204,7 +220,7 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
 
     cue(ctx)
     assert %{status: "sending"} = Table.get(ctx.mtable, one)
-    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+    assert %{status: "sending", via: "ride", at: ^one} = Table.get(ctx.mtable, two)
 
     # Its process ends before the take: due again, first.
     [pid] = File.ls!(Path.join(ctx.dir, "pids"))

@@ -186,9 +186,10 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:ok, :stored_before} = Mailbox.notify(m, "main", "Job ended.", key: "job:x")
   end
 
-  # OnlyIntoEndedTurn, InOrder, AtMostOnce: the brief first, then each message once its turn
-  # ended, in the order stored.
-  test "stored before delivered, only into an ended turn, once, in order", ctx do
+  # OnlyIntoEndedTurn, InOrder, AtMostOnce: the brief first, then the messages once its turn
+  # ended, in the order stored. AllInOneTurn (F-638): the rows due go in one line, so one
+  # turn, and that turn's result answers each waking message, though it names only the first.
+  test "stored before delivered, only into an ended turn, once, in order, in one turn", ctx do
     hold = Path.join(ctx.dir, "hold")
     File.write!(hold, "")
     {sid, brief} = started(ctx, "d1")
@@ -196,17 +197,34 @@ defmodule CodingAgentFramework.MailboxTest do
 
     assert {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "main", "d1", "first")
     assert {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "main", "d1", "second")
+    {:ok, {:queued, q}} = Mailbox.message(ctx.mailbox, "main", "d1", "fyi", wake: false)
     cue(ctx)
-    assert [%{status: "queued"}, %{status: "queued"}] = open_to(ctx, "d1")
+    assert [%{status: "queued"}, %{status: "queued"}, %{status: "queued"}] = open_to(ctx, "d1")
 
     File.rm!(hold)
     {:ok, _} = Stream.write(ctx.stream, sid, {:answer, "req-#{brief}", :allow})
     assert {:ok, %{uuid: u1, via: "stream"}} = until(ctx, one, &(&1.status == "delivered"))
-    assert {:ok, %{uuid: u2}} = until(ctx, two, &(&1.status == "delivered"))
-    assert {:ok, %{status: "delivered", kind: "msg"}} = Mailbox.status(mailbox(ctx), two)
 
-    assert HeadlessStandIn.taken(ctx.dir) ==
-             ["message #{brief}", "answer req-#{brief}", "message #{u1}", "message #{u2}"]
+    assert {:ok, %{uuid: u2, via: "ride", at: ^one}} =
+             until(ctx, two, &(&1.status == "delivered"))
+
+    assert {:ok, %{uuid: uq, via: "ride", at: ^one}} = until(ctx, q, &(&1.status == "delivered"))
+    assert {:ok, %{status: "delivered", kind: "msg"}} = Mailbox.status(mailbox(ctx), two)
+    until_taken(ctx, ["message #{brief}", "answer req-#{brief}", "message #{u1}"])
+
+    {:ok, _} =
+      await(
+        fn ->
+          cue(ctx)
+          match?([_], answers(ctx, u2)) && {:ok, 1}
+        end,
+        10_000
+      )
+
+    # The turn's one result, to each waking message's sender; a quiet row asks for none.
+    assert [%{text: "done " <> ^u1, kind: "reply", to_agent: "main"}] = answers(ctx, u1)
+    assert [%{text: "done " <> ^u1, kind: "reply", to_agent: "main"}] = answers(ctx, u2)
+    assert answers(ctx, uq) == []
   end
 
   # EndedFirst, EndedNotDelivered: a session that ended for good, or a start that was refused.
@@ -423,7 +441,8 @@ defmodule CodingAgentFramework.MailboxTest do
     a = Table.store(ctx.mtable, %{from: "main", to: "d1", text: "went", uuid: went, kind: "msg"})
     Table.update(ctx.mtable, a, status: "sending", via: "stream", session_id: sid, at: 0)
 
-    # One cut off between its mark and the write: due again, first, then written once.
+    # One cut off between its mark and the write: due again, first, then written once, the
+    # row behind it riding the same write (F-638).
     b = row(ctx, "cut")
     c = row(ctx, "after")
     Table.update(ctx.mtable, b, status: "sending", via: "stream", session_id: sid, at: 0)
@@ -431,10 +450,8 @@ defmodule CodingAgentFramework.MailboxTest do
     Process.put(:mailbox, restart(ctx.mopts))
     assert {:ok, _} = until(ctx, a, &(&1.status == "delivered"))
     assert {:ok, %{uuid: cut, again: 1}} = until(ctx, b, &(&1.status == "delivered"))
-    assert {:ok, %{uuid: after_}} = until(ctx, c, &(&1.status == "delivered"))
-
-    assert HeadlessStandIn.taken(ctx.dir) ==
-             Enum.map([brief, went, cut, after_], &"message #{&1}")
+    assert {:ok, %{via: "ride", at: ^b}} = until(ctx, c, &(&1.status == "delivered"))
+    assert HeadlessStandIn.taken(ctx.dir) == Enum.map([brief, went, cut], &"message #{&1}")
   end
 
   # SettleExit: undelivered is final; due again first, under its same uuid, to the resumed

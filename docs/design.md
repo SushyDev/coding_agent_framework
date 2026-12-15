@@ -1193,7 +1193,7 @@ the others untouched. B1 makes the restart in `Start.tla`, `Delegate.tla`, `Dial
 F-164) beside the whole one, and checks every invariant under any interleaving of them, bounded
 by `MaxRestarts`, which counts both. The budget is a bound, not fairness: a
 `gave_up` agent leaves the liveness properties, which then require a prompt (`Prompt.tla`'s
-`Escalated`). `Delivery.tla` keeps `Mailbox` one process: its one row in flight per addressee is
+`Escalated`). `Delivery.tla` keeps `Mailbox` one process: its one hand-on in flight per addressee is
 its state, and a restart of it is the whole one already checked; the addressee's own restart
 cuts the hand under way in its agent process (`AgentCut`), and the mark is kept for the
 evidence (F-163's new-2). So the specs say what a crash may do, and OTP only decides when.
@@ -4286,8 +4286,10 @@ the same addressee carries it: its text goes ahead of that row's text, each quie
 own `[delivery <uuid>]` mark, in the pick's order (due again first, then oldest). This holds for
 `stream`, `waiter`, `typed` and `launch`. Each ride is marked `sending`, `via` `ride`, `at` the
 carrier's id, and settles from the table by its carrier alone: delivered with it, `unknown` with
-it, and else (due again, ended, given up on) due again, first, for the next carrier. It is never
-dropped. A `call` carries no ride, so a call takes no row while a quiet row is due ahead of it.
+it, and else (due again, ended, given up on) due again for the next carrier, first only if it
+or its carrier was (F-638, `Break_Delivery_RideJumps`: a ride behind a carrier whose mark was
+refused went ahead of it). It is never dropped. A `call` carries no ride, so a call takes no row
+while a quiet row is due ahead of it.
 A tool call's context (`now`, F-458) carries no ride, but it takes a quiet `now` row as any `now`
 row (F-591, `Delivery.tla`'s `QuietByToolCall`; `Break_Delivery_QuietSkipped`): a tool call
 starts no turn, so the row stays quiet, and a turn of the addressee's own or a person's takes it
@@ -4303,6 +4305,26 @@ rows not yet in, each with `wake`; `look` shows them as `pending`, and `conversa
 before (`Break_Delivery_QuietWakes`: a quiet row handed on by itself wakes its addressee;
 `Break_Delivery_QuietDropped`: a ride settled at its carrier's mark is lost when the carrier is
 not).
+
+**Every row due rides one mark** (F-638, `Delivery.tla`'s `AllInOneTurn`;
+`Break_Delivery_OnePerTurn`). A waking row's mark carries every other row due to its addressee,
+waking or quiet, the same way a quiet row rides: so N rows due cost the agent one turn, not N.
+Before F-638 four notices to an idle main went in one per turn, each turn minutes after the
+last. The carrier is still the first waking row in the pick's order; the rows ahead of it go
+ahead of its text and the rows behind it after it, each with its own mark, and the carrier's
+mark comes last, where its transport puts it. A pointer to a file (`typed`, `launch`) names
+each ride's mark as well, so the transcript shows every row that went in. A waking message
+that rode is answered by the turn it went in with: an interactive turn answers every mark in
+it, and a headless turn's result, which names only its carrier, answers each ride whose `at`
+is that carrier (`Mailbox.Table.unanswered_rides/3`). While a brief or a word to go on is due
+to the addressee, or carries, only the quiet rows ahead of it ride, as before: that turn's
+answer is the report, and it answers no other row.
+
+A delegate that finished and freed its seat gets its seat back as soon as a row comes, not at
+its row's step in `Delegates`' walk (F-638, `Team.tla`'s `seat` caller;
+`Break_Team_SeatQueues`). `Delegates` asks for each free seat with a row open to it at every
+`mailbox` cue, and between two rows of a walk as it serves a start. Before F-638 four messages
+to finished delegates waited about 107 s for their seats, asked one per walk step.
 
 
 **Ending a session** is SIGTERM to its pid, by the row's pid and start time, once its session
@@ -4659,14 +4681,14 @@ resume, and the app's word (F-115, R7; F-122's new-4). There is one mark and
 one settle, and only the transport differs. `Delivery.tla` models it before `Mailbox` is
 changed (R6).
 
-- **One row in flight per addressee.** `Mailbox` picks the oldest due row per addressee, in
+- **One hand-on in flight per addressee.** `Mailbox` picks the oldest due row per addressee, in
   order per sender and addressee, with a row made due again by a settle going first, and a
-  resumed delegate's word to go on with them (F-122's new-3). It marks
-  the row `sending` with its transport, then hands it on. Refused undoes the mark; unknown keeps
-  it for the evidence. The row is the only mark: no other part keeps a delivery state. The
-  hand-on never blocks `Mailbox`: it runs in a task whose answer comes back as a message, the
-  row `sending` meanwhile and settled by no evidence until the answer is in (`Delivery.tla`'s
-  `hand`), so its calls answer while a typed write runs (F-132's new-2).
+  resumed delegate's word to go on with them (F-122's new-3), every other row due to it riding
+  (F-638). It marks the row `sending` with its transport, then hands it on. Refused undoes the
+  mark; unknown keeps it for the evidence. The row is the only mark: no other part keeps a
+  delivery state. The hand-on never blocks `Mailbox`: it runs in a task whose answer comes back
+  as a message, the row `sending` meanwhile and settled by no evidence until the answer is in
+  (`Delivery.tla`'s `hand`), so its calls answer while a typed write runs (F-132's new-2).
 - **A settle never holds a call** (F-289). A settle pass's reads of the other parts (`Stream`'s
   folds, `Acts`' forced ends, `Intake`'s waiters, `Registry`'s session files, each row's
   transcript) run in a task of their own, and `Mailbox` applies the answer to its table as it
@@ -4706,7 +4728,7 @@ changed (R6).
 | `waiter` | an interactive session with a waiter | the transcript's lines carrying the row's uuid: the `queue-operation` `enqueue` (it reached Claude Code's queue), then its take, a `dequeue` and the user line `Stop hook blocking error …` into an ended turn, or a `remove` and a `queued_command` attachment into a running one; delivered at the take; due again once the take bound past its hand-on has passed with no line, or its process is gone with no take | settled from the same lines: delivered if the take is there, kept while only the `enqueue` is, due again if no line is there and the take bound has passed |
 | `typed` | an interactive session with no waiter | the `Inlet`'s answer, then the transcript's user line, its own or its pointer's, delivered at once whether its turn has ended or not: `Mailbox` settles at its cues, and an app's own answer to a waiter may start the next turn before any cue reads the last one ended (F-277, `Break_Delivery_SettleAtIdle`); due again as `waiter`; refused on its screen, stuck for the wake line and the wait bound (F-540) | as `waiter`; an unknown write is never typed again |
 | (any but `call`) | every row `queued` | past the deliver bound, `undelivered` ("No row stays open for ever") | never given up on while it shows a sign of going in; due again by its transport once the sign is gone |
-| `ride` (any but `call`) | a quiet row (`wake` 0) | its carrier's settling, read from the table (F-488) | settled by its carrier once that settles; due again, first, when the carrier is |
+| `ride` (any but `call`) | a quiet row (`wake` 0), and any row due with a waking carrier (F-638) | its carrier's settling, read from the table (F-488) | settled by its carrier once that settles; due again with it, first only if it or the carrier was |
 | `launch` | the first row to an interactive session's new process | its start: the text is the start's prompt argument, read from a file into the last argument (`ClaudeCLI.prompted/5`, at most `ClaudeCLI.prompt_max/1` for the host's operating system; a longer row's text is written to the agent's due directory and the prompt is one line naming it, with the row's uuid, F-155); then the transcript's first user line whose text is the prompt, its mark last (the launch's own line, never a waiter's), delivered at it, read in the session the start made: from the mark's offset when it is the session the agent row named at the mark (a resume), else from the transcript's first byte (a new start, F-282, `Break_Delivery_OldWindow`); a start refused makes it due again; with no line, due again only once no process of the start runs: a startup dialog holds the first turn for as long as a person takes, so no take bound stands for it, and the row is handed to no other transport while its process lives (F-153's new-1, `Break_Delivery_LaunchBound`) | settled from the same evidence; with the start's answer lost, in the session the agent row names now, which the start wrote (F-282); with no agent row, it waits for the start's deadline, after which a brief is `ended` (`attempt` `no_start`: a later start stores its own) and any other row is due again (F-284, `NoStart`) |
 | `call` | a waiting `run_delegate` | the endpoint's write, and the calling process still running after it | due again, for the parent's waiter: the call it answered is gone |
 

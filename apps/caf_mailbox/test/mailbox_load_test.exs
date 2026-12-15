@@ -217,7 +217,8 @@ defmodule CodingAgentFramework.MailboxLoadTest do
       assert ms < @bound, "#{inspect(answer)} took #{ms} ms"
     end
 
-    assert [{:ok, {:queued, _}}, {:ok, %{id: _}}, {:ok, %{id: ^back}}, {:ok, [_]}] =
+    # fresh's launch carries both its rows (F-638), so none is left queued for `ended`.
+    assert [{:ok, {:queued, _}}, {:ok, %{id: _}}, {:ok, %{id: ^back}}, {:ok, []}] =
              Enum.map(times, &elem(&1, 0))
 
     # The resume's launch read its offset from the reader's memory, before its answer. The

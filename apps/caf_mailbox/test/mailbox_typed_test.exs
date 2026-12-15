@@ -52,30 +52,44 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     {:ok, mailbox: start_supervised!({Mailbox, mopts}), mtable: mtable, mopts: mopts}
   end
 
-  # OnlyIntoEndedTurn, InOrder, SettleSeen: each row is typed on one line with its uuid, one at
-  # a time, into an ended turn with an empty box, and is delivered by its user line once the
+  # OnlyIntoEndedTurn, InOrder, SettleSeen: a row is typed on one line with its uuid, one line
+  # at a time, into an ended turn with an empty box, and is delivered by its user line once the
   # turn it started has ended. The start recorded the release the screen is read by.
-  test "typed one at a time into an ended turn, settled by the transcript's user line", ctx do
+  # AllInOneTurn (F-638): the rows stored while a line is in flight go in the next line
+  # together, each with its own mark, so they cost one turn, not one each.
+  test "typed one line at a time into an ended turn, settled by the transcript's user line",
+       ctx do
     main = main(ctx)
     assert %{release: "2.1.322"} = Sessions.Table.get(ctx.table, "test", "main")
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "one")
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
 
     %{uuid: u1} = Table.get(ctx.mtable, one)
     line1 = "From d1 (message): one [delivery #{u1}]"
     assert {:ok, [^line1]} = submitted(ctx, 1)
     assert %{status: "sending", via: "typed", at: pid} = Table.get(ctx.mtable, one)
     assert pid == main.pid
+
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
+    {:ok, {:queued, three}} = Mailbox.notify(ctx.mailbox, "main", "three")
+    cue(ctx)
     assert %{status: "queued"} = Table.get(ctx.mtable, two)
+    assert %{status: "queued"} = Table.get(ctx.mtable, three)
 
     user_line(main, line1)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
 
-    %{uuid: u2} = Table.get(ctx.mtable, two)
-    line2 = "From d1 (message): two [delivery #{u2}]"
-    assert {:ok, [^line1, ^line2]} = submitted(ctx, 2)
+    [u2, u3] = Enum.map([two, three], &Table.get(ctx.mtable, &1).uuid)
+
+    line2 =
+      "From d1 (message): two\n\nFrom framework (message): three\n\n[delivery #{u3}] " <>
+        "[delivery #{u2}]"
+
+    assert {:ok, [^line1, typed]} = submitted(ctx, 2)
+    assert typed == String.replace(line2, "\n", "\\n")
+    assert %{status: "sending", via: "ride", at: ^two} = Table.get(ctx.mtable, three)
     user_line(main, line2)
     assert {:ok, %{via: "typed", again: 0}} = until(ctx, two, &(&1.status == "delivered"))
+    assert {:ok, %{via: "ride", at: ^two}} = until(ctx, three, &(&1.status == "delivered"))
   end
 
   # Delivery.tla's QuietNeverWakes, QuietByNextTurn and QuietOnce by the typed transport
@@ -117,37 +131,47 @@ defmodule CodingAgentFramework.MailboxTypedTest do
 
   # NoLongTyped, Arrives (F-142, F-279): a row past the paste's bound is written whole to the
   # session's due directory, which its start may read by `--add-dir`, and the line pasted names
-  # that file; its user line settles it. Rows keep their order.
+  # that file; its user line settles it. Rows keep their order. AllInOneTurn (F-638): the rows
+  # due when the turn ends go in the one file, in order, and the line names each row's mark.
   test "a row past the paste's bound is written to a file the pasted line names", ctx do
     main = main(ctx)
     {args, 0} = System.cmd(program!(:ps), ["-ww", "-o", "args=", "-p", "#{main.pid}"])
     due = Sessions.due_dir(ctx.dir, "main")
     assert args =~ "--add-dir #{due}"
 
+    # Both are stored while a turn runs, so both are due when it ends.
+    since(ctx, main)
+    set_turn(ctx, main, "busy")
     long = String.duplicate("x", Transport.Typed.bound())
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", long)
     {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "#{long}\nline two")
+    assert {:ok, _} = until(ctx, one, &(&1.attempt == "running"))
+    set_turn(ctx, main, "idle")
+    cue(ctx)
 
     file = Path.join(due, "#{one}.md")
-    %{uuid: u1} = Table.get(ctx.mtable, one)
-    line1 = "From d1 (message): a message for you is in `#{file}`; read it. [delivery #{u1}]"
+    [u1, u2] = Enum.map([one, two], &Table.get(ctx.mtable, &1).uuid)
+
+    line1 =
+      "From d1 (message): a message for you is in `#{file}`; read it. [delivery #{u2}] " <>
+        "[delivery #{u1}]"
+
     assert {:ok, [^line1]} = submitted(ctx, 1)
-    assert File.read!(file) == "From d1 (message): " <> long
+
+    text =
+      "From d1 (message): #{long}\n\nFrom d1 (message):\n\n#{long}\nline two\n\n" <>
+        "[delivery #{u2}]"
+
+    assert File.read!(file) == text
     assert %{status: "sending", via: "typed"} = Table.get(ctx.mtable, one)
+    assert %{status: "sending", via: "ride", at: ^one} = Table.get(ctx.mtable, two)
 
     user_line(main, line1)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
+    assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
     # The file stays after delivery: the agent reads it in the turn the line starts.
-    assert File.read!(file) == "From d1 (message): " <> long
-
-    %{uuid: u2} = Table.get(ctx.mtable, two)
-    file2 = Path.join(due, "#{two}.md")
-
-    assert {:ok, [^line1, "From d1 (message): a message for you is in `" <> _ = line2]} =
-             submitted(ctx, 2)
-
-    assert line2 =~ "[delivery #{u2}]"
-    assert File.read!(file2) == "From d1 (message):\n\n#{long}\nline two"
+    assert File.read!(file) == text
+    refute File.exists?(Path.join(due, "#{two}.md"))
   end
 
   # With no framework home there is nowhere to write the file: the row is not typed, and waits
@@ -270,24 +294,25 @@ defmodule CodingAgentFramework.MailboxTypedTest do
   end
 
   # Break_Delivery_SettleEarly's guard (the take bound): with no user line past it, the row is
-  # due again, first, under its same uuid, and typed again. The row behind it waits only that
-  # long, and goes once the retry is delivered (F-277).
+  # due again, first, under its same uuid, and typed again. The row stored behind it waits only
+  # that long, and goes with the retry (F-277, F-638).
   test "a typed row with no user line past the take bound is due again", ctx do
     main = main(ctx)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "lost one")
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
     %{uuid: u1} = Table.get(ctx.mtable, one)
     assert {:ok, ["From d1 (message): lost one [delivery " <> _]} = submitted(ctx, 1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
     assert {:ok, %{uuid: ^u1, again: 1}} = until(ctx, one, &(&1.again == 1))
-    assert %{status: "queued"} = Table.get(ctx.mtable, two)
 
-    assert {:ok, [line, line]} = submitted(ctx, 2)
-    user_line(main, line)
+    %{uuid: u2} = Table.get(ctx.mtable, two)
+    line = "From d1 (message): lost one\\n\\nFrom d1 (message): two\\n\\n[delivery #{u2}] "
+    assert {:ok, [_, line2]} = submitted(ctx, 2)
+    assert line2 == line <> "[delivery #{u1}]"
+    user_line(main, String.replace(line2, "\\n", "\n"))
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
 
-    assert {:ok, [_, _, "From d1 (message): two [delivery " <> _ = line2]} = submitted(ctx, 3)
-    user_line(main, line2)
-    assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
+    assert {:ok, %{status: "delivered", via: "ride"}} =
+             until(ctx, two, &(&1.status == "delivered"))
   end
 
   # F-277, F-279: a short text goes whole, with its 25 characters of frame and 48 of mark.
@@ -314,11 +339,11 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     wide = String.duplicate("y", 300)
     lines = Enum.map_join(1..5, "\n", &"line #{&1}")
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "operator", "main", wide)
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
 
     %{uuid: u1} = Table.get(ctx.mtable, one)
     text1 = "From operator (message): #{wide} [delivery #{u1}]"
     assert {:ok, [^text1]} = submitted(ctx, 1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "operator", "main", lines)
     user_line(main, text1)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
 
@@ -343,10 +368,10 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     since = since(ctx, main)
     long = String.duplicate("x", Transport.Typed.bound())
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", long)
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
 
     %{uuid: u1} = Table.get(ctx.mtable, one)
     assert {:ok, [line1]} = submitted(ctx, 1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
     assert line1 =~ "a message for you is in `" and line1 =~ "[delivery #{u1}]"
     running(ctx, main, since)
 
@@ -367,8 +392,8 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     main = main(ctx)
     since = since(ctx, main)
     {:ok, {:queued, one}} = Mailbox.message(ctx.mailbox, "d1", "main", "one")
-    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
     assert {:ok, [line1]} = submitted(ctx, 1)
+    {:ok, {:queued, two}} = Mailbox.message(ctx.mailbox, "d1", "main", "two")
     running(ctx, main, since)
 
     # The Inlet's answer is in (its own time replaces the mark's later one), so no hand-on runs.
