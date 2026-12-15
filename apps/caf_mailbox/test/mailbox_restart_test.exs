@@ -128,7 +128,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
   end
 
   # Wake, then the waiter (SettleSeen): the wake line's turn ends, its waiter comes, and the
-  # waiter carries the long row whole, as it carries any row; the short one behind it is typed.
+  # waiter carries the long row whole, as it carries any row, and the short one behind it rides.
   test "the waiter the wake line's turn brings carries the row", ctx do
     {intake, sessions, route} = waiting(ctx)
     d1 = d1(ctx, sessions)
@@ -151,15 +151,19 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
     turn = WaiterStandIn.turn_end(settings, d1.sid, d1.transcript, :idle)
     %{uuid: u1} = Table.get(ctx.mtable, one)
+    %{uuid: u2} = Table.get(ctx.mtable, two)
     assert {2, text} = Task.await(turn, 10_000)
-    assert text == "From main (message): #{long}\n\n[delivery #{u1}]"
+
+    # The short row rides the long one, behind it, with its own mark (F-638).
+    assert text ==
+             "From main (message): #{long}\n\nFrom main (message): hi\n\n" <>
+               "[delivery #{u2}]\n\n[delivery #{u1}]"
 
     assert {:ok, %{status: "delivered", via: "waiter"}} =
              until(ctx, mailbox, one, &(&1.status == "delivered"))
 
-    %{uuid: u2} = Table.get(ctx.mtable, two)
-    assert {:ok, [^wake, "From main (message): hi [delivery " <> rest]} = submitted(ctx, 2)
-    assert rest == "#{u2}]"
+    assert {:ok, %{via: "ride", at: ^one}} = until(ctx, mailbox, two, &(&1.status == "delivered"))
+    assert ScreenStandIn.submitted(ctx.dir) == [wake]
   end
 
   defp wake(ctx, id), do: Transport.Typed.wake(Table.get(ctx.mtable, id).uuid)
