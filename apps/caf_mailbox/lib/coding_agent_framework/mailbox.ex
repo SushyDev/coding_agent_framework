@@ -139,9 +139,17 @@ defmodule CodingAgentFramework.Mailbox do
   handed on by itself, so it starts no turn. The next waking row to the same addressee carries
   it, by any transport but `call`: its text goes ahead of that row's, with its own delivery
   mark, in the order the rows are picked. It is marked `sending`, `via` `"ride"`, `at` that
-  row's id, and settles as that row settles: delivered, `unknown`, or else due again, first. A
-  quiet `now` row is also taken by a tool call's context (F-591). It asks for no answer and
-  holds no end (`open_to/3` leaves it out while `queued`).
+  row's id, and settles as that row settles: delivered, `unknown`, or else due again in its
+  place (F-638). A quiet `now` row is also taken by a tool call's context (F-591). It asks for
+  no answer and holds no end (`open_to/3` leaves it out while `queued`).
+
+  **One turn for every row due** (F-638, `Delivery.tla`'s `AllInOneTurn`). A mark carries
+  every other row due to its addressee the same way, waking or quiet, so N rows due cost the
+  agent one turn, not N. The text keeps the pick's order, each row with its own mark, the
+  carrier's mark last. A pointer to a file names each ride's mark too. A waking message that
+  rode is answered by the turn it went in with: a headless turn's result, which names only its
+  carrier, answers each ride whose `at` is that carrier. While a brief or a word to go on is
+  due, or carries, only the quiet rows ahead of it ride, as before: that turn is the report's.
 
   **Answers.** A delivered message's turn ends with a `result` that names its uuid; that
   result's text is stored as a reply from the delegate to the message's sender (to its parent,
@@ -1906,13 +1914,34 @@ defmodule CodingAgentFramework.Mailbox do
            do: Map.new(rows, &{&1.session, &1}),
            else: (_ -> nil)
 
-    %{
-      now: now,
-      folds: folds,
-      forced: for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}),
-      seen: Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}),
-      looks: for(to <- looks, look = look(r, to), into: %{}, do: {to, look})
-    }
+    {forced_ms, forced} =
+      timed(fn -> for(to <- ended, act = forced_end(r, to), into: %{}, do: {to, act}) end)
+
+    {seen_ms, seen} = timed(fn -> Map.new(seen, &{&1.id, {&1, evidence(r, &1, folds)}}) end)
+    {looks_ms, looks} = timed(fn -> for(to <- looks, l = look(r, to), into: %{}, do: {to, l}) end)
+    slow_pass(now, forced_ms, {map_size(seen), seen_ms}, {map_size(looks), looks_ms})
+    %{now: now, folds: folds, forced: forced, seen: seen, looks: looks}
+  end
+
+  defp timed(read) do
+    started = System.monotonic_time(:millisecond)
+    value = read.()
+    {System.monotonic_time(:millisecond) - started, value}
+  end
+
+  # F-638: a row due to an idle agent waits for the pass under way and then one more. In the
+  # field a pass took about 30 s, and a message went in 27 to 31 s after its seat was held. The
+  # pass names what it read and how long each part took, so the slow read can be found.
+  defp slow_pass(started, forced_ms, {rows, seen_ms}, {looks, looks_ms}) do
+    took = now() - started
+
+    if took > @step,
+      do:
+        Logger.warning(
+          "Mailbox: a settle pass read for #{took} ms: the fold and forced ends " <>
+            "#{took - seen_ms - looks_ms} ms (forced #{forced_ms}), #{rows} rows' evidence " <>
+            "#{seen_ms} ms, #{looks} addressees' looks #{looks_ms} ms"
+        )
   end
 
   defp evidence(r, %{via: "launch"} = m, _folds), do: launch_seen(r, m)
@@ -2294,13 +2323,21 @@ defmodule CodingAgentFramework.Mailbox do
   # ReplyStored and NoticeStored: a delivered message's turn ended with a result that names it
   # (the fold keeps it on the message, so a later turn's never replaces it), or its process
   # ended with none (`:exited`). Either one row goes to its sender under the message's uuid,
-  # whose unique index lets in one reply or one notice, across restarts and cues.
+  # whose unique index lets in one reply or one notice, across restarts and cues. A waking
+  # message that rode a row into the turn is answered by that turn too (F-638): the result
+  # names only its carrier, which `at` names.
   defp replies(s, folds) do
     for {sid, fold} <- folds,
-        ended = for({u, _} <- fold.messages, turn_ended?(Fold.outcome(fold, u)), do: u),
-        m <- Table.unanswered(s.db, sid, ended),
-        to = sender(s, m),
-        do: reply_row(s, m, to, Fold.outcome(fold, m.uuid))
+        ended = for({u, _} <- fold.messages, turn_ended?(Fold.outcome(fold, u)), do: u) do
+      for m <- Table.unanswered(s.db, sid, ended),
+          to = sender(s, m),
+          do: reply_row(s, m, to, Fold.outcome(fold, m.uuid))
+
+      for m <- Table.unanswered_rides(s.db, sid, ended),
+          to = sender(s, m),
+          %{uuid: carrier} <- [Table.get(s.db, m.at)],
+          do: reply_row(s, m, to, Fold.outcome(fold, carrier))
+    end
   end
 
   # A message from `framework` is answered to the delegate's parent, the sender of its brief.
@@ -2809,7 +2846,7 @@ defmodule CodingAgentFramework.Mailbox do
       else
         with {:ok, path} <- due_file(s, srow.name, m, text),
              {:ok, line} <- pointer(s, m, path) do
-          {:ok, Transport.Typed.pointer(line, m.uuid), rides}
+          {:ok, Transport.Typed.pointer(ride_marks(line, rides), m.uuid), rides}
         else
           {:unknown, why} -> {:refused, why}
           refused -> refused
@@ -2817,6 +2854,11 @@ defmodule CodingAgentFramework.Mailbox do
       end
     end
   end
+
+  # A pointer's line with the marks of the rows riding it (F-638): their texts are in the file,
+  # and a turn's reader finds each row that went in with it by its mark in the transcript.
+  defp ride_marks(line, rides),
+    do: line <> Enum.map_join(rides, &(" " <> Transport.Waiter.mark(&1.uuid)))
 
   # The line that names the file a row's text is in, framed with its sender as the text is.
   defp pointer(_s, %{kind: kind}, path) when kind in ["brief", "resume"],
@@ -2951,7 +2993,7 @@ defmodule CodingAgentFramework.Mailbox do
           with(
             {:ok, path} <- due_file(s, to, m, framed),
             {:ok, line} <- pointer(s, m, path),
-            do: {:ok, Transport.Launch.pointer(line, m.uuid), rides}
+            do: {:ok, Transport.Launch.pointer(ride_marks(line, rides), m.uuid), rides}
           )
     end
   end
@@ -2962,18 +3004,28 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp quiet?(m), do: m.wake == 0
 
-  # The quiet rows a mark of `m` carries (`Delivery.tla`'s `Rides`): those due to its addressee
-  # ahead of it in the pick's order, each framed with its own delivery mark, ahead of its text.
-  # A ride whose frame is refused is left due; a mark of another row may carry it.
+  # The rows a mark of `m` carries (`Delivery.tla`'s `Rides`, F-488, F-638): every other row due
+  # to its addressee, each framed with its own delivery mark, so N rows due cost the agent one
+  # turn, not N. Before F-638 only quiet rows rode, and four notices to an idle main went in one
+  # turn each, the last minutes after the first. The text keeps the pick's order with `m`'s own
+  # text in its place; `m`'s mark comes last, where its transport puts it, and each row is found
+  # by its own mark. While a brief or a word to go on is due, or is `m`, only the quiet rows
+  # ahead of `m` ride: that turn's answer is the report. A ride whose frame is refused is left
+  # due; a mark of another row may carry it.
   defp with_rides(s, m, text) do
+    due = for r <- Table.open_rows(s.db), r.to_agent == m.to_agent, r.status == "queued", do: r
+    report? = Enum.any?([m | due], &(&1.kind in ["brief", "resume"]))
+
     rides =
-      for r <- Table.open_rows(s.db),
-          r.to_agent == m.to_agent,
-          r.status == "queued" and quiet?(r) and ahead?(r, m),
+      for r <- due,
+          r.id != m.id,
+          (quiet?(r) and ahead?(r, m)) or not report?,
           {:ok, framed} <- [framed(s, r)],
           do: {r, Transport.Waiter.text(framed, r.uuid)}
 
-    {Enum.map_join(rides, &(elem(&1, 1) <> "\n\n")) <> text, Enum.map(rides, &elem(&1, 0))}
+    {ahead, behind} = Enum.split_with(rides, fn {r, _} -> ahead?(r, m) end)
+    text = Enum.map_join(ahead, &(elem(&1, 1) <> "\n\n")) <> text
+    {text <> Enum.map_join(behind, &("\n\n" <> elem(&1, 1))), Enum.map(rides, &elem(&1, 0))}
   end
 
   # The order `Table.open_rows/1` picks in: a row made due again first, then the oldest.
@@ -2985,9 +3037,9 @@ defmodule CodingAgentFramework.Mailbox do
     :ok
   end
 
-  # A quiet row riding a carrier settles as it did, read from the table alone (F-488,
+  # A row riding a carrier settles as it did, read from the table alone (F-488,
   # `Delivery.tla`'s `RideSettles`): delivered with it, unknown with it at a forced end, and
-  # else (due again, ended at a start that never ran, given up on) due again, first, so it
+  # else (due again, ended at a start that never ran, given up on) due again in its place, so it
   # rides the next carrier. It is never dropped.
   defp settle_rides(s) do
     for %{status: "sending", via: "ride"} = r <- Table.open_rows(s.db) do
@@ -2995,11 +3047,28 @@ defmodule CodingAgentFramework.Mailbox do
         %{status: "sending"} -> :ok
         %{status: "delivered"} -> settled(s, r, :delivered)
         %{status: "unknown", attempt: why} -> write(s, r, status: "unknown", attempt: why)
-        _ -> again(s, r, :carrier)
+        %{again: again} -> ride_again(s, r, again)
+        nil -> again(s, r, :carrier)
       end
     end
 
     s
+  end
+
+  # Due again in its place against its carrier (F-638, `Delivery.tla`'s RideSettles;
+  # `Break_Delivery_RideJumps`): first only if it or its carrier was, so a row that rode behind
+  # a carrier whose mark was refused never goes in ahead of it.
+  defp ride_again(s, r, again) do
+    again = max(r.again || 0, again || 0)
+
+    write(s, r,
+      status: "queued",
+      via: nil,
+      at: nil,
+      again: again,
+      attempt: :carrier,
+      sent_at: nil
+    )
   end
 
   # The row's whole text in the agent's due directory, written whole and renamed into place.

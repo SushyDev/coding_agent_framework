@@ -307,6 +307,18 @@
 (* F-591 the take left it for a waking row, and a delegate that took turns *)
 (* of its own but got no waking row never got it (QuietSkipped: the take  *)
 (* skips quiet rows, and QuietByToolCall and WorkingGets fail).            *)
+(*                                                                         *)
+(* One turn for every row due (F-638). Before F-638 only quiet rows rode a *)
+(* carrier, and every other row waited for its own mark: four notices to   *)
+(* an idle main went in one per turn, each turn minutes after the last.    *)
+(* Now every row due to the carrier's addressee rides its mark, by any     *)
+(* transport but a call, and the text goes in the pick's order, the        *)
+(* carrier's in its place (AllInOneTurn). While a brief or a word to go on *)
+(* is due to the addressee, or is the carrier, only the quiet rows ride:   *)
+(* the turn a brief or a word starts is the report's, and answers no other *)
+(* row. A waking message that rode is answered by the turn it went in     *)
+(* with, as the carrier is. OnePerTurn lets only the quiet rows ride, as  *)
+(* before.                                                                 *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -382,7 +394,9 @@ Breaks == {
     "ScreenAgain",           \* a typed write the screen refused is typed again, with no bound (F-540)
     "QuietWakes",            \* a quiet row is marked by itself, and starts a turn (F-488)
     "QuietDropped",          \* a quiet row is settled at its carrier's mark, its text left out (F-488)
-    "QuietSkipped"           \* a tool call's context skips quiet now rows, as before F-591
+    "QuietSkipped",          \* a tool call's context skips quiet now rows, as before F-591
+    "OnePerTurn",            \* only quiet rows ride a carrier: one turn per waking row (F-638)
+    "RideJumps"              \* a ride its refused carrier left goes due again first, ahead of it
 }
 
 ASSUME Break \in Breaks
@@ -492,10 +506,24 @@ First(i) ==
 
 \* The quiet rows that ride row c's mark (F-488): every one due to c's
 \* addressee that no waking row due to it precedes.
-Rides(c) ==
+QuietRides(c) ==
     {q \in To(row[c].to) \ {c} :
         /\ row[q].st = "due" /\ row[q].quiet
         /\ ~\E j \in To(row[c].to) : row[j].st = "due" /\ ~row[j].quiet /\ Precedes(j, q)}
+
+\* A brief and a word to go on: their turn's answer is the report.
+Reports == {"brief", "resume"}
+
+\* A brief or a word to go on is due to a, or is c.
+ReportDue(c) == row[c].kind \in Reports \/ \E j \in To(row[c].to) : row[j].st = "due"
+                                                                   /\ row[j].kind \in Reports
+
+\* The rows that ride row c's mark (F-638): every other row due to c's
+\* addressee. With a brief or a word to go on due, only the quiet rows, and
+\* OnePerTurn lets only those ride any carrier, as before F-638.
+Rides(c) ==
+    IF Break = "OnePerTurn" \/ ReportDue(c) THEN QuietRides(c)
+    ELSE {q \in To(row[c].to) \ {c} : row[q].st = "due"}
 
 \* The rows a carrier's mark took along, still sending with it.
 Riding(c) == {q \in Ids : row[q].st = "sending" /\ row[q].via = "ride" /\ row[q].at = c}
@@ -556,14 +584,14 @@ Store(i, f, t, k) ==
 \* or the first stream row to a headless session in Launched, is marked
 \* while no process runs, for the one its start makes; a later stream row
 \* only once that process is Ready.
-\* The quiet rows due ahead of it ride the mark (F-488): marked sending by
-\* `ride`, `at` the carrier, their text in the carrier's. A call carries
-\* none, so it takes no row while one is due ahead of it. QuietDropped
-\* settles them at the mark and leaves their text out.
+\* The rows due to its addressee ride the mark (F-488, F-638): marked
+\* sending by `ride`, `at` the carrier, their text in the carrier's. A call
+\* carries none, so it takes no row while a quiet one is due ahead of it.
+\* QuietDropped settles them at the mark and leaves their text out.
 Mark(i, t) ==
     LET a == row[i].to
         start == t = "launch" \/ (t = "stream" /\ a \in Launched /\ Break # "BriefAfterInit")
-        rides == Rides(i)
+        rides == IF t = "call" THEN {} ELSE Rides(i)
         rode == IF Break = "QuietDropped" THEN [st |-> "delivered", via |-> "none"]
                                           ELSE [st |-> "sending", via |-> "ride"]
     IN
@@ -572,7 +600,7 @@ Mark(i, t) ==
     /\ Ended(a) \/ t \in {"call", "waiter"} \/ Break = "IntoRunningTurn"
     /\ ~stopping[a] \/ Break = "MarkWhileStopping"
     /\ Reaches(i, t)
-    /\ t = "call" => rides = {}
+    /\ t = "call" => QuietRides(i) = {}
     /\ row' = [j \in Ids |->
                  IF j = i THEN [row[i] EXCEPT !.st = "sending", !.via = t, !.at = pr[a]]
                  ELSE IF j \in rides THEN [row[j] EXCEPT !.st = rode.st, !.via = rode.via, !.at = i]
@@ -702,16 +730,18 @@ Reclaim(i) ==
 \* stream line joins a running turn, and so does a waiter's answer, queued
 \* until the turn's next tool boundary; typed keys start a turn once the
 \* session's own has ended.
-\* The rows riding it go in with it, ahead of it, in the pick's order
-\* (F-488); no turn answers them. A quiet row taken by itself starts a turn
+\* The rows riding it go in with it, all in the pick's order (F-488,
+\* F-638). The turn answers each waking one as it answers the carrier; a
+\* quiet one asks for no answer. A quiet row taken by itself starts a turn
 \* (`quiet woke`), which only QuietWakes allows.
 Take(i) ==
     LET a == row[i].to IN
     /\ wire[i] > 0 /\ pr[a] # 0 /\ (pr[a] = row[i].at \/ Break = "AnyProcess")
     /\ row[i].via \in {"stream", "waiter"} \/ idle[a]
     /\ wire' = [wire EXCEPT ![i] = @ - 1]
-    /\ tx' = [tx EXCEPT ![a] = @ \o InPick(Riding(i)) \o <<i>>]
-    /\ fold' = [fold EXCEPT ![i] = "turn"]
+    /\ tx' = [tx EXCEPT ![a] = @ \o InPick(Riding(i) \cup {i})]
+    /\ fold' = [j \in Ids |-> IF j = i \/ (j \in Riding(i) /\ ~row[j].quiet) THEN "turn"
+                                                                         ELSE fold[j]]
     /\ last' = IF Break = "SelfReply" THEN [last EXCEPT ![a] = NoResult] ELSE last
     /\ wrong' = wrong \cup (IF pr[a] # row[i].at THEN {"other process"} ELSE {})
                       \cup (IF row[i].quiet THEN {"quiet woke"} ELSE {})
@@ -778,16 +808,20 @@ SettleSeen(i, read) ==
     /\ wire' = IF gone THEN [wire EXCEPT ![i] = 0] ELSE wire
     /\ UNCHANGED <<hand, claimed, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
-\* A quiet row riding carrier c settles as c did (F-488), read from the
-\* table alone: delivered with it; unknown with it at a forced end; due
-\* again, first, when c did not go in (due again, ended by NoStart, or
-\* given up on), so it rides the next carrier. Never dropped.
+\* A row riding carrier c settles as c did (F-488), read from the table
+\* alone: delivered with it; unknown with it at a forced end; due again when
+\* c did not go in (due again, refused, ended by NoStart, or given up on), so
+\* it rides the next carrier. Never dropped. It keeps its place against c
+\* (F-638): it is first again only if it or c was, so a row that rode
+\* behind a carrier whose mark was refused never goes ahead of it.
 RideSettles(q) ==
     LET c == row[q].at IN
     /\ up /\ row[q].st = "sending" /\ row[q].via = "ride" /\ row[c].st # "sending"
-    /\ row' = [row EXCEPT ![q] = CASE row[c].st = "delivered" -> Delivered(q)
-                                   [] row[c].st = "unknown"   -> [row[q] EXCEPT !.st = "unknown"]
-                                   [] OTHER                   -> DueAgain(q)]
+    /\ row' = [row EXCEPT ![q] =
+                 CASE row[c].st = "delivered" -> Delivered(q)
+                   [] row[c].st = "unknown"   -> [row[q] EXCEPT !.st = "unknown"]
+                   [] OTHER -> IF Break = "RideJumps" THEN DueAgain(q)
+                               ELSE [Due(q) EXCEPT !.again = row[q].again \/ row[c].again]]
     /\ UNCHANGED <<hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, lost, wrong>>
 
 \* A row the typed write refused for good: in Wide (F-240), or refused on
@@ -1872,6 +1906,16 @@ QuietArrives ==
         (/\ row[q].quiet /\ row[q].st = "due"
          /\ \E c \in To(row[q].to) : row[c].st = "due" /\ ~row[c].quiet /\ ~Precedes(c, q))
           ~> Settled(q)
+
+\* N rows due to one addressee cost it one turn, not N (F-638): a mark of a
+\* waking row, by any transport but a call, with no brief or word to go on
+\* due or marked, leaves no other row due to its addressee. OnePerTurn
+\* breaks it.
+AllInOneTurn ==
+    [][\A c \in Ids :
+         (/\ row[c].st = "due" /\ ~row[c].quiet /\ ~ReportDue(c)
+          /\ row'[c].st = "sending" /\ row'[c].via \notin {"call", "tool_context", "ride"})
+           => \A q \in To(row[c].to) \ {c} : row'[q].st # "due"]_vars
 
 \* A delivered row whose turn ends, with a result or with its process's
 \* end, is answered under its key, unless its session ended for good.

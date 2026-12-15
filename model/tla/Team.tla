@@ -67,8 +67,8 @@
 (*             interrupt reads, which names the newest interrupt that     *)
 (*             acted and settled (`Delegates.fix_state/4`, F-294); its    *)
 (*             settle's walk of the rows, which skips an ended one, and   *)
-(*             a fix's call or a start's served between two rows (F-344,  *)
-(*             F-636, Settling);                                          *)
+(*             a fix's call, a start's or a seat's ask served between two  *)
+(*             rows (F-344, F-636, F-638, Settling);                      *)
 (*   MCP       the calls: message, interrupt, answer, resume, end,         *)
 (*             service_start, service_restart, service_stop, service_hand  *)
 (*             and ask, each with its caller's fixed identity; the         *)
@@ -257,7 +257,8 @@ Breaks == {
     "ForceByAgent",          \* a main session may force another main session's end (F-170)
     "RetryBlocked",          \* an interrupt that did not end the turn keeps its state (F-270, F-294)
     "ReadQueues",            \* a fix's state read waits behind a whole settle (F-344)
-    "StartQueues"            \* a start's call waits behind a whole settle (F-636)
+    "StartQueues",           \* a start's call waits behind a whole settle (F-636)
+    "SeatQueues"             \* a free seat is asked for only at its own row's step (F-638)
 }
 
 Agents == UNION Projects
@@ -266,7 +267,10 @@ Actors == Agents \cup Operators   \* who calls: an agent, or the operator
 Fixers == Mains \cup Operators    \* who fixes a delegate: its main session, or the operator
 \* F-636: who calls Delegates while a settle walks: a fixer, or a start's caller. A start's
 \* call, and the answers that finish it, are served between two rows as a fix's are.
-Callers == Fixers \cup {"start"}
+\* F-638: a message to a finished delegate whose seat is free asks for its seat between two
+\* rows too (`Delegates.cue/2` on a `mailbox` cue): before, its own row's step asked, and a
+\* settle of many rows held the message for minutes though the delegate idled.
+Callers == Fixers \cup {"start", "seat"}
 Forces == IF Forcing THEN BOOLEAN ELSE {FALSE}   \* whether an end is forced
 
 ASSUME Break \in Breaks
@@ -801,8 +805,11 @@ Cued ==
     /\ UNCHANGED asking
 
 \* A call served only once the settle is done: every one under ReadQueues, a start's under
-\* StartQueues (the code before F-636).
-Queues(c) == Break = "ReadQueues" \/ (Break = "StartQueues" /\ c = "start")
+\* StartQueues (the code before F-636), a seat's under SeatQueues: before F-638 it was asked at
+\* its own row's step, which may be the settle's last, and the model walks it past every row.
+Queues(c) == \/ Break = "ReadQueues"
+             \/ Break = "StartQueues" /\ c = "start"
+             \/ Break = "SeatQueues" /\ c = "seat"
 
 \* One row's step. A call that waited out the row before is served first;
 \* one that queues is walked past.

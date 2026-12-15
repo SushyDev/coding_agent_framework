@@ -564,8 +564,15 @@ defmodule CodingAgentFramework.Delegates do
   defp fix_stop(%{report: "none", status: "running", interactive: true}), do: :ok
   defp fix_stop(%{report: report}), do: {:refused, {:report, report}}
 
-  @doc "Hands it a reader's cue: every row is read again. Answers `:ok` at once."
-  def cue(delegates, %{topic: _}), do: GenServer.cast(delegates, :cue)
+  @doc """
+  Hands it a reader's cue: every row is read again. Answers `:ok` at once. A `mailbox` cue
+  also asks for the seat of each finished delegate whose seat is free and to which a row was
+  stored since its last ask, at once or between two rows of a settle under way (F-638).
+  """
+  def cue(delegates, %{topic: topic}) do
+    if topic == "mailbox", do: GenServer.cast(delegates, :seats)
+    GenServer.cast(delegates, :cue)
+  end
 
   @doc """
   The launch of delegate `name`'s next process, for a resume another part makes (`Mover`'s, on
@@ -774,6 +781,11 @@ defmodule CodingAgentFramework.Delegates do
     {:noreply, Skip.tick(__MODULE__, s, &settle/1)}
   end
 
+  def handle_cast(:seats, s) do
+    drain_seats()
+    {:noreply, Skip.tick(__MODULE__, s, &seats/1)}
+  end
+
   # F-437: an own end whose stop was not made, or did not answer ok: while the delegate is still
   # in the state it was read in, the end is tried again, at once at the next settle and at the
   # latest at a wake `@end_retry` from now.
@@ -794,6 +806,14 @@ defmodule CodingAgentFramework.Delegates do
   defp drain_cues do
     receive do
       {:"$gen_cast", :cue} -> drain_cues()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp drain_seats do
+    receive do
+      {:"$gen_cast", :seats} -> drain_seats()
     after
       0 -> :ok
     end
@@ -1427,9 +1447,12 @@ defmodule CodingAgentFramework.Delegates do
   # served between two rows as well, and so are the answers that finish one: its queued
   # lease's (`{:lease, …}`) and its call of `Sessions` (`{ref, answer}` of a task in
   # `pending`, which a stop's act also is). A start writes only its own row and ends at most
-  # the row it supersedes, which the settle reads again at that row's step. A resume, a cue
-  # and any other message still wait for the settle's end. `Team.tla`'s RowWalked,
-  # ReadInBound and StartQueues.
+  # the row it supersedes, which the settle reads again at that row's step. F-638: a free
+  # seat's ask for a row just stored is served between two rows too (`seats/1`), since a
+  # finished delegate's seat else waited for its own row's step, about 107 s in the field. The
+  # ask writes only that row's seat fields, which its step reads again. A resume, a cue and any
+  # other message still wait for the settle's end. `Team.tla`'s RowWalked, ReadInBound,
+  # StartQueues and SeatQueues.
   defp serve_fixes(s) do
     pending = s.pending
 
@@ -1449,6 +1472,11 @@ defmodule CodingAgentFramework.Delegates do
 
       {:lease, request, _answer} = message when is_map_key(pending, request) ->
         serve_fixes(served(handle_info(message, s)))
+
+      # F-638: a row stored to a finished delegate whose seat is free; see `seats/1`.
+      {:"$gen_cast", :seats} ->
+        drain_seats()
+        serve_fixes(seats(s))
     after
       0 -> s
     end
@@ -2487,6 +2515,21 @@ defmodule CodingAgentFramework.Delegates do
   # looked up first, so a grant written before answers it at once.
   defp seat_step(s, row, agent, "asking"), do: seat_ask(s, row, agent)
   defp seat_step(s, _row, _agent, _seat), do: s
+
+  # F-638: each delegate whose latest row is finished with its seat free, its process running,
+  # asks for its seat as SeatAsked does, when a `mailbox` cue comes, not at its row's step of a
+  # settle. On a host with many rows that step came 107 s after the message, though each seat
+  # was then granted at once. A row asks only for a row stored since its last ask, so a cue
+  # with nothing new asks nothing. `Team.tla`'s seat caller and SeatQueues.
+  defp seats(%{scheduler: nil} = s), do: s
+
+  defp seats(s) do
+    for %{status: "finished", seat: "free"} = row <- Table.latest(s.db, s.host),
+        agent = agent(s, row),
+        Agents.running?(agent),
+        reduce: s,
+        do: (s -> seat_step(s, row, agent, "free"))
+  end
 
   defp seat_ask(s, row, agent) do
     key = Work.key(s.host, row.id)

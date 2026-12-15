@@ -64,7 +64,8 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
   end
 
   # Launch, then the start (the hand-on is the start itself): the row's text goes in as the
-  # prompt argument, by a file, and the transcript's user line with its mark delivers it.
+  # prompt argument, by a file, and the transcript's user line with its mark delivers it. The
+  # row due behind it rides the same prompt with its own mark (F-638), and settles with it.
   test "the first row goes in as the start's prompt, and its user line settles it", ctx do
     m = mailbox(ctx)
     {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "Review it.\nTwo lines.")
@@ -72,10 +73,16 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     deadline = System.os_time(:millisecond) + 30_000
 
     assert {:ok, %{id: ^one, uuid: uuid, text: text}} = Mailbox.launch(m, "main", deadline)
-    assert text == "From d1 (message):\n\nReview it.\nTwo lines.\n\n[delivery #{uuid}]"
+    %{uuid: u2} = Table.get(ctx.mtable, two)
+
+    assert text ==
+             "From d1 (message):\n\nReview it.\nTwo lines.\n\nFrom d1 (message): after it\n\n" <>
+               "[delivery #{u2}]\n\n[delivery #{uuid}]"
+
+    assert %{status: "sending", via: "ride", at: ^one} = Table.get(ctx.mtable, two)
     assert %{status: "sending", via: "launch", at: nil} = Table.get(ctx.mtable, one)
-    # One row in flight per addressee.
-    assert {:refused, {:sending, [^one]}} = Mailbox.launch(m, "main", deadline)
+    # One hand-on in flight per addressee.
+    assert {:refused, {:sending, [^one, ^two]}} = Mailbox.launch(m, "main", deadline)
 
     launch = SessionsSetup.launch(ctx, :at_start)
     launch = Keyword.merge(launch, claude: ScreenStandIn.write!(ctx.dir), prompt: text)
@@ -94,7 +101,7 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
     {:ok, path} = Transcripts.path(ctx.account.config_dir, ctx.dir, sid)
     user(path, text)
     assert {:ok, %{status: "delivered"}} = until(ctx, one, &(&1.status == "delivered"))
-    assert %{status: "queued"} = Table.get(ctx.mtable, two)
+    assert {:ok, %{status: "delivered"}} = until(ctx, two, &(&1.status == "delivered"))
   end
 
   # Delivery.tla's QuietNeverWakes and QuietByNextTurn by a launch (F-488): a quiet row alone
@@ -115,9 +122,10 @@ defmodule CodingAgentFramework.MailboxLaunchTest do
 
     assert %{status: "sending", via: "ride", at: ^go} = Table.get(ctx.mtable, q)
 
-    # A start refused makes the carrier due again, and its ride with it, never dropped.
+    # A start refused makes the carrier due again, and its ride with it, never dropped, in its
+    # place ahead of the carrier (F-638): neither was due again before.
     assert {:ok, "queued"} = Mailbox.launched(m, go, {:refused, :setup})
-    assert {:ok, %{again: 1}} = until(ctx, q, &(&1.status == "queued"))
+    assert {:ok, %{again: 0}} = until(ctx, q, &(&1.status == "queued"))
     assert %{status: "queued"} = Table.get(ctx.mtable, go)
   end
 

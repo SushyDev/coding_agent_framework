@@ -141,30 +141,31 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
 
     # MarkWhileEnding: neither row was marked during the move; row one, made due again, went
-    # by launch as the resume's prompt, for the new process, under its uuid; row two waits.
+    # by launch as the resume's prompt, for the new process, under its uuid; row two rode it,
+    # behind it, with its own mark (F-638).
     assert %{status: "sending", via: "launch", again: 1, uuid: ^u1, at: at} = mrow(ctx, one)
     assert at == moved.pid
-    assert %{status: "queued", again: 0} = mrow(ctx, two)
+    assert %{status: "sending", via: "ride", at: ^one, again: 0, uuid: u2} = mrow(ctx, two)
     {args, 0} = System.cmd(program!(:ps), ["-ww", "-o", "args=", "-p", "#{moved.pid}"])
     assert args =~ "report one" and args =~ "[delivery #{u1}]"
+    assert args =~ "report two" and args =~ "[delivery #{u2}]"
 
     # Claude Code writes the prompt as the first turn's user line, in the transcript the agent
-    # row names now, which settles row one.
+    # row names now, which settles row one, and row two with it.
     spare = paths(ctx, "spare", main.sid)
 
     user = %{
       "type" => "user",
-      "message" => %{"content" => "From d0 (message): report one\n\n[delivery #{u1}]"}
+      "message" => %{
+        "content" =>
+          "From d0 (message): report one\n\nFrom d0 (message): report two\n\n" <>
+            "[delivery #{u2}]\n\n[delivery #{u1}]"
+      }
     }
 
     File.write!(spare.transcript, [JSON.encode!(user), "\n"], [:append])
     assert {:ok, _} = mrow_when(ctx, one, &(&1.status == "delivered"))
-
-    # That turn's end brings the new process's first waiter, which takes row two.
-    turn = WaiterStandIn.turn_end(spare.settings, main.sid, spare.transcript, :idle)
-    assert {2, "From d0 (message): report two" <> _} = Task.await(turn, 10_000)
-    assert {:ok, _} = mrow_when(ctx, two, &(&1.status == "delivered"))
-    assert %{status: "delivered"} = mrow(ctx, one)
+    assert {:ok, %{via: "ride"}} = mrow_when(ctx, two, &(&1.status == "delivered"))
 
     # OnceAcrossMove: one take of row one, in the new transcript; none in the old.
     refute File.read!(main.transcript) =~ "[delivery #{u1}]"
