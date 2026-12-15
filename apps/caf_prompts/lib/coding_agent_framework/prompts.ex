@@ -2009,7 +2009,11 @@ defmodule CodingAgentFramework.Prompts do
       fix: &Delegates.fix(owners.delegates, parent, agent, fix, &1)
     }
 
-    with {:ok, %{done: done}} <- Acts.fix(owners.acts, who, agent, act, by), do: {:ok, done}
+    # F-631: an end takes over an earlier end of its state that acted but was not confirmed.
+    opts = if fix == :end, do: [over: :unverified], else: []
+
+    with {:ok, %{done: done}} <- Acts.fix(owners.acts, who, agent, act, by, opts),
+         do: {:ok, done}
   end
 
   defp filtered(all, filter, rows) do
