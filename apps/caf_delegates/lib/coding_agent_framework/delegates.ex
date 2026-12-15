@@ -236,7 +236,7 @@ defmodule CodingAgentFramework.Delegates do
   finished delegate frees its seat (F-301, `Delegate.tla`'s `seat`): once its report is
   delivered and its process idles in an ended turn, waiting on no person, with no row to it in
   `Mailbox`, its row's seat is `closing`, read again, then `free`, and `Delegates.Work` answers
-  its lease ended. `Mailbox` (given `Delegates.Work.seated?/2`) puts nothing in while the seat is
+  its lease ended. `Mailbox` (given `Delegates.Work.delegate/2`) puts nothing in while the seat is
   not held. A row to it stored after its last ask asks for a lease again, under a request id of
   that ask: granted at once or later, the seat is held and the row goes in; refused, the seat
   stays free, the row waits, and its parent is told once. The ask waits in the queue like a

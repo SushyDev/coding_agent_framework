@@ -402,7 +402,10 @@ defmodule CodingAgentFramework.MCP do
           "runs never expires. Set `wake: false` when no reply is needed: the message never " <>
           "starts the recipient's turn. With `now` it goes into the recipient's next running " <>
           "turn at a tool call; else it goes in with the next message that wakes it. If the " <>
-          "recipient ends first, it is not delivered, and you are told.",
+          "recipient ends first, it is not delivered, and you are told. A message no process " <>
+          "of the recipient will take is refused at once (`ended`: it ended or is being " <>
+          "stopped; `finished`: `wake: false` to a finished delegate, which nothing would " <>
+          "carry), naming its status, its report and what to do next.",
       inputSchema: %{
         type: "object",
         properties: %{

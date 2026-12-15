@@ -261,8 +261,10 @@ defmodule CodingAgentFramework.MailboxTest do
 
     open = length(Table.open_rows(ctx.mtable))
 
-    assert {:refused, {:ended, :start_again}} =
+    assert {:refused, {:ended, %{status: "ended", report: nil, session: "ended", next: next}}} =
              Mailbox.message(ctx.mailbox, "main", "d1", "later")
+
+    assert next =~ "start d1 again"
 
     assert length(Table.open_rows(ctx.mtable)) == open
     {:ok, {:queued, next}} = Mailbox.brief(mailbox(ctx), "main", "d1", "Again.", Stream.uuid())

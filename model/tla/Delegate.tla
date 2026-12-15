@@ -16,7 +16,8 @@
 (*             and its resumes, durable; its calls of Sessions under way   *)
 (*             and the Stop events it has not handled yet, in memory; the  *)
 (*             report handed to Mailbox once (`taken`, R7);                *)
-(*   Mailbox   the report's row, to the parent (Delivery.tla);             *)
+(*   Mailbox   the report's row, to the parent (Delivery.tla); a message   *)
+(*             to a delegate, refused at send when none will take it       *)
 (*   Parents   whether a parent process runs and whether its turn runs;    *)
 (*             a move (Move.tla) is the parent's process ending and a new  *)
 (*             one running later, which has no waiter until a turn of it   *)
@@ -299,6 +300,22 @@
 (* NeverJustEnded's. EndedSilent writes the rows ended and tells no one,   *)
 (* as the code did before F-556.                                           *)
 (*                                                                         *)
+(* A row no process will take is refused at send (F-639). The own end's    *)
+(* stop ends the process first (EndStops), and the row's end comes in a    *)
+(* later step, which in the code may be minutes later. A delegate is gone  *)
+(* (Unreachable) once it ended, or once it is finished or failed with its  *)
+(* process gone. Mailbox refuses a message to a gone delegate at send, and *)
+(* answers the rows open to it at once, not at the row's end. A quiet row  *)
+(* (`wake: false`, qinbox) waits for a waking one to carry it, and holds   *)
+(* no seat and no end (Delivery.tla's Rides; open_to/3 leaves it out). To  *)
+(* a finished delegate whose seat is closing or free, with no waking row   *)
+(* to it, nothing the framework writes will carry it, so it is refused at  *)
+(* send too (Free). NeverUnreached. HeldWhileEnding stores a message to a  *)
+(* finished delegate whose process the stop ended, and answers it only at  *)
+(* the row's end; QuietHeld stores a quiet row to a free seat. Left        *)
+(* abstract: a quiet row's ride with a waking one, which can only take it  *)
+(* sooner; here it waits for the end, which answers it.                    *)
+(*                                                                         *)
 (* A running row whose agent row another start took (F-542). A name has   *)
 (* one agent row, which every start or resume of it writes anew. One by   *)
 (* another caller (a move's resume, a start of the name elsewhere) that    *)
@@ -433,6 +450,8 @@ Breaks == {
     "NoSelfEnd",             \* a finished delegate ends only by a parent's stop (F-437)
     "EndsWithMessage",       \* its own end comes with a row to it in flight or a turn running
     "EndedSilent",           \* a row its end strands is written ended and its sender not told
+    "HeldWhileEnding",       \* a message to a delegate whose process its stop ended is stored (F-639)
+    "QuietHeld",             \* a quiet message to a finished delegate's free seat is stored (F-639)
     "NoOrphanSettle",        \* a running row whose agent row another start took is never settled
     "ReplacedRuns",          \* a row a start again made history stays running (F-608)
     "NoRepair",              \* a history row an earlier build left running is never settled
@@ -525,6 +544,8 @@ VARIABLES
     endRead,      \* d -> the own end's task read no row open to d, and has not stopped it (F-556)
     answered,     \* d -> rows to d answered to their sender as not delivered (F-556)
     silent,       \* ghost: d -> rows to d written ended with no answer to their sender
+    qinbox,       \* Mailbox: d -> quiet rows to d stored, waiting for a waking one (F-639)
+    unreached,    \* ghost: d -> rows stored to d when nothing would take them (F-639)
     \* F-543: the report's turn
     reportTurn,        \* the transcript: d -> the first turn of its report's chain that ended with
                   \*   no background work open: "none", "brief" or "own"
@@ -550,7 +571,8 @@ policyVars == <<idles, overdue, told, keys, againStarts, woken, ownDone, ownTold
                 sched, owed, atOnce, startTold>>
 leaseVars == <<sched, owed, atOnce, startTold>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, lost, wrong>>
-seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
+seatVars == <<seat, inbox, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel, turnHeld,
+              qinbox, unreached>>
 endVars == <<bound, cut, unrep, copy, endRead, answered, silent>>
 cutVars == <<prior, early>>
 histVars == <<hist, histRun, repair>>
@@ -642,6 +664,20 @@ Quiet(d) ==
     /\ status[d] = "finished" /\ row[d].st = "delivered"
     /\ proc[d] = "idle" /\ inbox[d] = 0 /\ mpipe[d] = 0 /\ pipe[d] = 0
 
+\* F-639: no process of d will take a row: it ended, or it is finished or failed and its
+\* process is gone (a stop ended it, or it exited), which is never resumed. In the code: its
+\* agent row ended, or its Delegates row finished or failed and its agent row stopping or free.
+Unreachable(d) ==
+    \/ status[d] = "ended"
+    \/ status[d] \in {"finished", "failed"} /\ proc[d] \in {"none", "dead"}
+
+\* What Mailbox reads as gone: under HeldWhileEnding only an ended row, as before F-639.
+Gone(d) == IF Break = "HeldWhileEnding" THEN status[d] = "ended" ELSE Unreachable(d)
+
+\* F-639: a quiet row to d has nothing to carry it: the seat is closing or free (nothing asked
+\* for a lease, so no turn the framework writes will start) and no waking row to d is stored.
+Free(d) == ~Unreachable(d) /\ seat[d] \in {"closing", "free"} /\ inbox[d] = 0
+
 \* The key an own turn's notice is stored under: its result's uuid.
 TurnKey(d, n) == <<"turn", d, n>>
 Turns == Delegates \X (1..MaxWakes)
@@ -692,6 +728,7 @@ Init ==
     /\ bound = [d \in Delegates |-> FALSE] /\ cut = {} /\ unrep = {} /\ copy = {}
     /\ endRead = [d \in Delegates |-> FALSE]
     /\ answered = [d \in Delegates |-> 0] /\ silent = [d \in Delegates |-> 0]
+    /\ qinbox = [d \in Delegates |-> 0] /\ unreached = [d \in Delegates |-> 0]
     /\ reportTurn = [d \in Delegates |-> "none"] /\ absorbed = {}
     /\ prior = [d \in Delegates |-> FALSE] /\ early = [d \in Delegates |-> FALSE]
     /\ hist = [d \in Delegates |-> IF d \in Leaked THEN 1 ELSE 0]
@@ -1328,19 +1365,27 @@ EndQuiet(d) ==
 
 \* The delegate ends, its process with it, only once its report is delivered: a failed one,
 \* or one whose process is gone, at once; a finished one whose process lives by itself, once
-\* its bound passed while it stayed quiet (F-437), through the end a stop takes: its task read
-\* Mailbox first (EndRead), and the stop's guard reads only what is written in (F-556). NoSelfEnd
-\* leaves that to a parent's stop, which may never come; EndsWithMessage ends it whatever is due.
+\* its bound passed while it stayed quiet (F-437), through the end a stop takes (EndStops).
+\* EndsWithMessage ends it whatever is due.
 DelegateEnds(d) ==
     /\ up /\ status[d] \in {"finished", "failed"}
     /\ row[d].st = "delivered" \/ Break = "EndBeforeDelivery"
     /\ \/ status[d] = "failed" \/ proc[d] = "dead"
        \/ Break = "EndsWithMessage"
-       \/ Break # "NoSelfEnd" /\ endRead[d] /\ status[d] = "finished" /\ Idles(d)
     /\ status' = [status EXCEPT ![d] = "ended"]
     /\ proc' = [proc EXCEPT ![d] = "none"]
     /\ shell' = shell \ {d}
     /\ UNCHANGED <<others, held, resumes, reply, kills, persons, rsrc, callVars>>
+
+\* The own end's stop (F-437): its task read Mailbox first (EndRead), and the stop's guard
+\* reads only what is written in (F-556). The process ends here, and the row's end comes in
+\* a later step (F-639: in the code, at a later settle of Delegates). NoSelfEnd leaves the end
+\* to a parent's stop, which may never come.
+EndStops(d) ==
+    /\ up /\ Break # "NoSelfEnd" /\ endRead[d] /\ status[d] = "finished" /\ Idles(d)
+    /\ proc' = [proc EXCEPT ![d] = "dead"]
+    /\ shell' = shell \ {d}
+    /\ UNCHANGED <<others, status, held, resumes, reply, kills, persons, rsrc, callVars>>
 
 \* F-454: a parent's stop of a delegate that has no report. Its turn that the brief began
 \* ended with nothing the framework reads as a report (an interactive turn with no reply
@@ -1422,21 +1467,39 @@ OrphanSettled(d) ==
 -----------------------------------------------------------------------------
 (* A finished delegate's seat (F-301) *)
 
-oldVars == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars>>
+baseVars == <<up, restarts, parentVars, delegateVars, stops, wake, callVars, policyVars, dvars>>
+\* F-639's quiet rows and ghost: no step before it moves them.
+oldVars == <<baseVars, qinbox, unreached>>
 
 \* Delegates' memory goes with a restart: its wait for a seat ask's answer.
 \* Under SeatInMemory the seat goes too, and reads held after.
 SeatRestart ==
     /\ waitAsk' = [d \in Delegates |-> FALSE]
     /\ seat' = IF Break = "SeatInMemory" THEN [d \in Delegates |-> "held"] ELSE seat
-    /\ UNCHANGED <<inbox, mpipe, stored, askedFor, ask, askGrant, startRel, turnHeld>>
+    /\ UNCHANGED <<inbox, mpipe, stored, askedFor, ask, askGrant, startRel, turnHeld, qinbox,
+                   unreached>>
 
-\* A row to a finished delegate is stored in Mailbox (a message, Team.tla's).
+\* A row to a finished delegate is stored in Mailbox (a message, Team.tla's), unless its
+\* process is gone (F-639: MessageRefused answers it). HeldWhileEnding stores it anyway.
 MessageStored(d) ==
-    /\ d \in Seats /\ status[d] = "finished" /\ stored[d] < MaxMsgs
+    /\ d \in Seats /\ status[d] = "finished" /\ stored[d] < MaxMsgs /\ ~Gone(d)
     /\ inbox' = [inbox EXCEPT ![d] = @ + 1]
     /\ stored' = [stored EXCEPT ![d] = @ + 1]
-    /\ UNCHANGED <<oldVars, seat, mpipe, askedFor, ask, waitAsk, askGrant, startRel, turnHeld>>
+    /\ unreached' = [unreached EXCEPT ![d] = @ + IF Unreachable(d) THEN 1 ELSE 0]
+    /\ UNCHANGED <<baseVars, qinbox, seat, mpipe, askedFor, ask, waitAsk, askGrant, startRel,
+                   turnHeld>>
+
+\* F-639: a quiet row (`wake: false`) to a finished delegate is stored while something may
+\* carry it: a waking row to it, or a seat held or asked for. To a seat closing or free with
+\* no waking row, MessageRefused answers it; QuietHeld stores it anyway.
+QuietStored(d) ==
+    /\ d \in Seats /\ status[d] = "finished" /\ stored[d] < MaxMsgs /\ ~Unreachable(d)
+    /\ ~Free(d) \/ Break = "QuietHeld"
+    /\ qinbox' = [qinbox EXCEPT ![d] = @ + 1]
+    /\ stored' = [stored EXCEPT ![d] = @ + 1]
+    /\ unreached' = [unreached EXCEPT ![d] = @ + IF Free(d) THEN 1 ELSE 0]
+    /\ UNCHANGED <<baseVars, seat, inbox, mpipe, askedFor, ask, waitAsk, askGrant, startRel,
+                   turnHeld>>
 
 \* Mailbox marks it and writes it into an ended turn of the live process, in
 \* one step of its own that reads the seat: only while the seat is held.
@@ -1454,7 +1517,7 @@ MessageTaken(d) ==
     /\ proc' = [proc EXCEPT ![d] = "msg"]
     /\ UNCHANGED <<up, restarts, parentVars, status, held, resumes, reply, kills, shell, persons,
                    rsrc, stops, wake, callVars, policyVars, dvars, seat, inbox, stored, askedFor,
-                   ask, waitAsk, askGrant, startRel, turnHeld>>
+                   ask, waitAsk, askGrant, startRel, turnHeld, qinbox, unreached>>
 
 MessageTurnEnds(d) ==
     /\ proc[d] = "msg"
@@ -1559,7 +1622,8 @@ RowsRepaired ==
     /\ UNCHANGED <<notHist, hist>>
 
 Seat(d) ==
-    \/ MessageStored(d) \/ MessageMarked(d) \/ MessageTaken(d) \/ MessageTurnEnds(d)
+    \/ MessageStored(d) \/ QuietStored(d)
+    \/ MessageMarked(d) \/ MessageTaken(d) \/ MessageTurnEnds(d)
     \/ SeatCloses(d) \/ SeatFrees(d) \/ SeatAsked(d) \/ SeatAskedAgain(d)
     \/ SeatGranted(d) \/ SeatRefused(d) \/ SeatTold(d) \/ Release(d)
 
@@ -1600,7 +1664,7 @@ Framework(d) ==
     \/ CallAnswered(d) \/ CallGivesUp(d) \/ Settled(d) \/ InputWritten(d)
     \/ StopHandled(d) \/ TranscriptRead(d) \/ HeldStored(d) \/ KillSeen(d) \/ OrphanSettled(d)
     \/ OpenBound(d)
-    \/ DelegateEnds(d) \/ BoundPasses(d) \/ IdleTold(d)
+    \/ DelegateEnds(d) \/ EndStops(d) \/ BoundPasses(d) \/ IdleTold(d)
     \/ \E n \in 1..MaxWakes : TurnTold(d, n)
     \/ StartTold(d) \/ StartCleared(d)
 
@@ -1640,19 +1704,24 @@ EndRead(d) ==
 
 \* F-556: Mailbox writes the rows to an ended delegate ended, and first answers each to its
 \* sender as not delivered, with the reason, under a key of the row's own. EndedSilent tells
-\* no one.
+\* no one. F-639: so too once its process is gone (Gone), quiet rows with the rest.
 RowsEnded(d) ==
-    /\ up /\ status[d] = "ended" /\ inbox[d] > 0
+    /\ up /\ Gone(d) /\ inbox[d] + qinbox[d] > 0
     /\ inbox' = [inbox EXCEPT ![d] = 0]
+    /\ qinbox' = [qinbox EXCEPT ![d] = 0]
     /\ IF Break = "EndedSilent"
-         THEN silent' = [silent EXCEPT ![d] = @ + inbox[d]] /\ UNCHANGED answered
-         ELSE answered' = [answered EXCEPT ![d] = @ + inbox[d]] /\ UNCHANGED silent
-    /\ UNCHANGED <<oldVars, seat, mpipe, stored, askedFor, ask, waitAsk, askGrant, startRel,
-                   turnHeld>>
+         THEN silent' = [silent EXCEPT ![d] = @ + inbox[d] + qinbox[d]] /\ UNCHANGED answered
+         ELSE answered' = [answered EXCEPT ![d] = @ + inbox[d] + qinbox[d]] /\ UNCHANGED silent
+    /\ UNCHANGED <<baseVars, unreached, seat, mpipe, stored, askedFor, ask, waitAsk, askGrant,
+                   startRel, turnHeld>>
 
 \* F-556: a row sent to a delegate that ended is refused at send, its answer, and not stored.
+\* F-639: so too one to a delegate whose process is gone, and a quiet one to a free seat with
+\* nothing to carry it (a quiet send); each answer names the delegate's status and report.
 MessageRefused(d) ==
-    /\ d \in Seats /\ status[d] = "ended" /\ stored[d] < MaxMsgs
+    /\ d \in Seats /\ stored[d] < MaxMsgs
+    /\ \/ Gone(d)
+       \/ status[d] = "finished" /\ Free(d) /\ Break # "QuietHeld"
     /\ stored' = [stored EXCEPT ![d] = @ + 1]
     /\ answered' = [answered EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<oldVars, seat, inbox, mpipe, askedFor, ask, waitAsk, askGrant, startRel,
@@ -1724,7 +1793,7 @@ Fairness ==
          /\ WF_vars(K(StopHandled(d))) /\ WF_vars(K(TranscriptRead(d)))
          /\ WF_vars(K(OpenBound(d)))
          /\ WF_vars(K(HeldStored(d)))
-         /\ WF_vars(K(KillSeen(d))) /\ WF_vars(K(DelegateEnds(d)))
+         /\ WF_vars(K(KillSeen(d))) /\ WF_vars(K(DelegateEnds(d))) /\ WF_vars(K(EndStops(d)))
          /\ WF_vars(K(OrphanSettled(d)))
          /\ WF_vars(K(BoundPasses(d))) /\ WF_vars(K(IdleTold(d)))
          /\ \A n \in 1..MaxWakes : WF_vars(K(TurnTold(d, n)))
@@ -1790,6 +1859,7 @@ TypeOK ==
     /\ copy \subseteq Delegates
     /\ endRead \in [Delegates -> BOOLEAN]
     /\ answered \in [Delegates -> Nat] /\ silent \in [Delegates -> Nat]
+    /\ qinbox \in [Delegates -> Nat] /\ unreached \in [Delegates -> Nat]
     /\ prior \in [Delegates -> BOOLEAN] /\ early \in [Delegates -> BOOLEAN]
     /\ hist \in [Delegates -> Nat] /\ histRun \in [Delegates -> Nat] /\ repair \in BOOLEAN
     /\ \A d \in Delegates : histRun[d] <= hist[d]
@@ -1934,8 +2004,14 @@ EndsWithNothingDue == cut = {}
 NeverJustEnded == \A d \in Delegates : silent[d] = 0
 
 \* ... and a row to a delegate that ended does not wait: it is written ended and answered.
+\* F-639: so too a row to one whose process is gone, quiet or not.
 EndedRowsAnswered ==
-    \A d \in Delegates : (status[d] = "ended" /\ inbox[d] > 0) ~> inbox[d] = 0
+    \A d \in Delegates : (Unreachable(d) /\ inbox[d] + qinbox[d] > 0) ~> inbox[d] + qinbox[d] = 0
+
+\* F-639: no row is stored to a delegate that nothing will take it into: one whose process is
+\* gone, or a quiet one to a free seat with no waking row. Its sender is answered at send, with
+\* the delegate's status and its report's state, so it starts it again or sends a waking row.
+NeverUnreached == \A d \in Delegates : unreached[d] = 0
 
 \* F-542: a running row whose agent row another start took, free with no session of its
 \* process, settles, and its lease's owner then says its work ended, so its seat frees.

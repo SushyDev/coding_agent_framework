@@ -113,7 +113,7 @@ defmodule CodingAgentFramework.Mailbox do
   recorded and the mark cleared, and the turn's own request takes up the new login (F-571's
   new-1). Nothing is typed into the pane to log it in.
 
-  While a finished delegate's seat is not held (F-301, `seated:`, `Delegate.tla`'s `Gated`), no
+  While a finished delegate's seat is not held (F-301, `delegate:`, `Delegate.tla`'s `Gated`), no
   row to it is marked either: its lease was released, and a row handed in would start a turn
   with none. The seat is read in the step that marks. Its rows stay `queued` until `Delegates`
   is granted a lease for its next turn.
@@ -263,9 +263,11 @@ defmodule CodingAgentFramework.Mailbox do
   limit (`ClaudeCLI.prompt_max/1`) bounds a launch's prompt; `frame:`, a function that frames a
   row's text with its sender (`frame/1` by default, F-170); `acts:`, the instance's `Acts`,
   whose forced end of an agent settles its rows left `sending` at `Mailbox`'s own settle
-  (F-172; without it only `ended_while_sending/3` settles them); `seated:`, a function of an
-  agent's name that answers whether a row may go in to it now (`Delegates.Work.seated?/2`,
-  F-301; every row may by default); `marked:`, a function of an account that answers
+  (F-172; without it only `ended_while_sending/3` settles them); `delegate:`, a function of an
+  agent's name that answers its latest `Delegates` row, `%{status, report, seat, seated}`, or
+  nil (`Delegates.Work.delegate/2`): `seated` says whether a row may go in to it now (F-301),
+  and a send and a pass read the rest (F-639); with none, every row may go in, and only an
+  agent row's end refuses a send; `marked:`, a function of an account that answers
   `Logins.marked/3`'s `{:ok, boolean}` (F-582; without it, a row to a session whose screen
   reads logged out waits until a look reads another screen); `sessions:`, the host's `Sessions`, which writes a switch's
   confirmed model or effort on the agent row (`set_model/4`, `set_effort/4`), with that switch's
@@ -318,11 +320,23 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   Sends `text` from agent `from` to agent `to`: `{:ok, {:queued, id}}` once its row is stored,
-  or `{:refused, reason}` with no row (`Grants`' reason, or `{:bad, :message}`). A delegate
-  whose agent row ended, with no later start's brief stored since, is refused
-  `{:ended, :start_again}`: no process of it will take the row, so its sender starts it again
-  first (F-556). A row stored before its addressee ended, which it never took, is written
-  `ended`, and its sender gets a notice from `"framework"` first: ``not delivered: message
+  or `{:refused, reason}` with no row (`Grants`' reason, or `{:bad, :message}`).
+
+  A message no process of its addressee will take is refused at send, so its sender learns at
+  once what to do next (F-556, F-639, `Delegate.tla`'s MessageRefused and NeverUnreached).
+  `{:ended, said}`: its agent row ended, with no later start's brief stored since, or it is a
+  delegate finished or failed whose agent row is `stopping` or free (its end is under way, or
+  its process exited; such a delegate is never resumed). `{:finished, said}`: a message with
+  `wake: false` to a finished delegate whose seat is closing or free (F-301), with no waking
+  row to it: nothing would carry it, and the delegate ends by itself while quiet. `said` is
+  `%{status: status, report: report, session: session, next: text}`: `status` and `report` are
+  the delegate's last `Delegates` row's status and its report's state (`taken`, `held`,
+  `unreported`; nil with no such row, where `status` is the agent row's), `session` is the
+  agent row's status, and `next` says what to do: start it again, or send with wake true. A
+  message to a finished delegate that wakes it is stored, and takes it up again.
+
+  A row stored before its addressee's process ended, which it never took, is written `ended`
+  at once, and its sender gets a notice from `"framework"` first: ``not delivered: message
   <id> to <agent>: <why>, …``, under a key of the row's own. Option `:key`: a
   string the sender chose; a message sent again from the same sender to the same recipient
   under the same key stores no second row and answers `{:ok, {:queued, id}}` with the first
@@ -357,7 +371,7 @@ defmodule CodingAgentFramework.Mailbox do
       Mailbox.message(mailbox, "app-fix", "app-main", "Still running.", wake: false)
       #=> {:ok, {:queued, 9}}
       Mailbox.message(mailbox, "app-main", "app-done", "Rebase on main.")
-      #=> {:refused, {:ended, :start_again}}
+      #=> {:refused, {:ended, %{status: "finished", report: "taken", session: "ended", …}}}
   """
   def message(mailbox, from, to, text, opts \\ []) do
     sent = Map.new(Keyword.take(opts, [:key, :ref, :quiet, :mode, :wake]))
@@ -1003,7 +1017,7 @@ defmodule CodingAgentFramework.Mailbox do
           fresh: Keyword.get(opts, :switch_fresh, @fresh)
         })
 
-      s = Map.put(s, :seated, Keyword.get(opts, :seated, fn _ -> true end))
+      s = Map.put(s, :delegate, Keyword.get(opts, :delegate, fn _ -> nil end))
       s = Map.put(s, :notify_asks, Keyword.get(opts, :notify_asks, true))
       bound = Keyword.get(opts, :deliver_bound, @deliver_bound)
       s = Map.merge(s, %{deliver_bound: bound, expiry: nil})
@@ -1088,7 +1102,7 @@ defmodule CodingAgentFramework.Mailbox do
          true <- mode in [:now, :next_turn] or {:refused, {:bad, :mode}},
          true <- is_boolean(wake) or {:refused, {:bad, :wake}},
          :ok <- Grants.may_message?(s.grants, from, to),
-         :ok <- not_ended(s, to) do
+         :ok <- reachable(s, to, wake) do
       row = %{from: from, to: to, text: text, uuid: Stream.uuid(), kind: "msg"}
       row = Map.merge(row, %{ref: ref, quiet: quiet, mode: Atom.to_string(mode), wake: wake})
       row = if key, do: Map.put(row, :reply_to, message_key(from, to, key)), else: row
@@ -2393,6 +2407,12 @@ defmodule CodingAgentFramework.Mailbox do
       Agents.moving?(srow) ->
         :moving
 
+      # F-639 (`Delegate.tla`'s RowsEnded once Gone): a delegate finished or failed whose
+      # process is gone is never resumed, so its rows are answered now, not at its agent row's
+      # end, which a later settle of `Delegates` writes.
+      stopped?(s, to, srow) ->
+        {:gone, srow}
+
       # A usage limit's reset not yet passed (Boxes.tla's NoRowIntoLimit): a row handed in
       # would start a turn into the limit. After it, the turn is read as any row's.
       Agents.limit(srow) != nil ->
@@ -2494,8 +2514,22 @@ defmodule CodingAgentFramework.Mailbox do
   end
 
   # The look a pass makes in its task has no gate: the step that marks reads it.
-  defp seated?(%{seated: seated}, to), do: seated.(to)
+  defp seated?(%{delegate: _} = s, to), do: not match?(%{seated: false}, delegate(s, to))
   defp seated?(_r, _to), do: true
+
+  # `Delegates`' latest row of `to` (`Delegates.Work.delegate/2`), or nil: no such row, or no
+  # `delegate:` function given.
+  defp delegate(%{delegate: delegate}, to), do: delegate.(to)
+  defp delegate(_r, _to), do: nil
+
+  # Finished or failed, and its agent row free: its process is gone, and no process of this
+  # row runs again. A stop under way (`stopping`) may still fail and leave it running, so it
+  # is not read here; a send refuses it (`reachable/3`).
+  defp stopped?(s, to, srow) do
+    srow != nil and Agents.free?(srow) and done?(delegate(s, to))
+  end
+
+  defp done?(drow), do: match?(%{status: status} when status in ~w(finished failed), drow)
 
   # An interactive row whose screen a look read logged out (`Agents.logged_out/1`), its account
   # not read unmarked. With no `marked:` nothing clears it but a look that reads another screen.
@@ -2544,6 +2578,14 @@ defmodule CodingAgentFramework.Mailbox do
         before_end?(m, srow.ended_at),
         do: end_row(s, m, why)
 
+    s
+  end
+
+  # F-639: every row still queued, since no later start of the name is under way: one would
+  # have written a newer `Delegates` row first.
+  defp deliver(s, rows, {:gone, srow}) do
+    why = stopped_why(srow)
+    for %{status: "queued"} = m <- rows, do: end_row(s, m, why)
     s
   end
 
@@ -2633,19 +2675,61 @@ defmodule CodingAgentFramework.Mailbox do
     "its session#{id} ended#{at}"
   end
 
-  # F-556: a message to a delegate that ended is refused at send, so its sender learns at once
-  # that it must start it again. A brief stored since the end is a later start's, under way:
-  # a message then waits for that start, as the brief does.
-  defp not_ended(s, to) do
-    srow = Agents.get(s.agents, to)
+  defp stopped_why(srow) do
+    id = if is_binary(srow.session_id), do: " #{srow.session_id}", else: ""
+    why = if is_binary(srow.reason), do: " (#{srow.reason})", else: ""
+    "its session#{id} stopped#{why}"
+  end
 
-    with true <- Agents.ended?(srow),
-         brief = Table.brief(s.db, to),
-         false <- brief != nil and not before_end?(brief, srow.ended_at) do
-      {:refused, {:ended, :start_again}}
-    else
-      _ -> :ok
+  # F-556, F-639 (`Delegate.tla`'s MessageRefused, NeverUnreached): a message no process of its
+  # addressee will take is refused at send, so its sender learns at once what to do next. Gone:
+  # its agent row ended, or it is finished or failed and its agent row stopping or free (its
+  # end under way, or its process exited; such a delegate is never resumed). A brief stored
+  # since an end is a later start's, under way: a message then waits for that start, as the
+  # brief does. A quiet message to a finished delegate whose seat is closing or free, with no
+  # waking row to it, has nothing to carry it: no lease is asked for a quiet row.
+  defp reachable(s, to, wake) do
+    srow = Agents.get(s.agents, to)
+    drow = delegate(s, to)
+
+    cond do
+      Agents.ended?(srow) and later_start?(s, to, srow) -> :ok
+      Agents.ended?(srow) or ending?(srow, drow) -> {:refused, {:ended, said(to, srow, drow)}}
+      wake == false and unwoken?(s, to, drow) -> {:refused, {:finished, said(to, srow, drow)}}
+      true -> :ok
     end
+  end
+
+  defp later_start?(s, to, srow) do
+    brief = Table.brief(s.db, to)
+    brief != nil and not before_end?(brief, srow.ended_at)
+  end
+
+  defp ending?(srow, drow) do
+    srow != nil and not Agents.moving?(srow) and
+      (srow.status == "stopping" or Agents.free?(srow)) and done?(drow)
+  end
+
+  defp unwoken?(s, to, drow) do
+    match?(%{status: "finished", seat: seat} when seat in ~w(closing free), drow) and
+      not Enum.any?(Table.open_rows(s.db), &(&1.to_agent == to and not quiet?(&1)))
+  end
+
+  # What a refusal names (F-639): the delegate's last status and its report's state, from
+  # `Delegates`' row (the agent row's status where there is none), its agent row's status as
+  # `session`, and what its sender does next.
+  defp said(to, srow, drow) do
+    drow = drow || %{}
+    session = srow && srow.status
+
+    next =
+      if session == "running",
+        do:
+          "#{to} is finished and quiet, and nothing carries a message with wake false: " <>
+            "send it with wake true to take #{to} up again",
+        else: "no process of #{to} will take a message: start #{to} again, then send it again"
+
+    %{status: drow[:status] || session, report: drow[:report], session: session, next: next}
   end
 
   defp before_end?(m, at) when is_integer(at), do: m.created_at < at

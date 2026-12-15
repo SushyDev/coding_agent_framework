@@ -17,7 +17,7 @@ defmodule CodingAgentFramework.Delegates.Work do
 
   A finished row whose seat is `free` has ended too, though its process idles (F-301,
   `Delegate.tla`'s `seat`): its report is delivered and nothing is due to it, and no row goes in
-  to it until a lease is granted again for its next turn (`seated?/2`, which `Mailbox` reads).
+  to it until a lease is granted again for its next turn (`delegate/2`, which `Mailbox` reads).
   Every lease of the row is then released; one asked for its next turn is live while the seat
   is `asking`, and after.
 
@@ -61,21 +61,25 @@ defmodule CodingAgentFramework.Delegates.Work do
   end
 
   @doc """
-  Whether a row to agent `name` may go in now (F-301, `Delegate.tla`'s `Gated`): false while its
-  delegate is finished and its seat is not held (`closing`, `free` or `asking`), true for any
-  other row and for a name that is no delegate here. `Mailbox` reads it in the step that marks
-  a row, given as its `seated:` function.
+  The latest `Delegates` row of agent `name`, as `Mailbox` reads it (its `delegate:` function):
+  its `status`, its report's state `report` (`held`, `taken` or `unreported`), its `seat`, and
+  `seated`, whether a row may go in to it now (F-301, `Delegate.tla`'s `Gated`): false while it
+  is finished and its seat is not held (`closing`, `free` or `asking`). Nil for a name that is
+  no delegate here. `Mailbox` reads it in the step that marks a row, and at a send (F-639).
 
-      Delegates.Work.seated?(work, "app-unit-review")
-      #=> false
+      Delegates.Work.delegate(work, "app-unit-review")
+      #=> %{status: "finished", report: "taken", seat: "free", seated: false}
   """
-  @spec seated?(t, String.t()) :: boolean
-  def seated?(%__MODULE__{} = work, name) do
+  @spec delegate(t, String.t()) :: map | nil
+  def delegate(%__MODULE__{} = work, name) do
     case Table.latest_of(work.db, work.host, name) do
-      %{status: "finished", seat: seat} when seat in @unseated -> false
-      _ -> true
+      nil -> nil
+      row -> %{status: row.status, report: row.report, seat: row.seat, seated: seated?(row)}
     end
   end
+
+  defp seated?(%{status: "finished", seat: seat}) when seat in @unseated, do: false
+  defp seated?(_row), do: true
 
   defp of(_work, %{status: status}) when status in ~w(starting resuming going_on running),
     do: :live

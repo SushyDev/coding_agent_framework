@@ -34,7 +34,7 @@ defmodule CodingAgentFramework.MailboxHeldTest do
       host: "test",
       deliver_bound: 600_000,
       held_bound: @held,
-      seated: fn _name -> Agent.get(seat, & &1) end
+      delegate: fn _name -> %{seated: Agent.get(seat, & &1)} end
     ]
 
     {:ok, mtable} = Table.open(db)
