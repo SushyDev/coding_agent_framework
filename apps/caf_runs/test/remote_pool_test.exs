@@ -71,12 +71,27 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
          ]}
       )
 
+    # F-629: the own tree's setup step fails as the worktree's file says: `fail-exit` exits 3
+    # with a line on its errors, and `fail-status` kills its host side, as a host that ran out of
+    # memory does. With neither, it does nothing.
+    step =
+      "if [ -e fail-exit ]; then echo 'npm error 404 Not Found' >&2; exit 3; fi; " <>
+        "if [ -e fail-status ]; then echo 'Killed: out of memory' >&2; kill -9 $PPID; fi"
+
+    setups = %{
+      "p" => %{
+        timeout: 30_000,
+        own: [%{dir: ".", argv: [program!(:sh), "-c", step], key: ["migrations/001.sql"]}]
+      }
+    }
+
     copies =
       start_supervised!(
         {Copies,
          dir: Path.join(dir, "copies"),
          programs: programs(),
-         checkouts: %{"p" => "/src/app_alpha"}}
+         checkouts: %{"p" => "/src/app_alpha"},
+         setups: setups}
       )
 
     on = %{
@@ -265,6 +280,8 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     no_beat(c, "b")
 
     assert {:ok, %{status: 0, output: out}} = Task.await(t, 60_000)
+    # F-629: the stage and the host are said before the ask again.
+    assert out =~ "caf-run: run-toolu_p2-1 on b: ssh failed (placement:host_away); wait\n"
     assert out =~ "caf-run: run-toolu_p2-1 placement host_away; asking the pool again\n"
     assert out =~ ~r/caf-run: started on a \(job run-toolu_p2-\d+\)\n/
     assert out =~ "on #{c.dir}/a/"
@@ -347,6 +364,66 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_d1", command)
     assert out =~ "caf-run: started on b (job run-toolu_d1-1)\n"
     assert out =~ ~r/^caf_[0-9a-f]{8}_job_run-toolu_d1-1$/m
+  end
+
+  # F-629, `RemotePlace.tla`'s `StatedEnd`: a job granted host b that ends before its command
+  # ran there says at which stage, on which host, and how what that stage printed ends, before
+  # the wrapper's own end line. Its row keeps the reason with that tail.
+  for {stage, file, reason, tail} <- [
+        {"setup", "fail-exit", "setup:app_alpha:exit", "npm error 404 Not Found"},
+        {"setup", "fail-status", "setup:app_alpha:status", "Killed: out of memory"}
+      ] do
+    test "StatedEnd: #{file} in the setup step ends the run refused #{reason}, its tail said",
+         c do
+      File.write!(Path.join(c.wt, unquote(file)), "")
+      stated(c, "toolu_f_#{unquote(file)}", unquote(stage), unquote(reason), unquote(tail))
+    end
+  end
+
+  test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do
+    # The own tree's folder is a file on b, so the reset there cannot make it.
+    group = Path.join([c.dir, "b", "copies", "p", "fix-1"])
+    File.mkdir_p!(group)
+    File.write!(Path.join(group, "app_alpha"), "")
+    stated(c, "toolu_f_sync", "sync", "sync:git_reset", "app_alpha")
+  end
+
+  test "StatedEnd: a start whose job folder cannot be made says its stage and tail", c do
+    File.mkdir_p!(Path.join(c.dir, "b"))
+    File.write!(Path.join([c.dir, "b", "jobs"]), "")
+    stated(c, "toolu_f_start", "start", "host", "jobs")
+  end
+
+  # Granted b alone, the run ends `refused <reason>` (75) with nothing run; the notes before it
+  # name the stage and host, and the last lines of what the stage printed.
+  defp stated(c, id, stage, reason, tail) do
+    no_beat(c, "a")
+    job = "run-#{id}-1"
+    ran = Path.join(c.dir, "ran")
+
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, id, ~s(: suite; : > "#{ran}"))
+    assert out =~ "caf-run: not run (#{reason})\n"
+    assert out =~ "caf-run: #{job} on b: #{stage} failed (#{reason}); final\n"
+    assert out =~ ~r/^caf-run: #{job} on b: \| .*#{Regex.escape(tail)}/m
+    refute out =~ "started on"
+    refute File.exists?(ran)
+    assert %{state: "refused", host: "b", reason: why} = row(c, job)
+    assert why =~ tail
+    api_example(stage, reason, out, why)
+  end
+
+  # One exchange as a line the proof's reader finds in the run's log: the wrapper's stream and
+  # exit for a pool run refused at `stage`, and its job row's reason. It starts a line of its
+  # own, since ExUnit's progress dots end with no newline.
+  defp api_example(stage, reason, out, why) do
+    exchange = %{
+      "name" => "pool run refused at #{stage}: #{reason}",
+      "request" => "caf-run --pool heavy <id> fix-1 -- ': suite', granted b, #{stage} failing",
+      "response" => %{"exit" => 75, "stream" => out, "row_reason" => why},
+      "at" => "apps/caf_runs/test/remote_pool_test.exs"
+    }
+
+    IO.puts("\napi_example: " <> JSON.encode!(exchange))
   end
 
   test "an entry with a host keeps its path; the pool's entry rules", c do

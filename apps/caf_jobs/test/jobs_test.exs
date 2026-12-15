@@ -8,6 +8,7 @@ defmodule CodingAgentFramework.JobsTest do
   doctest CodingAgentFramework.Jobs.Table
   doctest CodingAgentFramework.Jobs.History
   doctest CodingAgentFramework.Jobs.Work
+  doctest CodingAgentFramework.Jobs, only: [refusal_class: 1]
 
   import CodingAgentFramework.TestHost
 

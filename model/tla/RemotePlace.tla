@@ -15,6 +15,12 @@
 (* there runs on, its end the row's own, never the run's (F-371). The      *)
 (* caller's deadline refuses a run still queued.                           *)
 (*                                                                         *)
+(* A stage after the grant may fail on a host that answers (F-629): the    *)
+(* copy's sync, its setup steps, or the start's own steps before anything  *)
+(* is sent. The lease is released and the run ends refused. Every granted  *)
+(* job either runs its command on that host or its run's stream names the  *)
+(* stage that ended it, with that stage's output (`StatedEnd`).            *)
+(*                                                                         *)
 (* Hosts in order (F-304, `Spec`), until F-376 removes them. The entry     *)
 (* `host: ["r1", "r2", "ws"]` names two other hosts and then the           *)
 (* workstation. The plug reads what `Hosts` keeps of each host (no ssh)    *)
@@ -34,7 +40,8 @@
 (* CodingAgentFramework.Scheduler (the pool grant and the lost mark) and   *)
 (* CodingAgentFramework.Jobs (the placement before the row and the lease,  *)
 (* or after the pool grant; the start settled by its reply or by the       *)
-(* fence).                                                                 *)
+(* fence; the stage's refusal kept on the row) and                         *)
+(* CodingAgentFramework.Copies.Setup (a step's outcome, read whole).       *)
 (*                                                                         *)
 (* One run alone: other work on the hosts is the environment, which finds  *)
 (* a host and keeps the answer at any time. RemoteRun.tla checks the       *)
@@ -72,7 +79,8 @@ Breaks == {
     \* The pool shape:
     "PlaceKeepsLease",  \* a placement refused after the grant keeps its lease
     "RegrantUnsent",    \* a lost lease is granted again without reading whether its job was sent
-    "RegrantEarly"      \* a run whose host is away, its lease not lost, is granted again
+    "RegrantEarly",     \* a run whose host is away, its lease not lost, is granted again
+    "SilentStage"       \* a stage that fails after the grant ends the run without naming itself
 }
 
 ASSUME Break \in Breaks
@@ -84,6 +92,9 @@ Hosts == Remote \cup {Local}
 Steps == {"idle", "finding", "leasing", "queued", "starting", "running", "done"}
 Jobs == {"none", "sent", "live", "ended", "fenced"}
 MaxGrants == 2
+\* The stages after a grant that may refuse with nothing sent, besides the find (`ssh`, Refuse).
+Stages == {"sync", "setup", "start"}
+Told == {"ungranted", "pending", "ssh"} \cup Stages
 
 VARIABLES
     up,       \* r -> the other host answers the workstation
@@ -100,10 +111,12 @@ VARIABLES
     beat,     \* r -> its last beat: "fresh", "late" (one period without one) or "expired"
     lost,     \* r -> the run's lease on r is marked lost (its host expired)
     placing,  \* r -> a placement under the run's lease on r is under way, nothing sent yet
-    grants    \* how many grants the run was given
+    grants,   \* how many grants the run was given
+    told      \* r -> the stage the run's stream named for its grant on r, "pending" until then
 
-vars == <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants>>
-poolVars == <<beat, lost, placing, grants>>
+vars ==
+    <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told>>
+poolVars == <<beat, lost, placing, grants, told>>
 orderVars == <<kept, finding, falls>>
 
 -----------------------------------------------------------------------------
@@ -155,6 +168,7 @@ Init ==
     /\ lost = [r \in Remote |-> FALSE]
     /\ placing = [r \in Remote |-> FALSE]
     /\ grants = 0
+    /\ told = [r \in Remote |-> "ungranted"]
 
 \* The plug's choice: no ssh, only what `Hosts` keeps.
 Choose ==
@@ -386,6 +400,7 @@ PoolGrant(r) ==
     /\ job' = [job EXCEPT ![r] = "none"]
     /\ placing' = [placing EXCEPT ![r] = TRUE]
     /\ grants' = grants + 1
+    /\ told' = [told EXCEPT ![r] = "pending"]
     /\ UNCHANGED <<up, ran, out, beat, lost>> /\ UNCHANGED orderVars
 
 \* The placement finds its host and sends the start, whatever the run does meanwhile: it runs
@@ -396,15 +411,18 @@ Place(r) ==
     /\ job[r] = "none"
     /\ job' = [job EXCEPT ![r] = "sent"]
     /\ placing' = [placing EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<up, step, at, lease, ran, out, beat, lost, grants>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, step, at, lease, ran, out, beat, lost, grants, told>>
+    /\ UNCHANGED orderVars
 
 \* The placement finds the host away and sends nothing: the lease is released (kept under the
 \* Break), and the run waits in the queue again. The host is marked away to the grant as a late
-\* beat is, so it takes no grant until its next beat (Pool.tla's `away`, F-394).
+\* beat is, so it takes no grant until its next beat (Pool.tla's `away`, F-394). The stream
+\* names the stage first, `ssh failed`.
 Refuse(r) ==
     /\ placing[r]
     /\ ~up[r]
     /\ placing' = [placing EXCEPT ![r] = FALSE]
+    /\ told' = [told EXCEPT ![r] = "ssh"]
     /\ beat' = [beat EXCEPT ![r] = IF @ = "fresh" THEN "late" ELSE @]
     /\ IF Break = "PlaceKeepsLease"
          THEN UNCHANGED <<lease, lost>>
@@ -416,25 +434,49 @@ Refuse(r) ==
          ELSE UNCHANGED <<step, at>>
     /\ UNCHANGED <<up, job, ran, out, grants>> /\ UNCHANGED orderVars
 
+\* F-629: on a host that answers, a stage after the find refuses with nothing sent (the copy's
+\* sync, a setup step, or the start's own steps). The lease is released, and the run ends
+\* refused; its stream names the stage, with what it printed, before the end line. Under the
+\* Break it names none: the field's early end with no reason.
+Fail(r, s) ==
+    /\ placing[r]
+    /\ up[r]
+    /\ job[r] = "none"
+    /\ placing' = [placing EXCEPT ![r] = FALSE]
+    /\ lease' = [lease EXCEPT ![r] = FALSE]
+    /\ lost' = [lost EXCEPT ![r] = FALSE]
+    /\ told' = [told EXCEPT ![r] = IF Break = "SilentStage" THEN @ ELSE s]
+    /\ IF step = "starting" /\ at = r
+         THEN /\ step' = "done"
+              /\ out' = "refused"
+         ELSE UNCHANGED <<step, out>>
+    /\ UNCHANGED <<up, at, job, ran, beat, grants>> /\ UNCHANGED orderVars
+
+\* A start sent and fenced, never run: the stream names the start.
+PoolFence(r) ==
+    /\ Fence(r)
+    /\ told' = [told EXCEPT ![r] = "start"]
+    /\ UNCHANGED <<beat, lost, placing, grants>>
+
 \* The framework beats a host that answers; a period passes with no beat, then the next one,
 \* and the host expires: every lease of the run there is marked lost, sent or not.
 Beat(r) ==
     /\ up[r]
     /\ beat' = [beat EXCEPT ![r] = "fresh"]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants>>
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told>>
     /\ UNCHANGED orderVars
 
 Late(r) ==
     /\ beat[r] = "fresh"
     /\ beat' = [beat EXCEPT ![r] = "late"]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants>>
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, lost, placing, grants, told>>
     /\ UNCHANGED orderVars
 
 Lapse(r) ==
     /\ beat[r] = "late"
     /\ beat' = [beat EXCEPT ![r] = "expired"]
     /\ lost' = [lost EXCEPT ![r] = lease[r]]
-    /\ UNCHANGED <<up, step, at, lease, job, ran, out, placing, grants>>
+    /\ UNCHANGED <<up, step, at, lease, job, ran, out, placing, grants, told>>
     /\ UNCHANGED orderVars
 
 \* The run's host is away past the away bound, its lease lost, and its job's row reads sent:
@@ -467,12 +509,13 @@ PoolRelease(r) ==
     /\ up[r]
     /\ lease' = [lease EXCEPT ![r] = FALSE]
     /\ lost' = [lost EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<up, step, at, job, ran, out, beat, placing, grants>> /\ UNCHANGED orderVars
+    /\ UNCHANGED <<up, step, at, job, ran, out, beat, placing, grants, told>>
+    /\ UNCHANGED orderVars
 
-\* The steps both shapes share: the start lands or is fenced, the job ends and is read, the
-\* host goes and comes back.
+\* The steps both shapes share: the start lands, the job ends and is read, the host goes and
+\* comes back. A fence is the pool shape's own, `PoolFence`.
 Shared(r) ==
-    /\ \/ Land(r) \/ Started(r) \/ Fence(r) \/ Exit(r) \/ Finish(r) \/ Go(r) \/ Back(r)
+    /\ \/ Land(r) \/ Started(r) \/ Exit(r) \/ Finish(r) \/ Go(r) \/ Back(r)
     /\ UNCHANGED poolVars
 
 PoolInit ==
@@ -483,6 +526,8 @@ PoolNext ==
     \/ Ask \/ Deadline
     \/ \E r \in Remote :
         \/ PoolGrant(r) \/ Place(r) \/ Refuse(r) \/ Regrant(r) \/ PoolRelease(r)
+        \/ \E s \in Stages : Fail(r, s)
+        \/ PoolFence(r)
         \/ Beat(r) \/ Late(r) \/ Lapse(r) \/ Shared(r)
 
 PoolMoves ==
@@ -491,8 +536,9 @@ PoolMoves ==
 
 PoolSettles ==
     \E r \in Remote :
-        \/ Place(r) \/ Refuse(r) \/ PoolRelease(r)
-        \/ (Started(r) \/ Fence(r) \/ Finish(r)) /\ UNCHANGED poolVars
+        \/ Place(r) \/ Refuse(r) \/ PoolRelease(r) \/ PoolFence(r)
+        \/ \E s \in Stages : Fail(r, s)
+        \/ (Started(r) \/ Finish(r)) /\ UNCHANGED poolVars
 
 PoolSpec ==
     /\ PoolInit /\ [][PoolNext]_vars
@@ -516,6 +562,7 @@ TypeOK ==
     /\ lost \in [Remote -> BOOLEAN]
     /\ placing \in [Remote -> BOOLEAN]
     /\ grants \in 0..MaxGrants
+    /\ told \in [Remote -> Told]
 
 \* The hosts the run has something at: a find under way, a slot, or a start sent or running.
 Places == {r \in Remote : finding[r]} \cup {h \in Hosts : lease[h] \/ job[h] \in {"sent", "live"}}
@@ -545,6 +592,11 @@ OneGrant == Cardinality({r \in Remote : lease[r] /\ ~lost[r]}) <= 1
 \* was granted again.
 SentUnderCurrent ==
     [][\A r \in Remote : job[r] = "none" /\ job'[r] = "sent" => at' = r /\ step' = "starting"]_vars
+
+\* F-629: a granted job either runs its command on that host or, once its lease is gone, the
+\* run's stream has named the stage that ended it. None ends silently.
+StatedEnd ==
+    \A r \in Remote : told[r] = "pending" /\ ~lease[r] => job[r] \in {"live", "ended"}
 
 \* The run leaves a host its job was sent to only once that lease is lost there.
 MovedOnlyWhenLost ==

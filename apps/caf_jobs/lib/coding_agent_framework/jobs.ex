@@ -39,6 +39,10 @@ defmodule CodingAgentFramework.Jobs do
       start (F-465), or the host's own refusal), and nothing ran (F-387,
       below).
 
+  A job refused after its row was written keeps the refusal on the row's `reason` column, with
+  what the refusing stage printed in it (F-629): `{:sync, {:git, :reset, 1, "mkdir: …"}}`, or
+  `{:setup, "app_alpha", {:exit, 3, "npm error 404 Not Found\\ncaf-setup: failed 3\\n"}}`.
+
   **A pool job** (F-387, `model/tla/RemotePlace.tla`'s `PoolSpec`). A lease `where: :pool`
   names no host: the row is written `asked` with none (an empty `host`), the request asks the
   `Scheduler` for the pool, and the grant's host is written on the row with the lease, in the
@@ -435,7 +439,8 @@ defmodule CodingAgentFramework.Jobs do
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),
          :ok <- not_local(jobs, id, ask, lease),
          {:ok, where, ctx} <- placed(jobs, config, {id, where, start}, ctx, lease),
-         refused = fn _ -> put(jobs, id, %{state: "refused"}) end,
+         # F-629: the row keeps why, with the end of what the stage printed.
+         refused = fn {:refused, why} -> put(jobs, id, refused_row(why)) end,
          ready = Keyword.put(opts, :beside, beside),
          {:ok, %{record: record}} <- Held.ready(ctx, worktree, ready, refused),
          :ok <- keep_record(jobs, id, record),
@@ -544,6 +549,58 @@ defmodule CodingAgentFramework.Jobs do
   """
   @spec read(GenServer.server(), String.t()) :: {:ok, map} | {:refused, term} | {:unknown, term}
   def read(jobs, id), do: with({:ok, row} <- row_of(jobs, id), do: {:ok, view(row)})
+
+  @doc """
+  Says whether a job refused before its command ran may pass when asked again unchanged
+  (`:wait`), or needs a change first (`:final`). It reads the `why` of `{:refused, why}` from
+  `run/6` (F-629). Nothing asks again on its own: the caller decides.
+
+  `:wait`, since what refused it ends by itself:
+
+    * the copy's turn: `{:turn_held, holder}` (another run holds it), `{:cut, until}` (a cut
+      sync's turn, free at `until`), `{:turn, holder, state}`, `{:copy_busy, job}`;
+    * a host-side lock held past the wait: `{:sync, {:lock, wait}}`, `{:setup, tree, {:lock,
+      wait}}`;
+    * an answer that never came or a lost connection (ssh's status 255): `{:sync, {:git, step,
+      255, out}}`, `{:sync, {:status, 255, out}}`, `{:setup, tree, {:status, 255, out}}`, a sync
+      or setup `{:timeout, ms}`, `{:host, {:unknown, why}}`;
+    * the pool: `{:placement, :host_away | :copy_busy | :held | {:unknown, why}}`, `{:lease,
+      why}`, `{:fence, other}`, `{:start, :not_held}`;
+    * a sibling's sync refused for one of these, `{:beside, name, why}`.
+
+  `:final` for any other: a git or rsync step that failed with its own status (`{:sync, {:git,
+  step, status, out}}`, `{:sync, {:status, status, out}}`), a setup step that failed (`{:exit,
+  status, out}`), lacks a key file (`{:no_key, path}`) or ended without its verdict, as when it
+  was killed (`{:status, status, out}`), the start's own steps (`{:host, …}`, `{:forward, …}`,
+  `{:db, …}`), the worktree's own git (`{:index, …}`, `{:git, …}`), and a run that already
+  ended (`{:run_ended, job}`).
+
+      iex> CodingAgentFramework.Jobs.refusal_class({:turn_held, "run-7"})
+      :wait
+      iex> CodingAgentFramework.Jobs.refusal_class({:setup, "app_alpha", {:exit, 3, "npm error\\n"}})
+      :final
+      iex> CodingAgentFramework.Jobs.refusal_class({:sync, {:lock, 30_000}})
+      :wait
+  """
+  @spec refusal_class(term) :: :final | :wait
+  def refusal_class(why) when elem(why, 0) in [:turn_held, :cut, :turn, :copy_busy], do: :wait
+  def refusal_class({:sync, why}), do: step_class(why)
+  def refusal_class({:setup, _tree, why}), do: step_class(why)
+  def refusal_class({:beside, _name, {:sync, why}}), do: step_class(why)
+  def refusal_class({:beside, _name, why}), do: refusal_class(why)
+  def refusal_class({:placement, why}) when why in [:host_away, :copy_busy, :held], do: :wait
+  def refusal_class({:placement, {:unknown, _}}), do: :wait
+  def refusal_class({:host, {:unknown, _}}), do: :wait
+  def refusal_class(why) when elem(why, 0) in [:lease, :fence], do: :wait
+  def refusal_class({:start, :not_held}), do: :wait
+  def refusal_class(_why), do: :final
+
+  defp step_class({:lock, _wait}), do: :wait
+  defp step_class({:timeout, _ms}), do: :wait
+  defp step_class({:git, _step, 255, _out}), do: :wait
+  defp step_class({:status, 255, _out}), do: :wait
+  defp step_class(why) when is_tuple(why), do: refusal_class(why)
+  defp step_class(_why), do: :final
 
   @doc """
   The reason of a row's end (F-576), derived from its state: nil while it has none.
@@ -987,6 +1044,10 @@ defmodule CodingAgentFramework.Jobs do
     {:refused, {:lease, {reason, retry_at}}}
   end
 
+  # F-629: a job refused before its command ran keeps why on its row, with the end of what the
+  # stage printed, so the run's status says what its stream said.
+  defp refused_row(why), do: %{state: "refused", reason: reason_text(why), retry_at: nil}
+
   defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
   # The level and the reading are the lease row's; the job's row names the gate.
   defp reason_text({:pressure, _level, _reading}), do: "pressure"
@@ -1007,7 +1068,7 @@ defmodule CodingAgentFramework.Jobs do
         :ok
 
       other ->
-        put(jobs, id, %{state: "refused"})
+        put(jobs, id, refused_row({:fence, other}))
         Copies.give_back(ctx.copies, ctx.copy, ctx.run)
         {:refused, {:fence, other}}
     end
@@ -1104,8 +1165,8 @@ defmodule CodingAgentFramework.Jobs do
     end
   end
 
-  defp refuse_start(jobs, ctx, id, refused) do
-    put(jobs, id, %{state: "refused"})
+  defp refuse_start(jobs, ctx, id, {_kind, why} = refused) do
+    put(jobs, id, refused_row(why))
     Copies.give_back(ctx.copies, ctx.copy, ctx.run)
     refused
   end
@@ -1255,13 +1316,13 @@ defmodule CodingAgentFramework.Jobs do
 
   # The row a settled start makes: live, or ended with an exit file, the job ran; dtach's
   # refusal, or a dead socket with no exit file, nothing ran.
-  defp started(put, {:refused, _} = refused) do
-    put.(%{state: "refused"})
+  defp started(put, {:refused, why} = refused) do
+    put.(refused_row(why))
     refused
   end
 
   defp started(put, {:ok, {:end, "none"}}) do
-    put.(%{state: "refused"})
+    put.(refused_row({:start, :not_held}))
     {:refused, {:start, :not_held}}
   end
 
