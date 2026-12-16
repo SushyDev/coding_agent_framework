@@ -346,6 +346,40 @@ defmodule CodingAgentFramework.ScreenTest do
       assert List.last(detail) == "Do you want to edit?"
     end
 
+    # F-664: 2.1.322's auto mode confirm, once its classifier blocked three actions in a row,
+    # counts down to an automatic denial on a line it draws again every second. A live one read
+    # as a menu, the line in its detail; its layout was not captured, so the line goes under the
+    # menu fixture's detail, in the CLI's own words. The reading keeps the line as drawn, and
+    # what a settle compares leaves its clock out, in both of the CLI's forms.
+    test "a menu's countdown is read in its detail, and still/2 leaves its clock out" do
+      line =
+        &"  ⚠ Claude Code will automatically block this request in #{&1}, to avoid holding up an unattended session"
+
+      detail = "  Auto mode works better when it knows your environment. Takes about a minute."
+
+      read = fn clock ->
+        {:ok, screen} =
+          Screen.read(edit("menu.txt", detail, detail <> "\n" <> line.(clock)), @release)
+
+        screen
+      end
+
+      at_156 = read.("1:56")
+      assert List.last(at_156.detail) == String.trim(line.("1:56"))
+      assert at_156 != read.("1:26")
+
+      for clock <- ["1:26", "0:05", "about 2 minutes", "about 30 seconds"],
+          do: assert(Screen.still(at_156, @release) == Screen.still(read.(clock), @release))
+
+      other = %{at_156 | detail: ["Another command" | at_156.detail]}
+      assert Screen.still(other, @release) != Screen.still(at_156, @release)
+
+      assert Screen.still(%{state: :idle, box: :empty}, @release) ==
+               {:ok, %{state: :idle, box: :empty}}
+
+      assert Screen.still(at_156, "0.0.1") == {:refused, {:unknown_release, "0.0.1"}}
+    end
+
     test "a dialog with an unknown footer is unrecognized" do
       screen = edit("trust-dialog.ansi", "Enter", "Space")
       assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}

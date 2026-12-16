@@ -94,6 +94,11 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
         ],
         ask: %{header: ~r/\A *☐ [^☐☒✔←→]+\z/u, free_text: "Type something."}
       },
+      # Not captured (F-664): the CLI's own text, which its auto mode confirm draws once its
+      # classifier blocked three actions in a row, "in 1:56" and, for a screen reader, "in
+      # about 2 minutes". Unanchored: a narrow pane may wrap the line after the clock.
+      countdown:
+        ~r/(Claude Code will automatically block this request in )(\d+:\d{2}|about \d+ (?:minute|second)s?)/u,
       # Not captured (F-233's new-1): modeled on the result line a captured prompt shows under
       # its echo, `  ⎿  ` and the text (the usage limit's notice).
       commands: %{"/reload-plugins" => ~r/\A  ⎿  Reloaded\b/u},

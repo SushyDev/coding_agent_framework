@@ -3421,7 +3421,12 @@ or unknown. No key goes until the dialog has read the same for `Inlet.settle/0` 
 `Press.tla`): Claude Code draws a dialog again about 150 ms after its first draw and sets its
 selection back, which the screen does not show when no key came, and a press before then is
 lost and its Enter may confirm the first option. A dialog that never reads the same that long
-within `see:` past the settle is refused `unsettled`: no key went. Then each of its two reads,
+within `see:` past the settle is refused `unsettled`: no key went. A clock the dialog draws is
+not a change (F-664, `Screen.still/2`): 2.1.322's auto mode confirm counts down to an automatic
+denial on a line it draws again every second, as often as the settle, and never moves the
+marker, so the settle compares the dialog with that clock left out (`Press.tla`'s
+`PressedInTime`; `Break_Press_ClockCounts` counts the clock and never presses). Then each of
+its two reads,
 the marker on the option before Enter and the dialog's leaving after it, waits up to the
 `Inlet`'s `see:`, the config's `press_see` (F-242). That
 `see:` has one owner, the `Inlet` (F-245), and each bound that waits on a press is the one
@@ -6008,9 +6013,12 @@ back on the label before Enter, Escape for `esc`, a key that lands or not, a per
 viewer who moves the marker or answers first, and a restart that makes a press under way
 unknown. Invariants: `OnlyAsked` (no default: every key that answers a menu comes from a
 person's answer), `OnNamed` (a press lands only on the menu it names, and Enter confirms only
-the label answered), `AtMostOnce` (a menu drawn is pressed at most once); liveness
-`LeavesWhenGone` (the row's menu, and so its prompt, goes once the pane shows none) and
-`MenuShown`. Each has a `Break_Menu_*` configuration.
+the label answered), `AtMostOnce` (a menu drawn is pressed at most once), `OpenIsFree` (F-664:
+an answer claims the menu in `Acts`, keyed by the read that found it, and a press refused
+before any key went frees that claim with its mark, so a menu the inbox shows open is
+answered again, not refused as already claimed); liveness `LeavesWhenGone` (the row's menu,
+and so its prompt, goes once the pane shows none) and `MenuShown`. Each has a `Break_Menu_*`
+configuration.
 
 `Checkout.tla` (F-141) models a project's checkout ("Main sessions"): the clone made once under
 a temporary name and renamed whole, the pull owed after a landing and at each start of `Mains`,

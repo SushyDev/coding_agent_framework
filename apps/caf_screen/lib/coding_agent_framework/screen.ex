@@ -248,6 +248,35 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  @doc """
+  A reading of Claude Code `release` as a settle compares it (F-664): each countdown clock in a
+  dialog's `detail` (its reading's `countdown`) put as `…`. 2.1.322's auto mode confirm counts
+  down to an automatic denial and draws the clock again every second, as often as the
+  `Inlet`'s settle; the clock moves no marker, so its draw is no change a press waits out. Any
+  other reading answers as it is.
+
+      iex> line = "⚠ Claude Code will automatically block this request in 1:56, to avoid it"
+      iex> {:ok, %{detail: [still]}} =
+      ...>   CodingAgentFramework.Screen.still(%{state: :dialog, detail: [line]}, "2.1.322")
+      iex> still
+      "⚠ Claude Code will automatically block this request in …, to avoid it"
+      iex> CodingAgentFramework.Screen.still(%{state: :idle}, "0.0.1")
+      {:refused, {:unknown_release, "0.0.1"}}
+  """
+  @spec still(map, String.t() | nil) :: {:ok, map} | {:refused, term}
+  def still(screen, release) do
+    case {reading(release), screen} do
+      {:no_reading, _} ->
+        {:refused, {:unknown_release, release}}
+
+      {{:ok, %{countdown: clock}}, %{state: :dialog, detail: detail}} ->
+        {:ok, %{screen | detail: Enum.map(detail, &Regex.replace(clock, &1, "\\1…"))}}
+
+      {{:ok, _}, screen} ->
+        {:ok, screen}
+    end
+  end
+
   defp reading(release) when is_binary(release) do
     # Only a version string reaches Module.concat, so the atoms it makes stay few.
     with true <- Regex.match?(~r/\A\d{1,4}\.\d{1,4}\.\d{1,4}\z/, release),

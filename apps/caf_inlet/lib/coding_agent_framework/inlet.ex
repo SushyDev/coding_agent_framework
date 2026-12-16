@@ -224,8 +224,9 @@ defmodule CodingAgentFramework.Inlet do
   for a person's answer or the app's. In one turn of the queue, with no other call between: the
   screen is read as the session's release draws it, and must show that dialog; it is read again
   until its reading has stayed the same for `settle/0` (up to `see:` ms past it; a reading that
-  changes starts the wait again), so a press never goes before the program's second draw of the
-  dialog (F-246, `model/tla/Press.tla`); the keys that move its selection there
+  changes starts the wait again, but not a countdown's clock, `Screen.still/2`, F-664), so a
+  press never goes before the program's second draw of the dialog (F-246,
+  `model/tla/Press.tla`); the keys that move its selection there
   (`Screen.option_keys/2`) go as one tmux command; the screen is read again until that option is
   selected (`see:` ms); then Enter, as its own command; then the screen again, until that dialog
   has left (`see:` ms, the instance's own). A pane gone after the Enter or the Escape (`Tmux`
@@ -799,7 +800,9 @@ defmodule CodingAgentFramework.Inlet do
   # program's second draw, which sets the selection back and cannot be read, has passed
   # (`Press.tla`'s Keys). A changed reading starts the wait again, and so does a screen caught
   # mid-draw (unrecognized); another screen refuses, as the first read does; past `see` beyond
-  # @settle nothing went, so it is refused too.
+  # @settle nothing went, so it is refused too. A countdown's clock is no change (`Press.tla`'s
+  # Clock, F-664): it is drawn again every second, as often as @settle, so with it counted a
+  # dialog that counts down never settles.
   defp settled(tmux, pane, session, release, kind, reading, see) do
     settling(tmux, pane, session, release, kind, {reading, now()}, now() + @settle + see)
   end
@@ -817,7 +820,7 @@ defmodule CodingAgentFramework.Inlet do
         refused -> refused
       end
 
-    since = if next == reading, do: since, else: now()
+    since = if same?(next, reading, release), do: since, else: now()
 
     cond do
       match?({:refused, _}, next) -> next
@@ -826,6 +829,12 @@ defmodule CodingAgentFramework.Inlet do
       true -> settling(tmux, pane, session, release, kind, {next, since}, deadline)
     end
   end
+
+  # Both readings are of `release`, which `Screen` read them by, so `still/2` takes it.
+  defp same?(%{} = next, %{} = reading, release),
+    do: Screen.still(next, release) == Screen.still(reading, release)
+
+  defp same?(next, reading, _release), do: next == reading
 
   defp running(tmux, pane, session, release) do
     with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session) do

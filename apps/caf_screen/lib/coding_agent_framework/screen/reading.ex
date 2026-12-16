@@ -37,6 +37,9 @@ defmodule CodingAgentFramework.Screen.Reading do
     * `resume`: what starts the line under `exited`;
     * `menu`: what makes a menu no dialog names (F-198): its `footer`, what starts its last
       line; `Screen` reads any numbered menu with it, by its shape alone;
+    * `countdown`: a clock a dialog's detail line counts down on, drawn again every second
+      (F-664): its first capture is what comes before the clock, its second the clock.
+      `Screen.still/2` leaves the clock out, so a settle does not count its draw as a change;
     * `dialogs`: each dialog `Screen` knows, by its kind: its `title` (a line inside it), its
       `footer` (what starts its last line), whether its options are `numbered`, their `indent`
       (the spaces before the selection mark), and, for a dialog that lists paths, the heading
@@ -90,6 +93,7 @@ defmodule CodingAgentFramework.Screen.Reading do
           exited: String.t(),
           resume: String.t(),
           # `ask`: Claude Code's own question (F-230), its header line and its free-text option.
+          countdown: Regex.t(),
           menu: %{
             required(:footers) => [String.t()],
             optional(:ask) => %{header: Regex.t(), free_text: String.t()}
