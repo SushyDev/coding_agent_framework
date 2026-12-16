@@ -643,4 +643,58 @@ defmodule CodingAgentFramework.CopiesTest do
     refute File.exists?(path)
     assert Copies.turns(c.copies) == []
   end
+
+  # A fetch's temporary folder (`fetch/5`), as one being renamed into place, with files git lists.
+  defp fetch_folder(c) do
+    File.mkdir_p!(Path.join(c.wt, ".caf-fetch-7/lib"))
+    File.write!(Path.join(c.wt, ".caf-fetch-7/x.txt"), "x\n")
+    File.write!(Path.join(c.wt, ".caf-fetch-7/lib/y.txt"), "y\n")
+  end
+
+  test "a sync never sends a fetch's temporary folder", c do
+    fetch_folder(c)
+    synced(c, c.remote, "r1")
+    assert files(c.remote) == MapSet.new([".gitignore", "a.txt", "lib/b.txt"])
+  end
+
+  test "a fetch folder removed after the list and before the rsync leaves the sync whole", c do
+    fetch_folder(c)
+    # This machine's rsync, after the sync has listed the worktree's files: the fetch's rename
+    # into place has emptied its folder, as when a fetch ends while the next sync starts.
+    rsync = Path.join(c.dir, "rsync-after-fetch")
+
+    File.write!(rsync, """
+    #!#{program!(:sh)}
+    #{program!(:rm)} -rf "#{c.wt}/.caf-fetch-7"
+    exec #{program!(:rsync)} "$@"
+    """)
+
+    File.chmod!(rsync, 0o755)
+    local = programs(host(), %{rsync: rsync})
+    copies = start_supervised!({Copies, dir: Path.join(c.dir, "local-2"), programs: local}, id: 2)
+    copy = c.copy.(c.remote_programs, "w2")
+    assert {:ok, :taken} = Copies.take(copies, copy, "r1")
+
+    assert {:ok, %{files: 3}} =
+             Copies.sync(copies, copy, "r1", c.wt, timeout: 10_000, lock_wait: 5_000)
+
+    refute File.exists?(Path.join(c.wt, ".caf-fetch-7"))
+    assert files(copy) == MapSet.new([".gitignore", "a.txt", "lib/b.txt"])
+  end
+
+  test "a fetch folder's paths an earlier sync sent never cut the next sync", c do
+    alias CodingAgentFramework.Copies.Table
+    synced(c, c.remote, "r1")
+    # The row as a sync during a fetch left it: its list named the fetch folder's files, and the
+    # folder is gone since. rsync answers 24 for a named path whose folder is missing.
+    {:ok, db} = Table.open(Path.join([c.dir, "local", "copies.db"]))
+    key = {c.remote.programs.host.name, c.remote.project, c.remote.name}
+    row = Table.get(db, key)
+    stale = "p/.caf-fetch-60482/_build/test/r.txt"
+    :ok = Table.put(db, key, %{row | sent: row.sent <> <<0>> <> stale})
+
+    synced(c, c.remote, "r2")
+    refute Table.get(db, key).sent =~ ".caf-fetch-"
+    assert files(c.remote) == MapSet.new([".gitignore", "a.txt", "lib/b.txt"])
+  end
 end

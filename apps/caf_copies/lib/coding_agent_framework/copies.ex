@@ -60,7 +60,8 @@ defmodule CodingAgentFramework.Copies do
 
   The rsync sends every file git does not ignore: `git ls-files --cached --others
   --exclude-standard`, so edits not yet committed and untracked files are in it. The list
-  never names `.git`, so the copy's own is neither sent over nor deleted. A path an
+  never names `.git`, so the copy's own is neither sent over nor deleted, nor a path in a
+  fetch's temporary folder (`fetch/5`), which is never part of the copy. A path an
   earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a file the
   copy has that no sync sent, such as a build output, stays. Before it sends, it records each
   path named in `:fetch` (size, time and hash) and answers the record, which `fetch/5` checks
@@ -379,7 +380,14 @@ defmodule CodingAgentFramework.Copies do
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          {:ok, previous} <- call(copies, {:begin, key(copy), run, until, copy.tree, current}) do
-      gone = for p <- previous -- current, not exists?(Path.join(worktree, p)), do: p
+      # A fetch folder's path an earlier sync sent is never named again: its folder is gone, and
+      # rsync answers 24 for a named path whose folder is missing, so the cut would repeat.
+      gone =
+        for p <- previous -- current,
+            not fetch_path?(p),
+            not exists?(Path.join(worktree, p)),
+            do: p
+
       reach = reach(copy.programs.host, shim)
       at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
       step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
@@ -635,6 +643,9 @@ defmodule CodingAgentFramework.Copies do
   defp fetch_name?(@fetch_prefix <> n), do: n != "" and String.match?(n, ~r/\A\d+\z/)
   defp fetch_name?(_), do: false
 
+  # A path in a fetch's temporary folder. `fetch/5` makes it only directly under the worktree.
+  defp fetch_path?(path), do: path |> String.split("/", parts: 2) |> hd() |> fetch_name?()
+
   defp into_place(record, temp, worktree) do
     record
     |> Enum.sort()
@@ -767,12 +778,15 @@ defmodule CodingAgentFramework.Copies do
     end
   end
 
+  # A fetch's temporary folder is untracked and not ignored, so git lists it, but it is never
+  # part of the copy, and its rename into place can remove its files while the rsync reads them.
   defp list(local, worktree) do
     args = ["-C", worktree, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
 
     case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
       {:ok, %{status: 0, output: out}} ->
-        {:ok, out |> String.split(<<0>>, trim: true) |> Enum.uniq()}
+        paths = out |> String.split(<<0>>, trim: true) |> Enum.reject(&fetch_path?/1)
+        {:ok, Enum.uniq(paths)}
 
       other ->
         {:refused, {:git, other}}
