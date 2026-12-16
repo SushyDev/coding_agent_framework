@@ -412,6 +412,90 @@ defmodule CodingAgentFramework.CopiesTest do
     refute File.exists?(Path.join(path, "lib"))
   end
 
+  # A host behind a narrow link (F-662): while `<dir>/link-limit` names a number, its stand-in
+  # ssh carries at most that many bytes of each push to its host side, as the slow link and the
+  # sync's timeout did. A push that needs more is cut.
+  defp narrow_host(c) do
+    ssh = Path.join(c.dir, "narrow-ssh")
+    limit = Path.join(c.dir, "link-limit")
+
+    File.write!(ssh, """
+    #!#{program!(:bash)}
+    : 2>/dev/null > "#{c.dir}/ssh-pids/$$" || exit 0
+    while :; do case $1 in -o|-l) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+    shift
+    case "$*" in *receive-pack*) if [ -e "#{limit}" ]; then
+      #{program!(:head)} -c "$(#{program!(:cat)} "#{limit}")" | #{program!(:sh)} -c "$*"; exit $?
+    fi ;; esac
+    exec #{program!(:sh)} -c "$*"
+    """)
+
+    File.chmod!(ssh, 0o755)
+    host = Host.ssh("narrow", ssh, "narrow", program!(:kill))
+    {:ok, programs} = Programs.new(host, programs().paths)
+    {programs, limit}
+  end
+
+  # A commit with a blob that does not compress, so a push that sends it needs more bytes than
+  # the narrow link carries.
+  @big 256 * 1024
+
+  defp big_commit(c) do
+    File.write!(Path.join(c.wt, "big.bin"), :crypto.strong_rand_bytes(@big))
+    commit(c, "big")
+  end
+
+  defp caf_sync_log(c, copy) do
+    {:ok, {path, _}} = Copies.tree(copy)
+    log = git_in(c, path, ["reflog", "show", "--format=%H %gs", "refs/heads/caf-sync"])
+    String.split(log, "\n", trim: true)
+  end
+
+  defp head(c), do: String.trim(git_in(c, c.wt, ["rev-parse", "HEAD"]))
+
+  test "a new copy's first push is seeded from a sibling copy on its host", c do
+    {programs, limit} = narrow_host(c)
+    big_commit(c)
+    first = head(c)
+    synced(c, c.copy.(programs, "a"), "r1")
+
+    File.write!(Path.join(c.wt, "a.txt"), "second\n")
+    commit(c, "second")
+    File.write!(limit, "#{div(@big, 8)}")
+    second = c.copy.(programs, "b")
+    synced(c, second, "r2")
+
+    # The new copy took the first copy's commit from it on the host, so its push carried only
+    # what the new commit adds, never the blob.
+    assert assert_checkout(c, second) == ""
+    assert [pushed, seeded] = caf_sync_log(c, second)
+    assert seeded =~ ~r/\A#{first} fetch/
+    assert pushed =~ ~r/\A#{head(c)} push/
+  end
+
+  test "a copy with no usable sibling gets its whole history by its push", c do
+    {programs, limit} = narrow_host(c)
+    big_commit(c)
+    # A sibling folder of the same tree that is no repository: its seed fails.
+    {:ok, {junk, _}} = Copies.tree(c.copy.(programs, "junk"))
+    File.mkdir_p!(junk)
+    File.write!(Path.join(junk, "x.txt"), "x\n")
+
+    # Over the narrow link, a push with nothing to seed from is cut, as before the seed.
+    File.write!(limit, "#{div(@big, 8)}")
+    cut = c.copy.(programs, "a")
+    assert {:ok, :taken} = Copies.take(c.copies, cut, "r1")
+    assert {:refused, {:sync, {:git, :push, _, _}}} = sync(c, cut, "r1")
+
+    # The cut copy has no commit, so it seeds nothing either; the push sends everything.
+    File.rm!(limit)
+    copy = c.copy.(programs, "b")
+    synced(c, copy, "r2")
+    assert assert_checkout(c, copy) == ""
+    assert [pushed] = caf_sync_log(c, copy)
+    assert pushed =~ ~r/\A#{head(c)} push/
+  end
+
   test "GitFallback: a host whose git fails the push refuses the sync, with no fallback", c do
     bad = Path.join(c.dir, "old-git")
     File.write!(bad, "#!#{program!(:sh)}\necho 'git: unknown command' >&2\nexit 1\n")
