@@ -236,9 +236,26 @@ defmodule CodingAgentFramework.Copies.Setup do
   on the host (a timeout, a dropped connection, any end it did not print). The side writes its
   errors to its output, so a step's own last error never follows the side's last line.
 
+  The verdict, `caf-setup: ran` or `caf-setup: skipped`, is the side's last line, printed once
+  the marker is written or matched. After it, the side exits 0 unless a signal ends it first:
+  `flock` or the shell then gives 128 plus the signal, and ssh gives 255 when the side's outer
+  shell is killed on the host. So a verdict with status 0 or 128 and over is read as the
+  verdict, the step done (F-651). A verdict with status 1 to 127 comes from no end of the side,
+  and stays a cut.
+
       iex> alias CodingAgentFramework.Copies.Setup
       iex> Setup.outcome({:ok, %{status: 0, output: "added 3 packages\\ncaf-setup: ran\\n"}}, 1_000)
       {:ok, :ran}
+      iex> Setup.outcome({:ok, %{status: 255, output: "added 3 packages\\ncaf-setup: ran\\n"}}, 1_000)
+      {:ok, :ran}
+      iex> Setup.outcome({:ok, %{status: 255, output: "caf-setup: skipped\\n"}}, 1_000)
+      {:ok, :skipped}
+      iex> Setup.outcome({:ok, %{status: 137, output: "caf-setup: ran\\n"}}, 1_000)
+      {:ok, :ran}
+      iex> Setup.outcome({:ok, %{status: 255, output: "added 3 packages\\n"}}, 1_000)
+      {:cut, {:status, 255, "added 3 packages\\n"}}
+      iex> Setup.outcome({:ok, %{status: 1, output: "caf-setup: ran\\n"}}, 1_000)
+      {:cut, {:status, 1, "caf-setup: ran\\n"}}
       iex> Setup.outcome({:ok, %{status: 3, output: "npm error\\ncaf-setup: failed 1\\n"}}, 1_000)
       {:free, {:exit, 1, "npm error\\ncaf-setup: failed 1\\n"}}
       iex> Setup.outcome({:unknown, {:timeout, 1_000}}, 1_000)
@@ -247,8 +264,8 @@ defmodule CodingAgentFramework.Copies.Setup do
   @spec outcome(term, pos_integer) :: {:ok, :ran | :skipped} | {:free, term} | {:cut, term}
   def outcome({:ok, %{status: status, output: out}}, wait) do
     case {status, last_line(out)} do
-      {0, "caf-setup: ran"} -> {:ok, :ran}
-      {0, "caf-setup: skipped"} -> {:ok, :skipped}
+      {s, "caf-setup: ran"} when s == 0 or s >= 128 -> {:ok, :ran}
+      {s, "caf-setup: skipped"} when s == 0 or s >= 128 -> {:ok, :skipped}
       {75, "caf-setup: lock not taken"} -> {:free, {:lock, wait}}
       {3, "caf-setup: failed " <> code} -> {:free, {:exit, String.to_integer(code), tail(out)}}
       {3, "caf-setup: no_key " <> path} -> {:free, {:no_key, path}}

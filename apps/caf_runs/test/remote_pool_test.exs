@@ -73,16 +73,20 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
 
     # F-629: the own tree's setup step fails as the worktree's file says: `fail-exit` exits 3
     # with a line on its errors, and `fail-status` kills its host side, as a host that ran out of
-    # memory does. F-647: `fail-ssh` kills the side's outer shell, three parents up (the step's
-    # shell, `flock`, the side), so ssh ends 255 with what was printed before it. With none, it
+    # memory does. F-647: `fail-cut` kills the side's outer shell, three parents up (the step's
+    # shell, `flock`, the side), then its own shell, so ssh ends 255 with what was printed
+    # before it and no verdict. F-651: `fail-ssh` kills only the outer shell, and notes it in
+    # `outer-killed`; the step goes on, and ssh ends 255 after the side's verdict. With none, it
     # does nothing.
     ps = program!(:ps)
     up = "p=$PPID; for _ in 1 2; do p=$(#{ps} -o ppid= -p $p); done"
+    killed = Path.join(dir, "outer-killed")
 
     step =
       "if [ -e fail-exit ]; then echo 'npm error 404 Not Found' >&2; exit 3; fi; " <>
         "if [ -e fail-status ]; then echo 'Killed: out of memory' >&2; kill -9 $PPID; fi; " <>
-        "if [ -e fail-ssh ]; then echo 'Connection to b closed'; #{up}; kill -9 $p; fi"
+        "if [ -e fail-cut ]; then echo 'Connection to b closed'; #{up}; kill -9 $p; kill -9 $PPID; fi; " <>
+        "if [ -e fail-ssh ]; then #{up}; kill -9 $p && : > '#{killed}'; fi"
 
     setups = %{
       "p" => %{
@@ -500,17 +504,17 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     end
   end
 
-  # F-647: the host side ends 255, as when ssh loses its connection, after a line of output. The
-  # end line and the note carry the number, and the tail carries the line. The cut keeps the
-  # copy's turn for the step's window, so a rerun is refused `turn_held` with the run that
-  # holds it and the time it is free by.
+  # F-647: the host side ends 255, as when ssh loses its connection, after a line of output and
+  # with no verdict. The end line and the note carry the number, and the tail carries the line.
+  # The cut keeps the copy's turn for the step's window, so a rerun is refused `turn_held` with
+  # the run that holds it and the time it is free by.
   test "StatedEnd: a setup side that ends 255 says its status and tail; a rerun names its until",
        c do
-    File.write!(Path.join(c.wt, "fail-ssh"), "")
+    File.write!(Path.join(c.wt, "fail-cut"), "")
     reason = "setup:app_alpha:status_255"
     stated(c, "toolu_f_ssh", "setup", reason, "Connection to b closed", "wait")
 
-    File.rm!(Path.join(c.wt, "fail-ssh"))
+    File.rm!(Path.join(c.wt, "fail-cut"))
     job = "run-toolu_f_ssh2-1"
     asked = System.os_time(:millisecond)
     assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_f_ssh2", ": suite")
@@ -524,6 +528,25 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     {:ok, at, 0} = DateTime.from_iso8601(until)
     assert DateTime.to_unix(at, :millisecond) > asked + 20_000
     refute out =~ "started on"
+  end
+
+  # F-651, `CopySetup.tla`'s `LoseStatus`: the side's outer shell is killed on the host, and the
+  # step goes on to write its marker and print `caf-setup: ran`. ssh ends 255 with that line
+  # last. The step is done: the run starts, and the turn goes back, so a rerun at once is not
+  # refused `turn_held`. Its marker holds the digest, so its step is skipped.
+  test "a setup side whose status is lost after its verdict reads as ran; a rerun is not held",
+       c do
+    no_beat(c, "a")
+    File.write!(Path.join(c.wt, "fail-ssh"), "")
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f_lost", ": suite")
+    assert File.exists?(Path.join(c.dir, "outer-killed"))
+    assert out =~ "caf-run: started on b (job run-toolu_f_lost-1)\n"
+    refute out =~ "not run"
+
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_f_lost2", ": suite")
+    assert out =~ "caf-run: started on b (job run-toolu_f_lost2-1)\n"
+    refute out =~ "turn_held"
   end
 
   test "StatedEnd: a sync that fails on the granted host says its stage and tail", c do

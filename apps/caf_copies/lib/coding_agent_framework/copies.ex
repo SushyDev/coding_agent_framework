@@ -239,7 +239,7 @@ defmodule CodingAgentFramework.Copies do
   host's variables (`Held.context/4`'s `env`); `:reaper`.
 
   Answers `{:ok, :ran}` or `{:ok, :skipped}` (its marker held the digest), the turn still the
-  run's. Otherwise `{:refused, {:setup, tree, reason}}`, the turn settled as after a sync: a
+  run's, also when the side's verdict came with a lost status (`Setup.outcome/2`). Otherwise `{:refused, {:setup, tree, reason}}`, the turn settled as after a sync: a
   side that has exited (`{:exit, status, tail}`, `{:no_key, path}`, `{:lock, ms}`, `{:marker,
   tail}`) gives it back, and one that may still run (`{:timeout, ms}` or another cut) keeps it
   until it can no longer take the lock. A copy with no tree, or a host that lacks a program
