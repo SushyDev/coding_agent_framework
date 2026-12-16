@@ -47,8 +47,13 @@ defmodule CodingAgentFramework.Config do
     a forward's ssh's. Its programs are found when work is placed there
     (`CodingAgentFramework.Hosts`). An entry may say `awake: true` (F-663): its host is kept
     awake while caf's work runs there, with its `caffeinate`, and a host without one takes no
-    work; a value that is not a boolean is `{:bad, :hosts, {name, :awake}}`. None by default;
-    a host that is not one is refused `{:bad, :hosts, {:not_a_host, name}}`;
+    work; a value that is not a boolean is `{:bad, :hosts, {name, :awake}}`. An entry may name
+    `copies_max`, the most copies the host keeps (100 by default), and `copies_floor`, the
+    fewest bytes free in its `dir` (20 GiB by default): before a new copy's sync, its run
+    evicts the host's copies, oldest last use first, while either is passed (F-667,
+    `Hosts.copies/1`); out of shape, `{:bad, :hosts, {name, :copies_max}}` or
+    `:copies_floor`. None by default; a host that is not one is refused `{:bad, :hosts,
+    {:not_a_host, name}}`;
 
         iex> mac = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
@@ -1350,7 +1355,7 @@ defmodule CodingAgentFramework.Config do
 
       {name, %{host: %Host{name: name, reach: {:ssh, _, _}}, dir: "/" <> _} = decl}
       when not is_map_key(decl, :pool) or is_boolean(decl.pool) ->
-        bad_has(name, decl) || bad_awake(name, decl) ||
+        bad_has(name, decl) || bad_awake(name, decl) || bad_copies(name, decl) ||
           outside_caf_home(name, Hosts.declare(decl))
 
       {name, _} ->
@@ -1369,6 +1374,11 @@ defmodule CodingAgentFramework.Config do
   # F-663: an `awake` out of type would read as false, and the host would sleep under its work.
   defp bad_awake(name, decl) do
     if Map.get(decl, :awake, false) not in [true, false], do: {name, :awake}
+  end
+
+  # F-667: a host's copy bounds, as `Hosts.copies/1` checks them.
+  defp bad_copies(name, decl) do
+    with {:refused, key} <- Hosts.copies(decl), do: {name, key}, else: (_ -> nil)
   end
 
   # F-613: only the pool's grant reads a host's labels, so a host outside the pool names none.

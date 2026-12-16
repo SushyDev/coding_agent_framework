@@ -7,7 +7,9 @@ defmodule CodingAgentFramework.Copies.Table do
   `starting` (the caller is sending its start), or `cut` (a cut sync's turn, kept until `until`,
   wall-clock ms, when its host side can no longer take the lock). `holder` names the run that
   holds the turn. `sent` is every path a sync may have written into the copy, NUL-separated, each
-  relative to the group's folder: `<tree>/<path>` (F-615).
+  relative to the group's folder: `<tree>/<path>` (F-615). `used` is the copy's last use,
+  wall-clock ms: its last sync that completed, or its last start (F-667); none for a copy made
+  before it was kept. Eviction removes the oldest first.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Copies.Table.open(path)
@@ -17,13 +19,15 @@ defmodule CodingAgentFramework.Copies.Table do
 
   alias CodingAgentFramework.Store
 
-  @columns ~w(host project name holder state until sent)a
+  @columns ~w(host project name holder state until sent used)a
   @schema """
   CREATE TABLE IF NOT EXISTS copies (
     host TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL, holder TEXT,
-    state TEXT NOT NULL, until INTEGER, sent TEXT NOT NULL,
+    state TEXT NOT NULL, until INTEGER, sent TEXT NOT NULL, used INTEGER,
     PRIMARY KEY (host, project, name));
   """
+  # A file made before F-667 gains its last use.
+  @added [copies: ["used INTEGER"]]
 
   @type db :: Store.db()
   @type key :: {String.t(), String.t(), String.t()}
@@ -55,7 +59,7 @@ defmodule CodingAgentFramework.Copies.Table do
 
   @doc "Opens (and creates) the file at `path`, with the table."
   @spec open(String.t()) :: {:ok, db} | {:refused, term}
-  def open(path), do: Store.open(path, @schema)
+  def open(path), do: Store.open(path, @schema, added: @added)
 
   @doc "The row of `key`, or nil."
   @spec get(db, key) :: map | nil
@@ -83,6 +87,23 @@ defmodule CodingAgentFramework.Copies.Table do
   def live(db, project, name),
     do: select(db, "project = ?1 AND name = ?2 AND state != 'free'", [project, name])
 
+  @doc """
+  Every row of `host`, without `sent`: what an eviction picks from, and what the guards of a
+  take and of a removal read (F-667).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "host.db")
+      iex> alias CodingAgentFramework.Copies.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> Table.put(db, {"h1", "p", "w"}, %{state: "free", used: 7})
+      iex> Table.put(db, {"h2", "p", "w"}, %{state: "free"})
+      iex> Enum.map(Table.of_host(db, "h1"), &{&1.name, &1.used})
+      [{"w", 7}]
+  """
+  @spec of_host(db, String.t()) :: [map]
+  def of_host(db, host),
+    do:
+      Store.select(db, "copies", @columns -- [:sent], "host = ?1 ORDER BY project, name", [host])
+
   @doc "The first `n` rows by host, project and name, without `sent`: a view's bounded read."
   @spec first(db, pos_integer) :: [map]
   def first(db, n) do
@@ -90,7 +111,7 @@ defmodule CodingAgentFramework.Copies.Table do
     Store.select(db, "copies", @columns -- [:sent], where, [n])
   end
 
-  @doc "Writes row `key` with `fields` (`holder`, `state`, `until`, `sent`)."
+  @doc "Writes row `key` with `fields` (`holder`, `state`, `until`, `sent`, `used`)."
   @spec put(db, key, map) :: :ok
   def put(db, {host, project, name}, fields) do
     Store.upsert(db, "copies",
@@ -100,7 +121,8 @@ defmodule CodingAgentFramework.Copies.Table do
       holder: fields[:holder],
       state: fields.state,
       until: fields[:until],
-      sent: fields[:sent] || ""
+      sent: fields[:sent] || "",
+      used: fields[:used]
     )
   end
 

@@ -340,7 +340,7 @@ in
         etc=${nixosOn.config.system.build.etc}/etc/caf-host
         [ "$(cat $etc/locale)" = C.UTF-8 ] || { echo "locale file reads: $(cat $etc/locale)" >&2; exit 1; }
         grep -qx "$(printf 'os\tLinux')" $etc/programs || { echo "no os line" >&2; exit 1; }
-        for n in sh mkdir rm flock rsync git dtach env ps kill sleep tail head wc nc locale mv systemd-run; do
+        for n in sh mkdir rm flock rsync git dtach env ps kill sleep tail head wc nc locale mv df systemd-run; do
           grep -qx "$(printf '%s\t/etc/profiles/per-user/caf/bin/%s' $n $n)" $etc/programs \
             || { echo "programs file lacks $n" >&2; exit 1; }
         done
