@@ -184,12 +184,18 @@ defmodule CodingAgentFramework.MailboxTypedTest do
     text = String.duplicate("x", Transport.Typed.bound())
     {:ok, {:queued, long}} = Mailbox.message(mailbox, "d1", "main", text)
 
-    assert {:ok, %{status: "queued", attempt: ~s(["too_long","no_home"])}} =
+    # A pass while main's start still reads running writes `running` as the attempt, and only a
+    # later pass types: each look cues the Mailbox, as the app's session reader would, and only
+    # the attempt that types ends the wait (F-666).
+    assert {:ok, %{status: "queued"}} =
              await(
                fn ->
-                 Mailbox.status(mailbox, 0)
+                 cued(mailbox, %{topic: "sessions:test:work", ids: []})
                  row = Table.get(ctx.mtable, long)
-                 if row.attempt, do: {:ok, row}, else: row
+
+                 if row.attempt == ~s(["too_long","no_home"]),
+                   do: {:ok, row},
+                   else: {:not_yet, row}
                end,
                scaled(5_000)
              )
