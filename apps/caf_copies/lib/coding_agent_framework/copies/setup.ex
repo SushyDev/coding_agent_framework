@@ -209,23 +209,28 @@ defmodule CodingAgentFramework.Copies.Setup do
   @doc """
   The words `env` runs on the host for `step`: the variables `env` gives, then the host side,
   which waits at most `wait` ms for the group's `lock`. `paths` are the host's programs
-  (`needs/0`), `tree` the tree's folder and `group` the group's folder on the host.
+  (`needs/0`), `tree` the tree's folder and `group` the group's folder on the host. `awake`
+  goes between the variables and the host side: an `awake` host's
+  `CodingAgentFramework.Host.awake_argv/3` (F-663), none by default.
   """
   @spec words(
           map,
           planned,
           %{tree: String.t(), group: String.t(), lock: String.t()},
           pos_integer,
-          [{String.t(), String.t()}]
+          [{String.t(), String.t()}],
+          [String.t()]
         ) :: [String.t()]
-  def words(paths, step, at, wait, env) do
+  def words(paths, step, at, wait, env, awake \\ []) do
     secs = :erlang.float_to_binary(wait / 1000, decimals: 3)
     marker = marker(at.group, step)
     side = [paths.mkdir, paths.flock, paths.sh, at.lock, secs, @step, marker]
     inner = [paths.git, paths.rm, paths.mv, at.tree, step.dir, fingerprint(step)]
     keys = ["#{length(step.key)}" | step.key]
     pairs = for {name, value} <- env, do: "#{name}=#{value}"
-    pairs ++ [paths.sh, "-c", @host_side, "caf-setup"] ++ side ++ inner ++ keys ++ step.argv
+
+    pairs ++
+      awake ++ [paths.sh, "-c", @host_side, "caf-setup"] ++ side ++ inner ++ keys ++ step.argv
   end
 
   @doc """

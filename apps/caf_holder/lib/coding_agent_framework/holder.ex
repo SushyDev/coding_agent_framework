@@ -50,6 +50,11 @@ defmodule CodingAgentFramework.Holder do
              "/run/bin/dtach", "-n", "/tmp/agents/alpha.sock", "-E", "-z", "-r", "winch",
              "/run/bin/claude"]}
 
+  On an `awake` host (F-663), dtach holds the program behind `Host.awake_argv/3`: a shell that
+  starts `caffeinate -i -s -w` on its own pid, then execs the program. The program is still
+  dtach's child, with the pid, the process group and the terminal it would have without it,
+  and the host stays awake exactly while it runs.
+
   Two callers holding one name at once are serialized by dtach itself: the second `dtach -n`
   finds the path bound and is refused. The host's one writer is meant to be the only caller.
   """
@@ -57,7 +62,17 @@ defmodule CodingAgentFramework.Holder do
   alias CodingAgentFramework.{Host, Programs, Shell}
 
   @enforce_keys [:host, :dir, :dtach, :sh, :env, :rm]
-  defstruct [:host, :dir, :dtach, :sh, :env, :rm, systemd_run: nil, timeout: 5_000]
+  defstruct [
+    :host,
+    :dir,
+    :dtach,
+    :sh,
+    :env,
+    :rm,
+    systemd_run: nil,
+    caffeinate: nil,
+    timeout: 5_000
+  ]
 
   @type t :: %__MODULE__{
           host: Host.t(),
@@ -67,6 +82,7 @@ defmodule CodingAgentFramework.Holder do
           env: String.t(),
           rm: String.t(),
           systemd_run: String.t() | nil,
+          caffeinate: String.t() | nil,
           timeout: pos_integer
         }
   @type state :: :live | :stale | :absent
@@ -103,11 +119,13 @@ defmodule CodingAgentFramework.Holder do
 
   @doc """
   A holder of sockets in `dir` on the host of `programs`, which must name its dtach, sh, env and
-  rm, and its systemd_run on a host whose `scope` is `:systemd_user`. Nothing runs. Option: `:timeout` (ms per shell run, default 5 s).
+  rm, its systemd_run on a host whose `scope` is `:systemd_user`, and its caffeinate on an
+  `awake` host. Nothing runs. Option: `:timeout` (ms per shell run, default 5 s).
   """
   @spec new(Programs.t(), String.t(), keyword) :: {:ok, t} | {:refused, {:no_program, list}}
   def new(%Programs{host: host} = programs, dir, opts \\ []) do
-    with {:ok, paths} <- Programs.take(programs, @programs ++ scoped(host)),
+    with {:ok, paths} <-
+           Programs.take(programs, @programs ++ scoped(host) ++ Host.awake_needs(host)),
          do: {:ok, struct!(__MODULE__, [host: host, dir: dir] ++ Map.to_list(paths) ++ opts)}
   end
 
@@ -146,7 +164,8 @@ defmodule CodingAgentFramework.Holder do
 
   @doc """
   The command `hold/4` runs on the host for `name`, `argv` and the environment `env`: the
-  host's `env -i`, each variable, then `dtach -n`, all under `systemd-run` on a scoped host. Pure; `CodingAgentFramework.Shell.command/3`
+  host's `env -i`, each variable, then `dtach -n`, all under `systemd-run` on a scoped host, and
+  `argv` behind `Host.awake_argv/3` on an `awake` host. Pure; `CodingAgentFramework.Shell.command/3`
   shows it as a remote host runs it.
   """
   @spec hold_argv(t, String.t(), [String.t()], [{String.t(), String.t()}]) ::
@@ -157,7 +176,9 @@ defmodule CodingAgentFramework.Holder do
          do:
            {:ok,
             scope(h, name) ++
-              [h.env, "-i" | assignments] ++ [h.dtach, "-n", path | @flags] ++ argv}
+              [h.env, "-i" | assignments] ++
+              [h.dtach, "-n", path | @flags] ++
+              Host.awake_argv(h.host, h.sh, h.caffeinate) ++ argv}
   end
 
   @doc """

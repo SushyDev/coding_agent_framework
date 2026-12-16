@@ -2512,8 +2512,9 @@ The module makes a system user of the framework's own, `caf`, and the framework 
 on the host as that user: its programs come from that user's own profile, at the versions
 devenv tests, and its config and data live under that user's home. That profile is the user's
 whole `PATH`, for its ssh commands and its own systemd units alike, so a program missing from
-it is missing, never found at the host's version; the module links into it alone the two the
-system must provide, `systemd-run` on NixOS and `sysctl` on macOS (F-383). The module changes nothing
+it is missing, never found at the host's version; the module links into it alone the ones the
+system must provide, `systemd-run` on NixOS and `sysctl` and `caffeinate` on macOS (F-383,
+F-663). The module changes nothing
 of the host's other users (their `PATH`, shell, git or editor config) and none of the services
 the host runs, and its checks show it: turning it on adds nothing to the system's packages, and
 every user, `/etc` file and systemd unit it adds is its own. The operator runs the flake's
@@ -2552,6 +2553,17 @@ the entry's `env` names a `PATH` of its own: that `PATH` is not searched for the
 held programs still run with it. Its entry's `locale` must be the published one, `C.UTF-8`. What a job there reaches on
 the workstation (a database that listens only on a Unix socket here, a TCP port) still comes to
 it through the ssh connection, as the job's forwards (F-330), until those go (F-374).
+
+A macOS host that idle-sleeps, or throttles its network, while work runs there slows a copy's
+sync until it times out. An entry with `awake: true` keeps its host awake while caf's work runs
+there (F-663): each held program, and each host side of a copy's sync, fetch or setup step,
+runs beside `caffeinate -i -s -w <pid>` on its own pid (`Host.awake_argv/3`). A shell starts
+caffeinate in the background on its own pid, then execs the program, so the program keeps the
+pid, process group, terminal, exit status and signals it has without it, and caffeinate ends
+when that pid ends. A held program's record, its end and a cut therefore read as before. Such a
+host's programs include `caffeinate`, and a host without it is refused `{:no_program, host,
+[:caffeinate]}` at the placement, never run without it. An entry without `awake` runs as
+before.
 
 The workstation runs as `caf` too (F-467). All of the framework's data there belongs to that
 user: the Claude account homes, the checkouts and every worktree, `caf.db`, the agents'

@@ -20,6 +20,12 @@ defmodule CodingAgentFramework.Host do
   `systemd-run --user --scope`, so a stop of the app's own systemd unit does not end them. The
   host's config says it; nothing detects it.
 
+  A host may be `awake` (F-663): each process the framework starts there for work, a held
+  program and each host side of a copy's sync or setup step, then runs beside
+  `caffeinate -i -s -w <pid>` (`awake_argv/3`), so a macOS host neither idle-sleeps nor
+  throttles its network while it runs. `false` by default; the host's declaration says it
+  (`CodingAgentFramework.Hosts`), and nothing detects it.
+
   A host reached over ssh names its `locale` (F-332), a UTF-8 locale it has: `"C.UTF-8"`
   unless given, which Linux (glibc 2.35 and later) and macOS both have. A command over a
   non-interactive ssh starts with an empty `LANG`, so its locale would be `C`, and every
@@ -29,14 +35,14 @@ defmodule CodingAgentFramework.Host do
 
       iex> CodingAgentFramework.Host.local("laptop", "/run/bin/kill")
       %CodingAgentFramework.Host{name: "laptop", reach: :local, kill: "/run/bin/kill", options: [],
-        scope: :none, locale: nil}
+        scope: :none, locale: nil, awake: false}
 
       iex> CodingAgentFramework.Host.local("box", "/run/bin/kill", scope: :systemd_user).scope
       :systemd_user
 
       iex> CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "agent@box", "/run/bin/kill")
       %CodingAgentFramework.Host{name: "box", reach: {:ssh, "/run/bin/ssh", "agent@box"},
-        kill: "/run/bin/kill", options: [], scope: :none, locale: "C.UTF-8"}
+        kill: "/run/bin/kill", options: [], scope: :none, locale: "C.UTF-8", awake: false}
 
       iex> CodingAgentFramework.Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill",
       ...>   locale: "en_US.UTF-8").locale
@@ -49,7 +55,7 @@ defmodule CodingAgentFramework.Host do
   """
 
   @enforce_keys [:name, :reach, :kill]
-  defstruct [:name, :reach, :kill, options: [], scope: :none, locale: nil]
+  defstruct [:name, :reach, :kill, options: [], scope: :none, locale: nil, awake: false]
 
   @type reach :: :local | {:ssh, ssh_path :: String.t(), destination :: String.t()}
   @type scope :: :none | :systemd_user
@@ -59,7 +65,8 @@ defmodule CodingAgentFramework.Host do
           kill: String.t(),
           options: [String.t()],
           scope: scope,
-          locale: String.t() | nil
+          locale: String.t() | nil,
+          awake: boolean
         }
 
   @scopes [:none, :systemd_user]
@@ -69,6 +76,14 @@ defmodule CodingAgentFramework.Host do
   @caf_path "/etc/profiles/per-user/caf/bin"
   # The module's default homes of `caf`: NixOS's, then nix-darwin's.
   @caf_homes ["/var/lib/caf", "/Users/caf"]
+  # $1 caffeinate; then the command, exec'd so it keeps this shell's pid, which caffeinate
+  # waits on. caffeinate reads none of the command's input and writes none of its output, so a
+  # dtach terminal or an ssh channel closes when the command ends, not when caffeinate does.
+  @awake ~S"""
+  c=$1; shift
+  "$c" -i -s -w $$ </dev/null >/dev/null 2>&1 &
+  exec "$@"
+  """
 
   @doc "The scopes a host may name: `:none` and `:systemd_user`."
   @spec scopes() :: [scope]
@@ -134,6 +149,46 @@ defmodule CodingAgentFramework.Host do
         "--expand-environment=no",
         "--unit=" <> unit
       ]
+
+  @doc """
+  The words that start a command on `host` under a sleep-preventing assertion for exactly the
+  command's life (F-663), `sh` and `caffeinate` being the host's: none on a host that is not
+  `awake`. Put before a command's words, they run `sh`, which starts `caffeinate -i -s -w` on
+  its own pid in the background, then execs the command. So the command keeps that pid, its
+  process group, its exit status and its signals, and caffeinate ends once that pid ends. `-i`
+  keeps the system from idle sleep, and `-s` from any sleep while on AC power.
+
+  caffeinate waits beside the command rather than wrapping it (`caffeinate -i -s <command>`):
+  a wrapped command is caffeinate's child, so a held program's recorded pid would be
+  caffeinate's, a signal to that pid would miss the command, and its exit status would be
+  whatever caffeinate answers.
+
+      iex> host = CodingAgentFramework.Host.ssh("mac", "/run/bin/ssh", "mac", "/run/bin/kill")
+      iex> CodingAgentFramework.Host.awake_argv(host, "/bin/sh", "/usr/bin/caffeinate")
+      []
+      iex> [sh, "-c", _script, "caf-awake", c] =
+      ...>   CodingAgentFramework.Host.awake_argv(%{host | awake: true}, "/bin/sh", "/usr/bin/caffeinate")
+      iex> {sh, c}
+      {"/bin/sh", "/usr/bin/caffeinate"}
+  """
+  @spec awake_argv(t, String.t() | nil, String.t() | nil) :: [String.t()]
+  def awake_argv(%__MODULE__{awake: false}, _sh, _caffeinate), do: []
+
+  def awake_argv(%__MODULE__{awake: true}, sh, caffeinate)
+      when is_binary(sh) and is_binary(caffeinate),
+      do: [sh, "-c", @awake, "caf-awake", caffeinate]
+
+  @doc """
+  The programs an `awake` host's work needs beside the rest (F-663): `[:caffeinate]`, or none.
+
+      iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill")
+      iex> {CodingAgentFramework.Host.awake_needs(host),
+      ...>  CodingAgentFramework.Host.awake_needs(%{host | awake: true})}
+      {[], [:caffeinate]}
+  """
+  @spec awake_needs(t) :: [atom]
+  def awake_needs(%__MODULE__{awake: true}), do: [:caffeinate]
+  def awake_needs(%__MODULE__{}), do: []
 
   @doc """
   The variables that set `host`'s locale (F-332): `LC_ALL` and `LANG`, or none on a host with

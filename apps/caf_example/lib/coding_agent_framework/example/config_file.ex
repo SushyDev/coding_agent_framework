@@ -109,7 +109,9 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `needs.has` is matched against; `Config.new/1` refuses labels out of shape as `{:bad,
     :hosts, {name, :has}}` and a needed label no pool host names as `{:bad, :heavy, {:unmet,
     label, i}}`, and labels, or a named host, that no one pool host meets together as
-    `{:bad, :heavy, {:no_fit, %{host:, has:}, i}}` (F-618). A `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
+    `{:bad, :heavy, {:no_fit, %{host:, has:}, i}}` (F-618). Any host may say `"awake": true`
+    (F-663): a macOS host kept awake by its `caffeinate` while caf's work runs there
+    (`Hosts`). A `pool` or `awake` that is not a boolean is `{key, :not_a_boolean}`, and a `postgres`
     that is not absolute `{key, :not_absolute}`.
   - `pool`: the pool hosts' beat (F-368), `Hosts.pool/1`'s keys: `revision`, the flake
     revision every pool host should run (required once a host is a pool host), and the bounds
@@ -173,7 +175,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   @git ~w(name email signing_key)
   @launch ~w(claude model home path term lang user)
   @scheduler ~w(resources lease job_lease heavy)
-  @host ~w(ssh dir locale slots pool postgres has)
+  @host ~w(ssh dir locale slots pool postgres has awake)
   # The pool hosts' beat (F-368), `Hosts.pool/1`'s keys: each key's atom.
   @pool Map.new(
           ~w(revision interval timeout expiry cpu memory level lost)a,
@@ -413,11 +415,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
          {:ok, slots} <- positive(h, "slots", 1, at),
          {:ok, pool} <- pool(Map.get(h, "pool"), at <> "pool"),
          :ok <- pool_slots(h, pool, at),
-         {:ok, postgres} <- postgres(h, at) do
+         {:ok, postgres} <- postgres(h, at),
+         {:ok, awake} <- awake(Map.get(h, "awake"), at <> "awake") do
       # F-613: a pool host's labels; `Config.new/1` checks their shape.
       has = if Map.has_key?(h, "has"), do: %{has: h["has"]}, else: %{}
       decl = Map.merge(%{ssh: ssh, dir: dir, slots: slots}, Map.merge(pool, postgres))
-      decl = Map.merge(decl, has)
+      decl = decl |> Map.merge(has) |> Map.merge(awake)
 
       case Map.get(h, "locale") do
         nil -> {:ok, Map.put(decl, :opts, [])}
@@ -470,7 +473,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp host(name, h, home, programs) do
     opts = [options: ToolHome.ssh_options(home)] ++ h.opts
     decl = %{host: Host.ssh(name, programs.ssh, h.ssh, programs.kill, opts), dir: h.dir}
-    Map.merge(decl, Map.take(h, [:pool, :postgres, :has]))
+    Map.merge(decl, Map.take(h, [:pool, :postgres, :has, :awake]))
   end
 
   # Each host's slot, `{"slot", name}` in the `Scheduler`'s resources (F-292). A pool host has
@@ -542,6 +545,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp pool(nil, _at), do: {:ok, %{}}
   defp pool(pool, _at) when is_boolean(pool), do: {:ok, %{pool: pool}}
   defp pool(_, at), do: {:refused, {at, :not_a_boolean}}
+
+  # F-663: a host kept awake while caf's work runs there.
+  defp awake(nil, _at), do: {:ok, %{}}
+  defp awake(awake, _at) when is_boolean(awake), do: {:ok, %{awake: awake}}
+  defp awake(_, at), do: {:refused, {at, :not_a_boolean}}
 
   # A pool entry's database, both keys lists of strings, empty ones too; `Runs.heavy/1` checks
   # the shape (both empty, F-411, or paths relative and the program absolute), and that only a
@@ -837,10 +845,11 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     do: for(name <- @ca_names, absolute?(env[name]), into: %{}, do: {name, env[name]})
 
   # `systemd-run` is the host's own, never devenv's (`CodingAgentFramework.Host`'s `scope`), so
-  # it is taken only when the environment names it.
+  # it is taken only when the environment names it. caffeinate is only ever an `awake` remote
+  # host's own (F-663), never this machine's.
   defp programs(env) do
     vars =
-      for name <- Programs.names() -- [:systemd_run],
+      for name <- Programs.names() -- [:systemd_run, :caffeinate],
           do: {name, "CAF_" <> String.upcase(to_string(name))}
 
     case for({_, var} <- vars, not absolute?(env[var]), do: var) do

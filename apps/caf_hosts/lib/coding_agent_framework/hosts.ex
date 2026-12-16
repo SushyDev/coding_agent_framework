@@ -31,6 +31,13 @@ defmodule CodingAgentFramework.Hosts do
     * a published locale that is not its entry's: `{:refused, {:other_locale, host, locale,
       published}}`.
 
+  **An awake host** (F-663): an entry with `awake: true` keeps its macOS host from sleeping
+  while caf's work runs there. Its host is `awake` (`CodingAgentFramework.Host.awake_argv/3`),
+  so each held program and each host side of a copy's sync or setup step runs beside
+  `caffeinate -i -s -w <pid>`, and its programs include `caffeinate`. A host that lacks it is
+  refused `{:refused, {:no_program, host, [:caffeinate]}}` at the placement, like any missing
+  program; nothing runs there without it. An entry without `awake` runs as before.
+
   A host that was away or lacking is found again on its next placement, so it joins once it
   answers with every program, with no restart. A placement on a ready host finds it again too,
   since only a find tells that the host still answers: that is one ssh per placement, and one
@@ -119,15 +126,20 @@ defmodule CodingAgentFramework.Hosts do
 
   @doc """
   The programs work needs on `host`: one list for every kind of work, with `systemd_run` on a
-  host whose `scope` is `:systemd_user`.
+  host whose `scope` is `:systemd_user`, and `caffeinate` on an `awake` host (F-663).
 
       iex> host = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
       iex> :dtach in CodingAgentFramework.Hosts.needs(host)
       true
+      iex> {:caffeinate in CodingAgentFramework.Hosts.needs(host),
+      ...>  :caffeinate in CodingAgentFramework.Hosts.needs(%{host | awake: true})}
+      {false, true}
   """
   @spec needs(Host.t()) :: [Programs.name()]
-  def needs(%Host{scope: :systemd_user}), do: @needs ++ [:systemd_run]
-  def needs(%Host{}), do: @needs
+  def needs(%Host{} = host), do: @needs ++ scoped(host) ++ Host.awake_needs(host)
+
+  defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run]
+  defp scoped(%Host{}), do: []
 
   @doc """
   Starts the part. Options: `:hosts`, each host's name to `%{host: host, dir: dir}`, `host`
@@ -135,7 +147,9 @@ defmodule CodingAgentFramework.Hosts do
   optionally `env`, the environment every program held there runs in before its own, and
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
-  `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`);
+  `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`),
+  and `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
+  left out, and any other value stops the start with `{:refused, {:awake, name}}`);
   `:retry` (ms); `:facts`, the absolute directory on a pool host reached as `caf` its programs and
   locale are read from (`/etc/caf-host` unless given; a test names a stand-in). With a pool
   host: `:dir`, a directory of this machine of the part's own, and
@@ -236,7 +250,8 @@ defmodule CodingAgentFramework.Hosts do
   host module, so an entry whose ssh destination names no user reaches it as `caf`
   (`CodingAgentFramework.Host.as_caf/1`). An entry reached as `caf` runs with `PATH` set to
   caf's profile, before the rest of its `env`, unless its `env` names a `PATH`. Any other
-  entry stays as it is: one that names its own user, and a host without `pool: true`.
+  entry stays as it is: one that names its own user, and a host without `pool: true`. An entry
+  with `awake: true` makes its host `awake` (F-663).
 
       iex> alias CodingAgentFramework.{Host, Hosts}
       iex> host = Host.ssh("box", "/run/bin/ssh", "box", "/run/bin/kill")
@@ -245,8 +260,14 @@ defmodule CodingAgentFramework.Hosts do
       {{:ssh, "/run/bin/ssh", "caf@box"}, [{"PATH", "/etc/profiles/per-user/caf/bin"}]}
       iex> Hosts.declare(%{host: host, dir: "/srv/caf"}).host.reach
       {:ssh, "/run/bin/ssh", "box"}
+      iex> {Hosts.declare(%{host: host, dir: "/srv/caf"}).host.awake,
+      ...>  Hosts.declare(%{host: host, dir: "/srv/caf", awake: true}).host.awake}
+      {false, true}
   """
   @spec declare(map) :: map
+  def declare(%{awake: true, host: %Host{awake: false} = host} = decl),
+    do: declare(%{decl | host: %{host | awake: true}})
+
   def declare(%{pool: true, host: host} = decl) do
     decl = %{decl | host: Host.as_caf(host)}
     env = Map.get(decl, :env, [])
@@ -457,10 +478,20 @@ defmodule CodingAgentFramework.Hosts do
     s = %{decls: decls, retry: Keyword.get(opts, :retry, @retry), kept: %{}, pool: nil, db: nil}
     s = Map.put(s, :facts, Keyword.get(opts, :facts, @facts))
 
-    case pool_hosts(decls) do
-      [] -> {:ok, s}
-      _pool -> open_pool(s, opts)
+    # An `awake` that is not a boolean would otherwise read as false, and the host would sleep.
+    case {bad_awake(decls), pool_hosts(decls)} do
+      {name, _} when is_binary(name) -> {:stop, {:refused, {:awake, name}}}
+      {nil, []} -> {:ok, s}
+      {nil, _pool} -> open_pool(s, opts)
     end
+  end
+
+  defp bad_awake(decls) do
+    decls
+    |> Enum.sort()
+    |> Enum.find_value(fn {name, decl} ->
+      if Map.get(decl, :awake, false) not in [true, false], do: name
+    end)
   end
 
   # Only a part with a pool host opens its file, so nothing changes for a config without one.

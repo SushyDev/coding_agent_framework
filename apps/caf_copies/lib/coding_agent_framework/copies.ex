@@ -78,6 +78,12 @@ defmodule CodingAgentFramework.Copies do
   `:lock_wait`. The workstation's rsync reaches it through a local stand-in for ssh, so both go
   through the same host side.
 
+  **An awake host** (F-663, `CodingAgentFramework.Host.awake_argv/3`): each host side of a sync
+  (the push's receive-pack, the reset, the git config's write, the rsync's server), of a fetch
+  and of a setup step runs beside `caffeinate -i -s -w` on its own pid, so the host stays awake
+  while it runs. A sync or a setup on such a host whose programs name no `caffeinate` is
+  refused `{:no_program, [:caffeinate]}` before anything is sent.
+
       {:ok, copies} = Copies.start_link(dir: dir, programs: programs)
       copy = %{programs: host_programs, dir: "/srv/caf", project: "web", name: "fix-login", tree: "web"}
       {:ok, :taken} = Copies.take(copies, copy, "job-7")
@@ -271,10 +277,12 @@ defmodule CodingAgentFramework.Copies do
 
     with {:ok, {path, lock}} <- tree(copy),
          {:ok, {group, _lock}} <- place(copy),
-         {:ok, paths} <- Programs.take(copy.programs, Setup.needs()),
+         needs = Setup.needs() ++ Host.awake_needs(copy.programs.host),
+         {:ok, paths} <- Programs.take(copy.programs, needs),
          {:ok, _} <- call(copies, {:begin, key(copy), run, until, copy.tree, :keep}) do
       at = %{tree: path, group: group, lock: lock}
-      words = Setup.words(paths, step, at, wait, Keyword.get(opts, :env, []))
+      env = Keyword.get(opts, :env, [])
+      words = Setup.words(paths, step, at, wait, env, awake(copy.programs))
       run_opts = [timeout: timeout] ++ Keyword.take(opts, [:reaper])
 
       {how, answer} =
@@ -418,8 +426,8 @@ defmodule CodingAgentFramework.Copies do
 
   defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
 
-  defp host_needs(%Host{reach: :local}), do: @host_needs
-  defp host_needs(%Host{}), do: @host_needs ++ [:head, :mv]
+  defp host_needs(%Host{reach: :local} = host), do: @host_needs ++ Host.awake_needs(host)
+  defp host_needs(%Host{} = host), do: @host_needs ++ [:head, :mv] ++ Host.awake_needs(host)
 
   @doc """
   The variables every job, service and copy-side git on `copy`'s host runs with (F-358): on a
@@ -494,9 +502,10 @@ defmodule CodingAgentFramework.Copies do
   defp put_git_config(copy, text, opts) do
     %{sh: sh, mkdir: mkdir, head: head, mv: mv} = copy.programs.paths
     dir = Path.dirname(git_config_path(copy.dir))
-    args = ["-c", @put_config, "caf-copies", mkdir, head, mv, dir, "#{byte_size(text)}"]
+    words = [sh, "-c", @put_config, "caf-copies", mkdir, head, mv, dir, "#{byte_size(text)}"]
+    [program | args] = awake(copy.programs) ++ words
 
-    case Shell.run(copy.programs.host, sh, args, Keyword.put(opts, :input, text)) do
+    case Shell.run(copy.programs.host, program, args, Keyword.put(opts, :input, text)) do
       {:ok, %{status: 0}} -> :ok
       {:ok, %{status: s, output: out}} -> {:free, {:git_config, s, String.slice(out, -400, 400)}}
       other -> {:free, {:git_config, other}}
@@ -866,7 +875,7 @@ defmodule CodingAgentFramework.Copies do
     %{sh: sh, mkdir: mkdir, flock: flock, rsync: rsync} = programs.paths
     secs = :erlang.float_to_binary(wait / 1000, decimals: 3)
     words = [sh, "-c", @host_side, "caf-copies", mkdir, flock, rsync, path, lock, secs]
-    Shell.remote_line(programs.host, words)
+    Shell.remote_line(programs.host, awake(programs) ++ words)
   end
 
   # A git step's host side as one line for a remote shell (git push's `--receive-pack`).
@@ -879,8 +888,13 @@ defmodule CodingAgentFramework.Copies do
     %{sh: sh, mkdir: mkdir, flock: flock, git: git, env: env} = programs.paths
     secs = :erlang.float_to_binary(at.wait / 1000, decimals: 3)
     side = [mkdir, flock, sh, git, at.path, at.lock, secs, script | args]
-    [env | Shell.git_env(at.git)] ++ [sh, "-c", @git_side, "caf-copies" | side]
+    [env | Shell.git_env(at.git)] ++ awake(programs) ++ [sh, "-c", @git_side, "caf-copies" | side]
   end
+
+  # F-663: on an `awake` host each host side runs beside caffeinate, which waits on its pid, so
+  # the host stays awake for the side's whole life, its lock's wait included.
+  defp awake(programs),
+    do: Host.awake_argv(programs.host, programs.paths.sh, Map.get(programs.paths, :caffeinate))
 
   # rsync splits `-e` on whitespace, so a home with a space (F-169) needs the shim quoted.
   defp reach(%Host{reach: :local}, shim), do: {Shell.shell_quote(shim), "localhost"}
