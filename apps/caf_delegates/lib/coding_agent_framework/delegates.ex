@@ -103,14 +103,20 @@ defmodule CodingAgentFramework.Delegates do
 
   **An interactive delegate's replies** (F-257, `Reply.tla`): its turns write no `result`, so
   each turn from the report's on that has ended answers the messages whose marks are in it, its
-  opener's or a queued one's: `Mailbox.answered/4` stores its reply under the message's uuid,
+  opener's or a queued one's: `Mailbox.answered/5` stores its reply under the message's uuid,
   or the notice in its place when its process ended in that turn with no reply.
 
-  **The report** is handed to `Mailbox` (`Mailbox.report/5`) under the brief's uuid, to the
+  **The report** is handed to `Mailbox` (`Mailbox.report/6`) under the brief's uuid, to the
   agent row's parent, and the row's `report` is then `taken`; until `Mailbox` takes it, it is
   `held`, with its text, and handed again at each cue. The row keeps how the report was taken
   (`taken_by`, F-202): `result`, `transcript` (its process gone first), `turn_end` or
   `open_work` (F-543, below).
+
+  **One copy of each report and reply** (F-642, `Reply.tla`'s OneCopy and StaleNeverDelivered):
+  with `head:`, the report and each reply to a message name the head the delegate's worktree has
+  as they are handed to `Mailbox`, read once per hand. `Mailbox` stores one `carried`, never
+  delivered, when a message or reply of the delegate's to the same agent already holds its text,
+  and one naming a head supersedes the earlier ones not yet delivered that name another.
 
   **An interactive report waits for its background work** (F-543, `Delegate.tla`'s ReportReady
   and OpenBound): its report is the reply of the first turn of its chain (the brief's turn,
@@ -221,7 +227,9 @@ defmodule CodingAgentFramework.Delegates do
   `env:` and `tool_timeout:` for `ClaudeCLI`), and optionally `notify:`, `clock:` (wall-clock
   ms), `usable:` (a function of an account answering `{:ok, account}` for one a launch may
   run on now, else why not: `CodingAgentFramework.Logins.usable/3`; by default
-  `Accounts.ready/2`) and `mcp:`, a function of the delegate's name that answers `{:ok, path}`, its own MCP
+  `Accounts.ready/2`), `head:`, a function of a worktree's path and a timeout (ms) that answers
+  `{:ok, commit}`, the commit it is at (F-642; anything else names no head), and `mcp:`, a
+  function of the delegate's name that answers `{:ok, path}`, its own MCP
   config (the embedding app gives `MCP.issue/2`), or a refusal. Each start and resume calls it
   just before its launch and adds the path as `ClaudeCLI`'s `mcp:`; its refusal refuses the
   start, and with no `mcp:` a delegate runs without the framework's tools. With `acts:` (the
@@ -691,6 +699,7 @@ defmodule CodingAgentFramework.Delegates do
           notify: Keyword.get(opts, :notify, fn _ -> :ok end),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           mcp: Keyword.get(opts, :mcp, fn _ -> {:ok, nil} end),
+          head: Keyword.get(opts, :head),
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           acts: Keyword.get(opts, :acts),
           start_id: Keyword.get(opts, :start_id),
@@ -2197,21 +2206,27 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   # Each message whose mark is in an ended turn: that turn's reply, or with its process gone in
-  # that turn and no reply, the notice in its place (`Mailbox.answered/4`). A turn that a later
+  # that turn and no reply, the notice in its place (`Mailbox.answered/5`). A turn that a later
   # one closed with no reply answers nothing. The brief's and the word's marks are the report's.
   defp answer_turns(s, row, agent, turns) do
     reports = [row.brief_uuid, row.resume_uuid]
     done = Map.get(s.answered, row.id, MapSet.new())
 
-    done =
+    due =
       for t <- turns,
           answer <- [turn_answer(t, agent)],
           answer != nil,
           mark <- t.marks,
           mark not in reports and not MapSet.member?(done, mark),
-          reduce: done do
+          do: {mark, answer}
+
+    # F-642: one read of its head for the replies stored now, and none when nothing is due.
+    head = if due != [], do: head_now(s, agent)
+
+    done =
+      for {mark, answer} <- due, reduce: done do
         done ->
-          if settled?(Mailbox.answered(s.mailbox, row.name, mark, answer)),
+          if settled?(Mailbox.answered(s.mailbox, row.name, mark, answer, head: head)),
             do: MapSet.put(done, mark),
             else: done
       end
@@ -3048,13 +3063,28 @@ defmodule CodingAgentFramework.Delegates do
 
   # To the agent row's parent: a resume or a report comes only after a start reached Sessions.
   defp hand(s, row, answer) do
-    with %{parent: parent} when is_binary(parent) <- agent(s, row),
-         {:ok, _} <- Mailbox.report(s.mailbox, row.name, parent, row.brief_uuid, answer) do
+    with %{parent: parent} = agent when is_binary(parent) <- agent(s, row),
+         head = if(match?({:reply, _, _}, answer), do: head_now(s, agent)),
+         {:ok, _} <-
+           Mailbox.report(s.mailbox, row.name, parent, row.brief_uuid, answer, head: head) do
       write(s, row, report: "taken")
     end
 
     s
   end
+
+  # F-642: the head its worktree has now, which its report and replies name; nil with no `head:`,
+  # or a read that failed, so a reply is never held back for want of one.
+  defp head_now(%{head: nil}, _agent), do: nil
+
+  defp head_now(s, %{cwd: cwd}) when is_binary(cwd) do
+    case bounded(s, :head, &s.head.(cwd, &1)) do
+      {:ok, head} when is_binary(head) -> head
+      _unread -> nil
+    end
+  end
+
+  defp head_now(_s, _agent), do: nil
 
   defp reply({reply, s}), do: {:reply, reply, s}
 

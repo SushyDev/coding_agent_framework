@@ -14,7 +14,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   **Stored first.** A message is checked by `Grants.may_message?/3`, then stored `queued`
   before anything else. `Delegates` stores a delegate's brief (`brief/5`) before it starts it,
-  the word to go on (`go_on/4`) before it resumes it, and its report (`report/5`) once its turn
+  the word to go on (`go_on/4`) before it resumes it, and its report (`report/6`) once its turn
   ended.
 
   **The mark.** Per addressee, while no row to it is `sending`, the first `queued` row (one made
@@ -157,7 +157,7 @@ defmodule CodingAgentFramework.Mailbox do
   the result's `subtype` and `is_error`. When the process ended during the message's turn with
   no result, a notice from `"framework"` says so in its place. The table's unique `reply_to`
   lets in one answer per row. An interactive delegate's turn writes no result: `Delegates` reads
-  the answer from its transcript and stores it through `answered/4`, under the same key
+  the answer from its transcript and stores it through `answered/5`, under the same key
   (F-257). The answers to a brief or a word to go on are `Delegates'`: it
   decides between a finish, a resume and a second kill, and hands the report here.
 
@@ -294,7 +294,9 @@ defmodule CodingAgentFramework.Mailbox do
   `"answer"` (a person's answer to an ask), and `from` the agent the row is from, or for the
   framework's notice in a reply's or a report's place, the agent whose row it answers; and
   optionally `account`, the sender's account, which `Mailbox` reads from the sender's agent row
-  (F-188's new-3), so an app that runs agents on several accounts needs no frame of its own. The
+  (F-188's new-3), and `head`, the head a delegate's worktree had as its report or reply was
+  stored, its first 12 characters shown (F-642), so an app that runs agents on several accounts
+  needs no frame of its own. The
   frame is a first line of its own, `From <name> (<kind>):` or `From <name> on <account>
   (<kind>):`, or for a one-line text the start of that line, so a short typed row stays one
   line. An app's `frame:` answers the text in its
@@ -310,11 +312,15 @@ defmodule CodingAgentFramework.Mailbox do
       iex> CodingAgentFramework.Mailbox.frame(%{from: "app-api", kind: "reply", to: "app-main",
       ...>   text: "Yes.", account: "work"})
       "From app-api on work (reply): Yes."
+      iex> CodingAgentFramework.Mailbox.frame(%{from: "app-api", kind: "reply", to: "app-main",
+      ...>   text: "Green.", head: "9f3c2a1b7d4e5f60"})
+      "From app-api (reply, head 9f3c2a1b7d4e): Green."
   """
   @spec frame(map) :: String.t()
   def frame(%{from: from, kind: kind, text: text} = row) do
     on = if is_binary(row[:account]), do: " on #{row.account}", else: ""
-    label = "From #{from}#{on} (#{kind}):"
+    at = if is_binary(row[:head]), do: ", head #{String.slice(row.head, 0, 12)}", else: ""
+    label = "From #{from}#{on} (#{kind}#{at}):"
     if String.contains?(text, "\n"), do: label <> "\n\n" <> text, else: label <> " " <> text
   end
 
@@ -516,21 +522,29 @@ defmodule CodingAgentFramework.Mailbox do
   `is_error`), or `{:notice, text}` (a second kill or a refused resume, from `framework`).
   Answers `{:ok, {:queued, id}}`, or `{:ok, :stored_before}` when `key` has an answer already.
 
-      Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}})
+  Option `:head`: the head the delegate's worktree has now, which a reply names (F-642,
+  `Reply.tla`). A reply reaches `to` once: one whose text, whitespace aside, a message or reply
+  of `from`'s to `to` stored since the brief already holds is stored `carried`, its
+  `replaced_by` that row, and is never delivered. A reply naming a head supersedes each earlier
+  one of `from`'s to `to`, not yet delivered, that names another head: that one is
+  `superseded`, its `replaced_by` the new one, and is never delivered. Either answers as stored.
+
+      Mailbox.report(mailbox, "app-unit-review", "app-main", brief_uuid, {:reply, "Done.", %{}},
+        head: "9f3c2a1b")
       #=> {:ok, {:queued, 5}}
   """
-  def report(mailbox, from, to, key, answer) do
+  def report(mailbox, from, to, key, answer, opts \\ []) do
     row =
       case answer do
         {:reply, text, result} ->
           %{from: from, kind: "reply", text: text, subtype: result[:subtype]}
-          |> Map.put(:is_error, result[:is_error])
+          |> Map.merge(%{is_error: result[:is_error], head: opts[:head]})
 
         {:notice, text} ->
           %{from: @framework, kind: "notice", text: text}
       end
 
-    store(mailbox, Map.merge(row, %{to: to, uuid: Stream.uuid(), reply_to: key}))
+    call(mailbox, {:report, Map.merge(row, %{to: to, uuid: Stream.uuid(), reply_to: key})}, [])
   end
 
   @doc """
@@ -542,13 +556,15 @@ defmodule CodingAgentFramework.Mailbox do
   Answers `{:ok, {:queued, id}}`, `{:ok, :stored_before}`, or `{:refused, reason}` with no row:
   `:no_message`, `:not_a_message` (a row to another agent, or one no turn answers: a brief, a
   word to go on, a notice, an answer), `:not_delivered` (its row not yet settled delivered),
-  `:no_sender`.
+  `:no_sender`. Option `:head`: the head the delegate's worktree has now, as for `report/6`; a
+  reply is carried or supersedes as there, a row of `from`'s holding its text counting from when
+  the message was delivered (F-642).
 
-      Mailbox.answered(mailbox, "app-unit-review", uuid, {:reply, "Yes, green."})
+      Mailbox.answered(mailbox, "app-unit-review", uuid, {:reply, "Yes, green."}, head: "9f3c")
       #=> {:ok, {:queued, 8}}
   """
-  def answered(mailbox, from, uuid, answer),
-    do: call(mailbox, {:answered, from, uuid, answer}, [])
+  def answered(mailbox, from, uuid, answer, opts \\ []),
+    do: call(mailbox, {:answered, from, uuid, answer, opts[:head]}, [])
 
   @doc """
   Marks the first `queued` row to interactive session `to` `sending` by `launch` (F-137,
@@ -736,7 +752,8 @@ defmodule CodingAgentFramework.Mailbox do
   process that waited: when that process ends first, the row is due again. Answers `{:ok, %{id,
   from, kind, text}}`; `{:unknown, :timeout}` at the deadline, the row then due as any other;
   or `{:refused, reason}`: `:awaited` (another call waits on it), `{:status, status}` for one
-  already taken, delivered or ended.
+  already taken, delivered or ended, or `carried` or `superseded` (F-642: the row its
+  `replaced_by` names holds its word).
 
       Mailbox.await(mailbox, "app-main", brief_uuid, 60_000)
       #=> {:ok, %{id: 5, from: "app-unit-review", kind: "reply", text: "Done."}}
@@ -766,7 +783,9 @@ defmodule CodingAgentFramework.Mailbox do
 
   @doc """
   The answer to the row stored under `key` (the report, for a brief's uuid), as `status/3`
-  answers a row, or `{:refused, :no_answer}`.
+  answers a row, or `{:refused, :no_answer}`. An answer `carried` or `superseded` (F-642) answers
+  as the row that holds its word in its place, which `replaced_by` names, so a report counts as
+  delivered once that row is.
   """
   def answer_to(mailbox, key, opts \\ []), do: call(mailbox, {:answer_to, key}, opts)
 
@@ -1530,7 +1549,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp handle_request({:status, id}, _from, s),
     do: {:reply, shown(Table.get(s.db, id) || {:refused, :no_message}), s}
 
-  defp handle_request({:answered, from, uuid, answer}, _from, s) do
+  defp handle_request({:answered, from, uuid, answer, head}, _from, s) do
     m = Table.by_uuid(s.db, uuid)
 
     cond do
@@ -1548,12 +1567,22 @@ defmodule CodingAgentFramework.Mailbox do
         {:reply, {:refused, :no_sender}, s}
 
       true ->
-        stored(s, put(s, answer_row(m, sender(s, m), outcome(answer))))
+        row = answer_row(m, sender(s, m), outcome(answer))
+        row = if row.kind == "reply", do: Map.put(row, :head, head), else: row
+        stored(s, walk_put(s, row, m.delivered_at || m.created_at))
     end
   end
 
+  defp handle_request({:report, row}, _from, s) do
+    since = with %{created_at: at} <- Table.by_uuid(s.db, row.reply_to), do: at
+
+    if Enum.all?([row.from, row.to, row.text, row.uuid], &(is_binary(&1) and &1 != "")),
+      do: stored(s, walk_put(s, row, since || 0)),
+      else: {:reply, {:refused, {:bad, :message}}, s}
+  end
+
   defp handle_request({:answer_to, key}, _from, s),
-    do: {:reply, shown(Table.answer(s.db, key) || {:refused, :no_answer}), s}
+    do: {:reply, shown(holder(s, Table.answer(s.db, key), 16) || {:refused, :no_answer}), s}
 
   # The reload's checks read here, its write in a task that answers the caller itself: the
   # turn read again in the Inlet's step, as a typed row's is (`type_line/4`).
@@ -1740,6 +1769,34 @@ defmodule CodingAgentFramework.Mailbox do
     Table.store(s.db, row)
   end
 
+  # F-642 (`Reply.tla`'s OneCopy and StaleNeverDelivered): a delegate's report or reply reaches
+  # its addressee once, and never after a later one that names another head. A row of the
+  # delegate's to it since `since` that holds the same text carries it; a reply naming a head
+  # supersedes the earlier ones not yet delivered. A row to the operator is kept as before.
+  defp walk_put(s, %{kind: "reply"} = row, since) do
+    operator = Grants.operator(s.grants)
+    carrier = row.to != operator && Table.carrier(s.db, row.from, row.to, row.text, since)
+    row = if carrier, do: Map.merge(row, %{status: "carried", replaced_by: carrier}), else: row
+    id = put(s, row)
+
+    if is_integer(id) and is_binary(row[:head]) and row.to != operator,
+      do: Table.supersede(s.db, row.from, row.to, row.head, id)
+
+    id
+  end
+
+  defp walk_put(s, row, _since), do: put(s, row)
+
+  # The row that holds answer `m`'s word: `m`, or for one carried or superseded the row its
+  # `replaced_by` names, followed at most `hops` times.
+  defp holder(_s, m, 0), do: m
+
+  defp holder(s, %{status: status, replaced_by: id} = m, hops)
+       when status in ["carried", "superseded"] and is_integer(id),
+       do: holder(s, Table.get(s.db, id) || m, hops - 1)
+
+  defp holder(_s, m, _hops), do: m
+
   # Rows to the operator an earlier build stored `queued` are kept, once, at the start.
   defp keep_operators(s) do
     operator = Grants.operator(s.grants)
@@ -1802,7 +1859,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp shown({:refused, _} = refused), do: refused
 
   defp shown(m) do
-    keys = [:id, :kind, :status, :via, :attempt, :reply_to, :subtype]
+    keys = [:id, :kind, :status, :via, :attempt, :reply_to, :subtype, :replaced_by]
 
     {:ok,
      Map.take(m, keys)
@@ -2957,7 +3014,7 @@ defmodule CodingAgentFramework.Mailbox do
   defp framed(s, m) do
     {from, kind} = sender_of(&Table.by_uuid(s.db, &1), m)
     account = with %{account: a} <- Agents.get(s.agents, from), do: a
-    row = %{from: from, kind: kind, to: m.to_agent, text: m.text, account: account}
+    row = %{from: from, kind: kind, to: m.to_agent, text: m.text, account: account, head: m.head}
 
     case s.frame.(row) do
       text when is_binary(text) and text != "" -> {:ok, text}

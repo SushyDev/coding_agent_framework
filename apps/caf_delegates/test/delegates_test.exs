@@ -431,6 +431,25 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert HeadlessStandIn.taken(ctx.dir) == ["message #{u}"]
   end
 
+  # F-642 (`Reply.tla`'s StaleNeverDelivered): the report names the head the delegate's worktree
+  # has as it is handed to Mailbox, read through the app's `head:` with the worktree's path.
+  test "a report names the head its worktree has as it goes", ctx do
+    test = self()
+
+    restart(ctx,
+      head: fn path, timeout ->
+        send(test, {:head, path, timeout})
+        {:ok, "9f3c2a1b7d4e"}
+      end
+    )
+
+    {:ok, %{id: id, brief_uuid: u}} = start(ctx, "app", "unit/one")
+    {:ok, %{report: "taken"}} = cue_until(ctx, id, &(&1.status == "finished"))
+    cwd = session_row(ctx, "app-unit-one").cwd
+    assert_received {:head, ^cwd, timeout} when is_integer(timeout) and timeout > 0
+    assert [%{kind: "reply", head: "9f3c2a1b7d4e"}] = Enum.filter(rows(ctx), &(&1.reply_to == u))
+  end
+
   # Delegate.tla's StartAsked, CallerLate, Called past the deadline and CallAnswered (F-166):
   # RefusedHoldsNothing against a request that waited in Sessions' mailbox.
   test "a start Sessions takes past its caller's deadline is refused and makes nothing", ctx do
