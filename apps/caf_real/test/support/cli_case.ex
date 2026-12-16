@@ -13,6 +13,11 @@ defmodule CodingAgentFramework.CliCase do
   The CLI's `HOME` is a folder in the test's home too (`cli_home/1`), so no path of the host's
   reaches it; its settings are its account's, caf's `--settings` file and the test's checkout.
 
+  At its end, each test ends every session in its home, whatever state its tree is in
+  (`RealCase.end_run/1`): its held programs, and so their dtach masters, and its tmux server. To
+  read a failed test's sessions, run it again with `CAF_KEEP_SESSIONS=1`; it prints where they
+  are, and the test VM keeps its directory.
+
   A test that asserts a reading caf gets wrong today asserts the right one, and is tagged
   `cli: :known_gap` and `known_gap: "<finding>"`, so `mix test.cli` (`--only cli:true`) leaves
   it out and `mix test.cli --include known_gap` runs it.

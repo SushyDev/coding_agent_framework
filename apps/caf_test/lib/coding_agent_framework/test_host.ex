@@ -593,6 +593,10 @@ defmodule CodingAgentFramework.TestHost do
   Ends what this VM's tests left (`end_recorded/2`) and removes its directory. Each
   `test_helper.exs` calls it when the suite ends. A pid it had to end is printed: a per-test
   cleanup missed it.
+
+  With `CAF_KEEP_SESSIONS` set, the directory stays and its path is printed: the real and CLI
+  tiers then keep their sessions for a person to read (`RealCase.end_run/1`), and their sockets
+  are in it.
   """
   def end_vm do
     case end_recorded(vm_dir()) do
@@ -600,7 +604,9 @@ defmodule CodingAgentFramework.TestHost do
       left -> IO.puts(:stderr, "test VM ended what its tests left: #{Enum.join(left, " ")}")
     end
 
-    File.rm_rf(vm_dir())
+    if System.get_env("CAF_KEEP_SESSIONS", "") == "",
+      do: File.rm_rf(vm_dir()),
+      else: IO.puts(:stderr, "CAF_KEEP_SESSIONS: kept #{vm_dir()}")
   end
 
   defp names?(pid, dir) do

@@ -17,10 +17,13 @@ defmodule CodingAgentFramework.RealCase do
   require ExUnit.Assertions
 
   alias CodingAgentFramework.Example.{ConfigFile, Run}
-  alias CodingAgentFramework.{Operator, TestHost}
+  alias CodingAgentFramework.{Holder, Operator, TestHost, Tmux}
   alias CodingAgentFramework.Sessions.Agents
 
   @setup "CAF_REAL_SETUP"
+  @keep "CAF_KEEP_SESSIONS"
+  # How long a held program has between TERM and KILL; Claude Code ends on TERM at once.
+  @grace 5_000
 
   using do
     quote do
@@ -52,10 +55,11 @@ defmodule CodingAgentFramework.RealCase do
   @doc """
   Starts the example app's tree in a new home: accounts `one` and `two` linked from the setup,
   project `demo` cloned from a new bare origin, main session `demo-main` declared. Answers the
-  context the helpers below take; the tree is stopped and its tmux server ended at the test's end.
-  `adjust` takes the parsed config and answers the one the tree starts on, for a test that needs
-  a field the config file does not name. `given` replaces top-level keys of the config file:
-  the CLI tier (`CodingAgentFramework.CliCase`) gives its own `home` and `launch`.
+  context the helpers below take. At the test's end, `end_run/1` ends what the run started,
+  whatever state the run is in. `adjust` takes the parsed config and answers the one the tree
+  starts on, for a test that needs a field the config file does not name. `given` replaces
+  top-level keys of the config file: the CLI tier (`CodingAgentFramework.CliCase`) gives its own
+  `home` and `launch`. A home given is the test's own; without one, the home is the setup's.
   """
   def start_tree!(name, adjust \\ & &1, given \\ %{}) do
     # The setup's home is the suite's own. A login is kept by its config directory's path
@@ -99,17 +103,106 @@ defmodule CodingAgentFramework.RealCase do
       home: home,
       mcp: Run.parts(run).mcp,
       project: project,
-      main: main
+      main: main,
+      own_home: Map.has_key?(given, "home")
     }
 
     ExUnit.Callbacks.on_exit(fn -> end_run(ctx) end)
     ctx
   end
 
-  # The suite's home outlives a run, so a run ends what it started, passed or failed: its
-  # delegates, then its main session, then its tree. What does not end is left in the home's
-  # tmux server for a person to read.
-  defp end_run(ctx) do
+  @doc """
+  Ends what the run of `ctx` started, passed or failed, as each test's exit hook does. While
+  the tree lives, its delegates end through the run's MCP, then its main session, then the
+  tree. Then `end_sessions/1` ends what is still held in the home, even when the tree died
+  first, so no session outlives the test VM's directory and the sockets in it.
+
+  With `CAF_KEEP_SESSIONS` set, the tree stops and nothing else ends: the sessions stay for a
+  person to read, and the test prints where they are. Set it to run a failed test again; the
+  test VM then keeps its directory too (`TestHost.end_vm/0`).
+  """
+  def end_run(ctx) do
+    if System.get_env(@keep, "") == "" do
+      try do
+        end_agents(ctx)
+      after
+        stop_tree(ctx)
+        end_sessions(ctx)
+      end
+    else
+      stop_tree(ctx)
+      IO.puts(:stderr, "#{@keep}: #{kept(ctx)}")
+    end
+  end
+
+  defp stop_tree(ctx), do: if(Process.alive?(ctx.run), do: Run.stop(ctx.run))
+
+  defp kept(ctx) do
+    "kept the sessions of #{ctx.project}: `tmux -S #{Path.join(ctx.home, "tmux.sock")} " <>
+      "attach`, and each held one by `dtach -a <socket>`, its socket in #{Path.join(ctx.home, "d")}"
+  end
+
+  @doc """
+  Ends every session the run of `ctx` holds in its home. It reads the home alone, so it works
+  whatever the run's state. Each held program ends by its record (`Holder.Process.end_held/5`,
+  to its process group), and its dtach master exits with it; then the home's tmux server ends
+  by its socket. In the setup's home, which the suite keeps, only the run's own names end: the
+  sockets and tmux sessions whose names start with its project. No process is found by its
+  name. Answers `:ok`, or raises naming what still runs.
+  """
+  def end_sessions(ctx) do
+    mine = if ctx.own_home, do: fn _ -> true end, else: &String.starts_with?(&1, ctx.project)
+    {:ok, procs} = CodingAgentFramework.processes(ctx.config)
+    {:ok, tmux} = CodingAgentFramework.server(ctx.config)
+    held = end_held(procs, mine)
+
+    case held ++ end_tmux(tmux, ctx.own_home, mine) do
+      [] -> :ok
+      left -> raise "#{ctx.project} left running in #{ctx.home}: #{inspect(left)}"
+    end
+  end
+
+  # A live socket with no record is not ended: dtach reports no pid of its own, and the record
+  # is the only pid the home holds. Its wait runs out and it is named in what was left.
+  defp end_held(procs, mine) do
+    {:ok, sockets} = Holder.list(procs.holder)
+    names = for %{name: name, state: state} <- sockets, state != :stale, mine.(name), do: name
+    {:ok, readings} = Holder.Process.read(procs, names)
+
+    for name <- names,
+        reading = readings[name],
+        not Holder.Process.dead?(reading),
+        ended = Holder.Process.end_held(procs, name, reading.record, @grace, group: true),
+        ended != {:ok, :ended},
+        do: {name, ended}
+  end
+
+  defp end_tmux(tmux, true, _mine) do
+    case Tmux.kill_server(tmux) do
+      {:ok, :killed} -> []
+      {:refused, :no_server} -> []
+      other -> [{:tmux, other}]
+    end
+  end
+
+  defp end_tmux(tmux, false, mine) do
+    case Tmux.list_panes(tmux) do
+      {:ok, panes} ->
+        for session <- Enum.uniq(for(%{session: s} <- panes, mine.(s), do: s)),
+            ended = Tmux.kill_session(tmux, session),
+            ended not in [{:ok, :killed}, {:refused, :no_session}],
+            do: {session, ended}
+
+      {:refused, :no_server} ->
+        []
+
+      other ->
+        [{:tmux, other}]
+    end
+  end
+
+  # The agents end through the run while it lives: its delegates, then its main session.
+  defp end_agents(ctx) do
     if Process.alive?(ctx.run) do
       case CodingAgentFramework.MCP.operate(ctx.mcp, "agents", %{"all" => false, "full" => true}) do
         {:ok, %{agents: tree}} ->
@@ -128,7 +221,6 @@ defmodule CodingAgentFramework.RealCase do
           do: press(ctx, ctx.main, id, no)
 
       Operator.end(ctx.mcp, ctx.main, force: true)
-      Run.stop(ctx.run)
     end
   end
 
