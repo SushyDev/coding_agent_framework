@@ -61,7 +61,8 @@ defmodule CodingAgentFramework.Refusals do
   **A held denial** (F-490d, `model/tla/BlockedCall.tla`). `decide_held/6` decides a
   classifier's denial while `Intake` still holds its `PermissionDenied`: its approval writes the
   same exact rule, and its read-back answers the hold `retry` in place of the notice; its deny
-  answers no retry and tells the agent why. Both claim the state an allow of the call's refusal
+  answers no retry and tells the agent why; its allow once (F-660) answers `retry` with a
+  one-use grant in `Intake` and writes no rule. Each claims the state an allow of the call's refusal
   row claims, so the row the transcript later shows cannot be allowed a second time.
 
   **A denial only a deny can answer** (F-665, `model/tla/DenyOnly.tla`). On each `intake` cue,
@@ -194,6 +195,14 @@ defmodule CodingAgentFramework.Refusals do
     it, with nothing written: denied before the read-back, the hold answers `retry` at once
     and the answer is `{:ok, %{rule_id: id, rule: text, already: true}}`; denied after it,
     `{:refused, :classifier_holds}`, the hold left for a deny.
+  - `:allow_once` (F-660, `BlockedCall.tla`'s `AllowOnce`): no rule is written. The hold answers
+    `retry` through `Intake.answer/4`'s `:retry_once`, which stores a one-use grant for the
+    call's session, tool and whole input: the call made again is answered `ask`, then its
+    permission request `allow`, once, past the classifier. Answers `{:ok, :allowed_once}`.
+    Refused, before the claim, as `Rule.once/1` refuses (`:classifier_only`, `:input_cut`) and
+    `:headless` for a delegate's session, which reads a hook's ask as a deny (F-659). Refused
+    `:pre_tool_use_not_held` when `Intake` has no `pre_tool_use:` callback, its claim freed.
+    `{:unknown, {:retry, reason}}` when the hold's answer is unknown.
   - `{:deny, message}`: the hold answers no retry, and the agent reads `message` through
     `Mailbox.notify/4`, under the key `deny:<refusal_id>`, after who denied it: option
     `denier:`, "The operator" unless given (a parent's deny through `MCP`, F-567, names its
@@ -220,7 +229,7 @@ defmodule CodingAgentFramework.Refusals do
            )
   end
 
-  defp held_choice?(:allow), do: true
+  defp held_choice?(choice) when choice in [:allow, :allow_once], do: true
   defp held_choice?({:deny, message}), do: is_binary(message) and message != ""
   defp held_choice?(_decision), do: false
 
@@ -232,21 +241,29 @@ defmodule CodingAgentFramework.Refusals do
   through `decide_held/6`'s deny, as the actor `refusals`. `Prompts` leaves it out of every
   read by the same verdict.
 
-  The one other choice is `"allow"`. Its check is `Rule.verdict/1`, then whether the call's
-  rule was in force when the call was denied (F-588's `:classifier_holds`). The allow's checks
-  of the agent's state (`:shared_directory`, `:tracked`, a rule still waiting on its
-  read-back, …) can change while the hold waits, so they leave the prompt open.
+  The other choices are `"allow"` and `"allow_once"` (F-660). The allow's check is
+  `Rule.verdict/1`, then whether the call's rule was in force when the call was denied (F-588's
+  `:classifier_holds`). Allow once's check is `Rule.once/1`, then whether the session is
+  headless (a delegate's, which reads a hook's `ask` as a deny). So in an interactive session
+  a call that only lacks a narrow rule, or that the classifier held under its rule, stays a
+  prompt: allow once can answer it. The allow's checks of the agent's state
+  (`:shared_directory`, `:tracked`, a rule still waiting on its read-back, …) and allow once's
+  `:pre_tool_use_not_held` can change while the hold waits, so they leave the prompt open.
 
   `call` is `%{refusal_id, tool_name, tool_input, tool_input_cut, at}` (`at` the hold's time),
   `agent` the agent row of the call's session (nil when none), and `allowed` the rows of
   `allowed/3`'s table (`Table.allowed_rows/4`). Answers `{:deny_only, why}`, or `:open` when
-  an allow could still answer it, or the hold has no live agent:
+  an allow or allow once could still answer it, or the hold has no live agent. `why` is the
+  allow's refusal:
 
-  - `:classifier_only`, `:input_cut` or `{:no_narrow_rule, reason}`: `Rule.verdict/1`'s
-    refusal. No rule an allow may write names the call.
+  - `:classifier_only` or `:input_cut`: `Rule.verdict/1`'s refusal, which `Rule.once/1` gives
+    too. Nothing but a deny answers the call in any session.
+  - `{:no_narrow_rule, reason}`: no rule an allow may write names the call. Deny-only only in
+    a headless session.
   - `{:classifier_holds, rule_id}`: rule `rule_id`, the call's exact rule in the agent's
     file, was read back before the call was denied and was not removed by then. The
     classifier held the call under its rule, so an allow writes nothing and is refused.
+    Deny-only only in a headless session.
 
       Refusals.deny_only(%{tool_name: "Bash", tool_input: ~s({"command":"node"}), at: 5},
         agent, [])
@@ -257,10 +274,17 @@ defmodule CodingAgentFramework.Refusals do
     if agent == nil or Agents.ended?(agent) do
       :open
     else
-      case Rule.verdict(call) do
-        {:refused, why} -> {:deny_only, why}
-        {:ok, rule} -> holds(call, rule, agent, allowed)
-      end
+      allow =
+        case Rule.verdict(call) do
+          {:refused, why} -> {:deny_only, why}
+          {:ok, rule} -> holds(call, rule, agent, allowed)
+        end
+
+      # F-660: allow once is the third choice, so the hold is deny-only only when it is refused
+      # too, from the call (`Rule.once/1`) or the session (a headless one reads `ask` as deny).
+      if allow != :open and (Rule.once(call) != :ok or Agents.headless?(agent)),
+        do: allow,
+        else: :open
     end
   end
 
@@ -478,6 +502,7 @@ defmodule CodingAgentFramework.Refusals do
          {:ok, row} <- live(s, agent, call) do
       case decision do
         :allow -> write(s, by, agent, call, row, hold, wait, from)
+        :allow_once -> {:reply, once_held(s, by, agent, call, row, hold), s}
         {:deny, message} -> {:reply, deny_held(s, by, agent, call, hold, {denier, message}), s}
       end
     else
@@ -727,6 +752,34 @@ defmodule CodingAgentFramework.Refusals do
   end
 
   defp command(_call), do: ""
+
+  # BlockedCall.tla's AllowOnce: the verdict from the call alone, then the claim, then the hold's
+  # `retry` with the grant `Intake` stores beside it. Nothing is written to a settings file. A
+  # headless session reads a hook's ask as a deny (F-659), so it is refused before the claim.
+  defp once_held(s, by, agent, call, row, hold) do
+    detail = %{refusal_id: call.refusal_id, hold: hold}
+
+    with :ok <- Rule.once(call),
+         false <- Agents.headless?(row) && {:refused, :headless},
+         {:ok, act} <-
+           Acts.claim(s.acts, by, agent, "allow:" <> call.refusal_id, "allow_once",
+             detail: detail
+           ) do
+      case Intake.answer(s.intake, hold, :retry_once, by: by, timeout: @timeout) do
+        {:ok, :sent} ->
+          Acts.answered(s.acts, act, {:ok, :allowed_once})
+          {:ok, :allowed_once}
+
+        {:refused, _} = refused ->
+          Acts.settle(s.acts, act, :not_verified, answer: refused, free: true)
+          refused
+
+        {:unknown, reason} ->
+          Acts.answered(s.acts, act, {:unknown, {:retry, reason}})
+          {:unknown, {:retry, reason}}
+      end
+    end
+  end
 
   # A held `PermissionDenied` row of this host, as the call it holds.
   defp held(s, id) do

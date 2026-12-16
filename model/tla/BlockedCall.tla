@@ -89,6 +89,18 @@
 (* session's end ends every open hold with no response (`Hold.tla`);     *)
 (* claims and rules outlive it.                                           *)
 (*                                                                         *)
+(* Allow once (F-660, from F-659's measurement on 2.1.322): the operator *)
+(* lets a held denial's call through once with no rule. `AllowOnce`     *)
+(* claims the call's key, stores a one-use grant for the session, tool  *)
+(* and whole input, and answers the hold `retry`. The retried call's    *)
+(* `PreToolUse` is answered `ask` while the grant is free (`GrantAsk`), *)
+(* which binds the grant to that call; its `PermissionRequest` is then  *)
+(* answered `allow` and spends the grant (`GrantSpend`). An identical   *)
+(* call after that finds no grant and meets the classifier again        *)
+(* (`GrantMiss`). A grant not spent within `GrantBound` steps is        *)
+(* dropped (`GrantExpire`), and a restart drops every grant, since      *)
+(* `Intake` keeps them in memory.                                       *)
+(*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_BlockedCall_<value>.cfg that TLC must fail.                 *)
 (***************************************************************************)
@@ -103,6 +115,7 @@ CONSTANTS
     Bound,            \* steps of the clock a hold waits for a decision
     ReadBackBound,    \* steps an approval of a denial waits for its read-back
     MaxTime,          \* the clock stops here, to keep the state space finite
+    GrantBound,       \* steps an allow once's grant waits to be spent
     Break             \* "none", or the guard removed (see Breaks)
 
 Breaks == {
@@ -121,13 +134,17 @@ Breaks == {
     "IdMismatch",     \* the parent's answer looks a denial up among the
                       \* permission holds, by an id its notice did not name
     "ParentToldToAnswer", \* the parent's notice of a denial offers an allow
-    "WriteForm"       \* the rule is in a form the call's check does not match
+    "WriteForm",      \* the rule is in a form the call's check does not match
+    "OnceRule",       \* allow once also writes the call's rule
+    "SpendTwice",     \* a grant asked for one call answers the next as well
+    "NoExpiry"        \* an unspent grant is kept past its bound
 }
 
 ASSUME Break \in Breaks
 ASSUME TimeoutAction \in {"deny", "leave"}
 ASSUME ParentMayAnswer \in BOOLEAN
 ASSUME ReadBackBound \in Nat \ {0}
+ASSUME GrantBound \in Nat \ {0}
 ASSUME PermCalls \cap DeniedCalls = {}
 ASSUME Holds \subseteq DeniedCalls
 
@@ -191,15 +208,25 @@ VARIABLES
     held,       \* the calls of Holds the classifier holds in this behavior
     again,      \* c -> its retry's hold: "none", "held", "retry", "denied", "lost"
     againAt,    \* c -> when its retry was denied again, None before
-    said        \* the answers of presses on a retry denied again: [c, answer]
+    said,       \* the answers of presses on a retry denied again: [c, answer]
+    grant,      \* c -> its allow once's grant: "none", "free", "asked", "spent", "gone"
+    grantAt,    \* c -> when the grant was stored, None before
+    tries,      \* c -> the calls made again under its grant's retry
+    asking,     \* c -> the calls answered `ask` whose PermissionRequest has not come
+    onceRuns,   \* c -> the calls a grant let through
+    onceAt      \* c -> when a grant last let a call through, None before
 
 vars == <<now, alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
           responses, dialog, claim, decisions, deciders, mode, file, applied,
           ever, posts, writtenAt, runs, token, seen, refused, held, again,
-          againAt, said>>
+          againAt, said, grant, grantAt, tries, asking, onceRuns, onceAt>>
 
-\* The variables F-588 adds, unchanged by the steps that came before it.
-f588 == <<held, again, againAt, said>>
+\* The variables F-660 adds, unchanged by the steps that came before it.
+f660 == <<grant, grantAt, tries, asking, onceRuns, onceAt>>
+
+\* The variables F-588 adds, and F-660's, unchanged by the steps that came
+\* before them.
+f588 == <<held, again, againAt, said, f660>>
 
 -----------------------------------------------------------------------------
 
@@ -231,6 +258,12 @@ Init ==
     /\ again = [c \in Calls |-> "none"]
     /\ againAt = [c \in Calls |-> None]
     /\ said = {}
+    /\ grant = [c \in Calls |-> "none"]
+    /\ grantAt = [c \in Calls |-> None]
+    /\ tries = [c \in Calls |-> 0]
+    /\ asking = [c \in Calls |-> 0]
+    /\ onceRuns = [c \in Calls |-> 0]
+    /\ onceAt = [c \in Calls |-> None]
 
 Tick == now' = now + 1
 
@@ -468,6 +501,7 @@ DenyAgain(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
                    applied, ever, posts, writtenAt, runs, token, seen, held, said>>
+    /\ UNCHANGED f660
 
 \* The first post after the rule's write: the read-back's time.
 ReadAt(c) == CHOOSE p \in posts : p > writtenAt[c] /\ \A q \in posts : q > writtenAt[c] => p <= q
@@ -490,6 +524,7 @@ PressAgain(c) ==
     /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
                    responses, dialog, claim, decisions, deciders, mode, file,
                    applied, ever, posts, writtenAt, runs, token, seen, held, againAt>>
+    /\ UNCHANGED f660
 
 \* The operator's deny of the retry's hold: answered no retry.
 DenyHeldAgain(c) ==
@@ -501,6 +536,7 @@ DenyHeldAgain(c) ==
                    responses, dialog, claim, decisions, deciders, mode, file,
                    applied, ever, posts, writtenAt, runs, token, seen, held,
                    againAt, said>>
+    /\ UNCHANGED f660
 
 \* The framework reads the run in the transcript; a once rule leaves the
 \* file in the same step of its one writer.
@@ -517,7 +553,7 @@ ReadRun(c) ==
 \* The agent's turn ends; it cannot end while a hold keeps a call waiting.
 TurnEnd ==
     /\ alive /\ ~turnOver
-    /\ \A c \in Calls : ~Open(c) /\ again[c] # "held"
+    /\ \A c \in Calls : ~Open(c) /\ again[c] # "held" /\ asking[c] = 0
     /\ turnOver' = TRUE
     /\ Tick
     /\ UNCHANGED <<alive, endRead, hold, heldAt, decidedAt, answer, responses,
@@ -541,16 +577,22 @@ LoseOpen == [c \in Calls |-> IF Open(c) THEN "lost" ELSE hold[c]]
 
 LoseAgain == [c \in Calls |-> IF again[c] = "held" THEN "lost" ELSE again[c]]
 
+Unspent(c) == grant[c] \in {"free", "asked"}
+
 \* The framework restarts: every open hold ends with no response, and its
-\* dialog stays. Claims and rules outlive it.
+\* dialog stays. Claims and rules outlive it. Grants do not: `Intake` keeps
+\* them in memory, so a retry after the restart meets the classifier again.
 Restart ==
-    /\ \E c \in Calls : Open(c) \/ again[c] = "held"
+    /\ \E c \in Calls : Open(c) \/ again[c] = "held" \/ Unspent(c)
     /\ hold' = LoseOpen
     /\ again' = LoseAgain
+    /\ grant' = [c \in Calls |-> IF Unspent(c) THEN "gone" ELSE grant[c]]
+    /\ asking' = [c \in Calls |-> 0]
     /\ Tick
     /\ UNCHANGED <<alive, turnOver, endRead, heldAt, decidedAt, answer, responses,
                    dialog, claim, decisions, deciders, mode, file, applied, ever,
                    posts, writtenAt, runs, token, seen, held, againAt, said>>
+    /\ UNCHANGED <<grantAt, tries, onceRuns, onceAt>>
 
 \* The session ends: its holds are lost and its dialogs gone.
 End ==
@@ -563,25 +605,128 @@ End ==
     /\ UNCHANGED <<turnOver, endRead, heldAt, decidedAt, answer, responses, claim,
                    decisions, deciders, mode, file, applied, ever, posts,
                    writtenAt, runs, token, seen, held, againAt, said>>
+    /\ UNCHANGED f660
+
+\* The operator's allow once of a held denial (F-660): the same claim as
+\* every decision of the call, then a grant for the session, tool and whole
+\* input, and the hold answered `retry` at once. Nothing is written to the
+\* settings file. Only the operator: the parent may only deny a denial.
+AllowOnce(c) ==
+    /\ alive
+    /\ c \in DeniedCalls
+    /\ \/ hold[c] = "held" /\ now < heldAt[c] + Bound
+       \/ Break = "LateAnswer" /\ hold[c] = "expired"
+    /\ claim[c] = "none" \/ Break = "NoClaim"
+    /\ claim' = [claim EXCEPT ![c] = "operator"]
+    /\ decisions' = [decisions EXCEPT ![c] = @ + 1]
+    /\ deciders' = [deciders EXCEPT ![c] = @ \cup {"operator"}]
+    /\ decidedAt' = [decidedAt EXCEPT ![c] = now]
+    /\ hold' = [hold EXCEPT ![c] = "answered"]
+    /\ answer' = [answer EXCEPT ![c] = "retry"]
+    /\ responses' = [responses EXCEPT ![c] = @ + 1]
+    /\ grant' = [grant EXCEPT ![c] = "free"]
+    /\ grantAt' = [grantAt EXCEPT ![c] = now]
+    /\ IF Break = "OnceRule"
+         THEN /\ mode' = [mode EXCEPT ![c] = "kept"]
+              /\ file' = file \cup {c}
+              /\ writtenAt' = [writtenAt EXCEPT ![c] = now]
+         ELSE UNCHANGED <<mode, file, writtenAt>>
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, heldAt, dialog, applied, ever, posts,
+                   runs, token, seen>>
+    /\ UNCHANGED <<held, again, againAt, said, tries, asking, onceRuns, onceAt>>
+
+\* The agent makes the call again after the retry, and its `PreToolUse`
+\* finds the grant free: `Intake` answers `ask`, which sends the call to
+\* the permission prompt in place of the classifier, and binds the grant to
+\* this call. At most two calls again, to keep the state space finite.
+GrantAsk(c) ==
+    /\ alive /\ ~turnOver
+    /\ answer[c] = "retry" /\ grant[c] # "none" /\ tries[c] < 2
+    /\ grant[c] = "free" \/ (Break = "SpendTwice" /\ grant[c] = "asked")
+    /\ grant' = [grant EXCEPT ![c] = "asked"]
+    /\ tries' = [tries EXCEPT ![c] = @ + 1]
+    /\ asking' = [asking EXCEPT ![c] = @ + 1]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED <<held, again, againAt, said, grantAt, onceRuns, onceAt>>
+
+\* The call again finds no free grant (spent, bound to another call, or
+\* gone): its `PreToolUse` goes as without one, and the classifier checks
+\* it again. Its denial, if it denies, is a blocked call of its own.
+GrantMiss(c) ==
+    /\ alive /\ ~turnOver
+    /\ answer[c] = "retry" /\ grant[c] # "none" /\ tries[c] < 2
+    /\ ~(grant[c] = "free" \/ (Break = "SpendTwice" /\ grant[c] = "asked"))
+    /\ tries' = [tries EXCEPT ![c] = @ + 1]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED <<held, again, againAt, said, grant, grantAt, asking, onceRuns,
+                   onceAt>>
+
+\* The asked call's `PermissionRequest`: `Intake` answers `allow` and
+\* spends the grant in the same step, so the call runs, with no rule and
+\* without the classifier.
+GrantSpend(c) ==
+    /\ alive
+    /\ asking[c] > 0 /\ grant[c] = "asked"
+    /\ asking' = [asking EXCEPT ![c] = @ - 1]
+    /\ grant' = [grant EXCEPT ![c] = IF Break = "SpendTwice" THEN "asked" ELSE "spent"]
+    /\ onceRuns' = [onceRuns EXCEPT ![c] = @ + 1]
+    /\ onceAt' = [onceAt EXCEPT ![c] = now]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED <<held, again, againAt, said, grantAt, tries>>
+
+\* A grant not spent by its bound is dropped. An asked call's
+\* `PermissionRequest` that comes later finds none, and is a permission
+\* prompt as any other.
+GrantExpire(c) ==
+    /\ Break # "NoExpiry"
+    /\ Unspent(c)
+    /\ now >= grantAt[c] + GrantBound
+    /\ grant' = [grant EXCEPT ![c] = "gone"]
+    /\ asking' = [asking EXCEPT ![c] = 0]
+    /\ Tick
+    /\ UNCHANGED <<alive, turnOver, endRead, hold, heldAt, decidedAt, answer,
+                   responses, dialog, claim, decisions, deciders, mode, file,
+                   applied, ever, posts, writtenAt, runs, token, seen>>
+    /\ UNCHANGED <<held, again, againAt, said, grantAt, tries, onceRuns, onceAt>>
+
+\* A grant whose bound has passed: its timer fires before any other step of
+\* the framework or the session but a restart or the session's end.
+GrantOverdue ==
+    /\ Break # "NoExpiry"
+    /\ \E c \in Calls : Unspent(c) /\ now >= grantAt[c] + GrantBound
 
 \* Every step but a refusal clears the last one, so `refused` names only the
 \* refusal of the step before.
 Moves ==
     \/ Restart \/ End
-    \/ \E c \in Calls : Retry(c) \/ GiveUp(c)
-    \/ /\ ~Overdue
-       /\ \/ Detect \/ TurnEnd \/ ReadEnd
-          \/ \E c \in Calls :
-               \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
-               \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
-               \/ DenyAgain(c) \/ PressAgain(c) \/ DenyHeldAgain(c)
-               \/ \E actor \in {"operator", "parent"}, choice \in Choices :
-                    Decide(c, actor, choice)
+    \/ \E c \in Calls : GrantExpire(c)
+    \/ /\ ~GrantOverdue
+       /\ \/ \E c \in Calls : Retry(c) \/ GiveUp(c)
+          \/ /\ ~Overdue
+             /\ \/ Detect \/ TurnEnd \/ ReadEnd
+                \/ \E c \in Calls :
+                     \/ Block(c) \/ Timeout(c) \/ ScreenAnswer(c)
+                     \/ LaterAllow(c) \/ Run(c) \/ ReadRun(c)
+                     \/ DenyAgain(c) \/ PressAgain(c) \/ DenyHeldAgain(c)
+                     \/ AllowOnce(c) \/ GrantAsk(c) \/ GrantMiss(c) \/ GrantSpend(c)
+                     \/ \E actor \in {"operator", "parent"}, choice \in Choices :
+                          Decide(c, actor, choice)
 
 Next ==
     /\ now < MaxTime
     /\ \/ Moves /\ refused' = NoRefusal
-       \/ ~Overdue /\ \E c \in Calls, choice \in Choices : ParentRefuse(c, choice)
+       \/ ~Overdue /\ ~GrantOverdue
+          /\ \E c \in Calls, choice \in Choices : ParentRefuse(c, choice)
 
 Spec == Init /\ [][Next]_vars
 
@@ -603,6 +748,9 @@ TypeOK ==
     /\ held \subseteq Holds
     /\ again \in [Calls -> {"none", "held", "retry", "denied", "lost"}]
     /\ said \subseteq [c : Calls, answer : {"already", "classifier_holds"}]
+    /\ grant \in [Calls -> {"none", "free", "asked", "spent", "gone"}]
+    /\ tries \in [Calls -> 0..2] /\ asking \in [Calls -> 0..2]
+    /\ onceRuns \in [Calls -> Nat]
 
 \* Claude Code reads at most one response per hold.
 OneResponse == \A c \in Calls : responses[c] <= 1
@@ -624,8 +772,9 @@ TimeoutAnswers ==
         answer[c] = IF c \in DeniedCalls THEN "noretry"
                     ELSE IF TimeoutAction = "deny" THEN "deny" ELSE "leave"
 
-\* Retry only after the session applied the rule.
-RetryAfterReadBack == \A c \in Calls : answer[c] = "retry" => ever[c]
+\* Retry only after the session applied the rule, or under a grant.
+RetryAfterReadBack ==
+    \A c \in Calls : answer[c] = "retry" /\ grant[c] = "none" => ever[c]
 
 \* An approved denial settles by its read-back bound, never left open to
 \* the hold's deadline, unless that deadline comes first (F-500).
@@ -672,5 +821,17 @@ DeniedAgainOnlyHeld == \A c \in Calls : again[c] # "none" => c \in held
 \* A press on it says the classifier holds the call only when it does.
 ClassifierHoldsTrue ==
     \A s \in said : s.answer = "classifier_holds" => s.c \in held
+
+\* Allow once writes no rule: a call with a grant has none, in the file or
+\* kept (F-660).
+OnceWritesNoRule ==
+    \A c \in Calls : grant[c] # "none" => c \notin file /\ mode[c] = "none"
+
+\* A grant lets at most one call through.
+OnceSettlesOne == \A c \in Calls : onceRuns[c] <= 1
+
+\* A grant lets a call through only before its bound.
+OnceInBound ==
+    \A c \in Calls : onceAt[c] # None => onceAt[c] < grantAt[c] + GrantBound
 
 =============================================================================

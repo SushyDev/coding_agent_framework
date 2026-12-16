@@ -124,6 +124,28 @@ defmodule CodingAgentFramework.Refusals.Rule do
   end
 
   @doc """
+  Whether a held denial of call `row` can be allowed once (F-660), from the call alone: `:ok`,
+  or `{:refused, :classifier_only}` or `{:refused, :input_cut}`. A grant names the whole input,
+  not a rule's text, so every `{:no_narrow_rule, _}` call is `:ok`. A cut input is refused
+  since the operator sees only part of what would run. A tool the classifier alone reviews is
+  refused since a hook's ask for it was not measured (F-659's new-4).
+
+      iex> alias CodingAgentFramework.Refusals.Rule
+      iex> Rule.once(%{tool_name: "Bash", tool_input: ~s({"command":"rm *.log"})})
+      :ok
+      iex> Rule.once(%{tool_name: "Bash", tool_input: ~s({"command":"node"})})
+      {:refused, :classifier_only}
+  """
+  @spec once(map) :: :ok | {:refused, :classifier_only | :input_cut}
+  def once(row) do
+    cond do
+      classifier_only?(row) -> {:refused, :classifier_only}
+      row[:tool_input_cut] == true -> {:refused, :input_cut}
+      true -> :ok
+    end
+  end
+
+  @doc """
   Whether Claude Code 2.1.322 would set aside any allow rule for the refused call `row`, so the
   auto mode classifier still reviews it (F-382's "Auto mode's classifier and allow rules";
   F-385): the tool declares `classifierOnly()` (in 2.1.322 only `SubagentHandback`), or the

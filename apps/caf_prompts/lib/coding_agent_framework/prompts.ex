@@ -28,7 +28,7 @@ defmodule CodingAgentFramework.Prompts do
   A later kind is one more clause of `list/2` and of `answer/5`, and the same data.
 
   Each prompt is `%{id, kind, status, agent, parent, project, subagent, text, options,
-  tool_name, tool_input, tool_input_cut, rule, symptom, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
+  tool_name, tool_input, tool_input_cut, rule, once, symptom, opened_at, deadline, hidden}`: `id` names its owner's key, so one state is one prompt
   (`"permission:<intake id>"`, `"permission:stream:<session>:<request id>"`, `"denied:<intake id>"`,
   `"stop_cap:<intake id>"`, `"dialog:<agent>:<start>:<dialog>"`,
   `"dialog:<agent>:<at>:start_menu"` and `"dialog:<agent>:<at>:menu"` (`at` the wall-clock ms
@@ -96,7 +96,13 @@ defmodule CodingAgentFramework.Prompts do
   with its refused `rule`, until `Refusals` denies it.
 
       %{kind: "denied", tool_name: "Bash", tool_input: ~s({"command":"rm *.log"}),
-        rule: {:refused, {:no_narrow_rule, :star}}}
+        rule: {:refused, {:no_narrow_rule, :star}}, once: :ok}
+
+  Its `"allow_once"` (F-660) writes no rule, so its verdict is apart, as `once`:
+  `Refusals.Rule.once/1`'s `:ok`, `{:refused, :classifier_only}` or `{:refused, :input_cut}`,
+  then `{:refused, :pre_tool_use_not_held}` when `Intake` holds no `PreToolUse` (its
+  `pre_tool_use?/2`, asked once a read while a denial is open), or `{:unknown, reason}` when it
+  did not answer. Every other kind's `once` is `nil`.
 
   **A remedy answered `act`** (F-196, from F-193's new-2): the person's act is the healer's to
   take at its next check, under a claim in `Acts` whose actor is the person and whose detail's
@@ -237,6 +243,11 @@ defmodule CodingAgentFramework.Prompts do
           tool_input: String.t() | nil,
           tool_input_cut: boolean | nil,
           rule: Rule.verdict() | nil,
+          once:
+            :ok
+            | {:refused, :classifier_only | :input_cut | :pre_tool_use_not_held}
+            | {:unknown, term}
+            | nil,
           symptom: symptom | nil,
           opened_at: integer | nil,
           deadline: integer | nil,
@@ -438,8 +449,9 @@ defmodule CodingAgentFramework.Prompts do
   - `permission`: `"allow"`, `"deny"`, or `{"deny", message}` (the agent reads the message);
   - `denied` (F-490d, `Refusals.decide_held/6`): `"allow"` (the call's exact rule is written and
     read back, then the agent is told it may retry; `Refusals`' refusals are its own, such as
-    `:shared_directory`) or `"deny"` and `{"deny", message}` (no retry, and the agent reads the
-    message). Its text adds the classifier's reason, and that `"allow"`'s rule is kept until removed. Without `refusals:` it is refused
+    `:shared_directory`), `"allow_once"` (F-660: no rule; the agent may retry, and that one
+    call runs; `{:ok, :allowed_once}`, or `Refusals.decide_held/6`'s refusal) or `"deny"` and
+    `{"deny", message}` (no retry, and the agent reads the message). Its text adds the classifier's reason, and that `"allow"`'s rule is kept until removed. Without `refusals:` it is refused
     `:no_refusals`. A call whose rule is in force answers `"allow"` with nothing written
     (F-588): `{:ok, %{rule_id, rule, already: true}}` and a retry, or `{:refused,
     :classifier_holds}` when the call was denied under its rule, which leaves `"deny"`. Each
@@ -1223,7 +1235,12 @@ defmodule CodingAgentFramework.Prompts do
 
     # Only a permission names a tool (F-345), and only a remedy a symptom (F-590); every other
     # kind has the fields, `nil`.
-    prompts = Enum.map(prompts, &Map.merge(Map.merge(@no_tool, %{rule: nil, symptom: nil}), &1))
+    prompts =
+      Enum.map(
+        prompts,
+        &Map.merge(Map.merge(@no_tool, %{rule: nil, once: nil, symptom: nil}), &1)
+      )
+
     prompts = prompts ++ answering(s, prompts)
     marks = marks(s, Enum.map(prompts, & &1.id))
     prompts = Enum.map(prompts, &Map.put(&1, :hidden, marks[&1.id]))
@@ -1267,6 +1284,9 @@ defmodule CodingAgentFramework.Prompts do
     waiting = Intake.Table.waiting(s.idb, s.host)
     allowed = allowed(s, waiting)
 
+    # Allow once needs each PreToolUse held (F-660): asked once a read, with a denial open.
+    pre = if Enum.any?(waiting, &(&1.event == "PermissionDenied")), do: pre_tool_use(s)
+
     for row <- waiting, not deny_only?(s, row, by_session, allowed) do
       agent = by_session[{row.account, row.session_id}]
       data = decode(row.data)
@@ -1291,6 +1311,7 @@ defmodule CodingAgentFramework.Prompts do
 
       fields = Map.merge(fields, tool(kind, data, s.tool_input_bound))
       fields = Map.put(fields, :rule, rule(kind, fields))
+      fields = Map.put(fields, :once, once(kind, fields, pre))
       Map.merge(of(agent), Map.merge(fields, hold_text(kind, data)))
     end
   end
@@ -1336,16 +1357,20 @@ defmodule CodingAgentFramework.Prompts do
 
     text = String.trim("#{data["tool_name"]} #{String.slice(input, 0, @input)}")
 
-    # A denial says why the classifier refused (F-490d), as cut as the input, and that an allow
-    # keeps its rule: the one-use rule is F-490e's.
-    text =
-      if kind == "denied",
-        do:
-          "#{text}\nAuto mode denied it: #{String.slice(to_string(data["reason"]), 0, @input)}" <>
-            "\nallow (the rule is kept until removed) or deny",
-        else: text
+    # A denial says why the classifier refused (F-490d), as cut as the input, that an allow
+    # keeps its rule, and that an allow once writes none (F-660).
+    if kind == "denied" do
+      reason = String.slice(to_string(data["reason"]), 0, @input)
 
-    %{text: text, options: ~w(allow deny)}
+      %{
+        text:
+          "#{text}\nAuto mode denied it: #{reason}\nallow (the rule is kept until removed), " <>
+            "allow_once (this call runs once, no rule) or deny",
+        options: ~w(allow allow_once deny)
+      }
+    else
+      %{text: text, options: ~w(allow deny)}
+    end
   end
 
   defp hold_text("stop_cap", _data) do
@@ -1373,6 +1398,26 @@ defmodule CodingAgentFramework.Prompts do
   # press (F-514); a permission's allow writes none.
   defp rule("denied", fields), do: Rule.verdict(fields)
   defp rule(_kind, _fields), do: nil
+
+  # A denial's `"allow_once"` verdict before the press (F-660): the call's, then whether `Intake`
+  # holds each PreToolUse, which the grant's ask needs.
+  defp once("denied", fields, pre) do
+    case {Rule.once(fields), pre} do
+      {:ok, true} -> :ok
+      {:ok, false} -> {:refused, :pre_tool_use_not_held}
+      {:ok, {_, reason}} -> {:unknown, reason}
+      {refused, _} -> refused
+    end
+  end
+
+  defp once(_kind, _fields, _pre), do: nil
+
+  defp pre_tool_use(s) do
+    case Intake.pre_tool_use?(s.owners.intake) do
+      {:ok, held} -> held
+      other -> other
+    end
+  end
 
   defp cut_input(json, bound) when byte_size(json) <= bound, do: {json, false}
   defp cut_input(json, bound), do: {whole(binary_part(json, 0, bound)), true}
@@ -1810,6 +1855,8 @@ defmodule CodingAgentFramework.Prompts do
   # The choice as its owner takes it, checked against what the prompt offers.
   defp choose(%{kind: kind}, "allow", _who) when kind in ["permission", "denied"],
     do: {:ok, :allow}
+
+  defp choose(%{kind: "denied"}, "allow_once", _who), do: {:ok, :allow_once}
 
   defp choose(%{kind: kind}, "deny", who) when kind in ["permission", "denied"],
     do: {:ok, {:deny, "Denied by #{who}."}}
