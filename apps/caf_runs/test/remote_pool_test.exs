@@ -406,6 +406,44 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert {:ok, %{status: 0}} = Task.await(later, 60_000)
   end
 
+  # F-653: the `Scheduler` ends a pool run's wait a little late, as under load, when its write
+  # of the kept place is slow. The job waits for the lease past the wait, so the wrapper still
+  # reads the `Scheduler`'s own refusal and kept place, not the job's `unanswered`.
+  test "a pool run's wait that the Scheduler ends late still reads its refusal and kept place",
+       c do
+    no_beat(c, "a")
+    no_beat(c, "b")
+
+    t =
+      Task.async(fn ->
+        wrapped(c, "toolu_k4", ": suite", "CAF_RUN_PLACE=fix-1.suite-4 CAF_RUN_WAIT=4")
+      end)
+
+    assert {:ok, _} = queued(c, ["job:run-toolu_k4-1"])
+    :ok = :sys.suspend(c.scheduler)
+
+    assert {:ok, _} =
+             TestHost.await(
+               fn -> {:ok, elem(Process.info(c.scheduler, :messages), 1)} end,
+               fn m -> Enum.any?(m, &match?({:deadline, _}, &1)) end,
+               20_000
+             )
+
+    # The wait is over and the `Scheduler` has not ended it. The hold is the lateness under
+    # test, inside the job's 2 s past the wait; before F-653 the job answered by now.
+    Process.sleep(500)
+    :ok = :sys.resume(c.scheduler)
+
+    assert {:ok, %{status: 75, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
+
+    assert out =~
+             ~r/caf-run: its place is kept until \S+Z for an ask with --place fix-1\.suite-4\n/
+
+    refute out =~ "unanswered"
+    assert %{state: "refused", reason: "caller_gone"} = row(c, "run-toolu_k4-1")
+  end
+
   # The world's clock a second on, so a request asked now is asked after the earlier ones.
   defp tick(c), do: Agent.update(c.world, &%{&1 | now: &1.now + 1_000})
 
