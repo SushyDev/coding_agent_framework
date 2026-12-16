@@ -238,16 +238,17 @@ defmodule CodingAgentFramework.SchedulerTest do
   test "a waiting landing holds the free slot; a higher class goes first", ctx do
     s = start(ctx.opts)
     {:ok, _} = Scheduler.request(s, req("l1", :landing, %{"slot" => 1, "lock" => 1}))
-    # The lock is held: l2 waits, and the other slot is held for it.
+    # The lock is held: l2 waits, and the other slot is held for it. A delegate: a heavy run
+    # waiting beside a landing's lease has its turn instead (F-648, `HeavyTurnTest`).
     {:queued, _} = Scheduler.request(s, req("l2", :landing, %{"slot" => 1, "lock" => 1}))
-    {:queued, _} = Scheduler.request(s, req("h", :heavy, %{"slot" => 1}))
+    {:queued, _} = Scheduler.request(s, req("d", :delegate, %{"slot" => 1}))
 
     ended(ctx, s, "l1")
     assert_receive {:lease, "l2", {:ok, _}}
-    refute_received {:lease, "h", _}
+    refute_received {:lease, "d", _}
 
     ended(ctx, s, "l2")
-    assert_receive {:lease, "h", {:ok, _}}
+    assert_receive {:lease, "d", {:ok, _}}
   end
 
   test "inside a class the modules take turns, and an aged request goes first", ctx do
@@ -618,7 +619,9 @@ defmodule CodingAgentFramework.SchedulerTest do
                source: :none,
                at: nil,
                unread: :not_sampled,
-               shares: nil
+               shares: nil,
+               aged: nil,
+               free: nil
              }
            }
   end

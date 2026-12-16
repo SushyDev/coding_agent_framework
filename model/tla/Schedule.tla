@@ -249,6 +249,26 @@
 (* unknown for as long as the bound, and a live run's lease is released.   *)
 (* The other shapes read every answer.                                     *)
 (*                                                                         *)
+(* A heavy run's turn between landings (F-648, shapes "Turn" and          *)
+(* "TurnFree": two landings and one heavy run on two slots). A landing     *)
+(* ranks before a heavy run and passes `high`, so landings granted back to *)
+(* back starved every heavy run. A landing now passes `severe` too: a      *)
+(* memory stall never refuses it. A heavy run that waited while a landing  *)
+(* was granted (`owed`), or that waits while a landing holds a lease, has  *)
+(* its turn: no landing is granted until it is (TurnBars), and a landing   *)
+(* so held back holds no unit from it. So it is passed by one landing      *)
+(* grant at most (HeavyServed), and no landing joins another's lease while *)
+(* it waits (NoSecondLanding). Free memory is the environment's `free`: a  *)
+(* heavy run waits under 20%, or under 40% while a landing holds a lease   *)
+(* (MemBars, NoHeavyUnderLowMemory). `cpu` says `high` comes from the cpu  *)
+(* line alone: a heavy run that waited half its deadline passes it         *)
+(* (CpuPass), so it is never refused at its deadline while the design      *)
+(* would grant it (CpuNeverCutsAged). "Turn" changes `cpu`, "TurnFree"     *)
+(* `free`, and there the queue is served before time passes (Served), as   *)
+(* the code serves it at each event. Breaks: LandingStarves (the strict    *)
+(* rank before F-648) and CpuCutsAged (the cpu line bars an aged heavy     *)
+(* run).                                                                   *)
+(*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
 (* is units of a resource counted against a capacity, held as long as a    *)
@@ -298,7 +318,8 @@ EXTENDS Integers, Sequences, FiniteSets
 CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
-                      \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue" or "Pool"
+                      \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn" or
+                      \* "TurnFree"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -341,12 +362,15 @@ Breaks == {
     "TakeLater",          \* an ask again takes a kept place first asked after it, at its own stamp
     "AnyClass",           \* a request of another class under the key takes the place (F-607)
     "PlaceInMemory",      \* a restart or a stop loses a place not yet taken (F-607)
-    "PoolDropsPlace"      \* a pool run's request carries no place key (F-653)
+    "PoolDropsPlace",     \* a pool run's request carries no place key (F-653)
+    "LandingStarves",     \* a landing always ranks first: no heavy run's turn (F-648)
+    "CpuCutsAged"         \* the cpu line bars a heavy run however long it waited (F-648)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
-                  "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool"}
+                  "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
+                  "TurnFree"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -371,9 +395,18 @@ Table ==
       [] Shape = "Liveness" ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* A delegate, not a heavy run, beside the landings: a heavy run waiting
+      \* while a landing holds has its turn (F-648), so only a delegate is held off.
       [] Shape = "Hold" ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
+              [class |-> Delegate, module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* Two landings, each of its own project (no shared lock), and a heavy
+      \* run, on two slots (F-648): the second landing is the one that would pass
+      \* the heavy run a second time.
+      [] Shape \in {"Turn", "TurnFree"} ->
+           << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       [] Shape \in {"Fence", "Native", "Drain"} ->
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
@@ -403,8 +436,12 @@ Table ==
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
-\* waits for the lock, and a heavy run must not take the slot it needs.
-Capacity == [seat |-> 1, slot |-> IF Shape = "Hold" THEN 2 ELSE 1, lock |-> 1]
+\* waits for the lock, and a delegate must not take the slot it needs.
+\* "Turn" and "TurnFree" have two, so two landings could hold at once.
+Capacity == [seat |-> 1, slot |-> IF Shape \in {"Hold", "Turn", "TurnFree"} THEN 2 ELSE 1, lock |-> 1]
+\* Whether the queue is served before time passes (F-648): in "Turn" `cpu`
+\* changes, in "TurnFree" `free`, each with the turn; two shapes keep each small.
+Turning == Shape \in {"Turn", "TurnFree"}
 
 Reqs == 1..Len(Table)
 
@@ -491,21 +528,35 @@ VARIABLES
     kept,       \* the request's: r -> how many times its stamp was kept before it asked; carried and
                 \* durable in its rows as firstAsk is (F-452)
     keptFrom,   \* durable: r -> the request whose place r took, or 0: that row's `taken_by` (F-452)
-    own         \* the wrapper's: r -> the stamp of its own first ask, which its wait runs from (F-452)
+    own,        \* the wrapper's: r -> the stamp of its own first ask, which its wait runs from (F-452)
+    owed,       \* in memory: r -> the landings granted while r, a heavy run, waited (F-648)
+    cpu,        \* environment: `high` comes from the cpu line alone (F-648)
+    free        \* environment: free memory, "plenty", "under40" or "under20" (F-648)
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
           crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor,
-          place, kept, keptFrom, own>>
+          place, kept, keptFrom, own, owed, cpu, free>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
 \* changes the first ask time (Stamps). Only the sweep's own steps, the
 \* environment's reading change the sweep's count (F-442).
 drainVars == <<draining, stops, cut>>
 goneVars == <<reading, unknownFor>>
+\* Only a grant changes `owed`, and only the environment `cpu` and `free`
+\* (F-648); a restart and a stop clear `owed` with the queue.
+turnVars == <<owed, cpu, free>>
 Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
-Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>>
+             /\ UNCHANGED turnVars
+Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>> /\ UNCHANGED turnVars
 \* Only a queued request's end at its wait keeps a place (F-451, Expire).
 Ends(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own>>
+           /\ UNCHANGED turnVars
+\* A grant (Insert) counts the landings each waiting heavy run saw (F-648).
+Grants(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
+                              own, cpu, free>>
+\* The environment's pressure and free memory (F-648).
+Felt(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
+                            own, owed>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -534,12 +585,29 @@ Place(s, r, t) ==
     LET n == Cardinality({k \in 1..Len(s) : firstAsk[s[k]] <= t})
     IN  SubSeq(s, 1, n) \o <<r>> \o SubSeq(s, n + 1, Len(s))
 
+\* A heavy run's turn (F-648). A landing holds a lease now.
+LandingHolds == \E i \in Ids : ~Released(i) /\ Table[leases[i].req].class = Landing
+\* A heavy run waits that a landing passed while it waited, or that waits
+\* beside a landing's lease: no landing is granted until it is.
+TurnOwed == \E h \in Queued : Table[h].class = Heavy /\ (owed[h] > 0 \/ LandingHolds)
+\* The design holds a landing back for the turn; under LandingStarves the
+\* grant does not, and the landing holds its units as before.
+TurnBars(r) == Table[r].class = Landing /\ TurnOwed
+HeldBack(r) == TurnBars(r) /\ Break # "LandingStarves"
+\* r, queued, waited half its deadline or more (its timer counts down).
+Aged(r) == InQueue(r) /\ wait[r] > 0 /\ 2 * wait[r] <= MaxWait
+\* `high` from the cpu line alone does not bar a heavy run so aged.
+CpuPass(r) == cpu /\ Table[r].class = Heavy /\ Aged(r)
+\* Free memory holds a heavy run: under 20%, or under 40% beside a landing.
+MemBars(r) == Table[r].class = Heavy /\ (free = "under20" \/ (free = "under40" /\ LandingHolds))
+
 \* The units of x the waiting requests of a class higher than c need: the next
-\* free units, which they hold.
+\* free units, which they hold. A landing the turn holds back holds none.
 HigherNeed(x, c) ==
     LET f[k \in 0..Len(Table)] ==
           IF k = 0 THEN 0
-          ELSE f[k - 1] + (IF InQueue(k) /\ Table[k].class < c THEN Table[k].units[x] ELSE 0)
+          ELSE f[k - 1] + (IF InQueue(k) /\ Table[k].class < c /\ ~HeldBack(k)
+                           THEN Table[k].units[x] ELSE 0)
     IN f[Len(Table)]
 
 \* r is the unit that kept the place (F-607): the same module and class as
@@ -554,9 +622,11 @@ Leaves(r, held(_)) ==
 
 \* The design's own reading of whether r may be granted now.
 Fits(r) == Leaves(r, Held)
-SevereBars(r) == pressure = "severe" /\ Table[r].class # Main
-HighBars(r) == pressure = "high" /\ Table[r].class = Heavy
-Admitted(r) == ~SevereBars(r) /\ ~HighBars(r) /\ budgetOk[Table[r].account]
+\* A landing passes `severe` too: a memory stall never refuses it (F-648).
+SevereBars(r) == pressure = "severe" /\ Table[r].class \notin {Main, Landing}
+HighBars(r) == pressure = "high" /\ Table[r].class = Heavy /\ ~CpuPass(r)
+Admitted(r) == /\ ~SevereBars(r) /\ ~HighBars(r) /\ budgetOk[Table[r].account]
+               /\ ~MemBars(r) /\ ~TurnBars(r)
 CanGrant(r) == Fits(r) /\ Admitted(r)
 
 \* The grant's reading, with a guard removed under a Break.
@@ -577,9 +647,12 @@ Taken(r) ==
     ELSE Table[r].units
 
 GrantAdmits(r) ==
-    /\ ~HighBars(r) \/ Break = "NoHighGate"
+    /\ \/ ~HighBars(r) /\ ~(Break = "CpuCutsAged" /\ pressure = "high" /\ Table[r].class = Heavy)
+       \/ Break = "NoHighGate"
     /\ ~SevereBars(r) \/ Break = "NoSevereGate"
     /\ budgetOk[Table[r].account] \/ Break = "NoBudgetGate"
+    /\ ~MemBars(r)
+    /\ ~HeldBack(r)
 
 CanInsert(r) == GrantFits(r) /\ GrantAdmits(r)
 
@@ -627,6 +700,9 @@ Init ==
     /\ kept = [r \in Reqs |-> 0]
     /\ keptFrom = [r \in Reqs |-> 0]
     /\ own = [r \in Reqs |-> 0]
+    /\ owed = [r \in Reqs |-> 0]
+    /\ cpu = FALSE
+    /\ free = "plenty"
 
 \* The owner's answer about r's work (F-442): unknown while it cannot read it,
 \* which for live work lasts at most Outage answers in a row (but under
@@ -835,6 +911,8 @@ Receive(r) ==
 \* carried in the request, against the clock; its process alive), and
 \* grants none to a caller gone. Under GrantAfterCaller it does not read it;
 \* under NoCallerDeadline it takes a call read after its caller went as waiting.
+\* A landing's grant counts one for each heavy run waiting then, and a heavy
+\* run's grant clears its own count: its turn came (F-648).
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
@@ -849,6 +927,10 @@ Insert(r) ==
         /\ pending' = [pending EXCEPT ![r] = "granted"]
         /\ monitored' = monitored \cup {id}
         /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
+        /\ owed' = [h \in Reqs |->
+                       IF h = r THEN 0
+                       ELSE IF c = Landing /\ Table[h].class = Heavy /\ InQueue(h) THEN owed[h] + 1
+                       ELSE owed[h]]
         /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The answer owed reaches the requester: one message.
@@ -858,10 +940,22 @@ Tell(r) ==
     /\ pending' = [pending EXCEPT ![r] = "none"]
     /\ UNCHANGED <<leases, queue, rot, wait, monitored, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
+\* r would be granted now: Insert's own guards.
+GrantNow(r) ==
+    /\ InQueue(r) /\ caller[r] = "waits" /\ CanInsert(r)
+    /\ ~HigherWaits(r) \/ Break = "NoClassOrder"
+    /\ NextInClass(r)
+
+\* In shapes "Turn" and "TurnFree" the queue is served before time passes,
+\* as the code serves it at each event (F-648): no tick and no deadline while
+\* a request would be granted. The other shapes leave the two in any order.
+Served(r) == ~Turning \/ ~GrantNow(r)
+
 \* Time passes for every queued request. It cannot pass a deadline: a timer
 \* at 1 is answered first (Expire). Under NoDeadline it can.
 Tick ==
     /\ Queued # {}
+    /\ \A q \in Queued : Served(q)
     /\ \A q \in Queued : wait[q] > (IF Break = "NoDeadline" THEN 0 ELSE 1)
     /\ wait' = [q \in Reqs |-> IF q \in Queued THEN wait[q] - 1 ELSE wait[q]]
     /\ UNCHANGED <<leases, queue, rot, pending, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
@@ -876,7 +970,7 @@ Tick ==
 \* refused, final, and never runs, as a caller gone never does.
 Expire(r) ==
     LET gone == caller[r] = "gone" /\ ~(Break = "NoCallerDeadline" /\ late[r])
-        deadline == wait[r] = 1 /\ Break # "NoDeadline"
+        deadline == wait[r] = 1 /\ Break # "NoDeadline" /\ Served(r)
     IN
     /\ InQueue(r)
     /\ \/ deadline
@@ -931,6 +1025,7 @@ AskUnknown(i) ==
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
                    reading, place, kept, keptFrom, own>>
+    /\ UNCHANGED turnVars
 
 \* A `live` answer restarts the count.
 ReadLive(i) ==
@@ -942,6 +1037,7 @@ ReadLive(i) ==
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
                    reading, place, kept, keptFrom, own>>
+    /\ UNCHANGED turnVars
 
 \* An unknown answer at the bound counts the holder gone: the lease is
 \* released `holder_gone`, by the compare-and-set. Never under NoUnknownBound.
@@ -955,6 +1051,7 @@ GoneByBound(i) ==
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes,
                    caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor, place, kept,
                    keptFrom, own>>
+    /\ UNCHANGED turnVars
 
 \* A restart: the queue, the timers, the answers owed, the monitors and the
 \* mailbox go; the leases (the sweep's count in them, F-442), the
@@ -973,7 +1070,8 @@ Crash ==
     /\ monitored' = {}
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
-                   stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own>>
+                   stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
+    /\ owed' = [r \in Reqs |-> 0]
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 -----------------------------------------------------------------------------
@@ -1051,15 +1149,27 @@ CallerGone(r) ==
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, before, inbox, late>>
 
-Pressure(p) ==
-    /\ ~Placing /\ p # pressure
+\* Pressure changes. In shape "Turn" `high` may come from the cpu line alone.
+Pressure(p, c) ==
+    /\ ~Placing /\ (p # pressure \/ c # cpu)
+    /\ c => (Shape = "Turn" /\ p = "high")
     /\ pressure' = p
+    /\ cpu' = c
+    /\ UNCHANGED free
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, budgetOk, crashes, caller, before, inbox, late>>
 
 Budget(a) ==
-    /\ ~Placing
+    /\ ~Placing /\ ~Turning
     /\ budgetOk' = [budgetOk EXCEPT ![a] = ~@]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, crashes, caller, before, inbox, late>>
+
+\* Free memory changes, in shape "TurnFree" alone (F-648). There, as pressure, only
+\* while a request waits: a change while none waits reads the same.
+Free(m) ==
+    /\ Shape = "TurnFree" /\ m # free /\ Queued # {}
+    /\ free' = m
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
+                   crashes, caller, before, inbox, late, cpu>>
 
 \* The owner's reader fails or comes back, at any step (shape "Gone"): `ps`
 \* failing or over its bound under load. It may fail and stay so forever.
@@ -1069,6 +1179,7 @@ Reader(r) ==
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
                    unknownFor, place, kept, keptFrom, own>>
+    /\ UNCHANGED turnVars
 
 \* A kept place's grace ends, at any step (F-451): from then an ask under the
 \* key is new.
@@ -1078,6 +1189,7 @@ GraceEnds ==
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
                    budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
                    reading, unknownFor, kept, keptFrom, own>>
+    /\ UNCHANGED turnVars
 
 -----------------------------------------------------------------------------
 (* The stop (F-340, shape "Drain") *)
@@ -1098,7 +1210,8 @@ DrainStarts ==
             /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN StopAnswer ELSE pending[r]]
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
                    caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor, place, kept,
-                   keptFrom, own>>
+                   keptFrom, own, cpu, free>>
+    /\ owed' = IF Break = "NoDrain" THEN owed ELSE [r \in Reqs |-> 0]
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
@@ -1124,19 +1237,23 @@ Stops ==
     /\ draining' = FALSE
     /\ stops' = stops + 1
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
-                   firstAsk, reading, unknownFor, kept, keptFrom, own>>
+                   firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
+    /\ owed' = [r \in Reqs |-> 0]
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 Next ==
     \/ Stamps(\E r \in Reqs : Ask(r) \/ Reask(r))
     \/ Ends(\E r \in Reqs : Expire(r))
-    \/ Kept(\/ \E r \in Reqs : Receive(r) \/ Insert(r) \/ Tell(r)
+    \/ Grants(\E r \in Reqs : Insert(r))
+    \/ Kept(\/ \E r \in Reqs : Receive(r) \/ Tell(r)
                 \/ WorkStarts(r) \/ WorkEnds(r) \/ WrapperRuns(r)
                 \/ WrapperExits(r) \/ WrapperEnds(r) \/ CallerGone(r) \/ GiveUp(r)
             \/ Tick
             \/ \E i \in Ids : Release(i) \/ Reclaim(i)
-            \/ \E p \in {"ok", "high", "severe"} : Pressure(p)
             \/ \E a \in Accounts : Budget(a))
+    \/ Felt(\/ \E p \in {"ok", "high", "severe"}, c \in BOOLEAN :
+                 (Turning => Shape = "Turn" /\ p # "severe" /\ Queued # {}) /\ Pressure(p, c)
+            \/ \E m \in {"plenty", "under40", "under20"} : Free(m))
     \/ Crash
     \/ \E i \in Ids : AskUnknown(i) \/ ReadLive(i) \/ GoneByBound(i)
     \/ \E r \in Reqs : Reader(r)
@@ -1149,7 +1266,7 @@ Next ==
 Fairness ==
     /\ WF_vars(Stops)
     /\ \A r \in Reqs : /\ WF_vars(Stamps(Reask(r))) /\ WF_vars(Kept(Receive(r)))
-                       /\ WF_vars(Kept(Insert(r))) /\ WF_vars(Kept(Tell(r)))
+                       /\ WF_vars(Grants(Insert(r))) /\ WF_vars(Kept(Tell(r)))
                        /\ WF_vars(Ends(Expire(r)))
     /\ WF_vars(Kept(Tick))
     /\ WF_vars(Kept(\E i \in Ids : Release(i)))
@@ -1202,6 +1319,9 @@ TypeOK ==
     /\ kept \in [Reqs -> 0..Len(Table)]
     /\ keptFrom \in [Reqs -> 0..Len(Table)]
     /\ own \in [Reqs -> 0..Len(Table)]
+    /\ owed \in [Reqs -> 0..Len(Table)]
+    /\ cpu \in BOOLEAN
+    /\ free \in {"plenty", "under40", "under20"}
 
 \* For every resource, the units the unreleased rows hold never pass its capacity.
 CapacityHolds == \A x \in Resources : Held(x) <= Capacity[x]
@@ -1238,12 +1358,40 @@ ClassOrder ==
               Held(x) + Table[NewReq].units[x] + HigherNeed(x, Table[NewReq].class)
                 <= Capacity[x]]_vars
 
-\* No new heavy run under high pressure.
-NoHeavyUnderHigh == [][NewLease => pressure # "high" \/ Table[NewReq].class # Heavy]_vars
+\* No new heavy run under high pressure, but one aged past half its deadline
+\* while `high` comes from the cpu line alone (F-648).
+NoHeavyUnderHigh ==
+    [][NewLease => pressure # "high" \/ Table[NewReq].class # Heavy \/ CpuPass(NewReq)]_vars
 
-\* No new lease under severe pressure but a person's main session's.
+\* No new lease under severe pressure but a person's main session's and a
+\* landing's (F-648: a memory stall never refuses a landing).
 NoStartUnderSevere ==
-    [][NewLease => pressure # "severe" \/ Table[NewReq].class = Main]_vars
+    [][NewLease => pressure # "severe" \/ Table[NewReq].class \in {Main, Landing}]_vars
+
+\* No new heavy run while free memory holds it (F-648): under 20%, or under
+\* 40% beside a landing's lease, aged or not.
+NoHeavyUnderLowMemory == [][NewLease => ~MemBars(NewReq)]_vars
+
+\* A heavy run is passed by one landing grant at most while it waits (F-648):
+\* the bounded counter, which holds however long landings keep coming.
+HeavyServed == \A h \in Queued : Table[h].class = Heavy => owed[h] <= 1
+
+\* No landing is granted beside another landing's lease while a heavy run
+\* waits (F-648), whatever the slots' capacity.
+NoSecondLanding ==
+    [][NewLease /\ Table[NewReq].class = Landing /\ (\E h \in Queued : Table[h].class = Heavy)
+         => ~LandingHolds]_vars
+
+\* A heavy run is never refused at its deadline while the design would grant
+\* it (F-648): `high` from the cpu line alone does not hold it once it waited
+\* half its deadline. Checked in shape "Turn", where the queue is served
+\* before time passes.
+HeavyRefused(h) ==
+    /\ Table[h].class = Heavy /\ InQueue(h) /\ ~InQueue(h)' /\ pending'[h] = "refused"
+
+CpuNeverCutsAged ==
+    [][\A h \in Reqs : HeavyRefused(h) =>
+          ~(CanGrant(h) /\ ~\E q \in Queued : q # h /\ Table[q].class < Heavy /\ CanGrant(q))]_vars
 
 \* No new lease on an account whose budget is spent.
 NoStartWithoutBudget == [][NewLease => budgetOk[Table[NewReq].account]]_vars
