@@ -674,7 +674,10 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
   defp send_line(port, line), do: Port.command(port, line <> "\n")
 
-  # Output comes as the VM writes it; each wait ends on the line it names.
+  # Output comes as the VM writes it; each wait ends on the line it names. Its bound is the
+  # silence allowed between two outputs. A new VM checks the build and boots the whole tree
+  # before it prints, which a loaded host slowed past a fixed 45 s (F-666), so it grows with
+  # the load.
   defp read_until(port, text, out \\ "") do
     receive do
       {^port, {:data, data}} ->
@@ -684,7 +687,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {^port, {:exit_status, status}} ->
         {:exited, status, out}
     after
-      45_000 -> {:timeout, out}
+      scaled(45_000) -> {:timeout, out}
     end
   end
 
@@ -693,7 +696,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {^port, {:data, data}} -> exited(port, out <> data)
       {^port, {:exit_status, status}} -> {:exit, status}
     after
-      30_000 -> {:timeout, out}
+      scaled(30_000) -> {:timeout, out}
     end
   end
 end

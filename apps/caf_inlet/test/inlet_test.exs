@@ -451,11 +451,14 @@ defmodule CodingAgentFramework.InletTest do
     assert {:ok, json} = status.("idle")
     refute Map.has_key?(json, "waitingFor")
 
+    # Beta opens while alpha still runs: alpha's session is the server's last, and tmux exits
+    # when its last session ends. A start that met that exit was refused `:no_server` (F-666).
+    open(ctx, "beta", ["--screen", "running"], nil, config: config, session_file: false)
+    assert {:ok, ["#{pid}.json"]} == File.ls(sessions)
+
+    # Alpha's file goes when it exits; beta, still running, wrote none.
     kill(pid)
     assert {:ok, []} = await(fn -> if File.ls(sessions) == {:ok, []}, do: {:ok, []} end)
-
-    open(ctx, "beta", ["--screen", "running"], nil, config: config, session_file: false)
-    assert File.ls(sessions) == {:ok, []}
   end
 
   # F-242, from F-238's new-1: the stand-in stopped (SIGSTOP) for 3 s as the press goes, as a
