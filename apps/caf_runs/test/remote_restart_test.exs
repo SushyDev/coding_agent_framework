@@ -492,7 +492,11 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert {:ok, %{status: 75}} = Task.await(run, 30_000)
     log = File.read!(err)
     assert log =~ "caf-run: not granted yet (stopping)"
-    assert log =~ "caf-run: not run: the lease was refused (caller_gone); try again after"
+    # F-653: a run on a named host sends no place key, and its wait's end says none was kept.
+    assert log =~
+             "caf-run: not run: the lease was refused (caller_gone); its place was not kept " <>
+               "(no --place); try again after"
+
     refute File.exists?(marker)
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r4")
   end

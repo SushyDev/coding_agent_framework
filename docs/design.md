@@ -456,8 +456,10 @@ framework's hooks deciding:
   the wrapper says. At its own wait the request is refused `caller_gone` and the wrapper
   exits 75, never runs without a lease; with `--place <key>` its place is kept for an ask
   again under that key (F-451, "A run asked again after its wait ran out keeps its place"
-  below): the plug holds the ask 2 s past the wait, so the
-  `Scheduler`'s refusal is what the wrapper reads, and the plug's own `unknown no_answer`
+  below), and a wait that ends with no place kept says so and why (F-653): the plug holds
+  the ask 2 s past the wait, so the `Scheduler`'s refusal is what the wrapper reads, and a
+  pool run's job waits for its lease 2 s past its wait for the same reason; the plug's own
+  `unknown no_answer`
   only says the `Scheduler` did not answer by then (decided, F-292, F-276's new-3). With no
   answer, or an `unknown` one (no `Scheduler`, as while the app restarts), it asks again once a
   second until its no-answer bound has passed by the clock since its first such ask: 30 s, or
@@ -2040,7 +2042,8 @@ any reply does (new-4).
     went to the back of the queue, so a run that asked later took the next slot. A wrapper
     given `caf-run --place <key>` or `CAF_RUN_PLACE` (the flag first; 1 to 64 bytes of letters,
     digits, `_`, `.`, `:` and `-`, else `refused bad_place -`) sends the key, and only a run on
-    the workstation's slot does, of any class it asks for, not only `heavy`. A key names one
+    the workstation's slot or the pool does (F-653), of any class it asks for, not only
+    `heavy`; a run on a named host sends none. A key names one
     run, such as `fix-1.run-42`, not a kind of run: one key holds one place, so of two queued
     runs under one key the later ended wait's place replaces the earlier's. A request with the
     key refused `caller_gone` at its own wait or at its caller's death (F-607), or `deadline`
@@ -2070,6 +2073,22 @@ any reply does (new-4).
     ended wait under the key ends it. Unlike F-412's `retry`, the new ask's wait runs from the new ask, not from
     the first: F-412's wrapper never stopped waiting, so its deadline is kept, while here the
     wait ended and the caller chose to wait again.
+    **A pool run keeps its place too** (F-653, `Schedule.tla`'s shape `Pool`,
+    `PooledKeepsPlace`, Break `PoolDropsPlace`). A `--pool` run's lease is its job's request,
+    `job:run-<id>-<n>`, so before this its wait ended with no place: each pooled suite queued
+    behind a held slot for an hour was refused `caller_gone` and asked again at the back. The
+    wrapper now sends its key on the pool route too, the plug passes it to `Runs.Remote`, and
+    the job's lease request (`Jobs.run/6`'s pool `lease:`, `place:`) names it, so the refused row
+    records the key and the stream ends `refused caller_gone <time> place <key> until <time>`,
+    the plug's own line. The next ask is a new run and a new job id, so it takes the place by
+    module, class and key, as a local ask again does. A pool job's own wait for its lease runs
+    2 s past the wait, as the plug's does, so the `Scheduler`'s refusal is what it reads. A
+    run on a named host still sends no key. A wait that ends with no place kept says so in its
+    refusal line, on every route, before the time to ask again: `caf-run: not run: the lease
+    was refused (caller_gone); its place was not kept (no --place); try again after <time>`,
+    the reason `no --place`, `a run on a named host keeps none` or `none kept for --place
+    <key>` (its count spent, or its wait ended outside the queue). The line's start and its
+    end are as before, so a caller that reads either reads it unchanged.
   - **A taken place survives a stop** (F-452, `Schedule.tla`'s shapes `PlaceStop` and
     `PlaceCrash`, `Accepts`, `TakenIsRow`). The app restarts often, once after each merge of
     it, so a run queued in a kept place must keep it through the stop's `retry`. The queued
@@ -5939,6 +5958,11 @@ there is checked with the callers that wait only. Its `PlaceCrash` shape (`Place
 crash and no stop) loses the queued answer between a take and its reply: the plug asks again
 with no pair and the request keeps its order and is answered. Breaks `OwnFirst`,
 `TrustCarried` and `TakeLater`.
+Its `Pool` shape (F-653: `Place` with the first and third sent to the pool) carries the
+wrapper's key on its job's lease request, and `PooledKeepsPlace` (also in `Place`) says a run
+under a key, local or pooled, whose queued wait ends at its caller's end or its deadline keeps
+its place up to the count's bound. Break `PoolDropsPlace`: the pool route drops the key, as
+before, and the ended wait keeps nothing.
 
 `HostSlots.tla` (F-292) models heavy slots per host: the workstation's one and another host's
 two, five runs asked once, each host's pressure and whether the other host is away as the

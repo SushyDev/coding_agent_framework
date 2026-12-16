@@ -524,7 +524,10 @@ defmodule CodingAgentFramework.RunsTest do
       assert {:ok, %{status: 75, output: plain}} =
                sh.(~s('#{wrapper}' heavy toolu_p fix-1 -- 'echo plain'))
 
-      assert plain =~ "caf-run: not run: the lease was refused (caller_gone)"
+      # F-653: a wait that ends with no place key says its place was not kept.
+      assert plain =~
+               "caf-run: not run: the lease was refused (caller_gone); its place was not kept " <>
+                 "(no --place); try again after "
 
       from = System.monotonic_time(:millisecond)
 
@@ -628,6 +631,18 @@ defmodule CodingAgentFramework.RunsTest do
           ] do
         assert {:refused, {:bad, :taken}} = Runs.ask(Map.merge(fields, more))
       end
+    end
+
+    # F-653: a pool run carries its place key to its job's lease; a run on a named host none.
+    test "a place key is read for a run on the pool, and refused for one on a named host" do
+      fields = %{"class" => "heavy", "id" => "t", "agent" => "fix-1", "pid" => "1"}
+      fields = Map.merge(fields, %{"start" => "x", "place" => "fix-1.run-42"})
+      fields = Map.merge(fields, %{"cmd" => ": suite", "cwd" => "/w"})
+
+      assert {:ok, %{pool: true, place_key: "fix-1.run-42"}} =
+               Runs.ask(Map.put(fields, "pool", "1"))
+
+      assert {:refused, {:bad, :place}} = Runs.ask(Map.put(fields, "host", "box"))
     end
 
     # F-276: barred, the request waits in the queue and its line says why; at its deadline,

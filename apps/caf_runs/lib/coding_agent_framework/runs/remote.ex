@@ -48,7 +48,11 @@ defmodule CodingAgentFramework.Runs.Remote do
   pool entry the run's job asks the pool itself: `Jobs.run/6` with `lease: %{where: :pool,
   needs:, key:, class:, module:, units:}`, `run: "run-<ask id>"`, the job id `run-<ask id>-<n>`
   for its `n`th grant from 1, the entry's `db:`, the plug's `pool_timeout:` and `lease_read:`,
-  and the wait left of the caller's as its `lease_wait:`. The started line names the host the
+  and the wait left of the caller's as its `lease_wait:`. Its lease names the wrapper's place
+  key, `place:` (F-653, `Schedule.tla`'s shape "Pool"): a wait that ends under it keeps the
+  run's place, as a local run's does, and ends `refused caller_gone <time> place <key> until
+  <time>`, the plug's own line. The next job's request under the key is a new id, so it takes
+  the place by its module, class and key, as a local ask again does. The started line names the
   job's row says. The answers that ask again, as the next job, while the caller's wait lasts
   and the run holds no end (`Jobs.result/2`), each a line `note <job> <why>; asking the pool
   again` first:
@@ -291,6 +295,9 @@ defmodule CodingAgentFramework.Runs.Remote do
 
         pool ->
           lease = Map.merge(lease, %{where: :pool, needs: pool.needs, key: pool.key})
+          # F-653: the wrapper's place key, so a wait that ends keeps its place as a local one
+          # does, and the next job's request under the key takes it.
+          lease = Map.put(lease, :place, st.ask[:place_key])
           left = max(st.deadline - now(), 1)
           timeout = Map.get(opts, :pool_timeout, opts.remote_timeout)
           more = [timeout: timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
@@ -527,6 +534,10 @@ defmodule CodingAgentFramework.Runs.Remote do
 
       {:refused, {:lease, {{:unknown, {:exit, _}}, _at}}} ->
         done(st, Runs.Plug.retry(:scheduler_gone, st.ask))
+
+      # F-653: a pool run's wait ended under its place key, which the `Scheduler` kept.
+      {:refused, {:lease, {reason, at, %{place: _, until: _} = kept}}} ->
+        done(st, Runs.Plug.kept(reason, at, kept))
 
       {:refused, {:lease, {reason, at}}} ->
         done(st, Runs.Plug.refused(reason, at))

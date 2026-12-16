@@ -55,11 +55,15 @@ defmodule CodingAgentFramework.Runs do
 
   **Its place** (F-451): `caf-run --place <key> <class> …`, or `CAF_RUN_PLACE=<key>` (the flag
   wins), names the run's place key, one per run such as `fix-1.run-42`; out of shape it is
-  refused `bad_place`. A run of any class sends it; a run on another host or the pool sends
-  none. When its wait ends it prints, after the `caller_gone` line,
+  refused `bad_place`. A run of any class sends it, on this host's slot or the pool (F-653: its
+  job's lease request carries it); a run on a named host sends none (the plug refuses one that
+  does, `bad_place`). When its wait ends it prints, after the `caller_gone` line,
   `caf-run: its place is kept until <time> for an ask with --place <key>`: an ask under the
   same key before then goes before the runs that first asked after this one. A wait that ends
-  at its class's bound, `deadline`, keeps one too (F-452).
+  at its class's bound, `deadline`, keeps one too (F-452). A wait that ends with no place kept
+  says so, and why, in its refusal line (F-653): `caf-run: not run: the lease was refused
+  (caller_gone); its place was not kept (no --place); try again after <time>`, the reason `no
+  --place`, `a run on a named host keeps none` or `none kept for --place <key>`.
 
   With no answer (the framework down), or an `unknown` one (no `Scheduler`, as while the app
   restarts, or one that did not answer the plug in time), it asks again under the same id, once
@@ -80,7 +84,8 @@ defmodule CodingAgentFramework.Runs do
   `place <at> <kept>` (F-452), and the wrapper sends `at` and `kept` with each ask again, so the
   new `Scheduler` keeps the place. Its answers then are as above; past `left` it prints
   `caf-run: not run: the lease was refused (caller_gone); try again after <deadline>`, its
-  deadline's line, and exits 75 with nothing run, never unleased.
+  deadline's line, and exits 75 with nothing run, never unleased. That line says its place was
+  not kept, as above (F-653).
 
   **Each ask is bounded too** (F-218). A connection the intake accepts and then stalls without
   closing would hold the wrapper, and so the agent's command. The ask's `--max-time` is the
@@ -276,8 +281,16 @@ defmodule CodingAgentFramework.Runs do
   class=$1 id=$2 agent=$3 cmd=$5
   # F-388: a pool run is named by where its grant sends it, which only the stream says.
   on=$host; [ -z "$pool" ] || on=pool
-  # F-451: only a run on this host's slot keeps a place; a job's request carries none.
-  [ -z "$host$pool" ] || place=
+  # F-451, F-653: a run on this host's slot or the pool keeps a place; one on a named host
+  # sends none. `given` is the key as the caller gave it, for the line that says none was kept.
+  given=$place
+  [ -z "$host" ] || place=
+  # F-653: a wait that ended with no place kept says why, so its caller knows it starts over.
+  unkept() {
+    if [ -z "$given" ]; then printf 'no --place'
+    elif [ -n "$host" ]; then printf 'a run on a named host keeps none'
+    else printf 'none kept for --place %s' "$given"; fi
+  }
   if [ -n "$host" ] || [ -n "$pool" ]; then
     asked=$((${w:-$waits} + 5 + remote))
     set -- --data-urlencode "host=$host" --data-urlencode "pool=$pool" --data-urlencode "cmd=$cmd" \
@@ -330,7 +343,8 @@ defmodule CodingAgentFramework.Runs do
     fi
     # F-412: told to ask again, its own wait passed first: the line its deadline gives.
     if [ -n "$until" ]; then
-      printf 'caf-run: not run: the lease was refused (caller_gone); try again after %s\n' "$until" >&2
+      printf 'caf-run: not run: the lease was refused (caller_gone); its place was not kept (%s); try again after %s\n' \
+        "$(unkept)" "$until" >&2
       exit 75
     fi
     if [ "$unleased" = 1 ]; then
@@ -400,7 +414,10 @@ defmodule CodingAgentFramework.Runs do
         # Only the `Scheduler`'s refusal gives a time, and `used` is the id's lease taken: those
         # name the lease. A forward, a busy copy or a bad host is not one (F-336).
         if [ "$at" != - ]; then
-          printf 'caf-run: not run: the lease was refused (%s); try again after %s\n' "$why" "$at" >&2
+          # F-653: a wait's end that kept no place says so, before the time to ask again.
+          note=
+          case $why in caller_gone|deadline) [ -n "$kept" ] || note="; its place was not kept ($(unkept))" ;; esac
+          printf 'caf-run: not run: the lease was refused (%s)%s; try again after %s\n' "$why" "$note" "$at" >&2
           [ -z "$kept" ] || printf 'caf-run: its place is kept until %s for an ask with --place %s\n' \
             "${kept#* }" "${kept%% *}" >&2
         elif [ "$why" = used ]; then
@@ -1131,7 +1148,8 @@ defmodule CodingAgentFramework.Runs do
   ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `first` is the
   wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `place_key` is the
   key its `--place` names (F-451), or nil: at most 64 bytes of letters, digits, `_`, `.`, `:` and
-  `-`, first a letter or digit, and only for a run on the plug's own host, else `{:bad, :place}`.
+  `-`, first a letter or digit, and only for a run on the plug's own host or the pool (F-653),
+  else `{:bad, :place}`.
   `taken` is the kept place a `retry` line gave it (F-452), `%{at: ms, kept: n}` from its `at`
   and `kept` fields, both or neither and only with a place key, else `{:bad, :taken}`; or nil.
   `host` is the one
@@ -1180,9 +1198,9 @@ defmodule CodingAgentFramework.Runs do
       not ((fields["place"] || "") == "" or fields["place"] =~ @place) ->
         {:refused, {:bad, :place}}
 
-      # Only a run on the plug's own slot keeps a place (F-451): a job's request carries none.
-      fields["place"] not in [nil, ""] and
-          (fields["pool"] == "1" or fields["host"] not in [nil, ""]) ->
+      # A run on the plug's own slot or the pool keeps a place (F-451, F-653); a run on a named
+      # host carries none.
+      fields["place"] not in [nil, ""] and fields["host"] not in [nil, ""] ->
         {:refused, {:bad, :place}}
 
       not taken_fields?(fields) ->
