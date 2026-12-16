@@ -129,7 +129,9 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     l1 = at.()
     assert {:queued, _} = Scheduler.request(s, landing.(%{}))
 
-    # A stop refuses each queued request `stopping`; each asks again with its first ask.
+    # A stop drains first: each queued request is refused `stopping` and asks again with its
+    # first ask.
+    assert {:ok, %{refused: 3}} = Scheduler.drain(s)
     stop_supervised!(Scheduler)
     for id <- ~w(h1-1 h2 l1), do: assert_receive({:lease, ^id, {:refused, {:stopping, nil}}})
     s = start_supervised!({Scheduler, opts})
