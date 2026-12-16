@@ -31,7 +31,9 @@ defmodule CodingAgentFramework.Scheduler do
       run: `:allowance` (the account's five-hour or weekly window has no room; `retry_at` is its
       reset), `:queue_full`, `:deadline` (a queued request waited its class's `max_wait`),
       `{:pressure, level, reading}` (it waited its class's `max_wait` and pressure bars the
-      class still: the level and the reading that set it, `Scheduler.Pressure`'s), or
+      class still: the level and the reading that set it, `Scheduler.Pressure`'s),
+      `{:memory, reading}` (F-648: a heavy run held by free memory at its `max_wait`, the
+      reading naming the threshold that held it, `Pressure.veto/3`'s), or
       `:caller_gone` (its caller died, or its `wait` passed), `:stopping` (a stop's drain,
       below), or `:place_unknown` (its `taken` is not the place the rows say this id took,
       F-452). `retry_at` is wall-clock ms, or nil for `:stopping` and `:place_unknown`.
@@ -177,8 +179,21 @@ defmodule CodingAgentFramework.Scheduler do
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
   fencing token.
 
+  **A heavy run's turn** (F-648, `Schedule.tla`'s shapes `Turn` and `TurnFree`). A landing
+  ranks before a heavy run, but once a landing is granted while a heavy run on this host waits,
+  or while a heavy run waits beside a landing's lease, the oldest heavy run waiting here has
+  its turn: it goes after a person's main session and before every landing and delegate, and
+  no landing is granted until it is (`Queue.next/8`). So a heavy run is passed by one landing
+  grant at most, and no landing joins another's lease while one waits.
+
   **The gates.** Pressure (`Scheduler.Pressure`, read on its own interval): `high` admits no new
-  heavy run, `severe` nothing new but a person's main session. Each change of the level is cued,
+  heavy run, `severe` nothing new but a person's main session and a landing (F-648). A heavy run
+  that waited half its class's `max_wait` is held only by the lines other than cpu's, so the
+  landings' own load does not cut it; its timer serves the queue then. Free memory, read on
+  Linux from `/proc/meminfo` for the whole host, holds a heavy run under 20%, or under 40% while
+  a landing holds a lease on this host, aged or not, and a landing never.
+
+  Each change of the level is cued,
   `%{topic: "scheduler:<host>", pressure: level}`, and `pressure/2` answers the level with the
   reading that set it, its source and its last sample's time; a sample that could not be read (an unknown value
   included) changes nothing and is named there, never read as `ok`. A request its class is barred
@@ -255,7 +270,8 @@ defmodule CodingAgentFramework.Scheduler do
   a key out of shape, or a name with `@`, stops it `{:bad, :resources}`), and optionally `holders:` (each holder kind to a function
   of its key answering `:live`, `:ended` or `{:unknown, reason}`), `allowance:` (a function of
   an account answering `:room` or `{:spent, retry_at}`; without it every account has room),
-  `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `name:` for a
+  `pressure:` (`source: :psi | {:level, read} | :none`, `dir:` for `:psi`, `meminfo:` (the
+  free memory's file, `/proc/meminfo` for `:psi` and none otherwise, F-648), `name:` for a
   `{:level, read}` source as `pressure/2` names it (`level` by default), `interval:` ms, and
   `Scheduler.Pressure`'s thresholds; `:none` by default), `queue_bound:` (requests one class's
   queue holds, default 4, or a map by class), `max_wait:` (ms a queued request waits, default
@@ -440,14 +456,20 @@ defmodule CodingAgentFramework.Scheduler do
   same shape: its pressure is never sampled (F-292), so its `level` is `:ok`, as the gates take
   it, and `unread` is `:not_sampled`.
 
+  `aged` (F-648) is the level and reading a heavy run that waited half its class's `max_wait`
+  is held to: the lines other than cpu's. `free` is the last reading of free memory,
+  `%{share, available, total, at}` (kB), or nil where none is read (no `meminfo:`).
+
       Scheduler.pressure(s)
       #=> %{level: :ok, reading: nil, source: :psi, at: 1_763_500_000_000, unread: nil,
       #=>   shares: [%{file: :memory, line: :full, share: 0.0, threshold: 0.01, asks: :severe,
       #=>              at: 1_763_500_000_000},
       #=>            %{file: :cpu, line: :some, share: 0.04, threshold: 0.25, asks: :high,
       #=>              at: 1_763_500_000_000}, ...],
+      #=>   aged: %{level: :ok, reading: nil},
+      #=>   free: %{share: 0.62, available: 39_680_000, total: 64_000_000, at: 1_763_500_000_000},
       #=>   hosts: %{"mac" => %{level: :ok, reading: nil, source: :none, at: nil,
-      #=>                       unread: :not_sampled, shares: nil}}}
+      #=>                       unread: :not_sampled, shares: nil, aged: nil, free: nil}}}
   """
   @spec pressure(GenServer.server(), keyword) ::
           %{
@@ -457,6 +479,8 @@ defmodule CodingAgentFramework.Scheduler do
             at: integer | nil,
             unread: term,
             shares: [Pressure.share()] | nil,
+            aged: %{level: Pressure.level(), reading: Pressure.reading() | nil},
+            free: map | nil,
             hosts: %{String.t() => map}
           }
           | {:unknown, term}
@@ -533,9 +557,13 @@ defmodule CodingAgentFramework.Scheduler do
         sampled_at: nil,
         unread: nil,
         psi: Keyword.get(pressure, :dir, "/proc/pressure"),
+        # F-648: free memory, the host's own, read beside the stall times on Linux.
+        meminfo: Keyword.get(pressure, :meminfo, meminfo_default(pressure)),
         every: Keyword.get(pressure, :interval, 2_000),
         pressure: Pressure.new(Keyword.take(pressure, Keyword.keys(Pressure.defaults()))),
         entries: [],
+        # F-648: the seqs of the heavy runs a landing was granted past while they waited.
+        owed: MapSet.new(),
         rot: %{},
         seq: 0,
         monitored: MapSet.new(),
@@ -673,7 +701,17 @@ defmodule CodingAgentFramework.Scheduler do
     reply = %{level: s.pressure.level, reading: s.pressure.reading, source: source}
 
     # Another host's pressure is not sampled (F-292): its entry says so, never a level read.
-    other = %{level: :ok, reading: nil, source: :none, at: nil, unread: :not_sampled, shares: nil}
+    other = %{
+      level: :ok,
+      reading: nil,
+      source: :none,
+      at: nil,
+      unread: :not_sampled,
+      shares: nil,
+      aged: nil,
+      free: nil
+    }
+
     hosts = Map.new(s.hosts, &{&1, other})
 
     {:reply,
@@ -681,6 +719,8 @@ defmodule CodingAgentFramework.Scheduler do
        at: s.sampled_at,
        unread: s.unread,
        shares: s.pressure.shares,
+       aged: %{level: s.pressure.rest.level, reading: s.pressure.rest.reading},
+       free: s.pressure.free,
        hosts: hosts
      }), s}
   end
@@ -711,6 +751,7 @@ defmodule CodingAgentFramework.Scheduler do
   def handle_info(:pressure, s) do
     Process.send_after(self(), :pressure, s.every)
     before = s.pressure.level
+    gates = gates(s.pressure)
 
     s =
       case sample(s) do
@@ -725,12 +766,20 @@ defmodule CodingAgentFramework.Scheduler do
           %{s | unread: other}
       end
 
-    if s.pressure.level != before do
-      s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level})
-      {:noreply, Skip.tick(__MODULE__, s, &serve/1)}
-    else
-      {:noreply, s}
-    end
+    s = read_free(s)
+    if s.pressure.level != before, do: cue_level(s)
+
+    # A heavy run's own level or free memory may change while the level stays (F-648).
+    if gates(s.pressure) != gates,
+      do: {:noreply, Skip.tick(__MODULE__, s, &serve/1)},
+      else: {:noreply, s}
+  end
+
+  # F-648: the time a heavy run waited half its class's wait, when the cpu line stops holding it.
+  def handle_info({:aged, seq}, s) do
+    if Enum.any?(s.entries, &(&1.seq == seq)),
+      do: {:noreply, Skip.tick(__MODULE__, s, &serve/1)},
+      else: {:noreply, s}
   end
 
   def handle_info({:deadline, seq}, s) do
@@ -802,6 +851,7 @@ defmodule CodingAgentFramework.Scheduler do
         seq = s.seq + 1
         {wait, why} = wait(s, req)
         Process.send_after(self(), {:deadline, seq}, wait)
+        age_timer(s, req, seq)
         # No requester yet: a grant in this step is this reply, not a message as well.
         e = %{seq: seq, req: req, asked_at: req.asked_at, due: mono() + wait, why: why}
         e = Map.put(e, :deadline, now(s) + wait)
@@ -832,7 +882,7 @@ defmodule CodingAgentFramework.Scheduler do
   # A queued answer says why it waits when pressure bars its class, and a pool request why each
   # member does not take it (F-635), so a caller can show it.
   defp queued(s, e) do
-    barred = if bars?(s, e.req), do: barred(s)
+    barred = veto(s, e, landing?(s))
     taken = if Map.get(e.req, :kept, 0) > 0, do: %{at: e.asked_at, kept: e.req.kept}
     members = if e.req.host == :pool, do: whys(s, e.req, pool_read(s, e.req))
     %{id: e.req.id, position: position(s, e), barred: barred, taken: taken, members: members}
@@ -941,7 +991,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp expire(s, e) do
     cond do
-      bars?(s, e.req) -> refuse_queued(s, e, barred(s), now(s) + window(s))
+      veto = veto(s, e, landing?(s)) -> refuse_queued(s, e, veto, now(s) + window(s))
       keeps?(s, e) -> keep_place(s, e, :deadline)
       true -> refuse_queued(s, e, :deadline, now(s))
     end
@@ -972,9 +1022,11 @@ defmodule CodingAgentFramework.Scheduler do
     leases = if pool?, do: Table.unreleased(s.db), else: []
     # Read once for every request this pass weighs; the grant's transaction reads it again.
     holds = if pool?, do: holds(s), else: %{}
-    admitted? = &admitted?(s, &1.req, {beats, leases, holds, held}, t)
+    landing = landing?(s)
+    turn = turn(s, landing)
+    admitted? = &admitted?(s, &1, {beats, leases, holds, held}, t, {landing, turn})
 
-    case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age) do
+    case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age, turn) do
       :none ->
         s
 
@@ -991,12 +1043,12 @@ defmodule CodingAgentFramework.Scheduler do
   # pressure only for this host as a member (F-370, F-619): it is admitted while some member
   # takes it. This host's room counts the units the higher classes hold, as `Queue.next/7`
   # reads them for the request's class.
-  defp admitted?(s, %{host: :pool} = req, {beats, leases, holds, held}, t) do
-    reserved = Queue.reserved(s.entries, req.class, held, s.capacity)
+  defp admitted?(s, %{req: %{host: :pool} = req}, {beats, leases, holds, held}, t, {_, turn}) do
+    reserved = Queue.reserved(s.entries, req.class, held, s.capacity, turn)
     place(s, req, beats, {leases, holds}, t, {held, reserved}) != nil
   end
 
-  defp admitted?(s, req, _read, _t), do: not bars?(s, req)
+  defp admitted?(s, e, _read, _t, {landing, _turn}), do: veto(s, e, landing) == nil
 
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
   # the leases and the units they hold, ranks the members and writes the lease on the first,
@@ -1206,6 +1258,8 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp granted(s, e, lease) do
     s = drop(s, e)
+    # F-648, `Schedule.tla`'s Insert: a landing's grant is owed to each heavy run waiting then.
+    s = if e.req.class == :landing, do: owe(s), else: s
     tell(e, {:ok, lease})
     meta = %{class: e.req.class, module: e.req.module, account: e.req[:account], lease: lease.id}
     :telemetry.execute([:coding_agent_framework, :scheduler, :grant], %{wait: lease.waited}, meta)
@@ -1230,7 +1284,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp refused(s, req, reason, retry_at, place \\ nil)
        when reason in @reasons or
-              (is_tuple(reason) and elem(reason, 0) in [:pressure, :no_member]) do
+              (is_tuple(reason) and elem(reason, 0) in [:pressure, :memory, :no_member]) do
     row = Table.refuse(s.db, req, reason, retry_at, now(s), place)
     meta = %{class: req.class, module: req.module, account: req[:account], reason: kind(reason)}
     :telemetry.execute([:coding_agent_framework, :scheduler, :refusal], %{count: 1}, meta)
@@ -1242,8 +1296,47 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp drop(s, e) do
     if e.ref, do: Process.demonitor(e.ref, [:flush])
-    %{s | entries: Enum.reject(s.entries, &(&1.seq == e.seq))}
+    %{s | entries: Enum.reject(s.entries, &(&1.seq == e.seq)), owed: MapSet.delete(s.owed, e.seq)}
   end
+
+  # A heavy run's turn (F-648, `Schedule.tla`'s TurnOwed). The heavy runs on this host that
+  # wait now: a landing's grant passed each of them once.
+  defp owe(s), do: %{s | owed: MapSet.union(s.owed, MapSet.new(heavies(s), & &1.seq))}
+
+  defp heavies(s), do: for(e <- s.entries, e.req.class == :heavy, e.req.host == s.host, do: e)
+
+  # The oldest heavy run waiting on this host, when one waits that a landing passed or one
+  # waits beside a landing's lease: no landing is granted until it is.
+  defp turn(s, landing) do
+    case heavies(s) do
+      [] ->
+        nil
+
+      waiting ->
+        if landing or Enum.any?(waiting, &MapSet.member?(s.owed, &1.seq)),
+          do: Enum.min_by(waiting, &{&1.asked_at, &1.seq}).seq
+    end
+  end
+
+  # A landing holds a lease on this host: its units name no other host's.
+  defp landing?(s) do
+    Enum.any?(Table.unreleased(s.db), fn row ->
+      to_string(row.class) == "landing" and
+        Enum.all?(Map.keys(row.units || %{}), &(not String.contains?(&1, "@")))
+    end)
+  end
+
+  # F-648: a heavy run that waited half its class's wait is held to the level the lines other
+  # than cpu's set. Its timer serves the queue then, as nothing else may.
+  defp aged?(s, e),
+    do: e.req.class == :heavy and now(s) - e.asked_at >= div(by_class(s.max_wait, :heavy), 2)
+
+  defp age_timer(s, %{class: :heavy} = req, seq) do
+    at = req.asked_at + div(by_class(s.max_wait, :heavy), 2)
+    Process.send_after(self(), {:aged, seq}, max(at - now(s), 0))
+  end
+
+  defp age_timer(_s, _req, _seq), do: :ok
 
   # F-299: on a busy host cues come faster than a check ends, each asking every lease's owner.
   # One check asks each owner afresh, and a cue is sent after the write it tells of, so it
@@ -1554,6 +1647,36 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp bars?(_s, _req), do: false
 
+  # What holds queued entry `e` on this host now (F-648): its class's level, or a heavy run's
+  # own once it waited half its wait, then free memory for a heavy run; `landing` says a
+  # landing holds a lease here. Another host's request is held by neither.
+  defp veto(%{host: host} = s, %{req: %{host: host, class: class}} = e, landing),
+    do: Pressure.veto(s.pressure, class, aged: aged?(s, e), landing: landing)
+
+  defp veto(_s, _e, _landing), do: nil
+
+  # What may change a grant while the level stays: a heavy run's own level and the free
+  # memory's place against its thresholds.
+  defp gates(p) do
+    free = if p.free, do: {p.free.share < p.opts[:free_min], p.free.share < p.opts[:free_landing]}
+    {p.level, p.rest.level, free}
+  end
+
+  defp cue_level(s), do: s.notify.(%{topic: "scheduler:#{s.host}", pressure: s.pressure.level})
+
+  # Free memory is read beside each sample where a path is set; one not read changes nothing.
+  defp read_free(%{meminfo: nil} = s), do: s
+
+  defp read_free(s) do
+    case Pressure.meminfo(s.meminfo) do
+      {:ok, m} -> %{s | pressure: Pressure.free(s.pressure, m, now(s))}
+      {:unknown, reason} -> %{s | unread: s.unread || reason}
+    end
+  end
+
+  defp meminfo_default(pressure),
+    do: if(Keyword.get(pressure, :source, :none) == :psi, do: "/proc/meminfo")
+
   # The declared capacities by key, and the names declared per host. `{name, host}` of this
   # host is its plain name.
   defp capacity(resources, host) when is_map(resources) do
@@ -1691,6 +1814,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp kind({:pressure, _level, _reading}), do: :pressure
   defp kind({:no_member, _reasons}), do: :no_member
+  defp kind({:memory, _reading}), do: :memory
   defp kind(reason), do: reason
 
   defp by_class(%{} = map, class), do: Map.fetch!(map, class)

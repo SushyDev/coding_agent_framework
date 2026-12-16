@@ -2122,6 +2122,16 @@ any reply does (new-4).
     rotation), and aging reorders only inside a class: a request that waited past the age goes
     first in its class, so it never passes the next. A landing takes all its resources as one
     gang lease, in one step, never one at a time.
+  - **A heavy run's turn** (F-648; `Schedule.tla`'s shapes `Turn` and `TurnFree`, `HeavyServed`,
+    `NoSecondLanding`). On one host with one slot, landings granted back to back gave heavy
+    runs no grant for 90 minutes. So a landing ranks first, but once a landing is granted while
+    a heavy run on that host waits, the next grant goes to the oldest heavy run waiting there,
+    before any other landing: a waiting heavy run is passed by one landing grant at most. A
+    heavy run waiting beside a landing's lease has its turn too, so two landings never hold a
+    host's slots at once while a heavy run waits, whatever the slots allow. The heavy run with
+    its turn is served right after `main`, holds its units from every other class, and a
+    landing held back holds none. Breaks: `LandingStarves` (a landing always first) lets two
+    landings pass a heavy run.
   - **CPU priority** (F-312). A lease decides when work starts; once started, everything the
     framework launched shared the CPU with the app's own node at nice 0, so a busy host
     starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for
@@ -2137,7 +2147,18 @@ any reply does (new-4).
   - **The pressure and budget checks.** Pressure has three states, read from the host (pressure
     stall time where the host has it, a memory-pressure level where it does not): `ok`; `high`,
     which admits no new heavy run; `severe`, which admits nothing new but a person's main session,
-    which is always admitted (decided). Each account's budget is two fixed-reset windows, the
+    which is always admitted (decided), and a landing, which no memory stall refuses (F-648). A
+    heavy run that waited half its class's `max_wait` is held only by the lines other than
+    cpu's (F-648, `CpuNeverCutsAged`): on a host busy with landings the cpu line stays over its
+    share, and it alone held every heavy run until its deadline. Its own level, the `rest`, has
+    the same window as the level; a timer at half its wait serves the queue then. Breaks:
+    `CpuCutsAged` (the cpu line holds it however long it waited).
+    **Free memory** (F-648, `NoHeavyUnderLowMemory`) holds a heavy run, aged or not, while
+    `MemAvailable` is under 20% of `MemTotal` (`/proc/meminfo`, read with each sample, so every
+    process on the host counts, each BEAM too), or under 40% while a landing holds a lease on
+    that host (`free_min:`, `free_landing:`). It holds no other class. A heavy run it held at
+    its deadline is refused `{:memory, %{file: :meminfo, line: :available, share, threshold,
+    landing, at}}`, the threshold the one that held it: 0.2 whenever free memory is under it. Each account's budget is two fixed-reset windows, the
     five-hour and the weekly, from `Usage`'s readings; a request is admitted only while both have
     room. A spent budget is refused at once with `retry_at` the window's reset, never queued, and a
     queued request whose budget runs out is refused then. Pressure that bars a class refuses nothing
@@ -2160,8 +2181,9 @@ any reply does (new-4).
     (warn) `high`, 4 (critical) `severe`, and any other value unknown, never `ok`: a sample
     that cannot be read changes nothing and is named in `Scheduler.pressure/2`, beside the
     level's source and its last sample's time; each change of the level is cued (F-171).
-    `Scheduler.pressure/2` answers `%{level, reading, source, at, unread, shares, hosts}`
-    (F-300). `shares` are the numbers behind the level at every level, `ok` included, from the
+    `Scheduler.pressure/2` answers `%{level, reading, source, at, unread, shares, aged, free,
+    hosts}` (F-300; `aged`, the heavy run's own level and reading, and `free`, the last reading
+    of free memory, F-648). `shares` are the numbers behind the level at every level, `ok` included, from the
     last span the `Scheduler` already sampled (no read of its own, nil before a span): each line
     the pressure check reads, `%{file, line, share, threshold, asks, at}`, memory `full` (`asks:
     :severe`) then cpu, memory and io `some` (`asks: :high`). A share is the span's growth of

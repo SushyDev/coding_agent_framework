@@ -41,6 +41,17 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
       [%{file: :memory, line: :full, share: 0.0, threshold: 0.01, asks: :severe, at: ms},
        %{file: :cpu, line: :some, share: 0.03, threshold: 0.25, asks: :high, at: ms}, ...]
 
+  **A heavy run's own reading** (F-648). `rest` is the level the lines other than cpu's set,
+  under the same hysteresis: a heavy run that waited half its class's `max_wait` is held to it
+  (`veto/3`'s `aged:`), so pressure that the landings' own suites make on the CPU does not cut
+  it. On macOS the kernel's level has no cpu line, so `rest` is the level.
+
+  **Free memory** (F-648). `free` is the host's `MemAvailable` share of `MemTotal`, read from
+  `/proc/meminfo` (`meminfo/1`), so every process on the host counts, every BEAM among them. A
+  heavy run waits while it is under `free_min:` (20%), or under `free_landing:` (40%) while a
+  landing holds a lease. It is a level, not a rate: the last reading holds, with no window. A
+  landing and every other class are never held by it.
+
   Each threshold is an option with a default. Memory `full`'s, 1% of the span, is measured
   (`docs/build-notes/F-273.md`): on the Linux workstation it grew by under 0.001% of any 2 s
   span at rest and under the test suite, so 1% reads only a real stall. The others are
@@ -68,7 +79,9 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
     io: 0.20,
     full: 0.01,
     level_high: 2,
-    level_severe: 4
+    level_severe: 4,
+    free_min: 0.20,
+    free_landing: 0.40
   ]
 
   @rank %{ok: 0, high: 1, severe: 2}
@@ -91,6 +104,8 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
           at: integer | nil,
           last: map | nil,
           toward: {level, integer, reading | nil} | nil,
+          rest: %{level: level, reading: reading | nil, toward: tuple | nil},
+          free: %{share: float, available: integer, total: integer, at: integer} | nil,
           opts: keyword
         }
 
@@ -108,19 +123,24 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
       last: nil,
       at: nil,
       toward: nil,
+      rest: %{level: :ok, reading: nil, toward: nil},
+      free: nil,
       opts: Keyword.merge(@defaults, opts)
     }
   end
 
   @doc """
   Whether `level` bars a new request of `class`: `severe` bars every class but a person's main
-  session, which is always admitted; `high` bars a heavy run.
+  session, which is always admitted, and a landing, which a memory stall never refuses
+  (F-648); `high` bars a heavy run.
 
       iex> CodingAgentFramework.Scheduler.Pressure.bars?(:severe, :main)
       false
+      iex> CodingAgentFramework.Scheduler.Pressure.bars?(:severe, :landing)
+      false
   """
   @spec bars?(level, atom) :: boolean
-  def bars?(:severe, class), do: class != :main
+  def bars?(:severe, class), do: class not in [:main, :landing]
   def bars?(:high, class), do: class == :heavy
   def bars?(:ok, _class), do: false
 
@@ -147,10 +167,14 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
       {:high, read.(:io, :some, :io)}
     ]
 
-    {asked, reading} =
-      Enum.find(checks, {:ok, nil}, fn {_, r} -> r.share > r.threshold end)
+    passed? = fn {_, r} -> r.share > r.threshold end
+    {asked, reading} = Enum.find(checks, {:ok, nil}, passed?)
+    rest = Enum.reject(checks, fn {_, r} -> r.file == :cpu end)
+    {rest_asked, rest_reading} = Enum.find(rest, {:ok, nil}, passed?)
 
-    judge(%{p | last: sample, at: now, shares: shares(checks)}, asked, reading, now)
+    %{p | last: sample, at: now, shares: shares(checks)}
+    |> judge(asked, reading, now, o[:window])
+    |> Map.put(:rest, judge(p.rest, rest_asked, rest_reading, now, o[:window]))
   end
 
   def step(p, {:psi, sample}, now), do: %{p | last: sample, at: now}
@@ -167,18 +191,25 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
     {asked, reading} =
       Enum.find(checks, {:ok, nil}, fn {_, r} -> r.share >= r.threshold end)
 
-    judge(%{p | shares: shares(checks)}, asked, reading, now)
+    # The kernel's level has no cpu line: a heavy run's own reading is the level.
+    %{p | shares: shares(checks)}
+    |> judge(asked, reading, now, o[:window])
+    |> Map.put(:rest, judge(p.rest, asked, reading, now, o[:window]))
   end
 
   defp shares(checks), do: for({asks, r} <- checks, do: Map.put(r, :asks, asks))
 
   # Severe at once. Up to `high` once each sample of a whole window asked for it. Down once no
   # sample of a whole window asked for the level or above, to the highest any of them asked:
-  # samples that flip between `ok` and `high` take a `severe` level down to `high`.
-  defp judge(p, :severe, reading, _now), do: %{p | level: :severe, reading: reading, toward: nil}
-  defp judge(%{level: level} = p, level, reading, _now), do: %{p | reading: reading, toward: nil}
+  # samples that flip between `ok` and `high` take a `severe` level down to `high`. `m` is the
+  # state or its `rest`, each with its own level, reading and way toward another.
+  defp judge(m, :severe, reading, _now, _window),
+    do: %{m | level: :severe, reading: reading, toward: nil}
 
-  defp judge(p, asked, reading, now) do
+  defp judge(%{level: level} = m, level, reading, _now, _window),
+    do: %{m | reading: reading, toward: nil}
+
+  defp judge(p, asked, reading, now, window) do
     {target, since, kept} =
       case p.toward do
         nil ->
@@ -190,7 +221,7 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
             else: {target, since, kept}
       end
 
-    if now - since >= p.opts[:window],
+    if now - since >= window,
       do: %{p | level: target, reading: kept, toward: nil},
       else: %{p | toward: {target, since, kept}}
   end
@@ -209,6 +240,104 @@ defmodule CodingAgentFramework.Scheduler.Pressure do
       end
 
     %{file: file, line: line, share: share, threshold: threshold, at: at}
+  end
+
+  @doc """
+  What holds a new request of `class` now, or nil (F-648). Options: `aged:` (a heavy run that
+  waited half its class's `max_wait`: held to `rest`, the level of the lines other than cpu's)
+  and `landing:` (a landing holds a lease on this host). Answers `{:pressure, level, reading}`
+  when the level bars the class, else, for a heavy run, `{:memory, reading}` when free memory
+  is under its threshold: `free_min:`, or `free_landing:` beside a landing. The reading names
+  the threshold that held it, `%{file: :meminfo, line: :available, share: free, threshold: t,
+  landing: boolean, at: ms}`: the 20% one whenever free memory is under it.
+
+      iex> alias CodingAgentFramework.Scheduler.Pressure
+      iex> p = Pressure.free(Pressure.new(), %{total: 100, available: 30}, 7)
+      iex> Pressure.veto(p, :heavy, aged: false, landing: false)
+      nil
+      iex> Pressure.veto(p, :heavy, aged: false, landing: true)
+      {:memory, %{file: :meminfo, line: :available, share: 0.3, threshold: 0.4, landing: true, at: 7}}
+      iex> Pressure.veto(p, :landing, aged: false, landing: true)
+      nil
+  """
+  @spec veto(map, atom, keyword) :: nil | {:pressure, level, reading} | {:memory, map}
+  def veto(p, class, opts) do
+    landing = Keyword.fetch!(opts, :landing)
+    {level, reading} = level_for(p, class, Keyword.fetch!(opts, :aged))
+
+    cond do
+      bars?(level, class) -> {:pressure, level, reading}
+      class == :heavy -> memory(p, landing)
+      true -> nil
+    end
+  end
+
+  # A heavy run aged past half its wait is held to the lines other than cpu's.
+  defp level_for(p, :heavy, true), do: {p.rest.level, p.rest.reading}
+  defp level_for(p, _class, _aged), do: {p.level, p.reading}
+
+  defp memory(%{free: nil}, _landing), do: nil
+
+  defp memory(%{free: free, opts: o}, landing) do
+    threshold =
+      cond do
+        free.share < o[:free_min] -> o[:free_min]
+        landing and free.share < o[:free_landing] -> o[:free_landing]
+        true -> nil
+      end
+
+    if threshold do
+      reading = %{file: :meminfo, line: :available, share: free.share, threshold: threshold}
+      {:memory, Map.merge(reading, %{landing: landing, at: free.at})}
+    end
+  end
+
+  @doc """
+  Folds one reading of free memory taken at `now` (ms), `%{total: kb, available: kb}` as
+  `meminfo/1` reads it: the last reading holds until the next. A total of 0 changes nothing.
+  """
+  @spec free(map, %{total: non_neg_integer, available: non_neg_integer}, integer) :: map
+  def free(p, %{total: total, available: available}, now) when total > 0 do
+    share = Float.round(available / total, 4)
+    %{p | free: %{share: share, available: available, total: total, at: now}}
+  end
+
+  def free(p, _reading, _now), do: p
+
+  @doc """
+  Reads `path` (`/proc/meminfo`) once: `{:ok, %{total: kb, available: kb}}` from `MemTotal`
+  and `MemAvailable`, the host's own, so every process on the host counts; or `{:unknown,
+  reason}` when it cannot be read or a line is missing.
+
+      iex> CodingAgentFramework.Scheduler.Pressure.parse_meminfo("MemTotal: 8000 kB\\nMemFree: 1 kB\\nMemAvailable: 6000 kB\\n")
+      {:ok, %{total: 8000, available: 6000}}
+  """
+  @spec meminfo(String.t()) :: {:ok, map} | {:unknown, term}
+  def meminfo(path \\ "/proc/meminfo") do
+    case File.read(path) do
+      {:ok, text} -> parse_meminfo(text)
+      {:error, reason} -> {:unknown, {:meminfo, reason}}
+    end
+  end
+
+  @doc "`MemTotal` and `MemAvailable` from a meminfo text, in kB (see `meminfo/1`)."
+  @spec parse_meminfo(String.t()) :: {:ok, map} | {:unknown, term}
+  def parse_meminfo(text) do
+    lines =
+      for line <- String.split(text, "\n", trim: true),
+          [key, n | _] <- [String.split(line)],
+          key in ["MemTotal:", "MemAvailable:"],
+          {kb, ""} <- [Integer.parse(n)],
+          into: %{},
+          do: {key, kb}
+
+    case lines do
+      %{"MemTotal:" => total, "MemAvailable:" => available} ->
+        {:ok, %{total: total, available: available}}
+
+      _ ->
+        {:unknown, {:meminfo, :lines}}
+    end
   end
 
   @doc """
