@@ -2165,6 +2165,19 @@ any reply does (new-4).
     a key of the row's own (`start:<host>:<id>:<created>`), then clears the mark: a restart
     between the two stores nothing twice (`Break_Delegate_StartNoKey`), and a mark kept in
     memory only would leave the parent never told (`Break_Delegate_StartOwedInMemory`).
+  - **A queued start survives a restart** (F-646, `StartQueue.tla`). While its lease is
+    queued, a start's row keeps the start's request (`start`: its parent, project, options,
+    brief, kind, metadata and the account it asked on), whether its caller waits or not. The
+    request is cleared just before `Sessions` is called, so a `starting` row that still keeps
+    one never had its call made. Before its first settle, `Delegates` takes up each such row: it
+    asks the lease again under the row's own request id and holder, with `first`, the row's
+    first ask, so it keeps its place among its module's requests whether the `Scheduler` still
+    holds its entry or refused it `caller_gone` at the restart (`KeepsPlace`,
+    `Break_StartQueue_NewPlace`). Its caller is gone, so the row marks its parent owed the
+    outcome. A lease granted before the restart is answered again under the same id, and the
+    start goes on. Before F-646 such a row was refused `interrupted` at its deadline, its work
+    lost (`NotLost`, `Break_StartQueue_RestartForgets`). A restart between the clear and the
+    call of `Sessions` still loses the start, which settles `interrupted` and is told.
   - **The end.** The lease lasts as long as its work. The `Scheduler` asks the owner of the
     work's row whether the work ended, which the owner answers by the row and its
     `Holder.Process` record (`Delegates.Work` for a delegate's row: live while it may still
@@ -3455,10 +3468,17 @@ is not used. A row with no report whose process is gone does not count as runnin
 goes on as a new row, under the cap that already counts the name, and the old row is history,
 never resumed (its `reason` says `replaced`). Its brief and word to go on are settled `ended`
 in `Mailbox` first, so the new process takes only its own, and the start is refused `in_flight`
-while one is still in flight. A start or resume under way refuses it, `{:starting, name,
-deadline}`, the row's wall-clock deadline in ms, by which the row settles and the name may start
-again (F-593). Another parent's delegate refuses it (`other_parent`), as does one neither live
-nor gone (a report on its way, a stop or a move under way).
+while one is still in flight. A start under way answers it (F-646, `StartQueue.tla`'s
+`OneLive`, `Break_StartQueue_SecondStart`): the same parent's second start gets the row of the
+first, `again: true`, and nothing is written. A queued row answers `queued:`, its place as the
+`Scheduler` last answered it; a row whose call of `Sessions` was made answers `starting:`, its
+wall-clock deadline in ms. A caller that got `unknown` and retries so gets the start it made, not
+a second delegate of the same work. The row's parent is read from `Delegates`' wait for its
+lease or its call, or from the agent row of its call. A resume under way, or a start whose parent
+no read names (one a restart cut before `Sessions` took it), refuses it `{:starting, name,
+deadline}`, the row's deadline, by which the row settles and the name may start again (F-593).
+Another parent's delegate or start refuses it (`other_parent`), as does one neither live nor
+gone (a report on its way, a stop or a move under way).
 
 A `running` row whose agent row ended is history too once its name starts again. In the step
 that writes the new row, either old row stops: `finished`, report `unreported`, as a parent's
@@ -3699,6 +3719,8 @@ and a move may begin from that row in the meantime (F-461's new-3).
   second time (unless found undelivered), so a restart never writes a turn's message twice. The resume is asked only once `Sessions`' row of the killed
   process has ended (`stopped`, by its settle of a running row whose process is gone), since
   `Sessions` starts a name only then; until it has, the delegate stays running.
+- A row a restart left starting with its request kept, its lease still queued, is taken up
+  instead (F-646, "A queued start survives a restart" above).
 - A row a restart left starting, resuming or going_on is settled by `Sessions`' row of its call (one
   written at or after the call), once that row is settled: running, or refused. With no such
   row by the row's deadline, the call never reached `Sessions`, and the row is refused (a
@@ -6272,6 +6294,16 @@ starts once an account has room; `HeldShown` and `NoSilentExpiry` say a held mai
 before its row is given up on; `PromptOwnerLive` says no prompt outlives its owner. Each 8 Dec
 behavior is a Break that fails: `StopRefusedWaiting`, `StopUnreadable`, `NoRecheck`,
 `PromptOfEnded`, `HeldHidden`. The usage limit's own steps stay in `Limit.tla`.
+
+`StartQueue.tla` (F-646) models a delegate's start whose lease is queued, through restarts of
+`Delegates`: the row keeps the start's request while the lease is queued, a restart empties
+`Delegates`' memory and its mailbox, the `Scheduler` refuses a dead requester's entry, and
+`Delegates` takes up each row that still keeps its request at its start. `NotLost` says a
+start is refused `interrupted` only once its lease was granted and its call handed on;
+`KeptIsWaited` says such a row always has a wait in memory while `Delegates` runs; `OneLive`
+says a name has at most one live row; `KeepsPlace` says no grant passes a request first asked
+earlier; `Told` says every start leaves `starting` and its parent is told. Breaks:
+`RestartForgets` (the behavior before F-646), `SecondStart`, `NewPlace`.
 
 **The remodel's model** (F-115). Each mechanism is written once, and the specs above are
 reshaped around three new ones, in R4 and R6, before the code they describe:

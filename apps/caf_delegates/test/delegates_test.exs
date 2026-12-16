@@ -1023,6 +1023,76 @@ defmodule CodingAgentFramework.DelegatesTest do
     end
   end
 
+  # F-646 (`StartQueue.tla`'s Up, KeepsPlace and OneLive): a start queued for its seat keeps
+  # its request on its row, so a restart of Delegates takes it up under the same request id,
+  # ahead of a request first asked after it, and a second start of its name answers that row.
+  describe "a queued start through a restart of Delegates (F-646)" do
+    test "it is taken up in its place, granted once a seat frees, started and told", ctx do
+      %{scheduler: scheduler} = ctx = with_seats(ctx, 1)
+      hold(ctx)
+      {:ok, %{id: one, brief_uuid: u}} = begin(ctx, "unit/one")
+      stream_row(ctx, one, &(&1.requests["req-" <> u] != nil))
+
+      assert {:ok, %{id: two, queued: 1}} = begin(ctx, "unit/two", wait: false)
+      assert %{status: "starting", start: kept} = Table.get(ctx.dtable, two)
+
+      assert {:ok, %{parent: "main", project: "app", account: "work"}} =
+               Table.request(%{start: kept})
+
+      # A request of the same module asked after it, by another requester.
+      later = %{id: "later", class: :delegate, module: "app", account: "work"}
+      later = Map.merge(later, %{units: %{"seat" => 1}, holder: {"delegate", "test:later"}})
+      assert {:queued, %{position: 2}} = Scheduler.request(scheduler, later)
+
+      # Delegates dies, and the Scheduler refuses its queued request `caller_gone` before the
+      # new one starts: only the first ask's time keeps the start ahead of `later`.
+      Process.exit(current(ctx), :kill)
+      {:ok, _} = await(fn -> ok(match?([_], :sys.get_state(scheduler).entries) || nil) end)
+      delegates = restart(ctx, scheduler: scheduler)
+      # Its first settle, and the take-up before it, run once init has answered.
+      :sys.get_state(delegates)
+
+      [first, second] = Enum.sort_by(:sys.get_state(scheduler).entries, & &1.asked_at)
+      assert first.pid == delegates and first.req.id =~ "test:#{two}:"
+      assert second.req.id == "later"
+      assert %{status: "starting", tell: "main"} = Table.get(ctx.dtable, two)
+
+      # A second start of its name answers that row and writes nothing.
+      assert {:ok, %{id: ^two, queued: _, again: true, session_id: nil}} =
+               begin(ctx, "unit/two", wait: false)
+
+      assert length(Table.rows(ctx.dtable, "test")) == 2
+
+      # The first finishes and frees its seat: the start taken up is granted it, not `later`.
+      File.rm!(Path.join(ctx.dir, "hold"))
+      allow(ctx, one, u)
+      reported(ctx, one)
+      {:ok, _} = freed(ctx, scheduler, one)
+      {:ok, row} = await(fn -> ok(latest(ctx, "app-unit-two", "running")) end)
+      assert row.id == two and row.start == nil
+      assert [%{req: %{id: "later"}}] = :sys.get_state(scheduler).entries
+
+      {:ok, notice} = await(fn -> ok(Enum.find(rows(ctx), &started_notice?(&1, row.name))) end)
+      assert notice.to_agent == "main"
+    end
+
+    test "a second start of a name whose call of Sessions is under way answers that row", ctx do
+      {standin, first} = start_held(ctx)
+      [%{id: id}] = Table.rows(ctx.dtable, "test")
+
+      # The caller retries while the first call still waits for Sessions.
+      assert {:ok, %{id: ^id, starting: deadline, again: true}} = start(ctx, "app", "unit/one")
+      assert deadline == Table.get(ctx.dtable, id).deadline
+
+      assert {:refused, {:other_parent, "app-unit-one"}} =
+               Delegates.start_delegate(current(ctx), "other", "app", "unit/one", "opus", "Go.")
+
+      assert [_one] = Table.rows(ctx.dtable, "test")
+      :ok = __MODULE__.HeldStart.release(standin)
+      assert {:ok, %{id: ^id}} = Task.await(first, 30_000)
+    end
+  end
+
   # F-542 (`Delegate.tla`'s NameTaken, OrphanSettled and OrphanSettles): a running delegate's
   # process is gone, and a later start of its name that Sessions refuses (its worktree
   # detached) writes the name's one agent row anew, refused with no session. Delegates is down
@@ -1533,6 +1603,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   # keeps its known keys and names the key it drops, not silently.
   test "a waiting start's kept request reads back whole, and an unknown key is named" do
     kept = %{parent: "main", project: "app", options: [x: 1], brief: "Go.", how: :tmux, meta: %{}}
+    # A queued start's request names its account too (F-646).
+    kept = Map.put(kept, :account, "work")
     bytes = :erlang.term_to_binary(kept)
 
     log =
@@ -2125,7 +2197,8 @@ defmodule CodingAgentFramework.DelegatesTest do
   end
 
   # Delegate.tla's Settled: a start whose agent row Sessions wrote keeps its hold across a new
-  # start id, and a second start is refused with the row's deadline.
+  # start id. A second start answers that row, with its deadline, as the earlier start (F-646):
+  # the agent row of its call names its parent.
   test "a start that reached Sessions keeps its hold across a restart of the tree", ctx do
     first = restart(ctx, start_id: "first")
     task = Task.async(fn -> start(%{ctx | delegates: first}, "slow", "unit/slow") end)
@@ -2141,8 +2214,8 @@ defmodule CodingAgentFramework.DelegatesTest do
     :sys.get_state(delegates)
     assert %{status: "starting"} = Table.get(ctx.dtable, id)
 
-    assert start(ctx, "slow", "unit/slow") ==
-             {:refused, {:starting, "slow-unit-slow", deadline}}
+    assert {:ok, %{id: ^id, starting: ^deadline, again: true}} = start(ctx, "slow", "unit/slow")
+    assert [_one] = Table.rows(ctx.dtable, "test")
 
     File.write!(ctx.fifo, "go\n")
 
@@ -3224,6 +3297,10 @@ defmodule CodingAgentFramework.DelegatesTest do
   # The framework's notice of a queued start's outcome (F-170).
   defp start_notice(ctx),
     do: Enum.find(rows(ctx), &(&1.kind == "notice" and &1.text =~ "queued for a seat"))
+
+  # The framework's notice that delegate `name` has started, by the words every such notice has.
+  defp started_notice?(row, name),
+    do: row.kind == "notice" and row.text =~ "Your delegate #{name}" and row.text =~ "has started"
 
   # The framework's notice of the outcome of a start that waited at a usage limit (F-196).
   defp waited_notice(ctx),

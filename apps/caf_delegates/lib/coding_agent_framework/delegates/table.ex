@@ -10,6 +10,9 @@ defmodule CodingAgentFramework.Delegates.Table do
   `deadline` the time its owner picks its account again (the reset plus the margin), `start`
   the start's request (its parent, project, options, metadata, brief and kind, as a term), and
   `waited` the person who answered its prompt `wait` for this reset, nil while it is open.
+  A `starting` row keeps `start` too while its lease is queued (F-646), with the account it
+  asked on: the request is cleared just before `Sessions` is called, so a starting row that
+  still keeps one never had its call made, and a restart asks its lease again.
   Then, or at once, `starting`, `resuming` (after a kill) and `going_on` (with the word to go on
   after a usage limit, F-187, not counted in `resumes`) while a call of `Sessions` is under way (`called_at`,
   in wall-clock ms, tells that call's agent row from an earlier one; `deadline` is the
@@ -95,7 +98,15 @@ defmodule CodingAgentFramework.Delegates.Table do
       do: raise(CompileError, description: "#{status} is not a status of delegates")
   end
 
-  @request %{parent: nil, project: nil, options: nil, brief: nil, how: :headless, meta: nil}
+  @request %{
+    parent: nil,
+    project: nil,
+    options: nil,
+    brief: nil,
+    how: :headless,
+    meta: nil,
+    account: nil
+  }
 
   @type db :: Store.db()
 
@@ -224,9 +235,9 @@ defmodule CodingAgentFramework.Delegates.Table do
   end
 
   @doc """
-  The start's request a `waiting` row keeps (`waiting/2`), read back as a term: `%{parent,
-  project, options, brief, how, meta}`, each nil (`how` `:headless`) for a key the kept term
-  lacks. A key the term holds that is not one of these is dropped with one warning naming the
+  The start's request a `waiting` or queued row keeps (`waiting/2`), read back as a term:
+  `%{parent, project, options, brief, how, meta, account}`, each nil (`how` `:headless`) for a
+  key the kept term lacks. A waiting row's has no account; a queued row's names it (F-646). A key the term holds that is not one of these is dropped with one warning naming the
   keys and the row's id, not refused: an older row may hold a key a newer build no longer keeps.
 
   Kept bytes that do not read as a map (a term that is not one, an atom this build never saw,
