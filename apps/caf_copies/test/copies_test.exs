@@ -348,6 +348,70 @@ defmodule CodingAgentFramework.CopiesTest do
     assert assert_checkout(c, c.remote) == ""
   end
 
+  # rsync answers 24, "vanished", for a named path whose folder is missing, and a cut sync keeps
+  # its list, so a sync that named such a path would cut every later one.
+  defp nested(c) do
+    for p <- ["lib/deep/c.txt", "lib/deep/er/d.txt", "lib/other/e.txt"] do
+      File.mkdir_p!(Path.dirname(Path.join(c.wt, p)))
+      File.write!(Path.join(c.wt, p), p)
+    end
+
+    commit(c, "nested")
+    synced(c, c.remote, "r1")
+    {:ok, {path, _}} = Copies.tree(c.remote)
+    # A build output on the copy, which no sync sent.
+    File.mkdir_p!(Path.join(path, "lib/deep/_build"))
+    File.write!(Path.join(path, "lib/deep/_build/out"), "out")
+    File.write!(Path.join(path, "lib/other/out.log"), "out")
+    path
+  end
+
+  test "a folder removed from the worktree goes from the copy, at each later sync", c do
+    path = nested(c)
+    File.rm_rf!(Path.join(c.wt, "lib"))
+    synced(c, c.remote, "r2")
+    refute File.exists?(Path.join(path, "lib"))
+    assert files(c.remote) == MapSet.new([".gitignore", "a.txt"])
+    synced(c, c.remote, "r3")
+    assert assert_checkout(c, c.remote) =~ " D lib/deep/c.txt\n"
+  end
+
+  test "a folder removed beside a kept one goes alone, with the build outputs in it", c do
+    path = nested(c)
+    File.rm_rf!(Path.join(c.wt, "lib/deep"))
+    synced(c, c.remote, "r2")
+    refute File.exists?(Path.join(path, "lib/deep"))
+    want = [".gitignore", "a.txt", "lib/b.txt", "lib/other/e.txt", "lib/other/out.log"]
+    assert files(c.remote) == MapSet.new(want)
+    synced(c, c.remote, "r3")
+  end
+
+  test "a folder replaced by a file in the worktree is replaced on the copy", c do
+    path = nested(c)
+    File.rm_rf!(Path.join(c.wt, "lib/deep"))
+    File.write!(Path.join(c.wt, "lib/deep"), "file")
+    synced(c, c.remote, "r2")
+    assert File.read!(Path.join(path, "lib/deep")) == "file"
+    synced(c, c.remote, "r3")
+  end
+
+  test "a copy whose sync was cut after a folder was removed recovers at the next sync", c do
+    path = nested(c)
+    File.rm_rf!(Path.join(c.wt, "lib"))
+    # The cut keeps the earlier list and this one in the row, as a sync cut by rsync's 24 did.
+    File.write!(Path.join(c.dir, "cut-at"), "--server")
+    assert {:ok, :taken} = Copies.take(c.copies, c.remote, "r2")
+
+    assert {:refused, {:sync, {:status, _, _}}} =
+             sync(c, c.remote, "r2", timeout: scaled(2_000), lock_wait: scaled(200))
+
+    assert File.exists?(Path.join(path, "lib/deep/er/d.txt"))
+    File.rm!(Path.join(c.dir, "cut-at"))
+    assert {:ok, :taken} = await(fn -> Copies.take(c.copies, c.remote, "r3") end, scaled(10_000))
+    assert {:ok, _} = sync(c, c.remote, "r3")
+    refute File.exists?(Path.join(path, "lib"))
+  end
+
   test "GitFallback: a host whose git fails the push refuses the sync, with no fallback", c do
     bad = Path.join(c.dir, "old-git")
     File.write!(bad, "#!#{program!(:sh)}\necho 'git: unknown command' >&2\nexit 1\n")
@@ -692,9 +756,14 @@ defmodule CodingAgentFramework.CopiesTest do
     row = Table.get(db, key)
     stale = "p/.caf-fetch-60482/_build/test/r.txt"
     :ok = Table.put(db, key, %{row | sent: row.sent <> <<0>> <> stale})
+    # The copy holds the file that sync sent; the next sync removes its folder whole.
+    {:ok, {path, _}} = Copies.tree(c.remote)
+    File.mkdir_p!(Path.join(path, ".caf-fetch-60482/_build/test"))
+    File.write!(Path.join(path, ".caf-fetch-60482/_build/test/r.txt"), "r")
 
     synced(c, c.remote, "r2")
     refute Table.get(db, key).sent =~ ".caf-fetch-"
+    refute File.exists?(Path.join(path, ".caf-fetch-60482"))
     assert files(c.remote) == MapSet.new([".gitignore", "a.txt", "lib/b.txt"])
   end
 end
