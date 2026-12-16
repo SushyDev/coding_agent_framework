@@ -128,6 +128,39 @@ defmodule CodingAgentFramework.DelegatesTest.HeldMailbox do
   def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
 end
 
+defmodule CodingAgentFramework.DelegatesTest.StoringMailbox do
+  @moduledoc false
+  # Plays `Mailbox` for a seat pass (F-654): once armed, the next `stored_after` read is
+  # answered as the real `Mailbox` answers it, but first `store` runs, so its row is stored
+  # during the pass, after the read. Every other call and cast goes to the real `Mailbox`.
+  use GenServer
+
+  def start_link(mailbox), do: GenServer.start_link(__MODULE__, mailbox)
+
+  def arm(standin, store), do: GenServer.call(standin, {:arm, store})
+
+  @impl true
+  def init(mailbox), do: {:ok, %{mailbox: mailbox, store: nil}}
+
+  @impl true
+  def handle_call({:arm, store}, _from, s), do: {:reply, :ok, %{s | store: store}}
+
+  def handle_call({:stored_after, _} = request, _from, %{store: store} = s)
+      when is_function(store) do
+    answer = GenServer.call(s.mailbox, request, 30_000)
+    store.()
+    {:reply, answer, %{s | store: nil}}
+  end
+
+  def handle_call(request, _from, s), do: {:reply, GenServer.call(s.mailbox, request, 30_000), s}
+
+  @impl true
+  def handle_cast(request, s) do
+    GenServer.cast(s.mailbox, request)
+    {:noreply, s}
+  end
+end
+
 defmodule CodingAgentFramework.DelegatesTest.HeldStop do
   @moduledoc false
   # Plays `Sessions` for an own end's stop (F-437): every call goes to the real `Sessions`, but
@@ -2847,6 +2880,95 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert rows < length(running)
     :ok = __MODULE__.HeldTranscripts.release(standin, false)
     {:ok, _} = mailbox_until(ctx, mid, &(&1.status == "delivered"))
+  end
+
+  # F-654 (`Team.tla`'s NoLostAsk): a seat pass reads only the addressees of the rows Mailbox
+  # stored above its mark. The test casts only `:seats`, the seat half of a `mailbox` cue
+  # (`cue/2`), so no settle walks the rows and asks for a seat at the row's own step.
+  describe "a seat pass reads only the rows stored since the last (F-654)" do
+    test "a row stored during a pass asks for its seat at the next pass", ctx do
+      ctx = with_seats(ctx, 2)
+      one = finished(ctx, "unit/one")
+      two = finished(ctx, "unit/two")
+      [%{name: name1}, %{name: name2}] = [Table.get(ctx.dtable, one), Table.get(ctx.dtable, two)]
+      real = mailbox(ctx)
+      standin = start_supervised!({__MODULE__.StoringMailbox, real})
+      delegates = restart(ctx, mailbox: standin, scheduler: ctx.scheduler)
+      # Its first pass, every name, asks for nothing: no row is open to either. The start casts
+      # it while this read may be queued already, so a second read follows it.
+      :sys.get_state(delegates)
+      :sys.get_state(delegates)
+      assert %{seat: "free", asked_for: nil} = Table.get(ctx.dtable, two)
+
+      # Row 2 is stored after the pass read Mailbox, and its cue comes as the pass runs.
+      :ok =
+        __MODULE__.StoringMailbox.arm(standin, fn ->
+          {:ok, {:queued, _}} = Mailbox.message(real, "main", name2, "Two.")
+          GenServer.cast(delegates, :seats)
+        end)
+
+      {:ok, {:queued, mid1}} = Mailbox.message(real, "main", name1, "One.")
+      GenServer.cast(delegates, :seats)
+
+      # Row 1's seat is asked for at once, and row 2's at the pass its own cue makes.
+      {:ok, _} = await(fn -> {:ok, Table.get(ctx.dtable, one)} end, &(&1.asked_for == mid1))
+
+      {:ok, %{asked_for: mid2}} =
+        await(fn -> {:ok, Table.get(ctx.dtable, two)} end, &(&1.asked_for != nil))
+
+      assert mid2 > mid1
+      {:ok, _} = mailbox_until(ctx, mid1, &(&1.status == "delivered"))
+      {:ok, _} = mailbox_until(ctx, mid2, &(&1.status == "delivered"))
+    end
+
+    test "a new process's first pass asks for a seat whose row came while none ran", ctx do
+      ctx = with_seats(ctx, 2)
+      one = finished(ctx, "unit/one")
+      %{name: name} = Table.get(ctx.dtable, one)
+      Process.exit(current(ctx), :kill)
+      {:ok, {:queued, mid}} = Mailbox.message(mailbox(ctx), "main", name, "Again.")
+
+      restart(ctx, scheduler: ctx.scheduler)
+      {:ok, _} = await(fn -> {:ok, Table.get(ctx.dtable, one)} end, &(&1.asked_for == mid))
+      {:ok, _} = mailbox_until(ctx, mid, &(&1.status == "delivered"))
+    end
+  end
+
+  # F-654: what one `mailbox` cue's seat pass costs Delegates on a host with many delegates, as
+  # in the field: 900 latest rows, 500 of them finished with their seat free and all but 3 of
+  # those with their agent ended, and 200 cues, each after one row stored to the main. Prints
+  # the reductions and the wall time per pass. Run it with `--only measure`.
+  @tag :measure
+  test "a seat pass's cost on a host of 900 delegates", ctx do
+    ctx = with_seats(ctx, 4)
+
+    for i <- 1..900 do
+      id = finished_row(ctx, "app-many-#{i}", if(i <= 3, do: "running", else: "ended"))
+      if i <= 500, do: :ok = Table.update(ctx.dtable, id, seat: "free")
+    end
+
+    delegates = restart(ctx, scheduler: ctx.scheduler)
+    # Its start's settle and first pass, which the start casts, are done before the measure.
+    :sys.get_state(delegates, 60_000)
+    :sys.get_state(delegates, 60_000)
+    {:reductions, before} = Process.info(delegates, :reductions)
+    # The time of each pass alone, from its cast to the read after it; not the row's store.
+    took =
+      for i <- 1..200, reduce: 0 do
+        took ->
+          {:ok, {:queued, _}} = Mailbox.notify(mailbox(ctx), "main", "Note #{i}.", key: "n#{i}")
+          began = System.monotonic_time(:microsecond)
+          GenServer.cast(delegates, :seats)
+          :sys.get_state(delegates, 60_000)
+          took + System.monotonic_time(:microsecond) - began
+      end
+
+    {:reductions, now} = Process.info(delegates, :reductions)
+
+    IO.puts(
+      "seat pass: #{div(now - before, 200)} reductions and " <>
+        "#{Float.round(took / 200 / 1000, 2)} ms per cue, 200 cues"
+    )
   end
 
   # F-355 (F-344's new-2): a stop's state read began with a read of `Stream`, bounded at 5 s, and

@@ -4410,6 +4410,20 @@ its row's step in `Delegates`' walk (F-638, `Team.tla`'s `seat` caller;
 `mailbox` cue, and between two rows of a walk as it serves a start. Before F-638 four messages
 to finished delegates waited about 107 s for their seats, asked one per walk step.
 
+**A seat pass reads only what is new** (F-654, `Team.tla`'s SeatRead, SeatStep and NoLostAsk;
+`Break_Team_SeatMarkAtEnd`, `Break_Team_SeatNoFullPass`). Only a row stored after a seat's last
+ask makes an ask due: a seat frees only when no row to it is open, and a refused ask was for the
+newest row then. So `Delegates` keeps in memory a mark, the newest Mailbox row id its pass has
+read. A pass asks `Mailbox.stored_after/3` for the addressees of the rows above the mark, moves
+the mark to the newest id that read saw, and reads only those names' latest rows, with any name
+whose `open_to` read did not answer last time. A row stored during the pass is above the new
+mark, and its cue makes the next pass. A pass whose Mailbox read does not answer changes
+nothing. A cue is still only a hint: a missed one loses nothing, since the next pass reads
+everything above the mark. A new process has no mark, so its first pass reads every name's
+latest row, as every pass did before; its start casts that pass. Before F-654 each cue read
+every name ever on the host (877 in the field) and the agent row of each finished one with its
+seat free (535).
+
 **A report replaces its chain's progress** (F-644, `Progress.tla`). A delegate's progress (the
 reply of a turn of its report's chain that ended with work open) goes to its parent as a quiet
 notice (`wake: false`, `quiet: true`). So it never starts a turn of the parent's: it goes in

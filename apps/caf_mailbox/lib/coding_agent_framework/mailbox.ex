@@ -831,6 +831,18 @@ defmodule CodingAgentFramework.Mailbox do
     do: call(mailbox, {:open_to, to, Keyword.get(opts, :status, :open)}, opts)
 
   @doc """
+  What was stored since row `above` (F-654): `{:ok, %{last: id, to: names}}`, `last` the newest
+  row's id (0 with none) and `to` the addressees of the rows above `above`, each once. With
+  `above` nil, `to` is `:all`: a reader with no mark reads every name itself. `Delegates`' seat
+  pass keeps the `last` it read and asks only for what is above it.
+
+      Mailbox.stored_after(mailbox, 40)
+      #=> {:ok, %{last: 42, to: ["app-fix"]}}
+  """
+  def stored_after(mailbox, above, opts \\ []) when is_integer(above) or is_nil(above),
+    do: call(mailbox, {:stored_after, above}, opts)
+
+  @doc """
   The rows to `to` still `queued` or `sending`, in the order they go (F-488): `{:ok, rows}`, each
   `%{id, from, kind, status, wake}`. `wake` is false for a row sent with `wake: false`, which
   waits for the next row that wakes `to` and goes in with it. `look` shows them as `pending`.
@@ -1118,7 +1130,17 @@ defmodule CodingAgentFramework.Mailbox do
       else: Skip.call(state, fn -> handle_request(request, from, state) end)
   end
 
-  @read_calls [:check_answer, :asked, :reply, :open_to, :held, :pending, :awaited, :widgets]
+  @read_calls [
+    :check_answer,
+    :asked,
+    :reply,
+    :open_to,
+    :stored_after,
+    :held,
+    :pending,
+    :awaited,
+    :widgets
+  ]
 
   defp read?(request) when request in [:open_asks, :switch_bounds], do: true
   defp read?(request) when is_tuple(request), do: elem(request, 0) in @read_calls
@@ -1701,6 +1723,11 @@ defmodule CodingAgentFramework.Mailbox do
       nil ->
         {:reply, {:refused, :no_message}, s}
     end
+  end
+
+  defp handle_request({:stored_after, above}, _from, s) do
+    {last, to} = Table.stored_after(s.db, above)
+    {:reply, {:ok, %{last: last, to: if(above, do: to, else: :all)}}, s}
   end
 
   defp handle_request({:open_to, to, which}, _from, s) do

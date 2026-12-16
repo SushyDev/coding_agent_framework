@@ -151,6 +151,23 @@ defmodule CodingAgentFramework.MailboxTest do
     assert {:refused, {:bad, :message}} = Mailbox.message(m, "d1", "main", "x", key: 5)
   end
 
+  # F-654: `Delegates`' seat pass keeps the last id it read and asks only what is above it.
+  test "stored_after names the addressees of the rows above an id, each once", ctx do
+    m = ctx.mailbox
+    assert {:ok, %{last: 0, to: []}} = Mailbox.stored_after(m, 0)
+    assert {:ok, {:queued, one}} = Mailbox.message(m, "d1", "main", "first")
+    assert {:ok, {:queued, two}} = Mailbox.message(m, "d2", "main", "second")
+    assert {:ok, {:queued, three}} = Mailbox.message(m, "main", "d1", "third")
+
+    assert {:ok, %{last: ^three, to: to}} = Mailbox.stored_after(m, 0)
+    assert Enum.sort(to) == ["d1", "main"]
+    assert {:ok, %{last: ^three, to: ["d1"]}} = Mailbox.stored_after(m, two)
+    assert {:ok, %{last: ^three, to: []}} = Mailbox.stored_after(m, three)
+    # With no mark, only the last id: the reader reads every name itself.
+    assert {:ok, %{last: ^three, to: :all}} = Mailbox.stored_after(m, nil)
+    assert one < two
+  end
+
   # F-305: the key is per sender and recipient. One key from two senders to one recipient is
   # two messages.
   test "the same key from two senders to one recipient stores two rows", ctx do

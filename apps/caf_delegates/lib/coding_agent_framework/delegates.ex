@@ -760,7 +760,12 @@ defmodule CodingAgentFramework.Delegates do
           answered: %{},
           # F-608: the rows an earlier build left running behind a newer start are not yet
           # stopped (`repair/1`).
-          repair: true
+          repair: true,
+          # F-654, the seat pass (`seats/1`): the newest Mailbox row id it has read, nil until
+          # its first pass, which reads every name; and the names whose seat read did not
+          # answer, read again at the next pass.
+          seat_mark: nil,
+          seat_names: MapSet.new()
         })
 
       # A start waiting for its lease when the Scheduler ends is refused: its queue is gone.
@@ -797,6 +802,9 @@ defmodule CodingAgentFramework.Delegates do
     # folded, as every settle does; `Stream` reads each log on its own interval and cues what
     # it writes, and that cue settles again.
     for row <- Table.with_status(s.db, s.host, ["waiting" | Table.calling()]), do: wake(s, row)
+    # F-654: the seat pass's mark is in memory, so a new process's first pass reads every name:
+    # a row stored before the restart still asks for its seat.
+    GenServer.cast(self(), :seats)
 
     {:noreply, s |> take_up() |> settle()}
   end
@@ -2638,7 +2646,19 @@ defmodule CodingAgentFramework.Delegates do
   # SeatAsked: a row stored after the last ask waits. The row says asking first, so the
   # Scheduler's owner reads it live from its grant on; then it asks under this ask's id.
   defp seat_step(s, row, agent, "free") do
-    with {:ok, [_ | _] = ids} <- open_to(s, row),
+    case open_to(s, row) do
+      {:ok, ids} -> seat_asked(s, row, agent, ids)
+      _unread -> s
+    end
+  end
+
+  # SeatAskedAgain: a row left asking by a restart asks again under the same id; the lease is
+  # looked up first, so a grant written before answers it at once.
+  defp seat_step(s, row, agent, "asking"), do: seat_ask(s, row, agent)
+  defp seat_step(s, _row, _agent, _seat), do: s
+
+  defp seat_asked(s, row, agent, ids) do
+    with [_ | _] <- ids,
          newest = Enum.max(ids),
          true <- newest > (row.asked_for || 0) do
       n = (row.seats || 0) + 1
@@ -2649,25 +2669,56 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # SeatAskedAgain: a row left asking by a restart asks again under the same id; the lease is
-  # looked up first, so a grant written before answers it at once.
-  defp seat_step(s, row, agent, "asking"), do: seat_ask(s, row, agent)
-  defp seat_step(s, _row, _agent, _seat), do: s
-
   # F-638: each delegate whose latest row is finished with its seat free, its process running,
   # asks for its seat as SeatAsked does, when a `mailbox` cue comes, not at its row's step of a
   # settle. On a host with many rows that step came 107 s after the message, though each seat
   # was then granted at once. A row asks only for a row stored since its last ask, so a cue
   # with nothing new asks nothing. `Team.tla`'s seat caller and SeatQueues.
+  # F-654: a pass read the latest row of every name ever on the host, and the agent and Mailbox
+  # rows of each finished one with its seat free, at every `mailbox` cue. Only a row stored
+  # since the last pass makes an ask due: a seat frees only when no row to it is open, and a
+  # refused ask was for the newest row then. So a pass reads Mailbox's addressees above its mark,
+  # moves the mark to the newest row it read, and steps only those names and the ones whose read
+  # did not answer last time. A row stored during the pass is above that mark: its cue makes the
+  # next pass. With no mark (a new process's first pass) it reads every name. A pass whose Mailbox
+  # read does not answer changes nothing, and the next cue reads again. `Team.tla`'s SeatRead,
+  # SeatStep, NoLostAsk; `Break_Team_SeatMarkAtEnd`, `Break_Team_SeatNoFullPass`.
   defp seats(%{scheduler: nil} = s), do: s
 
   defp seats(s) do
-    for %{status: "finished", seat: "free"} = row <- Table.latest(s.db, s.host),
-        agent = agent(s, row),
-        Agents.running?(agent),
-        reduce: s,
-        do: (s -> seat_step(s, row, agent, "free"))
+    stored = bounded(s, :mailbox, &Mailbox.stored_after(s.mailbox, s.seat_mark, timeout: &1))
+
+    case stored do
+      {:ok, %{last: last, to: to}} ->
+        rows = seat_rows(s, to)
+        s = %{s | seat_mark: last, seat_names: MapSet.new()}
+        Enum.reduce(rows, s, &seat_pass(&2, &1))
+
+      _unread ->
+        s
+    end
   end
+
+  defp seat_rows(s, :all), do: Table.latest(s.db, s.host)
+
+  defp seat_rows(s, names) do
+    for name <- Enum.uniq(names ++ MapSet.to_list(s.seat_names)),
+        row = Table.latest_of(s.db, s.host, name),
+        row != nil,
+        do: row
+  end
+
+  defp seat_pass(s, %{status: "finished", seat: "free"} = row) do
+    agent = agent(s, row)
+
+    case Agents.running?(agent) && open_to(s, row) do
+      false -> s
+      {:ok, ids} -> seat_asked(s, row, agent, ids)
+      _unread -> update_in(s.seat_names, &MapSet.put(&1, row.name))
+    end
+  end
+
+  defp seat_pass(s, _row), do: s
 
   defp seat_ask(s, row, agent) do
     key = Work.key(s.host, row.id)
