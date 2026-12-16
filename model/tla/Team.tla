@@ -68,7 +68,10 @@
 (*             acted and settled (`Delegates.fix_state/4`, F-294); its    *)
 (*             settle's walk of the rows, which skips an ended one, and   *)
 (*             a fix's call, a start's or a seat's ask served between two  *)
-(*             rows (F-344, F-636, F-638, Settling);                      *)
+(*             rows (F-344, F-636, F-638, Settling); its seat pass at a    *)
+(*             `mailbox` cue, which reads only the addressees of the rows  *)
+(*             stored above its mark, and every name once at its start    *)
+(*             (F-654, SeatRows);                                          *)
 (*   MCP       the calls: message, interrupt, answer, resume, end,         *)
 (*             service_start, service_restart, service_stop, service_hand  *)
 (*             and ask, each with its caller's fixed identity; the         *)
@@ -221,7 +224,8 @@ CONSTANTS
     StartsRefused, \* a delegate's start may be refused once its call reached Sessions (F-153)
     Forcing,      \* the operator may force a main session's end (F-170)
     Settling,     \* Delegates' settle walks its rows while fixes' calls wait (F-344)
-    Break        \* "none", or the guard made wrong (see Breaks)
+    SeatRows,     \* rows stored to finished delegates for the seat pass (F-654); 0 leaves it out
+    Break       \* "none", or the guard made wrong (see Breaks)
 
 Breaks == {
     "none",
@@ -258,7 +262,9 @@ Breaks == {
     "RetryBlocked",          \* an interrupt that did not end the turn keeps its state (F-270, F-294)
     "ReadQueues",            \* a fix's state read waits behind a whole settle (F-344)
     "StartQueues",           \* a start's call waits behind a whole settle (F-636)
-    "SeatQueues"             \* a free seat is asked for only at its own row's step (F-638)
+    "SeatQueues",            \* a free seat is asked for only at its own row's step (F-638)
+    "SeatNoFullPass",        \* a restart's seat pass starts at Mailbox's last row, not every name (F-654)
+    "SeatMarkAtEnd"          \* a seat pass moves its mark at its end, past rows stored meanwhile (F-654)
 }
 
 Agents == UNION Projects
@@ -279,6 +285,7 @@ ASSUME \A P, Q \in Projects : P # Q => P \cap Q = {}
 ASSUME Mains \subseteq Agents
 ASSUME MaxMsgs \in Nat /\ MaxAsks \in Nat /\ MaxRequests \in Nat /\ MaxFaults \in Nat /\ MaxRestarts \in Nat /\ SelfTurns \in BOOLEAN /\ StopsUnknown \in BOOLEAN
 ASSUME StartsRefused \in BOOLEAN /\ Forcing \in BOOLEAN /\ Settling \in BOOLEAN
+ASSUME SeatRows \in Nat
 \* The operator's name is reserved: no agent holds it.
 ASSUME Cardinality(Operators) <= 1 /\ Operators \cap Agents = {}
 
@@ -349,7 +356,17 @@ VARIABLES
     qst, qclaims,
     \* Delegates' one process (F-344): its settle, and the fixes' calls waiting on it
     walk,      \* in memory: the rows the settle under way has still to walk
-    asking     \* in memory: c -> the rows walked since c's call came, or -1 for no call
+    asking,    \* in memory: c -> the rows walked since c's call came, or -1 for no call
+    \* F-654: the seat pass. Mailbox's rows stored to finished delegates, and their seats
+    srows,     \* table: Mailbox's rows by id, each one's addressee
+    sopen,     \* table: the ids of the rows still open (queued or sending)
+    seat,      \* table: d -> "free" or "held", the seat of d's latest row
+    askedFor,  \* table: d -> the newest open row id its last ask was for
+    \* and Delegates' memory of it
+    mark,      \* in memory: the highest row id the pass has read, or -1 for none since its start
+    dirty,     \* in memory: the names the pass under way has still to step
+    scued,     \* in memory: a `mailbox` cue waits (queued cues are one pass)
+    seen       \* in memory: the restarts this process's memory is of
 
 agentVars == <<proc, epoch, life, faults, turned, held, reqs>>
 claimVars == <<claims, done, calls, fixed, twice, cut>>
@@ -357,8 +374,9 @@ svcVars == <<svc, owner, keep>>
 dvars == <<row, hand, claimed, wire, waiter, dcall, tx, fold, rmem, last, unsure, dlost, dwrong>>
 qvars == <<qst, qclaims>>
 settleVars == <<walk, asking>>
+seatVars == <<srows, sopen, seat, askedFor, mark, dirty, scued, seen>>
 teamVars == <<up, restarts, agentVars, claimVars, svcVars, wrong, ending, forcedEnd, dvars, qvars>>
-vars == <<teamVars, settleVars>>
+vars == <<teamVars, settleVars, seatVars>>
 
 \* The operator is outside the tree, and never ends. An IF, since TLC splits a
 \* disjunction in an action and would read `proc` of the operator. A delegate
@@ -447,6 +465,9 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ dwrong = {}
     /\ qst = [i \in Ids |-> "none"] /\ qclaims = {}
     /\ walk = {} /\ asking = [c \in Callers |-> -1]
+    /\ srows = <<>> /\ sopen = {} /\ seat = [d \in Delegates |-> "free"]
+    /\ askedFor = [d \in Delegates |-> 0]
+    /\ mark = -1 /\ dirty = {} /\ scued = TRUE /\ seen = 0
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; what it holds in memory does not *)
@@ -850,6 +871,82 @@ SettleSteps ==
     \/ \E c \in Callers : ReadAsked(c) \/ ReadAnswered(c) \/ ReadCut(c)
 
 -----------------------------------------------------------------------------
+(* Delegates' seat pass (F-638, F-654). A finished delegate whose seat is  *)
+(* free asks for it when a row is stored to it after its last ask          *)
+(* (SeatAsked). Before F-654 each `mailbox` cue read the latest row of     *)
+(* every name ever on the host, and the seat of each finished one. Now a   *)
+(* pass reads from Mailbox the addressees of the rows above its mark,      *)
+(* moves its mark to the last row it read, and steps only those names.    *)
+(* Nothing else needs an ask: a seat frees only when no row to it is open, *)
+(* and a refused ask is for the newest row then, so only a row stored      *)
+(* later makes it due. The mark is in memory: a new process's first pass   *)
+(* steps every name, so a row stored before a restart still asks. Rows     *)
+(* stored during a pass are above the mark it read, and their cue makes    *)
+(* the next pass. SeatNoFullPass starts a new process at Mailbox's last    *)
+(* row; SeatMarkAtEnd moves the mark when the pass ends, past the rows     *)
+(* stored meanwhile. Both lose an ask (NoLostAsk).                         *)
+
+Newest(d) == LET ids == {i \in sopen : srows[i] = d} IN
+             IF ids = {} THEN 0 ELSE CHOOSE i \in ids : \A j \in ids : j <= i
+
+\* d's seat is free and a row open to it is newer than its last ask: it is owed an ask.
+Owed(d) == seat[d] = "free" /\ Newest(d) > askedFor[d]
+
+\* The addressees of the rows above the mark.
+Above == {srows[i] : i \in (mark + 1)..Len(srows)}
+
+\* Mailbox stores a row to d, and cues.
+SeatStored(d) ==
+    /\ SeatRows > 0 /\ up /\ Len(srows) < SeatRows
+    /\ srows' = Append(srows, d) /\ sopen' = sopen \cup {Len(srows) + 1} /\ scued' = TRUE
+    /\ UNCHANGED <<seat, askedFor, mark, dirty, seen>>
+
+\* A held seat's rows go in.
+SeatRowsIn(d) ==
+    /\ seat[d] = "held" /\ Newest(d) > 0
+    /\ sopen' = {i \in sopen : srows[i] # d}
+    /\ UNCHANGED <<srows, seat, askedFor, mark, dirty, scued, seen>>
+
+\* SeatCloses, SeatFrees: quiet, with no row to it open.
+SeatFrees(d) ==
+    /\ seat[d] = "held" /\ Newest(d) = 0
+    /\ seat' = [seat EXCEPT ![d] = "free"]
+    /\ UNCHANGED <<srows, sopen, askedFor, mark, dirty, scued, seen>>
+
+\* A new process: its memory starts empty, and its start casts it one pass, of every name.
+SeatStart ==
+    /\ SeatRows > 0 /\ up /\ seen # restarts
+    /\ seen' = restarts /\ dirty' = {}
+    /\ IF Break = "SeatNoFullPass"
+         THEN mark' = Len(srows) /\ scued' = FALSE
+         ELSE mark' = -1 /\ scued' = TRUE
+    /\ UNCHANGED <<srows, sopen, seat, askedFor>>
+
+\* A pass begins: queued cues are one pass. It reads the names above the mark (every name
+\* with no mark), and the mark moves to the last row it read.
+SeatRead ==
+    /\ SeatRows > 0 /\ up /\ seen = restarts /\ scued /\ dirty = {}
+    /\ scued' = FALSE
+    /\ dirty' = IF mark = -1 THEN Delegates ELSE Above
+    /\ mark' = IF Break = "SeatMarkAtEnd" THEN mark ELSE Len(srows)
+    /\ UNCHANGED <<srows, sopen, seat, askedFor, seen>>
+
+\* One name's step: SeatAsked, granted (held) or refused (free, for that row).
+SeatStep(d) ==
+    /\ up /\ seen = restarts /\ d \in dirty
+    /\ dirty' = dirty \ {d}
+    /\ IF Owed(d)
+         THEN /\ askedFor' = [askedFor EXCEPT ![d] = Newest(d)]
+              /\ \E s \in {"held", "free"} : seat' = [seat EXCEPT ![d] = s]
+         ELSE UNCHANGED <<askedFor, seat>>
+    /\ mark' = IF Break = "SeatMarkAtEnd" /\ dirty' = {} THEN Len(srows) ELSE mark
+    /\ UNCHANGED <<srows, sopen, scued, seen>>
+
+SeatSteps ==
+    \/ SeatStart \/ SeatRead
+    \/ \E d \in Delegates : SeatStored(d) \/ SeatRowsIn(d) \/ SeatFrees(d) \/ SeatStep(d)
+
+-----------------------------------------------------------------------------
 TeamNext ==
     \/ FrameworkDies \/ FrameworkStarts
     \/ \E a \in Agents : \/ Prompted(a) \/ SelfStarts(a) \/ TurnEnds(a) \/ Faults(a)
@@ -872,10 +969,12 @@ TeamNext ==
 
 \* A step of the tree leaves Delegates' process as it is; a step of that
 \* process's settle or calls leaves the tree as it is.
-InTree(A) == A /\ UNCHANGED settleVars
-InProc(A) == A /\ UNCHANGED teamVars
+\* The seat pass's steps leave both as they are, and they leave it.
+InTree(A) == A /\ UNCHANGED <<settleVars, seatVars>>
+InProc(A) == A /\ UNCHANGED <<teamVars, seatVars>>
+InSeat(A) == A /\ UNCHANGED <<teamVars, settleVars>>
 
-Next == InTree(TeamNext) \/ InProc(SettleSteps)
+Next == InTree(TeamNext) \/ InProc(SettleSteps) \/ InSeat(SeatSteps)
 
 Fairness ==
     /\ WF_vars(InTree(FrameworkStarts))
@@ -891,6 +990,9 @@ Fairness ==
     /\ \A d \in Delegates : WF_vars(InProc(RowWalked(d)))
     /\ WF_vars(InProc(SettleCut))
     /\ \A c \in Callers : WF_vars(InProc(ReadAnswered(c) \/ ReadCut(c)))
+    \* It takes up each cue, and steps each name it read.
+    /\ WF_vars(InSeat(SeatStart)) /\ WF_vars(InSeat(SeatRead))
+    /\ \A d \in Delegates : WF_vars(InSeat(SeatStep(d)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -912,6 +1014,10 @@ TypeOK ==
     /\ qst \in [Ids -> Q!Statuses]
     /\ walk \subseteq Delegates
     /\ asking \in [Callers -> -1..Cardinality(Delegates)]
+    /\ srows \in Seq(Delegates) /\ Len(srows) <= SeatRows /\ sopen \subseteq 1..Len(srows)
+    /\ seat \in [Delegates -> {"free", "held"}] /\ askedFor \in [Delegates -> 0..SeatRows]
+    /\ mark \in -1..SeatRows /\ dirty \subseteq Delegates /\ scued \in BOOLEAN
+    /\ seen \in 0..MaxRestarts
     /\ \A i \in Ids : row[i].st # "none" => row[i].from \in Actors \cup {D!Framework} \cup Agents
     /\ D!TypeOK
 
@@ -1070,5 +1176,16 @@ ReplyOrNoticeComes == D!AnswerComes
 \* F-636: a start's call too, which behind a settle of many rows passed its caller's 300 s.
 ReadInBound == \A c \in Callers : asking[c] <= 1
 ReadAnswers == \A c \in Callers : asking[c] >= 0 ~> asking[c] = -1
+
+\* F-654: an ask owed is never lost though a pass reads only the names above its mark. The
+\* pass under way steps it, or a cue waits and the next pass reads it (every name, at a new
+\* process's first pass), or a restart's new process has yet to take up its memory.
+NoLostAsk ==
+    \A d \in Delegates :
+        Owed(d) => \/ d \in dirty
+                   \/ scued /\ (mark = -1 \/ d \in Above)
+                   \/ seen # restarts
+\* And it is asked.
+AskComes == \A d \in Delegates : Owed(d) ~> ~Owed(d)
 
 =============================================================================

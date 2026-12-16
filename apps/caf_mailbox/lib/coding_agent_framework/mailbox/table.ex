@@ -248,6 +248,18 @@ defmodule CodingAgentFramework.Mailbox.Table do
       )
 
   @doc """
+  The newest row's id (0 with none) and the addressees of the rows above `above` up to it, each
+  once. With `above` nil, only the id. No row is ever deleted, so ids only grow.
+  """
+  @spec stored_after(db, non_neg_integer | nil) :: {non_neg_integer, [String.t()]}
+  def stored_after(db, above) do
+    [[last]] = Store.query(db, "SELECT coalesce(max(id), 0) FROM messages", [])
+    sql = "SELECT DISTINCT to_agent FROM messages WHERE id > ?1 AND id <= ?2"
+    to = if above, do: for([name] <- Store.query(db, sql, [above, last]), do: name), else: []
+    {last, to}
+  end
+
+  @doc """
   The rows `delivered` into session `session_id` under one of `uuids`, of a kind that a turn
   answers (`msg`; a row an earlier build stored has no kind and is one), that have no reply or notice yet, oldest first.
   """
