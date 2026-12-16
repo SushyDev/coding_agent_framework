@@ -570,8 +570,8 @@ defmodule CodingAgentFramework.Runs.Plug do
   defp line({:refused, :no_scheduler}, w), do: retry(:scheduler_gone, w)
 
   # F-451, F-452: a wait that ended under a place key keeps its place until `until`.
-  defp line({:refused, {reason, at, %{place: key, until: until}}}, _w),
-    do: refused(reason, at) <> " place #{key} until #{time(until)}"
+  defp line({:refused, {reason, at, %{place: _, until: _} = kept}}, _w),
+    do: kept(reason, at, kept)
 
   defp line({:refused, {reason, retry_at}}, _w) when is_integer(retry_at),
     do: refused(reason, retry_at)
@@ -736,6 +736,12 @@ defmodule CodingAgentFramework.Runs.Plug do
         "refused #{word(reason)} #{time(retry_at)}"
     end
   end
+
+  # F-451, F-452: a wait that ended under a place key keeps its place until `until`. A pool
+  # run's job answers the same refusal, so `Runs.Remote` gives the same line (F-653).
+  @doc false
+  def kept(reason, at, %{place: key, until: until}),
+    do: refused(reason, at) <> " place #{key} until #{time(until)}"
 
   defp why_queued({:pressure, level, reading}), do: "; pressure #{pressure(level, reading)}"
   defp why_queued(_not_barred), do: ""

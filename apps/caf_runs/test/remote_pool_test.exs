@@ -202,14 +202,15 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
   end
 
   # The call as Claude Code runs it once the policy rewrote it, in the agent's worktree.
-  defp wrapped(c, id, command) do
+  # `env` goes before the wrapper's line, as a caller's `CAF_RUN_WAIT` or `CAF_RUN_PLACE` does.
+  defp wrapped(c, id, command, env \\ "") do
     pre = Runs.pre_tool_use(c.runs, nil)
     event = %{agent: "fix-1", tool_name: "Bash", tool_use_id: id}
 
     {:allow, updated_input: %{"command" => line}} =
       pre.(Map.put(event, :tool_input, %{"command" => command}))
 
-    sh = "cd '#{c.wt}' && #{line}"
+    sh = "cd '#{c.wt}' && #{env} #{line}"
     Shell.run(host(), program!(:sh), ["-c", sh], timeout: 90_000)
   end
 
@@ -344,6 +345,119 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     assert out =~ "caf-run: run-toolu_w1-1 lost on a; asking the pool again\n"
     assert out =~ "caf-run: started on b (job run-toolu_w1-2)\n"
     File.write!(Path.join(c.dir, "go"), "")
+  end
+
+  # F-653, `Schedule.tla`'s shape "Pool" and `PooledKeepsPlace`: a pool run under a place key
+  # whose wait ends keeps its place, as a local run does, and one with no key says it kept none.
+  # No member beats, so each request waits for its lease; the clock moves between the asks, so
+  # the later run first asked after the kept one.
+  test "PooledKeepsPlace: a pool run's ended wait keeps its place, and its ask again goes first",
+       c do
+    no_beat(c, "a")
+    no_beat(c, "b")
+    key = "CAF_RUN_PLACE=fix-1.suite-1"
+
+    assert {:ok, %{status: 75, output: none}} =
+             wrapped(c, "toolu_k0", ": suite; echo k0", "CAF_RUN_WAIT=1")
+
+    assert none =~
+             "caf-run: not run: the lease was refused (caller_gone); its place was not kept " <>
+               "(no --place); try again after "
+
+    refute none =~ "its place is kept"
+
+    assert {:ok, %{status: 75, output: out}} =
+             wrapped(c, "toolu_k1", ": suite; echo k1", "#{key} CAF_RUN_WAIT=1")
+
+    assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
+
+    assert out =~
+             ~r/caf-run: its place is kept until \S+Z for an ask with --place fix-1\.suite-1\n/
+
+    assert %{place: "fix-1.suite-1", reason: "caller_gone"} = lease(c, "job:run-toolu_k1-1")
+    assert %{state: "refused", reason: "caller_gone"} = row(c, "run-toolu_k1-1")
+
+    tick(c)
+
+    later =
+      Task.async(fn -> wrapped(c, "toolu_k2", waits_on_a(c, "suite"), "CAF_RUN_WAIT=60") end)
+
+    assert {:ok, _} = queued(c, ["job:run-toolu_k2-1"])
+    tick(c)
+
+    again =
+      Task.async(fn ->
+        wrapped(c, "toolu_k3", waits_on_a(c, "suite"), "#{key} CAF_RUN_WAIT=60")
+      end)
+
+    assert {:ok, _} = queued(c, ["job:run-toolu_k2-1", "job:run-toolu_k3-1"])
+
+    # One member beats again. The copy is one job's at a time, so the first grant tells the
+    # order: the run asked again under the key, ordered by the first ask's time.
+    beat(c, "a", free_cores: 8)
+    assert {:ok, _} = await_row(c, "run-toolu_k3-1", &(&1.state == "running"))
+    assert %{state: "asked"} = row(c, "run-toolu_k2-1")
+    # It took the kept place: its row holds the count, one more.
+    assert %{kept: 1, outcome: "granted"} = lease(c, "job:run-toolu_k3-1")
+
+    File.write!(Path.join(c.dir, "go"), "")
+    assert {:ok, %{status: 0, output: first}} = Task.await(again, 60_000)
+    assert first =~ "on #{c.dir}/a/"
+    assert {:ok, %{status: 0}} = Task.await(later, 60_000)
+  end
+
+  # F-653: the `Scheduler` ends a pool run's wait a little late, as under load, when its write
+  # of the kept place is slow. The job waits for the lease past the wait, so the wrapper still
+  # reads the `Scheduler`'s own refusal and kept place, not the job's `unanswered`.
+  test "a pool run's wait that the Scheduler ends late still reads its refusal and kept place",
+       c do
+    no_beat(c, "a")
+    no_beat(c, "b")
+
+    t =
+      Task.async(fn ->
+        wrapped(c, "toolu_k4", ": suite", "CAF_RUN_PLACE=fix-1.suite-4 CAF_RUN_WAIT=4")
+      end)
+
+    assert {:ok, _} = queued(c, ["job:run-toolu_k4-1"])
+    :ok = :sys.suspend(c.scheduler)
+
+    assert {:ok, _} =
+             TestHost.await(
+               fn -> {:ok, elem(Process.info(c.scheduler, :messages), 1)} end,
+               fn m -> Enum.any?(m, &match?({:deadline, _}, &1)) end,
+               20_000
+             )
+
+    # The wait is over and the `Scheduler` has not ended it. The hold is the lateness under
+    # test, inside the job's 2 s past the wait; before F-653 the job answered by now.
+    Process.sleep(500)
+    :ok = :sys.resume(c.scheduler)
+
+    assert {:ok, %{status: 75, output: out}} = Task.await(t, 60_000)
+    assert out =~ "caf-run: not run: the lease was refused (caller_gone); try again after "
+
+    assert out =~
+             ~r/caf-run: its place is kept until \S+Z for an ask with --place fix-1\.suite-4\n/
+
+    refute out =~ "unanswered"
+    assert %{state: "refused", reason: "caller_gone"} = row(c, "run-toolu_k4-1")
+  end
+
+  # The world's clock a second on, so a request asked now is asked after the earlier ones.
+  defp tick(c), do: Agent.update(c.world, &%{&1 | now: &1.now + 1_000})
+
+  defp lease(c, request),
+    do: Enum.find(Scheduler.leases(c.scheduler), &(&1.request_id == request))
+
+  # The `Scheduler` lists no queued pool request (its `waiting/1` counts units, and a pool
+  # request holds none), so the test reads its queue until `ids` are all in it.
+  defp queued(c, ids) do
+    TestHost.await(
+      fn -> {:ok, Enum.map(:sys.get_state(c.scheduler).entries, & &1.req.id)} end,
+      fn queue -> Enum.all?(ids, &(&1 in queue)) end,
+      20_000
+    )
   end
 
   # F-465: the operator holds the run's host and asks its work to end. The wrapper hears the

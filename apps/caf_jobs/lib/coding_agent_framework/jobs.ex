@@ -254,6 +254,9 @@ defmodule CodingAgentFramework.Jobs do
   if "$1" "$2" 2>/dev/null; then echo revoked; elif [ -d "$2" ]; then echo taken; fi
   """
   @lease_wait 300_000
+  # How long past its wait a queued lease is waited for (F-653): the `Scheduler` ends the request
+  # at the wait, so its refusal, which may keep the run's place, is what the caller reads.
+  @lease_slack 2_000
   # The longest one wait on a pool job's host lasts (F-387): a host gone quiet is found within it.
   @lease_read 15_000
   @history_keep 20
@@ -317,7 +320,11 @@ defmodule CodingAgentFramework.Jobs do
   A pool lease (F-387, "A pool job" above) is `%{where: :pool, needs: needs, key: key, class:
   class, module: module, units: units}`, `needs` as `CodingAgentFramework.Pool.Place.needs/1`
   reads them and `key` the run's history key or nil; `where` then names no host (one it names
-  is not read). `:lease_read` (ms, 15 000 by default) bounds each wait on its host. Without a
+  is not read). It may name `place:`, its run's place key (F-653, the `Scheduler`'s `place`): a
+  wait that ends under it keeps the run's place for the next job's request under the key,
+  and answers `{:refused, {:lease, {reason, at, %{place: key, until: ms}}}}`. A queued lease is
+  waited for 2 s past `:lease_wait`, so that refusal is what the call answers, not
+  `unanswered`. `:lease_read` (ms, 15 000 by default) bounds each wait on its host. Without a
   `scheduler:` or a `:pool_lost` it is refused `:no_pool`, and one too long for the pool
   `:too_long_for_pool`, before any row:
 
@@ -831,7 +838,7 @@ defmodule CodingAgentFramework.Jobs do
   defp lease_fields(_config, id, where, opts) do
     case Keyword.get(opts, :lease) do
       # A pool request (F-387) names no host: the grant does (Pool.tla).
-      %{where: :pool, needs: needs, key: key, class: class, module: module, units: units}
+      %{where: :pool, needs: needs, key: key, class: class, module: module, units: units} = lease
       when class in [:landing, :delegate, :heavy] ->
         {:ok,
          %{
@@ -851,6 +858,9 @@ defmodule CodingAgentFramework.Jobs do
            alone: Keyword.get(opts, :alone, false) == true,
            # F-619: the holder a grant on the workstation is written with, its caller's own.
            local: Keyword.get(opts, :local),
+           # F-653: its run's place key: a wait that ends keeps its place under it, which the
+           # next job's request under the key takes, as a local run's ask again does.
+           place: Map.get(lease, :place),
            wait: Keyword.get(opts, :lease_wait, @lease_wait)
          }}
 
@@ -1008,7 +1018,7 @@ defmodule CodingAgentFramework.Jobs do
       {:DOWN, ^ref, :process, _, _} ->
         {:refused, {:scheduler_ended, now()}}
     after
-      Keyword.get(opts, :lease_wait, @lease_wait) ->
+      Keyword.get(opts, :lease_wait, @lease_wait) + @lease_slack ->
         Process.demonitor(ref, [:flush])
         {:refused, {:unanswered, now()}}
     end
@@ -1029,7 +1039,14 @@ defmodule CodingAgentFramework.Jobs do
 
   # Every other answer is a refusal of the job, never a failed run: its row says why and when
   # to ask again. A lease granted to a request whose answer was unknown is released, since the
-  # row now says its work ended.
+  # row now says its work ended. A wait that ended under a place key keeps its place (F-653):
+  # the `Scheduler` says until when, and the answer carries it, so the caller can say so.
+  defp leased({:refused, {reason, at, %{place: _, until: _} = kept}}, jobs, id, _place)
+       when is_integer(at) do
+    put(jobs, id, %{state: "refused", reason: reason_text(reason), retry_at: at})
+    {:refused, {:lease, {reason, at, kept}}}
+  end
+
   defp leased(not_granted, jobs, id, _place) do
     {reason, retry_at} =
       case not_granted do
