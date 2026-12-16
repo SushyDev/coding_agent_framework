@@ -2095,6 +2095,7 @@ defmodule CodingAgentFramework do
              mailbox: pid.(:mailbox),
              mailbox_db: db,
              refusals: pid.(:refusals),
+             refusals_db: db,
              watch: pid.(:watch),
              watch_db: db,
              logins: pid.(:logins),

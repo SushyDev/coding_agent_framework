@@ -63,6 +63,11 @@ defmodule CodingAgentFramework.Refusals do
   same exact rule, and its read-back answers the hold `retry` in place of the notice; its deny
   answers no retry and tells the agent why. Both claim the state an allow of the call's refusal
   row claims, so the row the transcript later shows cannot be allowed a second time.
+
+  **A denial only a deny can answer** (F-665, `model/tla/DenyOnly.tla`). On each `intake` cue,
+  and at its start, it denies every held denial that `deny_only/3` finds deny-only, through the
+  same deny, as the actor `refusals`, with `{:deny_only, why}` in the act's detail. A
+  delegate's parent then gets one message naming the agent, the tool, the command and why.
   """
 
   use GenServer
@@ -78,6 +83,10 @@ defmodule CodingAgentFramework.Refusals do
   # watching delivers nothing (F-382), so this leaves a loaded host room.
   @read_back 30_000
   @framework "framework"
+  # The actor of a deny-only hold's deny (F-665): this process decided it, no person.
+  @self "refusals"
+  # The most characters of a call's command a parent's deny-only message quotes.
+  @command 300
   @tool_input_bound 16_384
   @page 200
   @default_page 50
@@ -216,6 +225,61 @@ defmodule CodingAgentFramework.Refusals do
   defp held_choice?(_decision), do: false
 
   @doc """
+  Whether the held classifier's denial `call` can only be denied (F-665,
+  `model/tla/DenyOnly.tla`): every choice of its prompt but a deny is refused by that
+  choice's own check, from the call and from facts fixed before the hold. Such a hold never
+  opens a prompt. This process settles it as soon as an `intake` cue names its account,
+  through `decide_held/6`'s deny, as the actor `refusals`. `Prompts` leaves it out of every
+  read by the same verdict.
+
+  The one other choice is `"allow"`. Its check is `Rule.verdict/1`, then whether the call's
+  rule was in force when the call was denied (F-588's `:classifier_holds`). The allow's checks
+  of the agent's state (`:shared_directory`, `:tracked`, a rule still waiting on its
+  read-back, …) can change while the hold waits, so they leave the prompt open.
+
+  `call` is `%{refusal_id, tool_name, tool_input, tool_input_cut, at}` (`at` the hold's time),
+  `agent` the agent row of the call's session (nil when none), and `allowed` the rows of
+  `allowed/3`'s table (`Table.allowed_rows/4`). Answers `{:deny_only, why}`, or `:open` when
+  an allow could still answer it, or the hold has no live agent:
+
+  - `:classifier_only`, `:input_cut` or `{:no_narrow_rule, reason}`: `Rule.verdict/1`'s
+    refusal. No rule an allow may write names the call.
+  - `{:classifier_holds, rule_id}`: rule `rule_id`, the call's exact rule in the agent's
+    file, was read back before the call was denied and was not removed by then. The
+    classifier held the call under its rule, so an allow writes nothing and is refused.
+
+      Refusals.deny_only(%{tool_name: "Bash", tool_input: ~s({"command":"node"}), at: 5},
+        agent, [])
+      #=> {:deny_only, :classifier_only}
+  """
+  @spec deny_only(map, map | nil, [map]) :: {:deny_only, term} | :open
+  def deny_only(call, agent, allowed) do
+    if agent == nil or Agents.ended?(agent) do
+      :open
+    else
+      case Rule.verdict(call) do
+        {:refused, why} -> {:deny_only, why}
+        {:ok, rule} -> holds(call, rule, agent, allowed)
+      end
+    end
+  end
+
+  defp holds(call, rule, agent, allowed) do
+    with {:ok, cwd} <- cwd(agent),
+         path = Settings.path(cwd),
+         %{id: id} <-
+           Enum.find(allowed, fn row ->
+             row.file_path == path and row.rule == rule and row.refusal_id != call.refusal_id and
+               is_integer(row.read_at) and is_integer(call.at) and row.read_at < call.at and
+               (is_nil(row.removed_at) or row.removed_at > call.at)
+           end) do
+      {:deny_only, {:classifier_holds, id}}
+    else
+      _ -> :open
+    end
+  end
+
+  @doc """
   Takes allowed rule `rule_id` out of its file as `by`, the same way (`Allow.tla`'s `Remove`):
   `{:ok, %{rule_id: id, removed_at: ms}}` once its session read the file back, or at once when
   its session no longer runs; `{:unknown, :no_read_back}` with none by `wait:`, the rule then
@@ -346,7 +410,8 @@ defmodule CodingAgentFramework.Refusals do
         end
       end)
 
-    {:noreply, ended(s, :all)}
+    # A deny-only hold held while this process was down is settled now (F-665).
+    {:noreply, s |> ended(:all) |> settle(:all)}
   end
 
   @impl true
@@ -359,7 +424,7 @@ defmodule CodingAgentFramework.Refusals do
         {:noreply, Skip.tick(__MODULE__, s, &take(&1, ids))}
 
       ["intake", host, account] when host == s.host ->
-        {:noreply, Skip.tick(__MODULE__, s, &look(&1, account))}
+        {:noreply, Skip.tick(__MODULE__, s, &(&1 |> look(account) |> settle(account)))}
 
       ["sessions", host] when host == s.host ->
         {:noreply, Skip.tick(__MODULE__, s, &ended(&1, ids))}
@@ -537,8 +602,12 @@ defmodule CodingAgentFramework.Refusals do
   # calls `Refusals` (it only casts cues), so the call cannot wait on itself. A hold that ended
   # between its read and its answer leaves the call undecided, so the claim is freed
   # (`Acts.settle/5`, F-231) and the call's refusal row may still be allowed (`LaterAllow`).
-  defp deny_held(s, by, agent, call, hold, {denier, message}) do
+  # F-665: the framework's own deny of a deny-only hold also names its reason in the act's
+  # detail, and tells the agent's parent once the hold answered (`DenyOnly.tla`'s
+  # `ToldAfterDeny`).
+  defp deny_held(s, by, agent, call, hold, {denier, message}, own \\ nil) do
     detail = %{refusal_id: call.refusal_id, hold: hold}
+    detail = if own, do: Map.put(detail, :reason, elem(own, 0)), else: detail
     state = "allow:" <> call.refusal_id
 
     with {:ok, act} <- Acts.claim(s.acts, by, agent, state, "deny_held", detail: detail) do
@@ -547,8 +616,11 @@ defmodule CodingAgentFramework.Refusals do
       case Intake.answer(s.intake, hold, :no_retry, by: by, timeout: @timeout) do
         {:ok, :sent} ->
           answer =
-            case notify(s, agent, text, "deny:" <> call.refusal_id) do
-              {:ok, _} -> {:ok, :denied}
+            with {:ok, _} <- notify(s, agent, text, "deny:" <> call.refusal_id),
+                 {:ok, _} <- tell_parent(s, agent, call, own) do
+              {:ok, :denied}
+            else
+              {:parent, reason} -> {:unknown, {:parent_notice, reason}}
               {_, reason} -> {:unknown, {:notice, reason}}
             end
 
@@ -565,6 +637,96 @@ defmodule CodingAgentFramework.Refusals do
       end
     end
   end
+
+  # DenyOnly.tla's SettleClaim and SettleAnswer (F-665): each held denial of `account` (of
+  # every account at the start) that can only be denied is denied now, as the operator's deny
+  # is, with `refusals` its actor. A hold another decision claimed answers `already_claimed`
+  # and is left to it. Each hold is a step (F-469).
+  defp settle(%{acts: nil} = s, _account), do: s
+  defp settle(%{mailbox: nil} = s, _account), do: s
+  defp settle(%{intake: nil} = s, _account), do: s
+
+  defp settle(s, account) do
+    holds =
+      for %{event: "PermissionDenied", hold: "held"} = row <-
+            Intake.Table.waiting(s.idb, s.host),
+          account == :all or row.account == account,
+          do: row.id
+
+    if holds == [] do
+      s
+    else
+      agents = Agents.rows(s.agents)
+      allowed = Table.allowed_rows(s.db, s.host, nil, nil)
+
+      Skip.steps(__MODULE__, s, holds, fn hold, s ->
+        settle_one(s, hold, agents, allowed)
+        s
+      end)
+      |> elem(1)
+    end
+  end
+
+  defp settle_one(s, hold, agents, allowed) do
+    with {:ok, call} <- held(s, hold),
+         agent = Enum.find(agents, &same_session?(&1, call)),
+         {:deny_only, why} <- deny_only(call, agent, allowed) do
+      parent = if agent.kind == "delegate" and is_binary(agent.parent), do: agent.parent
+      own = {{:deny_only, why}, parent}
+      deny_held(s, @self, agent.name, call, hold, {"The framework", why_text(why)}, own)
+    end
+  end
+
+  defp same_session?(row, call),
+    do:
+      row.account == call.account and row.session_id == call.session_id and
+        not Agents.ended?(row)
+
+  defp why_text(why), do: "only a deny can answer it: " <> because(why)
+
+  defp because(:classifier_only),
+    do: "auto mode's classifier reviews this tool or command whatever the rules allow"
+
+  defp because(:input_cut), do: "its input is too long to show whole, so no rule names it"
+
+  defp because({:no_narrow_rule, reason}),
+    do: "no exact rule names it (#{reason}), and a wider one is not written"
+
+  defp because({:classifier_holds, rule_id}),
+    do: "the classifier denied it although its allow rule (rule #{rule_id}) was in force"
+
+  # The agent's parent reads, once, what was denied and why, so it can start the delegate
+  # afresh or change its brief. A main session has none: the agent's own notice is all.
+  defp tell_parent(_s, _agent, _call, nil), do: {:ok, :none}
+  defp tell_parent(_s, _agent, _call, {_reason, nil}), do: {:ok, :none}
+
+  defp tell_parent(s, agent, call, {{:deny_only, why}, parent}) do
+    text =
+      "Your delegate #{agent}'s #{call.tool_name} call was denied at once, with no prompt: " <>
+        "#{why_text(why)}. The call: #{String.slice(command(call), 0, @command)}. It cannot " <>
+        "run this way; start the delegate afresh or change its brief."
+
+    {mod, server} = s.mailbox
+
+    case mod.notify(server, parent, text,
+           key: "deny_only:" <> call.refusal_id,
+           from: agent,
+           timeout: @timeout
+         ) do
+      {:ok, _} = ok -> ok
+      {_, reason} -> {:parent, reason}
+    end
+  end
+
+  defp command(%{tool_input: json}) when is_binary(json) do
+    case JSON.decode(json) do
+      {:ok, %{"command" => command}} when is_binary(command) -> command
+      {:ok, %{"file_path" => path}} when is_binary(path) -> path
+      _ -> json
+    end
+  end
+
+  defp command(_call), do: ""
 
   # A held `PermissionDenied` row of this host, as the call it holds.
   defp held(s, id) do
