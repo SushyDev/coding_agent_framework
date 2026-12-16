@@ -39,8 +39,12 @@ defmodule CodingAgentFramework.Delegates do
   (`first:`) right after the hold, before it waits for that init. A task starts the session
   through `Sessions`, role `:delegate`, with its parent, in the project's worktree, and its
   answer moves the row, and is told to `Mailbox` (`launched/3`): `running` (the brief's replay
-  then settles its row), or `refused`, and `Mailbox` ends the rows to it. A row a restart left
-  `starting` is settled by the agent row of its call, once that row is settled; with no such
+  then settles its row), or `refused`, and `Mailbox` ends the rows to it. A start queued for
+  its lease keeps its request on its row until the lease is granted (F-646, `StartQueue.tla`):
+  a restart takes it up before its first settle, asking the lease again under the same request
+  id with its first ask's time, so it keeps its place, and its parent is told the outcome. A
+  row a restart left `starting` with no request kept, its call made, is settled by the agent
+  row of its call, once that row is settled; with no such
   row by the row's deadline, the call never reached `Sessions`, and the row is refused as
   `interrupted`; one called under an earlier start id (`start_id:`) with no such row is refused
   so at once (F-593). That reading holds because the call carries a caller's deadline before the
@@ -308,10 +312,15 @@ defmodule CodingAgentFramework.Delegates do
   writes nothing (its brief and options are not used). A row with no report whose process is
   gone does not count as running: the start goes on as a new row, the old one is never resumed,
   and its brief and word to go on are settled `ended` in `Mailbox` first (`{:refused,
-  {:in_flight, name}}` while one is still in flight). It refuses `{:starting, name, deadline}`
-  while a start or resume of the name is under way, `deadline` the row's (wall-clock ms), when
-  it settles and frees the name (F-593); `{:other_parent, name}` for another parent's
-  delegate, and `{:delegate, %{name, status, session}}` for one neither live nor gone.
+  {:in_flight, name}}` while one is still in flight). While a start of the name is under way,
+  a second start of the same parent answers that row and writes nothing (F-646,
+  `StartQueue.tla`'s OneLive): `{:ok, %{id, name, brief_uuid, session_id, account, again: true}}`
+  with `queued:`, its place as the `Scheduler` last answered it, or `starting:`, the row's
+  deadline (wall-clock ms) by which it runs or is refused. A caller that retried after
+  `unknown` so gets the start it made, not a second delegate. It refuses `{:starting, name,
+  deadline}` while a resume of the name is under way, or a start whose parent no read names
+  (F-593); `{:other_parent, name}` for another parent's delegate or start, and `{:delegate,
+  %{name, status, session}}` for one neither live nor gone.
   Options: `:timeout`, what the caller waits (default 300 000 ms; the start goes on past it),
   and `:options` (`ClaudeCLI.Options`), checked before the row and kept on the agent row,
   which its resume takes again; `:effort`, how hard the model thinks, one of
@@ -789,7 +798,48 @@ defmodule CodingAgentFramework.Delegates do
     # it writes, and that cue settles again.
     for row <- Table.with_status(s.db, s.host, ["waiting" | Table.calling()]), do: wake(s, row)
 
-    {:noreply, settle(s)}
+    {:noreply, s |> take_up() |> settle()}
+  end
+
+  # F-646 (`StartQueue.tla`'s Up): a start queued for its lease keeps its request on its row
+  # until the lease is granted, so a row still `starting` with a kept request never had its call
+  # of `Sessions` made. Before the first settle, which would refuse it `interrupted` at its
+  # deadline, each such row asks its lease again under its own request id and holder, with its
+  # first ask's time, so it keeps its place: the `Scheduler` answers the lease granted under that
+  # id, re-points the entry it still holds, or queues it again by that time. Its caller is gone,
+  # so its parent is owed the outcome. A kept request with no account is an earlier build's, whose
+  # call may have been made: that row settles as before.
+  defp take_up(s) do
+    for %{start: kept} = row <- Table.with_status(s.db, s.host, ["starting"]),
+        kept != nil,
+        reduce: s,
+        do: (s -> taken_up(s, row))
+  end
+
+  defp taken_up(s, row) do
+    with {:ok, %{account: name} = request} when is_binary(name) <- request(row),
+         {:ok, p} <- Map.fetch(s.projects, request.project) |> known(request.project),
+         {:ok, account} <- Accounts.ready(s.accounts, name) do
+      Logger.info(
+        "Delegates: start #{row.id} (#{row.name}) asks again for the lease it waited for"
+      )
+
+      now = System.os_time(:millisecond)
+      fields = [called_at: now, deadline: deadline(s, p), start_id: s.start_id]
+      write(s, row, fields ++ [tell: request.parent])
+      start = Map.merge(request, %{p: p, account: account, first: row.created_at})
+      {:noreply, s} = began(leased(s, Table.get(s.db, row.id), start, nil, false), nil)
+      s
+    else
+      {:ok, _earlier_build} ->
+        s
+
+      {:refused, why} ->
+        with {:ok, %{parent: parent}} when is_binary(parent) <- Table.request(row),
+             do: write(s, row, tell: parent)
+
+        elem(answered(s, Table.get(s.db, row.id), {:refused, why}), 1)
+    end
   end
 
   @impl true
@@ -1090,7 +1140,12 @@ defmodule CodingAgentFramework.Delegates do
   # A start with its lease: the brief is stored and marked for the start (`launch_first/3`),
   # then Sessions is called, which carries it: an interactive one's as its prompt, a headless
   # one's as the line it writes right after the hold.
+  # F-646: a request kept on the row is cleared first, so a restart never takes up a start
+  # whose call of `Sessions` may have been made; one cut before the call settles by its row's
+  # deadline, as before (`StartQueue.tla`'s LeaseAnswered).
   defp begin(s, row, start, from) do
+    if row.start, do: write(s, row, start: nil)
+
     with {:ok, _} <-
            Mailbox.brief(s.mailbox, start.parent, row.name, start.brief, row.brief_uuid)
            |> stored(),
@@ -1120,34 +1175,49 @@ defmodule CodingAgentFramework.Delegates do
   # Schedule.tla: the row is the lease's holder, written before the lease is asked for. `from`
   # is nil for a start that picked again at its reset (F-196): its caller was answered.
   defp leased(s, row, start, from, wait) do
-    case lease(s, row, start.p.name, start.account) do
+    case lease(s, row, start.p.name, start.account, start[:first]) do
       {:ok, _lease} ->
         begin(s, row, start, from)
 
-      {:queued, %{id: request}} when wait and from != nil ->
-        waiting = %{id: row.id, from: from, parent: start.parent, name: row.name, start: start}
-        {:noreply, put_in(s.pending[request], waiting)}
+      {:queued, %{id: request} = queued} when wait and from != nil ->
+        write(s, row, start: kept(start))
+        {:noreply, put_in(s.pending[request], waiting(row, start, from, queued))}
 
       # Delegate.tla's Queued: the row says first that its parent is owed the outcome, then
       # the caller is answered; the one more answer of the lease comes to no caller.
       {:queued, %{id: request} = queued} ->
-        write(s, row, tell: start.parent)
-        waiting = %{id: row.id, from: nil, parent: start.parent, name: row.name, start: start}
+        write(s, row, tell: start.parent, start: kept(start))
         answer = %{started(row, nil) | account: start.account.name}
         answer = Map.put(answer, :queued, queued[:position])
-        {:reply, {:ok, answer}, put_in(s.pending[request], waiting)}
+        {:reply, {:ok, answer}, put_in(s.pending[request], waiting(row, start, nil, queued))}
 
       not_granted ->
         reply(answered(s, row, {:refused, {:lease, lease_refusal(not_granted)}}))
     end
   end
 
-  defp lease(%{scheduler: nil}, _row, _p, _account), do: {:ok, nil}
+  # F-646 (`StartQueue.tla`): a queued start's wait for its lease, in memory, and the request
+  # kept on its row (`Table.request/1`), so a restart takes it up (`take_up/1`). The account
+  # is kept by its name; the place last answered is kept for a second start's answer.
+  defp waiting(row, start, from, queued) do
+    %{id: row.id, from: from, parent: start.parent, name: row.name, start: start}
+    |> Map.put(:position, queued[:position])
+  end
 
-  defp lease(s, row, project, account) do
+  defp kept(start) do
+    request = Map.take(start, [:parent, :options, :brief, :how, :meta])
+    request = Map.merge(request, %{project: start.p.name, account: start.account.name})
+    {:blob, :erlang.term_to_binary(request)}
+  end
+
+  defp lease(%{scheduler: nil}, _row, _p, _account, _first), do: {:ok, nil}
+
+  # A start taken up after a restart asks under the same id, with its first ask's time
+  # (`first`), so it keeps its place among its module's requests (`StartQueue.tla`'s Up).
+  defp lease(s, row, project, account, first) do
     key = Work.key(s.host, row.id)
 
-    Scheduler.request(s.scheduler, %{
+    request = %{
       # The row's start time too: a table made anew numbers its rows from 1 again.
       id: "delegate:#{key}:#{row.created_at}",
       class: :delegate,
@@ -1155,7 +1225,9 @@ defmodule CodingAgentFramework.Delegates do
       account: account.name,
       units: s.lease,
       holder: {"delegate", key}
-    })
+    }
+
+    Scheduler.request(s.scheduler, if(first, do: Map.put(request, :first, first), else: request))
   end
 
   defp lease_refusal({:refused, why}), do: why
@@ -1217,9 +1289,41 @@ defmodule CodingAgentFramework.Delegates do
       :new -> {:go, false}
       :again -> {:go, true}
       :already -> {:ok, Map.put(started(old, agent), :already, true)}
+      {:refused, {:starting, _, _}} = refused -> earlier(s, old, agent, parent) || refused
       refused -> refused
     end
   end
+
+  # F-646 (`StartQueue.tla`'s Start, OneLive): a start of a name whose row is still `starting`
+  # answers that row, `again: true`, and writes nothing, so a caller that retried after
+  # `unknown` gets the start it already made, not a second one. A queued row answers `queued:`,
+  # its place as the `Scheduler` last answered it; one whose call of `Sessions` was made answers
+  # `starting:`, the row's deadline. The row's parent is the one named in this process's wait
+  # for its lease or its call, or in the agent row of its call. Another parent's is refused
+  # `{:other_parent, name}`, and a row no read names a parent for stays `{:starting, …}`, as
+  # does a resume under way.
+  defp earlier(s, %{status: "starting"} = row, agent, parent) do
+    wait = Enum.find(Map.values(s.pending), &(&1[:id] == row.id and is_binary(&1[:parent])))
+    own = if agent && Agents.since?(agent, row.called_at), do: agent
+    starter = (wait && wait.parent) || (own && own.parent)
+
+    cond do
+      starter == nil ->
+        nil
+
+      starter != parent ->
+        {:refused, {:other_parent, row.name}}
+
+      wait[:start] ->
+        answer = %{started(row, nil) | account: wait.start.account.name}
+        {:ok, Map.merge(answer, %{queued: wait.position, again: true})}
+
+      true ->
+        {:ok, Map.merge(started(row, own), %{starting: row.deadline, again: true})}
+    end
+  end
+
+  defp earlier(_s, _row, _agent, _parent), do: nil
 
   # The start's answer, from its row and its agent row.
   defp started(row, agent) do

@@ -19,7 +19,8 @@ defmodule CodingAgentFramework.MCP do
   - `start_delegate(project, branch, model, brief)`: `Grants.may_start_delegate?/3`, then the
     delegates' `start_delegate/7` with the caller as parent (the operator names a main session
     as `parent`); answers `%{delegate: name}`, with `already: true` when the branch's delegate
-    was running already and is answered in place of a new one, or the start's refusal. The
+    was running already and is answered in place of a new one, `again: true` when a start of
+    it was under way and is answered (F-646), or the start's refusal. The
     report comes later as a message. Both take optional `options` and `effort` (how hard the
     model thinks, launched as `--effort`, kept on the delegate's row for its resumes, and
     refused `{:effort, value}` for a level `Delegates` does not know, F-200). The tool's schema
@@ -1216,7 +1217,9 @@ defmodule CodingAgentFramework.MCP do
     with {:ok, wait} <- lease_wait(ctx, caller, args),
          {:ok, start} <- start_args(ctx, args, caller),
          {:ok, %{name: name} = started} <- start_delegate(ctx, caller, start, @start_wait, wait),
-         do: {:ok, Map.merge(%{delegate: name}, Map.take(started, [:already, :queued, :waiting]))}
+         do:
+           {:ok,
+            Map.merge(%{delegate: name}, Map.take(started, [:already, :again, :queued, :waiting]))}
   end
 
   defp act(ctx, caller, _id, "run_delegate", %{"timeout" => t} = args)
