@@ -97,7 +97,9 @@ section. An app shows its own words; across the seam it uses these.
 - **Copy**: a host's copy of one worktree, kept in step by rsync before each job or service
   starts: every file git does not ignore, edits not yet committed included, but none in a
   fetch's temporary folder (F-655), as a git checkout of the worktree's head with the
-  worktree's index. Build outputs stay in the copy between runs. Nothing comes back from a copy but the paths a job names to fetch.
+  worktree's index. Build outputs stay in the copy between runs, except in a folder gone from
+  the worktree, which goes from the copy whole. Nothing comes back from a copy but the paths a
+  job names to fetch.
 - **Pool host**: a host set up by the `nix/host` flake and marked `pool: true`, whose beat the
   framework reads; the `Scheduler` grants a pool run to whichever pool host has room ("Hosts",
   and "The pool" under "A lease").

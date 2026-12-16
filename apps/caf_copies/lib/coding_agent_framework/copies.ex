@@ -63,7 +63,10 @@ defmodule CodingAgentFramework.Copies do
   never names `.git`, so the copy's own is neither sent over nor deleted, nor a path in a
   fetch's temporary folder (`fetch/5`), which is never part of the copy. A path an
   earlier sync sent that is gone from the worktree goes with `--delete-missing-args`; a file the
-  copy has that no sync sent, such as a build output, stays. Before it sends, it records each
+  copy has that no sync sent, such as a build output, stays. When that path's folder is gone from
+  the worktree too, the rsync names the topmost folder that is gone, never the path, and
+  `--force` removes that folder whole, build outputs in it included: rsync fails a named path
+  whose folder is missing, and the next sync would name it again. Before it sends, it records each
   path named in `:fetch` (size, time and hash) and answers the record, which `fetch/5` checks
   each path against when it brings it back.
 
@@ -380,14 +383,7 @@ defmodule CodingAgentFramework.Copies do
          {:ok, current} <- list(local, worktree),
          record = record(worktree, Keyword.get(opts, :fetch, [])),
          {:ok, previous} <- call(copies, {:begin, key(copy), run, until, copy.tree, current}) do
-      # A fetch folder's path an earlier sync sent is never named again: its folder is gone, and
-      # rsync answers 24 for a named path whose folder is missing, so the cut would repeat.
-      gone =
-        for p <- previous -- current,
-            not fetch_path?(p),
-            not exists?(Path.join(worktree, p)),
-            do: p
-
+      gone = gone(worktree, previous -- current)
       reach = reach(copy.programs.host, shim)
       at = %{path: path, lock: lock, wait: wait, reach: reach, git: git_env(copy)}
       step = fn -> Keyword.put(Keyword.take(opts, [:reaper]), :timeout, left(deadline)) end
@@ -547,10 +543,12 @@ defmodule CodingAgentFramework.Copies do
 
     # `--modify-window=-1` compares times to the nanosecond: the quick check of size and whole
     # seconds skips an edit of the same size made in the same second (F-85, new-1). The list
-    # names only what git lists, so the copy's .git is never sent over, nor deleted.
+    # names only what git lists, so the copy's .git is never sent over, nor deleted. `--force`
+    # removes a named folder that holds files, as a folder gone from the worktree or replaced
+    # there by a file or a link; without it rsync keeps the folder and answers 0 or 23 (F-657).
     args =
       ["-lpt", "--modify-window=-1", "--files-from=" <> files, "--from0"] ++
-        ["--delete-missing-args", "-e", rsh] ++
+        ["--delete-missing-args", "--force", "-e", rsh] ++
         ["--rsync-path=" <> side, worktree <> "/", dest <> ":" <> at.path <> "/"]
 
     case local.host |> Shell.run(local.paths.rsync, args, opts) |> step(:rsync, at.wait) do
@@ -780,16 +778,25 @@ defmodule CodingAgentFramework.Copies do
 
   # A fetch's temporary folder is untracked and not ignored, so git lists it, but it is never
   # part of the copy, and its rename into place can remove its files while the rsync reads them.
+  # Only the paths the worktree has: `--cached` also lists a file removed and not staged, which
+  # rsync would answer 24 for once its folder is gone too. Such a path goes as gone (`gone/2`).
+  # git's `--deleted` names them, in a fraction of the time a stat of each path here takes.
   defp list(local, worktree) do
-    args = ["-C", worktree, "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    with {:ok, listed} <-
+           ls_files(local, worktree, ["--cached", "--others", "--exclude-standard"]),
+         {:ok, deleted} <- ls_files(local, worktree, ["--deleted"]) do
+      left_out = MapSet.new(deleted)
+      keep? = &(not fetch_path?(&1) and not MapSet.member?(left_out, &1))
+      {:ok, listed |> Enum.uniq() |> Enum.filter(keep?)}
+    end
+  end
+
+  defp ls_files(local, worktree, flags) do
+    args = ["-C", worktree, "ls-files", "-z" | flags]
 
     case Shell.run(local.host, local.paths.env, git(local, args), timeout: 30_000) do
-      {:ok, %{status: 0, output: out}} ->
-        paths = out |> String.split(<<0>>, trim: true) |> Enum.reject(&fetch_path?/1)
-        {:ok, Enum.uniq(paths)}
-
-      other ->
-        {:refused, {:git, other}}
+      {:ok, %{status: 0, output: out}} -> {:ok, String.split(out, <<0>>, trim: true)}
+      other -> {:refused, {:git, other}}
     end
   end
 
@@ -809,6 +816,31 @@ defmodule CodingAgentFramework.Copies do
           {p, :absent}
       end
     end)
+  end
+
+  # What the rsync names for the paths an earlier sync sent that this sync's list does not name.
+  # rsync answers 24, "vanished", for a named path whose folder is missing, and a cut
+  # keeps those paths in `sent`, so naming one would cut every later sync (F-657). So each path
+  # is named by its topmost folder that is missing, which `--force` removes whole; a path under
+  # a folder now a file or a link is not named, as the list names that file, which `--force`
+  # puts in the folder's place; a path that is still there is not named either.
+  defp gone(worktree, paths) do
+    paths |> Enum.flat_map(&gone_name(worktree, [], String.split(&1, "/"))) |> Enum.uniq()
+  end
+
+  defp gone_name(worktree, above, [last]) do
+    path = Enum.join(above ++ [last], "/")
+    if exists?(Path.join(worktree, path)), do: [], else: [path]
+  end
+
+  defp gone_name(worktree, above, [folder | rest]) do
+    path = Enum.join(above ++ [folder], "/")
+
+    case File.lstat(Path.join(worktree, path)) do
+      {:ok, %{type: :directory}} -> gone_name(worktree, above ++ [folder], rest)
+      {:error, :enoent} -> [path]
+      _ -> []
+    end
   end
 
   defp exists?(path), do: match?({:ok, _}, File.lstat(path))
