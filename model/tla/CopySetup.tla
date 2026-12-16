@@ -17,6 +17,13 @@
 (* hold the lock, as a cut sync does. The job starts only after every      *)
 (* step of the group has run or been skipped.                              *)
 (*                                                                         *)
+(* The side prints its verdict, `caf-setup: ran` or `skipped`, as its last *)
+(* line, after the marker is written or matched. Its status can still be   *)
+(* lost after that line reached the call: ssh ends 255 when the side's     *)
+(* outer shell is killed on the host (F-651). A call that read the verdict *)
+(* settles as the verdict says, whatever the status. A cut with no verdict *)
+(* line stays a cut.                                                       *)
+(*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Copies.Held  ready/4: the steps, in order, after the group's trees    *)
 (*                are synced and before the start is marked; the first     *)
@@ -25,7 +32,8 @@
 (*                synced, freed or cut) and its host side;                 *)
 (*   Copies.Setup the host side's script: the digest read on the host, the *)
 (*                compare, the marker removed, the step, the marker        *)
-(*                written on exit 0.                                       *)
+(*                written on exit 0; outcome/2, the verdict read from the  *)
+(*                side's last line, with its status or with a lost one.    *)
 (*                                                                         *)
 (* Left abstract (Beside.tla and Copy.tla check them): a sync of the       *)
 (* group's trees is one step under the lock; restarts, which settle a      *)
@@ -35,8 +43,8 @@
 (* "broken" for a step that failed or stopped partway.                     *)
 (*                                                                         *)
 (* Fairness: the framework's and the host's steps happen while they stay   *)
-(* possible, and the lock's deadline comes. Asks, edits, drops and a       *)
-(* step's failure happen or not.                                           *)
+(* possible, and the lock's deadline comes. Asks, edits, drops, a lost     *)
+(* status and a step's failure happen or not.                              *)
 (*                                                                         *)
 (* Break: "none" is the design. Every other value removes one guard and    *)
 (* has a Break_CopySetup_<value>.cfg that TLC must fail.                   *)
@@ -52,7 +60,8 @@ Breaks == {
     "StartBeforeSetup",  \* the job starts once the trees are synced, before their steps end
     "MarkOnFailure",     \* a step that fails writes the marker too
     "KeepOldMarker",     \* the marker is not removed before the step runs
-    "WorkstationDigest"  \* the digest is read from the workstation, before the sync
+    "WorkstationDigest", \* the digest is read from the workstation, before the sync
+    "ReadCutAsRan"       \* a cut with no verdict line is read as the step's verdict
 }
 
 ASSUME Break \in Breaks /\ MaxEdits \in Nat
@@ -72,8 +81,8 @@ Ends == {"started", "refused"}
 \* The group's row: free, held by a run (taken or synced), syncing (a step's side under way), or
 \* cut (a cut step's side may still hold the lock).
 Rows == {"free", "held", "syncing", "cut"}
-\* A step call's view of its host side.
-Locals == {"none", "busy", "ok", "failed", "lockless", "cut"}
+\* A step call's view of its host side. lost: the side's verdict reached the call, its status not.
+Locals == {"none", "busy", "ok", "failed", "lockless", "cut", "lost"}
 \* A host side: waiting for the lock, or running its step under it.
 Sides == {"none", "waiting", "running"}
 
@@ -234,20 +243,29 @@ Cut(r) ==
     /\ local' = [local EXCEPT ![r] = "cut"]
     /\ UNCHANGED <<ws, Host, edits, pc, todo, cur, digest, turn, row, side, lock, setUp>>
 
+\* The side's verdict reached the call, and then its status was lost: its outer shell was killed
+\* on the host, and ssh ends 255 with the whole output.
+LoseStatus(r) ==
+    /\ local[r] = "ok"
+    /\ local' = [local EXCEPT ![r] = "lost"]
+    /\ UNCHANGED <<ws, Host, edits, pc, todo, cur, digest, turn, row, side, lock, setUp>>
+
 \* Copies' finish, then Held.ready's next step. A step that ran or was skipped leaves the row
 \* held, and the run goes on; once no step is left it is ready (under StartBeforeSetup, it was
-\* ready after its sync). A side that failed or never took the lock has exited: the turn goes
-\* back. A cut one keeps the turn. Either refuses the run.
+\* ready after its sync). A verdict read with a lost status reads as that verdict. A side that
+\* failed or never took the lock has exited: the turn goes back. A cut one keeps the turn.
+\* Either refuses the run. Under ReadCutAsRan a cut reads as the verdict too.
 Finish(r) ==
     LET t == cur[r]
         left == todo[r] \ {t}
+        done == local[r] \in {"ok", "lost"} \/ (Break = "ReadCutAsRan" /\ local[r] = "cut")
     IN
     /\ t # None
-    /\ local[r] \in {"ok", "failed", "lockless", "cut"}
+    /\ local[r] \in {"ok", "lost", "failed", "lockless", "cut"}
     /\ row = "syncing" /\ turn = r
     /\ local' = [local EXCEPT ![r] = "none"]
-    /\ cur' = [cur EXCEPT ![r] = IF local[r] = "cut" THEN t ELSE None]
-    /\ IF local[r] = "ok"
+    /\ cur' = [cur EXCEPT ![r] = IF local[r] = "cut" /\ ~done THEN t ELSE None]
+    /\ IF done
        THEN /\ row' = "held"
             /\ UNCHANGED turn
             /\ todo' = [todo EXCEPT ![r] = left]
@@ -283,6 +301,7 @@ Step ==
     \/ \E t \in Trees : Edit(t)
     \/ \E r \in Runs :
           \/ Ask(r) \/ Sync(r) \/ SyncLockless(r) \/ Finish(r) \/ Start(r) \/ Cut(r)
+          \/ LoseStatus(r)
           \/ SideLock(r) \/ SideOk(r) \/ SideFails(r) \/ SideStops(r) \/ SideExpires(r)
           \/ \E t \in Trees : Begin(r, t)
     \/ CutFree

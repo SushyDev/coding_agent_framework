@@ -624,7 +624,11 @@ framework's hooks deciding:
     as a cut sync does. No marker is written, so the next run tries again. A why with a status
     carries it (F-647): `exit_<n>` is the step's own, `status_<n>` the side's when it ended
     with no verdict, 255 being ssh's. The run's stream says it with the side's last lines
-    (`StatedEnd`, below). A run that asks while another run holds the copy's turn ends
+    (`StatedEnd`, below). The verdict, `caf-setup: ran` or `skipped`, is the side's last
+    line, printed once the marker is written or matched. A side whose last line is the verdict
+    reads as that verdict with status 0, or with 128 and over: a signal that ended the side
+    after it, or ssh's 255 when the side's outer shell was killed on the host (F-651). The step
+    is done, and the turn is not held. A run that asks while another run holds the copy's turn ends
     `refused turn_held - by <run>`, then `until <time>` when a sync or setup side holds the
     turn or was cut there; the turn is free by then. A shape out of order is refused when the
     config is checked, `{:bad, :copy_setup, {project, why}}`. A job or a service in a copy on
