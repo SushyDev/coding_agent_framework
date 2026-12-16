@@ -318,7 +318,9 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     assert %{pool: false, dir: "/caf"} = c.hosts["mac"]
     refute Map.has_key?(c.hosts["mac"], :postgres)
     assert c.pool == %{revision: "0a1b2c3d", interval: 10_000, cpu: 20, level: 2}
-    assert c.resources[{"slot", "pi"}] == 1
+    # F-624: a pool host's room is the pool's, so it has no slot; mac, not pooled, has one.
+    refute Map.has_key?(c.resources, {"slot", "pi"})
+    assert c.resources[{"slot", "mac"}] == 1
 
     # Without `postgres`, the host carries none, and `Hosts` takes the host module's (F-387).
     no_pg = put_in(data, ["hosts", "pi"], Map.delete(pi, "postgres"))
@@ -348,6 +350,7 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
 
     cases = [
       {host.(%{"pool" => "yes"}), {"hosts.pi.pool", :not_a_boolean}},
+      {host.(%{"slots" => 2}), {"hosts.pi.slots", :pool_host}},
       {host.(%{"postgres" => "etc/pg"}), {"hosts.pi.postgres", :not_absolute}},
       {host.(%{"postgres" => 1}), {"hosts.pi.postgres", :not_a_string}},
       {Map.put(data, "pool", []), {"pool", :not_an_object}},

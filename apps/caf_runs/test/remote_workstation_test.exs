@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
   # F-619, `Pool.tla`'s `GrantWs` from the caller's side: the agent's wrapper asks the plug for
   # a pool run, and the pool grants the workstation, a member too. The wrapper runs the command
   # in its own worktree under the lease, as a local run: the test starts no `Hosts` and no
-  # sshd, so no ssh, copy or forward could serve it. host_b is a member that never beats.
+  # sshd, so no ssh, copy or forward could serve it. host_b is a member that never beats. An
+  # operator's hold of the workstation keeps the pool off it until released (F-624).
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost, except: [await: 1, await: 2, await: 3]
@@ -25,15 +26,17 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
     workstation = %{os: "linux", cores: 8, mem: 32 * @gb, has: [], units: %{"slot" => 1}}
 
     scheduler =
-      start_supervised!(
-        {Scheduler,
-         db: Path.join(dir, "leases.db"),
-         host: "ws",
-         resources: %{"slot" => 1},
-         holders: %{"job" => &Jobs.Work.state(work, &1), "run" => &Runs.state(runs, &1)},
-         interval: 100,
-         pool: [hosts: ["host_b"], beats: fn -> [] end, workstation: workstation]}
-      )
+      start_supervised!({
+        Scheduler,
+        # A pool run nothing takes is refused at once, not after the default wait.
+        db: Path.join(dir, "leases.db"),
+        host: "ws",
+        resources: %{"slot" => 1},
+        holders: %{"job" => &Jobs.Work.state(work, &1), "run" => &Runs.state(runs, &1)},
+        interval: 100,
+        max_wait: 500,
+        pool: [hosts: ["host_b"], beats: fn -> [] end, workstation: workstation]
+      })
 
     copies =
       start_supervised!(
@@ -105,5 +108,21 @@ defmodule CodingAgentFramework.Runs.RemoteWorkstationTest do
              Scheduler.leases(c.scheduler)
 
     assert {:ok, %{state: "refused", reason: "local"}} = Jobs.row(c.jobs, "run-toolu_w1-1")
+  end
+
+  test "NoPlaceOnHeld: a held workstation is passed over, and a release grants it again", c do
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "ws", "the operator's")
+
+    # host_b never beats and the workstation is held: nothing takes the run by its deadline.
+    assert {:ok, %{status: 75, output: out}} = wrapped(c, "toolu_h1", ": suite; echo ran")
+    refute out =~ "ran\n"
+    assert [] = for(%{outcome: "granted"} = row <- Scheduler.leases(c.scheduler), do: row)
+
+    assert {:ok, :released} = Scheduler.release_host(c.scheduler, "ws")
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_h2", ": suite; echo ran")
+    assert out =~ "ran\n"
+
+    assert [%{host: "ws", holder: {"run", _}}] =
+             for(%{outcome: "granted"} = row <- Scheduler.leases(c.scheduler), do: row)
   end
 end

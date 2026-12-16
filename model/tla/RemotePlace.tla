@@ -30,14 +30,29 @@
 (* next host the plug does not hold away, once. A job that was sent is     *)
 (* never moved: its end is its host's, or unknown.                         *)
 (*                                                                         *)
+(* An operator holds any host (F-624): a remote host, the workstation, a   *)
+(* pool host. No new placement goes to a held host (`NoPlaceOnHeld`): the *)
+(* order's choice and its fallback read the holds and pass a held host     *)
+(* over, the workstation too, and the pool's grant passes over a held      *)
+(* member, the workstation among them. F-304's rule stays for a host only  *)
+(* away: with every host not held kept away, the first not held is placed. *)
+(* A held host is never placed, and with every host held the run is        *)
+(* refused `held` (`HeldOnlyWhenAllHeld`). A hold that comes after the     *)
+(* choice keeps that run where it was placed, as a hold keeps work already *)
+(* granted. In the pool shape the workstation is a member beside the two   *)
+(* other hosts: its grant runs the run in the wrapper's own worktree, with *)
+(* nothing placed or sent (Pool.tla's `GrantWs`).                         *)
+(*                                                                         *)
 (* Models CodingAgentFramework.Runs.Plug (the choice over the entry's      *)
-(* hosts, read from `Hosts.held/2`, and the one fallback; the pool ask and *)
+(* hosts, read from `Hosts.held/2` and the holds from                      *)
+(* `Scheduler.held_hosts/2`, and the one fallback; the pool ask and        *)
 (* the ask again after a refused placement or a lost lease),               *)
 (* CodingAgentFramework.Runs.Remote (a fallback only on a placement        *)
 (* refused `host_away` with no job row; a re-grant only on a lost lease    *)
 (* whose job's row reads sent), CodingAgentFramework.Hosts (what it keeps, *)
 (* found again at a placement or once its retry is due; the beat),         *)
-(* CodingAgentFramework.Scheduler (the pool grant and the lost mark) and   *)
+(* CodingAgentFramework.Scheduler (the pool grant, the lost mark, and       *)
+(* `hold_host/4` for every host it leases for) and                         *)
 (* CodingAgentFramework.Jobs (the placement before the row and the lease,  *)
 (* or after the pool grant; the start settled by its reply or by the       *)
 (* fence; the stage's refusal kept on the row) and                         *)
@@ -49,8 +64,9 @@
 (* comes back included; Pool.tla the grant's room, needs and veto;         *)
 (* HostSlots.tla the slots per host; Host.tla the placement's find. In the *)
 (* order shape the lease is granted or expires; the workstation is last,   *)
-(* so one host is always eligible, and an entry of other hosts alone, all  *)
-(* held, places its first, as F-296 does. In the pool shape the two other  *)
+(* so while it is not held one host is always eligible; with it held and   *)
+(* each other host kept away, the first not held is placed, as F-296       *)
+(* places an entry of other hosts alone. In the pool shape the two other   *)
 (* hosts are the pool, a run's old job holds its host's copy until its end *)
 (* is read (one job per copy), so a grant goes only to a host where the    *)
 (* run holds no lease (the Scheduler reads the run's and its copy's,       *)
@@ -80,7 +96,10 @@ Breaks == {
     "PlaceKeepsLease",  \* a placement refused after the grant keeps its lease
     "RegrantUnsent",    \* a lost lease is granted again without reading whether its job was sent
     "RegrantEarly",     \* a run whose host is away, its lease not lost, is granted again
-    "SilentStage"       \* a stage that fails after the grant ends the run without naming itself
+    "SilentStage",      \* a stage that fails after the grant ends the run without naming itself
+    \* Holds (F-624):
+    "HoldIgnored",      \* the plug's choice and fallback do not read the holds
+    "WsHoldIgnored"     \* the pool's grant on the workstation member does not read its hold
 }
 
 ASSUME Break \in Breaks
@@ -112,10 +131,14 @@ VARIABLES
     lost,     \* r -> the run's lease on r is marked lost (its host expired)
     placing,  \* r -> a placement under the run's lease on r is under way, nothing sent yet
     grants,   \* how many grants the run was given
-    told      \* r -> the stage the run's stream named for its grant on r, "pending" until then
+    told,     \* r -> the stage the run's stream named for its grant on r, "pending" until then
+    hold      \* h -> the operator holds h (F-624), in either shape
 
-vars ==
+runVars ==
     <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told>>
+vars ==
+    <<up, kept, step, at, finding, falls, lease, job, ran, out, beat, lost, placing, grants, told,
+      hold>>
 poolVars == <<beat, lost, placing, grants, told>>
 orderVars == <<kept, finding, falls>>
 
@@ -126,11 +149,18 @@ Idx(h) == CHOOSE i \in 1..Len(Order) : Order[i] = h
 \* The plug takes a host it does not hold away, from what is kept.
 Eligible(h, k) == IF h = Local THEN TRUE ELSE k[h] # "away"
 
-\* The first eligible host from position i on; the workstation is last, so one is.
-FirstFrom(i, k) ==
-    Order[CHOOSE j \in i..Len(Order) :
-            /\ Eligible(Order[j], k)
-            /\ \A m \in i..(j - 1) : ~Eligible(Order[m], k)]
+\* The plug passes over a host the operator holds (not under HoldIgnored).
+Held(h) == hold[h] /\ Break # "HoldIgnored"
+
+Min(S) == CHOOSE j \in S : \A m \in S : j <= m
+
+\* The host placed from position i on: the first not held that is eligible; with none, the first
+\* not held, as F-304 places the first of hosts only away; with every one held, "none".
+Pick(i, k) ==
+    LET open == {j \in i..Len(Order) : ~Held(Order[j])}
+        eligible == {j \in open : Eligible(Order[j], k)}
+    IN IF open = {} THEN "none"
+       ELSE Order[Min(IF eligible # {} THEN eligible ELSE open)]
 
 \* The step a run takes on arriving at h: the workstation asks its slot; another host is found
 \* first, unless the slot is asked first (the Break).
@@ -141,10 +171,11 @@ Arrive(h) ==
       ELSE /\ step' = "finding"
            /\ finding' = [finding EXCEPT ![h] = TRUE]
 
-\* The one fallback from h, with `k` what is kept then; a second one is refused, nothing ran.
+\* The one fallback from h, with `k` what is kept then; a second one, or one with every host
+\* after h held, is refused, nothing ran.
 Fall(h, k) ==
-    IF falls = 0
-      THEN LET n == FirstFrom(Idx(h) + 1, k) IN
+    IF falls = 0 /\ Pick(Idx(h) + 1, k) # "none"
+      THEN LET n == Pick(Idx(h) + 1, k) IN
            /\ at' = n
            /\ falls' = 1
            /\ Arrive(n)
@@ -164,19 +195,25 @@ Init ==
     /\ job = [h \in Hosts |-> "none"]
     /\ ran = 0
     /\ out = "none"
+    /\ hold = [h \in Hosts |-> FALSE]
     /\ beat = [r \in Remote |-> "expired"]
     /\ lost = [r \in Remote |-> FALSE]
     /\ placing = [r \in Remote |-> FALSE]
     /\ grants = 0
     /\ told = [r \in Remote |-> "ungranted"]
 
-\* The plug's choice: no ssh, only what `Hosts` keeps.
+\* The plug's choice: no ssh, only what `Hosts` keeps and the holds; every host held, refused.
 Choose ==
     /\ step = "idle"
-    /\ LET h == FirstFrom(1, kept) IN
-       /\ at' = h
-       /\ Arrive(h)
-    /\ UNCHANGED <<up, kept, falls, lease, job, ran, out>>
+    /\ LET h == Pick(1, kept) IN
+       IF h = "none"
+         THEN /\ step' = "done"
+              /\ out' = "held"
+              /\ UNCHANGED <<at, finding>>
+         ELSE /\ at' = h
+              /\ Arrive(h)
+              /\ UNCHANGED out
+    /\ UNCHANGED <<up, kept, falls, lease, job, ran>>
 
 \* The placement's find answers within its bound and is kept: the host's answer, or away. Away,
 \* nothing was sent, and the run falls back. Found first under its slot (the Break), the start
@@ -192,8 +229,8 @@ Found(r) ==
               /\ UNCHANGED <<at, falls, out>>
          ELSE /\ kept' = [kept EXCEPT ![r] = "away"]
               /\ LET k == [kept EXCEPT ![r] = "away"] IN
-                 IF falls = 0
-                   THEN LET n == FirstFrom(Idx(r) + 1, k) IN
+                 IF falls = 0 /\ Pick(Idx(r) + 1, k) # "none"
+                   THEN LET n == Pick(Idx(r) + 1, k) IN
                         /\ at' = n
                         /\ falls' = 1
                         /\ UNCHANGED out
@@ -348,16 +385,32 @@ Back(r) ==
     /\ up' = [up EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<kept, step, at, finding, falls, lease, job, ran, out>>
 
-\* The order shape's steps; the pool shape's variables stay as they are.
+\* The operator holds a host, or releases it, at any time (F-624): one row, read by the plug's
+\* next choice and the pool's next grant.
+Hold(h) ==
+    /\ ~hold[h]
+    /\ hold' = [hold EXCEPT ![h] = TRUE]
+    /\ UNCHANGED runVars
+
+Unhold(h) ==
+    /\ hold[h]
+    /\ hold' = [hold EXCEPT ![h] = FALSE]
+    /\ UNCHANGED runVars
+
+Operator == \E h \in Hosts : Hold(h) \/ Unhold(h)
+
+\* The order shape's steps; the pool shape's variables and the holds stay as they are.
 Next ==
-    /\ \/ Choose \/ Expire
-       \/ \E r \in Remote :
-           \/ Found(r) \/ FoundLate(r) \/ GiveUpFind(r) \/ CutAsAway(r) \/ GiveUp(r)
-           \/ Find(r) \/ Due(r) \/ Go(r) \/ Back(r)
-       \/ \E h \in Hosts :
-           \/ Grant(h) \/ Send(h) \/ Land(h) \/ Started(h) \/ Fence(h) \/ Exit(h) \/ Finish(h)
-           \/ Release(h)
-    /\ UNCHANGED poolVars
+    \/ /\ \/ Choose \/ Expire
+          \/ \E r \in Remote :
+              \/ Found(r) \/ FoundLate(r) \/ GiveUpFind(r) \/ CutAsAway(r) \/ GiveUp(r)
+              \/ Find(r) \/ Due(r) \/ Go(r) \/ Back(r)
+          \/ \E h \in Hosts :
+              \/ Grant(h) \/ Send(h) \/ Land(h) \/ Started(h) \/ Fence(h) \/ Exit(h) \/ Finish(h)
+              \/ Release(h)
+       /\ UNCHANGED poolVars
+       /\ UNCHANGED hold
+    \/ Operator
 
 \* The steps that need no host to answer, and the ones that do. Grouped, so TLC checks few
 \* fairness conditions: each group's steps are on one run, and none starves another for ever.
@@ -372,8 +425,9 @@ Settles ==
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Moves /\ UNCHANGED poolVars) /\ SF_vars(Settles /\ UNCHANGED poolVars)
-    /\ \A r \in Remote : WF_vars(Back(r) /\ UNCHANGED poolVars)
+    /\ WF_vars(Moves /\ UNCHANGED <<poolVars, hold>>)
+    /\ SF_vars(Settles /\ UNCHANGED <<poolVars, hold>>)
+    /\ \A r \in Remote : WF_vars(Back(r) /\ UNCHANGED <<poolVars, hold>>)
 
 -----------------------------------------------------------------------------
 \* The pool shape (F-373): placement after the grant, as Pool.tla's Grant, Place and Refuse.
@@ -384,13 +438,15 @@ Ask ==
     /\ step' = "queued"
     /\ UNCHANGED <<up, at, lease, job, ran, out>> /\ UNCHANGED orderVars /\ UNCHANGED poolVars
 
-\* The grant names a pool host whose last beat is fresh and where the run holds no lease: an
+\* The grant names a pool host the operator does not hold, whose last beat is fresh and where
+\* the run holds no lease: an
 \* older job of the run there, not yet read ended, holds its copy, so a placement there would be
 \* refused `copy_busy` (the Scheduler reads the run's leases, F-399, and its copy's, F-400;
 \* Pool.tla's `NoGrantBesideOwn`). The placement on it begins under the lease, nothing sent yet. The job
 \* is a new row.
 PoolGrant(r) ==
     /\ step = "queued"
+    /\ ~hold[r]
     /\ beat[r] = "fresh"
     /\ ~lease[r]
     /\ grants < MaxGrants
@@ -402,6 +458,23 @@ PoolGrant(r) ==
     /\ grants' = grants + 1
     /\ told' = [told EXCEPT ![r] = "pending"]
     /\ UNCHANGED <<up, ran, out, beat, lost>> /\ UNCHANGED orderVars
+
+\* The grant names the workstation, a member too (F-619), unless the operator holds it (not
+\* under WsHoldIgnored). The run's wrapper runs it in its own worktree under the lease: nothing
+\* is placed or sent, and it runs at once.
+PoolGrantWs ==
+    /\ step = "queued"
+    /\ ~hold[Local] \/ Break = "WsHoldIgnored"
+    /\ ~lease[Local]
+    /\ job[Local] = "none"
+    /\ grants < MaxGrants
+    /\ step' = "running"
+    /\ at' = Local
+    /\ lease' = [lease EXCEPT ![Local] = TRUE]
+    /\ job' = [job EXCEPT ![Local] = "live"]
+    /\ ran' = ran + 1
+    /\ grants' = grants + 1
+    /\ UNCHANGED <<up, out, beat, lost, placing, told>> /\ UNCHANGED orderVars
 
 \* The placement finds its host and sends the start, whatever the run does meanwhile: it runs
 \* in the job's own call, which nothing but its own answer ends.
@@ -522,28 +595,40 @@ PoolInit ==
     /\ Init
     /\ kept = [r \in Remote |-> "unknown"]
 
+\* In the pool shape the operator holds r1 or the workstation: r2 is held as r1 is, and leaving
+\* it out keeps the shape small.
+PoolOperator == \E h \in {"r1", Local} : Hold(h) \/ Unhold(h)
+
+\* The run on the workstation ends, is read, and its lease is released.
+WsSteps == (Exit(Local) \/ Finish(Local) \/ Release(Local)) /\ UNCHANGED poolVars
+
 PoolNext ==
-    \/ Ask \/ Deadline
-    \/ \E r \in Remote :
-        \/ PoolGrant(r) \/ Place(r) \/ Refuse(r) \/ Regrant(r) \/ PoolRelease(r)
-        \/ \E s \in Stages : Fail(r, s)
-        \/ PoolFence(r)
-        \/ Beat(r) \/ Late(r) \/ Lapse(r) \/ Shared(r)
+    \/ /\ \/ Ask \/ Deadline \/ PoolGrantWs \/ WsSteps
+          \/ \E r \in Remote :
+              \/ PoolGrant(r) \/ Place(r) \/ Refuse(r) \/ Regrant(r) \/ PoolRelease(r)
+              \/ \E s \in Stages : Fail(r, s)
+              \/ PoolFence(r)
+              \/ Beat(r) \/ Late(r) \/ Lapse(r) \/ Shared(r)
+       /\ UNCHANGED hold
+    \/ PoolOperator
 
 PoolMoves ==
-    \/ Ask \/ Deadline
-    \/ \E r \in Remote : PoolGrant(r) \/ ((Land(r) \/ Exit(r)) /\ UNCHANGED poolVars)
+    /\ \/ Ask \/ Deadline \/ PoolGrantWs \/ (Exit(Local) /\ UNCHANGED poolVars)
+       \/ \E r \in Remote : PoolGrant(r) \/ ((Land(r) \/ Exit(r)) /\ UNCHANGED poolVars)
+    /\ UNCHANGED hold
 
 PoolSettles ==
-    \E r \in Remote :
-        \/ Place(r) \/ Refuse(r) \/ PoolRelease(r) \/ PoolFence(r)
-        \/ \E s \in Stages : Fail(r, s)
-        \/ (Started(r) \/ Finish(r)) /\ UNCHANGED poolVars
+    /\ \/ (Finish(Local) \/ Release(Local)) /\ UNCHANGED poolVars
+       \/ \E r \in Remote :
+           \/ Place(r) \/ Refuse(r) \/ PoolRelease(r) \/ PoolFence(r)
+           \/ \E s \in Stages : Fail(r, s)
+           \/ (Started(r) \/ Finish(r)) /\ UNCHANGED poolVars
+    /\ UNCHANGED hold
 
 PoolSpec ==
     /\ PoolInit /\ [][PoolNext]_vars
     /\ WF_vars(PoolMoves) /\ SF_vars(PoolSettles)
-    /\ \A r \in Remote : WF_vars(Back(r) /\ UNCHANGED poolVars)
+    /\ \A r \in Remote : WF_vars(Back(r) /\ UNCHANGED <<poolVars, hold>>)
 
 -----------------------------------------------------------------------------
 
@@ -557,12 +642,13 @@ TypeOK ==
     /\ lease \in [Hosts -> BOOLEAN]
     /\ job \in [Hosts -> Jobs]
     /\ ran \in 0..3
-    /\ out \in {"none", "code", "unknown", "refused"}
+    /\ out \in {"none", "code", "unknown", "refused", "held"}
     /\ beat \in [Remote -> {"fresh", "late", "expired"}]
     /\ lost \in [Remote -> BOOLEAN]
     /\ placing \in [Remote -> BOOLEAN]
     /\ grants \in 0..MaxGrants
     /\ told \in [Remote -> Told]
+    /\ hold \in [Hosts -> BOOLEAN]
 
 \* The hosts the run has something at: a find under way, a slot, or a start sent or running.
 Places == {r \in Remote : finding[r]} \cup {h \in Hosts : lease[h] \/ job[h] \in {"sent", "live"}}
@@ -586,7 +672,7 @@ RunEnds == step # "idle" ~> step = "done"
 SlotFreed == \A h \in Hosts : lease[h] ~> ~lease[h]
 
 \* The pool shape: a run counts at most one lease as its grant; a lost one is not counted.
-OneGrant == Cardinality({r \in Remote : lease[r] /\ ~lost[r]}) <= 1
+OneGrant == Cardinality({h \in Hosts : lease[h] /\ (h = Local \/ ~lost[h])}) <= 1
 
 \* Every start is sent under the run's current grant: a placement never sends after the run
 \* was granted again.
@@ -601,5 +687,12 @@ StatedEnd ==
 \* The run leaves a host its job was sent to only once that lease is lost there.
 MovedOnlyWhenLost ==
     [][\A r \in Remote : at = r /\ at' # r /\ job[r] # "none" => lost[r]]_vars
+
+\* No new placement goes to a host the operator holds (F-624): neither the order's choice nor
+\* its fallback, nor the pool's grant on a remote member or on the workstation.
+NoPlaceOnHeld == [][at' # at /\ at' \in Hosts => ~hold[at']]_vars
+
+\* A run is refused `held` only when the operator holds every host of its order.
+HeldOnlyWhenAllHeld == [][out' = "held" /\ out # "held" => \A h \in Hosts : hold[h]]_vars
 
 =============================================================================

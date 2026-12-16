@@ -178,4 +178,39 @@ defmodule CodingAgentFramework.WorkstationPoolTest do
       assert {:error, {:bad, :pool}} = Scheduler.start_link(opts)
     end
   end
+
+  test "NoPlaceOnHeld: a held workstation is passed over by the pool, and taken again once released",
+       ctx do
+    beat(ctx)
+    s = start(ctx)
+
+    # F-624: this host is one the operator may hold; its end mark is a pool host's alone.
+    assert {:refused, {:no_end, "ws"}} = Scheduler.hold_host(s, "ws", "the operator's", end: true)
+    assert {:ok, :held} = Scheduler.hold_host(s, "ws", "the operator's")
+    assert {:ok, [%{host: "ws", why: "the operator's"}]} = Scheduler.held_hosts(s)
+
+    # The workstation ranks first, but held: the run goes to host_b.
+    assert {:ok, %{host: "host_b", id: on_b}} = Scheduler.request(s, pool("h1"))
+
+    # host_b held too: no member takes the run, so it is refused at once, naming each hold
+    # (F-635), and is not queued.
+    assert {:ok, :held} = Scheduler.hold_host(s, "host_b", "the operator's")
+
+    assert {:refused, {:no_member, reasons}} = Scheduler.request(s, pool("h2"))
+
+    assert Enum.sort(reasons) == [
+             {"host_b", {:held, "the operator's"}},
+             {"ws", {:held, "the operator's"}}
+           ]
+
+    # Once the workstation is released, the pool takes it again.
+    assert {:ok, :released} = Scheduler.release_host(s, "ws")
+    assert {:ok, %{host: "ws", holder: {"run", "h2"}}} = Scheduler.request(s, pool("h2"))
+
+    # A local run of this host's own is no host order: the hold never kept it off.
+    ended(ctx, s, "h2")
+    assert {:ok, :held} = Scheduler.hold_host(s, "ws", "again")
+    assert {:ok, %{host: nil}} = Scheduler.request(s, local("l1", :heavy))
+    assert %{released_at: nil} = Enum.find(Scheduler.leases(s), &(&1.id == on_b))
+  end
 end

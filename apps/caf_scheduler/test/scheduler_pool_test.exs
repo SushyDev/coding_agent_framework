@@ -398,14 +398,35 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       assert %{end_asked: nil} = row(s, on_b)
     end
 
-    test "a host that is not the pool's is refused, and so is a why out of shape", ctx do
+    test "a host it leases for is held, any other refused, and so is a why out of shape", ctx do
       s = start(ctx)
-      assert {:refused, {:unknown_host, "ws"}} = Scheduler.hold_host(s, "ws", "no")
+      # F-624: this host and a host a resource names are held too; only a pool host's leases
+      # are read for the end mark.
+      assert {:ok, :held} = Scheduler.hold_host(s, "ws", "the operator's")
+      assert {:ok, :held} = Scheduler.hold_host(s, "mac", "the operator's")
+      assert {:refused, {:no_end, "mac"}} = Scheduler.hold_host(s, "mac", "x", end: true)
+      assert {:refused, {:unknown_host, "zz"}} = Scheduler.hold_host(s, "zz", "no")
       assert {:refused, {:bad, :why}} = Scheduler.hold_host(s, "a", "")
       assert {:refused, {:bad, :end}} = Scheduler.hold_host(s, "a", "x", end: :yes)
+
+      assert {:ok, [%{host: "mac"}, %{host: "ws"}]} = Scheduler.held_hosts(s)
+
+      # The hold keeps a host order off the host: a request that names it is still granted.
+      slot = %{
+        id: "m1",
+        class: :heavy,
+        module: "m",
+        units: %{"slot" => 1},
+        holder: {"work", "m1"}
+      }
+
+      assert {:ok, %{units: %{"slot@mac" => 1}}} =
+               Scheduler.request(s, Map.put(slot, :where, %{host: "mac"}))
+
       other = [pool: nil, db: Path.join(test_dir(), "other.db")]
       s2 = start_supervised!({Scheduler, Keyword.merge(ctx.opts, other)}, id: :no_pool)
       assert {:refused, {:unknown_host, "a"}} = Scheduler.hold_host(s2, "a", "no pool")
+      assert {:ok, :held} = Scheduler.hold_host(s2, "ws", "no pool")
     end
   end
 end

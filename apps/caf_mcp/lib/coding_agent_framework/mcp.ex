@@ -208,7 +208,7 @@ defmodule CodingAgentFramework.MCP do
     `:mains_only`. Refused `:no_costs` without `costs:`.
   - `hold_host(host, why, end)` and `release_host(host)`: the operator's alone (F-465);
     any other caller is refused `:operator_only`. `Scheduler.hold_host/4` and
-    `release_host/3`, as they answer: no new grant goes to the pool host until it is
+    `release_host/3`, as they answer: no new run is placed on the host until it is
     released, and with `end: true` each job there is ended and its run ends `lost held`.
     Refused `:no_scheduler` without `scheduler:`.
   - `login_start(account)`, `login_screen(login | account)` and `login_send(login, text)`: the
@@ -858,25 +858,31 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "hold_host",
       description:
-        "The operator's: no new grant goes to this pool host until it is released. Work " <>
+        "The operator's: no new run is placed on this host until it is released. Work " <>
           "already there goes on, unless `end` is true: then each job there is ended, and its " <>
           "run ends lost, held.",
       inputSchema: %{
         type: "object",
         properties: %{
-          host: %{type: "string", description: "a pool host's name"},
+          host: %{
+            type: "string",
+            description: "a host's name: a pool host, the workstation, or a host a resource names"
+          },
           why: %{type: "string", description: "why it is held, shown with the host"},
-          end: %{type: "boolean", description: "end the work running there; false by default"}
+          end: %{
+            type: "boolean",
+            description: "end the work running there, on a pool host only; false by default"
+          }
         },
         required: ["host", "why"]
       }
     },
     %{
       name: "release_host",
-      description: "The operator's: releases a pool host's hold, so grants go there again.",
+      description: "The operator's: releases a host's hold, so runs go there again.",
       inputSchema: %{
         type: "object",
-        properties: %{host: %{type: "string", description: "a pool host's name"}},
+        properties: %{host: %{type: "string", description: "a held host's name"}},
         required: ["host"]
       }
     },
@@ -1373,8 +1379,8 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # F-465: the operator's hold of a pool host and its release, through the `Scheduler`, whose
-  # rows keep the hold. Operator-only, as a forced stop is: no agent stops the pool's grants.
+  # F-465: the operator's hold of a host (any it leases for, F-624) and its release, through
+  # the `Scheduler`, whose rows keep the hold. Operator-only, as a forced stop is: no agent stops the pool's grants.
   defp act(ctx, caller, _id, tool, args) when tool in @holds do
     with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
          true <- ctx.scheduler != nil or {:refused, :no_scheduler} do

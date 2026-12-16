@@ -29,7 +29,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   it (`place/4`). `end_asked` (F-465) is `"held"` once an operator's hold that
   asked `end` marked the lease: its job is to end, and `Jobs` reads the mark on its lease.
 
-  `host_holds` (F-465, `Pool.tla`'s `held`): one row per pool host an operator holds, with its
+  `host_holds` (F-465, `Pool.tla`'s `held`; F-624): one row per host an operator holds, with its
   `why`, `since` (ms) and `end_work` (1 when the hold asked its work to end). A row, so a
   restart keeps the hold; the grant reads it in its own transaction (`held_hosts/1`).
 
@@ -318,7 +318,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc """
-  Holds pool host `host` (F-465, `Pool.tla`'s `Hold`): one immediate transaction writes its row
+  Holds `host` (F-465, `Pool.tla`'s `Hold`; F-624): one immediate transaction writes its row
   and, when `end_work`, marks each unreleased lease on it `end_asked = "held"`. Answers
   `{:held, ids}`, the ids marked, or `:already_held` when a row is there, which it leaves as it
   is.
