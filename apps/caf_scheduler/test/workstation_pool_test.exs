@@ -161,6 +161,46 @@ defmodule CodingAgentFramework.WorkstationPoolTest do
     assert_receive {:lease, "w1", {:ok, %{host: "ws"}}}
   end
 
+  # F-661, `Schedule.tla`'s shape "TurnPool": the pool places a landing on host_b while a heavy
+  # run waits here, then a landing here waits for the slot. A landing on host_b takes no unit
+  # here, so it gives the heavy run here no turn: the landing here goes first.
+  defp landing_elsewhere(ctx, s) do
+    beat(ctx)
+    assert {:ok, %{host: nil}} = Scheduler.request(s, local("g1", :heavy))
+    assert {:queued, %{id: "h1"}} = Scheduler.request(s, local("h1", :heavy))
+
+    pool_landing = %{pool("pl") | class: :landing, local: nil}
+    assert {:ok, %{host: "host_b"}} = Scheduler.request(s, pool_landing)
+
+    landing = local("land", :landing, %{"slot" => 1, "land:web" => 1})
+    assert {:queued, %{id: "land"}} = Scheduler.request(s, landing)
+  end
+
+  test "TurnFromHere: a landing's lease on another host gives a heavy run here no turn", ctx do
+    s = start(ctx)
+    landing_elsewhere(ctx, s)
+
+    # host_b's landing still holds its lease when the slot here frees.
+    ended(ctx, s, "g1")
+    assert_receive {:lease, "land", {:ok, %{host: nil}}}
+    refute_received {:lease, "h1", _}
+
+    # The landing here passed h1: its turn comes next.
+    ended(ctx, s, "land")
+    assert_receive {:lease, "h1", {:ok, _}}
+  end
+
+  test "TurnFromHere: a landing granted on another host passes no heavy run here", ctx do
+    s = start(ctx)
+    landing_elsewhere(ctx, s)
+
+    # host_b's landing ends first; then the slot here frees.
+    ended(ctx, s, "job-pl")
+    ended(ctx, s, "g1")
+    assert_receive {:lease, "land", {:ok, %{host: nil}}}
+    refute_received {:lease, "h1", _}
+  end
+
   test "labels choose the workstation when only it declares them", ctx do
     # host_b has more free cores, so it ranks first for a run that needs no label.
     beat(ctx, cores: 16, free_cores: 16)
