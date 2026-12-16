@@ -170,6 +170,18 @@
 (* ended at its timeout. Assumed of the Scheduler: a start never lands     *)
 (* after its deadline (NeverLands), which Schedule.tla's fence makes hold  *)
 (* (NoRunUnleased). Boxes.tla needs nothing more of Hosts. No gap.         *)
+(*                                                                         *)
+(* The turn's holder (F-652): a run's call is the process that took the    *)
+(* copy's turn, and it may end by itself at any step while the framework   *)
+(* lives (CallerEnds, up to MaxCallerEnds times), as when its client is    *)
+(* stopped. Its local command ends with it (Shell.Reaper); what it sent to *)
+(* the host stays there. Copies watches that process, so its turn settles  *)
+(* as after a restart, for that run alone (SettleUnasked): free at once if *)
+(* nothing of the sync is on the host, or once the sync's host side can no *)
+(* longer take the lock (its `until`); a start being sent stays for its    *)
+(* row's settle by a read of the host (SettleStarting). Copies' "taken"    *)
+(* (the turn taken, nothing sent yet) is "synced" here: in both, nothing   *)
+(* of the run is under way on the host.                                    *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -192,7 +204,8 @@ CONSTANTS
     MaxCommits,     \* the agent's commits in the worktree, which move its head (F-329)
     MaxStages,      \* the agent's staged changes over the head, which move its index (F-343)
     GitOld,         \* the host's git fails every step of the checkout (missing or too old)
-    Break           \* "none", or the guard removed (see Breaks)
+    MaxCallerEnds,  \* ends of a run's call by its own process, the framework alive (F-652)
+    Break          \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -232,7 +245,8 @@ Breaks == {
     "IndexFromHead",        \* the reset sets the copy's index to the head's tree, not the worktree's index
     "StartBeforeForward",   \* a job's start is sent before its forward connection is up
     "FailRunsAnyway",       \* a job whose forward failed runs without it
-    "ForwardUntilCall"      \* a job's forward ends only when its call reads the job's end
+    "ForwardUntilCall",     \* a job's forward ends only when its call reads the job's end
+    "HolderUnwatched"       \* the end of the turn holder's process leaves the turn as it is
 }
 
 ASSUME Break \in Breaks
@@ -240,7 +254,7 @@ ASSUME Jobs \cap Svcs = {} /\ Fetched \subseteq Paths /\ Fwds \subseteq Svcs /\ 
 ASSUME "none" \notin Codes /\ "timeout" \notin Codes
 ASSUME /\ MaxDrops \in Nat /\ MaxRestarts \in Nat /\ MaxEdits \in Nat /\ MaxLost \in Nat
        /\ MaxSvcRestarts \in Nat /\ MaxFwdDrops \in Nat /\ MaxFwdFails \in Nat /\ MaxTaken \in Nat
-       /\ MaxCommits \in Nat /\ MaxStages \in Nat /\ GitOld \in BOOLEAN
+       /\ MaxCommits \in Nat /\ MaxStages \in Nat /\ GitOld \in BOOLEAN /\ MaxCallerEnds \in Nat
 
 None == "none"
 Runs == Jobs \cup Svcs
@@ -354,9 +368,16 @@ VARIABLES
     \* workstation, whose remote side ends once the job is gone from the host.
     jf,         \* [Jobs -> {"none", "opening", "up", "failed", "ended"}]
     \* Ghost:
-    bare        \* jobs whose start was sent while their forward connection was not up
+    bare,       \* jobs whose start was sent while their forward connection was not up
+    \* The turn's holder (F-652). Counter:
+    callerEnds, \* the calls that ended by their own process's end
+    \* Only under HolderUnwatched, what Copies does not see: the runs whose call
+    \* ended so, with no restart since to settle their turn.
+    callerGone
 
 jfvars == <<jf, bare>>
+
+hvars == <<callerEnds, callerGone>>
 
 fclaimVars == <<fclaims, facting, fdone, reopened, twice, fcut>>
 
@@ -367,7 +388,8 @@ gvars == <<whead, scommit, ph, known, cobjs, chead, badHead>>
 
 vars == <<row, rcode, turn, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale, up, fw,
           inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
-          svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered, fvars, gvars>>
+          svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered, fvars, gvars,
+          hvars>>
 
 TypeOK ==
     /\ row \in [Runs -> Rows]
@@ -409,6 +431,7 @@ TypeOK ==
     /\ known \in Heads /\ cobjs \subseteq Heads /\ chead \in Heads
     /\ badHead \subseteq Runs
     /\ jf \in [Jobs -> {"none", "opening", "up", "failed", "ended"}] /\ bare \subseteq Jobs
+    /\ callerEnds \in Nat /\ callerGone \subseteq Runs
 
 Init ==
     /\ row = [r \in Runs |-> "idle"]
@@ -449,6 +472,7 @@ Init ==
     /\ whead = <<0, 0>> /\ scommit = [r \in Runs |-> NoHead] /\ ph = [r \in Runs |-> None]
     /\ known = NoHead /\ cobjs = {} /\ chead = NoHead /\ badHead = {}
     /\ jf = [j \in Jobs |-> "none"] /\ bare = {}
+    /\ callerEnds = 0 /\ callerGone = {}
 
 Link == up /\ fw = "up"
 
@@ -480,6 +504,13 @@ LockSettled(r) == hs[r] # "waiting" \/ Break = "CutBeforeDeadline"
 
 \* A cut sync gives the turn back now, or once its host side cannot lock (TurnBack).
 ReleaseCut(r) == IF LockSettled(r) THEN Release(r) ELSE UNCHANGED turn
+
+\* Under HolderUnwatched, Copies never learns that r's call ended by its own
+\* process's end: r's turn row stays as it was, until a restart settles it.
+Unwatched(r) == Break = "HolderUnwatched" /\ r \in callerGone
+
+\* What Copies does with r's turn as r's row settles before its start.
+SettleTurn(r) == IF Unwatched(r) THEN UNCHANGED turn ELSE ReleaseCut(r)
 
 \* An answer ends the call.
 Answer(r, a) ==
@@ -524,7 +555,7 @@ AskJob(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* service_start, with keep: or without.
 AskService(s) ==
@@ -538,7 +569,7 @@ AskService(s) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* service_restart by its owner: the row says restarting before the end is sent.
 AskRestart(s) ==
@@ -552,7 +583,7 @@ AskRestart(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    answer, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The agent, or a subagent, edits a path of the worktree: the file no longer
 \* matches any job's record of it.
@@ -565,7 +596,7 @@ Edit(p) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* The sync and the start
@@ -593,6 +624,8 @@ SyncBegins(r) ==
                    fresh, badStart, fetched, clobbered>>
     /\ UNCHANGED fvars
     /\ UNCHANGED <<whead, known, cobjs, chead, badHead>>
+    /\ callerGone' = callerGone \ {r}
+    /\ UNCHANGED callerEnds
 
 \* Under SkipSync, a copy whole from an earlier sync is taken as in step.
 SyncSkipped(r) ==
@@ -604,7 +637,7 @@ SyncSkipped(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The host's side of the sync's current command takes the copy's lock and
 \* begins writing: the copy's .git for a push or a reset, its files for the
@@ -623,7 +656,7 @@ HostLocks(r) ==
                    up, fw, inflight, held, grp, file, past, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The host's git does the step, and its host side still holds the lock: the
 \* push brings the commit's objects into the copy's .git (made by git init on
@@ -645,7 +678,7 @@ GitDoes(r) ==
                    up, fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, ph, known, badHead>>
+    /\ UNCHANGED <<whead, scommit, ph, known, badHead, hvars>>
 
 \* The host's git refuses the step (missing, too old, or a reset of a commit
 \* the copy lacks) and its host side exits non-zero: the sync is cut, and the
@@ -665,7 +698,7 @@ GitRefuses(r) ==
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead>>
+    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead, hvars>>
 
 \* The push or the reset answered 0: its host side exits, freeing the lock,
 \* and the next command is sent, whose host side waits for the lock again.
@@ -681,7 +714,7 @@ StepDone(r) ==
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead>>
+    /\ UNCHANGED <<whead, scommit, cobjs, chead, badHead, hvars>>
 
 \* The agent commits in the worktree: its head moves, and the index is the new
 \* head's tree; its files stay.
@@ -693,7 +726,7 @@ Commit ==
                    edits, lost, svcRestarts, answer, fresh, cover, badStart, fetched, since,
                    clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead>>
+    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead, hvars>>
 
 \* The agent stages a change (F-343): the index moves, the head and files stay.
 Stage ==
@@ -704,7 +737,7 @@ Stage ==
                    edits, lost, svcRestarts, answer, fresh, cover, badStart, fetched, since,
                    clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead>>
+    /\ UNCHANGED <<scommit, ph, known, cobjs, chead, badHead, hvars>>
 
 \* The lock's deadline passes while another sync's host side holds it: the
 \* host's side exits non-zero, and the local rsync with it.
@@ -716,7 +749,7 @@ HostGivesUp(r) ==
                    fw, inflight, held, grp, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A host side whose local side ended (a drop, a restart, or its own give-up)
 \* notices and exits, and the lock goes with it.
@@ -728,7 +761,7 @@ HostSideEnds(r) ==
                    up, fw, inflight, held, grp, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* rsync completed: the host's side wrote every file and exits, freeing the lock.
 SyncCompletes(r) ==
@@ -745,7 +778,7 @@ SyncCompletes(r) ==
                    held, grp, file, past, drops, restarts, edits, lost, svcRestarts, answer, cover,
                    badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead>>
+    /\ UNCHANGED <<whead, scommit, known, cobjs, chead, badHead, hvars>>
 
 \* rsync exited non-zero: the copy stays partly synced, and nothing ran. The
 \* refusal is answered at once; only the turn waits for the host's side.
@@ -756,14 +789,14 @@ SyncCut(r) ==
        THEN /\ row' = [row EXCEPT ![r] = "synced"]
             /\ UNCHANGED <<turn, call, answer>>
        ELSE /\ row' = [row EXCEPT ![r] = "refused"]
-            /\ ReleaseCut(r)
+            /\ SettleTurn(r)
             /\ IF call[r] = "waiting" THEN Answer(r, Say("refused"))
                                       ELSE UNCHANGED <<call, answer>>
     /\ UNCHANGED <<rcode, owner, keep, alive, rd, fetchLeft, skipped, stale, up, fw, inflight, held,
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The start's row is written, then `ssh host dtach -n …` is sent. A job
 \* that names forwards sends it only while its forward connection is up.
@@ -785,7 +818,7 @@ StartSent(r) ==
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED <<fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The host runs a command it got: a start holds a process (a job's command
 \* in a process group of its own), an end kills one.
@@ -803,7 +836,7 @@ Lands(r) ==
                    up, fw, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    answer, fresh, cover, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED <<whead, scommit, ph, known, cobjs, chead>>
+    /\ UNCHANGED <<whead, scommit, ph, known, cobjs, chead, hvars>>
 
 \* A command cut before the host ran it, past its deadline, never runs.
 NeverLands(r) ==
@@ -813,7 +846,7 @@ NeverLands(r) ==
                    up, fw, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* dtach -n answered 0 over the connection: the process is held.
 StartReplies(r) ==
@@ -827,7 +860,7 @@ StartReplies(r) ==
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A cut command whose deadline passed: the framework may act on its row again.
 CutCleared(r) ==
@@ -838,7 +871,7 @@ CutCleared(r) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A start whose reply a drop or a restart cut is settled by reading the host,
 \* once its deadline has passed: held, or never started.
@@ -856,31 +889,33 @@ SettleStarting(r) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
-\* A row before its start whose call ended (a restart, or a give-up) is
-\* refused; a sync a restart cut gives the turn back as SyncCut does.
+\* A row before its start whose call ended (a restart, a give-up, or its own
+\* process's end) is refused; a sync a restart or that end cut gives the turn
+\* back as SyncCut does.
 SettleUnasked(r) ==
     /\ fw = "up" /\ call[r] = None /\ cmd[r] = None
     /\ row[r] \in {"asked", "syncing", "synced"}
     /\ row' = [row EXCEPT ![r] = "refused"]
-    /\ ReleaseCut(r)
+    /\ SettleTurn(r)
     /\ UNCHANGED <<rcode, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale, up, fw,
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A refused run still holding the turn gives it back once its sync's host
 \* side can no longer take the lock.
 TurnBack(r) ==
     /\ fw = "up" /\ turn = r /\ row[r] = "refused" /\ hs[r] # "waiting"
+    /\ ~Unwatched(r)
     /\ Release(r)
     /\ UNCHANGED <<row, rcode, owner, keep, alive, call, cmd, rd, fetchLeft, skipped, stale, up, fw,
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* A job on the host
@@ -892,7 +927,7 @@ Tick(j) ==
                    up, fw, inflight, held, grp, hs, lock, file, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The command exits, leaving a child in its group or not. Its wrapper ends
 \* what is left of the group before it reaps the command, writes the code,
@@ -906,7 +941,7 @@ JobExits(j, c) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The wrapper on the host ends the job's group at its timeout and writes "timeout".
 HostTimesOut(j) ==
@@ -919,7 +954,7 @@ HostTimesOut(j) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Under TimeoutFromFramework, the framework sends the end over ssh instead.
 FrameworkTimesOut(j) ==
@@ -932,7 +967,7 @@ FrameworkTimesOut(j) ==
                    up, fw, inflight, hs, lock, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The wrapper is killed on the host before it writes the exit file; its
 \* group goes with it (assumed: F-72's build note).
@@ -945,7 +980,7 @@ WrapperLost(j) ==
                    up, fw, inflight, hs, lock, file, past, whole, drops, restarts, edits,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The row a read of the exit file makes.
 Ended(j, v) ==
@@ -972,7 +1007,7 @@ ReadSocket(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ReadFile(j) ==
     /\ ReadCan(j) /\ rd[j] = "dead"
@@ -982,7 +1017,7 @@ ReadFile(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Under ReadFileFirst: the file first, kept in memory, then the socket.
 ReadFileEarly(j) ==
@@ -992,7 +1027,7 @@ ReadFileEarly(j) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ReadSocketLate(j) ==
     /\ Break = "ReadFileFirst" /\ ReadCan(j) /\ rd[j] \notin {None, "dead"}
@@ -1002,7 +1037,7 @@ ReadSocketLate(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Under EndAtDeadline, the framework takes the timeout as the job's end.
 DeadlineTaken(j) ==
@@ -1013,7 +1048,7 @@ DeadlineTaken(j) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* What the call answers for a job's end, with the fetch's outcome.
 EndAnswer(j, f) ==
@@ -1030,7 +1065,7 @@ AnswerJob(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* rsync of the named paths, from the copy into the worktree, after the end was read.
 FetchBegins(j) ==
@@ -1044,7 +1079,7 @@ FetchBegins(j) ==
                    lock, file, past, whole, drops, restarts, edits, lost, svcRestarts, answer,
                    fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* One path: written into the worktree (rsync writes it whole, then renames it)
 \* if the worktree's file is still what the record says, or else a conflict,
@@ -1064,7 +1099,7 @@ FetchPath(j, p) ==
                    hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts, answer,
                    fresh, cover, badStart, since>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 FetchDone(j) ==
     /\ call[j] = "fetching" /\ cmd[j] = "busy" /\ fetchLeft[j] = {}
@@ -1074,7 +1109,7 @@ FetchDone(j) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A drop cut the fetch: the end is answered, and the fetch as unknown.
 FetchCut(j) ==
@@ -1085,6 +1120,24 @@ FetchCut(j) ==
     /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, rd, skipped, stale, up, fw, inflight, held,
                    grp, hs, lock, file, past, whole, drops, restarts, edits, lost, svcRestarts,
                    fresh, cover, badStart, fetched, since, clobbered>>
+    /\ UNCHANGED fvars
+    /\ UNCHANGED <<gvars, hvars>>
+
+\* The process of a call that holds the copy's turn ends by itself, the
+\* framework alive (F-652), as when its client is stopped: nobody gets its
+\* answer. Its local command ends with it (Shell.Reaper); what it sent to the
+\* host stays: a host side, or a start in flight. Copies sees the end, and the
+\* row settles as after a restart: SettleUnasked, or SettleStarting.
+CallerEnds(r) ==
+    /\ fw = "up" /\ call[r] = "waiting" /\ row[r] \in {"syncing", "synced", "starting"}
+    /\ callerEnds < MaxCallerEnds
+    /\ callerEnds' = callerEnds + 1
+    /\ call' = [call EXCEPT ![r] = None]
+    /\ cmd' = [cmd EXCEPT ![r] = IF cmd[r] = "busy" THEN None ELSE cmd[r]]
+    /\ callerGone' = IF Break = "HolderUnwatched" THEN callerGone \cup {r} ELSE callerGone
+    /\ UNCHANGED <<row, rcode, turn, owner, keep, alive, rd, fetchLeft, skipped, stale, up, fw,
+                   inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
+                   svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
     /\ UNCHANGED gvars
 
@@ -1103,7 +1156,7 @@ GiveUp(r) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* A service's end
@@ -1116,7 +1169,7 @@ OwnerEnds ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Services reads the owner's end: a kept service goes to the owner's parent,
 \* and any other is ended. One whose start is under way is taken once settled.
@@ -1132,7 +1185,7 @@ OwnerSeen(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The end over ssh: the service's process, by its pid and start time, read
 \* live on the host. Under EndOnce the row is marked ended as it is sent.
@@ -1146,7 +1199,7 @@ EndSent(s) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* After an end, a restart's row is asked again, and goes for the turn.
 AfterEnd(s) == row' = [row EXCEPT ![s] = CASE row[s] = "restarting" -> "asked"
@@ -1163,7 +1216,7 @@ EndReplies(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* With no command in flight, a socket read dead confirms the end: after a
 \* cut end, after a restart, or when the process was gone already.
@@ -1175,7 +1228,7 @@ EndConfirmed(s) ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A restart call whose service the owner's end ended answers refused.
 EndedCallAnswered(s) ==
@@ -1185,7 +1238,7 @@ EndedCallAnswered(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* A service's forward, on the workstation: ssh -N -L held by dtach
@@ -1204,7 +1257,7 @@ FwdStartSent(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, opens, fclaimVars, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* dtach -n answered: the ssh is held, not yet listening. A restart of the
 \* framework before this step ends the local dtach -n, which then never holds.
@@ -1216,7 +1269,7 @@ FwdLands(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fclaimVars, port, fdrops, ffails, taken,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The ssh connects and listens on the local port, if it is free.
 SshBinds(s) ==
@@ -1226,7 +1279,7 @@ SshBinds(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* With ExitOnForwardFailure the ssh exits when the port is taken, and ssh
 \* exits when it cannot connect; dtach's socket goes with it.
@@ -1238,7 +1291,7 @@ SshFails(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, port, fdrops, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The forward's own ssh drops, at any time.
 FwdDrops(s) ==
@@ -1248,7 +1301,7 @@ FwdDrops(s) ==
     /\ fdrops' = fdrops + 1
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, ffails, taken, fto, badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Another program on the workstation takes the local port while it is free.
 OtherTakes(s) ==
@@ -1258,7 +1311,7 @@ OtherTakes(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fproc, fdrops, ffails, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Is the forward open, as the framework reads it: its own ssh listens on the
 \* local port (the listener's pid is the forward's). Under OpenByPort, any
@@ -1298,7 +1351,7 @@ FwdSettles(s) ==
                    inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED <<jfvars, gen, fcmd, fclaimVars, fproc, port, fdrops, ffails, taken, fto>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A forward whose socket reads dead while its service runs and its row says
 \* open is a loss. Recoveries claims it: the row says reopening, durable,
@@ -1313,7 +1366,7 @@ FwdLossClaimed(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, opens, fcmd, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The claim is still current: the row runs the start it was claimed for,
 \* with the same open count (RF!Current). Under ActWithoutCheck, only that
@@ -1329,7 +1382,7 @@ FwdReopens(s) ==
                             /\ fcmd' = [fcmd EXCEPT ![s] = c.s[1]]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fproc, port, fdrops, ffails, taken, fto, badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The act reads the claim no longer current (the service ended or
 \* restarted): it does nothing, and lets the claim go. The row's next start
@@ -1339,7 +1392,7 @@ FwdReopenMoot(s) ==
     /\ \E c \in Acting(s) : ~ClaimCurrent(c) /\ RF!LetGo(c)
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fproc, port, fdrops, ffails, taken, fto, badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The service's end, or its restart, ends its forward first: by the
 \* forward's pid and start time, on the workstation.
@@ -1351,7 +1404,7 @@ FwdEnd(s) ==
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<jfvars, gen, frow, opens, fcmd, fclaimVars, fdrops, ffails, taken, fto,
                    badReport>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* A job's forwards (F-330): the job's own ssh, with an -R per forward
@@ -1367,7 +1420,7 @@ JfOpens(j) ==
     /\ jf' = [jf EXCEPT ![j] = "opening"]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<JfRest, fdrops, bare>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* Every remote listener is bound, and the remote side sees each socket.
 JfUp(j) ==
@@ -1375,7 +1428,7 @@ JfUp(j) ==
     /\ jf' = [jf EXCEPT ![j] = "up"]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<JfRest, fdrops, bare>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A local socket that does not listen, a remote bind that fails, or no
 \* connection: the forward connection exits before it is up.
@@ -1384,7 +1437,7 @@ JfFails(j) ==
     /\ jf' = [jf EXCEPT ![j] = "failed"]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<JfRest, fdrops, bare>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* A forward that failed, or one that dropped before the start was sent,
 \* refuses the job: nothing ran, and the turn goes back. No retry, and no run
@@ -1399,7 +1452,7 @@ JfRefuses(j) ==
                    held, grp, hs, lock, file, past, whole, drops, restarts, edits, lost,
                    svcRestarts, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The forward connection drops, at any time: the job, if it runs, runs on
 \* without what it reached through it.
@@ -1409,7 +1462,7 @@ JfDrops(j) ==
     /\ fdrops' = fdrops + 1
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<JfRest, bare>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The forward connection's remote side waits on the host for the job's
 \* wrapper to be gone, then removes the remote sockets and exits, and the
@@ -1422,7 +1475,7 @@ JfEnds(j) ==
     /\ jf' = [jf EXCEPT ![j] = "ended"]
     /\ UNCHANGED FwdOthers
     /\ UNCHANGED <<JfRest, fdrops, bare>>
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 \* The connection and the framework
@@ -1436,7 +1489,7 @@ Drop ==
                    inflight, held, grp, hs, lock, file, past, whole, restarts, edits, lost,
                    svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 Reconnect ==
     /\ fw = "up" /\ ~up
@@ -1445,7 +1498,7 @@ Reconnect ==
                    fw, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 \* The framework's node dies: its memory, its calls (each agent's MCP bridge
 \* answers its call with an error) and its connection go; the reaper ends the
@@ -1473,6 +1526,9 @@ FrameworkDies ==
     /\ UNCHANGED <<jfvars, gen, frow, opens, fproc, port, fdrops, ffails, taken, fto,
                    badReport>>
     /\ UNCHANGED gvars
+    \* Copies' start settles every turn row (HolderUnwatched's included).
+    /\ callerGone' = {}
+    /\ UNCHANGED callerEnds
 
 FrameworkStarts ==
     /\ fw = "down"
@@ -1481,7 +1537,7 @@ FrameworkStarts ==
                    up, inflight, held, grp, hs, lock, file, past, whole, drops, restarts, edits,
                    lost, svcRestarts, answer, fresh, cover, badStart, fetched, since, clobbered>>
     /\ UNCHANGED fvars
-    /\ UNCHANGED gvars
+    /\ UNCHANGED <<gvars, hvars>>
 
 ----------------------------------------------------------------------------
 
@@ -1497,6 +1553,7 @@ Next ==
         \/ GitDoes(r) \/ GitRefuses(r) \/ StepDone(r)
         \/ StartSent(r) \/ Lands(r) \/ NeverLands(r) \/ StartReplies(r) \/ CutCleared(r)
         \/ SettleStarting(r) \/ SettleUnasked(r) \/ TurnBack(r) \/ GiveUp(r)
+        \/ CallerEnds(r)
     \/ \E j \in Jobs :
         \/ Tick(j) \/ HostTimesOut(j) \/ FrameworkTimesOut(j) \/ WrapperLost(j)
         \/ \E c \in Codes : JobExits(j, c)
@@ -1639,6 +1696,13 @@ ForwardReopened ==
 
 \* Every call is answered: with the host's answer, or unknown at its deadline.
 RunAnswered == \A r \in Runs : call[r] # None ~> call[r] = None
+
+\* A turn whose holder's call has ended before its start was sent frees (F-652),
+\* whether a restart, a give-up or its own process's end ended it: at once
+\* when nothing of its sync is on the host, else once the sync's host side can
+\* no longer take the lock, so LockSettled still holds and OneSyncWrites with it.
+HolderEnded(r) == turn = r /\ call[r] = None /\ row[r] \in {"syncing", "synced", "refused"}
+TurnFreesWithHolder == \A r \in Runs : HolderEnded(r) ~> turn # r
 
 \* A job is never left running past its timeout, whatever the connection does.
 JobEndsAtTimeout == \A j \in Jobs : (past[j] /\ held[j] > 0) ~> held[j] = 0
