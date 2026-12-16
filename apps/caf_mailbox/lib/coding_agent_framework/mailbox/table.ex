@@ -15,7 +15,8 @@ defmodule CodingAgentFramework.Mailbox.Table do
   before it goes, with its transport `via`, `stream`, `waiter` or `call`, the `session_id` and
   the process `at` it is for), then `delivered` or `ended`, or `unknown` (still `sending` when
   the operator forced its addressee's end, F-170: never resent, never counted delivered), or
-  `undelivered` (never typed or read: no waiter came within the wait bound, F-240), or
+  `undelivered` (never typed or read: no waiter came within the wait bound, F-240, or a quiet
+  notice of progress its report replaced, attempt `["replaced", <brief uuid>]`, F-644), or
   `queued` again if it did not go
   in, under the `uuid` it was stored with; `again` says it was made due again, so it goes first.
   `wake` is 0 for a quiet row (F-488): it never goes by itself, and rides the next waking row

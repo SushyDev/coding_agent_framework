@@ -183,6 +183,41 @@ defmodule CodingAgentFramework.MailboxWaiterTest do
     assert %{via: "ride", at: ^go} = Table.get(ctx.mtable, q1)
   end
 
+  # Progress.tla's ReplacedNeverGoes and OnlyOwnDropped (F-644): the report drops, in its own
+  # store, its chain's progress still queued; a quiet notice under another key rides it.
+  test "a report drops its chain's progress still queued, and carries the rest", ctx do
+    main = main(ctx)
+    m = mailbox(ctx)
+    opts = [kind: :notice, wake: false, quiet: true]
+    {:ok, {:queued, p}} = Mailbox.notify(m, "main", "progress", [key: "turn:h:u1"] ++ opts)
+    {:ok, {:queued, o}} = Mailbox.notify(m, "main", "another's", [key: "turn:h:u9"] ++ opts)
+    assert %{status: "queued", wake: 0, quiet: 1} = Table.get(ctx.mtable, p)
+
+    assert {:refused, {:bad, :quiet}} = Mailbox.notify(m, "main", "x", quiet: "yes")
+
+    assert {:refused, {:bad, :drops}} =
+             Mailbox.report(m, "d1", "main", "brief-1", {:reply, "Done.", %{}}, drops: "k")
+
+    drops = ["turn:h:u1", "turn:h:never"]
+
+    {:ok, {:queued, r}} =
+      Mailbox.report(m, "d1", "main", "brief-1", {:reply, "Done.", %{}}, drops: drops)
+
+    assert %{status: "undelivered", attempt: ~s(["replaced","brief-1"])} =
+             Table.get(ctx.mtable, p)
+
+    turn = WaiterStandIn.turn_end(main.settings, main.sid, main.transcript, :idle)
+    assert {2, text} = Task.await(turn, 10_000)
+    refute text =~ "progress"
+    assert text =~ ~r/another's.*Done\./s
+
+    for id <- [r, o] do
+      assert {:ok, %{status: "delivered"}} = until(ctx, id, &(&1.status == "delivered"))
+    end
+
+    assert %{status: "undelivered"} = Table.get(ctx.mtable, p)
+  end
+
   # Break_Delivery_SettleEarly's guard, the take bound (F-122's new-2): with no line of the row
   # past it, the row is due again, first, under its same uuid; an enqueued row is not, until
   # its process is gone with no take. A restart settles from the same evidence.

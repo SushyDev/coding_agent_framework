@@ -3966,7 +3966,9 @@ carries goes as a pointer to its file (F-155, "The launch").
   brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
   message in the turn that ends its work still reports (`OwnTurnReports`). The reply of
   a chain's turn that ended with work open goes to the parent at once as progress, under its
-  turn's key. The wait has a bound: past `open_bound:` (default 4 h) from `Delegates`'s first
+  turn's key, quiet: it starts no turn of the parent's, and the report drops it while it still
+  waits ("A report replaces its chain's progress", F-644). The wait has a bound: past
+  `open_bound:` (default 4 h) from `Delegates`'s first
   read of the latest such turn, or at once when its process is gone with the work open, the row
   is `finished` with the framework's notice in place of a report (`taken_by` `open_work`), which
   names the open work and holds the last reply (`Delegate.tla`'s `ReportReady`, `OpenBound`,
@@ -4353,6 +4355,24 @@ its row's step in `Delegates`' walk (F-638, `Team.tla`'s `seat` caller;
 `Break_Team_SeatQueues`). `Delegates` asks for each free seat with a row open to it at every
 `mailbox` cue, and between two rows of a walk as it serves a start. Before F-638 four messages
 to finished delegates waited about 107 s for their seats, asked one per walk step.
+
+**A report replaces its chain's progress** (F-644, `Progress.tla`). A delegate's progress (the
+reply of a turn of its report's chain that ended with work open) goes to its parent as a quiet
+notice (`wake: false`, `quiet: true`). So it never starts a turn of the parent's: it goes in
+ahead of the next row that wakes the parent. The report, and the notice that stands in its
+place (the open bound's, a gone process's, a second kill's), still wake. `Mailbox.report/6`
+takes `drops:`, the keys of the chain's progress, read from the transcript. In the same step
+that stores the report, each row from `framework` to the parent under one of those keys that is
+still `queued`, quiet and in no hand is written `undelivered`, with attempt
+`["replaced", <brief uuid>]`, as F-483 ends a settled ask's push. The drop is in the report's
+own step, so no mark comes between and carries the progress in with the report
+(`Break_Progress_DropApart`). A notice already riding a carrier is not dropped: its text is in
+that carrier's (`Break_Progress_DropRiding`). Such a ride whose carrier does not go in is due
+again, and may then go in with the report, ahead of it. A report that is handed again later
+(its row still `held`) names no keys. Only the chain's own keys are named: another delegate's
+progress, and any other quiet row, still rides the report (`Break_Progress_DropAll`).
+Before F-644 each progress notice woke the parent, a whole turn that read it and did nothing
+(`Break_Progress_ProgressWakes`).
 
 
 **Ending a session** is SIGTERM to its pid, by the row's pid and start time, once its session
@@ -5979,8 +5999,20 @@ volatile: the runners. `Job_Start` (two ids, one key, one restart) checks `OneLi
 `EveryRunEnds` (every start ends and wakes its starter). Breaks: `TwoLive` (the start checks
 the runners in memory, not the table) and `LostEnd` (the end is kept in memory and read from
 there, so a restart loses it and the host, its files removed, reads `host_lost`).
+`Progress.tla` (F-644) models a delegate's progress told to its parent and the report that
+replaces it: Delegates tells each chain's progress quiet and then stores its report with the
+progress keys, and Mailbox drops in that step each one still due. Mailbox marks one waking row
+at a time, which carries the quiet rows due ahead of it; a hand may not go in, and its rides
+settle in a later step. `Progress_Chains` (two chains, a notice each, a message, one hand that
+does not go in) and `Progress_TwoNotices` (one chain, two notices) check
+`ProgressStartsNoTurn`, `ReplacedNeverGoes` (a notice still due at its report's store never
+goes in), `DroppedNeverWent`, `OnlyOwnDropped`, and the liveness `ProgressSettles` (each notice
+ends delivered or dropped) and `ReportArrives`. Breaks: `ProgressWakes` (the notice wakes, as
+before F-644), `NoDrop`, `DropApart` (the drop is a step after the store), `DropAll` (another
+chain's progress is dropped) and `DropRiding` (a ride is dropped though its text went in).
 
-`TurnCost.tla` (F-487) models a turn's cost row: a transcript grows by lines, an API message's
+`TurnCost.tla` (F-487) models a turn's cost row:
+ a transcript grows by lines, an API message's
 lines can be cut across two reads, the reader saves its fold and the rows of what it read in
 one transaction, it can crash between reads, a fold that read nothing starts from a cut near
 the file's end, and the file can be rewritten. `TurnCost_Safety` checks `NoDouble` (a message

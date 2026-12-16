@@ -123,8 +123,12 @@ defmodule CodingAgentFramework.Delegates do
   then each turn a background task's notification began) that ended with no background command
   or subagent open (`Transcripts.Fold.reply_to/2`). The reply of a chain's turn that ended with
   work open goes to the parent at once as progress, a notice under its turn's key, never as the
-  report. When no turn closes the chain within `open_bound:` from this process's first read of
-  its latest open turn, or the process is gone with its work open, the row is `finished` with
+  report. That notice is quiet (`wake: false`, F-644, `Progress.tla`): it starts no turn of the
+  parent's and goes in with the next row that wakes it. The report, or the notice in its place,
+  names its chain's progress keys, and `Mailbox` drops each one still queued as it stores the
+  report, so the parent never reads progress the report replaced. When no turn closes the
+  chain within `open_bound:` from this process's first read of its latest open turn, or the
+  process is gone with its work open, the row is `finished` with
   the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
   open and holds the last reply.
 
@@ -2303,26 +2307,28 @@ defmodule CodingAgentFramework.Delegates do
          false <- acts?(agent, turn) and interactive_limit(s, agent) != :none do
       reply = with {:ok, %{reply: text}} when is_binary(text) <- turn, do: text, else: (_ -> nil)
       open = with {:ok, %{open: [_ | _] = open}} <- turn, do: open, else: (_ -> [])
+      drops = progress_keys(s, turn)
 
       cond do
         # F-543: its process gone with background work open, no turn will close the chain.
         open != [] and Agents.free?(agent) ->
-          finish(s, row, "finished", {:notice, open_notice(row, reply, open, :gone)}, "open_work")
+          notice = {:notice, open_notice(row, reply, open, :gone)}
+          finish(s, row, "finished", notice, "open_work", drops)
 
         reply && Agents.free?(agent) ->
-          finish(s, row, "finished", {:reply, reply, %{}}, "transcript")
+          finish(s, row, "finished", {:reply, reply, %{}}, "transcript", drops)
 
         Agents.free?(agent) and kill_seen(s, row) != :ok ->
           s
 
         Agents.free?(agent) and row.resumes > 0 ->
-          finish(s, row, "failed", {:notice, @twice})
+          finish(s, row, "failed", {:notice, @twice}, nil, drops)
 
         Agents.free?(agent) ->
           resume(s, row, agent, brief != :absent)
 
         reply && open == [] && (turn_closed?(turn) or turn_ended?(s, agent)) ->
-          finish(s, row, "finished", {:reply, reply, %{}}, "turn_end")
+          finish(s, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
 
         open != [] ->
           s |> tell_progress(row, agent, turn) |> open_bound(row, reply, open, turn)
@@ -2360,8 +2366,16 @@ defmodule CodingAgentFramework.Delegates do
         "running; this is not its report):\n\n" <> text
 
     key = "turn:#{s.host}:#{uuid}"
-    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, key: key, kind: :notice))
+    opts = [key: key, kind: :notice, wake: false, quiet: true]
+    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, opts))
   end
+
+  # The keys `progress_told/5` stores the chain's progress under, read from the transcript, so
+  # a restart that lost `s.turns` still names them all.
+  defp progress_keys(s, {:ok, %{progress: progress}}),
+    do: for(%{uuid: uuid} when is_binary(uuid) <- progress, do: "turn:#{s.host}:#{uuid}")
+
+  defp progress_keys(_s, _turn), do: []
 
   # F-543 (`Delegate.tla`'s OpenBound): the chain open past `open_bound:`, from when this
   # process first read its latest turn ended with work open (in memory: a restart starts it
@@ -2384,7 +2398,8 @@ defmodule CodingAgentFramework.Delegates do
 
     if now - since >= s.open_bound do
       notice = open_notice(row, reply, open, {:bound, s.open_bound})
-      s = finish(s, row, "finished", {:notice, notice}, "open_work")
+      drops = progress_keys(s, {:ok, turn})
+      s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
       %{s | open_work: Map.delete(s.open_work, row.id)}
     else
       put_in(s.open_work[row.id], %{key: key, since: since})
@@ -3034,10 +3049,12 @@ defmodule CodingAgentFramework.Delegates do
   defp known(ok, _project), do: ok
 
   # The report's text is kept until Mailbox takes it, with how it was taken (`taken_by`, F-202):
-  # `result`, `transcript` or `turn_end`; nil for a failure's notice.
-  defp finish(s, row, status, answer, taken_by \\ nil) do
+  # `result`, `transcript` or `turn_end`; nil for a failure's notice. `drops`: the keys of the
+  # chain's progress the report replaces (F-644). A report handed again later, still `held`,
+  # names none: a notice of it still queued then goes in with it, ahead of it, as before.
+  defp finish(s, row, status, answer, taken_by \\ nil, drops \\ []) do
     write(s, row, status: status, report: "held", text: elem(answer, 1), taken_by: taken_by)
-    hand(s, Table.get(s.db, row.id), answer)
+    hand(s, Table.get(s.db, row.id), answer, drops)
   end
 
   # KillSeen as a fact (F-202, from F-199's new-6): the kill is one row in `Acts`, act `killed`,
@@ -3062,11 +3079,14 @@ defmodule CodingAgentFramework.Delegates do
   defp answer(row), do: {:notice, row.text}
 
   # To the agent row's parent: a resume or a report comes only after a start reached Sessions.
-  defp hand(s, row, answer) do
+  defp hand(s, row, answer, drops \\ []) do
     with %{parent: parent} = agent when is_binary(parent) <- agent(s, row),
          head = if(match?({:reply, _, _}, answer), do: head_now(s, agent)),
          {:ok, _} <-
-           Mailbox.report(s.mailbox, row.name, parent, row.brief_uuid, answer, head: head) do
+           Mailbox.report(s.mailbox, row.name, parent, row.brief_uuid, answer,
+             head: head,
+             drops: drops
+           ) do
       write(s, row, report: "taken")
     end
 
