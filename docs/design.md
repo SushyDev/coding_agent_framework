@@ -5873,6 +5873,15 @@ Specs live in `model/tla/`, checked with TLC:
   by hand, each with its time recorded. The gate also parses every slow configuration (TLC's
   parse and its constants, without the search), so a constant a spec declares and a slow
   configuration leaves unset fails in the gate, not on the next run by hand (F-115's new-1);
+- `bin/check-model <Spec>` runs the fast configurations of the spec and of every spec that uses
+  it, directly or through another. The users come from the `EXTENDS` and `INSTANCE` lines of
+  `model/tla/*.tla`, not from a list; `bin/check-model --list <Spec>` prints them and runs
+  nothing. A unit that changes a module runs it this way, because a change to `Delivery.tla`
+  broke `Delegate` and `Stream` and was seen only after merging (F-670's new-1);
+- every run of `bin/check-model` ends with a summary: configurations run, passed and failed, each
+  failure named. A run that is interrupted, signaled or stopped by an error prints how many
+  configurations it did not run and exits nonzero, so a cut-short log never reads as "the rest
+  passed" (F-670's new-2);
 - a fast configuration finishes within 30 s on an idle workstation. The next unit that changes a
   spec times the whole fast set on an idle machine and records the times in its build note; a
   configuration over the bound moves to `slow/` or gets smaller bounds (F-115's new-13). A spec

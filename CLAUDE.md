@@ -43,7 +43,8 @@ recommendation.
   --warnings-as-errors` (and the same with `MIX_ENV=test`), `mix test --warnings-as-errors`,
   `MIX_ENV=test mix caf.deps` (each app declares, directly,
   every umbrella app it uses, and uses every one it declares), and `bin/check-model` for the
-  fast configurations.
+  fast configurations. A unit that changes a model module also runs `bin/check-model <Spec>`,
+  which runs the fast configurations of every spec that uses it (`--list <Spec>` names them).
 - **After merging or rebasing `main`**, run `mix compile --force` and `MIX_ENV=test mix compile
   --force` before the gates. `_build` can keep a struct's old type, and the warning it gives is
   fatal under `--warnings-as-errors`.
