@@ -36,7 +36,10 @@ defmodule CodingAgentFramework.Copies do
   **The sync** (`sync/5`) leaves the copy a git checkout of the worktree's head (F-329), in
   three commands, each on the host under the copy's lock, while the run holds the turn: a
   `git push` of the head commit into the copy's own `.git` (made by `git init` on its first
-  sync), which sends only the objects the copy lacks; a reset of the copy's HEAD (detached) and
+  sync), which sends only the objects the copy lacks; a copy with no pushed commit yet is
+  first seeded under its own lock by a local `git fetch` of a sibling copy's commit, from
+  `<dir>/copies/<project>/*/<tree>` on the same host (F-662), so a new copy's first push sends
+  only what that commit lacks; a reset of the copy's HEAD (detached) and
   index to that commit, which leaves its files alone; then the rsync of the files. Every sync
   does all three, so one a drop or a restart cut is repaired by the next. A host whose git
   fails a step refuses the sync, and the run never starts in a copy that is not a checkout.
@@ -104,8 +107,18 @@ defmodule CodingAgentFramework.Copies do
               "\"$f\" -E 75 -w \"$w\" \"$l\" \"$s\" -c \"$x\" caf-copies \"$g\" \"$d\" \"$@\"; " <>
               "s=$?; [ \"$s\" = 75 ] && echo caf-copies: lock not taken >&2; exit \"$s\""
   # The push's host side: git push appends the copy's path, which the step does not read. Its
-  # stdout is the push's protocol, so init writes to stderr.
-  @receive "\"$1\" init -q \"$2\" >&2 && exec \"$1\" receive-pack \"$2\""
+  # stdout is the push's protocol, so init and the seed write to stderr. $3 is the project's
+  # folder of groups, $4 the tree's name. The seed (F-662): a copy with no caf-sync yet fetches
+  # one from a sibling copy of the same tree on this host, so the push sends only what that
+  # commit lacks, not the whole history over a slow link. The fetch copies the objects, never
+  # names the sibling as an alternate, since the sibling may be removed. A seed that fails, or
+  # finds no sibling, leaves the copy as it was and the push sends everything, as before.
+  @receive "g=$1 d=$2 p=$3 t=$4; \"$g\" init -q \"$d\" >&2 || exit 1; " <>
+             "if ! \"$g\" -C \"$d\" rev-parse -q --verify refs/heads/caf-sync >/dev/null; then " <>
+             "for s in \"$p\"/*/\"$t\"; do [ \"$s\" = \"$d\" ] && continue; " <>
+             "\"$g\" -C \"$d\" fetch -q --no-tags --no-recurse-submodules \"$s\" " <>
+             "refs/heads/caf-sync:refs/heads/caf-sync >/dev/null 2>&1 && break; done; fi; " <>
+             "exec \"$g\" receive-pack \"$d\""
   # The reset: HEAD detached at the commit and the index at its tree, the files left alone;
   # with no commit (a worktree's unborn head), HEAD unborn and the index empty. Then, given the
   # index's commit (F-343), the index at that commit's tree; without one, the index ref an
@@ -491,7 +504,8 @@ defmodule CodingAgentFramework.Copies do
   end
 
   # The push of the worktree's head into the copy's own .git, which its host side makes with
-  # git init on the copy's first sync. Only the objects the copy lacks go. The worktree's hooks
+  # git init on the copy's first sync, then seeds from a sibling copy (`@receive`). Only the
+  # objects the copy lacks go. The worktree's hooks
   # and signing settings are not the copy's business, so neither runs. The ssh is the rsync's,
   # set in git's environment, in place of an ssh this VM's environment names for git
   # (`GIT_SSH_COMMAND`); "simple" makes git pass it only the host and the command. The index's
@@ -500,7 +514,8 @@ defmodule CodingAgentFramework.Copies do
 
   defp push(local, programs, worktree, head, index, at, opts) do
     {rsh, dest} = at.reach
-    side = git_side(programs, at, @receive, [])
+    seed = [Path.dirname(Path.dirname(at.path)), Path.basename(at.path)]
+    side = git_side(programs, at, @receive, seed)
     ssh = [{"GIT_SSH_COMMAND", rsh}, {"GIT_SSH_VARIANT", "simple"}]
     refs = if head == :none, do: [], else: [head <> ":" <> @ref]
     refs = if index.commit, do: refs ++ [index.commit <> ":" <> @index_ref], else: refs

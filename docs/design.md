@@ -2819,7 +2819,14 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   runs git there, or reads what is staged, answers as in the worktree (F-329, F-343): before
   the rsync, under the same lock, the sync pushes the worktree's head commit into the copy's
   own `.git` (made by `git init` on its first sync; a push sends only the objects the copy
-  lacks), then resets the copy's HEAD, detached, and its index to that commit, leaving its
+  lacks). A copy with no pushed commit yet is first seeded on its host, under its own lock: a
+  local `git fetch` takes the pushed commit of a sibling copy of the same tree,
+  `copies/<project>/*/<tree>`, so a new copy's push sends only what that commit lacks, never the
+  whole history over a slow link (F-662). The fetch copies the objects and never names the
+  sibling as an alternate, since the sibling may be removed; it only reads the sibling, so it
+  takes no lock of the sibling's. A seed that fails, or finds no sibling, leaves the copy as it
+  was, and the push sends everything. The sync then resets the copy's HEAD, detached, and its
+  index to that commit, leaving its
   files alone; the rsync then lays the worktree's files over them, and its list never names
   `.git`. When the worktree's index differs from its head's tree, the sync writes the index as
   a tree from a copy of the index file (so the worktree's own is never written), makes a commit
