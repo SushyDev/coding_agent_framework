@@ -14,8 +14,12 @@
 (*                at the exit (ExitSeen); the end's guard (EndMarked);    *)
 (*   Mailbox      the message's row, its one mark (Mark) and its settle:  *)
 (*                Delivery.tla's, instanced as D, with the stream as the  *)
-(*                transport. Stream keeps the line's claim and the        *)
-(*                replay, not a message state of its own (R6, R7). Its   *)
+(*                transport. A row is stored at any time (MsgStored). One *)
+(*                due when another is marked rides that row's line        *)
+(*                (F-638): it has no line of its own, is taken with it,   *)
+(*                and settles as it does (RideSettled, F-670). Stream     *)
+(*                keeps the line's claim and the replay, not a message    *)
+(*                state of its own (R6, R7). Its                          *)
 (*                IntoEndedTurn and ReplayedOrFound are Delivery's        *)
 (*                OnlyIntoEndedTurn and SendingSettles, checked here on   *)
 (*                Stream's state; NoResultWait, MsgAfterEnd and           *)
@@ -79,10 +83,11 @@
 (* Break: "none" is the design. Every other value removes one guard and   *)
 (* has a Break_Stream_<value>.cfg that TLC must fail.                     *)
 (*                                                                         *)
-(* Defense in depth, with no Break: OneWaiting. Mark writes messages in   *)
-(* order, each after the one before it is delivered, so a second message  *)
-(* never waits beside the first; and idle is cleared by Mark and set only *)
-(* by a result, which comes after the first message's replay. Stream's    *)
+(* Defense in depth, with no Break: OneWaiting. Mark writes one line at a  *)
+(* time, after the one before it settled, and every other row due rides   *)
+(* it, so a second line never waits beside the first; and idle is cleared *)
+(* by Mark and set only by a result, which comes after the first line's   *)
+(* replay. Stream's                                                        *)
 (* guards of EndMarked, behind Sessions' wait for the report: the turn's  *)
 (* end (EndNeverCuts), no message under way and none found undelivered   *)
 (* (EndLosesNoMessage). The report is delivered only while idle and after *)
@@ -232,9 +237,11 @@ D == INSTANCE Delivery WITH
        shell <- [a \in {Dg} |-> FALSE],
        ev <- 0, asks <- FALSE, late <- FALSE
 
-\* A message's row: due, then sending (Stream's "writing"), then delivered;
-\* one found undelivered at an exit is due again.
-Writing(m) == row[m].st = "sending"
+\* A message's row: due, then sending, then delivered; one found undelivered
+\* at an exit is due again. A row sending with its own line is Stream's
+\* "writing"; a row riding another's line has none.
+Sending(m) == row[m].st = "sending"
+Writing(m) == Sending(m) /\ row[m].via # "ride"
 Undelivered(m) == row[m].st = "due" /\ row[m].again
 Line(m) == <<m, gen[m]>>
 MsgLine(l, whole) == [k |-> "msg", id |-> l[1], u |-> UuidOf(l[1], l[2]), l |-> l,
@@ -251,8 +258,7 @@ Init ==
     /\ cfifo = [l \in Lines |-> 0] /\ aspool = [r \in Reqs |-> "none"]
     /\ up = TRUE /\ restarts = 0 /\ resumes = 0 /\ offset = 0 /\ idle = TRUE
     /\ seen = FALSE /\ gone = FALSE
-    /\ row = [m \in Msgs |-> [D!NoRow EXCEPT !.from = Parent, !.to = Dg, !.kind = "msg",
-                                              !.re = m, !.st = "due"]]
+    /\ row = [m \in Msgs |-> D!NoRow]
     /\ hand = {} /\ gen = [m \in Msgs |-> 0]
     /\ hold = [r \in Reqs |-> "none"] /\ report = "none" /\ ending = "none"
     /\ reading = 0 /\ mine = {} /\ wmem = <<0, 0>> /\ begun = {} /\ telling = TRUE
@@ -283,11 +289,14 @@ Malformed ==
                    awritten, partialRead, dwrong, wrong, endCut, endEarly, endLost, joined>>
 
 \* A message taken starts a turn, or joins the one running; it is replayed.
+\* The rows riding its line are taken with it.
 TakeMsg ==
     /\ alive /\ tail = None /\ pipe # <<>> /\ Head(pipe).whole /\ Head(pipe).k = "msg"
     /\ Head(pipe).u \notin heard
-    /\ LET m == Head(pipe).id IN
-         /\ turns' = [turns EXCEPT ![m] = @ + 1]
+    /\ LET m == Head(pipe).id
+           rides == IF Head(pipe).l = Line(m) /\ Writing(m) THEN D!Riding(m) ELSE {}
+       IN
+         /\ turns' = [j \in Msgs |-> IF j = m \/ j \in rides THEN turns[j] + 1 ELSE turns[j]]
          /\ tail' = [k |-> "replay", id |-> m, u |-> Head(pipe).u]
     /\ heard' = heard \cup {Head(pipe).u}
     /\ turn' = "running" /\ pipe' = Tail(pipe)
@@ -328,7 +337,7 @@ TakeEnd ==
     /\ Die
     /\ endCut' = (endCut \/ turn = "running")
     /\ endEarly' = (endEarly \/ report # "delivered")
-    /\ endLost' = (endLost \/ \E m \in Msgs : Writing(m) \/ Undelivered(m))
+    /\ endLost' = (endLost \/ \E m \in Msgs : Sending(m) \/ Undelivered(m))
     /\ UNCHANGED <<lives, turn, log, heard, turns, ansTaken, disk, fw, handled, written,
                    awritten, partialRead, malformed, dwrong, wrong, joined>>
 
@@ -592,7 +601,7 @@ EndMarked ==
     /\ up /\ ~gone /\ alive /\ ending = "none"
     /\ idle
     /\ report = "delivered" \/ Break = "NoReportWait"
-    /\ \A m \in Msgs : ~Writing(m) /\ ~Undelivered(m)
+    /\ \A m \in Msgs : ~Sending(m) /\ ~Undelivered(m)
     /\ ending' = "marked"
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, row, hand, gen, hold,
                    report, reading, mine, wmem, begun, telling, ghosts>>
@@ -621,6 +630,21 @@ ExitSeen ==
     /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gen, report, ending, hand,
                    reading, mine, wmem, begun, telling, ghosts>>
 
+\* The parent sends the next message: its row is stored, due to the
+\* delegate. One stored while another is in flight goes in a line of its
+\* own; one stored before the next mark rides it (F-670).
+MsgStored ==
+    /\ D!NextId \in Msgs /\ D!Store(D!NextId, Parent, Dg, "msg")
+    /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, gen, hold, report,
+                   ending, reading, mine, wmem, begun, telling, ghosts>>
+
+\* A row that rode a line settles once the line's own row settled, as it
+\* did: delivered, or due again in its place (Delivery's RideSettles).
+RideSettled(q) ==
+    /\ D!RideSettles(q)
+    /\ UNCHANGED <<cc, disk, up, restarts, resumes, offset, idle, seen, gone, gen, hold, report,
+                   ending, reading, mine, wmem, begun, telling, ghosts>>
+
 \* A resume follows the row again: its offset, messages and requests stay;
 \* the next FIFO is made, a cut last line of the log is ended with a
 \* newline, the new process is not yet seen, and its turn has not begun.
@@ -645,10 +669,10 @@ Next ==
     \/ \E r \in Reqs : RequestOpens(r) \/ RequestCancelled(r) \/ AnswerClaimed(r)
                        \/ \E h \in Reqs : AnswerAsked(r, h)
     \/ \E l \in Lines : CatBegins(l) \/ CatEnds(l) \/ ClaimTimesOut(l)
-    \/ \E m \in Msgs : Mark(m) \/ Claim(m) \/ WriteBegins(m)
+    \/ \E m \in Msgs : Mark(m) \/ Claim(m) \/ WriteBegins(m) \/ RideSettled(m)
     \/ FrameworkDies \/ FrameworkStarts \/ Read \/ ReadFinished \/ ReadUnfinished
     \/ WriteEnds \/ LiveSeen \/ HeldTold \/ ReportDelivered \/ EndMarked \/ EndClaimed
-    \/ ExitSeen \/ FollowAgain
+    \/ ExitSeen \/ FollowAgain \/ MsgStored
 
 Fairness ==
     /\ WF_vars(Malformed) /\ WF_vars(TakeMsg) /\ WF_vars(DropMsg) /\ WF_vars(TakeAnswer)
@@ -660,6 +684,7 @@ Fairness ==
     /\ \A r \in Reqs : WF_vars(AnswerClaimed(r))
     /\ \A l \in Lines : WF_vars(CatBegins(l)) /\ WF_vars(CatEnds(l)) /\ WF_vars(ClaimTimesOut(l))
     /\ \A m \in Msgs : WF_vars(Mark(m)) /\ WF_vars(Claim(m)) /\ WF_vars(WriteBegins(m))
+                       /\ WF_vars(RideSettled(m))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -702,7 +727,7 @@ TakenOnce == \A m \in Msgs : turns[m] <= 1
 \* A message goes in only after its delegate's turn ended.
 IntoEndedTurn == D!OnlyIntoEndedTurn
 
-\* At most one message waits for its replay.
+\* At most one line waits for its replay.
 OneWaiting == Cardinality({m \in Msgs : Writing(m)}) <= 1
 
 \* A row's outcome is what the delegate did; an exit's "undelivered" is
