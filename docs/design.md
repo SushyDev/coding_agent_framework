@@ -1552,6 +1552,27 @@ call stayed held, its prompt open and its decision refused, until the 570 s dead
 answer to a `denied` prompt settles: allowed, denied, refused with its reason, or unknown with
 its reason.
 
+**A denial only a deny can answer** (F-665, `DenyOnly.tla`). A held denial is deny-only when
+every choice but a deny is refused by that choice's own check, from the call and from facts
+fixed before the hold (`Refusals.deny_only/3`). Today the one other choice is `"allow"`, and
+its check refuses `Rule.verdict/1`'s `:classifier_only`, `:input_cut` and `{:no_narrow_rule,
+reason}`, and `:classifier_holds` (the call's exact rule was read back before the call was
+denied, and not removed by then). The allow's checks of the agent's state (`:shared_directory`,
+`:tracked`, a rule still waiting on its read-back) can change while the hold waits, so they
+leave the prompt open. Once allow once is built (F-660), its own check must refuse too.
+
+Such a hold is never a prompt. `Prompts` leaves it out of every read by the same verdict (its
+`refusals_db:` option), so no card opens and no parent is asked. `Refusals` denies it as soon
+as an `intake` cue names its account, and at its start, through `decide_held/6`'s deny path:
+it claims the call's key in `Acts` with the actor `refusals` and the reason `{:deny_only,
+why}` in the act's detail, answers the hold no retry (the hold's row names `refusals`), and
+tells the agent "The framework denied your <tool> call: only a deny can answer it: …". Then,
+for a delegate, its parent gets one message (key `deny_only:<refusal_id>`) that names the
+agent, the tool, the command (at most 300 characters) and why, so the parent can start the
+delegate afresh or change its brief. A main session has no parent: the agent's own notice is
+all, and the operator is not told. A hold that ended before the answer frees the claim and
+tells nobody, as an operator's deny does.
+
 `Prompt.tla` (B1) is its contract: it instances `Hold` (one response, its deadline, its holder's
 death) and `Claim` (once per state), and checks `OneAnswer`, `OnlyRightful`, `NotAfterDeadline`,
 `DefaultOnlyDeclared`, `KeptAcrossRestart` and `Escalated` (a budget run out is a prompt), with
@@ -5170,7 +5191,7 @@ section.
   | Kind | Hook | Decider | Deadline | Row |
   |---|---|---|---|---|
   | `permission` | `PermissionRequest` | a person, or an agent's or the operator's `answer` | 570 s of 600 s | yes |
-  | `denied` | `PermissionDenied`, the auto mode classifier's denial | the operator, through `Refusals.decide_held/6`; the agent's parent may deny it (F-567) | 570 s of 600 s, the same `deadline`; the empty body lets the denial stand | yes |
+  | `denied` | `PermissionDenied`, the auto mode classifier's denial | the operator, through `Refusals.decide_held/6`; the agent's parent may deny it (F-567); `Refusals` denies one only a deny can answer (F-665) | 570 s of 600 s, the same `deadline`; the empty body lets the denial stand | yes |
   | `tool` | `PreToolUse` | the app's callback | 5 s of 10 s | yes |
 | `post_tool` | `PostToolUse` | the app's callback (F-197) | 5 s of 10 s, the same `tool_deadline` | yes |
   | `start` | `SessionStart`, a command hook | the app's callback (F-236) | 5 s of 10 s, the same `tool_deadline` | yes |

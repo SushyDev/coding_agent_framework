@@ -90,6 +90,11 @@ defmodule CodingAgentFramework.Prompts do
   `{:refused, {:no_narrow_rule, :star}}`. An app grays the allow and names the reason. Every
   other kind's `rule` is `nil`.
 
+  **A denial only a deny can answer** (F-665, `model/tla/DenyOnly.tla`). With `refusals_db:`, a
+  held denial that `Refusals.deny_only/3` finds deny-only is no prompt: no read lists it and no
+  parent is told of it, since `Refusals` denies it itself. Without `refusals_db:` it is listed,
+  with its refused `rule`, until `Refusals` denies it.
+
       %{kind: "denied", tool_name: "Bash", tool_input: ~s({"command":"rm *.log"}),
         rule: {:refused, {:no_narrow_rule, :star}}}
 
@@ -281,7 +286,9 @@ defmodule CodingAgentFramework.Prompts do
   file), `delegates:` and `delegates_db:`, `mains:` and `mains_db:` (the starts that wait at a
   usage limit, F-196), `refusals:` (the host's `Refusals`, which decides a held denial, F-490d)
   with `read_back:` (the ms an allow of a `denied` prompt waits for its read-back, `Refusals`'
-  default when absent, F-500), `acts_db:` (`acts:`'s file, where a remedy answered `act` is read),
+  default when absent, F-500) and `refusals_db:` (its file: with it, a held denial that can
+  only be denied is never listed, since `Refusals` settles it, F-665), `acts_db:` (`acts:`'s
+  file, where a remedy answered `act` is read),
   `notify:` (a function of one cue), `clock:` (wall-clock ms, the instance's, as `Limits`' is, for
   a deadline), `tool_input_bound:` (the most bytes of a permission's input
   its `tool_input` carries, #{@tool_input_bound} by default, F-345) and `name:` (for the
@@ -589,7 +596,8 @@ defmodule CodingAgentFramework.Prompts do
          {:ok, sdb} <- stream_db(opts[:stream_db]),
          {:ok, ddb} <- maybe(opts[:delegates_db], &Delegates.Table.open_read/1),
          {:ok, mdb} <- maybe(opts[:mains_db], &Mains.Starts.open/1),
-         {:ok, adb} <- maybe(opts[:acts_db], &Acts.Table.open/1) do
+         {:ok, adb} <- maybe(opts[:acts_db], &Acts.Table.open/1),
+         {:ok, rdb} <- maybe(opts[:refusals_db], &Refusals.Table.open/1) do
       owners = Map.new(~w(intake sessions mailbox watch acts)a, &{&1, Keyword.fetch!(opts, &1)})
       owners = Map.merge(owners, %{delegates: opts[:delegates], mains: opts[:mains]})
       owners = Map.merge(owners, %{refusals: opts[:refusals], read_back: opts[:read_back]})
@@ -605,6 +613,7 @@ defmodule CodingAgentFramework.Prompts do
         ddb: ddb,
         mdb: mdb,
         adb: adb,
+        rdb: rdb,
         # A dialog's press waits `Sessions`' own bound, which it asks of `Sessions` (F-245).
         owners: Map.merge(owners, %{logins: opts[:logins], stream: opts[:stream]}),
         notify: Keyword.get(opts, :notify, fn _ -> :ok end),
@@ -1255,8 +1264,10 @@ defmodule CodingAgentFramework.Prompts do
 
   defp holds(s, rows) do
     by_session = Map.new(rows, &{{&1.account, &1.session_id}, &1})
+    waiting = Intake.Table.waiting(s.idb, s.host)
+    allowed = allowed(s, waiting)
 
-    for row <- Intake.Table.waiting(s.idb, s.host) do
+    for row <- waiting, not deny_only?(s, row, by_session, allowed) do
       agent = by_session[{row.account, row.session_id}]
       data = decode(row.data)
 
@@ -1283,6 +1294,36 @@ defmodule CodingAgentFramework.Prompts do
       Map.merge(of(agent), Map.merge(fields, hold_text(kind, data)))
     end
   end
+
+  # DenyOnly.tla's Read (F-665): a held denial only a deny can answer is `Refusals`' to settle,
+  # so no read lists it and no parent is asked. Its rules are read once a read, with a denial
+  # held.
+  defp allowed(%{rdb: nil}, _waiting), do: []
+
+  defp allowed(s, waiting) do
+    if Enum.any?(waiting, &(&1.event == "PermissionDenied")),
+      do: Refusals.Table.allowed_rows(s.rdb, s.host, nil, nil),
+      else: []
+  end
+
+  defp deny_only?(%{rdb: nil}, _row, _by_session, _allowed), do: false
+
+  defp deny_only?(s, %{event: "PermissionDenied", hold: "held"} = row, by_session, allowed) do
+    data = decode(row.data)
+
+    call =
+      Map.merge(tool("denied", data, s.tool_input_bound), %{
+        refusal_id: "refusal:#{row.account}:#{row.session_id}:#{data["tool_use_id"]}",
+        at: row.held_at || row.written_at
+      })
+
+    match?(
+      {:deny_only, _},
+      Refusals.deny_only(call, by_session[{row.account, row.session_id}], allowed)
+    )
+  end
+
+  defp deny_only?(_s, _row, _by_session, _allowed), do: false
 
   defp hold_text(kind, data) when kind in ["permission", "denied"] do
     input =
