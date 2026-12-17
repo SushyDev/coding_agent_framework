@@ -87,6 +87,36 @@ defmodule CodingAgentFramework.LandingReserveTest do
     refute_received {:lease, "d", _}
   end
 
+  # F-675 reads the streak from the lease rows at a start. A landing granted in the kept slot
+  # passed no heavy run, so its row (`in_reserve`) is skipped there too.
+  test "a landing granted in the kept slot before a restart counts in no streak after it", ctx do
+    {:ok, clock} = Agent.start_link(fn -> 1_000_000 end)
+    at = fn -> Agent.get(clock, & &1) end
+    later = fn -> Agent.update(clock, &(&1 + 10)) end
+    opts = Keyword.put(ctx.opts, :clock, at)
+    s = start_supervised!({Scheduler, opts})
+
+    assert {:ok, _} = Scheduler.request(s, req("h0", :heavy))
+    assert {:ok, _} = Scheduler.request(s, req("h1", :heavy))
+    later.()
+    h = at.()
+    assert {:queued, _} = Scheduler.request(s, req("h2", :heavy))
+    later.()
+    assert {:ok, %{in_reserve: true}} = Scheduler.request(s, req("l1", :landing))
+
+    stop_supervised!(Scheduler)
+    s = start_supervised!({Scheduler, opts})
+    later.()
+
+    assert {:queued, _} = Scheduler.request(s, Map.put(req("h2", :heavy), :first, h))
+    assert {:queued, _} = Scheduler.request(s, req("l2", :landing))
+
+    # Had l1 counted, landing_run 1 would give h2 the turn and h0's slot.
+    ended(ctx, s, "h0")
+    assert_receive {:lease, "l2", {:ok, _}}
+    refute_received {:lease, "h2", {:ok, _}}
+  end
+
   # `ReserveTurn`: a heavy run with its turn that cannot be granted (its `db` is held) holds
   # back a landing that does not fit in the kept slot, and none that does.
   test "LandingFindsSlot during a turn: the turn holds back no landing that fits in the kept slot",
