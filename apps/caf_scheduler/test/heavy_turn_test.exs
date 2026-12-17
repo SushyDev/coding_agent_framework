@@ -207,7 +207,7 @@ defmodule CodingAgentFramework.HeavyTurnTest do
   # Scheduler does not know of it yet. It counts in the heavy run's streak, so the heavy run is
   # next once it asks again.
   test "StreakRestart: a landing granted before the heavy run asks again counts", ctx do
-    {s, opts, slot, h, later} = passed_twice(ctx)
+    {_s, opts, slot, h, later} = passed_twice(ctx)
     stop_supervised!(Scheduler)
     s = start_supervised!({Scheduler, opts})
     later.()
