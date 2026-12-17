@@ -46,6 +46,9 @@ defmodule CodingAgentFramework.MailboxGoneTest do
        ctx do
     {_sid, brief} = started(ctx, "d1")
     until_taken(ctx, ["message #{brief}"])
+    # The refusal below reads the Mailbox's open rows, not the stand-in: the brief's row must be
+    # marked delivered there too, or it is a waking row open to d1 (F-666).
+    {:ok, []} = until_closed(ctx)
 
     # Still running: a quiet message is stored, as before.
     Agent.update(ctx.row, fn _ -> %{status: "running", report: nil, seat: nil, seated: true} end)
@@ -124,6 +127,14 @@ defmodule CodingAgentFramework.MailboxGoneTest do
   defp until_taken(ctx, taken) do
     {:ok, _} =
       await(fn -> if HeadlessStandIn.taken(ctx.dir) == taken, do: {:ok, 1} end, scaled(10_000))
+  end
+
+  # No row open in the Mailbox: each one the stand-in took is marked delivered from the stream.
+  defp until_closed(ctx) do
+    await(fn ->
+      cue(ctx)
+      if Table.open_rows(ctx.mtable) == [], do: {:ok, []}, else: {:not_yet, :open}
+    end)
   end
 
   # A delegate's session, started as Delegates starts one, its brief stored first and marked by

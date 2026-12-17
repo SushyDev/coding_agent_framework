@@ -45,8 +45,11 @@ defmodule CodingAgentFramework.RecordsRequestsTest do
         ]
 
     records = start_supervised!(Supervisor.child_spec({Records, opts}, id: id))
-    # Its sweep has run once this call answers.
+    # Its start's sweep runs before this call, and sends it a `:place` that can still wait in
+    # its mailbox when the call answers. The second call answers after that `:place`, so no
+    # sweep of the start runs on into the test (a hold met it under load, F-666).
     {:ok, _} = Records.list(records, %{})
+    _ = :sys.get_state(records)
     records
   end
 
