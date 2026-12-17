@@ -2202,8 +2202,20 @@ any reply does (new-4).
       `GraceAtBack`, `NoGrace`.
     - **Hold** (`HoldBounded`, `HolderTold`). A row carries `hold_ms`, 5_400_000 by default and
       3 h at most, counted from its first grant across a return to place 1. At the bound its
-      lease is released `{:released, :hold_expired}` and a live holder is told. Breaks:
-      `NoHoldBound`, `SilentExpiry`.
+      lease is released `{:released, :hold_expired}` and a live holder is told, as the
+      message `{:lander, id, {:released, :hold_expired}}`. The holder stops its suite then:
+      that is the embedding app's job, since the next lander may be granted the slot at once.
+      Breaks: `NoHoldBound`, `SilentExpiry`.
+    - **The code** (F-671, `Scheduler.Landers`). The rows are the table `landers` in the
+      `Scheduler`'s file. A grant made after the ask's own call is told to the holder as
+      `{:lander, id, {:granted, info}}`. The holder is named by its pid and by its VM's OS pid
+      and start, so a pid read back in another VM is never taken for it. A lander's lease is
+      released only by its row's steps, under the step's name (`landed`, `red`, `bisected`,
+      `canceled`, `hold_expired`, `hold_grace`), never by an owner's answer. A row stays queued
+      through a stop's drain and is not granted until the reopen. Lander rows go before the
+      plain landings of their class; a plain landing keeps today's order, deadline and
+      refusals. A lander asks on its host, never the pool: `where: :pool` is refused `{:bad,
+      :where}`.
   - **CPU priority** (F-312). A lease decides when work starts; once started, everything the
     framework launched shared the CPU with the app's own node at nice 0, so a busy host
     starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for

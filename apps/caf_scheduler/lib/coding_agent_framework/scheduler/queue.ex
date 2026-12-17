@@ -13,6 +13,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     (aging reorders only inside its class, so it never passes the next class); otherwise the
     modules take turns, from the one after the module served last, and one module's requests go
     in the order they first asked (`asked_at`, then the order they came; F-412).
+  - **Lander rows** (F-668). An entry with `lander` goes before the rest of its class, in the
+    order of `front` (back at place 1), `asked_at` (its first ask, or its parent's) and `ins`
+    (its row's insert order), with no rotation and no aging.
   - **A heavy run's turn** (F-648, `Schedule.tla`'s `TurnBars`). `turn`, the seq of the
     oldest heavy run waiting when its turn is owed (the `Scheduler` says when), ranks it just
     after a person's main session, before every landing and delegate. While a turn is owed no
@@ -168,7 +171,16 @@ defmodule CodingAgentFramework.Scheduler.Queue do
 
   defp pick([], _last, _now, _age), do: nil
 
+  # Lander rows go first in their class, outside the rotation and the aging: place 1 first,
+  # then the first ask, then the insert order (F-668's new-6, `Lander.tla`'s FirstAskedFirst).
   defp pick(fit, last, now, age) do
+    case Enum.filter(fit, &is_map_key(&1, :lander)) do
+      [] -> rotate(fit, last, now, age)
+      landers -> Enum.min_by(landers, &{not &1.front, &1.asked_at, &1.ins})
+    end
+  end
+
+  defp rotate(fit, last, now, age) do
     aged = if age, do: Enum.filter(fit, &(now - &1.asked_at >= age)), else: []
 
     case aged do

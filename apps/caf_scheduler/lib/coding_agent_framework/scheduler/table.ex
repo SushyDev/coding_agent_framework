@@ -71,6 +71,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   CREATE TABLE IF NOT EXISTS host_holds (
     host TEXT PRIMARY KEY, why TEXT NOT NULL, since INTEGER NOT NULL, end_work INTEGER NOT NULL);
   """
+  # F-668: the lander rows, in the same file (`Scheduler.Landers`).
+  @schema @schema <> CodingAgentFramework.Scheduler.Landers.schema()
 
   # A pool lease's (F-370; its run's name, F-399; its copy's key, F-400), added to a file made
   # before.
@@ -188,11 +190,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
   (the units waiting requests of a higher class need, which they hold). Answers `{:ok, lease}`
   or `{:full, resource}`, the first resource that does not fit. A resource with no capacity
   never fits. The units checked are the request's `check` when it has one (a long run's,
-  with `{:long, r}`, F-438), else its `units`; the row keeps its `units`.
+  with `{:long, r}`, F-438), else its `units`; the row keeps its `units`. `also` gets the new
+  lease inside the same transaction: a lander row is marked granted with it (F-671), so a crash
+  never leaves a lease its row does not name.
   """
-  @spec grant(db, map, map, map, integer) ::
+  @spec grant(db, map, map, map, integer, (map -> term)) ::
           {:ok, map} | {:full, String.t() | {:long, String.t()}}
-  def grant(db, request, capacity, reserved, now) do
+  def grant(db, request, capacity, reserved, now, also \\ fn _lease -> :ok end) do
     Store.transaction(db, fn ->
       held = held(db, capacity)
 
@@ -204,8 +208,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
         end)
 
       case full do
-        nil -> {:ok, insert(db, request, "granted", now, waited: now - request.asked_at)}
-        {resource, _} -> {:full, resource}
+        nil ->
+          lease = insert(db, request, "granted", now, waited: now - request.asked_at)
+          also.(lease)
+          {:ok, lease}
+
+        {resource, _} ->
+          {:full, resource}
       end
     end)
   end
