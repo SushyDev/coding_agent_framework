@@ -237,28 +237,22 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     assert output(before_task)["hookSpecificOutput"]["retry"] == true
 
     # A hold denied after the read-back was denied under the rule: the classifier holds it, and
-    # an allow could only be refused. F-665: it is deny-only, so the framework denies it at once,
-    # with nobody's answer, and nothing is left to decide.
+    # an allow is refused. F-660: in this interactive session allow once could still answer it,
+    # so it is not deny-only; the framework leaves it held, and the operator's deny decides it.
     {after_task, later} = deny(c, "toolu_11", "mix test --only unit")
-    assert output(after_task)["hookSpecificOutput"]["retry"] == false
-    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_11"}, scaled(10_000)
+    # A call waits behind the settle of the hold's cue.
+    assert {:ok, _} = Refusals.allowed(c.refusals)
+    assert [%{hold: "held"}] = Intake.Table.rows_by_id(c.idb, [later])
 
-    assert text ==
-             "The framework denied your Bash call: only a deny can answer it: the classifier " <>
-               "denied it although its allow rule (rule #{rule_id}) was in force"
+    assert {:refused, :classifier_holds} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", later, :allow)
 
-    assert {:refused, :not_held} =
+    assert {:ok, :denied} =
              Refusals.decide_held(c.refusals, "op", "app-unit", later, {:deny, "Held."})
 
-    # A call waits behind the settle, so its act is answered and every notice sent.
-    assert {:ok, _} = Refusals.allowed(c.refusals)
-    # A main session has no parent, so nobody else is told.
-    refute_received {:notice, _, _, "deny_only:" <> _}
-
-    assert {:ok, [%{actor: "refusals", outcome: "verified", detail: detail}]} =
-             Acts.rows(c.acts, act: "deny_held")
-
-    assert detail =~ ~s("reason":["deny_only",["classifier_holds",#{rule_id}]])
+    assert output(after_task)["hookSpecificOutput"]["retry"] == false
+    assert_received {:notice, "app-unit", _, "deny:refusal:work:s1:toolu_11"}
+    assert {:ok, [%{actor: "op", outcome: "verified"}]} = Acts.rows(c.acts, act: "deny_held")
 
     {:ok, rows} = Acts.rows(c.acts, act: "allow_held")
     assert [%{outcome: "verified"}, %{outcome: "verified"}] = rows
@@ -424,15 +418,31 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
     assert output(open_task)["hookSpecificOutput"]["retry"] == false
   end
 
-  test "a main session's denial no exact rule names is denied at once, and nobody else told",
+  # F-660: allow once answers a call no exact rule names, in an interactive session only. So a
+  # main session's such hold stays held for the operator, and a delegate's is denied at once.
+  test "a main session's denial no exact rule names stays held, as allow once may answer it",
        c do
     {task, hold} = deny(c, "toolu_22", "rm *.log")
+    # A call waits behind the settle of the hold's cue.
+    assert {:ok, _} = Refusals.allowed(c.refusals)
+    assert [%{hold: "held"}] = Intake.Table.rows_by_id(c.idb, [hold])
+    refute_received {:notice, _, _, _}
+    assert {:ok, []} = Acts.rows(c.acts, act: "deny_held")
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "Not now."})
+
     assert output(task)["hookSpecificOutput"]["retry"] == false
-    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_22"}, scaled(10_000)
+  end
+
+  test "a delegate's denial no exact rule names is denied at once: it has no allow once", c do
+    Sessions.Table.update(c.sdb, c.agent_id, kind: "delegate", role: "delegate", parent: "main")
+    {task, hold} = deny(c, "toolu_23", "rm *.log")
+    assert output(task)["hookSpecificOutput"]["retry"] == false
+    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_23"}, scaled(10_000)
     assert text =~ "only a deny can answer it: no exact rule names it (star)"
     # A call waits behind the settle, so its act is answered and every notice sent.
     assert {:ok, _} = Refusals.allowed(c.refusals)
-    refute_received {:notice, _, _, "deny_only:" <> _}
     assert [%{hold: "answered", actor: "refusals"}] = Intake.Table.rows_by_id(c.idb, [hold])
     assert {:ok, [%{actor: "refusals", detail: d}]} = Acts.rows(c.acts, act: "deny_held")
     assert d =~ ~s("reason":["deny_only",["no_narrow_rule","star"]])
@@ -460,6 +470,22 @@ defmodule CodingAgentFramework.RefusalsHeldTest do
              {:deny_only, :classifier_only}
 
     assert Refusals.deny_only(Map.put(call, :tool_input_cut, true), agent, []) ==
+             {:deny_only, :input_cut}
+
+    assert Refusals.deny_only(%{call | tool_input: ~s({"command":"rm *.log"})}, agent, []) ==
+             {:deny_only, {:no_narrow_rule, :star}}
+
+    # F-660: a main session is interactive, so allow once answers what only lacks a narrow
+    # rule or what the classifier held under its rule. What allow once refuses stays deny-only.
+    main = %{agent | kind: "main", role: nil}
+    held = [Map.merge(rule, %{read_at: 9, removed_at: nil})]
+    assert Refusals.deny_only(call, main, held) == :open
+    assert Refusals.deny_only(%{call | tool_input: ~s({"command":"rm *.log"})}, main, []) == :open
+
+    assert Refusals.deny_only(%{call | tool_input: ~s({"command":"node"})}, main, []) ==
+             {:deny_only, :classifier_only}
+
+    assert Refusals.deny_only(Map.put(call, :tool_input_cut, true), main, []) ==
              {:deny_only, :input_cut}
   end
 end

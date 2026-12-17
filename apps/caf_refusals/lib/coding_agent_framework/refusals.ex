@@ -247,8 +247,9 @@ defmodule CodingAgentFramework.Refusals do
   headless (a delegate's, which reads a hook's `ask` as a deny). So in an interactive session
   a call that only lacks a narrow rule, or that the classifier held under its rule, stays a
   prompt: allow once can answer it. The allow's checks of the agent's state
-  (`:shared_directory`, `:tracked`, a rule still waiting on its read-back, …) and allow once's
-  `:pre_tool_use_not_held` can change while the hold waits, so they leave the prompt open.
+  (`:shared_directory`, `:tracked`, a rule still waiting on its read-back, …) can change while
+  the hold waits, so they leave the prompt open. Allow once's `:pre_tool_use_not_held` is a
+  fact of `Intake`, not of the call, so it is not read here either.
 
   `call` is `%{refusal_id, tool_name, tool_input, tool_input_cut, at}` (`at` the hold's time),
   `agent` the agent row of the call's session (nil when none), and `allowed` the rows of

@@ -1574,12 +1574,16 @@ its reason.
 
 **A denial only a deny can answer** (F-665, `DenyOnly.tla`). A held denial is deny-only when
 every choice but a deny is refused by that choice's own check, from the call and from facts
-fixed before the hold (`Refusals.deny_only/3`). Today the one other choice is `"allow"`, and
-its check refuses `Rule.verdict/1`'s `:classifier_only`, `:input_cut` and `{:no_narrow_rule,
-reason}`, and `:classifier_holds` (the call's exact rule was read back before the call was
-denied, and not removed by then). The allow's checks of the agent's state (`:shared_directory`,
-`:tracked`, a rule still waiting on its read-back) can change while the hold waits, so they
-leave the prompt open. Once allow once is built (F-660), its own check must refuse too.
+fixed before the hold (`Refusals.deny_only/3`). The other choices are `"allow"` and
+`"allow_once"` (F-660). The allow's check refuses `Rule.verdict/1`'s `:classifier_only`,
+`:input_cut` and `{:no_narrow_rule, reason}`, and `:classifier_holds` (the call's exact rule was
+read back before the call was denied, and not removed by then). Allow once's check refuses
+`Rule.once/1`'s `:classifier_only` and `:input_cut`, and a delegate's headless session. So a
+call that only lacks a narrow rule, or that the classifier held under its rule, is deny-only in
+a delegate's session and a prompt in an interactive one. The allow's checks of the agent's state
+(`:shared_directory`, `:tracked`, a rule still waiting on its read-back) can change while the
+hold waits, so they leave the prompt open. Allow once's `:pre_tool_use_not_held` is a fact of
+`Intake`, not of the call, so it is not read here either.
 
 Such a hold is never a prompt. `Prompts` leaves it out of every read by the same verdict (its
 `refusals_db:` option), so no card opens and no parent is asked. `Refusals` denies it as soon

@@ -13,7 +13,7 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
   import CodingAgentFramework.TestHost
 
   alias CodingAgentFramework.{Acts, Intake, Refusals}
-  alias CodingAgentFramework.Refusals.Settings
+  alias CodingAgentFramework.Refusals.{Rule, Settings}
   alias CodingAgentFramework.Sessions
 
   @secret "s3cr3t"
@@ -192,16 +192,19 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     refute File.exists?(Settings.path(c.work))
   end
 
+  # Allow once refuses a cut input (`Rule.once/1`), as the allow does, so the hold is deny-only
+  # (F-665) and the framework denies it before any press; allow once finds nothing held.
   @tag bound: 16
-  test "a call whose input was cut is not allowed once, and nothing is claimed", c do
+  test "a call whose input was cut is not allowed once: it is denied at once", c do
+    assert Rule.once(%{tool_name: "Bash", tool_input: "{}", tool_input_cut: true}) ==
+             {:refused, :input_cut}
+
     {task, hold} = deny(c, "toolu_1", @star)
-    assert {:refused, :input_cut} = allow_once(c, hold)
-    assert {:ok, []} = Acts.rows(c.acts, act: "allow_once")
-
-    assert {:ok, :denied} =
-             Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "No."})
-
     assert output(task)["retry"] == false
+    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_1"}, scaled(10_000)
+    assert text =~ "its input is too long to show whole"
+    assert {:refused, :not_held} = allow_once(c, hold)
+    assert {:ok, []} = Acts.rows(c.acts, act: "allow_once")
   end
 
   @tag pre_tool_use: false
@@ -216,14 +219,22 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert output(task)["retry"] == false
   end
 
+  # A delegate's call an allow can answer stays held, and allow once is refused for it. Its
+  # call no rule names has neither, so the framework denies it at once (F-665).
   test "a delegate's headless session is not allowed once: it reads a hook's ask as a deny", c do
     Sessions.Table.update(c.sdb, c.row, role: "delegate")
-    {task, hold} = deny(c, "toolu_1", @star)
+    {task, hold} = deny(c, "toolu_1", "ls")
     assert {:refused, :headless} = allow_once(c, hold)
 
     assert {:ok, :denied} =
              Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "No."})
 
     assert output(task)["retry"] == false
+
+    {star_task, star} = deny(c, "toolu_2", @star)
+    assert output(star_task)["retry"] == false
+    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_2"}, scaled(10_000)
+    assert text =~ "no exact rule names it (star)"
+    assert {:refused, :not_held} = allow_once(c, star)
   end
 end
