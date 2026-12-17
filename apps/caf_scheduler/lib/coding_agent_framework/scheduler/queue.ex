@@ -18,7 +18,8 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     (its row's insert order), with no rotation and no aging.
   - **A heavy run's turn** (F-648, bounded by F-668's streak; `Schedule.tla`'s `TurnBars`).
     `turn`, the seq of the oldest heavy run waiting when its turn is owed (the `Scheduler`
-    says when: after `landing_run` landing grants in a row past it), ranks it just
+    says when: once a heavy run waiting here was passed by `landing_run` landing grants, as
+    the lease rows say, F-675), ranks it just
     after a person's main session, before every landing and delegate. While a turn is owed no
     landing is granted, and a landing so held back holds no unit from anyone.
   - **A kept slot** (F-438). A request is checked by its `check` units when it has them, else

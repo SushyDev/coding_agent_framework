@@ -2177,17 +2177,36 @@ any reply does (new-4).
     `TurnFree` and `Streak`, `LandingFirst`, `HeavyServed`). On one host with one slot,
     landings granted back to back gave heavy runs no grant for 90 minutes. F-648 gave a heavy
     run the turn after one landing grant, and also while it waited beside a landing's lease.
-    Now a waiting landing comes before every heavy run on its host. The host counts the
-    landing grants in a row while a heavy run waits there (its streak). After `landing_run` of
-    them (the instance's `parts.scheduler.landing_run`, 2 by default, at least 1), the next
-    grant there goes to the oldest heavy run waiting, before any other landing. A heavy run's
-    grant clears the streak, and so does a landing granted while no heavy run waits. The heavy
-    run with its turn is served right after `main`, holds its units from every other class,
-    and a landing held back holds none. The streak is in memory: a restart starts it at 0, so
-    a heavy run waiting through a restart may be passed by up to `landing_run` more landings. The
-    model checks `landing_run` 1 (`Turn`, `TurnFree`, `TurnPool`) and 2 (`Streak`). Breaks:
-    `LandingStarves` (a landing always first) passes a heavy run more than the bound;
+    Now a waiting landing comes before every heavy run on its host. A heavy run's streak is the
+    landing grants on its host since the last heavy grant that came after its first ask. Once
+    a heavy run waiting there has a streak of `landing_run` (the instance's
+    `parts.scheduler.landing_run`, 2 by default, at least 1), the next grant there goes to the
+    oldest heavy run waiting, before any other landing. The heavy run with its turn is served
+    right after `main`, holds its units from every other class, and a landing held back holds
+    none. The model checks `landing_run` 1 (`Turn`, `TurnFree`, `TurnPool`) and 2 (`Streak`).
+    Breaks: `LandingStarves` (a landing always first) passes a heavy run more than the bound;
     `TurnBeside` (F-648's turn beside a lease) passes a waiting landing with no streak.
+  - **The streak is in the lease rows** (F-675; `Schedule.tla`'s config `StreakRestart`,
+    `HeavyServed`). F-671 kept the streak in memory, so a restart started it at 0. An app that
+    restarts after each landing then let landings pass a waiting heavy run for ever at
+    `landing_run` 2. Now the streak is read from the lease rows: at its start the `Scheduler`
+    reads the last `landing_run` landing leases granted here since the last heavy lease
+    (`Table.landings/3`: `class`, `host`, `id`, `decided_at`; no new column). A stop's drain
+    keeps it too. A heavy run asked now counts the landing leases with a greater id. One that
+    carries an earlier first ask (`first:`, or a kept place's time) counts each landing granted
+    at that ms or after, through a restart or a stop. A tie counts, so its turn comes no later
+    than the bound. A landing granted after a restart but before a waiting heavy run asks again
+    still passes it: the `Scheduler` does not know of it yet. That grant counts in its streak,
+    so its turn comes as soon as it asks again. `HeavyServed` bounds the grants made while the
+    heavy run is queued here, across restarts. Break: `RestartResetsStreak` (a restart reads
+    only its own run's rows) passes a heavy run asking again a third time.
+    - **The race after a restart is accepted.** A heavy run starves only if a landing wins
+      that race after every restart. The embedding app bounds it by restarting rarely. A
+      durable job queue, where waiting requests are rows, would remove it.
+    - **A heavy grant on any host ends the streak** (a known looseness, kept from F-671). A
+      pool heavy run granted on another host does not serve the heavy run waiting here. So
+      that heavy run can be passed up to `landing_run` more times. The model places no heavy
+      run on another host.
     The streak is the host's own (F-661, shape `TurnPool`, `TurnFromHere`). Only a landing
     granted on that host counts. A landing the pool placed on another host takes no unit here.
     Free memory's 40% threshold "beside a landing" reads the landings' leases on this host.
@@ -2462,8 +2481,9 @@ any reply does (new-4).
       leases hold fewer than `reserve` units is granted at once. Else it waits for a landing to
       end or for a slot any class could take, and it holds that slot as before.
     - **With the turn** (F-668). A landing that fits in the kept units takes no unit a heavy
-      run could take. So a heavy run's turn holds it back from none, and its grant leaves the
-      streak as it is. Any other landing counts and is held back as before. `HeavyServed`,
+      run could take. So a heavy run's turn holds it back from none, and its grant counts in
+      no heavy run's streak. The streak is read from the rows (F-675), so such a lease's row
+      must say that it took a kept unit. Any other landing counts and is held back as before. `HeavyServed`,
       `LandingFirst` and `TurnFromHere` hold in both shapes. Breaks: `PoolIgnoresReserve` (a
       pool grant does not read the reserve) fails `ReserveKept`; `TurnHoldsReserve` (the turn
       holds back a landing that fits) fails `LandingFindsSlot`; `KeptPassesTurn` (a kept unit
