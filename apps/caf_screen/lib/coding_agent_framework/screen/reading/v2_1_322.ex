@@ -38,6 +38,13 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
   The box under a menu may hold a prompt suggestion, drawn dim (`ESC[2m` up to `ESC[0m`) after the
   prompt mark and its no-break space, as the placeholder is.
 
+  A session may draw a side panel at the screen's right (F-679's capture of a Bash permission
+  dialog beside it): an edge `│` in one column on every line, `✕` right of it on the first line,
+  "source: Current ▾" on the second, and the panel's own text under them. The main column's
+  rules end at the edge. That Bash dialog boxes its command, then a note ("<path> resolves
+  through a symlink to <path>, which is outside the allowed working directories"), each line
+  behind a left edge `│`, between rules of `╌`, and wraps its second option under its label.
+
   A new account's onboarding (F-499's captures, before the trust dialog) draws no rule and no
   box. Its theme picker: "Let's get started.", then its title, one line of help, a blank line,
   and its options one column in, each the marker or a space, then `✔` on the theme in use or a
@@ -102,6 +109,9 @@ defmodule CodingAgentFramework.Screen.Reading.V2_1_322 do
       # Not captured (F-233's new-1): modeled on the result line a captured prompt shows under
       # its echo, `  ⎿  ` and the text (the usage limit's notice).
       commands: %{"/reload-plugins" => ~r/\A  ⎿  Reloaded\b/u},
+      # A side panel at the screen's right (F-679's capture): its edge in one column on every
+      # line, `✕` alone right of it on the first line and its source picker on the second.
+      side_panel: %{edge: "│", close: "✕", source: ~r/\Asource: \S.* ▾\z/u},
       # A new account's onboarding screens (F-499), drawn with no box under them.
       first_run: [
         %{
