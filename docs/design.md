@@ -2479,9 +2479,12 @@ any reply does (new-4).
       the `Scheduler` stops `{:bad, :landing_reserve}`, so a workstation with one slot cannot
       keep one. As with `short:`, a waiting request of any other class holds no unit of the
       resource while the other classes' share is full: it could not take one. So the heavy run
-      with the turn never holds a kept unit from a landing.
+      with the turn never holds a kept unit from a landing (F-676, `HigherNeed`, shape
+      `ReserveMain`: a main session that takes a slot waits beside a heavy run's lease. Break
+      `HoldsFullShare`, where it holds the slot anyway, fails `LandingFindsSlot`).
     - **What a landing gets** (`LandingFindsSlot`). A landing that asks while the landings'
-      leases hold fewer than `reserve` units is granted at once. Else it waits for a landing to
+      leases hold fewer than `reserve` units is granted at once, after any main session that
+      can be granted now: that grant leaves the kept units. Else it waits for a landing to
       end or for a slot any class could take, and it holds that slot as before.
     - **With the turn** (F-668). A landing that fits in the kept units takes no unit a heavy
       run could take. So a heavy run's turn holds it back from none, and its grant counts in
