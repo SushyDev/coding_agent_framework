@@ -418,7 +418,10 @@ defmodule CodingAgentFramework.Config do
     for every class by default, the `landing` class's included, and an app whose landing gates
     queue behind long runs raises the landing's), `age` (or nil), and `short` (F-438, none by
     default): `%{resource: "slot", reserve: 1, under: 1_800_000}` keeps `reserve` units of
-    the resource for runs estimated under `under` ms (`Scheduler.Short`), and `place_keeps`
+    the resource for runs estimated under `under` ms (`Scheduler.Short`), and
+    `landing_reserve` (F-672, none by default): `%{resource: "slot", reserve: 1}` keeps
+    `reserve` units of the resource for landings (`Scheduler.Reserve`); refused beside a
+    `short` that names the same resource, as `{:scheduler, :landing_reserve}`, and `place_keeps`
     and `place_grace` (F-607): how many times in a row an ended wait's place is kept for an
     ask again under its place key (24 by default, a day of hour-long waits; 0 keeps none) and
     for how long after each wait ends (1 800 000 ms by default). An app that asks again
@@ -579,7 +582,7 @@ defmodule CodingAgentFramework.Config do
 
   alias CodingAgentFramework.Mains.Checkout
   alias CodingAgentFramework.Pool.{Place, Quiet}
-  alias CodingAgentFramework.Scheduler.{Queue, Short}
+  alias CodingAgentFramework.Scheduler.{Queue, Reserve, Short}
   alias CodingAgentFramework.Sessions.Dialog
 
   @enforce_keys [:home, :instance, :programs, :env]
@@ -1086,6 +1089,7 @@ defmodule CodingAgentFramework.Config do
       max_wait: :by_class,
       age: :ms_or_nil,
       short: :short,
+      landing_reserve: :landing_reserve,
       place_keeps: :count_or_zero,
       place_grace: :ms,
       landing_run: :count,
@@ -1179,6 +1183,10 @@ defmodule CodingAgentFramework.Config do
         bad = Enum.find(opts, fn {k, v} -> not typed?(Keyword.get(allowed, k), v) end) ->
           {part, elem(bad, 0)}
 
+        # F-672's new-2: the two reserves on one resource are not modeled yet.
+        part == :scheduler and not Reserve.shape?(opts[:landing_reserve], opts[:short]) ->
+          {part, :landing_reserve}
+
         true ->
           nil
       end
@@ -1226,6 +1234,7 @@ defmodule CodingAgentFramework.Config do
   defp typed?(:open_work, _v), do: false
   defp typed?(:ms_or_nil, v), do: v == nil or typed?(:ms, v)
   defp typed?(:short, v), do: Short.shape?(v)
+  defp typed?(:landing_reserve, v), do: Reserve.shape?(v, nil)
 
   defp typed?(:by_class, %{} = v),
     do:

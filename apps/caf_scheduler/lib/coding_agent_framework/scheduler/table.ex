@@ -28,6 +28,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
   wait kept its place, nil on every other row: the kept place is this row, so a restart keeps
   it (`place/4`). `end_asked` (F-465) is `"held"` once an operator's hold that
   asked `end` marked the lease: its job is to end, and `Jobs` reads the mark on its lease.
+  `in_reserve` (F-676) is true for a landing granted in the units kept for landings
+  (`Scheduler.Reserve.kept?/3`), nil on every other row: that grant passed no heavy run, so a
+  count of the landing grants in a row skips it.
 
   `host_holds` (F-465, `Pool.tla`'s `held`; F-624): one row per host an operator holds, with its
   `why`, `since` (ms) and `end_work` (1 when the hold asked its work to end). A row, so a
@@ -56,7 +59,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
 
   @columns ~w(id request_id outcome class module account units holder asked_at decided_at
               waited reason retry_at released_at released_by host needs lost_at run copy key
-              estimate short overrun unknown_since kept taken_by end_asked place)a
+              estimate short overrun unknown_since kept taken_by end_asked place in_reserve)a
   @holds ~w(host why since end_work)a
 
   @schema """
@@ -94,7 +97,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
     # F-465: why a hold asked this lease's work to end.
     "end_asked TEXT",
     # F-607: the place key an ended wait kept its place under.
-    "place TEXT"
+    "place TEXT",
+    # F-676: a landing granted in the units kept for landings.
+    "in_reserve INTEGER"
   ]
   # A request asked again is looked up by the place it took (F-452), and a new request under a
   # place key by the place its unit kept (F-607).
@@ -150,21 +155,32 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @doc """
   The units each resource's unreleased leases hold, as the rows say. For each `{:long, r}` key
   of `capacity` (F-438, `Scheduler.Short`), also the units of `r` the leases not taken as short
-  hold under that key: a lease with no estimate's `short` is long.
+  hold under that key: a lease with no estimate's `short` is long. For each `{:not_landing, r}`
+  key (F-672, `Scheduler.Reserve`), the units of `r` the leases of every class but landing
+  hold, pool grants on this host among them.
   """
-  @spec held(db, map) :: %{(String.t() | {:long, String.t()}) => non_neg_integer}
+  @spec held(db, map) :: %{
+          (String.t() | {:long, String.t()} | {:not_landing, String.t()}) => non_neg_integer
+        }
   def held(db, capacity \\ %{}) do
     long = for {{:long, r}, _} <- capacity, do: r
+    kept = for {{:not_landing, r}, _} <- capacity, do: r
 
     for lease <- unreleased(db),
         {resource, n} <- lease.units,
-        key <- [
-          resource
-          | if(resource in long and lease.short != true, do: [{:long, resource}], else: [])
-        ],
+        key <- [resource | shares(lease, resource, long, kept)],
         reduce: %{} do
       held -> Map.update(held, key, n, &(&1 + n))
     end
+  end
+
+  # The shares a lease's units of `resource` count in besides the resource itself.
+  defp shares(lease, resource, long, kept) do
+    long = if resource in long and lease.short != true, do: [{:long, resource}], else: []
+
+    if resource in kept and to_string(lease.class) != "landing",
+      do: [{:not_landing, resource} | long],
+      else: long
   end
 
   @doc """
@@ -188,12 +204,14 @@ defmodule CodingAgentFramework.Scheduler.Table do
   The landing leases granted on `host` since the last heavy lease, newest first, at most `n`,
   as `{id, decided_at}` (F-675, `Schedule.tla`'s `seen`): the heavy runs' streak, read at the
   `Scheduler`'s start. A lease the pool placed on another host is not `host`'s; a heavy lease
-  on any host ends the streak, as the `Scheduler`'s grant does.
+  on any host ends the streak, as the `Scheduler`'s grant does. A landing granted in the units
+  kept for landings (`in_reserve`, F-672) passed no heavy run, so it is skipped.
   """
   @spec landings(db, String.t(), pos_integer) :: [{pos_integer, integer}]
   def landings(db, host, n) do
     sql =
       "SELECT id, decided_at FROM leases WHERE outcome = 'granted' AND class = 'landing' AND " <>
+        "in_reserve IS NOT 1 AND " <>
         "(host IS NULL OR host = ?1) AND id > (SELECT COALESCE(MAX(id), 0) FROM leases " <>
         "WHERE outcome = 'granted' AND class = 'heavy') ORDER BY id DESC LIMIT ?2"
 
@@ -206,12 +224,13 @@ defmodule CodingAgentFramework.Scheduler.Table do
   (the units waiting requests of a higher class need, which they hold). Answers `{:ok, lease}`
   or `{:full, resource}`, the first resource that does not fit. A resource with no capacity
   never fits. The units checked are the request's `check` when it has one (a long run's,
-  with `{:long, r}`, F-438), else its `units`; the row keeps its `units`. `also` gets the new
+  with `{:long, r}`, F-438, and any but a landing's, with `{:not_landing, r}`, F-672), else
+  its `units`; the row keeps its `units`. `also` gets the new
   lease inside the same transaction: a lander row is marked granted with it (F-671), so a crash
   never leaves a lease its row does not name.
   """
   @spec grant(db, map, map, map, integer, (map -> term)) ::
-          {:ok, map} | {:full, String.t() | {:long, String.t()}}
+          {:ok, map} | {:full, String.t() | {:long | :not_landing, String.t()}}
   def grant(db, request, capacity, reserved, now, also \\ fn _lease -> :ok end) do
     Store.transaction(db, fn ->
       held = held(db, capacity)
@@ -455,7 +474,9 @@ defmodule CodingAgentFramework.Scheduler.Table do
         estimate: request[:estimate],
         short: flag(request[:short]),
         # F-452: a place key's count.
-        kept: request[:kept]
+        kept: request[:kept],
+        # F-676: granted in the units kept for landings, so it passed no heavy run.
+        in_reserve: flag(request[:in_reserve])
       ] ++ Enum.map(extra, fn {k, v} -> {k, Store.text(v)} end)
 
     [[id]] = Store.insert(db, "leases", fields, "RETURNING id")
@@ -491,7 +512,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
            else: (_ -> nil)
 
     short = if is_integer(row.short), do: row.short == 1
+    in_reserve = if is_integer(row.in_reserve), do: row.in_reserve == 1
 
-    %{row | units: units, holder: holder, needs: needs, short: short}
+    %{row | units: units, holder: holder, needs: needs, short: short, in_reserve: in_reserve}
   end
 end

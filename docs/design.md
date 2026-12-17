@@ -2464,8 +2464,8 @@ any reply does (new-4).
     most once in a row before it is long; it is short again only once its newest time is. The
     overrunning run itself counts as short for as long as it runs.
   - **A slot kept for landings** (F-672, `Schedule.tla`'s shapes `Reserve` and `ReserveTurn`;
-    modeled, not built). Local heavy runs, landings and pool grants on the workstation (F-619)
-    share its slots. A waiting landing holds the next free slot, but only from grants asked
+    built by F-676, `Scheduler.Reserve`). Local heavy runs, landings and pool grants on the
+    workstation (F-619) share its slots. A waiting landing holds the next free slot, but only from grants asked
     after it, so heavy runs and pool grants asked earlier can hold every slot, and the landing
     waits for one of them to end. The config's `parts.scheduler.landing_reserve`, per instance
     and none by default, is `%{resource: "slot", reserve: 1}`: the `short:` shape without
@@ -2474,16 +2474,20 @@ any reply does (new-4).
       while that class's leases, with it, hold no more than the capacity less `reserve`. A pool
       grant on the workstation is checked the same way as a local heavy run. The code checks
       it as `short:` is checked: one more resource, `{:not_landing, resource}`, with that smaller
-      capacity, named by every non-landing request beside the resource itself. Out of shape,
-      or with `reserve` at or over the capacity, the `Scheduler` stops `{:bad,
-      :landing_reserve}`, so a workstation with one slot cannot keep one.
+      capacity, named by every non-landing request beside the resource itself. `Table.held/2`
+      counts it by each lease's class. Out of shape, or with `reserve` at or over the capacity,
+      the `Scheduler` stops `{:bad, :landing_reserve}`, so a workstation with one slot cannot
+      keep one. As with `short:`, a waiting request of any other class holds no unit of the
+      resource while the other classes' share is full: it could not take one. So the heavy run
+      with the turn never holds a kept unit from a landing.
     - **What a landing gets** (`LandingFindsSlot`). A landing that asks while the landings'
       leases hold fewer than `reserve` units is granted at once. Else it waits for a landing to
       end or for a slot any class could take, and it holds that slot as before.
     - **With the turn** (F-668). A landing that fits in the kept units takes no unit a heavy
       run could take. So a heavy run's turn holds it back from none, and its grant counts in
-      no heavy run's streak. The streak is read from the rows (F-675), so such a lease's row
-      must say that it took a kept unit. Any other landing counts and is held back as before. `HeavyServed`,
+      no heavy run's streak. The streak is read from the rows at a start (F-675), so such a
+      lease's row is marked `in_reserve`, and `Table.landings/3` skips it. Any other landing
+      counts and is held back as before. `HeavyServed`,
       `LandingFirst` and `TurnFromHere` hold in both shapes. Breaks: `PoolIgnoresReserve` (a
       pool grant does not read the reserve) fails `ReserveKept`; `TurnHoldsReserve` (the turn
       holds back a landing that fits) fails `LandingFindsSlot`; `KeptPassesTurn` (a kept unit
@@ -2500,7 +2504,10 @@ any reply does (new-4).
       long run, which `ShortSlot.tla`'s `ShortRunsServed` forbids. The price is that long heavy
       runs and pool grants get the capacity less both reserves: one at a time on three slots.
       The two reserves together must leave a long non-landing run at least one unit. This
-      combined rule is not modeled yet (F-672's new-2).
+      combined rule is not modeled yet (F-672's new-2), so until it is, `short:` and
+      `landing_reserve` on the same resource are refused: the `Scheduler` stops `{:bad,
+      :landing_reserve}`, and the config refuses `{:bad, :parts, {:scheduler,
+      :landing_reserve}}`. On different resources both may be set.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
     its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
