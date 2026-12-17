@@ -282,6 +282,26 @@
 (* before F-661). The lander rows a landing asks with (F-668) are          *)
 (* Lander.tla's; here a landing is one request of its class.               *)
 (*                                                                         *)
+(* A slot kept for landings (F-672, shape "Reserve": two slots, one kept,  *)
+(* a heavy run the pool placed on this workstation, a local heavy run and  *)
+(* two landings; "ReserveTurn": one heavy run and three landings on the    *)
+(* same slots). Before it, the slots were shared: a landing held a         *)
+(* unit only once it waited, so heavy runs and pool grants asked before it *)
+(* could take every slot. Now LandingReserve units of the slot are kept:   *)
+(* a grant of any other class takes a slot only while the other classes'  *)
+(* leases, with it, hold no more than the capacity less LandingReserve     *)
+(* (KeepsReserve, ReserveKept), a pool grant here as a local run does. So  *)
+(* a landing that asks while the landings' leases hold fewer than          *)
+(* LandingReserve can be granted at once (LandingFindsSlot), and else it   *)
+(* waits for a landing or a slot any class could take. A landing that fits *)
+(* in the kept units takes no unit a heavy run could take: the turn holds  *)
+(* it back from none, and it adds nothing to the streak (Insert), so       *)
+(* HeavyServed, LandingFirst and TurnFromHere hold as before. Breaks:      *)
+(* PoolIgnoresReserve (a pool grant here does not read the reserve) fails  *)
+(* ReserveKept; TurnHoldsReserve (the turn holds back a landing that fits  *)
+(* in the kept units) fails LandingFindsSlot; KeptPassesTurn (with a kept  *)
+(* unit, no turn holds a landing back) fails HeavyServed.                  *)
+(*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
 (* is units of a resource counted against a capacity, held as long as a    *)
@@ -332,7 +352,7 @@ CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                      \* "TurnFree", "TurnPool" or "Streak"
+                      \* "TurnFree", "TurnPool", "Streak", "Reserve" or "ReserveTurn"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -379,13 +399,16 @@ Breaks == {
     "LandingStarves",     \* a landing always ranks first: no heavy run's turn (F-648)
     "CpuCutsAged",        \* the cpu line bars a heavy run however long it waited (F-648)
     "AwayCounts",         \* a landing granted on another host counts in the streak here (F-661)
-    "TurnBeside"          \* a heavy run waiting beside a landing's lease has the turn (F-648)
+    "TurnBeside",         \* a heavy run waiting beside a landing's lease has the turn (F-648)
+    "PoolIgnoresReserve", \* a pool grant on this workstation does not read the landings' kept unit (F-672)
+    "TurnHoldsReserve",   \* the turn holds back a landing that fits in the kept unit (F-672)
+    "KeptPassesTurn"      \* with a kept unit, the turn holds no landing back (F-672)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                  "TurnFree", "TurnPool", "Streak"}
+                  "TurnFree", "TurnPool", "Streak", "Reserve", "ReserveTurn"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -393,6 +416,9 @@ Landing == 2
 Delegate == 3
 Heavy == 4
 Classes == {Main, Landing, Delegate, Heavy}
+
+\* The shapes with a slot kept for landings (F-672).
+Reserving == {"Reserve", "ReserveTurn"}
 
 Resources == {"seat", "slot", "lock"}
 Need(seat, slot, lock) == [seat |-> seat, slot |-> slot, lock |-> lock]
@@ -463,21 +489,46 @@ Table ==
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "Reserve" (F-672): a heavy run the pool placed on this workstation (WsPool),
+      \* a local heavy run, and two landings, each of its own project, on two
+      \* slots with one kept: the heavy runs asked first take no kept slot.
+      [] Shape = "Reserve" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "ReserveTurn" (F-672): one heavy run and three landings on the same two
+      \* slots, the kept slot beside the turn: the second landing passes the heavy
+      \* run, and the third fits in the kept slot during its turn, or would pass
+      \* it a second time.
+      [] Shape = "ReserveTurn" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
 \* waits for the lock, and a delegate must not take the slot it needs.
 \* "Turn" and "TurnFree" have two, so two landings could hold at once.
-Capacity == [seat |-> 1, slot |-> IF Shape \in {"Hold", "Turn", "TurnFree"} THEN 2 ELSE 1, lock |-> 1]
+\* "Reserve" and "ReserveTurn" have two, one of them kept for landings.
+Capacity == [seat |-> 1, slot |-> IF Shape \in {"Hold", "Turn", "TurnFree"} \cup Reserving THEN 2 ELSE 1,
+             lock |-> 1]
+\* The slots kept for landings (F-672): the config's `landing_reserve`, none
+\* by default; "Reserve" and "ReserveTurn" check 1.
+LandingReserve == IF Shape \in Reserving THEN 1 ELSE 0
 \* Whether the queue is served before time passes (F-648): in "Turn" `cpu`
 \* changes, in "TurnFree" `free`, each with the turn; two shapes keep each small.
 \* "TurnPool" (F-661) and "Streak" (F-668) have one slot here, and neither changes.
 \* The landing grants in a row a heavy run waits through (F-668): the
 \* config's, 2 by default; "Streak" checks 2 and the other shapes 1.
 LandingRun == IF Shape = "Streak" THEN 2 ELSE 1
-Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak"}
+Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak"} \cup Reserving
 \* A request the pool placed on another host (F-661): its lease is a row of
 \* this table, as the code's is, and holds none of this host's units.
 Away(r) == Shape = "TurnPool" /\ r = 1
+\* A request the pool placed on this workstation (F-619, F-672): its lease
+\* takes a slot from the same ledger as a local heavy run's.
+WsPool(r) == Shape = "Reserve" /\ r = 1
 
 Reqs == 1..Len(Table)
 
@@ -630,14 +681,40 @@ LandingHolds ==
     THEN \E i \in Ids : ~Released(i) /\ Table[leases[i].req].class = Landing
     ELSE LandingHere
 HeavyWaits == \E h \in Queued : Table[h].class = Heavy
+\* The units of x the unreleased leases of landings hold (`landing` TRUE), or
+\* of every other class (FALSE) (F-672).
+HeldByLanding(x, landing) ==
+    LET f[k \in 0..Len(leases)] ==
+          IF k = 0 THEN 0
+          ELSE f[k - 1] + (IF ~Released(k) /\ (Table[leases[k].req].class = Landing) = landing
+                           THEN leases[k].units[x] ELSE 0)
+    IN f[Len(leases)]
+\* r, a landing, fits in the kept slots (F-672): the landings' leases, with
+\* it, hold no more than LandingReserve, so it takes no slot another class
+\* could take.
+InReserve(r) ==
+    /\ LandingReserve > 0 /\ Table[r].class = Landing
+    /\ HeldByLanding("slot", TRUE) + Table[r].units["slot"] <= LandingReserve
+\* r leaves the kept slots (F-672): a landing may take them; a grant of any
+\* other class takes a slot only while the other classes' leases, with it,
+\* hold no more than the capacity less LandingReserve.
+KeepsReserve(r) ==
+    \/ Table[r].class = Landing
+    \/ HeldByLanding("slot", FALSE) + Table[r].units["slot"] <= Capacity["slot"] - LandingReserve
 \* A heavy run's turn (F-668): LandingRun landings were granted here in a row
 \* while a heavy run waited, and one still waits: no landing is granted until
 \* a heavy run is. Under TurnBeside, F-648's turn: a heavy run waiting beside
 \* a landing's lease has it too.
 TurnOwed == HeavyWaits /\ (streak >= LandingRun \/ (Break = "TurnBeside" /\ LandingHolds))
 \* The design holds a landing back for the turn; under LandingStarves the
-\* grant does not, and the landing holds its units as before.
-TurnBars(r) == Table[r].class = Landing /\ TurnOwed
+\* grant does not, and the landing holds its units as before. A landing that
+\* fits in the kept slots is held back from none (F-672): no heavy run could
+\* take them. Under TurnHoldsReserve it is; under KeptPassesTurn a kept slot
+\* turns the turn off.
+TurnBars(r) ==
+    /\ Table[r].class = Landing /\ TurnOwed
+    /\ ~InReserve(r) \/ Break = "TurnHoldsReserve"
+    /\ ~(Break = "KeptPassesTurn" /\ LandingReserve > 0)
 HeldBack(r) == TurnBars(r) /\ Break # "LandingStarves"
 \* r, queued, waited half its deadline or more (its timer counts down).
 Aged(r) == InQueue(r) /\ wait[r] > 0 /\ 2 * wait[r] <= MaxWait
@@ -665,8 +742,9 @@ SameUnit(r) ==
 Leaves(r, held(_)) ==
     \A x \in Resources : held(x) + Table[r].units[x] + HigherNeed(x, Table[r].class) <= Capacity[x]
 
-\* The design's own reading of whether r may be granted now.
-Fits(r) == Leaves(r, Held)
+\* The design's own reading of whether r may be granted now: its units fit,
+\* and it leaves the landings' kept slots (F-672).
+Fits(r) == Leaves(r, Held) /\ KeepsReserve(r)
 \* A landing passes `severe` too: a memory stall never refuses it (F-648).
 SevereBars(r) == pressure = "severe" /\ Table[r].class \notin {Main, Landing}
 HighBars(r) == pressure = "high" /\ Table[r].class = Heavy /\ ~CpuPass(r)
@@ -682,6 +760,7 @@ GrantFits(r) ==
            \A x \in Resources : Held(x) + Table[r].units[x] <= Capacity[x]
       [] Break = "Piecemeal" ->
            \E x \in Resources : Table[r].units[x] > 0 /\ Held(x) + Table[r].units[x] <= Capacity[x]
+      [] Break = "PoolIgnoresReserve" /\ WsPool(r) -> Leaves(r, Held)
       [] OTHER -> Fits(r)
 
 \* What the grant takes: all of r's units, or under Piecemeal what is free now.
@@ -959,7 +1038,8 @@ Receive(r) ==
 \* A landing's grant while a heavy run waits adds one to the streak, and one
 \* while none waits starts it again at 0; a heavy run's grant clears it: its
 \* turn came (F-668). Only a landing granted on this host counts (F-661);
-\* under AwayCounts any landing does.
+\* under AwayCounts any landing does. A landing that fits in the kept slots
+\* passes no heavy run, so it adds nothing (F-672).
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
@@ -976,7 +1056,9 @@ Insert(r) ==
         /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
         /\ streak' = CASE c = Heavy -> 0
                        [] c = Landing /\ (~Away(r) \/ Break = "AwayCounts") ->
-                            IF \E h \in Queued : Table[h].class = Heavy THEN streak + 1 ELSE 0
+                            IF ~HeavyWaits THEN 0
+                            ELSE IF InReserve(r) THEN streak
+                            ELSE streak + 1
                        [] OTHER -> streak
         /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
@@ -1439,6 +1521,21 @@ TurnFromHere ==
          => /\ Len(leases) >= LandingRun
             /\ \A j \in (Len(leases) - LandingRun + 1)..Len(leases) :
                  Table[leases[j].req].class = Landing /\ ~Away(leases[j].req)]_vars
+
+\* The landings' kept slots are kept (F-672): the leases of every class but
+\* landing, a pool grant on this workstation's among them, never hold more
+\* slots than the capacity less LandingReserve.
+ReserveKept == HeldByLanding("slot", FALSE) <= Capacity["slot"] - LandingReserve
+
+\* A landing that asks while a kept slot is free is granted at once (F-672):
+\* while a landing waits here and fits in the kept slots, some landing here
+\* can be granted now, and the queue is served before time passes (Served),
+\* so it is granted before its wait runs down at all. Only budget and pressure
+\* could hold it, and in shape "Reserve" neither changes.
+LandingFindsSlot ==
+    \A l \in Queued :
+        (Table[l].class = Landing /\ ~Away(l) /\ caller[l] = "waits" /\ InReserve(l))
+            => \E k \in Queued : Table[k].class = Landing /\ GrantNow(k)
 
 \* A heavy run is never refused at its deadline while the design would grant
 \* it (F-648): `high` from the cpu line alone does not hold it once it waited
