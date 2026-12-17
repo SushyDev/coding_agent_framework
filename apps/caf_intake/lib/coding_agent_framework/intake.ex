@@ -158,6 +158,20 @@ defmodule CodingAgentFramework.Intake do
   @prune_every 60_000
   @prune_batch 200
   @stop_deadline 570_000
+  # How long an allow once's grant waits to be spent (F-660). The retry reaches the model at
+  # once, and it makes the call again in its next reply, so this leaves a slow reply room and
+  # keeps an unspent grant short. Not measured.
+  @grant_deadline 120_000
+  # The `PreToolUse` answer of a call a grant names: Claude Code 2.1.322 shows a hook's ask as the
+  # permission prompt in an interactive auto mode session, in place of the classifier (F-659),
+  # and a person at the pane reads the reason.
+  @once_ask JSON.encode!(%{
+              "hookSpecificOutput" => %{
+                "hookEventName" => "PreToolUse",
+                "permissionDecision" => "ask",
+                "permissionDecisionReason" => "The operator allowed this call once."
+              }
+            })
   # Claude Code 2.1.322 honors this many Stop blocks in a row and overrides the next (F-157).
   @stop_cap 8
   # The waiter hook's `timeout` (s), and Intake's deadline 2 minutes under it.
@@ -254,7 +268,8 @@ defmodule CodingAgentFramework.Intake do
   `CodingAgentFramework.Mailbox.tool_context/6`; `settle` settles them, such as
   `CodingAgentFramework.Mailbox.settle_tool_context/4`, run in a
   process of its own; it makes each `PreToolUse` a hold, with or without `pre_tool_use:`),
-  `tool_deadline:` (ms each of the three is waited for, under 8.5 s),
+  `tool_deadline:` (ms each of the three is waited for, under 8.5 s), `grant_deadline:` (ms an
+  allow once's grant waits to be spent, #{@grant_deadline} by default),
   `waiter_deadline:` (ms a waiter is held, under the waiter hook's
   `timeout`; 7,080,000 by default, under `waiter_hook/5`'s 7,200 s), `beat:` (ms between a
   waiter's heartbeats, 5,000 by default), `agent:` (`fun(account, session_id) -> name | nil`,
@@ -556,8 +571,14 @@ defmodule CodingAgentFramework.Intake do
   @doc """
   Answers held row `id` with `decision`. A `PermissionRequest`'s: `:allow`, `{:allow,
   updated_permissions}` (for "don't ask again") or `{:deny, message}`; a person may have
-  answered the dialog first, which a later read shows. A `PermissionDenied`'s: `:retry` or
-  `:no_retry`. A `Stop` waiting on a person at Claude
+  answered the dialog first, which a later read shows. A `PermissionDenied`'s: `:retry`,
+  `:no_retry` or `:retry_once` (F-660, `model/tla/BlockedCall.tla`'s `AllowOnce`): a retry
+  that stores a one-use grant for the call's session, subagent, tool and whole input, which
+  this process keeps in memory until `grant_deadline:`. The call made again is answered as
+  without it unless the app's callback passes, allows or asks: then its `PreToolUse` is
+  answered `ask` (actor `once`), and its `PermissionRequest` `allow` (actor `once`), which
+  spends the grant. A second identical call finds none. Refused `:pre_tool_use_not_held`
+  without the `pre_tool_use:` callback, since no `PreToolUse` would come. A `Stop` waiting on a person at Claude
   Code's cap (`prompt` `stop_cap`): `:go_on`, the last block Claude Code honors, with the
   callback's reason, or `:end`, which lets the turn end. Returns `{:ok, :sent}` once the
   response is written. A row that is not `held` for that answer is refused with
@@ -568,6 +589,14 @@ defmodule CodingAgentFramework.Intake do
           {:ok, :sent} | {:refused, term} | {:unknown, term}
   def answer(intake, id, decision, opts \\ []),
     do: call(intake, {:answer, id, decision, Keyword.get(opts, :by)}, opts)
+
+  @doc """
+  Whether this `Intake` holds each `PreToolUse`: `{:ok, true}` with the app's `pre_tool_use:`
+  callback. Allow once (`answer/4`'s `:retry_once`) needs it.
+  """
+  @spec pre_tool_use?(GenServer.server(), keyword) ::
+          {:ok, boolean} | {:refused, term} | {:unknown, term}
+  def pre_tool_use?(intake, opts \\ []), do: call(intake, :pre_tool_use?, opts)
 
   @doc """
   Pauses an agent's or a project's turn ends: `scope` is `{:agent, name}` or `{:project,
@@ -739,6 +768,11 @@ defmodule CodingAgentFramework.Intake do
             stop: Keyword.get(opts, :stop_deadline, @stop_deadline)
           },
           beat: Keyword.get(opts, :beat, @beat),
+          # F-660: {account, session, subagent, tool, input} -> an allow once's grant, %{call,
+          # deadline, ref}: `call` the `tool_use_id` its `ask` went to, nil while it is free.
+          # Kept in memory: a restart drops it, and the call meets the classifier again.
+          grants: %{},
+          grant_deadline: Keyword.get(opts, :grant_deadline, @grant_deadline),
           # {account, session_id} -> the key of the session's waiter
           waiters: %{},
           pre_tool_use: Keyword.get(opts, :pre_tool_use),
@@ -819,8 +853,25 @@ defmodule CodingAgentFramework.Intake do
     end
   end
 
+  defp handle_request(:pre_tool_use?, _from, state),
+    do: {:reply, {:ok, state.pre_tool_use != nil}, state}
+
   defp handle_request({:answer, id, decision, by}, from, state) do
     case state.holds[id] do
+      # BlockedCall.tla's AllowOnce: the grant is stored in the same step as the retry's answer,
+      # so the call made again finds it.
+      %{kind: :denied} = hold when decision == :retry_once ->
+        with true <- state.pre_tool_use != nil or {:refused, :pre_tool_use_not_held},
+             {:ok, key} <- denied_call(state, id, hold),
+             {:ok, body} <- denied_response(:retry),
+             {:ok, state} <- decide(state, id, body, by) do
+          state = put_grant(state, key)
+          {:noreply, put_in(state.holds[id][:from], from)}
+        else
+          {:refused, _} = refused -> {:reply, refused, state}
+          _ -> {:reply, {:refused, {:not_held, hold_of(state, id)}}, state}
+        end
+
       %{kind: :stop, cap: true} = hold
       when decision in [:go_on, :end] and not is_map_key(hold, :deciding) ->
         cap_answer(state, id, hold, {decision, by || "person"}, from)
@@ -1083,8 +1134,15 @@ defmodule CodingAgentFramework.Intake do
         cue(state, account, [id])
         wait = state.deadlines[kind] + @margins[kind]
         state = put_in(state.holds[id], hold)
-        # The pass goes to the plug before this reply, so it is the first message it reads.
-        state = if state.draining, do: drain_hold(state, id, hold), else: state
+        # The pass, or a grant's allow, goes to the plug before this reply, so it is the first
+        # message it reads.
+        state =
+          cond do
+            state.draining -> drain_hold(state, id, hold)
+            kind == :permission -> spend_grant(state, id, row)
+            true -> state
+          end
+
         {:reply, {:ok, {:held, id, hold.ref, wait}}, state}
 
       {:new, id} ->
@@ -1450,39 +1508,28 @@ defmodule CodingAgentFramework.Intake do
   # (F-458): every end before a decision is handed to the plug puts them back, since nothing of
   # them was written.
   def handle_info({:tool_answer, id, answer}, state) do
-    {answer, ids, problem} =
-      case answer do
-        {:carried, answer, ids, problem} -> {answer, ids, problem}
-        answer -> {answer, [], nil}
-      end
-
     hold = state.holds[id]
 
-    case {hold, hold && tool_answer(hold.kind, answer)} do
-      # A decision after the deadline, or for a request gone: dropped, never sent (LateDropped).
-      {nil, _} ->
-        settle_tool_context(state, ids, :put_back)
-        {:noreply, state}
-
-      {%{deciding: true}, _} ->
-        settle_tool_context(state, ids, :put_back)
-        {:noreply, state}
-
-      {hold, :pass} ->
-        settle_tool_context(state, ids, :put_back)
-        {:noreply, release(state, id, hold, "passed", problem: problem)}
-
-      # An answer out of shape is no decision, and its row says why.
-      {hold, {:refused, why}} ->
-        settle_tool_context(state, ids, :put_back)
-        {:noreply, release(state, id, hold, "passed", problem: why)}
-
-      {_, {:decision, body}} ->
-        case decide(state, id, body, "app", problem) do
-          {:ok, state} when ids != [] -> {:noreply, put_in(state.holds[id][:tool_context], ids)}
-          {:ok, state} -> {:noreply, state}
-          :not_held -> {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
+    # BlockedCall.tla's GrantAsk: a plain answer of the app's callback, for a call a free grant
+    # names, becomes `ask`, which sends the call to the permission prompt in place of the
+    # classifier. A deny or a correction is the callback's own, and the grant stays free.
+    case grant_for(state, hold, answer) do
+      {:ok, key, call} ->
+        case decide(state, id, @once_ask, "once") do
+          {:ok, state} -> {:noreply, put_in(state.grants[key].call, call)}
+          :not_held -> {:noreply, state}
         end
+
+      :none ->
+        tool_answered(state, id, hold, answer)
+    end
+  end
+
+  def handle_info({:grant_expire, key, ref}, state) do
+    case state.grants[key] do
+      # BlockedCall.tla's GrantExpire: an unspent grant is dropped at its bound.
+      %{ref: ^ref} -> {:noreply, %{state | grants: Map.delete(state.grants, key)}}
+      _ -> {:noreply, state}
     end
   end
 
@@ -1611,6 +1658,100 @@ defmodule CodingAgentFramework.Intake do
 
   defp decided(_state, {:ok, state}), do: state
   defp decided(state, :not_held), do: state
+
+  # The app's callback's answer to a tool hold, with the `now` rows it carried (F-458).
+  defp tool_answered(state, id, hold, answer) do
+    {answer, ids, problem} =
+      case answer do
+        {:carried, answer, ids, problem} -> {answer, ids, problem}
+        answer -> {answer, [], nil}
+      end
+
+    case {hold, hold && tool_answer(hold.kind, answer)} do
+      # A decision after the deadline, or for a request gone: dropped, never sent (LateDropped).
+      {nil, _} ->
+        settle_tool_context(state, ids, :put_back)
+        {:noreply, state}
+
+      {%{deciding: true}, _} ->
+        settle_tool_context(state, ids, :put_back)
+        {:noreply, state}
+
+      {hold, :pass} ->
+        settle_tool_context(state, ids, :put_back)
+        {:noreply, release(state, id, hold, "passed", problem: problem)}
+
+      # An answer out of shape is no decision, and its row says why.
+      {hold, {:refused, why}} ->
+        settle_tool_context(state, ids, :put_back)
+        {:noreply, release(state, id, hold, "passed", problem: why)}
+
+      {_, {:decision, body}} ->
+        case decide(state, id, body, "app", problem) do
+          {:ok, state} when ids != [] -> {:noreply, put_in(state.holds[id][:tool_context], ids)}
+          {:ok, state} -> {:noreply, state}
+          :not_held -> {:noreply, tap(state, &settle_tool_context(&1, ids, :put_back))}
+        end
+    end
+  end
+
+  # An allow once's grant (F-660, `BlockedCall.tla`). Its key names the call as the denial's
+  # post did: the session, a subagent's id, the tool and its whole input.
+  defp grant_key(account, session, event),
+    do: {account, session, event["agent_id"], event["tool_name"], event["tool_input"]}
+
+  # The call of a held denial, read from its row: the hold keeps no data of its own.
+  defp denied_call(state, id, hold) do
+    with [%{data: data}] when is_binary(data) <- Table.rows_by_id(state.db, [id]),
+         {:ok, %{"tool_name" => tool} = event} when is_binary(tool) <- JSON.decode(data) do
+      {:ok, grant_key(hold.account, hold.session, event)}
+    else
+      _ -> {:refused, :no_call}
+    end
+  end
+
+  # A grant replaces an older one of the same call, whose timer is canceled.
+  defp put_grant(state, key) do
+    with %{ref: _} = old <- state.grants[key], do: Process.cancel_timer(old.timer)
+    ref = make_ref()
+    timer = Process.send_after(self(), {:grant_expire, key, ref}, state.grant_deadline)
+    grant = %{call: nil, deadline: now() + state.grant_deadline, ref: ref, timer: timer}
+    put_in(state.grants[key], grant)
+  end
+
+  # The free grant a tool hold's plain answer turns into `ask`, with the call it binds to. The
+  # deadline is read too, since the expiry's message may still wait behind this one.
+  defp grant_for(state, %{kind: :tool, data: data} = hold, answer)
+       when answer in [:pass, :allow, :ask] and not is_map_key(hold, :deciding) do
+    with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(data || ""),
+         key = grant_key(hold.account, hold.session, event),
+         %{call: nil, deadline: deadline} <- state.grants[key],
+         true <- now() < deadline do
+      {:ok, key, call}
+    else
+      _ -> :none
+    end
+  end
+
+  defp grant_for(_state, _hold, _answer), do: :none
+
+  # BlockedCall.tla's GrantSpend: the asked call's PermissionRequest is allowed and its grant
+  # dropped in the same step, so no second call is allowed by it.
+  defp spend_grant(state, id, row) do
+    hold = state.holds[id]
+
+    with {:ok, %{"tool_use_id" => call} = event} <- JSON.decode(row.data || ""),
+         key = grant_key(hold.account, hold.session, event),
+         %{call: ^call, deadline: deadline} = grant <- state.grants[key],
+         true <- now() < deadline,
+         {:ok, body} <- permission_response(:allow),
+         {:ok, state} <- decide(state, id, body, "once") do
+      Process.cancel_timer(grant.timer)
+      %{state | grants: Map.delete(state.grants, key)}
+    else
+      _ -> state
+    end
+  end
 
   defp unwatch(%{wmon: wmon} = hold) do
     Process.demonitor(wmon, [:flush])

@@ -1543,6 +1543,26 @@ the denial stands and nothing is claimed, so its refusal row may still be allowe
 F-490e, `"allow"` writes a rule that stays, listed and removable, as `allow_action`'s does;
 the one-use token and the once rule's removal are F-490e's.
 
+F-660: allow once lets a held denial's call run once with no rule written (`BlockedCall.tla`'s
+`AllowOnce`, `GrantAsk`, `GrantSpend`, `GrantExpire`; invariants `OnceWritesNoRule`,
+`OnceSettlesOne`, `OnceInBound`). It serves the call no narrow rule names, such as a command
+with a `*`. F-659 measured the path on 2.1.322: in an interactive auto mode session a
+`PreToolUse` `ask` raises the permission prompt in place of the classifier, and that prompt's
+`PermissionRequest` `allow` runs the call and writes no rule. `Refusals.decide_held/6` with
+`:allow_once` claims `allow:<refusal_id>` as an allow does, and `Intake.answer/4` with
+`:retry_once` answers the hold `retry` and keeps a grant in `Intake`'s memory, keyed by the
+call's account, session, agent, tool and whole input. The grant is spent once, by the first
+matching call (the held `PreToolUse` above), and dropped unspent at its bound (120 s, the
+`Intake` option `grant_deadline:`) or when `Intake` restarts; a second identical call meets
+the classifier again. The answer is `{:ok, :allowed_once}`, or refused, in this order:
+`:classifier_only` or `:input_cut` (`Rule.once/1`, from the call alone), `:headless` (a
+delegate's headless session reads a hook's `ask` as a deny), the claim's refusals, and
+`:pre_tool_use_not_held` (an `Intake` started with no `pre_tool_use:` callback, which then frees
+the claim). A `denied` prompt offers `~w(allow allow_once deny)` and carries `once` beside
+`rule`: `:ok`, `{:refused, :classifier_only | :input_cut | :pre_tool_use_not_held}`, or
+`{:unknown, reason}` when `Intake` did not answer; every other kind carries `nil`. Its
+`"allow_once"` answers as `decide_held/6` does. The parent's notice still offers only deny.
+
 F-500: an `"allow"` with no read-back by its bound (30 s, the `Prompts` option `read_back:`)
 answers the hold no retry at once (`BlockedCall.tla`'s `GiveUp`, checked by
 `DecidedSettles`). The denial stands, the rule stays written and listed, and the answer is
@@ -1554,12 +1574,16 @@ its reason.
 
 **A denial only a deny can answer** (F-665, `DenyOnly.tla`). A held denial is deny-only when
 every choice but a deny is refused by that choice's own check, from the call and from facts
-fixed before the hold (`Refusals.deny_only/3`). Today the one other choice is `"allow"`, and
-its check refuses `Rule.verdict/1`'s `:classifier_only`, `:input_cut` and `{:no_narrow_rule,
-reason}`, and `:classifier_holds` (the call's exact rule was read back before the call was
-denied, and not removed by then). The allow's checks of the agent's state (`:shared_directory`,
-`:tracked`, a rule still waiting on its read-back) can change while the hold waits, so they
-leave the prompt open. Once allow once is built (F-660), its own check must refuse too.
+fixed before the hold (`Refusals.deny_only/3`). The other choices are `"allow"` and
+`"allow_once"` (F-660). The allow's check refuses `Rule.verdict/1`'s `:classifier_only`,
+`:input_cut` and `{:no_narrow_rule, reason}`, and `:classifier_holds` (the call's exact rule was
+read back before the call was denied, and not removed by then). Allow once's check refuses
+`Rule.once/1`'s `:classifier_only` and `:input_cut`, and a delegate's headless session. So a
+call that only lacks a narrow rule, or that the classifier held under its rule, is deny-only in
+a delegate's session and a prompt in an interactive one. The allow's checks of the agent's state
+(`:shared_directory`, `:tracked`, a rule still waiting on its read-back) can change while the
+hold waits, so they leave the prompt open. Allow once's `:pre_tool_use_not_held` is a fact of
+`Intake`, not of the call, so it is not read here either.
 
 Such a hold is never a prompt. `Prompts` leaves it out of every read by the same verdict (its
 `refusals_db:` option), so no card opens and no parent is asked. `Refusals` denies it as soon
@@ -5261,6 +5285,11 @@ section.
   Its `data`, the tool's input, stays empty until a decision is taken, since `Transcripts`
   holds the input (F-121's new-4).
   A second post of the key answers the row's decision, or an empty body.
+  An allow once's grant (F-660, "A blocked call") answers before the app's: where the app's
+  callback passes, allows or asks a call whose session, agent, tool and whole input match an
+  unasked grant, the hook answers `ask`, actor `once`, and binds the grant to the call's
+  `tool_use_id`. That call's `PermissionRequest` is answered `allow`, actor `once`, and the
+  grant is spent. A deny or a correction from the app wins, and the grant stays until its bound.
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold
   of its own kind, asked as a `PreToolUse` is, under the same `tool_deadline` and 10 s timeout.
   The call has already run; the answer changes what the model reads of it. `{:replace,

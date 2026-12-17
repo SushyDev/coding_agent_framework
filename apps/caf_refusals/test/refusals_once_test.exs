@@ -1,0 +1,240 @@
+defmodule CodingAgentFramework.RefusalsOnceTest do
+  @moduledoc """
+  The operator's allow once of a held classifier's denial (F-660, `BlockedCall.tla`'s
+  `AllowOnce`, `GrantAsk`, `GrantSpend` and `GrantExpire`) over its real sources: a real
+  `Intake`, which holds each hook post as Claude Code sends it, real `Acts`, the agent rows
+  `Sessions` keeps, and the test's own git checkout. The test plays Claude Code's posts: the
+  denial, then the retried call's `PreToolUse` and `PermissionRequest`, as F-659 measured them
+  on 2.1.322 in an interactive auto mode session. Each step waits on an announced event: an
+  intake cue or the hook's response.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Acts, Intake, Refusals}
+  alias CodingAgentFramework.Refusals.{Rule, Settings}
+  alias CodingAgentFramework.Sessions
+
+  @secret "s3cr3t"
+  # A command no rule names: `Refusals.Rule.text/1` refuses it `{:no_narrow_rule, :star}`.
+  @star "rm -f build/*.log"
+
+  defmodule Box do
+    @moduledoc false
+    # A `Mailbox` whose `notify/4` tells the test of every notice.
+    def notify(test, to, text, opts) do
+      send(test, {:notice, to, text, opts[:key]})
+      {:ok, {:queued, 1}}
+    end
+  end
+
+  # Tags: `pre_tool_use: false` starts `Intake` with no `PreToolUse` callback; `grant_deadline:`
+  # (ms) bounds each grant; `bound:` cuts a held call's input at that many bytes.
+  setup ctx do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    me = self()
+    db = Path.join(dir, "caf.db")
+    {:ok, sdb} = Sessions.Table.open(db)
+    {:ok, idb} = Intake.Table.open(db)
+    acts = start_supervised!({Acts, db: db, start_id: "s1", host: "h", instance: "o"})
+    {:ok, relay} = Agent.start_link(fn -> nil end)
+
+    notify = fn cue ->
+      send(me, cue)
+      if refusals = Agent.get(relay, & &1), do: Refusals.cue(refusals, cue)
+    end
+
+    # The app's callback passes every call, as a callback with nothing to say does.
+    pre = if ctx[:pre_tool_use] == false, do: [], else: [pre_tool_use: fn _ -> :pass end]
+    grant = List.wrap(ctx[:grant_deadline] && [grant_deadline: ctx.grant_deadline])
+    intake = start_supervised!({Intake, [db: db, host: "h", notify: notify] ++ pre ++ grant})
+    bound = List.wrap(ctx[:bound] && [tool_input_bound: ctx.bound])
+    on = [host: "h", db: db, transcripts_db: db, intake_db: db, sessions_db: db]
+
+    refusals =
+      start_supervised!(
+        {Refusals, on ++ bound ++ [acts: acts, intake: intake, mailbox: {Box, me}]}
+      )
+
+    Agent.update(relay, fn _ -> refusals end)
+    work = Path.join(dir, "work")
+    {_, 0} = System.cmd("git", ["init", "-q", work])
+    id = Sessions.Table.declare(sdb, "h", "app-unit", "app")
+
+    Sessions.Table.update(sdb, id,
+      account: "work",
+      session_id: "s1",
+      status: "running",
+      cwd: work
+    )
+
+    %{
+      db: db,
+      idb: idb,
+      sdb: sdb,
+      row: id,
+      acts: acts,
+      intake: intake,
+      refusals: refusals,
+      work: work
+    }
+  end
+
+  # One hook post of the session `s1` for a `Bash` call of `command`, as Claude Code sends it:
+  # answers the task that waits on the hook's response.
+  defp post(c, event, tool_use_id, command, more \\ %{}) do
+    body =
+      JSON.encode!(
+        Map.merge(
+          %{
+            "hook_event_name" => event,
+            "session_id" => "s1",
+            "tool_use_id" => tool_use_id,
+            "tool_name" => "Bash",
+            "tool_input" => %{"command" => command}
+          },
+          more
+        )
+      )
+
+    Task.async(fn ->
+      Plug.Test.conn(:post, "/hooks/work", body)
+      |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+      |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
+    end)
+  end
+
+  # The classifier's denial, held: the task and the held row's id.
+  defp deny(c, tool_use_id, command) do
+    reason = %{"reason" => "It deletes files the task did not name."}
+    task = post(c, "PermissionDenied", tool_use_id, command, reason)
+    {task, held(c, tool_use_id)}
+  end
+
+  defp held(c, tool_use_id) do
+    receive do
+      %{topic: "intake:h:work"} ->
+        case Enum.find(Intake.Table.waiting(c.idb, "h"), &(&1.data =~ tool_use_id)) do
+          %{id: id} -> id
+          nil -> held(c, tool_use_id)
+        end
+    after
+      scaled(10_000) -> flunk("no hold of #{tool_use_id}")
+    end
+  end
+
+  # The hook's response, which Claude Code reads: the decoded body, or "" for none.
+  defp output(task) do
+    case Task.await(task, scaled(15_000)).resp_body do
+      "" -> ""
+      body -> JSON.decode!(body)["hookSpecificOutput"]
+    end
+  end
+
+  defp allow_once(c, hold),
+    do: Refusals.decide_held(c.refusals, "op", "app-unit", hold, :allow_once)
+
+  test "allow once retries a call no rule names, asks its PreToolUse and allows its request, once",
+       c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task) == %{"hookEventName" => "PermissionDenied", "retry" => true}
+
+    # The call made again: its PreToolUse is asked, which sends it to the permission prompt in
+    # place of the classifier, and its PermissionRequest is allowed.
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
+
+    assert output(post(c, "PermissionRequest", "toolu_2", @star)) == %{
+             "hookEventName" => "PermissionRequest",
+             "decision" => %{"behavior" => "allow"}
+           }
+
+    # No rule was written, or listed.
+    refute File.exists?(Settings.path(c.work))
+    assert {:ok, []} = Refusals.allowed(c.refusals)
+
+    # The same call a third time finds no grant: its PreToolUse goes as the app's callback said
+    # (a pass, so the classifier checks it again), and a request of it is held for a person.
+    assert output(post(c, "PreToolUse", "toolu_3", @star)) == ""
+    request = post(c, "PermissionRequest", "toolu_3", @star)
+    third = held(c, "toolu_3")
+    assert {:ok, :sent} = Intake.answer(c.intake, third, {:deny, "No."})
+    assert %{"decision" => %{"behavior" => "deny"}} = output(request)
+
+    # The call was decided once: its hold is answered, and its key, which an allow of its
+    # refusal row claims too, is taken.
+    assert {:refused, :not_held} = allow_once(c, hold)
+    assert {:ok, [%{outcome: "verified", actor: "op"}]} = Acts.rows(c.acts, act: "allow_once")
+    key = "allow:refusal:work:s1:toolu_1"
+    assert {:refused, {:already_claimed, "op"}} = Acts.claim(c.acts, "op", "app-unit", key, "x")
+  end
+
+  test "a grant asked for one call is not given to another call of the same input", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
+    # A second identical call while the first waits on its request: the classifier's.
+    assert output(post(c, "PreToolUse", "toolu_3", @star)) == ""
+    allowed = %{"behavior" => "allow"}
+    assert %{"decision" => ^allowed} = output(post(c, "PermissionRequest", "toolu_2", @star))
+  end
+
+  @tag grant_deadline: 1
+  test "a grant not spent by its bound is dropped, and the call meets the classifier", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
+    assert :sys.get_state(c.intake).grants == %{}
+    refute File.exists?(Settings.path(c.work))
+  end
+
+  # Allow once refuses a cut input (`Rule.once/1`), as the allow does, so the hold is deny-only
+  # (F-665) and the framework denies it before any press; allow once finds nothing held.
+  @tag bound: 16
+  test "a call whose input was cut is not allowed once: it is denied at once", c do
+    assert Rule.once(%{tool_name: "Bash", tool_input: "{}", tool_input_cut: true}) ==
+             {:refused, :input_cut}
+
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert output(task)["retry"] == false
+    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_1"}, scaled(10_000)
+    assert text =~ "its input is too long to show whole"
+    assert {:refused, :not_held} = allow_once(c, hold)
+    assert {:ok, []} = Acts.rows(c.acts, act: "allow_once")
+  end
+
+  @tag pre_tool_use: false
+  test "with no PreToolUse held, allow once is refused and its claim freed", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:refused, :pre_tool_use_not_held} = allow_once(c, hold)
+    assert {:ok, [%{outcome: "not_verified"}]} = Acts.rows(c.acts, act: "allow_once")
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "No."})
+
+    assert output(task)["retry"] == false
+  end
+
+  # A delegate's call an allow can answer stays held, and allow once is refused for it. Its
+  # call no rule names has neither, so the framework denies it at once (F-665).
+  test "a delegate's headless session is not allowed once: it reads a hook's ask as a deny", c do
+    Sessions.Table.update(c.sdb, c.row, role: "delegate")
+    {task, hold} = deny(c, "toolu_1", "ls")
+    assert {:refused, :headless} = allow_once(c, hold)
+
+    assert {:ok, :denied} =
+             Refusals.decide_held(c.refusals, "op", "app-unit", hold, {:deny, "No."})
+
+    assert output(task)["retry"] == false
+
+    {star_task, star} = deny(c, "toolu_2", @star)
+    assert output(star_task)["retry"] == false
+    assert_receive {:notice, "app-unit", text, "deny:refusal:work:s1:toolu_2"}, scaled(10_000)
+    assert text =~ "no exact rule names it (star)"
+    assert {:refused, :not_held} = allow_once(c, star)
+  end
+end
