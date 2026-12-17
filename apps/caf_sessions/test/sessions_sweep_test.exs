@@ -324,10 +324,12 @@ defmodule CodingAgentFramework.SessionsSweepTest do
     test "a host that refuses keeps the copy, failed; the next sweep removes it", ctx do
       {path, copy} = copied!(ctx, "c2", "unit/c2")
       {:ok, {folder, _lock}} = Copies.place(copy)
-      # A tree its files cannot leave: rm runs and refuses.
+      # A project folder the copy cannot be renamed out of: the removal's host step runs and
+      # refuses (F-667).
       tree = Path.join(folder, "app_alpha")
-      File.chmod!(tree, 0o555)
-      on_exit(fn -> File.chmod(tree, 0o755) end)
+      project = Path.dirname(folder)
+      File.chmod!(project, 0o555)
+      on_exit(fn -> File.chmod(project, 0o755) end)
 
       assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
       assert {:ok, [%{outcome: "verified"}]} = settled(ctx, 1)
@@ -338,7 +340,7 @@ defmodule CodingAgentFramework.SessionsSweepTest do
       assert File.exists?(Path.join(tree, ".gitignore"))
 
       # The cause cleared, the next sweep finds the tree absent and tries the copy again.
-      File.chmod!(tree, 0o755)
+      File.chmod!(project, 0o755)
       assert {:ok, 1} = Sessions.sweep(ctx.copier, ["c2"])
       assert {:ok, [_, %{outcome: "verified"}]} = settled(ctx, 2, "remove_copy")
       assert {:ok, [_]} = settled(ctx, 1)
