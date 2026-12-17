@@ -626,7 +626,8 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "look",
       description:
-        "An agent's state, open requests, transcript path and newest conversation entries (at most 10, 4 KB); " <>
+        "An agent's state, open requests, transcript path, newest conversation entries (at most 10, 4 KB) " <>
+          "and last, the age of its last event: a delegate's status, which no notice pushes while it works; " <>
           "pending: the framework's rows not yet in; one with wake false waits for the next that wakes. " <>
           "a cut entry has its offset, for transcript(raw: true, from: offset). " <>
           "events: true adds its event log's end, raw: true its transcript's last bytes. " <>
@@ -1762,7 +1763,10 @@ defmodule CodingAgentFramework.MCP do
 
       answer =
         Map.merge(
+          # F-673: `last`, the age of its last event, so a pulled status says how long it has
+          # been quiet, as the `agents` line's `last=` does.
           %{state: a.state, requests: a.waits_on, entries: look_entries(read)}
+          |> Map.merge(last_of(a))
           |> Map.merge(held_of(mailbox_held(ctx), a.name))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
@@ -1785,6 +1789,13 @@ defmodule CodingAgentFramework.MCP do
         end
 
       {:ok, answer}
+    end
+  end
+
+  defp last_of(a) do
+    case AgentView.ago(a[:last_event_at], System.os_time(:millisecond)) do
+      nil -> %{}
+      ago -> %{last: ago}
     end
   end
 

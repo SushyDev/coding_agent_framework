@@ -486,29 +486,38 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   # F-543, `Delegate.tla`'s ReportReady and NoReportFromOpenTurn: the brief's turn started a
   # background command and ended, waiting on it, with its turn-end line. That turn is not the
-  # report: its reply goes to the parent as progress. The command's end began a turn of its own,
-  # which ended with no work open: its reply is the report, and it is not told as its own.
-  # F-644, `Progress.tla`: the progress is quiet, so it waits for a row that wakes the parent,
-  # and the report drops it while it still waits.
-  test "a turn that ended with background work open is progress; the report comes after",
+  # report. The command's end began a turn of the chain, which started a second command and
+  # ended waiting too; the second command's end began the turn whose reply is the report.
+  # F-673, `Watchdog.tla`'s NothingOnOpenTurn: a turn that ended with work open sends the parent
+  # nothing, before the report or after it, and the report goes as before (ReportSent).
+  test "a turn that ended with background work open sends nothing; the report comes after",
        ctx do
     {id, name, u, path} = open_turn(ctx)
 
-    {:ok, [progress]} =
+    {:ok, _} =
       await(fn ->
         Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
-        nonempty(turn_notices(ctx))
+        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
-    assert %{to_agent: "main", reply_to: "key:turn:test:r-wait", text: told} = progress
-    assert %{status: "queued", wake: 0, quiet: 1} = progress
-    assert told =~ "Delegate #{name}, in progress"
-    assert told =~ "The suite is still running; I'll continue when it ends."
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    assert turn_notices(ctx) == []
+    input = %{"command" => "mix dialyzer", "run_in_background" => true}
+    call = %{"type" => "tool_use", "id" => "tu-2", "name" => "Bash", "input" => input}
+    result = %{"type" => "tool_result", "tool_use_id" => "tu-2", "content" => "Started."}
 
     lines(path, [
       user(task_done("b-1", "tu-1")),
-      Map.put(reply("m2", "All 12 tests pass. Report: done."), "uuid", "r-report"),
+      %{"type" => "assistant", "message" => %{"id" => "m2", "content" => [call]}},
+      %{
+        "type" => "user",
+        "toolUseResult" => %{"backgroundTaskId" => "b-2"},
+        "message" => %{"content" => [result]}
+      },
+      Map.put(reply("m3", "Tests pass; dialyzer runs."), "uuid", "r-wait-2"),
+      turn_end(),
+      user(task_done("b-2", "tu-2")),
+      Map.put(reply("m4", "All 12 tests pass. Report: done."), "uuid", "r-report"),
       turn_end()
     ])
 
@@ -516,12 +525,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
 
     assert {:ok, %{kind: "reply", from: ^name, to: "main"}} = Mailbox.answer_to(ctx.mailbox, u)
-    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
-    :sys.get_state(ctx.delegates)
-    replaced = ~s(["replaced","#{u}"])
-
-    assert [%{reply_to: "key:turn:test:r-wait", status: "undelivered", attempt: ^replaced}] =
-             turn_notices(ctx)
+    # The chain's second waiting turn is not told as a turn of its own after the report.
+    assert {:ok, []} = told_after_read(ctx, path, 0)
   end
 
   # F-543, `Delegate.tla`'s OpenBound: the command never ends, so no turn closes the chain. Past
@@ -545,8 +550,8 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert text =~ "Delegate #{name} has no report: its turn ended with background work"
     assert text =~ "(mix test)"
     assert text =~ "which is not a report:\n\nThe suite is still running"
-    # F-644: the notice in the report's place replaces the progress too.
-    assert [%{status: "undelivered", attempt: "[\"replaced\"," <> _}] = turn_notices(ctx)
+    # F-673: the waiting turn told the parent nothing.
+    assert turn_notices(ctx) == []
   end
 
   # F-543: its process gone while the work its turn left open ran, no turn will close the chain:
@@ -605,10 +610,10 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   test "a parent's stop ends a delegate whose work ended in a message's turn", ctx do
     {id, name, u, path} = open_turn(ctx)
 
-    {:ok, [_progress]} =
+    {:ok, _} =
       await(fn ->
         Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
-        nonempty(turn_notices(ctx))
+        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
     # Its work runs on, and its end will wake a turn of the chain: the stop is refused.
@@ -937,6 +942,48 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
              Enum.filter(rows, &(&1.from_agent == "framework" and &1.kind == "msg"))
 
     assert notice =~ "Delegate #{name} is idle with no report"
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-673, `Watchdog.tla`: a delegate waits on its background work, its session file reading
+  # `shell`, with no tool call and no turn end. Past the stall bound its parent is told once
+  # (StallToldOnce), a restart included; an event starts the time again (StallOnlyPastBound);
+  # a later stall is a new one, told too.
+  test "a stalled delegate is told to its parent once per stall", ctx do
+    opts = ctx.dopts ++ [stall_bound: 60_000]
+    ctx = restart_with(ctx, opts)
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+    first = stall_seen(ctx, id, :none)
+
+    # 59 s in, a tool call: 60 s from the first read is only 59 s from the call.
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    hook!(ctx, sid)
+    second = stall_seen(ctx, id, first)
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    settle(ctx)
+    assert stalls(ctx) == []
+
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    settle(ctx)
+    assert [%{to_agent: "main", wake: 1, text: text}] = stalls(ctx)
+    assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
+    assert text =~ "its turn ended with background work still running"
+
+    settle(ctx)
+    ctx = restart_with(ctx, opts)
+    ^second = stall_seen(ctx, id, :none)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    settle(ctx)
+    assert [_] = stalls(ctx)
+
+    hook!(ctx, sid)
+    stall_seen(ctx, id, second)
+    Agent.update(ctx.clock, &(&1 + 60_000))
+    settle(ctx)
+    assert [_, _] = stalls(ctx)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
 
@@ -1852,6 +1899,47 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   defp lines(path, entries) do
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, Enum.map(entries, &[JSON.encode!(&1), "\n"]), [:append])
+  end
+
+  # A `Delegates` of `opts` in place of the test's, the old one gone first.
+  defp restart_with(ctx, opts) do
+    ref = Process.monitor(ctx.delegates)
+    Process.exit(ctx.delegates, :kill)
+    assert_receive {:DOWN, ^ref, :process, _, _}, 5_000
+    child = Supervisor.child_spec({Delegates, opts}, id: make_ref(), restart: :temporary)
+    %{ctx | delegates: start_supervised!(child)}
+  end
+
+  # An event of the session that `Intake` stores, so the delegate's offset moves.
+  defp hook!(ctx, sid) do
+    # `Intake` takes a body it has stored once as seen, so each is its own.
+    message = "Working #{System.unique_integer([:positive])}."
+    body = %{"hook_event_name" => "Notification", "session_id" => sid, "message" => message}
+    assert {:ok, :stored} = Intake.post(ctx.intake, "work", JSON.encode!(body))
+  end
+
+  defp settle(ctx) do
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+  end
+
+  # Cues until the watchdog reads a stall state at an offset other than `before`; its offset.
+  defp stall_seen(ctx, id, before) do
+    {:ok, offset} =
+      await(fn ->
+        case settle(ctx).idle[id] do
+          %{key: {:stall, offset}} when offset != before and offset != nil -> {:ok, offset}
+          other -> {:not_yet, other}
+        end
+      end)
+
+    offset
+  end
+
+  defp stalls(ctx) do
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+    rows = Enum.reject(Enum.map(1..20, &Mailbox.Table.get(mtable, &1)), &is_nil/1)
+    Enum.filter(rows, &String.starts_with?(&1.reply_to || "", "key:stall:"))
   end
 
   defp turn_notices(ctx) do

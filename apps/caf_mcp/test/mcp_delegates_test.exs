@@ -865,8 +865,10 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     assert %{"ok" => %{"state" => "idle", "requests" => [], "entries" => entries} = answer} =
              JSON.decode!(text)
 
-    # The transcript's path is here, not in `agents` (F-436).
-    assert Map.keys(answer) == ~w(entries path requests state)
+    # The transcript's path is here, not in `agents` (F-436). F-673 (`Watchdog.tla`'s
+    # PullIsCurrent): `last`, the age of its last event, read at the call.
+    assert Map.keys(answer) == ~w(entries last path requests state)
+    assert answer["last"] =~ ~r/\A\d+[smhd]\z/
     assert answer["path"] == path
     assert length(entries) in 2..10
     assert byte_size(JSON.encode!(entries)) <= 4_096
