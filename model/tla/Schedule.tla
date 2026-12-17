@@ -253,29 +253,34 @@
 (* "TurnFree": two landings and one heavy run on two slots). A landing     *)
 (* ranks before a heavy run and passes `high`, so landings granted back to *)
 (* back starved every heavy run. A landing now passes `severe` too: a      *)
-(* memory stall never refuses it. A heavy run that waited while a landing  *)
-(* was granted (`owed`), or that waits while a landing holds a lease, has  *)
-(* its turn: no landing is granted until it is (TurnBars), and a landing   *)
-(* so held back holds no unit from it. So it is passed by one landing      *)
-(* grant at most (HeavyServed), and no landing joins another's lease while *)
-(* it waits (NoSecondLanding). Free memory is the environment's `free`: a  *)
-(* heavy run waits under 20%, or under 40% while a landing holds a lease   *)
-(* (MemBars, NoHeavyUnderLowMemory). `cpu` says `high` comes from the cpu  *)
-(* line alone: a heavy run that waited half its deadline passes it         *)
-(* (CpuPass), so it is never refused at its deadline while the design      *)
-(* would grant it (CpuNeverCutsAged). "Turn" changes `cpu`, "TurnFree"     *)
-(* `free`, and there the queue is served before time passes (Served), as   *)
-(* the code serves it at each event. Breaks: LandingStarves (the strict    *)
-(* rank before F-648) and CpuCutsAged (the cpu line bars an aged heavy     *)
-(* run).                                                                   *)
+(* memory stall never refuses it. The turn is a bounded rule (F-668): a    *)
+(* landing comes before every heavy run on its host (LandingFirst), and    *)
+(* after LandingRun landing grants in a row while a heavy run waits        *)
+(* (`streak`), no landing is granted until a heavy run is (TurnBars), and  *)
+(* a landing so held back holds no unit from it. So the streak never       *)
+(* passes LandingRun (HeavyServed). LandingRun is the config's, 2 by       *)
+(* default; "Turn", "TurnFree" and "TurnPool" check 1, and "Streak" (three *)
+(* landings and one heavy run on one slot) checks 2. The streak is in      *)
+(* memory: a restart or a stop starts it again at 0. Free memory is the    *)
+(* environment's `free`: a heavy run waits under 20%, or under 40% while a *)
+(* landing holds a lease (MemBars, NoHeavyUnderLowMemory). `cpu` says      *)
+(* `high` comes from the cpu line alone: a heavy run that waited half its  *)
+(* deadline passes it (CpuPass), so it is never refused at its deadline    *)
+(* while the design would grant it (CpuNeverCutsAged). "Turn" changes      *)
+(* `cpu`, "TurnFree" `free`, and there the queue is served before time     *)
+(* passes (Served), as the code serves it at each event. Breaks:           *)
+(* LandingStarves (the strict rank before F-648), CpuCutsAged (the cpu     *)
+(* line bars an aged heavy run) and TurnBeside (F-648's turn: a heavy run  *)
+(* waiting beside a landing's lease passes a landing waiting).             *)
 (*                                                                         *)
 (* A turn is this host's (F-661, shape "TurnPool": a landing the pool      *)
 (* placed on another host, a landing here and a heavy run here, on one     *)
-(* slot). Only a landing's lease on this host, and only a landing granted  *)
-(* on this host, gives a heavy run here its turn (LandingHolds, Insert):   *)
-(* a landing elsewhere takes no unit here. So a heavy run here passes a    *)
-(* landing waiting here only by a turn a landing here gave (TurnFromHere). *)
-(* Break: AwayCounts (a landing on any host counts, as before F-661).      *)
+(* slot). Only a landing granted on this host counts in the streak         *)
+(* (Insert): a landing elsewhere takes no unit here. So a heavy run here   *)
+(* passes a landing waiting here only after LandingRun grants here in a    *)
+(* row (TurnFromHere). Break: AwayCounts (a landing on any host counts, as *)
+(* before F-661). The lander rows a landing asks with (F-668) are          *)
+(* Lander.tla's; here a landing is one request of its class.               *)
 (*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
@@ -327,7 +332,7 @@ CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                      \* "TurnFree" or "TurnPool"
+                      \* "TurnFree", "TurnPool" or "Streak"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -373,13 +378,14 @@ Breaks == {
     "PoolDropsPlace",     \* a pool run's request carries no place key (F-653)
     "LandingStarves",     \* a landing always ranks first: no heavy run's turn (F-648)
     "CpuCutsAged",        \* the cpu line bars a heavy run however long it waited (F-648)
-    "AwayCounts"          \* a landing's lease or grant on another host gives a turn here (F-661)
+    "AwayCounts",         \* a landing granted on another host counts in the streak here (F-661)
+    "TurnBeside"          \* a heavy run waiting beside a landing's lease has the turn (F-648)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                  "TurnFree", "TurnPool"}
+                  "TurnFree", "TurnPool", "Streak"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -405,14 +411,14 @@ Table ==
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* A delegate, not a heavy run, beside the landings: a heavy run waiting
-      \* while a landing holds has its turn (F-648), so only a delegate is held off.
+      \* passed by a landing has its turn (F-648, F-668), so only a delegate is held off.
       [] Shape = "Hold" ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 1)],
               [class |-> Delegate, module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* Two landings, each of its own project (no shared lock), and a heavy
       \* run, on two slots (F-648): the second landing is the one that would pass
-      \* the heavy run a second time.
+      \* the heavy run a second time, past LandingRun 1.
       [] Shape \in {"Turn", "TurnFree"} ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
@@ -450,6 +456,13 @@ Table ==
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Delegate, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "Streak" (F-668): three landings and a heavy run on one slot, LandingRun 2:
+      \* the third landing is the one that would pass the heavy run a third time.
+      [] Shape = "Streak" ->
+           << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
 \* waits for the lock, and a delegate must not take the slot it needs.
@@ -457,8 +470,11 @@ Table ==
 Capacity == [seat |-> 1, slot |-> IF Shape \in {"Hold", "Turn", "TurnFree"} THEN 2 ELSE 1, lock |-> 1]
 \* Whether the queue is served before time passes (F-648): in "Turn" `cpu`
 \* changes, in "TurnFree" `free`, each with the turn; two shapes keep each small.
-\* "TurnPool" (F-661) has one slot here, and neither changes.
-Turning == Shape \in {"Turn", "TurnFree", "TurnPool"}
+\* "TurnPool" (F-661) and "Streak" (F-668) have one slot here, and neither changes.
+\* The landing grants in a row a heavy run waits through (F-668): the
+\* config's, 2 by default; "Streak" checks 2 and the other shapes 1.
+LandingRun == IF Shape = "Streak" THEN 2 ELSE 1
+Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak"}
 \* A request the pool placed on another host (F-661): its lease is a row of
 \* this table, as the code's is, and holds none of this host's units.
 Away(r) == Shape = "TurnPool" /\ r = 1
@@ -549,22 +565,22 @@ VARIABLES
                 \* durable in its rows as firstAsk is (F-452)
     keptFrom,   \* durable: r -> the request whose place r took, or 0: that row's `taken_by` (F-452)
     own,        \* the wrapper's: r -> the stamp of its own first ask, which its wait runs from (F-452)
-    owed,       \* in memory: r -> the landings granted while r, a heavy run, waited (F-648)
+    streak,     \* in memory: the landings granted here in a row while a heavy run waited (F-668)
     cpu,        \* environment: `high` comes from the cpu line alone (F-648)
     free        \* environment: free memory, "plenty", "under40" or "under20" (F-648)
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
           crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor,
-          place, kept, keptFrom, own, owed, cpu, free>>
+          place, kept, keptFrom, own, streak, cpu, free>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
 \* changes the first ask time (Stamps). Only the sweep's own steps, the
 \* environment's reading change the sweep's count (F-442).
 drainVars == <<draining, stops, cut>>
 goneVars == <<reading, unknownFor>>
-\* Only a grant changes `owed`, and only the environment `cpu` and `free`
-\* (F-648); a restart and a stop clear `owed` with the queue.
-turnVars == <<owed, cpu, free>>
+\* Only a grant changes `streak`, and only the environment `cpu` and `free`
+\* (F-648); a restart and a stop clear `streak` with the queue.
+turnVars == <<streak, cpu, free>>
 Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
              /\ UNCHANGED turnVars
 Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>> /\ UNCHANGED turnVars
@@ -576,7 +592,7 @@ Grants(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFo
                               own, cpu, free>>
 \* The environment's pressure and free memory (F-648).
 Felt(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
-                            own, owed>>
+                            own, streak>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -605,17 +621,20 @@ Place(s, r, t) ==
     LET n == Cardinality({k \in 1..Len(s) : firstAsk[s[k]] <= t})
     IN  SubSeq(s, 1, n) \o <<r>> \o SubSeq(s, n + 1, Len(s))
 
-\* A heavy run's turn (F-648). A landing holds a lease on this host now
-\* (F-661); under AwayCounts a lease on any host counts.
+\* A landing holds a lease on this host now (F-661), which free memory's 40%
+\* line reads; under AwayCounts a lease on any host counts.
 LandingHere ==
     \E i \in Ids : ~Released(i) /\ Table[leases[i].req].class = Landing /\ ~Away(leases[i].req)
 LandingHolds ==
     IF Break = "AwayCounts"
     THEN \E i \in Ids : ~Released(i) /\ Table[leases[i].req].class = Landing
     ELSE LandingHere
-\* A heavy run waits that a landing passed while it waited, or that waits
-\* beside a landing's lease: no landing is granted until it is.
-TurnOwed == \E h \in Queued : Table[h].class = Heavy /\ (owed[h] > 0 \/ LandingHolds)
+HeavyWaits == \E h \in Queued : Table[h].class = Heavy
+\* A heavy run's turn (F-668): LandingRun landings were granted here in a row
+\* while a heavy run waited, and one still waits: no landing is granted until
+\* a heavy run is. Under TurnBeside, F-648's turn: a heavy run waiting beside
+\* a landing's lease has it too.
+TurnOwed == HeavyWaits /\ (streak >= LandingRun \/ (Break = "TurnBeside" /\ LandingHolds))
 \* The design holds a landing back for the turn; under LandingStarves the
 \* grant does not, and the landing holds its units as before.
 TurnBars(r) == Table[r].class = Landing /\ TurnOwed
@@ -726,7 +745,7 @@ Init ==
     /\ kept = [r \in Reqs |-> 0]
     /\ keptFrom = [r \in Reqs |-> 0]
     /\ own = [r \in Reqs |-> 0]
-    /\ owed = [r \in Reqs |-> 0]
+    /\ streak = 0
     /\ cpu = FALSE
     /\ free = "plenty"
 
@@ -937,9 +956,10 @@ Receive(r) ==
 \* carried in the request, against the clock; its process alive), and
 \* grants none to a caller gone. Under GrantAfterCaller it does not read it;
 \* under NoCallerDeadline it takes a call read after its caller went as waiting.
-\* A landing's grant counts one for each heavy run waiting then, and a heavy
-\* run's grant clears its own count: its turn came (F-648). Only a landing
-\* granted on this host counts (F-661); under AwayCounts any landing does.
+\* A landing's grant while a heavy run waits adds one to the streak, and one
+\* while none waits starts it again at 0; a heavy run's grant clears it: its
+\* turn came (F-668). Only a landing granted on this host counts (F-661);
+\* under AwayCounts any landing does.
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
@@ -954,11 +974,10 @@ Insert(r) ==
         /\ pending' = [pending EXCEPT ![r] = "granted"]
         /\ monitored' = monitored \cup {id}
         /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
-        /\ owed' = [h \in Reqs |->
-                       IF h = r THEN 0
-                       ELSE IF c = Landing /\ (~Away(r) \/ Break = "AwayCounts")
-                               /\ Table[h].class = Heavy /\ InQueue(h) THEN owed[h] + 1
-                       ELSE owed[h]]
+        /\ streak' = CASE c = Heavy -> 0
+                       [] c = Landing /\ (~Away(r) \/ Break = "AwayCounts") ->
+                            IF \E h \in Queued : Table[h].class = Heavy THEN streak + 1 ELSE 0
+                       [] OTHER -> streak
         /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The answer owed reaches the requester: one message.
@@ -1099,7 +1118,7 @@ Crash ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
                    stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ owed' = [r \in Reqs |-> 0]
+    /\ streak' = 0
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 -----------------------------------------------------------------------------
@@ -1239,7 +1258,7 @@ DrainStarts ==
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
                    caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor, place, kept,
                    keptFrom, own, cpu, free>>
-    /\ owed' = IF Break = "NoDrain" THEN owed ELSE [r \in Reqs |-> 0]
+    /\ streak' = IF Break = "NoDrain" THEN streak ELSE 0
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
@@ -1266,7 +1285,7 @@ Stops ==
     /\ stops' = stops + 1
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
                    firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ owed' = [r \in Reqs |-> 0]
+    /\ streak' = 0
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 Next ==
@@ -1347,7 +1366,7 @@ TypeOK ==
     /\ kept \in [Reqs -> 0..Len(Table)]
     /\ keptFrom \in [Reqs -> 0..Len(Table)]
     /\ own \in [Reqs -> 0..Len(Table)]
-    /\ owed \in [Reqs -> 0..Len(Table)]
+    /\ streak \in 0..Len(Table)
     /\ cpu \in BOOLEAN
     /\ free \in {"plenty", "under40", "under20"}
 
@@ -1400,22 +1419,26 @@ NoStartUnderSevere ==
 \* 40% beside a landing's lease, aged or not.
 NoHeavyUnderLowMemory == [][NewLease => ~MemBars(NewReq)]_vars
 
-\* A heavy run is passed by one landing grant at most while it waits (F-648):
-\* the bounded counter, which holds however long landings keep coming.
-HeavyServed == \A h \in Queued : Table[h].class = Heavy => owed[h] <= 1
+\* Waiting heavy runs are passed by LandingRun landing grants in a row at
+\* most (F-668): the bounded counter, which holds however long landings keep
+\* coming.
+HeavyServed == streak <= LandingRun
 
-\* No landing is granted beside another landing's lease while a heavy run
-\* waits (F-648), whatever the slots' capacity.
-NoSecondLanding ==
-    [][NewLease /\ Table[NewReq].class = Landing /\ (\E h \in Queued : Table[h].class = Heavy)
-         => ~LandingHolds]_vars
+\* A landing waiting on a host comes before every heavy run there (F-668): a
+\* heavy run here passes it only on its turn.
+LandingFirst ==
+    [][NewLease /\ Table[NewReq].class = Heavy
+         /\ (\E l \in Queued : Table[l].class = Landing /\ ~Away(l))
+         => streak >= LandingRun]_vars
 
-\* A heavy run here passes a landing waiting here only by a turn a landing
-\* here gave (F-661): one holds a lease here, or one granted here passed it.
+\* A heavy run here passes a landing waiting here only by a turn landings here
+\* gave (F-661): the LandingRun grants before its own are landings here.
 TurnFromHere ==
     [][NewLease /\ Table[NewReq].class = Heavy
          /\ (\E l \in Queued : Table[l].class = Landing /\ ~Away(l))
-         => LandingHere \/ owed[NewReq] > 0]_vars
+         => /\ Len(leases) >= LandingRun
+            /\ \A j \in (Len(leases) - LandingRun + 1)..Len(leases) :
+                 Table[leases[j].req].class = Landing /\ ~Away(leases[j].req)]_vars
 
 \* A heavy run is never refused at its deadline while the design would grant
 \* it (F-648): `high` from the cpu line alone does not hold it once it waited
