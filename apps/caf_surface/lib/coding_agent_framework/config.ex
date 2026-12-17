@@ -432,7 +432,9 @@ defmodule CodingAgentFramework.Config do
     (`Records.Keys.new/1`, F-578); `mailbox` `take_bound`, and `notify_asks` (a boolean, true by default: an ask has
     its asker's main session push it to the operator's phone, F-483); `mains` `clone_timeout`;
     `delegates`
-    `idle_bound` (none by default: an idle delegate is not told to its parent) and `end_bound`
+    `idle_bound` (none by default: an idle delegate is not told to its parent), `stall_bound`
+    (none by default: a delegate with no tool call and no turn end for that long is not told
+    to its parent, F-673) and `end_bound`
     (600 000, 10 minutes, by default: how long a finished delegate whose report was taken stays
     quiet before it ends by itself; an app whose main sessions review a report and queue its
     landing before they message the delegate raises it, F-556); `mover`
@@ -1109,7 +1111,7 @@ defmodule CodingAgentFramework.Config do
     prompts: [tool_input_bound: :count],
     refusals: [tool_input_bound: :count],
     mains: [clone_timeout: :ms],
-    delegates: [idle_bound: :ms, end_bound: :ms],
+    delegates: [idle_bound: :ms, stall_bound: :ms, end_bound: :ms],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],
     limits: [margin: :ms, credits: :ms, bound: :count, move_after: :ms, look_after: :ms],
     stuck_backgrounds: [quiet: :ms],

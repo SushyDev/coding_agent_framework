@@ -3742,6 +3742,28 @@ does. The bound runs from when `Delegates` first read the state, in memory, so a
 it again; the notice is stored under the state's key, which `Mailbox` takes once, so the parent
 is told at most once per idle state across restarts.
 
+**A delegate's status is pulled, not pushed** (F-673, `Watchdog.tla`). While a delegate works,
+the framework tells its parent nothing. A turn that ends with background work open used to
+send the parent a notice of progress, and a main got dozens of them a night. Now that turn
+sends nothing (`NothingOnOpenTurn`). The parent reads the status when it wants it: `look`
+answers the delegate's state, its newest conversation entries (its last turn's text) and
+`last`, the age of its last event, each read at the call (`PullIsCurrent`). Its report, the
+notice in the report's place, and its replies to messages go to the parent as before
+(`ReportSent`).
+
+**A stalled delegate** (F-673, `Watchdog.tla`): the same pass that finds an idle delegate is the
+stall watchdog. A running row that is not idle has a stall state: its fix state's offset, which
+each tool call and each turn's end moves. When the offset has not moved for the app's
+`stall_bound:` (none by default), counted from when `Delegates` first read it, the parent is
+told once, by a waking notice from `framework` under `stall:<host>:<row id>:<offset>`. The
+notice names what the read saw: a turn running, background work still open, a permission
+request held, or rows to the delegate waiting to go in. A new offset starts the time again, so
+a delegate that makes progress is never told (`StallOnlyPastBound`). `Mailbox` takes the key
+once, so a restart tells no stall twice (`StallToldOnce`). A later stall is a new offset and a
+new notice. Breaks: `Relay` (a waiting turn tells, as before), `Repeats` (the key names the
+pass's memory), `OnProgress` (the time is kept across a new offset), `ReportLost` (the report's
+turn sends nothing either) and `Cached` (the pull answers the watchdog's entry).
+
 **A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
 A delegate that ends that turn with no reply text, waiting on a background command, and does
@@ -4229,10 +4251,9 @@ carries goes as a pointer to its file (F-155, "The launch").
   its first line holds the row's delivery mark, and its reply answers the row, never the report
   (F-627, `Delegate.tla`'s `MessageReplyNotReport`). A row queued into a turn of the chain, the
   brief's or one its own work began, leaves that turn in the chain, so a delegate that takes a
-  message in the turn that ends its work still reports (`OwnTurnReports`). The reply of
-  a chain's turn that ended with work open goes to the parent at once as progress, under its
-  turn's key, quiet: it starts no turn of the parent's, and the report drops it while it still
-  waits ("A report replaces its chain's progress", F-644). The wait has a bound: past
+  message in the turn that ends its work still reports (`OwnTurnReports`). A chain's turn that
+  ended with work open is progress, which sends the parent nothing: the parent pulls it with
+  `look` ("A delegate's status is pulled, not pushed", F-673). The wait has a bound: past
   `open_bound:` (default 4 h) from `Delegates`'s first
   read of the latest such turn, or at once when its process is gone with the work open, the row
   is `finished` with the framework's notice in place of a report (`taken_by` `open_work`), which
@@ -4635,8 +4656,10 @@ latest row, as every pass did before; its start casts that pass. Before F-654 ea
 every name ever on the host (877 in the field) and the agent row of each finished one with its
 seat free (535).
 
-**A report replaces its chain's progress** (F-644, `Progress.tla`). A delegate's progress (the
-reply of a turn of its report's chain that ended with work open) goes to its parent as a quiet
+**A report replaces its chain's progress** (F-644, `Progress.tla`). Since F-673 no progress is
+told ("A delegate's status is pulled, not pushed"); the drop below now ends only a notice an
+earlier build left queued. Before, a delegate's progress (the
+reply of a turn of its report's chain that ended with work open) went to its parent as a quiet
 notice (`wake: false`, `quiet: true`). So it never starts a turn of the parent's: it goes in
 ahead of the next row that wakes the parent. The report, and the notice that stands in its
 place (the open bound's, a gone process's, a second kill's), still wake. `Mailbox.report/6`
@@ -6311,6 +6334,14 @@ goes in), `DroppedNeverWent`, `OnlyOwnDropped`, and the liveness `ProgressSettle
 ends delivered or dropped) and `ReportArrives`. Breaks: `ProgressWakes` (the notice wakes, as
 before F-644), `NoDrop`, `DropApart` (the drop is a step after the store), `DropAll` (another
 chain's progress is dropped) and `DropRiding` (a ride is dropped though its text went in).
+Since F-673 no progress is told, so only a notice an earlier build left queued is dropped.
+`Watchdog.tla` (F-673) models a delegate's status pulled, not pushed, and the stall watchdog:
+a delegate's tool calls, turns that end with work open, the work's end and its report; time
+as two capped counts (since its last event, and since the pass first read its offset); the
+pass; a restart that loses the pass's memory; and a pull. `Watchdog_Design` checks
+`NothingOnOpenTurn`, `StallToldOnce`, `StallOnlyPastBound`, `ReportSent`, the action property
+`PullIsCurrent` and the liveness `StallTold` (a delegate quiet past the bound is told, unless
+an event comes first). Breaks: `Relay`, `Repeats`, `OnProgress`, `ReportLost` and `Cached`.
 
 `TurnCost.tla` (F-487) models a turn's cost row:
  a transcript grows by lines, an API message's

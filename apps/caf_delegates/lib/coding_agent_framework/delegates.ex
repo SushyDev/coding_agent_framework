@@ -97,6 +97,12 @@ defmodule CodingAgentFramework.Delegates do
   parent once per idle state, by `Mailbox.notify/4` under the state's key. Never a kill or a
   nudge into the delegate. The state ends when a turn starts, a report is taken, or it ends.
 
+  **A stalled delegate** (F-673, `Watchdog.tla`): a running row that is not idle, whose fix
+  state's offset (each tool call and each turn's end moves it) has not moved for the app's
+  `stall_bound:`, is told to its parent once per stall, under `stall:<host>:<row id>:<offset>`.
+  The notice names what the read saw: a turn running, background work still open, a
+  permission request held, or rows to it waiting. A delegate that makes progress is never told.
+
   **A turn of its own after its report** (F-155, `Delegate.tla`'s TurnToldOnce, TurnNotReport
   and TurnNoticed): a background command of the delegate's own wakes it, and the turn answers
   no message. Once its report is taken, each such turn that has ended is told to its parent as
@@ -125,12 +131,11 @@ defmodule CodingAgentFramework.Delegates do
   **An interactive report waits for its background work** (F-543, `Delegate.tla`'s ReportReady
   and OpenBound): its report is the reply of the first turn of its chain (the brief's turn,
   then each turn a background task's notification began) that ended with no background command
-  or subagent open (`Transcripts.Fold.reply_to/2`). The reply of a chain's turn that ended with
-  work open goes to the parent at once as progress, a notice under its turn's key, never as the
-  report. That notice is quiet (`wake: false`, F-644, `Progress.tla`): it starts no turn of the
-  parent's and goes in with the next row that wakes it. The report, or the notice in its place,
-  names its chain's progress keys, and `Mailbox` drops each one still queued as it stores the
-  report, so the parent never reads progress the report replaced. When no turn closes the
+  or subagent open (`Transcripts.Fold.reply_to/2`). A chain's turn that ended with work open
+  sends the parent nothing (F-673, `Watchdog.tla`'s NothingOnOpenTurn): it is progress, which
+  the parent reads when it wants it (`look`), and never a turn of its own after the report. The
+  report, or the notice in its place, still names its chain's progress keys, so a progress
+  notice an earlier build left queued is dropped as the report is stored. When no turn closes the
   chain within `open_bound:` from this process's first read of its latest open turn, or the
   process is gone with its work open, the row is `finished` with
   the framework's notice in place of a report (`taken_by` `open_work`): it names the work still
@@ -263,7 +268,9 @@ defmodule CodingAgentFramework.Delegates do
   reach a main session (F-137's new-3): its interrupt is Escape through the `Inlet`, and its
   answer goes to the `PermissionRequest` `Intake` holds for it. With `idle_bound:` (ms), a
   delegate idle with no report for longer than it is told to its parent, once per idle state;
-  an interactive one's needs `registry:` and `intake:`. With `name_room:` (bytes, the room the
+  an interactive one's needs `registry:` and `intake:`. With `stall_bound:` (ms), a running
+  delegate that is not idle and has had no tool call and no turn end for longer is told to its
+  parent once per stall (F-673), with the same needs. With `name_room:` (bytes, the room the
   home leaves for an agent's socket, `Config.name_room/1`), a start whose delegate's name is
   longer is refused `{:bad, :name, {:longer_than, n}}` before any row (F-172). With
   `limit_margin:` (ms, default 120 000), a start that waits at a usage limit picks again that
@@ -732,6 +739,9 @@ defmodule CodingAgentFramework.Delegates do
           # The delegates idle with no report: row id to its idle state's key, when this
           # process first read it, and whether its parent was told.
           idle_bound: Keyword.get(opts, :idle_bound),
+          # F-673: a running delegate with no tool call and no turn end for this long (ms) is
+          # told to its parent once per stall; nil tells nothing. Its entries share `idle`.
+          stall_bound: Keyword.get(opts, :stall_bound),
           name_room: Keyword.get(opts, :name_room),
           row_budget: Keyword.get(opts, :row_budget, @row_budget),
           # The end of the bound the step under way reads within (`bounded/3`): a row's in a
@@ -1873,7 +1883,13 @@ defmodule CodingAgentFramework.Delegates do
   # is (`walk_row/2`). A stop served after an earlier row writes it `finished` while its
   # process still runs idle; stepped from the pass's copy, its parent was told "idle with no
   # report" of the delegate it had just ended. A row no longer running has no idle state.
-  defp idle(%{idle_bound: nil} = s, _rows), do: s
+  #
+  # F-673 (`Watchdog.tla`): the same pass is the stall watchdog. A running row that is not idle
+  # has a stall state, its fix state's offset too, which each tool call and each turn's end
+  # moves. Past `stall_bound:` from this process's first read of the offset, the parent is told
+  # once, under the stall's key; a new offset starts the time again, so a delegate that makes
+  # progress is never told. Its notice wakes the parent, as a stall needs it.
+  defp idle(%{idle_bound: nil, stall_bound: nil} = s, _rows), do: s
 
   defp idle(s, rows) do
     now = s.clock.()
@@ -1898,7 +1914,19 @@ defmodule CodingAgentFramework.Delegates do
     idle_entry(s, row, agent, idle_state(s, row, agent), now)
   end
 
-  defp idle_entry(s, row, agent, {:idle, key}, now) do
+  defp idle_entry(s, row, agent, {kind, offset, why}, now) do
+    case Map.fetch!(%{idle: s.idle_bound, stall: s.stall_bound}, kind) do
+      nil -> nil
+      bound -> watched(s, row, agent, {kind, offset, why}, bound, now)
+    end
+  end
+
+  defp idle_entry(s, row, _agent, :unread, _now), do: s.idle[row.id]
+  defp idle_entry(_s, _row, _agent, :busy, _now), do: nil
+
+  defp watched(s, row, agent, {kind, offset, why}, bound, now) do
+    key = {kind, offset}
+
     {since, told} =
       case s.idle[row.id] do
         %{key: ^key} = entry ->
@@ -1906,51 +1934,84 @@ defmodule CodingAgentFramework.Delegates do
 
         _ ->
           # One wake at the bound, when the notice may go; not a poll.
-          Process.send_after(self(), :deadline, s.idle_bound)
+          Process.send_after(self(), :deadline, bound)
           {now, false}
       end
 
-    told = told or (now - since >= s.idle_bound and tell_idle(s, row, agent, key, now - since))
+    told = told or (now - since >= bound and tell(s, row, agent, kind, offset, why, now - since))
     %{key: key, since: since, told: told}
   end
 
-  defp idle_entry(s, row, _agent, :unread, _now), do: s.idle[row.id]
-  defp idle_entry(_s, _row, _agent, :busy, _now), do: nil
-
-  # `{:idle, key}`, `:busy`, or `:unread` when a read failed or ran out of the row's budget.
+  # `{:idle, offset, nil}`; `{:stall, offset, why}` for a row that is not idle, `why` what the
+  # stall notice names; `:busy` while a move is under way; or `:unread` when a read failed or ran
+  # out of the row's budget.
   defp idle_state(s, row, agent) do
     with false <- Agents.moving?(agent) and :busy,
          {:ok, fold} <- followed(s, agent),
-         {:ok, true} <- ended_turn(s, agent, fold),
-         {:ok, []} <- open_to(s, row) do
-      {:idle, fold.offset}
+         {:ok, turn} <- turn_state(s, agent, fold),
+         held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
+         {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
+      cond do
+        turn != :ended -> {:stall, fold.offset, %{turn: turn, held: held, open: 0}}
+        open == [] -> {:idle, fold.offset, nil}
+        true -> {:stall, fold.offset, %{turn: turn, held: held, open: length(open)}}
+      end
     else
       :busy -> :busy
-      {:ok, false} -> :busy
-      {:ok, [_ | _]} -> :busy
       _unread -> :unread
     end
   end
 
+  # The turn's state by `Sessions.Turn`'s rule for its kind, `:ended` once it has ended.
+  defp turn_state(s, agent, fold) do
+    if Agents.headless?(agent),
+      do: {:ok, SessionsTurn.headless(agent, fold)},
+      else: with({:ok, turn} <- interactive_state(s, agent), do: {:ok, ended_state(turn)})
+  end
+
+  defp ended_state(turn) when turn in [:idle, :ended], do: :ended
+  defp ended_state(turn), do: turn
+
   # Whether the turn has ended, by `Sessions.Turn`'s rule for its kind: a headless delegate's
   # `Stream` fold, an interactive one's session file (`interactive_turn/2`). A session file not
   # read is `:unread`, not a turn that runs, so it keeps the idle state's time.
-  defp ended_turn(s, agent, fold) do
-    if Agents.headless?(agent),
-      do: {:ok, SessionsTurn.headless(agent, fold) == :ended},
-      else: interactive_turn(s, agent)
-  end
+  defp ended_turn(s, agent, fold),
+    do: with({:ok, turn} <- turn_state(s, agent, fold), do: {:ok, turn == :ended})
 
-  defp tell_idle(s, row, agent, key, ms) do
+  defp tell(s, row, agent, :idle, offset, nil, ms) do
     text =
       "Delegate #{row.name} is idle with no report: its turn ended at least " <>
         "#{div(ms, 1000)} s ago and nothing is due to it."
 
     match?(
       {:ok, _},
-      Mailbox.notify(s.mailbox, agent.parent, text, key: "idle:#{s.host}:#{row.id}:#{key}")
+      Mailbox.notify(s.mailbox, agent.parent, text, key: "idle:#{s.host}:#{row.id}:#{offset}")
     )
   end
+
+  # `Watchdog.tla`'s StallToldOnce: the key names the row and its offset, so `Mailbox` takes
+  # each stall once, across restarts, and a later stall of the same row is a new key.
+  defp tell(s, row, agent, :stall, offset, why, ms) do
+    text =
+      "Delegate #{row.name} has stalled: no tool call and no turn end for at least " <>
+        "#{div(ms, 1000)} s (the stall bound is #{div(s.stall_bound, 1000)} s); " <>
+        stall_why(why) <> ". Read its status with look."
+
+    match?(
+      {:ok, _},
+      Mailbox.notify(s.mailbox, agent.parent, text, key: "stall:#{s.host}:#{row.id}:#{offset}")
+    )
+  end
+
+  defp stall_why(%{held: n}) when n > 0, do: "it waits on #{n} permission request(s)"
+  defp stall_why(%{open: n}) when n > 0, do: "its turn ended and #{n} row(s) to it wait to go in"
+
+  defp stall_why(%{turn: :limited}), do: "it is at a usage limit"
+
+  defp stall_why(%{turn: :background}),
+    do: "its turn ended with background work still running"
+
+  defp stall_why(%{turn: turn}), do: "its turn reads #{turn}"
 
   # Settled: by the agent row of this call (written at or after the call) once that row is
   # settled; with none past the deadline, the call never reached Sessions and is not made again.
@@ -2249,7 +2310,7 @@ defmodule CodingAgentFramework.Delegates do
         turns = ended_turns(s, row, agent, turns)
         s = answer_turns(s, row, agent, turns)
         # The report's turn is never its own (F-543: the first of its chain that ended with no
-        # background work open). One before it was told as progress, under the same key.
+        # background work open).
         own =
           for {t, i} <- Enum.with_index(turns),
               i > 0,
@@ -2291,7 +2352,12 @@ defmodule CodingAgentFramework.Delegates do
 
         with {:ok, {:ok, %{} = chain}} <- turn,
              {:ok, bytes} <- report_turn(s, agent, uuid) do
-          turns = {Fold.turns(bytes, &Waiter.marks/1), chain.at}
+          # F-673 (`Watchdog.tla`'s NothingOnOpenTurn): a turn of the chain that ended with
+          # work open is progress, which the parent pulls, so it is never told as a turn of
+          # its own, and no read waits on it.
+          progress = for %{uuid: u} when is_binary(u) <- chain.progress, do: u
+          own = &if(&1.uuid in progress, do: %{&1 | own: false}, else: &1)
+          turns = {Enum.map(Fold.turns(bytes, &Waiter.marks/1), own), chain.at}
           s = if is_integer(at), do: put_in(s.own[row.id], {at, turns}), else: s
           {:ok, turns, s}
         else
@@ -2442,8 +2508,9 @@ defmodule CodingAgentFramework.Delegates do
         reply && open == [] && (turn_closed?(turn) or turn_ended?(s, agent)) ->
           finish(s, row, "finished", {:reply, reply, %{}}, "turn_end", drops)
 
+        # F-673 (`Watchdog.tla`'s NothingOnOpenTurn): progress is pulled, not told.
         open != [] ->
-          s |> tell_progress(row, agent, turn) |> open_bound(row, reply, open, turn)
+          open_bound(s, row, reply, open, turn)
 
         true ->
           s
@@ -2453,37 +2520,8 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  # F-543 (`Delegate.tla`'s ReportReady): a turn of the report's chain that ended with
-  # background work open is not the agent's answer; the work's end wakes it. Its reply goes to
-  # the parent as progress, a notice under its turn's key, the key a turn of its own after the
-  # report would use, so `Mailbox` takes each once and it is never told again as one.
-  defp tell_progress(s, row, agent, {:ok, %{progress: progress}}) do
-    told =
-      Enum.reduce(progress, Map.get(s.turns, row.id, MapSet.new()), fn
-        %{uuid: uuid, text: text}, told when is_binary(uuid) ->
-          if MapSet.member?(told, uuid) or not progress_told(s, row, agent, uuid, text),
-            do: told,
-            else: MapSet.put(told, uuid)
-
-        _turn, told ->
-          told
-      end)
-
-    put_in(s.turns[row.id], told)
-  end
-
-  defp progress_told(s, row, agent, uuid, text) do
-    text =
-      "Delegate #{row.name}, in progress (its turn ended with background work still " <>
-        "running; this is not its report):\n\n" <> text
-
-    key = "turn:#{s.host}:#{uuid}"
-    opts = [key: key, kind: :notice, wake: false, quiet: true]
-    match?({:ok, _}, Mailbox.notify(s.mailbox, agent.parent, text, opts))
-  end
-
-  # The keys `progress_told/5` stores the chain's progress under, read from the transcript, so
-  # a restart that lost `s.turns` still names them all.
+  # The keys a chain's progress was told under before F-673, read from the transcript. The report
+  # still names them, so a notice an earlier build left queued never goes in after it.
   defp progress_keys(s, {:ok, %{progress: progress}}),
     do: for(%{uuid: uuid} when is_binary(uuid) <- progress, do: "turn:#{s.host}:#{uuid}")
 
@@ -2600,11 +2638,14 @@ defmodule CodingAgentFramework.Delegates do
   # The session file of its process reads its turn ended (`Sessions.Turn.interactive/3`).
   defp turn_ended?(s, agent), do: interactive_turn(s, agent) == {:ok, true}
 
-  defp interactive_turn(s, agent) do
+  defp interactive_turn(s, agent),
+    do: with({:ok, turn} <- interactive_state(s, agent), do: {:ok, turn in [:idle, :ended]})
+
+  defp interactive_state(s, agent) do
     with {:ok, _} <- bounded(s, :registry_read, &Registry.read(s.registry, timeout: &1)),
          {:ok, %{rows: files}} <-
            bounded(s, :registry_rows, &Registry.rows(s.registry, agent.account, timeout: &1)) do
-      {:ok, SessionsTurn.interactive(agent, files, false) in [:idle, :ended]}
+      {:ok, SessionsTurn.interactive(agent, files, false)}
     else
       _ -> :unread
     end
@@ -3624,7 +3665,7 @@ defmodule CodingAgentFramework.Delegates do
   # none to take, the stop goes on as before (F-454's unreported rules). A forced stop skips it.
   defp take_report(s, %{status: "running", report: "none"} = row, agent, false) do
     if Agents.headless?(agent) or Agents.free?(agent) or
-         not match?({:idle, _key}, idle_state(s, row, agent)) do
+         not match?({:idle, _offset, nil}, idle_state(s, row, agent)) do
       {s, row, nil}
     else
       s = settle_interactive(s, row, agent)
@@ -3676,7 +3717,7 @@ defmodule CodingAgentFramework.Delegates do
   # cannot place with no reply in its turns, only a row `sending` refusing. A turn the
   # transcript cannot give is unknown with its reason, never a refusal that lasts (F-622).
   defp idle_or_unreadable(s, row, agent) do
-    idle? = match?({:idle, _key}, idle_state(s, row, agent))
+    idle? = match?({:idle, _offset, nil}, idle_state(s, row, agent))
 
     case idle? and no_replies(s, row, agent, true) do
       false -> way_out(unreadable?(s, row, agent) and no_replies(s, row, agent, false), :sending)
