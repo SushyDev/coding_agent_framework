@@ -188,6 +188,23 @@ defmodule CodingAgentFramework.Scheduler do
   host counts (F-661, `TurnFromHere`): a pool lease the pool placed on another host neither
   passes a heavy run here nor holds a lease here.
 
+  **Lander rows** (F-668, `model/tla/Lander.tla`; `Scheduler.Landers`). A landing that batches
+  units asks with `lander:` (its id, 1 to 64 bytes), `members:` (1 to 64 strings, for show),
+  optionally `hold_ms:` (5 400 000 by default, 3 h at most) and, for a bisect child,
+  `from:` (its parent's id); else `{:refused, {:bad, field}}`. The ask writes a durable row:
+  no deadline, never refused `caller_gone`, kept through its caller's exit, a stop's drain and
+  a restart. It answers `{:ok, {:granted, %{lease, host, granted_at, hold_until}}}` or `{:ok,
+  {:queued, %{place, row}}}`; asked again while queued it keeps its first ask's time and
+  stores the members sent; while granted it is refused `{:lander_busy, lease}`. A child takes
+  its parent's first ask's time, the parent's row live or ended; a `from` with no row is
+  refused `{:no_lander, from}`. Rows go first in their class by place 1, first ask and insert
+  order (`Queue`). Only a row whose holder (the process that asked or last attached,
+  `attach/3`) lives is granted, and its holder is then told `{:lander, id, {:granted, info}}`.
+  A granted row whose holder is dead for `hold_grace:` ms goes back to place 1, its lease
+  released `hold_grace`; one that held its lease `hold_ms` since its first grant ends
+  `hold_expired` (`release/3`). `cancel/3` and `release/3` end a row; an ended row is kept for
+  show.
+
   **The gates.** Pressure (`Scheduler.Pressure`, read on its own interval): `high` admits no new
   heavy run, `severe` nothing new but a person's main session and a landing (F-648). A heavy run
   that waited half its class's `max_wait` is held only by the lines other than cpu's, so the
@@ -250,7 +267,7 @@ defmodule CodingAgentFramework.Scheduler do
   require Logger
 
   alias CodingAgentFramework.Pool.{Place, Quiet}
-  alias CodingAgentFramework.Scheduler.{Pool, Pressure, Queue, Short, Table}
+  alias CodingAgentFramework.Scheduler.{Landers, Pool, Pressure, Queue, Short, Table}
 
   @call 5_000
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
@@ -265,6 +282,11 @@ defmodule CodingAgentFramework.Scheduler do
   # again; 24 keeps of an hour's wait cover a day, and still end a stuck caller's chain.
   @place_grace 1_800_000
   @place_keeps 24
+  # F-668: how long a granted lander row waits for a dead holder, and how long a row holds its
+  # lease by default and at most.
+  @hold_grace 120_000
+  @hold_ms 5_400_000
+  @hold_max 10_800_000
 
   @doc """
   Starts the `Scheduler`. Options: `db:` (its file), `host:` (its own host, and its topic's),
@@ -298,7 +320,8 @@ defmodule CodingAgentFramework.Scheduler do
   integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
   F-607), which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps
-  no place.
+  no place. And `hold_grace:` (F-668, ms a granted lander row waits for a dead holder, 120 000
+  by default), a positive integer, else it stops `{:bad, :hold_grace}`.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -325,6 +348,43 @@ defmodule CodingAgentFramework.Scheduler do
     by = mono() + Keyword.get(opts, :timeout, @call)
     call(scheduler, {:request, request, self(), by}, opts)
   end
+
+  @doc """
+  Makes the caller lander row `id`'s holder (F-668, "Lander rows" above) and serves the queue,
+  so a row first in line is granted in this call. Answers `{:ok, {:queued, %{place, row,
+  members}}}`, `{:ok, {:granted, %{lease, host, granted_at, hold_until}}}`, or `{:refused,
+  {:no_lander, id}}` when no live row has that id.
+
+      Scheduler.attach(s, "batch-7")
+      #=> {:ok, {:queued, %{place: 2, row: %{id: "batch-7", ...}, members: ["unit-1"]}}}
+  """
+  @spec attach(GenServer.server(), String.t(), keyword) ::
+          {:ok, tuple} | {:refused, term} | {:unknown, term}
+  def attach(scheduler, id, opts \\ []), do: call(scheduler, {:attach, id, self()}, opts)
+
+  @doc """
+  Ends live lander row `id`, queued or granted, its lease released: `{:ok, :canceled}`, or
+  `{:refused, {:no_lander, id}}`.
+  """
+  @spec cancel(GenServer.server(), String.t(), keyword) ::
+          {:ok, :canceled} | {:refused, term} | {:unknown, term}
+  def cancel(scheduler, id, opts \\ []), do: call(scheduler, {:cancel, id}, opts)
+
+  @doc """
+  Releases a lander row's lease (its id) with the batch's `outcome:`, `:landed`, `:red` or
+  `:bisected`, which the ended row keeps for show: `{:ok, :released}`, `{:refused, {:no_lease,
+  lease}}` when no live lander row holds it, or `{:refused, {:bad, :outcome}}`. One batch is
+  one lease. A row that held its lease `hold_ms` is released without this call, and its holder
+  is told `{:lander, id, {:released, :hold_expired}}`: it stops its suite then, which is the
+  embedding app's job, since the next lander may be granted the slot at once.
+
+      Scheduler.release(s, 41, outcome: :landed)
+      #=> {:ok, :released}
+  """
+  @spec release(GenServer.server(), integer, keyword) ::
+          {:ok, :released} | {:refused, term} | {:unknown, term}
+  def release(scheduler, lease, opts),
+    do: call(scheduler, {:release, lease, Keyword.get(opts, :outcome)}, opts)
 
   @doc """
   A stop's drain (F-340): every queued request is refused `{:stopping, nil}`, its row written
@@ -536,6 +596,7 @@ defmodule CodingAgentFramework.Scheduler do
          {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
          {:ok, place_grace} <- place_grace(Keyword.get(opts, :place_grace, @place_grace)),
          {:ok, place_keeps} <- place_keeps(Keyword.get(opts, :place_keeps, @place_keeps)),
+         {:ok, hold_grace} <- positive(opts, :hold_grace, @hold_grace),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       pressure = Keyword.get(opts, :pressure, source: :none)
 
@@ -564,7 +625,6 @@ defmodule CodingAgentFramework.Scheduler do
         every: Keyword.get(pressure, :interval, 2_000),
         pressure: Pressure.new(Keyword.take(pressure, Keyword.keys(Pressure.defaults()))),
         entries: [],
-        # F-648: the seqs of the heavy runs a landing was granted past while they waited.
         owed: MapSet.new(),
         rot: %{},
         seq: 0,
@@ -580,9 +640,16 @@ defmodule CodingAgentFramework.Scheduler do
         # After a restart every unreleased row is read again by the reclaimer.
         reclaim: MapSet.new(Table.unreleased(db), & &1.id),
         place_grace: place_grace,
-        place_keeps: place_keeps
+        place_keeps: place_keeps,
+        # F-668: each live lander row's holder, `%{pid, ref, gone}`; the lander whose own call
+        # is answered now, so its grant is that reply and no message.
+        landers: %{},
+        hold_grace: hold_grace,
+        vm: Landers.vm(),
+        quiet: nil
       }
 
+      s = Enum.reduce(Landers.live(db), s, &reload/2)
       if s.source != :none, do: send(self(), :pressure)
       if s.interval, do: Process.send_after(self(), :tick, s.interval)
       {:ok, s, {:continue, :check}}
@@ -606,6 +673,10 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp handle_request({:request, req, pid, by}, _from, s) do
     case checked(req, s) do
+      # A lander's row outlives its caller, so its ask is never refused `caller_gone`.
+      {:ok, %{lander: _} = req} ->
+        lander_ask(s, Map.put(req, :asked_at, asked_at(req, s)), pid)
+
       {:ok, req} ->
         if caller_gone?(pid, by),
           do: {:reply, gone(req), s},
@@ -618,8 +689,10 @@ defmodule CodingAgentFramework.Scheduler do
 
   # `Schedule.tla`'s DrainStarts: one step refuses every queued request, so none is left for
   # the listener's stop to cut.
+  # A lander row stays queued through a stop (`Lander.tla`'s NeverLost): it is not granted until
+  # the reopen or the restart.
   defp handle_request(:drain, _from, s) do
-    queued = s.entries
+    queued = Enum.reject(s.entries, &is_map_key(&1, :lander))
     # Each refusal is told once its row is written, so a busy store keeps those already made.
     case steps(%{s | draining: true}, queued, &refuse_queued(&2, &1, :stopping, nil)) do
       {:ok, s} -> {:reply, {:ok, %{refused: length(queued)}}, s}
@@ -627,7 +700,41 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  defp handle_request(:reopen, _from, s), do: {:reply, {:ok, :open}, %{s | draining: false}}
+  defp handle_request(:reopen, _from, s),
+    do: {:reply, {:ok, :open}, serve(%{s | draining: false})}
+
+  # `Lander.tla`'s Attach: the caller holds the row from now, and the queue is served (F-668's
+  # new-9), so a lander that exits and attaches again is granted at an attach.
+  defp handle_request({:attach, id, pid}, _from, s) do
+    case Landers.get(s.db, id) do
+      %{state: state} when state in ["queued", "granted"] ->
+        Landers.set(s.db, id, holder: Landers.pid_text(pid), vm: s.vm)
+        answer(serve(%{hold(s, id, pid) | quiet: id}), id, true)
+
+      _none_or_ended ->
+        {:reply, {:refused, {:no_lander, id}}, s}
+    end
+  end
+
+  defp handle_request({:cancel, id}, _from, s) do
+    case Landers.get(s.db, id) do
+      %{state: state} = row when state in ["queued", "granted"] ->
+        {:reply, {:ok, :canceled}, serve(finish(s, row, :canceled))}
+
+      _none_or_ended ->
+        {:reply, {:refused, {:no_lander, id}}, s}
+    end
+  end
+
+  defp handle_request({:release, lease, outcome}, _from, s) do
+    with true <- outcome in [:landed, :red, :bisected],
+         %{} = row <- Landers.leased(s.db, lease) do
+      {:reply, {:ok, :released}, serve(finish(s, row, outcome))}
+    else
+      false -> {:reply, {:refused, {:bad, :outcome}}, s}
+      nil -> {:reply, {:refused, {:no_lease, lease}}, s}
+    end
+  end
 
   defp handle_request(:leases, _from, s),
     do: {:reply, Table.all(s.db), s}
@@ -794,11 +901,15 @@ defmodule CodingAgentFramework.Scheduler do
   # The caller died while it waited: its request is refused, so a row says so, and its place
   # in the queue frees; under a place key its place is kept (F-607).
   def handle_info({:DOWN, ref, :process, _, _}, s) do
-    case Enum.find(s.entries, &(&1.ref == ref)) do
-      nil -> {:noreply, s}
-      e -> {:noreply, serve(died(s, e))}
+    case {Enum.find(s.entries, &(&1.ref == ref)), Enum.find(s.landers, &(elem(&1, 1).ref == ref))} do
+      {nil, nil} -> {:noreply, s}
+      {nil, {id, _}} -> {:noreply, holder_died(s, id)}
+      {e, _} -> {:noreply, serve(died(s, e))}
     end
   end
+
+  # F-668: a lander row's hold or grace may have run out (`due/1`).
+  def handle_info(:landers, s), do: {:noreply, Skip.tick(__MODULE__, s, &serve(due(&1)))}
 
   # `Schedule.tla`'s Receive (F-306): a call read once its caller stopped waiting, its bound
   # passed while the call sat in the mailbox or its process died, was already answered
@@ -869,6 +980,208 @@ defmodule CodingAgentFramework.Scheduler do
           lease ->
             {:reply, {:ok, lease}, s}
         end
+    end
+  end
+
+  # F-668, `Lander.tla`'s Ask, Reask and ReaskBusy: one durable row per lander id. An ask again
+  # while queued keeps the first ask's time and stores the members sent, and the caller holds
+  # the row; while granted it is refused, so one batch is one lease. An ended id asks anew.
+  defp lander_ask(s, %{lander: id} = req, pid) do
+    case Landers.get(s.db, id) do
+      %{state: "granted", lease: lease} ->
+        {:reply, {:refused, {:lander_busy, lease}}, s}
+
+      %{state: "queued"} ->
+        Landers.set(s.db, id, members: req.members, holder: Landers.pid_text(pid), vm: s.vm)
+        answer(serve(%{hold(s, id, pid) | quiet: id}), id, false)
+
+      _none_or_ended ->
+        case first_ask(s, req) do
+          nil ->
+            {:reply, {:refused, {:no_lander, req.from}}, s}
+
+          at ->
+            row = %{
+              id: id,
+              ins: Landers.next_ins(s.db),
+              state: "queued",
+              asked_at: at,
+              front: false,
+              lease: nil,
+              grants: 0,
+              granted_at: nil,
+              hold_ms: req.hold_ms,
+              members: req.members,
+              outcome: nil,
+              from_id: req.from,
+              holder: Landers.pid_text(pid),
+              vm: s.vm,
+              request: req
+            }
+
+            Landers.put(s.db, row)
+            s = hold(s, id, pid) |> enqueue(Landers.get(s.db, id))
+            answer(serve(%{s | quiet: id}), id, false)
+        end
+    end
+  end
+
+  # `Lander.tla`'s Ask: a bisect child takes its parent's first ask's time, its parent's row
+  # live or ended (F-668's new-4); a `from` with no row is no time.
+  defp first_ask(_s, %{from: nil, asked_at: at}), do: at
+
+  defp first_ask(s, %{from: from}) do
+    with %{asked_at: at} <- Landers.get(s.db, from), do: at
+  end
+
+  # The answer to a lander's own call: its grant, made in this call, is this reply alone.
+  defp answer(s, id, attach) do
+    s = %{s | quiet: nil}
+    row = Landers.get(s.db, id)
+
+    case row.state do
+      "granted" ->
+        {:reply, {:ok, {:granted, grant_info(s, row)}}, s}
+
+      "queued" ->
+        e = Enum.find(s.entries, &(&1[:lander] == id))
+        queued = %{place: position(s, e), row: row}
+
+        {:reply,
+         {:ok, {:queued, if(attach, do: Map.put(queued, :members, row.members), else: queued)}},
+         s}
+    end
+  end
+
+  defp grant_info(s, row) do
+    lease = Table.get(s.db, row.lease)
+
+    %{
+      lease: row.lease,
+      host: lease.host || row.request.host,
+      granted_at: lease.decided_at,
+      hold_until: row.granted_at + row.hold_ms
+    }
+  end
+
+  # `Lander.tla`'s Restart: the rows stay, and each holder is read from its process again
+  # (`Landers.holder/2`, F-668's new-2), never from a monitor this process no longer has.
+  defp reload(row, s) do
+    s = hold(s, row.id, Landers.holder(row, s.vm))
+
+    case row.state do
+      "queued" -> enqueue(s, row)
+      "granted" -> lander_granted(%{s | reclaim: MapSet.delete(s.reclaim, row.lease)}, row, false)
+    end
+  end
+
+  # A queued row's entry: ordered by its place 1, its first ask and its insert order
+  # (`Queue`), with no deadline, no requester to tell and no monitor of its own.
+  defp enqueue(s, row) do
+    seq = s.seq + 1
+    req = estimated(Map.put(row.request, :id, Landers.request_id(row)), s)
+    req = Map.put(req, :asked_at, row.asked_at)
+    e = %{seq: seq, req: req, asked_at: row.asked_at, lander: row.id, front: row.front}
+    e = Map.merge(e, %{ins: row.ins, pid: nil, ref: nil, due: nil, deadline: nil, why: nil})
+    %{s | seq: seq, entries: s.entries ++ [e]}
+  end
+
+  # The row's holder in memory: its pid and monitor while it lives, and since when a granted
+  # row's holder was read dead (`Lander.tla`'s `gone`, the grace's clock, gone at a restart).
+  defp hold(s, id, pid) do
+    old = Map.get(s.landers, id, %{ref: nil, gone: nil})
+    if old.ref, do: Process.demonitor(old.ref, [:flush])
+
+    h =
+      if pid != nil and not gone?(pid),
+        do: %{pid: pid, ref: Process.monitor(pid), gone: nil},
+        else: %{pid: nil, ref: nil, gone: old.gone}
+
+    %{s | landers: Map.put(s.landers, id, h)}
+  end
+
+  defp holder?(s, id),
+    do: match?(%{pid: pid} when pid != nil, s.landers[id]) and not gone?(s.landers[id].pid)
+
+  # `Lander.tla`'s Waits: a lander row is granted only while its holder lives (F-668's new-1),
+  # and not in a stop's drain.
+  defp waits?(s, %{lander: id}), do: not s.draining and holder?(s, id)
+  defp waits?(_s, _e), do: true
+
+  # The holder's process ended. A queued row keeps its place; a granted one starts its grace.
+  defp holder_died(s, id) do
+    s = %{s | landers: Map.update!(s.landers, id, &%{&1 | pid: nil, ref: nil})}
+    if Enum.any?(s.entries, &(&1[:lander] == id)), do: s, else: grace(s, id)
+  end
+
+  defp grace(s, id) do
+    case s.landers[id] do
+      %{pid: nil, gone: nil} = h ->
+        Process.send_after(self(), :landers, s.hold_grace)
+        %{s | landers: Map.put(s.landers, id, %{h | gone: now(s)})}
+
+      _live_or_counting ->
+        s
+    end
+  end
+
+  # A granted row: its holder told, unless this is its own call's reply or a restart's reload,
+  # and its hold's timer.
+  defp lander_granted(s, row, tell) do
+    h = s.landers[row.id]
+    if tell and h.pid, do: send(h.pid, {:lander, row.id, {:granted, grant_info(s, row)}})
+    Process.send_after(self(), :landers, max(row.granted_at + row.hold_ms - now(s), 0))
+    if h.pid, do: s, else: grace(s, row.id)
+  end
+
+  # `Lander.tla`'s Expire and Return, read from the rows at each check and each timer: a lease
+  # held `hold_ms` from its first grant (F-668's new-5) is released `hold_expired`, its holder
+  # told; a granted row whose holder was dead for the grace goes back to place 1.
+  defp due(s) do
+    t = now(s)
+
+    Enum.reduce(Landers.live(s.db), s, fn
+      %{state: "granted"} = row, s ->
+        gone = s.landers[row.id].gone
+
+        cond do
+          t >= row.granted_at + row.hold_ms -> finish(s, row, :hold_expired)
+          gone != nil and t - gone >= s.hold_grace and not holder?(s, row.id) -> back(s, row)
+          true -> s
+        end
+
+      _queued, s ->
+        s
+    end)
+  end
+
+  defp back(s, row) do
+    if Table.release(s.db, row.lease, "hold_grace", now(s)) == :released,
+      do: announce(s, row.lease)
+
+    Landers.set(s.db, row.id, state: "queued", lease: nil, front: true)
+    s = %{s | landers: Map.update!(s.landers, row.id, &%{&1 | gone: nil})}
+    enqueue(s, %{row | state: "queued", lease: nil, front: true})
+  end
+
+  # `Lander.tla`'s Cancel, Release and Expire: the row ends with its outcome, kept for show, and
+  # its lease, when it holds one, is released under the outcome's name.
+  defp finish(s, row, outcome) do
+    if row.lease && Table.release(s.db, row.lease, Atom.to_string(outcome), now(s)) == :released,
+      do: announce(s, row.lease)
+
+    Landers.set(s.db, row.id, state: "ended", lease: nil, outcome: outcome)
+    {h, landers} = Map.pop(s.landers, row.id)
+    if h.ref, do: Process.demonitor(h.ref, [:flush])
+
+    if outcome == :hold_expired and h.pid != nil and not gone?(h.pid),
+      do: send(h.pid, {:lander, row.id, {:released, :hold_expired}})
+
+    s = %{s | landers: landers}
+
+    case Enum.find(s.entries, &(&1[:lander] == row.id)) do
+      nil -> s
+      e -> drop(s, e)
     end
   end
 
@@ -1027,13 +1340,14 @@ defmodule CodingAgentFramework.Scheduler do
     landing = landing?(s)
     turn = turn(s, landing)
     admitted? = &admitted?(s, &1, {beats, leases, holds, held}, t, {landing, turn})
+    waiting = Enum.filter(s.entries, &waits?(s, &1))
 
-    case Queue.next(s.entries, s.rot, held, s.capacity, admitted?, t, s.age, turn) do
+    case Queue.next(waiting, s.rot, held, s.capacity, admitted?, t, s.age, turn) do
       :none ->
         s
 
       {:grant, e, reserved} ->
-        case Skip.write(__MODULE__, s, fn -> grant(s, e.req, reserved, beats, t) end) do
+        case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, beats, t) end) do
           {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
           {:ok, {:full, _}} -> s
           {:busy, s} -> s
@@ -1055,13 +1369,18 @@ defmodule CodingAgentFramework.Scheduler do
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
   # the leases and the units they hold, ranks the members and writes the lease on the first,
   # with its host; its id is the fence.
-  defp grant(s, %{host: :pool} = req, reserved, beats, t),
+  defp grant(s, %{req: %{host: :pool} = req}, reserved, beats, t),
     do:
       Table.grant_pool(s.db, req, s.capacity, reserved, t, fn leases, held ->
         place(s, req, beats, {leases, holds(s)}, t, {held, reserved})
       end)
 
-  defp grant(s, req, reserved, _beats, t), do: Table.grant(s.db, req, s.capacity, reserved, t)
+  # A lander row's grant is written in the lease's own transaction (`Lander.tla`'s Grant).
+  defp grant(s, %{lander: id, req: req}, reserved, _beats, t),
+    do: Table.grant(s.db, req, s.capacity, reserved, t, &Landers.grant(s.db, id, &1.id, t))
+
+  defp grant(s, %{req: req}, reserved, _beats, t),
+    do: Table.grant(s.db, req, s.capacity, reserved, t)
 
   # The first member `Pool.Place.rank/3` gives among `members/6`, or nil. Answers the lease's
   # host, units and holder.
@@ -1237,6 +1556,9 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
+  # A lander row has no deadline and no account's refusal: it ends only by its own steps.
+  defp expire_spent(%{lander: _}, s), do: s
+
   defp expire_spent(e, s) do
     case spent(s, e.req) do
       nil -> s
@@ -1268,12 +1590,13 @@ defmodule CodingAgentFramework.Scheduler do
     meta = %{class: e.req.class, module: e.req.module, account: e.req[:account], lease: lease.id}
     :telemetry.execute([:coding_agent_framework, :scheduler, :grant], %{wait: lease.waited}, meta)
     announce(s, lease.id)
+    s = %{s | rot: Map.put(s.rot, e.req.class, e.req.module)}
 
-    %{
-      s
-      | monitored: MapSet.put(s.monitored, lease.id),
-        rot: Map.put(s.rot, e.req.class, e.req.module)
-    }
+    # A lander's lease ends by its row's steps alone, never by an owner's answer.
+    case e do
+      %{lander: id} -> lander_granted(s, Landers.get(s.db, id), s.quiet != id)
+      _ -> %{s | monitored: MapSet.put(s.monitored, lease.id)}
+    end
   end
 
   defp refuse_queued(s, e, reason, retry_at) do
@@ -1367,7 +1690,7 @@ defmodule CodingAgentFramework.Scheduler do
     with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
          {:ok, s} <- steps(s, s.monitored, &ask_owner(&2, &1, rows[&1], "monitor")),
          {:ok, s} <- lose(s) do
-      serve(s)
+      serve(due(s))
     else
       {:busy, s} -> s
     end
@@ -1483,17 +1806,44 @@ defmodule CodingAgentFramework.Scheduler do
       not (req[:bound] == nil or (is_integer(req[:bound]) and req[:bound] > 0)) ->
         {:refused, {:bad, :bound}}
 
+      bad = is_map_key(req, :lander) && lander_bad(req) ->
+        {:refused, {:bad, bad}}
+
       true ->
         with {:ok, host} <- host_of(req, s),
              {:ok, units} <- resolve(units, host, s),
              {:ok, req} <- pool_fields(req, host) do
-          req = req |> Map.put_new(:account, nil) |> Map.put_new(:wait, nil)
+          req = req |> Map.put_new(:account, nil) |> Map.put_new(:wait, nil) |> lander_fields()
           {:ok, estimated(%{req | units: units} |> Map.put(:host, host), s)}
         end
     end
   end
 
   defp checked(_req, _s), do: {:refused, {:bad, :request}}
+
+  # F-668: a lander's id, members, hold and parent, each in its bounds, on a landing that a
+  # host, never the pool, takes. Nil when all are; the defaults are set here.
+  defp lander_bad(req) do
+    hold = Map.get(req, :hold_ms, @hold_ms)
+    from = req[:from]
+
+    cond do
+      req.class != :landing or not id?(req.lander) -> :lander
+      req[:where] == :pool -> :where
+      not (is_list(req[:members]) and length(req.members) in 1..64) -> :members
+      not Enum.all?(req.members, &is_binary/1) -> :members
+      not (is_integer(hold) and hold in 1..@hold_max) -> :hold_ms
+      not (from == nil or id?(from)) -> :from
+      true -> nil
+    end
+  end
+
+  defp id?(id), do: is_binary(id) and byte_size(id) in 1..64
+
+  defp lander_fields(%{lander: _} = req),
+    do: req |> Map.put_new(:hold_ms, @hold_ms) |> Map.put_new(:from, nil)
+
+  defp lander_fields(req), do: req
 
   # A place taken (F-452) is a time and a count of at least 1, and only under a place key.
   defp taken_shape?(%{taken: nil}), do: true
@@ -1544,6 +1894,14 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp place_keeps(n) when is_integer(n) and n >= 0, do: {:ok, n}
   defp place_keeps(_bad), do: {:stop, {:bad, :place_keeps}}
+
+  # F-668: `hold_grace:` (ms), a positive integer.
+  defp positive(opts, key, default) do
+    case Keyword.get(opts, key, default) do
+      n when is_integer(n) and n > 0 -> {:ok, n}
+      _bad -> {:stop, {:bad, key}}
+    end
+  end
 
   # The kept slot (F-438): checked against the declared capacities.
   defp short(opts, capacity) do
