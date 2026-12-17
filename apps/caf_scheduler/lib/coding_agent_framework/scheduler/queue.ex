@@ -25,6 +25,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   - **A kept slot** (F-438). A request is checked by its `check` units when it has them, else
     its `units`: a long run's add the long runs' share of a kept resource
     (`Scheduler.Short`), so a short run may take a slot a long run may not.
+  - **A slot kept for landings** (F-672). Every request but a landing adds the other classes'
+    share, `{:not_landing, r}` (`Scheduler.Reserve`). A landing that fits in the kept units
+    (`Scheduler.Reserve.kept?/3`) is not held back by a turn, and holds its units as before.
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> landing = %{seq: 1, asked_at: 0, req: %{class: :landing, module: "m", units: %{"slot" => 1, "lock" => 1}}}
@@ -35,6 +38,8 @@ defmodule CodingAgentFramework.Scheduler.Queue do
       :none
       iex> {:grant, ^heavy, _} = Queue.next([heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> true end, 0, nil)
   """
+
+  alias CodingAgentFramework.Scheduler.Reserve
 
   @classes [:main, :landing, :delegate, :heavy]
 
@@ -66,7 +71,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
 
       fit =
         for e <- entries,
-            in_tier?(e, tier, turn),
+            in_tier?(e, tier, turn, {held, capacity}),
             fits?(checked(e.req), held, reserved, capacity),
             admitted?.(e),
             do: e
@@ -81,11 +86,14 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   @doc """
   The units the waiting requests of a class higher than `class` need, beside `held` within
   `capacity`. With `turn` (F-648), the heavy run whose turn it is holds its units from every
-  class but `:main`, and a landing, held back, holds none.
+  class but `:main`, and a landing, held back, holds none. A landing that fits in the kept units
+  (F-672) is not held back: it holds its units from the turn and the lower classes.
 
   A long request (F-438) holds no unit of a kept resource `r` while the long runs'
   share, `{:long, r}`, has no room for it: it cannot take one then, and holding it would keep
-  the kept unit from the short runs (`ShortSlot.tla`'s `HoldLong`).
+  the kept unit from the short runs (`ShortSlot.tla`'s `HoldLong`). The same goes for a
+  request of any class but landing and the other classes' share, `{:not_landing, r}`: so the
+  heavy run with the turn never holds a kept unit from a landing.
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> e = %{req: %{class: :landing, units: %{"slot" => 1}}}
@@ -98,7 +106,7 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   """
   @spec reserved([entry], atom | :turn, map, map, integer | nil) :: map
   def reserved(entries, class, held \\ %{}, capacity \\ %{}, turn \\ nil) do
-    for %{req: req} = e <- entries, before?(e, class, turn), reduce: %{} do
+    for %{req: req} = e <- entries, before?(e, class, turn, {held, capacity}), reduce: %{} do
       acc ->
         req
         |> checked()
@@ -107,15 +115,16 @@ defmodule CodingAgentFramework.Scheduler.Queue do
     end
   end
 
-  # A long request's units less each kept resource whose long share has no room for it.
+  # A request's units less each kept resource whose share for it (the long runs', or every
+  # class's but landing) has no room for it.
   defp holding(units, held, acc, capacity) do
     full =
-      for {{:long, r}, n} <- units,
-          Map.get(held, {:long, r}, 0) + Map.get(acc, {:long, r}, 0) + n >
-            Map.get(capacity, {:long, r}, 0),
+      for {{share, r} = key, n} <- units,
+          share in [:long, :not_landing],
+          Map.get(held, key, 0) + Map.get(acc, key, 0) + n > Map.get(capacity, key, 0),
           do: r
 
-    Map.drop(units, full ++ Enum.map(full, &{:long, &1}))
+    Map.drop(units, Enum.flat_map(full, &[&1, {:long, &1}, {:not_landing, &1}]))
   end
 
   @doc "Whether `units` fit beside `held` and `reserved` within `capacity`."
@@ -130,18 +139,27 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   defp tiers(nil), do: @classes
   defp tiers(_turn), do: [:main, :turn | tl(@classes)]
 
-  # Whether `e` is served in `tier`: the turn's heavy run in its own tier alone, and no landing
-  # while a turn is owed.
-  defp in_tier?(e, :turn, turn), do: e.seq == turn
-  defp in_tier?(%{req: %{class: :landing}}, :landing, turn) when turn != nil, do: false
-  defp in_tier?(e, tier, turn), do: e.req.class == tier and e.seq != turn
+  # Whether `e` is served in `tier`: the turn's heavy run in its own tier alone, and while a
+  # turn is owed only a landing that fits in the kept units (F-672, `Schedule.tla`'s
+  # `TurnBars`).
+  defp in_tier?(e, :turn, turn, _read), do: e.seq == turn
 
-  # Whether `e` waits ahead of `tier` and so holds its units from it.
-  defp before?(e, tier, nil), do: rank(e.req.class) < rank(tier)
-  defp before?(%{req: %{class: :landing}}, _tier, _turn), do: false
-  defp before?(%{seq: turn}, tier, turn), do: tier not in [:main, :turn]
-  defp before?(e, :turn, _turn), do: e.req.class == :main
-  defp before?(e, tier, _turn), do: rank(e.req.class) < rank(tier)
+  defp in_tier?(%{req: %{class: :landing} = req}, :landing, turn, {held, capacity})
+       when turn != nil,
+       do: Reserve.kept?(req, held, capacity)
+
+  defp in_tier?(e, tier, turn, _read), do: e.req.class == tier and e.seq != turn
+
+  # Whether `e` waits ahead of `tier` and so holds its units from it. While a turn is owed, a
+  # landing held back holds none; one that fits in the kept units holds them as before.
+  defp before?(e, tier, nil, _read), do: rank(e.req.class) < rank(tier)
+
+  defp before?(%{req: %{class: :landing} = req}, tier, _turn, {held, capacity}),
+    do: tier in [:turn, :delegate, :heavy] and Reserve.kept?(req, held, capacity)
+
+  defp before?(%{seq: turn}, tier, turn, _read), do: tier not in [:main, :turn]
+  defp before?(e, :turn, _turn, _read), do: e.req.class == :main
+  defp before?(e, tier, _turn, _read), do: rank(e.req.class) < rank(tier)
 
   @doc "A class's rank, 1 the highest."
   @spec rank(atom) :: pos_integer

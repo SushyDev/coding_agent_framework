@@ -174,6 +174,16 @@ defmodule CodingAgentFramework.Scheduler do
   queued short ones) read that time, so a key wrongly taken as short holds the kept unit at
   most once in a row before it is long.
 
+  **A slot kept for landings** (F-672, `Schedule.tla`'s `KeepsReserve`, `ReserveKept` and
+  `LandingFindsSlot`; `Scheduler.Reserve`). With `landing_reserve: %{resource: "slot", reserve:
+  1}`, `reserve` units of this host's `resource` are kept for the landing class. A request of
+  any other class, a pool grant on this host among them, takes a unit only while that class's
+  leases, with it, hold no more than the capacity less `reserve`. So a landing that asks while
+  the landings' leases hold fewer than `reserve` units is granted at once. A landing that fits
+  in the kept units is not held back by a heavy run's turn, and its grant leaves the streak as
+  it is. A waiting request of any other class holds no kept unit while the other classes'
+  share is full (`Queue.reserved/5`).
+
   **The grant** (`Scheduler.Queue` picks the next request) is one immediate transaction that
   sums the units the unreleased rows hold and inserts only within each resource's capacity and
   beside what waiting higher classes hold (`Scheduler.Table.grant/5`). Its id is the lease's
@@ -272,7 +282,7 @@ defmodule CodingAgentFramework.Scheduler do
   require Logger
 
   alias CodingAgentFramework.Pool.{Place, Quiet}
-  alias CodingAgentFramework.Scheduler.{Landers, Pool, Pressure, Queue, Short, Table}
+  alias CodingAgentFramework.Scheduler.{Landers, Pool, Pressure, Queue, Reserve, Short, Table}
 
   @call 5_000
   # The time a pool host stays expired before its leases are released `host_lost` (F-370): a
@@ -320,7 +330,10 @@ defmodule CodingAgentFramework.Scheduler do
   `why` as `Pool.Quiet.check/2` names it, or `:not_member` for a name that is no member, or
   `:no_interval` without `interval:`. And `short:` (F-438, above; none by
   default), which stops it `{:bad, :short}` when out of shape, naming a resource not declared,
-  or keeping every unit of it. And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
+  or keeping every unit of it. And `landing_reserve:` (F-672, above; none by default), which
+  stops it `{:bad, :landing_reserve}` when out of shape, naming a resource not declared,
+  keeping every unit of it, or naming the resource `short:` keeps units of (the two reserves on
+  one resource are not modeled yet). And `unknown_bound:` (F-442, "The sweep" above: ms, one hour by
   default, or nil for none), which stops it `{:bad, :unknown_bound}` when it is not a positive
   integer or nil. And `place_grace:` (F-451, ms, 1 800 000 by default), which stops it
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
@@ -599,6 +612,7 @@ defmodule CodingAgentFramework.Scheduler do
          :ok <- member_units(pool, capacity),
          :ok <- quiet(pool, host, Keyword.get(opts, :interval)),
          {:ok, short} <- short(Keyword.get(opts, :short), capacity),
+         {:ok, keep} <- landing_reserve(Keyword.get(opts, :landing_reserve), capacity, short),
          {:ok, unknown_bound} <- unknown_bound(Keyword.get(opts, :unknown_bound, @unknown_bound)),
          {:ok, place_grace} <- place_grace(Keyword.get(opts, :place_grace, @place_grace)),
          {:ok, place_keeps} <- place_keeps(Keyword.get(opts, :place_keeps, @place_keeps)),
@@ -610,8 +624,9 @@ defmodule CodingAgentFramework.Scheduler do
       s = %{
         db: db,
         host: host,
-        capacity: Short.capacity(capacity, short),
+        capacity: capacity |> Short.capacity(short) |> Reserve.capacity(keep),
         short: short,
+        landing_reserve: keep,
         per_host: per_host,
         hosts: hosts(Keyword.fetch!(opts, :resources), host),
         holders: Keyword.get(opts, :holders, %{}),
@@ -1359,6 +1374,14 @@ defmodule CodingAgentFramework.Scheduler do
         s
 
       {:grant, e, reserved} ->
+        # `Schedule.tla`'s Insert reads InReserve before the grant: with the leases held now. The
+        # lease row keeps the mark (`in_reserve`, F-672), so the streak skips it, live and when
+        # read from the rows at a start.
+        e =
+          if Reserve.kept?(e.req, held, s.capacity),
+            do: %{e | req: Map.put(e.req, :in_reserve, true)},
+            else: e
+
         case Skip.write(__MODULE__, s, fn -> grant(s, e, reserved, beats, t) end) do
           {:ok, {:ok, lease}} -> serve(granted(s, e, lease))
           {:ok, {:full, _}} -> s
@@ -1456,7 +1479,11 @@ defmodule CodingAgentFramework.Scheduler do
 
       true ->
         %{units: units} = on_member(s, req)
-        check = Short.check(%{units: units, short: false}, s.short)
+
+        check =
+          Short.check(%{units: units, short: false}, s.short)
+          |> Reserve.check(req.class, s.landing_reserve)
+
         veto = if bars?(s, %{req | host: s.host}), do: [barred(s)]
         member = Pool.member(s.host, ws, veto, leases, own)
 
@@ -1610,8 +1637,9 @@ defmodule CodingAgentFramework.Scheduler do
   # F-668 and F-675, `Schedule.tla`'s Insert: a landing granted on this host is kept, the last
   # `landing_run` of them, as its row says them; a heavy run's grant ends every streak. Only a
   # grant on this host counts (F-661): one the pool placed elsewhere takes no unit here.
+  # A landing granted in the kept units (F-672, its row's `in_reserve`) passed no heavy run.
   defp passed(s, :landing, lease) do
-    if here?(s, lease) do
+    if here?(s, lease) and lease.in_reserve != true do
       landings = [{lease.id, lease.decided_at} | s.landings]
       %{s | landings: Enum.take(landings, s.landing_run)}
     else
@@ -1893,7 +1921,21 @@ defmodule CodingAgentFramework.Scheduler do
   # ShortSlot.tla's Ask: a request that takes the kept resource is estimated here, by its key's
   # times on this host and its declared bound (`Short.estimate/3`), else none (long); a long
   # one is checked by the long runs' share too (`Short.check/2`).
-  defp estimated(%{units: units} = req, %{short: %{resource: r} = short} = s)
+  # A request of any class but landing is checked by the other classes' share of a resource kept
+  # for landings too (F-672, `Reserve.check/3`).
+  defp estimated(req, s) do
+    req = short_estimated(req, s)
+
+    case s.landing_reserve do
+      nil ->
+        req
+
+      keep ->
+        Map.put(req, :check, Reserve.check(Map.get(req, :check, req.units), req.class, keep))
+    end
+  end
+
+  defp short_estimated(%{units: units} = req, %{short: %{resource: r} = short} = s)
        when is_map_key(units, r) do
     rows = Table.times(s.db, req[:key], Short.keep())
     estimate = Short.estimate(req[:bound], rows, now(s))
@@ -1901,7 +1943,7 @@ defmodule CodingAgentFramework.Scheduler do
     Map.put(req, :check, Short.check(req, short))
   end
 
-  defp estimated(req, _s), do: req
+  defp short_estimated(req, _s), do: req
 
   # ShortSlot.tla's Overrun reads the queue too: before each grant a queued request taken as
   # short is estimated again, so once a lease of its key passed its estimate it waits as long,
@@ -1942,6 +1984,14 @@ defmodule CodingAgentFramework.Scheduler do
   defp short(opts, capacity) do
     case Short.new(opts, capacity) do
       :bad -> {:stop, {:bad, :short}}
+      ok -> ok
+    end
+  end
+
+  # The slots kept for landings (F-672): checked against the declared capacities and `short:`.
+  defp landing_reserve(opts, capacity, short) do
+    case Reserve.new(opts, capacity, short) do
+      :bad -> {:stop, {:bad, :landing_reserve}}
       ok -> ok
     end
   end

@@ -858,6 +858,26 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(extensions: bad) == {:refused, {:bad, :extensions, why}})
   end
 
+  # F-676: `short` and `landing_reserve` on one resource need a third check that is not modeled
+  # yet (F-672's new-2), so the config refuses them; on two resources both pass.
+  test "parts: a landing reserve beside a short reserve on the same resource is refused" do
+    short = %{resource: "slot", reserve: 1, under: 1_800_000}
+
+    assert new(
+             parts: %{
+               scheduler: %{short: short, landing_reserve: %{resource: "slot", reserve: 1}}
+             }
+           ) ==
+             {:refused, {:bad, :parts, {:scheduler, :landing_reserve}}}
+
+    assert {:ok, _} =
+             new(
+               parts: %{
+                 scheduler: %{short: short, landing_reserve: %{resource: "gpu", reserve: 1}}
+               }
+             )
+  end
+
   # Each option of each part: a value of its type is passed over the tree's wiring, none
   # leaves the part's default, and one out of shape is refused naming the part and option.
   test "parts: each part's own options, accepted, defaulted and refused by name" do
@@ -873,6 +893,7 @@ defmodule CodingAgentFramework.ConfigTest do
       :fd => 0,
       :prefixes => %{"app" => "CAT"},
       :short => %{resource: "slot", reserve: 1, under: 1_800_000},
+      :landing_reserve => %{resource: "slot", reserve: 1},
       :open_work => [until_flags: [{"check", "--timeout"}]],
       :status_table => CodingAgentFramework.Records.Status.default(),
       :module_opts => {Enum, []},
@@ -886,6 +907,7 @@ defmodule CodingAgentFramework.ConfigTest do
     bad = Map.merge(bad, %{by_class: %{main: 1}, prefixes: %{"app" => "cat-1"}})
     bad = Map.put(bad, :count_or_zero, -1)
     bad = Map.put(bad, :short, %{resource: "slot", reserve: 0, under: 1})
+    bad = Map.put(bad, :landing_reserve, %{resource: "slot", reserve: 1, under: 1})
     bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
     bad = Map.put(bad, :boolean, "false")
     bad = Map.merge(bad, %{status_table: %{states: []}, module_opts: "Enum"})

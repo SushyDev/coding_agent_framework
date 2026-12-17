@@ -319,6 +319,11 @@
 (* ReserveKept; TurnHoldsReserve (the turn holds back a landing that fits  *)
 (* in the kept units) fails LandingFindsSlot; KeptPassesTurn (with a kept  *)
 (* unit, no turn holds a landing back) fails HeavyServed.                  *)
+(* A waiting request that does not leave the kept slots holds no slot from *)
+(* a lower class (HigherNeed, F-676; shape "ReserveMain": a main session   *)
+(* with a slot, a heavy run and a landing): it could not take one. Break:  *)
+(* HoldsFullShare (it holds the slot anyway) fails LandingFindsSlot. The   *)
+(* code: Scheduler.Reserve (the rule) and Scheduler.Queue (the hold).      *)
 (*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
@@ -421,13 +426,15 @@ Breaks == {
     "PoolIgnoresReserve", \* a pool grant on this workstation does not read the landings' kept unit (F-672)
     "TurnHoldsReserve",   \* the turn holds back a landing that fits in the kept unit (F-672)
     "KeptPassesTurn",     \* with a kept unit, the turn holds no landing back (F-672)
-    "RestartResetsStreak" \* a restart reads no landing granted before it in the streak (F-675)
+    "RestartResetsStreak", \* a restart reads no landing granted before it in the streak (F-675)
+    "HoldsFullShare"      \* a waiting request holds a slot the reserve keeps it from taking (F-676)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                  "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn"}
+                  "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
+                  "ReserveMain"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -437,7 +444,7 @@ Heavy == 4
 Classes == {Main, Landing, Delegate, Heavy}
 
 \* The shapes with a slot kept for landings (F-672).
-Reserving == {"Reserve", "ReserveTurn"}
+Reserving == {"Reserve", "ReserveTurn", "ReserveMain"}
 
 Resources == {"seat", "slot", "lock"}
 Need(seat, slot, lock) == [seat |-> seat, slot |-> slot, lock |-> lock]
@@ -530,6 +537,14 @@ Table ==
            << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "ReserveMain" (F-676): a main session that takes a slot, a heavy run and a
+      \* landing on the same two slots. Once the heavy run holds the other
+      \* classes' one slot, the main session waits for a slot it may not take,
+      \* and must not hold the kept slot from the landing.
+      [] Shape = "ReserveMain" ->
+           << [class |-> Main,    module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
@@ -763,11 +778,17 @@ CpuPass(r) == cpu /\ Table[r].class = Heavy /\ Aged(r)
 MemBars(r) == Table[r].class = Heavy /\ (free = "under20" \/ (free = "under40" /\ LandingHolds))
 
 \* The units of x the waiting requests of a class higher than c need: the next
-\* free units, which they hold. A landing the turn holds back holds none.
+\* free units, which they hold. A landing the turn holds back holds none. With
+\* a slot kept for landings (F-676), a request that does not leave the kept
+\* slots (~KeepsReserve) holds no slot: it could not take one, and holding it
+\* would keep a kept slot from a landing. Under HoldsFullShare it holds it.
+HoldsUnit(k, x) ==
+    \/ x # "slot" \/ LandingReserve = 0 \/ KeepsReserve(k)
+    \/ Break = "HoldsFullShare"
 HigherNeed(x, c) ==
     LET f[k \in 0..Len(Table)] ==
           IF k = 0 THEN 0
-          ELSE f[k - 1] + (IF InQueue(k) /\ Table[k].class < c /\ ~HeldBack(k)
+          ELSE f[k - 1] + (IF InQueue(k) /\ Table[k].class < c /\ ~HeldBack(k) /\ HoldsUnit(k, x)
                            THEN Table[k].units[x] ELSE 0)
     IN f[Len(Table)]
 
@@ -1570,11 +1591,13 @@ ReserveKept == HeldByLanding("slot", FALSE) <= Capacity["slot"] - LandingReserve
 \* while a landing waits here and fits in the kept slots, some landing here
 \* can be granted now, and the queue is served before time passes (Served),
 \* so it is granted before its wait runs down at all. Only budget and pressure
-\* could hold it, and in shape "Reserve" neither changes.
+\* could hold it, and in shape "Reserve" neither changes. A request of a
+\* higher class that can be granted now goes first (F-676, shape
+\* "ReserveMain"): it leaves the kept slots, so the landing still fits after it.
 LandingFindsSlot ==
     \A l \in Queued :
         (Table[l].class = Landing /\ ~Away(l) /\ caller[l] = "waits" /\ InReserve(l))
-            => \E k \in Queued : Table[k].class = Landing /\ GrantNow(k)
+            => \E k \in Queued : Table[k].class <= Landing /\ GrantNow(k)
 
 \* A heavy run is never refused at its deadline while the design would grant
 \* it (F-648): `high` from the cpu line alone does not hold it once it waited
