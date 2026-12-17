@@ -2200,6 +2200,13 @@ any reply does (new-4).
     so its turn comes as soon as it asks again. `HeavyServed` bounds the grants made while the
     heavy run is queued here, across restarts. Break: `RestartResetsStreak` (a restart reads
     only its own run's rows) passes a heavy run asking again a third time.
+    - **The race after a restart is accepted.** A heavy run starves only if a landing wins
+      that race after every restart. The embedding app bounds it by restarting rarely. A
+      durable job queue, where waiting requests are rows, would remove it.
+    - **A heavy grant on any host ends the streak** (a known looseness, kept from F-671). A
+      pool heavy run granted on another host does not serve the heavy run waiting here. So
+      that heavy run can be passed up to `landing_run` more times. The model places no heavy
+      run on another host.
     The streak is the host's own (F-661, shape `TurnPool`, `TurnFromHere`). Only a landing
     granted on that host counts. A landing the pool placed on another host takes no unit here.
     Free memory's 40% threshold "beside a landing" reads the landings' leases on this host.
