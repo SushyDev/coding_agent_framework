@@ -16,8 +16,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   - **Lander rows** (F-668). An entry with `lander` goes before the rest of its class, in the
     order of `front` (back at place 1), `asked_at` (its first ask, or its parent's) and `ins`
     (its row's insert order), with no rotation and no aging.
-  - **A heavy run's turn** (F-648, `Schedule.tla`'s `TurnBars`). `turn`, the seq of the
-    oldest heavy run waiting when its turn is owed (the `Scheduler` says when), ranks it just
+  - **A heavy run's turn** (F-648, bounded by F-668's streak; `Schedule.tla`'s `TurnBars`).
+    `turn`, the seq of the oldest heavy run waiting when its turn is owed (the `Scheduler`
+    says when: after `landing_run` landing grants in a row past it), ranks it just
     after a person's main session, before every landing and delegate. While a turn is owed no
     landing is granted, and a landing so held back holds no unit from anyone.
   - **A kept slot** (F-438). A request is checked by its `check` units when it has them, else
