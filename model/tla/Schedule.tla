@@ -256,12 +256,12 @@
 (* memory stall never refuses it. The turn is a bounded rule (F-668): a    *)
 (* landing comes before every heavy run on its host (LandingFirst), and    *)
 (* after LandingRun landing grants in a row while a heavy run waits        *)
-(* (`streak`), no landing is granted until a heavy run is (TurnBars), and  *)
-(* a landing so held back holds no unit from it. So the streak never       *)
-(* passes LandingRun (HeavyServed). LandingRun is the config's, 2 by       *)
-(* default; "Turn", "TurnFree" and "TurnPool" check 1, and "Streak" (three *)
-(* landings and one heavy run on one slot) checks 2. The streak is in      *)
-(* memory: a restart or a stop starts it again at 0. Free memory is the    *)
+(* (its streak, Passes), no landing is granted until a heavy run is        *)
+(* (TurnBars), and a landing so held back holds no unit from it. So the    *)
+(* streak never passes LandingRun (HeavyServed). LandingRun is the         *)
+(* config's, 2 by default;                                                 *)
+(* "Turn", "TurnFree" and "TurnPool" check 1, and "Streak" (three          *)
+(* landings and one heavy run on one slot) checks 2. Free memory is the    *)
 (* environment's `free`: a heavy run waits under 20%, or under 40% while a *)
 (* landing holds a lease (MemBars, NoHeavyUnderLowMemory). `cpu` says      *)
 (* `high` comes from the cpu line alone: a heavy run that waited half its  *)
@@ -281,6 +281,24 @@
 (* row (TurnFromHere). Break: AwayCounts (a landing on any host counts, as *)
 (* before F-661). The lander rows a landing asks with (F-668) are          *)
 (* Lander.tla's; here a landing is one request of its class.               *)
+(*                                                                         *)
+(* The streak is in the rows (F-675, shape "TurnRestart": two landings     *)
+(* and one heavy run on one slot, LandingRun 1, one restart; and by hand   *)
+(* slow/Schedule_StreakRestart, "Streak" with one restart). While it was   *)
+(* in memory, a restart started it at 0, so an app that restarts after     *)
+(* each landing let landings pass a waiting heavy run for ever. Now a      *)
+(* heavy run's streak is the landing grants here since the last heavy      *)
+(* grant that came after its first ask (Passes): each landing's row keeps  *)
+(* the heavy runs that waited then (`seen`; the code reads the grant's     *)
+(* place in the rows against each first ask), so a restart or a stop       *)
+(* loses none of it. The turn is owed to a heavy run queued here once its  *)
+(* streak reaches LandingRun (TurnDue). A landing granted after a restart  *)
+(* but before the heavy run asks again still passes it, as the Scheduler   *)
+(* holds no such heavy run then; it counts in the streak, so the turn      *)
+(* comes once the heavy run asks again. So HeavyServed bounds the grants   *)
+(* made while the heavy run is queued here (`held`, a ghost), across       *)
+(* restarts. Break: RestartResetsStreak (a restart reads only the rows of  *)
+(* its own run, as the memory did).                                        *)
 (*                                                                         *)
 (* A slot kept for landings (F-672, shape "Reserve": two slots, one kept,  *)
 (* a heavy run the pool placed on this workstation, a local heavy run and  *)
@@ -352,7 +370,7 @@ CONSTANTS
     Shape,            \* the table of requests: "Safety", "Mains", "Liveness", "Hold", "Fence",
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                      \* "TurnFree", "TurnPool", "Streak", "Reserve" or "ReserveTurn"
+                      \* "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve" or "ReserveTurn"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -402,13 +420,14 @@ Breaks == {
     "TurnBeside",         \* a heavy run waiting beside a landing's lease has the turn (F-648)
     "PoolIgnoresReserve", \* a pool grant on this workstation does not read the landings' kept unit (F-672)
     "TurnHoldsReserve",   \* the turn holds back a landing that fits in the kept unit (F-672)
-    "KeptPassesTurn"      \* with a kept unit, the turn holds no landing back (F-672)
+    "KeptPassesTurn",     \* with a kept unit, the turn holds no landing back (F-672)
+    "RestartResetsStreak" \* a restart reads no landing granted before it in the streak (F-675)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
-                  "TurnFree", "TurnPool", "Streak", "Reserve", "ReserveTurn"}
+                  "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -484,6 +503,12 @@ Table ==
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* "Streak" (F-668): three landings and a heavy run on one slot, LandingRun 2:
       \* the third landing is the one that would pass the heavy run a third time.
+      \* "TurnRestart" (F-675): two landings and a heavy run on one slot, LandingRun
+      \* 1, with a restart: the second landing would pass the heavy run again after it.
+      [] Shape = "TurnRestart" ->
+           << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)] >>
       [] Shape = "Streak" ->
            << [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
@@ -518,11 +543,12 @@ Capacity == [seat |-> 1, slot |-> IF Shape \in {"Hold", "Turn", "TurnFree"} \cup
 LandingReserve == IF Shape \in Reserving THEN 1 ELSE 0
 \* Whether the queue is served before time passes (F-648): in "Turn" `cpu`
 \* changes, in "TurnFree" `free`, each with the turn; two shapes keep each small.
-\* "TurnPool" (F-661) and "Streak" (F-668) have one slot here, and neither changes.
+\* "TurnPool" (F-661), "Streak" (F-668) and "TurnRestart" (F-675) have one slot
+\* here, and neither changes.
 \* The landing grants in a row a heavy run waits through (F-668): the
 \* config's, 2 by default; "Streak" checks 2 and the other shapes 1.
 LandingRun == IF Shape = "Streak" THEN 2 ELSE 1
-Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak"} \cup Reserving
+Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak", "TurnRestart"} \cup Reserving
 \* A request the pool placed on another host (F-661): its lease is a row of
 \* this table, as the code's is, and holds none of this host's units.
 Away(r) == Shape = "TurnPool" /\ r = 1
@@ -584,7 +610,8 @@ NModules == LET ms == {Table[r].module : r \in Reqs} IN CHOOSE m \in ms : \A k \
 Answers == {"idle", "asking", "queued", "granted", "refused", "retry", "gone"}
 
 VARIABLES
-    leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases)]
+    leases,     \* durable: the rows, by id, [req, units, n (ghost: its releases), seen, held (ghost)]
+                \* (F-675: the heavy runs a landing's grant passed, Seen and HeldPast)
     queue,      \* in memory: class -> its queued requests, in the order they came
     rot,        \* in memory: class -> the module whose turn it is
     wait,       \* in memory: r -> the ticks left before its deadline, while queued
@@ -616,34 +643,34 @@ VARIABLES
                 \* durable in its rows as firstAsk is (F-452)
     keptFrom,   \* durable: r -> the request whose place r took, or 0: that row's `taken_by` (F-452)
     own,        \* the wrapper's: r -> the stamp of its own first ask, which its wait runs from (F-452)
-    streak,     \* in memory: the landings granted here in a row while a heavy run waited (F-668)
+    boot,       \* in memory: the rows at this run's start, read only under RestartResetsStreak (F-675)
     cpu,        \* environment: `high` comes from the cpu line alone (F-648)
     free        \* environment: free memory, "plenty", "under40" or "under20" (F-648)
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
           crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor,
-          place, kept, keptFrom, own, streak, cpu, free>>
+          place, kept, keptFrom, own, boot, cpu, free>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
 \* changes the first ask time (Stamps). Only the sweep's own steps, the
 \* environment's reading change the sweep's count (F-442).
 drainVars == <<draining, stops, cut>>
 goneVars == <<reading, unknownFor>>
-\* Only a grant changes `streak`, and only the environment `cpu` and `free`
-\* (F-648); a restart and a stop clear `streak` with the queue.
-turnVars == <<streak, cpu, free>>
+\* Only the environment changes `cpu` and `free` (F-648), and only a restart
+\* or a stop changes `boot` (F-675).
+turnVars == <<boot, cpu, free>>
 Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
              /\ UNCHANGED turnVars
 Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>> /\ UNCHANGED turnVars
 \* Only a queued request's end at its wait keeps a place (F-451, Expire).
 Ends(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own>>
            /\ UNCHANGED turnVars
-\* A grant (Insert) counts the landings each waiting heavy run saw (F-648).
+\* A grant (Insert) writes the heavy runs a landing passed in its row (F-675).
 Grants(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
-                              own, cpu, free>>
+                              own, boot, cpu, free>>
 \* The environment's pressure and free memory (F-648).
 Felt(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
-                            own, streak>>
+                            own, boot>>
 
 -----------------------------------------------------------------------------
 (* Reading the state *)
@@ -701,11 +728,23 @@ InReserve(r) ==
 KeepsReserve(r) ==
     \/ Table[r].class = Landing
     \/ HeldByLanding("slot", FALSE) + Table[r].units["slot"] <= Capacity["slot"] - LandingReserve
-\* A heavy run's turn (F-668): LandingRun landings were granted here in a row
-\* while a heavy run waited, and one still waits: no landing is granted until
-\* a heavy run is. Under TurnBeside, F-648's turn: a heavy run waiting beside
-\* a landing's lease has it too.
-TurnOwed == HeavyWaits /\ (streak >= LandingRun \/ (Break = "TurnBeside" /\ LandingHolds))
+\* No heavy run was granted after row i (F-675): a heavy grant ends a streak.
+SinceHeavy(i) == \A j \in (i + 1)..Len(leases) : Table[leases[j].req].class # Heavy
+\* h's streak, as the Scheduler reads it in the rows (F-668, F-675): the
+\* landing grants here since the last heavy grant that came after h's first
+\* ask. Under RestartResetsStreak only the rows of this run count.
+Passes(h) ==
+    Cardinality({i \in Ids : h \in leases[i].seen /\ SinceHeavy(i)
+                             /\ (Break = "RestartResetsStreak" => i > boot)})
+\* The landing grants here since the last heavy grant while h was queued
+\* here (the ghost `held`): what HeavyServed bounds.
+PassesHeld(h) == Cardinality({i \in Ids : h \in leases[i].held /\ SinceHeavy(i)})
+\* A heavy run's turn (F-668): a heavy run queued here was passed by
+\* LandingRun landings: no landing is granted until a heavy run is. Under
+\* TurnBeside, F-648's turn: a heavy run waiting beside a landing's lease has
+\* it too.
+TurnDue == \E h \in Queued : Table[h].class = Heavy /\ Passes(h) >= LandingRun
+TurnOwed == TurnDue \/ (Break = "TurnBeside" /\ HeavyWaits /\ LandingHolds)
 \* The design holds a landing back for the turn; under LandingStarves the
 \* grant does not, and the landing holds its units as before. A landing that
 \* fits in the kept slots is held back from none (F-672): no heavy run could
@@ -824,7 +863,7 @@ Init ==
     /\ kept = [r \in Reqs |-> 0]
     /\ keptFrom = [r \in Reqs |-> 0]
     /\ own = [r \in Reqs |-> 0]
-    /\ streak = 0
+    /\ boot = 0
     /\ cpu = FALSE
     /\ free = "plenty"
 
@@ -1029,17 +1068,22 @@ Receive(r) ==
        ELSE Decide(r, FALSE, firstAsk[r], TRUE)
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes, caller>>
 
+\* The heavy runs r's grant passes (F-668, F-675): only a landing granted
+\* here (F-661; under AwayCounts any) that takes no kept slot (F-672) passes
+\* any. `seen`: those that wait, queued here or not, as their requesters
+\* see it (the code: first asked before the grant); `held`: those queued here.
+Passing(r) == Table[r].class = Landing /\ (~Away(r) \/ Break = "AwayCounts") /\ ~InReserve(r)
+Seen(r) == IF Passing(r) THEN {h \in Reqs : Table[h].class = Heavy /\ (Waits(h) \/ InQueue(h))} ELSE {}
+HeldPast(r) == IF Passing(r) THEN {h \in Queued : Table[h].class = Heavy} ELSE {}
+
 \* The grant: one transaction that checks capacity and inserts the row,
 \* with all of a landing's resources. Its id is the next, and its holder is
 \* monitored from now. It reads whether r's caller is gone (its deadline,
 \* carried in the request, against the clock; its process alive), and
 \* grants none to a caller gone. Under GrantAfterCaller it does not read it;
 \* under NoCallerDeadline it takes a call read after its caller went as waiting.
-\* A landing's grant while a heavy run waits adds one to the streak, and one
-\* while none waits starts it again at 0; a heavy run's grant clears it: its
-\* turn came (F-668). Only a landing granted on this host counts (F-661);
-\* under AwayCounts any landing does. A landing that fits in the kept slots
-\* passes no heavy run, so it adds nothing (F-672).
+\* A landing's row keeps the heavy runs it passed (F-668, F-675; Seen and
+\* HeldPast), and a heavy run's grant ends every streak (SinceHeavy).
 Insert(r) ==
     LET c == Table[r].class
         id == Len(leases) + 1
@@ -1048,18 +1092,13 @@ Insert(r) ==
         /\ CanInsert(r)
         /\ ~HigherWaits(r) \/ Break = "NoClassOrder"
         /\ NextInClass(r)
-        /\ leases' = Append(leases, [req |-> r, units |-> Taken(r), n |-> 0])
+        /\ leases' = Append(leases, [req |-> r, units |-> Taken(r), n |-> 0,
+                                     seen |-> Seen(r), held |-> HeldPast(r)])
         /\ queue' = [queue EXCEPT ![c] = Remove(@, r)]
         /\ wait' = [wait EXCEPT ![r] = 0]
         /\ pending' = [pending EXCEPT ![r] = "granted"]
         /\ monitored' = monitored \cup {id}
         /\ rot' = [rot EXCEPT ![c] = (Table[r].module % NModules) + 1]
-        /\ streak' = CASE c = Heavy -> 0
-                       [] c = Landing /\ (~Away(r) \/ Break = "AwayCounts") ->
-                            IF ~HeavyWaits THEN 0
-                            ELSE IF InReserve(r) THEN streak
-                            ELSE streak + 1
-                       [] OTHER -> streak
         /\ UNCHANGED <<ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
 \* The answer owed reaches the requester: one message.
@@ -1200,7 +1239,7 @@ Crash ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
                    stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ streak' = 0
+    /\ boot' = IF Break = "RestartResetsStreak" THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 -----------------------------------------------------------------------------
@@ -1339,8 +1378,7 @@ DrainStarts ==
             /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN StopAnswer ELSE pending[r]]
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
                    caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor, place, kept,
-                   keptFrom, own, cpu, free>>
-    /\ streak' = IF Break = "NoDrain" THEN streak ELSE 0
+                   keptFrom, own, boot, cpu, free>>
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
@@ -1367,7 +1405,7 @@ Stops ==
     /\ stops' = stops + 1
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
                    firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ streak' = 0
+    /\ boot' = IF Break = "RestartResetsStreak" THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 Next ==
@@ -1422,6 +1460,7 @@ TypeOK ==
     /\ \A i \in Ids : /\ leases[i].req \in Reqs
                       /\ leases[i].units \in [Resources -> 0..1]
                       /\ leases[i].n \in Nat
+                      /\ leases[i].seen \subseteq Reqs /\ leases[i].held \subseteq leases[i].seen
     /\ \A c \in Classes : \A k \in 1..Len(queue[c]) : Table[queue[c][k]].class = c
     /\ rot \in [Classes -> 1..NModules]
     /\ wait \in [Reqs -> 0..MaxWait]
@@ -1448,7 +1487,7 @@ TypeOK ==
     /\ kept \in [Reqs -> 0..Len(Table)]
     /\ keptFrom \in [Reqs -> 0..Len(Table)]
     /\ own \in [Reqs -> 0..Len(Table)]
-    /\ streak \in 0..Len(Table)
+    /\ boot \in 0..Len(Table)
     /\ cpu \in BOOLEAN
     /\ free \in {"plenty", "under40", "under20"}
 
@@ -1501,17 +1540,17 @@ NoStartUnderSevere ==
 \* 40% beside a landing's lease, aged or not.
 NoHeavyUnderLowMemory == [][NewLease => ~MemBars(NewReq)]_vars
 
-\* Waiting heavy runs are passed by LandingRun landing grants in a row at
-\* most (F-668): the bounded counter, which holds however long landings keep
-\* coming.
-HeavyServed == streak <= LandingRun
+\* A heavy run queued here was passed by LandingRun landing grants here at
+\* most while it was queued (F-668), counted in the rows across restarts and
+\* stops (F-675): the bound holds however long landings keep coming.
+HeavyServed == \A h \in Queued : Table[h].class = Heavy => PassesHeld(h) <= LandingRun
 
 \* A landing waiting on a host comes before every heavy run there (F-668): a
 \* heavy run here passes it only on its turn.
 LandingFirst ==
     [][NewLease /\ Table[NewReq].class = Heavy
          /\ (\E l \in Queued : Table[l].class = Landing /\ ~Away(l))
-         => streak >= LandingRun]_vars
+         => TurnDue]_vars
 
 \* A heavy run here passes a landing waiting here only by a turn landings here
 \* gave (F-661): the LandingRun grants before its own are landings here.

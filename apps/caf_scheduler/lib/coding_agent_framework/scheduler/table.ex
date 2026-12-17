@@ -185,6 +185,22 @@ defmodule CodingAgentFramework.Scheduler.Table do
   end
 
   @doc """
+  The landing leases granted on `host` since the last heavy lease, newest first, at most `n`,
+  as `{id, decided_at}` (F-675, `Schedule.tla`'s `seen`): the heavy runs' streak, read at the
+  `Scheduler`'s start. A lease the pool placed on another host is not `host`'s; a heavy lease
+  on any host ends the streak, as the `Scheduler`'s grant does.
+  """
+  @spec landings(db, String.t(), pos_integer) :: [{pos_integer, integer}]
+  def landings(db, host, n) do
+    sql =
+      "SELECT id, decided_at FROM leases WHERE outcome = 'granted' AND class = 'landing' AND " <>
+        "(host IS NULL OR host = ?1) AND id > (SELECT COALESCE(MAX(id), 0) FROM leases " <>
+        "WHERE outcome = 'granted' AND class = 'heavy') ORDER BY id DESC LIMIT ?2"
+
+    for [id, at] <- Store.query(db, sql, [host, n]), do: {id, at}
+  end
+
+  @doc """
   The grant: one immediate transaction that sums the units the unreleased rows hold, and
   inserts the lease only when each resource it needs fits beside them and beside `reserved`
   (the units waiting requests of a higher class need, which they hold). Answers `{:ok, lease}`

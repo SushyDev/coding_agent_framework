@@ -181,12 +181,17 @@ defmodule CodingAgentFramework.Scheduler do
 
   **A heavy run's turn** (F-648, bounded by F-668; `Schedule.tla`'s shapes `Turn` and `Streak`,
   `LandingFirst`, `HeavyServed`). A waiting landing ranks before every heavy run on its host.
-  The host counts the landing grants in a row while a heavy run waits here, its streak; after
-  `landing_run:` of them, the oldest heavy run waiting here has its turn: it goes after a
-  person's main session and before every landing and delegate, and no landing is granted until
-  it is (`Queue.next/8`). A heavy run's grant clears the streak, and so does a landing's while
-  no heavy run waits. Only a landing on this host counts (F-661, `TurnFromHere`). The streak is
-  in memory: a restart starts it at 0.
+  A heavy run's streak is the landing grants on this host since the last heavy grant that came
+  after its first ask; once a heavy run waiting here has a streak of `landing_run:`, the oldest
+  heavy run waiting here has its turn: it goes after a person's main session and before every
+  landing and delegate, and no landing is granted until it is (`Queue.next/8`). Only a landing
+  on this host counts (F-661, `TurnFromHere`). The streak is read from the lease rows (F-675,
+  `StreakRestart`): at its start the `Scheduler` reads the last `landing_run` landing grants here
+  since the last heavy grant (`Table.landings/3`), so a restart or a stop loses none. A heavy
+  run that asks again with `first:` (or takes a kept place) counts every landing granted at or
+  after that time, the restart's too; one asked now counts the landing grants after it. A
+  landing granted after a restart but before a waiting heavy run asks again still passes it,
+  since the `Scheduler` does not know of it yet; it counts in that heavy run's streak.
 
   **Lander rows** (F-668, `model/tla/Lander.tla`; `Scheduler.Landers`). A landing that batches
   units asks with `lander:` (its id, 1 to 64 bytes), `members:` (1 to 64 strings, for show),
@@ -321,8 +326,8 @@ defmodule CodingAgentFramework.Scheduler do
   `{:bad, :place_grace}` when it is not a positive integer, and `place_keeps:` (24 by default,
   F-607), which stops it `{:bad, :place_keeps}` when it is not a non-negative integer; 0 keeps
   no place. And `hold_grace:` (F-668, ms a granted lander row waits for a dead holder, 120 000
-  by default) and `landing_run:` (F-668, the landing grants in a row before a waiting heavy
-  run's turn, 2 by default), each a positive integer, else it stops `{:bad, key}`.
+  by default) and `landing_run:` (F-668, the landing grants that pass a waiting heavy run
+  before its turn, 2 by default), each a positive integer, else it stops `{:bad, key}`.
 
   Every number here is a placeholder until it is measured on the workstation.
   """
@@ -627,8 +632,9 @@ defmodule CodingAgentFramework.Scheduler do
         every: Keyword.get(pressure, :interval, 2_000),
         pressure: Pressure.new(Keyword.take(pressure, Keyword.keys(Pressure.defaults()))),
         entries: [],
-        # F-668: the landing grants here in a row while a heavy run waited here.
-        streak: 0,
+        # F-675: the last `landing_run` landing grants here since the last heavy grant, newest
+        # first, as `{id, decided_at}`, read from the rows at the start: each heavy run's streak.
+        landings: Table.landings(db, host, landing_run),
         landing_run: landing_run,
         rot: %{},
         seq: 0,
@@ -698,7 +704,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp handle_request(:drain, _from, s) do
     queued = Enum.reject(s.entries, &is_map_key(&1, :lander))
     # Each refusal is told once its row is written, so a busy store keeps those already made.
-    case steps(%{s | draining: true, streak: 0}, queued, &refuse_queued(&2, &1, :stopping, nil)) do
+    case steps(%{s | draining: true}, queued, &refuse_queued(&2, &1, :stopping, nil)) do
       {:ok, s} -> {:reply, {:ok, %{refused: length(queued)}}, s}
       {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
     end
@@ -964,6 +970,7 @@ defmodule CodingAgentFramework.Scheduler do
         {:reply, {:refused, {:no_member, reasons}}, s}
 
       true ->
+        asked = req.asked_at
         {req, s} = take_place(s, req)
         seq = s.seq + 1
         {wait, why} = wait(s, req)
@@ -971,6 +978,7 @@ defmodule CodingAgentFramework.Scheduler do
         age_timer(s, req, seq)
         # No requester yet: a grant in this step is this reply, not a message as well.
         e = %{seq: seq, req: req, asked_at: req.asked_at, due: mono() + wait, why: why}
+        e = Map.put(e, :since, since(s, req, asked))
         e = Map.put(e, :deadline, now(s) + wait)
         e = Map.merge(e, %{pid: nil, ref: nil})
         s = serve(%{s | seq: seq, entries: s.entries ++ [e]})
@@ -1585,7 +1593,7 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp granted(s, e, lease) do
-    s = drop(s, e) |> streak(e.req.class, here?(s, lease))
+    s = drop(s, e) |> passed(e.req.class, lease)
     tell(e, {:ok, lease})
     meta = %{class: e.req.class, module: e.req.module, account: e.req[:account], lease: lease.id}
     :telemetry.execute([:coding_agent_framework, :scheduler, :grant], %{wait: lease.waited}, meta)
@@ -1599,15 +1607,39 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # F-668, `Schedule.tla`'s streak in Insert: the landing grants on this host in a row while a
-  # heavy run waits here. A heavy run's grant clears it, and so does a landing's while none
-  # waits. Only a grant on this host counts (F-661): one the pool placed elsewhere takes no unit
-  # here. In memory, so a restart starts it at 0.
-  defp streak(s, :landing, true),
-    do: %{s | streak: if(heavies(s) == [], do: 0, else: s.streak + 1)}
+  # F-668 and F-675, `Schedule.tla`'s Insert: a landing granted on this host is kept, the last
+  # `landing_run` of them, as its row says them; a heavy run's grant ends every streak. Only a
+  # grant on this host counts (F-661): one the pool placed elsewhere takes no unit here.
+  defp passed(s, :landing, lease) do
+    if here?(s, lease) do
+      landings = [{lease.id, lease.decided_at} | s.landings]
+      %{s | landings: Enum.take(landings, s.landing_run)}
+    else
+      s
+    end
+  end
 
-  defp streak(s, :heavy, _here), do: %{s | streak: 0}
-  defp streak(s, _class, _here), do: s
+  defp passed(s, :heavy, _lease), do: %{s | landings: []}
+  defp passed(s, _class, _lease), do: s
+
+  # F-675, `Schedule.tla`'s `seen`: where a request's streak starts. One asked now comes after
+  # every lease written, so only a later landing passes it, by id. One that carries an earlier
+  # first ask (its `first:`, or a kept place's) waited since then, through a restart or a stop
+  # too, so a landing granted at that ms or after passes it: a tie counts, so the turn comes no
+  # later than `landing_run` grants.
+  defp since(s, req, asked) do
+    if is_integer(req[:first]) or req.asked_at != asked do
+      {:at, req.asked_at}
+    else
+      {:id, with([{id, _at} | _] <- s.landings, do: id, else: (_ -> 0))}
+    end
+  end
+
+  # A heavy run's streak: the kept landing grants that came after its first ask.
+  defp streak(s, e), do: Enum.count(s.landings, &after?(&1, e.since))
+
+  defp after?({id, _at}, {:id, since}), do: id > since
+  defp after?({_id, at}, {:at, since}), do: at >= since
 
   defp refuse_queued(s, e, reason, retry_at) do
     refused(s, e.req, reason, retry_at)
@@ -1638,17 +1670,14 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp heavies(s), do: for(e <- s.entries, e.req.class == :heavy, e.req.host == s.host, do: e)
 
-  # A heavy run's turn (F-668, `Schedule.tla`'s TurnOwed): the oldest heavy run waiting on this
-  # host once `landing_run` landings in a row were granted here past it. No landing is granted
+  # A heavy run's turn (F-668, `Schedule.tla`'s TurnDue): the oldest heavy run waiting on this
+  # host once a heavy run waiting here has a streak of `landing_run`. No landing is granted
   # until it is.
   defp turn(s) do
-    case heavies(s) do
-      [] ->
-        nil
+    waiting = heavies(s)
 
-      waiting ->
-        if s.streak >= s.landing_run, do: Enum.min_by(waiting, &{&1.asked_at, &1.seq}).seq
-    end
+    if Enum.any?(waiting, &(streak(s, &1) >= s.landing_run)),
+      do: Enum.min_by(waiting, &{&1.asked_at, &1.seq}).seq
   end
 
   # A landing holds a lease on this host: the pool placed it on no other host (F-661,

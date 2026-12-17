@@ -4,7 +4,8 @@ defmodule CodingAgentFramework.HeavyTurnTest do
   `Schedule.tla`'s shapes `Turn`, `TurnFree` and `Streak`): a stream of landings passes a
   waiting heavy run `landing_run` times at most (`HeavyServed` at 1 and 2), and a waiting
   landing goes before a heavy run until then, beside a landing's lease too (`LandingFirst`);
-  the cpu line does not hold a heavy run that waited half its wait, while free memory under
+  the streak is read from the lease rows, so it holds through a restart and a stop (F-675,
+  `StreakRestart`); the cpu line does not hold a heavy run that waited half its wait, while free memory under
   20% still does, and never holds a landing. Pressure is a stand-in: the stall files and
   `meminfo` in the test's own directory, read on a clock the test moves.
   """
@@ -174,6 +175,81 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     ended(ctx, s, "l1")
     assert_receive {:lease, "h1-1", {:ok, _}}, 2_000
     refute_received {:lease, "h2", _}
+  end
+
+  # F-675, `Schedule.tla`'s `StreakRestart`: the streak is read from the lease rows, so a restart
+  # keeps it. Two landing grants pass the heavy run, the Scheduler restarts (stopped alone, or
+  # after a stop's drain), and the heavy run asking again with its first ask goes before the
+  # landing that asks again with it.
+  for stop <- [:restart, :drain] do
+    test "StreakRestart: a heavy run passed twice is next after a #{stop}", ctx do
+      {s, opts, slot, h, later} = passed_twice(ctx)
+
+      if unquote(stop) == :drain do
+        assert {:ok, %{refused: 2}} = Scheduler.drain(s)
+        for id <- ~w(h l4), do: assert_receive({:lease, ^id, {:refused, {:stopping, nil}}})
+      end
+
+      stop_supervised!(Scheduler)
+      s = start_supervised!({Scheduler, opts})
+      later.()
+
+      assert {:queued, _} = Scheduler.request(s, Map.put(req("h", :heavy, slot), :first, h))
+      assert {:queued, _} = Scheduler.request(s, req("l4", :landing, slot))
+
+      ended(ctx, s, "l3")
+      assert_receive {:lease, "h", {:ok, _}}
+      refute_received {:lease, "l4", _}
+    end
+  end
+
+  # A landing granted after a restart but before the heavy run asks again passes it: the
+  # Scheduler does not know of it yet. It counts in the heavy run's streak, so the heavy run is
+  # next once it asks again.
+  test "StreakRestart: a landing granted before the heavy run asks again counts", ctx do
+    {s, opts, slot, h, later} = passed_twice(ctx)
+    stop_supervised!(Scheduler)
+    s = start_supervised!({Scheduler, opts})
+    later.()
+
+    assert {:queued, _} = Scheduler.request(s, req("l4", :landing, slot))
+    ended(ctx, s, "l3")
+    assert_receive {:lease, "l4", {:ok, _}}
+
+    assert {:queued, _} = Scheduler.request(s, Map.put(req("h", :heavy, slot), :first, h))
+    assert {:queued, _} = Scheduler.request(s, req("l5", :landing, slot))
+    ended(ctx, s, "l4")
+    assert_receive {:lease, "h", {:ok, _}}
+    refute_received {:lease, "l5", _}
+  end
+
+  # On one slot at `landing_run` 2 and a clock the test moves: l1 is granted, then h asks, and
+  # l2 and l3 pass it; l3 holds the slot and l4 waits. Answers the Scheduler, its options, the
+  # slot, h's first ask and `later`, which moves the clock.
+  defp passed_twice(ctx) do
+    {:ok, clock} = Agent.start_link(fn -> 1_000_000 end)
+    at = fn -> Agent.get(clock, & &1) end
+    later = fn -> Agent.update(clock, &(&1 + 10)) end
+    opts = Keyword.put(ctx.opts, :clock, at)
+    s = start_supervised!({Scheduler, opts})
+    slot = %{"slot" => 1}
+
+    assert {:ok, _} = Scheduler.request(s, req("l1", :landing, slot))
+    later.()
+    h = at.()
+    assert {:queued, _} = Scheduler.request(s, req("h", :heavy, slot))
+
+    for id <- ~w(l2 l3 l4),
+        do: assert({:queued, _} = Scheduler.request(s, req(id, :landing, slot)))
+
+    later.()
+    ended(ctx, s, "l1")
+    assert_receive {:lease, "l2", {:ok, _}}
+    later.()
+    ended(ctx, s, "l2")
+    assert_receive {:lease, "l3", {:ok, _}}
+    refute_received {:lease, "h", _}
+    {s, opts, slot, h, later}
   end
 
   # The stall files and `meminfo` under the test's directory, and a clock the test moves. The
