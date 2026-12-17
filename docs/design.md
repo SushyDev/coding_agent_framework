@@ -2128,21 +2128,59 @@ any reply does (new-4).
     rotation), and aging reorders only inside a class: a request that waited past the age goes
     first in its class, so it never passes the next. A landing takes all its resources as one
     gang lease, in one step, never one at a time.
-  - **A heavy run's turn** (F-648; `Schedule.tla`'s shapes `Turn` and `TurnFree`, `HeavyServed`,
-    `NoSecondLanding`). On one host with one slot, landings granted back to back gave heavy
-    runs no grant for 90 minutes. So a landing ranks first, but once a landing is granted while
-    a heavy run on that host waits, the next grant goes to the oldest heavy run waiting there,
-    before any other landing: a waiting heavy run is passed by one landing grant at most. A
-    heavy run waiting beside a landing's lease has its turn too, so two landings never hold a
-    host's slots at once while a heavy run waits, whatever the slots allow. The heavy run with
-    its turn is served right after `main`, holds its units from every other class, and a
-    landing held back holds none. Breaks: `LandingStarves` (a landing always first) lets two
-    landings pass a heavy run.
-    The turn is the host's own (F-661, shape `TurnPool`, `TurnFromHere`). Only a landing's
-    lease on that host, and only a landing granted on that host, gives a heavy run there its
-    turn. A landing the pool placed on another host takes no unit here. Free memory's 40%
-    threshold "beside a landing" reads the same leases. Break: `AwayCounts` (a landing on any
-    host counts) passes a landing waiting here with a heavy run that no landing here passed.
+  - **A heavy run's turn** (F-648, bounded by F-668; `Schedule.tla`'s shapes `Turn`,
+    `TurnFree` and `Streak`, `LandingFirst`, `HeavyServed`). On one host with one slot,
+    landings granted back to back gave heavy runs no grant for 90 minutes. F-648 gave a heavy
+    run the turn after one landing grant, and also while it waited beside a landing's lease.
+    Now a waiting landing comes before every heavy run on its host. The host counts the
+    landing grants in a row while a heavy run waits there (its streak). After `landing_run` of
+    them (the instance's `parts.scheduler.landing_run`, 2 by default, at least 1), the next
+    grant there goes to the oldest heavy run waiting, before any other landing. A heavy run's
+    grant clears the streak, and so does a landing granted while no heavy run waits. The heavy
+    run with its turn is served right after `main`, holds its units from every other class,
+    and a landing held back holds none. The streak is in memory: a restart starts it at 0, so
+    a heavy run waiting through a restart may be passed by up to `landing_run` more landings. The
+    model checks `landing_run` 1 (`Turn`, `TurnFree`, `TurnPool`) and 2 (`Streak`). Breaks:
+    `LandingStarves` (a landing always first) passes a heavy run more than the bound;
+    `TurnBeside` (F-648's turn beside a lease) passes a waiting landing with no streak.
+    The streak is the host's own (F-661, shape `TurnPool`, `TurnFromHere`). Only a landing
+    granted on that host counts. A landing the pool placed on another host takes no unit here.
+    Free memory's 40% threshold "beside a landing" reads the landings' leases on this host.
+    Break: `AwayCounts` (a landing on any host counts) passes a landing waiting here with a
+    heavy run that no landing here passed.
+  - **Lander rows** (F-668, `Lander.tla`). Landings lost about 6 hours in a week to `deadline` and
+    `caller_gone` refusals and to asks again after restarts. A landing that batches units asks
+    `Scheduler.request(s, %{class: :landing, lander: id, members: [unit, …], …})`, the usual
+    fields beside. `id` is 1 to 64 bytes; `members` is 1 to 64 strings, stored for show. The
+    request writes a durable lander row keyed by `id`. It has no deadline, is never refused
+    `caller_gone`, and outlives its caller's exit and a restart (`NeverLost`; Breaks
+    `CallerGoneEnds`, `RowsInMemory`). The answer is `{:ok, {:granted, %{lease, host,
+    granted_at, hold_until}}}` or `{:ok, {:queued, %{place, row}}}`.
+    - Asked again while queued, it answers the existing row and keeps its first ask's time
+      (`KeepsFirstAsk`); members that differ replace the stored ones (`MembersLatest`). Asked
+      again while granted, it is refused `{:lander_busy, lease}` (`LeaseStable`). One batch is
+      one lease.
+    - `Scheduler.attach(s, id)` makes the caller the row's holder and answers `{:ok, {:queued,
+      %{place, row, members}}}`, `{:ok, {:granted, %{lease, host, granted_at, hold_until}}}`
+      or `{:refused, {:no_lander, id}}`. `Scheduler.cancel(s, id)` ends a live row: `{:ok,
+      :canceled}` or `{:refused, {:no_lander, id}}`. `Scheduler.release(s, lease, outcome:
+      :landed | :red | :bisected)` stores the outcome on the row, for show. An ended row is
+      kept for show; `attach` and `cancel` answer `no_lander` for it.
+    - **Order** (`FirstAskedFirst`). Landers go in the order they first asked. A red batch's
+      halves ask with `from: parent_id` and take the parent's first ask's time, so they go
+      before the landers first asked after it; a `from` with no row, live or ended, is refused
+      `{:no_lander, from}`. Equal times go in insert order. Break: `ChildAtBack`.
+    - **Holder** (`WaiterServed`, `IdleBounded`). Only a row whose holder lives is granted, so
+      a lander that is gone is handed no lease nobody would use, and its row keeps its place
+      until a lander attaches. The holder is read from its process (`Holder.Process`), never
+      from a monitor alone, so a restart takes no lease from a live holder (`GraceOnlyDead`).
+      A granted row whose holder is dead for `hold_grace` (120 s by default) goes back to place
+      1 (`ReturnFirst`, `GraceBounded`). Breaks: `GrantNoWaiter`, `GraceByMonitor`,
+      `GraceAtBack`, `NoGrace`.
+    - **Hold** (`HoldBounded`, `HolderTold`). A row carries `hold_ms`, 5_400_000 by default and
+      3 h at most, counted from its first grant across a return to place 1. At the bound its
+      lease is released `{:released, :hold_expired}` and a live holder is told. Breaks:
+      `NoHoldBound`, `SilentExpiry`.
   - **CPU priority** (F-312). A lease decides when work starts; once started, everything the
     framework launched shared the CPU with the app's own node at nice 0, so a busy host
     starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for
