@@ -184,7 +184,9 @@ defmodule CodingAgentFramework.Scheduler do
   or while a heavy run waits beside a landing's lease, the oldest heavy run waiting here has
   its turn: it goes after a person's main session and before every landing and delegate, and
   no landing is granted until it is (`Queue.next/8`). So a heavy run is passed by one landing
-  grant at most, and no landing joins another's lease while one waits.
+  grant at most, and no landing joins another's lease while one waits. Only a landing on this
+  host counts (F-661, `TurnFromHere`): a pool lease the pool placed on another host neither
+  passes a heavy run here nor holds a lease here.
 
   **The gates.** Pressure (`Scheduler.Pressure`, read on its own interval): `high` admits no new
   heavy run, `severe` nothing new but a person's main session and a landing (F-648). A heavy run
@@ -1259,7 +1261,9 @@ defmodule CodingAgentFramework.Scheduler do
   defp granted(s, e, lease) do
     s = drop(s, e)
     # F-648, `Schedule.tla`'s Insert: a landing's grant is owed to each heavy run waiting then.
-    s = if e.req.class == :landing, do: owe(s), else: s
+    # Only a grant on this host passes them (F-661): one the pool placed elsewhere takes no
+    # unit here.
+    s = if e.req.class == :landing and here?(s, lease), do: owe(s), else: s
     tell(e, {:ok, lease})
     meta = %{class: e.req.class, module: e.req.module, account: e.req[:account], lease: lease.id}
     :telemetry.execute([:coding_agent_framework, :scheduler, :grant], %{wait: lease.waited}, meta)
@@ -1318,13 +1322,17 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # A landing holds a lease on this host: its units name no other host's.
+  # A landing holds a lease on this host: the pool placed it on no other host (F-661,
+  # `Schedule.tla`'s `LandingHere`), and its units name no other host's.
   defp landing?(s) do
     Enum.any?(Table.unreleased(s.db), fn row ->
-      to_string(row.class) == "landing" and
+      to_string(row.class) == "landing" and here?(s, row) and
         Enum.all?(Map.keys(row.units || %{}), &(not String.contains?(&1, "@")))
     end)
   end
+
+  # A lease on this host: a local grant has no host, and a pool grant names the member.
+  defp here?(s, lease), do: lease.host in [nil, s.host]
 
   # F-648: a heavy run that waited half its class's wait is held to the level the lines other
   # than cpu's set. Its timer serves the queue then, as nothing else may.

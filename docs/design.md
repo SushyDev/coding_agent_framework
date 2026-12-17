@@ -2138,6 +2138,11 @@ any reply does (new-4).
     its turn is served right after `main`, holds its units from every other class, and a
     landing held back holds none. Breaks: `LandingStarves` (a landing always first) lets two
     landings pass a heavy run.
+    The turn is the host's own (F-661, shape `TurnPool`, `TurnFromHere`). Only a landing's
+    lease on that host, and only a landing granted on that host, gives a heavy run there its
+    turn. A landing the pool placed on another host takes no unit here. Free memory's 40%
+    threshold "beside a landing" reads the same leases. Break: `AwayCounts` (a landing on any
+    host counts) passes a landing waiting here with a heavy run that no landing here passed.
   - **CPU priority** (F-312). A lease decides when work starts; once started, everything the
     framework launched shared the CPU with the app's own node at nice 0, so a busy host
     starved the app's panel. The config gives each class a niceness, 0 to 19, and a default for

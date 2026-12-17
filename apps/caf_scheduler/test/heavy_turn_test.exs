@@ -94,6 +94,62 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     assert_receive {:lease, "l2", {:ok, _}}
   end
 
+  # F-661: heavy runs first asked before a landing ask again after a stop, each with its first
+  # ask's time and one in a kept place, and so does the landing. With no landing's lease here,
+  # the landing still ranks first: the heavy runs' older times order them only among themselves.
+  test "after a stop a landing asked again still goes before older heavy runs", ctx do
+    {:ok, clock} = Agent.start_link(fn -> 1_000_000 end)
+    at = fn -> Agent.get(clock, & &1) end
+    later = fn -> Agent.update(clock, &(&1 + 10)) end
+
+    opts =
+      Keyword.merge(ctx.opts,
+        resources: %{"slot" => 1, "land:b" => 1},
+        clock: at,
+        queue_bound: 8,
+        place_grace: 120_000
+      )
+
+    s = start_supervised!({Scheduler, opts})
+    slot = %{"slot" => 1}
+    heavy = fn id, more -> Map.merge(req(id, :heavy, slot), Map.new(more)) end
+    landing = fn more -> Map.merge(req("l1", :landing, %{"slot" => 1, "land:b" => 1}), more) end
+    assert {:ok, _} = Scheduler.request(s, req("g1", :heavy, slot))
+
+    # h1's wait ends and keeps its place; h1-1 takes it, so it is ordered by h1's first ask.
+    first = at.()
+    assert {:queued, _} = Scheduler.request(s, heavy.("h1", place: "k1", wait: 30))
+    assert_receive {:lease, "h1", {:refused, {:caller_gone, _, %{place: "k1"}}}}, 2_000
+    later.()
+    assert {:queued, _} = Scheduler.request(s, heavy.("h1-1", place: "k1"))
+    later.()
+    h2 = at.()
+    assert {:queued, _} = Scheduler.request(s, heavy.("h2", []))
+    later.()
+    l1 = at.()
+    assert {:queued, _} = Scheduler.request(s, landing.(%{}))
+
+    # A stop drains first: each queued request is refused `stopping` and asks again with its
+    # first ask.
+    assert {:ok, %{refused: 3}} = Scheduler.drain(s)
+    stop_supervised!(Scheduler)
+    for id <- ~w(h1-1 h2 l1), do: assert_receive({:lease, ^id, {:refused, {:stopping, nil}}})
+    s = start_supervised!({Scheduler, opts})
+    later.()
+
+    assert {:queued, _} = Scheduler.request(s, heavy.("h1-1", place: "k1", first: first))
+    assert {:queued, _} = Scheduler.request(s, heavy.("h2", first: h2))
+    assert {:queued, _} = Scheduler.request(s, landing.(%{first: l1}))
+
+    # The slot frees: the landing goes first, then the oldest heavy run it passed.
+    ended(ctx, s, "g1")
+    assert_receive {:lease, "l1", {:ok, _}}, 2_000
+    refute_received {:lease, "h1-1", _}
+    ended(ctx, s, "l1")
+    assert_receive {:lease, "h1-1", {:ok, _}}, 2_000
+    refute_received {:lease, "h2", _}
+  end
+
   # The stall files and `meminfo` under the test's directory, and a clock the test moves. The
   # `Scheduler` is suspended while they change and handed one sample to take on resuming; the
   # call after it answers once that sample is read, so the test goes on from a known reading.
