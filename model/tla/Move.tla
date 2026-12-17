@@ -459,11 +459,14 @@ MessageSent(s) ==
 Mailbox(A) == A /\ UNCHANGED <<up, restarts, work, mover>>
 
 \* Claude Code takes a row: a turn starts with it, in the transcript of the
-\* account its process runs on.
+\* account its process runs on. The rows riding it go in with it, in the
+\* order Delivery's Take writes them (F-638); a ride settles as its carrier
+\* did (RideSettles, F-670).
 Takes(i) ==
     /\ D!Take(i)
     /\ turn' = Current
-    /\ transcript' = [transcript EXCEPT ![AccountOf(Current)] = Append(@, i)]
+    /\ transcript' = [transcript EXCEPT ![AccountOf(Current)] =
+                        @ \o D!InPick(D!Riding(i) \cup {i})]
     /\ UNCHANGED <<up, restarts, level, procs, nextPid, bg, bgCount, delegates, prompts, msgs,
                    crashes, phase, target, copied, resumedWith, record, readAt, ends, lost,
                    turned>>
@@ -889,6 +892,7 @@ OldNext ==
                       \/ Mailbox(D!Refused(i) /\ row[i].via # "launch")
                       \/ Takes(i)
                       \/ Mailbox(D!SettleSeen(i, Has(i)))
+                      \/ Mailbox(D!RideSettles(i))
 
 Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars>>)
         \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
@@ -924,6 +928,7 @@ Fairness ==
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
          /\ SF_vars(Kept(Takes(i))) /\ WF_vars(Kept(Mailbox(D!SettleSeen(i, Has(i)))))
+         /\ WF_vars(Kept(Mailbox(D!RideSettles(i))))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 

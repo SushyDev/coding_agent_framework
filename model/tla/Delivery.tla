@@ -528,10 +528,24 @@ Rides(c) ==
 \* The rows a carrier's mark took along, still sending with it.
 Riding(c) == {q \in Ids : row[q].st = "sending" /\ row[q].via = "ride" /\ row[q].at = c}
 
-\* The rows of S in the pick's order: one made due again first, then oldest.
+\* Row j is ahead of row i in the pick: made due again while i was not, or
+\* else older.
 Ahead(j, i) == (row[j].again /\ ~row[i].again) \/ (row[j].again = row[i].again /\ j < i)
+
+\* The rows of S in the pick's order. An id is compared only with an id from
+\* the same sender (F-670): Delegate.tla's ids are model values, which have no
+\* order, and there two senders' rows take CHOOSE's order, which no check of
+\* that spec reads. For ids that are numbers the order is Ahead's, as TLC's
+\* CHOOSE takes the lowest number first.
+SameSenderAhead(j, i) ==
+    /\ j # i
+    /\ \/ row[j].again /\ ~row[i].again
+       \/ row[j].again = row[i].again /\ row[j].from = row[i].from /\ j < i
+RECURSIVE InPick(_)
 InPick(S) ==
-    [k \in 1..Cardinality(S) |-> CHOOSE i \in S : Cardinality({j \in S : Ahead(j, i)}) = k - 1]
+    IF S = {} THEN <<>>
+    ELSE LET h == CHOOSE i \in S : ~\E j \in S : SameSenderAhead(j, i)
+         IN <<h>> \o InPick(S \ {h})
 
 \* What the transport needs to reach i's addressee, a, at its process p now.
 Reaches(i, t) ==
