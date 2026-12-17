@@ -2168,7 +2168,9 @@ any reply does (new-4).
     granted on that host counts. A landing the pool placed on another host takes no unit here.
     Free memory's 40% threshold "beside a landing" reads the landings' leases on this host.
     Break: `AwayCounts` (a landing on any host counts) passes a landing waiting here with a
-    heavy run that no landing here passed.
+    heavy run that no landing here passed. A landing that fits in a slot kept for landings
+    (F-672, "A slot kept for landings" below) passes no heavy run: the turn holds it back from
+    none, and it adds nothing to the streak.
   - **Lander rows** (F-668, `Lander.tla`). Landings lost about 6 hours in a week to `deadline` and
     `caller_gone` refusals and to asks again after restarts. A landing that batches units asks
     `Scheduler.request(s, %{class: :landing, lander: id, members: [unit, …], …})`, the usual
@@ -2406,6 +2408,43 @@ any reply does (new-4).
     and its queued short ones read it. A key wrongly taken as short holds the kept capacity unit at
     most once in a row before it is long; it is short again only once its newest time is. The
     overrunning run itself counts as short for as long as it runs.
+  - **A slot kept for landings** (F-672, `Schedule.tla`'s shapes `Reserve` and `ReserveTurn`;
+    modeled, not built). Local heavy runs, landings and pool grants on the workstation (F-619)
+    share its slots. A waiting landing holds the next free slot, but only from grants asked
+    after it, so heavy runs and pool grants asked earlier can hold every slot, and the landing
+    waits for one of them to end. The config's `parts.scheduler.landing_reserve`, per instance
+    and none by default, is `%{resource: "slot", reserve: 1}`: the `short:` shape without
+    `under`. It keeps `reserve` units of this host's `resource` for the landing class.
+    - **The rule** (`KeepsReserve`, `ReserveKept`). A grant of any other class takes a unit only
+      while that class's leases, with it, hold no more than the capacity less `reserve`. A pool
+      grant on the workstation is checked the same way as a local heavy run. The code checks
+      it as `short:` is checked: one more resource, `{:not_landing, resource}`, with that smaller
+      capacity, named by every non-landing request beside the resource itself. Out of shape,
+      or with `reserve` at or over the capacity, the `Scheduler` stops `{:bad,
+      :landing_reserve}`, so a workstation with one slot cannot keep one.
+    - **What a landing gets** (`LandingFindsSlot`). A landing that asks while the landings'
+      leases hold fewer than `reserve` units is granted at once. Else it waits for a landing to
+      end or for a slot any class could take, and it holds that slot as before.
+    - **With the turn** (F-668). A landing that fits in the kept units takes no unit a heavy
+      run could take. So a heavy run's turn holds it back from none, and its grant leaves the
+      streak as it is. Any other landing counts and is held back as before. `HeavyServed`,
+      `LandingFirst` and `TurnFromHere` hold in both shapes. Breaks: `PoolIgnoresReserve` (a
+      pool grant does not read the reserve) fails `ReserveKept`; `TurnHoldsReserve` (the turn
+      holds back a landing that fits) fails `LandingFindsSlot`; `KeptPassesTurn` (a kept unit
+      turns the turn off) fails `HeavyServed`.
+    - **With `short:`** on the same resource, the two reserves are separate units, so neither
+      takes the other's guarantee. A request may not use a reserve it is not for: the short
+      units are for short runs, and the landing units are for landings. For each set of
+      reserves a request may not use, the leases that may not use them, with it, leave all of
+      those units. That is three checks: long runs leave `short.reserve` (`{:long, r}`, as
+      now); non-landing runs leave `landing_reserve` (`{:not_landing, r}`); and long
+      non-landing runs leave both (`{:long_not_landing, r}`, at the capacity less both). A
+      short landing uses any free unit. With only the first two checks, two long heavy runs on
+      three slots leave one unit that both rules keep, and a short heavy run then waits for a
+      long run, which `ShortSlot.tla`'s `ShortRunsServed` forbids. The price is that long heavy
+      runs and pool grants get the capacity less both reserves: one at a time on three slots.
+      The two reserves together must leave a long non-landing run at least one unit. This
+      combined rule is not modeled yet (F-672's new-2).
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
     its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
