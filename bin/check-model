@@ -7,6 +7,17 @@
 #   devenv shell -- bin/check-model slow           every slow configuration, model/tla/slow/*.cfg
 #   devenv shell -- bin/check-model Agent_Viewers               one configuration, by its name
 #   devenv shell -- bin/check-model slow/Agent_RestartsWrites   one slow configuration
+#   devenv shell -- bin/check-model Delivery       the fast configurations of the spec Delivery
+#                                                  and of every spec that uses it (below)
+#   devenv shell -- bin/check-model --list Delivery   print those users, one per line, and stop
+#
+# A spec's users are found in the specs themselves: a spec uses another when an `EXTENDS` line
+# names it or an `INSTANCE` line instances it, and the users of its users count too. A change to
+# a module can break a spec that instances it (F-670), so a run of the module runs them.
+#
+# Every run ends with a summary: the configurations run, passed and failed, each failure named.
+# A run cut short (an interrupt, a signal, an error in this script) prints how many it did not
+# run and exits nonzero, so it never reads as "the rest passed".
 #
 # TLC runs on every core while the host is quiet, and on 1 worker while it is busy, so a busy
 # shared host keeps its cores for others. The host is busy when the 1-minute load is at or over
@@ -129,11 +140,80 @@ case "$what" in
     ;;
   slow) configs=("$specs"/slow/*.cfg) ;;
   -h | --help)
-    echo "usage: bin/check-model [all | slow | <configuration> | slow/<configuration>]"
+    echo "usage: bin/check-model [all | slow | <spec> | <configuration> | slow/<configuration>]"
+    echo "       bin/check-model --list <spec>"
     exit 0
     ;;
-  *) configs=("$specs/$what.cfg") ;;
+  --list)
+    list=1
+    what="${2:-}"
+    if [[ -z "$what" || ! -f "$specs/$what.tla" ]]; then
+      echo "check-model: --list takes a spec name, and there is no $specs/$what.tla" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    if [[ -f "$specs/$what.tla" ]]; then
+      spec_run=1
+    else
+      configs=("$specs/$what.cfg")
+    fi
+    ;;
 esac
+
+# The modules a spec file names: the `EXTENDS` list and each `INSTANCE <Module>`. Only a line that
+# starts with EXTENDS, or has `==` or LOCAL before INSTANCE, counts, so prose in a comment does not.
+modules_of() {
+  sed -nE \
+    -e 's/\\\*.*$//' \
+    -e 's/^EXTENDS[[:space:]]+(.*)$/\1/p' \
+    -e 's/^([[:space:]]*(LOCAL[[:space:]]+)?|.*==[[:space:]]*)INSTANCE[[:space:]]+([A-Za-z0-9_]+).*$/\3/p' \
+    "$1" | tr ', ' '\n\n' | grep -v '^$' || true
+}
+
+# Every spec that uses $1, directly or through other specs, one per line, sorted. A module that is
+# no spec in model/tla (Naturals, Sequences) uses nothing here.
+users_of() {
+  local file spec module next
+  local -A uses=() seen=()
+  for file in "$specs"/*.tla; do
+    spec="$(basename "$file" .tla)"
+    uses[$spec]="$(modules_of "$file" | tr '\n' ' ')"
+  done
+  local queue=("$1")
+  while ((${#queue[@]})); do
+    next="${queue[0]}"
+    queue=("${queue[@]:1}")
+    for spec in "${!uses[@]}"; do
+      for module in ${uses[$spec]}; do
+        if [[ "$module" == "$next" && -z "${seen[$spec]:-}" && "$spec" != "$1" ]]; then
+          seen[$spec]=1
+          queue+=("$spec")
+        fi
+      done
+    done
+  done
+  if ((${#seen[@]})); then printf '%s\n' "${!seen[@]}" | sort; fi
+}
+
+if [[ -n "${list:-}" ]]; then
+  users_of "$what"
+  exit 0
+fi
+
+if [[ -n "${spec_run:-}" ]]; then
+  users=$(users_of "$what" | tr '\n' ' ')
+  echo "check-model: $what and the specs that use it: ${users:-none}"
+  shopt -s nullglob
+  for spec in $what $users; do
+    configs+=("$specs/${spec}"_*.cfg "$specs/Break_${spec}"_*.cfg)
+  done
+  shopt -u nullglob
+  if ((${#configs[@]} == 0)); then
+    echo "check-model: no fast configuration for $what or its users" >&2
+    exit 2
+  fi
+fi
 
 for cfg in "${configs[@]}"; do
   if [[ ! -f "$cfg" ]]; then
@@ -143,7 +223,38 @@ for cfg in "${configs[@]}"; do
 done
 
 mkdir -p "$out"
-failed=0
+bad=0 # the configuration in hand failed
+passed=0
+failures=()
+total=$((${#configs[@]} + ${#parsed[@]}))
+
+# Settles the configuration in hand under its name: a pass or a named failure.
+settle() {
+  if ((bad)); then
+    failures+=("$1")
+  else
+    passed=$((passed + 1))
+  fi
+  bad=0
+}
+
+finished=0
+summary() {
+  local code=$? ran=$((passed + ${#failures[@]})) name
+  echo "== summary: $ran of $total configurations run, $passed passed, ${#failures[@]} failed"
+  for name in "${failures[@]}"; do
+    echo "   FAILED: $name"
+  done
+  if ((!finished)); then
+    echo "   CUT SHORT: $((total - ran)) configurations were not run (exit $code before the end)"
+    exit $((code == 0 ? 1 : code))
+  fi
+  exit $((${#failures[@]} > 0))
+}
+trap summary EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 for cfg in "${configs[@]}"; do
   name="$(basename "$cfg" .cfg)"
@@ -184,10 +295,10 @@ for cfg in "${configs[@]}"; do
       echo "   over 30 s on $workers workers, not every core: not judged"
     elif [[ "$under" == "?" ]]; then
       echo "   FAILED: over 30 s, and the load is unknown, so it cannot be judged"
-      failed=1
+      bad=1
     elif ((${under%.*} < cores)); then
       echo "   FAILED: over 30 s at load $under, under $cores cores; move it to slow/ or shrink it"
-      failed=1
+      bad=1
     else
       echo "   over 30 s at load $under, not under $cores cores: not judged"
     fi
@@ -199,22 +310,23 @@ for cfg in "${configs[@]}"; do
     # a Java or TLC error. Only a violation TLC reports is the counterexample.
     if [[ $status -eq 0 ]]; then
       echo "   FAILED: a deliberately broken design passed; the check does not catch it"
-      failed=1
+      bad=1
     elif [[ $status -eq 12 || $status -eq 13 ]] &&
       grep -qE "is violated|were violated" "$out/$name.out"; then
       grep -E "is violated|were violated" "$out/$name.out" | head -1 | sed 's/^/   /'
       echo "   ok: TLC found the counterexample (trace in _build/tlc/$name.out)"
     else
       echo "   FAILED: TLC exited $status with no violation; see _build/tlc/$name.out"
-      failed=1
+      bad=1
     fi
   elif [[ $status -ne 0 ]]; then
     grep -E "Error:|is violated|were violated" "$out/$name.out" | head -3 | sed 's/^/   /' || true
     echo "   FAILED: TLC exited $status; see _build/tlc/$name.out"
-    failed=1
+    bad=1
   else
     echo "   ok"
   fi
+  settle "$name"
 done
 
 for cfg in "${parsed[@]}"; do
@@ -238,8 +350,9 @@ for cfg in "${parsed[@]}"; do
   else
     grep -E "Error:|is violated|not assigned" "$out/parse-$name.out" | head -3 | sed 's/^/   /' || true
     echo "   FAILED: TLC exited $status; see _build/tlc/parse-$name.out"
-    failed=1
+    bad=1
   fi
+  settle "parse $relative"
 done
 
-exit $failed
+finished=1
