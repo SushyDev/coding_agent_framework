@@ -423,8 +423,9 @@ defmodule CodingAgentFramework.Config do
     ask again under its place key (24 by default, a day of hour-long waits; 0 keeps none) and
     for how long after each wait ends (1 800 000 ms by default). An app that asks again
     itself, as a wrapper looping on `caf-run`, sets `place_keeps` to the same count it loops;
-    and `hold_grace` (F-668: ms a granted lander row waits for a dead holder before it goes
-    back to place 1, 120 000 by default);
+    and `landing_run` (F-668: the landing grants in a row on a host before a heavy run waiting
+    there has its turn, 2 by default) and `hold_grace` (F-668: ms a granted lander row waits
+    for a dead holder before it goes back to place 1, 120 000 by default);
     `logins` `max_age`; `records` `prefixes` (each project's key prefix, `%{"app" => "CAT"}`,
     F-430), `table` (an app's status table, `Records.Status.new/1`), `guards` (`{module,
     opts}`, F-558), and the feature kind's `types`, `type_required`, `key_word` and `aliases`
@@ -1085,6 +1086,7 @@ defmodule CodingAgentFramework.Config do
       short: :short,
       place_keeps: :count_or_zero,
       place_grace: :ms,
+      landing_run: :count,
       hold_grace: :ms
     ],
     logins: [max_age: :ms],
