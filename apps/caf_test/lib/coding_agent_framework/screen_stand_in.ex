@@ -42,7 +42,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
     names above the box, its marker on its first option, its session file `waiting` with
     `waitingFor` `dialog open`, as 2.1.322's says while its exit dialog is open (F-232). Down
     and Up move the marker; Enter answers its option and a lone Escape `esc`, each written to
-    `<dir>/menu` (`menu_answer/1`), and the idle screen is drawn after, the file `idle`;
+    `<dir>/menu` (`menu_answer/1`), and the idle screen is drawn after, the file `idle`.
+    Written with `countdown: seconds` too, the menu draws a line under its detail that counts
+    down from `seconds`, "⚠ Claude Code will automatically block this request in 1:56, to
+    avoid holding up an unattended session", and draws it again every second, one second less
+    each time (F-664): 2.1.322's auto mode confirm draws the line so, once its classifier
+    blocked three actions in a row. Modeled on the CLI's own text, not captured; the stand-in
+    does nothing when the count ends;
   - started with `--screen ask`, it draws the `ask-question` fixture's screen (F-230), Claude
     Code's own question in the box's place, its marker on its first of four options, its
     session file `waiting` as the menu's, and takes keys as the menu does: Enter writes its
@@ -98,7 +104,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     while idle or running, keys or none, as the bundle's refresh timer does. Written with
     `status_line: :still`, it draws at its start only, never after a switch;
   - idle, at Ctrl-G it draws the garbled pane above and takes no key after but Ctrl-L, as a
-    session whose screen went bad while idle (F-503b);
+    session whose screen went bad while idle (F-503b); a running menu (`--screen menu`) does
+    the same at Ctrl-G, so a press of its answer finds the pane unrecognized (F-664);
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture);
   - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
@@ -144,6 +151,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   # The fixture's title, and the one `:menu2` draws in its place: a second onboarding step.
   @title "Teach auto mode about your environment?"
+  # The fixture's detail line, under which a countdown is drawn.
+  @detail "  Auto mode works better when it knows your environment. Takes about a minute."
   @title2 "Turn on notifications for this device?"
 
   @doc "The options of the menu `--screen menu` draws, in order."
@@ -398,12 +407,20 @@ defmodule CodingAgentFramework.ScreenStandIn do
     )
 
     suffix = suffix <> if(lost != "", do: "-lost#{lost}", else: "")
+
+    countdown =
+      case Keyword.get(opts, :countdown) do
+        nil -> ""
+        seconds when is_integer(seconds) and seconds > 0 -> "#{seconds}"
+      end
+
+    suffix = suffix <> if(countdown != "", do: "-countdown#{countdown}", else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost}}
+       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -561,7 +578,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost}} = flags
+     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown}} =
+      flags
 
     ~s"""
     #!#{program!(:bash)}
@@ -574,6 +592,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # `choice` is the option the dialog holds, `drawn` the one its marker is drawn on. Until a
     # pending second draw (`redraw`, once; `every`, always), only `drawn` moves.
     drawn=no redraw='#{redraw}' every='#{every}' pending='' first_at=0 settings=''
+    # With `countdown`, the menu's count, the ticks drawn so far and the next tick's time.
+    countdown='#{countdown}' ticks=0 tick_at=0 detail='#{@detail}'
     given=$(printf '%s\\n' "$@")
     while [ $# -gt 0 ]; do
       case $1 in
@@ -700,6 +720,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
         #{program!(:cat)} "#{screens}/$screen"
       elif [ $screen = trust ] || [ $screen = imports ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
+      elif [ $screen = menu ] && [ -n "$countdown" ]; then
+        # The countdown's line under the menu's detail, one second less at each tick (F-664).
+        local s left; s=$(<"#{screens}/$screen-$sel") left=$((countdown - ticks))
+        [ $left -lt 0 ] && left=0
+        printf '%s' "${s/"$detail"/"$detail"$'\\n'"  ⚠ Claude Code will automatically block this request in $((left / 60)):$(printf '%02d' $((left % 60))), to avoid holding up an unattended session"}"
       elif [ $screen = menu ] || [ $screen = menu2 ] || [ $screen = ask ]; then
         #{program!(:cat)} "#{screens}/$screen-$sel"
       elif [ $screen = theme ] || [ $screen = security_notes ]; then
@@ -786,12 +811,23 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # The refresh's clock: a draw every interval while idle or running, and the stand-in's own
     # exit still `idle` seconds after its last key.
     ticking() { [ -n "$refresh" ] && { [ $screen = idle ] || [ $screen = running ]; }; }
+    # The countdown's clock: the menu drawn again every second while it is shown (F-664).
+    counting() { [ -n "$countdown" ] && [ $screen = menu ]; }
     idle_at=$(($(ms) + #{idle} * 1000))
     while :; do
       wait=#{idle}
       if [ -n "$pending" ]; then
         left=$((first_at + ${redraw:-$every} - $(ms)))
         if [ $left -le 0 ]; then again; continue; fi
+        wait=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
+      elif counting; then
+        now=$(ms)
+        [ $tick_at -eq 0 ] && tick_at=$((now + 1000))
+        if [ $now -ge $idle_at ]; then break; fi
+        if [ $now -ge $tick_at ]; then
+          ticks=$((ticks + 1)); tick_at=$((tick_at + 1000)); draw; continue
+        fi
+        left=$((tick_at - now)); [ $((idle_at - now)) -lt $left ] && left=$((idle_at - now))
         wait=$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))
       elif ticking; then
         now=$(ms)
@@ -808,7 +844,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
       # A read that timed out on a pending draw, or the refresh's, draws it; any other end of
       # input ends.
       if [ $got -ne 0 ]; then
-        { [ -n "$pending" ] || ticking; } && [ $got -gt 128 ] && continue
+        { [ -n "$pending" ] || ticking || counting; } && [ $got -gt 128 ] && continue
         break
       fi
       idle_at=$(($(ms) + #{idle} * 1000))
@@ -843,6 +879,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
                    '') answer=esc ;;
                  esac ;;
           $'\\n'|$'\\r') answer=$sel ;;
+          # Ctrl-G, the test's: the garbled pane, as on an idle screen (F-664).
+          $'\\a') screen=garbled ;;
         esac
         if [ -n "$answer" ]; then
           printf '%s' $answer > "#{dir}/menu"

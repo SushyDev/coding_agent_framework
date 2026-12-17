@@ -671,6 +671,57 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert one.state =~ "#{first}" and two.state =~ "#{second}"
   end
 
+  # F-664 (`Menu.tla`'s OpenIsFree): a running menu's answer claims the menu in `Acts`, and a
+  # press refused before any key went frees the claim with its mark, so the menu, open again,
+  # is answered again. Before, each later answer was refused as already claimed. Ctrl-G
+  # garbles the stand-in's pane, so each press finds it unrecognized and sends nothing.
+  test "a running menu's answer refused before any key went may be answered again", ctx do
+    acts =
+      start_supervised!(
+        {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "t", host: "test", instance: "a"}
+      )
+
+    claude = ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true)
+    sessions = sessions(ctx, acts: acts)
+    [yes, _, _] = ScreenStandIn.menu()
+    [title | _] = ScreenStandIn.menu_titles()
+
+    assert {:ok, _} =
+             Sessions.start(
+               sessions,
+               "alpha",
+               ctx.account,
+               Keyword.put(ctx.launch, :claude, claude)
+             )
+
+    {:ok, %{"at" => at}} =
+      await(fn ->
+        case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+          %{"at" => _} = menu -> {:ok, menu}
+          none -> none
+        end
+      end)
+
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "alpha" && &1.pane))
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["C-g"]})
+
+    {:ok, _} =
+      await(fn ->
+        with {:ok, %{text: text}} <- Tmux.capture(ctx.server, pane, "alpha"),
+             false <- String.contains?(text, title),
+             do: {:ok, :garbled}
+      end)
+
+    unread = {:refused, {:screen, :unrecognized}}
+    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam")
+    assert ^unread = Sessions.answer_menu(sessions, "alpha", at, yes, by: "sam")
+
+    assert {:ok, [_, _] = rows} = Acts.rows(acts, act: "answer_menu")
+    assert Enum.all?(rows, &match?(%{status: "settled", outcome: "failed"}, &1))
+    assert ScreenStandIn.menu_answer(ctx.dir) == nil
+  end
+
   # F-410 (Dialog.tla's ReadRelease, then Read; Offered): F-404's forced case, a `--version`
   # past `Sessions`' 5 s bound, but once. The start reads the release again at its next check,
   # and the trust dialog is offered, well before the caller's 60 s.

@@ -649,6 +649,26 @@ defmodule CodingAgentFramework.InletTest do
     assert {:ok, _} = screen(ctx, "alpha", &match?(%{state: :dialog, kind: :trust}, &1))
   end
 
+  # F-664: 2.1.322's auto mode confirm counts down to an automatic denial on a line it draws
+  # again every second, as often as the settle's bound, and never moves the marker. The settle
+  # leaves that clock out, so the press goes: the marker moved, read back, Enter, the menu left.
+  test "a menu whose countdown is drawn again every second is answered", ctx do
+    [_, not_now, _] = options = ScreenStandIn.menu()
+    script = ScreenStandIn.write!(ctx.dir, @release, stand_in_idle(), menu: true, countdown: 120)
+    {:ok, _} = Tmux.new_session(ctx.server, "alpha", [script], size: {120, 40})
+
+    {:ok, %{detail: detail}} =
+      screen(ctx, "alpha", &match?(%{state: :dialog, kind: :menu, detail: [_, _]}, &1))
+
+    assert List.last(detail) =~ ~r/block this request in \d:\d\d, to avoid/
+    menu = {:menu, "Teach auto mode about your environment?", options}
+    assert {:ok, :sent} = Inlet.choose(ctx.inlet, "alpha", menu, not_now, press(ctx.inlet))
+    assert ScreenStandIn.menu_answer(ctx.dir) == not_now
+    inlet = ctx.inlet
+    assert_received {:write, ^inlet, {:keys, ["Down"]}}
+    assert_received {:write, ^inlet, {:keys, ["Enter"]}}
+  end
+
   # A press's options: the instance's own bound and its wait in the queue (F-245, F-249).
   defp press(inlet) do
     {:ok, bound} = Inlet.press_bound(inlet)

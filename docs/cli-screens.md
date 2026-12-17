@@ -25,8 +25,8 @@ Every entry marked *captured* was drawn by the pinned binary in a 120x40 tmux pa
 F-506. The rest come from the binary's own strings, caf's fixtures, or Claude Code's public
 documentation and changelog, restated here.
 
-Counts: 103 screens. `Screen` reads 42 right, misreads 13, and leaves 44 unrecognized; 4 were not
-measured. caf can act on 47: on an idle or running screen, by a startup rule or prompt, or by its
+Counts: 104 screens. `Screen` reads 42 right, misreads 14, and leaves 44 unrecognized; 4 were not
+measured. caf can act on 48: on an idle or running screen, by a startup rule or prompt, or by its
 permission hold, which answers a tool call whatever the screen reads.
 
 ## 1. Start and first run
@@ -392,6 +392,20 @@ a `permission` prompt, and the `answer` tool answers it.
   directory"; "No". Footer "Enter to confirm · Esc to cancel".
 - **Reads**: unrecognized. **Acts**: none. *Captured.*
 - **Test**: `/add-dir /tmp`.
+
+### S-104. Auto mode asks after three blocked actions
+- **Trigger**: auto mode, once its classifier blocked three actions in a row. Seen live (F-664),
+  on a Bash call.
+- **Shows**: "Bash command"; "Auto mode needs your confirmation for this command. 3 consecutive
+  actions were blocked…"; "⚠ Claude Code will automatically block this request in 1:56, to
+  avoid holding up an unattended session", its clock drawn again every second (with a screen
+  reader, "in about 2 minutes"); "Do you want to proceed?"; then "Yes"; "Yes, and don't ask
+  again for: <pattern>"; "No". When the clock runs out the call is denied, as S-41.
+- **Reads**: **misread** as the generic `menu` titled "Bash command", the countdown in its
+  detail, not `permission`. **Acts**: F-198's `dialog` prompt; its press leaves the clock out
+  of the settle (`Screen.still/2`). Not captured: the entry and the stand-in's countdown
+  (`ScreenStandIn`'s `countdown:`) are written from the live prompt and the binary's strings.
+- **Test**: none. A scripted endpoint turns the classifier off (S-10), so no block is counted.
 
 ## 5. Modes and plan mode
 

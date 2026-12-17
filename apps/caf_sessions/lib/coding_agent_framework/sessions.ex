@@ -525,7 +525,8 @@ defmodule CodingAgentFramework.Sessions do
   `pressing` on the row, then the `Inlet`'s checked press goes in a task (`Inlet.choose/5` with
   `{:menu, title, options}`): the pane must show that menu, the keys move the marker, and only
   with the marker read back on the label does Enter go; `"esc"` is Escape. Sent or unknown
-  stays marked, so it is never pressed twice; a refusal takes the mark back.
+  stays marked, so it is never pressed twice; a refusal takes the mark back and frees the act's
+  claim, so the menu may be answered again (F-664).
 
   Answers `{:ok, :sent}` once the menu has left the pane. Refused, with nothing pressed:
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
@@ -1953,7 +1954,8 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # A menu's press answered, from its task (Menu.tla's Pressed): sent or unknown stays marked,
-  # a refusal, which pressed nothing, takes the mark back; then the pane is read again.
+  # a refusal, which pressed nothing, takes the mark back and frees the act's claim with it;
+  # then the pane is read again.
   def handle_info({ref, {:menu_pressed, press, answer}}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
 
@@ -1969,7 +1971,7 @@ defmodule CodingAgentFramework.Sessions do
       write(state, row, menu: Store.text(Menu.mark(field, mark, %{})))
     end
 
-    if press.act, do: Acts.answered(state.acts, press.act, answer)
+    if press.act, do: settle_menu(state.acts, press.act, answer)
     GenServer.reply(press.from, answer)
     {:noreply, read_menus(state)}
   end
@@ -2503,6 +2505,14 @@ defmodule CodingAgentFramework.Sessions do
 
   # A menu's answer is an act in `Acts`, as a dialog's: actor the person, state the row's start
   # and the read that found the menu, so it is answered once.
+  # Menu.tla's OpenIsFree (F-664): a refused press sent no key, and its mark is taken back, so
+  # its claim is freed too (`Acts.settle/5`'s `free:`, F-231). Kept, it refused every later
+  # answer of the menu, open in the inbox, as already claimed. Sent or unknown keeps it.
+  defp settle_menu(acts, act, {:refused, why}),
+    do: Acts.settle(acts, act, :failed, reason: why, free: true)
+
+  defp settle_menu(acts, act, answer), do: Acts.answered(acts, act, answer)
+
   defp menu_act(%{acts: nil}, _by, _row, _at), do: {:ok, nil}
 
   defp menu_act(state, by, row, at) do
