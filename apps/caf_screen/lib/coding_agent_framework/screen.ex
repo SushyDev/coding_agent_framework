@@ -87,6 +87,11 @@ defmodule CodingAgentFramework.Screen do
   the rule above the box may carry the session's name (`──── name ─`, a session started with
   `--name`). A person who attaches to a viewer redraws it at their own width, so the same
   session is read at 80 columns and at 400 (F-153's new-2).
+
+  A side panel drawn at the screen's right (the reading's `side_panel`, F-679) is cut off
+  before any of this: only its whole shape is one, the main column left of its edge is read as
+  if no panel were drawn, and nothing right of the edge is read. A screen that starts like a
+  panel and is not one in full is unrecognized.
   """
 
   alias CodingAgentFramework.Screen.Reading
@@ -122,7 +127,7 @@ defmodule CodingAgentFramework.Screen do
           | {:refused, {:unknown_release, term}}
   def read(capture, release) when is_binary(capture) do
     with {:ok, reading} <- reading(release),
-         {lines, typed} = lines(capture),
+         {:ok, lines, typed} <- lines(capture, reading),
          {:ok, screen} <- place(lines, typed, reading) do
       {:ok, screen}
     else
@@ -157,7 +162,7 @@ defmodule CodingAgentFramework.Screen do
          {:ok, pattern} <- command(reading, command),
          {:ok, %{state: :idle, box: :empty}} <- read(capture, release) do
       # An idle box sits between two rules, so both splits find one.
-      {lines, _} = lines(capture)
+      {:ok, lines, _} = lines(capture, reading)
       {:ok, above, _} = split_at_last_rule(lines)
       {:ok, before, _} = split_at_last_rule(above, &upper?(&1, reading))
       {:ok, %{result: command_result(before, command, pattern), above: before}}
@@ -277,6 +282,8 @@ defmodule CodingAgentFramework.Screen do
     end
   end
 
+  @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
+
   defp reading(release) when is_binary(release) do
     # Only a version string reaches Module.concat, so the atoms it makes stay few.
     with true <- Regex.match?(~r/\A\d{1,4}\.\d{1,4}\.\d{1,4}\z/, release),
@@ -292,14 +299,76 @@ defmodule CodingAgentFramework.Screen do
 
   # Each line with its escapes dropped, and each as typed: with the runs drawn dim dropped too,
   # for the input line (a prompt suggestion is drawn dim). Trailing spaces say nothing, and a
-  # capture with escapes keeps some that one without drops.
-  defp lines(capture) do
+  # capture with escapes keeps some that one without drops. A side panel's column is cut off
+  # first; a screen that starts like one and is not one in full is `:error`.
+  defp lines(capture, reading) do
     raw = String.split(capture, "\n")
     lines = raw |> Enum.map(&plain/1) |> drop_trailing_blanks()
-    {lines, raw |> Enum.take(length(lines)) |> Enum.map(&(&1 |> undim() |> plain()))}
+
+    with {:ok, raw} <- beside_panel(Enum.take(raw, length(lines)), lines, reading) do
+      lines = raw |> Enum.map(&plain/1) |> drop_trailing_blanks()
+      {:ok, lines, raw |> Enum.take(length(lines)) |> Enum.map(&(&1 |> undim() |> plain()))}
+    end
   end
 
-  @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
+  # A side panel at the screen's right (F-679's capture): its edge in one column on every line,
+  # its close mark alone right of the edge on the first line and its source picker on the
+  # second. Only that whole shape is a panel. The main column is the text left of the edge, as
+  # if no panel were drawn; nothing right of it is read. A first line that ends in the close
+  # mark after an edge, on a screen of any other shape, cannot be placed.
+  defp beside_panel(raw, [first, second | _] = lines, %{side_panel: panel}) do
+    case panel_edge(first, panel) do
+      nil ->
+        {:ok, raw}
+
+      at ->
+        with true <- Enum.all?(lines, &(String.at(&1, at) == panel.edge)),
+             true <- Regex.match?(panel.source, right_of(second, at)) do
+          {:ok, Enum.map(raw, &take_visible(&1, at))}
+        else
+          false -> :error
+        end
+    end
+  end
+
+  defp beside_panel(raw, _lines, _reading), do: {:ok, raw}
+
+  # The column of the last edge on `line` with only the close mark right of it.
+  defp panel_edge(line, panel) do
+    line
+    |> String.graphemes()
+    |> Enum.with_index()
+    |> Enum.filter(fn {g, _} -> g == panel.edge end)
+    |> Enum.map(&elem(&1, 1))
+    |> List.last()
+    |> case do
+      nil -> nil
+      at -> if right_of(line, at) == panel.close, do: at
+    end
+  end
+
+  defp right_of(line, at), do: line |> String.slice((at + 1)..-1//1) |> String.trim()
+
+  # The first `count` columns of a line drawn with escapes: each escape is kept and takes none.
+  defp take_visible(line, count) do
+    @escape
+    |> Regex.split(line, include_captures: true)
+    |> Enum.reduce_while({[], count}, fn part, {kept, left} ->
+      cond do
+        Regex.match?(@escape, part) ->
+          {:cont, {[part | kept], left}}
+
+        left == 0 ->
+          {:halt, {kept, 0}}
+
+        true ->
+          {:cont, {[String.slice(part, 0, left) | kept], left - min(String.length(part), left)}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+    |> Enum.join()
+  end
 
   defp plain(line), do: line |> String.replace(@escape, "") |> String.trim_trailing(" ")
 
@@ -633,7 +702,7 @@ defmodule CodingAgentFramework.Screen do
   @option ~r/\A( *)([❯ ]) (\d+)\. (\S.*)\z/u
 
   defp menu_options(region) do
-    body = region |> Enum.drop_while(&(&1 == "")) |> drop_trailing_blanks()
+    body = region |> Enum.drop_while(&(&1 == "")) |> drop_trailing_blanks() |> fold_wraps()
     numbered = for {line, i} <- Enum.with_index(body), m = Regex.run(@option, line), do: {i, m}
 
     with [{first, _} | _] when first > 0 <- numbered,
@@ -653,14 +722,38 @@ defmodule CodingAgentFramework.Screen do
          state: :dialog,
          kind: :menu,
          title: String.trim(title),
-         # A dialog's inner rules of `╌` (around the tool and its input) are no text of it.
-         detail: for(line <- detail, line != "", not rule?(line, "╌"), do: String.trim(line)),
+         # A dialog's inner rules of `╌` (around the tool and its input) are no text of it, nor
+         # the left edge of a boxed section between them (F-679's command and its note).
+         detail: for(line <- detail, line != "", not rule?(line, "╌"), do: detail_line(line)),
          options: labels,
          selected: selected
        }}
     else
       _ -> :error
     end
+  end
+
+  defp detail_line(line), do: line |> String.trim() |> String.replace_prefix("│ ", "")
+
+  # A numbered option wider than the dialog goes on under it, each further line at its label's
+  # column (F-679's capture of "2. Yes, and always allow access to <path> from this project").
+  # Such a line is joined to its option by a space, as drawn: a path broken across lines reads
+  # with a space at the break, and a character the break dropped stays dropped. A line at any
+  # other column is no part of an option, so the options around it are not read.
+  defp fold_wraps(lines) do
+    lines
+    |> Enum.reduce([], fn line, acc ->
+      with [prev | rest] <- acc,
+           nil <- Regex.run(@option, line),
+           [_, pad, _, n, _] <- Regex.run(@option, prev),
+           true <- indent(line) == String.length(pad) + String.length(n) + 4,
+           true <- String.trim(line) != "" do
+        [prev <> " " <> String.trim(line) | rest]
+      else
+        _ -> [line | acc]
+      end
+    end)
+    |> Enum.reverse()
   end
 
   # Claude Code's own question (`AskUserQuestion`, F-230), above its footer: under a rule, one
@@ -738,6 +831,8 @@ defmodule CodingAgentFramework.Screen do
 
   defp options(body, kind) do
     pad = String.duplicate(" ", kind.indent)
+
+    body = if kind.numbered, do: fold_wraps(body), else: body
 
     {run, rest} =
       body |> drop_trailing_blanks() |> Enum.reverse() |> Enum.split_while(&option?(&1, pad))

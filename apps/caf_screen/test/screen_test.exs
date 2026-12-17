@@ -397,9 +397,18 @@ defmodule CodingAgentFramework.ScreenTest do
 
     test "a line above the options that may be a wrapped option is unrecognized" do
       screen =
-        edit("permission-dialog.txt", "   4. No", "      an option's second line\n   4. No")
+        edit("permission-dialog.txt", "   4. No", "        an option's second line\n   4. No")
 
       assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    # F-679's capture: an option wider than the dialog goes on at its label's column.
+    test "a line at an option's label column is that option's wrap" do
+      screen = edit("permission-dialog.txt", "   4. No", "      second line\n   4. No")
+      wrapped = List.update_at(@permission, 2, &(&1 <> " second line"))
+
+      assert Screen.read(screen, @release) ==
+               {:ok, %{state: :dialog, kind: :permission, options: wrapped, selected: "Yes"}}
     end
 
     test "text that starts like the placeholder is text" do
@@ -818,6 +827,97 @@ defmodule CodingAgentFramework.ScreenTest do
 
       assert {:refused, {:unknown_release, "0.0.1"}} =
                Screen.result(fixture("idle-empty.txt"), "0.0.1", "/reload-plugins")
+    end
+  end
+
+  # A Bash permission dialog beside a side panel (F-679's capture, its paths and names
+  # replaced): the panel is cut off, the command and its symlink note are the detail, and
+  # option 2 is read with its second line.
+  describe "beside a side panel" do
+    @always "Yes, and always allow access to /home/user/work/projects/sample_suite/agents/" <>
+              "worktrees/alpha/alpha-alpha x-100-shared-node-modules-copy/apps/demo_alpha/test/" <>
+              "browser/node_modules from this project"
+    @side_panel %{
+      state: :dialog,
+      kind: :menu,
+      title: "Bash command",
+      detail: [
+        "Run shell command",
+        "rm test_placeholder 2>/dev/null; rm apps/demo_alpha/test/browser/node_modules; " <>
+          "git status --short; sed -i",
+        "'s/^## What was built/- The demo app'\"'\"'s marks section, the long-label row, " <>
+          "at 1440 px, on main and on",
+        "this branch: screenshot desktop\\n\\n&/' docs/build-notes/X-101.md; sed -n 6,13p " <>
+          "docs/build-notes/X-101.md",
+        "/home/user/work/projects/sample_suite/agents/worktrees/alpha/alpha-alpha-x-101-" <>
+          "demo-alpha-red-tests/apps/d",
+        "emo_alpha/test/browser/node_modules resolves through a symlink to " <>
+          "/home/user/work/projects/sample_suite/ag",
+        "ents/worktrees/alpha/alpha-alpha-x-100-shared-node-modules-copy/apps/demo_alpha/" <>
+          "test/browser/node_modules,",
+        "which is outside the allowed working directories",
+        "Do you want to proceed?"
+      ],
+      options: ["Yes", @always, "No"],
+      selected: "Yes"
+    }
+
+    defp side_panel, do: fixture("permission-side-panel.txt")
+
+    # Each line of the fixture with `fun` applied to the line at `index`.
+    defp panel_line(index, fun) do
+      side_panel() |> String.split("\n") |> List.update_at(index, fun) |> Enum.join("\n")
+    end
+
+    test "permission-side-panel.txt reads as the Bash dialog, its symlink note in the detail" do
+      assert Screen.read(side_panel(), @release) == {:ok, @side_panel}
+    end
+
+    test "the main column reads the same with no panel drawn" do
+      cut =
+        side_panel()
+        |> String.split("\n")
+        |> Enum.map_join("\n", &(&1 |> String.slice(0, 110) |> String.trim_trailing()))
+
+      assert Screen.read(cut, @release) == {:ok, @side_panel}
+    end
+
+    # 1 allows once, 2 always allows (a directory access rule here), 3 denies.
+    test "each option's keys from the selected one, the wrapped one second" do
+      {:ok, screen} = Screen.read(side_panel(), @release)
+
+      assert for(label <- ["Yes", @always, "No"], do: Screen.option_keys(screen, label)) ==
+               [{:ok, []}, {:ok, ["Down"]}, {:ok, ["Down", "Down"]}]
+    end
+
+    test "the panel's own text is never read" do
+      screen =
+        String.replace(side_panel(), "No changes this session", "❯ 1. Yes · Esc to cancel")
+
+      assert Screen.read(screen, @release) == {:ok, @side_panel}
+    end
+
+    test "an edge out of its column on one line is unrecognized" do
+      screen = panel_line(40, &String.replace(&1, "directories  ", "directories ", global: false))
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "a close mark with no source picker under it is unrecognized" do
+      screen = String.replace(side_panel(), "source: Current ▾", "Current")
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "an option's second line at another column is unrecognized" do
+      # Two columns further in, the panel's edge kept in its column.
+      screen =
+        panel_line(
+          45,
+          &(&1
+            |> String.replace_prefix("      ", "        ")
+            |> String.replace("project  ", "project"))
+        )
+
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
     end
   end
 
