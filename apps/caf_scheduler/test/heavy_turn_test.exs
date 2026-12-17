@@ -1,7 +1,9 @@
 defmodule CodingAgentFramework.HeavyTurnTest do
   @moduledoc """
-  A heavy run's turn between landings, and the gates a heavy run meets (F-648, `Schedule.tla`'s
-  shapes `Turn` and `TurnFree`): a stream of landings passes a waiting heavy run once at most;
+  A heavy run's turn between landings, and the gates a heavy run meets (F-648 and F-668,
+  `Schedule.tla`'s shapes `Turn`, `TurnFree` and `Streak`): a stream of landings passes a
+  waiting heavy run `landing_run` times at most (`HeavyServed` at 1 and 2), and a waiting
+  landing goes before a heavy run until then, beside a landing's lease too (`LandingFirst`);
   the cpu line does not hold a heavy run that waited half its wait, while free memory under
   20% still does, and never holds a landing. Pressure is a stand-in: the stall files and
   `meminfo` in the test's own directory, read on a clock the test moves.
@@ -45,9 +47,8 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     Scheduler.cue(s, %{topic: "jobs:ws"})
   end
 
-  test "a heavy run waiting among a stream of landings is granted after one landing at most",
-       ctx do
-    s = start_supervised!({Scheduler, ctx.opts})
+  test "HeavyServed at landing_run 1: a heavy run waits one landing grant at most", ctx do
+    s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :landing_run, 1)})
     slot = %{"slot" => 1}
 
     assert {:ok, _} = Scheduler.request(s, req("l1", :landing, slot))
@@ -75,23 +76,48 @@ defmodule CodingAgentFramework.HeavyTurnTest do
     assert granted == ["l1", "l2", "h", "l3"]
   end
 
-  test "no landing joins another's lease while a heavy run waits, though a slot is free", ctx do
+  test "HeavyServed at landing_run 2: two landing grants in a row, then the heavy run", ctx do
+    s = start_supervised!({Scheduler, ctx.opts})
+    slot = %{"slot" => 1}
+
+    assert {:ok, _} = Scheduler.request(s, req("l1", :landing, slot))
+    assert {:queued, _} = Scheduler.request(s, req("h", :heavy, slot))
+
+    for id <- ~w(l2 l3 l4),
+        do: assert({:queued, _} = Scheduler.request(s, req(id, :landing, slot)))
+
+    # l1 was granted before h asked: no streak. l2 and l3 pass h, the bound's two.
+    ended(ctx, s, "l1")
+    assert_receive {:lease, "l2", {:ok, _}}
+    ended(ctx, s, "l2")
+    assert_receive {:lease, "l3", {:ok, _}}
+    refute_received {:lease, "h", _}
+
+    ended(ctx, s, "l3")
+    assert_receive {:lease, "h", {:ok, _}}
+    refute_received {:lease, "l4", _}
+
+    ended(ctx, s, "h")
+    assert_receive {:lease, "l4", {:ok, _}}
+  end
+
+  # F-668 drops F-648's turn beside a landing's lease (Break `TurnBeside`).
+  test "LandingFirst: a waiting landing goes before a heavy run beside a landing's lease", ctx do
     s = start_supervised!({Scheduler, Keyword.put(ctx.opts, :resources, %{"slot" => 2})})
     slot = %{"slot" => 1}
 
-    # The heavy run takes a slot; a second heavy run waits for the other behind a landing.
     assert {:ok, _} = Scheduler.request(s, req("h0", :heavy, slot))
     assert {:ok, _} = Scheduler.request(s, req("l1", :landing, slot))
     assert {:queued, _} = Scheduler.request(s, req("h1", :heavy, slot))
     assert {:queued, _} = Scheduler.request(s, req("l2", :landing, slot))
 
-    # h0's slot goes to h1, not to l2, which would hold the host's slots beside l1.
+    # h0's slot goes to l2 though l1 holds a lease: no landing grant passed h1 yet.
     ended(ctx, s, "h0")
-    assert_receive {:lease, "h1", {:ok, _}}
-    refute_received {:lease, "l2", _}
+    assert_receive {:lease, "l2", {:ok, _}}
+    refute_received {:lease, "h1", _}
 
     ended(ctx, s, "l1")
-    assert_receive {:lease, "l2", {:ok, _}}
+    assert_receive {:lease, "h1", {:ok, _}}
   end
 
   # F-661: heavy runs first asked before a landing ask again after a stop, each with its first

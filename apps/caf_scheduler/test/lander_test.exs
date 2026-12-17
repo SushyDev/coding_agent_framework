@@ -180,7 +180,7 @@ defmodule CodingAgentFramework.LanderTest do
 
     Process.flag(:trap_exit, true)
 
-    for {key, bad} <- [hold_grace: 0, hold_grace: :two] do
+    for {key, bad} <- [hold_grace: 0, landing_run: 0, landing_run: :two] do
       assert {:error, {:bad, ^key}} = Scheduler.start_link(Keyword.put(ctx.opts, key, bad))
     end
   end
