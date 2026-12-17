@@ -616,6 +616,9 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
         if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
       end)
 
+    # Its brief settled delivered, so no row to it is open when its stop reads it idle.
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+
     # Its work runs on, and its end will wake a turn of the chain: the stop is refused.
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
