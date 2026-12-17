@@ -10,11 +10,15 @@ let
   cfg = config.services.caf-host;
   # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
   user = "caf";
-  # `sysctl` (the memory-pressure level) is part of macOS, so the profile links the OS's own.
+  # `sysctl` (the memory-pressure level) and `caffeinate` (an `awake` host's work, F-663) are
+  # part of macOS, so the profile links the OS's own.
   files = import ./files.nix {
     inherit fpkgs lib cfg;
     isDarwin = true;
-    systemPrograms.sysctl = "/usr/sbin/sysctl";
+    systemPrograms = {
+      sysctl = "/usr/sbin/sysctl";
+      caffeinate = "/usr/bin/caffeinate";
+    };
   };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) escapeShellArg mkIf;

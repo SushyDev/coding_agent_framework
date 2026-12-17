@@ -12,7 +12,7 @@ let
   # rm), the records (ps, kill, sleep), the logs (tail, head, wc), a service's port wait (nc),
   # the locale check (locale) and the git config write (head, mv). coreutils brings env, mv,
   # head, mkdir, rm, kill, sleep, tail, wc, cat, mkfifo, nice and uname. The programs that must be
-  # the system's own (`systemd-run` on NixOS, `sysctl` on macOS) are linked in by `systemPrograms`,
+  # the system's own (`systemd-run` on NixOS, `sysctl` and `caffeinate` on macOS) are linked in by `systemPrograms`,
   # and the server's tools and wg join when their options are on, so the profile is all the
   # user's `PATH` holds (F-383).
   programs = [
@@ -44,7 +44,8 @@ let
     '';
 
   # The system's own programs, each one alone, by its path on the host: `systemd-run` must talk
-  # to the systemd the host runs, and macOS's `sysctl` is part of the OS. A name to a path.
+  # to the systemd the host runs, and macOS's `sysctl` and `caffeinate` are part of the OS. A
+  # name to a path.
   systemLinks = fpkgs.runCommand "caf-host-system-programs" { } (
     "mkdir -p $out/bin\n"
     + lib.concatStrings (
@@ -70,7 +71,7 @@ let
   utf8Locale = "C.UTF-8";
 
   # The programs the framework reads from /etc/caf-host/programs (F-375): every one
-  # `Hosts.needs/1` lists, systemd-run or sysctl, and the profile's other programs the framework
+  # `Hosts.needs/1` lists, systemd-run or sysctl and caffeinate, and the profile's other programs the framework
   # knows (tmux, curl, cat, mkfifo, nice).
   published = [
     "sh" "mkdir" "rm" "flock" "rsync" "git" "dtach" "env" "ps" "kill" "sleep" "tail" "head"

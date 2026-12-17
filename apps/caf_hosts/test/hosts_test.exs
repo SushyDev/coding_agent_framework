@@ -241,6 +241,52 @@ defmodule CodingAgentFramework.HostsTest do
     assert {:ok, _} = Hosts.reach(c.hosts, "mac", :place, 5_000)
   end
 
+  # F-663: the find only asks for caffeinate's path, so any executable file stands in for it.
+  test "MissingOnlyLacking: an awake host without caffeinate is refused by name, and joins once it has it",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+
+    decls = %{
+      "awake" => %{host: mac, dir: "/caf", awake: true},
+      "plain" => %{host: mac, dir: "/caf"}
+    }
+
+    hosts = start_supervised!({Hosts, hosts: decls, retry: 60_000}, id: :awake)
+
+    assert {:refused, {:no_program, "awake", [:caffeinate]}} =
+             Hosts.reach(hosts, "awake", :place, 5_000)
+
+    assert {:refused, {:no_program, "awake", [:caffeinate]}} = Hosts.held(hosts, "awake")
+
+    # A host that does not declare it never needs it.
+    assert {:ok, %{programs: plain}} = Hosts.reach(hosts, "plain", :place, 5_000)
+    refute plain.host.awake or Map.has_key?(plain.paths, :caffeinate)
+
+    link(c.bin, "caffeinate", program!(:sleep))
+    assert {:ok, %{programs: programs}} = Hosts.reach(hosts, "awake", :place, 5_000)
+    assert programs.host.awake and programs.paths.caffeinate == Path.join(c.bin, "caffeinate")
+  end
+
+  test "an awake caf pool host is refused when its published programs lack caffeinate (F-663)",
+       c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    hosts = pool(c, %{"pool" => %{host: mac, dir: "/caf", pool: true, awake: true}}, :awake_pool)
+
+    assert {:refused, {:no_program, "pool", [:caffeinate]}} =
+             Hosts.reach(hosts, "pool", :place, 5_000)
+
+    line = "caffeinate\t#{Host.caf_path()}/caffeinate\n"
+    File.write!(Path.join(c.facts, "programs"), line, [:append])
+    assert {:ok, %{programs: programs}} = Hosts.reach(hosts, "pool", :place, 5_000)
+    assert programs.host.awake and Host.caf?(programs.host)
+  end
+
+  test "an awake that is not a boolean stops the start, naming the host (F-663)", c do
+    mac = Host.ssh("mac", Path.join(c.dir, "ssh"), "mac", program!(:kill))
+    opts = [hosts: %{"mac" => %{host: mac, dir: "/caf", awake: "yes"}}]
+    assert {:error, {{:refused, {:awake, "mac"}}, _}} = start_supervised({Hosts, opts}, id: :bad)
+  end
+
   test "a host's programs are found on its entry's env PATH, not only on ssh's own", c do
     brew = Path.join(c.dir, "brew bin")
     File.mkdir_p!(brew)

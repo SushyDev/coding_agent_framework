@@ -11,7 +11,9 @@ defmodule CodingAgentFramework.Programs do
   `:systemd_user`, `CodingAgentFramework.Host`), and nice, which starts each held program and
   heavy run at its class's CPU niceness (F-312, `CodingAgentFramework.Holder.Process`), and
   locale, which tells whether a host has the locale its commands run in (F-332), and id, which
-  tells which user the tree runs as (F-467, `CodingAgentFramework.Home.Owner`).
+  tells which user the tree runs as (F-467, `CodingAgentFramework.Home.Owner`), and caffeinate,
+  which keeps a macOS host awake while work runs on a host that is `awake` (F-663,
+  `CodingAgentFramework.Host.awake_argv/3`).
 
   The paths are found once, by the host's own shell (`command -v`), so no later call looks a
   program up through a `PATH`: a long `PATH` searched on the VM's file server slowed every file
@@ -80,6 +82,7 @@ defmodule CodingAgentFramework.Programs do
           | :nice
           | :locale
           | :id
+          | :caffeinate
   @type os :: :darwin | :linux | :unknown
   @type t :: %__MODULE__{
           host: Host.t(),
@@ -118,7 +121,8 @@ defmodule CodingAgentFramework.Programs do
     :systemd_run,
     :nice,
     :locale,
-    :id
+    :id,
+    :caffeinate
   ]
   # The one fixed path in the library: `find/3` needs a shell to find the rest, sh included.
   @sh "/bin/sh"
