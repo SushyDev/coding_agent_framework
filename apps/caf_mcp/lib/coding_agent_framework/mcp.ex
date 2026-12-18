@@ -132,9 +132,10 @@ defmodule CodingAgentFramework.MCP do
     `{:unknown, {:unrecognized, release}}`, or `{:refused, :no_release}`); and `captured_at`.
     An agent with no pane is refused `:no_pane`, a refusal of `Tmux` comes by its own name, and
     a capture not done within the step is `{:unknown, {:timeout, step}}`.
-  - the fix tools, a parent's on its own delegate, or the operator's on any (`Grants.may_fix?/3`;
-    no agent fixes a main session; the operator's resume of one claims `Mains.fix_state/3`'s
-    state and calls `Mains.resume_main/3` with it, F-144, its answer of one's held permission
+  - the fix tools, a parent's on its own delegate, or the operator's on any (`Grants.may_fix?/4`;
+    a resume, a heal, is also the agent's own and any main session's, F-685; the resume of a
+    main session claims `Mains.fix_state/3`'s
+    state and calls `Mains.resume_main/3` with it, F-144, the operator's answer of one's held permission
     request calls `Mains.answer/5` the same way, F-147, its interrupt of one's turn calls
     `Mains.interrupt/3` the same way, F-258, and its end of one is no fix, below):
     `interrupt(agent)`, `answer(agent, request, label)` (`request`
@@ -159,7 +160,8 @@ defmodule CodingAgentFramework.MCP do
     `{:already_claimed, by}`, but for a state whose fix was refused when it acted: that fix
     acted on nothing, so its claim leaves the state free for the next (F-231). Answers
     `%{done: value, claim: id, settled: settle's answer}`, or the fix's refusal or unknown.
-  - `move(agent, to)`: `Grants.may_fix?/3`, then the mover's `move/4` (`to` optional: by default
+  - `move(agent, to)`: `Grants.may_fix?/4`, a heal (the agent's own, any main session's, its
+    parent's or the operator's, F-685), then the mover's `move/4` (`to` optional: by default
     the usable account with the most room), which claims the act `move` in `Acts` and settles
     it when the move ends. Answers `%{act: id, from: account, to: account}` at once, `to` nil until
     the pick, which runs after the answer and settles the act with its refusal (F-573). A
@@ -692,7 +694,8 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "resume",
-      description: "Resumes your delegate whose process died, once per state, under a claim.",
+      description:
+        "Resumes a stopped agent: your delegate, another main session or its delegate. Once per state, under a claim.",
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
@@ -723,7 +726,7 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "move",
       description:
-        "Moves your delegate to another account (to: its name, or the usable one with the most room): drained, ended once idle, resumed there.",
+        "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, to: @str},
@@ -1274,14 +1277,15 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # A move is a fix's act (`Grants.may_fix?/3`: a parent's of its delegate, the operator's of
-  # any agent, never a main session's own), claimed in `Acts` by `Mover`, which settles it when
-  # the move ends. A delegate's move claims the key its other acts claim (F-580).
+  # A move is a heal (`Grants.may_fix?/4`, F-685): the agent's own, any main session's, its
+  # parent's or the operator's. `Mover` claims it in `Acts` and settles it when the move ends, so
+  # a self move's act outlives the caller's process (`Move.tla`'s ActOpenUntilMoveEnds). A
+  # delegate's move claims the key its other acts claim (F-580).
   defp act(ctx, caller, _id, "move", %{"agent" => agent} = a) when is_binary(agent) do
     with true <- is_nil(a["to"]) or is_binary(a["to"]) or {:refused, {:bad, :args}},
          true <- ctx.mover != nil or {:refused, :no_mover},
-         :ok <- Grants.may_fix?(ctx.grants, caller, agent),
-         {:ok, key} <- move_key(ctx, caller, agent) do
+         :ok <- Grants.may_fix?(ctx.grants, caller, agent, :move),
+         {:ok, key} <- move_key(ctx, agent) do
       {mod, server} = ctx.mover
       mod.move(server, caller, agent, [to: a["to"]] ++ key)
     end
@@ -1641,7 +1645,7 @@ defmodule CodingAgentFramework.MCP do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
          :ok <- may_fix(ctx, caller, agent, fix),
-         {:ok, by} <- fixer(ctx, caller, agent, tool) do
+         {:ok, by} <- fixer(ctx, agent, tool) do
       by = %{
         state: by.state,
         check: &with(:ok <- held(fix, &1), do: by.check.(fix, &1)),
@@ -2520,8 +2524,8 @@ defmodule CodingAgentFramework.MCP do
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:
   # `act/5`'s `end` sends a main session's to `Mains`.
-  defp fixer(ctx, caller, agent, tool) do
-    case as_parent(ctx, caller, agent) do
+  defp fixer(ctx, agent, tool) do
+    case as_parent(ctx, agent) do
       # Every fix of a delegate claims one state, read one way (F-569).
       {:ok, parent} ->
         {mod, server} = ctx.delegates
@@ -2579,7 +2583,7 @@ defmodule CodingAgentFramework.MCP do
   # F-503b (`Stall.tla`'s Stop): a start waiting at a usage limit has no agent row, so the tree
   # does not hold it; its `end` is its parent's, or the operator's, as `Delegates` names it.
   defp may_fix(ctx, caller, agent, fix) do
-    case Grants.may_fix?(ctx.grants, caller, agent) do
+    case Grants.may_fix?(ctx.grants, caller, agent, fix) do
       {:refused, {:unknown_agent, ^agent}} = unknown when fix in [:end, {:end, :force}] ->
         case waiting_parent(ctx, agent) do
           {:ok, parent} when parent == caller ->
@@ -2605,8 +2609,8 @@ defmodule CodingAgentFramework.MCP do
   # F-580 (`DelegateClaim.tla`'s MoveRead): a delegate's state as its fixes read it, which the
   # move claims (`key:`); while a move of it is open, the read answers that claim. A main
   # session's move claims the Mover's own key (F-580's new-2).
-  defp move_key(ctx, caller, agent) do
-    case as_parent(ctx, caller, agent) do
+  defp move_key(ctx, agent) do
+    case as_parent(ctx, agent) do
       {:ok, parent} ->
         {mod, server} = ctx.delegates
         with {:ok, state} <- mod.fix_state(server, parent, agent), do: {:ok, [key: state]}
@@ -2619,20 +2623,18 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  defp as_parent(ctx, caller, agent) do
-    if operator?(ctx, caller) do
-      case Grants.parent(ctx.grants, agent) do
-        {:refused, :main_has_no_parent} ->
-          {:refused, {:not_built, :main_fix}}
+  # The target's own parent, whoever calls: the operator, and since F-685 the agent itself or
+  # another main session healing it, acts as that parent would.
+  defp as_parent(ctx, agent) do
+    case Grants.parent(ctx.grants, agent) do
+      {:refused, :main_has_no_parent} ->
+        {:refused, {:not_built, :main_fix}}
 
-        {:refused, {:unknown_agent, ^agent}} = unknown ->
-          with({:refused, _} <- waiting_parent(ctx, agent), do: unknown)
+      {:refused, {:unknown_agent, ^agent}} = unknown ->
+        with({:refused, _} <- waiting_parent(ctx, agent), do: unknown)
 
-        found ->
-          found
-      end
-    else
-      {:ok, caller}
+      found ->
+        found
     end
   end
 

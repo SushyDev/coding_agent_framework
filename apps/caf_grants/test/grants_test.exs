@@ -75,6 +75,30 @@ defmodule CodingAgentFramework.GrantsTest do
           end
 
         assert Grants.may_fix?(grants(tree), c, t) == want
+        assert Grants.may_fix?(grants(tree), c, t, :interrupt) == want
+        assert Grants.may_fix?(grants(tree), c, t, :end) == want
+      end
+    end
+  end
+
+  # F-685, Team.tla's MayHeal: a heal is the agent's own and any main session's, on any agent;
+  # anyone else falls back to the parent's rule.
+  property "MayHeal: a move or a resume by the agent itself or any main session" do
+    check all tree <- tree_gen() do
+      places = places(tree)
+
+      for c <- Map.keys(places), t <- Map.keys(places), act <- [:move, :resume] do
+        want =
+          cond do
+            c == t -> :ok
+            match?({:main, _}, places[c]) -> :ok
+            places[c] == :operator -> :ok
+            match?({:main, _}, places[t]) -> {:refused, :main_fixed_by_operator_only}
+            parent?(places, c, t) -> :ok
+            true -> {:refused, :only_parent_fixes}
+          end
+
+        assert Grants.may_fix?(grants(tree), c, t, act) == want
       end
     end
   end
