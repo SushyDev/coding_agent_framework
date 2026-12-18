@@ -248,6 +248,39 @@ defmodule CodingAgentFramework.Mailbox.Table do
       )
 
   @doc """
+  The rows not delivered, whatever holds them, oldest first: `queued`, `sending`, `unknown`,
+  or `undelivered` (F-683), each with its `attempt` as stored. A row `ended`, `kept`, `delivered`
+  or `superseded` is not here, nor an `undelivered` one a report replaced (attempt `replaced`).
+  Read-only; `open_rows/1` stays what the `Mailbox` acts on.
+  """
+  @spec not_delivered_rows(db) :: [map]
+  def not_delivered_rows(db) do
+    db
+    |> select("status IN ('queued', 'sending', 'unknown', 'undelivered') ORDER BY id", [])
+    |> Enum.reject(&(&1.status == "undelivered" and attempt_reason(&1.attempt) == "replaced"))
+  end
+
+  @doc """
+  Why a row waits, from its stored `attempt`: the name that leads it (`"wait_bound"` for
+  `["wait_bound", refusal]`), the value itself when it is no list, nil when none was recorded.
+
+      iex> CodingAgentFramework.Mailbox.Table.attempt_reason(~s(["wait_bound",{"a":1}]))
+      "wait_bound"
+      iex> CodingAgentFramework.Mailbox.Table.attempt_reason(nil)
+      nil
+  """
+  @spec attempt_reason(String.t() | nil) :: term
+  def attempt_reason(nil), do: nil
+
+  def attempt_reason(json) when is_binary(json) do
+    case JSON.decode(json) do
+      {:ok, [name | _]} -> name
+      {:ok, value} -> value
+      {:error, _} -> json
+    end
+  end
+
+  @doc """
   The newest row's id (0 with none) and the addressees of the rows above `above` up to it, each
   once. With `above` nil, only the id. No row is ever deleted, so ids only grow.
   """

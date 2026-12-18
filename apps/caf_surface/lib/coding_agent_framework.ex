@@ -404,10 +404,13 @@ defmodule CodingAgentFramework do
   (`:rewritten`, `:new_file` for a resumed session's). A delivered message's entry carries its
   row's `uuid` as `message`.
 
-  `queued` is what waits for the agent, each entry marked by its `source`: first the rows to it
-  still `queued` or `sending`, oldest first, each `%{source: :framework, id, uuid, from, kind,
-  text, status, at, key, wake}`, `wake` false for a row sent with `wake: false`, which waits for
-  the next row that wakes the agent (F-488); then Claude Code's own queue, what its transcript enqueued and did
+  `queued` is what waits for the agent, each entry marked by its `source`: first every row to
+  it not yet delivered, whatever holds it (`queued`, `sending`, `unknown`, or `undelivered`;
+  not `delivered`, `superseded`, or one a report replaced), oldest first, each `%{source:
+  :framework, id, uuid, from, kind, text, status, at, key, wake, reason}`, `wake` false for a
+  row sent with `wake: false`, which waits for the next row that wakes the agent (F-488), and
+  `reason` why the row waits when the framework recorded one (`"wait_bound"`), else nil
+  (F-683); then Claude Code's own queue, what its transcript enqueued and did
   not yet take, each `%{source: :claude_code, text, at, offset, message}`. A row's `key` is the
   `key:` its send was given (`Mailbox.message/5`, `Mailbox.notify/4`), read by `Mailbox.key/1`,
   or nil for a row sent under none, so an app matches its pending send to the row by that key,
@@ -503,7 +506,7 @@ defmodule CodingAgentFramework do
 
       queued =
         if queued? and "messages" in tables,
-          do: for(%{to_agent: ^agent} = m <- Mailbox.Table.open_rows(db), do: m),
+          do: for(%{to_agent: ^agent} = m <- Mailbox.Table.not_delivered_rows(db), do: m),
           else: []
 
       {row, queued}
@@ -553,7 +556,8 @@ defmodule CodingAgentFramework do
         status: m.status,
         at: m.created_at,
         key: Mailbox.key(m.reply_to),
-        wake: m.wake != 0
+        wake: m.wake != 0,
+        reason: Mailbox.Table.attempt_reason(m.attempt)
       }
     end
   end
