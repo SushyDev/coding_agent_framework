@@ -86,6 +86,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "d1's usage limit resets far ahead, and another account has room."
       iex> Words.symptom("stuck_limit", "d1")
       "d1 went on after a usage limit too many times, and waits for a person."
+      iex> Words.symptom("share_move", "d1")
+      "d1's account is near its weekly limit, and another account has more room."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -108,6 +110,9 @@ defmodule CodingAgentFramework.Watch.Words do
 
   def symptom("limit_far", target),
     do: "#{target}'s usage limit resets far ahead, and another account has room."
+
+  def symptom("share_move", target),
+    do: "#{target}'s account is near its weekly limit, and another account has more room."
 
   def symptom("stuck_limit", target),
     do: "#{target} went on after a usage limit too many times, and waits for a person."

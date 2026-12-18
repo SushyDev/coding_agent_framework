@@ -886,6 +886,7 @@ defmodule CodingAgentFramework.ConfigTest do
       :count => 2,
       # 0 keeps no place (F-607).
       :count_or_zero => 0,
+      :share => 0.9,
       :path => "/srv/caf/old.db",
       :name => "sam",
       :ms_or_nil => nil,
@@ -906,6 +907,7 @@ defmodule CodingAgentFramework.ConfigTest do
     bad = %{:ms => 0, :count => -1, :path => "old.db", :ms_or_nil => "1", :name => " ", :fd => -1}
     bad = Map.merge(bad, %{by_class: %{main: 1}, prefixes: %{"app" => "cat-1"}})
     bad = Map.put(bad, :count_or_zero, -1)
+    bad = Map.put(bad, :share, 1.5)
     bad = Map.put(bad, :short, %{resource: "slot", reserve: 0, under: 1})
     bad = Map.put(bad, :landing_reserve, %{resource: "slot", reserve: 1, under: 1})
     bad = Map.put(bad, :open_work, until_flags: [{:check, "--timeout"}])
