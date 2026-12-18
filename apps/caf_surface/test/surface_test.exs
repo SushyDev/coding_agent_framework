@@ -488,7 +488,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     dir = Path.join(ctx.dir, "psi")
     File.mkdir_p!(dir)
     for f <- ~w(cpu memory io), do: File.write!(Path.join(dir, f), "some total=0\nfull total=0\n")
-    pressure = [source: :psi, dir: dir, full: 0.05]
+    meminfo = Path.join(dir, "meminfo")
+    File.write!(meminfo, "MemTotal: 1000 kB\nMemAvailable: 900 kB\n")
+    pressure = [source: :psi, dir: dir, meminfo: meminfo, full: 0.05]
 
     fields = [
       home: ctx.home,

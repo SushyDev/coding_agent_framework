@@ -337,6 +337,30 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   end
 
   @doc """
+  The lines of `<pid>\\t<cwd>` that `cwd_users/2` reads, from what `lsof -w -a -d cwd -Fn`
+  printed: a `p<pid>` line starts each process, and its `n<path>` line names the directory.
+  This is the read on macOS, which has no `/proc`. The `f` line that some `lsof` versions
+  print with each file is skipped, as is any other line.
+
+      iex> out = "p12\\nfcwd\\nn/w/app/a\\np13\\nn/\\n"
+      iex> CodingAgentFramework.Sessions.Worktree.lsof_cwds(out)
+      "12\\t/w/app/a\\n13\\t/\\n"
+  """
+  @spec lsof_cwds(String.t()) :: String.t()
+  def lsof_cwds(output) do
+    {lines, _pid} =
+      output
+      |> String.split("\n", trim: true)
+      |> Enum.reduce({[], nil}, fn
+        "p" <> pid, {lines, _} -> {lines, pid}
+        "n" <> cwd, {lines, pid} when pid != nil -> {["#{pid}\t#{cwd}\n" | lines], pid}
+        _other, acc -> acc
+      end)
+
+    lines |> Enum.reverse() |> Enum.join()
+  end
+
+  @doc """
   The processes whose working directory is `path` or under it, from lines of `<pid>\\t<cwd>`
   (F-689; F-640's new-6): a run the framework did not start, such as a test run or a shell in
   the tree, keeps it.

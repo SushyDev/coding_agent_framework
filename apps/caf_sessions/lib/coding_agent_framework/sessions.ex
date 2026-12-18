@@ -230,6 +230,8 @@ defmodule CodingAgentFramework.Sessions do
   @stream 5_000
   # `claude --version` at an interactive start.
   @version 5_000
+  # One `lsof` that lists every process's working directory: the tidy pass's read on macOS.
+  @lsof 30_000
   # The held program starts in the session's directory; `$0` is the directory.
   @cd ~S(cd -- "$0" && exec "$@")
   # The actor of an answer the app's `dialog:` callback gives, in `Acts`.
@@ -899,7 +901,9 @@ defmodule CodingAgentFramework.Sessions do
   Answers `{:ok, [%{path, name, verdict}]}`, `verdict` `{:remove, how}` (dry), `{:queued,
   how}`, or `{:keep, why}`; `{:refused, :no_heavy}`, `:no_projects`, `:no_uses`, `:no_acts`,
   `{:tidy, :running}`, the `heavy:` refusal; `{:unknown, {:cwds, why}}` when the processes'
-  working directories cannot be read (no `/proc`).
+  working directories cannot be read. They are read from `/proc` on Linux and with `lsof` on
+  macOS, which `programs:` then names; on any other host, or without `lsof` on macOS, nothing is
+  read and nothing is removed.
 
       Sessions.tidy(sessions, scope: :all, dry: true, cap: 1000)
       #=> {:ok, [%{path: "/srv/caf/worktrees/app/app-fix", name: "app-fix",
@@ -1086,6 +1090,7 @@ defmodule CodingAgentFramework.Sessions do
           running: nil,
           after: nil
         },
+        cwds: cwd_read(programs),
         pending: %{}
       }
 
@@ -3819,7 +3824,15 @@ defmodule CodingAgentFramework.Sessions do
   # What a worktree's commands run with, handed to its task.
   defp runner(state) do
     {:ok, git} = state.git
-    %{host: state.host, env: state.ps.env, git: git, sh: state.holder.sh, reaper: state.reaper}
+
+    %{
+      host: state.host,
+      env: state.ps.env,
+      git: git,
+      sh: state.holder.sh,
+      reaper: state.reaper,
+      cwds: state.cwds
+    }
   end
 
   # Checked, Added and the setup (SetupStarts, SetupEnds), then the trust mark on `account` once
@@ -4133,7 +4146,7 @@ defmodule CodingAgentFramework.Sessions do
   defp swept(run, project, uses, %{cwd: path, branch: branch} = row, {listed, head}) do
     with {:ok, status} <- status(run, project, listed, branch, path),
          {:ok, used} <- in_use(uses, row),
-         {:ok, used} <- cwd_used(row, used),
+         {:ok, used} <- cwd_used(run, row, used),
          :remove <- Worktree.sweep(listed, status, branch, used),
          :ok <- still_saved(run, row, head),
          {:ok, _} <- git(run, project, {:remove, path}),
@@ -4151,11 +4164,11 @@ defmodule CodingAgentFramework.Sessions do
   # was taken, so nothing made since the pass is removed: no heavy run, no process in it, and
   # its head still landed or pushed. A tree its main released is the main's choice, read as
   # before.
-  defp cwd_used(%{tidy: _, cwd: path}, used) do
-    with {:ok, out} <- cwds(), do: {:ok, used ++ Worktree.cwd_users(out, path)}
+  defp cwd_used(run, %{tidy: _, cwd: path}, used) do
+    with {:ok, out} <- cwds(run), do: {:ok, used ++ Worktree.cwd_users(out, path)}
   end
 
-  defp cwd_used(_row, used), do: {:ok, used}
+  defp cwd_used(_run, _row, used), do: {:ok, used}
 
   defp still_saved(run, %{tidy: %{project: project, heavy: heavy}, branch: branch}, head) do
     with :ok <- heavy_free(heavy) do
@@ -4211,11 +4224,37 @@ defmodule CodingAgentFramework.Sessions do
 
   defp heavy_free(_), do: {:refused, :no_heavy}
 
+  # How the tidy pass reads the processes' working directories, by the host's system: `/proc`
+  # on Linux, `lsof` on macOS. Any other host's are not read, so its pass removes nothing.
+  defp cwd_read(programs) do
+    case {Programs.os(programs), Programs.fetch(programs, :lsof)} do
+      {:linux, _} -> :proc
+      {:darwin, {:ok, lsof}} -> {:lsof, lsof}
+      {:darwin, {:refused, _}} -> {:none, :no_lsof}
+      {os, _} -> {:none, {:os, os}}
+    end
+  end
+
   # Every process's working directory, `<pid>\t<cwd>` a line, read from `/proc/<pid>/cwd` by
   # this VM, which runs where the worktrees are (F-640's new-6): a read per process, with no
   # program started, since a shell per process took over 10 s on a loaded host. Only this
   # user's processes can be read. A host with no `/proc` answers unknown: nothing is removed.
-  defp cwds do
+  # On macOS, which has no `/proc`, one `lsof` lists them all (F-703); `-w` drops its warnings
+  # about other users' processes, which it cannot read either. Any exit but 0 is unknown, since
+  # a partial list could miss a process in a tree.
+  defp cwds(%{cwds: {:lsof, lsof}} = run) do
+    args = ["-w", "-a", "-d", "cwd", "-Fn"]
+
+    case Shell.run(run.host, lsof, args, timeout: @lsof, reaper: run.reaper) do
+      {:ok, %{status: 0, output: out}} -> {:ok, Worktree.lsof_cwds(out)}
+      {:ok, %{status: status, output: out}} -> {:unknown, {:cwds, {:lsof, status, tail(out)}}}
+      {_, why} -> {:unknown, {:cwds, why}}
+    end
+  end
+
+  defp cwds(%{cwds: {:none, why}}), do: {:unknown, {:cwds, why}}
+
+  defp cwds(%{cwds: :proc}) do
     case File.ls("/proc") do
       {:ok, names} ->
         {:ok,
@@ -4324,7 +4363,7 @@ defmodule CodingAgentFramework.Sessions do
   defp tidy_pass(run, ctx, items, dry) do
     answer =
       with :ok <- heavy_free(ctx.heavy),
-           {:ok, cwds} <- cwds() do
+           {:ok, cwds} <- cwds(run) do
         {:ok, Enum.map(items, &{&1, tidy_read(run, ctx, cwds, &1)})}
       end
 
