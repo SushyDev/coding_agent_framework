@@ -261,7 +261,7 @@ defmodule CodingAgentFramework.HolderSystemdTest do
   # socket's file gone, by the agent's pid in the unit.
   test "a scope whose agent still runs is refused, and nothing is stopped", ctx do
     %{dir: dir, systemd: systemd} = ctx
-    {h, p, unit} = real_holder!(dir, systemd)
+    {_h, p, unit} = real_holder!(dir, systemd)
 
     assert {:ok, socket} = Holder.Process.hold(p, "alpha", [program!(:sleep), "600"])
     assert {:ok, %{"alpha" => %{process: :live}}} = Holder.Process.read(p, ["alpha"], wait: 5_000)
