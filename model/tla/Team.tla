@@ -131,8 +131,12 @@
 (* has a Break_Team_<value>.cfg that TLC must fail. Grants' fix check is   *)
 (* one relation, "the caller is the target's main session": no agent fixes *)
 (* itself and none fixes a main session, because a main session has no    *)
-(* parent. SiblingFix, SelfFix and FixMain each widen that relation by one *)
-(* wrong case, as a mistaken check would. The operator's Breaks each let   *)
+(* parent. A heal (F-685) is the one exception: a resume, which puts an    *)
+(* agent back to work and ends nothing, is any agent's on itself and any   *)
+(* main session's on any agent, so the system heals itself. Move.tla's     *)
+(* move is the other heal; its self caller is modeled there. SiblingFix,   *)
+(* SelfFix and FixMain each widen that relation by one wrong case, as a    *)
+(* mistaken check would: an act that is no heal. The operator's Breaks each let   *)
 (* its acts skip one guard a parent's take, as an app-level path that      *)
 (* copied the checks wrongly would, or widen what it may do by one wrong   *)
 (* case (a stop of a main session, a service handed to it). Its message    *)
@@ -198,7 +202,7 @@
 (* where that state needs it (OneClaimPerState, OneFixPerState,            *)
 (* FixOnClaimedState, FixClaimsChecked, ClaimedStateNeedsFix); only a      *)
 (* parent or the operator acts, no agent on itself, none on a main         *)
-(* session but the operator (OnlyParentFixes, NoSelfFix,                   *)
+(* session but the operator, a heal apart (OnlyParentFixes, NoSelfFix,     *)
 (* MainFixedByOperatorOnly); messages only along edges (AlongEdges); asks  *)
 (* kept and answered once (OperatorRowsKept, AnswerOnce, AnswerToAsker);   *)
 (* services with one owner, ended with it (OneOwner,                       *)
@@ -234,8 +238,8 @@ Breaks == {
     "ClaimInMemory",         \* claims are held in memory, not in the table
     "StaleFix",              \* a fix acts without checking that the claimed state is current
     "SiblingFix",            \* a delegate may fix another delegate of its main session
-    "SelfFix",               \* an agent may fix itself
-    "FixMain",               \* a fix is granted along any edge, so a main session may be fixed
+    "SelfFix",               \* an agent may fix itself with any act, not a heal only
+    "FixMain",               \* any fix is granted along any edge, so a main session may be fixed
     "ServiceFixAnyone",      \* any agent may restart or stop a service
     "HandToSibling",         \* a service may be handed to a sibling of its owner
     "HandByOther",           \* an agent other than the owner may hand a service on
@@ -309,13 +313,19 @@ Edge(c, t) == \/ c \in Operators /\ t \in Agents
               \/ IsChild(t, c)
               \/ IsChild(c, t)
 
-\* Grants: a fix is a parent's act on its own child; the operator's on any
-\* agent. Each Break widens it by one case.
-MayFix(c, t) == \/ c \in Operators
-                \/ IsChild(t, c)
-                \/ Break = "SiblingFix" /\ Siblings(c, t)
-                \/ Break = "SelfFix" /\ c = t
-                \/ Break = "FixMain" /\ Edge(c, t)
+\* F-685: a heal puts an agent back to work and ends nothing. Any agent heals itself, and a main
+\* session heals any agent: its own delegates, another main session and that one's delegates.
+Heals == {"resume"}
+MayHeal(c, t) == c = t \/ c \in Mains
+
+\* Grants: fix k is a parent's act on its own child, the operator's on any agent, and a heal's
+\* as MayHeal says. Each Break widens it by one case.
+MayFix(c, t, k) == \/ c \in Operators
+                   \/ IsChild(t, c)
+                   \/ k \in Heals /\ MayHeal(c, t)
+                   \/ Break = "SiblingFix" /\ Siblings(c, t)
+                   \/ Break = "SelfFix" /\ c = t
+                   \/ Break = "FixMain" /\ Edge(c, t)
 
 \* Grants: a service is fixed by its owner or the owner's parent, or the operator.
 MayFixService(c, o) == c = o \/ IsChild(o, c) \/ c \in Operators \/ Break = "ServiceFixAnyone"
@@ -687,7 +697,7 @@ Needed(t, k) == /\ proc[t] = Needs[k]
 ClaimTaken(c, t, k) ==
     /\ up /\ Live(c)
     /\ Needed(t, k) \/ Break = "ClaimBeforeCheck"
-    /\ MayFix(c, t) /\ Stoppable(t, k)
+    /\ MayFix(c, t, k) /\ Stoppable(t, k)
     /\ Cl(ClaimBreak(c))!Take(c, t, k)
     /\ wrong' = wrong \cup (IF Needed(t, k) THEN {} ELSE {"claim before check"})
     /\ UNCHANGED <<up, restarts, agentVars, svcVars, qvars, ending, forcedEnd, dvars>>
@@ -698,7 +708,7 @@ ClaimTaken(c, t, k) ==
 \* with the right id, refused as already claimed until the state moved. AnswerNotHeld takes the
 \* claim on any id.
 AnswerClaimed(c, t, i) ==
-    /\ up /\ Live(c) /\ MayFix(c, t)
+    /\ up /\ Live(c) /\ MayFix(c, t, "answer")
     /\ i \in held[t] \/ Break = "AnswerNotHeld"
     /\ Cl(ClaimBreak(c))!Take(c, t, "answer")
     /\ wrong' = wrong \cup (IF i \in held[t] THEN {} ELSE {"answer not held"})
@@ -1086,12 +1096,14 @@ ClaimedStateNeedsFix ==
     \A r \in claims : r.act \in {"interrupt", "resume"} /\ epoch[r.t] = r.s => proc[r.t] = Needs[r.act]
 
 \* Only a parent fixes, and only its own child; the operator is a parent of
-\* every main session, and so of every agent.
-OnlyParentFixes == \A r \in claims : IsChild(r.t, r.by) \/ r.by \in Operators
-NoSelfFix == \A r \in claims : r.by # r.t
-\* No agent fixes a main session, only the operator; no fix ends one: only
-\* its end does.
-MainFixedByOperatorOnly == \A r \in claims : r.t \in Mains => r.by \in Operators /\ r.act # "end"
+\* every main session, and so of every agent. A heal is the exception (F-685).
+Healed(r) == r.act \in Heals /\ MayHeal(r.by, r.t)
+OnlyParentFixes == \A r \in claims : IsChild(r.t, r.by) \/ r.by \in Operators \/ Healed(r)
+NoSelfFix == \A r \in claims : r.by = r.t => r.act \in Heals
+\* No agent fixes a main session but by a heal, only the operator; no fix
+\* ends one: only its end does.
+MainFixedByOperatorOnly ==
+    \A r \in claims : r.t \in Mains => (r.by \in Operators \/ Healed(r)) /\ r.act # "end"
 \* The interrupt of a main session's turn (F-258) is the operator's alone, through `Mains`: no
 \* other main session interrupts it, and it does not interrupt itself through the tool.
 \* MainFixedByOperatorOnly holds it too; this one names the interrupt, so a Break that lets an

@@ -27,7 +27,7 @@ defmodule CodingAgentFramework.Grants do
   |---|---|---|
   | `may_message?/3` | the operator to any agent; a main session to its delegates and the other main sessions; a delegate to its parent | `:along_edges` |
   | `may_read?/3` (`look`, `transcript`) | the target itself, its parent, its children, for a main session the other main sessions, and the operator | `:close_read_along_edges` |
-  | `may_fix?/3` | a parent on its own child; the operator on any agent | `:no_self_fix`, `:main_fixed_by_operator_only`, `:only_parent_fixes` |
+  | `may_fix?/4` | a parent on its own child; the operator on any agent; a heal (`:move`, `:resume`) by the agent itself or any main session | `:no_self_fix`, `:main_fixed_by_operator_only`, `:only_parent_fixes` |
   | `may_start_delegate?/3` | a main session, for itself; the operator, for any main session | `:main_session_only`, `:parent_or_operator` |
   | `may_start_main?/2` | a main session, or the operator | `:main_session_only` |
   | `main_project/2` (`merge`) | a main session alone, not the operator; answers its project | `:not_main` |
@@ -56,6 +56,9 @@ defmodule CodingAgentFramework.Grants do
 
   # `Mailbox`'s sender of a notice; the operator is not the framework.
   @framework "framework"
+
+  # The acts that put an agent back to work and end nothing (`Team.tla`'s Heals, F-685).
+  @heals [:move, :resume]
 
   @doc """
   The `Grants` that reads `tree` at each check. Option `operator:`, the operator's name, a
@@ -102,13 +105,26 @@ defmodule CodingAgentFramework.Grants do
   end
 
   @doc """
-  May `caller` fix `target` (interrupt, answer, resume, stop)? Only as its parent, or as the
-  operator, which is a parent of every main session (`Team.tla`, `MayFix`).
+  May `caller` take fix `act` on `target` (`:interrupt`, `{:answer, …}`, `:resume`, `:end`,
+  `:move`, …)? As its parent, or as the operator, which is a parent of every main session
+  (`Team.tla`, `MayFix`). A heal (`:move` or `:resume`, F-685) puts an agent back to work and
+  ends nothing, so the system heals itself: any agent heals itself, and a main session heals
+  any agent, another main session and that one's delegates included (`MayHeal`). Every other
+  act keeps the parent's rule. The default act is one that is no heal.
+
+      iex> tree = fn -> [%{name: "app-main", project: "app", parent: nil},
+      ...>   %{name: "web-main", project: "web", parent: nil}] end
+      iex> grants = CodingAgentFramework.Grants.new(tree)
+      iex> CodingAgentFramework.Grants.may_fix?(grants, "web-main", "app-main", :move)
+      :ok
+      iex> CodingAgentFramework.Grants.may_fix?(grants, "web-main", "app-main", :interrupt)
+      {:refused, :main_fixed_by_operator_only}
   """
-  @spec may_fix?(t, String.t(), String.t()) :: answer
-  def may_fix?(grants, caller, target) do
+  @spec may_fix?(t, String.t(), String.t(), term) :: answer
+  def may_fix?(grants, caller, target, act \\ :fix) do
     check(grants, [caller, target], fn tree ->
       cond do
+        act in @heals and (caller == target or main?(tree, caller)) -> :ok
         caller == target -> {:refused, :no_self_fix}
         operator?(tree, caller) -> :ok
         main?(tree, target) -> {:refused, :main_fixed_by_operator_only}

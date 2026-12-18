@@ -107,6 +107,61 @@ defmodule CodingAgentFramework.MoverTest do
     assert pid == moved.pid
   end
 
+  # F-685, SelfMoves and ActOpenUntilMoveEnds (ClaimDiesWithCaller): the session moves itself
+  # from inside its turn. The call answers at once with the act, the turn then ends, and the
+  # move's SIGTERM ends the caller; the act stays open past that end and settles verified once
+  # the session runs on the other account.
+  test "a main session moves itself: its call answers in its turn, and the act outlives it",
+       ctx do
+    main = main(ctx)
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "busy")
+    assert {:ok, _} = file_says(ctx, "work", "busy")
+
+    # The call is the session's own, made while its turn runs.
+    assert {:ok, %{act: act, from: "work", to: "spare"}} =
+             begun(ctx, "main", Mover.move(mover(), "main", "main", to: "spare"))
+
+    assert {:ok, %{status: "acted", actor: "main"}} = Acts.get(ctx.acts, act)
+    assert {:ok, _} = row_when(ctx, "main", &(&1.move == "stopping"))
+    assert alive?(main.pid)
+
+    # Its turn ends after the answer; the move ends the caller and resumes it on the other.
+    assert {:ok, :sent} = MoverSetup.type(ctx, "main", "idle")
+    assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
+    refute alive?(main.pid)
+    assert moved.session_id == main.sid and moved.pid != main.pid
+
+    assert {:ok, %{status: "settled", outcome: "verified", actor: "main"}} =
+             Acts.get(ctx.acts, act)
+
+    assert {:ok, []} = open_moves(ctx)
+  end
+
+  # F-685: two main sessions move the same one. The first call's act holds the session's state:
+  # a second move while it runs is refused as under way, and another act on that state as
+  # claimed by the first caller. A peer's move settles as the operator's does.
+  test "two main sessions move one: the second is refused, the first moves it", ctx do
+    main(ctx)
+    key = %{id: 1, offset: 20}
+    launch = hold_launch(ctx)
+
+    assert {:ok, %{act: act}} =
+             Mover.move(mover(), "web-main", "main", to: "spare", key: key)
+
+    assert {:refused, {:moving, _}} = Mover.move(mover(), "main", "main", to: "spare", key: key)
+
+    assert {:refused, {:claimed, "web-main"}} =
+             Acts.claim(ctx.acts, "ops-main", "main", key, :move)
+
+    assert_receive {:launch_held, ^launch, resume}, scaled(20_000)
+    assert {:refused, {:moving, "resuming"}} = Mover.move(mover(), "main", "main", to: "spare")
+    send(resume, {:launch_go, launch})
+
+    assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified", actor: "web-main"}} = ended(ctx, act)
+    assert {:ok, [%{id: ^act}]} = Acts.rows(ctx.acts, target: "main", act: "move")
+  end
+
   # StopWhileSending, MarkWhileEnding, OnceAcrossMove, RowsArrive (NoResumeLaunch): a row
   # sending holds the end; no row is marked while the move is under way; each goes once, to the
   # new process, first the one made due again, as the resume's prompt, since the resumed

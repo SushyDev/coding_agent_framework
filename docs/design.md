@@ -3444,7 +3444,8 @@ survives the main session's end. A delegate's report is held in `Mailbox` for it
 process of it runs whose turn has ended, and the hold survives restarts of the framework.
 
 **How `Mover` does it** (F-133, `Move.tla`). A move is an act in `Acts` (act `move`, by the
-operator or a delegate's parent, as a fix is, `Grants.may_fix?`), claimed on the session's
+operator, a delegate's parent, the agent itself or any main session, a heal, `Grants.may_fix?`
+with `:move`, F-685), claimed by the `Mover` and not by the caller's turn, on the session's
 state, then marked acted, then the phase written on the agent row, `draining`, with the
 accounts, the act and a deadline; a restart goes on from the phase. A move's state is the
 process (its pid, start time and account) and the count of its moves already ended (decided,
@@ -4815,8 +4816,16 @@ framework's tools, which are strict in how they act and narrow in whom they reac
   to claim; the call is recorded as an act of its own, the tool's name with outcome `unknown`
   and the read's reason, and the caller gets that unknown whole, so a fix that could not read
   its state is in the ledger (F-269's new-2).
-- No agent fixes or moves a main session; only a person does, a move with one press.
-- An agent may not fix itself. A stuck agent cannot be relied on to see that it is stuck.
+- A heal puts an agent back to work and ends nothing: a `move` or a `resume` (F-685). Any agent
+  heals itself, and a main session heals any agent: itself, another main session and that one's
+  delegates. So a main session on an account at its limit moves itself, or a peer moves it, with
+  no person. A self move is safe because the `Mover` owns the act, not the caller's turn: the
+  call answers at once, the turn ends, the move's SIGTERM ends the caller, and the act stays
+  open until the move ends (`Move.tla`'s SelfMoves and ActOpenUntilMoveEnds).
+- Every other fix stays a parent's or the operator's: `interrupt`, `answer`, `end` and
+  `release`. An agent does not interrupt, answer for or end itself: a stuck agent cannot be
+  relied on to see that it is stuck. A main session does not do these to another's agents:
+  they cut or decide another system's work.
 - Jobs and services: a main session and its delegates may run jobs and start services on any
   host, in a copy of their own worktree (a main session's is its checkout). A service is fixed
   by its owner, or by the owner's parent.
@@ -4833,10 +4842,10 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `transcript(agent, from, before, limit, raw)` | parent, child, main sessions | a page of the agent's conversation entries, as `look`'s, 20 unless `limit` (at most 100), texts cut at 2,000 characters: the newest page, then `before: older` for the page before it and `from: next` for what came since, `Transcripts.conversation/3`'s cursors (F-435); `raw: true` the bytes from byte offset `from`. A prompt carries its `widget` when it is a delivered message or a compact summary, and `typed` and `injected` when Claude Code wrote a block into it ("Widgets", F-449) |
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
-| `resume(agent)` | parent | starts a dead or wedged child again with `--resume`, once per state, under a claim |
+| `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
-| `move(agent, to)` | parent | moves a delegate to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a main session is moved by the operator only |
+| `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
 | `start_main(project, name, brief)` | main session | starts a main session of a project under a name not in use |
@@ -6108,7 +6117,8 @@ removed only once every row that ended in it was released by its main, Breaks `S
    sticks, dies or ends, two fixes of one child, a service's owner ends.
    - Invariants: a message is delivered at most once and in order per sender, only into an
      ended turn, and only along an edge of the tree; at most one claim holds a child's state;
-     only a parent fixes, and no agent fixes itself or stops a main session; a service has one
+     only a parent fixes, and no agent fixes itself or stops a main session, but a heal (a
+     resume or a move) is the agent's own and any main session's (F-685); a service has one
      owner, or none once it ended; every row to the operator is kept for the app, an ask or an
      answer to its own message, and no message goes to it; an ask has at most one answer, the
      operator's, to the agent that asked (F-138); a main session ends only by the operator's

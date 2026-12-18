@@ -122,6 +122,19 @@
 (* caller never read. A restart cuts a call (its caller reads unknown, and *)
 (* an act with no row is settled at the next start): left abstract.       *)
 (*                                                                         *)
+(* A self move (SelfCall, F-685): the caller is the session itself, a tool *)
+(* call inside a turn of its current process, so that turn cannot end      *)
+(* while the call waits, and the move's stop waits for that turn to end.   *)
+(* Who else calls (the operator, a peer main session, the limit's healer)  *)
+(* is the same outside call here; Grants decides who may (Team.tla's       *)
+(* MayHeal). The act (`act`) is the Mover's row in Acts: open from the     *)
+(* answer until the move ends, then settled once, whatever ends the        *)
+(* caller's process (ActOpenUntilMoveEnds, MoveActSettles). The caller's   *)
+(* next turn runs in the resumed process, on the other account. Under      *)
+(* ClaimDiesWithCaller the act is held by the caller's call, so the        *)
+(* move's own SIGTERM, which ends the caller, settles it while the move    *)
+(* still runs.                                                             *)
+(*                                                                         *)
 (* Sessions' contract, its move (F-163): one process at a time             *)
 (* (OneAccountAtATime), the whole transcript kept across the move          *)
 (* (TranscriptKept, DeliveredIsKept), a late SessionEnd never ending the   *)
@@ -186,7 +199,8 @@ CONSTANTS
     Flags,         \* the app's `usable` may flag an account at any time (F-207, F-209)
     Unsure,        \* the check at a move's resume may answer unknown at any time (F-211)
     Calls,         \* the move begins by a caller's call, and a slow step may run (F-573)
-    Break         \* "none", or the guard removed (see Breaks)
+    SelfCall,      \* the caller is the session itself, from inside its turn (F-685)
+    Break        \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -210,14 +224,15 @@ Breaks == {
     "FlagOnlyWait",      \* the deadline bounds the check's unknown only, not the launch's
     "StepInCall",        \* a step runs in the Mover's process, and a call taken late begins
     "NoWayBack",         \* a resume refused on the target leaves the row down at once
-    "Untold"             \* a row left down tells no one (the design before F-581)
+    "Untold",            \* a row left down tells no one (the design before F-581)
+    "ClaimDiesWithCaller" \* the act is held by the caller's call and ends with its process
 }
 
 ASSUME Break \in Breaks
 ASSUME Home \in Accounts /\ Cardinality(Accounts) = 2
 ASSUME \A c \in {MaxPrompts, MaxBg, MaxDelegates, MaxMsgs, MaxCrashes, MaxRestarts} : c \in Nat
 ASSUME Resumes \in BOOLEAN /\ Limited \in BOOLEAN /\ Headless \in BOOLEAN /\ Flags \in BOOLEAN
-ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN
+ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN /\ SelfCall \in BOOLEAN /\ (SelfCall => Calls)
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -273,6 +288,8 @@ VARIABLES
     press,         \* the caller: "none", "waiting", "answered", "gaveup" (its bound passed)
     taken,         \* the Mover took the call and claimed its act
     held,          \* a slow step of the Mover runs
+    callerPid,     \* with SelfCall, the process whose turn made the call, else 0
+    act,           \* the move's act in Acts: "none", "open", "settled"
     \* the way back (F-581), ghosts
     back,          \* the move went back to its own account after the target refused it
     told           \* the parent was told that no process of the session runs, and why
@@ -287,7 +304,7 @@ lvars == <<hitPid, word, ownWord>>
 outer == <<flagged, untold, unlaunched, waited>>
 
 \* What only the move's call changes.
-cvars == <<press, taken, held>>
+cvars == <<press, taken, held, callerPid, act>>
 
 \* What only the way back changes.
 wvars == <<back, told>>
@@ -364,7 +381,7 @@ Init ==
     /\ unsure = {} /\ dlost = {} /\ wrong = {}
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
-    /\ press = "none" /\ taken = FALSE /\ held = FALSE
+    /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE
 
 -----------------------------------------------------------------------------
@@ -413,8 +430,10 @@ PromptSent(p) ==
                    phase, target, copied, resumedWith, record, readAt, ends, lost, turned,
                    dvars>>
 
+\* A turn whose own move call waits does not end before the call answers (SelfCall).
 TurnEnds(p) ==
     /\ turn = p.pid /\ turn' = 0
+    /\ ~(press = "waiting" /\ callerPid = p.pid)
     /\ turned' = (turned \/ p.pid = Current)
     /\ D!Result(Main)
     /\ UNCHANGED <<up, restarts, level, procs, nextPid, bg, bgCount, delegates, prompts, msgs,
@@ -828,11 +847,14 @@ LaunchUnsure ==
 -----------------------------------------------------------------------------
 (* The move's call (Calls, F-573) *)
 
-\* A person, or the limit's healer, calls for the move while none runs.
+\* A person, the limit's healer or a peer main session calls for the move while none runs. With
+\* SelfCall the session calls it itself, from a turn of its current process (F-685).
 Pressed ==
     /\ Calls /\ press = "none" /\ phase = "idle"
     /\ press' = "waiting"
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, wvars>>
+    /\ IF SelfCall THEN Current # 0 /\ turn = Current /\ callerPid' = Current
+                   ELSE UNCHANGED callerPid
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, act, wvars>>
 
 \* A slow step of the Mover, of this move or another, starts or ends: the account's check, the
 \* copy, the app's launch. In the design it runs in a task and holds that task alone; under
@@ -840,7 +862,8 @@ Pressed ==
 Holds ==
     /\ Calls
     /\ held' = ~held
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, wvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, callerPid, act,
+                   wvars>>
 
 InProcess == held /\ Break = "StepInCall"
 
@@ -851,17 +874,38 @@ Taken ==
     /\ up /\ ~InProcess /\ ~taken
     /\ press = "waiting" \/ (press = "gaveup" /\ Break = "StepInCall")
     /\ taken' = (phase = "idle")
+    /\ act' = IF phase = "idle" THEN "open" ELSE act
     /\ press' = IF press = "waiting" THEN "answered" ELSE press
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held, wvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held, callerPid, wvars>>
 
 \* The caller's bound passes only while a step holds the Mover's process: the Mover's own work
 \* for a call is shorter than the bound.
 GivesUp ==
     /\ press = "waiting" /\ InProcess
     /\ press' = "gaveup"
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, wvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, callerPid, act,
+                   wvars>>
 
-CallNext == Pressed \/ Holds \/ Taken \/ GivesUp
+\* The move has ended, the session running on one account or left down: the Mover settles the
+\* act it claimed (F-685).
+MoveEnded == phase \in {"moved", "failed"}
+
+ActSettles ==
+    /\ up /\ act = "open" /\ MoveEnded
+    /\ act' = "settled"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
+                   wvars>>
+
+\* ClaimDiesWithCaller: the act is held by the caller's call, so the end of the caller's
+\* process settles it, as Acts.interrupt settles the claims of a part that restarted.
+CallerCut ==
+    /\ Break = "ClaimDiesWithCaller" /\ act = "open"
+    /\ callerPid # 0 /\ callerPid \notin Pids
+    /\ act' = "settled"
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
+                   wvars>>
+
+CallNext == Pressed \/ Holds \/ Taken \/ GivesUp \/ ActSettles \/ CallerCut
 
 \* Sessions ends the row only when the hook names the row's process.
 SessionEndArrives(pid) ==
@@ -923,7 +967,7 @@ Fairness ==
     /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars>>)
     /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars>>)
     /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars>>)
-    /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain))
+    /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(ActSettles)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
          /\ SF_vars(Kept(Mailbox(D!Handed(i)))) /\ WF_vars(Kept(Mailbox(D!Refused(i))))
@@ -947,7 +991,7 @@ TypeOK ==
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
-    /\ held \in BOOLEAN
+    /\ held \in BOOLEAN /\ callerPid \in 0..nextPid /\ act \in {"none", "open", "settled"}
     /\ back \in BOOLEAN /\ told \in BOOLEAN
     /\ D!TypeOK
 
@@ -1048,6 +1092,18 @@ CallerKnowsMove == taken => press = "answered"
 
 \* Every move call is answered, whatever step of a move runs meanwhile (F-573).
 MoveCallAnswered == press = "waiting" ~> press = "answered"
+
+\* The move's act is open from its answer until the move ends, however the caller's process
+\* ends meanwhile: a self move's SIGTERM ends its caller (F-685). Under ClaimDiesWithCaller the
+\* caller's end settles it while the move still runs.
+ActOpenUntilMoveEnds == act = "settled" => MoveEnded
+
+\* A move's act settles once the move begun under it ends.
+MoveActSettles == (act = "open" /\ phase # "idle") ~> act = "settled"
+
+\* A self caller's turn ends, and its next turn runs on the other account: the move does not wait
+\* on the turn that called it (F-685).
+SelfMoves == (SelfCall /\ taken) ~> (phase = "moved" /\ record.account # Home)
 
 \* Every row to the session is delivered, held through the move: a row due
 \* at the resume goes in as its prompt, a later one by the waiter or, long as

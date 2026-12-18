@@ -1099,15 +1099,16 @@ defmodule CodingAgentFramework.MCPTest do
     assert %{target: "app-idle", outcome: "failed"} = failed
   end
 
-  # A move is a fix's act: a parent's of its delegate, never an agent's of a main session or of
-  # itself; the mover claims and settles it. A delegate's move claims the key its fixes claim,
-  # its state as `Delegates` reads it (F-580): one whose state does not read is not asked of the
-  # mover, and its unknown is the answer.
+  # A move is a heal (F-685): a parent's of its delegate, an agent's own, and any main session's
+  # of any agent; the mover claims and settles it. A delegate's move claims the key its fixes
+  # claim, its state as `Delegates` reads it from its own parent (F-580): one whose state does
+  # not read is not asked of the mover, and its unknown is the answer. A delegate does not move
+  # its main session.
   test "move reaches the mover only by Grants' fix check", %{mcp: mcp, tokens: t} do
     assert tool(mcp, t["app-main"], "move", %{agent: "app-fix"}) == %{"refused" => "no_mover"}
 
     tree =
-      [%{name: "app-main", parent: nil}] ++
+      [%{name: "app-main", parent: nil}, %{name: "web-main", parent: nil}] ++
         for(a <- ~w(app-fix app-moving), do: %{name: a, parent: "app-main"})
 
     stand_in = {StandIn, self()}
@@ -1119,7 +1120,9 @@ defmodule CodingAgentFramework.MCPTest do
         [tool_timeout: 600_000, margin: 60_000, efforts: @efforts]
 
     moving = start_supervised!(Supervisor.child_spec({MCP, opts}, id: :moving))
-    [main, fix] = for a <- ~w(app-main app-fix), do: token(elem(MCP.issue(moving, a), 1))
+
+    [main, fix, web] =
+      for a <- ~w(app-main app-fix web-main), do: token(elem(MCP.issue(moving, a), 1))
 
     assert tool(moving, main, "move", %{agent: "app-moving", to: "spare"}) ==
              %{"ok" => %{"act" => 3, "to" => "spare"}}
@@ -1135,13 +1138,41 @@ defmodule CodingAgentFramework.MCPTest do
     assert tool(moving, fix, "move", %{agent: "app-main"}) ==
              %{"refused" => "main_fixed_by_operator_only"}
 
-    assert tool(moving, fix, "move", %{agent: "app-fix"}) == %{"refused" => "no_self_fix"}
-
     assert tool(moving, main, "move", %{agent: "app-fix", to: 3}) == %{
              "refused" => ["bad", "args"]
            }
 
     refute_received {:move, _, _, _}
+
+    # F-685: a delegate moves itself, its state read from its parent.
+    assert tool(moving, fix, "move", %{agent: "app-fix"}) == %{
+             "unknown" => ["timeout", 15_000]
+           }
+
+    assert_received {:fix_state, "app-main", "app-fix"}
+
+    # A main session moves itself, another main session, and another's delegate.
+    assert tool(moving, main, "move", %{agent: "app-main"}) == %{
+             "ok" => %{"act" => 3, "to" => nil}
+           }
+
+    assert_received {:move, "app-main", "app-main", [to: nil]}
+
+    assert tool(moving, web, "move", %{agent: "app-main"}) == %{
+             "ok" => %{"act" => 3, "to" => nil}
+           }
+
+    assert_received {:move, "web-main", "app-main", [to: nil]}
+
+    assert tool(moving, web, "move", %{agent: "app-moving", to: "spare"}) ==
+             %{"ok" => %{"act" => 3, "to" => "spare"}}
+
+    assert_received {:fix_state, "app-main", "app-moving"}
+    assert_received {:move, "web-main", "app-moving", [to: "spare", key: %{id: 4, offset: 7}]}
+
+    # Other fixes keep the parent's rule: no main session interrupts another's delegate.
+    assert tool(moving, web, "interrupt", %{agent: "app-moving"}) ==
+             %{"refused" => "only_parent_fixes"}
   end
 
   # The tool answers the ask's id at once; `Mailbox` checks the questions and stores the ask.
