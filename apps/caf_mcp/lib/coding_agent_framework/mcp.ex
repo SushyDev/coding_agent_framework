@@ -172,6 +172,13 @@ defmodule CodingAgentFramework.MCP do
     sweep remove the tree once it is clean and unused. Each call is an act of its own in `Acts`,
     written before it acts and settled by the answer: `{:ok, :released}`, `{:ok, :already}`,
     `{:refused, {:not_ended, status}}`. Refused `:no_sessions` without `sessions:`.
+  - `kill_own(pid | run_id, signal)` (F-697): exactly one target (`{:bad, :target}` else) and
+    `signal` `term`, the default, or `kill` (`{:bad, :signal}` else). The checker's `prove/3`
+    (`CodingAgentFramework.Own`) proves the target the caller's, or refuses it (`:not_own`,
+    `:self`, `:unsupported`, …) with nothing sent; then an act `kill_own` in `Acts`, its
+    detail the proof and the signal, and `signal/3`, whose answer settles it and is the
+    tool's: `%{pid, signal, sent, gone}`, or a run's `%{run, ended}`. Refused `:no_own`
+    without `own:`.
   - `answer_startup(agent, kind, label)`: the operator's alone (F-140); any other caller is
     refused `:operator_only`. The startup dialog an interactive start waits on (`kind`
     `trust` or `imports`, as the agent row shows it, `Sessions.Agents.dialog/1`), answered by
@@ -727,6 +734,24 @@ defmodule CodingAgentFramework.MCP do
       inputSchema: %{type: "object", properties: %{agent: @str}, required: ["agent"]}
     },
     %{
+      name: "kill_own",
+      description:
+        "Stops one process of your own: a stray test run, dev server or browser you started. " <>
+          "Give `pid` (a process in your own scope, read with its start time, so a reused pid " <>
+          "is never taken) or `run_id` (a run or job you started; its jobs are canceled). " <>
+          "Refused not_own for anything else, and self for your own Claude, its wrappers and " <>
+          "hooks. `signal` is term (the default) or kill; it is never raised for you. The " <>
+          "answer says whether the process is gone. A service is stopped with service_stop.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          pid: %{type: "integer", minimum: 2},
+          run_id: %{type: "string", description: "a run's or job's id, as caf-run names it"},
+          signal: %{type: "string", enum: ["term", "kill"]}
+        }
+      }
+    },
+    %{
       name: "move",
       description:
         "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account.",
@@ -984,7 +1009,8 @@ defmodule CodingAgentFramework.MCP do
   refused `:no_logins`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
-  `:no_tmux`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
+  `:no_tmux`. `:own` (optional, F-697) is `{CodingAgentFramework.Own, own}`, which `kill_own`
+  calls; without it that tool is refused `:no_own`. `:cap` (ms, default a day) is the most a `run_delegate`'s, a `service_start`'s
   or a `service_wait`'s `timeout` may be. `:step` (ms, default 5 000) is how long one call a tool
   makes into `Mailbox`, `Delegates` or another part waits: one table write behind that process's
   queue. A host under load may give more; the library never scales it by load.
@@ -1318,6 +1344,25 @@ defmodule CodingAgentFramework.MCP do
          {:ok, act} <- Acts.claim(ctx.acts, caller, agent, nil, "release_worktree") do
       {mod, server} = ctx.sessions
       outcome = mod.release_worktree(server, agent, [])
+      Acts.answered(ctx.acts, act, outcome)
+      outcome
+    end
+  end
+
+  # F-697: an agent stops a process of its own, proved so first. The act is written after the
+  # proof, so its row names what was proved (pid, command line, directory) and the signal; a
+  # refused proof sent nothing, and its call's row is its record.
+  defp act(%{own: nil}, _caller, _id, "kill_own", _args), do: {:refused, :no_own}
+
+  defp act(ctx, caller, _id, "kill_own", args) do
+    {mod, own} = ctx.own
+
+    with {:ok, target} <- kill_target(args),
+         {:ok, signal} <- kill_signal(args["signal"]),
+         {:ok, proof} <- mod.prove(own, caller, target),
+         detail = Map.put(proof, :signal, signal),
+         {:ok, act} <- Acts.claim(ctx.acts, caller, caller, nil, "kill_own", detail: detail) do
+      outcome = mod.signal(own, proof, signal)
       Acts.answered(ctx.acts, act, outcome)
       outcome
     end
@@ -1763,6 +1808,18 @@ defmodule CodingAgentFramework.MCP do
     do: mod.release_host(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+
+  # Exactly one target: a pid, or a run's or job's id. A pattern is never one.
+  defp kill_target(%{"pid" => pid} = args) when is_integer(pid) and pid > 0,
+    do:
+      if(Map.has_key?(args, "run_id"), do: {:refused, {:bad, :target}}, else: {:ok, {:pid, pid}})
+
+  defp kill_target(%{"run_id" => id}) when is_binary(id) and id != "", do: {:ok, {:run, id}}
+  defp kill_target(_args), do: {:refused, {:bad, :target}}
+
+  defp kill_signal(signal) when signal in [nil, "term"], do: {:ok, :term}
+  defp kill_signal("kill"), do: {:ok, :kill}
+  defp kill_signal(_signal), do: {:refused, {:bad, :signal}}
 
   # A login's screen is named by exactly one of its id or its account.
   defp login_screen(mod, server, args) do
@@ -2743,6 +2800,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
+      ctx = Map.put(ctx, :own, Keyword.get(opts, :own))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
