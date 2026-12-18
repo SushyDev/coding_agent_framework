@@ -88,6 +88,8 @@ defmodule CodingAgentFramework.Watch.Words do
       "d1 went on after a usage limit too many times, and waits for a person."
       iex> Words.symptom("share_move", "d1")
       "d1's account is near its weekly limit, and another account has more room."
+      iex> Words.symptom("drain_blocked", "d1")
+      "d1's move waits past its bound on what it started; the symptom names it."
       iex> Words.symptom("mcp_dropped", "d1")
       "d1 shows a symptom of kind mcp_dropped."
   """
@@ -116,6 +118,9 @@ defmodule CodingAgentFramework.Watch.Words do
 
   def symptom("stuck_limit", target),
     do: "#{target} went on after a usage limit too many times, and waits for a person."
+
+  def symptom("drain_blocked", target),
+    do: "#{target}'s move waits past its bound on what it started; the symptom names it."
 
   def symptom(kind, target), do: "#{target} shows a symptom of kind #{kind}."
 

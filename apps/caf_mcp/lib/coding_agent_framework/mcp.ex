@@ -855,10 +855,12 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "move",
       description:
-        "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account.",
+        "Moves an agent to another account (to: its name, or the usable one with the most room): yourself, your delegate, another main session or its delegate. Drained, ended once idle, resumed there; the call answers at once, and a self move resumes your next turn on the new account. " <>
+          "cancel: true is the operator's: it ends a move still draining, refused, and the agent runs on where it is. " <>
+          "Nothing is ever killed: look names what a drain waits on.",
       inputSchema: %{
         type: "object",
-        properties: %{agent: @str, to: @str},
+        properties: %{agent: @str, to: @str, cancel: %{type: "boolean"}},
         required: ["agent"]
       }
     },
@@ -1571,6 +1573,16 @@ defmodule CodingAgentFramework.MCP do
   # parent's or the operator's. `Mover` claims it in `Acts` and settles it when the move ends, so
   # a self move's act outlives the caller's process (`Move.tla`'s ActOpenUntilMoveEnds). A
   # delegate's move claims the key its other acts claim (F-580).
+  # F-690: the operator cancels a move while it drains; it ends no process.
+  defp act(ctx, caller, _id, "move", %{"agent" => agent, "cancel" => true})
+       when is_binary(agent) do
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.mover != nil or {:refused, :no_mover} do
+      {mod, server} = ctx.mover
+      mod.cancel(server, caller, agent)
+    end
+  end
+
   defp act(ctx, caller, _id, "move", %{"agent" => agent} = a) when is_binary(agent) do
     with true <- is_nil(a["to"]) or is_binary(a["to"]) or {:refused, {:bad, :args}},
          true <- ctx.mover != nil or {:refused, :no_mover},
@@ -2201,6 +2213,14 @@ defmodule CodingAgentFramework.MCP do
   # newest conversation entries. Its answer stays in the caller's context and is read again on
   # every later turn, so the event log and the bytes, which hold the same messages in their
   # line envelopes, come only when asked for.
+  # F-690: a move under way, with what its drain waits on.
+  defp move_of(a) do
+    case AgentView.move(a[:move], System.os_time(:millisecond)) do
+      nil -> %{}
+      move -> %{move: move}
+    end
+  end
+
   defp look(ctx, a, flags) do
     with {:ok, {tmod, t}} <- transcripts(ctx, a) do
       read =
@@ -2222,6 +2242,7 @@ defmodule CodingAgentFramework.MCP do
           %{state: a.state, requests: a.waits_on, entries: look_entries(read)}
           |> Map.merge(last_of(a))
           |> Map.merge(held_of(mailbox_held(ctx), a.name))
+          |> Map.merge(move_of(a))
           |> Map.merge(if(is_binary(a[:transcript]), do: %{path: a.transcript}, else: %{})),
           queue(read)
         )

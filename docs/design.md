@@ -4082,6 +4082,21 @@ Running delegates, jobs and services do not hold a move: each runs in its own pr
 survives the main session's end. A delegate's report is held in `Mailbox` for its main session until a
 process of it runs whose turn has ended, and the hold survives restarts of the framework.
 
+**What the drain waits on, and its bound** (F-690, `Move.tla`'s `DrainBounded`,
+`NoMoveOverBlocker` and `Break_Move_UnboundedDrain`). While a move drains or stops, the agent
+row's `move_waits` names each blocker: a row being delivered, a `run_delegate` call, the turn,
+an open dialog, or a background command with its pid, its command line cut to 120 characters
+and when it started (`StuckBackgrounds.Groups`, from `/proc`). `look` and `agents` show them
+with their ages. The `Mover`'s `drain:` option (10 minutes by default) is the bound. Past it,
+with a blocker left, the move escalates once: a framework word to the agent names the blocker
+and asks it to end or detach it (`Mailbox` delivers that word, and only it, to a moving
+session), and a `drain_blocked` symptom in `Watch` names it to the operator. caf never kills
+the blocker. The move's deadline is set from the drain's start. Past the deadline the move is
+given up, and its act names what still held it, unless it escalated and only the agent's own
+background commands hold it: then it waits for them to end and goes on, or for the operator's
+cancel (`move` with `cancel: true`), which ends it refused `{:canceled, by}`. A long run is
+named from the start, and only the bound makes it stale.
+
 **How `Mover` does it** (F-133, `Move.tla`). A move is an act in `Acts` (act `move`, by the
 operator, a delegate's parent, the agent itself or any main session, a heal, `Grants.may_fix?`
 with `:move`, F-685), claimed by the `Mover` and not by the caller's turn, on the session's

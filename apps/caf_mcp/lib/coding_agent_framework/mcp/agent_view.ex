@@ -24,6 +24,10 @@ defmodule CodingAgentFramework.MCP.AgentView do
     its `summary` or `description`, `since` as an age, and `until`, the end its call names, as
     a time left (`"in 4m"`) or past (`"over 2m"`), when it names one.
   - `partial: true` when its transcript's first read took only the file's end.
+  - `move`, a move under way (F-690): its `phase`, `to`, `deadline` and the drain's `bound` as a
+    time left or past, `waits_on`, each thing its drain waits on (a background command's `pid`,
+    `command` and `for`, how long it has run; the `turn`; a `dialog`; rows `sending`; `call`s),
+    and `escalated`, how long ago the move told the agent and the operator.
   - `subagents`, each with its set fields, its `tool` as `"Read 2s"`, and `ended`, the age of
     its end (`"40s"`) once it ended at a known time (the tree's `ended_at`).
 
@@ -202,6 +206,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
       flag("account", cut(a[:account], :account)),
       flag("waits_on", if(List.wrap(a[:waits_on]) != [], do: length(List.wrap(a[:waits_on])))),
       flag("dialog", cut(dialog(a[:dialog]), :dialog)),
+      # F-690: a move under way, and how many things its drain waits on.
+      flag("move", a[:move] && a.move.phase),
+      flag("move_waits_on", move_waits(a[:move])),
       flag("tool", cut(tool, :tool)),
       flag("last", ago(a[:last_event_at], now))
     ]
@@ -214,6 +221,9 @@ defmodule CodingAgentFramework.MCP.AgentView do
     do: "#{state} · message waiting #{ago(since, now)}: #{cut(why, :held)}"
 
   defp held_state(state, _held, _now), do: state
+
+  defp move_waits(%{waits: %{"blockers" => [_ | _] = b}}), do: length(b)
+  defp move_waits(_move), do: nil
 
   defp flag(_key, nil), do: nil
   defp flag(key, value), do: "#{key}=#{value}"
@@ -263,12 +273,48 @@ defmodule CodingAgentFramework.MCP.AgentView do
         bg_open: Enum.map(List.wrap(a[:background_open]), &open(&1, :summary, now)),
         subagents_open: Enum.map(List.wrap(a[:subagents_open]), &open(&1, :description, now)),
         partial: a[:partial] == true,
+        move: move(a[:move], now),
         subagents: Enum.map(List.wrap(a[:subagents]), &subagent(&1, now))
       ],
       Map.take(a, @always),
       fn {key, value}, shown -> set(shown, key, value) end
     )
   end
+
+  @doc """
+  A move under way as an agent reads it (F-690), from `Sessions.Agents.move/1`'s map, or nil.
+
+      iex> CodingAgentFramework.MCP.AgentView.move(%{phase: "stopping", to: "spare",
+      ...>   deadline: 70_000, waits: %{"bound" => 5_000, "escalated" => 6_000, "blockers" =>
+      ...>   [%{"kind" => "background", "pid" => 42, "command" => "serve .", "started_at" => 1_000}]}},
+      ...>   10_000)
+      %{phase: "stopping", to: "spare", deadline: "in 1m", bound: "over 5s", escalated: "4s",
+        waits_on: [%{kind: "background", pid: 42, command: "serve .", for: "9s"}]}
+  """
+  @spec move(map | nil, integer) :: map | nil
+  def move(%{phase: phase} = m, now) do
+    waits = m[:waits] || %{}
+
+    %{phase: phase}
+    |> set(:to, m[:to])
+    |> set(:deadline, left(m[:deadline], now))
+    |> set(:bound, left(waits["bound"], now))
+    |> set(:escalated, ago(waits["escalated"], now))
+    |> set(:waits_on, Enum.map(List.wrap(waits["blockers"]), &blocker(&1, now)))
+  end
+
+  def move(_none, _now), do: nil
+
+  defp blocker(b, now) do
+    b
+    |> Map.drop(["started_at"])
+    |> Map.new(fn {k, v} -> {String.to_atom(k), v} end)
+    |> set(:for, ago(b["started_at"], now))
+  end
+
+  defp left(at, now) when is_integer(at) and at > now, do: "in " <> ago(now, at)
+  defp left(at, now) when is_integer(at), do: "over " <> ago(at, now)
+  defp left(_at, _now), do: nil
 
   defp held(%{why: why, since: since}, now), do: %{why: why, since: ago(since, now)}
   defp held(_none, _now), do: nil

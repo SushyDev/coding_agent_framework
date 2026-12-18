@@ -199,7 +199,9 @@ defmodule CodingAgentFramework.Tracker.Tree do
       cwd: full[:cwd],
       transcript: transcript(ev.transcripts[key(full)]),
       subagents: subagents(ev.transcripts[key(full)]),
-      background: background(full, state, ev)
+      background: background(full, state, ev),
+      # F-690: a move under way and what its drain waits on, as the Mover wrote it.
+      move: Agents.move(full)
     })
     |> Map.merge(activity(full, state, ev))
     |> Map.merge(open_work(ev.transcripts[key(full)], state, full, ev.until_flags))

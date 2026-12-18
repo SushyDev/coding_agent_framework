@@ -59,7 +59,9 @@ defmodule CodingAgentFramework.Sessions.Table do
   `resuming`), NULL when no move is under way; `move_from` and `move_to` the accounts it goes
   between, `move_act` its row in `Acts`, and `move_deadline` (wall-clock ms) when a move not yet
   past its stop is given up, and from the phase `resuming` on, the resume's own deadline
-  (F-211). A start writes none of them, so a move's resume keeps them.
+  (F-211). A start writes none of them, so a move's resume keeps them. `move_waits` is what
+  the drain waits on, as JSON (F-690, `Sessions.Agents.move/1`): the drain's bound, its
+  blockers as last read and when the move escalated.
 
   **An end** (F-143's new-4): `end_asked` is when a main session's end (`Sessions.end_main/3`)
   asked its stop, wall-clock ms, NULL otherwise; a stop of it that answered unknown leaves it,
@@ -111,7 +113,7 @@ defmodule CodingAgentFramework.Sessions.Table do
               worktree options model release move move_from move_to move_act move_deadline
               dialog answers end_asked ended_at meta usage_limit menu title trust effort
               effort_source model_id claude session_name name_source unreadable logged_out
-              released_at)a
+              released_at move_waits)a
 
   @schema """
   CREATE TABLE IF NOT EXISTS agents (
@@ -124,7 +126,7 @@ defmodule CodingAgentFramework.Sessions.Table do
     answers TEXT, end_asked INTEGER, ended_at INTEGER, meta TEXT, usage_limit TEXT,
     menu TEXT, title TEXT, trust TEXT, effort TEXT, effort_source TEXT, model_id TEXT,
     claude TEXT, session_name TEXT, name_source TEXT, unreadable TEXT, logged_out TEXT,
-    released_at INTEGER, UNIQUE (host, name));
+    released_at INTEGER, move_waits TEXT, UNIQUE (host, name));
   CREATE INDEX IF NOT EXISTS agents_status ON agents (host, status);
   CREATE INDEX IF NOT EXISTS agents_cwd ON agents (host, cwd);
   CREATE INDEX IF NOT EXISTS agents_parent ON agents (host, parent);
@@ -172,7 +174,8 @@ defmodule CodingAgentFramework.Sessions.Table do
       "name_source TEXT",
       "unreadable TEXT",
       "logged_out TEXT",
-      "released_at INTEGER"
+      "released_at INTEGER",
+      "move_waits TEXT"
     ]
   ]
 
@@ -291,7 +294,8 @@ defmodule CodingAgentFramework.Sessions.Table do
                :name_source,
                :unreadable,
                :logged_out,
-               :released_at
+               :released_at,
+               :move_waits
              ])
 
       Store.transaction(db, fn ->
@@ -461,7 +465,8 @@ defmodule CodingAgentFramework.Sessions.Table do
   effort,
   effort_source,
   model, model_id, release (a start's read again, F-410),
-  and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`) on row `id`, with
+  and a move's `move`, `move_from`, `move_to`, `move_act`, `move_deadline`, `move_waits`) on
+  row `id`, with
   `updated_at`, and `ended_at` as the module doc says: a first done status stamps it, any other
   status clears it.
   """

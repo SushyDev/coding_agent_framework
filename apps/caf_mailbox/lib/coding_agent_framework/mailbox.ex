@@ -2185,7 +2185,8 @@ defmodule CodingAgentFramework.Mailbox do
          groups = Enum.group_by(Table.open_rows(s.db), & &1.to_agent),
          {:ok, s} <-
            steps(s, groups, fn {to, rows}, s ->
-             deliver(s, rows, looked(target(s, to, read.folds), read.looks))
+             {rows, target} = drain_word(s, to, rows, read.folds)
+             deliver(s, rows, looked(target, read.looks))
            end) do
       {:ok, take_waiting(s)}
     end
@@ -2573,7 +2574,27 @@ defmodule CodingAgentFramework.Mailbox do
   # The addressee and its transport, by its agent row (`Sessions.Agents`): a headless
   # delegate's stream, with the fold of its session; an interactive session's waiter or typed
   # write, when this Mailbox was given an `Intake` or an `Inlet`. Anything else has none.
-  defp target(s, to, folds) do
+  # F-690 (`Move.tla`'s Escalates): a move whose drain passed its bound tells the agent what
+  # holds it, a framework notice under a `drain:` key. That row alone goes in while the move is
+  # under way, as to a session that runs: never while its row is `stopping`, and the move's
+  # stop waits for it as for any row `sending`.
+  defp drain_word(s, to, rows, folds) do
+    case target(s, to, folds) do
+      :moving ->
+        case Enum.filter(rows, &drain_word?/1) do
+          [] -> {rows, :moving}
+          words -> {words, target(s, to, folds, true)}
+        end
+
+      target ->
+        {rows, target}
+    end
+  end
+
+  defp drain_word?(m),
+    do: m.from_agent == @framework and match?("drain:" <> _, key(m.reply_to))
+
+  defp target(s, to, folds, drain_word \\ false) do
     srow = s.agents |> Agents.get(to) |> Agents.unheld(div(now(), 1000))
 
     cond do
@@ -2581,8 +2602,9 @@ defmodule CodingAgentFramework.Mailbox do
         {:ended, srow}
 
       # A move under way (Move.tla's MarkWhileEnding): no row that would start a turn goes in
-      # until the session runs on the other account; a waiting call's answer still may.
-      Agents.moving?(srow) ->
+      # until the session runs on the other account; a waiting call's answer still may, and
+      # so may the drain's word (F-690).
+      Agents.moving?(srow) and not drain_word ->
         :moving
 
       # F-639 (`Delegate.tla`'s RowsEnded once Gone): a delegate finished or failed whose

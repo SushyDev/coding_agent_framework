@@ -24,6 +24,19 @@ defmodule CodingAgentFramework.Mover do
      (`registry:`, `stream:`), when the evidence of the turn can have changed. An interactive
      session's file says `shell`, not `idle`, while a background command runs after its turn
      ended (Claude Code 2.1.322), so the stop waits for its background commands too.
+
+  **What the drain waits on** (F-690, `Move.tla`'s Escalates). At each step of `draining` and
+  `stopping` the row's `move_waits` names its blockers (`Sessions.Agents.move/1`): each
+  background command of the session's process by its pid, its command line cut short and its
+  start (`groups:`), the turn or a dialog the stop's idle read found, a row `sending` and a
+  `run_delegate` call waited on. Past the drain's bound (`drain:`), with a blocker still there,
+  the move escalates once: a notice to the agent under the key `drain:<agent>:<bound>`, which
+  `Mailbox` lets in during the move, names each blocker and asks it to end or detach it, and a
+  `drain_blocked` symptom in the `Watch` (`watch:`) names them for the operator. The Mover ends
+  no process: a command it did not start is the agent's or the operator's to end. A blocker's
+  end lets the move go on; the operator's `cancel/3` ends it refused. A move held by a
+  background command is not given up at its deadline once it escalated: it waits on a person,
+  and says so.
   3. `copying`: once the row is free (its process gone, by pid and start time, and its socket
      dead), the transcript `<config>/projects/<cwd>/<session id>.jsonl`, the directory beside
      it of that name and `<config>/session-env/<session id>` are copied into the other
@@ -50,7 +63,10 @@ defmodule CodingAgentFramework.Mover do
   **How each failure settles**, the session running on one account, never two and never none:
 
   - a drain or a stop not done by the move's deadline (`timeout:`, while the old process still
-    runs): the move is given up, the session runs on on its account, the act `failed`;
+    runs) and not held by a background command it escalated: the move is given up, the session
+    runs on on its account, the act `failed`;
+  - the operator's cancel during the drain (`cancel/3`): the act `failed`, reason
+    `{:canceled, by}`, and the session runs on on its account;
   - the old process ending by itself during the move: the move goes on from the copy;
   - a stop whose process outlives its deadline: the row stays `stopping` (`Recoveries` ends it
     by its record), and the move goes on once the row is free;
@@ -104,7 +120,7 @@ defmodule CodingAgentFramework.Mover do
 
   require Logger
 
-  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage}
+  alias CodingAgentFramework.{Accounts, Acts, Mailbox, Sessions, Store, Transcripts, Usage, Watch}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
 
   @step 5_000
@@ -112,6 +128,8 @@ defmodule CodingAgentFramework.Mover do
   @phases ~w(draining stopping copying resuming)
   # The longest a drain and its stop may take before the move is given up.
   @timeout 1_800_000
+  # The drain's bound: past it, a move still held escalates once (F-690).
+  @drain 600_000
   # Each stop's own deadline in `Sessions`.
   @stop 30_000
   # A resume's deadline in `Sessions`, which bounds the launch that carries its first row.
@@ -139,7 +157,12 @@ defmodule CodingAgentFramework.Mover do
   `resume_timeout:` (ms, 30 s by default: the bound and the caller deadline of each
   `Sessions.resume/6` a move asks), `launches:` (2 by default: how many steps that may launch
   run at once on the host, F-687), `timeout:`
-  (ms, 30 min by default), `stop:` (ms, each stop's own deadline, 30 s by default),
+  (ms, 30 min by default), `drain:` (ms, 10 min by default: the drain's bound, past which a
+  move still held escalates once, F-690), `groups:` (a function of a process record `%{pid,
+  start}` answering `StuckBackgrounds.Groups.read/3`'s answer: the session's background
+  commands; without it a background command is named only by the stop's idle read), `watch:`
+  (a `Watch` the escalation records `drain_blocked` in), `stop:` (ms, each stop's own deadline,
+  30 s by default),
   `resume_wait:` (ms, 5 min by default: how long a move's resume asks again while `usable:` or
   its launch answers unknown, before it takes the unknown as a refusal), `usable:` (a
   function of an account answering `{:ok, account}` (the `Accounts.Account`) for one a launch
@@ -187,6 +210,19 @@ defmodule CodingAgentFramework.Mover do
     own = {Keyword.get(opts, :act), Keyword.get(opts, :key)}
     call(mover, {:move, actor, name, Keyword.get(opts, :to), own})
   end
+
+  @doc """
+  Cancels the move of agent `name` while it drains (`draining` or `stopping`), for `by`, the
+  operator: its act settles `failed` with reason `{:canceled, by}`, its `drain_blocked` symptom
+  passes, and the session runs on on its own account (F-690, `Move.tla`'s Canceled). It ends no
+  process. Refused, with nothing changed: `:no_session`, `{:not_draining, phase}` (no move, or
+  one past its drain), or `{:step, :running}` while a step of that move runs (ask again).
+
+      Mover.cancel(mover, "operator", "app-main")
+      #=> {:ok, :canceled}
+  """
+  @spec cancel(GenServer.server(), String.t(), String.t()) :: outcome(:canceled)
+  def cancel(mover, by, name), do: call(mover, {:cancel, by, name})
 
   @doc """
   The account a move of agent `name` would go to now, by the same pick as `move/4`'s with no
@@ -270,6 +306,9 @@ defmodule CodingAgentFramework.Mover do
         Map.merge(s, %{
           agents: agents,
           timeout: Keyword.get(opts, :timeout, @timeout),
+          drain: Keyword.get(opts, :drain, @drain),
+          groups: Keyword.get(opts, :groups),
+          watch: Keyword.get(opts, :watch),
           stop: Keyword.get(opts, :stop, @stop),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
           launch_timeout: Keyword.get(opts, :launch_timeout, @launch_timeout),
@@ -302,6 +341,7 @@ defmodule CodingAgentFramework.Mover do
     end
 
     for row <- moving(s), is_integer(row.move_deadline), do: wake(s, row.move_deadline)
+    for row <- moving(s), is_integer(bound(row)), do: wake(s, bound(row))
     {:noreply, steps(s, :evidence)}
   end
 
@@ -344,6 +384,29 @@ defmodule CodingAgentFramework.Mover do
         # The caller's claim is settled by this move's answer, a refusal as well.
         if given, do: Acts.answered(s.acts, given, refused)
         {:reply, refused, s}
+    end
+  end
+
+  # F-690: the operator's cancel, taken only between the steps of the row's move, so no stop
+  # runs while the move ends.
+  defp request({:cancel, by, name}, _from, s) do
+    row = Agents.get(s.agents, name)
+
+    cond do
+      row == nil ->
+        {:reply, {:refused, :no_session}, s}
+
+      row.move not in ~w(draining stopping) ->
+        {:reply, {:refused, {:not_draining, row.move}}, s}
+
+      Map.has_key?(s.calls, name) ->
+        {:reply, {:refused, {:step, :running}}, s}
+
+      true ->
+        if row.move_act, do: Acts.answered(s.acts, row.move_act, {:refused, {:canceled, by}})
+        Sessions.move_phase(s.sessions, name, nil)
+        passed(s)
+        {:reply, {:ok, :canceled}, s}
     end
   end
 
@@ -552,14 +615,30 @@ defmodule CodingAgentFramework.Mover do
   defp run(s, %{move: "copying"} = row, _why), do: copy(s, row)
   defp run(s, %{move: "resuming"} = row, _why), do: resuming(s, row)
 
-  # Move.tla's Drain and Cleared, then StopAsked.
+  # Move.tla's Drain and Cleared, then StopAsked; each step names what holds it (F-690).
   defp drain(s, row) do
     cond do
-      Agents.free?(row) -> copy(s, row)
-      not Agents.running?(row) -> :ok
-      past?(s, row) -> give_up(s, row, {:timeout, :draining})
-      clear?(s, row) -> stop(s, phase(s, row, "stopping"))
-      true -> :ok
+      Agents.free?(row) ->
+        copy(s, row)
+
+      not Agents.running?(row) ->
+        :ok
+
+      true ->
+        row = bounded(s, row)
+        held = held(s, row, nil)
+
+        cond do
+          given_up?(s, row, held) ->
+            give_up(s, row, timeout(s, :draining, held))
+
+          # Clear once no row is sending and no call waited on; the stop reads the rest.
+          not Enum.any?(held, &(&1["kind"] in ~w(sending call))) ->
+            stop(s, phase(s, row, "stopping"))
+
+          true ->
+            waits(s, row, held)
+        end
     end
   end
 
@@ -567,26 +646,241 @@ defmodule CodingAgentFramework.Mover do
   # SIGTERM went and the process ends, the move goes on whatever the deadline.
   defp stopping(s, row, why) do
     cond do
-      Agents.free?(row) -> copy(s, row)
-      not Agents.running?(row) -> :ok
-      past?(s, row) -> give_up(s, row, {:timeout, :stopping})
-      why == :evidence and clear?(s, row) -> stop(s, row)
-      true -> :ok
+      Agents.free?(row) ->
+        copy(s, row)
+
+      not Agents.running?(row) ->
+        :ok
+
+      true ->
+        row = bounded(s, row)
+        held = held(s, row, last_read(row))
+
+        cond do
+          given_up?(s, row, held) -> give_up(s, row, timeout(s, :stopping, held))
+          why == :evidence and clear?(s, row) -> stop(s, row)
+          true -> waits(s, row, held)
+        end
     end
   end
 
-  # Refused (a turn runs), the stop is asked again on a reader's cue; done, the row is free.
+  # Refused (a turn runs), the stop is asked again on a reader's cue; done, the row is free. A
+  # refusal names what holds the move (F-690).
   defp stop(s, row) do
-    with {:refused, why} <-
-           Sessions.stop(s.sessions, row.name, for: :move, timeout: s.stop, within: s.stop),
-         do: Logger.debug("mover: the stop of #{row.name} was refused: #{inspect(why)}")
+    case Sessions.stop(s.sessions, row.name, for: :move, timeout: s.stop, within: s.stop) do
+      {:refused, why} ->
+        Logger.debug("mover: the stop of #{row.name} was refused: #{inspect(why)}")
+        row = Agents.get(s.agents, row.name)
+        if row && Agents.running?(row), do: waits(s, row, held(s, row, why))
+
+      _ ->
+        :ok
+    end
 
     :next
   end
 
+  # F-690 (`Move.tla`'s DrainBoundPasses): a drain always has its deadline and its bound on the
+  # row, so a restart reads both. A row with none, from an older life, is given them now.
+  defp bounded(s, row) do
+    deadline = row.move_deadline || s.clock.() + s.timeout
+    waits = Map.put_new(waits_of(row), "bound", s.clock.() + s.drain)
+
+    if row.move_deadline == nil or bound(row) == nil do
+      Sessions.move_phase(s.sessions, row.name, row.move, deadline: deadline, waits: waits)
+      wake(s, deadline)
+      wake(s, waits["bound"])
+    end
+
+    %{row | move_deadline: deadline} |> Map.put(:move_waits, JSON.encode!(waits))
+  end
+
+  defp waits_of(row), do: (Agents.move(row) || %{})[:waits] || %{}
+
+  defp bound(row), do: waits_of(row)["bound"]
+
+  # The stop's last refusal, kept on the row, so a step on a cue that asks no stop still names
+  # the turn or the dialog it found.
+  defp last_read(row) do
+    case Enum.find(List.wrap(waits_of(row)["blockers"]), &(&1["kind"] in ~w(turn dialog))) do
+      %{"kind" => "dialog"} -> {:not_idle, "waiting"}
+      %{"status" => status} -> {:not_idle, status}
+      nil -> nil
+    end
+  end
+
+  # What holds the drain now, each a map with its `kind` (F-690): the rows `sending` and the
+  # calls waited on, the session's background commands by its process's groups, and what the
+  # stop's idle read refused (`refusal`): `shell` a background command, `waiting` a dialog,
+  # any other status the turn.
+  defp held(s, row, refusal) do
+    sending =
+      case Mailbox.open_to(s.mailbox, row.name, status: :sending) do
+        {:ok, []} -> []
+        {:ok, ids} -> [%{"kind" => "sending", "ids" => ids}]
+        other -> [%{"kind" => "sending", "unread" => inspect(other)}]
+      end
+
+    calls =
+      case Mailbox.awaited(s.mailbox, row.name) do
+        {:ok, []} -> []
+        {:ok, keys} -> [%{"kind" => "call", "keys" => keys}]
+        other -> [%{"kind" => "call", "unread" => inspect(other)}]
+      end
+
+    sending ++ calls ++ background(s, row, refusal) ++ turn(row, refusal)
+  end
+
+  defp background(s, row, refusal) do
+    groups = if s.groups, do: s.groups.(%{pid: row.pid, start: row.proc_start})
+    shell? = match?({:not_idle, "shell"}, refusal)
+
+    case groups do
+      {:ok, [_ | _] = groups} ->
+        for g <- groups,
+            do: %{
+              "kind" => "background",
+              "pid" => g.pid,
+              "command" => g.command,
+              "started_at" => g.started_at
+            }
+
+      # The idle read says a background command runs, and no group names it.
+      _ when shell? ->
+        [%{"kind" => "background", "unread" => inspect(groups)}]
+
+      _ ->
+        []
+    end
+  end
+
+  defp turn(%{status: "dialog"} = row, _refusal),
+    do: [%{"kind" => "dialog", "status" => row.dialog}]
+
+  defp turn(_row, {:not_idle, "waiting"}), do: [%{"kind" => "dialog", "status" => "waiting"}]
+  defp turn(_row, {:not_idle, "shell"}), do: []
+  defp turn(_row, {:not_idle, status}), do: [%{"kind" => "turn", "status" => status}]
+  defp turn(_row, _refusal), do: []
+
+  # Past the move's deadline the move is given up, unless it escalated and nothing but the
+  # agent's own background commands holds it: that waits on the agent or the operator, who were
+  # told, and goes on once they end, though the deadline passed meanwhile.
+  defp given_up?(s, row, held) do
+    past?(s, row) and
+      not (is_integer(waits_of(row)["escalated"]) and
+             Enum.all?(held, &(&1["kind"] == "background")))
+  end
+
+  # A move given up names what still held it, so the act says why, not only that time ran out.
+  defp timeout(_s, phase, []), do: {:timeout, phase}
+
+  defp timeout(s, phase, held),
+    do: {:timeout, phase, Enum.map(held, &name(&1, s.clock.()))}
+
+  # The blockers written on the row when they changed, and past the bound the one escalation.
+  defp waits(s, row, held) do
+    waits = waits_of(row)
+    now = s.clock.()
+    escalate? = held != [] and now >= waits["bound"] and waits["escalated"] == nil
+    new = Map.put(waits, "blockers", held)
+    new = if escalate?, do: Map.merge(new, escalate(s, row, held, now)), else: new
+
+    if new != waits,
+      do: Sessions.move_phase(s.sessions, row.name, row.move, waits: new)
+
+    :ok
+  end
+
+  # F-690 (`Move.tla`'s Escalates): once per move, the agent told what holds its move and asked
+  # to end or detach it, and the operator's `drain_blocked` naming the same. Nothing is ended.
+  defp escalate(s, row, held, now) do
+    names = Enum.map_join(held, "; ", &name(&1, now))
+
+    text =
+      "This session is moving to another Claude account, and the move has waited past its " <>
+        "bound for: #{names}. The framework ends none of them. End or detach each background " <>
+        "command (run a server outside this session), or ask the operator to cancel the move."
+
+    key = "drain:#{row.name}:#{bound(row)}"
+
+    told =
+      case Mailbox.notify(s.mailbox, row.name, text, key: key, kind: :notice) do
+        {:ok, _} -> "agent"
+        other -> inspect(other)
+      end
+
+    recorded =
+      if s.watch do
+        symptom = %{
+          kind: "drain_blocked",
+          target: row.name,
+          state: key,
+          source: actor(s),
+          since: now,
+          evidence: %{blockers: held, to: row.move_to}
+        }
+
+        case Watch.record(s.watch, symptom) do
+          {:ok, _} -> "drain_blocked"
+          other -> inspect(other)
+        end
+      end
+
+    Logger.warning("mover: the move of #{row.name} waits past its bound: #{names}")
+    %{"escalated" => now, "told" => told, "recorded" => recorded}
+  end
+
+  # A blocker as one line a person or an agent reads.
+  defp name(%{"kind" => "background", "pid" => pid} = b, now) do
+    ran = if is_integer(b["started_at"]), do: ", running #{age(now - b["started_at"])}", else: ""
+    "background command pid #{pid} `#{b["command"]}`#{ran}"
+  end
+
+  defp name(%{"kind" => "background"}, _now), do: "a background command"
+  defp name(%{"kind" => "turn", "status" => st}, _now), do: "the turn (#{st})"
+  defp name(%{"kind" => "dialog", "status" => st}, _now), do: "an open dialog (#{st})"
+  defp name(%{"kind" => "sending"} = b, _now), do: "rows being delivered #{inspect(b["ids"])}"
+  defp name(%{"kind" => "call"} = b, _now), do: "run_delegate calls #{inspect(b["keys"])}"
+
+  @doc """
+  An age in ms as its two largest units, as the drain names a blocker's run time.
+
+      iex> CodingAgentFramework.Mover.age(93_784_000)
+      "1d 2h"
+      iex> CodingAgentFramework.Mover.age(45_000)
+      "45s"
+  """
+  @spec age(integer) :: String.t()
+  def age(ms) do
+    s = div(max(ms, 0), 1000)
+    units = [{"d", div(s, 86_400)}, {"h", rem(div(s, 3600), 24)}, {"m", rem(div(s, 60), 60)}]
+    parts = for({u, n} <- units ++ [{"s", rem(s, 60)}], n > 0, do: "#{n}#{u}")
+    if parts == [], do: "0s", else: parts |> Enum.take(2) |> Enum.join(" ")
+  end
+
+  # F-690: a `drain_blocked` passes once its move left the drain, by any way.
+  defp passed(%{watch: nil}), do: :ok
+
+  defp passed(s) do
+    open =
+      for r <- moving(s),
+          r.move in ~w(draining stopping),
+          is_integer(waits_of(r)["escalated"]),
+          do: "drain:#{r.name}:#{bound(r)}"
+
+    Watch.pass(s.watch, {actor(s), "drain_blocked"}, %{targets: [], states: open})
+  end
+
   # Copied: the old process is gone, so its transcript is final.
   defp copy(s, row) do
-    row = if row.move == "copying", do: row, else: phase(s, row, "copying")
+    row =
+      if row.move == "copying" do
+        row
+      else
+        row = phase(s, row, "copying")
+        passed(s)
+        row
+      end
 
     case copied(s, row) do
       :ok -> resuming_phase(s, row, [])
@@ -839,6 +1133,7 @@ defmodule CodingAgentFramework.Mover do
   defp give_up(s, row, why) do
     if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
     Sessions.move_phase(s.sessions, row.name, nil)
+    passed(s)
     :ok
   end
 

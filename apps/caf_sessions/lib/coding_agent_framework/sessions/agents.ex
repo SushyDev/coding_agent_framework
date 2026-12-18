@@ -314,7 +314,15 @@ defmodule CodingAgentFramework.Sessions.Agents do
   def moving(%__MODULE__{db: db, host: host}), do: Table.moving(db, host)
 
   @doc """
-  The move under way: `%{phase, from, to, act, deadline}`, or nil when none is.
+  The move under way: `%{phase, from, to, act, deadline, waits}`, or nil when none is. `waits`
+  is what its drain waits on, as the `Mover` last wrote it (F-690), or nil: `bound`, the
+  drain's bound (wall-clock ms); `blockers`, each a map with `kind` (`background`, `turn`,
+  `dialog`, `sending` or `call`) and what names it (a background command's `pid`, `command`
+  and `started_at`); `read_at`; and `escalated`, when the move told the agent and the operator.
+
+      iex> CodingAgentFramework.Sessions.Agents.move(%{move: "stopping", move_from: "a",
+      ...>   move_to: "b", move_act: 3, move_deadline: 9, move_waits: ~s({"bound":5})})
+      %{phase: "stopping", from: "a", to: "b", act: 3, deadline: 9, waits: %{"bound" => 5}}
   """
   @spec move(row | nil) :: map | nil
   def move(%{move: phase} = row) when is_binary(phase) do
@@ -323,11 +331,21 @@ defmodule CodingAgentFramework.Sessions.Agents do
       from: row.move_from,
       to: row.move_to,
       act: row.move_act,
-      deadline: row.move_deadline
+      deadline: row.move_deadline,
+      waits: waits(row[:move_waits])
     }
   end
 
   def move(_), do: nil
+
+  defp waits(text) when is_binary(text) do
+    case JSON.decode(text) do
+      {:ok, %{} = waits} -> waits
+      _ -> nil
+    end
+  end
+
+  defp waits(_), do: nil
 
   @doc """
   The embedding app's own metadata on the row (F-154): the map its start's `meta:` gave or

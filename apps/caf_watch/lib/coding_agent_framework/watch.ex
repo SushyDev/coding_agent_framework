@@ -75,6 +75,9 @@ defmodule CodingAgentFramework.Watch do
   MCP server spawned the same way would read as stuck. It stays off by default until a run on
   Linux records the group's shape; an operator turns it on with `remedies:`.
 
+  `drain_blocked` (F-690, `Mover`) is shown only: a move's drain past its bound, its evidence
+  naming what holds it. Ending that is the agent's or the operator's call, never a remedy.
+
   The usage limit's three phases (F-186, `Limits`), one kind each, so each acts once per limit:
   `limit_menu` (the menu shown, the account unable to spend) by `press_stop`, and `limit_reset`
   (the reset passed, no own wait went on) by `go_on`, each 20 per bound, since one limit holds
@@ -98,7 +101,8 @@ defmodule CodingAgentFramework.Watch do
       "limit_reset" => %{remedy: "go_on", cap: 20},
       "limit_far" => %{remedy: "move", cap: 20},
       "share_move" => %{remedy: "move", cap: 20},
-      "stuck_limit" => %{remedy: nil, cap: 0}
+      "stuck_limit" => %{remedy: nil, cap: 0},
+      "drain_blocked" => %{remedy: nil, cap: 0}
     }
   end
 
