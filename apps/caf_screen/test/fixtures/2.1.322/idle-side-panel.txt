@@ -1,0 +1,50 @@
+  - Pool test: a run with no key ends with the no-place line. A keyed run is refused with its place kept, and │                                                                                       ✕
+    its lease row records the key. Its ask again is granted before a run that first asked later, and its row  │                                                                       source: Current ▾
+    shows kept: 1.                                                                                            │
+  - Late-Scheduler test: it holds the Scheduler 500 ms past the deadline, then lets it answer. The wrapper    │
+    reads caller_gone and the kept place. With the 2 s margin set to 0, the same test fails with the field's  │
+    exact line, refused (unanswered); try again after ….                                                      │
+  - Unit test: Runs.ask/1 accepts a key for a pool run and refuses one for a named host.                      │
+                                                                                                              │
+  Gates, suite and TLC                                                                                        │
+                                                                                                              │
+  - Gates (all pass at 99651f43): format …055224…, compile …055243…, test compile …055259…, deps …055316….    │
+  - Suite: …055343-99651f43b-1804852.log. An earlier run at 77c88b24 failed one test in caf_mailbox, which    │
+    this unit does not touch. That test passed when run alone (finding new-6).                                │
+  - TLC: one worker, nice 19, -Xmx2g, through bin/run.                                                        │
+                                                                                                              │
+  ┌───────────────────────────────┬───────────────────────────────────────────────────┬──────────┐            │
+  │            Config             │                      Result                       │   Log    │            │
+  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            │
+  │ Schedule_Pool                 │ no error, 215,821 distinct states, depth 18, 49 s │ …055017… │            │
+  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            │
+  │ Break_Schedule_PoolDropsPlace │ PooledKeepsPlace violated, as it must be          │ …055112… │            │
+  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            │
+  │ Schedule_Place                │ no error, 215,821 distinct states                 │ …055129… │            │
+  └───────────────────────────────┴───────────────────────────────────────────────────┴──────────┘            │                                No changes this session
+                                                                                                              │
+  Proofs                                                                                                      │
+                                                                                                              │
+  - Two tests_and_gates proofs (14968, 14970) and three tla_model proofs (14914, 14918, 14922), all at        │
+    99651f43.                                                                                                 │
+  - The runner read the test proofs as gates green and the model proofs as model green.                       │
+                                                                                                              │
+  Findings, in the build note                                                                                 │
+                                                                                                              │
+  - new-1: on the pool route, a place a run has already taken is lost when the framework stops and restarts.  │
+    The take is looked up by request id, and each pool ask has a new job id.                                  │
+  - new-2: a run on a named host still keeps no place. Its line now says a run on a named host keeps none.    │
+  - new-3: nothing shows a queued pool request. The test reads the Scheduler's state directly.                │
+  - new-4: a granted lease row does not record its key, only the kept count.                                  │
+  - new-5: a pool run that ends pool_deadline says nothing about its place.                                   │
+  - new-6: the caf_mailbox test mailbox_gone_test.exs:45 failed once at load 71.                              │
+                                                                                                              │
+  Left: landing, which the-main-agent is running.                                                             │
+                                                                                                              │
+✻ Worked for 47s · done 6:54 AM                                                                               │
+                                                                      new task? /clear to save 131.1k tokens  │
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── alpha-alpha-x-100-demo-alpha-red-tests-sample1 ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -1,0 +1,50 @@
+  - [1mPool test:[0m a run with no key ends with the no-place line. A keyed run is refused with its place kept, and [2m[48;5;235m│[0m[48;5;235m                                                                                       [38;5;246m✕[39m
+[49m    its lease row records the key. Its ask again is granted before a run that first asked later, and its row  [2m[48;5;235m│[0m[48;5;235m                                                                       source: Current[38;5;246m ▾[39m
+[49m    shows [38;5;153mkept: 1[39m.                                                                                            [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mLate-Scheduler test:[0m it holds the Scheduler 500 ms past the deadline, then lets it answer. The wrapper    [2m[48;5;235m│[0m[48;5;235m
+[49m    reads [38;5;153mcaller_gone[39m and the kept place. With the 2 s margin set to 0, the same test fails with the field's  [2m[48;5;235m│[0m[48;5;235m
+[49m    exact line, [38;5;153mrefused (unanswered); try again after …[39m.                                                      [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mUnit test:[0m [38;5;153mRuns.ask/1[39m accepts a key for a pool run and refuses one for a named host.                      [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  [1mGates, suite and TLC[0m                                                                                        [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mGates[0m (all pass at 99651f43): format [38;5;153m…055224…[39m, compile [38;5;153m…055243…[39m, test compile [38;5;153m…055259…[39m, deps [38;5;153m…055316…[39m.    [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mSuite:[0m [38;5;153m…055343-99651f43b-1804852.log[39m. An earlier run at 77c88b24 failed one test in [38;5;153mcaf_mailbox[39m, which    [2m[48;5;235m│[0m[48;5;235m
+[49m    this unit does not touch. That test passed when run alone (finding new-6).                                [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mTLC:[0m one worker, nice 19, [38;5;153m-Xmx2g[39m, through bin/run.                                                        [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  ┌───────────────────────────────┬───────────────────────────────────────────────────┬──────────┐            [2m[48;5;235m│[0m[48;5;235m
+[49m  │            Config             │                      Result                       │   Log    │            [2m[48;5;235m│[0m[48;5;235m
+[49m  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            [2m[48;5;235m│[0m[48;5;235m
+[49m  │ [38;5;153mSchedule_Pool[39m                 │ no error, 215,821 distinct states, depth 18, 49 s │ [38;5;153m…055017…[39m │            [2m[48;5;235m│[0m[48;5;235m
+[49m  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            [2m[48;5;235m│[0m[48;5;235m
+[49m  │ [38;5;153mBreak_Schedule_PoolDropsPlace[39m │ [38;5;153mPooledKeepsPlace[39m violated, as it must be          │ [38;5;153m…055112…[39m │            [2m[48;5;235m│[0m[48;5;235m
+[49m  ├───────────────────────────────┼───────────────────────────────────────────────────┼──────────┤            [2m[48;5;235m│[0m[48;5;235m
+[49m  │ [38;5;153mSchedule_Place[39m                │ no error, 215,821 distinct states                 │ [38;5;153m…055129…[39m │            [2m[48;5;235m│[0m[48;5;235m
+[49m  └───────────────────────────────┴───────────────────────────────────────────────────┴──────────┘            [2m[48;5;235m│[0m[48;5;235m                                [38;5;246mNo changes this session[39m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  [1mProofs[0m                                                                                                      [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  - Two [38;5;153mtests_and_gates[39m proofs (14968, 14970) and three [38;5;153mtla_model[39m proofs (14914, 14918, 14922), all at        [2m[48;5;235m│[0m[48;5;235m
+[49m    99651f43.                                                                                                 [2m[48;5;235m│[0m[48;5;235m
+[49m  - The runner read the test proofs as gates green and the model proofs as model green.                       [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  [1mFindings, in the build note[0m                                                                                 [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-1:[0m on the pool route, a place a run has already taken is lost when the framework stops and restarts.  [2m[48;5;235m│[0m[48;5;235m
+[49m    The take is looked up by request id, and each pool ask has a new job id.                                  [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-2:[0m a run on a named host still keeps no place. Its line now says [38;5;153ma run on a named host keeps none[39m.    [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-3:[0m nothing shows a queued pool request. The test reads the Scheduler's state directly.                [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-4:[0m a granted lease row does not record its key, only the [38;5;153mkept[39m count.                                  [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-5:[0m a pool run that ends [38;5;153mpool_deadline[39m says nothing about its place.                                   [2m[48;5;235m│[0m[48;5;235m
+[49m  - [1mnew-6:[0m the [38;5;153mcaf_mailbox[39m test [38;5;153mmailbox_gone_test.exs:45[39m failed once at load 71.                              [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[49m  [1mLeft:[0m landing, which the-main-agent is running.                                                             [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                                                              [2m[48;5;235m│[0m[48;5;235m
+[38;5;246m[49m✻[39m [38;5;246mWorked for 47s · done 6:54 AM[39m                                                                               [2m[48;5;235m│[0m[48;5;235m
+[49m                                                                      [38;5;246mnew task? [38;5;153m/clear[38;5;246m to save [38;5;153m131.1k tokens[39m  [2m[48;5;235m│[0m[48;5;235m
+[38;5;244m[49m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── alpha-alpha-x-100-demo-alpha-red-tests-sample1 ─
+[39m❯ 
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle)[39m
