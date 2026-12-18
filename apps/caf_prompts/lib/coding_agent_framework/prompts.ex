@@ -464,7 +464,10 @@ defmodule CodingAgentFramework.Prompts do
   - `dialog`: one of its options' labels; for a menu (`…:menu`), also `"esc"`, which presses
     Escape (`Sessions.answer_menu/5`: the marker moved to the label and read back on it before
     Enter). A menu has no default and no deadline: only a person's answer presses it, and its
-    prompt leaves once a read of the pane no longer finds it, whoever answered;
+    prompt leaves once a read of the pane no longer finds it, whoever answered. A menu prompt
+    `unknown` is answered again when its press never sent Enter and the pane shows that menu
+    with the marker on its first option (F-681); else refused `{:status, "unknown"}`, or
+    `Sessions`' `{:shown, screen}` or `{:moved, label}`;
   - `ask`: one answer per question, as `Mailbox.answer/4` takes them, or `{:withdraw, reason}`
     (a person dismissed it, `Mailbox.withdraw/4`: one more settle);
   - `remedy`: `"approve"` (its kind's remedy back on the allow-list, the operator's widening)
@@ -506,7 +509,7 @@ defmodule CodingAgentFramework.Prompts do
   def answer(prompts, id, choice, who, opts \\ []) do
     with true <- (is_binary(who) and String.trim(who) != "") or {:refused, {:bad, :who}},
          {:ok, prompt, owners, notify} <- call(prompts, {:get, id}, opts),
-         true <- prompt.status == "open" or refused_status(prompt.status),
+         true <- answerable?(prompt) or refused_status(prompt.status),
          {:ok, act} <- choose(prompt, choice, who),
          {:ok, row} <- answering(owners.acts, prompt, choice, who) do
       answer = hand(owners, prompt, act, who)
@@ -583,6 +586,15 @@ defmodule CodingAgentFramework.Prompts do
       end
     end
   end
+
+  # A menu whose answer settled unknown goes to `Sessions`, which answers it again only when
+  # its press never sent Enter and the pane shows that menu unmoved (F-681).
+  defp answerable?(%{status: "open"}), do: true
+
+  defp answerable?(%{status: "unknown", kind: "dialog", id: id}),
+    do: String.ends_with?(id, ":menu")
+
+  defp answerable?(_prompt), do: false
 
   defp refused_status("answering"), do: {:refused, :settled}
   defp refused_status(status), do: {:refused, {:status, status}}
@@ -1943,6 +1955,7 @@ defmodule CodingAgentFramework.Prompts do
     opts = [by: who]
 
     case Sessions.answer_menu(owners.sessions, agent, int(at), label, opts) do
+      {:refused, {:answered, "unknown"}} -> {:refused, {:status, "unknown"}}
       {:refused, why} when why in [:no_session, :settled] -> {:refused, :settled}
       {:refused, {why, _}} when why in [:answered, :not_running] -> {:refused, :settled}
       other -> other

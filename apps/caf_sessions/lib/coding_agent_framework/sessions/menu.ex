@@ -11,8 +11,11 @@ defmodule CodingAgentFramework.Sessions.Menu do
   found it: the prompt's key), `title`, `detail`, `options` (the labels, in order) and
   `selected` (the label the marker is on, as last read), and once answered `label` (an option's
   label, or `esc`), `by`, `act` (its row in `Acts`) and `mark`: `pressing` while its press is
-  under way, then `sent` or `unknown`. A menu is one menu by its title and options, as read; a
-  press is never made twice for it, and a restart makes a `pressing` one `unknown`.
+  under way, then `sent` or `unknown`. An unknown press whose Enter never went keeps `keys:
+  "marker"`, and may be answered again while the pane shows that menu with the marker on its
+  first option (F-681, `again/2`); its press, while under way, keeps the unknown answer it
+  follows in `after`. A menu is one menu by its title and options, as read; no key goes after
+  an Enter or Escape of its press, and a restart makes a `pressing` one `unknown`.
 
       iex> alias CodingAgentFramework.Sessions.Menu
       iex> screen = %{state: :dialog, kind: :menu, title: "Pick one", detail: [],
@@ -85,23 +88,87 @@ defmodule CodingAgentFramework.Sessions.Menu do
 
   @doc """
   Whether `choice` may answer the menu read at `at` now: the field is that read's, unmarked,
-  and the choice one it offers. Refusals: `:settled` (no menu now, or another), `{:answered,
-  mark}`, `{:no_option, choice}`.
+  and the choice one it offers. `:again` for one it offers on a field marked `unknown`, which
+  `again/2` checks against the pane read now. Refusals: `:settled` (no menu now, or another),
+  `{:answered, mark}`, `{:no_option, choice}`.
   """
-  @spec check(map | nil, integer, term) :: :ok | {:refused, term}
+  @spec check(map | nil, integer, term) :: :ok | :again | {:refused, term}
   def check(field, at, choice) do
     cond do
       field == nil or field["at"] != at -> {:refused, :settled}
+      field["mark"] == "unknown" and choice in choices(field) -> :again
       field["mark"] != nil -> {:refused, {:answered, field["mark"]}}
       choice not in choices(field) -> {:refused, {:no_option, choice}}
       true -> :ok
     end
   end
 
-  @doc "The field with its answer marked `mark`, with `fields` (`label`, `by`, `act`)."
+  @doc """
+  Whether a menu whose answer settled unknown may be answered again (F-681, `Menu.tla`'s
+  Again): its press went no further than the keys that move the marker (`"keys": "marker"`,
+  so no Enter or Escape of it went), and `screen`, the pane read now, shows that very menu
+  (title, detail and options) with the marker on its first option. Answers `{:ok, act}`, the
+  unknown answer's act, which the answer again's claim names. Refusals: `{:answered,
+  "unknown"}` when an Enter or Escape may have gone, `{:shown, screen}` for another screen or
+  menu, `{:moved, label}` for the marker off the first option.
+
+      iex> alias CodingAgentFramework.Sessions.Menu
+      iex> field = %{"at" => 1, "title" => "Bash command", "detail" => ["ls"],
+      ...>   "options" => ["Yes", "No"], "mark" => "unknown", "keys" => "marker", "act" => 9}
+      iex> screen = %{state: :dialog, kind: :menu, title: "Bash command", detail: ["ls"],
+      ...>   options: ["Yes", "No"], selected: "Yes"}
+      iex> Menu.again(field, screen)
+      {:ok, 9}
+      iex> Menu.again(field, %{screen | selected: "No"})
+      {:refused, {:moved, "No"}}
+      iex> {:refused, {:shown, %{title: "Read file"}}} =
+      ...>   Menu.again(field, %{screen | title: "Read file"})
+      iex> Menu.again(field, %{state: :idle})
+      {:refused, {:shown, %{state: :idle}}}
+      iex> Menu.again(Map.delete(field, "keys"), screen)
+      {:refused, {:answered, "unknown"}}
+  """
+  @spec again(map, map) :: {:ok, term} | {:refused, term}
+  def again(%{"mark" => "unknown", "keys" => "marker"} = field, screen) do
+    with true <- shown?(field, screen) or {:refused, {:shown, screen}} do
+      [first | _] = field["options"]
+
+      if screen.selected == first,
+        do: {:ok, field["act"]},
+        else: {:refused, {:moved, screen.selected}}
+    end
+  end
+
+  def again(field, _screen), do: {:refused, {:answered, field["mark"]}}
+
+  defp shown?(field, %{state: :dialog, kind: :menu} = screen),
+    do: same?(field, screen) and Map.get(screen, :detail, []) == (field["detail"] || [])
+
+  defp shown?(_field, _screen), do: false
+
+  @doc """
+  Which keys of an unknown press may have gone, from the `Inlet`'s answer: `"marker"` when only
+  the keys that move the marker went and no Enter (`{:not_selected, reading}`, or those keys'
+  write unknown), else nil: its Enter or Escape may have gone.
+  """
+  @spec keys(term) :: String.t() | nil
+  def keys({:unknown, {:not_selected, _}}), do: "marker"
+  def keys({:unknown, {:keys, _}}), do: "marker"
+  def keys(_answer), do: nil
+
+  @doc """
+  The field with its answer marked `mark`, with `fields` (`label`, `by`, `act`, and for an
+  answer again `after`, the unknown answer it follows). A refusal (`nil`) takes the mark back;
+  an answer again's refusal goes back to the unknown it answered (`Menu.tla`'s Pressed).
+  """
   @spec mark(map, String.t() | nil, map) :: map
-  def mark(field, nil, _fields), do: Map.drop(field, ~w(mark label by act))
-  def mark(field, mark, fields), do: field |> Map.merge(fields) |> Map.put("mark", mark)
+  def mark(%{"after" => prior} = field, nil, _fields),
+    do: field |> Map.drop(~w(after)) |> Map.merge(prior) |> Map.put("mark", "unknown")
+
+  def mark(field, nil, _fields), do: Map.drop(field, ~w(mark label by act keys))
+
+  def mark(field, mark, fields),
+    do: field |> Map.drop(~w(keys after)) |> Map.merge(fields) |> Map.put("mark", mark)
 
   @doc """
   The field a restart finds (`Menu.tla`'s Recover): a press marked `pressing` may have gone,
@@ -111,7 +178,9 @@ defmodule CodingAgentFramework.Sessions.Menu do
       %{"at" => 1, "mark" => "unknown"}
   """
   @spec after_restart(map | nil) :: map | nil
-  def after_restart(%{"mark" => "pressing"} = field), do: %{field | "mark" => "unknown"}
+  def after_restart(%{"mark" => "pressing"} = field),
+    do: field |> Map.delete("after") |> Map.put("mark", "unknown")
+
   def after_restart(_), do: nil
 
   @doc """

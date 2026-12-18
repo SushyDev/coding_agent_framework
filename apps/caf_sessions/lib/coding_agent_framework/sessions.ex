@@ -526,12 +526,18 @@ defmodule CodingAgentFramework.Sessions do
   `{:menu, title, options}`): the pane must show that menu, the keys move the marker, and only
   with the marker read back on the label does Enter go; `"esc"` is Escape. Sent or unknown
   stays marked, so it is never pressed twice; a refusal takes the mark back and frees the act's
-  claim, so the menu may be answered again (F-664).
+  claim, so the menu may be answered again (F-664). An unknown whose press never sent Enter or
+  Escape (the marker never read back on the label) may be answered again (F-681,
+  `Sessions.Menu.again/2`): the pane, read now, must show that very menu, its title, detail and
+  options, with the marker on its first option; its act's state names the unknown act it
+  follows (`after`), so each try is claimed once. An unknown after Enter or Escape, or one a
+  restart cut, is never answered again.
 
   Answers `{:ok, :sent}` once the menu has left the pane. Refused, with nothing pressed:
   `:no_session`, `{:not_running, status}`, `:settled` (the row shows no menu now, or another
-  one), `{:answered, mark}`, `{:no_option, choice}`, `:no_inlet`, `{:acts, answer}`, or the
-  `Inlet`'s refusal. Unknown: the `Inlet`'s, once a key may have gone. Option: `by:`. The call
+  one), `{:answered, mark}`, `{:no_option, choice}`, `:no_inlet`, `{:acts, answer}`, for an
+  answer again `{:shown, screen}`, `{:moved, label}` or `{:unread, answer}`, or the `Inlet`'s
+  refusal. Unknown: the `Inlet`'s, once a key may have gone. Option: `by:`. The call
   waits the instance's `press_call/2`.
 
       Sessions.answer_menu(sessions, "app-main", 1_795_254_036_000, "Not now", by: "sam")
@@ -1198,15 +1204,17 @@ defmodule CodingAgentFramework.Sessions do
   end
 
   # Menu.tla's Take: checked against the row's menu, its act claimed, marked pressing, then the
-  # press in a task, whose answer replies to the caller once it comes back.
+  # press in a task, whose answer replies to the caller once it comes back. An answer again
+  # (F-681, Again) reads the pane first and claims a key that names the unknown answer.
   defp handle_request({:answer_menu, name, at, choice, by}, from, state) do
     with %{} = row <- Table.get(state.db, state.host.name, name) || {:refused, :no_session},
          true <- Agents.running?(row) or {:refused, {:not_running, row.status}},
          field = Agents.menu(row),
-         :ok <- Menu.check(field, at, choice),
+         {:ok, prior} <- menu_try(state, row, field, at, choice),
          true <- state.inlet != nil or {:refused, :no_inlet},
-         {:ok, act} <- menu_act(state, by, row, at) do
+         {:ok, act} <- menu_act(state, by, row, at, prior) do
       fields = %{"label" => choice, "by" => by, "act" => act}
+      fields = if prior, do: Map.put(fields, "after", prior), else: fields
       write(state, row, menu: Store.text(Menu.mark(field, "pressing", fields)))
       {inlet, release, press} = {state.inlet, row.release, state.press}
       menu = {:menu, field["title"], field["options"]}
@@ -1966,9 +1974,13 @@ defmodule CodingAgentFramework.Sessions do
         _unknown -> "unknown"
       end
 
+    # An unknown whose Enter never went keeps that, so it may be answered again (F-681).
+    keys = Menu.keys(answer)
+    fields = if keys, do: %{"keys" => keys}, else: %{}
+
     with %{} = row <- Table.get(state.db, state.host.name, press.name),
          %{"mark" => "pressing", "at" => at} = field when at == press.at <- Agents.menu(row) do
-      write(state, row, menu: Store.text(Menu.mark(field, mark, %{})))
+      write(state, row, menu: Store.text(Menu.mark(field, mark, fields)))
     end
 
     if press.act, do: settle_menu(state.acts, press.act, answer)
@@ -2513,10 +2525,38 @@ defmodule CodingAgentFramework.Sessions do
 
   defp settle_menu(acts, act, answer), do: Acts.answered(acts, act, answer)
 
-  defp menu_act(%{acts: nil}, _by, _row, _at), do: {:ok, nil}
+  # Nil for a first answer; for an answer again, what the field had of the unknown answer it
+  # follows, which a refusal of the press puts back (`Menu.mark/3`).
+  defp menu_try(state, row, field, at, choice) do
+    case Menu.check(field, at, choice) do
+      :ok ->
+        {:ok, nil}
 
-  defp menu_act(state, by, row, at) do
-    case Acts.claim(state.acts, by, row.name, %{start: row.started_at, menu: at}, :answer_menu) do
+      :again ->
+        with true <- state.inlet != nil or {:refused, :no_inlet},
+             {:ok, screen} <- menu_screen(state, row),
+             {:ok, _act} <- Menu.again(field, screen),
+             do: {:ok, Map.take(field, ~w(label by act keys))}
+
+      refused ->
+        refused
+    end
+  end
+
+  defp menu_screen(state, row) do
+    case Inlet.look(state.inlet, row.name, row.release, timeout: @read) do
+      {:ok, screen} -> {:ok, screen}
+      other -> {:refused, {:unread, other}}
+    end
+  end
+
+  defp menu_act(%{acts: nil}, _by, _row, _at, _prior), do: {:ok, nil}
+
+  defp menu_act(state, by, row, at, prior) do
+    taken = %{start: row.started_at, menu: at}
+    taken = if prior, do: Map.put(taken, :after, prior["act"]), else: taken
+
+    case Acts.claim(state.acts, by, row.name, taken, :answer_menu) do
       {:ok, id} -> {:ok, id}
       other -> {:refused, {:acts, other}}
     end

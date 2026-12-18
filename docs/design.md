@@ -1331,7 +1331,12 @@ whoever answered it. A menu or startup dialog whose agent row ended or stopped i
 though the row keeps the last one read: it reads closed by `{:framework, :ended}` (F-503b,
 `Stall.tla`'s `PromptOwnerLive`). `answer/4` hands a label to `Sessions.answer_menu/5`: an act in `Acts`,
 the mark `pressing`, then the `Inlet`'s checked press, the marker moved and read back on the
-label before Enter (`esc` is Escape); sent or unknown, never pressed again. F-203 (F-198's new-4) added
+label before Enter (`esc` is Escape); sent, or unknown once its Enter or Escape may have gone,
+never pressed again. F-681 lets an unknown whose press went no further than the keys that move
+the marker (the marker never read back on the label, so no Enter went: the row's menu keeps
+`keys: "marker"`) be answered again, but only while the pane, read at that answer, shows that
+very menu (title, detail and options) with the marker on its first option; the answer's act
+names the unknown act it follows, so each try is claimed once. F-203 (F-198's new-4) added
 such a menu that a start meets before its session file as a startup dialog, kind `start_menu`
 (`Sessions.Dialog`), its options with no
 `esc`, no default (the app's `dialog:` callback is never asked, and `dialogs:` refuses the
@@ -6248,10 +6253,14 @@ back on the label before Enter, Escape for `esc`, a key that lands or not, a per
 viewer who moves the marker or answers first, and a restart that makes a press under way
 unknown. Invariants: `OnlyAsked` (no default: every key that answers a menu comes from a
 person's answer), `OnNamed` (a press lands only on the menu it names, and Enter confirms only
-the label answered), `AtMostOnce` (a menu drawn is pressed at most once), `OpenIsFree` (F-664:
-an answer claims the menu in `Acts`, keyed by the read that found it, and a press refused
-before any key went frees that claim with its mark, so a menu the inbox shows open is
-answered again, not refused as already claimed); liveness `LeavesWhenGone` (the row's menu,
+the label answered), `AtMostOnce` (a menu drawn is answered at most once: one Enter or Escape
+of the framework's at most, and, F-681, no key of the framework's after one), `OpenIsFree`
+(F-664: an answer claims the menu in `Acts`, keyed by the read that found it, and a press
+refused before any key went frees that claim with its mark, so a menu the inbox shows open is
+answered again, not refused as already claimed), `AgainIsFree` (F-681: an unknown press that
+only moved the marker, its menu shown again with the marker on its first option, is answered
+again under a free key; `Break_Menu_RetryUnknown` answers again after an Enter too, and
+fails `AtMostOnce`); liveness `LeavesWhenGone` (the row's menu,
 and so its prompt, goes once the pane shows none) and `MenuShown`. Each has a `Break_Menu_*`
 configuration.
 
