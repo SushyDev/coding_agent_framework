@@ -84,7 +84,8 @@ defmodule CodingAgentFramework.SessionsTrustTest do
     launch = SessionsSetup.launch(ctx, :at_start) |> Keyword.put(:claude, ctx.claude)
 
     assert {:unknown, {:dialog, :trust}} = Sessions.start(sessions, "t2", ctx.account, launch)
-    assert read_state!(ctx.account) == @state
+    # No mark; only the side panel closed, as at every interactive start (F-682).
+    assert read_state!(ctx.account) == Map.put(@state, "diffSidebarOpen", false)
     assert %{status: "dialog", trust: nil} = Agents.get(ctx.agents, "t2")
     assert ScreenStandIn.dialog_keys(ctx.dir) == []
     assert {:ok, []} = Acts.rows(acts, act: "answer_startup")
