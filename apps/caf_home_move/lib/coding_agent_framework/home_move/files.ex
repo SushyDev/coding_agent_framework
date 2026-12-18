@@ -546,7 +546,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
   Moves `source` to `target`, idempotent, so a run that died is started again on it:
 
     * `source` there, `target` not: a rename, `{:ok, :renamed}`; across filesystems a copy
-      (`copy/2`), `{:ok, :copied, print}`;
+      with the `cp` program at `cp` (`copy/3`), `{:ok, {:copied, way}, print}`;
     * `source` gone, `target` there: an earlier run renamed it, `{:ok, :moved_before}`;
     * both there: an earlier run copied it, `{:ok, :copied_before, print}` when the two compare
       equal (`digest/1`), else `{:refused, {:copy_differs, target}}`;
@@ -554,11 +554,11 @@ defmodule CodingAgentFramework.HomeMove.Files do
 
   `print` is `fingerprint/1` of `source` as it was copied, for the remove to compare again.
   """
-  @spec move(String.t(), String.t()) ::
+  @spec move(String.t(), String.t(), String.t()) ::
           {:ok, :renamed | :moved_before}
-          | {:ok, :copied | :copied_before, String.t()}
+          | {:ok, {:copied, way} | :copied_before, String.t()}
           | {:refused, term}
-  def move(source, target) do
+  def move(source, target, cp) do
     case {exists?(source), exists?(target)} do
       {true, false} ->
         case File.rename(source, target) do
@@ -566,7 +566,7 @@ defmodule CodingAgentFramework.HomeMove.Files do
             {:ok, :renamed}
 
           {:error, :exdev} ->
-            copy(source, target)
+            copy(source, target, cp)
 
           {:error, reason} ->
             raise File.RenameError,
@@ -596,47 +596,124 @@ defmodule CodingAgentFramework.HomeMove.Files do
   copy an earlier run left removed first), compared with `source` (`digest/1`), then renamed to
   `target`. Each directory and file keeps its mode, masked with `0o777`, and each link its
   target. A socket, a pipe, a device or a mount point is not copied: the tree makes its sockets
-  anew. Answers `{:ok, :copied, print}`, or `{:refused, {:copy_differs, partial}}`.
+  anew.
+
+  **The way** is `clone_probe/3`'s, chosen once before the first file. `:clone` copies each
+  file with `cp --reflink=always`, which shares the file's blocks and takes no space; `:bytes`
+  copies each file's bytes. A clone that fails is refused with its file named, `{:refused,
+  {:clone_failed, path, output}}`, and never becomes a byte copy partway. Answers `{:ok,
+  {:copied, way}, print}`, or `{:refused, {:copy_differs, partial}}`.
   """
-  @spec copy(String.t(), String.t()) :: {:ok, :copied, String.t()} | {:refused, term}
-  def copy(source, target) do
+  @spec copy(String.t(), String.t(), String.t()) ::
+          {:ok, {:copied, way}, String.t()} | {:refused, term}
+  def copy(source, target, cp) do
     partial = target <> @partial
     File.rm_rf!(partial)
-    copy_entry(source, partial, device(File.lstat!(source)))
-    digest = digest(source)
+    way = clone_probe(source, target, cp)
 
-    if digest == digest(partial) do
-      File.rename!(partial, target)
-      {:ok, :copied, print(digest)}
-    else
-      {:refused, {:copy_differs, partial}}
+    with :ok <- copy_entry(source, partial, device(File.lstat!(source)), {way, cp}) do
+      digest = digest(source)
+
+      if digest == digest(partial) do
+        File.rename!(partial, target)
+        {:ok, {:copied, way}, print(digest)}
+      else
+        {:refused, {:copy_differs, partial}}
+      end
     end
   end
 
-  defp copy_entry(source, target, device) do
+  @typedoc "How `copy/3` copies a file: by a clone of its blocks, or by its bytes."
+  @type way :: :clone | :bytes
+
+  @doc """
+  How `copy/3` copies `source` to `target`: `:clone` when the `cp` program at `cp` clones one
+  regular file of `source` beside `target` (as `<target>.caf-move-probe`, removed after) with
+  `--reflink=always`, else `:bytes`. A clone works within one btrfs or XFS filesystem, across
+  its subvolumes and mounts, so the probe tests the very pair the copy uses. A `source` with no
+  regular file answers `:bytes`: there is nothing to clone.
+
+  `--reflink=always` is GNU `cp`'s, on Linux and macOS alike. macOS's own `cp` refuses the
+  flag, so the probe answers `:bytes` there. Its `-c` is not used: it falls back to a byte copy
+  without saying so.
+  """
+  @spec clone_probe(String.t(), String.t(), String.t()) :: way
+  def clone_probe(source, target, cp) do
     stat = File.lstat!(source)
-    if device(stat) == device, do: copy_kind(source, target, stat, device), else: :skipped
+
+    case first_file(source, stat, device(stat)) do
+      nil ->
+        :bytes
+
+      file ->
+        probe = target <> ".caf-move-probe"
+        File.rm_rf!(probe)
+
+        {_, status} =
+          System.cmd(cp, ["--reflink=always", "--", file, probe], stderr_to_stdout: true)
+
+        File.rm_rf!(probe)
+        if status == 0, do: :clone, else: :bytes
+    end
   end
 
-  defp copy_kind(source, target, stat, device) do
+  defp first_file(path, %File.Stat{type: :regular}, _device), do: path
+
+  defp first_file(path, %File.Stat{type: :directory} = stat, device) do
+    if device(stat) == device do
+      path
+      |> File.ls!()
+      |> Enum.sort()
+      |> Enum.find_value(fn name ->
+        child = Path.join(path, name)
+        first_file(child, File.lstat!(child), device)
+      end)
+    end
+  end
+
+  defp first_file(_path, _stat, _device), do: nil
+
+  defp copy_entry(source, target, device, how) do
+    stat = File.lstat!(source)
+    if device(stat) == device, do: copy_kind(source, target, stat, device, how), else: :ok
+  end
+
+  defp copy_kind(source, target, stat, device, how) do
     case stat.type do
       :directory ->
         File.mkdir!(target)
 
-        for name <- File.ls!(source),
-            do: copy_entry(Path.join(source, name), Path.join(target, name), device)
+        result =
+          source
+          |> File.ls!()
+          |> Enum.reduce_while(:ok, fn name, :ok ->
+            case copy_entry(Path.join(source, name), Path.join(target, name), device, how) do
+              :ok -> {:cont, :ok}
+              refused -> {:halt, refused}
+            end
+          end)
 
         File.chmod!(target, stat.mode &&& 0o777)
+        result
 
       :regular ->
-        File.copy!(source, target)
-        File.chmod!(target, stat.mode &&& 0o777)
+        with :ok <- copy_file(source, target, how),
+             do: File.chmod!(target, stat.mode &&& 0o777)
 
       :symlink ->
         File.ln_s!(File.read_link!(source), target)
 
       _other ->
-        :skipped
+        :ok
+    end
+  end
+
+  defp copy_file(source, target, {:bytes, _cp}), do: File.copy!(source, target) && :ok
+
+  defp copy_file(source, target, {:clone, cp}) do
+    case System.cmd(cp, ["--reflink=always", "--", source, target], stderr_to_stdout: true) do
+      {_, 0} -> :ok
+      {output, _} -> {:refused, {:clone_failed, source, output}}
     end
   end
 

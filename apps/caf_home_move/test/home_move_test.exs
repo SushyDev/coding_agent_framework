@@ -103,7 +103,8 @@ defmodule CodingAgentFramework.HomeMoveTest do
       id: program!(:id),
       ps: program!(:ps),
       chown: program!(:chown),
-      sync: program!(:sync)
+      sync: program!(:sync),
+      cp: program!(:cp)
     }
   end
 
@@ -300,12 +301,55 @@ defmodule CodingAgentFramework.HomeMoveTest do
     target = Path.join(c.root, "copy")
     File.chmod!(Path.join(c.old, "notes.txt"), 0o600)
     print = Files.fingerprint(c.old)
-    assert Files.copy(c.old, target) == {:ok, :copied, print}
+    way = Files.clone_probe(c.old, target, c.move.programs.cp)
+    assert Files.copy(c.old, target, c.move.programs.cp) == {:ok, {:copied, way}, print}
     assert Files.digest(target) == Files.digest(c.old)
-    assert Files.move(c.old, target) == {:ok, :copied_before, print}
+    assert Files.move(c.old, target, c.move.programs.cp) == {:ok, :copied_before, print}
 
     File.write!(Path.join(target, "notes.txt"), "changed")
-    assert Files.move(c.old, target) == {:refused, {:copy_differs, target}}
+    assert Files.move(c.old, target, c.move.programs.cp) == {:refused, {:copy_differs, target}}
+  end
+
+  # A stand-in `cp`, called as `cp --reflink=always -- source target`: it runs `body` with the
+  # real `cp` as `$CP`.
+  defp fake_cp(c, name, body) do
+    path = Path.join(c.root, name)
+    File.write!(path, "#!#{program!(:sh)}\nCP=#{program!(:cp)}\n#{body}\n")
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  test "a filesystem that cannot clone answers bytes, and the copy copies its bytes", c do
+    cp =
+      fake_cp(c, "no-clone-cp", ~s(echo "cp: failed to clone: Operation not supported"; exit 1))
+
+    target = Path.join(c.root, "copy")
+    assert Files.clone_probe(c.old, target, cp) == :bytes
+    assert {:ok, {:copied, :bytes}, _} = Files.copy(c.old, target, cp)
+    assert Files.digest(target) == Files.digest(c.old)
+    refute File.exists?(target <> ".caf-move-probe")
+  end
+
+  test "a filesystem that clones copies each file by clone", c do
+    cp = fake_cp(c, "clone-cp", ~s(exec "$CP" "$3" "$4"))
+    target = Path.join(c.root, "copy")
+    assert {:ok, {:copied, :clone}, _} = Files.copy(c.old, target, cp)
+    assert Files.digest(target) == Files.digest(c.old)
+  end
+
+  test "a clone that fails after the probe is refused with its file named, never copied by bytes",
+       c do
+    cp =
+      fake_cp(c, "half-clone-cp", """
+      case "$4" in *.caf-move-probe) exec "$CP" "$3" "$4";; esac
+      echo "cp: failed to clone '$4' from '$3'"; exit 1
+      """)
+
+    target = Path.join(c.root, "copy")
+    assert {:refused, {:clone_failed, file, output}} = Files.copy(c.old, target, cp)
+    assert String.starts_with?(file, c.old <> "/")
+    assert output =~ file
+    refute File.exists?(target)
   end
 
   test "mix caf.move's dry run prints every action, and its apply is refused to a non-root user",
@@ -347,7 +391,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     assert Bitwise.band(File.lstat!(tool).mode, 0o7777) == 0o6755
 
     target = Path.join(c.root, "copy")
-    assert {:ok, :copied, _} = Files.copy(c.old, target)
+    assert {:ok, {:copied, _}, _} = Files.copy(c.old, target, c.move.programs.cp)
     assert Bitwise.band(File.lstat!(Path.join(target, "tool")).mode, 0o7777) == 0o755
   end
 
@@ -368,7 +412,7 @@ defmodule CodingAgentFramework.HomeMoveTest do
     {:ok, _} = HomeMove.run(c.move, until: "move 1")
 
     # As a copy across filesystems leaves it: the old place whole beside the new, journaled.
-    {:ok, :copied, print} = Files.copy(c.new_account, c.account)
+    {:ok, {:copied, _}, print} = Files.copy(c.new_account, c.account, c.move.programs.cp)
     entry = %{step: "move 1", kind: "copied", old: c.account, new: c.new_account, print: print}
     Journal.record(Journal.path(c.new), entry)
     {:ok, _} = HomeMove.run(c.move, until: "verify")
