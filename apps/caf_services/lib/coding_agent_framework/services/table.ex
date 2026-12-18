@@ -75,6 +75,28 @@ defmodule CodingAgentFramework.Services.Table do
   def live(db, worktree),
     do: select(db, "worktree = ?1 AND state NOT IN ('ended', 'refused')", [worktree])
 
+  @doc """
+  The copies of `host` a service runs in, or may, as `{project, copy}`: those of its rows not
+  `ended` or `refused`. Eviction keeps each (F-667).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "copies.db")
+      iex> alias CodingAgentFramework.Services.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{name: "web", host: "h", project: "p", copy: "w", worktree: "/w", argv: [],
+      ...>   env: %{}, keep: false, restarts: 0, opens: 0, state: "running"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | name: "old", copy: "v", state: "ended"})
+      iex> Table.live_copies(db, "h")
+      [{"p", "w"}]
+  """
+  @spec live_copies(db, String.t()) :: [{String.t(), String.t()}]
+  def live_copies(db, host) do
+    where = "host = ?1 AND state NOT IN ('ended', 'refused')"
+
+    for r <- Store.select(db, "services", [:project, :copy], where, [host]),
+        do: {r.project, r.copy}
+  end
+
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row) do

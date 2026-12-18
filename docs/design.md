@@ -3046,7 +3046,25 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   its worktrees itself: each sweep that removes copies of a project also removes those of its
   nested checkout copies whose folder is no longer on the workstation. Each removal takes the
   copy's turn, so one is refused while a run holds the copy, and a copy removed is made again
-  by its next sync, so no removal loses work (`Copy.tla` needs no change);
+  by its next sync, so no removal loses work.
+  A host's copies are also evicted (F-667, `Evict.tla`). Its entry declares `copies_max`, the
+  most copies it keeps (100 by default), and `copies_floor`, the fewest bytes free in its
+  `dir` (20 GiB by default; `Hosts.copies/1`). `Copies.Table` keeps each copy's last use,
+  `used`: its last sync that completed, or its last start. A run of a new copy (one with no
+  last use) evicts once it holds its turn and before any tree is synced (`Copies.evict/4`
+  from `Held.ready/4`), so no new process runs it. It removes the oldest copies first while
+  the host passes either bound, `df -P -k` read after each removal, at most 16 a pass. A
+  removal takes the copy's turn as `copies:remove`, then reads whether a job or service may
+  run there, then runs one host step under the copy's lock, taken at once or not at all: the
+  folder is renamed to `<project>/.gone-…`, out of a seed's reach, and the lock file removed;
+  the renamed folder is deleted after. A run's push may seed from any copy of its project on
+  the host (F-662) under its own lock, not the sibling's, so the guards span the project: a
+  removal is refused `{:project_busy, name}` while another run holds a copy of the project,
+  and a take of a copy of the project is refused `{:turn_held, "copies:remove", until}`, a
+  wait, while a removal holds one. A copy is kept with its reason: its turn held, its project
+  busy, `:in_use`, or `:locked`. A cut removal keeps the turn, `cut`, until its step can no
+  longer begin, and refuses the evicting run when the copy is of its project. A host without
+  `df` (one whose programs are found, not read) is bound by its count alone;
 - a host that restarts ends every held job, sync and lock on it; a job it ended has no exit
   file, so its end is unknown (`{:unknown, :no_exit}`), never an exit code;
 - a job is held by dtach on its host, so a dropped ssh connection does not end it; its output
@@ -4242,11 +4260,11 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   worktree, on every host, still holding the path: each an act of its own (actor `framework`,
   `remove_copy`, detail: the host, the copy's path there, the worktree), then
   `Copies.remove/3`, which takes the copy's turn first. Never while the tree is there. The act
-  settles by the answer: `verified`; `failed` when the host refused (its turn held, or `rm` ran
-  and could not remove the folder); `unknown` when it did not answer. The copy then stays, and
-  the next sweep (the tree's start, or the next end-for-good cue) finds the tree absent and
-  tries again: each sweep is a new attempt, its time in the act's state. No timer and no retry
-  loop.
+  settles by the answer: `verified`; `failed` when the host refused (its turn or lock held, its
+  project busy, or the host step ran and failed, F-667); `unknown` when it did not answer. The
+  copy then stays, and the next sweep (the tree's start, or the next end-for-good cue) finds
+  the tree absent and tries again: each sweep is a new attempt, its time in the act's state.
+  No timer and no retry loop.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
@@ -6150,6 +6168,15 @@ a step's outputs that the tree does not hold) and `StepsUnderTurn`; properties `
 `TurnsGoBack`. Its breaks: `StartBeforeSetup`, `MarkOnFailure`, `KeepOldMarker` (a failure
 keeps an older marker, so a key changed back skips a step that broke) and `WorkstationDigest`
 (the digest read from the workstation, which may differ from the synced tree).
+
+`Evict.tla` (F-667) models a copy's removal racing runs, syncs and a seed. Three copies of one
+project share a host; runs take turns, lock copies, sync, seed from a synced sibling (F-662)
+and leave jobs running; an eviction takes a copy's turn, checks for a job, and runs its host
+step under the copy's lock, which a drop may cut. Invariants: `SeedReadsWhole` (a seed never
+reads a copy being removed), `RunsOnCopy` (no job runs in a removed copy), `SyncKeepsCopy` and
+`StepUnderTurn`. Its breaks: `NoSeedGuard`, `NoTakeGuard`, `CheckBeforeTake` (the job check
+before the turn), `GiveBackAtCut` (a cut removal's turn freed at once) and `SyncAfterCut` (the
+evicting run syncs after its removal was cut).
 
 `Dialog.tla` (F-140) models a startup dialog: the pane read while a start has no session
 file, the row `dialog` waiting on a person through its deadline and a restart, the app's

@@ -62,7 +62,8 @@ defmodule CodingAgentFramework.Hosts do
 
       {:ok, hosts} = Hosts.start_link(hosts: %{"mac" => %{host: mac, dir: "/Users/me/caf"}})
       Hosts.reach(hosts, "mac", :place, 5_000)
-      #=> {:ok, %{programs: programs, dir: "/Users/me/caf", env: [], ssh_env: []}}
+      #=> {:ok, %{programs: programs, dir: "/Users/me/caf", env: [], ssh_env: [],
+      #=>   copies: %{max: 100, floor: 21_474_836_480}}}
   """
 
   use GenServer
@@ -115,13 +116,19 @@ defmodule CodingAgentFramework.Hosts do
   # 3.1.3; its protocol is 31.
   @rsync {3, 1, 3}
 
+  # A host's copies (F-667): eviction keeps at most `copies_max` of them, and at least
+  # `copies_floor` bytes free in its directory, unless its entry names its own.
+  @copies_max 100
+  @copies_floor 20 * 1024 * 1024 * 1024
+
   @type mode :: :place | :reach
   @type entry :: %{
           optional(:postgres) => String.t(),
           programs: Programs.t(),
           dir: String.t(),
           env: [{String.t(), String.t()}],
-          ssh_env: [{String.t(), String.t()}]
+          ssh_env: [{String.t(), String.t()}],
+          copies: %{max: pos_integer, floor: non_neg_integer}
         }
 
   @doc """
@@ -148,13 +155,14 @@ defmodule CodingAgentFramework.Hosts do
   `ssh_env`, the environment a forward's ssh runs in, `postgres`, the file that names its
   PostgreSQL server (a pool host's is `/etc/caf-host/postgres` unless it names one; F-387), and
   `pool: true` for a pool host, which is reached as `caf` unless it names a user (`declare/1`),
-  and `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
-  left out, and any other value stops the start with `{:refused, {:awake, name}}`);
+  `awake: true` for a host kept awake while work runs there (F-663; a boolean, `false` when
+  left out, and any other value stops the start with `{:refused, {:awake, name}}`), and
+  `copies_max` and `copies_floor`, the bounds eviction keeps its copies within (`copies/1`);
   `:retry` (ms); `:facts`, the absolute directory on a pool host reached as `caf` its programs and
   locale are read from (`/etc/caf-host` unless given; a test names a stand-in). With a pool
   host: `:dir`, a directory of this machine of the part's own, and
   `:pool`, the beat's bounds (`pool/1`). A pool host without a valid `:pool` or `:dir` stops
-  the start with the refusal.
+  the start with the refusal, and so do copy bounds out of shape (`{:copies, name, key}`).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -278,6 +286,32 @@ defmodule CodingAgentFramework.Hosts do
   end
 
   def declare(decl), do: decl
+
+  @doc """
+  The bounds eviction keeps the entry `decl`'s copies within (F-667, `Copies.evict/4`): `max`,
+  its `copies_max`, the most copies the host keeps (100 unless given), and `floor`, its
+  `copies_floor`, the fewest bytes free in its directory (20 GiB unless given). A new copy's
+  run evicts the oldest copies while either is passed. `{:refused, key}` for a key out of
+  shape: `copies_max` a positive integer, `copies_floor` a non-negative one.
+
+      iex> CodingAgentFramework.Hosts.copies(%{})
+      {:ok, %{max: 100, floor: 21_474_836_480}}
+      iex> CodingAgentFramework.Hosts.copies(%{copies_max: 30, copies_floor: 0})
+      {:ok, %{max: 30, floor: 0}}
+      iex> CodingAgentFramework.Hosts.copies(%{copies_max: 0})
+      {:refused, :copies_max}
+  """
+  @spec copies(map) :: {:ok, %{max: pos_integer, floor: non_neg_integer}} | {:refused, atom}
+  def copies(decl) do
+    max = Map.get(decl, :copies_max, @copies_max)
+    floor = Map.get(decl, :copies_floor, @copies_floor)
+
+    cond do
+      not (is_integer(max) and max > 0) -> {:refused, :copies_max}
+      not (is_integer(floor) and floor >= 0) -> {:refused, :copies_floor}
+      true -> {:ok, %{max: max, floor: floor}}
+    end
+  end
 
   @doc """
   The pool hosts among `decls`(the entries `start_link/1` takes): each one with `pool: true`,
@@ -445,7 +479,9 @@ defmodule CodingAgentFramework.Hosts do
       programs: programs,
       dir: decl.dir,
       env: Map.get(decl, :env, []),
-      ssh_env: Map.get(decl, :ssh_env, [])
+      ssh_env: Map.get(decl, :ssh_env, []),
+      # `init/1` refused bounds out of shape, so each entry has its own or the defaults.
+      copies: decl |> copies() |> elem(1)
     }
     |> Map.merge(postgres(decl))
   end
@@ -479,10 +515,19 @@ defmodule CodingAgentFramework.Hosts do
     s = Map.put(s, :facts, Keyword.get(opts, :facts, @facts))
 
     # An `awake` that is not a boolean would otherwise read as false, and the host would sleep.
-    case {bad_awake(decls), pool_hosts(decls)} do
-      {name, _} when is_binary(name) -> {:stop, {:refused, {:awake, name}}}
-      {nil, []} -> {:ok, s}
-      {nil, _pool} -> open_pool(s, opts)
+    # F-667: an entry's copy bounds out of shape stop the start, so each entry has its own.
+    bad_copies =
+      decls
+      |> Enum.sort()
+      |> Enum.find_value(fn {name, decl} ->
+        with {:refused, key} <- copies(decl), do: {name, key}, else: (_ -> nil)
+      end)
+
+    case {bad_awake(decls), bad_copies, pool_hosts(decls)} do
+      {name, _, _} when is_binary(name) -> {:stop, {:refused, {:awake, name}}}
+      {nil, {name, key}, _} -> {:stop, {:refused, {:copies, name, key}}}
+      {nil, nil, []} -> {:ok, s}
+      {nil, nil, _pool} -> open_pool(s, opts)
     end
   end
 

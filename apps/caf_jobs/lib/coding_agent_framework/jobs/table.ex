@@ -153,6 +153,25 @@ defmodule CodingAgentFramework.Jobs.Table do
       )
 
   @doc """
+  The copies of `host` a job may still run in, or fetch from, as `{project, copy}`: those of
+  its rows `asked`, `starting` or `running`. Eviction keeps each (F-667).
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "copies.db")
+      iex> alias CodingAgentFramework.Jobs.Table
+      iex> {:ok, db} = Table.open(path)
+      iex> row = %{id: "j1", host: "h", project: "p", name: "w", worktree: "/w", state: "asked"}
+      iex> Table.put(db, row)
+      iex> Table.put(db, %{row | id: "j2", name: "v", state: "exited"})
+      iex> Table.live_copies(db, "h")
+      [{"p", "w"}]
+  """
+  @spec live_copies(db, String.t()) :: [{String.t(), String.t()}]
+  def live_copies(db, host) do
+    where = "host = ?1 AND state IN ('asked', 'starting', 'running')"
+    for r <- Store.select(db, "jobs", [:project, :name], where, [host]), do: {r.project, r.name}
+  end
+
+  @doc """
   The row of key `key` that is not ended, or nil (F-576).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "key.db")

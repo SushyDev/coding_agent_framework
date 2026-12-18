@@ -2209,7 +2209,8 @@ defmodule CodingAgentFramework do
          fn _ ->
            {Copies,
             [dir: Config.path(c, "parts/copies"), programs: p, notify: notify] ++
-              [checkouts: checkouts(c), setups: setups(c)] ++ git(c)}
+              [checkouts: checkouts(c), setups: setups(c), in_use: &copies_in_use(c, &1)] ++
+              git(c)}
          end},
         {:jobs,
          fn pid ->
@@ -2344,6 +2345,22 @@ defmodule CodingAgentFramework do
       case Store.read_only(Config.path(c, file), table, [], read) do
         {:ok, rows} -> {:cont, {:ok, used ++ Enum.map(rows, label)}}
         refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  # F-667: the copies of `host` a job or service may still run in, each part's own rows read
+  # read-only, which eviction keeps. A read that fails is unknown, and the pass removes nothing.
+  defp copies_in_use(c, host) do
+    reads = [
+      {"parts/jobs/jobs.db", "jobs", &Jobs.Table.live_copies(&1, host)},
+      {"parts/services/services.db", "services", &Services.Table.live_copies(&1, host)}
+    ]
+
+    Enum.reduce_while(reads, {:ok, []}, fn {file, table, read}, {:ok, used} ->
+      case Store.read_only(Config.path(c, file), table, [], read) do
+        {:ok, copies} -> {:cont, {:ok, used ++ copies}}
+        {_refused, why} -> {:halt, {:unknown, {table, why}}}
       end
     end)
   end

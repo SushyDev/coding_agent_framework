@@ -159,6 +159,26 @@ defmodule CodingAgentFramework.Copies do
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
   @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
+  # A removal's host step (F-667, Evict.tla). $1..$3: sh, flock, the step under the lock; then
+  # mv, rm, the copy, its lock, the name it goes to. With nothing there it is done. The lock is
+  # taken at once or not at all, so the step begins by its call's deadline or never.
+  @remove_side "s=$1 f=$2 x=$3; shift 3; [ -e \"$3\" ] || [ -e \"$4\" ] || exit 0; " <>
+                 "\"$f\" -n -E 75 \"$4\" \"$s\" -c \"$x\" caf-copies \"$@\"; " <>
+                 "s=$?; [ \"$s\" = 75 ] && echo caf-copies: lock held >&2; exit \"$s\""
+  # Under the lock: one rename takes the copy out of every run's reach, a seed's glob
+  # `<project>/*/<tree>` included (F-662), and the lock file goes after it, so a later sync
+  # makes both anew.
+  @rename "v=$1 r=$2 d=$3 l=$4 g=$5; if [ -e \"$d\" ]; then \"$v\" -- \"$d\" \"$g\" || exit 1; " <>
+            "fi; exec \"$r\" -f -- \"$l\""
+  @lock_held "caf-copies: lock held"
+  # What the removals of a project renamed out goes, then `df` reads the free space, if given.
+  # $1..$4: rm, the project's folder, df or empty, the directory df reads.
+  @clear "r=$1 p=$2 k=$3 d=$4; \"$r\" -rf -- \"$p\"/.gone-* || exit 1; " <>
+           "[ -n \"$k\" ] || exit 0; exec \"$k\" -P -k \"$d\""
+  @remove_needs [:sh, :flock, :mv, :rm]
+  # The copies one eviction pass tries at most, so a host far over its bounds slows no run's
+  # sync for long; each later new copy's pass goes on.
+  @evict_batch 16
   # A tree's name in its group (F-611, F-615): one folder, never a nested checkout's `+…` name,
   # and one word, since a refusal names it in the run's one-line answer.
   @tree ~r/\A[A-Za-z0-9_][A-Za-z0-9._-]{0,249}\z/
@@ -181,8 +201,11 @@ defmodule CodingAgentFramework.Copies do
   another host copies there (F-358; without it, the host's file names no keys); `:homes`,
   the directories of this machine a copied value may not name (`Copies.GitConfig`);
   `:checkouts`, each project's checkout path, whose last folder names the project's own tree in
-  each of its groups (`own_tree/2`; without it, no project has one); and `:setups`, each
-  project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`).
+  each of its groups (`own_tree/2`; without it, no project has one); `:setups`, each
+  project's setup steps (F-617, `Copies.Setup`'s shape, already checked; `setup_of/2`); and
+  `:in_use`, a function of a host's name answering `{:ok, [{project, copy}]}`, the copies a
+  job or service may still run in, or `{:unknown, reason}` (F-667, `evict/4`; without it, no
+  copy is evicted).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -694,31 +717,236 @@ defmodule CodingAgentFramework.Copies do
   end
 
   @doc """
-  Removes the copy from its host, with its lock. It takes the copy's turn first, so it is
-  refused while a run holds it. An `rm` that ran and failed, as on a folder it may not change,
-  is refused `{:rm, status, output}` and the copy stays (F-323); a host that did not answer
-  (ssh's 255, or no exit) is `{:unknown, {:rm, answer}}`. Options: `:timeout` (ms).
+  Removes the copy from its host, with its lock (F-323, F-667, `model/tla/Evict.tla`). It
+  takes the copy's turn as a removal first, so it is refused `{:turn_held, holder, until}`
+  while a run holds it, and `{:project_busy, name}` while a run holds another copy of its
+  project on the host, whose push may seed from this one (F-662). The removal is one host step
+  under the copy's own lock, taken at once or not at all: the folder is renamed out of every
+  run's reach, `<project>/.gone-…`, and the lock file removed; then the renamed folder is
+  deleted, with any a cut removal of the project left. A lock held is refused `:locked`. A
+  `mv` that ran and failed is refused `{:rm, status, output}` and the copy stays; a host that
+  did not answer (ssh's 255, or no exit) is `{:unknown, {:rm, answer}}`, and the turn is kept
+  until the step can no longer begin. Options: `:timeout` (ms).
   """
   @spec remove(GenServer.server(), copy, keyword) ::
           {:ok, :removed} | {:refused, term} | {:unknown, term}
   def remove(copies, copy, opts) do
-    with {:ok, {path, lock}} <- place(copy),
-         {:ok, rm} <- Programs.fetch(copy.programs, :rm),
-         {:ok, :taken} <- take(copies, copy, @removal) do
-      case Shell.run(copy.programs.host, rm, ["-rf", "--", path, lock], opts) do
-        {:ok, %{status: 0}} ->
-          call(copies, {:delete, key(copy)})
+    timeout = Keyword.fetch!(opts, :timeout)
 
-        {:ok, %{status: status, output: out}} when status != 255 ->
-          give_back(copies, copy, @removal)
-          {:refused, {:rm, status, String.slice(out, -400, 400)}}
+    with {:ok, _} <- place(copy),
+         {:ok, _} <- Programs.take(copy.programs, @remove_needs),
+         {:ok, :taken} <- call(copies, {:take_removal, key(copy), nil}) do
+      case remove_taken(copies, copy, timeout) do
+        {:ok, :removed} = removed ->
+          clear(copy, nil, timeout)
+          removed
 
-        other ->
-          give_back(copies, copy, @removal)
-          {:unknown, {:rm, other}}
+        {kind, why, _until} ->
+          {kind, why}
+
+        not_begun ->
+          not_begun
       end
     end
   end
+
+  @doc """
+  Evicts copies of `copy`'s host, oldest last use first, for the run that holds `copy`'s turn
+  and has not synced it yet (F-667, `model/tla/Evict.tla`). Only a new copy evicts, one with no
+  last use: `{:ok, :not_new}` otherwise. `limits` is the host's `%{max: count, floor: bytes}`:
+  copies go while the host has more than `max` copies (`copy` counted) or less than `floor`
+  bytes free in its directory, read by the host's `df` after each removal. At most
+  16 copies are tried in one pass. Each goes as `remove/3` removes one, and is kept when:
+  its turn is held, a run holds another copy of its project (`{:project_busy, name}`), a job
+  or service may run in it (`:in_use`, read once its turn is taken), or its lock is held
+  (`:locked`). Options: `:timeout` (ms) of each host step.
+
+  Answers `{:ok, %{count: n, free: bytes, evicted: [{project, name}], kept: [%{project:,
+  name:, why:}], stop: why}}`, `stop` being `:within` (the bounds hold), `:none_left`,
+  `:batch`, or why the pass stopped early (`{:in_use, reason}`, `{:cut, name}`). `free` is
+  `{:unknown, reason}` when the host has no `df` or did not answer; the count still applies.
+  A removal of a copy of `copy`'s own project cut by a drop refuses the run `{:turn_held,
+  "copies:remove", until}`, a wait: its push may seed from that copy until then.
+
+      {:ok, %{evicted: [{"web", "old-fix"}], stop: :within}} =
+        Copies.evict(copies, copy, %{max: 20, floor: 10_737_418_240}, timeout: 60_000)
+  """
+  @spec evict(GenServer.server(), copy, %{max: pos_integer, floor: non_neg_integer}, keyword) ::
+          {:ok, map | :not_new} | {:refused, term} | {:unknown, term}
+  def evict(copies, copy, limits, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+
+    with {:ok, _} <- place(copy),
+         {:ok, %{in_use: in_use}} <- call(copies, :config),
+         {:ok, rows} when is_list(rows) <- call(copies, {:host_rows, key(copy)}) do
+      own = key(copy)
+      free = clear(copy, copy.project, timeout)
+      st = %{count: length(rows), free: free, evicted: [], kept: []}
+
+      candidates =
+        rows |> Enum.reject(&(row_key(&1) == own)) |> Enum.sort_by(&{&1.used || 0, &1.name})
+
+      pass(
+        copies,
+        %{copy: copy, limits: limits, in_use: in_use, timeout: timeout},
+        candidates,
+        st,
+        0
+      )
+    end
+  end
+
+  # Each candidate in turn while the host is over a bound; the run's own copy is never one.
+  defp pass(copies, p, candidates, st, tried) do
+    cond do
+      not over?(st, p.limits) -> {:ok, Map.put(st, :stop, :within)}
+      tried >= @evict_batch -> {:ok, Map.put(st, :stop, :batch)}
+      candidates == [] -> {:ok, Map.put(st, :stop, :none_left)}
+      true -> try_one(copies, p, candidates, st, tried)
+    end
+  end
+
+  defp try_one(copies, p, [row | rest], st, tried) do
+    target = %{programs: p.copy.programs, dir: p.copy.dir, project: row.project, name: row.name}
+
+    named =
+      &Map.update!(st, :kept, fn kept ->
+        kept ++ [%{project: row.project, name: row.name, why: &1}]
+      end)
+
+    case evict_one(copies, target, key(p.copy), p) do
+      {:ok, :removed} ->
+        free = clear(target, row.project, p.timeout)
+
+        st = %{
+          st
+          | count: st.count - 1,
+            free: free,
+            evicted: st.evicted ++ [{row.project, row.name}]
+        }
+
+        pass(copies, p, rest, st, tried + 1)
+
+      {:kept, why} ->
+        pass(copies, p, rest, named.(why), tried + 1)
+
+      {:stop, why} ->
+        {:ok, Map.put(named.(why), :stop, why)}
+
+      {:unknown, _why, until} when row.project == p.copy.project ->
+        {:refused, {:turn_held, @removal, until}}
+
+      {:unknown, why, _until} ->
+        {:ok, Map.put(named.(why), :stop, {:cut, row.name})}
+
+      {:refused, why} ->
+        pass(copies, p, rest, named.(why), tried + 1)
+
+      {:unknown, why} ->
+        {:ok, Map.put(named.(why), :stop, why)}
+    end
+  end
+
+  defp over?(%{count: count, free: free}, %{max: max, floor: floor}),
+    do: count > max or (is_integer(free) and free < floor)
+
+  # The turn first, then whether a job or service may run there: a run starts only under the
+  # turn, and its row is written before it takes it (Evict.tla's EvictCheck).
+  defp evict_one(_copies, _target, _own, %{in_use: nil}), do: {:stop, {:in_use, :none}}
+
+  defp evict_one(copies, target, own, p) do
+    with {:ok, :taken} <- call(copies, {:take_removal, key(target), own}) do
+      case p.in_use.(target.programs.host.name) do
+        {:ok, used} ->
+          if {target.project, target.name} in used,
+            do: give_back_kept(copies, target, :in_use),
+            else: remove_taken(copies, target, p.timeout) |> kept_on_refusal()
+
+        {:unknown, why} ->
+          give_back(copies, target, @removal)
+          {:stop, {:in_use, why}}
+      end
+    else
+      {:refused, why} -> {:kept, why}
+      {:unknown, why} -> {:stop, why}
+    end
+  end
+
+  defp give_back_kept(copies, copy, why) do
+    give_back(copies, copy, @removal)
+    {:kept, why}
+  end
+
+  defp kept_on_refusal({:refused, why, _until}), do: {:kept, why}
+  defp kept_on_refusal(other), do: other
+
+  # The removal holds the turn: its row reads `syncing` until `until`, by when its host step
+  # has run or can no longer begin (it takes the lock at once or not at all). Removed deletes
+  # the row; refused frees the turn; a cut keeps it, `cut`, until `until`.
+  defp remove_taken(copies, copy, timeout) do
+    until = System.os_time(:millisecond) + timeout
+
+    with {:ok, _} <- call(copies, {:begin_removal, key(copy), until}) do
+      case rename_out(copy, timeout) do
+        :removed ->
+          with {:ok, :removed} <- call(copies, {:delete, key(copy)}), do: {:ok, :removed}
+
+        {kind, why} ->
+          how = if kind == :refused, do: :free, else: :cut
+          call(copies, {:finish, key(copy), @removal, how, nil, :keep})
+          {kind, why, until}
+      end
+    end
+  end
+
+  defp rename_out(copy, timeout) do
+    {:ok, {path, lock}} = place(copy)
+    %{sh: sh, flock: flock, mv: mv, rm: rm} = copy.programs.paths
+    unique = "#{System.os_time(:millisecond)}-#{System.unique_integer([:positive])}"
+    gone = Path.join(Path.dirname(path), ".gone-#{copy.name}-#{unique}")
+    args = ["-c", @remove_side, "caf-copies", sh, flock, @rename, mv, rm, path, lock, gone]
+
+    case Shell.run(copy.programs.host, sh, args, timeout: timeout) do
+      {:ok, %{status: 0}} ->
+        :removed
+
+      {:ok, %{status: 75, output: out}} ->
+        if out =~ @lock_held, do: {:refused, :locked}, else: {:refused, {:rm, 75, out}}
+
+      {:ok, %{status: s, output: out}} when s != 255 ->
+        {:refused, {:rm, s, String.slice(out, -400, 400)}}
+
+      other ->
+        {:unknown, {:rm, other}}
+    end
+  end
+
+  # Deletes what removals of `project` renamed out, then reads the host's free bytes with `df`,
+  # when it has one. With `project` nil, only the copy's own project folder is cleared.
+  defp clear(copy, project, timeout) do
+    {:ok, {path, _lock}} = place(%{copy | project: project || copy.project})
+    df = Map.get(copy.programs.paths, :df, "")
+    args = ["-c", @clear, "caf-copies", copy.programs.paths.rm, Path.dirname(path), df, copy.dir]
+
+    case Shell.run(copy.programs.host, copy.programs.paths.sh, args, timeout: timeout) do
+      {:ok, %{status: 0}} when df == "" -> {:unknown, {:no_program, :df}}
+      {:ok, %{status: 0, output: out}} -> df_free(out)
+      other -> {:unknown, {:df, other}}
+    end
+  end
+
+  # POSIX `df -P -k`'s last line: the device, its 1024-byte blocks, used, available, ...
+  defp df_free(out) do
+    with [line | _] <- out |> String.split("\n", trim: true) |> Enum.reverse(),
+         [_dev, _blocks, _used, avail | _] <- String.split(line),
+         {n, ""} <- Integer.parse(avail) do
+      n * 1024
+    else
+      _ -> {:unknown, {:df, String.slice(out, -400, 400)}}
+    end
+  end
+
+  defp row_key(row), do: {row.host, row.project, row.name}
 
   # A cut sync's turn waits for its host side; a free one (nothing of it is left on the host,
   # such as a host side that said it never took the lock) goes back at once.
@@ -932,7 +1160,7 @@ defmodule CodingAgentFramework.Copies do
       git = %{git_config: Keyword.get(opts, :git_config), homes: Keyword.get(opts, :homes, [])}
       checkouts = Keyword.get(opts, :checkouts, %{})
       state = %{db: db, local: local, dir: dir, shim: shim, notify: notify, checkouts: checkouts}
-      state = Map.put(state, :setups, Keyword.get(opts, :setups, %{}))
+      state = Map.merge(state, %{setups: Keyword.get(opts, :setups, %{}), in_use: opts[:in_use]})
       # `watched`: each held turn's key to the monitor of its holder's process and its run;
       # `ended`: a holder's end whose write met a busy store, settled at the copy's next take.
       state = Map.merge(state, %{watched: %{}, ended: %{}})
@@ -961,19 +1189,77 @@ defmodule CodingAgentFramework.Copies do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request(:config, _from, s),
-    do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes])}, s}
+    do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes, :in_use])}, s}
 
   defp handle_request(:turns, _from, s), do: {:reply, Table.all(s.db), s}
 
+  # F-667 (Evict.tla's TakeGuard): a run's push may seed from any copy of its project on the
+  # host (F-662), so no copy of the project is taken while a removal holds one; it waits.
   defp handle_request({:take, key, run}, {pid, _}, s) do
     s = settle_ended(s, key)
     row = Table.get(s.db, key)
+    removing = Enum.find(siblings(s.db, key), &(&1.holder == @removal and not free?(&1)))
 
-    if free?(row) do
-      put(s, key, %{holder: run, state: "taken", sent: row && row.sent})
-      {:reply, {:ok, :taken}, watch(s, key, run, pid)}
-    else
-      {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
+    cond do
+      not free?(row) ->
+        {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
+
+      removing ->
+        {:reply, {:refused, {:turn_held, @removal, held_until(removing)}}, s}
+
+      true ->
+        put(s, key, %{holder: run, state: "taken", sent: row && row.sent, used: row && row.used})
+        {:reply, {:ok, :taken}, watch(s, key, run, pid)}
+    end
+  end
+
+  # A removal's take (Evict.tla's EvictGuard): the copy is free, and no run holds another copy
+  # of its project on the host, but `evictor`'s, which syncs only once its eviction ends.
+  defp handle_request({:take_removal, key, evictor}, {pid, _}, s) do
+    s = settle_ended(s, key)
+    row = Table.get(s.db, key)
+
+    busy =
+      Enum.find(
+        siblings(s.db, key),
+        &(row_key(&1) != evictor and &1.holder != @removal and not free?(&1))
+      )
+
+    cond do
+      not free?(row) ->
+        {:reply, {:refused, {:turn_held, row.holder, held_until(row)}}, s}
+
+      busy ->
+        {:reply, {:refused, {:project_busy, busy.name}}, s}
+
+      true ->
+        put(s, key, %{
+          holder: @removal,
+          state: "taken",
+          sent: row && row.sent,
+          used: row && row.used
+        })
+
+        {:reply, {:ok, :taken}, watch(s, key, @removal, pid)}
+    end
+  end
+
+  # The removal's host step is sent: its turn reads `syncing` until `until`, and a cut keeps it.
+  defp handle_request({:begin_removal, key, until}, {pid, _}, s) do
+    s
+    |> with_turn(key, @removal, ["taken"], fn row ->
+      put(s, key, %{row | state: "syncing", until: until})
+      {:ok, :begun}
+    end)
+    |> watch_on_ok(key, @removal, pid)
+  end
+
+  # Every copy of the host, for an eviction, unless `key`'s copy has a last use: only a new
+  # copy evicts.
+  defp handle_request({:host_rows, {host, _, _} = key}, _from, s) do
+    case Table.get(s.db, key) do
+      %{used: used} when is_integer(used) -> {:reply, {:ok, :not_new}, s}
+      _ -> {:reply, {:ok, Table.of_host(s.db, host)}, s}
     end
   end
 
@@ -1022,12 +1308,12 @@ defmodule CodingAgentFramework.Copies do
     |> with_turn(key, run, ["syncing"], fn row ->
       case how do
         :synced when current == :keep ->
-          put(s, key, %{row | state: "synced"})
+          put(s, key, %{row | state: "synced", used: now()})
 
         :synced ->
           {_previous, others} = sent(row.sent, tree)
           sent = Enum.join(others ++ in_tree(tree, current), <<0>>)
-          put(s, key, %{row | state: "synced", sent: sent})
+          put(s, key, %{row | state: "synced", sent: sent, used: now()})
 
         :cut ->
           put(s, key, %{row | state: "cut"})
@@ -1042,7 +1328,7 @@ defmodule CodingAgentFramework.Copies do
   # A start being sent is kept at its holder's end, so its holder's end changes nothing: the
   # watch from the take or the last step stays, and finds the row `starting`.
   defp handle_request({:starting, key, run}, _from, s),
-    do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting"}))
+    do: with_turn(s, key, run, ["synced"], &put(s, key, %{&1 | state: "starting", used: now()}))
 
   defp handle_request({:give_back, key, run}, _from, s) do
     s
@@ -1055,7 +1341,7 @@ defmodule CodingAgentFramework.Copies do
 
   defp handle_request({:delete, key}, _from, s) do
     s
-    |> with_turn(key, @removal, ["taken"], fn _ ->
+    |> with_turn(key, @removal, ["taken", "syncing"], fn _ ->
       delete(s, key)
       {:ok, :removed}
     end)
@@ -1176,6 +1462,12 @@ defmodule CodingAgentFramework.Copies do
   # run holds between its steps frees when that run gives it back, at no time known here.
   defp held_until(%{state: state, until: until}) when state in ~w(syncing cut), do: until
   defp held_until(_row), do: nil
+
+  # The other copies of `key`'s project on its host.
+  defp siblings(db, {host, project, _name} = key),
+    do: for(r <- Table.of_host(db, host), r.project == project, row_key(r) != key, do: r)
+
+  defp now, do: System.os_time(:millisecond)
 
   # A cut sync's turn is free once its host side can no longer take the lock. So is one still
   # `syncing` past its `until` (F-652): every side was sent before `until` less its lock wait.

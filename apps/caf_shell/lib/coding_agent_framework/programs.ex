@@ -72,6 +72,7 @@ defmodule CodingAgentFramework.Programs do
           | :head
           | :mkdir
           | :mkfifo
+          | :df
           | :nc
           | :wc
           | :lsof
@@ -112,6 +113,7 @@ defmodule CodingAgentFramework.Programs do
     :head,
     :mkdir,
     :mkfifo,
+    :df,
     :nc,
     :wc,
     :lsof,

@@ -28,6 +28,7 @@ let
   #   - id: the OS user's name, which bin/caf-login sets as USER (F-173's new-2).
   #   - nice: what starts each held program and heavy run at its class's CPU niceness (F-312).
   #   - locale: whether a host has the UTF-8 locale its commands run in (`locale charmap`, F-332).
+  #   - df: the free space of a host's directory, which a copy eviction reads (F-667).
   #   - postgres, initdb, psql: the server a test runs as a pool host's own, in its own
   #     directory, which a run's database is cloned in (F-372). Tests only.
   #   - tlc and java: TLA+ checks of model/tla (bin/check-model). Development only.
@@ -63,6 +64,7 @@ let
     CHOWN = lib.getExe' pkgs.coreutils "chown";
     SYNC = lib.getExe' pkgs.coreutils "sync";
     MKFIFO = lib.getExe' pkgs.coreutils "mkfifo";
+    DF = lib.getExe' pkgs.coreutils "df";
     STTY = lib.getExe' pkgs.coreutils "stty";
     ECHO = lib.getExe' pkgs.coreutils "echo";
     SLEEP = lib.getExe' pkgs.coreutils "sleep";

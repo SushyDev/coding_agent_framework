@@ -59,6 +59,8 @@ defmodule CodingAgentFramework.Copies.Held do
   the `Copies` server. `run` names the copy's turn; `name` the socket. On a host reached over
   ssh, that environment ends with `Copies.git_env/1` (F-358), in place of any of its names the
   entry gives, so a program held there reads this machine's git config.
+  An entry may name `copies`, its host's `%{max: count, floor: bytes}` (F-667): `ready/4` then
+  evicts copies of the host before it syncs a new copy.
 
   A host whose entry is `%{hosts: server}` is read from that `CodingAgentFramework.Hosts` in
   `mode`: `:place` for new work, which finds the host's programs within `timeout` and answers
@@ -92,7 +94,8 @@ defmodule CodingAgentFramework.Copies.Held do
          dir: kind_dir,
          base: Path.join(kind_dir, where.name),
          name: where.name,
-         run: where.run
+         run: where.run,
+         evict: Map.get(on, :copies)
        }}
     end
   end
@@ -220,6 +223,14 @@ defmodule CodingAgentFramework.Copies.Held do
   (`ctx.env`), under the group's turn and lock, and is skipped when its marker holds the
   digest. The first step refused refuses the run `{:refused, {:setup, tree, reason}}`, handed
   to `refused` first, and nothing starts.
+
+  Eviction (F-667, `model/tla/Evict.tla`): with the host's `copies` limits in the context, a
+  new copy's run evicts copies of its host once it holds the turn and before any tree is
+  synced (`Copies.evict/4`, each host step within `:sync_timeout`), so its own push never
+  seeds from a copy being removed. The pass's outcome is the answer's `evict` (`:none` without
+  limits); a pass that removed nothing never refuses the run. A cut removal of a copy of the
+  run's project refuses it `{:turn_held, "copies:remove", until}`, handed to `refused` first,
+  and the turn goes back.
   """
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -228,12 +239,26 @@ defmodule CodingAgentFramework.Copies.Held do
     beside = Keyword.get(opts, :beside, [])
 
     with {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
+         {:ok, evicted} <- evict(ctx, Keyword.get(opts, :sync_timeout, 60_000), refused),
          :ok <- siblings(ctx, beside, copy_opts(opts), refused),
          {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
          :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          :ok <- Copies.starting(ctx.copies, ctx.copy, ctx.run),
-         do: {:ok, synced}
+         do: {:ok, Map.put(synced, :evict, evicted)}
+  end
+
+  defp evict(%{evict: nil}, _timeout, _refused), do: {:ok, :none}
+
+  defp evict(ctx, timeout, refused) do
+    case Copies.evict(ctx.copies, ctx.copy, ctx.evict, timeout: timeout) do
+      {:ok, outcome} ->
+        {:ok, outcome}
+
+      other ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        refuse(refused, other)
+    end
   end
 
   @doc """
