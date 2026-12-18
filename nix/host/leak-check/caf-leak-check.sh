@@ -24,7 +24,7 @@ UNSTABLE='PWD OLDPWD SHLVL _ RANDOM SECONDS EPOCHSECONDS EPOCHREALTIME'
 # What Hosts.needs/1 lists, what the module adds to the framework's profile, and the programs of
 # its database and network: none may start to resolve, or resolve elsewhere, for this user.
 PROGRAMS='sh mkdir rm flock rsync git dtach env ps kill sleep tail head wc nc locale mv
-systemd-run tmux curl bash psql postgres initdb pg_ctl wg wg-quick'
+systemd-run systemctl tmux curl bash psql postgres initdb pg_ctl wg wg-quick'
 
 # Files a user's shell, git, ssh and editor read, in the home and the system's own.
 HOME_FILES='.profile .bashrc .bash_profile .bash_login .bash_logout .inputrc .zshenv .zprofile

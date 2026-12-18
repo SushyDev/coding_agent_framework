@@ -36,12 +36,15 @@ defmodule CodingAgentFramework.Holder do
   one host never share a unit (`unit/2`). A `systemd-run` that fails refuses the start: a unit
   of that name still loaded (a process of the name's last start still runs in it) as
   `{:refused, {:scope_loaded, unit}}`, any other failure (no user bus, say) as
-  `{:refused, {:scope, output}}`. It never falls back to a start without a scope, and it never
-  stops the loaded unit.
+  `{:refused, {:scope, output}}`. It never falls back to a start without a scope, and `hold/4`
+  never stops the loaded unit: a caller settles it first with
+  `CodingAgentFramework.Holder.Process.settle_scope/3`, which stops it only when its agent is
+  provably gone (F-695).
 
       iex> host = CodingAgentFramework.Host.local("box", "/run/bin/kill", scope: :systemd_user)
       iex> paths = %{dtach: "/run/bin/dtach", sh: "/run/bin/sh", env: "/run/bin/env",
-      ...>   rm: "/run/bin/rm", systemd_run: "/usr/bin/systemd-run"}
+      ...>   rm: "/run/bin/rm", systemd_run: "/usr/bin/systemd-run",
+      ...>   systemctl: "/usr/bin/systemctl"}
       iex> {:ok, programs} = CodingAgentFramework.Programs.new(host, paths)
       iex> {:ok, holder} = CodingAgentFramework.Holder.new(programs, "/tmp/agents")
       iex> CodingAgentFramework.Holder.hold_argv(holder, "alpha", ["/run/bin/claude"], [])
@@ -70,6 +73,7 @@ defmodule CodingAgentFramework.Holder do
     :env,
     :rm,
     systemd_run: nil,
+    systemctl: nil,
     caffeinate: nil,
     timeout: 5_000
   ]
@@ -82,6 +86,7 @@ defmodule CodingAgentFramework.Holder do
           env: String.t(),
           rm: String.t(),
           systemd_run: String.t() | nil,
+          systemctl: String.t() | nil,
           caffeinate: String.t() | nil,
           timeout: pos_integer
         }
@@ -119,8 +124,8 @@ defmodule CodingAgentFramework.Holder do
 
   @doc """
   A holder of sockets in `dir` on the host of `programs`, which must name its dtach, sh, env and
-  rm, its systemd_run on a host whose `scope` is `:systemd_user`, and its caffeinate on an
-  `awake` host. Nothing runs. Option: `:timeout` (ms per shell run, default 5 s).
+  rm, its systemd_run and systemctl on a host whose `scope` is `:systemd_user`, and its
+  caffeinate on an `awake` host. Nothing runs. Option: `:timeout` (ms per shell run, default 5 s).
   """
   @spec new(Programs.t(), String.t(), keyword) :: {:ok, t} | {:refused, {:no_program, list}}
   def new(%Programs{host: host} = programs, dir, opts \\ []) do
@@ -129,7 +134,7 @@ defmodule CodingAgentFramework.Holder do
          do: {:ok, struct!(__MODULE__, [host: host, dir: dir] ++ Map.to_list(paths) ++ opts)}
   end
 
-  defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run]
+  defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run, :systemctl]
   defp scoped(%Host{scope: :none}), do: []
 
   @doc "The `{host, dir}` that names this holder."

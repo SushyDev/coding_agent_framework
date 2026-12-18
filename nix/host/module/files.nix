@@ -12,7 +12,7 @@ let
   # rm), the records (ps, kill, sleep), the logs (tail, head, wc), a service's port wait (nc),
   # the locale check (locale) and the git config write (head, mv). coreutils brings env, mv,
   # head, mkdir, rm, kill, sleep, tail, wc, cat, mkfifo, nice, df and uname. The programs that must be
-  # the system's own (`systemd-run` on NixOS, `sysctl` and `caffeinate` on macOS) are linked in by `systemPrograms`,
+  # the system's own (`systemd-run` and `systemctl` on NixOS, `sysctl` and `caffeinate` on macOS) are linked in by `systemPrograms`,
   # and the server's tools and wg join when their options are on, so the profile is all the
   # user's `PATH` holds (F-383).
   programs = [

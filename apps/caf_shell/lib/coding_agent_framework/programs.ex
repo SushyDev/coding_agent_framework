@@ -8,7 +8,8 @@ defmodule CodingAgentFramework.Programs do
   (`ssh-keygen`, which git signs and checks a commit with, `CodingAgentFramework.ToolHome`),
   sysctl (macOS's memory-pressure level, the `Scheduler`'s pressure there), systemd_run
   (`systemd-run`, which starts a held process in its own scope on a host whose `scope` is
-  `:systemd_user`, `CodingAgentFramework.Host`), and nice, which starts each held program and
+  `:systemd_user`, `CodingAgentFramework.Host`) and systemctl (which reads and stops such a
+  scope, `CodingAgentFramework.Holder.Process.settle_scope/3`), and nice, which starts each held program and
   heavy run at its class's CPU niceness (F-312, `CodingAgentFramework.Holder.Process`), and
   locale, which tells whether a host has the locale its commands run in (F-332), and id, which
   tells which user the tree runs as (F-467, `CodingAgentFramework.Home.Owner`), and caffeinate,
@@ -80,6 +81,7 @@ defmodule CodingAgentFramework.Programs do
           | :ssh_keygen
           | :sysctl
           | :systemd_run
+          | :systemctl
           | :nice
           | :locale
           | :id
@@ -121,6 +123,7 @@ defmodule CodingAgentFramework.Programs do
     :ssh_keygen,
     :sysctl,
     :systemd_run,
+    :systemctl,
     :nice,
     :locale,
     :id,

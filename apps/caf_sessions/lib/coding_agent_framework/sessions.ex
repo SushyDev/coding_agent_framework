@@ -2206,10 +2206,15 @@ defmodule CodingAgentFramework.Sessions do
   # Held: held, or unknown (a process may have started), and the start waits for the file
   # either way; ViewerOpened then leaves the call waiting. Only a refusal ends it here.
   defp hold_and_view(state, name, %{row: row} = pending) do
-    case hold(state, pending.way, name, row.cwd) do
+    case settled_hold(state, pending, name, row.cwd) do
       {:refused, reason} = refused ->
         write(state, row, status: "refused", reason: reason)
         done(state, name, pending, refused)
+
+      # Nothing was held: the scope's read or its stop did not answer clearly (F-695).
+      {:unknown, reason} = unknown ->
+        write(state, row, status: "refused", reason: {:scope_unknown, reason})
+        done(state, name, pending, unknown)
 
       :held ->
         written = write_first(state, pending.way)
@@ -4443,6 +4448,23 @@ defmodule CodingAgentFramework.Sessions do
 
   defp viewer_command(_state, %{role: "delegate"}), do: {:refused, {:missing, :session_id}}
   defp viewer_command(state, %{socket: socket}), do: Holder.viewer_argv(state.holder, socket)
+
+  # A start and a resume settle the name's scope before the hold (F-695, `model/tla/Scope.tla`):
+  # a unit an ended agent's children kept loaded is stopped, and what was in it is noted on the
+  # call's act. A refusal or an unknown of the settle holds nothing.
+  defp settled_hold(state, pending, name, cwd) do
+    case Holder.Process.settle_scope(state.procs, name) do
+      {:ok, {:stopped, stopped}} ->
+        if pending[:act], do: Acts.note(state.acts, pending.act, :scope_stopped, stopped)
+        hold(state, pending.way, name, cwd)
+
+      {:ok, _} ->
+        hold(state, pending.way, name, cwd)
+
+      other ->
+        other
+    end
+  end
 
   # A delegate's directory and FIFO come before its hold: a follow that fails holds nothing. The
   # program starts at its kind's niceness, so all it runs inherits it (F-312).

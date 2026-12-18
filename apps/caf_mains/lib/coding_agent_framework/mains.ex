@@ -298,17 +298,20 @@ defmodule CodingAgentFramework.Mains do
   state refuses takes no claim: a `:resume` is refused `{:not_stopped, status}` unless the
   session's process ended (`stopped`) with a session id to take up, as `resume_main/3` refuses
   it. A row `refused` is taken up too when the hold refused its start or resume before any
-  process ran, its reason `{:scope_loaded, unit}` or `{:scope, output}` (F-692): its state's
-  `session_id` is then the id that resume was given, from the row's `resume` column, and
-  `resume_main/3` checks that its transcript is on the row's account. A start under way or a
-  move is the resume's to meet when it acts. An `:interrupt` is
-  refused `:gone` unless its agent row is `running`, as a delegate's whose process is gone. An
-  answer's request is checked against `held` by its caller.
+  process ran, its reason `{:scope_loaded, unit}`, `{:scope, output}` (F-692) or
+  `{:scope_unknown, reason}` (F-695): its state's `session_id` is then the id that resume was
+  given, from the row's `resume` column, and `resume_main/3` checks that its transcript is on
+  the row's account. A start under way or a move is the resume's to meet when it acts. An
+  `:interrupt` is refused `:gone` unless its agent row is `running`, as a delegate's whose
+  process is gone. An answer's request is checked against `held` by its caller.
 
       Mains.fix_check(:resume, %{status: "declared", session_id: nil})
       #=> {:refused, {:not_stopped, "declared"}}
       Mains.fix_check(:resume, %{status: "refused", session_id: "s1",
         reason: ~s(["scope_loaded","caf-0a1b-app-main"])})
+      #=> :ok
+      Mains.fix_check(:resume, %{status: "refused", session_id: "s1",
+        reason: ~s(["scope_unknown",["scope_record","-"]])})
       #=> :ok
   """
   @spec fix_check(atom | tuple, map) :: :ok | {:refused, term}
@@ -324,10 +327,11 @@ defmodule CodingAgentFramework.Mains do
 
   # F-692: the reasons of a refused start or resume that leave its conversation to take up.
   # The hold refused it before any process ran: the name's last scope unit still loaded
-  # (`{:scope_loaded, unit}`), or the scope not started otherwise (`{:scope, output}`). Not
+  # (`{:scope_loaded, unit}`), the scope not started otherwise (`{:scope, output}`), or its
+  # settle could not read the unit (`{:scope_unknown, reason}`, F-695). Not
   # `{:live, name}`: a process holds the name's socket. The row keeps the reason as JSON text.
   defp held_back?(reason) when is_binary(reason),
-    do: String.starts_with?(reason, [~s(["scope_loaded",), ~s(["scope",)])
+    do: String.starts_with?(reason, [~s(["scope_loaded",), ~s(["scope",), ~s(["scope_unknown",)])
 
   defp held_back?(_reason), do: false
 
