@@ -639,6 +639,21 @@ defmodule CodingAgentFramework do
     end
   end
 
+  @doc """
+  One tidy pass over the worktrees of the running instance named `instance` (F-689,
+  `Sessions.tidy/2`, whose options it takes): a dry run by default, which lists each tree it
+  would remove and each it keeps, with the reason; `dry: false` removes. `scope: :all` reads
+  every folder under the worktrees root, a row long gone or none, for a one-time sweep. The
+  operator's act of the same name is `CodingAgentFramework.Operator.tidy_worktrees/2`.
+
+      {:ok, [%{path: _, verdict: {:remove, :landed}} | _]} =
+        CodingAgentFramework.tidy_worktrees("a", scope: :all, cap: 1000)
+  """
+  @spec tidy_worktrees(String.t(), keyword) :: {:ok, [map]} | {:refused, term} | {:unknown, term}
+  def tidy_worktrees(instance, opts \\ []) do
+    with {:ok, sessions} <- tree_part(instance, :sessions), do: Sessions.tidy(sessions, opts)
+  end
+
   defp tree_part(instance, key) do
     with {:ok, sup} <- tree(instance) do
       case parts(sup) do
@@ -1878,6 +1893,8 @@ defmodule CodingAgentFramework do
              # One viewer size for the first open and the healer's reopen (F-188's new-2).
              # A main session's class is `main`, a delegate's `delegate`, as their leases' are.
              # A screen that shows the login lost marks its account, from a look's task (F-563).
+             # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
+             # repository, trunk and remote.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -1896,6 +1913,10 @@ defmodule CodingAgentFramework do
              waiter: %{port: c.ports.intake, secret: w.secret},
              acts: pid.(:acts),
              uses: &worktree_uses(c, &1),
+             heavy: fn -> heavy_held(c) end,
+             projects: &tidy_project(c, &1),
+             tidy: c.tidy.at,
+             tidy_cap: c.tidy.cap,
              copies: &worktree_copies(c, %{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
              size: c.viewer
            }
@@ -2363,6 +2384,25 @@ defmodule CodingAgentFramework do
         {_refused, why} -> {:halt, {:unknown, {table, why}}}
       end
     end)
+  end
+
+  # F-689: a heavy run holds its lease (`Scheduler.Table.unreleased/1`, read-only): refused with
+  # their ids, so the tidy pass waits for the next ask.
+  defp heavy_held(c) do
+    read = fn db -> for %{class: "heavy", id: id} <- Scheduler.Table.unreleased(db), do: id end
+
+    case Store.read_only(Config.path(c, "caf.db"), "leases", [], read) do
+      {:ok, []} -> :ok
+      {:ok, ids} -> {:refused, {:held, ids}}
+      other -> other
+    end
+  end
+
+  defp tidy_project(c, project) do
+    with {:ok, data} <- Map.fetch(c.projects, project),
+         %{repo: repo} = p when is_binary(repo) <- Mains.project(c.home, project, data),
+         do: {:ok, p},
+         else: (_ -> {:refused, {:no_project, project}})
   end
 
   # F-323: a swept tree's copies on every host, each removed by the sweep as an act of its own,

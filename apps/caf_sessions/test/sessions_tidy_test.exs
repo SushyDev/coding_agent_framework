@@ -1,0 +1,274 @@
+defmodule CodingAgentFramework.SessionsTidyTest do
+  @moduledoc """
+  The tidy pass (F-689, `Worktree.tla`): an ended delegate's worktree is removed with no
+  release once it is clean and its head is landed or pushed, and a pass over every folder under
+  the worktrees root does the same for a tree whose row is gone. On a real git repository with
+  a bare remote in this test's own directory, and the interactive stand-in for Claude Code. A
+  heavy run's lease is a real `Scheduler`'s. Each test waits on acts settling, never a sleep.
+  """
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Acts, Scheduler, Sessions, SessionsSetup}
+  alias CodingAgentFramework.Sessions.Table
+
+  setup {SessionsSetup, :sessions}
+
+  setup ctx do
+    {remote, repo} = {Path.join(ctx.dir, "remote.git"), Path.join(ctx.dir, "repo")}
+    git!(ctx, ["init", "-q", "--bare", "-b", "main", remote])
+    git!(ctx, ["init", "-q", "-b", "main", repo])
+    File.write!(Path.join(repo, ".gitignore"), "built.log\n")
+    File.write!(Path.join(repo, "a.txt"), "one\ntwo\nthree\n")
+    git!(ctx, ["-C", repo, "add", "."])
+    commit!(ctx, repo, "init")
+    git!(ctx, ["-C", repo, "remote", "add", "origin", remote])
+    git!(ctx, ["-C", repo, "push", "-q", "origin", "main"])
+    {root, 0} = System.cmd(program!(:sh), ["-c", ~S(cd -- "$1" && pwd -P), "sh", ctx.dir])
+
+    acts =
+      start_supervised!(
+        {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "t", host: "test", instance: "a"}
+      )
+
+    scheduler =
+      start_supervised!(
+        {Scheduler,
+         db: Path.join(ctx.dir, "leases.db"),
+         host: "test",
+         resources: %{"slot" => 1},
+         holders: %{"work" => fn _ -> :live end},
+         queue_bound: 4,
+         max_wait: 60_000}
+      )
+
+    project = %{repo: repo, trunk: "main", remote: "origin"}
+
+    opts = [
+      acts: acts,
+      uses: fn _ -> {:ok, []} end,
+      projects: fn "app" -> {:ok, project} end,
+      heavy: fn -> heavy_held(scheduler) end
+    ]
+
+    spec = {Sessions, Keyword.merge(ctx.opts, opts)}
+    sessions = start_supervised!(Supervisor.child_spec(spec, id: :tidy, restart: :temporary))
+
+    {:ok,
+     repo: repo,
+     root: Path.join(String.trim(root), "worktrees/app"),
+     acts: acts,
+     scheduler: scheduler,
+     tidy: sessions}
+  end
+
+  # The app's read: a heavy run's lease granted and not released refuses the pass.
+  defp heavy_held(scheduler) do
+    case for(
+           %{class: "heavy", outcome: "granted", released_at: nil} = l <-
+             Scheduler.leases(scheduler),
+           do: l.id
+         ) do
+      [] -> :ok
+      ids -> {:refused, {:held, ids}}
+    end
+  end
+
+  test "landed and clean: a dry run names it, the pass removes it, its branch stays", ctx do
+    path = ended!(ctx, "t1", "unit/one")
+    head = commit_in!(ctx, path, "b.txt")
+    git!(ctx, ["-C", path, "push", "-q", "origin", "HEAD:main"])
+
+    assert {:ok, [%{path: ^path, verdict: {:remove, :landed}}]} = Sessions.tidy(ctx.tidy)
+    assert File.exists?(path)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "remove_worktree")
+
+    assert {:ok, [%{verdict: {:queued, :landed}}]} = Sessions.tidy(ctx.tidy, dry: false)
+    assert {:ok, [act]} = settled(ctx, 1)
+    assert %{actor: "framework", target: "t1", outcome: "verified"} = act
+    # The setup's build output is ignored, and the act names it as removed with the tree.
+    assert %{"why" => "nothing to lose", "ignored" => ["built.log"]} = JSON.decode!(act.detail)
+    refute File.exists?(path)
+    assert String.trim(git!(ctx, ["-C", ctx.repo, "rev-parse", "unit/one"])) == head
+    assert {:ok, [%{act: "tidy_worktrees"}]} = Acts.rows(ctx.acts, act: "tidy_worktrees")
+  end
+
+  test "squash-landed: trunk holds the branch's changes in another commit, and moved on", ctx do
+    path = ended!(ctx, "t2", "unit/two")
+    commit_in!(ctx, path, "b.txt")
+    commit_in!(ctx, path, "c.txt")
+
+    # The squash merge lands on the remote trunk, then trunk changes a file the branch did not.
+    clone = Path.join(ctx.dir, "landing")
+    git!(ctx, ["clone", "-q", Path.join(ctx.dir, "remote.git"), clone])
+    git!(ctx, ["-C", clone, "fetch", "-q", ctx.repo, "unit/two"])
+    git!(ctx, ["-C", clone, "merge", "-q", "--squash", "FETCH_HEAD"])
+    commit!(ctx, clone, "squash")
+    File.write!(Path.join(clone, "a.txt"), "one\ntwo\nthree\nfour\n")
+    commit!(ctx, clone, "later", ["-a"])
+    git!(ctx, ["-C", clone, "push", "-q", "origin", "main"])
+    git!(ctx, ["-C", ctx.repo, "fetch", "-q", "origin"])
+
+    head = String.trim(git!(ctx, ["-C", path, "rev-parse", "HEAD"]))
+    refute git_ok?(ctx, ["-C", ctx.repo, "merge-base", "--is-ancestor", head, "origin/main"])
+    assert {:ok, [%{verdict: {:remove, :landed}}]} = Sessions.tidy(ctx.tidy)
+  end
+
+  test "pushed and not landed: removed, since the remote and the branch keep it", ctx do
+    path = ended!(ctx, "t3", "unit/three")
+    commit_in!(ctx, path, "b.txt")
+    git!(ctx, ["-C", path, "push", "-q", "origin", "HEAD:refs/heads/unit/three"])
+
+    assert {:ok, [%{verdict: {:queued, :pushed}}]} = Sessions.tidy(ctx.tidy, dry: false)
+    assert {:ok, [%{target: "t3", outcome: "verified"}]} = settled(ctx, 1)
+    refute File.exists?(path)
+  end
+
+  test "unpushed commits and a dirty tree are kept, with the reason", ctx do
+    unpushed = ended!(ctx, "t4", "unit/four")
+    commit_in!(ctx, unpushed, "b.txt")
+    dirty = ended!(ctx, "t5", "unit/five")
+    File.write!(Path.join(dirty, "notes.txt"), "not committed\n")
+
+    assert {:ok, read} = Sessions.tidy(ctx.tidy, dry: false)
+
+    assert [%{path: ^unpushed, verdict: {:keep, :unpushed}}, %{verdict: {:keep, :dirty}}] =
+             read
+
+    assert File.exists?(unpushed) and File.exists?(dirty)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "remove_worktree")
+    assert {:ok, [%{detail: detail}]} = Acts.rows(ctx.acts, act: "tidy_worktrees")
+    assert %{"queued" => [], "kept" => [[^unpushed, ":unpushed"], _]} = JSON.decode!(detail)
+  end
+
+  test "a live agent's tree, and a stopped one a resume may take, are kept", ctx do
+    launch = tree_launch(ctx, "unit/six")
+    assert {:ok, _} = Sessions.start(ctx.tidy, "t6", ctx.account, launch)
+    stopped = stopped!(ctx, "t7", "unit/seven")
+    live = Path.join(ctx.root, "t6")
+
+    assert {:ok, read} = Sessions.tidy(ctx.tidy, scope: :all, dry: false)
+
+    assert [%{path: ^live, verdict: {:keep, {:live, "running"}}}, %{path: ^stopped} = s] = read
+    assert s.verdict == {:keep, {:live, "stopped"}}
+    assert File.exists?(live) and File.exists?(stopped)
+  end
+
+  @tag :linux_proc
+  test "a process whose working directory is in the tree keeps it", ctx do
+    path = ended!(ctx, "t8", "unit/eight")
+    # A run the framework did not start: `cat` in the tree, until its stdin closes.
+    port = Port.open({:spawn_executable, program!(:cat)}, [:binary, cd: path])
+    {:os_pid, pid} = Port.info(port, :os_pid)
+
+    assert {:ok, [%{verdict: {:keep, {:used, used}}}]} = Sessions.tidy(ctx.tidy)
+    assert used == ["process #{pid}"]
+    Port.close(port)
+  end
+
+  test "a tree whose row is gone: the pass over the root finds it, the ended one not", ctx do
+    path = Path.join(ctx.root, "gone")
+    File.mkdir_p!(ctx.root)
+    git!(ctx, ["-C", ctx.repo, "worktree", "add", "-q", "-b", "unit/gone", path, "origin/main"])
+
+    assert {:ok, []} = Sessions.tidy(ctx.tidy)
+
+    assert {:ok, [%{path: ^path, name: "gone", verdict: {:remove, :landed}}]} =
+             Sessions.tidy(ctx.tidy, scope: :all)
+
+    assert {:ok, [_]} = Sessions.tidy(ctx.tidy, scope: :all, dry: false)
+    assert {:ok, [%{target: "gone", outcome: "verified"}]} = settled(ctx, 1)
+    refute File.exists?(path)
+  end
+
+  test "a heavy run's lease refuses the pass", ctx do
+    path = ended!(ctx, "t9", "unit/nine")
+    req = %{id: "h", class: :heavy, module: "m", account: nil, units: %{"slot" => 1}}
+
+    assert {:ok, %{id: id}} =
+             Scheduler.request(ctx.scheduler, Map.put(req, :holder, {"work", "h"}))
+
+    assert {:refused, {:heavy, {:held, [^id]}}} = Sessions.tidy(ctx.tidy, dry: false)
+    assert File.exists?(path)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "tidy_worktrees")
+  end
+
+  test "the cap bounds a pass, and the next pass goes on after it", ctx do
+    a = ended!(ctx, "ta", "unit/a")
+    b = ended!(ctx, "tb", "unit/b")
+
+    assert {:ok, [%{path: ^a}]} = Sessions.tidy(ctx.tidy, cap: 1)
+    assert {:ok, [%{path: ^b}]} = Sessions.tidy(ctx.tidy, cap: 1)
+    assert {:ok, [%{path: ^a}]} = Sessions.tidy(ctx.tidy, cap: 1)
+  end
+
+  # A delegate's tree, started, stopped and ended for good, never released (F-640's kept).
+  defp ended!(ctx, name, branch) do
+    path = stopped!(ctx, name, branch)
+    assert {:ok, :ended} = Sessions.ended(ctx.tidy, name)
+    assert %{released_at: nil} = Table.get(ctx.table, "test", name)
+    path
+  end
+
+  defp stopped!(ctx, name, branch) do
+    assert {:ok, _} = Sessions.start(ctx.tidy, name, ctx.account, tree_launch(ctx, branch))
+    assert {:ok, :stopped} = Sessions.stop(ctx.tidy, name)
+    Path.join(ctx.root, name)
+  end
+
+  # A new file committed in the tree; answers the new head.
+  defp commit_in!(ctx, path, file) do
+    File.write!(Path.join(path, file), file <> "\n")
+    git!(ctx, ["-C", path, "add", file])
+    commit!(ctx, path, file)
+    String.trim(git!(ctx, ["-C", path, "rev-parse", "HEAD"]))
+  end
+
+  defp commit!(ctx, dir, message, args \\ []) do
+    id = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    git!(ctx, ["-C", dir] ++ id ++ ["commit", "-q"] ++ args ++ ["-m", message])
+  end
+
+  defp settled(ctx, n) do
+    await(
+      fn ->
+        {:ok, rows} = Acts.rows(ctx.acts, act: "remove_worktree")
+        if length(rows) == n and Enum.all?(rows, &(&1.status == "settled")), do: {:ok, rows}
+      end,
+      15_000
+    )
+  end
+
+  defp tree_launch(ctx, branch) do
+    project = %{
+      name: "app",
+      repo: ctx.repo,
+      trunk: "main",
+      remote: "origin",
+      setup: [[program!(:sh), "-c", "echo built >> built.log"]],
+      setup_timeout: 10_000,
+      env: %{"HOME" => ctx.dir}
+    }
+
+    SessionsSetup.launch(ctx, :at_start)
+    |> Keyword.delete(:cwd)
+    |> Keyword.merge(kind: :delegate, parent: "main")
+    |> Keyword.put(:worktree, %{project: project, branch: branch})
+  end
+
+  defp git_ok?(ctx, args), do: elem(git(ctx, args), 1) == 0
+
+  # git in an empty environment, on this test's own repositories only.
+  defp git!(ctx, args) do
+    {out, status} = git(ctx, args)
+    if status != 0, do: raise("git #{inspect(args)}: #{out}")
+    out
+  end
+
+  defp git(ctx, args) do
+    System.cmd(program!(:env), ["-i", "HOME=#{ctx.dir}", program!(:git) | args],
+      stderr_to_stdout: true
+    )
+  end
+end

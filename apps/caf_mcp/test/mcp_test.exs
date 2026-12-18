@@ -134,6 +134,12 @@ defmodule CodingAgentFramework.MCPTest do
       if agent == "app-idle", do: {:refused, {:not_ended, "running"}}, else: {:ok, :released}
     end
 
+    # A `Sessions` whose tidy pass (F-689) answers with the options it was given.
+    def tidy(test, opts) do
+      send(test, {:tidy, opts})
+      {:ok, []}
+    end
+
     # A `Mailbox` whose reload of an interactive session's plugins (F-233) answers as the
     # `Inlet` would: `app-fix` is a headless delegate, `app-busy` runs a turn.
     def reload_plugins(test, agent, _opts) do
@@ -913,6 +919,23 @@ defmodule CodingAgentFramework.MCPTest do
 
     # Without `refusals:` the tools are refused by name.
     assert {:refused, :no_refusals} = MCP.operate(no_refusals(ctx), "allowed_actions", %{})
+  end
+
+  # F-689: the tidy pass over the worktrees is the operator's alone, dry unless it says not.
+  test "only the operator runs a tidy pass, a dry one by default", ctx do
+    operator = operating(ctx)
+    main = token(elem(MCP.issue(operator, "app-main"), 1))
+
+    assert tool(operator, main, "tidy_worktrees", %{}) == %{"refused" => "operator_only"}
+    refute_received {:tidy, _}
+    refute "tidy_worktrees" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
+
+    assert {:ok, []} = Operator.tidy_worktrees(operator)
+    assert_received {:tidy, [scope: :ended, dry: true, cap: nil, timeout: 540_000]}
+    assert {:ok, []} = Operator.tidy_worktrees(operator, scope: :all, dry: false, cap: 5)
+    assert_received {:tidy, [scope: :all, dry: false, cap: 5, timeout: 540_000]}
+    assert {:refused, {:bad, :args}} = Operator.tidy_worktrees(operator, scope: :some)
+    assert {:refused, {:bad, {:option, :now}}} = Operator.tidy_worktrees(operator, now: 1)
   end
 
   # F-465: a hold of a pool host, and its release, are the operator's alone, as a forced end is.
