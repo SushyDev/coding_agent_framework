@@ -2,7 +2,8 @@ defmodule CodingAgentFramework.MoverTest.UnsureSessions do
   @moduledoc false
   # Plays `Sessions` for a call whose answer is lost: every call goes to the real `Sessions`,
   # but one that `unsure?` names answers `{:unknown, :stand_in}` and does nothing (F-580: a
-  # move's begin; F-581: a resume on one account).
+  # move's begin; F-581: a resume on one account). One it names `:lost` is done first, and only
+  # its answer is lost (F-687: a start that comes up after its caller's bound).
   use GenServer
 
   def start_link({sessions, unsure?}), do: GenServer.start_link(__MODULE__, {sessions, unsure?})
@@ -12,9 +13,48 @@ defmodule CodingAgentFramework.MoverTest.UnsureSessions do
 
   @impl true
   def handle_call(request, _from, {sessions, unsure?} = state) do
-    if unsure?.(request),
-      do: {:reply, {:unknown, :stand_in}, state},
-      else: {:reply, GenServer.call(sessions, request, 60_000), state}
+    case unsure?.(request) do
+      true ->
+        {:reply, {:unknown, :stand_in}, state}
+
+      :lost ->
+        GenServer.call(sessions, request, 60_000)
+        {:reply, {:unknown, :stand_in}, state}
+
+      false ->
+        {:reply, GenServer.call(sessions, request, 60_000), state}
+    end
+  end
+end
+
+defmodule CodingAgentFramework.MoverTest.LateSessions do
+  @moduledoc false
+  # Plays a busy `Sessions` (F-687): the first call `late?` names answers `{:unknown,
+  # :stand_in}` at once and waits here, as a call in `Sessions`' mailbox would, and `held` runs.
+  # At the next call `late?` names, the waiting one goes to the real `Sessions` first, its
+  # answer sent to `test` as `{:late_answer, answer}`, then the new one.
+  use GenServer
+
+  def start_link(args), do: GenServer.start_link(__MODULE__, args)
+
+  @impl true
+  def init({sessions, late?, held, test}),
+    do: {:ok, %{sessions: sessions, late?: late?, held: held, test: test, waiting: nil}}
+
+  @impl true
+  def handle_call(request, _from, s) do
+    cond do
+      s.waiting == :taken or not s.late?.(request) ->
+        {:reply, GenServer.call(s.sessions, request, 60_000), s}
+
+      s.waiting == nil ->
+        s.held.()
+        {:reply, {:unknown, :stand_in}, %{s | waiting: request}}
+
+      true ->
+        send(s.test, {:late_answer, GenServer.call(s.sessions, s.waiting, 60_000)})
+        {:reply, GenServer.call(s.sessions, request, 60_000), %{s | waiting: :taken}}
+    end
   end
 end
 
@@ -690,6 +730,140 @@ defmodule CodingAgentFramework.MoverTest do
     assert {:ok, _} = move(ctx, "main")
     assert_receive {:launch_opts, [timeout: 1_234]}, scaled(20_000)
     assert {:ok, _} = row_when(ctx, "main", &moved?(&1, "spare"))
+  end
+
+  # F-687 (`Move.tla`'s Slow, StrandedIsDown, StrandedResumes): on a busy host the app's launch
+  # outlasts its bound on the target and again on the way back. The row is left down free, with
+  # no move phase and its conversation on its own account, and a plain resume there takes it.
+  test "a launch slower than its bound on both accounts leaves the row down, and a resume takes it",
+       ctx do
+    main(ctx)
+
+    d1 =
+      moving_with(ctx, fn opts ->
+        opts |> Keyword.put(:resume_wait, 1_000) |> Keyword.put(:launch_timeout, 50)
+      end)
+
+    MoverSetup.set_launch(ctx, fn _row, [timeout: bound] ->
+      receive do
+        :never -> :ok
+      after
+        bound -> {:unknown, {:timeout, bound}}
+      end
+    end)
+
+    assert {:ok, %{act: act, to: "spare"}} = move(ctx, "d1")
+    assert {:ok, _} = row_when(ctx, "d1", &(&1.move == "resuming"))
+    past_deadline(ctx)
+    past_way_back(ctx, "d1")
+
+    assert {:ok, down} = row_when(ctx, "d1", &(&1.move == nil))
+    assert Agents.free?(down) and down.account == "work"
+    refute alive?(d1.pid)
+    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    assert why =~ "app_launch" and why =~ "timeout"
+    assert {:ok, [%{reason: left}]} = Acts.rows(ctx.acts, actor: "mover:test", act: "move")
+    assert left =~ "stranded"
+    assert File.exists?(paths(ctx, "work", d1.sid).transcript)
+
+    {:ok, work} = Accounts.ready(ctx.accounts, "work")
+    first = [first: %{uuid: "b0000000-0000-4000-8000-000000000002", text: "go on"}]
+    launch = MoverSetup.headless(ctx.dir) ++ first
+    assert {:ok, %{pid: pid}} = Sessions.resume(ctx.sessions, "d1", work, d1.sid, launch)
+    assert {:ok, %{pid: ^pid, session_id: sid}} = row_when(ctx, "d1", &moved?(&1, "work"))
+    assert sid == d1.sid
+  end
+
+  # F-687 (`Move.tla`'s LateUp, NoSecondLaunch): `Sessions` answers the resume on the target
+  # unknown, but it took the start and the process comes up. The row is not free, so the Mover
+  # waits for it and adopts it: one start asked, and the move done.
+  test "a resume answered unknown whose process comes up is adopted, not launched again", ctx do
+    main = main(ctx)
+    asked = start_supervised!(Supervisor.child_spec({Agent, fn -> 0 end}, id: :asked))
+
+    unsure? = fn
+      {{:start, "main", %{name: "spare"}, _launch, sid, _by}, _timeout} when is_binary(sid) ->
+        Agent.update(asked, &(&1 + 1))
+        :lost
+
+      _request ->
+        false
+    end
+
+    sessions = start_supervised!({__MODULE__.UnsureSessions, {ctx.sessions, unsure?}})
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, sessions)})
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    assert Agent.get(asked, & &1) == 1
+    refute alive?(main.pid)
+    assert alive?(moved.pid)
+  end
+
+  # F-687 (`Move.tla`'s NoCallerDeadline): `Sessions` answers the resume unknown while the call
+  # still waits in its mailbox, and takes it only as the Mover asks again. The call carries the
+  # Mover's deadline, past by then, so `Sessions` starts nothing for it, and the second ask
+  # moves the session. With no deadline the late call would start it, and the second ask,
+  # refused, would send the move back.
+  test "a resume call Sessions takes past its caller deadline starts nothing", ctx do
+    main = main(ctx)
+    late? = &match?({{:start, "main", %{name: "spare"}, _, sid, _}, _} when is_binary(sid), &1)
+    held = fn -> Agent.update(ctx.clock, &(&1 + 31_000)) end
+    late = start_supervised!({__MODULE__.LateSessions, {ctx.sessions, late?, held, self()}})
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: Keyword.put(ctx.mover_opts, :sessions, late)})
+
+    assert {:ok, %{act: act}} = move(ctx, "main")
+    assert_receive {:late_answer, {:refused, :caller_gone}}, scaled(30_000)
+    assert {:ok, moved} = row_when(ctx, "main", &moved?(&1, "spare"))
+    assert {:ok, %{outcome: "verified"}} = ended(ctx, act)
+    refute alive?(main.pid)
+    assert alive?(moved.pid)
+  end
+
+  # F-687: moves at once on one host launch at most `launches:` at a time. The others wait their
+  # turn, in order, and each moves once its turn comes.
+  test "moves at once launch at most launches: at a time, the others waiting their turn", ctx do
+    main(ctx)
+    moving_with(ctx, &Keyword.put(&1, :launches, 1))
+    {:ok, work} = Accounts.ready(ctx.accounts, "work")
+    assert {:ok, %{session_id: sid2}} = headless(ctx, "d2", work)
+    write_transcript(ctx, "work", sid2)
+    assert {:ok, _} = stream_when(ctx, sid2, & &1.idle)
+    test = self()
+
+    MoverSetup.set_launch(ctx, fn row ->
+      send(test, {:launching, row.name, self()})
+
+      receive do
+        :go -> MoverSetup.launch(ctx.dir, row)
+      after
+        scaled(60_000) -> {:unknown, :held}
+      end
+    end)
+
+    for name <- ~w(main d1 d2), do: assert({:ok, _} = move(ctx, name))
+    assert_receive {:launching, first, hook}, scaled(30_000)
+
+    # The other two wait their turn, and neither launches meanwhile.
+    assert {:ok, 2} =
+             await(fn ->
+               n = length(:sys.get_state(mover()).queue)
+               if n == 2, do: {:ok, n}, else: {:not_yet, n}
+             end)
+
+    refute_received {:launching, _, _}
+    send(hook, :go)
+    assert {:ok, _} = row_when(ctx, first, &moved?(&1, "spare"))
+
+    for _turn <- 2..3 do
+      assert_receive {:launching, name, hook}, scaled(30_000)
+      refute_received {:launching, _, _}
+      send(hook, :go)
+      assert {:ok, _} = row_when(ctx, name, &moved?(&1, "spare"))
+    end
   end
 
   # A headless delegate on `work`, idle, under a `Mover` restarted with `opts` changed.
