@@ -106,6 +106,11 @@ defmodule CodingAgentFramework.ScreenStandIn do
   - idle, at Ctrl-G it draws the garbled pane above and takes no key after but Ctrl-L, as a
     session whose screen went bad while idle (F-503b); a running menu (`--screen menu`) does
     the same at Ctrl-G, so a press of its answer finds the pane unrecognized (F-664);
+  - written with `menu_garbles: true` too, a running menu's first Down draws the garbled pane
+    and leaves the marker where it was, as a side panel drawn over the menu left 2.1.322's
+    pane unread (F-681); then Ctrl-O draws the menu again, its marker on its first option, and
+    Ctrl-T draws the menu `:menu2` draws in its place. With `menu_garbles: :enter`, its first
+    Enter is dropped instead, and the menu stays as it was;
   - with `--name`, the rule above the box carries the name, as 2.1.322 draws a session started
     with `--name` (`──── name ─`, F-153's capture);
   - written with `logged_out: :expired`, each turn an Enter ends draws "● Login expired ·
@@ -415,12 +420,22 @@ defmodule CodingAgentFramework.ScreenStandIn do
       end
 
     suffix = suffix <> if(countdown != "", do: "-countdown#{countdown}", else: "")
+
+    garbles =
+      case Keyword.get(opts, :menu_garbles) do
+        nil -> ""
+        :enter -> "enter"
+        true -> "1"
+      end
+
+    suffix = suffix <> if(garbles != "", do: "-garbles#{garbles}", else: "")
     path = Path.join(dir, "claude-screen#{suffix}-#{release}")
     tmp = "#{path}.#{System.unique_integer([:positive])}.tmp"
 
     flags =
       {release, idle, dialogs, transcript, first, session_file, reloaded,
-       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown}}
+       {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown,
+        garbles}}
 
     File.write!(tmp, script(dir, screens, flags))
 
@@ -578,7 +593,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   defp script(dir, screens, flags) do
     {release, idle, dialogs, transcript, first, session_file, reloaded,
-     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown}} =
+     {redraw, every, proc_start, stat_dir, marks, once, status, yield, mends, lost, countdown,
+      garbles}} =
       flags
 
     ~s"""
@@ -594,6 +610,8 @@ defmodule CodingAgentFramework.ScreenStandIn do
     drawn=no redraw='#{redraw}' every='#{every}' pending='' first_at=0 settings=''
     # With `countdown`, the menu's count, the ticks drawn so far and the next tick's time.
     countdown='#{countdown}' ticks=0 tick_at=0 detail='#{@detail}'
+    # With `menu_garbles`, the menu's first Down garbles the pane; `back` is the menu under it.
+    garbles='#{garbles}' back=''
     given=$(printf '%s\\n' "$@")
     while [ $# -gt 0 ]; do
       case $1 in
@@ -860,8 +878,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
           printf 'esc\\n' >> "#{dir}/escapes"
           if [ $screen = unknown_dialog ]; then screen=idle; draw; fi
         elif [ "$key" = $'\\x0f' ] && [ $screen = garbled ]; then
-          # Ctrl-O, the test's: the pane draws itself whole again, as Claude Code may on its own.
-          screen=idle; draw
+          # Ctrl-O, the test's: the pane draws itself whole again, as Claude Code may on its own:
+          # the menu under it, its marker on its first option, or else the idle screen.
+          if [ -n "$back" ]; then screen=$back sel=1 back=''; else screen=idle; fi
+          draw
+        elif [ "$key" = $'\\x14' ] && [ -n "$back" ]; then
+          # Ctrl-T, the test's: another menu drawn in its place (F-681).
+          screen=menu2 sel=1 back=''; draw
         fi
         continue
       elif [ $screen = idle ] && [ "$key" = $'\\a' ]; then
@@ -874,11 +897,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
         case $key in
           $'\\e') seq=''; IFS= read -r -N2 -t 0.2 seq
                  case $seq in
-                   '[B') [ $sel -lt $last ] && sel=$((sel + 1)) ;;
+                   '[B') if [ "$garbles" = 1 ] && [ $screen = menu ]; then
+                           # F-681: the Down goes and the pane garbles, the marker unmoved.
+                           garbles='' back=menu screen=garbled
+                         elif [ $sel -lt $last ]; then
+                           sel=$((sel + 1))
+                         fi ;;
                    '[A') [ $sel -gt 1 ] && sel=$((sel - 1)) ;;
                    '') answer=esc ;;
                  esac ;;
-          $'\\n'|$'\\r') answer=$sel ;;
+          # With `menu_garbles: :enter`, the first Enter is dropped: the menu stays (F-681).
+          $'\\n'|$'\\r') if [ "$garbles" = enter ]; then garbles=''; else answer=$sel; fi ;;
           # Ctrl-G, the test's: the garbled pane, as on an idle screen (F-664).
           $'\\a') screen=garbled ;;
         esac

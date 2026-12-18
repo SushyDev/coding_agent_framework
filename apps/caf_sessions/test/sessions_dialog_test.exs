@@ -722,6 +722,130 @@ defmodule CodingAgentFramework.SessionsDialogTest do
     assert ScreenStandIn.menu_answer(ctx.dir) == nil
   end
 
+  # F-681 (`Menu.tla`'s Again, AgainIsFree): the press's Down goes and the pane garbles, so the
+  # marker is never read on the label and no Enter goes: unknown, `not_selected`. Once the pane
+  # reads the same menu, its marker on the first option, a second answer is taken under its
+  # own claim and pressed.
+  test "a menu unknown before its Enter is answered again once the pane shows it unmoved", ctx do
+    %{sessions: sessions, acts: acts, at: at, pane: pane} = running_menu(ctx, true)
+    [_, two, _] = ScreenStandIn.menu()
+    [title | _] = ScreenStandIn.menu_titles()
+
+    assert {:unknown, {:not_selected, {:unknown, {:unrecognized, _}}}} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+
+    assert %{"mark" => "unknown", "keys" => "marker"} =
+             Agents.menu(Agents.get(ctx.agents, "alpha"))
+
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["C-o"]})
+    {:ok, _} = await(fn -> pane_shows(ctx, pane, title) end)
+
+    assert {:ok, :sent} = Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+    assert ScreenStandIn.menu_answers(ctx.dir) == [two]
+
+    assert {:ok, [first, again]} = Acts.rows(acts, act: "answer_menu")
+    assert %{outcome: "unknown", reason: reason} = first
+    assert reason =~ "not_selected"
+    assert %{outcome: "verified", state: state} = again
+    assert %{"after" => prior, "menu" => ^at} = JSON.decode!(state)
+    assert prior == first.id
+  end
+
+  # F-681: the same unknown, but the pane then shows another menu: nothing is pressed again.
+  test "a menu unknown before its Enter is not answered again over another menu", ctx do
+    %{sessions: sessions, acts: acts, at: at, pane: pane} = running_menu(ctx, true)
+    [_, two, _] = ScreenStandIn.menu()
+    [_, other] = ScreenStandIn.menu_titles()
+
+    assert {:unknown, {:not_selected, _}} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+
+    # The test clock is still: moved, the other menu's read gets an `at` of its own, as it does
+    # with a running clock.
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["C-t"]})
+
+    # Once the row's read takes the other menu, the unknown one is settled. Before that, the
+    # answer's own read refuses it `{:shown, screen}` (`Menu.again/2`'s doctest), or `{:unread,
+    # _}` on a loaded host, so the test waits for the row to take it.
+    {:ok, _} =
+      await(fn ->
+        case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+          %{"title" => ^other} = menu -> {:ok, menu}
+          menu -> menu
+        end
+      end)
+
+    assert {:refused, :settled} = Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+    assert ScreenStandIn.menu_answers(ctx.dir) == []
+    assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(acts, act: "answer_menu")
+  end
+
+  # F-681 (`Menu.tla`'s AtMostOnce, Break_Menu_RetryUnknown): the press's Enter goes and is
+  # dropped, so the menu stays: unknown, `still_shown`. Its Enter may yet have answered, so it
+  # is never answered again, even with the pane showing that menu, its marker on the first.
+  test "a menu unknown after its Enter is never answered again", ctx do
+    %{sessions: sessions, acts: acts, at: at, pane: pane} = running_menu(ctx, :enter)
+    [yes, two, _] = ScreenStandIn.menu()
+
+    assert {:unknown, {:still_shown, _}} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+
+    field = Agents.menu(Agents.get(ctx.agents, "alpha"))
+    assert %{"mark" => "unknown"} = field
+    refute Map.has_key?(field, "keys")
+
+    # A person moves the marker back at the viewer.
+    assert {:ok, :sent} = Tmux.write(ctx.server, pane, "alpha", {:keys, ["Up"]})
+
+    {:ok, _} =
+      await(fn ->
+        case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+          %{"selected" => ^yes} = menu -> {:ok, menu}
+          other -> other
+        end
+      end)
+
+    assert {:refused, {:answered, "unknown"}} =
+             Sessions.answer_menu(sessions, "alpha", at, two, by: "sam")
+
+    assert ScreenStandIn.menu_answers(ctx.dir) == []
+    assert {:ok, [%{outcome: "unknown"}]} = Acts.rows(acts, act: "answer_menu")
+  end
+
+  # A running row on the stand-in's menu, `menu_garbles:` as given, and its menu's read.
+  defp running_menu(ctx, garbles) do
+    acts =
+      start_supervised!(
+        {Acts, db: Path.join(ctx.dir, "acts.db"), start_id: "t", host: "test", instance: "a"}
+      )
+
+    claude =
+      ScreenStandIn.write!(ctx.dir, "2.1.322", stand_in_idle(), menu: true, menu_garbles: garbles)
+
+    sessions = sessions(ctx, acts: acts)
+    launch = Keyword.put(ctx.launch, :claude, claude)
+    assert {:ok, _} = Sessions.start(sessions, "alpha", ctx.account, launch)
+
+    {:ok, %{"at" => at}} =
+      await(fn ->
+        case Agents.menu(Agents.get(ctx.agents, "alpha")) do
+          %{"at" => _} = menu -> {:ok, menu}
+          none -> none
+        end
+      end)
+
+    {:ok, panes} = Tmux.list_panes(ctx.server)
+    pane = Enum.find_value(panes, &(&1.tag == "alpha" && &1.pane))
+    %{sessions: sessions, acts: acts, at: at, pane: pane}
+  end
+
+  defp pane_shows(ctx, pane, text) do
+    with {:ok, %{text: screen}} <- Tmux.capture(ctx.server, pane, "alpha"),
+         true <- String.contains?(screen, text),
+         do: {:ok, screen}
+  end
+
   # F-410 (Dialog.tla's ReadRelease, then Read; Offered): F-404's forced case, a `--version`
   # past `Sessions`' 5 s bound, but once. The start reads the release again at its next check,
   # and the trust dialog is offered, well before the caller's 60 s.
