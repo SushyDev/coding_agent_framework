@@ -25,6 +25,9 @@ defmodule CodingAgentFramework.Holder.Process do
   signaled. A process is never found by its name. `Sessions`' stop sends one TERM (`signal/4`);
   `Recoveries`, `Services` and the forward end a program with `end_held/4`.
 
+  **A scope** an ended program's children keep loaded is stopped by `settle_scope/3`, only when
+  the record's process is provably gone (F-695, `model/tla/Scope.tla`).
+
       iex> CodingAgentFramework.Holder.Process.normal(" Sat Nov  7 09:00:00 2026\\n")
       "Sat Nov 7 09:00:00 2026"
       iex> CodingAgentFramework.Holder.Process.dead?(%{socket: :stale, process: :gone})
