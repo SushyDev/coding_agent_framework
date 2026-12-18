@@ -220,6 +220,235 @@ defmodule CodingAgentFramework.Holder.Process do
     end
   end
 
+  # $0 dtach; $1 systemctl, $2 the unit's file name, $3 the socket, $4 the record, $5 ps, $6 the
+  # cgroup root. One line per read, the unit's first: a unit not loaded ends the read. The socket
+  # is read as `@read` reads it, the record's pid by `ps`, then the cgroup's pids and, for each
+  # that still runs, its command line. A read that fails prints `failed` and ends the read.
+  @scope ~S"""
+  c=$1 u=$2 s=$3 f=$4 p=$5 g=$6
+  show() { "$c" --user show -p "$1" --value -- "$u" 2>&1; }
+  v=$(show LoadState) || { printf 'failed load %s\n' "$v"; exit 0; }
+  printf 'load %s\n' "$v"
+  [ "$v" = loaded ] || exit 0
+  v=$(show ActiveState) || { printf 'failed active %s\n' "$v"; exit 0; }
+  printf 'active %s\n' "$v"
+  cg=$(show ControlGroup) || { printf 'failed cgroup %s\n' "$cg"; exit 0; }
+  if [ ! -e "$s" ]; then echo 'socket absent'
+  elif out=$("$0" -p "$s" </dev/null 2>&1); then echo 'socket live'
+  else case $out in *"Connection refused"*) echo 'socket stale' ;; *) echo 'socket unknown' ;; esac
+  fi
+  r=-
+  if [ -e "$f" ]; then { read -r r < "$f"; } 2>/dev/null || r=failed; fi
+  printf 'record %s\n' "$r"
+  q=${r%% *}
+  case $q in
+    ''|*[!0-9]*) ;;
+    *) if t=$(LC_ALL=C TZ=UTC "$p" -o lstart= -p "$q" 2>&1); then printf 'ps %s\n' "$(echo $t)"
+       elif [ -z "$t" ]; then echo 'ps gone'; else echo 'ps failed'; fi ;;
+  esac
+  case $cg in /*) ;; *) echo 'failed cgroup'; exit 0 ;; esac
+  [ -r "$g$cg/cgroup.procs" ] || { echo 'failed procs'; exit 0; }
+  l=
+  while read -r q; do l="$l${l:+,}$q"; done < "$g$cg/cgroup.procs"
+  printf 'pids %s\n' "$l"
+  [ -n "$l" ] || exit 0
+  if o=$(LC_ALL=C "$p" -ww -o pid=,args= -p "$l" 2>&1); then
+    printf '%s\n' "$o" | while read -r q a; do printf 'proc %s %s\n' "$q" "$a"; done
+  elif [ -n "$o" ]; then printf 'failed args %s\n' "$o"
+  fi
+  """
+  # How long `systemctl --user stop` may take before the stop is an unknown: systemd sends TERM
+  # to the scope's processes and waits for them before it answers.
+  @stop_timeout 15_000
+
+  @doc """
+  Settles `name`'s scope unit before a start or a resume holds it again (F-695,
+  `model/tla/Scope.tla`). On a host whose `scope` is `:none` there is no unit:
+  `{:ok, :unscoped}`.
+
+  An agent can start children that outlive it, such as a dev server. They keep its scope
+  loaded after the agent ended, and `Holder.hold/4` then refuses every start of the name
+  `{:scope_loaded, unit}`. This step stops such a unit, and only when all of these hold, each
+  read in one shell on the host:
+
+    1. the unit is this holder's unit of `name` (`Holder.unit/2`), loaded and `active`;
+    2. `name`'s socket is not live (`:absent` or `:stale`), so no dtach of the name answers;
+    3. the holder's record of the name's last program (`<dir>/<name>.pid`: its pid and start
+       time) is there, and that process is gone: `ps` lists no such pid, or lists it with another
+       start time while the pid is not in the unit's cgroup;
+    4. the unit's cgroup (`systemctl --user show -p ControlGroup`, then its `cgroup.procs`)
+       holds neither the record's pid nor a dtach master of the name's socket.
+
+  What is left in the unit is then the ended session's children. It is stopped with
+  `systemctl --user stop`, bounded by `:stop_timeout` (ms, default 15 s), and the answer names
+  what was in it, read before the stop: `{:ok, {:stopped, %{unit: unit, procs: [%{pid: pid,
+  args: command}]}}}`. A unit not loaded is `{:ok, :not_loaded}`, and then nothing is stopped.
+
+  A live socket is `{:refused, {:live, name}}`, as the hold refuses it. A live agent, a dtach
+  master in the unit, or a unit already stopping is `{:refused, {:scope_loaded, unit}}`, and
+  nothing is stopped. A read that fails or reads anything else (no record, a cgroup that cannot
+  be read) is `{:unknown, reason}`, and nothing is stopped; so is a stop that failed or did not
+  answer in time, which may still end the unit. The record is the holder's own: it is not
+  removed until a hold goes on (`hold/4`), so a refused start keeps it for the next.
+
+  Option `:cgroup`: the cgroup file system's root, `"/sys/fs/cgroup"` by default.
+  """
+  @spec settle_scope(t, String.t(), keyword) ::
+          {:ok, :unscoped | :not_loaded | {:stopped, map}}
+          | {:refused, term}
+          | {:unknown, term}
+  def settle_scope(p, name, opts \\ [])
+
+  def settle_scope(%__MODULE__{holder: %{host: %Host{scope: :none}}}, _name, _opts),
+    do: {:ok, :unscoped}
+
+  def settle_scope(%__MODULE__{holder: h} = p, name, opts) do
+    with {:ok, _} <- Holder.hold_argv(h, name, [], []) do
+      socket = Path.join(h.dir, name <> ".sock")
+      unit = Holder.unit(h, name)
+      cgroup = Keyword.get(opts, :cgroup, "/sys/fs/cgroup")
+      args = [h.systemctl, unit <> ".scope", socket, record_path(p, name), p.ps, cgroup]
+      read = Shell.run(h.host, h.sh, ["-c", @scope, h.dtach | args], timeout: h.timeout)
+      ctx = %{unit: unit, name: name, dtach: h.dtach, socket: socket}
+
+      case judge_scope(read, ctx) do
+        {:stop, stopped} ->
+          stop_scope(h, stopped, Keyword.get(opts, :stop_timeout, @stop_timeout))
+
+        other ->
+          other
+      end
+    end
+  end
+
+  defp stop_scope(h, %{unit: unit} = stopped, timeout) do
+    case Shell.run(h.host, h.systemctl, ["--user", "stop", "--", unit <> ".scope"],
+           timeout: timeout
+         ) do
+      {:ok, %{status: 0}} ->
+        {:ok, {:stopped, stopped}}
+
+      # Its last children ended between the read and the stop, and the unit was collected.
+      {:ok, %{status: 5, output: out}} ->
+        if out =~ "not loaded", do: {:ok, :not_loaded}, else: {:unknown, {:scope_stop, 5, out}}
+
+      {:ok, %{status: status, output: out}} ->
+        {:unknown, {:scope_stop, status, out}}
+
+      other ->
+        {:unknown, {:scope_stop, other}}
+    end
+  end
+
+  @doc """
+  Judges the read `settle_scope/3` runs, a `Shell` outcome, for the unit, name, dtach and
+  socket in `ctx`. Pure. Answers `{:stop, %{unit: unit, procs: procs}}` when the unit may be
+  stopped, else what `settle_scope/3` answers.
+
+      iex> ctx = %{unit: "caf-0a1b2c3d4e5f-alpha", name: "alpha", dtach: "/bin/dtach",
+      ...>   socket: "/d/alpha.sock"}
+      iex> read = fn lines -> {:ok, %{status: 0, output: Enum.join(lines, "\\n") <> "\\n"}} end
+      iex> left = ["load loaded", "active active", "socket stale", "record 7 Sat Nov 7 09:00:00 2026",
+      ...>   "ps gone", "pids 9", "proc 9 node serve.js"]
+      iex> CodingAgentFramework.Holder.Process.judge_scope(read.(left), ctx)
+      {:stop, %{unit: "caf-0a1b2c3d4e5f-alpha", procs: [%{pid: 9, args: "node serve.js"}]}}
+      iex> CodingAgentFramework.Holder.Process.judge_scope(read.(["load not-found"]), ctx)
+      {:ok, :not_loaded}
+      iex> live = List.replace_at(left, 4, "ps Sat Nov 7 09:00:00 2026")
+      iex> CodingAgentFramework.Holder.Process.judge_scope(read.(live), ctx)
+      {:refused, {:scope_loaded, "caf-0a1b2c3d4e5f-alpha"}}
+      iex> CodingAgentFramework.Holder.Process.judge_scope(read.(List.replace_at(left, 3, "record -")), ctx)
+      {:unknown, {:scope_record, "-"}}
+  """
+  @spec judge_scope(Shell.outcome(), map) ::
+          {:stop, map} | {:ok, :not_loaded} | {:refused, term} | {:unknown, term}
+  def judge_scope({:ok, %{status: 0, output: out}}, ctx) do
+    read = out |> String.split("\n", trim: true) |> Enum.reduce(%{procs: []}, &scope_line/2)
+    record = parse(Map.get(read, :record, ""))
+
+    cond do
+      Map.has_key?(read, :failed) ->
+        {:unknown, {:scope_read, read.failed}}
+
+      read[:load] == "not-found" ->
+        {:ok, :not_loaded}
+
+      read[:load] != "loaded" ->
+        {:unknown, {:scope_load, read[:load]}}
+
+      read[:active] == "deactivating" ->
+        {:refused, {:scope_loaded, ctx.unit}}
+
+      read[:active] != "active" ->
+        {:unknown, {:scope_active, read[:active]}}
+
+      read[:socket] == "live" ->
+        {:refused, {:live, ctx.name}}
+
+      read[:socket] not in ["absent", "stale"] ->
+        {:unknown, {:scope_socket, read[:socket]}}
+
+      record == nil ->
+        {:unknown, {:scope_record, read[:record]}}
+
+      not is_list(read[:pids]) ->
+        {:unknown, {:scope_pids, read[:pids]}}
+
+      record.pid in read.pids or Enum.any?(read.procs, &master?(&1, ctx)) ->
+        {:refused, {:scope_loaded, ctx.unit}}
+
+      gone?(read[:ps], record) ->
+        {:stop, %{unit: ctx.unit, procs: Enum.reverse(read.procs)}}
+
+      read[:ps] == record.start ->
+        {:refused, {:scope_loaded, ctx.unit}}
+
+      true ->
+        {:unknown, {:scope_ps, read[:ps]}}
+    end
+  end
+
+  def judge_scope(other, _ctx), do: {:unknown, {:scope_read, other}}
+
+  defp scope_line("failed " <> what, read), do: Map.put(read, :failed, what)
+  defp scope_line("load " <> v, read), do: Map.put(read, :load, v)
+  defp scope_line("load", read), do: Map.put(read, :load, "")
+  defp scope_line("active " <> v, read), do: Map.put(read, :active, v)
+  defp scope_line("socket " <> v, read), do: Map.put(read, :socket, v)
+  defp scope_line("record " <> v, read), do: Map.put(read, :record, v)
+  defp scope_line("ps " <> v, read), do: Map.put(read, :ps, normal(v))
+  defp scope_line("pids", read), do: Map.put(read, :pids, [])
+  defp scope_line("pids " <> v, read), do: Map.put(read, :pids, pids(v))
+
+  defp scope_line("proc " <> v, read) do
+    with [pid, args] <- String.split(v, " ", parts: 2),
+         {pid, ""} <- Integer.parse(pid) do
+      %{read | procs: [%{pid: pid, args: args} | read.procs]}
+    else
+      _ -> Map.put(read, :failed, {:proc, v})
+    end
+  end
+
+  defp scope_line(line, read), do: Map.put(read, :failed, {:line, line})
+
+  defp pids(text) do
+    parsed = for pid <- String.split(text, ","), do: Integer.parse(pid)
+    if Enum.all?(parsed, &match?({_, ""}, &1)), do: Enum.map(parsed, &elem(&1, 0)), else: text
+  end
+
+  # The record's process is gone: `ps` lists no such pid, or lists it with another start time.
+  # The second is a pid another program took since; `judge_scope/2` has already seen that the pid
+  # is not in the unit, where the record's program would be.
+  defp gone?("gone", _record), do: true
+  defp gone?(nil, _record), do: false
+  defp gone?("failed", _record), do: false
+  defp gone?(start, %{start: start}), do: false
+  defp gone?(_other, _record), do: true
+
+  # dtach's master keeps the words it was started with: `<dtach> -n <socket> …`.
+  defp master?(%{args: args}, %{dtach: dtach, socket: socket}),
+    do: String.starts_with?(args <> " ", "#{dtach} -n #{socket} ")
+
   @doc """
   Reads each of `names` in one shell on the host: `{:ok, %{name => reading}}`. Option
   `:wait` (ms, default 0): how long a name whose socket lives waits for its record, as just

@@ -1171,19 +1171,39 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   may start the server through a scope of its own. A `systemd-run` that fails (no user bus, no
   lingering) refuses the start, `{:refused, {:scope, output}}`; it never starts the holder
   without a scope. A systemd unit of that name still loaded, a process of the name's last start
-  still in it, refuses it by the unit's name, `{:refused, {:scope_loaded, unit}}` (F-573): the
-  holder never stops that unit, since what runs in it is not its record's. A move's resume
-  waits it out as an unknown, up to the resume's deadline ("How `Mover` does it"). `:none` is the default, and macOS has no
+  still in it, refuses it by the unit's name, `{:refused, {:scope_loaded, unit}}` (F-573). A
+  move's resume waits it out as an unknown, up to the resume's deadline ("How `Mover` does
+  it"). `:none` is the default, and macOS has no
   cgroup to leave. `KillMode=process` on the app's systemd unit is not the fix: it leaves the app's
   own child watchers behind, and it is the app's choice, not the library's.
+  - **A scope an ended agent's children kept** (F-695, `model/tla/Scope.tla`). An agent can
+    start children that outlive it, such as a dev server, and they keep its unit loaded: every
+    later start of the name was refused `scope_loaded` until a person stopped the unit. So each
+    start and resume in `Sessions` settles the scope first (`Holder.Process.settle_scope/3`),
+    and the move's resume and the operator's resume both pass there. One shell on the host reads
+    the unit (`systemctl --user show`: loaded and active), the name's socket, the holder's own
+    record of the agent (`<name>.pid`: pid and start time), whether that process runs, and the
+    unit's cgroup (`ControlGroup`, then its `cgroup.procs` and each pid's command line). The
+    unit is stopped only when it is this name's unit, the socket is not live, the record is
+    there and its process is gone, and the cgroup holds neither the record's pid nor a dtach
+    master of the socket. What is left is then the ended session's children. The stop is
+    `systemctl --user stop`, bounded (15 s), and the start's act notes what was stopped,
+    `scope_stopped` (the unit and each pid with its command line, read before the stop); then
+    the hold goes on once. A live socket refuses the start `{:live, name}`; a live agent, a
+    dtach master in the unit or a unit already stopping refuses it `{:scope_loaded, unit}`; a
+    read that fails or is unclear, such as no record, answers `{:unknown, reason}`, and the row
+    is written `refused` with `{:scope_unknown, reason}`. None of these stops anything, and a
+    process is never found by its name. The record, not the row, is what is read: a start
+    clears the row's pid before its hold, while the record stays until the next hold runs. Jobs,
+    services and copies do not settle their scopes.
   - The scope changes nothing for a stop by the framework: `Holder.Process` still signals the
     held program's process group by its record, and the scope, empty, is collected.
   - On the app's restart, the holders, their sessions and the tmux server live on in their
     scopes, and the app re-adopts them by their records and sockets, as above. A viewer pane is
     the tmux server's child, so it lives on too.
-  - `systemd-run` is the host's own program, found on its `PATH` with the rest, never one devenv
-    brings: it is a client of the running user manager, which only the host's own systemd is, and
-    a host without systemd has none.
+  - `systemd-run` and `systemctl` are the host's own programs, found on its `PATH` with the
+    rest, never ones devenv brings: they are clients of the running user manager, which only the
+    host's own systemd is, and a host without systemd has neither.
 - **The restart budget is the healing budget.** Each agent process runs under its own small
   supervisor with an intensity (`max_restarts` in `max_seconds`, the app's, three in a minute by
   default). Past it, that supervisor gives up; the dynamic supervisor does not restart it
@@ -2708,7 +2728,7 @@ on the host as that user: its programs come from that user's own profile, at the
 devenv tests, and its config and data live under that user's home. That profile is the user's
 whole `PATH`, for its ssh commands and its own systemd units alike, so a program missing from
 it is missing, never found at the host's version; the module links into it alone the ones the
-system must provide, `systemd-run` on NixOS and `sysctl` and `caffeinate` on macOS (F-383,
+system must provide, `systemd-run` and `systemctl` on NixOS and `sysctl` and `caffeinate` on macOS (F-383,
 F-663). The module changes nothing
 of the host's other users (their `PATH`, shell, git or editor config) and none of the services
 the host runs, and its checks show it: turning it on adds nothing to the system's packages, and

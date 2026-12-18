@@ -228,10 +228,20 @@ defmodule CodingAgentFramework.MoverSetup do
     path
   end
 
+  # `systemctl` for a test: it reads every unit as not loaded, so a start settles no scope and
+  # `scope_stand_in/1` alone answers for a unit still loaded.
+  defp unit_stand_in(dir) do
+    path = Path.join(dir, "systemctl")
+    File.write!(path, "#!#{program!(:sh)}\necho not-found\n")
+    File.chmod!(path, 0o755)
+    path
+  end
+
   defp held_programs(%{scope: true}, dir),
     do:
       programs(Host.local("test", program!(:kill), scope: :systemd_user), %{
-        systemd_run: scope_stand_in(dir)
+        systemd_run: scope_stand_in(dir),
+        systemctl: unit_stand_in(dir)
       })
 
   defp held_programs(_ctx, _dir), do: programs()

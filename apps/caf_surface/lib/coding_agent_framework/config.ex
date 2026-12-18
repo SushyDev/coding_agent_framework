@@ -30,8 +30,9 @@ defmodule CodingAgentFramework.Config do
   - `scope`: the workstation's launcher for what outlives the app (`CodingAgentFramework.Host`,
     F-274): `:none` by default, or `:systemd_user`, where each `dtach -n` holder and the tmux
     server start in a `systemd-run --user --scope` unit of their own, so a stop of the app's
-    systemd unit ends neither. It needs `programs` to name `systemd_run`, the host's own
-    `systemd-run`: `{:bad, :scope, {:no_program, :systemd_run}}` without it. A remote host
+    systemd unit ends neither. It needs `programs` to name `systemd_run` and `systemctl`, the
+    host's own `systemd-run` and `systemctl` (which stops a scope an ended agent's children
+    kept, F-695): `{:bad, :scope, {:no_program, name}}` without one. A remote host
     names its own, in its `Host`;
 
         iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
@@ -812,6 +813,9 @@ defmodule CodingAgentFramework.Config do
 
       Map.get(fields, :scope) == :systemd_user and not is_map_key(fields.programs, :systemd_run) ->
         {:refused, {:bad, :scope, {:no_program, :systemd_run}}}
+
+      Map.get(fields, :scope) == :systemd_user and not is_map_key(fields.programs, :systemctl) ->
+        {:refused, {:bad, :scope, {:no_program, :systemctl}}}
 
       (bad = bad_hosts(Map.get(fields, :hosts, %{}), Map.get(fields, :workstation, "ws"))) != nil ->
         {:refused, {:bad, :hosts, bad}}

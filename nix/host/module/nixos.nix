@@ -9,12 +9,16 @@ let
   cfg = config.services.caf-host;
   # The framework's user: fixed, since the framework reaches a pool host as `caf` (F-380).
   user = "caf";
-  # `systemd-run` is the host's own, the one the running systemd ships: it talks to that
-  # manager. It needs no setuid wrapper, so `/run/wrappers/bin` stays off the user's PATH.
+  # `systemd-run` and `systemctl` are the host's own, the ones the running systemd ships: they
+  # talk to that manager. They need no setuid wrapper, so `/run/wrappers/bin` stays off the
+  # user's PATH.
   files = import ./files.nix {
     inherit fpkgs lib cfg;
     isDarwin = false;
-    systemPrograms.systemd-run = "${config.systemd.package}/bin/systemd-run";
+    systemPrograms = {
+      systemd-run = "${config.systemd.package}/bin/systemd-run";
+      systemctl = "${config.systemd.package}/bin/systemctl";
+    };
   };
   postgres = import ./postgres.nix { inherit fpkgs lib cfg; };
   inherit (lib) mkIf mkOption types;

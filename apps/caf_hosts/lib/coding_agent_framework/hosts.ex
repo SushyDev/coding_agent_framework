@@ -132,8 +132,9 @@ defmodule CodingAgentFramework.Hosts do
         }
 
   @doc """
-  The programs work needs on `host`: one list for every kind of work, with `systemd_run` on a
-  host whose `scope` is `:systemd_user`, and `caffeinate` on an `awake` host (F-663).
+  The programs work needs on `host`: one list for every kind of work, with `systemd_run` and
+  `systemctl` on a host whose `scope` is `:systemd_user`, and `caffeinate` on an `awake` host
+  (F-663).
 
       iex> host = CodingAgentFramework.Host.ssh("mac", "/bin/ssh", "mac", "/bin/kill")
       iex> :dtach in CodingAgentFramework.Hosts.needs(host)
@@ -145,7 +146,7 @@ defmodule CodingAgentFramework.Hosts do
   @spec needs(Host.t()) :: [Programs.name()]
   def needs(%Host{} = host), do: @needs ++ scoped(host) ++ Host.awake_needs(host)
 
-  defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run]
+  defp scoped(%Host{scope: :systemd_user}), do: [:systemd_run, :systemctl]
   defp scoped(%Host{}), do: []
 
   @doc """

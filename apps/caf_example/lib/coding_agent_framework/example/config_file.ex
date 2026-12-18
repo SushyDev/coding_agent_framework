@@ -844,12 +844,12 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   defp ca_bundle(env),
     do: for(name <- @ca_names, absolute?(env[name]), into: %{}, do: {name, env[name]})
 
-  # `systemd-run` is the host's own, never devenv's (`CodingAgentFramework.Host`'s `scope`), so
-  # it is taken only when the environment names it. caffeinate is only ever an `awake` remote
-  # host's own (F-663), never this machine's.
+  # `systemd-run` and `systemctl` are the host's own, never devenv's
+  # (`CodingAgentFramework.Host`'s `scope`), so each is taken only when the environment names
+  # it. caffeinate is only ever an `awake` remote host's own (F-663), never this machine's.
   defp programs(env) do
     vars =
-      for name <- Programs.names() -- [:systemd_run, :caffeinate],
+      for name <- Programs.names() -- [:systemd_run, :systemctl, :caffeinate],
           do: {name, "CAF_" <> String.upcase(to_string(name))}
 
     case for({_, var} <- vars, not absolute?(env[var]), do: var) do
@@ -859,8 +859,10 @@ defmodule CodingAgentFramework.Example.ConfigFile do
   end
 
   defp host_program(programs, env) do
-    path = env["CAF_SYSTEMD_RUN"]
-    if absolute?(path), do: Map.put(programs, :systemd_run, path), else: programs
+    for {name, var} <- [systemd_run: "CAF_SYSTEMD_RUN", systemctl: "CAF_SYSTEMCTL"],
+        absolute?(env[var]),
+        into: programs,
+        do: {name, env[var]}
   end
 
   defp absolute(map, key, at) do

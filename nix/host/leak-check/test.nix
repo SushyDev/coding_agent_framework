@@ -77,7 +77,7 @@ let
     # Every program the framework runs here is in the profile itself.
     missing=
     for n in sh bash mkdir rm mv flock rsync git dtach env ps kill sleep tail head wc cat mkfifo \
-      nice uname nc locale tmux curl systemd-run psql postgres initdb pg_ctl wg wg-quick; do
+      nice uname nc locale tmux curl systemd-run systemctl psql postgres initdb pg_ctl wg wg-quick; do
       [ -x "/etc/profiles/per-user/caf/bin/$n" ] || missing="$missing $n"
     done
     echo "missing=$missing"
