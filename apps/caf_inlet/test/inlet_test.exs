@@ -514,10 +514,21 @@ defmodule CodingAgentFramework.InletTest do
 
     assert {{:ok, :sent}, true} = {answer, div(took, 1_000) < 30_000}
 
-    # Its session was the server's only one, so the server may have gone with it.
-    case Tmux.list_panes(ctx.server) do
-      {:ok, panes} -> refute Enum.any?(panes, &(&1.tag == "alpha"))
-      {:refused, :no_server} -> :ok
+    # Its session was the server's only one, so the server may have gone with it. A list that
+    # answers unknown, as one that meets the server while it exits does on a loaded host, says
+    # nothing, and the list is asked again; the first list that answers is the one checked
+    # (F-701).
+    listed =
+      await(fn ->
+        case Tmux.list_panes(ctx.server) do
+          {:unknown, _} = unknown -> unknown
+          answer -> {:ok, answer}
+        end
+      end)
+
+    case listed do
+      {:ok, {:ok, panes}} -> refute Enum.any?(panes, &(&1.tag == "alpha"))
+      {:ok, {:refused, :no_server}} -> :ok
     end
   end
 
@@ -616,8 +627,18 @@ defmodule CodingAgentFramework.InletTest do
 
     dir = start.("settled", 150)
 
-    {took, answer} =
-      :timer.tc(fn -> Inlet.choose(ctx.inlet, "settled", :trust, @trust, press(ctx.inlet)) end)
+    # A first read that meets the second draw half done is refused, and no key goes, as the
+    # press's own doc says; on a loaded host it does, so the press is made again (F-701). The
+    # keys below are each still sent once.
+    {:ok, {took, answer}} =
+      await(fn ->
+        case :timer.tc(fn ->
+               Inlet.choose(ctx.inlet, "settled", :trust, @trust, press(ctx.inlet))
+             end) do
+          {_, {:refused, {:screen, :unrecognized}}} = refused -> refused
+          pressed -> {:ok, pressed}
+        end
+      end)
 
     assert {{:ok, :sent}, true} = {answer, div(took, 1_000) >= Inlet.settle()}
     assert {:ok, _} = await(fn -> File.read(Path.join(dir, "trusted")) end)

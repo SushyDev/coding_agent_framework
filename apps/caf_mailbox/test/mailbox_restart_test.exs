@@ -40,7 +40,9 @@ defmodule CodingAgentFramework.MailboxRestartTest do
       transcripts: transcripts,
       accounts: accounts,
       take_bound: 1_000,
-      wait_bound: 1_500
+      # The test reads a row's state before its bound, and a waiter must come within it: both
+      # are work a loaded host slows, so the bound grows with the load (F-701).
+      wait_bound: scaled(1_500)
     ]
 
     {:ok, mtable} = Table.open(db)
@@ -93,7 +95,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
 
     assert %{from_agent: "framework", to_agent: "main", reply_to: reply_to, text: text} = notice
     assert reply_to == row.uuid
-    assert text == "undelivered: message #{one} to d1, after 1 s"
+    assert text == "undelivered: message #{one} to d1, after #{div(scaled(1_500), 1_000)} s"
 
     %{uuid: u2} = Table.get(ctx.mtable, two)
     line2 = "From main (message): hi [delivery #{u2}]"
@@ -108,7 +110,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
   # bound runs from the same mark.
   test "a restart between the wake line and the waiter types no second wake line", ctx do
     d1(ctx, ctx.sessions)
-    mailbox = start_mailbox(ctx, :before, wait_bound: 3_000)
+    mailbox = start_mailbox(ctx, :before, wait_bound: scaled(3_000))
 
     {:ok, {:queued, one}} =
       Mailbox.message(mailbox, "main", "d1", String.duplicate("x", Transport.Typed.bound()))
@@ -119,7 +121,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     stop_supervised!(:before)
     stop_supervised!(:before_inlet)
 
-    mailbox = start_mailbox(ctx, :after, wait_bound: 3_000)
+    mailbox = start_mailbox(ctx, :after, wait_bound: scaled(3_000))
 
     assert {:ok, %{status: "undelivered", woke_at: ^at}} =
              until(ctx, mailbox, one, &(&1.status == "undelivered"))
@@ -152,7 +154,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
     turn = WaiterStandIn.turn_end(settings, d1.sid, d1.transcript, :idle)
     %{uuid: u1} = Table.get(ctx.mtable, one)
     %{uuid: u2} = Table.get(ctx.mtable, two)
-    assert {2, text} = Task.await(turn, 10_000)
+    assert {2, text} = Task.await(turn, scaled(10_000))
 
     # The short row rides the long one, behind it, with its own mark (F-638).
     assert text ==
@@ -221,7 +223,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
         lines = ScreenStandIn.submitted(ctx.dir)
         if length(lines) >= n, do: {:ok, lines}, else: lines
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -233,7 +235,7 @@ defmodule CodingAgentFramework.MailboxRestartTest do
         row = Table.get(ctx.mtable, id)
         if ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 end

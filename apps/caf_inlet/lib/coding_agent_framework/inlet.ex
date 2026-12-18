@@ -229,7 +229,9 @@ defmodule CodingAgentFramework.Inlet do
   `model/tla/Press.tla`); the keys that move its selection there
   (`Screen.option_keys/2`) go as one tmux command; the screen is read again until that option is
   selected (`see:` ms); then Enter, as its own command; then the screen again, until that dialog
-  has left (`see:` ms, the instance's own). A pane gone after the Enter or the Escape (`Tmux`
+  has left (`see:` ms, the instance's own): the pane reads another screen or another dialog. A
+  screen caught mid-draw (unrecognized) is read again, since the program may be drawing the same
+  dialog again, as it does after an Enter it dropped (F-701). A pane gone after the Enter or the Escape (`Tmux`
   refuses its capture `:no_pane`, or `:no_server` once its server went with it) is the dialog
   left, and answers at once: "No, exit" ends the program and its pane (F-242, from F-238's
   new-2). Options `release:` and `timeout:` (required): `press_timeout/1` of `press_bound/1` is
@@ -242,7 +244,8 @@ defmodule CodingAgentFramework.Inlet do
   reading}` (the dialog never read the same for `settle/0` within the bound), `{:no_option,
   label}`, or `Tmux`'s; `{:unknown, reason}` once a key may have gone: `{:not_selected,
   reading}` (the keys went and the screen never showed the option selected; no Enter went),
-  `{:enter, reason}`, or `{:still_shown, reading}` (Enter went and the dialog stayed). An
+  `{:enter, reason}`, or `{:still_shown, reading}` (Enter went and no read showed the dialog
+  gone by the bound; `reading`, the last, shows it or is a screen caught mid-draw). An
   unknown press is never made again by the caller: its keys may still land.
 
   A menu no rule names (`Screen`'s kind `:menu`, F-198, `model/tla/Menu.tla`) is named
@@ -764,10 +767,11 @@ defmodule CodingAgentFramework.Inlet do
     end
   end
 
-  # After the Enter, the dialog of `kind` leaves: the pane is read, and shows another screen,
-  # another dialog, or one being drawn (unrecognized), or is gone: tmux never gives a pane's id
-  # to another, so a pane gone is not one that may still show the dialog. Any other failed
-  # capture says nothing.
+  # After the Enter, the dialog of `kind` leaves: the pane is read, and shows another screen or
+  # another dialog, or is gone: tmux never gives a pane's id to another, so a pane gone is not
+  # one that may still show the dialog. A screen being drawn (unrecognized) says nothing: a
+  # program that dropped the Enter draws the same dialog again, and a loaded host shows that
+  # draw half done (F-701). Nor does any other failed capture.
   defp left(tmux, pane, session, release, kind, deadline) do
     reading =
       with {:ok, %{text: screen}} <- Tmux.capture(tmux, pane, session),
@@ -776,7 +780,6 @@ defmodule CodingAgentFramework.Inlet do
     gone? =
       case reading do
         {:ok, screen} -> not shows?(screen, kind)
-        {:unknown, {:unrecognized, _}} -> true
         {:refused, why} when why in [:no_pane, :no_server] -> true
         _ -> false
       end

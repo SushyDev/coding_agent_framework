@@ -150,7 +150,10 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
       away: 300,
       poll: 50,
       beat: 200,
-      pool_timeout: 30_000,
+      # The host ends a job at this bound by its own clock (`Jobs`' wrapper). Regrant's older job
+      # waits for the test's `go`, written once the run went again on b, and a loaded host slows
+      # those steps past 30 s (F-701).
+      pool_timeout: scaled(30_000),
       lease_read: 300
     ]
 
@@ -231,7 +234,7 @@ defmodule CodingAgentFramework.Runs.RemotePoolTest do
     row
   end
 
-  defp await_row(c, id, wanted, timeout \\ 20_000),
+  defp await_row(c, id, wanted, timeout \\ scaled(20_000)),
     do: TestHost.await(fn -> Jobs.row(c.jobs, id) end, wanted, timeout)
 
   # STOP keeps the host's sshd listening while it answers nothing: a host gone quiet that comes

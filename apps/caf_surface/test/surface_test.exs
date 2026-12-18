@@ -29,7 +29,9 @@ defmodule CodingAgentFramework.SurfaceTest do
     {_, 0} = System.cmd(program!(:git), commit ++ ["--allow-empty"], env: git)
 
     # The project's repository: Mains clones its checkout from it, under the home.
-    project = %{origin: repo, trunk: "main", setup: [], setup_timeout: 10_000}
+    # A delegate's start must see its first event within 30 s and `setup_timeout`, and the
+    # stand-in's start is work a loaded host slows (F-701).
+    project = %{origin: repo, trunk: "main", setup: [], setup_timeout: scaled(10_000)}
     project = Map.merge(project, %{env: %{"HOME" => dir}, branches: ~r/\Aunit\//, cap: 2})
     # A home with a space, as macOS's `~/Library/Application Support/<app>/framework` is
     # (F-169, F-175).
