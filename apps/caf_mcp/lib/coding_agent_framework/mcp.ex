@@ -215,6 +215,9 @@ defmodule CodingAgentFramework.MCP do
     Refused `:no_scheduler` without `scheduler:`.
   - `login_start(account)`, `login_screen(login | account)` and `login_send(login, text)`: the
     operator's alone (F-482); any other caller is refused `:operator_only`.
+  - `tidy_worktrees(scope, dry, cap)`: the operator's alone (F-689); `Sessions.tidy/2` as it
+    answers, `scope` `"ended"` or `"all"`, `dry` true unless false. Refused `:no_sessions`
+    without `sessions:`.
     `Logins.login_start/3`, `screen/3` and `send/4`, as they answer: a login of `claude auth
     login` in a window of its own, its screen and URL, and one line typed into it. A start
     refused `{:login_running, id}` names the login that runs. `login_screen` takes exactly
@@ -248,7 +251,7 @@ defmodule CodingAgentFramework.MCP do
   operator's name, so each act it makes names it as the actor; `issue/2` never makes it a
   token. The operator's own tools (`answer_startup`, `withdraw`, `reload_plugins`,
   `set_model`, `set_effort`, `allow_action`, `remove_allowed`, `allowed_actions`, `hold_host`,
-  `release_host`, `login_start`, `login_screen`, `login_send`) are refused
+  `release_host`, `login_start`, `login_screen`, `login_send`, `tidy_worktrees`) are refused
   `:operator_only` to any other caller, and no agent's list names them (`tools/2`). The
   design's other tools come in later parts (`docs/build-notes/F-86.md`).
 
@@ -371,7 +374,7 @@ defmodule CodingAgentFramework.MCP do
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
   @operator ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action
                remove_allowed allowed_actions hold_host release_host login_start login_screen
-               login_send)
+               login_send tidy_worktrees)
   @holds ~w(hold_host release_host)
   @allow ~w(allow_action remove_allowed allowed_actions)
 
@@ -879,6 +882,21 @@ defmodule CodingAgentFramework.MCP do
           }
         },
         required: ["host", "why"]
+      }
+    },
+    %{
+      name: "tidy_worktrees",
+      description:
+        "The operator's: one pass over the worktrees. A tree whose agent ended, or whose " <>
+          "row is gone (scope all), is removed once it is clean and its head is landed or " <>
+          "pushed; any other stays, with the reason. A dry run, the default, removes nothing.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          scope: %{type: "string", enum: ["ended", "all"]},
+          dry: %{type: "boolean"},
+          cap: %{type: "integer", minimum: 1}
+        }
       }
     },
     %{
@@ -1391,6 +1409,25 @@ defmodule CodingAgentFramework.MCP do
          true <- ctx.scheduler != nil or {:refused, :no_scheduler} do
       {mod, server} = ctx.scheduler
       hold(mod, server, tool, args)
+    end
+  end
+
+  # F-689: the operator's tidy pass over the worktrees, dry unless asked. The pass records
+  # itself as an act when it is not dry, and each removal is the sweep's own act.
+  defp act(ctx, caller, _id, "tidy_worktrees", args) do
+    scopes = %{"ended" => :ended, "all" => :all}
+
+    with true <- caller == Grants.operator(ctx.grants) or {:refused, :operator_only},
+         true <- ctx.sessions != nil or {:refused, :no_sessions},
+         {:ok, scope} <- Map.fetch(scopes, Map.get(args, "scope", "ended")),
+         dry when is_boolean(dry) <- Map.get(args, "dry", true) do
+      {mod, server} = ctx.sessions
+      timeout = ctx.tool_timeout - ctx.margin
+      mod.tidy(server, scope: scope, dry: dry, cap: args["cap"], timeout: timeout)
+    else
+      :error -> {:refused, {:bad, :args}}
+      refused when is_tuple(refused) -> refused
+      _ -> {:refused, {:bad, :args}}
     end
   end
 

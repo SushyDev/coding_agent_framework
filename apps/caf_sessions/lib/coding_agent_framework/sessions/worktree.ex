@@ -162,6 +162,20 @@ defmodule CodingAgentFramework.Sessions.Worktree do
 
   def git(p, {:remove, path}), do: ["-C", p.repo, "worktree", "remove", "--", path]
 
+  # F-689: the tidy pass's reads. The merge of a head into trunk, written as a tree and never
+  # checked out; trunk's own tree; the remote branch that holds a head; the ignored files a
+  # removal deletes, by their top folder.
+  def git(p, {:merged, head}),
+    do: ["-C", p.repo, "merge-tree", "--write-tree", "--no-messages", base(p), head]
+
+  def git(p, :trunk_tree), do: ["-C", p.repo, "rev-parse", "--verify", base(p) <> "^{tree}"]
+
+  def git(%{remote: remote} = p, {:pushed, head, b}) when is_binary(remote),
+    do: ["-C", p.repo, "for-each-ref", "--contains", head, "refs/remotes/#{remote}/#{b}"]
+
+  def git(_p, {:ignored, path}),
+    do: ["--no-optional-locks", "-C", path, "status", "--porcelain", "--ignored"]
+
   @doc """
   What `git worktree list --porcelain -z` says of `path`.
 
@@ -301,6 +315,80 @@ defmodule CodingAgentFramework.Sessions.Worktree do
   def sweep({:branch, b}, _status, b, _uses), do: {:keep, {:worktree, :dirty}}
   def sweep({:branch, other}, _status, _b, _uses), do: {:keep, {:worktree, {:on, other}}}
   def sweep(listed, _status, _b, _uses), do: {:keep, {:worktree, listed}}
+
+  @doc """
+  Whether a head is landed (F-689): the merge of the head into trunk, as `git merge-tree
+  --write-tree` prints it (`merged`, its exit status 0), is trunk's own tree. Then every change
+  the branch makes is in trunk already, however it got there: a fast-forward, a merge commit,
+  or a squash merge, whose commit is not the head's descendant. A merge with conflicts (exit
+  1), or one whose tree differs, as when trunk changed the same lines since, is not landed: the
+  check errs toward keeping a tree.
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.landed?("4b82\\n", "4b82\\n")
+      true
+      iex> Worktree.landed?("9e01\\n", "4b82\\n")
+      false
+  """
+  @spec landed?(String.t(), String.t()) :: boolean
+  def landed?(merged, trunk_tree) do
+    [tree | _] = String.split(merged, "\n", parts: 2)
+    tree != "" and tree == String.trim(trunk_tree)
+  end
+
+  @doc """
+  The processes whose working directory is `path` or under it, from lines of `<pid>\\t<cwd>`
+  (F-689; F-640's new-6): a run the framework did not start, such as a test run or a shell in
+  the tree, keeps it.
+
+      iex> out = "12\\t/w/app/a\\n13\\t/w/app/a/lib\\n14\\t/w/app/ab\\n"
+      iex> CodingAgentFramework.Sessions.Worktree.cwd_users(out, "/w/app/a")
+      ["process 12", "process 13"]
+  """
+  @spec cwd_users(String.t(), String.t()) :: [String.t()]
+  def cwd_users(output, path) do
+    for line <- String.split(output, "\n", trim: true),
+        [pid, cwd] <- [String.split(line, "\t", parts: 2)],
+        cwd == path or String.starts_with?(cwd, path <> "/"),
+        do: "process " <> pid
+  end
+
+  @doc """
+  The ignored files and folders `git status --porcelain --ignored` lists in a tree: what
+  `git worktree remove` deletes with it. A removal records them in its act (F-640's new-4).
+
+      iex> CodingAgentFramework.Sessions.Worktree.ignored("!! _build/\\n?? x\\n!! tmp/run.log\\n")
+      ["_build/", "tmp/run.log"]
+  """
+  @spec ignored(String.t()) :: [String.t()]
+  def ignored(output) do
+    for "!! " <> entry <- String.split(output, "\n", trim: true), do: entry
+  end
+
+  @doc """
+  The tidy pass's verdict on a tree whose agent ended or whose row is gone (F-689,
+  `Worktree.tla`'s `Check` and `Recheck`): removed only when listed on a branch, clean, used by
+  nothing, and its head landed or pushed (`saved`). `interrupted` is whether the newest row at
+  the path is a start a restart cut (F-640's new-3), whose dirty tree no start of the name takes.
+
+      iex> alias CodingAgentFramework.Sessions.Worktree
+      iex> Worktree.tidy({:branch, "b"}, "", [], :landed, false)
+      {:remove, :landed}
+      iex> Worktree.tidy({:branch, "b"}, "", [], :unpushed, false)
+      {:keep, :unpushed}
+      iex> Worktree.tidy({:branch, "b"}, " M x\\n", [], nil, true)
+      {:keep, :dirty_interrupted_start}
+      iex> Worktree.tidy(:detached, nil, [], nil, false)
+      {:keep, {:worktree, :detached}}
+  """
+  @spec tidy(listed, String.t() | nil, [String.t()], :landed | :pushed | :unpushed | nil, boolean) ::
+          {:remove, :landed | :pushed} | {:keep, term}
+  def tidy({:branch, _}, "", [], saved, _) when saved in [:landed, :pushed], do: {:remove, saved}
+  def tidy({:branch, _}, "", [], _saved, _), do: {:keep, :unpushed}
+  def tidy({:branch, _}, "", used, _saved, _), do: {:keep, {:used, used}}
+  def tidy({:branch, _}, _dirty, _used, _saved, true), do: {:keep, :dirty_interrupted_start}
+  def tidy({:branch, _}, _dirty, _used, _saved, false), do: {:keep, :dirty}
+  def tidy(listed, _status, _used, _saved, _), do: {:keep, {:worktree, listed}}
 
   defp base(%{remote: nil, trunk: trunk}), do: trunk
   defp base(%{remote: remote, trunk: trunk}), do: "refs/remotes/#{remote}/#{trunk}"

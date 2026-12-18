@@ -292,6 +292,25 @@ defmodule CodingAgentFramework.Operator do
   @spec release_host(GenServer.server(), String.t()) :: answer
   def release_host(mcp, host), do: MCP.operate(mcp, "release_host", %{"host" => host})
 
+  @doc """
+  One tidy pass over the worktrees (F-689, `Sessions.tidy/2`): `scope:` `:ended` (default) or
+  `:all`, every folder under the worktrees root, a row long gone or none; `dry:` true by
+  default, which removes nothing; `cap:` the trees it reads. A tree is removed once it is clean,
+  unused, and its head is landed or pushed; each other stays, with the reason. Any other option
+  is refused `{:bad, {:option, key}}`, with no call made.
+
+      Operator.tidy_worktrees(mcp, scope: :all)
+      #=> {:ok, [%{path: "/srv/caf/worktrees/app/app-fix", name: "app-fix",
+      #           verdict: {:keep, :unpushed}}]}
+  """
+  @spec tidy_worktrees(GenServer.server(), keyword) :: answer
+  def tidy_worktrees(mcp, opts \\ []) do
+    opts = Keyword.update(opts, :scope, "ended", &to_string/1)
+
+    with {:ok, args} <- options(opts, %{}, ~w(scope dry cap)a),
+         do: MCP.operate(mcp, "tidy_worktrees", args)
+  end
+
   @doc "Resumes `agent` whose process died, once per state, under a claim."
   @spec resume(GenServer.server(), String.t()) :: answer
   def resume(mcp, agent), do: fix(mcp, "resume", agent)

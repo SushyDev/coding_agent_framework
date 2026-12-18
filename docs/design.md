@@ -4277,6 +4277,26 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   copy then stays, and the next sweep (the tree's start, or the next end-for-good cue) finds
   the tree absent and tries again: each sweep is a new attempt, its time in the act's state.
   No timer and no retry loop.
+- **A tree with nothing to lose goes with no release** (F-689, `Worktree.tla`). Mains rarely
+  release, so kept trees piled up. The tidy pass, `Sessions.tidy/2`, removes a tree whose rows
+  all ended for good, or that no row names (`scope: :all`, every `<root>/<project>/<name>`),
+  once it is clean, no job, service, copy or process (its working directory, read from
+  `/proc`) uses it, and its head is landed or pushed. Landed: merging the head into the
+  remote trunk (`git merge-tree --write-tree`) gives trunk's own tree, so every change of the
+  branch is in trunk, a squash merge too; a merge with conflicts is not landed. Pushed: the
+  remote branch of its name contains the head. Both read the remote refs as last fetched, with
+  no fetch: a stale ref only keeps a tree. Anything else stays, and the pass answers why
+  (`dirty`, `dirty_interrupted_start`, `unpushed`, `{:live, status}`, `{:used, what}`,
+  `{:unknown, why}`). The pass reads with no lock, so a tree it finds removable is queued for
+  the sweep, which takes its path as above, only while no row at it is live and no call of the
+  name is under way, and reads every check again before `git worktree remove`
+  (`NoWorkLost`, `NoLiveRemoved`). The removal's act names the ignored files it deletes. A
+  pass is one bounded call, never a watcher: it reads `cap:` trees (20 by default), in path
+  order after the last pass's last one; the app runs one at each sweep `Ends` asks when its
+  config says `tidy: %{at: :ends}`, and the operator asks one, dry by default, by
+  `CodingAgentFramework.tidy_worktrees/2` or the `tidy_worktrees` tool. While a heavy run
+  holds its lease (`Scheduler.Table.unreleased/1`) the pass is refused, and so is each
+  removal. The branch is never deleted.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
@@ -4857,6 +4877,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
+| `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
 | `start_main(project, name, brief)` | main session | starts a main session of a project under a name not in use |

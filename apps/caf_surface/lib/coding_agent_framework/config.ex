@@ -491,6 +491,10 @@ defmodule CodingAgentFramework.Config do
     default). By default `Watch.default_remedies/0`, the healer's two acts. The list narrows
     alone (a remedy whose verify failed is dropped) and widens only by the operator, each act a
     row, so a restart never reads this again over them;
+  - `tidy`: when the tidy pass over the worktrees runs (F-689, `Sessions.tidy/2`), `%{at: at, cap:
+    n}`: `at` `:asked` (by default: only when the operator asks, `CodingAgentFramework.tidy_worktrees/2`)
+    or `:ends` (a pass at each sweep `Ends` asks, at an agent's end and a tree's start), and `cap`
+    the trees one pass reads (20 by default);
   - `viewer`: the size every viewer opens at, `{columns, rows}`: the one the tree hands both
     `Sessions` (a viewer's first open) and `Recoveries` (a lost one reopened), so the two never
     draw at different sizes (F-188's new-2). `{200, 50}` by default;
@@ -666,6 +670,7 @@ defmodule CodingAgentFramework.Config do
     parts: %{},
     remedies: Watch.default_remedies(),
     remedy_bound: 3_600_000,
+    tidy: %{at: :asked, cap: 20},
     viewer: {200, 50},
     press_see: 10_000,
     agents: true,
@@ -851,6 +856,12 @@ defmodule CodingAgentFramework.Config do
 
       not match?(n when is_integer(n) and n > 0, Map.get(fields, :remedy_bound, 1)) ->
         {:refused, {:bad, :remedy_bound}}
+
+      not match?(
+        %{at: at, cap: n} when at in [:asked, :ends] and is_integer(n) and n > 0,
+        Map.get(fields, :tidy, %{at: :asked, cap: 20})
+      ) ->
+        {:refused, {:bad, :tidy}}
 
       not match?(
         {c, r} when is_integer(c) and c > 0 and is_integer(r) and r > 0,

@@ -274,7 +274,10 @@ defmodule CodingAgentFramework.Sessions do
   resume is a row there, actor `sessions:<host>`, written before the agent row and settled by
   the call's answer, `Acts.answered/4`; a start whose row cannot be written is refused
   `{:acts, answer}`), `uses:` (what uses a worktree besides its agent, for the sweep:
-  `sweep/3`), `copies:` (a swept tree's copies on the hosts, `sweep/3`), and, where the app
+  `sweep/3`), `copies:` (a swept tree's copies on the hosts, `sweep/3`), `heavy:`,
+  `projects:`, `tidy:` and `tidy_cap:` (the tidy pass, `tidy/2`: `tidy: :ends` runs a pass,
+  not dry, at each sweep asked, after the queue; `:asked`, the default, only when called; and
+  `tidy_cap:` the trees one pass reads, default 20), and, where the app
   runs `Mailbox` and `Intake`:
 
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
@@ -863,6 +866,56 @@ defmodule CodingAgentFramework.Sessions do
     do: call(sessions, {:sweep, names}, Keyword.get(opts, :timeout, @read))
 
   @doc """
+  One bounded tidy pass over the framework's worktrees (F-689, `Worktree.tla`): a tree is
+  removed, with no release by its main, once nothing in it can be lost. Options:
+
+    * `scope:`: `:ended` (default), the trees of rows that ended for good; or `:all`, every
+      folder `<root>/<project>/<name>` under the worktrees root, a row long gone or none.
+    * `dry:`: true (default) reads and answers, and removes nothing; false queues each tree
+      found removable for the sweep and records the pass as an act (actor `framework`, act
+      `tidy_worktrees`, target `worktrees`, detail: what it queued and kept, and why).
+    * `cap:`: the trees read in this pass, by path, after the last tree the previous pass read
+      (default the start's `tidy_cap:`, 20).
+    * `timeout:`: the call's bound (default 600 000).
+
+  The pass first asks the start's `heavy:` (`fn -> :ok | {:refused, why} end`), and is refused
+  with its answer while a heavy run holds its lease. It then reads, with no lock, each tree:
+  rows at the path that have not ended keep it (`{:live, status}`), and so does a call of the
+  name under way (`:starting`) or a sweep of it (`:sweeping`). Otherwise the project by the
+  start's `projects:` (`fn project -> {:ok, %{repo, trunk, remote}} end`), `git worktree list`
+  (on a branch, not the checkout itself), `git status` clean (`:dirty`, or
+  `:dirty_interrupted_start` when the newest row at the path is a start a restart cut), no
+  job, service or copy (`uses:`) and no process whose working directory is in it, and its head
+  saved: `:landed` (`Worktree.landed?/2`: merging it into trunk changes nothing, which covers
+  a squash merge) or `:pushed` (a remote branch of its name contains it). Else `:unpushed`.
+
+  A tree queued is the sweep's (`sweep/3`): its path is taken in this process only while no
+  row at it is live and no call of its name is under way, and the sweep reads every check
+  again before `git worktree remove`, so work made since the pass is never removed. Its act's
+  detail names the ignored files the removal deletes. The branch is never deleted.
+
+  Answers `{:ok, [%{path, name, verdict}]}`, `verdict` `{:remove, how}` (dry), `{:queued,
+  how}`, or `{:keep, why}`; `{:refused, :no_heavy}`, `:no_projects`, `:no_uses`, `:no_acts`,
+  `{:tidy, :running}`, the `heavy:` refusal; `{:unknown, {:cwds, why}}` when the processes'
+  working directories cannot be read (no `/proc`).
+
+      Sessions.tidy(sessions, scope: :all, dry: true, cap: 1000)
+      #=> {:ok, [%{path: "/srv/caf/worktrees/app/app-fix", name: "app-fix",
+      #           verdict: {:remove, :landed}}, ...]}
+  """
+  @spec tidy(GenServer.server(), keyword) :: outcome([map])
+  def tidy(sessions, opts \\ []) do
+    scope = Keyword.get(opts, :scope, :ended)
+    dry = Keyword.get(opts, :dry, true)
+    cap = Keyword.get(opts, :cap)
+
+    with true <- scope in [:ended, :all] or {:refused, {:bad, :scope}},
+         true <- is_boolean(dry) or {:refused, {:bad, :dry}},
+         true <- cap == nil or (is_integer(cap) and cap > 0) or {:refused, {:bad, :cap}},
+         do: call(sessions, {:tidy, scope, dry, cap}, Keyword.get(opts, :timeout, 600_000))
+  end
+
+  @doc """
   A migration step (F-129): the parent and project of each delegate that an earlier build kept
   only in `Delegates`' table, which `Delegates` hands over once, before it drops them. Each
   entry is `%{name, parent, project, ended}`; a delegate row of that name with no parent takes
@@ -1018,6 +1071,16 @@ defmodule CodingAgentFramework.Sessions do
         # F-323: the copies of a swept tree on the hosts.
         copies: Keyword.get(opts, :copies),
         sweeps: %{queue: [], at: nil},
+        # F-689: the tidy pass's reads, when it runs, its cap, the pass under way and where the
+        # last one stopped.
+        heavy: Keyword.get(opts, :heavy),
+        projects: Keyword.get(opts, :projects),
+        tidy: %{
+          at: Keyword.get(opts, :tidy, :asked),
+          cap: Keyword.get(opts, :tidy_cap, 20),
+          running: nil,
+          after: nil
+        },
         pending: %{}
       }
 
@@ -1196,8 +1259,16 @@ defmodule CodingAgentFramework.Sessions do
           else: Enum.uniq(names)
 
       new = names -- [state.sweeps.at[:name] | state.sweeps.queue]
-      state = put_in(state.sweeps.queue, state.sweeps.queue ++ new)
-      {:reply, {:ok, length(new)}, next_sweep(state)}
+      state = next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))
+
+      # F-689: with `tidy: :ends`, a pass after the queue; a refused one waits for the next ask.
+      state =
+        with :ends <- state.tidy.at,
+             {:ok, state} <- start_tidy(state, :ended, false, state.tidy.cap, nil),
+             do: state,
+             else: (_ -> state)
+
+      {:reply, {:ok, length(new)}, state}
     else
       refused -> {:reply, refused, state}
     end
@@ -1492,6 +1563,13 @@ defmodule CodingAgentFramework.Sessions do
       end
 
     {:reply, reply, state}
+  end
+
+  defp handle_request({:tidy, scope, dry, cap}, from, state) do
+    case start_tidy(state, scope, dry, cap || state.tidy.cap, from) do
+      {:ok, state} -> {:noreply, state}
+      refused -> {:reply, refused, state}
+    end
   end
 
   defp handle_request({:release, name}, from, state) do
@@ -2089,6 +2167,17 @@ defmodule CodingAgentFramework.Sessions do
   def handle_info({ref, {:swept, _answer}}, %{sweeps: %{at: %{ref: ref}}} = state) do
     Process.demonitor(ref, [:flush])
     {:noreply, next_sweep(put_in(state.sweeps.at, nil))}
+  end
+
+  # A tidy pass ended (F-689): each tree it found removable is queued for the sweep, which
+  # takes its path and reads it again; the caller, if any, is answered.
+  def handle_info({ref, {:tidied, answer, queue}}, %{tidy: %{running: %{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    if from = state.tidy.running.from, do: GenServer.reply(from, answer)
+    queued = [state.sweeps.at[:path] | for({:tidy, %{path: p}} <- state.sweeps.queue, do: p)]
+    new = Enum.reject(queue, fn {:tidy, %{path: p}} -> p in queued end)
+    state = put_in(state.tidy.running, nil)
+    {:noreply, next_sweep(put_in(state.sweeps.queue, state.sweeps.queue ++ new))}
   end
 
   # A worktree's task answered: the start goes on to the hold, or is refused with nothing held.
@@ -3849,17 +3938,17 @@ defmodule CodingAgentFramework.Sessions do
 
   # SweepBegins (F-311): one sweep at a time. A name's turn is taken here, in this process, so
   # no row is written at its path between the check and the take.
-  defp next_sweep(%{sweeps: %{at: nil, queue: [name | rest]}} = state) do
+  defp next_sweep(%{sweeps: %{at: nil, queue: [entry | rest]}} = state) do
     state = put_in(state.sweeps.queue, rest)
 
-    case sweepable(state, name) do
+    case sweepable(state, entry) do
       %{} = row ->
         # The sweep's claims name this process as their healer, so its restart closes the ones
         # it cut (`Acts.interrupt/2` at its init, F-324).
         {run, acts, uses, copies} = {runner(state), state.acts, state.uses, state.copies}
         acts = {acts, actor(state)}
         task = Task.async(fn -> {:swept, sweep_tree(run, acts, {uses, copies}, row)} end)
-        put_in(state.sweeps.at, %{ref: task.ref, name: name, path: row.cwd})
+        put_in(state.sweeps.at, %{ref: task.ref, name: row.name, path: row.cwd})
 
       nil ->
         next_sweep(state)
@@ -3870,7 +3959,23 @@ defmodule CodingAgentFramework.Sessions do
 
   # The row, when its agent ended for good, its cwd is the tree the framework made for it, every
   # row at that path ended too (none stopped and resumable) and was released by its main
-  # (F-640, `Start.tla`'s KeptAt), and no call of it is under way.
+  # (F-640, `Start.tla`'s KeptAt), and no call of it is under way. A tree the tidy pass queued
+  # (F-689, `Worktree.tla`'s Take) needs no release: every row at its path ended, or none is
+  # there, and no call of its name is under way. Its sweep reads it all again.
+  defp sweepable(state, {:tidy, item}) do
+    if not Map.has_key?(state.pending, item.name) and
+         Enum.all?(Table.at(state.db, state.host.name, item.path), &Agents.ended?/1) do
+      %{
+        cwd: item.path,
+        name: item.name,
+        project: item.project.name,
+        repo: item.project.repo,
+        branch: item.branch,
+        tidy: %{project: item.project, heavy: state.heavy}
+      }
+    end
+  end
+
   defp sweepable(state, name) do
     {:ok, root} = state.worktrees
     row = Table.get(state.db, state.host.name, name)
@@ -3908,7 +4013,11 @@ defmodule CodingAgentFramework.Sessions do
   defp remove_tree(run, {acts, healer}, uses, %{cwd: path, branch: branch} = row, list, listed) do
     project = %{repo: row.repo}
     head = Worktree.head(list, path)
-    detail = %{path: path, branch: branch, head: head, why: "agent ended"}
+    why = if row[:tidy], do: "nothing to lose", else: "agent ended"
+    # What `git worktree remove` deletes with the tree (F-640's new-4), by its top folder.
+    ignored = with {:ok, out} <- git(run, project, {:ignored, path}), do: Worktree.ignored(out)
+    ignored = if is_list(ignored), do: Enum.take(ignored, 50), else: [inspect(ignored)]
+    detail = %{path: path, branch: branch, head: head, why: why, ignored: ignored}
 
     with {:ok, state} <- tree_state(acts, row, "#{path}@#{head}"),
          {:ok, id} <-
@@ -3916,7 +4025,7 @@ defmodule CodingAgentFramework.Sessions do
              detail: detail,
              healer: healer
            ) do
-      case swept(run, project, uses, row, listed) do
+      case swept(run, project, uses, row, {listed, head}) do
         {:refused, why} = refused ->
           Acts.settle(acts, id, :failed, reason: why, answer: refused, free: true)
           refused
@@ -4011,10 +4120,12 @@ defmodule CodingAgentFramework.Sessions do
     e -> {:unknown, {:raised, Exception.message(e)}}
   end
 
-  defp swept(run, project, uses, %{cwd: path, branch: branch} = row, listed) do
+  defp swept(run, project, uses, %{cwd: path, branch: branch} = row, {listed, head}) do
     with {:ok, status} <- status(run, project, listed, branch, path),
          {:ok, used} <- in_use(uses, row),
+         {:ok, used} <- cwd_used(row, used),
          :remove <- Worktree.sweep(listed, status, branch, used),
+         :ok <- still_saved(run, row, head),
          {:ok, _} <- git(run, project, {:remove, path}),
          {:ok, list} <- git(run, project, :list) do
       if Worktree.listed(list, path) == :absent,
@@ -4025,6 +4136,251 @@ defmodule CodingAgentFramework.Sessions do
       other -> other
     end
   end
+
+  # F-689, `Worktree.tla`'s Recheck: a tree the tidy pass queued is read again after its path
+  # was taken, so nothing made since the pass is removed: no heavy run, no process in it, and
+  # its head still landed or pushed. A tree its main released is the main's choice, read as
+  # before.
+  defp cwd_used(%{tidy: _, cwd: path}, used) do
+    with {:ok, out} <- cwds(), do: {:ok, used ++ Worktree.cwd_users(out, path)}
+  end
+
+  defp cwd_used(_row, used), do: {:ok, used}
+
+  defp still_saved(run, %{tidy: %{project: project, heavy: heavy}, branch: branch}, head) do
+    with :ok <- heavy_free(heavy) do
+      case saved(run, project, head, branch) do
+        {:ok, how} when how in [:landed, :pushed] -> :ok
+        {:ok, :unpushed} -> {:refused, :unpushed}
+        other -> other
+      end
+    end
+  end
+
+  defp still_saved(_run, _row, _head), do: :ok
+
+  # Whether a head can be lost: `:landed` when merging it into trunk changes nothing
+  # (`Worktree.landed?/2`), else `:pushed` when the remote branch of its name contains it, else
+  # `:unpushed`. A merge with conflicts exits 1 and is not landed.
+  defp saved(_run, _project, nil, _branch), do: {:unknown, :no_head}
+
+  defp saved(run, project, head, branch) do
+    landed =
+      case git(run, project, {:merged, head}) do
+        {:ok, merged} ->
+          with {:ok, tree} <- git(run, project, :trunk_tree),
+               do: {:ok, Worktree.landed?(merged, tree)}
+
+        {:refused, {:git, :merged, 1, _}} ->
+          {:ok, false}
+
+        other ->
+          other
+      end
+
+    case landed do
+      {:ok, true} -> {:ok, :landed}
+      {:ok, false} when project.remote == nil -> {:ok, :unpushed}
+      {:ok, false} -> pushed(run, project, head, branch)
+      other -> other
+    end
+  end
+
+  defp pushed(run, project, head, branch) do
+    with {:ok, out} <- git(run, project, {:pushed, head, branch}),
+         do: {:ok, if(String.trim(out) == "", do: :unpushed, else: :pushed)}
+  end
+
+  defp heavy_free(heavy) when is_function(heavy, 0) do
+    case call_fun(heavy) do
+      :ok -> :ok
+      {:refused, why} -> {:refused, {:heavy, why}}
+      other -> {:unknown, {:heavy, other}}
+    end
+  end
+
+  defp heavy_free(_), do: {:refused, :no_heavy}
+
+  # Every process's working directory, `<pid>\t<cwd>` a line, read from `/proc/<pid>/cwd` by
+  # this VM, which runs where the worktrees are (F-640's new-6): a read per process, with no
+  # program started, since a shell per process took over 10 s on a loaded host. Only this
+  # user's processes can be read. A host with no `/proc` answers unknown: nothing is removed.
+  defp cwds do
+    case File.ls("/proc") do
+      {:ok, names} ->
+        {:ok,
+         for(
+           pid <- names,
+           pid =~ ~r/\A[0-9]+\z/,
+           {:ok, cwd} <- [File.read_link("/proc/#{pid}/cwd")],
+           into: "",
+           do: "#{pid}\t#{cwd}\n"
+         )}
+
+      {:error, why} ->
+        {:unknown, {:cwds, why}}
+    end
+  end
+
+  # F-689: a tidy pass, in a task; this process keeps its caller and where it stopped. The trees
+  # are read here, in path order, after the last pass's last one, `cap` of them: whose rows at
+  # the path are live, or whose name has a call under way, are kept without a read.
+  defp start_tidy(state, scope, dry, cap, from) do
+    with true <- state.heavy != nil or {:refused, :no_heavy},
+         true <- state.projects != nil or {:refused, :no_projects},
+         true <- state.uses != nil or {:refused, :no_uses},
+         true <- state.acts != nil or {:refused, :no_acts},
+         true <- state.tidy.running == nil or {:refused, {:tidy, :running}},
+         {:ok, root} <- state.worktrees,
+         {:ok, _git} <- state.git do
+      paths = tidy_paths(state, scope, root)
+
+      {later, earlier} =
+        Enum.split_with(paths, &(state.tidy.after == nil or &1 > state.tidy.after))
+
+      items = Enum.map(Enum.take(later ++ earlier, cap), &tidy_item(state, root, &1))
+      last = List.last(items)
+      ctx = Map.take(state, [:heavy, :projects, :uses, :acts])
+      run = runner(state)
+      task = Task.async(fn -> tidy_pass(run, ctx, items, dry) end)
+      state = put_in(state.tidy.running, %{ref: task.ref, from: from})
+      {:ok, put_in(state.tidy.after, last && last.path)}
+    end
+  end
+
+  # `:ended`: the trees of rows that ended for good. `:all`: every `<root>/<project>/<name>`.
+  defp tidy_paths(state, :ended, root) do
+    paths =
+      for row <- Table.rows(state.db, state.host.name),
+          Agents.ended?(row) and Worktree.made?(root, row.project, row.name, row.cwd),
+          uniq: true,
+          do: row.cwd
+
+    Enum.sort(paths)
+  end
+
+  defp tidy_paths(_state, :all, root) do
+    paths =
+      for project <- ls(root),
+          Worktree.name?(project),
+          name <- ls(Path.join(root, project)),
+          Worktree.name?(name),
+          path = Path.join([root, project, name]),
+          File.dir?(path),
+          do: path
+
+    Enum.sort(paths)
+  end
+
+  defp ls(dir) do
+    case File.ls(dir) do
+      {:ok, names} -> Enum.sort(names)
+      _ -> []
+    end
+  end
+
+  defp tidy_item(state, root, path) do
+    [name, project | _] = path |> Path.relative_to(root) |> Path.split() |> Enum.reverse()
+    rows = Table.at(state.db, state.host.name, path)
+    newest = Enum.max_by(rows, & &1.id, fn -> nil end)
+    busy = [state.sweeps.at[:path] | for({:tidy, %{path: p}} <- state.sweeps.queue, do: p)]
+
+    keep =
+      cond do
+        live = Enum.find(rows, &(not Agents.ended?(&1))) -> {:live, live.status}
+        Map.has_key?(state.pending, name) -> :starting
+        path in busy -> :sweeping
+        true -> nil
+      end
+
+    interrupted = match?(%{status: "refused", reason: "interrupted"}, newest)
+    %{path: path, name: name, project: project, keep: keep, interrupted: interrupted}
+  end
+
+  defp tidy_pass(run, ctx, items, dry) do
+    answer =
+      with :ok <- heavy_free(ctx.heavy),
+           {:ok, cwds} <- cwds() do
+        {:ok, Enum.map(items, &{&1, tidy_read(run, ctx, cwds, &1)})}
+      end
+
+    case answer do
+      {:ok, read} ->
+        report = for {i, v} <- read, do: %{path: i.path, name: i.name, verdict: shown(v, dry)}
+
+        queue =
+          for {i, {:remove, how, project, branch}} <- read, not dry do
+            {:tidy, %{path: i.path, name: i.name, project: project, branch: branch, how: how}}
+          end
+
+        if not dry, do: record_pass(ctx.acts, report)
+        {:tidied, {:ok, report}, queue}
+
+      other ->
+        {:tidied, other, []}
+    end
+  rescue
+    e -> {:tidied, {:unknown, {:raised, Exception.message(e)}}, []}
+  end
+
+  defp shown({:remove, how, _, _}, true), do: {:remove, how}
+  defp shown({:remove, how, _, _}, false), do: {:queued, how}
+  defp shown(keep, _dry), do: keep
+
+  defp record_pass(acts, report) do
+    {queued, kept} = Enum.split_with(report, &match?(%{verdict: {:queued, _}}, &1))
+    kept = for %{path: p, verdict: {:keep, why}} <- kept, do: [p, inspect(why)]
+    detail = %{queued: Enum.map(queued, & &1.path), kept: kept}
+    Acts.record(acts, @framework, "worktrees", :tidy_worktrees, :verified, detail: detail)
+  end
+
+  # `Worktree.tla`'s Check: the reads of one tree, with no lock. Each read is made only when
+  # the ones before it leave the tree removable.
+  defp tidy_read(_run, _ctx, _cwds, %{keep: keep}) when keep != nil, do: {:keep, keep}
+
+  defp tidy_read(run, ctx, cwds, item) do
+    with {:ok, project} <- tidy_project(ctx.projects, item.project),
+         {:ok, list} <- git(run, project, :list),
+         true <- not String.starts_with?(list, "worktree #{item.path}\0") or {:keep, :checkout},
+         listed = Worktree.listed(list, item.path),
+         {:ok, status} <- tidy_status(run, project, listed, item.path),
+         {:ok, used} <- tidy_used(ctx.uses, item, cwds, status),
+         {:ok, saved} <- tidy_saved(run, project, list, item.path, listed, status, used) do
+      case Worktree.tidy(listed, status, used, saved, item.interrupted) do
+        {:remove, how} -> {:remove, how, project, elem(listed, 1)}
+        keep -> keep
+      end
+    else
+      {:keep, _} = keep -> keep
+      {:refused, why} -> {:keep, why}
+      {:unknown, why} -> {:keep, {:unknown, why}}
+    end
+  end
+
+  defp tidy_project(projects, name) do
+    case call_fun(fn -> projects.(name) end) do
+      {:ok, %{repo: "/" <> _, trunk: trunk} = p} when is_binary(trunk) ->
+        {:ok, %{name: name, repo: p.repo, trunk: trunk, remote: p[:remote]}}
+
+      _ ->
+        {:keep, {:unknown, {:project, name}}}
+    end
+  end
+
+  defp tidy_status(run, project, {:branch, _}, path), do: git(run, project, {:status, path})
+  defp tidy_status(_run, _project, _listed, _path), do: {:ok, nil}
+
+  defp tidy_used(uses, item, cwds, "") do
+    with {:ok, used} <- in_use(uses, %{project: item.project, name: item.name, cwd: item.path}),
+         do: {:ok, used ++ Worktree.cwd_users(cwds, item.path)}
+  end
+
+  defp tidy_used(_uses, _item, _cwds, _status), do: {:ok, []}
+
+  defp tidy_saved(run, project, list, path, {:branch, branch}, "", []),
+    do: saved(run, project, Worktree.head(list, path), branch)
+
+  defp tidy_saved(_run, _project, _list, _path, _listed, _status, _used), do: {:ok, nil}
 
   # The app's read of the jobs, services and copies that use the tree. A read that fails, or
   # raises, keeps the tree.
