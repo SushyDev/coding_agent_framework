@@ -1575,11 +1575,11 @@ with a `*`. F-659 measured the path on 2.1.322: in an interactive auto mode sess
 `PreToolUse` `ask` raises the permission prompt in place of the classifier, and that prompt's
 `PermissionRequest` `allow` runs the call and writes no rule. `Refusals.decide_held/6` with
 `:allow_once` claims `allow:<refusal_id>` as an allow does, and `Intake.answer/4` with
-`:retry_once` answers the hold `retry` and keeps a grant in `Intake`'s memory, keyed by the
-call's account, session, agent, tool and whole input. The grant is spent once, by the first
-matching call (the held `PreToolUse` above), and dropped unspent at its bound (120 s, the
-`Intake` option `grant_deadline:`) or when `Intake` restarts; a second identical call meets
-the classifier again. The answer is `{:ok, :allowed_once}`, or refused, in this order:
+`{:retry_once, wait}` answers the hold `retry` and keeps a grant in `Intake`'s memory, by the
+hold's id, for the call's account, session, agent, tool and whole input. The grant is spent
+once, by the first matching call (the held `PreToolUse` above), and ends unspent at its
+deadline (F-691, below) or when `Intake` restarts; a second identical call meets the classifier
+again. The answer is `{:ok, :allowed_once}`, or refused, in this order:
 `:classifier_only` or `:input_cut` (`Rule.once/1`, from the call alone), `:headless` (a
 delegate's headless session reads a hook's `ask` as a deny), the claim's refusals, and
 `:pre_tool_use_not_held` (an `Intake` started with no `pre_tool_use:` callback, which then frees
@@ -1587,6 +1587,22 @@ the claim). A `denied` prompt offers `~w(allow allow_once deny)` and carries `on
 `rule`: `:ok`, `{:refused, :classifier_only | :input_cut | :pre_tool_use_not_held}`, or
 `{:unknown, reason}` when `Intake` did not answer; every other kind carries `nil`. Its
 `"allow_once"` answers as `decide_held/6` does. The parent's notice still offers only deny.
+
+F-691: allow once tells the agent to repeat the call (`AllowOnce.tla`). The denial's hold is
+Claude Code's `PermissionDenied` hook, which it waits on inside the tool call, so the call is
+still pending while the operator decides. But that hook's only answer is `retry`, one line
+saying the agent may retry; the denial stands. Agents are told not to retry a denial, so the
+grants of F-660 expired unspent. So `Refusals` also sends the agent a message through
+`Mailbox`, key `once:<refusal_id>`, that begins "allowed once: repeat the exact call now" and
+names the call. The agent may be mid-turn and read it late, so the grant's window starts at
+delivery: until then its deadline is a backstop, `grant_wait:` (the `Refusals` option, 600 s)
+plus one window. On the `mailbox` cue that shows the message `delivered`, `Refusals` arms it
+(`Intake.grant/4`'s `:arm`): the deadline becomes now plus `grant_deadline:` (the `Intake`
+option, 120 s). `Refusals` ends the grant (`:end`) once it was spent (an `intake` cue), at its
+deadline, once the message is given up, or at `grant_wait:` with the message still on its way.
+The end is a fact in `Acts`, act `grant_end`, keyed `grant:<refusal_id>`, whose `end` is
+`ran`, `expired_unused`, or `unknown` when `Intake` lost the grant. A closed `denied` prompt
+answered `allow_once` carries it as `grant`, or `open` before the end.
 
 F-500: an `"allow"` with no read-back by its bound (30 s, the `Prompts` option `read_back:`)
 answers the hold no retry at once (`BlockedCall.tla`'s `GiveUp`, checked by
@@ -5519,7 +5535,8 @@ section.
   callback passes, allows or asks a call whose session, agent, tool and whole input match an
   unasked grant, the hook answers `ask`, actor `once`, and binds the grant to the call's
   `tool_use_id`. That call's `PermissionRequest` is answered `allow`, actor `once`, and the
-  grant is spent. A deny or a correction from the app wins, and the grant stays until its bound.
+  grant is spent. A deny or a correction from the app wins, and the grant stays until its
+  deadline (F-691: counted from the message's delivery).
 - **A held `PostToolUse`** (F-197). With the app's `post_tool_use` callback, the post is a hold
   of its own kind, asked as a `PreToolUse` is, under the same `tool_deadline` and 10 s timeout.
   The call has already run; the answer changes what the model reads of it. `{:replace,
