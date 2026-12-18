@@ -297,18 +297,48 @@ defmodule CodingAgentFramework.Mains do
   its caller checks it before it claims the state (`Team.tla`'s Needed, F-149) and a fix the
   state refuses takes no claim: a `:resume` is refused `{:not_stopped, status}` unless the
   session's process ended (`stopped`) with a session id to take up, as `resume_main/3` refuses
-  it. A start under way or a move is the resume's to meet when it acts. An `:interrupt` is
+  it. A row `refused` is taken up too when the hold refused its start or resume before any
+  process ran, its reason `{:scope_loaded, unit}` or `{:scope, output}` (F-692): its state's
+  `session_id` is then the id that resume was given, from the row's `resume` column, and
+  `resume_main/3` checks that its transcript is on the row's account. A start under way or a
+  move is the resume's to meet when it acts. An `:interrupt` is
   refused `:gone` unless its agent row is `running`, as a delegate's whose process is gone. An
   answer's request is checked against `held` by its caller.
 
       Mains.fix_check(:resume, %{status: "declared", session_id: nil})
       #=> {:refused, {:not_stopped, "declared"}}
+      Mains.fix_check(:resume, %{status: "refused", session_id: "s1",
+        reason: ~s(["scope_loaded","caf-0a1b-app-main"])})
+      #=> :ok
   """
   @spec fix_check(atom | tuple, map) :: :ok | {:refused, term}
   def fix_check(:resume, %{status: "stopped", session_id: sid}) when is_binary(sid), do: :ok
+
+  def fix_check(:resume, %{status: "refused", session_id: sid, reason: reason})
+      when is_binary(sid),
+      do: if(held_back?(reason), do: :ok, else: {:refused, {:not_stopped, "refused"}})
+
   def fix_check(:resume, %{status: status}), do: {:refused, {:not_stopped, status}}
   def fix_check(:interrupt, %{status: status}) when status != "running", do: {:refused, :gone}
   def fix_check(_fix, _state), do: :ok
+
+  # F-692: the reasons of a refused start or resume that leave its conversation to take up.
+  # The hold refused it before any process ran: the name's last scope unit still loaded
+  # (`{:scope_loaded, unit}`), or the scope not started otherwise (`{:scope, output}`). Not
+  # `{:live, name}`: a process holds the name's socket. The row keeps the reason as JSON text.
+  defp held_back?(reason) when is_binary(reason),
+    do: String.starts_with?(reason, [~s(["scope_loaded",), ~s(["scope",)])
+
+  defp held_back?(_reason), do: false
+
+  # The session id a resume of the main takes up: its row's, or, for a row such a refusal left
+  # with its `session_id` empty, the id that start was resuming (its `resume` column).
+  defp session_of(%{session_id: sid}) when is_binary(sid), do: sid
+
+  defp session_of(%{status: "refused", resume: sid, reason: reason}) when is_binary(sid),
+    do: if(held_back?(reason), do: sid)
+
+  defp session_of(_agent), do: nil
 
   @doc """
   Answers main session `name`'s held permission request `request` (the id of its
@@ -646,12 +676,12 @@ defmodule CodingAgentFramework.Mains do
          :ok <- effort_ok(effort),
          :ok <- title_ok(title) do
       start = %{p: p, brief: nil, from: nil, model: model, kept: agent.model, title: title}
-      start = Map.merge(start, %{resume: agent.session_id, effort: effort})
+      start = Map.merge(start, %{resume: session_of(agent), effort: effort})
       start = Map.put(start, :kept_effort, agent[:effort])
 
       case resume_account(s, agent) do
         {:ok, account, copy} ->
-          row = starting(s, agent.project, name, account, nil, agent.session_id)
+          row = starting(s, agent.project, name, account, nil, session_of(agent))
           leased(s, row, Map.merge(start, %{account: account, copy: copy}), from)
 
         # Limit.tla's StartRefusedAtLimit (F-196): no usable account has room.
@@ -773,6 +803,9 @@ defmodule CodingAgentFramework.Mains do
   # key reached a screen that went on running leaves a new state for the next one.
   defp fix_state_of(s, agent, fix \\ nil) do
     state = Map.take(agent, [:status, :session_id, :pid, :proc_start])
+    # F-692: a refused row's reason says whether a resume takes it up, and with which id.
+    state = if agent.status == "refused", do: Map.put(state, :reason, agent.reason), else: state
+    state = Map.put(state, :session_id, session_of(agent))
     {held, offset} = hooked(s, agent)
     state = Map.put(state, :held, held)
 
@@ -953,7 +986,7 @@ defmodule CodingAgentFramework.Mains do
     agent = Agents.get(s.agents, row.name)
 
     with :ok <- resumable(s, agent),
-         true <- agent.session_id == start.resume or {:refused, {:moved, agent.session_id}},
+         true <- session_of(agent) == start.resume or {:refused, {:moved, session_of(agent)}},
          do: resume_account(s, agent)
   end
 
@@ -1436,7 +1469,7 @@ defmodule CodingAgentFramework.Mains do
       agent == nil -> :ok
       agent.project != project -> {:refused, {:running, name}}
       Agents.declared?(agent) -> :ok
-      agent.status in ["stopped", "refused"] and not is_binary(agent.session_id) -> :ok
+      agent.status in ["stopped", "refused"] and session_of(agent) == nil -> :ok
       true -> {:refused, {:running, name}}
     end
   end
@@ -1477,9 +1510,23 @@ defmodule CodingAgentFramework.Mains do
         {:refused, {:not_stopped, agent.status}}
 
       true ->
-        fix_check(:resume, agent)
+        state = Map.put(agent, :session_id, session_of(agent))
+        with :ok <- fix_check(:resume, state), do: transcript_here(s, agent)
     end
   end
+
+  # F-692: a row a refused resume left is taken up only where its conversation is, the account
+  # it names. A stopped row's account is the one its process ran on.
+  defp transcript_here(s, %{status: "refused", account: account} = agent) do
+    with {:ok, dir} <- Accounts.config_dir(s.accounts, account),
+         true <- Transcripts.present?(dir, agent.cwd, session_of(agent)) do
+      :ok
+    else
+      _ -> {:refused, {:no_transcript, account}}
+    end
+  end
+
+  defp transcript_here(_s, _agent), do: :ok
 
   # F-177: a conversation lives only in the account it ran on or was imported into, so a
   # resume runs on its row's account (`Move.tla`'s ResumeHere); only one refused there goes to

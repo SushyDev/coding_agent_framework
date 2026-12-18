@@ -55,7 +55,8 @@
 (*            connects only once a turn of the current process has ended   *)
 (*            (`turned`);                                                  *)
 (*   Mains    with Resumes (F-177): the resume of the session once its     *)
-(*            process ended by itself (`resume_main`), on the account its  *)
+(*            process ended by itself (`resume_main`), or once a move left *)
+(*            it with no process (F-692), on the account its               *)
 (*            row names, where its conversation is; only when that         *)
 (*            account is refused (its windows, or with Flags the app's     *)
 (*            `usable`, F-207; a login refused is the same refusal, left   *)
@@ -225,7 +226,8 @@ Breaks == {
     "StepInCall",        \* a step runs in the Mover's process, and a call taken late begins
     "NoWayBack",         \* a resume refused on the target leaves the row down at once
     "Untold",            \* a row left down tells no one (the design before F-581)
-    "ClaimDiesWithCaller" \* the act is held by the caller's call and ends with its process
+    "ClaimDiesWithCaller", \* the act is held by the caller's call and ends with its process
+    "ClearsSession"      \* a row left down keeps what its refused resume wrote: no session id
 }
 
 ASSUME Break \in Breaks
@@ -292,7 +294,8 @@ VARIABLES
     act,           \* the move's act in Acts: "none", "open", "settled"
     \* the way back (F-581), ghosts
     back,          \* the move went back to its own account after the target refused it
-    told           \* the parent was told that no process of the session runs, and why
+    told,          \* the parent was told that no process of the session runs, and why
+    sid            \* the row names the session id a resume takes up (F-692)
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -306,8 +309,8 @@ outer == <<flagged, untold, unlaunched, waited>>
 \* What only the move's call changes.
 cvars == <<press, taken, held, callerPid, act>>
 
-\* What only the way back changes.
-wvars == <<back, told>>
+\* What only the way back, a refused resume's row and a failed move's end change.
+wvars == <<back, told, sid>>
 
 vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars>>
 
@@ -382,7 +385,7 @@ Init ==
     /\ hitPid = 0 /\ word = FALSE /\ ownWord = FALSE
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
-    /\ back = FALSE /\ told = FALSE
+    /\ back = FALSE /\ told = FALSE /\ sid = TRUE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -652,20 +655,36 @@ MoveBack ==
     /\ target # Here /\ ResumeRefused(target) /\ Break \notin {"PickOnly", "NoWayBack"}
     /\ target' = Here /\ back' = TRUE /\ waited' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
-                   ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, cvars, told>>
+                   ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, cvars, told,
+                   sid>>
+
+\* A move ended with no process writes its row back resumable (F-692, the Mover's
+\* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
+\* ClearsSession the row stays as its refused resume wrote it.
+LeftResumable == sid' = (sid \/ Break # "ClearsSession")
 
 \* Its own account flagged too, or its check or its launch unknown past the way back's deadline:
 \* no process of it runs, the row left down with the reason (the unknown that ran out), an act
 \* `move` failed `stranded` in the fault ledger, and the parent told, the message naming both
-\* accounts and both reasons (F-581; under Untold no one is).
+\* accounts and both reasons (F-581; under Untold no one is). The row is written back resumable.
 Stranded ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit
     /\ target = Here \/ Break = "NoWayBack"
     /\ ResumeRefused(target) /\ Break # "PickOnly"
     /\ ~\E i \in Ids : row[i].st = "sending"
-    /\ phase' = "failed" /\ told' = (Break # "Untold")
+    /\ phase' = "failed" /\ told' = (Break # "Untold") /\ LeftResumable
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, outer, cvars, back>>
+
+\* Sessions refused the resume's hold (the name's last scope unit still loaded, F-573) after it
+\* wrote the resume's row: `refused`, its `session_id` empty, the id only in its `resume` column
+\* (F-692). The Mover asks again with the id the row keeps, `session_id` or `resume`, so no
+\* resume of it goes out with none. Only where a resume may be refused here (Flags, Unsure).
+ResumeRowRefused ==
+    /\ up /\ (Flags \/ Unsure) /\ sid
+    /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {}
+    /\ sid' = FALSE
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, back, told>>
 
 \* A headless resume with no row due or in flight (F-193): the Mover stores a word of its own
 \* first, a notice under the move's key, once per move; the resume then carries it.
@@ -741,14 +760,15 @@ Back ==
     /\ up /\ Limited /\ AtLimit /\ phase \in {"stopping", "ending"} /\ procs = {}
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ IF Break = "BackIntoLimit"
-       THEN NewProcOn(Here) /\ UNCHANGED <<dvars, lvars>>
-       ELSE /\ phase' = "failed"
+       THEN NewProcOn(Here) /\ UNCHANGED <<dvars, lvars, sid>>
+       ELSE /\ phase' = "failed" /\ LeftResumable
             /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record,
                            readAt, ends, lost, turned, dvars, lvars>>
 
+\* Back is apart: it writes the row back resumable (`sid`).
 LimitNext ==
     \/ \E p \in procs : HitLimit(p) \/ ExitsAtLimit(p)
-    \/ WordStored \/ LimitMove \/ Back
+    \/ WordStored \/ LimitMove
 
 -----------------------------------------------------------------------------
 (* A resume of the session once its process ended by itself (Resumes) *)
@@ -767,9 +787,12 @@ EndsAlone(p) ==
     /\ UNCHANGED <<up, restarts, level, nextPid, bgCount, delegates, prompts, msgs, transcript,
                    target, copied, resumedWith, record, readAt, lost, turned>>
 
-\* Mains.resume_main takes up a stopped row, once a row still sending settled.
+\* Mains.resume_main takes up a stopped row, once a row still sending settled: one whose
+\* process ended by itself, or a main session's a move left with no process and wrote back
+\* resumable (F-692). A limited one's is the limit's healer's (Limit.tla).
 Resuming ==
-    /\ up /\ phase = "stopped" /\ record.status = "ended" /\ procs = {}
+    /\ up /\ record.status = "ended" /\ procs = {}
+    /\ phase = "stopped" \/ (phase = "failed" /\ Resumes /\ sid /\ ~AtLimit)
     /\ ~\E i \in Ids : row[i].st = "sending"
 
 \* On the account the row names, where the conversation is, while it is not refused: it has
@@ -939,8 +962,9 @@ OldNext ==
                       \/ Mailbox(D!RideSettles(i))
 
 Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars>>)
+        \/ (Back /\ UNCHANGED <<outer, cvars, back, told>>)
         \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
-        \/ MoveBack \/ Stranded
+        \/ MoveBack \/ Stranded \/ ResumeRowRefused
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -992,7 +1016,7 @@ TypeOK ==
     /\ waited \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid /\ act \in {"none", "open", "settled"}
-    /\ back \in BOOLEAN /\ told \in BOOLEAN
+    /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -1037,7 +1061,7 @@ DrainedParentMoves == phase = "draining" ~> phase = "moved"
 \* never runs on an account the app flags at the resume (F-210): its target, or on the way back
 \* its own account (a move's windows are read at its pick, by Usage.pick).
 NoResumeOnRefused ==
-    [][/\ (phase = "stopped" /\ phase' # "stopped") =>
+    [][/\ (phase \in {"stopped", "failed"} /\ phase' \notin {"stopped", "failed"}) =>
             ~Refused(IF phase' = "copying" THEN target' ELSE record'.account)
        /\ (phase \in {"stopping", "ending"} /\ phase' = "moved") =>
             record'.account \notin flagged]_vars
@@ -1081,6 +1105,12 @@ ResumeEnds ==
 \* was told both accounts' reasons. Under NoWayBack the target's refusal leaves it down with no
 \* way back, and under Untold no one is told.
 MoveEndsKnown == (phase = "failed" /\ ~AtLimit) => (back /\ told)
+
+\* After any move outcome the session runs, or an act can resume it (F-692): a move left with no
+\* process names the session id a resume takes up, the operator's (Resuming) or, at a limit, the
+\* healer's move. Under ClearsSession the row keeps what its refused resume wrote, no id, and no
+\* act takes it up.
+MoveLeavesResumable == phase = "failed" => sid
 
 \* A limited session's move settles: it runs on the other account, or a person has it.
 LimitMoveSettles == (AtLimit /\ phase # "idle") ~> phase \in {"moved", "failed"}

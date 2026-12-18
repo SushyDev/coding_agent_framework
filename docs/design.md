@@ -3353,7 +3353,11 @@ its own account's reason, `{:app, reason}` for the app's. No resume runs on an a
 flags (`Move.tla`'s `NoResumeOnRefused`). The operator's `resume` tool of a main session claims its state in
 `Acts` (`Mains.fix_state/3`: its status, session id and last process) and calls `resume_main`
 with it, which acts only while that state is still the row's (F-144). A state not `stopped` is
-refused `{:not_stopped, status}` before the claim (F-149), and leaves it unclaimed. A move's resume needs
+refused `{:not_stopped, status}` before the claim (F-149), and leaves it unclaimed. One
+exception (F-692): a row `refused` because the hold refused its resume before any process ran,
+reason `{:scope_loaded, unit}` or `{:scope, output}`, is taken up with the id in its `resume`
+column, its `session_id` being empty, and only when that transcript is on the row's account
+(else `{:no_transcript, account}`). A move's resume needs
 none: the start's lease lives while a move of its session is under way.
 
 **A permission request** of a main session is the `PermissionRequest` `Intake` holds for its
@@ -3534,7 +3538,9 @@ Each failure settles on one account:
   delegate's parent gets a notice once, naming the agent, both accounts and both reasons
   ("Delegate app-unit runs on no account. Its move from work to spare failed: …. Its resume back
   on work failed too: …. Its conversation is on work."); a main session's word is that row
-  alone, since `Mailbox` delivers nothing to the operator;
+  alone, since `Mailbox` delivers nothing to the operator. The agent row is left `stopped` with
+  its session id (F-692, `MoveLeavesResumable`), on the target when the move failed at its
+  resume, else on its own account, whichever holds the transcript, so a resume takes it up;
 - an agent at a usage limit (F-191, "Usage limits"): its copy or resume refused leaves its
   process gone, never resumed on its own account, which is at its limit; the act `failed` is
   the limit's healer's `limit` prompt, and at the reset its word resumes it.
@@ -6099,6 +6105,10 @@ removed only once every row that ended in it was released by its main, Breaks `S
      fails off a limit has gone back (`MoveBack`, under a deadline of its own) and, left down,
      has told someone (`Stranded`'s `told`). `Break_Move_NoWayBack` leaves the row down at the
      target's refusal and `Break_Move_Untold` tells no one; each fails it.
+   - A move left down is resumable (F-692, `MoveLeavesResumable`, in `Move_Unsure`,
+     `Move_Flags`, `Move_Limit` and `Move_LimitFlags`): a refused resume may write the row with
+     no session id (`ResumeRowRefused`), and `Stranded` and `Back` write it back, so `Resuming`
+     takes it up. `Break_Move_ClearsSession` leaves the row as the refusal wrote it and fails it.
 3. **`Delegate.tla`**: a main session, its delegates and restarts of the framework.
    - Invariants: each report is delivered once, and only to a running process of the main
      session whose turn has ended; a delegate ends only after its report is delivered; a report

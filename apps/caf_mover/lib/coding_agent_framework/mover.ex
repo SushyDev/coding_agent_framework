@@ -65,10 +65,15 @@ defmodule CodingAgentFramework.Mover do
   - that resume refused too, or unknown past its own deadline: the session runs on no account.
     The fault ledger has an act `move` `failed` with reason `{:stranded, why}`, its detail
     naming whom it told: a delegate's parent gets a notice that names the agent, both accounts
-    and both reasons; a main session's word is that row alone;
+    and both reasons; a main session's word is that row alone. The row is left `stopped` with
+    its session id (F-692), on the target when the move failed at its resume (its copy was
+    checked), else on its own account, whichever has the transcript, so a resume takes it up;
   - an agent at a usage limit (F-191): its copy or resume refused leaves its process gone, the
     act `failed`, never resumed on its own account, which is at its limit; the limit's healer
-    asks a person, and its word at the reset resumes it;
+    asks a person, and its word at the reset resumes it. Its row is left `stopped` with its
+    session id on its own account, as above;
+  - a resume asked again takes the session id the row keeps: a refused resume writes the row
+    with `session_id` empty and the id in `resume` alone (F-692);
   - a restart at any step: the step the row names is taken again. A resume is asked again only
     while the row is free, so `Sessions`, which starts no name whose process may live, never
     runs two.
@@ -620,7 +625,7 @@ defmodule CodingAgentFramework.Mover do
         end
 
       answer =
-        Sessions.resume(s.sessions, row.name, account, row.session_id, launch, timeout: @resume)
+        Sessions.resume(s.sessions, row.name, account, session(row), launch, timeout: @resume)
 
       if launched, do: Mailbox.launched(s.mailbox, launched.id, answer)
       answered(s, Agents.get(s.agents, row.name), :resume, answer)
@@ -787,8 +792,7 @@ defmodule CodingAgentFramework.Mover do
   defp left_gone(s, row, why) do
     Logger.warning("mover: #{row.name} stays gone at its usage limit: #{inspect(why)}")
     if row.move_act, do: Acts.settle(s.acts, row.move_act, :failed, reason: why)
-    Sessions.move_phase(s.sessions, row.name, nil)
-    :ok
+    left_stopped(s, row, [row.move_from])
   end
 
   # F-581 (`Move.tla`'s MoveBack): the act settles `failed` with the reason, its `answer` the
@@ -816,9 +820,38 @@ defmodule CodingAgentFramework.Mover do
       detail: detail
     )
 
-    Sessions.move_phase(s.sessions, row.name, nil)
+    # The own account first, when its transcript is there; the target only when the move failed
+    # at its resume, since only then was the copy there checked.
+    {target, first} = first_failure(s, row)
+    copied? = is_binary(first) and String.starts_with?(first, ~s(["resume"))
+    left_stopped(s, row, if(copied?, do: [row.move_from, target], else: [row.move_from]))
+  end
+
+  # F-692 (`Move.tla`'s Stranded and Back, MoveLeavesResumable): a move that ends with no process
+  # leaves its row `stopped` with its session id, on the first of `accounts` that has its
+  # transcript, so the operator's resume, or the limit's healer's move, takes it up there. A
+  # refused resume wrote the row with its `session_id` empty and the id in `resume` only.
+  defp left_stopped(s, row, accounts) do
+    id = session(row)
+
+    at =
+      Enum.find(Enum.uniq(accounts), fn a ->
+        with true <- is_binary(a) and is_binary(id),
+             {:ok, dir} <- Accounts.config_dir(s.accounts, a),
+             do: Transcripts.present?(dir, row.cwd, id)
+      end)
+
+    fields = if at, do: [left: %{account: at, session_id: id}], else: []
+    if at == nil, do: Logger.warning("mover: no transcript of #{row.name} found to resume")
+    Sessions.move_phase(s.sessions, row.name, nil, fields)
     :ok
   end
+
+  # The session id the row keeps: its `session_id`, or once a refused resume wrote the row,
+  # the id that resume was given (its `resume` column). Taking `session_id` alone, a resume
+  # asked again after a refusal went out with none, and `Sessions` read it as a new start.
+  defp session(%{session_id: id}) when is_binary(id), do: id
+  defp session(row), do: Map.get(row, :resume)
 
   # A delegate's parent gets a notice that names the agent, both accounts and both reasons, once
   # per way back (its deadline is in the key). A main session's operator gets no message

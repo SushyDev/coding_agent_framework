@@ -1050,6 +1050,62 @@ defmodule CodingAgentFramework.MainsTest do
   # into, so a resume runs there, even with another account's allowance larger; only when that
   # account is refused does it go to another, which first takes a copy (ResumeCopy); a copy
   # refused leaves the row on its own account (CopyRefused). `TranscriptKept`.
+  # F-692: a move's resume the hold refused left the row `refused`, its `session_id` empty and
+  # the id in `resume` alone, which no act could take up. The operator's resume takes it up from
+  # the `resume` column, on the row's account, where the transcript is.
+  test "a main a refused resume left with no session id resumes from its resume column", ctx do
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    imported(ctx, "app-epic", "s-epic")
+    left_refused(ctx, "app-epic", "s-epic", ~s(["scope_loaded","caf-0a1b-app-epic"]))
+
+    assert {:ok, %{status: "refused", session_id: "s-epic"} = state} =
+             Mains.fix_state(mains, "app-epic")
+
+    assert :ok = Mains.fix_check(:resume, state)
+    assert {:ok, _} = Mains.resume_main(mains, "app-epic", state: state)
+    assert [%{account: "work", resume: "s-epic"}] = Starts.rows(ctx.starts, "test")
+    assert {:ok, %{session_id: "s-epic"}} = await(fn -> running(ctx, "app-epic") end)
+  end
+
+  # F-692: such a row is taken up only where its transcript is, and only for a refusal that ran
+  # no process: one whose socket a process holds (`{:live, name}`) is not.
+  test "a refused main whose transcript is not on its account is not resumed", ctx do
+    mains = mains(ctx)
+    assert {:ok, _} = level(ctx, mains)
+    transcript = imported(ctx, "app-epic", "s-epic")
+    left_refused(ctx, "app-epic", "s-epic", ~s(["scope","Failed to start"]))
+    File.rename!(transcript, transcript <> ".away")
+
+    assert {:refused, {:no_transcript, "work"}} = Mains.resume_main(mains, "app-epic")
+    assert %{status: "refused"} = Agents.get(ctx.agents, "app-epic")
+    assert Starts.rows(ctx.starts, "test") == []
+
+    File.rename!(transcript <> ".away", transcript)
+    left_refused(ctx, "app-epic", "s-epic", ~s(["live","app-epic"]))
+    assert {:ok, %{session_id: nil} = state} = Mains.fix_state(mains, "app-epic")
+    assert {:refused, {:not_stopped, "refused"}} = Mains.fix_check(:resume, state)
+    assert {:refused, {:not_stopped, "refused"}} = Mains.resume_main(mains, "app-epic")
+  end
+
+  # A stopped main session of `work` with a transcript there, as an import leaves one.
+  defp imported(ctx, name, sid) do
+    {:ok, transcript} = Transcripts.path(ctx.account.config_dir, ctx.checkout, sid)
+    write!(transcript, ~s({"type":"user"}\n))
+    entry = %{session_id: sid, account: "work", project: "app", meta: nil}
+    entry = Map.merge(entry, %{name: name, cwd: ctx.checkout})
+    assert {:ok, _} = Sessions.import_main(ctx.sessions, name, entry)
+    transcript
+  end
+
+  # The row as a resume the hold refused writes it (seen live, F-692): `refused` with the hold's
+  # reason, no session id, the id only in `resume`.
+  defp left_refused(ctx, name, sid, reason) do
+    %{id: id} = Agents.get(ctx.agents, name)
+    fields = [status: "refused", reason: reason, session_id: nil, resume: sid, pid: nil]
+    Sessions.Table.update(ctx.agents.db, id, fields)
+  end
+
   test "a resume runs on its row's account, and on another only after a copy", ctx do
     {:ok, accounts} = Accounts.new(Path.join(ctx.dir, "home"), ["work", "spare"])
     {:ok, spare} = Accounts.prepare(accounts, "spare", %{})

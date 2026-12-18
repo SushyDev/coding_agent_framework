@@ -147,6 +147,21 @@ defmodule CodingAgentFramework.Transcripts do
   end
 
   @doc """
+  Whether session `session_id`'s transcript is a file in that account's config directory
+  (`path/3`), so a resume there takes up its conversation (F-692).
+
+      iex> CodingAgentFramework.Transcripts.present?("/nowhere/claude", "/src/my_app", "s1")
+      false
+  """
+  @spec present?(String.t(), String.t(), String.t()) :: boolean
+  def present?(config_dir, cwd, session_id) do
+    case path(config_dir, cwd, session_id) do
+      {:ok, file} -> File.regular?(file)
+      _refused -> false
+    end
+  end
+
+  @doc """
   The directory Claude Code keeps a working directory's sessions in, for an account's config
   directory: `<config>/projects/<cwd, each character other than a letter or a digit as ->`.
   Its `memory/` is that directory's agent memory (F-155). `{:refused, :long_cwd}` past 200
