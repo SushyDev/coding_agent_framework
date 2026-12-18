@@ -168,6 +168,56 @@ defmodule CodingAgentFramework.SurfaceConversationTest do
     refute Enum.any?(queued, &Map.has_key?(&1, :reply_to))
   end
 
+  # F-683: an app shows every row to the agent that is not delivered, with why it waits, and
+  # never reads caf's database.
+  test "queued holds every undelivered row with its reason, not delivered or replaced ones",
+       ctx do
+    start_supervised!({CodingAgentFramework, ctx.config})
+    instance = ctx.config.instance
+    cwd = Path.join(ctx.dir, "work")
+    db_path = Path.join(ctx.home, "caf.db")
+
+    {:ok, sessions} = Table.open(db_path)
+    fields = %{account: "work", session_id: "s-1", cwd: cwd, project: nil, meta: nil}
+    Table.imported(sessions, "ws", "app-main", fields)
+
+    config_dir = Path.join([ctx.home, "accounts", "work", "claude"])
+    {:ok, path} = Transcripts.path(config_dir, cwd, "s-1")
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, line(%{type: "user", uuid: "u1", message: %{content: "Look."}}))
+
+    {:ok, mailbox} = Mailbox.Table.open(db_path)
+
+    store = fn uuid, fields ->
+      id =
+        Mailbox.Table.store(
+          mailbox,
+          %{from: "app-unit", to: "app-main", text: "text #{uuid}", uuid: uuid, kind: "msg"}
+        )
+
+      if fields != [], do: Mailbox.Table.update(mailbox, id, fields)
+      id
+    end
+
+    store.("r-queued", [])
+    store.("r-held", status: "undelivered", attempt: {:wait_bound, %{refused: "screen"}})
+    store.("r-delivered", status: "delivered")
+    store.("r-replaced", status: "undelivered", attempt: {:replaced, "progress"})
+    store.("r-superseded", status: "superseded")
+    store.("r-no-waiter", attempt: :no_waiter)
+
+    assert {:ok, %{queued: queued}} = CodingAgentFramework.conversation(instance, "app-main")
+
+    assert [
+             %{uuid: "r-queued", status: "queued", reason: nil, text: "text r-queued"} = first,
+             %{uuid: "r-held", status: "undelivered", reason: "wait_bound"},
+             %{uuid: "r-no-waiter", status: "queued", reason: "no_waiter"}
+           ] = queued
+
+    assert %{id: id, from: "app-unit", kind: "msg", at: at} = first
+    assert is_integer(id) and is_integer(at)
+  end
+
   # F-479: an app posts a widget for an event outside the transcript, and the conversation shows
   # it among the agent's entries by time, with nothing delivered to the agent or written into
   # its transcript.

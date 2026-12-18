@@ -5817,6 +5817,15 @@ one. This is a read at one instant of an append-only table, so no spec models it
 test pages through random posts, appends and reads. The rows are kept as long as the agent's
 row.
 
+**Built** (F-683): the `queued` of `conversation/3` holds every message row to the agent that
+is not delivered, whatever holds it, so an app never reads caf's database to show one. A row
+is `queued`, `sending`, `unknown` or `undelivered`; a `delivered`, `ended` or `superseded` row
+is left out, and so is an `undelivered` one a report replaced. Each is `%{source: :framework,
+id, uuid, from, kind, text, status, at, key, wake, reason}`, oldest first by id. `reason` is
+the name that leads the row's stored `attempt` (`"wait_bound"` for a row no waiter came to
+within the bound, `"no_waiter"`), and nil when none was recorded. It is a read of the same
+snapshot as the agent's row and changes nothing about delivery, so no spec models it.
+
 **Built** (F-430b): `record_marks` (each request as it was first read, with its agent,
 session, text and time, and its mark: the feature it is filed to, or `no_request` with a
 reason) and `record_places` (how far the reader has read each source; a first start reads from
