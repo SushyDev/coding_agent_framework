@@ -43,7 +43,7 @@ defmodule CodingAgentFramework.DepsBump do
   the `env` program, since it is the agent's tool, not one of the framework's.
 
       {:ok, bump} = DepsBump.new(programs: programs, acts: acts,
-        projects: %{"app" => %{env: %{"PATH" => "/bin", "HOME" => "/home/me"}}})
+        projects: %{"app" => %{env: %{"PATH" => "/bin", "HOME" => "/h"}}})
       DepsBump.bump(bump, "app-unit", "app", "/work/app/app-unit", "jason", nil)
       #=> {:ok, %{package: "jason", from: "1.4.3", to: "1.4.4", audit: %{hex: …, deps: :absent}}}
   """
