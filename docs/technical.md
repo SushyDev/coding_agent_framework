@@ -915,6 +915,7 @@ flowchart BT
     mcp[caf_mcp]
     merge[caf_merge]
     records[caf_records]
+    unit_git[caf_unit_git]
   end
   subgraph inbox["Prompts"]
     prompts[caf_prompts]
@@ -962,6 +963,7 @@ flowchart BT
   tracker --> sessions & store
   transcripts --> intake & shell & store & turn_costs & widgets
   turn_costs --> store
+  unit_git --> acts & shell
   usage --> accounts & store & transcripts
   watch --> store
 ```

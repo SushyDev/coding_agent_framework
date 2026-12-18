@@ -249,6 +249,9 @@ defmodule CodingAgentFramework.MCP do
     its own dependencies', then audited and recorded in `Acts`. Answers `{:ok, %{package,
     from, to, audit}}`, or the bumper's refusal or `{:unknown, :timeout}`. Without
     `deps_bump:` it is refused `:no_deps_bump`.
+  - `unit_git(op, force_with_lease, agent)` (F-696, `CodingAgentFramework.UnitGit`):
+    `Grants.may_use?/2`, then `UnitGit.run/3` with the caller, from the `unit_git:` option
+    (`{UnitGit, git}`); without it refused `:no_unit_git`.
 
   **The app's tools** (F-154, `extensions:`) are served beside these, each under its bundle's
   name, and each call is a row as any other's. A start's `meta` (the app's own metadata on
@@ -939,6 +942,25 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "unit_git",
+      description:
+        "Git on your own unit branch and worktree, which your agent row names: `push` your " <>
+          "HEAD to origin (`force_with_lease: true` leases against the sha your last push " <>
+          "recorded), `sync` (fetch, then rebase onto trunk; refused while the tree is dirty; " <>
+          "a conflict stays in progress for you), or `remove_worktree` (your ended " <>
+          "delegate's `agent`, once nothing in it can be lost). No argument names a branch, " <>
+          "an author, config, hooks or --no-verify: there is no such parameter.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          op: %{type: "string", enum: ~w(push remove_worktree sync)},
+          force_with_lease: %{type: "boolean"},
+          agent: @str
+        },
+        required: ["op"]
+      }
+    },
+    %{
       name: "merge",
       description:
         "Squash-merges pull request `pr` of your project's repository into its trunk once the " <>
@@ -1478,6 +1500,16 @@ defmodule CodingAgentFramework.MCP do
 
   # F-689: the operator's tidy pass over the worktrees, dry unless asked. The pass records
   # itself as an act when it is not dry, and each removal is the sweep's own act.
+  # F-696: git on the caller's own unit branch and worktree; `UnitGit` reads both from its row.
+  defp act(ctx, caller, _id, "unit_git", args) do
+    with :ok <- Grants.may_use?(ctx.grants, caller) do
+      case ctx.unit_git do
+        nil -> {:refused, :no_unit_git}
+        {mod, git} -> mod.run(git, caller, args)
+      end
+    end
+  end
+
   defp act(ctx, caller, _id, "tidy_worktrees", args) do
     scopes = %{"ended" => :ended, "all" => :all}
 
@@ -2825,6 +2857,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))
+      ctx = Map.put(ctx, :unit_git, Keyword.get(opts, :unit_git))
       ctx = Map.put(ctx, :logins, Keyword.get(opts, :logins))
       ctx = Map.put(ctx, :deps_bump, Keyword.get(opts, :deps_bump))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))

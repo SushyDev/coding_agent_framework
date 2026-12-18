@@ -134,6 +134,12 @@ defmodule CodingAgentFramework.MCPTest do
       if agent == "app-idle", do: {:refused, {:not_ended, "running"}}, else: {:ok, :released}
     end
 
+    # A `UnitGit` (F-696) that answers with its caller and arguments.
+    def run(test, caller, args) do
+      send(test, {:unit_git, caller, args})
+      {:ok, %{op: args["op"]}}
+    end
+
     # A `Sessions` whose tidy pass (F-689) answers with the options it was given.
     def tidy(test, opts) do
       send(test, {:tidy, opts})
@@ -379,7 +385,7 @@ defmodule CodingAgentFramework.MCPTest do
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-               ~w(interrupt answer resume end release kill_own move ask deps_bump reload_tools)
+               ~w(interrupt answer resume end release kill_own move ask unit_git deps_bump reload_tools)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
     for %{"name" => name} = tool <- listed, name in ~w(start_delegate run_delegate) do
@@ -921,6 +927,17 @@ defmodule CodingAgentFramework.MCPTest do
     assert {:refused, :no_refusals} = MCP.operate(no_refusals(ctx), "allowed_actions", %{})
   end
 
+  # F-696: `unit_git` is every agent's, with the caller from its token and no argument of it.
+  test "unit_git runs as its caller, and is refused without the option", ctx do
+    operator = operating(ctx)
+    fix = token(elem(MCP.issue(operator, "app-fix"), 1))
+
+    assert "unit_git" in Enum.map(MCP.tools(operator, "app-fix"), & &1.name)
+    assert tool(operator, fix, "unit_git", %{"op" => "push"}) == %{"ok" => %{"op" => "push"}}
+    assert_received {:unit_git, "app-fix", %{"op" => "push"}}
+    assert {:refused, :no_unit_git} = MCP.call(no_refusals(ctx), "app-main", "unit_git", %{})
+  end
+
   # F-689: the tidy pass over the worktrees is the operator's alone, dry unless it says not.
   test "only the operator runs a tidy pass, a dry one by default", ctx do
     operator = operating(ctx)
@@ -1089,7 +1106,8 @@ defmodule CodingAgentFramework.MCPTest do
     opts =
       [dir: dir, port: 4793, grants: Grants.new(tree, operator: "op"), acts: acts] ++
         Enum.map(
-          ~w(mailbox delegates services tracker stream mains prompts refusals scheduler sessions)a,
+          ~w(mailbox delegates services tracker stream mains prompts refusals scheduler sessions
+             unit_git)a,
           &{&1, stand_in}
         ) ++
         [workstation: "ws", transcripts: nil, place: fn _ -> {:refused, :no_worktree} end] ++
@@ -1284,7 +1302,7 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-                   ~w(interrupt answer resume end release kill_own move ask merge deps_bump reload_tools)
+                   ~w(interrupt answer resume end release kill_own move ask unit_git merge deps_bump reload_tools)
              }
            }
 
