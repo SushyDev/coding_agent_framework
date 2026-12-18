@@ -67,6 +67,11 @@ defmodule CodingAgentFramework.MCP do
   - `reload_tools()`: `Grants.may_use?/2`, then the tools' names; the endpoint sends the client
     `notifications/tools/list_changed` first. Its old name `reload` is an alias that no list
     shows, and a renamed tool or argument is refused with its new name (`MCP.Renamed`);
+  - `test_db_reset(name | all_own)` (F-699): `Grants.may_use?/2`, then the app's
+    `:test_dbs` `reset/3` for the caller's own test databases (`CodingAgentFramework.TestDbs`),
+    exactly one of `name` and `all_own: true`, else `{:refused, {:bad, :args}}`. Each call is an
+    act in `Acts`, actor and target the caller, written before it acts and settled by its
+    answer, the names reset included;
   - the service tools, each through the services' own function, which makes its own `Grants`
     check, and answers as it does: `service_start(name, argv, opts)` (`start/5` in the copy
     `place` names, on `opts`' `host`, the `:workstation` unless named, with its `forward`, the
@@ -1012,6 +1017,17 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "test_db_reset",
+      description:
+        "Drops and makes again, empty, your own test database `name`, or each of yours with " <>
+          "`all_own: true`. Yours begin with the prefix in `CAF_DB_PREFIX`, which the answer " <>
+          "names. Refused while another session uses one.",
+      inputSchema: %{
+        type: "object",
+        properties: %{name: @str, all_own: %{type: "boolean"}}
+      }
+    },
+    %{
       name: "reload_tools",
       description:
         "Reloads your list of this server's tools. The server tells your client its tools " <>
@@ -1043,6 +1059,8 @@ defmodule CodingAgentFramework.MCP do
   `allow_action`, `remove_allowed` and `allowed_actions` call; without it they are refused
   `:no_refusals`. `:scheduler` (optional, F-465) is `{CodingAgentFramework.Scheduler, pid}`,
   which `hold_host` and `release_host` call; without it they are refused `:no_scheduler`.
+  `:test_dbs` (optional, F-699) is `{CodingAgentFramework.TestDbs, t}`, which `test_db_reset`
+  calls; without it that tool is refused `:no_test_dbs`.
   `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
   without it that tool is refused `:no_merge_check`. `:logins` (optional, F-482) is
   `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
@@ -1126,6 +1144,8 @@ defmodule CodingAgentFramework.MCP do
     # `merge` is a main session's alone (F-481): no delegate or operator sees it.
     main? = match?({:ok, _}, Grants.main_project(ctx.grants, agent))
     own = if main?, do: own, else: Enum.reject(own, &(&1.name == "merge"))
+    # An app with no test database server lists no `test_db_reset` (F-699).
+    own = if ctx.test_dbs, do: own, else: Enum.reject(own, &(&1.name == "test_db_reset"))
     own ++ app_tools(ctx, agent)
   end
 
@@ -1566,6 +1586,24 @@ defmodule CodingAgentFramework.MCP do
          do: {:ok, %{tools: Enum.map(listed(ctx, caller), & &1.name)}}
   end
 
+  # F-699: no argument names whose databases; the prefix is the caller's own.
+  defp act(ctx, caller, _id, "test_db_reset", args) do
+    with :ok <- Grants.may_use?(ctx.grants, caller),
+         true <- ctx.test_dbs != nil or {:refused, :no_test_dbs},
+         {:ok, target} <- db_target(args),
+         {:ok, act} <- Acts.claim(ctx.acts, caller, caller, nil, "test_db_reset") do
+      {mod, dbs} = ctx.test_dbs
+      outcome = mod.reset(dbs, caller, target)
+
+      case outcome do
+        {:ok, _} -> Acts.settle(ctx.acts, act, :verified, acted: true, answer: outcome)
+        _ -> Acts.answered(ctx.acts, act, outcome)
+      end
+
+      outcome
+    end
+  end
+
   defp act(_ctx, _caller, _id, "service_start", %{"opts" => o}) when not is_map(o),
     do: {:refused, {:bad, :args}}
 
@@ -1881,6 +1919,12 @@ defmodule CodingAgentFramework.MCP do
   defp kill_signal(signal) when signal in [nil, "term"], do: {:ok, :term}
   defp kill_signal("kill"), do: {:ok, :kill}
   defp kill_signal(_signal), do: {:refused, {:bad, :signal}}
+
+  defp db_target(%{"name" => name} = args) when is_binary(name) and map_size(args) == 1,
+    do: {:ok, name}
+
+  defp db_target(args) when args == %{"all_own" => true}, do: {:ok, :all_own}
+  defp db_target(_args), do: {:refused, {:bad, :args}}
 
   # A login's screen is named by exactly one of its id or its account.
   defp login_screen(mod, server, args) do
@@ -2862,6 +2906,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :deps_bump, Keyword.get(opts, :deps_bump))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
+      ctx = Map.put(ctx, :test_dbs, Keyword.get(opts, :test_dbs))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
       ctx = Map.put(ctx, :own, Keyword.get(opts, :own))
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
