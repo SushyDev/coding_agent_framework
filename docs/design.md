@@ -6818,7 +6818,11 @@ lease is granted on the account until then, in any class, and a refusal is `{:re
 {:allowance, retry_at}}` (`NoStartOnLimited`). New work (a start, a resume that must leave its
 account) picks among the usable accounts only, prepared, logged in (`Logins`) and not limited,
 the one with the most room in the tighter of its two windows (`Usage.pick/4`, decided by the
-operator, F-181); a running agent moves only as "The move" below says.
+operator, F-181); a running agent moves only as "The move" below says. `AccountPick.tla` models
+candidate rules for this pick, none of them built: the most room (today's), the soonest reset
+first, the soonest reset with a hysteresis, and a home account per main. It also models
+compaction at a move, on the old account while it has room and on the new one when it is
+limited. F-684's build note compares them on recorded usage.
 
 **The agent's state.** `Sessions`' turn function answers `limited` (the window and the reset)
 for an agent whose turn ended at a limit, until a turn of it runs after the record: never idle,
