@@ -408,13 +408,19 @@ defmodule CodingAgentFramework.Sessions do
   @doc """
   As `start/5`, resuming Claude Code's session `session_id` (`--resume`). A resume in a
   worktree takes the name's worktree as it is, changes and all, refuses one that is not there,
-  and runs the setup.
+  and runs the setup. Refused `{:missing, :session_id}` when `session_id` is not a string: a
+  resume with none would be a new start under the name (F-692).
   """
   @spec resume(GenServer.server(), String.t(), struct, String.t(), keyword, keyword) ::
           outcome(map)
-  def resume(sessions, name, account, session_id, launch, opts \\ []),
+  def resume(sessions, name, account, session_id, launch, opts \\ [])
+
+  def resume(sessions, name, account, session_id, launch, opts) when is_binary(session_id),
     do:
       request(sessions, {:start, name, account, launch, session_id, opts[:caller_deadline]}, opts)
+
+  def resume(_sessions, _name, _account, _session_id, _launch, _opts),
+    do: {:refused, {:missing, :session_id}}
 
   @doc """
   Ends running session `name` and waits for its process to exit. A row on a startup dialog
@@ -638,6 +644,13 @@ defmodule CodingAgentFramework.Sessions do
   Sets the phase of agent `name`'s move under way (`"stopping"`, `"copying"`, `"resuming"`), with
   `fields` (`to:`, `act:`, `deadline:`, the resume's own: F-211), or ends it with `nil`, which
   clears every move field. `Mover` is its one caller. Refused `:no_move` for a row with no move under way, or `:no_session`.
+
+  An end with `left: %{account: a, session_id: id}` (F-692) is a move that ended with no process:
+  a free row is written `stopped` on account `a` with session id `id`, its reason cleared, so a
+  resume takes it up there. A row not free is only cleared.
+
+      Sessions.move_phase(sessions, "app-main", nil, left: %{account: "work", session_id: "s1"})
+      #=> {:ok, :ok}
   """
   @spec move_phase(GenServer.server(), String.t(), String.t() | nil, keyword, keyword) ::
           outcome(:ok)
@@ -1559,7 +1572,7 @@ defmodule CodingAgentFramework.Sessions do
 
         row when is_nil(phase) ->
           clear = [move: nil, move_from: nil, move_to: nil, move_act: nil, move_deadline: nil]
-          write(state, row, clear)
+          write(state, row, clear ++ left(row, fields[:left]))
           {:ok, :ok}
 
         row when phase in ~w(stopping copying resuming) ->
@@ -3393,6 +3406,16 @@ defmodule CodingAgentFramework.Sessions do
       _ -> {:refused, {:bad, :cwd}}
     end
   end
+
+  # F-692: a move that ended with no process leaves its row resumable, never `refused` with its
+  # session id empty, as a refused resume's row write left it.
+  defp left(row, %{account: account, session_id: id}) when is_binary(account) and is_binary(id) do
+    if Agents.free?(row),
+      do: [status: "stopped", reason: nil, account: account, session_id: id],
+      else: []
+  end
+
+  defp left(_row, _left), do: []
 
   defp required(:error, key), do: {:refused, {:missing, key}}
   defp required(ok, _key), do: ok

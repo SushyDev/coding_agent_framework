@@ -894,6 +894,61 @@ defmodule CodingAgentFramework.MoverTest do
     refute detail && Map.has_key?(JSON.decode!(detail), "waits_on")
   end
 
+  # F-692 (`Move.tla`'s ResumeRowRefused, Stranded, MoveLeavesResumable, ClearsSession): the
+  # refused hold writes the resume's row with its `session_id` empty, the id in `resume` only.
+  # Each resume asked again takes that id, so none goes out as a new start, which the app's
+  # launch, naming no model, was refused `{:missing, :model}` for. Its scope still loaded past
+  # both deadlines, the row is left `stopped` with its session on the target, where the copy
+  # is, and a resume there takes it up.
+  @tag scope: true
+  test "a move whose resume fails leaves the row stopped with its session, and a resume takes it",
+       ctx do
+    opts = Keyword.put(ctx.mover_opts, :resume_wait, 1_000)
+    GenServer.stop(mover())
+    MoverSetup.restart(%{ctx | mover_opts: opts})
+
+    no_model = fn row ->
+      {:ok, Keyword.delete(elem(MoverSetup.launch(ctx.dir, row), 1), :model)}
+    end
+
+    MoverSetup.set_launch(ctx, no_model)
+
+    main = main(ctx)
+    File.write!(MoverSetup.scope_loaded(ctx.dir), "")
+    assert {:ok, %{act: act, to: "spare"}} = move(ctx, "main")
+
+    # The refused hold's row: no session id, the id in `resume`.
+    assert {:ok, refused} = row_when(ctx, "main", &(&1.status == "refused"))
+    assert refused.session_id == nil and refused.resume == main.sid
+
+    # Asked again with that id, the hold is refused again for its scope, never for a model.
+    refusals = Path.join(ctx.dir, "scope-refused")
+
+    lines = fn ->
+      case File.read(refusals) do
+        {:ok, text} -> length(String.split(text, "\n", trim: true))
+        {:error, _} -> 0
+      end
+    end
+
+    assert {:ok, _} = await(fn -> if lines.() >= 2, do: {:ok, :again} end, scaled(20_000))
+    past_deadline(ctx)
+    past_way_back(ctx, "main")
+
+    assert {:ok, left} = row_when(ctx, "main", &(&1.move == nil))
+    assert %{status: "stopped", account: "work", session_id: sid, reason: nil} = left
+    assert sid == main.sid
+    assert {:ok, %{outcome: "failed", reason: why}} = Acts.get(ctx.acts, act)
+    assert why =~ "scope_loaded" and not (why =~ "missing")
+
+    # The operator's resume runs on the row's account with its session id.
+    File.rm!(MoverSetup.scope_loaded(ctx.dir))
+    {:ok, spare} = Accounts.ready(ctx.accounts, "work")
+    {:ok, launch} = no_model.(left)
+    assert {:ok, %{session_id: ^sid}} = Sessions.resume(ctx.sessions, "main", spare, sid, launch)
+    assert %{status: "running", account: "work", model: "opus"} = row(ctx, "main")
+  end
+
   # The act's `waits_on`, `{:ok, wait}` once its detail holds one, else nil (for `await`).
   defp waits_on(ctx, act) do
     with {:ok, %{detail: detail}} when is_binary(detail) <- Acts.get(ctx.acts, act),
