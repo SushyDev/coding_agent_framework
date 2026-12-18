@@ -244,6 +244,11 @@ defmodule CodingAgentFramework.MCP do
     `{:not_trunk, base}`, `:fork`, `:not_mergeable`, `:head_moved`, or `{:unknown, reason}`
     when GitHub's answer was lost.
     Without `merge:` it is refused `:no_merge_check`.
+  - `deps_bump(package, version)` (F-698, `CodingAgentFramework.DepsBump`): one Hex package's
+    lock entry in the caller's own worktree (`:place`), checked to change no other entry but
+    its own dependencies', then audited and recorded in `Acts`. Answers `{:ok, %{package,
+    from, to, audit}}`, or the bumper's refusal or `{:unknown, :timeout}`. Without
+    `deps_bump:` it is refused `:no_deps_bump`.
 
   **The app's tools** (F-154, `extensions:`) are served beside these, each under its bundle's
   name, and each call is a row as any other's. A start's `meta` (the app's own metadata on
@@ -945,6 +950,19 @@ defmodule CodingAgentFramework.MCP do
       }
     },
     %{
+      name: "deps_bump",
+      description:
+        "Bumps one Hex package in your worktree's mix.lock: to the newest its requirement " <>
+          "allows, or to `version`, which must be that newest. Refused when any lock entry " <>
+          "beyond the package and its own dependencies changes, and the lock is put back. " <>
+          "Runs mix hex.audit after and answers what it printed. Never edits mix.exs.",
+      inputSchema: %{
+        type: "object",
+        properties: %{package: @str, version: @str},
+        required: ["package"]
+      }
+    },
+    %{
       name: "login_start",
       description:
         "The operator's: starts `claude auth login` on an account in a window of its own, " <>
@@ -1006,7 +1024,8 @@ defmodule CodingAgentFramework.MCP do
   `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
   without it that tool is refused `:no_merge_check`. `:logins` (optional, F-482) is
   `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
-  refused `:no_logins`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
+  refused `:no_logins`. `:deps_bump` (optional, F-698) is `{CodingAgentFramework.DepsBump,
+  bump}`, which `deps_bump` calls; without it that tool is refused `:no_deps_bump`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
   that `screen` captures from, and `:release` a function of an agent's name that answers the
   Claude Code version its session runs, or nil; without `:tmux`, `screen` is refused
   `:no_tmux`. `:own` (optional, F-697) is `{CodingAgentFramework.Own, own}`, which `kill_own`
@@ -1481,6 +1500,16 @@ defmodule CodingAgentFramework.MCP do
       case ctx.merge do
         nil -> {:refused, :no_merge_check}
         {mod, merge} -> mod.merge(merge, caller, project, pr)
+      end
+    end
+  end
+
+  # F-698: the caller's own worktree only, so no other agent's lock is reachable.
+  defp act(ctx, caller, _id, "deps_bump", %{"package" => pkg} = a) when is_binary(pkg) do
+    with {:ok, %{project: p, worktree: w}} <- ctx.place.(caller) do
+      case ctx.deps_bump do
+        nil -> {:refused, :no_deps_bump}
+        {mod, bump} -> mod.bump(bump, caller, p, w, pkg, a["version"])
       end
     end
   end
@@ -2797,6 +2826,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))
       ctx = Map.put(ctx, :logins, Keyword.get(opts, :logins))
+      ctx = Map.put(ctx, :deps_bump, Keyword.get(opts, :deps_bump))
       ctx = Map.put(ctx, :mains, Keyword.get(opts, :mains))
       ctx = Map.put(ctx, :scheduler, Keyword.get(opts, :scheduler))
       ctx = Map.put(ctx, :tmux, Keyword.get(opts, :tmux))
