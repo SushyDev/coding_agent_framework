@@ -89,6 +89,26 @@
 (* turn is never cut that way: the idle read waits until no row to the    *)
 (* session is sending, and none is marked while the row is stopping.      *)
 (*                                                                         *)
+(* A slow launch (Slow, F-687): on a busy host Sessions may answer the    *)
+(* move's resume unknown while it still holds the start. Its row then     *)
+(* says `starting` (not free) and the process may come up after the       *)
+(* answer (LateUp): the Mover adopts it, as it does any row running on    *)
+(* the target, and asks no second launch while the row is not free. A    *)
+(* resume call Sessions has not taken yet carries the Mover's deadline    *)
+(* (`caller_deadline:`), which has passed once the Mover reads the        *)
+(* unknown, so Sessions refuses it: after an unknown the row read free    *)
+(* is final (NoSecondLaunch). Under NoCallerDeadline the call is taken    *)
+(* later and starts a process the Mover took as never launched. A Sessions *)
+(* unknown with the row free is an unknown of the resume like the         *)
+(* launch's: past the deadline, a refusal. A row left down (Stranded)     *)
+(* has no move phase, no process and no start in flight, its conversation *)
+(* and its session id on the account its row names (F-692): a plain       *)
+(* resume (Delegates' or Mains', PlainResume) takes it once asked         *)
+(* (StrandedIsDown, StrandedResumes). Under StrandedMoving it keeps its   *)
+(* move phase and nothing takes it. The Mover's cap on launches at once   *)
+(* only delays a resume's ask, which fairness already lets happen at any  *)
+(* later step: left abstract.                                             *)
+(*                                                                         *)
 (* Left abstract: Remote Control and the session's name; the delegates'   *)
 (* own accounts, subagents and restarts (Delegate.tla), so a delegate     *)
 (* ends with its report stored; run_delegate calls (Delivery.tla's call   *)
@@ -201,7 +221,8 @@ CONSTANTS
     Unsure,        \* the check at a move's resume may answer unknown at any time (F-211)
     Calls,         \* the move begins by a caller's call, and a slow step may run (F-573)
     SelfCall,      \* the caller is the session itself, from inside its turn (F-685)
-    Break        \* "none", or the guard removed (see Breaks)
+    Slow,          \* Sessions may answer the move's resume unknown and start it later (F-687)
+    Break         \* "none", or the guard removed (see Breaks)
 
 Breaks == {
     "none",
@@ -227,7 +248,9 @@ Breaks == {
     "NoWayBack",         \* a resume refused on the target leaves the row down at once
     "Untold",            \* a row left down tells no one (the design before F-581)
     "ClaimDiesWithCaller", \* the act is held by the caller's call and ends with its process
-    "ClearsSession"      \* a row left down keeps what its refused resume wrote: no session id
+    "ClearsSession",     \* a row left down keeps what its refused resume wrote: no session id
+    "NoCallerDeadline",  \* the move's resume carries no caller deadline (before F-687)
+    "StrandedMoving"     \* a row left down keeps its move phase
 }
 
 ASSUME Break \in Breaks
@@ -235,6 +258,7 @@ ASSUME Home \in Accounts /\ Cardinality(Accounts) = 2
 ASSUME \A c \in {MaxPrompts, MaxBg, MaxDelegates, MaxMsgs, MaxCrashes, MaxRestarts} : c \in Nat
 ASSUME Resumes \in BOOLEAN /\ Limited \in BOOLEAN /\ Headless \in BOOLEAN /\ Flags \in BOOLEAN
 ASSUME Unsure \in BOOLEAN /\ Calls \in BOOLEAN /\ SelfCall \in BOOLEAN /\ (SelfCall => Calls)
+ASSUME Slow \in BOOLEAN
 \* Resumes is played by a main session; a headless session is a delegate, whose resume's first
 \* line is Delegate.tla's.
 ASSUME ~(Headless /\ Resumes)
@@ -295,7 +319,12 @@ VARIABLES
     \* the way back (F-581), ghosts
     back,          \* the move went back to its own account after the target refused it
     told,          \* the parent was told that no process of the session runs, and why
-    sid            \* the row names the session id a resume takes up (F-692)
+    sid,           \* the row names the session id a resume takes up (F-692)
+    \* a slow launch (Slow, F-687)
+    inflight,      \* a resume Sessions may still start: "none", "queued" (not taken), "starting"
+    inflightTo,    \* the account of that resume
+    unanswered,    \* Sessions answered this resume unknown, its row free (sticky until MoveBack)
+    stuck          \* the row left down kept its move phase (StrandedMoving)
 
 dvars == <<row, hand, claimed, wire, waiter, call, tx, fold, rmem, last, unsure, dlost, wrong>>
 work == <<level, procs, nextPid, turn, bg, bgCount, delegates, prompts, msgs, crashes>>
@@ -312,12 +341,15 @@ cvars == <<press, taken, held, callerPid, act>>
 \* What only the way back, a refused resume's row and a failed move's end change.
 wvars == <<back, told, sid>>
 
-vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars>>
+\* What only a slow launch changes.
+svars == <<inflight, inflightTo, unanswered, stuck>>
+
+vars == <<up, restarts, work, mover, dvars, lvars, outer, cvars, wvars, svars>>
 
 \* Every action but the limit's leaves the limit as it is, and only the app flags an account,
 \* only its check and its launch answer, only the clock passes a deadline, and only the call
 \* and the Mover's taking it change the call.
-Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars>>
+Kept(A) == A /\ UNCHANGED <<lvars, outer, cvars, wvars, svars>>
 
 Live == {p \in procs : ~p.ending}
 Pids == {p.pid : p \in procs}
@@ -361,6 +393,9 @@ Draining == phase \in {"draining", "clear", "stopping", "ending"} /\ Break # "No
 \* An account a start or a resume is refused on: its windows have no room, or the app flags it.
 Refused(a) == level[a] = Limit \/ a \in flagged
 
+\* Sessions holds a start of the row (Slow): its row is not free, and the Mover asks nothing.
+Starting == record.status = "starting"
+
 DelegatesStarted == Cardinality({d \in Delegates : delegates[d] # "none"})
 
 -----------------------------------------------------------------------------
@@ -386,6 +421,7 @@ Init ==
     /\ flagged = {} /\ untold = {} /\ unlaunched = FALSE /\ waited = FALSE
     /\ press = "none" /\ taken = FALSE /\ held = FALSE /\ callerPid = 0 /\ act = "none"
     /\ back = FALSE /\ told = FALSE /\ sid = TRUE
+    /\ inflight = "none" /\ inflightTo = Home /\ unanswered = FALSE /\ stuck = FALSE
 
 -----------------------------------------------------------------------------
 (* The framework: its tables survive a restart; its memory does not *)
@@ -605,11 +641,13 @@ Launches == ~unlaunched
 ResumeRefused(a) ==
     \/ TakenAsRefused(a)
     \/ Answer(a) = "ok" /\ unlaunched /\ waited /\ Break # "FlagOnlyWait"
+    \/ Answer(a) = "ok" /\ unanswered /\ waited
 
 \* The first row due is marked by launch before the resume (Mailbox.launch),
 \* once the old process is gone: the row is free, no longer stopping.
 LaunchMarked(i) ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ TargetTaken /\ Launches
+    /\ ~Starting
     /\ Mailbox(D!Mark(i, "launch"))
 
 \* Resume on account a, with --resume; the row names the new process, whose
@@ -628,6 +666,7 @@ NewProc == NewProcOn(target)
 \* The resume carries the row marked by launch as its prompt.
 ResumedWith(i) ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ TargetTaken
+    /\ ~Starting
     /\ D!Launch(i, nextPid + 1)
     /\ NewProc
 
@@ -635,6 +674,7 @@ ResumedWith(i) ==
 \* one's (under BareHeadless it is).
 ResumedBare ==
     /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ TargetTaken /\ Launches
+    /\ ~Starting
     /\ ~Headless \/ Break = "BareHeadless"
     /\ procs = {} \/ Break = "ResumeBeforeEnd"
     /\ \/ Break \in {"ResumeBeforeEnd"}
@@ -651,12 +691,12 @@ Resumed == ResumedBare \/ \E i \in Ids : ResumedWith(i)
 \* the target's has passed, so its first unknown would otherwise leave the row down at once.
 \* Under NoWayBack there is none: Stranded takes the target's refusal.
 MoveBack ==
-    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit
+    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ ~Starting
     /\ target # Here /\ ResumeRefused(target) /\ Break \notin {"PickOnly", "NoWayBack"}
-    /\ target' = Here /\ back' = TRUE /\ waited' = FALSE
+    /\ target' = Here /\ back' = TRUE /\ waited' = FALSE /\ unanswered' = FALSE
     /\ UNCHANGED <<up, restarts, work, transcript, phase, copied, resumedWith, record, readAt,
                    ends, lost, turned, dvars, lvars, flagged, untold, unlaunched, cvars, told,
-                   sid>>
+                   sid, inflight, inflightTo, stuck>>
 
 \* A move ended with no process writes its row back resumable (F-692, the Mover's
 \* left_stopped/3): `stopped`, with its session id, on an account that has its transcript. Under
@@ -668,13 +708,15 @@ LeftResumable == sid' = (sid \/ Break # "ClearsSession")
 \* `move` failed `stranded` in the fault ledger, and the parent told, the message naming both
 \* accounts and both reasons (F-581; under Untold no one is). The row is written back resumable.
 Stranded ==
-    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit
+    /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~AtLimit /\ ~Starting
     /\ target = Here \/ Break = "NoWayBack"
     /\ ResumeRefused(target) /\ Break # "PickOnly"
     /\ ~\E i \in Ids : row[i].st = "sending"
     /\ phase' = "failed" /\ told' = (Break # "Untold") /\ LeftResumable
+    /\ stuck' = (Break = "StrandedMoving")
     /\ UNCHANGED <<up, restarts, work, transcript, target, copied, resumedWith, record, readAt,
-                   ends, lost, turned, dvars, lvars, outer, cvars, back>>
+                   ends, lost, turned, dvars, lvars, outer, cvars, back, inflight, inflightTo,
+                   unanswered>>
 
 \* Sessions refused the resume's hold (the name's last scope unit still loaded, F-573) after it
 \* wrote the resume's row: `refused`, its `session_id` empty, the id only in its `resume` column
@@ -684,13 +726,13 @@ ResumeRowRefused ==
     /\ up /\ (Flags \/ Unsure) /\ sid
     /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {}
     /\ sid' = FALSE
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, back, told>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, cvars, back, told, svars>>
 
 \* A headless resume with no row due or in flight (F-193): the Mover stores a word of its own
 \* first, a notice under the move's key, once per move; the resume then carries it.
 OwnWord ==
     /\ up /\ Headless /\ ~ownWord /\ Break # "BareHeadless" /\ Launches
-    /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {}
+    /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~Starting
     /\ ~\E i \in Ids : row[i].st \in {"due", "sending"}
     /\ ownWord' = TRUE
     /\ \E s \in Senders : D!Store(D!NextId, s, Main, "msg")
@@ -700,11 +742,82 @@ OwnWord ==
 \* once per move, so a way back keeps it and a restart reads it. Only an unknown, the check's or
 \* the launch's, reads it, so it passes only with Unsure. Under NoResumeWait it never passes.
 ResumeWaitEnds ==
-    /\ Unsure /\ phase \in {"stopping", "ending"} /\ copied /\ ~waited
+    /\ Unsure \/ Slow
+    /\ phase \in {"stopping", "ending"} /\ copied /\ ~waited
     /\ Break # "NoResumeWait"
     /\ waited' = TRUE
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, unlaunched,
-                   cvars, wvars>>
+                   cvars, wvars, svars>>
+
+-----------------------------------------------------------------------------
+(* A slow launch (Slow, F-687) *)
+
+\* The move's resume on its target answered unknown by Sessions, its call's bound passed. The
+\* call carries the Mover's deadline, which has passed by the time the unknown comes, so either
+\* Sessions took it and wrote its row `starting` (the process may still come up), or it will
+\* refuse it `caller_gone` and start nothing. Under NoCallerDeadline the call may still wait in
+\* Sessions' mailbox, unseen, and be taken later. Either way the Mover read no answer.
+ResumeLost ==
+    /\ Slow /\ up /\ phase \in {"stopping", "ending"} /\ copied /\ procs = {} /\ ~Starting
+    /\ TargetTaken /\ Launches /\ ~Headless
+    /\ ~\E i \in Ids : row[i].st \in {"due", "sending"}
+    /\ inflightTo' = target /\ unanswered' = TRUE
+    /\ \/ inflight' = "starting" /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
+       \/ inflight' = "none" /\ UNCHANGED record
+       \/ inflight' = "queued" /\ Break = "NoCallerDeadline" /\ UNCHANGED record
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, stuck>>
+
+\* Sessions takes a call that waited in its mailbox (only under NoCallerDeadline): it starts the
+\* process while the row is free, and refuses it otherwise (Sessions' own `{:exists, status}`).
+SessionsTakes ==
+    /\ up /\ inflight = "queued"
+    /\ IF procs = {} /\ ~Starting
+       THEN inflight' = "starting" /\ record' = [pid |-> 0, account |-> Here, status |-> "starting"]
+       ELSE inflight' = "none" /\ UNCHANGED record
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, inflightTo, unanswered,
+                   stuck>>
+
+\* The start Sessions held comes up on its account: the row names the new process. A move
+\* waiting on its target adopts it, as it does any row running there (the Mover's resuming/2):
+\* it is moved, and nothing is launched again.
+LateUp ==
+    /\ up /\ inflight = "starting"
+    /\ inflight' = "none"
+    /\ nextPid' = nextPid + 1
+    /\ procs' = procs \cup {[pid |-> nextPid + 1, account |-> inflightTo, ending |-> FALSE]}
+    /\ record' = [pid |-> nextPid + 1, account |-> inflightTo, status |-> "running"]
+    /\ resumedWith' = transcript[inflightTo]
+    /\ phase' = IF phase \in {"stopping", "ending"} /\ inflightTo = target THEN "moved" ELSE phase
+    /\ turned' = FALSE
+    /\ UNCHANGED <<up, restarts, level, turn, bg, bgCount, delegates, prompts, msgs, crashes,
+                   transcript, target, copied, readAt, ends, lost, dvars, lvars, outer, cvars,
+                   wvars, inflightTo, unanswered, stuck>>
+
+\* The start Sessions held is refused at its deadline: the row is free again, and the Mover asks
+\* again (an unknown of the resume, past the deadline a refusal).
+LateFails ==
+    /\ up /\ inflight = "starting"
+    /\ inflight' = "none"
+    /\ record' = [record EXCEPT !.status = "ended"]
+    /\ UNCHANGED <<up, restarts, work, transcript, phase, target, copied, resumedWith, readAt,
+                   ends, lost, turned, dvars, lvars, outer, cvars, wvars, inflightTo, unanswered,
+                   stuck>>
+
+\* A plain resume of a row left down (Delegates' `resume` by its parent, or Mains' by a person),
+\* once asked: on the account its row names, where its conversation is, while that is usable and
+\* the launch answers. Sessions starts it only while its row is free. Its own unknowns are
+\* Start.tla's. Under StrandedMoving the row kept its move phase, which every resume refuses.
+PlainResume ==
+    /\ up /\ phase = "failed" /\ ~AtLimit /\ ~stuck /\ sid
+    /\ procs = {} /\ ~Starting /\ inflight = "none"
+    /\ Launches /\ ~Refused(Here)
+    /\ ~\E i \in Ids : row[i].st = "sending"
+    /\ NewProcOn(Here)
+    /\ UNCHANGED dvars
+
+SlowNext == ResumeLost \/ SessionsTakes \/ LateUp \/ LateFails
 
 -----------------------------------------------------------------------------
 (* A limited session's move (Limited, F-191) *)
@@ -792,7 +905,7 @@ EndsAlone(p) ==
 \* resumable (F-692). A limited one's is the limit's healer's (Limit.tla).
 Resuming ==
     /\ up /\ record.status = "ended" /\ procs = {}
-    /\ phase = "stopped" \/ (phase = "failed" /\ Resumes /\ sid /\ ~AtLimit)
+    /\ phase = "stopped" \/ (phase = "failed" /\ Resumes /\ sid /\ ~AtLimit /\ ~stuck)
     /\ ~\E i \in Ids : row[i].st = "sending"
 
 \* On the account the row names, where the conversation is, while it is not refused: it has
@@ -848,7 +961,7 @@ AppFlags ==
     /\ Flags
     /\ \E a \in Accounts : flagged' = IF a \in flagged THEN flagged \ {a} ELSE flagged \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, untold, unlaunched, waited,
-                   cvars, wvars>>
+                   cvars, wvars, svars>>
 
 \* The check cannot tell for an account (`claude auth status` cannot, say), or tells again, at
 \* any time; it may never tell again (F-211).
@@ -856,7 +969,7 @@ CheckUnsure ==
     /\ Unsure
     /\ \E a \in Accounts : untold' = IF a \in untold THEN untold \ {a} ELSE untold \cup {a}
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, unlaunched, waited,
-                   cvars, wvars>>
+                   cvars, wvars, svars>>
 
 \* The resume's launch cannot answer yet (a part the app's launch needs has not started, Mailbox
 \* cannot mark, the own word cannot be stored), or answers again, at any time; it may never
@@ -865,7 +978,7 @@ LaunchUnsure ==
     /\ Unsure
     /\ unlaunched' = ~unlaunched
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, flagged, untold, waited,
-                   cvars, wvars>>
+                   cvars, wvars, svars>>
 
 -----------------------------------------------------------------------------
 (* The move's call (Calls, F-573) *)
@@ -877,7 +990,8 @@ Pressed ==
     /\ press' = "waiting"
     /\ IF SelfCall THEN Current # 0 /\ turn = Current /\ callerPid' = Current
                    ELSE UNCHANGED callerPid
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, act, wvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, act, wvars,
+                   svars>>
 
 \* A slow step of the Mover, of this move or another, starts or ends: the account's check, the
 \* copy, the app's launch. In the design it runs in a task and holds that task alone; under
@@ -886,7 +1000,7 @@ Holds ==
     /\ Calls
     /\ held' = ~held
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, callerPid, act,
-                   wvars>>
+                   wvars, svars>>
 
 InProcess == held /\ Break = "StepInCall"
 
@@ -899,7 +1013,7 @@ Taken ==
     /\ taken' = (phase = "idle")
     /\ act' = IF phase = "idle" THEN "open" ELSE act
     /\ press' = IF press = "waiting" THEN "answered" ELSE press
-    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held, callerPid, wvars>>
+    /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, held, callerPid, wvars, svars>>
 
 \* The caller's bound passes only while a step holds the Mover's process: the Mover's own work
 \* for a call is shorter than the bound.
@@ -907,7 +1021,7 @@ GivesUp ==
     /\ press = "waiting" /\ InProcess
     /\ press' = "gaveup"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, taken, held, callerPid, act,
-                   wvars>>
+                   wvars, svars>>
 
 \* The move has ended, the session running on one account or left down: the Mover settles the
 \* act it claimed (F-685).
@@ -917,7 +1031,7 @@ ActSettles ==
     /\ up /\ act = "open" /\ MoveEnded
     /\ act' = "settled"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
-                   wvars>>
+                   wvars, svars>>
 
 \* ClaimDiesWithCaller: the act is held by the caller's call, so the end of the caller's
 \* process settles it, as Acts.interrupt settles the claims of a part that restarted.
@@ -926,7 +1040,7 @@ CallerCut ==
     /\ callerPid # 0 /\ callerPid \notin Pids
     /\ act' = "settled"
     /\ UNCHANGED <<up, restarts, work, mover, dvars, lvars, outer, press, taken, held, callerPid,
-                   wvars>>
+                   wvars, svars>>
 
 CallNext == Pressed \/ Holds \/ Taken \/ GivesUp \/ ActSettles \/ CallerCut
 
@@ -961,10 +1075,10 @@ OldNext ==
                       \/ Mailbox(D!SettleSeen(i, Has(i)))
                       \/ Mailbox(D!RideSettles(i))
 
-Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars>>)
-        \/ (Back /\ UNCHANGED <<outer, cvars, back, told>>)
+Next == Kept(OldNext) \/ ((LimitNext \/ OwnWord) /\ UNCHANGED <<outer, cvars, wvars, svars>>)
+        \/ (Back /\ UNCHANGED <<outer, cvars, back, told, svars>>)
         \/ AppFlags \/ CheckUnsure \/ LaunchUnsure \/ ResumeWaitEnds \/ CallNext
-        \/ MoveBack \/ Stranded \/ ResumeRowRefused
+        \/ MoveBack \/ Stranded \/ ResumeRowRefused \/ SlowNext \/ Kept(PlainResume)
 
 \* A move's resume is refused here only by the app's flag (MoveBack, Stranded); any other
 \* refusal sends Mover.ex back to the old account too, and a refused launch makes its row due
@@ -982,15 +1096,20 @@ Fairness ==
     /\ WF_vars(MoveBack) /\ WF_vars(Stranded)
     /\ WF_vars(Kept(Resumed) \/ MoveBack \/ Stranded \/ Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(ResumeWaitEnds)
+    \* A start Sessions holds settles at its deadline, a call in its mailbox is taken, and a
+    \* plain resume of a row left down is asked (F-687). A slow host does not lose every launch
+    \* asked of it for ever: a resume enabled again and again starts at last.
+    /\ WF_vars(LateUp \/ LateFails) /\ WF_vars(SessionsTakes) /\ WF_vars(Kept(PlainResume))
+    /\ SF_vars(Kept(Slow /\ Resumed))
     /\ WF_vars(Kept(\E i \in Ids : LaunchMarked(i)))
     /\ WF_vars(Kept(ResumeCopy)) /\ WF_vars(Kept(ResumeCopied))
     /\ WF_vars(Kept(\E p \in procs : Exits(p, "term")))
     /\ WF_vars(Kept(\E p \in procs : TurnEnds(p)))
     /\ WF_vars(Kept(\E b \in bg : BgEnds(b)))
     /\ WF_vars(Kept(Mailbox(D!Connects(Main))))
-    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars>>)
-    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars>>)
-    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars>>)
+    /\ WF_vars(WordStored /\ UNCHANGED <<outer, cvars, wvars, svars>>)
+    /\ WF_vars(LimitMove /\ UNCHANGED <<outer, cvars, wvars, svars>>)
+    /\ WF_vars(OwnWord /\ UNCHANGED <<outer, cvars, wvars, svars>>)
     /\ WF_vars(Taken) /\ WF_vars(Kept(taken /\ Drain)) /\ WF_vars(ActSettles)
     /\ \A i \in Ids :
          /\ SF_vars(Kept(\E t \in {"waiter", "typed"} : Mailbox(D!Mark(i, t))))
@@ -1010,13 +1129,15 @@ TypeOK ==
     /\ delegates \in [Delegates -> {"none", "running", "reported"}]
     /\ phase \in Phases /\ target \in Accounts /\ copied \in BOOLEAN
     /\ turned \in BOOLEAN
-    /\ record.status \in {"running", "stopping", "ended"}
+    /\ record.status \in {"running", "stopping", "ended", "starting"}
     /\ hitPid \in 0..nextPid /\ word \in BOOLEAN /\ ownWord \in BOOLEAN
     /\ flagged \subseteq Accounts /\ untold \subseteq Accounts /\ unlaunched \in BOOLEAN
     /\ waited \in BOOLEAN
     /\ press \in {"none", "waiting", "answered", "gaveup"} /\ taken \in BOOLEAN
     /\ held \in BOOLEAN /\ callerPid \in 0..nextPid /\ act \in {"none", "open", "settled"}
     /\ back \in BOOLEAN /\ told \in BOOLEAN /\ sid \in BOOLEAN
+    /\ inflight \in {"none", "queued", "starting"} /\ inflightTo \in Accounts
+    /\ unanswered \in BOOLEAN /\ stuck \in BOOLEAN
     /\ D!TypeOK
 
 \* A session runs on one account at a time: never two processes of it.
@@ -1134,6 +1255,24 @@ MoveActSettles == (act = "open" /\ phase # "idle") ~> act = "settled"
 \* A self caller's turn ends, and its next turn runs on the other account: the move does not wait
 \* on the turn that called it (F-685).
 SelfMoves == (SelfCall /\ taken) ~> (phase = "moved" /\ record.account # Home)
+
+\* A launch that answered unknown and may still come up is never launched a second time
+\* (F-687): while Sessions may still start the move's resume (`inflight`), no other process of
+\* the session starts. Under NoCallerDeadline a call Sessions took late races a second ask.
+NoSecondLaunch == [][(inflight # "none" /\ inflight' = inflight) => nextPid' = nextPid]_vars
+
+\* A row left down is down for good until a resume (F-687): no process of it runs, no start of
+\* it is in flight, and it keeps no move phase, so a plain resume takes it. With the move's
+\* phases this is the whole of "on exactly one account, or one a resume can finish". Under
+\* NoCallerDeadline a start taken late comes up after the move left the row down.
+StrandedIsDown ==
+    (phase = "failed" /\ ~AtLimit) => (procs = {} /\ inflight = "none" /\ ~Starting)
+
+\* A row left down runs again once a plain resume is asked, on the account its row names, where
+\* the conversation is, unless that account is refused by then (a resume then picks another,
+\* Mains' copy). Checked where the launch always answers (no Unsure). Under StrandedMoving the
+\* row keeps its move phase and no resume takes it.
+StrandedResumes == (phase = "failed" /\ ~AtLimit) ~> (procs # {} \/ Refused(Here))
 
 \* Every row to the session is delivered, held through the move: a row due
 \* at the resume goes in as its prompt, a later one by the waiter or, long as

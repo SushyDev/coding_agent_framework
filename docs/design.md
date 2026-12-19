@@ -3585,13 +3585,22 @@ Each failure settles on one account:
   on work failed too: …. Its conversation is on work."); a main session's word is that row
   alone, since `Mailbox` delivers nothing to the operator. The agent row is left `stopped` with
   its session id (F-692, `MoveLeavesResumable`), on the target when the move failed at its
-  resume, else on its own account, whichever holds the transcript, so a resume takes it up;
+  resume, else on its own account, whichever holds the transcript. It is left down only while
+  it is free, so it has no process, no start in flight and no move phase (F-687,
+  `StrandedIsDown`). A plain resume takes it up, as for a process that died: a delegate's
+  parent's `resume`, or `Mains.resume_main/2` (`StrandedResumes`);
 - an agent at a usage limit (F-191, "Usage limits"): its copy or resume refused leaves its
   process gone, never resumed on its own account, which is at its limit; the act `failed` is
   the limit's healer's `limit` prompt, and at the reset its word resumes it.
 
 A resume is asked again only while the row is free, and `Sessions` starts no name whose process
-may live, so a restart never runs two. Background commands (step 2) are read by the stop's idle
+may live, so a restart never runs two. Each `Sessions.resume` a move asks carries its caller
+deadline (`resume_timeout:`, 30 s by default; F-687, `Move.tla`'s `Slow`): a call `Sessions`
+takes after it starts nothing, so once the resume answers unknown, a row read free stays free,
+and a row `Sessions` wrote is waited for and adopted when it runs (`NoSecondLaunch`). On one
+host at most `launches:` steps that may launch run at once (2 by default): the copy, the resume
+and the way back. The others wait their turn in order, and the resume's deadline is written in
+the step that copies, so a row waiting its first turn spends none of it. Background commands (step 2) are read by the stop's idle
 read, through the session file (F-133's new-1); a move whose background command outlives its
 deadline is given up.
 
@@ -6239,6 +6248,13 @@ removed only once every row that ended in it was released by its main, Breaks `S
      `Move_Flags`, `Move_Limit` and `Move_LimitFlags`): a refused resume may write the row with
      no session id (`ResumeRowRefused`), and `Stranded` and `Back` write it back, so `Resuming`
      takes it up. `Break_Move_ClearsSession` leaves the row as the refusal wrote it and fails it.
+   - The spec settles (F-687, `Move_Slow`): `Sessions` may answer the move's resume unknown
+     while it holds the start, which comes up later or is refused, on the target and on the
+     way back. No process starts while an earlier start may still come up (`NoSecondLaunch`); a
+     row left down has no process, no start in flight and no move phase (`StrandedIsDown`); and
+     a plain resume takes it (`StrandedResumes`). `Break_Move_NoCallerDeadline` lets a call
+     `Sessions` took late race a second ask, and `Break_Move_StrandedMoving` keeps the move
+     phase on a row left down; each fails its property.
 3. **`Delegate.tla`**: a main session, its delegates and restarts of the framework.
    - Invariants: each report is delivered once, and only to a running process of the main
      session whose turn has ended; a delegate ends only after its report is delivered; a report

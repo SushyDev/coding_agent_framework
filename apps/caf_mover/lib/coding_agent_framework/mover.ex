@@ -67,7 +67,10 @@ defmodule CodingAgentFramework.Mover do
     naming whom it told: a delegate's parent gets a notice that names the agent, both accounts
     and both reasons; a main session's word is that row alone. The row is left `stopped` with
     its session id (F-692), on the target when the move failed at its resume (its copy was
-    checked), else on its own account, whichever has the transcript, so a resume takes it up;
+    checked), else on its own account, whichever has the transcript. It is left down only
+    while it is free, so no start of it is in flight: no process, no move phase (`Move.tla`'s
+    StrandedIsDown). A plain resume takes it up (a delegate's parent's `resume`,
+    `Mains.resume_main/2` for a main session), as for a process that died (StrandedResumes);
   - an agent at a usage limit (F-191): its copy or resume refused leaves its process gone, the
     act `failed`, never resumed on its own account, which is at its limit; the limit's healer
     asks a person, and its word at the reset resumes it. Its row is left `stopped` with its
@@ -78,10 +81,21 @@ defmodule CodingAgentFramework.Mover do
     while the row is free, so `Sessions`, which starts no name whose process may live, never
     runs two.
 
+  **A slow launch** (F-687, `Move.tla`'s Slow). Each resume a move asks of `Sessions` carries
+  its caller deadline (`resume_timeout:`), so `Sessions` starts nothing for a call it takes
+  later. When the resume answers unknown, that deadline has passed: a row `Sessions` wrote
+  (`starting`, `unknown`) is waited for, and adopted once it runs on the account the move
+  names; a row read free stays free, and the resume is asked again. So a launch that answers
+  unknown and then comes up is never launched a second time (NoSecondLaunch).
+
   **Its own process** only answers calls and reads cues (F-573, `Move.tla`'s `Calls`). Every
   slow step, the pick and its `usable:` check, a phase's reads, the stop, the copy, the
   launch and the resume, runs in a task, one per row at a time; a cue for a row whose step
   runs waits for that step's end. So a call is answered within its bound whatever step runs.
+  A step of a free row may launch, so at most `launches:` of those run at once; the others
+  wait their turn in order (F-687: many moves at once on a busy host each launched past its
+  bound). A resume's deadline is written in the step that copies, so a row waiting its first
+  turn spends none of it.
 
   `cue/2` takes the cues `reads/0` declares; each answers at once.
   """
@@ -102,6 +116,8 @@ defmodule CodingAgentFramework.Mover do
   @stop 30_000
   # A resume's deadline in `Sessions`, which bounds the launch that carries its first row.
   @resume 30_000
+  # F-687: the steps that may launch, run at once on the host; the others wait their turn.
+  @launches 2
   # The longest a move's resume asks `usable:` while it answers unknown (F-211).
   @resume_wait 300_000
   # The bound the app's launch is given (F-581): a busy host held `MCP.issue/2` past 5 s.
@@ -119,7 +135,10 @@ defmodule CodingAgentFramework.Mover do
   its role and its `cwd:` or `worktree:`, `claude:`, `env:`, `tool_timeout:`, `mcp:`; with no
   `model:` the row's is taken), a refusal (the move then goes back, as for a refused resume), or
   `{:unknown, reason}` (asked again, as `usable:`'s unknown is, up to the resume's deadline).
-  Optionally `launch_timeout:` (ms, 30 s by default: the bound `launch:` is given), `timeout:`
+  Optionally `launch_timeout:` (ms, 30 s by default: the bound `launch:` is given),
+  `resume_timeout:` (ms, 30 s by default: the bound and the caller deadline of each
+  `Sessions.resume/6` a move asks), `launches:` (2 by default: how many steps that may launch
+  run at once on the host, F-687), `timeout:`
   (ms, 30 min by default), `stop:` (ms, each stop's own deadline, 30 s by default),
   `resume_wait:` (ms, 5 min by default: how long a move's resume asks again while `usable:` or
   its launch answers unknown, before it takes the unknown as a refusal), `usable:` (a
@@ -254,6 +273,9 @@ defmodule CodingAgentFramework.Mover do
           stop: Keyword.get(opts, :stop, @stop),
           resume_wait: Keyword.get(opts, :resume_wait, @resume_wait),
           launch_timeout: Keyword.get(opts, :launch_timeout, @launch_timeout),
+          resume_timeout: Keyword.get(opts, :resume_timeout, @resume),
+          launches: Keyword.get(opts, :launches, @launches),
+          queue: [],
           usable: Keyword.get(opts, :usable, &Accounts.ready(s.accounts, &1)),
           clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
           mover: self(),
@@ -350,6 +372,9 @@ defmodule CodingAgentFramework.Mover do
         s = %{s | calls: Map.delete(s.calls, name), pending: pending}
         s = if answer == :again, do: ask_again(s, name), else: s
         why = stronger(why, next(call.kind, answer))
+
+        # The rows waiting their turn go first, so a row that asks again waits behind them.
+        s = turns(s)
 
         case why && Agents.get(s.agents, name) do
           %{} = row -> {:noreply, step(s, row, why)}
@@ -474,18 +499,51 @@ defmodule CodingAgentFramework.Mover do
 
   # One step of a row's move, by its phase, in a task of its own (F-573): a row with a step
   # under way keeps the cue for when that step ends.
+  # F-687: a step of a free row may launch (the copy, then the resume, or the way back), so at
+  # most `launches:` of them run at once; the others wait in order and start as one ends.
   defp step(s, row, why) do
     cond do
       Map.has_key?(s.calls, row.name) ->
         put_in(s.pending[row.name], stronger(why, s.pending[row.name]))
 
-      row.move in @phases ->
+      row.move not in @phases ->
+        s
+
+      not Agents.free?(row) ->
         async(s, row, :step, fn -> run(s, row, why) end)
 
+      launching(s) < s.launches ->
+        async(s, row, :launch, fn -> run(s, row, why) end)
+
       true ->
-        s
+        wait_turn(s, row.name, why)
     end
   end
+
+  defp launching(s), do: Enum.count(s.calls, fn {_name, call} -> call.kind == :launch end)
+
+  defp wait_turn(s, name, why) do
+    case List.keyfind(s.queue, name, 0) do
+      nil -> %{s | queue: s.queue ++ [{name, why}]}
+      {^name, was} -> %{s | queue: List.keyreplace(s.queue, name, 0, {name, stronger(why, was)})}
+    end
+  end
+
+  # The rows that wait their turn, in order, while a launch's turn is free.
+  defp turns(%{queue: [{name, why} | rest]} = s) do
+    if launching(s) < s.launches do
+      s = %{s | queue: rest}
+
+      case Agents.get(s.agents, name) do
+        nil -> turns(s)
+        row -> turns(step(s, row, why))
+      end
+    else
+      s
+    end
+  end
+
+  defp turns(s), do: s
 
   # Each answers what follows the step: `:ok` (a cue or a deadline brings the next), `:next`
   # (the next step at once) or `:again` (asked again after a step's interval).
@@ -624,8 +682,11 @@ defmodule CodingAgentFramework.Mover do
           true -> launch ++ [prompt: launched.text]
         end
 
-      answer =
-        Sessions.resume(s.sessions, row.name, account, session(row), launch, timeout: @resume)
+      # F-687 (`Move.tla`'s NoSecondLaunch): the call carries its deadline, so a call `Sessions`
+      # takes after it starts nothing. Once its unknown comes, the deadline has passed: a row
+      # read free then stays free, and a row `Sessions` wrote is waited for and adopted.
+      opts = [timeout: s.resume_timeout, caller_deadline: s.clock.() + s.resume_timeout]
+      answer = Sessions.resume(s.sessions, row.name, account, session(row), launch, opts)
 
       if launched, do: Mailbox.launched(s.mailbox, launched.id, answer)
       answered(s, Agents.get(s.agents, row.name), :resume, answer)
@@ -674,7 +735,7 @@ defmodule CodingAgentFramework.Mover do
   end
 
   defp marked(s, row, via) do
-    deadline = s.clock.() + @resume + @step
+    deadline = s.clock.() + s.resume_timeout + @step
 
     case Mailbox.launch(s.mailbox, row.name, deadline, via: via) do
       {:ok, %{id: _, text: _} = launched} ->
