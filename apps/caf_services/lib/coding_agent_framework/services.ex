@@ -41,6 +41,15 @@ defmodule CodingAgentFramework.Services do
   the service when it is handed (`hand/4`). A start that settles after its owner's end reads
   that end (the `:ended` option) as it writes `running`, and is taken the same way.
 
+  **A service that follows a branch** (`start/5`'s `:follow`, `model/tla/Follow.tla`) serves
+  that branch's head, fetched from its worktree's `origin`, not the worktree's files. It has two
+  slots, each a checkout of the branch on the workstation (in this part's directory) and a copy
+  on the host. `follow/3` prepares the slot that does not serve and swaps only once prepare
+  succeeds. On a failed prepare, the old commit's process keeps running and the owner is told
+  by `:tell`; that is the whole promise. Prepare runs in the service's own world, so state it
+  touches outside the copy, such as a database the old version uses, may not be intact.
+  The program and prepare read the commit in `CAF_SERVICE_COMMIT`.
+
   **After a restart of the framework**, at its start, on its interval and at `cue/2`, in `Services`' own
   process: a row `asked` is `refused` (nothing was sent); one `starting` past its
   `start_until` is read once, made `running` or `refused`, and its copy's turn given back; one
@@ -57,7 +66,7 @@ defmodule CodingAgentFramework.Services do
   use GenServer
 
   alias CodingAgentFramework.Store.Skip
-  alias CodingAgentFramework.{Acts, Grants, Holder, Host, Programs, Reader, Shell}
+  alias CodingAgentFramework.{Acts, Copies, Grants, Holder, Host, Programs, Reader, Shell}
   alias CodingAgentFramework.Copies.Held
   alias CodingAgentFramework.Services.Table
 
@@ -125,6 +134,31 @@ defmodule CodingAgentFramework.Services do
   @round 100
   # The actor of an end that follows an owner's end: the embedding app's consequence of it.
   @app "app"
+  # A prepare's bound when the start names none, and the longest allowed (a remote run's).
+  @prepare_bound 600_000
+  @prepare_max 3_600_000
+  # A follow's fetch of its branch: one git fetch on the workstation.
+  @fetch_timeout 120_000
+  @commit_env "CAF_SERVICE_COMMIT"
+  # A branch the follow fetches: these characters alone, and no `..`, so it names one ref.
+  @branch ~r"\A[A-Za-z0-9._/-]{1,200}\z"
+  # On the workstation, in a slot's checkout: $1 git, $2 the checkout, $3 the source, $4 the
+  # branch, $5 the served commit, $6 the failed one. Prints the branch's head. Exits 0 once it
+  # is checked out, or left when it is the served or the failed commit; 4 when it does not
+  # descend from the served commit; 3 when git failed.
+  @checkout ~S"""
+  g=$1 d=$2 s=$3 b=$4 o=$5 x=$6
+  [ -d "$d/.git" ] || "$g" init -q "$d" || exit 3
+  cd "$d" || exit 3
+  "$g" fetch -q --no-tags "$s" "+refs/heads/$b:refs/caf/follow" || exit 3
+  n=$("$g" rev-parse --verify -q 'refs/caf/follow^{commit}') || exit 3
+  echo "$n"
+  { [ "$n" = "$o" ] || [ "$n" = "$x" ]; } && exit 0
+  [ -z "$o" ] || "$g" merge-base --is-ancestor "$o" "$n" || exit 4
+  "$g" -c advice.detachedHead=false checkout -q --force --detach "$n" || exit 3
+  """
+  # $1 git, $2 the worktree: the URL of its repository's origin.
+  @origin ~S("$1" -C "$2" config --get remote.origin.url)
 
   @doc """
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table);
@@ -143,6 +177,13 @@ defmodule CodingAgentFramework.Services do
   `unlowered`, `not_verified`, reason `{:no_program, :nice}`; `:interval` (ms between settles, as `cue/2`
   settles; without it, rows settle only at its start and at `cue/2`); and `:notify`, a function
   of one cue: after each write of a row it gets `%{topic: "services", ids: [name]}`.
+
+  For services that follow a branch: `:tell`, a function of an owner and a text, which the app
+  delivers as a message (without it such a start is refused `{:follow, :no_tell}`);
+  `:follow_env`, the variables the workstation's git fetch runs with (`{name, value}` pairs,
+  none by default); and `:follow_poll` (ms), how often each settle wakes a following service
+  whose follow is not under way (none by default: only `follow/3` wakes it). A follow needs
+  `:workstation`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -187,6 +228,12 @@ defmodule CodingAgentFramework.Services do
   the owner ended before the start settled, the row handed to the owner's parent (with `keep`)
   or `{:refused, {:start, :owner_ended}}` once it is ended; or `{:refused, {:forward, reason}}`
   once a forward that failed has ended the service.
+
+  `:follow`, a branch, makes it serve that branch's head from its worktree's `origin` (refused
+  `{:follow, :no_origin}` without one), in slot `a`; `:prepare`, an argv, runs in the copy
+  before each start at a new commit, bounded by `:prepare_timeout` (ms, 10 minutes by default,
+  at most an hour). A first prepare that fails refuses the start `{:prepare, commit, reason}`.
+  See `follow/3`.
   """
   @spec start(GenServer.server(), String.t(), String.t(), [String.t()], keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -197,10 +244,12 @@ defmodule CodingAgentFramework.Services do
 
     with :ok <- check_name(name),
          {:ok, row} <- new_row(services, owner, name, argv, opts),
+         {:ok, row} <- follow_row(services, row),
          {:ok, grants} <- grants(services),
          :ok <- Grants.may_start_service?(grants, owner),
-         :ok <- call(services, {:ask, row}),
-         do: launch(services, row, opts)
+         :ok <- call(services, {:ask, row}) do
+      if row.follow, do: first_follow(services, row, opts), else: launch(services, row, opts)
+    end
   end
 
   # The name is a file and socket name on the host.
@@ -246,7 +295,15 @@ defmodule CodingAgentFramework.Services do
          port: port,
          local: local,
          fwd: nil,
-         opens: 0
+         opens: 0,
+         follow: Keyword.get(opts, :follow),
+         source: nil,
+         prepare: Keyword.get(opts, :prepare),
+         bound: Keyword.get(opts, :prepare_timeout, @prepare_bound),
+         served: nil,
+         slot: nil,
+         claim: nil,
+         failed: nil
        }}
     end
   end
@@ -604,6 +661,262 @@ defmodule CodingAgentFramework.Services do
     with {:ok, _} <- answer, do: {:ok, :ended}
   end
 
+  @doc """
+  Moves following service `name` to its branch's head (`model/tla/Follow.tla`), for any caller:
+  a wake-up, as a merge's cue or the poll is, never a commit to go to. It claims the row (one
+  follow at a time), fetches the branch into the checkout of the slot that does not serve, and
+  follows only a head newer than the served commit that descends from it and is not the failed
+  one. It syncs that slot's copy and prepares it, while the old program runs on. A prepare that
+  succeeds ends the old program and starts the new one in that slot, as a restart does. Options:
+  `start/5`'s for the sync and the start.
+
+  Answers the row, `running` at the new commit; `{:ok, :current}` when the head is the served or
+  the failed commit; `{:refused, {:following, claim}}` while another follow runs. A prepare
+  that fails, by its exit or its bound, or a head that does not descend from the served commit,
+  is `{:refused, {:prepare, commit, reason}}` or `{:refused, {:not_descendant, commit}}`: the
+  old commit stays served, the row's `failed` names the commit, and the owner is told with the
+  tail of prepare's output. A start that fails after a good prepare is told too.
+
+      Services.follow(services, "demo")
+      #=> {:ok, %{name: "demo", state: "running", commit: "9f2c…", slot: "b", ...}}
+  """
+  @spec follow(GenServer.server(), String.t(), keyword) ::
+          {:ok, map | :current} | {:refused, term} | {:unknown, term}
+  def follow(services, name, opts \\ []) do
+    with {:ok, row} <- row_of(services, name),
+         :ok <- if(row.follow, do: :ok, else: {:refused, :not_following}),
+         {:ok, row} <- call(services, {:claim, name, self()}) do
+      try do
+        following(services, row, opts)
+      after
+        call(services, {:unclaim, name, self()})
+      end
+    end
+  end
+
+  defp following(services, row, opts) do
+    slot = if row.slot == "a", do: "b", else: "a"
+
+    with {:ok, config} <- call(services, :config) do
+      case checkout(config, row, slot) do
+        {:ok, head} when head in [row.served, row.failed] ->
+          {:ok, :current}
+
+        {:ok, head} ->
+          next = in_slot(config, row, slot, head)
+
+          case prepare(services, next, opts) do
+            :ok -> swap(services, config, row, next, opts)
+            {:failed, why} -> failed(services, config, row, head, {:prepare, head, why})
+            other -> other
+          end
+
+        {:refused, {:not_descendant, head}} = refused ->
+          failed(services, config, row, head, elem(refused, 1))
+
+        other ->
+          other
+      end
+    end
+  end
+
+  # The first start of a following service: slot a at the branch's head, prepared, then held.
+  defp first_follow(services, row, opts) do
+    answer =
+      with {:ok, config} <- call(services, :config),
+           {:ok, head} <- checkout(config, row, "a"),
+           next = in_slot(config, row, "a", head),
+           {:ok, row} <- put(services, row.name, Map.take(next, ~w(slot copy worktree served)a)) do
+        case prepare(services, row, opts) do
+          :ok -> {:ok, row}
+          {:failed, why} -> {:refused, {:prepare, head, why}}
+          other -> other
+        end
+      end
+
+    case answer do
+      {:ok, row} ->
+        launch(services, row, opts)
+
+      other ->
+        put(services, row.name, %{state: "refused", owner: nil})
+        other
+    end
+  end
+
+  defp in_slot(config, row, slot, head) do
+    key = socket_key(row.name)
+    worktree = Path.join([config.dir, "follows", key, slot])
+    %{row | slot: slot, copy: "follow-#{key}-#{slot}", worktree: worktree, served: head}
+  end
+
+  # The old program ends, written as a restart into the new slot only while the row runs and
+  # holds this follow's claim; then the new one starts there.
+  defp swap(services, config, row, next, opts) do
+    fields = Map.put(Map.take(next, ~w(slot copy worktree served)a), :state, "restarting")
+
+    with {:ok, row} <- end_service(services, row, fields, opts, %{claim: row.claim}) do
+      case launch(services, row, opts) do
+        {:refused, why} = refused ->
+          tell(
+            config,
+            row.owner,
+            "Service #{row.name} did not start at #{row.served}: " <>
+              "#{inspect(why)}. It is stopped."
+          )
+
+          refused
+
+        other ->
+          other
+      end
+    end
+  end
+
+  # The commit is kept as failed, so no follow tries it again, and the owner hears why.
+  defp failed(services, config, row, head, why) do
+    with {:ok, row} <- put(services, row.name, %{failed: head}, %{claim: row.claim}) do
+      tell(config, row.owner, "Service #{row.name} still serves #{row.served}: " <> said(why))
+      {:refused, why}
+    end
+  end
+
+  defp said({:prepare, head, {:exit, status, tail}}),
+    do: "its prepare at #{head} exited #{status}. Its output ends:\n#{tail}"
+
+  defp said({:prepare, head, {:timeout, ms}}),
+    do: "its prepare at #{head} ran past its bound of #{ms} ms."
+
+  defp said({:not_descendant, head}),
+    do: "the branch's head #{head} does not descend from it, so it is not followed."
+
+  defp tell(_config, nil, _text), do: :ok
+  defp tell(config, owner, text), do: config.tell.(owner, text)
+
+  # The slot's copy: its turn, its sync from the slot's checkout, then prepare in it; the turn
+  # goes back after. A refusal of the sync or of the step has settled the turn already.
+  defp prepare(services, row, opts) do
+    sync = Held.copy_opts(opts) ++ [fetch: []]
+
+    with {:ok, ctx} <- context(services, row, within(opts, :start_timeout, 5_000), :place),
+         {:ok, :taken} <- Copies.take(ctx.copies, ctx.copy, ctx.run),
+         {:ok, _} <- settled(ctx, Copies.sync(ctx.copies, ctx.copy, ctx.run, row.worktree, sync)),
+         {:ok, _} <- settled(ctx, prepare_step(ctx, row, opts)) do
+      Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+      :ok
+    else
+      {:refused, {:setup, _tree, {:exit, _, _} = why}} -> {:failed, why}
+      {:refused, {:setup, _tree, {:timeout, _} = why}} -> {:failed, why}
+      other -> other
+    end
+  end
+
+  defp settled(_ctx, {:ok, _} = ok), do: ok
+  defp settled(_ctx, {:refused, {:sync, _}} = refused), do: refused
+  defp settled(_ctx, {:refused, {:setup, _, _}} = refused), do: refused
+
+  defp settled(ctx, other) do
+    Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+    other
+  end
+
+  defp prepare_step(_ctx, %{prepare: nil}, _opts), do: {:ok, :none}
+
+  # A setup step whose key is the copy's `.git/HEAD`, which names the synced commit: a slot
+  # already prepared at that commit is not prepared again.
+  defp prepare_step(ctx, row, opts) do
+    step = %{tree: ctx.copy.tree, n: "prepare", dir: ".", argv: row.prepare, key: [".git/HEAD"]}
+    env = ctx.env ++ program_env(row)
+    lock_wait = Keyword.get(opts, :lock_wait, 30_000)
+
+    Copies.setup(ctx.copies, ctx.copy, ctx.run, step,
+      timeout: row.bound,
+      lock_wait: lock_wait,
+      env: env
+    )
+  end
+
+  # The program and its prepare read the commit they serve.
+  defp program_env(%{served: nil, env: env}), do: env
+  defp program_env(%{served: commit, env: env}), do: env ++ [{@commit_env, commit}]
+
+  # The branch fetched into a slot's checkout on the workstation, and checked out there unless
+  # it is the served or the failed commit: `{:ok, head}`, or `{:refused, {:not_descendant,
+  # head}}`.
+  defp checkout(config, row, slot) do
+    with {:ok, ws} <- follow_host(config),
+         {:ok, p} <- Programs.take(ws.programs, [:sh, :git, :env]) do
+      dir = Path.join([config.dir, "follows", socket_key(row.name), slot])
+      script = [p.sh, "-c", @checkout, "caf-follow", p.git, dir, row.source, row.follow]
+      args = env_words(config) ++ script ++ [row.served || "", row.failed || ""]
+
+      case Shell.run(ws.programs.host, p.env, args, timeout: @fetch_timeout) do
+        {:ok, %{status: 0, output: out}} ->
+          head_of(out)
+
+        {:ok, %{status: 4, output: out}} ->
+          with {:ok, h} <- head_of(out), do: {:refused, {:not_descendant, h}}
+
+        {:ok, %{status: _, output: out}} ->
+          {:refused, {:fetch, out}}
+
+        other ->
+          {:unknown, {:fetch, other}}
+      end
+    end
+  end
+
+  defp head_of(out) do
+    case Enum.find(String.split(out, "\n"), &(&1 =~ ~r/\A[0-9a-f]{40,64}\z/)) do
+      nil -> {:unknown, {:fetch, out}}
+      head -> {:ok, head}
+    end
+  end
+
+  defp env_words(config), do: for({name, value} <- config.follow_env, do: "#{name}=#{value}")
+
+  defp follow_host(%{workstation: nil}), do: {:refused, {:follow, :no_workstation}}
+  defp follow_host(config), do: host_of(config, config.workstation)
+
+  # A start's `follow` and `prepare`, checked, and the repository the branch is fetched from:
+  # the worktree's `origin`.
+  defp follow_row(_services, %{follow: nil, prepare: nil} = row), do: {:ok, row}
+  defp follow_row(_services, %{follow: nil}), do: {:refused, {:follow, :prepare_alone}}
+
+  defp follow_row(services, row) do
+    with :ok <- follow_ok(row),
+         {:ok, config} <- call(services, :config),
+         :ok <- if(config.tell, do: :ok, else: {:refused, {:follow, :no_tell}}),
+         {:ok, ws} <- follow_host(config),
+         {:ok, p} <- Programs.take(ws.programs, [:sh, :git]) do
+      args = ["-c", @origin, "caf-origin", p.git, row.worktree]
+
+      case Shell.run(ws.programs.host, p.sh, args, timeout: @call) do
+        {:ok, %{status: 0, output: url}} -> {:ok, %{row | source: String.trim(url)}}
+        {:ok, %{status: _}} -> {:refused, {:follow, :no_origin}}
+        other -> {:unknown, {:origin, other}}
+      end
+    end
+  end
+
+  defp follow_ok(row) do
+    cond do
+      not (is_binary(row.follow) and row.follow =~ @branch and not (row.follow =~ "..")) ->
+        {:refused, {:bad_follow, row.follow}}
+
+      not (is_nil(row.prepare) or
+               (is_list(row.prepare) and row.prepare != [] and
+                  Enum.all?(row.prepare, &is_binary/1))) ->
+        {:refused, {:bad_prepare, row.prepare}}
+
+      row.bound not in 1..@prepare_max ->
+        {:refused, {:bad_prepare_timeout, row.bound}}
+
+      true ->
+        :ok
+    end
+  end
+
   @doc "Every service's row."
   @spec list(GenServer.server()) :: [map] | {:unknown, term}
   def list(services), do: call(services, :rows)
@@ -642,7 +955,7 @@ defmodule CodingAgentFramework.Services do
          fields = %{state: "starting", start_until: until, fwd: nil, opens: 0},
          {:ok, _} <- put(services, row.name, fields) do
       args = ["caf-service", ctx.log, ctx.path, ctx.programs.paths.wc, ctx.from]
-      held = Held.hold(ctx, @wrapper, args, row.argv, row.env, lowered(ctx, row))
+      held = Held.hold(ctx, @wrapper, args, row.argv, program_env(row), lowered(ctx, row))
 
       # Held or cut, the pid file says whether the wrapper ran.
       with {:ok, row} <-
@@ -891,12 +1204,12 @@ defmodule CodingAgentFramework.Services do
   # The end is written before it is sent, and is done once both sockets read dead: the
   # forward's first (`ServiceEndFirst`), then the service's, TERM, then KILL once its grace has
   # passed.
-  defp end_service(services, row, fields, opts) do
+  defp end_service(services, row, fields, opts, expect \\ %{}) do
     until = now() + Keyword.get(opts, :timeout, @grace)
     fields = Map.put(fields, :end_until, until)
 
     with {:ok, ctx} <- context(services, row, @call),
-         {:ok, row} <- put(services, row.name, fields, %{state: row.state}),
+         {:ok, row} <- put(services, row.name, fields, Map.put(expect, :state, row.state)),
          :ok <- end_forward_of(ctx, row),
          grace = max(until - now(), 0),
          :ok <-
@@ -1056,11 +1369,21 @@ defmodule CodingAgentFramework.Services do
       config = Map.put(config, :workstation, Keyword.get(opts, :workstation))
       config = Map.put(config, :acts, Keyword.get(opts, :acts))
       config = Map.put(config, :nice, Keyword.get(opts, :nice))
+
+      config =
+        Map.merge(config, %{
+          dir: dir,
+          tell: Keyword.get(opts, :tell),
+          follow_env: Keyword.get(opts, :follow_env, []),
+          follow_poll: Keyword.get(opts, :follow_poll)
+        })
+
       # A start not yet sent lost its call with the restart: nothing runs.
       for %{state: "asked"} = row <- Table.all(db),
           do: Table.put(db, %{row | state: "refused", owner: nil})
 
-      {:ok, Map.merge(%{db: db, config: config}, Reader.loop(opts)), {:continue, :settle}}
+      s = %{db: db, config: config, claims: %{}, polled: %{}}
+      {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :settle}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
       refused -> {:stop, refused}
@@ -1075,6 +1398,11 @@ defmodule CodingAgentFramework.Services do
 
   @impl true
   def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &{:ok, settle(&1)})}
+
+  # A follow's process ended: its claim is cleared at the next settle, which clears every claim
+  # no live follow holds.
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, s),
+    do: {:noreply, %{s | claims: Map.delete(s.claims, pid)}}
 
   # Every write of a row after the start: the row, then its cue.
   defp written(s, row) do
@@ -1121,6 +1449,28 @@ defmodule CodingAgentFramework.Services do
   defp handle_request({:hold_forward, name, expect, fields, dead_first}, _from, s),
     do: {:reply, hold_forward(s, name, expect, fields, dead_first), s}
 
+  # One follow at a time (`Follow.tla`'s `OneFollow`): the claim is written only on a running
+  # row with none, and the follow's process is watched, so its end frees the row.
+  defp handle_request({:claim, name, pid}, _from, s) do
+    case put_row(s, name, %{claim: claim_of(pid)}, %{state: "running", claim: nil}) do
+      {:ok, row} ->
+        ref = Process.monitor(pid)
+        {:reply, {:ok, row}, %{s | claims: Map.put(s.claims, pid, ref)}}
+
+      {:refused, {:changed, %{claim: held}}} when is_binary(held) ->
+        {:reply, {:refused, {:following, held}}, s}
+
+      other ->
+        {:reply, other, s}
+    end
+  end
+
+  defp handle_request({:unclaim, name, pid}, _from, s) do
+    {ref, claims} = Map.pop(s.claims, pid)
+    if ref, do: Process.demonitor(ref, [:flush])
+    {:reply, put_row(s, name, %{claim: nil}, %{claim: claim_of(pid)}), %{s | claims: claims}}
+  end
+
   # The live service whose forward holds the local port the new row asks for.
   defp local_holder(_db, %{local: nil}), do: nil
 
@@ -1159,7 +1509,40 @@ defmodule CodingAgentFramework.Services do
       end
     end
 
+    s |> unclaim_gone() |> poll()
+  end
+
+  defp claim_of(pid), do: inspect(pid)
+
+  # A claim no live follow holds, as after a restart of the framework, is cleared
+  # (`Follow.tla`'s `Settle`), so the next wake-up can follow.
+  defp unclaim_gone(s) do
+    live = Enum.map(Map.keys(s.claims), &claim_of/1)
+
+    for %{claim: claim} = row <- Table.all(s.db),
+        claim != nil,
+        claim not in live,
+        do: put_row(s, row.name, %{claim: nil}, %{claim: claim})
+
     s
+  end
+
+  # The bounded poll (`:follow_poll`, ms): each running following service with no follow under
+  # way is woken once per period, in a process of its own, since a follow outlasts a settle.
+  defp poll(%{config: %{follow_poll: nil}} = s), do: s
+
+  defp poll(s) do
+    at = mono()
+    services = self()
+
+    due =
+      for %{follow: branch, state: "running", claim: nil, name: name} <- Table.all(s.db),
+          branch != nil,
+          at - Map.get(s.polled, name, at - s.config.follow_poll) >= s.config.follow_poll,
+          do: name
+
+    for name <- due, do: spawn(fn -> follow(services, name) end)
+    %{s | polled: Map.merge(s.polled, Map.new(due, &{&1, at}))}
   end
 
   defp settle_row(s, ctx, %{state: "starting"} = row) do
