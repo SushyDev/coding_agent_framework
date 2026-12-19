@@ -239,10 +239,13 @@ defmodule CodingAgentFramework.Scheduler do
 
   **The end.** A lease lasts as long as its work. The `Scheduler` asks the holder's owner (the
   function `holders:` gives for its kind) whether the work ended: `:live` (a row still starting
-  is live), `:ended`, or `{:unknown, reason}`, which decides nothing. It asks for each lease it
-  monitors at each cue (`reads/0`) and on its `interval:`, and for every unreleased row when it
-  starts (the reclaimer). Both release by a compare-and-set on the lease id
-  (`Scheduler.Table.release/4`), so one succeeds.
+  is live), `:ended`, or `{:unknown, reason}`, which decides nothing. At each cue (`reads/0`),
+  on its `interval:` and when it starts, it asks about every unreleased row: the leases it
+  monitors (the monitor) and every other (the reclaimer), a lander's lease aside, which its
+  row's steps end. Both release by a compare-and-set on the lease id
+  (`Scheduler.Table.release/4`), so one succeeds. It reads the rows, not the leases this process
+  holds in memory (F-706): a busy store met after a grant's commit puts its state back to before
+  the call or tick, so a lease can be written, handed back on an ask again, and not monitored.
 
   **The sweep** (F-442, `Schedule.tla`'s `HolderGoneReleased`): the check at start and on each
   `interval:` asks the owner about every unreleased row, so a holder that died with no cue is
@@ -1748,6 +1751,7 @@ defmodule CodingAgentFramework.Scheduler do
   # The unreleased rows are read once for the whole check, not once per lease (F-299).
   defp check(s) do
     rows = Map.new(Table.unreleased(s.db), &{&1.id, &1})
+    s = %{s | reclaim: unmonitored(s, rows)}
 
     # Each lease is a step: a busy store stops the check and keeps the leases asked before it.
     with {:ok, s} <- steps(s, s.reclaim, &ask_owner(&2, &1, rows[&1], "reclaim")),
@@ -1757,6 +1761,21 @@ defmodule CodingAgentFramework.Scheduler do
     else
       {:busy, s} -> s
     end
+  end
+
+  # F-706, `Schedule.tla`'s Reclaim at any step: the sweep asks about every unreleased row this
+  # run does not monitor, not only the rows of its start. A busy store met after a grant's
+  # commit puts the state back to before the call or tick (`Store.Skip`), so a lease can be
+  # written and handed to its holder on an ask again with no monitor in memory. Read from
+  # memory alone, it stayed until the next restart. A lander's lease ends by its row's steps
+  # alone, so it is left out, as at the start (`reload/2`).
+  defp unmonitored(s, rows) do
+    landers = for %{state: "granted", lease: id} <- Landers.live(s.db), into: MapSet.new(), do: id
+
+    for id <- Map.keys(rows),
+        not MapSet.member?(s.monitored, id) and not MapSet.member?(landers, id),
+        into: s.reclaim,
+        do: id
   end
 
   # A row not among the unreleased ones was released: it is forgotten.

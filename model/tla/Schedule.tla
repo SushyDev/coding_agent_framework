@@ -249,6 +249,16 @@
 (* unknown for as long as the bound, and a live run's lease is released.   *)
 (* The other shapes read every answer.                                     *)
 (*                                                                         *)
+(* The sweep reads the rows (F-706, shape "Gone"). A busy store met after  *)
+(* a grant's commit puts the Scheduler's memory back to before the call or *)
+(* tick (Store.Skip): the row stays, its requester asks again and is       *)
+(* handed it, but this run's monitor of it is gone (Forget). So the sweep  *)
+(* asks about every unreleased row, monitored or not (Reclaim at any       *)
+(* step), and a dead holder's lease is still released                     *)
+(* (HolderGoneReleased). Under SweepInMemory it asks only about the rows   *)
+(* this run holds in memory, those at its start and its own grants: a      *)
+(* forgotten lease stays until the next restart.                          *)
+(*                                                                         *)
 (* A heavy run's turn between landings (F-648, shapes "Turn" and          *)
 (* "TurnFree": two landings and one heavy run on two slots). A landing     *)
 (* ranks before a heavy run and passes `high`, so landings granted back to *)
@@ -438,6 +448,7 @@ Breaks == {
     "NoFirst",            \* a wrapper asks again with no first ask time: it is queued as the newest
     "NoUnknownBound",     \* an owner's unknown answers are never counted: a dead holder's lease stays
     "LongOutage",         \* the owner of live work answers unknown for as long as the bound
+    "SweepInMemory",      \* the sweep asks only about the rows at this run's start and its own grants
     "NoKeepBound",        \* a wait that ends keeps its place however often it was kept before
     "PlaceTwice",         \* a place taken stays: a second request under the key takes it too
     "OwnFirst",           \* a request asked again is ordered by the wrapper's own first ask, rows unread
@@ -725,6 +736,7 @@ VARIABLES
     keptFrom,   \* durable: r -> the request whose place r took, or 0: that row's `taken_by` (F-452)
     own,        \* the wrapper's: r -> the stamp of its own first ask, which its wait runs from (F-452)
     boot,       \* in memory: the rows at this run's start, read only under RestartResetsStreak (F-675)
+                \* and SweepInMemory (F-706)
     cpu,        \* environment: `high` comes from the cpu line alone (F-648)
     free        \* environment: free memory, "plenty", "under40" or "under20" (F-648)
 
@@ -738,7 +750,7 @@ vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, p
 drainVars == <<draining, stops, cut>>
 goneVars == <<reading, unknownFor>>
 \* Only the environment changes `cpu` and `free` (F-648), and only a restart
-\* or a stop changes `boot` (F-675).
+\* or a stop changes `boot` (F-675, F-706).
 turnVars == <<boot, cpu, free>>
 Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
              /\ UNCHANGED turnVars
@@ -1276,16 +1288,20 @@ Release(i) ==
     /\ monitored' = monitored \ {i}
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes, caller, before, inbox, late>>
 
-\* After a restart, the reclaimer asks the owner about a row no monitor
-\* watches: released if its work ended, else monitored again; a row still
-\* starting is live. Under ReclaimByTime it is released whatever its work;
-\* under StartingIsEnded a starting row counts as ended. An unknown answer
-\* decides nothing here (AskUnknown).
+\* The sweep asks the owner about a row no monitor watches, after a restart
+\* and at any step after it (F-706: every unreleased row): released if its
+\* work ended, else monitored again; a row still starting is live. Under
+\* ReclaimByTime it is released whatever its work; under StartingIsEnded a
+\* starting row counts as ended. An unknown answer decides nothing here
+\* (AskUnknown). Under SweepInMemory the sweep asks only about the rows this
+\* run holds in memory: those it monitors and those of its start.
+Swept(i) == Break # "SweepInMemory" \/ i \in monitored \/ i <= boot
+
 Reclaim(i) ==
     LET w == work[leases[i].req]
     IN
     /\ Break # "NoReclaim"
-    /\ i \in Ids /\ i \notin monitored /\ Unreleased(i)
+    /\ i \in Ids /\ i \notin monitored /\ Unreleased(i) /\ Swept(i)
     /\ Owner(leases[i].req) # "unknown"
     /\ IF w = "ended" \/ Break = "ReclaimByTime" \/ (w = "starting" /\ Break = "StartingIsEnded")
        THEN ReleaseRow(i) /\ UNCHANGED monitored
@@ -1297,7 +1313,7 @@ Reclaim(i) ==
 AskUnknown(i) ==
     LET r == leases[i].req
     IN
-    /\ Unread /\ ~Released(i)
+    /\ Unread /\ ~Released(i) /\ Swept(i)
     /\ Owner(r) = "unknown" /\ unknownFor[r] < UnknownBound
     /\ unknownFor' = [unknownFor EXCEPT ![r] = @ + 1]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
@@ -1309,7 +1325,7 @@ AskUnknown(i) ==
 ReadLive(i) ==
     LET r == leases[i].req
     IN
-    /\ Unread /\ ~Released(i)
+    /\ Unread /\ ~Released(i) /\ Swept(i)
     /\ Owner(r) = "live" /\ unknownFor[r] > 0
     /\ unknownFor' = [unknownFor EXCEPT ![r] = 0]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
@@ -1322,7 +1338,7 @@ ReadLive(i) ==
 GoneByBound(i) ==
     LET r == leases[i].req
     IN
-    /\ Unread /\ Break # "NoUnknownBound" /\ Unreleased(i)
+    /\ Unread /\ Break # "NoUnknownBound" /\ Unreleased(i) /\ Swept(i)
     /\ Owner(r) = "unknown" /\ unknownFor[r] >= UnknownBound
     /\ ReleaseRow(i)
     /\ monitored' = monitored \ {i}
@@ -1330,6 +1346,17 @@ GoneByBound(i) ==
                    caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor, place, kept,
                    keptFrom, own>>
     /\ UNCHANGED turnVars
+
+\* A busy store met after a grant's commit (F-706, shape "Gone"): Store.Skip
+\* puts the Scheduler's memory back to before the call or tick, so its
+\* monitor of the lease goes while the row stays and its holder runs. Never
+\* fair: it comes at any step or not at all.
+Forget(i) ==
+    /\ Unread /\ i \in monitored
+    /\ monitored' = monitored \ {i}
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk,
+                   crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading,
+                   unknownFor, place, kept, keptFrom, own, boot, cpu, free>>
 
 \* A restart: the queue, the timers, the answers owed, the monitors and the
 \* mailbox go; the leases (the sweep's count in them, F-442), the
@@ -1349,7 +1376,7 @@ Crash ==
     /\ inbox' = [r \in Reqs |-> "none"]
     /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
                    stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ boot' = IF Break = "RestartResetsStreak" THEN Len(leases) ELSE boot
+    /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 -----------------------------------------------------------------------------
@@ -1515,7 +1542,7 @@ Stops ==
     /\ stops' = stops + 1
     /\ UNCHANGED <<leases, work, run, fence, pressure, budgetOk, crashes, caller, before, late,
                    firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
-    /\ boot' = IF Break = "RestartResetsStreak" THEN Len(leases) ELSE boot
+    /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
 
 Next ==
@@ -1532,7 +1559,7 @@ Next ==
                  (Turning => Shape = "Turn" /\ p # "severe" /\ Queued # {}) /\ Pressure(p, c)
             \/ \E m \in {"plenty", "under40", "under20"} : Free(m))
     \/ Crash
-    \/ \E i \in Ids : AskUnknown(i) \/ ReadLive(i) \/ GoneByBound(i)
+    \/ \E i \in Ids : AskUnknown(i) \/ ReadLive(i) \/ GoneByBound(i) \/ Forget(i)
     \/ \E r \in Reqs : Reader(r)
     \/ DrainStarts
     \/ Stops
