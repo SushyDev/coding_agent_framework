@@ -104,6 +104,7 @@ defmodule CodingAgentFramework do
 
   alias CodingAgentFramework.{
     Cues,
+    DepsBump,
     Intake,
     Jobs,
     Mailbox,
@@ -2333,7 +2334,8 @@ defmodule CodingAgentFramework do
               release: &agent_release(w.agents, &1),
               extensions: extensions,
               widget_rules: c.widget_rules,
-              merge: merge}
+              merge: merge,
+              deps_bump: deps_bumper(c, p, pid)}
            end
          end},
         {:mcp_http,
@@ -2748,6 +2750,22 @@ defmodule CodingAgentFramework do
 
   # F-481: the merger `merge` calls, with the home's gh login and each project's `origin` and
   # `trunk`, made only when the app names a check: without one `MCP` refuses every merge itself.
+  # F-698: the bumper `deps_bump` calls. Each project's `mix` runs with what its agents' launch
+  # gives them, `HOME` and `PATH` under the project's own `env`, so Hex's cache is theirs.
+  defp deps_bumper(c, programs, pid) do
+    base = Map.reject(%{"HOME" => c.env[:home], "PATH" => c.env[:path]}, &is_nil(elem(&1, 1)))
+
+    projects =
+      Map.new(c.projects, fn {name, project} ->
+        {name, %{env: Map.merge(base, Map.new(project[:env] || %{}))}}
+      end)
+
+    case DepsBump.new(programs: programs, acts: pid.(:acts), projects: projects) do
+      {:ok, bump} -> {DepsBump, bump}
+      {:refused, _} -> nil
+    end
+  end
+
   defp merger(%Config{merge_check: nil}, _programs, _pid), do: {:ok, nil}
 
   defp merger(%Config{merge_check: {module, opts}} = c, programs, pid) do
