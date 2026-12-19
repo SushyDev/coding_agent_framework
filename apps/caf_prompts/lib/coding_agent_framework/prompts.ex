@@ -281,7 +281,8 @@ defmodule CodingAgentFramework.Prompts do
           choice: term,
           by: String.t() | {:framework, atom},
           at: integer | nil,
-          reason: term
+          reason: term,
+          grant: String.t() | nil
         }
 
   # The most closed prompts one page of `answered/3` holds, and its default.
@@ -379,6 +380,11 @@ defmodule CodingAgentFramework.Prompts do
     framework's, `why` one of `:expired`, `:default`, `:ended`, `:withdrawn`, `:passed`,
     `:unknown` and `:logged_in`. `at` is when the inbox saw it close, nil for a close found
     only by this read.
+
+  A `denied` prompt answered `allow_once` also carries `grant`, how its one run ended (F-691,
+  `model/tla/AllowOnce.tla`): `"open"` while the grant may still run, `"ran"` once the call ran
+  on it, `"expired_unused"` once it ended unspent (no repeat in its window, or its message never
+  delivered), or `"unknown"` when `Intake` lost it. Every other closed prompt's `grant` is nil.
 
   It pages by when each prompt opened, since that is a fact for every prompt. Answers `{:ok,
   %{prompts: closed, next: cursor}}`, `next` nil for a page shorter than its limit (the last);
@@ -745,8 +751,12 @@ defmodule CodingAgentFramework.Prompts do
             do: shut,
             else: Enum.each(late, &close(s, &1, true)) && shut(s, page)
 
-        {:ok,
-         %{prompts: Enum.map(page, &closed(&1, answers[&1.id] || [], shut[&1.id])), next: next}}
+        ends = of_prompts(s, page, "grant_end", &Map.put(&1, &2, &3))
+
+        prompts =
+          Enum.map(page, &(closed(&1, answers[&1.id] || [], shut[&1.id]) |> grant(ends[&1.id])))
+
+        {:ok, %{prompts: prompts, next: next}}
       end
 
     {:reply, reply, s}
@@ -884,6 +894,12 @@ defmodule CodingAgentFramework.Prompts do
       acc -> put.(acc, prompt, row)
     end
   end
+
+  # A denial answered `allow_once` ends as its grant did (F-691, `AllowOnce.tla`'s Close): the
+  # `grant_end` fact `Refusals` wrote, else `open` while the grant may still run.
+  defp grant(p, %{detail: detail}), do: Map.put(p, :grant, decode(detail)["end"])
+  defp grant(%{status: "answered", choice: "allow_once"} = p, nil), do: Map.put(p, :grant, "open")
+  defp grant(p, nil), do: Map.put(p, :grant, nil)
 
   # An answer row that closed its prompt: the one taken, else one whose outcome is unknown. A
   # refused answer left it open, so it says nothing here.

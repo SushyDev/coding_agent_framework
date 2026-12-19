@@ -22,15 +22,19 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
 
   defmodule Box do
     @moduledoc false
-    # A `Mailbox` whose `notify/4` tells the test of every notice.
-    def notify(test, to, text, opts) do
+    # A `Mailbox` whose `notify/4` tells the test of every notice and stores it as row 7, and
+    # whose `status/3` answers the status the test set, `queued` until it says otherwise.
+    def notify({test, _status}, to, text, opts) do
       send(test, {:notice, to, text, opts[:key]})
-      {:ok, {:queued, 1}}
+      {:ok, {:queued, 7}}
     end
+
+    def status({_test, status}, 7, _opts), do: {:ok, %{status: Agent.get(status, & &1)}}
   end
 
   # Tags: `pre_tool_use: false` starts `Intake` with no `PreToolUse` callback; `grant_deadline:`
-  # (ms) bounds each grant; `bound:` cuts a held call's input at that many bytes.
+  # (ms) bounds each armed grant; `grant_wait:` (ms) bounds the message's delivery; `bound:`
+  # cuts a held call's input at that many bytes.
   setup ctx do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
@@ -38,24 +42,28 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     db = Path.join(dir, "caf.db")
     {:ok, sdb} = Sessions.Table.open(db)
     {:ok, idb} = Intake.Table.open(db)
-    acts = start_supervised!({Acts, db: db, start_id: "s1", host: "h", instance: "o"})
     {:ok, relay} = Agent.start_link(fn -> nil end)
+    {:ok, status} = Agent.start_link(fn -> "queued" end)
 
     notify = fn cue ->
       send(me, cue)
       if refusals = Agent.get(relay, & &1), do: Refusals.cue(refusals, cue)
     end
 
+    acts =
+      start_supervised!({Acts, db: db, start_id: "s1", host: "h", instance: "o", notify: notify})
+
     # The app's callback passes every call, as a callback with nothing to say does.
     pre = if ctx[:pre_tool_use] == false, do: [], else: [pre_tool_use: fn _ -> :pass end]
     grant = List.wrap(ctx[:grant_deadline] && [grant_deadline: ctx.grant_deadline])
     intake = start_supervised!({Intake, [db: db, host: "h", notify: notify] ++ pre ++ grant})
     bound = List.wrap(ctx[:bound] && [tool_input_bound: ctx.bound])
+    bound = bound ++ List.wrap(ctx[:grant_wait] && [grant_wait: ctx.grant_wait])
     on = [host: "h", db: db, transcripts_db: db, intake_db: db, sessions_db: db]
 
     refusals =
       start_supervised!(
-        {Refusals, on ++ bound ++ [acts: acts, intake: intake, mailbox: {Box, me}]}
+        {Refusals, on ++ bound ++ [acts: acts, intake: intake, mailbox: {Box, {me, status}}]}
       )
 
     Agent.update(relay, fn _ -> refusals end)
@@ -78,8 +86,34 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
       acts: acts,
       intake: intake,
       refusals: refusals,
+      status: status,
       work: work
     }
+  end
+
+  # Mailbox settles the allow once's message delivered and cues it, as the agent read it.
+  # `Refusals.allowed/1` after the cue returns once the cue was handled: both go from this
+  # process, so they arrive in order.
+  defp deliver(c) do
+    Agent.update(c.status, fn _ -> "delivered" end)
+    Refusals.cue(c.refusals, %{topic: "mailbox", ids: [7]})
+    {:ok, _} = Refusals.allowed(c.refusals)
+  end
+
+  # How the grant ended, once `Refusals` wrote it: the `grant_end` fact's `end`, read on each
+  # cue of `Acts`.
+  defp grant_end(c) do
+    case Acts.rows(c.acts, act: "grant_end") do
+      {:ok, [%{detail: detail}]} ->
+        JSON.decode!(detail)["end"]
+
+      {:ok, []} ->
+        receive do
+          %{topic: "acts:" <> _} -> grant_end(c)
+        after
+          scaled(10_000) -> flunk("no grant_end")
+        end
+    end
   end
 
   # One hook post of the session `s1` for a `Bash` call of `command`, as Claude Code sends it:
@@ -142,6 +176,12 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert {:ok, :allowed_once} = allow_once(c, hold)
     assert output(task) == %{"hookEventName" => "PermissionDenied", "retry" => true}
 
+    # F-691: the agent is told to repeat the call, which the message names.
+    assert_receive {:notice, "app-unit", text, "once:refusal:work:s1:toolu_1"}
+    assert text =~ "allowed once: repeat the exact call now"
+    assert text =~ @star
+    deliver(c)
+
     # The call made again: its PreToolUse is asked, which sends it to the permission prompt in
     # place of the classifier, and its PermissionRequest is allowed.
     assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
@@ -150,6 +190,10 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
              "hookEventName" => "PermissionRequest",
              "decision" => %{"behavior" => "allow"}
            }
+
+    # The grant ended as `ran`, which the closed prompt shows.
+    assert grant_end(c) == "ran"
+    assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
 
     # No rule was written, or listed.
     refute File.exists?(Settings.path(c.work))
@@ -182,14 +226,70 @@ defmodule CodingAgentFramework.RefusalsOnceTest do
     assert %{"decision" => ^allowed} = output(post(c, "PermissionRequest", "toolu_2", @star))
   end
 
-  @tag grant_deadline: 1
-  test "a grant not spent by its bound is dropped, and the call meets the classifier", c do
+  test "a different call is still denied, and the grant waits for the allowed one", c do
     {task, hold} = deny(c, "toolu_1", @star)
     assert {:ok, :allowed_once} = allow_once(c, hold)
     assert output(task)["retry"] == true
+    deliver(c)
+
+    # Another command, and the same command with one more flag, meet the classifier.
+    assert output(post(c, "PreToolUse", "toolu_2", "rm -f dist/*.log")) == ""
+    assert output(post(c, "PreToolUse", "toolu_3", @star <> " -v")) == ""
+    assert {:ok, %{spent: false}} = Intake.grant(c.intake, hold, :read)
+
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_4", @star))
+    allowed = %{"behavior" => "allow"}
+    assert %{"decision" => ^allowed} = output(post(c, "PermissionRequest", "toolu_4", @star))
+    assert grant_end(c) == "ran"
+  end
+
+  @tag grant_deadline: 50
+  test "a grant not spent in its window ends expired_unused, and the call meets the classifier",
+       c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    deliver(c)
+
+    # No repeat: the window, 50 ms from delivery, passes, and Refusals ends the grant.
+    assert grant_end(c) == "expired_unused"
     assert output(post(c, "PreToolUse", "toolu_2", @star)) == ""
     assert :sys.get_state(c.intake).grants == %{}
     refute File.exists?(Settings.path(c.work))
+  end
+
+  @tag grant_wait: 50
+  test "a message not delivered by its bound ends the grant expired_unused", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+    assert grant_end(c) == "expired_unused"
+    assert {:refused, :no_grant} = Intake.grant(c.intake, hold, :read)
+  end
+
+  # The agent is mid-turn when the operator presses: it reads the message late. The window is
+  # counted from the delivery, not the press.
+  @tag grant_deadline: 60_000, grant_wait: 600_000
+  test "allowed while the agent is mid-turn, the window starts at delivery", c do
+    {task, hold} = deny(c, "toolu_1", @star)
+    pressed = System.os_time(:millisecond)
+    assert {:ok, :allowed_once} = allow_once(c, hold)
+    assert output(task)["retry"] == true
+
+    # Undelivered, the deadline is the backstop: the delivery bound and one window.
+    assert {:ok, %{spent: false, deadline: backstop}} = Intake.grant(c.intake, hold, :read)
+    assert backstop >= pressed + 660_000
+
+    delivered = System.os_time(:millisecond)
+    deliver(c)
+    assert {:ok, %{spent: false, deadline: deadline}} = Intake.grant(c.intake, hold, :read)
+    assert deadline >= delivered + 60_000
+    assert deadline <= System.os_time(:millisecond) + 60_000
+
+    assert %{"permissionDecision" => "ask"} = output(post(c, "PreToolUse", "toolu_2", @star))
+    allowed = %{"behavior" => "allow"}
+    assert %{"decision" => ^allowed} = output(post(c, "PermissionRequest", "toolu_2", @star))
+    assert grant_end(c) == "ran"
   end
 
   # Allow once refuses a cut input (`Rule.once/1`), as the allow does, so the hold is deny-only

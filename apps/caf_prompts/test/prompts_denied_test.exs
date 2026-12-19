@@ -29,6 +29,9 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
       send(test, {:notice, to, text, opts[:key]})
       {:ok, {:queued, 1}}
     end
+
+    # An allow once's message stays on its way: its grant keeps its backstop (F-691).
+    def status(_test, _id, _opts), do: {:ok, %{status: "queued"}}
   end
 
   setup ctx do
@@ -38,8 +41,6 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     db = Path.join(dir, "caf.db")
     {:ok, sdb} = Sessions.Table.open(db)
     {:ok, idb} = Intake.Table.open(db)
-    acts = start_supervised!({Acts, db: db, start_id: "s1", host: "h", instance: "o"})
-
     # `Refusals` starts after `Intake`, whose cues reach it as `Cues` would hand them on.
     {:ok, relay} = Agent.start_link(fn -> nil end)
 
@@ -47,6 +48,9 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
       send(me, cue)
       if refusals = Agent.get(relay, & &1), do: Refusals.cue(refusals, cue)
     end
+
+    acts =
+      start_supervised!({Acts, db: db, start_id: "s1", host: "h", instance: "o", notify: notify})
 
     # A test tagged `deadline:` holds each hook that long, so its deadline passes in its time.
     iopts =
@@ -150,24 +154,47 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
   # Claude Code's `PermissionDenied` post for a `Bash` call: answers the task that waits on the
   # hook's response and the `denied` prompt's id, once a cue names its hold.
   defp deny(c, tool_use_id, command) do
-    body =
-      JSON.encode!(%{
-        "hook_event_name" => "PermissionDenied",
-        "session_id" => "s1",
-        "tool_use_id" => tool_use_id,
-        "tool_name" => "Bash",
-        "tool_input" => %{"command" => command},
-        "reason" => "It runs code the task did not ask for."
-      })
-
-    task =
-      Task.async(fn ->
-        Plug.Test.conn(:post, "/hooks/work", body)
-        |> Plug.Conn.put_req_header("x-caf-secret", @secret)
-        |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
-      end)
-
+    reason = %{"reason" => "It runs code the task did not ask for."}
+    task = post(c, "PermissionDenied", tool_use_id, command, reason)
     {task, "denied:#{held(c, tool_use_id)}"}
+  end
+
+  # One hook post of session `s1` for a `Bash` call: the task that waits on its response.
+  defp post(c, event, tool_use_id, command, more \\ %{}) do
+    body =
+      JSON.encode!(
+        Map.merge(
+          %{
+            "hook_event_name" => event,
+            "session_id" => "s1",
+            "tool_use_id" => tool_use_id,
+            "tool_name" => "Bash",
+            "tool_input" => %{"command" => command}
+          },
+          more
+        )
+      )
+
+    Task.async(fn ->
+      Plug.Test.conn(:post, "/hooks/work", body)
+      |> Plug.Conn.put_req_header("x-caf-secret", @secret)
+      |> Intake.Plug.call(Intake.Plug.init(intake: c.intake, secret: @secret))
+    end)
+  end
+
+  # The closed prompt `id` once its `grant` reads `word`, read again on each cue of `Acts`.
+  defp closed_grant(c, id, word) do
+    case closed(c, id) do
+      %{grant: ^word} = p ->
+        p
+
+      _ ->
+        receive do
+          %{topic: "acts:" <> _} -> closed_grant(c, id, word)
+        after
+          scaled(10_000) -> flunk("#{id}'s grant is not #{word}")
+        end
+    end
   end
 
   defp held(c, tool_use_id) do
@@ -273,7 +300,20 @@ defmodule CodingAgentFramework.PromptsDeniedTest do
     assert {:ok, :allowed_once} = Prompts.answer(c.prompts, id, "allow_once", "sam")
     assert output(task)["hookSpecificOutput"]["retry"] == true
     refute File.exists?(Settings.path(c.work))
-    assert %{status: "answered", choice: "allow_once", by: "sam"} = closed(c, id)
+    assert_receive {:notice, "app-unit", "allowed once: repeat the exact call now" <> _, _}
+
+    assert %{status: "answered", choice: "allow_once", by: "sam", grant: "open"} =
+             closed(c, id)
+
+    # F-691: the agent repeats the call, it runs, and the closed prompt says so.
+    ask = post(c, "PreToolUse", "toolu_7", "rm -f build/*.log")
+
+    assert JSON.decode!(Task.await(ask).resp_body)["hookSpecificOutput"]["permissionDecision"] ==
+             "ask"
+
+    run = post(c, "PermissionRequest", "toolu_7", "rm -f build/*.log")
+    assert output(run)["hookSpecificOutput"]["decision"] == %{"behavior" => "allow"}
+    assert %{choice: "allow_once"} = closed_grant(c, id, "ran")
   end
 
   test "allow once is shown refused where no PreToolUse is held, and its answer says so", c do

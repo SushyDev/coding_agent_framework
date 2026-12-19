@@ -1529,7 +1529,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     # waiting at a usage limit once it reads room (F-503b).
     "usage" => [:scheduler, :limits, :delegates],
     "jobs" => [:scheduler],
-    "mailbox" => [:delegates, :mover, :prompts],
+    # An allow once message's delivery starts its grant's window (F-691).
+    "mailbox" => [:delegates, :mover, :prompts, :refusals],
     # The inbox reads every hook row's cue: a held request opens a prompt (F-179).
     # A StopFailure or a quota_auto_resume_* is the limit's screen to read again (F-186).
     # An allow waits on its session's ConfigChange; an ended agent's rules go (sessions; F-385).
