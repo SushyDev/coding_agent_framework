@@ -128,7 +128,14 @@ defmodule CodingAgentFramework.Config do
     :projects, {:same_dir, dir, names}}`. A project may also declare `copy_setup`, the steps
     that run in a copy's trees after each sync on a job's host, such as `npm ci` in a sibling's
     folder (F-617, its shape in `CodingAgentFramework.Copies.Setup`); one out of shape is
-    `{:bad, :copy_setup, {project, why}}`, `why` as `Copies.Setup.check/2` answers it;
+    `{:bad, :copy_setup, {project, why}}`, `why` as `Copies.Setup.check/2` answers it. A project
+    may declare `test_dbs`, its agents' test database server (F-705): `%{psql: path, socket:
+    dir, port: "5432", timeout: ms}`, the server's own `psql` and its socket's directory, both
+    absolute, the port its socket file is named for, and each `psql` run's bound. The server is
+    on the workstation. Every agent of the project then launches with `CAF_DB_PREFIX` and may
+    call `test_db_reset` (`CodingAgentFramework.TestDbs`). One out of shape is `{:bad, :test_dbs,
+    {project, why}}`, `why` the key (`:psql`, `:socket`, `:port`, `:timeout`), `{:unknown,
+    key}` or `:not_a_map`;
   - `mains`: the main sessions the app declares, name to project, through `Mains`: the tree
     holds each as a root (no parent), so it can start its first delegate. A project may have
     several. None by default;
@@ -913,10 +920,11 @@ defmodule CodingAgentFramework.Config do
           projects = Map.new(c.projects, fn {n, p} -> {n, Mains.project(c.home, n, p)} end)
 
           # Two projects in one checkout directory (F-156).
-          case {Checkout.same_dir(projects), bad_copy_setup(projects)} do
-            {nil, nil} -> {:ok, %{c | projects: projects}}
-            {{dir, names}, _} -> {:refused, {:bad, :projects, {:same_dir, dir, names}}}
-            {nil, bad} -> {:refused, {:bad, :copy_setup, bad}}
+          case {Checkout.same_dir(projects), bad_copy_setup(projects), bad_test_dbs(projects)} do
+            {nil, nil, nil} -> {:ok, %{c | projects: projects}}
+            {{dir, names}, _, _} -> {:refused, {:bad, :projects, {:same_dir, dir, names}}}
+            {nil, bad, _} when bad != nil -> {:refused, {:bad, :copy_setup, bad}}
+            {nil, nil, bad} -> {:refused, {:bad, :test_dbs, bad}}
           end
         end
     end
@@ -931,6 +939,34 @@ defmodule CodingAgentFramework.Config do
         {:bad, why} -> {name, why}
       end
     end)
+  end
+
+  # F-705: a project's test database server, the parts of `TestDbs.new/1` the app names; the
+  # tree adds the workstation's host and the instance's eight hex digits.
+  defp bad_test_dbs(projects) do
+    Enum.find_value(Enum.sort(projects), fn {name, project} ->
+      case Map.get(project, :test_dbs) do
+        nil -> nil
+        %{} = dbs -> if key = bad_test_dbs_key(dbs), do: {name, key}
+        _ -> {name, :not_a_map}
+      end
+    end)
+  end
+
+  defp bad_test_dbs_key(dbs) do
+    absolute? = &(is_binary(&1) and String.starts_with?(&1, "/"))
+
+    checks = [
+      psql: absolute?,
+      socket: absolute?,
+      port: &(is_binary(&1) and &1 =~ ~r/\A[0-9]{1,5}\z/),
+      timeout: &(is_integer(&1) and &1 > 0)
+    ]
+
+    case Map.keys(dbs) -- Keyword.keys(checks) do
+      [] -> Enum.find_value(checks, fn {key, ok?} -> if !ok?.(dbs[key]), do: key end)
+      [key | _] -> {:unknown, key}
+    end
   end
 
   @doc """
