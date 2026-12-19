@@ -24,8 +24,8 @@ defmodule CodingAgentFramework.HomeMove do
 
     1. `move 0`: each entry of the old home but its lock's files renamed into the new home, which the
        run makes with the old one's mode; `move 1` … each other tree renamed to its new place.
-       Across filesystems, a copy, compared, then renamed into place (`Files.move/2`); the
-       journal records each copy with its fingerprint.
+       Across filesystems, a copy, compared, then renamed into place (`Files.move/3`); the
+       journal records each copy with its fingerprint and its way, `clone` or `bytes`.
     2. `rename <folder>`: a folder inside the new home renamed, `checkouts` to `projects`.
     3. `rewrite`: every old prefix in the new trees' text files, links and SQLite values
        replaced, and each Claude Code project folder renamed (`Files.rewrite/3`). A binary
@@ -65,7 +65,7 @@ defmodule CodingAgentFramework.HomeMove do
           trees: [{"/home/me/.claude-a", "/var/lib/caf/accounts/a"}],
           renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
           programs: %{git: "/run/current-system/sw/bin/git", id: "…/id", ps: "…/ps",
-            chown: "…/chown", sync: "…/sync"})
+            chown: "…/chown", sync: "…/sync", cp: "…/cp"})
       HomeMove.plan(move)
       #=> {:ok, %{check: :ok, actions: [{:move, "/home/me/agents", …}, …]}}
       HomeMove.run(move, remove_old: true)
@@ -75,7 +75,7 @@ defmodule CodingAgentFramework.HomeMove do
   alias CodingAgentFramework.HomeMove.{Drain, Files, Journal}
   alias CodingAgentFramework.{Sessions, Store}
 
-  @programs [:git, :id, :ps, :chown, :sync]
+  @programs [:git, :id, :ps, :chown, :sync, :cp]
 
   @enforce_keys [:home, :trees, :renames, :user, :group, :programs]
   defstruct [:home, :trees, :renames, :user, :group, :programs, chown: true, private: []]
@@ -92,7 +92,8 @@ defmodule CodingAgentFramework.HomeMove do
             id: String.t(),
             ps: String.t(),
             chown: String.t(),
-            sync: String.t()
+            sync: String.t(),
+            cp: String.t()
           },
           chown: boolean,
           private: [String.t()]
@@ -102,15 +103,15 @@ defmodule CodingAgentFramework.HomeMove do
   A move from `fields`: `home` (`{old, new}`), `trees` (`[{old, new}]`, or `{old, new,
   group_read: false}` for a tree that keeps the owner's bits alone), `renames` (`[{from, to}]`,
   single folder names inside the home), `user`, `group`, `programs` (`%{git:, id:, ps:, chown:,
-  sync:}`, absolute paths) and `chown` (`true` unless given; `false` leaves the owners and modes
-  alone and lets a run go on as another user, for a test). Answers `{:ok, move}` or `{:refused,
+  sync:, cp:}`, absolute paths; `cp` is GNU `cp`, for a clone) and `chown` (`true` unless given;
+  `false` leaves the owners and modes alone and lets a run go on as another user, for a test). Answers `{:ok, move}` or `{:refused,
   reason}`: `{:not_absolute, path}` for a path that is not absolute and plain (no `..`, no
   trailing `/`), `{:nested, a, b}` when `b` is `a` or inside it, `{:bad_rename, name}`,
   `{:missing, field}`.
 
       iex> CodingAgentFramework.HomeMove.new(home: {"/a", "/a/b"}, trees: [], renames: [],
       ...>   user: "caf", group: "caf",
-      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s"})
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp"})
       {:refused, {:nested, "/a", "/a/b"}}
   """
   @spec new(keyword) :: {:ok, t} | {:refused, term}
@@ -190,7 +191,7 @@ defmodule CodingAgentFramework.HomeMove do
 
       iex> {:ok, move} = CodingAgentFramework.HomeMove.new(home: {"/o", "/n"}, trees: [{"/c", "/d"}],
       ...>   renames: [{"checkouts", "projects"}], user: "caf", group: "caf",
-      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s"})
+      ...>   programs: %{git: "/g", id: "/i", ps: "/p", chown: "/c", sync: "/s", cp: "/cp"})
       iex> CodingAgentFramework.HomeMove.mapping(move)
       [{"/o/checkouts", "/n/projects"}, {"/c", "/d"}, {"/o", "/n"}]
   """
@@ -609,9 +610,11 @@ defmodule CodingAgentFramework.HomeMove do
 
   # A move of one entry, with a copy recorded in the journal as soon as it is made.
   defp moved(move, step, old, new) do
-    case Files.move(old, new) do
+    case Files.move(old, new, move.programs.cp) do
       {:ok, how, print} ->
-        entry = %{step: step, kind: "copied", old: old, new: new, print: print}
+        # A copy an earlier run made has its way in that run's record.
+        way = if match?({:copied, _}, how), do: elem(how, 1)
+        entry = %{step: step, kind: "copied", old: old, new: new, print: print, way: way}
         Journal.record(journal(move), entry)
         {:ok, how}
 

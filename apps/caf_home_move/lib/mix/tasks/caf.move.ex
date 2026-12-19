@@ -31,7 +31,7 @@ defmodule Mix.Tasks.Caf.Move do
     * `--until STEP`: with `--apply`, stop after that step (`move 0`, `rewrite`, `verify`, …);
       a name that is no step is refused, `{:unknown_step, name}`.
 
-  `git`, `id`, `ps`, `chown` and `sync` are found on `PATH`. The task compiles nothing: compile the project as
+  `git`, `id`, `ps`, `chown`, `sync` and `cp` are found on `PATH`. The task compiles nothing: compile the project as
   its own user first, so the build stays that user's.
   """
 
@@ -123,7 +123,7 @@ defmodule Mix.Tasks.Caf.Move do
 
   defp programs do
     found =
-      for name <- [:git, :id, :ps, :chown, :sync],
+      for name <- [:git, :id, :ps, :chown, :sync, :cp],
           into: %{},
           do: {name, System.find_executable(to_string(name))}
 

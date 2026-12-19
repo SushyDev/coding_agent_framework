@@ -217,6 +217,7 @@ defmodule CodingAgentFramework.TestHost do
     :bash,
     :rm,
     :mv,
+    :cp,
     :env,
     :kill,
     :ps,

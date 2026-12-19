@@ -26,6 +26,7 @@ let
   #     true: the POSIX tools the tests and scripts call (stty: the screen stand-in reads keys
   #     raw; mktemp and rm: bin/caf-login's scratch folder for Claude Code's first run).
   #   - id: the OS user's name, which bin/caf-login sets as USER (F-173's new-2).
+  #   - cp: GNU cp, whose --reflink=always is mix caf.move's clone of a file (F-694).
   #   - nice: what starts each held program and heavy run at its class's CPU niceness (F-312).
   #   - locale: whether a host has the UTF-8 locale its commands run in (`locale charmap`, F-332).
   #   - df: the free space of a host's directory, which a copy eviction reads (F-667).
@@ -52,6 +53,7 @@ let
     BASH = lib.getExe pkgs.bash;
     RM = lib.getExe' pkgs.coreutils "rm";
     MV = lib.getExe' pkgs.coreutils "mv";
+    CP = lib.getExe' pkgs.coreutils "cp";
     ENV = lib.getExe' pkgs.coreutils "env";
     KILL = lib.getExe' pkgs.coreutils "kill";
     PS = lib.getExe' pkgs.ps "ps";
