@@ -870,7 +870,9 @@ defmodule CodingAgentFramework.Sessions do
   removed, with no release by its main, once nothing in it can be lost. Options:
 
     * `scope:`: `:ended` (default), the trees of rows that ended for good; or `:all`, every
-      folder `<root>/<project>/<name>` under the worktrees root, a row long gone or none.
+      folder `<root>/<project>/<name>` under the worktrees root, a row long gone or none; or
+      `{:names, names}` (F-696), the trees the framework made for these agents' rows, whatever
+      their state, read with the same checks and not moving the cursor.
     * `dry:`: true (default) reads and answers, and removes nothing; false queues each tree
       found removable for the sweep and records the pass as an act (actor `framework`, act
       `tidy_worktrees`, target `worktrees`, detail: what it queued and kept, and why).
@@ -909,11 +911,14 @@ defmodule CodingAgentFramework.Sessions do
     dry = Keyword.get(opts, :dry, true)
     cap = Keyword.get(opts, :cap)
 
-    with true <- scope in [:ended, :all] or {:refused, {:bad, :scope}},
+    with true <- scope in [:ended, :all] or names?(scope) or {:refused, {:bad, :scope}},
          true <- is_boolean(dry) or {:refused, {:bad, :dry}},
          true <- cap == nil or (is_integer(cap) and cap > 0) or {:refused, {:bad, :cap}},
          do: call(sessions, {:tidy, scope, dry, cap}, Keyword.get(opts, :timeout, 600_000))
   end
+
+  defp names?({:names, names}), do: is_list(names) and Enum.all?(names, &is_binary/1)
+  defp names?(_scope), do: false
 
   @doc """
   A migration step (F-129): the parent and project of each delegate that an earlier build kept
@@ -4249,7 +4254,10 @@ defmodule CodingAgentFramework.Sessions do
       run = runner(state)
       task = Task.async(fn -> tidy_pass(run, ctx, items, dry) end)
       state = put_in(state.tidy.running, %{ref: task.ref, from: from})
-      {:ok, put_in(state.tidy.after, last && last.path)}
+      # A pass over named trees (F-696) is no step of the round over every tree.
+      if match?({:names, _}, scope),
+        do: {:ok, state},
+        else: {:ok, put_in(state.tidy.after, last && last.path)}
     end
   end
 
@@ -4258,6 +4266,17 @@ defmodule CodingAgentFramework.Sessions do
     paths =
       for row <- Table.rows(state.db, state.host.name),
           Agents.ended?(row) and Worktree.made?(root, row.project, row.name, row.cwd),
+          uniq: true,
+          do: row.cwd
+
+    Enum.sort(paths)
+  end
+
+  defp tidy_paths(state, {:names, names}, root) do
+    paths =
+      for name <- names,
+          %{} = row <- [Table.get(state.db, state.host.name, name)],
+          Worktree.made?(root, row.project, row.name, row.cwd),
           uniq: true,
           do: row.cwd
 

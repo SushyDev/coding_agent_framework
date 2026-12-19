@@ -37,6 +37,7 @@ defmodule CafSurface.MixProject do
       {:caf_mcp, in_umbrella: true},
       {:caf_deps_bump, in_umbrella: true},
       {:caf_merge, in_umbrella: true},
+      {:caf_unit_git, in_umbrella: true},
       {:caf_mover, in_umbrella: true},
       {:caf_recoveries, in_umbrella: true},
       {:caf_records, in_umbrella: true},

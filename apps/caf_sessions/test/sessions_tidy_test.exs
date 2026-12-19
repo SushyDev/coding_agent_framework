@@ -203,6 +203,25 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     assert {:ok, [%{path: ^a}]} = Sessions.tidy(ctx.tidy, cap: 1)
   end
 
+  test "a pass over named trees: dirty and live are refused, pushed is removed", ctx do
+    dirty = ended!(ctx, "tc", "unit/c")
+    File.write!(Path.join(dirty, "notes.txt"), "not committed\n")
+    pushed = ended!(ctx, "td", "unit/d")
+    commit_in!(ctx, pushed, "b.txt")
+    git!(ctx, ["-C", pushed, "push", "-q", "origin", "HEAD:refs/heads/unit/d"])
+    assert {:ok, _} = Sessions.start(ctx.tidy, "te", ctx.account, tree_launch(ctx, "unit/e"))
+    live = Path.join(ctx.root, "te")
+
+    named = &Sessions.tidy(ctx.tidy, scope: {:names, [&1]}, dry: false)
+    assert {:ok, [%{path: ^dirty, verdict: {:keep, :dirty}}]} = named.("tc")
+    assert {:ok, [%{path: ^live, verdict: {:keep, {:live, "running"}}}]} = named.("te")
+    assert {:ok, [%{path: ^pushed, verdict: {:queued, :pushed}}]} = named.("td")
+    assert {:ok, [%{target: "td", outcome: "verified"}]} = settled(ctx, 1)
+    assert File.exists?(dirty) and File.exists?(live)
+    refute File.exists?(pushed)
+    assert {:refused, {:bad, :scope}} = Sessions.tidy(ctx.tidy, scope: {:names, "td"})
+  end
+
   # A delegate's tree, started, stopped and ended for good, never released (F-640's kept).
   defp ended!(ctx, name, branch) do
     path = stopped!(ctx, name, branch)

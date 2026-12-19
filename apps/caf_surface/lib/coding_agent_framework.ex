@@ -122,7 +122,7 @@ defmodule CodingAgentFramework do
   }
 
   alias CodingAgentFramework.{Runs, Scheduler, Sessions, Shell, Store, Stream, StuckBackgrounds}
-  alias CodingAgentFramework.{Tmux, TmuxSampler}
+  alias CodingAgentFramework.{Tmux, TmuxSampler, UnitGit}
   alias CodingAgentFramework.Tracker
   alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
   alias CodingAgentFramework.{Config, Endpoint, Ends}
@@ -2305,7 +2305,8 @@ defmodule CodingAgentFramework do
         {:mcp,
          fn pid ->
            with {:ok, extensions} <- Config.extensions(c, pid),
-                {:ok, merge} <- merger(c, p, pid) do
+                {:ok, merge} <- merger(c, p, pid),
+                {:ok, unit_git} <- unit_git(c, p, pid, w) do
              {MCP,
               dir: Config.path(c, "parts/mcp"),
               port: c.ports.mcp,
@@ -2335,7 +2336,8 @@ defmodule CodingAgentFramework do
               extensions: extensions,
               widget_rules: c.widget_rules,
               merge: merge,
-              deps_bump: deps_bumper(c, p, pid)}
+              deps_bump: deps_bumper(c, p, pid),
+              unit_git: unit_git}
            end
          end},
         {:mcp_http,
@@ -2746,6 +2748,25 @@ defmodule CodingAgentFramework do
         other -> {:halt, other}
       end
     end)
+  end
+
+  # F-696: `unit_git`, with the tool home's git environment, each agent's row, its project's
+  # trunk and remote, and F-689's checks for a removal. `Sessions` starts before `MCP`.
+  defp unit_git(c, programs, pid, w) do
+    remove = fn name ->
+      Sessions.tidy(pid.(:sessions), scope: {:names, [name]}, dry: false, timeout: 60_000)
+    end
+
+    with {:ok, git} <-
+           UnitGit.new(
+             programs: programs,
+             env: c.env.tools,
+             acts: pid.(:acts),
+             row: &Sessions.Agents.get(w.agents, &1),
+             project: &tidy_project(c, &1),
+             remove: remove
+           ),
+         do: {:ok, {UnitGit, git}}
   end
 
   # F-481: the merger `merge` calls, with the home's gh login and each project's `origin` and

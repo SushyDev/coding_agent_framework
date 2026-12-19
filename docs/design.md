@@ -4321,6 +4321,21 @@ resume, with its worktree and setup; `Delegate.tla` leaves the start abstract an
   `CodingAgentFramework.tidy_worktrees/2` or the `tidy_worktrees` tool. While a heavy run
   holds its lease (`Scheduler.Table.unreleased/1`) the pass is refused, and so is each
   removal. The branch is never deleted.
+- **Unit git** (F-696, `UnitPush.tla`, `CodingAgentFramework.UnitGit`). An agent's git acts
+  on its own unit go through the `unit_git` tool, not a raw shell command, which the safety
+  check cannot tell from an act on trunk. The branch and the tree come from the caller's
+  agent row; no argument names a branch, an author, config, hooks or `--no-verify`. A row
+  with no branch (a main session), a branch that is trunk, or a tree not on the row's branch
+  is refused. `push` sends `HEAD` to the remote branch of its name. A plain push moves it
+  forward only. `force_with_lease: true` leases against the sha caf recorded at the
+  branch's last push through the tool, or against "absent" when none was recorded, so a
+  force push never overwrites a sha caf did not record (`NoForeignOverwrite`). `sync`
+  refuses a dirty tree or a rebase in progress, then fetches and rebases onto the remote
+  trunk; a conflict answers `{:refused, {:conflict, files}}` and stays in progress for the
+  agent. `remove_worktree` is the tidy pass above on one named tree: a parent's of its
+  ended delegate's. An agent's own tree is always refused `{:live, status}`, since its
+  session runs in it. Each op is an act in `Acts` with its caller, branch, and old and new
+  sha.
 
 A part that waits on a reader within a call (a start waiting for its session file) reads it
 again at a fixed interval until the call's deadline. That wait is part of the call's answer and
@@ -4903,6 +4918,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run or job id is the caller's when each of its job rows names the caller as starter or copy, and `Jobs.cancel/2` ends them. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
+| `unit_git(op, force_with_lease, agent)` | any agent, on its own branch and tree; `remove_worktree` also a parent on its ended delegate's | `push` (with a lease on the sha caf last recorded), `sync` (fetch and rebase onto trunk, refused dirty), `remove_worktree` (the tidy checks); each an act (F-696) |
 | `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
 | `start_main(project, name, brief)` | main session | starts a main session of a project under a name not in use |
