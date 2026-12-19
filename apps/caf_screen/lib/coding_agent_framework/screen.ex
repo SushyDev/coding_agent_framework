@@ -316,15 +316,23 @@ defmodule CodingAgentFramework.Screen do
   # second. Only that whole shape is a panel. The main column is the text left of the edge, as
   # if no panel were drawn; nothing right of it is read. A first line that ends in the close
   # mark after an edge, on a screen of any other shape, cannot be placed.
-  defp beside_panel(raw, [first, second | _] = lines, %{side_panel: panel}) do
+  #
+  # An idle screen (F-682's capture) draws the box's rows under the panel, at the full width:
+  # the box's upper rule, its lines, its lower rule and the footer. So the edge holds on every
+  # line down to a rule wider than the main column, and those rows hold a second full rule.
+  # They are read whole. Any other line that breaks the edge cannot be placed.
+  defp beside_panel(raw, [first, second | _] = lines, %{side_panel: panel} = reading) do
     case panel_edge(first, panel) do
       nil ->
         {:ok, raw}
 
       at ->
-        with true <- Enum.all?(lines, &(String.at(&1, at) == panel.edge)),
-             true <- Regex.match?(panel.source, right_of(second, at)) do
-          {:ok, Enum.map(raw, &take_visible(&1, at))}
+        {beside, below} = Enum.split_while(lines, &(String.at(&1, at) == panel.edge))
+
+        with true <- Regex.match?(panel.source, right_of(second, at)),
+             true <- box_below?(below, at, reading) do
+          {cut, whole} = Enum.split(raw, length(beside))
+          {:ok, Enum.map(cut, &take_visible(&1, at)) ++ whole}
         else
           false -> :error
         end
@@ -332,6 +340,18 @@ defmodule CodingAgentFramework.Screen do
   end
 
   defp beside_panel(raw, _lines, _reading), do: {:ok, raw}
+
+  defp box_below?([], _at, _reading), do: true
+
+  defp box_below?([upper | rows], at, reading) do
+    full_rule?(upper, at, reading.named_rule) and Enum.any?(rows, &full_rule?(&1, at, nil))
+  end
+
+  # A rule of `─` (or, for the box's upper rule, one with the session's name) past the edge.
+  defp full_rule?(line, at, named) do
+    String.length(line) > at + 1 and
+      (Regex.match?(~r/\A─+\z/u, line) or (named != nil and Regex.match?(named, line)))
+  end
 
   # The column of the last edge on `line` with only the close mark right of it.
   defp panel_edge(line, panel) do

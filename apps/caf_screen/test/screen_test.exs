@@ -921,6 +921,58 @@ defmodule CodingAgentFramework.ScreenTest do
     end
   end
 
+  # An idle main session beside a side panel (F-682's capture, its session names replaced): the
+  # box's rules, its line and the footer are drawn at the full width under the panel.
+  describe "idle beside a side panel" do
+    defp idle_panel(index, fun) do
+      "idle-side-panel.txt"
+      |> fixture()
+      |> String.split("\n")
+      |> List.update_at(index, fun)
+      |> Enum.join("\n")
+    end
+
+    test "idle-side-panel.txt and .ansi read as idle with an empty box" do
+      for file <- ["idle-side-panel.txt", "idle-side-panel.ansi"] do
+        assert Screen.read(fixture(file), @release) == {:ok, %{state: :idle, box: :empty}}, file
+      end
+    end
+
+    test "text typed in the full-width box reads as the box's text" do
+      screen = idle_panel(46, &(&1 <> "send the report"))
+
+      assert Screen.read(screen, @release) ==
+               {:ok, %{state: :idle, box: {:text, "send the report"}}}
+    end
+
+    test "a line above the box that breaks the edge is unrecognized" do
+      screen = idle_panel(6, &String.replace(&1, "│", " "))
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "full-width rows that do not start with the box's upper rule are unrecognized" do
+      screen = idle_panel(45, &String.replace(&1, "─ alpha", "x alpha"))
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "full-width rows with no lower rule are unrecognized" do
+      screen = idle_panel(47, fn _ -> "" end)
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+
+    test "a box whose rules end at the edge, and no edge on them, is unrecognized" do
+      short = String.duplicate("─", 110)
+
+      screen =
+        idle_panel(45, fn _ -> short end)
+        |> String.split("\n")
+        |> List.update_at(47, fn _ -> short end)
+        |> Enum.join("\n")
+
+      assert Screen.read(screen, @release) == {:unknown, {:unrecognized, @release}}
+    end
+  end
+
   describe "option_keys/2" do
     test "moves from the trust dialog's selected option to each one" do
       {:ok, screen} = Screen.read(fixture("trust-dialog.txt"), @release)

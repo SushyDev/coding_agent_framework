@@ -1205,6 +1205,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, trust} <- trust(state, name, launch, place, agent),
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
+         :ok <- side_panel(way, account, name),
          deadline = state.clock.() + timeout + budget(place.tree),
          row = new_row(state, name, account, role, place, resume, way, deadline, launch),
          row = Map.merge(row, agent),
@@ -3742,6 +3743,22 @@ defmodule CodingAgentFramework.Sessions do
     do: {:ok, first}
 
   defp first(_first), do: {:refused, {:bad, :first}}
+
+  # F-682: Claude Code 2.1.322 keeps its diff side panel open across starts as the account's
+  # `.claude.json` says, and the panel changes the screen the reader places. So each interactive
+  # start and resume closes it first; a headless one draws no screen. The start goes on when
+  # the write is not made, as it does after a trust mark not written, and says so in the log.
+  defp side_panel(%{stream: _}, _account, _name), do: :ok
+
+  defp side_panel(_way, account, name) do
+    case Accounts.side_panel_off(account) do
+      {:ok, _} ->
+        :ok
+
+      other ->
+        Logger.debug("sessions: the side panel of #{name} was not closed: #{inspect(other)}")
+    end
+  end
 
   # The account's memory of the cwd links to the home's one folder of it, before every start
   # or resume, so a session on any account, and a move, keeps one memory (F-155).

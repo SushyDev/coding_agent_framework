@@ -11,8 +11,9 @@ defmodule CodingAgentFramework.Accounts do
   state, which also holds MCP servers added with `claude mcp add`), `.credentials.json`,
   `settings.json` (written when a person changes a setting in a session), and the state it
   keeps in `projects/`, `sessions/`, `todos/`, `logs/` and the like. The framework touches none
-  of them but one key: `trust/3` marks a worktree the framework made as trusted in
-  `.claude.json`, under Claude Code's own lock. Otherwise it writes only its own files under
+  of them but two keys of `.claude.json`, each under Claude Code's own lock: `trust/3` marks a
+  worktree the framework made as trusted, and `side_panel_off/1` closes the diff side panel
+  (`diffSidebarOpen`). Otherwise it writes only its own files under
   `<config>/framework/`, which Claude Code reads because each launch names them
   (`CodingAgentFramework.ClaudeCLI`) and never writes:
 
@@ -535,15 +536,70 @@ defmodule CodingAgentFramework.Accounts do
 
     with :ok <- inside(root, path),
          :ok <- take_lock(account, file <> ".lock") do
-      marked = mark(file, path)
+      file |> mark(path) |> unlock(file, :trusted)
+    end
+  end
 
-      case {File.rmdir(file <> ".lock"), marked} do
-        {:ok, _} -> marked
-        {{:error, reason}, {:ok, :trusted}} -> {:unknown, {:lock_left, reason}}
-        {{:error, _}, other} -> other
+  @doc """
+  Sets `diffSidebarOpen` to false in the account's `.claude.json`, so a session started or
+  resumed there opens with Claude Code 2.1.322's diff side panel closed (F-682). The panel
+  narrows the main column and changes the screen's shape; a session reopens it as the file
+  says. `Sessions` calls this before each interactive start and resume on the account. A
+  session may write the key back while it runs; the next start sets it again.
+
+  It is written as `trust/3` writes its mark, under Claude Code's lock: mkdir the lock, read,
+  write the whole file to a temporary name in the same directory and rename it, rmdir. Only
+  that key changes. The file goes through a JSON decode and encode, so its whitespace and the
+  order of its keys are not kept, and a key written twice keeps only one value.
+
+  Answers:
+
+  - `{:ok, :closed}`, the key written; `{:ok, :already}`, the key false already, nothing written;
+  - `{:refused, :locked}` while another writer holds the lock;
+  - `{:refused, {:not_prepared, account}}` when the account's config directory is missing;
+  - `{:refused, {:no_state, file}}` when the file is missing (Claude Code never ran there);
+  - `{:refused, {:not_json, file}}` for a file that is not a JSON object;
+  - `{:unknown, {file, reason}}` when a read or write fails, and `{:unknown, {:lock_left,
+    reason}}` when the key was written but the lock could not be removed.
+
+  Nothing is written in any refusal.
+
+      iex> account = CodingAgentFramework.Accounts.Account.at("work", "/srv/caf/nowhere/claude")
+      iex> CodingAgentFramework.Accounts.side_panel_off(account)
+      {:refused, {:not_prepared, "work"}}
+  """
+  @spec side_panel_off(Account.t()) ::
+          {:ok, :closed | :already} | {:refused, term} | {:unknown, term}
+  def side_panel_off(%Account{} = account) do
+    file = Path.join(account.config_dir, ".claude.json")
+
+    with :ok <- take_lock(account, file <> ".lock") do
+      file |> panel_off() |> unlock(file, :closed)
+    end
+  end
+
+  # The lock removed after the write under it; a written file with the lock left is unknown.
+  defp unlock(written, file, done) do
+    case {File.rmdir(file <> ".lock"), written} do
+      {:ok, _} -> written
+      {{:error, reason}, {:ok, ^done}} -> {:unknown, {:lock_left, reason}}
+      {{:error, _}, other} -> other
+    end
+  end
+
+  defp panel_off(file) do
+    with {:ok, text} <- read_state(file),
+         {:ok, %{} = state} <- decode_state(text, file) do
+      if Map.get(state, "diffSidebarOpen") == false do
+        {:ok, :already}
+      else
+        file |> write_state(Map.put(state, "diffSidebarOpen", false)) |> done(:closed)
       end
     end
   end
+
+  defp done(:ok, outcome), do: {:ok, outcome}
+  defp done(other, _outcome), do: other
 
   defp inside(root, path) do
     if Path.type(root) == :absolute and Path.expand(path) == path and
@@ -573,7 +629,7 @@ defmodule CodingAgentFramework.Accounts do
         {:ok, :already}
       else
         projects = Map.put(projects, path, Map.put(entry, "hasTrustDialogAccepted", true))
-        write_state(file, Map.put(state, "projects", projects))
+        file |> write_state(Map.put(state, "projects", projects)) |> done(:trusted)
       end
     end
   end
@@ -608,7 +664,7 @@ defmodule CodingAgentFramework.Accounts do
          :ok <- File.write(tmp, JSON.encode!(state)),
          :ok <- File.chmod(tmp, Bitwise.band(mode, 0o7777)),
          :ok <- File.rename(tmp, file) do
-      {:ok, :trusted}
+      :ok
     else
       {:error, reason} ->
         _ = File.rm(tmp)
