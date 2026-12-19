@@ -126,6 +126,43 @@ defmodule CodingAgentFramework.SchedulerTest do
       assert %{released_by: "monitor"} = Enum.find(Scheduler.leases(s), &(&1.id == a))
     end
 
+    # F-706, the field case: a heavy run's lease was granted, its run exited 0, and the lease
+    # stayed held for hours with no restart. A busy store met after the grant's commit put the
+    # Scheduler's state back to before the call (`Store.Skip.call/2`): the row stays, the call
+    # answers `store_busy`, the wrapper asks again under its id and is handed the lease from its
+    # row, and no monitor of it is in memory. The busy store is raised from `notify:`, which
+    # the grant calls after its write, where the real code reads the store next.
+    test "a lease granted with no monitor in memory is swept from its row", ctx do
+      {:ok, arm} = Agent.start_link(fn -> :armed end)
+      test = self()
+
+      notify = fn cue ->
+        if Map.has_key?(cue, :ids) and Agent.get_and_update(arm, &{&1, :done}) == :armed,
+          do: raise(CodingAgentFramework.Store.Busy, waited: 2_001)
+
+        send(test, {:cue, cue})
+      end
+
+      s = start(ctx.opts, interval: 20, notify: notify)
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:unknown, :store_busy} =
+                 Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+      end)
+
+      # Asked again under its id: handed the lease its row holds, never a second.
+      assert {:ok, %{id: a, released_at: nil}} =
+               Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))
+
+      # Its run exits; no restart follows. The sweep reads the row, which it found live and
+      # monitors from then on, or finds ended now, and releases it either way. Before F-706 no
+      # check asked about it, and this wait ran out.
+      answers(ctx, "a", :ended)
+      assert_receive {:cue, %{topic: "scheduler:ws", ids: [^a]}}, 5_000
+      assert %{released_by: by} = Enum.find(Scheduler.leases(s), &(&1.id == a))
+      assert by in ["reclaim", "monitor"]
+    end
+
     test "an owner answering unknown past the bound counts the holder gone, once", ctx do
       s = start(ctx.opts, unknown_bound: 1_000)
       {:ok, %{id: a}} = Scheduler.request(s, req("a", :heavy, %{"slot" => 1}))

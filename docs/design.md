@@ -2417,7 +2417,9 @@ any reply does (new-4).
     since it asks each owner afresh (F-299); after a restart it asks about every unreleased
     row, releases it if the work ended and monitors it again if not. **The sweep** (decided,
     F-442; `Schedule.tla`'s `HolderGoneReleased`): that check runs at start and on the
-    `Scheduler`'s `interval`, over every unreleased row, so a holder that died with no cue is
+    `Scheduler`'s `interval`, over every unreleased row (the rows, not the leases in memory, so
+    a lease whose monitor a busy store's rollback dropped is read too: F-706, the Break
+    `SweepInMemory`), so a holder that died with no cue is
     read gone there: a run's pid with its start time on its own host, so a reused pid is
     another program's, and a job's end read on its host. An owner answers unknown while it
     cannot read the work (`ps` failing or over its bound under load), and may for ever once the
