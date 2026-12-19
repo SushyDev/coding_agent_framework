@@ -3283,7 +3283,10 @@ spec settles:
   into the other slot, and the new one starts there. A prepare that fails, by its exit or its
   bound, leaves the served slot untouched (`ServedIntact`, `FailKeepsServed`). The commit is
   kept as `failed`, never tried again, and the row's owner is told, with the tail of prepare's
-  output (`FailTold`). A head that does not descend from the served commit is treated the same;
+  output (`FailTold`). A head that does not descend from the served commit is treated the same.
+  That is the whole promise: on a failed prepare the old commit's process keeps running and
+  the owner is told. Prepare runs in the service's own world, so what it touches outside the
+  slot's copy, such as a database the old version still serves from, may not be intact;
 - prepare is a setup step of the slot's copy (`Copies.setup/5`) whose key is the copy's
   `.git/HEAD`, so a slot already prepared at a commit is not prepared again;
 - the trigger is only a wake-up: the app's call after its merge, or a bounded poll

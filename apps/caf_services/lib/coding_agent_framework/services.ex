@@ -45,7 +45,9 @@ defmodule CodingAgentFramework.Services do
   that branch's head, fetched from its worktree's `origin`, not the worktree's files. It has two
   slots, each a checkout of the branch on the workstation (in this part's directory) and a copy
   on the host. `follow/3` prepares the slot that does not serve and swaps only once prepare
-  succeeds, so a failed prepare leaves the old commit served; the owner is told by `:tell`.
+  succeeds. On a failed prepare, the old commit's process keeps running and the owner is told
+  by `:tell`; that is the whole promise. Prepare runs in the service's own world, so state it
+  touches outside the copy, such as a database the old version uses, may not be intact.
   The program and prepare read the commit in `CAF_SERVICE_COMMIT`.
 
   **After a restart of the framework**, at its start, on its interval and at `cue/2`, in `Services`' own
