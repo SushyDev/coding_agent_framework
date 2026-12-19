@@ -79,6 +79,13 @@ defmodule CodingAgentFramework do
   from their modules when `MCP` starts (`Config.extensions/2`), and one that refuses then
   fails the start with its refusal; and the tree's restart budget is its `restarts`.
 
+  **The platform tools** (F-705). `MCP` gets `unit_git:`, `deps_bump:`, `own:` and `test_dbs:`
+  from the tree. `own:` is always wired, over the agents' holder and `Jobs`: `Own.new/2` never
+  refuses, and a host with no systemd user scope refuses each pid `unsupported` at the call.
+  `test_dbs:` is `{TestDbs.Projects, t}` when a project's config declares `test_dbs`, each
+  project's server on the workstation; with none, `test_db_reset` is not listed. Every agent of
+  such a project launches with `CAF_DB_PREFIX`, its own prefix (`Sessions`' `launch_env:`).
+
   Nothing it starts acts outside the framework home but its own tmux server (whose socket is in
   the home) and its two ports.
   """
@@ -123,7 +130,7 @@ defmodule CodingAgentFramework do
 
   alias CodingAgentFramework.{Runs, Scheduler, Sessions, Shell, Store, Stream, StuckBackgrounds}
   alias CodingAgentFramework.{Tmux, TmuxSampler, UnitGit}
-  alias CodingAgentFramework.Tracker
+  alias CodingAgentFramework.{Own, TestDbs, Tracker}
   alias CodingAgentFramework.{ToolHome, ToolHooks, Transcripts, TurnCosts, Usable, Usage}
   alias CodingAgentFramework.{Config, Endpoint, Ends}
 
@@ -279,9 +286,10 @@ defmodule CodingAgentFramework do
          waiter = %{port: c.ports.intake, secret: secret},
          {:ok, _} <- Sessions.rebuild_settings(agents, accounts, programs, waiter),
          {:ok, runs} <- Runs.new(c.home, programs, c.heavy),
-         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)) do
+         :ok <- Runs.prepare(runs, programs, c.ports.intake, secret, nice: Config.nices(c)),
+         {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret: secret}
-      w = Map.merge(w, %{work: work, seats: seats, allowance: allowance})
+      w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
       w = Map.put(w, :mains_allowance, mains_allowance)
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs})}
     end
@@ -1896,6 +1904,7 @@ defmodule CodingAgentFramework do
              # A screen that shows the login lost marks its account, from a look's task (F-563).
              # F-689: the tidy pass: no pass while a heavy run holds its lease, and each project's
              # repository, trunk and remote.
+             # F-705: an agent of a project with `test_dbs` launches with `CAF_DB_PREFIX`.
              reaper: pid.(:reaper),
              programs: p,
              dir: Config.path(c, "d"),
@@ -1919,7 +1928,8 @@ defmodule CodingAgentFramework do
              tidy: c.tidy.at,
              tidy_cap: c.tidy.cap,
              copies: &worktree_copies(c, %{hosts: hosts.(pid), copies: pid.(:copies)}, &1),
-             size: c.viewer
+             size: c.viewer,
+             launch_env: w.test_dbs && (&TestDbs.Projects.env(w.test_dbs, &1, &2))
            }
          end},
         # Before the healer, which records each symptom in it and reads its allow-list; the app
@@ -2337,7 +2347,9 @@ defmodule CodingAgentFramework do
               widget_rules: c.widget_rules,
               merge: merge,
               deps_bump: deps_bumper(c, p, pid),
-              unit_git: unit_git}
+              unit_git: unit_git,
+              own: own(w, pid),
+              test_dbs: w.test_dbs && {TestDbs.Projects, w.test_dbs}}
            end
          end},
         {:mcp_http,
@@ -2767,6 +2779,46 @@ defmodule CodingAgentFramework do
              remove: remove
            ),
          do: {:ok, {UnitGit, git}}
+  end
+
+  # F-697, F-705: `kill_own`'s checker, over the holder the agents are held by, and `Jobs` for a
+  # run by id. `Own.new/2` never refuses: on a host with no systemd user scope each pid is
+  # refused `:unsupported` at the call, and a run by id still works.
+  defp own(w, pid) do
+    {:ok, own} = Own.new(w.holder, jobs: {Jobs, pid.(:jobs)})
+    {Own, own}
+  end
+
+  # F-705: each project's `test_dbs` server, on the workstation, under `Jobs`' instance name,
+  # whose prefixes are `x`'s where an agent's are `a`'s; nil when no project declares one.
+  defp test_dbs(c, programs, agents) do
+    declared = for {name, %{test_dbs: %{} = d}} <- c.projects, do: {name, d}
+
+    with [_ | _] <- declared,
+         {:ok, instance} <- Jobs.Database.instance(Config.path(c, "parts/jobs")),
+         {:ok, servers} <- test_db_servers(declared, programs.host, instance) do
+      project_of = fn agent ->
+        case Sessions.Agents.get(agents, agent) do
+          %{project: project} -> project
+          nil -> nil
+        end
+      end
+
+      {:ok, TestDbs.Projects.new(servers, project_of)}
+    else
+      [] -> {:ok, nil}
+      {:error, reason} -> {:unknown, {:test_dbs, reason}}
+      refused -> refused
+    end
+  end
+
+  defp test_db_servers(declared, host, instance) do
+    Enum.reduce_while(declared, {:ok, %{}}, fn {name, d}, {:ok, acc} ->
+      case TestDbs.new([host: host, instance: instance] ++ Map.to_list(d)) do
+        {:ok, t} -> {:cont, {:ok, Map.put(acc, name, t)}}
+        {:refused, why} -> {:halt, {:refused, {:test_dbs, name, why}}}
+      end
+    end)
   end
 
   # F-481: the merger `merge` calls, with the home's gh login and each project's `origin` and

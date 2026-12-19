@@ -1910,7 +1910,7 @@ on the Elixir and OTP versions it declares and tests; a version it needs is name
 | `Grants` | decides whether a caller may act on a target, by the edges of `Sessions`' tree; a pure module, handed the tree's function | — |
 | `MCP` | the agent tools ("Agents working together"); each call is checked by `Grants` once, and each fix takes its act in `Acts` | `mcp_tokens`, `mcp_calls` |
 | `Merge` | a main session's squash merge of a pull request of its own project's repository (F-481, `Merge.tla`): reads it, asks the app's `merge_check`, claims the head read in `Acts`, and asks GitHub through `gh api` with that head as the precondition; a pure module | rows in `acts` |
-| `TestDbs` | an agent's own test databases (F-699): the prefix its token proves, and the drop and remake of those databases that `test_db_reset` runs, on the server the app declares; a pure module | rows in `acts` (by `MCP`) |
+| `TestDbs` | an agent's own test databases (F-699): the prefix its token proves, and the drop and remake of those databases that `test_db_reset` runs, on the server the app declares, and `TestDbs.Projects`, each project's server for an app whose projects declare their own (F-705); pure modules | rows in `acts` (by `MCP`) |
 | `Ghostty` | opens or focuses a session's terminal window | — |
 
 **The order in which the system settles** (R11, F-131) is what each part reads. Each part that
@@ -4938,7 +4938,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `ask(questions)` | any agent | asks a person one to four questions, each with a header, its text and two to four options (a label and a description each, and whether several may be chosen), so an app can show it as a dialog; answers the ask's id at once and never waits. The person's answer comes later as a message from the operator, one line per question (F-138) |
 | `reload_tools()` | any agent | reloads the caller's own tools; its old name `reload` stays an alias that no list shows ("Renamed tools") |
 | `deps_bump(package, version)` | main session, delegate | changes one Hex package's `mix.lock` entry in the caller's own worktree (F-698, `DepsBump`), so no agent runs `mix deps.update`, `mix deps.unlock` or a hand edit of the lock. It runs `mix deps.update <package>` with the caller's project's environment (its `HOME` and `PATH`, so Hex's cache is the agent's), bounded by a timeout (`{:unknown, :timeout}`). Only the package's entry and those of its own dependencies, the ones its old or new entry names, may change: anything wider is refused `{:wider, names}` and the lock's old bytes written back. `version`, when given, must be within every requirement on the package, read from the `mix.exs` files and the other lock entries (`{:outside_requirement, req}` before anything runs), and must be what Hex resolved (`{:resolved, v}`): the tool never edits a requirement. Then `mix hex.audit`, and `mix deps.audit` when the lock holds `mix_audit`. Answers `{:ok, %{package, from, to, audit}}`; refused `:no_mix_project`, `{:not_locked, p}` (a new dependency is not this tool's), `{:not_hex, p}`, `{:bad, :package}` (so no `--all`), `{:unchanged, v}`. Each bump claims the lock's state in `Acts` (act `deps_bump`) and is settled with both versions, the lock's changed lines and the audit's output |
-| `test_db_reset(name \| all_own)` | any agent, where the app gives `:test_dbs` (F-699) | drops and makes again, empty from `template0` with its old encoding and locale, the caller's own test database `name`, or each of them; answers `%{prefix, reset: names}`. Any other name is refused `{:not_own, name}` before any SQL runs, an own name the server lacks `{:no_database, name}`, and a database another session is on `{:in_use, n}`: every session uses the server's one role, so none is proved the caller's, and none is ended. Each call is an act in `Acts`, actor the caller, settled with the names reset. It reaches only the server the instance declares (`TestDbs.new/1`: host, socket, port, psql), each run within its timeout, and names no role, grant or extension |
+| `test_db_reset(name \| all_own)` | any agent of a project with `test_dbs` (F-699, F-705) | drops and makes again, empty from `template0` with its old encoding and locale, the caller's own test database `name`, or each of them; answers `%{prefix, reset: names}`. Any other name is refused `{:not_own, name}` before any SQL runs, an own name the server lacks `{:no_database, name}`, and a database another session is on `{:in_use, n}`: every session uses the server's one role, so none is proved the caller's, and none is ended. Each call is an act in `Acts`, actor the caller, settled with the names reset. It reaches only the server the caller's project declares (`TestDbs.new/1`: host, socket, port, psql), each run within its timeout, and names no role, grant or extension. An agent of a project with none is refused `:no_test_dbs`, and the tool is listed to no agent when no project declares one |
 | `reload_plugins(agent)` | the operator | types `/reload-plugins` into an interactive agent's idle session with an empty box, checked as a typed message is, and reads its result line (F-233); each call is an act in `Acts` with no state claimed, since a reload moves none and may be made again. A headless delegate is refused `headless`: it has no screen, and loads its plugins at its next start. An idle session the framework delivers to by the waiter has one holding its turn (F-241, `Reload.tla`): with a row to it open the row goes first by that waiter and the reload is refused `message_due`, else the waiter is passed (it exits 0 and wakes nothing) and the reload is typed once the turn reads idle with no waiter, within 5 s, else it is `unknown` with nothing typed. No waiter holds after it until a turn ends, so the next row is typed |
 | `set_model(agent, model)` / `set_effort(agent, effort)` | the operator | switches an interactive agent's running session (F-357, through `Mailbox.set_model/4` and `set_effort/4`, F-356, `Reload.tla`'s switch): `/model <m>` or `/effort <l>` typed into its idle turn once a row open to it went first and a turn under way ended, the waiter passed as the reload's is, and read back from its status line; the agent row moves only once a draw since the Enter names the value, and a fresh reading that already names it types nothing. Each call is an act in `Acts` with no state claimed, the value in its detail, settled by the answer, which is the mailbox's as it is: `%{model: m}` or `%{effort: l}`; refused `unknown_model`, `bad_effort`, `headless`, `ended`, `no_status_line`, `busy` (past the wait with nothing typed) and the rest `Mailbox` names; `unknown` `no_read_back` when no draw since named it |
 
@@ -4950,8 +4950,26 @@ up to 40. An app that uses the tool names its test database from `CAF_DB_PREFIX`
 a job with a database gets for its own prefix (F-408), for instance `"#{prefix}app_test#{partition}"`,
 so one config line serves an agent's shell and a job. Names the app declares per instance
 would not tell two agents' databases apart, and caf's own clones are already dropped at each
-job's end, so the prefix is the one proof. The tool's answer names the prefix; caf does not yet
-set the variable at an agent's launch (F-699's new-1).
+job's end, so the prefix is the one proof. Every agent of a project that declares `test_dbs`
+launches with `CAF_DB_PREFIX` set to its own prefix, at each start and resume (F-705,
+`Sessions`' `launch_env:`); the tool's answer names it too. `<instance>` is the one `Jobs` keeps
+in `<home>/parts/jobs/instance`, so an agent's `a` prefixes and a job's `x` prefixes of one
+instance share it and never meet. A command the agent runs in its shell, `caf-run` on the
+workstation included, inherits the variable. A job with a database gets the job's own prefix
+in its place, which is dropped at its end. A run on another host without a database gets none.
+
+**What an embedding app passes for the four platform tools.** The surface wires all four into
+`MCP`; an app that starts `MCP` itself passes each option named here.
+
+| Tool | `MCP` option | What the surface builds it from | Without it |
+|---|---|---|---|
+| `unit_git` | `unit_git: {UnitGit, t}` | the tool home's git environment, the agent rows, each project's trunk and remote | refused `:no_unit_git` |
+| `deps_bump` | `deps_bump: {DepsBump, t}` | each project's `env` over the launch's `HOME` and `PATH` | refused `:no_deps_bump` |
+| `kill_own` | `own: {Own, t}` | `Own.new/2` over the holder the agents are held by, with `Jobs` for a run by id | refused `:no_own` |
+| `test_db_reset` | `test_dbs: {TestDbs, t}` or `{TestDbs.Projects, t}` | each project's `test_dbs` config: `%{psql:, socket:, port:, timeout:}`, on the workstation, under `Jobs`' instance name | not listed; a call is refused `:no_test_dbs` |
+
+`Own.new/2` never refuses. On a host with no systemd user scope per agent, the surface still
+wires it, and each pid is refused `unsupported` at the call, while a run by id still works.
 
 **Who calls.** The tools are served over MCP's HTTP transport from the framework's node, at
 `http://127.0.0.1:<port>/mcp`, with no program between. `MCP` makes each agent a token and

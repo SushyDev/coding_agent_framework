@@ -4,6 +4,7 @@ defmodule CodingAgentFramework.TestDbsTest do
   use ExUnit.Case, async: true
 
   doctest CodingAgentFramework.TestDbs
+  doctest CodingAgentFramework.TestDbs.Projects
 
   import CodingAgentFramework.TestHost
 

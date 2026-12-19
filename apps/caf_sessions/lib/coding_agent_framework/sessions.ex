@@ -279,8 +279,10 @@ defmodule CodingAgentFramework.Sessions do
   `sweep/3`), `copies:` (a swept tree's copies on the hosts, `sweep/3`), `heavy:`,
   `projects:`, `tidy:` and `tidy_cap:` (the tidy pass, `tidy/2`: `tidy: :ends` runs a pass,
   not dry, at each sweep asked, after the queue; `:asked`, the default, only when called; and
-  `tidy_cap:` the trees one pass reads, default 20), and, where the app
-  runs `Mailbox` and `Intake`:
+  `tidy_cap:` the trees one pass reads, default 20), `launch_env:` (`fn name, project ->
+  [{variable, value}] end`: the variables an agent's start or resume adds to its environment
+  after the launch's own, `project` the agent row's or nil; none by default, F-705), and,
+  where the app runs `Mailbox` and `Intake`:
 
   - `open_to:`, `fn name, :open | :sending -> {:ok, ids} end`, the ids of the `Mailbox` rows to
     `name` that are open, or only `sending`, as `Mailbox.open_to/3` answers them; a stop reads
@@ -1077,6 +1079,7 @@ defmodule CodingAgentFramework.Sessions do
         worktrees: root(host, holder.sh, programs, Keyword.get(opts, :home)),
         # F-311: what uses a worktree besides its agent, and the sweeps asked and under way.
         uses: Keyword.get(opts, :uses),
+        launch_env: Keyword.get(opts, :launch_env),
         # F-323: the copies of a swept tree on the hosts.
         copies: Keyword.get(opts, :copies),
         sweeps: %{queue: [], at: nil},
@@ -1203,6 +1206,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, role} <- Keyword.fetch(launch, :role) |> required(:role),
          {:ok, agent} <- agent(state, name, role, launch, place, resume),
          {:ok, trust} <- trust(state, name, launch, place, agent),
+         {:ok, launch} <- launch_env(state, name, agent.project, launch),
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
          :ok <- side_panel(way, account, name),
@@ -3378,6 +3382,23 @@ defmodule CodingAgentFramework.Sessions do
     with {:ok, meta} <- launched_meta(launch, row),
          {:ok, agent} <- tree_place(state, row, role, launch, place, resume),
          do: {:ok, Map.put(agent, :meta, meta)}
+  end
+
+  # F-705: the app's variables for this agent go after the launch's tools' variables, where
+  # `ClaudeCLI` checks each: none may be a name the launch sets itself.
+  defp launch_env(%{launch_env: nil}, _name, _project, launch), do: {:ok, launch}
+
+  defp launch_env(state, name, project, launch) do
+    case {state.launch_env.(name, project), launch[:env]} do
+      {[], _env} ->
+        {:ok, launch}
+
+      {[_ | _] = vars, %{} = env} ->
+        {:ok, Keyword.put(launch, :env, Map.update(env, :tools, vars, &(&1 ++ vars)))}
+
+      {vars, _env} ->
+        {:refused, {:bad, {:launch_env, vars}}}
+    end
   end
 
   # The operator's rule for the start's folder (F-286): a worktree this start makes or reuses,
