@@ -3918,6 +3918,21 @@ closed or not, and only a row `sending` to it refuses the stop (a `queued` one w
 the screen for ever). Its branch and worktree stay. The row is `finished` with report
 `unreported`, as above.
 
+**A parent's word that no report is owed** (F-688, `StopClaim.tla`'s `UnreportedChecks` and
+`UnreportedStops`; `Break_StopClaim_UnreportedInFlight`). A brief's turn may end with work open
+that no line of the transcript ever ends: the command was stopped outside Claude Code's own
+`TaskStop`, or it runs on. The chain could still wake for it and give a report, so the rules
+above refuse the stop `{:report, "none"}` for good. Meanwhile the delegate gave its answer by a
+message or a reply, and only the operator's `force` could end it. So a parent's `end` may
+carry `unreported: true`, its word that no report is owed. It is checked under the same claim
+as a plain stop, and the claim's detail records the word. An interactive delegate idle with
+nothing due to it and report `none` is then ended `finished`, report `unreported`, answering
+`{:ok, {:stopped, :unreported}}`, without the read of its turns. A report the stop can take is
+taken first, as above. A report taken but not delivered still refuses it: one on its way, and
+one `Mailbox` gave up on (`undelivered`). That report exists, and delivering it again is
+`Mailbox`'s work, not the stop's. A row open to the delegate refuses it too. `force` with it is
+refused as bad arguments. A plain `end` is unchanged.
+
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
 `{:ok, :already_stopped}`, and the MCP `end` tool `ok{already_stopped}`, with nothing written
 and no claim taken. Already stopped means its row is `finished` or `failed`, its agent row is

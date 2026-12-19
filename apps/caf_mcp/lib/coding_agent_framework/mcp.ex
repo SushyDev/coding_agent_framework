@@ -390,6 +390,10 @@ defmodule CodingAgentFramework.MCP do
       "the operator's: end it without waiting for a message in flight to it, which then " <>
         "settles unknown"
   }
+  @unreported %{
+    type: "boolean",
+    description: "the parent's: no report is owed, its answer came by a message or a reply"
+  }
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
   @operator ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action
@@ -729,12 +733,14 @@ defmodule CodingAgentFramework.MCP do
           "unknown{not_settled} again after the next cue; an end that stays unsettled is the " <>
           "operator's. One idle whose report is not read yet ends at once, the end taking " <>
           "its report: ok{stopped, report_taken}. One idle with no report it can still give " <>
-          "ends unreported: ok{stopped, unreported}; " <>
-          "unknown{turn_unread} says its transcript's turn could not be read, which is the " <>
+          "ends unreported: ok{stopped, unreported}. One idle that gave its answer by a " <>
+          "message or a reply, refused report none, ends with unreported: true, your word " <>
+          "that no report is owed; a report on its way or a message open to it still " <>
+          "refuses it. unknown{turn_unread} says its transcript's turn could not be read, which is the " <>
           "operator's too. Only the operator ends a main session.",
       inputSchema: %{
         type: "object",
-        properties: %{agent: @str, force: @force},
+        properties: %{agent: @str, force: @force, unreported: @unreported},
         required: ["agent"]
       }
     },
@@ -2178,15 +2184,27 @@ defmodule CodingAgentFramework.MCP do
 
   defp fix("answer", _args), do: {:refused, {:bad, :args}}
 
+  # F-688: `unreported: true` is the parent's word that no report is owed. With `force`, which
+  # skips the report check anyway, the two say different things, so the pair is refused.
   defp fix("end", args) do
-    with {:ok, force} <- force(args), do: {:ok, if(force, do: {:end, :force}, else: :end)}
+    with {:ok, force} <- flag(args, "force"),
+         {:ok, unreported} <- flag(args, "unreported") do
+      case {force, unreported} do
+        {true, true} -> {:refused, {:bad, :args}}
+        {true, false} -> {:ok, {:end, :force}}
+        {false, true} -> {:ok, {:end, :unreported}}
+        {false, false} -> {:ok, :end}
+      end
+    end
   end
 
   defp fix(tool, _args), do: {:ok, String.to_existing_atom(tool)}
 
-  defp force(args) do
-    case Map.get(args, "force", false) do
-      force when is_boolean(force) -> {:ok, force}
+  defp force(args), do: flag(args, "force")
+
+  defp flag(args, key) do
+    case Map.get(args, key, false) do
+      flag when is_boolean(flag) -> {:ok, flag}
       _ -> {:refused, {:bad, :args}}
     end
   end
@@ -2204,6 +2222,8 @@ defmodule CodingAgentFramework.MCP do
   # was not confirmed, and the operator's forced end, the last way out, any settled claim.
   defp claim_opts({:end, :force}), do: [detail: %{force: true}, over: :settled]
   defp claim_opts(:end), do: [over: :unverified]
+  # F-688: the parent's word is kept on its claim, the record that it said no report came.
+  defp claim_opts({:end, :unreported}), do: [detail: %{unreported: true}, over: :unverified]
   defp claim_opts(_fix), do: []
 
   # The operator's forced end of a main session (F-170, `Team.tla`'s MainEnds with `f`): the act
@@ -2783,7 +2803,8 @@ defmodule CodingAgentFramework.MCP do
   # does not hold it; its `end` is its parent's, or the operator's, as `Delegates` names it.
   defp may_fix(ctx, caller, agent, fix) do
     case Grants.may_fix?(ctx.grants, caller, agent, fix) do
-      {:refused, {:unknown_agent, ^agent}} = unknown when fix in [:end, {:end, :force}] ->
+      {:refused, {:unknown_agent, ^agent}} = unknown
+      when fix in [:end, {:end, :force}, {:end, :unreported}] ->
         case waiting_parent(ctx, agent) do
           {:ok, parent} when parent == caller ->
             :ok

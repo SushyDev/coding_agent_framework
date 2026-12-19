@@ -1030,6 +1030,34 @@ defmodule CodingAgentFramework.MCPTest do
     end
   end
 
+  # F-688: a parent's `end` with `unreported: true` reaches `Delegates` as `{:end, :unreported}`,
+  # and its claim keeps the parent's word. With `force` it says two things, and a word that is
+  # not a boolean says none: both are refused bad arguments, with nothing claimed.
+  test "a parent's end with unreported: true is its own end, with the word on its claim", ctx do
+    operating = operating(ctx)
+    acts = Process.get(:acts)
+    main = token(elem(MCP.issue(operating, "app-main"), 1))
+
+    for args <- [%{"unreported" => true, "force" => true}, %{"unreported" => "yes"}] do
+      assert tool(operating, main, "end", Map.put(args, "agent", "app-idle")) ==
+               %{"refused" => ["bad", "args"]}
+    end
+
+    refute_received {:fix, _, _, _}
+
+    ended =
+      Task.async(fn ->
+        tool(operating, main, "end", %{"agent" => "app-idle", "unreported" => true})
+      end)
+
+    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, 5_000
+    send(pid, {:answer, {:ok, {:stopped, :unreported}}})
+    assert %{"ok" => %{"done" => ["stopped", "unreported"]}} = Task.await(ended)
+    # The stand-in's state never moves, so its claim settles not_verified, as any end of it.
+    assert {:ok, [row]} = Acts.rows(acts, act: "end", target: "app-idle")
+    assert %{actor: "app-main", detail: ~s({"unreported":true})} = row
+  end
+
   # F-631's field case (`StopClaim.tla`'s LostAct, Over and WayOut): a parent's end acted, its
   # stop answered unknown and the session stayed up and idle, so its claim settled
   # not_verified on a state that does not move. The parent's next end and the operator's forced

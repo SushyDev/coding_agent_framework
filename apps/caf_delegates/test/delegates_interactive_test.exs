@@ -653,6 +653,95 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert_already_stopped(ctx, id, name)
   end
 
+  # F-688, `StopClaim.tla`'s UnreportedChecks and UnreportedStops. The brief's turn ended with
+  # its work open, and the delegate gave its answer in a message's turn. No line ever ends the
+  # work (it was stopped outside Claude Code's own `TaskStop`), so the chain could still wake
+  # and report, and the parent's plain stop is refused `{:report, "none"}` for good. The
+  # parent's word, `unreported: true`, ends it unreported under the same claim.
+  test "a parent's unreported stop ends a delegate that answered by a message", ctx do
+    {id, name, u, _path} = answered_by_message(ctx)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    assert :ok = Delegates.fix_check({:end, :unreported}, state)
+
+    assert {:refused, {:report, "none"}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+    assert {:refused, :no_answer} = Mailbox.answer_to(ctx.mailbox, u)
+    assert_already_stopped(ctx, id, name)
+  end
+
+  # F-688: a message to the delegate still open refuses the parent's word too, as it refuses a
+  # plain stop: the message would start a turn the stop cuts.
+  test "a parent's unreported stop is refused while a message to the delegate is open", ctx do
+    {id, name, _u, _path} = answered_by_message(ctx)
+    {:ok, {:queued, open}} = Mailbox.message(ctx.mailbox, "main", name, "One more thing.")
+    assert {:ok, %{status: status}} = Mailbox.status(ctx.mailbox, open)
+    assert status in ~w(queued sending)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, _open} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-688, `Break_StopClaim_UnreportedInFlight`: a report taken but not delivered is never
+  # dropped by the parent's word. One on its way refuses it, as it refuses a plain stop, and so
+  # does one `Mailbox` gave up on (`undelivered`): that report exists, and is not the parent's
+  # to drop by saying none came.
+  test "a parent's unreported stop is refused while its report is not delivered", ctx do
+    assert {:ok, %{id: id, name: name, brief_uuid: u, session_id: sid}} =
+             Delegates.start_delegate(ctx.delegates, "main", "app", "unit/one", "opus", "Look.",
+               interactive: true
+             )
+
+    text = "Look.\n\n[delivery #{u}]"
+    assert {:ok, [^text]} = await(fn -> nonempty(ScreenStandIn.prompts(ctx.dir)) end)
+    {:ok, dir} = Accounts.config_dir(ctx.accounts, "work")
+    {:ok, path} = Transcripts.path(dir, Agents.get(ctx.agents, name).cwd, sid)
+    lines(path, [user(text)])
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+    lines(path, [reply("m1", "Done: all green."), turn_end()])
+    {:ok, _} = cue_until(ctx, id, &(&1.report == "taken"))
+    {:ok, %{id: report, status: status}} = Mailbox.answer_to(ctx.mailbox, u)
+    {:ok, mtable} = Mailbox.Table.open(Path.join(ctx.dir, "caf.db"))
+
+    for status <- [status, "undelivered"] do
+      Mailbox.Table.update(mtable, report, status: status)
+      {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+      assert {:refused, {:report, ^status}} =
+               Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+      assert %{status: "finished", report: "taken"} = Table.get(ctx.dtable, id)
+    end
+  end
+
+  # The brief's turn left `mix test` open; a message's turn gave the answer, and no line ever
+  # ends the command. Idle, nothing due to it, report `none`.
+  defp answered_by_message(ctx) do
+    {id, name, u, path} = open_turn(ctx)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        if Map.has_key?(:sys.get_state(ctx.delegates).open_work, id), do: {:ok, true}
+      end)
+
+    {:ok, _} = await(fn -> delivered(ctx, u) end)
+    lines(path, [user("Is it green?"), reply("m2", "Green: all 12 tests pass."), turn_end()])
+    assert {:ok, turn} = Fold.reply_to(File.read!(path), "[delivery #{u}]")
+    assert %{open: ["mix test"], closed: true, ended_outside: false} = turn
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+    :sys.get_state(ctx.delegates)
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    {id, name, u, path}
+  end
+
   # F-622: a stop that cannot read the brief's turn answers why, as unknown, never a refusal
   # that lasts. Here the transcript was written again after the brief was delivered, and holds
   # no line with the brief's mark.

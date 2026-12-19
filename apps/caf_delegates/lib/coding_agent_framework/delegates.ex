@@ -208,6 +208,8 @@ defmodule CodingAgentFramework.Delegates do
 
   # Sessions' own timeout for a start or a resume; its git bounds and slack come on top.
   @call 30_000
+  # A stop's fixes: a parent's, the operator's forced one, a parent's with no report (F-688).
+  @ends [:end, {:end, :force}, {:end, :unreported}]
   @slack 120_000
   @step 5_000
   # F-355: what a settle's row step may take in all, its reads together, by default: half a
@@ -468,6 +470,11 @@ defmodule CodingAgentFramework.Delegates do
     :unreported}}` (F-454), as any stop that writes `unreported` answers. So is one whose
     screen the `Inlet` cannot place, while no reply of its turn can be read (F-503b): rows `queued` to it
     then end with it, and only a row `sending` refuses the stop. Its branch and worktree stay.
+    A `{:end, :unreported}` is a parent's word that no report is owed (F-688): an interactive
+    delegate idle with nothing due to it and report `none` is stopped `{:ok, {:stopped,
+    :unreported}}` though a turn of it still holds a reply, as one whose work stays open. A
+    report it can take is taken as by `:end`; one taken but not delivered, or a row open to
+    it, refuses it as `:end` does.
     While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
     nothing a second time. A stop is idempotent (F-461): a delegate already stopped, its row
     `finished` or `failed` and its agent row free (`stopped` or `ended`), or a headless one
@@ -514,7 +521,7 @@ defmodule CodingAgentFramework.Delegates do
   is refused `{:moving, phase}`. A `:end` of a delegate already stopped, with no move under way
   and no usage limit on its agent row, answers `{:ok, :already_stopped}` here (F-461), so its
   caller takes no claim. A `{:end, :force}` is checked as a `:end` but for the report, which
-  it skips (F-516). A `:end` of a row still `starting` is let through, to end its held
+  it skips (F-516), and a `{:end, :unreported}` as a `:end` (F-688). A `:end` of a row still `starting` is let through, to end its held
   program, and so is one of a `running` row whose agent row another start took (`orphan`,
   F-542), to settle it; any other fix of such a row is `{:refused, :no_session}`. A `:end` of a
   start `waiting` at a usage limit is let through too, and any other fix of it is
@@ -531,7 +538,7 @@ defmodule CodingAgentFramework.Delegates do
   """
   # F-542: a running row whose agent row another start took has no session to fix or resume.
   # Only a stop reaches it, and the act settles the row.
-  def fix_check(fix, %{orphan: true}) when fix not in [:end, {:end, :force}],
+  def fix_check(fix, %{orphan: true}) when fix not in @ends,
     do: {:refused, :no_session}
 
   # F-582 (`Login.tla`'s Resume): a row failed on a lost login, resumed once, its process live
@@ -553,7 +560,7 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-503b (`Stall.tla`'s Stop): a start waiting at a usage limit has no process, and a stop,
   # forced or not, is the one fix it takes, so a parent always has a way out of it.
-  def fix_check(fix, %{status: "waiting"}) when fix in [:end, {:end, :force}], do: :ok
+  def fix_check(fix, %{status: "waiting"}) when fix in @ends, do: :ok
   def fix_check(_fix, %{status: "waiting"}), do: {:refused, {:not_started, "waiting"}}
 
   # F-516 (`StopClaim.tla`'s ForcedStops): the operator's forced stop skips the report checks,
@@ -564,6 +571,9 @@ defmodule CodingAgentFramework.Delegates do
       checked -> checked
     end
   end
+
+  # F-688: the parent's stop with no report is checked as its plain stop; only the act differs.
+  def fix_check({:end, :unreported}, state), do: fix_check(:end, state)
 
   # F-461: a move under way holds the agent row free (`stopped`) or its process gone while it
   # copies, and then starts the process again (Move.tla's Resuming). So it is refused first:
@@ -1077,7 +1087,7 @@ defmodule CodingAgentFramework.Delegates do
 
         cond do
           now != state -> moved(now, s)
-          fix in [:end, {:end, :force}] -> stop_starting(s, row, from)
+          fix in @ends -> stop_starting(s, row, from)
           true -> {:reply, {:refused, {:not_started, "starting"}}, s}
         end
 
@@ -1086,7 +1096,7 @@ defmodule CodingAgentFramework.Delegates do
       {:waiting, row} ->
         cond do
           waiting(row) != state -> moved(waiting(row), s)
-          fix in [:end, {:end, :force}] -> stop_waiting(s, row, parent)
+          fix in @ends -> stop_waiting(s, row, parent)
           true -> {:reply, {:refused, {:not_started, "waiting"}}, s}
         end
 
@@ -1600,7 +1610,7 @@ defmodule CodingAgentFramework.Delegates do
         serve_fixes(serve(request, from, s))
 
       {:"$gen_call", from, {:fix, _parent, _name, stop, _state, _ends} = request}
-      when stop in [:end, {:end, :force}] ->
+      when stop in @ends ->
         serve_fixes(serve(request, from, s))
 
       {:"$gen_call", from, {:start, _, _, _, _, _, _, _} = request} ->
@@ -3487,37 +3497,42 @@ defmodule CodingAgentFramework.Delegates do
   # The operator's forced stop (F-170, F-516): no report check and no wait for the rows to it;
   # its caller settles each one left sending (`Mailbox.ended_while_sending/3`). A held report
   # stays held and is delivered as before; a row with none is written `unreported`.
-  defp act(s, row, agent, fold, {:end, :force}, from),
-    do: act(s, row, agent, fold, :end, from, true)
+  defp act(s, row, agent, fold, {:end, how}, from),
+    do: act(s, row, agent, fold, :end, from, how)
 
-  defp act(s, row, agent, fold, :end, from), do: act(s, row, agent, fold, :end, from, false)
+  defp act(s, row, agent, fold, :end, from), do: act(s, row, agent, fold, :end, from, :end)
 
   # The report delivered and nothing open to it, by Mailbox; Sessions waits for the exit, and
   # this process does not wait with it. An ended delegate has nothing left to stop.
 
   # F-542: a running row whose agent row another start took has no process to stop. The stop
   # settles the row as the settle would, and answers that its process was already gone.
-  defp act(s, row, agent, fold, :end, from, force) do
+  defp act(s, row, agent, fold, :end, from, how) do
     if orphan_fold?(row, fold),
       do: {:reply, {:ok, :already_stopped}, orphaned(s, row, agent)},
-      else: stop(s, row, agent, fold, from, force)
+      else: stop(s, row, agent, fold, from, how)
   end
 
-  defp stop(s, row, agent, fold, from, force) do
+  # `how` is `:end`, `:force` (the operator's) or `:unreported` (the parent's word, F-688).
+  defp stop(s, row, agent, fold, from, how) do
+    force = how == :force
+
     # F-437: a delegate whose own end is under way is not stopped a second time.
     with false <- match?(%{stopped: true}, s.quiet[row.id]) and {:ok, :ending},
          true <- not Agents.ended?(agent) or {:refused, {:status, "ended"}},
          :ok <- settled(row, agent, force),
          :ok <- unmoved(s, row, agent, fold) do
       {s, row, took} = take_report(s, row, agent, force)
-      stop_checked(s, row, agent, fold, from, force, took)
+      stop_checked(s, row, agent, fold, from, how, took)
     else
       other -> {:reply, other, s}
     end
   end
 
-  defp stop_checked(s, row, agent, fold, from, force, took) do
-    with {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, force, took),
+  defp stop_checked(s, row, agent, fold, from, how, took) do
+    force = how == :force
+
+    with {:ok, %{status: "delivered"} = report} <- reported(s, row, agent, fold, how, took),
          {:ok, []} <- open_before_stop(s, row, force, report[:rows] || :open) |> open() do
       said = if row.report == "none", do: :unreported, else: took
       if said == :unreported, do: write(s, row, status: "finished", report: "unreported")
@@ -3599,7 +3614,7 @@ defmodule CodingAgentFramework.Delegates do
   # while the delegate idles; `Sessions` reads the session file idle in the step that ends it,
   # so the offset guards nothing there. A headless stop keeps it: equal offsets are what say
   # `Stream`'s fold, which `end_session` checks, still shows the turn as it is.
-  defp compared(%{interactive: true} = state, fix) when fix in [:end, {:end, :force}],
+  defp compared(%{interactive: true} = state, fix) when fix in @ends,
     do: Map.delete(state, :offset)
 
   defp compared(state, _fix), do: state
@@ -3610,7 +3625,7 @@ defmodule CodingAgentFramework.Delegates do
     cond do
       checked != :ok -> {:reply, checked, s}
       # A stop reads its session's log once more within the same bound (F-355).
-      fix in [:end, {:end, :force}] -> unbound(act(read, row, agent, fold, fix, from))
+      fix in @ends -> unbound(act(read, row, agent, fold, fix, from))
       true -> act(s, row, agent, fold, fix, from)
     end
   end
@@ -3618,7 +3633,7 @@ defmodule CodingAgentFramework.Delegates do
   # F-461: a stop whose delegate stopped since its caller read the state, as when its process
   # exited after the claim, answers that it is already stopped.
   defp moved_since(now, fix, s) do
-    if fix in [:end, {:end, :force}] and fix_check(fix, now) == {:ok, :already_stopped},
+    if fix in @ends and fix_check(fix, now) == {:ok, :already_stopped},
       do: {:reply, {:ok, :already_stopped}, s},
       else: moved(now, s)
   end
@@ -3640,7 +3655,7 @@ defmodule CodingAgentFramework.Delegates do
   # report that refuses it. A forced stop skips it (F-516). Its row with no report is written
   # `unreported` before Sessions ends it, so it reads the turn ended first: a turn that runs
   # keeps its row as it is, and Sessions would refuse it anyway.
-  defp reported(s, row, agent, fold, true, _took) do
+  defp reported(s, row, agent, fold, :force, _took) do
     case row.report == "none" and ended_turn(s, agent, fold) do
       {:ok, false} -> {:refused, {:not_idle, "busy"}}
       :unread -> {:unknown, :turn_unread}
@@ -3650,10 +3665,10 @@ defmodule CodingAgentFramework.Delegates do
 
   # F-641: a report this stop took is stored in `Mailbox` and is delivered as any other; the
   # agent row ends only once it is, as after a forced stop.
-  defp reported(_s, _row, _agent, _fold, false, :report_taken), do: {:ok, %{status: "delivered"}}
+  defp reported(_s, _row, _agent, _fold, _how, :report_taken), do: {:ok, %{status: "delivered"}}
 
-  defp reported(s, row, agent, _fold, false, nil),
-    do: report(s, row) |> unreported(s, row, agent)
+  defp reported(s, row, agent, _fold, how, nil),
+    do: report(s, row) |> unreported(s, row, agent, how == :unreported)
 
   # F-641 (`Delegate.tla`'s StopTakes): a parent's stop of an interactive delegate idle with its
   # report not read yet. Its turn ended and nothing is due to it (`idle_state/3`), but the walk
@@ -3693,17 +3708,24 @@ defmodule CodingAgentFramework.Delegates do
   # `unreported`, only while it is idle with nothing due to it (`idle_state/3`) and no turn of
   # it holds a reply the framework could still read as its report: never a report not yet read.
   # A stop that ended it once and was cut reads `unreported` and goes on.
-  defp unreported({:ok, %{status: "unreported"}}, _s, _row, _agent),
+  #
+  # F-688 (`StopClaim.tla`'s UnreportedChecks): a chain whose last turn left work open that no
+  # line of the transcript ever ends still holds a reply the framework could read as its
+  # report, so the rule above refuses it for good, though the delegate gave its answer by a
+  # message or a reply. With `word` (the parent's `unreported: true`) the parent says no report
+  # is owed: idle with nothing due to it is enough, its turns unread. A report taken, on its
+  # way or undelivered is never dropped: its Mailbox status still refuses the stop.
+  defp unreported({:ok, %{status: "unreported"}}, _s, _row, _agent, _word),
     do: {:ok, %{status: "delivered"}}
 
   # F-503b (`Stall.tla`'s Stop): a screen the reader cannot place takes no typed row and no
   # Escape, so its parent's stop is the way out. Its turn need not be closed, only hold no
   # reply; the rows queued to it end with it (`Mailbox`'s ended), and a row being typed into it
   # still refuses the stop.
-  defp unreported({:ok, %{status: "none"}} = none, s, %{status: "running"} = row, agent) do
+  defp unreported({:ok, %{status: "none"}} = none, s, %{status: "running"} = row, agent, word) do
     with false <- Agents.headless?(agent),
          false <- Agents.free?(agent),
-         {:ok, rows} <- idle_or_unreadable(s, row, agent) do
+         {:ok, rows} <- idle_or_unreadable(s, row, agent, word) do
       {:ok, %{status: "delivered", rows: rows}}
     else
       {:unknown, _reason} = unknown -> unknown
@@ -3711,15 +3733,16 @@ defmodule CodingAgentFramework.Delegates do
     end
   end
 
-  defp unreported(report, _s, _row, _agent), do: report
+  defp unreported(report, _s, _row, _agent, _word), do: report
 
   # Idle with its turns closed, any open row refusing; or, idle or not, a screen the reader
   # cannot place with no reply in its turns, only a row `sending` refusing. A turn the
   # transcript cannot give is unknown with its reason, never a refusal that lasts (F-622).
-  defp idle_or_unreadable(s, row, agent) do
+  # The parent's word (F-688) needs idle only.
+  defp idle_or_unreadable(s, row, agent, word) do
     idle? = match?({:idle, _offset, nil}, idle_state(s, row, agent))
 
-    case idle? and no_replies(s, row, agent, true) do
+    case idle? and (word or no_replies(s, row, agent, true)) do
       false -> way_out(unreadable?(s, row, agent) and no_replies(s, row, agent, false), :sending)
       found -> way_out(found, :open)
     end

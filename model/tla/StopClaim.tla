@@ -2,7 +2,8 @@
 (***************************************************************************)
 (* What a stop of a delegate checks between its claim and its act (F-513), *)
 (* and what the operator's forced stop skips of it (F-516), and the way   *)
-(* out of a stop whose act ran but whose end was not confirmed (F-631).   *)
+(* out of a stop whose act ran but whose end was not confirmed (F-631),   *)
+(* and a parent's stop that says no report came (F-688).                  *)
 (*                                                                         *)
 (* A parent or the operator stops one delegate: it reads the delegate's    *)
 (* state, claims it, and the act reads the state again and goes on only   *)
@@ -40,6 +41,14 @@
 (* report taken from it. A row still starting has no turn the framework   *)
 (* knows of; its stop, forced or not, ends its held program (F-152) and   *)
 (* the start settles refused.                                              *)
+(*                                                                         *)
+(* A parent's stop with `unreported: true` (F-688) is the parent's word   *)
+(* that the delegate's work reached it another way, by a message or a     *)
+(* reply. It also lets an interactive delegate's readable report go: a    *)
+(* chain the framework may still read a report from but never takes, as  *)
+(* when its last turn left work open that no line ever ends. It writes   *)
+(* that report unreported. It keeps every other check: a held or stuck   *)
+(* report, or a row open to the delegate, still refuses it.               *)
 (*                                                                         *)
 (* Models these parts of CodingAgentFramework:                             *)
 (*   Delegates  `claimed/5` and `fix/5`'s compare, `unmoved/5`, the        *)
@@ -85,6 +94,7 @@ CONSTANTS
     Reports,    \* the reports the delegate may have when the stop begins
     Starting,   \* whether the row may still be starting when the stop begins
     TakeComes,  \* a readable report is taken in the end
+    Unreported, \* the stop is a parent's with `unreported: true` (F-688)
     Break       \* "none", or the wrong check (see Breaks)
 
 Breaks == {
@@ -95,14 +105,15 @@ Breaks == {
     "StopSkipsReport",    \* a stop that is not forced skips the report check
     "StartingRefused",    \* a stop of a starting row is refused report none
     "KeepsUnverified",    \* a settled not_verified stop keeps its state from the next (F-631)
-    "ForceKeepsSettled"   \* the forced stop is refused by any settled claim of its state
+    "ForceKeepsSettled",  \* the forced stop is refused by any settled claim of its state
+    "UnreportedInFlight"  \* an unreported stop ends one whose report is held, on its way
 }
 
 AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
 
 ASSUME /\ Kind \in {"interactive", "headless"} /\ MaxMsgs \in Nat /\ Break \in Breaks
        /\ Force \in BOOLEAN /\ Reports \subseteq AllReports /\ Starting \in BOOLEAN
-       /\ TakeComes \in BOOLEAN
+       /\ TakeComes \in BOOLEAN /\ Unreported \in BOOLEAN
 
 VARIABLES
     turn,      \* "idle" or "running": the delegate's turn
@@ -136,6 +147,15 @@ ReadIdle == IF Kind = "interactive" THEN turn = "idle" ELSE foldTurn = "idle"
 ReportLets ==
     \/ report \in {"delivered", "unreported"}
     \/ report = "none" /\ Kind = "interactive"
+    \* F-688: the parent's word that no report will come lets a readable one go too.
+    \/ report = "readable" /\ Kind = "interactive" /\ Unreported
+    \/ report = "held" /\ Unreported /\ Break = "UnreportedInFlight"
+
+\* What the act writes of the report: none or readable is written unreported.
+Written ==
+    IF \/ report \in {"none", "readable"}
+       \/ report = "held" /\ Unreported /\ Break = "UnreportedInFlight"
+      THEN "unreported" ELSE report
 
 \* What a forced stop skips: the report checks and the open rows.
 Skips == (Force /\ Break # "ForceChecksReport") \/ Break = "StopSkipsReport"
@@ -258,7 +278,7 @@ Act ==
               /\ UNCHANGED <<ended, cut, report, atStop>>
          ELSE /\ pc' = "stopped" /\ ended' = TRUE
               /\ cut' = (turn = "running")
-              /\ report' = IF report \in {"none", "readable"} THEN "unreported" ELSE report
+              /\ report' = Written
               /\ atStop' = <<report, open>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost>>
 
@@ -268,7 +288,7 @@ Act ==
 LostAct ==
     /\ pc = "claimed" /\ ~starting /\ ~lost /\ ~Refused
     /\ pc' = "none" /\ lost' = TRUE /\ spent' = "end"
-    /\ report' = IF report \in {"none", "readable"} THEN "unreported" ELSE report
+    /\ report' = Written
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting, early,
                    atStop>>
 
@@ -294,8 +314,16 @@ NoCutTurn == ~cut
 \* with its report delivered or unreported, or an interactive one's none, and
 \* no row open to it; or a row still starting.
 StopChecks ==
-    (~Force /\ atStop # <<>> /\ ~starting) =>
+    (~Force /\ ~Unreported /\ atStop # <<>> /\ ~starting) =>
         /\ atStop[1] \in {"delivered", "unreported"} \/ (atStop[1] = "none" /\ Kind = "interactive")
+        /\ ~atStop[2]
+
+\* A parent's unreported stop (F-688) ends a delegate only with no report on its way
+\* (none held or stuck), a readable one only if interactive, and no row open to it.
+UnreportedChecks ==
+    (~Force /\ Unreported /\ atStop # <<>> /\ ~starting) =>
+        /\ atStop[1] \notin {"held", "stuck"}
+        /\ atStop[1] = "readable" => Kind = "interactive"
         /\ ~atStop[2]
 
 \* No stop loses a report taken from the delegate: a held report stays held
@@ -315,6 +343,11 @@ InteractiveStops == Kind = "interactive" => <>(pc = "stopped")
 \* The operator's forced stop ends an interactive delegate whatever its report:
 \* one that will never report (none, a reply never taken, stuck) included.
 ForcedStops == (Force /\ Kind = "interactive") => <>(pc = "stopped")
+
+\* A parent's unreported stop ends an interactive delegate whose report never comes,
+\* unless its report is stuck: that one is not the parent's to drop.
+UnreportedStops ==
+    (Unreported /\ Kind = "interactive") => ([](report # "stuck") => <>(pc = "stopped"))
 
 \* A stop that claimed a row still starting ends it, unless the start was
 \* confirmed first: its act is then refused moved, and the stop asked again.
