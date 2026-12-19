@@ -216,7 +216,7 @@ Settle ==
 \* A follow.
 
 \* A wake-up, by a cue or by the poll, begins a follow: its claim is written only while the row
-\* has none. It takes every pending cue: one follow answers them all.
+\* has none. It takes a pending cue, if any; the follow reads the newest head, whatever woke it.
 Begin(f) ==
     /\ pc[f] = "idle" /\ state = "running"
     /\ IF Break = "NoClaim" THEN TRUE ELSE claim = None

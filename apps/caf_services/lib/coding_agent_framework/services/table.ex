@@ -16,6 +16,13 @@ defmodule CodingAgentFramework.Services.Table do
   forward's state for the current start (`Copy.tla`'s `frow`): none, `starting`, `open`,
   `reopening` or `failed`; `opens` counts its opens in that start (`Key`'s second half).
 
+  A service that follows a branch (`model/tla/Follow.tla`) has `follow`, the branch, `source`,
+  the repository it is fetched from, `prepare` (an argv, or none) and `bound`, prepare's bound
+  in ms. `served` is the commit it serves and `slot` (`a` or `b`) the copy that serves it;
+  `copy` and `worktree` then name that slot's copy and checkout. `claim` names the process of
+  the follow under way, none between follows; `failed` is the newest commit whose prepare
+  failed, which no follow tries again.
+
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Services.Table.open(path)
       iex> CodingAgentFramework.Services.Table.get(db, "web")
@@ -25,14 +32,16 @@ defmodule CodingAgentFramework.Services.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(name host project copy worktree argv env owner keep pid started restarts state
-              start_until end_until log_from port local fwd opens)a
+              start_until end_until log_from port local fwd opens follow source prepare
+              bound served slot claim failed)a
   @schema """
   CREATE TABLE IF NOT EXISTS services (
     name TEXT PRIMARY KEY, host TEXT NOT NULL, project TEXT NOT NULL, copy TEXT NOT NULL,
     worktree TEXT NOT NULL, argv TEXT NOT NULL, env TEXT NOT NULL, owner TEXT,
     keep INTEGER NOT NULL, pid INTEGER, started TEXT, restarts INTEGER NOT NULL,
     state TEXT NOT NULL, start_until INTEGER, end_until INTEGER, log_from INTEGER,
-    port INTEGER, local INTEGER, fwd TEXT, opens INTEGER NOT NULL);
+    port INTEGER, local INTEGER, fwd TEXT, opens INTEGER NOT NULL, follow TEXT, source TEXT,
+    prepare TEXT, bound INTEGER, served TEXT, slot TEXT, claim TEXT, failed TEXT);
   """
   # A file made before a column gains it; a newer file already has it.
   @added [
@@ -40,7 +49,15 @@ defmodule CodingAgentFramework.Services.Table do
     "port INTEGER",
     "local INTEGER",
     "fwd TEXT",
-    "opens INTEGER NOT NULL DEFAULT 0"
+    "opens INTEGER NOT NULL DEFAULT 0",
+    "follow TEXT",
+    "source TEXT",
+    "prepare TEXT",
+    "bound INTEGER",
+    "served TEXT",
+    "slot TEXT",
+    "claim TEXT",
+    "failed TEXT"
   ]
 
   @type db :: Store.db()
@@ -100,22 +117,33 @@ defmodule CodingAgentFramework.Services.Table do
   @doc "Writes the row (a map with every column)."
   @spec put(db, map) :: :ok
   def put(db, row) do
-    stored = %{
-      row
-      | argv: encode(row.argv),
-        env: encode(row.env),
-        keep: if(row.keep, do: 1, else: 0)
-    }
+    stored =
+      %{
+        row
+        | argv: encode(row.argv),
+          env: encode(row.env),
+          keep: if(row.keep, do: 1, else: 0)
+      }
+      |> Map.put(:prepare, encode(Map.get(row, :prepare)))
 
     Store.upsert(db, "services", Enum.map(@columns, &{&1, Map.get(stored, &1)}))
   end
 
-  # argv and env are lists of strings and pairs, kept as one text each.
+  # argv, env and prepare are lists of strings and pairs, kept as one text each; no prepare is
+  # NULL.
+  defp encode(nil), do: nil
   defp encode(term), do: term |> :erlang.term_to_binary() |> Base.encode64()
+  defp decode(nil), do: nil
   defp decode(text), do: text |> Base.decode64!() |> :erlang.binary_to_term([:safe])
 
   defp select(db, where, args) do
     for row <- Store.select(db, "services", @columns, where, args),
-        do: %{row | argv: decode(row.argv), env: decode(row.env), keep: row.keep == 1}
+        do: %{
+          row
+          | argv: decode(row.argv),
+            env: decode(row.env),
+            prepare: decode(row.prepare),
+            keep: row.keep == 1
+        }
   end
 end

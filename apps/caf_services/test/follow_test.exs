@@ -1,0 +1,167 @@
+defmodule CodingAgentFramework.Services.FollowTest do
+  # A service that follows a branch (`model/tla/Follow.tla`), on a real git repository, tmux-free
+  # dtach and this machine's copies. Each test is named for the property it checks. A merge is a
+  # push to the test's bare `origin`; the worktree is a clone of it.
+  use ExUnit.Case, async: true
+
+  import CodingAgentFramework.TestHost
+
+  alias CodingAgentFramework.{Copies, Grants, Services}
+
+  @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+
+  setup do
+    dir = test_dir()
+    on_exit(fn -> end_recorded(dir) end)
+    File.mkdir_p!(Path.join(dir, "pids"))
+    bash = program!(:bash)
+    cat = program!(:cat)
+
+    origin = Path.join(dir, "origin.git")
+    git!(dir, ["init", "-q", "--bare", "-b", "main", origin])
+    dev = Path.join(dir, "dev")
+    git!(dir, ["clone", "-q", origin, dev])
+    git!(dev, ["checkout", "-q", "-b", "main"])
+    first = merge(dev, "one")
+    wt = Path.join(dir, "wt")
+    git!(dir, ["clone", "-q", origin, wt])
+
+    # The program says the commit it serves, the page its copy holds and what prepare built.
+    File.write!(Path.join(dir, "svc"), """
+    : 2>/dev/null > "#{dir}/pids/$$" || exit 0
+    echo "serving $CAF_SERVICE_COMMIT $(#{cat} page.txt) built=$(#{cat} built.txt)"
+    exec #{bash} -c 'read -r -t #{stand_in_idle()} l; exit 0' "$0"
+    """)
+
+    # Prepare builds from the page; a commit with a `fail` file breaks it; with the test's `hold`
+    # file it waits until that file is gone.
+    File.write!(Path.join(dir, "prep"), """
+    : > "#{dir}/prepared-$CAF_SERVICE_COMMIT"
+    while [ -e "#{dir}/hold" ]; do #{program!(:sleep)} 0.05; done
+    [ -e fail ] && { echo "build broke at $(#{cat} page.txt)"; exit 3; }
+    #{cat} page.txt > built.txt
+    """)
+
+    copies =
+      start_supervised!(
+        {Copies,
+         dir: Path.join(dir, "copies"), programs: programs(), checkouts: %{"web" => "/src/web"}}
+      )
+
+    tree = [
+      %{name: "web-main", project: "web", parent: nil},
+      %{name: "web-a", project: "web", parent: "web-main"}
+    ]
+
+    test = self()
+
+    opts = [
+      dir: Path.join(dir, "services"),
+      copies: copies,
+      hosts: %{"test" => %{programs: programs(), dir: Path.join(dir, "ws")}},
+      workstation: "test",
+      grants: Grants.new(fn -> tree end),
+      ended: fn _ -> false end,
+      tell: fn owner, text -> send(test, {:told, owner, text}) end,
+      follow_env: @git_env
+    ]
+
+    %{
+      dir: dir,
+      dev: dev,
+      wt: wt,
+      bash: bash,
+      first: first,
+      services: start_supervised!({Services, opts})
+    }
+  end
+
+  defp git!(dir, args) do
+    {out, 0} =
+      System.cmd(program!(:git), ["-c", "user.name=t", "-c", "user.email=t@t" | args],
+        cd: dir,
+        env: @git_env,
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  # A merge to main: a commit of the page (and `fail` with `fail: true`), pushed to origin.
+  defp merge(dev, page, fail \\ false) do
+    File.write!(Path.join(dev, "page.txt"), page <> "\n")
+    fail_file = Path.join(dev, "fail")
+    if fail, do: File.write!(fail_file, ""), else: File.rm(fail_file)
+    git!(dev, ["add", "-A"])
+    git!(dev, ["commit", "-q", "-m", page])
+    git!(dev, ["push", "-q", "origin", "main"])
+    git!(dev, ["rev-parse", "HEAD"])
+  end
+
+  defp start(c) do
+    Services.start(c.services, "web-a", "demo", [c.bash, Path.join(c.dir, "svc")],
+      host: "test",
+      project: "web",
+      copy: "wt",
+      worktree: c.wt,
+      start_timeout: 2_000,
+      follow: "main",
+      prepare: [c.bash, Path.join(c.dir, "prep")]
+    )
+  end
+
+  defp log(c, text), do: read_when(Path.join([c.dir, "ws", "services", "demo.log"]), text)
+
+  test "ServedForward: a merge moves the service to the branch's new head, prepared", c do
+    assert {:ok, %{state: "running", served: first, slot: "a", pid: pid}} = start(c)
+    assert first == c.first
+    assert {:ok, _} = log(c, "serving #{first} one built=one")
+
+    second = merge(c.dev, "two")
+
+    assert {:ok, %{state: "running", served: ^second, slot: "b"} = row} =
+             Services.follow(c.services, "demo")
+
+    assert row.pid != pid
+    assert {:ok, _} = log(c, "serving #{second} two built=two")
+    refute alive?(pid)
+    assert {:ok, :current} = Services.follow(c.services, "demo")
+
+    assert %{served: ^second, claim: nil} =
+             Enum.find(Services.list(c.services), &(&1.name == "demo"))
+  end
+
+  test "FailKeepsServed: a failed prepare keeps the old commit served and tells the owner", c do
+    assert {:ok, %{served: first, pid: pid}} = start(c)
+    broken = merge(c.dev, "three", true)
+
+    assert {:refused, {:prepare, ^broken, {:exit, 3, tail}}} = Services.follow(c.services, "demo")
+    assert tail =~ "build broke at three"
+    assert_received {:told, "web-a", text}
+    assert text =~ "still serves #{first}" and text =~ broken and text =~ "build broke"
+
+    assert %{state: "running", served: ^first, pid: ^pid, failed: ^broken} =
+             Enum.find(Services.list(c.services), &(&1.name == "demo"))
+
+    assert alive?(pid)
+    # A failed commit is not tried again; a newer head is.
+    assert {:ok, :current} = Services.follow(c.services, "demo")
+    fixed = merge(c.dev, "four")
+    assert {:ok, %{served: ^fixed}} = Services.follow(c.services, "demo")
+    assert {:ok, _} = log(c, "serving #{fixed} four built=four")
+  end
+
+  test "OneFollow: a second follow is refused while one runs", c do
+    assert {:ok, %{served: first}} = start(c)
+    second = merge(c.dev, "two")
+    File.write!(Path.join(c.dir, "hold"), "")
+    services = c.services
+    task = Task.async(fn -> Services.follow(services, "demo") end)
+    assert {:ok, _} = read_when(Path.join(c.dir, "prepared-#{second}"), "")
+
+    assert {:refused, {:following, _}} = Services.follow(c.services, "demo")
+    assert %{served: ^first} = Enum.find(Services.list(c.services), &(&1.name == "demo"))
+    File.rm!(Path.join(c.dir, "hold"))
+    assert {:ok, %{served: ^second}} = Task.await(task, 30_000)
+  end
+end

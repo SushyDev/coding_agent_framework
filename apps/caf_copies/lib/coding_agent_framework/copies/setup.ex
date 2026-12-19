@@ -84,7 +84,7 @@ defmodule CodingAgentFramework.Copies.Setup do
   @type step :: %{dir: String.t(), argv: [String.t()], key: [String.t()]}
   @type planned :: %{
           tree: String.t(),
-          n: non_neg_integer,
+          n: non_neg_integer | String.t(),
           dir: String.t(),
           argv: [String.t()],
           key: [String.t()]

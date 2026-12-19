@@ -3271,6 +3271,33 @@ The spec settles (F-652):
 - a turn still `syncing` past its `until` is free, as a cut one is: every host side of the sync
   was sent before `until` less its lock wait, so none can take the lock after it.
 
+A service may follow a branch (F-707, `Follow.tla`), so a hosted copy of an app or a site moves
+to each merge. Its start names the branch (`follow`) and a `prepare` argv. It serves the
+branch's head, fetched from its worktree's `origin`, never the worktree's own edits. The program
+and prepare read that commit in `CAF_SERVICE_COMMIT`, and the row's `served` names it. The
+spec settles:
+
+- two slots. Each slot is a checkout of the branch on the workstation and a copy on the host.
+  A follow syncs and prepares the slot that does not serve, while the old program runs on.
+  Only a prepare that succeeds leads to the swap: the old program ends, written as a restart
+  into the other slot, and the new one starts there. A prepare that fails, by its exit or its
+  bound, leaves the served slot untouched (`ServedIntact`, `FailKeepsServed`). The commit is
+  kept as `failed`, never tried again, and the row's owner is told, with the tail of prepare's
+  output (`FailTold`). A head that does not descend from the served commit is treated the same;
+- prepare is a setup step of the slot's copy (`Copies.setup/5`) whose key is the copy's
+  `.git/HEAD`, so a slot already prepared at a commit is not prepared again;
+- the trigger is only a wake-up: the app's call after its merge, or a bounded poll
+  (`follow_poll`) for merges that land elsewhere. The follow reads the head itself and follows
+  only a newer commit, so a late wake-up never moves it back (`ServedForward`), and merges
+  that land during a follow are taken by the next one;
+- one follow at a time: its claim is written to the row, in the part's process, only while the
+  row runs and has none; each later write of the follow expects it (`OneFollow`). A stop or an
+  owner's end before the swap fails that write, and nothing starts (`EndHolds`); a swap's start
+  reads the owner's end as every start does (`OwnerEndTaken`). A claim whose process is gone,
+  as after a restart of the framework, is cleared by the next settle, so every merge is in the
+  end served or told (`EveryMergeAnswered`). A swap that a restart cut is ended, not started
+  again, as every restart is.
+
 ## Main sessions
 
 A project may have several main sessions, each named by the app, with the project as one of
