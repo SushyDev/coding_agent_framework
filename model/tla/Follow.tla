@@ -32,7 +32,7 @@
 (* claim stays in the row until the part's settle clears it.               *)
 (*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
-(*   Services     follow/2 (the claim, the read of the head, the sync and  *)
+(*   Services     follow/3 (the claim, the read of the head, the sync and  *)
 (*                prepare of the other slot, the swap as a restart into    *)
 (*                that slot, the tell); start/5's `follow` and `prepare`;  *)
 (*                the settle that clears a claim whose process is gone;    *)
