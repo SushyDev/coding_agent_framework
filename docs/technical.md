@@ -866,7 +866,8 @@ app's `mix.exs` and leaves out the apps only tests use. Each app belongs to one 
   the records an agent reaches through the `records` extension (F-430);
 - the `Scheduler` holds `caf_scheduler` and `caf_usage`;
 - `Hosts` holds `caf_hosts` (what the framework knows of each host, and each pool host's
-  beats, F-280, F-366), `caf_copies`, `caf_jobs`, `caf_services` and `caf_runs`;
+  beats, F-280, F-366), `caf_copies`, `caf_jobs`, `caf_services`, `caf_runs` and
+  `caf_test_dbs` (an agent's own test databases, which `test_db_reset` resets, F-699);
 - the `Watch` holds `caf_tracker`, `caf_recoveries` and `caf_watch` (the symptom record and
   the allow-list, F-182).
 
@@ -927,6 +928,7 @@ flowchart BT
     jobs[caf_jobs]
     services[caf_services]
     runs[caf_runs]
+    test_dbs[caf_test_dbs]
   end
 
   accounts --> intake & shell
@@ -941,6 +943,7 @@ flowchart BT
   inlet --> screen & tmux
   intake --> store & widgets
   jobs --> shell & holder & copies & store & scheduler & acts
+  test_dbs --> shell
   logins --> accounts & store
   mailbox --> accounts & acts & cli & grants & inlet & intake & registry & sessions & shell & stream & store & transcripts & widgets
   mains --> accounts & acts & cli & inlet & intake & mailbox & registry & scheduler & sessions & shell & store & stream & transcripts & usage
