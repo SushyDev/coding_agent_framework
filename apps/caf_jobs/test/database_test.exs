@@ -99,11 +99,21 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   defp templates(c), do: TestPostgres.databases(c.pg, "caf_#{c.inst}_tpl_")
 
-  # A restart of the instance; its sweep runs in its continue, before it answers any call.
+  # A restart of the instance; its sweep runs in its continue, before it answers any call. A
+  # sweep that drops several databases on a loaded host takes longer than one call's bound, and
+  # that call answers unknown, so the first call answered is the sweep's end (F-701).
   defp restart(c, opts) do
     stop_supervised!(Jobs)
     jobs = start_supervised!({Jobs, opts})
-    {:refused, {:no_job, _}} = Jobs.row(jobs, "none")
+
+    {:ok, {:refused, {:no_job, _}}} =
+      await(fn ->
+        case Jobs.row(jobs, "none") do
+          {:unknown, _} = unknown -> unknown
+          answer -> {:ok, answer}
+        end
+      end)
+
     %{c | jobs: jobs}
   end
 

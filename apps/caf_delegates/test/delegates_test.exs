@@ -2180,7 +2180,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     {:ok, _} =
       await(
         fn -> if session_row(ctx, "slow-unit-slow").status == "running", do: {:ok, 1} end,
-        10_000
+        scaled(10_000)
       )
 
     Delegates.cue(delegates, %{topic: "sessions:test", ids: []})
@@ -3647,7 +3647,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         row = Table.get(ctx.dtable, id)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 
@@ -3657,7 +3657,7 @@ defmodule CodingAgentFramework.DelegatesTest do
         row = Table.get(ctx.dtable, id)
         if row && ready?.(row), do: {:ok, row}, else: row
       end,
-      10_000
+      scaled(10_000)
     )
   end
 

@@ -170,7 +170,9 @@ defmodule CodingAgentFramework.StoreTest do
 
   # F-216: a busy answer comes after the bound and no later than the bound and its slack. The
   # slack covers the last try's own run and the scheduler on a loaded host: 100 ms failed at
-  # 2,168 ms with three gate runs and a live end-to-end run on one machine (F-224).
+  # 2,168 ms with three gate runs and a live end-to-end run on one machine (F-224). Neither is
+  # `Store`'s to keep, and the slack grows with the load as they do: 552 ms failed at load 120
+  # on 12 cores (F-701). What `Store` keeps is `short_sleeps/1`'s.
   @slack 500
 
   # Holds `path`'s write lock from a second connection while `write` runs, and answers what
@@ -180,7 +182,10 @@ defmodule CodingAgentFramework.StoreTest do
 
     try do
       began = System.monotonic_time(:millisecond)
-      answer = try(do: write.(), rescue: (e in Store.Busy -> {:raised, e}))
+
+      answer =
+        short_sleeps(fn -> try(do: write.(), rescue: (e in Store.Busy -> {:raised, e})) end)
+
       {answer, System.monotonic_time(:millisecond) - began}
     after
       Store.let_go(held)
@@ -189,7 +194,36 @@ defmodule CodingAgentFramework.StoreTest do
 
   defp assert_bounded(ms) do
     assert ms >= Store.busy_bound()
-    assert ms <= Store.busy_bound() + @slack
+    assert ms <= Store.busy_bound() + TestHost.scaled(@slack)
+  end
+
+  # Runs `fun` with this process's calls to `Process.sleep/1`, `Store`'s one wait, traced, and
+  # answers what `fun` answered. The sleeps are `Store`'s own promise under any load: each at
+  # most 5 ms, and none asked past the deadline, so all of them sum to no more than the bound.
+  defp short_sleeps(fun) do
+    me = self()
+    tracer = spawn_link(fn -> sleeps(me, []) end)
+    :erlang.trace_pattern({Process, :sleep, 1}, true, [:local])
+    :erlang.trace(me, true, [:call, {:tracer, tracer}])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(me, false, [:call])
+      # Each trace message is delivered before this one, so the tracer has them all.
+      ref = :erlang.trace_delivered(me)
+      receive(do: ({:trace_delivered, ^me, ^ref} -> send(tracer, {:done, me})))
+      sleeps = receive(do: ({:sleeps, ^tracer, sleeps} -> sleeps))
+      assert Enum.all?(sleeps, &(&1 in 1..5)), "a sleep over 5 ms: #{inspect(sleeps)}"
+      assert Enum.sum(sleeps) <= Store.busy_bound(), "sleeps past the deadline"
+    end
+  end
+
+  defp sleeps(traced, acc) do
+    receive do
+      {:trace, ^traced, :call, {Process, :sleep, [ms]}} -> sleeps(traced, [ms | acc])
+      {:done, ^traced} -> send(traced, {:sleeps, self(), Enum.reverse(acc)})
+    end
   end
 
   test "a statement against a held lock raises Busy within the bound; after the let-go it runs" do
@@ -262,7 +296,10 @@ defmodule CodingAgentFramework.StoreTest do
     try do
       began = System.monotonic_time(:millisecond)
       read = &Store.query(&1, "SELECT host FROM t", [])
-      assert {:refused, {:sqlite, :busy}} = Store.read_only(path, "t", [], read)
+
+      assert {:refused, {:sqlite, :busy}} =
+               short_sleeps(fn -> Store.read_only(path, "t", [], read) end)
+
       assert_bounded(System.monotonic_time(:millisecond) - began)
     after
       Exqlite.Sqlite3.close(writer)
