@@ -582,10 +582,14 @@ defmodule CodingAgentFramework.SchedulerTest do
     File.write!(Path.join(dir, "cpu"), line)
     File.write!(Path.join(dir, "memory"), line <> full)
     File.write!(Path.join(dir, "io"), line <> full)
+    # Free memory from the test's own file: without `meminfo:` a `:psi` source reads the
+    # host's `/proc/meminfo`, which another host may not have (F-703).
+    meminfo = Path.join(dir, "meminfo")
+    File.write!(meminfo, "MemTotal: 1000 kB\nMemAvailable: 600 kB\n")
 
     s =
       start(ctx.opts,
-        pressure: [source: :psi, dir: dir, interval: 5],
+        pressure: [source: :psi, dir: dir, meminfo: meminfo, interval: 5],
         resources: %{"seat" => 1, {"slot", "mac"} => 2}
       )
 
@@ -603,6 +607,7 @@ defmodule CodingAgentFramework.SchedulerTest do
 
     assert %{level: :ok, reading: nil, source: :psi, unread: nil, at: at} = p
     assert is_integer(at)
+    assert %{share: 0.6, available: 600, total: 1000} = p.free
 
     assert [
              %{file: :memory, line: :full, share: +0.0, threshold: 0.01, asks: :severe},

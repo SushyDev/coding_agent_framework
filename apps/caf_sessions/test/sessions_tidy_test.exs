@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.SessionsTidyTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Acts, Scheduler, Sessions, SessionsSetup}
+  alias CodingAgentFramework.{Acts, Programs, Scheduler, Sessions, SessionsSetup}
   alias CodingAgentFramework.Sessions.Table
 
   setup {SessionsSetup, :sessions}
@@ -49,7 +49,8 @@ defmodule CodingAgentFramework.SessionsTidyTest do
       acts: acts,
       uses: fn _ -> {:ok, []} end,
       projects: fn "app" -> {:ok, project} end,
-      heavy: fn -> heavy_held(scheduler) end
+      heavy: fn -> heavy_held(scheduler) end,
+      programs: tidy_programs(ctx)
     ]
 
     spec = {Sessions, Keyword.merge(ctx.opts, opts)}
@@ -61,6 +62,39 @@ defmodule CodingAgentFramework.SessionsTidyTest do
      acts: acts,
      scheduler: scheduler,
      tidy: sessions}
+  end
+
+  # A test tagged `lsof:` plays a macOS host, whose working directories `lsof` reads (F-703):
+  # `:real` with this host's own `lsof`, `:stand_in` with one that prints `lsof.out` from the
+  # test's directory, records its arguments, and exits with the status in `lsof.status`.
+  defp tidy_programs(%{lsof: :real} = ctx), do: darwin(ctx, program!(:lsof))
+
+  defp tidy_programs(%{lsof: :stand_in} = ctx) do
+    lsof = Path.join(ctx.dir, "lsof")
+
+    File.write!(lsof, """
+    #!#{program!(:sh)}
+    printf '%s\\n' "$@" > '#{lsof}.args'
+    cat '#{lsof}.out'
+    exit "$(cat '#{lsof}.status')"
+    """)
+
+    File.chmod!(lsof, 0o755)
+    darwin(ctx, lsof)
+  end
+
+  defp tidy_programs(ctx), do: ctx.opts[:programs]
+
+  defp darwin(ctx, lsof) do
+    %Programs{host: host, paths: paths} = ctx.opts[:programs]
+    {:ok, programs} = Programs.new(host, Map.put(paths, :lsof, lsof), os: :darwin)
+    programs
+  end
+
+  # What the stand-in `lsof` prints, and its exit status.
+  defp lsof_prints(ctx, out, status) do
+    File.write!(Path.join(ctx.dir, "lsof.out"), out)
+    File.write!(Path.join(ctx.dir, "lsof.status"), "#{status}\n")
   end
 
   # The app's read: a heavy run's lease granted and not released refuses the pass.
@@ -165,6 +199,48 @@ defmodule CodingAgentFramework.SessionsTidyTest do
     assert {:ok, [%{verdict: {:keep, {:used, used}}}]} = Sessions.tidy(ctx.tidy)
     assert used == ["process #{pid}"]
     Port.close(port)
+  end
+
+  # F-703: macOS has no `/proc`; there `lsof` reads the working directories. This host's own
+  # `lsof` prints the same fields, so the read is proven on real output here too.
+  @tag lsof: :real
+  test "on macOS, lsof's read: a process whose working directory is in the tree keeps it",
+       ctx do
+    path = ended!(ctx, "t8", "unit/eight")
+    port = Port.open({:spawn_executable, program!(:cat)}, [:binary, cd: path])
+    {:os_pid, pid} = Port.info(port, :os_pid)
+
+    assert {:ok, [%{verdict: {:keep, {:used, used}}}]} = Sessions.tidy(ctx.tidy)
+    assert used == ["process #{pid}"]
+    Port.close(port)
+  end
+
+  # What macOS's `lsof` prints: an `f` line with each file, which newer versions leave out.
+  @tag lsof: :stand_in
+  test "on macOS, a process lsof lists in the tree keeps it, and only cwds are asked", ctx do
+    path = ended!(ctx, "t8", "unit/eight")
+    lsof_prints(ctx, "p4242\nfcwd\nn#{path}/lib\np1\nfcwd\nn/\n", 0)
+
+    assert {:ok, [%{verdict: {:keep, {:used, ["process 4242"]}}}]} = Sessions.tidy(ctx.tidy)
+    assert File.read!(Path.join(ctx.dir, "lsof.args")) == "-w\n-a\n-d\ncwd\n-Fn\n"
+
+    # With no process in it, the same tree is removed.
+    lsof_prints(ctx, "p1\nfcwd\nn/\n", 0)
+    assert {:ok, [%{verdict: {:queued, :landed}}]} = Sessions.tidy(ctx.tidy, dry: false)
+    assert {:ok, [%{target: "t8", outcome: "verified"}]} = settled(ctx, 1)
+    refute File.exists?(path)
+  end
+
+  @tag lsof: :stand_in
+  test "on macOS, an lsof that fails is unknown, and the pass removes nothing", ctx do
+    path = ended!(ctx, "t8", "unit/eight")
+    lsof_prints(ctx, "lsof: cannot read\n", 1)
+
+    assert {:unknown, {:cwds, {:lsof, 1, "lsof: cannot read\n"}}} =
+             Sessions.tidy(ctx.tidy, dry: false)
+
+    assert File.exists?(path)
+    assert {:ok, []} = Acts.rows(ctx.acts, act: "tidy_worktrees")
   end
 
   test "a tree whose row is gone: the pass over the root finds it, the ended one not", ctx do

@@ -19,6 +19,10 @@ defmodule CodingAgentFramework.HomeMoveTest do
 
   setup do
     root = test_dir()
+    # A new file takes its folder's group on macOS, and the creator's primary group on Linux.
+    # The root in the user's primary group gives every file under it that group on both, as a
+    # home's files have once the move's chown ran.
+    File.chgrp!(root, elem(ids(), 1))
     old = Path.join(root, "old/agents")
     new = Path.join(root, "new/agents")
     account = Path.join(root, "old/claude-a")
