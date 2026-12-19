@@ -379,7 +379,7 @@ defmodule CodingAgentFramework.MCPTest do
              ~w(message start_delegate run_delegate start_main) ++
                ~w(service_start services service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-               ~w(interrupt answer resume end release move ask reload_tools)
+               ~w(interrupt answer resume end release kill_own move ask reload_tools)
 
     # F-219: the client reads the levels as an `enum`, in the JSON it is sent.
     for %{"name" => name} = tool <- listed, name in ~w(start_delegate run_delegate) do
@@ -1284,7 +1284,7 @@ defmodule CodingAgentFramework.MCPTest do
                  ~w(message start_delegate run_delegate start_main) ++
                    ~w(service_start services service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
-                   ~w(interrupt answer resume end release move ask merge reload_tools)
+                   ~w(interrupt answer resume end release kill_own move ask merge reload_tools)
              }
            }
 
