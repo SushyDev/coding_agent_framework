@@ -447,7 +447,9 @@ defmodule CodingAgentFramework.Config do
     (600 000, 10 minutes, by default: how long a finished delegate whose report was taken stays
     quiet before it ends by itself; an app whose main sessions review a report and queue its
     landing before they message the delegate raises it, F-556); `mover`
-    `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after` and `look_after`;
+    `timeout`, `stop` and `resume_wait`; `limits` `margin`, `credits`, `bound`, `move_after`, `look_after`, `share` (a number above 0
+    and at most 1: the share of an account's weekly allowance at which its agents move, 0.9 by
+    default, F-686) and `share_cap` (share moves open at once, 3 by default);
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
     person's interventions, `"person"` by default), `settle` and `slack`; `registry`,
     `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `intake_http` and `mcp_http`
@@ -1137,7 +1139,15 @@ defmodule CodingAgentFramework.Config do
     mains: [clone_timeout: :ms],
     delegates: [idle_bound: :ms, stall_bound: :ms, end_bound: :ms],
     mover: [timeout: :ms, stop: :ms, resume_wait: :ms],
-    limits: [margin: :ms, credits: :ms, bound: :count, move_after: :ms, look_after: :ms],
+    limits: [
+      margin: :ms,
+      credits: :ms,
+      bound: :count,
+      move_after: :ms,
+      look_after: :ms,
+      share: :share,
+      share_cap: :count
+    ],
     stuck_backgrounds: [quiet: :ms],
     hooks_silent: [bound: :ms, slack: :ms],
     interventions: [person: :name, settle: :ms, slack: :ms],
@@ -1217,6 +1227,7 @@ defmodule CodingAgentFramework.Config do
   defp typed?({:ms, below}, v), do: typed?(:ms, v) and v < below
   defp typed?(:count, v), do: is_integer(v) and v > 0
   defp typed?(:count_or_zero, v), do: is_integer(v) and v >= 0
+  defp typed?(:share, v), do: is_number(v) and v > 0 and v <= 1
   defp typed?(:boolean, v), do: is_boolean(v)
   # `:gen_tcp` reads a negative fd as none and opens a socket of its own (F-413).
   defp typed?(:fd, v), do: is_integer(v) and v >= 0

@@ -3442,7 +3442,11 @@ A main session holds, and a view shows:
 - the command that attaches to its tmux session, and Open in Ghostty.
 
 **Moving it** starts on its own when the account reaches 90 % of its weekly allowance, or with
-one press at any level. It goes to the account with the most allowance left:
+one press at any level. It goes to the account with the most allowance left. The share step of
+`Limits` starts it (F-686, `Share.tla`): the share is its `share:` option (0.9), and each agent
+on the account moves once per weekly window, through the `Mover`, while the picked account is
+below the share and has more room. An agent moving, limited or showing a dialog is left alone,
+and at most `share_cap:` (3) such moves are open at once. The move goes:
 1. Drain: no new delegates, background commands or tool calls start. The drain stops what the
    framework starts (decided, F-142's new-2): `Mailbox` and `Delegates` start nothing, and while
    the agent row has a move phase the framework's `PreToolUse` callback (`Mover.pre_tool_use/2`,

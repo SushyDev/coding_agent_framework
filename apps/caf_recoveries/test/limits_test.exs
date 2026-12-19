@@ -1277,4 +1277,141 @@ defmodule CodingAgentFramework.LimitsTest do
     assert {:ok, _} = Limits.check(healer)
     assert limit(ctx, "app-epic")["deadline"] == written + 600_000
   end
+
+  describe "the move at a share of the weekly allowance (F-686, Share.tla)" do
+    @week_end 1_000_000 + 3 * 86_400
+
+    # `Usage`'s weekly readings: "work" at `used` percent, "spare" at `spare`.
+    defp shares!(ctx, used, spare, opts \\ []) do
+      work = %{used: used, resets_at: Keyword.get(opts, :resets_at, @week_end)}
+
+      readings = %{
+        "work" => work,
+        "spare" =>
+          Map.merge(%{used: spare, resets_at: @week_end}, Map.new(Keyword.get(opts, :spare, [])))
+      }
+
+      Agent.update(
+        ctx.world,
+        &Map.merge(&1, %{usage: {:ok, %{readings: readings}}, room: {:ok, "spare"}})
+      )
+
+      screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+    end
+
+    # A healer whose first check, at its start, has run before the test sets the readings.
+    defp started!(ctx, extra \\ []) do
+      healer = healer!(ctx, extra)
+      assert {:ok, _} = Limits.check(healer)
+      healer
+    end
+
+    defp state(name, resets_at \\ @week_end), do: "share_move:#{name}:work:#{resets_at}"
+
+    test "an account at the share moves each agent on it once, by the framework", ctx do
+      agent!(ctx, "app-a")
+      agent!(ctx, "app-d", kind: "delegate")
+      healer = started!(ctx)
+      shares!(ctx, 91.0, 20.0)
+
+      assert {:ok, %{acted: [_, _]}} = Limits.check(healer)
+      assert_received {:move, "framework", "app-a", "spare", a}
+      assert_received {:move, "framework", "app-d", "spare", _}
+      a_state = state("app-a")
+
+      assert {:ok, %{act: "move", actor: "limits:test", state: ^a_state}} = Acts.get(ctx.acts, a)
+
+      # Refused or failed, the crossing is claimed: no second move from the same window.
+      assert {:ok, _} = Acts.settle(ctx.acts, a, :failed, reason: :test)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+    end
+
+    test "below the share, or with no account that has more room, nothing moves", ctx do
+      agent!(ctx, "app-a")
+      healer = started!(ctx)
+
+      shares!(ctx, 89.0, 0.0)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      # Both accounts over the share: no ping-pong between them.
+      shares!(ctx, 95.0, 92.0)
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      # Below the share by its weekly window, but its five-hour window has less room.
+      shares!(ctx, 92.0, 10.0, spare: [five_used: 95.0, five_resets_at: 1_000_000 + 3_600])
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      # The pick names the agent's own account.
+      shares!(ctx, 92.0, 10.0)
+      Agent.update(ctx.world, &Map.put(&1, :room, {:ok, "work"}))
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+    end
+
+    test "a dialog on the screen, an unread screen or a move under way leaves the agent alone",
+         ctx do
+      agent!(ctx, "app-a")
+      healer = started!(ctx)
+      shares!(ctx, 93.0, 10.0)
+
+      screen!(ctx, {:ok, %{state: :dialog, kind: :permission}})
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      screen!(ctx, {:unknown, :timeout})
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      Sessions.Table.update(ctx.table, Agents.get(ctx.agents, "app-a").id, move: "draining")
+      screen!(ctx, {:ok, %{state: :idle, box: :empty}})
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+      refute_received {:move, _, _, _, _}
+
+      Sessions.Table.update(ctx.table, Agents.get(ctx.agents, "app-a").id, move: nil)
+      assert {:ok, %{acted: [_]}} = Limits.check(healer)
+      assert_received {:move, "framework", "app-a", "spare", _}
+    end
+
+    test "share_cap bounds the moves open at once", ctx do
+      agent!(ctx, "app-a")
+      agent!(ctx, "app-b")
+      healer = started!(ctx, share_cap: 1)
+      shares!(ctx, 90.0, 10.0)
+
+      assert {:ok, %{acted: [first]}} = Limits.check(healer)
+      assert_received {:move, "framework", moved, "spare", ^first}
+      assert {:ok, %{acted: []}} = Limits.check(healer)
+
+      # Its move ended: the other moves.
+      assert {:ok, _} = Acts.acted(ctx.acts, first)
+      assert {:ok, :verified} = Acts.answered(ctx.acts, first, {:ok, "spare"})
+      assert {:ok, %{acted: [_]}} = Limits.check(healer)
+      assert_received {:move, "framework", other, "spare", _}
+      assert Enum.sort([moved, other]) == ["app-a", "app-b"]
+    end
+
+    test "a new weekly window is a new crossing; the share is an option", ctx do
+      agent!(ctx, "app-a")
+      healer = started!(ctx, share: 0.75)
+      shares!(ctx, 80.0, 10.0)
+
+      assert {:ok, %{acted: [a]}} = Limits.check(healer)
+      assert {:ok, _} = Acts.settle(ctx.acts, a, :failed, reason: :test)
+      assert_received {:move, _, "app-a", _, _}
+
+      later = @week_end + 7 * 86_400
+      shares!(ctx, 80.0, 10.0, resets_at: later)
+      assert {:ok, %{acted: [b]}} = Limits.check(healer)
+      later_state = state("app-a", later)
+      assert {:ok, %{state: ^later_state}} = Acts.get(ctx.acts, b)
+    end
+
+    test "a limited agent is the limit's remedies', not the share's", ctx do
+      agent!(ctx, "app-a")
+      hit!(ctx, "app-a", "a1")
+      shares!(ctx, 100.0, 10.0)
+      healer = healer!(ctx)
+
+      assert {:ok, _} = Limits.check(healer)
+      refute_received {:move, _, "app-a", _, _}
+    end
+  end
 end

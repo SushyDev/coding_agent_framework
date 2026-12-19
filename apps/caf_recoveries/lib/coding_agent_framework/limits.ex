@@ -75,6 +75,14 @@ defmodule CodingAgentFramework.Limits do
     After a word of this limit failed, the deadline is the next `look_after:`, and the word
     goes again as one more go-on. Past `bound:` go-ons in a row the
     prompt is a person's, with the symptom `stuck_limit`. An answer before then wins.
+  - the account's weekly share (`share:`, F-686, `Share.tla`): an account whose weekly window
+    reads at or over `share:` of its allowance moves each agent on it, before any limit holds
+    it, to the account the `room:` pick names, while that account is below the share and has
+    more room (`Usage.Room.room/3`) than the source. Each agent moves once per crossing, the
+    state `share_move:<agent>:<account>:<resets_at>` claimed in `Acts` (remedy `move`, on the
+    list and within its cap), then handed to `move:`, as a limit's move is. An agent moving,
+    limited, or with a dialog on its screen (or a screen not read) is left alone, and at most
+    `share_cap:` such moves are open at once;
   - the account's record (`usage:`, F-416b, `Limit.tla`'s Mark): `Usage`'s `limited_until` of
     an account, from any agent's evidence, marks each running delegate on it with no limit of
     its own `limited` until that reset (`account`, no line), its step `idle`; a model family's
@@ -106,6 +114,7 @@ defmodule CodingAgentFramework.Limits do
   alias CodingAgentFramework.{Acts, Sessions, Watch}
   alias CodingAgentFramework.Sessions.{Agents, Limit}
   alias CodingAgentFramework.Usage.Limit, as: Record
+  alias CodingAgentFramework.Usage.Room
 
   @margin 120_000
   @credits 600_000
@@ -115,6 +124,10 @@ defmodule CodingAgentFramework.Limits do
   # Long enough for a person at the desk to answer; short against a reset `move_after` or more
   # away, so a main the deadline moves loses at most this much of its work time (F-441).
   @main_move_after 1_800_000
+  @share 0.9
+  @share_cap 3
+  # A weekly window is 7 days; a claim older than that names a crossing already reset.
+  @week 8 * 86_400_000
   @timeout 60_000
   @limit_api "usage_limit_reached"
   # One text for every agent (F-187's new-3): true whether it moved or waited for the reset.
@@ -147,7 +160,9 @@ defmodule CodingAgentFramework.Limits do
   moved from, default 2 h), `look_after:` (ms: how long a screen the reading cannot place keeps
   a row at `look` before its `limit` prompt opens, default 5 min), `main_move_after:` (ms: how
   long the account's prompt waits for an answer before it moves each main it lists to an
-  account with room, default 30 min) and `clock:` (ms).
+  account with room, default 30 min), `share:` (the share of an account's weekly
+  allowance, above 0 and at most 1, at which its agents move, default 0.9: the design's 90 %),
+  `share_cap:` (share moves open at once, default 3) and `clock:` (ms).
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -263,6 +278,8 @@ defmodule CodingAgentFramework.Limits do
       move_after: Keyword.get(opts, :move_after, @move_after),
       look_after: Keyword.get(opts, :look_after, @look_after),
       main_move_after: Keyword.get(opts, :main_move_after, @main_move_after),
+      share: Keyword.get(opts, :share, @share),
+      share_cap: Keyword.get(opts, :share_cap, @share_cap),
       actor: "limits:#{Keyword.fetch!(opts, :host)}",
       margin: Keyword.get(opts, :margin, @margin),
       credits: Keyword.get(opts, :credits, @credits),
@@ -333,6 +350,7 @@ defmodule CodingAgentFramework.Limits do
         rows = Enum.filter(Agents.rows(s.agents), &healed?/1)
         if mark(s, rows) != [], do: send(self(), :check)
         pass(s, rows)
+        acted = acted ++ share(s, list)
         {{:ok, %{acted: acted}}, wake(s, rows)}
 
       other ->
@@ -1159,6 +1177,100 @@ defmodule CodingAgentFramework.Limits do
         Logger.debug("limits: #{name} not moved to #{inspect(fields)}: #{inspect(other)}")
         nil
     end
+  end
+
+  # Share.tla's Claim and Hand (F-686): each agent on an account at or over the share, by
+  # `Usage`'s weekly reading, moves before a limit holds it. The claim of its crossing is
+  # `Acts`' once-only claim, so a restart, a refusal or a failed move never moves it again from
+  # that window; a reset is a new window and a new state. At most `share_cap:` are open at once.
+  defp share(s, list) do
+    readings = readings(s)
+    now = now(s)
+
+    with {:ok, rows} <- Acts.rows(s.acts, actor: s.actor, act: "move", since: now - @week) do
+      mine = Enum.filter(rows, &String.starts_with?(&1.state || "", "share_move:"))
+      claimed = MapSet.new(mine, & &1.state)
+      open = Enum.count(mine, &(&1.status in ["claimed", "acted"]))
+
+      due =
+        for row <- Agents.rows(s.agents),
+            state = share_state(s, row, readings[row.account], now),
+            do: {row, state}
+
+      Watch.pass(s.watch, {s.actor, "share_move"}, %{
+        targets: Enum.map(due, fn {row, _} -> row.name end),
+        states: Enum.map(due, fn {_, state} -> state end)
+      })
+
+      due
+      |> Enum.reject(fn {_, state} -> MapSet.member?(claimed, state) end)
+      |> Enum.reduce_while([], fn {row, state}, acted ->
+        if open + length(acted) >= s.share_cap,
+          do: {:halt, acted},
+          else: {:cont, acted ++ List.wrap(share_move(s, list, row, state, readings, now))}
+      end)
+    else
+      _unread -> []
+    end
+  end
+
+  # The crossing an agent is due to move from, or nil: an agent running, not moving and not
+  # held by a limit (the limit's own remedies are its), on an account whose weekly window reads
+  # at or over the share and has not reset.
+  defp share_state(s, row, r, now) do
+    if row.kind in ["main", "delegate"] and row.status == "running" and row.move == nil and
+         Agents.limit(row) == nil and is_map(r) and is_number(r[:used]) and
+         r.used >= s.share * 100 and is_integer(r[:resets_at]) and r.resets_at * 1000 > now,
+       do: "share_move:#{row.name}:#{row.account}:#{r.resets_at}"
+  end
+
+  defp share_move(s, list, row, state, readings, now) do
+    from = row.account
+    l = %{"until" => readings[from].resets_at, "window" => "seven_day", "step" => "share"}
+
+    with :clear <- share_screen(s, row),
+         {:ok, to} when to != from <- s.room.(row),
+         true <- roomier?(s, readings[to], readings[from], now),
+         {:ok, sym, actor} <- symptom(s, "share_move", row, state, l),
+         :go <- if(actor == s.actor, do: may_act(s, list, "share_move", sym), else: :go),
+         detail = %{to: to, symptom: state, used: readings[from].used},
+         {:ok, id} <-
+           Acts.claim(s.acts, actor, row.name, state, :move, [detail: detail] ++ healer(s, actor)) do
+      by = if actor == s.actor, do: "framework", else: actor
+      # The Mover settles the claim, a refusal included; its answer is read from `Acts`.
+      s.move.(by, row.name, to, id)
+      id
+    else
+      _not_moved -> nil
+    end
+  end
+
+  # A dialog open on the screen is a person's or another remedy's; a screen not read is left
+  # too. A headless agent has no screen.
+  defp share_screen(s, row) do
+    if Agents.headless?(row) do
+      :clear
+    else
+      case s.look.(row) do
+        {:ok, %{state: :dialog}} -> :dialog
+        {:ok, %{}} -> :clear
+        _unread -> :unread
+      end
+    end
+  end
+
+  # The target is below the share and has more room than the source, so no agent goes back to
+  # an account it left in the same window (Share.tla's NoPingPong, MoreRoom).
+  defp roomier?(s, to, from, now) do
+    secs = div(now, 1000)
+    below = not is_map(to) or not is_number(to[:used]) or to.used < s.share * 100
+
+    below and
+      case {Room.room(to, secs), Room.room(from, secs)} do
+        {{:room, a}, {:room, b}} -> a > b
+        {{:room, _}, {:spent, _}} -> true
+        _spent -> false
+      end
   end
 
   # The states each kind reads now: one per agent's limit; the others pass.
