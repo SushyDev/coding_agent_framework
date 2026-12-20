@@ -76,10 +76,12 @@ defmodule CodingAgentFramework.MCP do
     check, and answers as it does: `service_start(name, argv, opts)` (`start/5` in the copy
     `place` names, on `opts`' `host`, the `:workstation` unless named, with its `forward`, the
     `local` port it is forwarded to (the same port unless named), and `keep`; its `timeout`,
-    at most the `:cap`, bounds the whole start), `service_send(name, input)` (`send/5`), `service_restart(name)` (`restart/4`),
+    at most the `:cap`, bounds the whole start; `follow`, `prepare` and `prepare_timeout`, at
+    most `:tool_timeout` less `:margin` since the first prepare runs within the call, as
+    `start/5` takes them, F-710), `service_send(name, input)` (`send/5`), `service_restart(name)` (`restart/4`),
     `service_stop(name)` (`stop/4`), `service_hand(name, to)` (`hand/4`). Those open to any
     agent take `Grants.may_use?/2` first: `services()` (`list/1`, each row's name, host,
-    owner, state, restarts and ports), `service_logs(name, from, last, match)` (`logs/4`, at
+    owner, state, restarts and ports, and `follow`, `served` and `failed`), `service_logs(name, from, last, match)` (`logs/4`, at
     most 16 KB from byte `from`, else the log's end from its first whole line with where it
     starts as `from`; `match` keeps the lines holding its text as typed, then `last` the newest
     n of them, F-436), and
@@ -383,7 +385,7 @@ defmodule CodingAgentFramework.MCP do
   # `Services` checks a name's form; the tool only needs a string to call it.
   @name %{type: "string", description: "1 to 64 letters, digits, - or _"}
   @timeout %{type: "integer", minimum: 1, description: "ms, at most a day"}
-  @row ~w(name host owner state restarts port local)a
+  @row ~w(name host owner state restarts port local follow served failed)a
   @str %{type: "string"}
   @fixes ~w(interrupt answer resume end)
   @force %{
@@ -494,7 +496,13 @@ defmodule CodingAgentFramework.MCP do
     },
     %{
       name: "service_start",
-      description: "Holds argv as a service on a host, in a copy of your worktree.",
+      description:
+        "Holds argv as a service on a host, in a copy of your worktree. With opts.follow, it " <>
+          "serves that branch's head from your worktree's origin instead, and moves to each " <>
+          "newer head after a merge. opts.prepare runs first in a copy of the new head, " <>
+          "within opts.prepare_timeout; the old version keeps serving until it succeeds. " <>
+          "You get a message when the service moves, or when a prepare fails. The first " <>
+          "prepare runs within this call.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -512,17 +520,34 @@ defmodule CodingAgentFramework.MCP do
                 description:
                   "the workstation's port for the forward; the service's port unless named"
               },
-              keep: %{type: "boolean", description: "goes to your parent when you end"}
+              keep: %{type: "boolean", description: "goes to your parent when you end"},
+              follow: %{type: "string", description: "a branch to serve the head of"},
+              prepare: %{
+                type: "array",
+                items: %{type: "string"},
+                minItems: 1,
+                description: "with follow: run in the copy before each start at a new commit"
+              },
+              prepare_timeout: %{
+                type: "integer",
+                minimum: 1,
+                description:
+                  "ms, this service's bound on each prepare; 600000 unless named, at most " <>
+                    "the tool timeout less its margin"
+              }
             }
           },
-          timeout: Map.put(@timeout, :description, "ms, at most a day; bounds the whole start")
+          timeout:
+            Map.put(@timeout, :description, "ms, at most a day; bounds the start, not prepare")
         },
         required: ["name", "argv"]
       }
     },
     %{
       name: "services",
-      description: "Each service: name, host, owner, state, restarts, forwarded port.",
+      description:
+        "Each service: name, host, owner, state, restarts, forwarded port; for one that " <>
+          "follows a branch, the branch, the commit it serves and the last commit that failed.",
       inputSchema: %{type: "object", properties: %{}}
     },
     %{
@@ -1074,7 +1099,9 @@ defmodule CodingAgentFramework.MCP do
   `:test_dbs` (optional, F-699) is `{CodingAgentFramework.TestDbs, t}`, which `test_db_reset`
   calls; without it that tool is refused `:no_test_dbs`.
   `:merge` (optional, F-481) is `{CodingAgentFramework.Merge, merge}`, which `merge` calls;
-  without it that tool is refused `:no_merge_check`. `:logins` (optional, F-482) is
+  without it that tool is refused `:no_merge_check`. `:merged` (optional, F-710) is a function
+  of a project, called after each merge answered `{:ok, _}`, before the answer: the app wakes
+  the services that follow that project's trunk. `:logins` (optional, F-482) is
   `{CodingAgentFramework.Logins, pid}`, which the `login_*` tools call; without it they are
   refused `:no_logins`. `:deps_bump` (optional, F-698) is `{CodingAgentFramework.DepsBump,
   bump}`, which `deps_bump` calls; without it that tool is refused `:no_deps_bump`. `:tmux` (optional, F-447) is the host's `CodingAgentFramework.Tmux` server
@@ -1605,7 +1632,7 @@ defmodule CodingAgentFramework.MCP do
     with {:ok, project} <- Grants.main_project(ctx.grants, caller) do
       case ctx.merge do
         nil -> {:refused, :no_merge_check}
-        {mod, merge} -> mod.merge(merge, caller, project, pr)
+        {mod, merge} -> merged(ctx, project, mod.merge(merge, caller, project, pr))
       end
     end
   end
@@ -1676,11 +1703,12 @@ defmodule CodingAgentFramework.MCP do
               (is_nil(local) or (forward != nil and local in 1..65_535)) and
               (is_nil(timeout) or (is_integer(timeout) and timeout > 0 and timeout <= ctx.cap))) or
              {:refused, {:bad, :args}},
+         {:ok, follow} <- follow_opts(ctx, opts),
          {:ok, %{project: p, name: n, worktree: w}} <- ctx.place.(caller) do
       forward = if local, do: {forward, local}, else: forward
       where = [host: host, project: p, copy: n, worktree: w, keep: keep, forward: forward]
       where = if timeout, do: [{:timeout, timeout} | where], else: where
-      mod.start(server, caller, name, argv, where)
+      mod.start(server, caller, name, argv, where ++ follow)
     end
   end
 
@@ -2352,6 +2380,30 @@ defmodule CodingAgentFramework.MCP do
 
   defp held(_fix, _state), do: :ok
 
+  # A merge that landed wakes the app's following services (F-710) before it answers; the wake
+  # only starts their follows, so the answer never waits on a prepare.
+  defp merged(%{merged: wake}, project, {:ok, _} = ok) when is_function(wake, 1) do
+    wake.(project)
+    ok
+  end
+
+  defp merged(_ctx, _project, answer), do: answer
+
+  # `service_start`'s follow options, as `Services.start/5` takes them (it checks the branch and
+  # pairs them). The first prepare runs within the call, so its bound stays under the client's.
+  defp follow_opts(ctx, opts) do
+    {follow, prepare, bound} = {opts["follow"], opts["prepare"], opts["prepare_timeout"]}
+
+    if (is_nil(follow) or is_binary(follow)) and
+         (is_nil(prepare) or (is_list(prepare) and Enum.all?(prepare, &is_binary/1))) and
+         (is_nil(bound) or (is_integer(bound) and bound in 1..(ctx.tool_timeout - ctx.margin))) do
+      named = [follow: follow, prepare: prepare, prepare_timeout: bound]
+      {:ok, Enum.reject(named, &is_nil(elem(&1, 1)))}
+    else
+      {:refused, {:bad, :args}}
+    end
+  end
+
   defp service_ok(name) do
     if is_binary(name), do: :ok, else: {:refused, {:bad, :args}}
   end
@@ -3000,6 +3052,7 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :prompts, Keyword.get(opts, :prompts))
       ctx = Map.put(ctx, :refusals, Keyword.get(opts, :refusals))
       ctx = Map.put(ctx, :merge, Keyword.get(opts, :merge))
+      ctx = Map.put(ctx, :merged, Keyword.get(opts, :merged))
       ctx = Map.put(ctx, :unit_git, Keyword.get(opts, :unit_git))
       ctx = Map.put(ctx, :logins, Keyword.get(opts, :logins))
       ctx = Map.put(ctx, :deps_bump, Keyword.get(opts, :deps_bump))

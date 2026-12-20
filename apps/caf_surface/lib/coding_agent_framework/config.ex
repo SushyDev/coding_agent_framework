@@ -459,7 +459,9 @@ defmodule CodingAgentFramework.Config do
     default, F-686) and `share_cap` (share moves open at once, 3 by default);
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
     person's interventions, `"person"` by default), `settle` and `slack`; `registry`,
-    `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `intake_http` and `mcp_http`
+    `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `services`
+    `follow_poll` (F-710: how often each service that follows a branch fetches its head, 120 000
+    ms by default; a `merge` call wakes the services that follow its trunk at once); `intake_http` and `mcp_http`
     `shutdown_timeout`, how long a listener waits on its open connections at a stop before it
     ends them (5 s by default; about 500 ms is enough, since a stop ends a held hook either
     way, F-314), and `fd`, a listening socket the app holds open across a restart of its node
@@ -1207,6 +1209,7 @@ defmodule CodingAgentFramework.Config do
     transcripts: [timeout: :ms],
     stream: [timeout: :ms, wake: :ms],
     mcp: [cap: :ms],
+    services: [follow_poll: :ms],
     intake_http: [shutdown_timeout: :ms, fd: :fd],
     intake_drain: [timeout: :ms],
     mcp_http: [shutdown_timeout: :ms, fd: :fd],

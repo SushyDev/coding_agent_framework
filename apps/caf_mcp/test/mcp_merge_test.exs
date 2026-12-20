@@ -57,6 +57,16 @@ defmodule CodingAgentFramework.MCPMergeTest do
     assert_received {:merge, "app-main", "app", 12}
   end
 
+  # F-710: the app's wake-up of the services that follow the trunk, after a merge that landed.
+  test "a merge that lands calls the app's `merged` with the project; a refused one does not" do
+    test = self()
+    mcp = start(merge: {StandIn, self()}, merged: &send(test, {:merged, &1}))
+    assert {:ok, _} = MCP.call(mcp, "app-main", "merge", %{"pr" => 12})
+    assert_received {:merged, "app"}
+    assert MCP.call(mcp, "app-fix", "merge", %{"pr" => 12}) == {:refused, :not_main}
+    refute_received {:merged, _}
+  end
+
   test "a delegate and the operator neither see nor call it" do
     mcp = start(merge: {StandIn, self()})
     refute listed?(mcp, "app-fix")

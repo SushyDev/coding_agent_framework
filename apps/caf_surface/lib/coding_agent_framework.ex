@@ -31,7 +31,7 @@ defmodule CodingAgentFramework do
   listener. The drain ends each run on another host's stream `follow`, the job left running as
   a restart leaves it (F-354), and the wrapper reads its run's row from the next tree, whose
   follow ends the row from the job's status file on its host (F-456). A stop so ends, in order,
-  `ends`, `mcp_http`, `mcp`, `services`, `runs_drain`, `runs_follow`, `jobs`, …,
+  `ends`, `mcp_http`, `mcp`, `follows`, `services`, `runs_drain`, `runs_follow`, `jobs`, …,
   `scheduler_drain`, `scheduler`, …, `intake_drain`, `intake_http`.
 
   **Cues.** It routes no cue itself. One `CodingAgentFramework.Cues` starts after the reaper,
@@ -145,6 +145,8 @@ defmodule CodingAgentFramework do
   # How long a stop's drain waits for the plug's writes of its passes, by default (F-335); the
   # child's own bound sits `@listener_margin` above it.
   @drain_timeout 2_000
+  # How often a following service is woken by the poll, by default (F-710): one git fetch each.
+  @follow_poll 120_000
   @names "Elixir.CodingAgentFramework.Instance."
 
   @doc """
@@ -1623,6 +1625,50 @@ defmodule CodingAgentFramework do
   # A run no agent asks for (the app's own) has no waiter to tell.
   defp tell_run(_mailbox, _event), do: :ok
 
+  # A following service's swap or failure, told to its owner (F-710). An owner the tree does not
+  # hold any more is never told, so its refusal ends the telling too.
+  defp tell_service(mailbox, owner, text) do
+    case Mailbox.notify(mailbox.(), owner, text, kind: :notice) do
+      {:ok, _} -> :ok
+      {:refused, _} -> :ok
+      other -> other
+    end
+  catch
+    :exit, reason -> {:unknown, {:exit, reason}}
+  end
+
+  # F-710: `merge` lands only on the project's trunk, so each running service that follows that
+  # trunk is woken. Each follow is a process of `follows`, so the merge's answer never waits on
+  # a prepare. A follow refused because one runs already is left to the poll, which reads the
+  # newest head.
+  defp wake_follows(c, pid, project) do
+    trunk = c.projects[project][:trunk]
+    services = pid.(:services)
+
+    case Services.list(services) do
+      rows when is_list(rows) and is_binary(trunk) ->
+        for %{follow: ^trunk, project: ^project, state: "running", name: name} <- rows do
+          Task.Supervisor.start_child(pid.(:follows), fn -> followed(services, name) end)
+        end
+
+        :ok
+
+      rows when is_list(rows) ->
+        :ok
+
+      other ->
+        Logger.warning("caf: services after a merge of #{project}: #{inspect(other)}")
+    end
+  end
+
+  # A failed prepare or start is told to the owner by `Services`; the log keeps the rest.
+  defp followed(services, name) do
+    case Services.follow(services, name) do
+      {:ok, _} -> :ok
+      other -> Logger.info("caf: follow of service #{name}: #{inspect(other)}")
+    end
+  end
+
   # A job started by key woke its starter (F-576, `Job.tla`'s `Tell`): the key drops a repeat
   # after a restart. An agent the tree does not hold any more is never told.
   defp wake_starter(mailbox, %{job: job, starter: agent, reason: reason, read: read})
@@ -2293,9 +2339,18 @@ defmodule CodingAgentFramework do
               hosts: hosts.(pid),
               workstation: host,
               acts: pid.(:acts),
-              nice: Config.nice(c, nil)
+              nice: Config.nice(c, nil),
+              # F-710: a follow's fetch runs with the home's tool environment, its git
+              # credentials; its swap or failure is a notice to the owner; and the poll catches
+              # a merge no `merge` call woke, or one that met a follow under way.
+              follow_env: c.env.tools,
+              tell: &tell_service(fn -> pid.(:mailbox) end, &1, &2),
+              follow_poll: @follow_poll
             ] ++ notify_every}
          end},
+        # Right after `Services`, so `rest_for_one` ends the follows a merge woke (F-710) with
+        # it; a follow's claim then goes at the next settle.
+        {:follows, fn _ -> {Task.Supervisor, []} end},
         # Records (F-430): before `MCP`, whose `records` verb, the extension the library ships,
         # calls it when the app registers that extension. A hand move's mover is who the caller
         # is in the tree: the operator, a main session (no parent), or a delegate, who may not.
@@ -2354,6 +2409,7 @@ defmodule CodingAgentFramework do
               extensions: extensions,
               widget_rules: c.widget_rules,
               merge: merge,
+              merged: &wake_follows(c, pid, &1),
               deps_bump: deps_bumper(c, p, pid),
               unit_git: unit_git,
               own: own(w, pid),

@@ -76,7 +76,8 @@ defmodule CodingAgentFramework.SurfaceTest do
     keys =
       keys ++ ~w(watch recoveries tracker scheduler delegates mover mailbox hosts copies jobs)a
 
-    keys = keys ++ ~w(services logins intake_drain scheduler_drain runs_follow runs_drain)a
+    keys =
+      keys ++ ~w(services follows logins intake_drain scheduler_drain runs_follow runs_drain)a
 
     keys =
       keys ++
@@ -826,6 +827,48 @@ defmodule CodingAgentFramework.SurfaceTest do
         end,
         20_000
       )
+  end
+
+  # F-710: the tree's wiring of a service that follows the trunk. Its fetch runs with the home's
+  # tool environment, the poll the config's `parts` set wakes it after a commit lands, and its
+  # swap reaches its owner as a notice.
+  test "a service that follows the trunk moves to a new commit and tells its owner", ctx do
+    {:ok, config} = Config.new(Keyword.put(ctx.fields, :parts, %{services: %{follow_poll: 300}}))
+    parts = start(config)
+    "app-unit-one" = started!(MCP.call(parts.mcp, "app-main", "start_delegate", args("unit/one")))
+    svc = Path.join(ctx.dir, "svc")
+    argv = [program!(:sh), "-c", echo_tail!(svc), Path.join(svc, "it")]
+    start = %{"name" => "site", "argv" => argv, "opts" => %{"follow" => "main"}}
+
+    {:ok, %{state: "running", served: first}} =
+      MCP.call(parts.mcp, "app-unit-one", "service_start", start)
+
+    repo = Path.join(ctx.dir, "repo")
+    git = [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
+    commit = ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two"]
+    {_, 0} = System.cmd(program!(:git), commit ++ ["--allow-empty"], env: git)
+    {second, 0} = System.cmd(program!(:git), ["-C", repo, "rev-parse", "HEAD"], env: git)
+    second = String.trim(second)
+    assert second != first
+
+    {:ok, mailbox} = Mailbox.Table.open_read(Path.join(ctx.home, "caf.db"))
+    told = "Service site now serves #{second}."
+
+    site = fn -> Enum.find(Services.list(parts.services), &(&1.name == "site")) end
+
+    assert {:ok, %{served: ^second, slot: "b"}} =
+             await(fn -> {:ok, site.()} end, &match?(%{served: ^second}, &1), scaled(20_000))
+
+    # The notice goes to the row's owner: the delegate, or its parent once the delegate's end
+    # handed the service on.
+    assert {:ok, [%{to_agent: to}]} =
+             await(
+               fn -> {:ok, Enum.filter(Mailbox.Table.rows(mailbox), &(&1.text == told))} end,
+               &(&1 != []),
+               scaled(20_000)
+             )
+
+    assert to == site.().owner and to in ["app-unit-one", "app-main"]
   end
 
   test "the operator starts a delegate, messages it and interrupts it, each in its name", ctx do

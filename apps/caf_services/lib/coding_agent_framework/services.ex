@@ -675,7 +675,8 @@ defmodule CodingAgentFramework.Services do
   that fails, by its exit or its bound, or a head that does not descend from the served commit,
   is `{:refused, {:prepare, commit, reason}}` or `{:refused, {:not_descendant, commit}}`: the
   old commit stays served, the row's `failed` names the commit, and the owner is told with the
-  tail of prepare's output. A start that fails after a good prepare is told too.
+  tail of prepare's output. A start that fails after a good prepare is told too, and so is a
+  swap that succeeds, with the commit now served.
 
       Services.follow(services, "demo")
       #=> {:ok, %{name: "demo", state: "running", commit: "9f2c…", slot: "b", ...}}
@@ -766,6 +767,10 @@ defmodule CodingAgentFramework.Services do
           )
 
           refused
+
+        {:ok, started} = ok ->
+          tell(config, started.owner, "Service #{row.name} now serves #{started.served}.")
+          ok
 
         other ->
           other

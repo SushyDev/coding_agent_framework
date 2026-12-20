@@ -3343,6 +3343,19 @@ spec settles:
   end served or told (`EveryMergeAnswered`). A swap that a restart cut is ended, not started
   again, as every restart is.
 
+The tree wires it (F-710). An agent starts such a service with `service_start`'s `follow`,
+`prepare` and `prepare_timeout`. The bound is the service's own, 10 minutes unless named, and at
+most the MCP tool timeout less its margin, since the first prepare runs within the call. A
+follow runs only git, on the workstation, and the declared prepare in the slot's copy. Its fetch
+runs with the home's tool environment, which holds the git credentials. The owner gets a
+notice from the framework at each swap and each failure. `merge` lands only on the project's
+trunk, so after each merge that lands, the tree wakes every running service of that project
+that follows its trunk. Each such follow runs in the tree's `follows` task supervisor, so the
+merge's answer never waits on a prepare. A wake-up that finds a follow under way is refused and
+dropped; the poll catches it. The poll is therefore always on: `parts` `services`
+`follow_poll`, 120 000 ms by default. This matches `Follow.tla`, where a cue is only one of the
+wake-ups and the poll's is the one liveness rests on, so the spec did not change.
+
 ## Main sessions
 
 A project may have several main sessions, each named by the app, with the project as one of
