@@ -308,7 +308,7 @@ defmodule CodingAgentFramework.Runs.Remote do
           {"#{pool.run}-#{pool.n}", Map.delete(where, :host), more}
       end
 
-    run_opts = run_opts ++ st.job.opts
+    run_opts = run_opts ++ opts.sync ++ st.job.opts
     spec = %{where: where, worktree: worktree, argv: argv, opts: run_opts}
     if st.follow, do: Follow.job(st.follow, st.run, id, spec)
     me = self()

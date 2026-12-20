@@ -3122,6 +3122,14 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   whose git fails a step refuses the sync: no run starts in a copy whose head and index are not
   its sync's (`Copy.tla`, StartsOnCheckout). An index git cannot write as a tree, as in a merge
   with conflicts, refuses the sync (`{:index, status, output}`).
+  A sync has a bound, its `:sync_timeout` (60 s by default). A copy with no sync completed on
+  its host, the same new copy as an eviction's (no last use, `Copies.first?/2`), has a longer
+  one, `:first_sync_timeout`, since its push sends every object and its rsync every file
+  (F-711). `Held.ready/4` reads it once it holds the turn and gives every tree of the run the
+  same bound. A first sync that was cut sets no last use, so the next one is first too. The
+  surface's config sets both per instance for runs on another host, `sync_bound: %{usual:
+  60_000, first: 240_000}` by default; `first` is at most 240 s, so the wrapper's ask, which
+  runs 300 s past its job's timeout, still holds the sync, its lock wait and the start.
   A copy is removed with its worktree, by the sweep that removed the tree (F-323, "The
   worktree"), and so are the copies of the git worktrees nested in it, `<name>+…` (F-460). A
   copy nested in a checkout, `+checkout+…`, has no sweep of its own, since Claude Code removes

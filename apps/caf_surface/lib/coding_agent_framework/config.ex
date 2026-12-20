@@ -568,6 +568,17 @@ defmodule CodingAgentFramework.Config do
         ...>   user: "me", restart_wait: :infinity)
         {:refused, {:bad, :restart_wait}}
 
+  - `sync_bound`: ms each sync of a run on another host may take before it is refused (F-711,
+    `Runs.Plug`), `%{usual: 60_000, first: 240_000}` by default. `first` bounds a sync to a
+    copy with no sync completed on its host yet, which sends every object and file; `usual`
+    bounds every other. Each is a positive integer, `usual` at most `first`, and `first` at most
+    `Runs.first_sync_timeout/0`, which the wrapper's ask outlasts; `:infinity` is refused.
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me", sync_bound: %{usual: 60_000, first: :infinity})
+        {:refused, {:bad, :sync_bound}}
+
   - `undeclared_cues`: what becomes of a cue whose topic no part declares it writes
     (`CodingAgentFramework.Cues.notify/3`): `:route` by default, handed on as any other, or
     `:raise`, which the framework's own tests set, so a part that writes such a topic fails
@@ -620,7 +631,8 @@ defmodule CodingAgentFramework.Config do
     :repo_acts,
     :permission_modes,
     :claude_settings,
-    :claude_settings_by_kind
+    :claude_settings_by_kind,
+    :sync_bound
   ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
   # settings schema: compact at 300k tokens of context, not the model's own point; the word
@@ -685,6 +697,7 @@ defmodule CodingAgentFramework.Config do
     press_see: 10_000,
     agents: true,
     restart_wait: 5_000,
+    sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
     undeclared_cues: :route
   ]
 
@@ -798,6 +811,9 @@ defmodule CodingAgentFramework.Config do
 
       not match?(n when is_integer(n) and n > 0, Map.get(fields, :restart_wait, 5_000)) ->
         {:refused, {:bad, :restart_wait}}
+
+      not sync_bound?(Map.get(fields, :sync_bound, %{usual: 1, first: 1})) ->
+        {:refused, {:bad, :sync_bound}}
 
       not user?(fields, agents?) ->
         {:refused, {:bad, :user}}
@@ -1380,6 +1396,14 @@ defmodule CodingAgentFramework.Config do
   end
 
   # The longest home a tree's sockets fit in: a tree that runs agents runs `Services` too.
+  # F-711: a first sync longer than the wrapper's ask allows would be cut there, not refused.
+  defp sync_bound?(%{usual: usual, first: first} = bound) when map_size(bound) == 2,
+    do:
+      is_integer(usual) and usual > 0 and is_integer(first) and first >= usual and
+        first <= Runs.first_sync_timeout()
+
+  defp sync_bound?(_bound), do: false
+
   defp max_home(true), do: min(@max_home, @socket - @services_around)
   defp max_home(false), do: @max_home
 

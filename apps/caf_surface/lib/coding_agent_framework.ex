@@ -1868,7 +1868,10 @@ defmodule CodingAgentFramework do
              # Started after it, so looked up at each run (F-354).
              drain: fn -> pid.(:runs_drain) end,
              # Each run on another host is a row it follows through restarts (F-456).
-             follow: fn -> pid.(:runs_follow) end
+             follow: fn -> pid.(:runs_follow) end,
+             # The instance's sync bounds, a first sync's apart (F-711).
+             sync_timeout: c.sync_bound.usual,
+             first_sync_timeout: c.sync_bound.first
            ] ++ runs_pool(w)
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]

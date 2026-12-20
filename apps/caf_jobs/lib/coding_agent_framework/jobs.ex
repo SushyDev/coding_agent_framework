@@ -306,7 +306,9 @@ defmodule CodingAgentFramework.Jobs do
   @doc """
   Runs `argv` as job `id` (a socket name: letters, digits, `-`, `_`) in the copy `where` names
   of `worktree`. Options: `:timeout` (ms), the job's, kept on the host and the call's deadline;
-  `:sync_timeout` and `:lock_wait` (ms) for the sync; `:start_timeout` (ms) for dtach's reply;
+  `:sync_timeout` and `:lock_wait` (ms) for the sync, and `:first_sync_timeout` (ms) for a sync
+  to a copy with none completed on its host (`Copies.Held.ready/4`, F-711); `:start_timeout`
+  (ms) for dtach's reply;
   `:env`, the job's whole environment as `{name, value}` pairs; `:reaper`; `:interval` (ms)
   between reads that failed; `:log_bytes`, the tail's size; `:fetch`, the paths to bring back,
   relative to the worktree. The fetch's rsync has the sync's timeout and lock wait. With a
