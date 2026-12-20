@@ -122,4 +122,24 @@ defmodule CodingAgentFramework.IntakeDrainTest do
     assert [%{hold: "passed"}] = rows(db)
     assert %{status: 200, resp_body: ""} = Task.await(task)
   end
+
+  # F-721: the reopen runs after the child's start, so an `Intake` that answers late never fails
+  # the start; a caller meanwhile reads an explicit timeout, and the reopen runs when read.
+  test "the drain's child starts while its Intake answers past the reopen's bound",
+       %{start: start} do
+    test = self()
+    intake = start.([])
+    :ok = :sys.suspend(intake)
+    child = {Intake.Drain, intake: intake, timeout: 100, notify: &send(test, &1)}
+
+    {:ok, sup} = Supervisor.start_link([child], strategy: :one_for_one)
+    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, 5_000
+    assert {:unknown, {:timeout, 100}} = Intake.reopen(intake, timeout: 100)
+
+    :ok = :sys.resume(intake)
+    assert {:ok, :open} = Intake.reopen(intake)
+    assert [{_, drain, _, _}] = Supervisor.which_children(sup)
+    assert Process.alive?(drain)
+    :ok = Supervisor.stop(sup)
+  end
 end

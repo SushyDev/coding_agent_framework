@@ -10,11 +10,18 @@ defmodule CodingAgentFramework.Scheduler.Drain do
   `Scheduler`, has no queued wrapper open and need not wait its bound for one. A lease granted
   before is untouched. It traps exits, so `terminate/2` runs when its supervisor stops it.
 
-  When it starts it calls `Scheduler.reopen/1`: a drain that ran because a part before it
-  restarted ends with that restart.
+  Right after it starts it calls `Scheduler.reopen/1`: a drain that ran because a part before it
+  restarted ends with that restart. The call runs in `handle_continue/2`, not in `init/1`
+  (F-721): a `Scheduler` that is slow to answer, as at a start under load while its first check
+  asks each lease's owner, never fails the tree's start. A new `Scheduler` does not drain, so at
+  a tree's start nothing waits on the reopen. A `Scheduler` that kept running through this
+  child's stop refuses each request with no lease yet `{:stopping, nil}` until it reads the
+  reopen. A reopen that timed out stays in the `Scheduler`'s mailbox and runs when read; any
+  answer other than `{:ok, :open}` is logged.
 
-  Options: `scheduler:` (the `Scheduler`) and `timeout:` (ms the drain's call waits, 2,000 by
-  default). The supervisor's `shutdown` for it must be above `timeout:`.
+  Options: `scheduler:` (the `Scheduler`), `timeout:` (ms each call waits, 2,000 by default)
+  and `notify:` (called with `{:reopen, outcome}`, the reopen's answer, once it is known; by
+  default nothing). The supervisor's `shutdown` for it must be above `timeout:`.
 
       children = [
         {CodingAgentFramework.Scheduler, db: "/srv/caf/caf.db", host: "laptop",
@@ -42,13 +49,25 @@ defmodule CodingAgentFramework.Scheduler.Drain do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
-    scheduler = Keyword.fetch!(opts, :scheduler)
-    timeout = Keyword.get(opts, :timeout, @timeout)
 
-    case Scheduler.reopen(scheduler, timeout: timeout) do
-      {:ok, :open} -> {:ok, %{scheduler: scheduler, timeout: timeout}}
-      other -> {:stop, {:reopen, other}}
-    end
+    s = %{
+      scheduler: Keyword.fetch!(opts, :scheduler),
+      timeout: Keyword.get(opts, :timeout, @timeout),
+      notify: Keyword.get(opts, :notify, fn _ -> :ok end)
+    }
+
+    {:ok, s, {:continue, :reopen}}
+  end
+
+  @impl true
+  def handle_continue(:reopen, s) do
+    outcome = Scheduler.reopen(s.scheduler, timeout: s.timeout)
+
+    if outcome != {:ok, :open},
+      do: Logger.warning("caf: the scheduler's reopen at a start: #{inspect(outcome)}")
+
+    s.notify.({:reopen, outcome})
+    {:noreply, s}
   end
 
   @impl true
