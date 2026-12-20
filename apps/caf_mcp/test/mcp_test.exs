@@ -35,8 +35,13 @@ defmodule CodingAgentFramework.MCPTest do
       send(test, {:start_opts, branch, opts})
       answer = %{id: 9, name: "app-" <> String.replace(branch, "/", "-"), brief_uuid: "b9"}
 
+      # A start of `unit/bound` writes its row, the claim of its name (F-708), then answers
+      # unknown at its bound, as `Delegates.start_delegate/7`'s call does at its 300 s.
+      if branch == "unit/bound", do: opts[:claimed].(9, answer.name)
+
       # A start of `unit/limited` waits for a usage limit's reset, whatever `wait` (F-196).
       cond do
+        branch == "unit/bound" -> {:unknown, {:timeout, 300_000}}
         branch == "unit/queued" and opts[:wait] == false -> {:ok, Map.put(answer, :queued, 2)}
         branch == "unit/limited" -> {:ok, Map.put(answer, :waiting, 1_800_000_000)}
         true -> {:ok, answer}
@@ -717,6 +722,32 @@ defmodule CodingAgentFramework.MCPTest do
     assert Operator.start_delegate(operator, "app-main", "app", "unit/one", "opus", "Go.",
              model: "haiku"
            ) == {:refused, {:bad, {:option, :model}}}
+  end
+
+  # F-708 (`Later.tla`): an agent's start answers once its row claims the name, and its outcome,
+  # here unknown at the start's bound, is the call's one message under its key. With `wait: true`
+  # the same outcome is the answer, and no message follows.
+  test "an agent's start answers at its claim; an unknown at its bound is its message", ctx do
+    %{mcp: mcp, tokens: t} = ctx
+    args = %{"project" => "app", "branch" => "unit/bound", "model" => "opus", "brief" => "Go."}
+
+    assert %{
+             "ok" => %{
+               "delegate" => "app-unit-bound",
+               "act" => 9,
+               "call" => call,
+               "outcome" => "message"
+             }
+           } = tool(mcp, t["app-main"], "start_delegate", args)
+
+    key = "mcp-call:#{call}"
+    assert_receive {:notify, "app-main", text, ^key}
+    assert text == ~s(Outcome of your start_delegate call #{call}: {"unknown":["timeout",300000]})
+
+    assert tool(mcp, t["app-main"], "start_delegate", Map.put(args, "wait", true)) ==
+             %{"unknown" => ["timeout", 300_000]}
+
+    refute_received {:notify, _, _, _}
   end
 
   # F-170, Team.tla's ForcedByOperator: the forced end is the operator's alone, a row in Acts

@@ -1951,8 +1951,10 @@ defmodule CodingAgentFramework.SurfaceTest do
   defp ok(nil), do: nil
   defp ok(value), do: {:ok, value}
 
-  defp args(branch),
-    do: %{"project" => "app", "branch" => branch, "model" => "opus", "brief" => "Go."}
+  # A start that holds the call for its outcome (F-708): the lines after it read its row.
+  defp args(branch) do
+    %{"project" => "app", "branch" => branch, "model" => "opus", "brief" => "Go.", "wait" => true}
+  end
 
   # The delegate's name from a start the next lines rely on (F-331). A start whose lease queued,
   # or that waits at a usage limit, answers `{:ok, _}` before its Sessions row exists, so it

@@ -427,6 +427,18 @@ second message. The operator's calls answer their outcome as before, since no me
 the operator. An extension's tool opts in with `later`, a function of the args. A plain
 `records` read stays synchronous.
 
+An agent's `start_delegate` takes the same path (F-708). Over the 7 days to 2026-12-19 it had
+2601 calls, 8 s at the median and 300 s at the 95th percentile, 24.8 hours of blocked turns.
+178 of them hit the start's 300 s bound and answered `unknown{timeout}`. Its point is the write
+of its `starting` row, the claim of the delegate's name: `Delegates.start_delegate/7` calls
+its `claimed:` with the row's id and the name, before the lease and the launch. The call then
+answers `ok{delegate, act, call, outcome: message}`, `act` the row's id. Its message carries
+the start's answer as before: `ok{delegate}` once started (with `queued` or `waiting`, whose
+own outcome still comes later as a notice), the refusal, or `unknown` with its reason, such as
+`{timeout, 300000}` at the start's bound. A refusal before the row, such as a bad argument, the
+cap or a delegate already running, is the call's answer. `wait: true` holds the call for the
+outcome, as before, and so does the operator's start.
+
 **The verbs are the model's monitor** (decided). Each verb's act is legal only in the states the
 spec's transitions allow it from: a `resume` of a delegate that is running, a `message`
 along no edge, an `end` before the report is handed, a `delegate` under a parent that ended.
@@ -5057,7 +5069,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
 | `tidy_worktrees(scope, dry, cap)` | the operator | one tidy pass over the worktrees: removes a tree that is clean, unused, and landed or pushed, with no release; dry by default (F-689) |
 | `unit_git(op, force_with_lease, agent)` | any agent, on its own branch and tree; `remove_worktree` also a parent on its ended delegate's | `push` (with a lease on the sha caf last recorded), `sync` (fetch and rebase onto trunk, refused dirty), `remove_worktree` (the tidy checks); each an act (F-696) |
-| `start_delegate(…)` | main session | starts a delegate and answers at once; the report arrives later as a message ("The delegate protocol") |
+| `start_delegate(…)` | main session | starts a delegate and answers at once, once its row claims the name; the start's outcome comes as a message (F-708, "A call that answers at once") and the report later as a message ("The delegate protocol"); `wait: true` holds the call for the outcome |
 | `run_delegate(…, timeout)` | main session | starts a delegate and holds the call for its report, up to `timeout`, for short work; at the timeout it answers `{:unknown, :timeout}` with the delegate's name, and the report then arrives as a message, as `start_delegate`'s does |
 | `start_main(project, name, brief)` | main session | starts a main session of a project under a name not in use |
 | `run(host, argv, timeout, opts)` | main session, delegate | runs a job in a copy of the caller's worktree on `host`, and answers its exit code and the end of its log, or `{:unknown, :timeout}` once it ended it; after the job ends, the paths `fetch:` names, and only those, are copied by rsync from the copy into the caller's worktree |
