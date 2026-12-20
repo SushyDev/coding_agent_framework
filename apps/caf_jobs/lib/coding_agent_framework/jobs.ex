@@ -386,6 +386,12 @@ defmodule CodingAgentFramework.Jobs do
   variables, its prefix, its drop and the sweep are as any clone's. Half of it, paths with no
   command or a command with no paths, is `{:refused, {:bad, :db}}`.
 
+  Either shape may add `when: :host_has_server` (F-713, `Clone.tla`'s shape Hosts), for a pool
+  job whose grant may name a host with no server: there, the server's file not being there,
+  the job runs with no clone and none of the variables below, so its own config reads its
+  database elsewhere or does without. On a host with a server it is as without `when`. Any
+  other answer of the host's read refuses it as it refuses any `db:`.
+
   The job also gets `CAF_DB_PREFIX` (F-408): `caf_<instance>_x<hash>_`, 23 bytes, the hash
   the first 8 hex digits of a SHA-256 of `id`. It connects as the server's one role, its
   bootstrap superuser, so it may make and drop databases; one it makes for itself (a fresh
@@ -405,7 +411,7 @@ defmodule CodingAgentFramework.Jobs do
   same way, by the job's id for a clone, and none is made again. Before any row, a shape it
   cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
   paths}}}`. After the sync, nothing having run: `{:refused, {:db, :no_server}}` (the entry
-  names no file, or the host has none), `{:refused, {:db, :template_busy}}` (another run builds
+  names no file, or the host has none; never for `when: :host_has_server`), `{:refused, {:db, :template_busy}}` (another run builds
   the template now: decided, it is refused at once, not waited for), `{:refused, {:db,
   {:migrate, status, tail}}}`, `{:refused, {:db, {:clone, output}}}`, or `{:unknown, {:db,
   reason}}` when the host did not answer a step; the row is then `refused`.
@@ -1125,7 +1131,7 @@ defmodule CodingAgentFramework.Jobs do
   # template0: no build, and no template's lock or comment.
   defp database(_jobs, _config, _ctx, _job, {nil, _digest}, _opts), do: {:ok, []}
 
-  defp database(jobs, config, ctx, {id, where}, {%{template: []}, nil}, _opts) do
+  defp database(jobs, config, ctx, {id, where}, {%{template: []} = db, nil}, _opts) do
     {:ok, name} = Database.clone_name(config.instance, id)
 
     with {:ok, {server, _}} <- server(config, where.host, @call),
@@ -1133,7 +1139,7 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.clone(ctx, server, name, :empty, @call) do
       {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
     else
-      other -> refuse_start(jobs, ctx, id, other)
+      other -> not_cloned(jobs, ctx, id, db, other)
     end
   end
 
@@ -1155,8 +1161,17 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.clone(ctx, server, name, tpl, @call) do
       {:ok, Database.env(server, name, Database.prefix(config.instance, id))}
     else
-      other -> refuse_start(jobs, ctx, id, other)
+      other -> not_cloned(jobs, ctx, id, db, other)
     end
+  end
+
+  # F-713, Clone.tla's Skip: a conditional database on a host with no server is no database,
+  # with no clone and no variable. The host's read comes first, so nothing of it was made. Any
+  # other answer, an unanswered read among them, refuses the job: it does not say there is none.
+  defp not_cloned(jobs, ctx, id, db, answer) do
+    if answer == {:refused, {:db, :no_server}} and Database.conditional?(db),
+      do: {:ok, []},
+      else: refuse_start(jobs, ctx, id, answer)
   end
 
   # The host's server, from the file its entry names (`postgres:`); none named, it has none.
@@ -1944,12 +1959,14 @@ defmodule CodingAgentFramework.Jobs do
   # a process that is gone (Clone.tla's TemplateKeptWhileUsed). A host that does not answer is
   # swept at the next start.
   defp sweep(s) do
-    rows = Map.new(Table.all(s.db), &{&1.id, &1.state})
+    all = Table.all(s.db)
+    rows = Map.new(all, &{&1.id, &1.state})
     now = System.os_time(:millisecond)
 
+    # F-713: only a row that names a clone was given its prefix, so only it keeps the prefix.
     open =
-      for {id, state} <- rows,
-          state in @open,
+      for %{id: id, state: state, clone: clone} <- all,
+          state in @open and is_binary(clone),
           into: MapSet.new(),
           do: Database.prefix(s.config.instance, id)
 

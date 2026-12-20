@@ -82,7 +82,8 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     `Scheduler` grants, so it names no `host`. A pool entry may name `db`, the database its run
     is cloned from (F-372): `template`, the paths, relative to the checkout, whose contents key
     the template, and `migrate`, the argv that builds it, its program an absolute path. Both
-    empty lists ask for an empty database of the run's own, with no migrations (F-411). A
+    empty lists ask for an empty database of the run's own, with no migrations (F-411).
+    `"when": "host_has_server"` makes it only on a granted host with a server (F-713). A
     `pool` that is not a boolean is `{key, :not_a_boolean}`, and a `db` key that is not a list
     of strings `{key, :not_a_list}`; `Runs.heavy/1` refuses `pool` with `host` as
     `:pool_and_host`, and a `db` without `pool`, with an absolute path or a relative program,
@@ -183,7 +184,7 @@ defmodule CodingAgentFramework.Example.ConfigFile do
         )
   @heavy ~w(match class host forwards needs name pool db)
   # A pool entry's database (F-372, F-388).
-  @db ~w(template migrate)
+  @db ~w(template migrate when)
   # A run's needs (F-369): each key's atom.
   @needs Map.new(~w(os host whole cores mem_per_core has)a, &{Atom.to_string(&1), &1})
   @forward ~w(unix tcp env)
@@ -560,8 +561,14 @@ defmodule CodingAgentFramework.Example.ConfigFile do
     with :ok <- known(db, @db, at <> "."),
          {:ok, template} <- strings(db, "template", at <> "."),
          {:ok, migrate} <- strings(db, "migrate", at <> "."),
-         do: {:ok, %{template: template, migrate: migrate}}
+         do: {:ok, db_when(Map.get(db, "when"), %{template: template, migrate: migrate})}
   end
+
+  # F-713: the one word `when` takes is an atom; any other value stays as it is, for
+  # `Runs.heavy/1` to refuse as `:db`.
+  defp db_when(nil, db), do: db
+  defp db_when("host_has_server", db), do: Map.put(db, :when, :host_has_server)
+  defp db_when(other, db), do: Map.put(db, :when, other)
 
   defp strings(map, key, at) do
     case Map.get(map, key) do

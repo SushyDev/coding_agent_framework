@@ -528,7 +528,9 @@ defmodule CodingAgentFramework.Runs do
   An entry with `pool: true` and no `host:` is a pool entry (F-388): its runs go to the host the
   `Scheduler`'s pool grant names by its `needs:`. It may carry `db:`, its job's database as
   `Jobs.run/6` takes it (`%{template: paths, migrate: argv}`, F-372, or `%{template: [],
-  migrate: []}` for an empty one, F-411), checked by `Jobs.Database.check/1`.
+  migrate: []}` for an empty one, F-411), checked by `Jobs.Database.check/1`. With `when:
+  :host_has_server` (F-713) it applies only on a granted host with a server, so the entry
+  needs no `has:` label of one: a run granted a host without makes no database.
 
   Answers `{:ok, [entry]}` (`t:entry/0`), `hosts` a list, or nil for none, `forwards` a list,
   empty for none, `match` the pattern compiled anchored, `needs` with every default. A list
@@ -571,6 +573,12 @@ defmodule CodingAgentFramework.Runs do
       {:refused, {:bad, :heavy, {:host, 1}}}
       iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :slow}])
       {:refused, {:bad, :heavy, {:entry, 0}}}
+      iex> {:ok, [%{db: %{when: :host_has_server}}]} =
+      ...>   CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, pool: true,
+      ...>     db: %{template: [], migrate: [], when: :host_has_server}}])
+      iex> CodingAgentFramework.Runs.heavy([%{match: "^x", class: :heavy, pool: true,
+      ...>   db: %{template: [], migrate: [], when: :sometimes}}])
+      {:refused, {:bad, :heavy, {:db, 0}}}
   """
   @spec heavy(term) ::
           {:ok, [entry]}
