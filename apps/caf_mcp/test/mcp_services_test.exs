@@ -31,6 +31,7 @@ defmodule CodingAgentFramework.MCPServicesTest do
     ]
 
     grants = Grants.new(fn -> tree end)
+    test = self()
     acts_db = Path.join(dir, "acts.db")
     acts = start_supervised!({Acts, db: acts_db, start_id: "t", host: "ws", instance: "s"})
 
@@ -49,7 +50,9 @@ defmodule CodingAgentFramework.MCPServicesTest do
          acts: acts,
          ended: fn _ -> false end,
          hosts: %{"ws" => %{programs: programs(), dir: Path.join(dir, "ws")}},
-         workstation: "ws"}
+         workstation: "ws",
+         tell: fn owner, text -> send(test, {:told, owner, text}) end,
+         follow_env: git}
       )
 
     mcp =
@@ -68,7 +71,7 @@ defmodule CodingAgentFramework.MCPServicesTest do
          transcripts: nil,
          place: fn agent -> {:ok, %{project: "app", name: agent, worktree: wt}} end,
          cap: 60_000,
-         tool_timeout: 600_000,
+         tool_timeout: 3_600_000,
          margin: 60_000,
          efforts: ~w(low medium high xhigh max)}
       )
@@ -79,7 +82,7 @@ defmodule CodingAgentFramework.MCPServicesTest do
         {a, JSON.decode!(File.read!(path))["mcpServers"]["caf"]["headers"]["x-caf-token"]}
       end
 
-    %{mcp: mcp, tokens: tokens, services: services, dir: dir, acts: acts}
+    %{mcp: mcp, tokens: tokens, services: services, dir: dir, acts: acts, wt: wt, git: git}
   end
 
   defp tool(c, agent, name, args) do
@@ -144,7 +147,10 @@ defmodule CodingAgentFramework.MCPServicesTest do
                  "state" => "running",
                  "restarts" => 0,
                  "port" => nil,
-                 "local" => nil
+                 "local" => nil,
+                 "follow" => nil,
+                 "served" => nil,
+                 "failed" => nil
                }
              ]
            }
@@ -266,6 +272,35 @@ defmodule CodingAgentFramework.MCPServicesTest do
     assert {:ok, [_]} = Acts.rows(c.acts, target: "service:db")
   end
 
+  defp git!(c, dir, args) do
+    git = ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t" | args]
+    {out, 0} = System.cmd(program!(:git), git, env: c.git, stderr_to_stdout: true)
+    String.trim(out)
+  end
+
+  # F-710: the follow options reach `Services.start/5`. The first prepare runs within the call,
+  # under an 11-minute bound, and `services` shows the branch and the commit it serves.
+  test "a service that follows a branch starts at its head, prepared, and is listed so", c do
+    origin = Path.join(c.dir, "origin.git")
+    git!(c, c.dir, ["init", "-q", "--bare", "-b", "main", origin])
+    File.write!(Path.join(c.wt, "page.txt"), "one\n")
+    git!(c, c.wt, ["add", "-A"])
+    git!(c, c.wt, ["commit", "-q", "-m", "one"])
+    git!(c, c.wt, ["remote", "add", "origin", origin])
+    git!(c, c.wt, ["push", "-q", "origin", "HEAD:main"])
+    head = git!(c, c.wt, ["rev-parse", "HEAD"])
+    marker = Path.join(c.dir, "prepared")
+    prepare = [program!(:bash), "-c", ~s(echo "$CAF_SERVICE_COMMIT" > "#{marker}")]
+    opts = %{"follow" => "main", "prepare" => prepare, "prepare_timeout" => 660_000}
+
+    assert %{"ok" => %{"state" => "running"}} = start(c, "app-fix", %{"opts" => opts})
+    assert File.read!(marker) == head <> "\n"
+
+    assert %{"ok" => [row]} = tool(c, "app-other", "services", %{})
+    assert %{"name" => "db", "follow" => "main", "served" => ^head, "failed" => nil} = row
+    assert [%{bound: 660_000}] = Services.list(c.services)
+  end
+
   test "bad arguments are refused before anything runs", c do
     bad = %{"refused" => ["bad", "args"]}
     bash = program!(:bash)
@@ -280,6 +315,14 @@ defmodule CodingAgentFramework.MCPServicesTest do
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => "x"}},
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"forward" => 0}}},
           {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"keep" => "yes"}}},
+          {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"follow" => 5}}},
+          {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"prepare" => "x"}}},
+          {"service_start", %{"name" => "db", "argv" => [bash], "opts" => %{"prepare" => [1]}}},
+          {"service_start",
+           %{"name" => "db", "argv" => [bash], "opts" => %{"prepare_timeout" => 0}}},
+          # The first prepare runs within the call: its bound stays under the tool timeout's.
+          {"service_start",
+           %{"name" => "db", "argv" => [bash], "opts" => %{"prepare_timeout" => 3_540_001}}},
           {"service_send", %{"name" => "db", "input" => 3}},
           {"service_wait", %{"name" => "db", "until" => %{"line" => 1}, "timeout" => 100}},
           {"service_wait", %{"name" => "db", "until" => "exit", "timeout" => 60_001}},

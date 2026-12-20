@@ -123,6 +123,8 @@ defmodule CodingAgentFramework.Services.FollowTest do
              Services.follow(c.services, "demo")
 
     assert row.pid != pid
+    assert_received {:told, "web-a", text}
+    assert text == "Service demo now serves #{second}."
     assert {:ok, _} = log(c, "serving #{second} two built=two")
     refute alive?(pid)
     assert {:ok, :current} = Services.follow(c.services, "demo")
