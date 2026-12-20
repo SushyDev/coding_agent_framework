@@ -60,6 +60,15 @@ defmodule CodingAgentFramework.Tracker do
   @spec cue(GenServer.server(), term) :: :ok
   def cue(tracker, cue), do: GenServer.cast(tracker, {:cue, cue})
 
+  @doc """
+  Hands the `Tracker` a reader's read mark, `%{topic: topic, read_at: at}` (`Reader.mark/3`):
+  the source was read at `at`, also when the read wrote nothing. It reads no table and sends no
+  `notify`; it only makes the source's age younger (`Fold.mark/3`, F-712). A reader gives it as
+  its `read_mark:` option. Never raises and never waits, also when no `Tracker` runs.
+  """
+  @spec read_mark(GenServer.server(), map) :: :ok
+  def read_mark(tracker, mark), do: GenServer.cast(tracker, {:read_mark, mark})
+
   @doc "What the `Tracker` reads, for `Cues`: every cue; one of no source's topic is dropped."
   @spec reads() :: %{topics: :all, cue: (pid, term -> :ok)}
   def reads, do: %{topics: :all, cue: &cue/2}
@@ -191,6 +200,11 @@ defmodule CodingAgentFramework.Tracker do
   def handle_cast({:cue, %{topic: topic}}, state), do: {:noreply, changed(state, topic, :all)}
   def handle_cast({:cue, _}, state), do: {:noreply, state}
 
+  def handle_cast({:read_mark, %{topic: topic, read_at: at}}, state),
+    do: {:noreply, %{state | fold: Fold.mark(state.fold, topic, at)}}
+
+  def handle_cast({:read_mark, _}, state), do: {:noreply, state}
+
   @impl true
   def handle_call({:view, kinds}, _from, state) do
     state = refresh(state)
@@ -224,7 +238,8 @@ defmodule CodingAgentFramework.Tracker do
   def handle_info({:flush, topic}, state),
     do: {:noreply, send_due(%{state | armed: MapSet.delete(state.armed, topic)}, topic)}
 
-  # Each source's newest read, which a read that changed no row does not cue.
+  # Each source's newest read that wrote, which a read that changed no row does not cue; a quiet
+  # reader's idle reads come as read marks instead (`read_mark/2`).
   defp refresh(state), do: Enum.reduce(Map.keys(state.sources), state, &changed(&2, &1, []))
 
   defp changed(state, topic, ids) do

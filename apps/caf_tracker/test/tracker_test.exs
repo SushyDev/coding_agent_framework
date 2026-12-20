@@ -2,7 +2,7 @@ defmodule CodingAgentFramework.TrackerTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias CodingAgentFramework.{Registry, TestHost, Tracker}
+  alias CodingAgentFramework.{Registry, Store, TestHost, Tracker}
   alias CodingAgentFramework.Registry.Table
   alias CodingAgentFramework.Tracker.{Fold, TableSource}
   alias Exqlite.Sqlite3
@@ -294,6 +294,58 @@ defmodule CodingAgentFramework.TrackerTest do
 
     :atomics.put(ref, 1, 2_500)
     assert {:ok, [{"registry:h:a", 2_500}, {"registry:h:x", :unread}]} = Tracker.behind(t, 1_000)
+  end
+
+  # F-712: a quiet table's `read_at` is its last change, so an idle account read fine showed as
+  # stale forever. The reader's read marks age its source from its last read instead. The test
+  # hands the Tracker each mark itself, so a later call is ordered after it.
+  test "an idle quiet source is not stale while its reader reads; one that stops is" do
+    dir = TestHost.test_dir()
+    File.mkdir_p!(Path.join(dir, "sessions"))
+    File.write!(Path.join(dir, "sessions/7.json"), ~s({"pid": 7, "sessionId": "s"}))
+    db = Path.join(dir, "r.db")
+    me = self()
+
+    reg = [
+      programs: TestHost.programs(),
+      host: TestHost.host(),
+      accounts: %{"a" => dir},
+      db: db,
+      read_mark: &send(me, {:mark, &1})
+    ]
+
+    # The last change was two minutes ago: one read, then its reads row set back.
+    {:ok, r} = Registry.start_link(reg)
+    {:ok, %{ids: [_]}} = Registry.read(r)
+    GenServer.stop(r)
+    {:ok, w} = Table.open(db)
+    Store.query(w, "UPDATE registry_reads SET read_at = read_at - 120000", [])
+    assert_receive {:mark, %{topic: "registry:test:a"}}
+
+    {ref, _} = clock()
+    now = fn -> System.os_time(:millisecond) + :atomics.get(ref, 1) end
+    src = [{TableSource, table: Table, db: db, host: "test", account: "a"}]
+    {:ok, t} = Tracker.start_link(sources: src, clock: now)
+    assert {:ok, [{"registry:test:a", age}]} = Tracker.behind(t, 60_000)
+    assert age >= 120_000
+
+    # An idle read writes nothing, and its mark makes the source fresh.
+    {:ok, r} = Registry.start_link(reg)
+    version = Store.query(w, "PRAGMA data_version", [])
+    assert {:ok, %{ids: []}} = Registry.read(r)
+    assert Store.query(w, "PRAGMA data_version", []) == version
+    assert_receive {:mark, %{topic: "registry:test:a", read_at: at} = mark}
+    Tracker.read_mark(t, mark)
+    assert {:ok, []} = Tracker.behind(t, 60_000)
+    {:ok, view} = Tracker.view(t)
+    assert %{age: age, read_at: old} = view[{"test", "a"}].sources["registry:test:a"]
+    assert age < 60_000 and old < at - 100_000
+
+    # The reader stops: no mark comes, and past the bound the source is stale again.
+    GenServer.stop(r)
+    :atomics.put(ref, 1, 61_000)
+    assert {:ok, [{"registry:test:a", age}]} = Tracker.behind(t, 60_000)
+    assert age > 60_000
   end
 
   # F-299's stand-in for a large writer's table: its rows in memory, read by id or whole.

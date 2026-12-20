@@ -33,8 +33,9 @@ defmodule CodingAgentFramework.Reader do
       newer `failed_at`) and `:all` (a function of the db and the filter that answers a
       source's read of `:all` in place of every row: the rows its views take, F-318).
     * optional `:quiet` (F-325): `true` when no one reads the time of a read that changed
-      nothing, so such a read writes nothing (`write/3`). `TmuxSampler`'s table does not give
-      it: `Recoveries` needs each sample's own `read_at`.
+      nothing, so such a read writes nothing (`write/3`), and its reader sends the time of each
+      read with `mark/3` (F-712). `TmuxSampler`'s table does not give it: `Recoveries` needs
+      each sample's own `read_at`.
     * a writer's table (F-120's new-2) gives `reads: nil`, `columns:` (its own, in order) and
       `scope: []`: it has no reads table, so its source reads it now, and `read_at` is the
       time of that read.
@@ -78,14 +79,42 @@ defmodule CodingAgentFramework.Reader do
   end
 
   @doc """
-  The common options of a reader's start: its `notify` (by default one that does nothing) and
-  its `interval` (nil: it reads only when called). With an interval, the first read is now.
+  The common options of a reader's start: its `notify` (by default one that does nothing), its
+  `read_mark` (a function `mark/3` calls, by default one that does nothing) and its `interval`
+  (nil: it reads only when called). With an interval, the first read is now.
   """
-  @spec loop(keyword) :: %{notify: (map -> term), interval: pos_integer | nil}
+  @spec loop(keyword) :: %{
+          notify: (map -> term),
+          read_mark: (map -> term),
+          interval: pos_integer | nil
+        }
   def loop(opts) do
     interval = Keyword.get(opts, :interval)
     if interval, do: send(self(), :tick)
-    %{notify: Keyword.get(opts, :notify, fn _ -> :ok end), interval: interval}
+    none = fn _ -> :ok end
+
+    %{
+      notify: Keyword.get(opts, :notify, none),
+      read_mark: Keyword.get(opts, :read_mark, none),
+      interval: interval
+    }
+  end
+
+  @doc """
+  Hands the reader's `read_mark` `%{topic: topic, read_at: at}` after a read of `topic`, also
+  one that wrote nothing (F-712). A quiet table's `read_at` is its last change, so this mark, in
+  memory, is how the `Tracker` knows the reader still reads (`Tracker.read_mark/2`). It is never
+  the data, and a mark lost (no `Tracker` runs) only makes a source look older.
+
+      iex> me = self()
+      iex> CodingAgentFramework.Reader.mark(%{read_mark: &send(me, &1)}, "registry:h:a", 5)
+      iex> receive do: (mark -> mark)
+      %{topic: "registry:h:a", read_at: 5}
+  """
+  @spec mark(%{read_mark: (map -> term)}, String.t(), integer) :: :ok
+  def mark(%{read_mark: read_mark}, topic, at) do
+    read_mark.(%{topic: topic, read_at: at})
+    :ok
   end
 
   @doc """
@@ -202,7 +231,8 @@ defmodule CodingAgentFramework.Reader do
   A table whose meta gives `quiet: true` writes nothing for a scope that was read before, has
   no changes, and whose reads row's columns besides `read_at` equal the stored ones (F-325).
   When no scope writes, no transaction is begun, so an idle read takes no write lock. Such a
-  table's `read_at` is the time of its first read or of the last one that changed something.
+  table's `read_at` is the time of its first read or of the last one that changed something;
+  its reader tells the time of every read with `mark/3` instead.
   """
   @spec write(meta, Store.db(), [{scope, [change], keyword}]) :: [map]
   def write(meta, db, writes) do

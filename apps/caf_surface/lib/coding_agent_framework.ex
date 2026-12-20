@@ -1731,7 +1731,11 @@ defmodule CodingAgentFramework do
     end
 
     notify_every = [notify: notify, interval: every]
-    read = [programs: p, db: db] ++ notify_every
+    # A quiet reader's read marks, so the `Tracker` ages its source from its last read, not its
+    # last change (F-712). A mark sent while no `Tracker` is registered is dropped by the cast.
+    tracker = {:via, Elixir.Registry, {names(c.instance), :tracker}}
+    marks = [read_mark: &Tracker.read_mark(tracker, &1)]
+    read = [programs: p, db: db] ++ notify_every ++ marks
 
     # One Registry and one Transcripts on the host, over every account: a move hides no agent.
     dirs = fn ->
@@ -1780,7 +1784,7 @@ defmodule CodingAgentFramework do
       {:inlet, fn _ -> {Inlet, tmux: w.tmux, see: c.press_see} end},
       {:stream,
        fn _ ->
-         {Stream, [programs: p, holder: w.holder, home: c.home, db: db] ++ notify_every}
+         {Stream, [programs: p, holder: w.holder, home: c.home, db: db] ++ notify_every ++ marks}
        end},
       # After `Stream`, whose rows give a headless session's readings and limit; a transcript's
       # limit it reads from `Transcripts`' table, on that reader's cues.
@@ -1793,6 +1797,7 @@ defmodule CodingAgentFramework do
           stream: {Stream, pid.(:stream)},
           transcripts_db: db,
           notify: notify,
+          read_mark: marks[:read_mark],
           interval: every}
        end},
       # Before every part that starts or resumes on an account, which reads its login first.
