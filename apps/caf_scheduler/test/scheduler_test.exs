@@ -932,13 +932,22 @@ defmodule CodingAgentFramework.SchedulerTest do
     {:ok, _} = Scheduler.request(first, req("held", :delegate, %{"seat" => 1}))
     :ok = stop_supervised(Scheduler)
 
-    stalled = fn key ->
-      send(test, {:asked, key, self()})
+    # Only the first ask stalls: the check asks a reclaimed live lease again as monitored.
+    {:ok, gate} = Agent.start_link(fn -> :stall end)
 
-      receive do
-        :go -> :live
-      after
-        10_000 -> :live
+    stalled = fn key ->
+      case Agent.get_and_update(gate, &{&1, :pass}) do
+        :pass ->
+          :live
+
+        :stall ->
+          send(test, {:asked, key, self()})
+
+          receive do
+            :go -> :live
+          after
+            10_000 -> :live
+          end
       end
     end
 
