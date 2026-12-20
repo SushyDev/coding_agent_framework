@@ -420,16 +420,37 @@ defmodule CodingAgentFramework.RepoActsTest do
   end
 
   test "a remote branch git refuses stops the repo's start", c do
-    assert {:error, _} =
-             start_supervised(
-               {RepoActs,
-                name: "kb",
-                repo: %{c.repo | remote_branch: "a..b"},
-                db: Path.join(c.dir, "repo.db"),
-                acts: c.ledger,
-                programs: TestHost.programs(),
-                reaper: nil}
-             )
+    assert {:error, {{:bad_remote_branch, "a..b"}, _}} =
+             start_bare(c, %{c.repo | remote_branch: "a..b"}, TestHost.programs())
+  end
+
+  # A slow git is not a wrong name: the start answers the timeout, not `bad_remote_branch`.
+  test "a branch check past the repo's timeout stops the start as unknown", c do
+    announced = Path.join(c.dir, "check-started")
+    git = Path.join(c.dir, "hanging-git")
+    sh = TestHost.program!(:sh)
+    sleep = TestHost.program!(:sleep)
+    File.write!(git, "#!#{sh}\necho started > '#{announced}'\nexec #{sleep} 60\n")
+    File.chmod!(git, 0o755)
+    programs = TestHost.programs(TestHost.host(), %{git: git})
+    timeout = TestHost.scaled(300)
+
+    assert {:error, {{:unknown, {:timeout, ^timeout}}, _}} =
+             start_bare(c, %{c.repo | timeout: timeout}, programs)
+
+    assert File.read!(announced) == "started\n"
+  end
+
+  defp start_bare(c, repo, programs) do
+    start_supervised(
+      {RepoActs,
+       name: "kb",
+       repo: repo,
+       db: Path.join(c.dir, "repo.db"),
+       acts: c.ledger,
+       programs: programs,
+       reaper: nil}
+    )
   end
 
   test "concurrent callers never get the same number", c do

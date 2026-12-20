@@ -6454,10 +6454,13 @@ The repo and its acts are the app's config, never the framework's code:
   with `-` is refused `:option`; every other word reaches the program as it is.
 - **One process per repo** (`CodingAgentFramework.RepoActs`, the part `{:repo_acts, name}`,
   before `MCP`) takes each call in turn and runs the turn in a task it does not link to, so it
-  still answers while an act runs and outlives a task that crashes. A turn first cleans the
+  still answers while an act runs and outlives a task that crashes. Its start checks
+  `remote_branch` with `git check-ref-format --branch` within `timeout`: git's refusal, exit
+  128, stops it `{:bad_remote_branch, branch}`, and a timeout or any other exit stops it
+  `{:unknown, why}` (F-733). A turn first cleans the
   checkout to `origin/<remote_branch>` as fetched: a left `index.lock` refuses the turn
   `{:refused, :checkout_locked}` and stays for a person to look at; a rebase or a merge left
-  over is aborted; then `git fetch -q origin`, `git checkout -f --detach`, `git reset --hard`
+  over is aborted, where exit 128 means nothing was left and any other exit ends the turn; then `git fetch -q origin`, `git checkout -f --detach`, `git reset --hard`
   and `git clean -ffd`. Every git runs with `core.hooksPath=/dev/null`. The fetch alone reaches
   the remote: it runs with the repo's `env` only (`env -i`), which the tree gives as the tool
   home's environment and devenv's `PATH`, as a workstation job's, and `GIT_TERMINAL_PROMPT=0`,
