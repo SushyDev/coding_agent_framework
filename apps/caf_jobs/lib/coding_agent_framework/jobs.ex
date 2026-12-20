@@ -64,8 +64,8 @@ defmodule CodingAgentFramework.Jobs do
   `run_ended` ("A run's fence" below); behind another run's job, it then runs. The placement's
   own check still refuses `copy_busy` where the grant does not see the copy: a lease released
   `host_lost` past the pool's bound while its row is still open, its end not yet read. That
-  refusal settles the owed rows at once (F-403), so the ask again most likely finds the copy
-  free: about one refusal, not one per ask until the next tick or cue.
+  refusal queues the settle of the owed rows (F-403; F-728, `host_work/1`), so an ask again
+  after that work ended most likely finds the copy free: about one refusal, not one per ask.
   Once the job runs, a wait on
   its host lasts at most `:lease_read` ms; while its host does not answer, its lease is read,
   and the job keeps its call until the lease is marked lost (`{:unknown, {:lost, fence}}`,
@@ -217,7 +217,7 @@ defmodule CodingAgentFramework.Jobs do
   "$k" -KILL -- "-$$"
   exit "$x"
   """
-  # How long a read made in `Jobs`' own process (its start, a cue) waits on the host.
+  # How long a read of `Jobs`' host work (its start's sweep, a settle) waits on the host.
   @settle_read 2_000
   @ended ~w(exited timedout canceled lost refused interrupted)
   # The ends read from the host: the job ran.
@@ -408,7 +408,8 @@ defmodule CodingAgentFramework.Jobs do
   sweeps each such host, only its own names: every clone and every prefix whose job is not
   open, every cut build, and every template no clone was made from for `:template_keep` that
   is not the one
-  last used of its project's `paths`. A new digest makes a new template and leaves the old one
+  last used of its project's `paths`. Until that sweep ended, a run is refused `{:refused,
+  :sweeping}` before anything of it is written, so the sweep never drops what a run makes. A new digest makes a new template and leaves the old one
   to that sweep. The names of before F-386 (`caf_job_<id>`, `caf_tpl_<digest>`) are swept the
   same way, by the job's id for a clone, and none is made again. Before any row, a shape it
   cannot read is `{:refused, {:bad, :db}}` and a path not there `{:refused, {:db, {:no_files,
@@ -441,7 +442,7 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- Database.check(db),
          :ok <- history_key(history),
          :ok <- run_name(run),
-         {:ok, config} <- call(jobs, :config),
+         {:ok, config} <- call(jobs, {:config, :run}),
          {:ok, beside} <- beside(config, where, Keyword.get(opts, :beside, [])),
          {:ok, digest} <- digest(db, config.instance, id, worktree),
          {:ok, ask} <- lease_request(config, id, where, opts),
@@ -581,7 +582,8 @@ defmodule CodingAgentFramework.Jobs do
       or setup `{:timeout, ms}`, `{:host, {:unknown, why}}`;
     * the pool: `{:placement, :host_away | :copy_busy | :held | {:unknown, why}}`, `{:lease,
       why}`, `{:fence, other}`, `{:start, :not_held}`;
-    * a sibling's sync refused for one of these, `{:beside, name, why}`.
+    * a sibling's sync refused for one of these, `{:beside, name, why}`;
+    * `Jobs`' start, whose sweep has not ended yet: `:sweeping`.
 
   `:final` for any other: a git or rsync step that failed with its own status (`{:sync, {:git,
   step, status, out}}`, `{:sync, {:status, status, out}}`), a setup step that failed (`{:exit,
@@ -598,6 +600,7 @@ defmodule CodingAgentFramework.Jobs do
       :wait
   """
   @spec refusal_class(term) :: :final | :wait
+  def refusal_class(:sweeping), do: :wait
   def refusal_class(why) when elem(why, 0) in [:turn_held, :cut, :turn, :copy_busy], do: :wait
   def refusal_class({:sync, why}), do: step_class(why)
   def refusal_class({:setup, _tree, why}), do: step_class(why)
@@ -727,6 +730,18 @@ defmodule CodingAgentFramework.Jobs do
   @doc "Every job's row, for a view or a test."
   @spec rows(GenServer.server()) :: [map] | {:unknown, term}
   def rows(jobs), do: call(jobs, :rows)
+
+  @doc """
+  `Jobs`' host work (F-728, `Job.tla`'s work): the one under way (`:sweep`, `:settle`, `{:drop,
+  id}`, or nil), those asked after it in order, and whether the start's sweep has ended. The
+  work reads and drops on the hosts in a process of its own, one at a time, and writes rows
+  through `Jobs`, so `Jobs` answers every read while a host is slow.
+
+      Jobs.host_work(jobs)
+      #=> {:ok, %{work: :settle, queued: [{:drop, "job-1f"}], swept: true}}
+  """
+  @spec host_work(GenServer.server()) :: {:ok, map} | {:unknown, term}
+  def host_work(jobs), do: call(jobs, :host_work)
 
   @doc """
   Job `id`'s row: `{:ok, row}`, `{:refused, {:no_job, id}}`, or `{:unknown, reason}` when `Jobs`
@@ -1610,6 +1625,9 @@ defmodule CodingAgentFramework.Jobs do
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
       s = Map.merge(s, %{on_end: Keyword.get(opts, :on_end), runners: %{}})
+      # Only a host with a server is swept: with none, runs go on at once.
+      swept = not Enum.any?(config.hosts, fn {_, host} -> is_map_key(host, :postgres) end)
+      s = Map.merge(s, %{work: nil, queued: [], swept: swept})
       {:ok, Map.merge(s, Reader.loop(opts)), {:continue, :start}}
     else
       {:error, reason} -> {:stop, {:dir, reason}}
@@ -1618,15 +1636,21 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   @impl true
-  def handle_continue(:start, s), do: {:noreply, s |> sweep() |> settle_owed()}
+  def handle_continue(:start, %{swept: true} = s), do: {:noreply, settle_owed(s)}
+  def handle_continue(:start, s), do: {:noreply, s |> host_work(:sweep) |> settle_owed()}
   def handle_continue(:settle, s), do: {:noreply, settle_owed(s)}
-  def handle_continue({:drop, id}, s), do: {:noreply, drop_clones(s, &(&1.id == id))}
+  def handle_continue({:drop, id}, s), do: {:noreply, drop(s, id)}
 
   @impl true
   def handle_cast(:cue, s), do: {:noreply, Skip.tick(__MODULE__, s, &settle_owed/1)}
 
   @impl true
   def handle_info(:tick, s), do: {:noreply, Reader.tick(__MODULE__, s, &{:ok, settle_owed(&1)})}
+
+  # The host work ended, whatever it read (Job.tla's WorkLive and WorkRead): the next one starts.
+  def handle_info({:DOWN, ref, :process, _, _}, %{work: %{ref: ref, item: item}} = s) do
+    {:noreply, next_work(%{s | work: nil, swept: s.swept or item == :sweep})}
+  end
 
   # The caller's process ended with its run under way: a row still `asked` sent nothing and is
   # interrupted, as after a restart; one starting or running is owed its end. Either way its
@@ -1677,11 +1701,50 @@ defmodule CodingAgentFramework.Jobs do
       else: Skip.call(state, fn -> handle_request(request, from, state) end)
   end
 
-  defp read?(request) when request in [:config, :rows], do: true
-  defp read?({kind, _key}) when kind in [:get, :history], do: true
+  defp read?(request) when request in [:config, :rows, :host_work], do: true
+  defp read?({kind, _key}) when kind in [:get, :history, :config], do: true
   defp read?(_request), do: false
 
   defp handle_request(:config, _from, s), do: {:reply, {:ok, s.config}, s}
+
+  # Clone.tla's Restart: a run first asks for the config, and none is given it before the
+  # start's sweep ended, so the sweep never drops a clone or a build a run of this life makes.
+  defp handle_request({:config, :run}, _from, %{swept: false} = s),
+    do: {:reply, {:refused, :sweeping}, s}
+
+  defp handle_request({:config, :run}, _from, s), do: {:reply, {:ok, s.config}, s}
+
+  defp handle_request(:host_work, _from, s) do
+    work = s.work && s.work.item
+    {:reply, {:ok, %{work: work, queued: s.queued, swept: s.swept}}, s}
+  end
+
+  # A write of the host work (Job.tla's Record): taken only from the work this process runs now,
+  # and an end only on a row that holds none (`EndOnce`), so a late one applies once.
+  defp handle_request({:worked, id, fields}, {pid, _}, %{work: %{pid: pid}} = s) do
+    case Table.get(s.db, id) do
+      nil ->
+        {:reply, {:refused, {:no_job, id}}, s}
+
+      %{state: state} when is_map_key(fields, :state) and state in @ended ->
+        {:reply, {:refused, {:ended, state}}, s}
+
+      row ->
+        {:reply, write(s, fenced(Map.merge(row, fields), s.db)), s}
+    end
+  end
+
+  # The work dropped a row's clone: the row names none from then on.
+  defp handle_request({:dropped, id}, {pid, _}, %{work: %{pid: pid}} = s) do
+    case Table.get(s.db, id) do
+      nil -> {:reply, {:refused, {:no_job, id}}, s}
+      row -> {:reply, put_row(s, %{row | clone: nil}), s}
+    end
+  end
+
+  # From a work this process no longer runs: stale, dropped.
+  defp handle_request({:worked, _id, _fields}, _from, s), do: {:reply, {:refused, :stale}, s}
+  defp handle_request({:dropped, _id}, _from, s), do: {:reply, {:refused, :stale}, s}
   defp handle_request(:rows, _from, s), do: {:reply, Table.all(s.db), s}
   defp handle_request({:get, id}, _from, s), do: {:reply, Table.get(s.db, id), s}
   defp handle_request({:history, key}, _from, s), do: {:reply, History.of(s.db, key), s}
@@ -1824,7 +1887,7 @@ defmodule CodingAgentFramework.Jobs do
   end
 
   # Nothing of an `asked` row reached the host: it is interrupted, as at its caller's end. A row
-  # under way is owed, its cancel asked, and settled at once.
+  # under way is owed, its cancel asked, and its settle queued as the host work.
   defp handle_request({:cancel, id}, _from, s) do
     case Table.get(s.db, id) do
       nil ->
@@ -1900,27 +1963,71 @@ defmodule CodingAgentFramework.Jobs do
     end)
   end
 
-  # Reads each owed row's job on the host once, in this process, so its end is written by the
-  # one writer that hands it on. A row still live, or unread, waits for the next cue.
+  # The settle's part here, with no host: an end already written whose hand-on a crash cut is
+  # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
+  # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
-    for %{late: "owed"} = row <- Table.all(s.db) do
-      put = fn fields -> write(s, fenced(Map.merge(Table.get(s.db, row.id), fields), s.db)) end
+    for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
 
-      with {:ok, ctx} <- context_of(s.config, row.id, row, @settle_read, :reach) do
-        settle_row(ctx, row, @settle_read, put)
-        end_canceled(ctx, held_end(s, Table.get(s.db, row.id)), put)
-      end
-
-      # An end already written, whose hand-on a crash cut.
-      with %{late: "owed"} = now <- Table.get(s.db, row.id), do: write(s, now)
-    end
-
-    # A started job's end whose wake a restart or a refused tell left (F-576).
     for %{key: key, woke: nil, state: state, id: id} <- Table.all(s.db),
         is_binary(key) and state in @ended,
         do: wake(s, id)
 
-    drop_clones(s, fn _ -> true end)
+    host_work(s, :settle)
+  end
+
+  # A row that holds its end and names a clone has the clone dropped by the host work.
+  defp drop(s, id) do
+    case id && Table.get(s.db, id) do
+      %{clone: name, state: state} when is_binary(name) and state in @ended ->
+        host_work(s, {:drop, id})
+
+      _ ->
+        s
+    end
+  end
+
+  # F-728, Job.tla's WorkStart: the host work runs in a process of its own, linked so it ends
+  # with this one, so this process answers every read while a host is slow. One work at a time,
+  # in the order asked, as when this process did it: the start's sweep before any settle, and a
+  # settle's ends before its drops. A work asked while it is queued is queued once.
+  defp host_work(s, item) do
+    queued = if item in s.queued, do: s.queued, else: s.queued ++ [item]
+    next_work(%{s | queued: queued})
+  end
+
+  defp next_work(%{work: nil, queued: [item | rest]} = s) do
+    {jobs, config} = {self(), s.config}
+    pid = spawn_link(fn -> work(jobs, config, item) end)
+    %{s | work: %{pid: pid, ref: Process.monitor(pid), item: item}, queued: rest}
+  end
+
+  defp next_work(s), do: s
+
+  # The host work's body, in its own process: it reads rows from `Jobs` and writes through it.
+  defp work(jobs, config, :sweep), do: sweep(jobs, config)
+
+  # Reads each owed row's job on the host once; its end is written by `Jobs`, the one writer
+  # that hands it on. A row still live, or unread, waits for the next cue.
+  defp work(jobs, config, :settle) do
+    with rows when is_list(rows) <- call(jobs, :rows) do
+      for %{late: "owed"} = row <- rows do
+        put = &call(jobs, {:worked, row.id, &1})
+
+        with {:ok, ctx} <- context_of(config, row.id, row, @settle_read, :reach) do
+          settle_row(ctx, row, @settle_read, put)
+
+          with {:ok, now} <- row_of(jobs, row.id),
+               do: end_canceled(ctx, held_end(config, now, put), put)
+        end
+      end
+
+      with rows when is_list(rows) <- call(jobs, :rows), do: drop_clones(jobs, config, rows)
+    end
+  end
+
+  defp work(jobs, config, {:drop, id}) do
+    with {:ok, row} <- row_of(jobs, id), do: drop_clones(jobs, config, [row])
   end
 
   # The other row that names a clone and has the prefix of `id`, when `fields` name its clone.
@@ -1937,18 +2044,15 @@ defmodule CodingAgentFramework.Jobs do
   # Clone.tla's Drop (F-372, F-408): a row that holds its end has every database of its prefix
   # dropped, then its clone, and then names none. A drop the host did not answer is tried again
   # at the next settle.
-  defp drop_clones(s, which) do
-    for %{clone: name, state: state} = row <- Table.cloned(s.db),
-        state in @ended and which.(row) do
-      prefix = Database.prefix(s.config.instance, row.id)
+  defp drop_clones(jobs, config, rows) do
+    for %{clone: name, state: state} = row <- rows, is_binary(name) and state in @ended do
+      prefix = Database.prefix(config.instance, row.id)
 
-      with {:ok, {server, ctx}} <- server(s.config, row.host, @settle_read),
+      with {:ok, {server, ctx}} <- server(config, row.host, @settle_read),
            :ok <- Database.drop_prefix(ctx, server, prefix, @call),
            :ok <- Database.drop(ctx, server, name, @call),
-           do: put_row(s, %{Table.get(s.db, row.id) | clone: nil})
+           do: call(jobs, {:dropped, row.id})
     end
-
-    s
   end
 
   # Clone.tla's Restart: at its start, `Jobs` drops on each host with a server every build a
@@ -1956,12 +2060,15 @@ defmodule CodingAgentFramework.Jobs do
   # gone), and every template past `:template_keep` but the newest of its family (F-386). Only
   # its own instance's names,
   # and those of before F-386, which name no instance. Here alone a template is retired: no
-  # run of this `Jobs` is between its template and its clone yet, as each first asks this
-  # process for its config, and one of the process a restart ended writes its clone's name to
-  # a process that is gone (Clone.tla's TemplateKeptWhileUsed). A host that does not answer is
-  # swept at the next start.
-  defp sweep(s) do
-    all = Table.all(s.db)
+  # run of this `Jobs` is between its template and its clone yet, as each first asks `Jobs` for
+  # its config and is refused `:sweeping` until this ended, and one of the process a restart
+  # ended writes its clone's name to a process that is gone (Clone.tla's
+  # TemplateKeptWhileUsed). A host that does not answer is swept at the next start.
+  defp sweep(jobs, config) do
+    with all when is_list(all) <- call(jobs, :rows), do: sweep_hosts(config, all)
+  end
+
+  defp sweep_hosts(config, all) do
     rows = Map.new(all, &{&1.id, &1.state})
     now = System.os_time(:millisecond)
 
@@ -1970,17 +2077,17 @@ defmodule CodingAgentFramework.Jobs do
       for %{id: id, state: state, clone: clone} <- all,
           state in @open and is_binary(clone),
           into: MapSet.new(),
-          do: Database.prefix(s.config.instance, id)
+          do: Database.prefix(config.instance, id)
 
-    for {host, %{postgres: _}} <- s.config.hosts,
-        {:ok, {server, ctx}} <- [server(s.config, host, @settle_read)],
-        {:ok, found} <- [Database.orphans(ctx, server, s.config.instance, @settle_read)] do
+    for {host, %{postgres: _}} <- config.hosts,
+        {:ok, {server, ctx}} <- [server(config, host, @settle_read)],
+        {:ok, found} <- [Database.orphans(ctx, server, config.instance, @settle_read)] do
       old = found.legacy
 
       for build <- found.builds ++ old.builds, do: Database.drop(ctx, server, build, @call)
 
       for {prefix, ids} <- [
-            {"caf_#{s.config.instance}_job_", found.clones},
+            {"caf_#{config.instance}_job_", found.clones},
             {"caf_job_", old.clones}
           ],
           id <- ids,
@@ -1991,11 +2098,9 @@ defmodule CodingAgentFramework.Jobs do
           not MapSet.member?(open, prefix),
           do: Database.drop_prefix(ctx, server, prefix, @call)
 
-      for t <- Database.retire(found.templates, s.config.template_keep, now) ++ old.templates,
+      for t <- Database.retire(found.templates, config.template_keep, now) ++ old.templates,
           do: Database.drop_template(ctx, server, t, @call)
     end
-
-    s
   end
 
   # A running row whose cancel is asked: its job is ended on its host, then waited for there, and
@@ -2012,21 +2117,19 @@ defmodule CodingAgentFramework.Jobs do
   # F-465, `Pool.tla`'s `End` for any marked lease: an owed row has no waiter to read its
   # lease (its call gave up, or a restart cut it), so the settle reads it, and a lease a hold
   # marked `end` has its job's cancel asked here. A read that fails says nothing: the next
-  # settle reads again.
-  defp held_end(%{config: %{scheduler: scheduler}} = s, %{state: "running", cancel: nil} = row)
+  # settle reads again, as does a cancel `Jobs` did not write.
+  defp held_end(%{scheduler: scheduler}, %{state: "running", cancel: nil} = row, put)
        when scheduler != nil and is_integer(row.lease) and is_binary(row.host) do
-    case Scheduler.lease(scheduler, row.lease, timeout: @settle_read) do
-      {:ok, %{end_asked: why}} when is_binary(why) ->
-        row = %{row | cancel: "asked"}
-        :ok = write(s, row)
-        row
-
-      _unmarked_or_unread ->
-        row
+    with {:ok, %{end_asked: why}} when is_binary(why) <-
+           Scheduler.lease(scheduler, row.lease, timeout: @settle_read),
+         :ok <- put.(%{cancel: "asked"}) do
+      %{row | cancel: "asked"}
+    else
+      _unmarked_unread_or_unwritten -> row
     end
   end
 
-  defp held_end(_s, row), do: row
+  defp held_end(_config, row, _put), do: row
 
   # One read for the wrapper's record, then the cancel, checked against it in one shell.
   defp cancel_on_host(ctx, timeout) do

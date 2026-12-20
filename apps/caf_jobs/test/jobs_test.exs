@@ -64,6 +64,12 @@ defmodule CodingAgentFramework.JobsTest do
         #{program!(:sleep)} 0.02
       done & } ;;
     esac
+    # While `hold` exists, the read of a job's exit file waits, as on a slow host: `held` says
+    # it waits, and `cut` that the read's own bound ended it first (F-728).
+    case $cmd in *caf-exit*) [ -e "#{dir}/hold" ] && {
+      trap ': > "#{dir}/cut"; exit 143' TERM; : > "#{dir}/held"
+      while [ -e "#{dir}/hold" ]; do #{program!(:sleep)} 0.05; done; trap - TERM; } ;;
+    esac
     # A drop cuts a command under way too: its output stops, every process of it ends, as a
     # closed connection ends them, and ssh exits 255. Its tree is walked by parent pid, each
     # process stopped before its children are read; a process dtach holds has left the tree.
@@ -775,6 +781,32 @@ defmodule CodingAgentFramework.JobsTest do
     assert {:ok, %{state: "refused"}} = Jobs.settle(jobs, "jn")
     assert File.dir?(Path.join(c.dir, "ws/jobs/jn.exit.fence"))
     assert {:ok, %{state: "lost"}} = await(fn -> settled(jobs, "jt") end, scaled(5_000))
+  end
+
+  # F-728, Job.tla's ReadsAnswered: the settle reads an owed row's job on its host in a work of
+  # its own, so `Jobs` answers a read while that work waits on the host, and records the end the
+  # work read once the host answers.
+  test "ReadsAnswered: a read answers while the host work waits, and the end it read is recorded",
+       c do
+    stop_supervised!(Jobs)
+    {:ok, db} = Jobs.Table.open(Path.join(c.opts[:dir], "jobs.db"))
+    row = %{id: "jh", host: "box", project: "p", name: "w", state: "running", worktree: c.wt}
+    :ok = Jobs.Table.put(db, Map.put(row, :late, "owed"))
+    File.mkdir_p!(Path.join(c.dir, "box/jobs"))
+    File.write!(Path.join(c.dir, "box/jobs/jh.exit"), "3\n")
+    File.write!(Path.join(c.dir, "hold"), "")
+    jobs = start_supervised!({Jobs, c.opts})
+
+    held = fn -> if File.exists?(Path.join(c.dir, "held")), do: {:ok, :held} end
+    {:ok, :held} = await(held, scaled(5_000))
+    assert {:ok, %{work: :settle}} = Jobs.host_work(jobs)
+    assert {:ok, %{id: "jh", state: "running"}} = Jobs.read(jobs, "jh")
+    # The read answered before the work's own bound ended its wait on the host.
+    refute File.exists?(Path.join(c.dir, "cut"))
+
+    File.rm!(Path.join(c.dir, "hold"))
+    assert {:ok, %{job: "jh", end: {:exit, 3}}} = late(jobs)
+    assert {:ok, %{state: "exited", code: 3, late: "told"}} = Jobs.row(jobs, "jh")
   end
 
   defp settled(jobs, id) do

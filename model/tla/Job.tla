@@ -19,16 +19,31 @@
 (* Once its end was read, the host may remove the job's files: the row   *)
 (* is the only record of the end from then on.                            *)
 (*                                                                         *)
-(* Models: CodingAgentFramework.Jobs.start/6, read/2, cancel/2, and the   *)
-(* end's wake (`:on_end`), with CodingAgentFramework.Jobs.Table's live-key *)
+(* The host work (F-728): `Jobs` reads an owed row's job on its host in a *)
+(* process of its own, one such work at a time, so its own process        *)
+(* answers every read while a host is slow (`ReadsAnswered`). The work    *)
+(* sends what it read to `Jobs` as a message (`sent`), which `Jobs`       *)
+(* records only from the work it started in its current life, and only   *)
+(* on a row that holds no end: a result that arrives after a restart is   *)
+(* stale and dropped, and one that arrives late applies once (`OneEnd`).  *)
+(* A restart ends the work and cuts a read under way; a message already  *)
+(* sent is not taken back.                                                 *)
+(*                                                                         *)
+(* Models: CodingAgentFramework.Jobs.start/6, read/2, cancel/2, the       *)
+(* end's wake (`:on_end`), and the settle's host work (its worker and the  *)
+(* `:worked` write), with CodingAgentFramework.Jobs.Table's live-key      *)
 (* index. Left out: the copy, the lease, the fetch (Copy.tla,             *)
-(* Schedule.tla), and the queue (F-577).                                   *)
+(* Schedule.tla), the clone's drop (Clone.tla), and the queue (F-577).     *)
 (*                                                                         *)
 (* Break: "none" is the design. "TwoLive": the start checks the runners   *)
 (* in memory, not the table, so after a restart a running row's key is   *)
-(* free again. "LostEnd": the end read is kept in memory and written to  *)
-(* the row later, and a read answers from memory; a restart between the  *)
-(* two loses it, and the host, its files removed, reads `host_lost`.      *)
+(* free again. "LostEnd": the host removes the job's files once the work *)
+(* read them, before the row holds the end, and a read answers from the  *)
+(* message on its way; a restart makes it stale, and the host, its files *)
+(* removed, reads `host_lost`. "InProcess": the work runs in `Jobs`' own  *)
+(* process, as before F-728, so no read is answered while it waits on the *)
+(* host. "Unchecked": a result is recorded whatever life sent it and      *)
+(* whatever the row holds, so a late one ends the row a second time.      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -36,9 +51,10 @@ CONSTANTS
     Ids,          \* the job ids a start may make
     Keys,         \* the clients' keys
     MaxRestarts,  \* restarts of the framework
-    Break         \* "none", "TwoLive" or "LostEnd"
+    Readers,      \* the jobs a client may read, to keep the state count small
+    Break         \* "none", "TwoLive", "LostEnd", "InProcess" or "Unchecked"
 
-ASSUME Break \in {"none", "TwoLive", "LostEnd"}
+ASSUME Break \in {"none", "TwoLive", "LostEnd", "InProcess", "Unchecked"}
 
 Reasons == {"done", "failed", "timeout", "canceled", "host_lost", "not_run"}
 None == "none"
@@ -46,7 +62,8 @@ None == "none"
 VARIABLES
     row,       \* the table, durable: [state, key, reason, woke]
     runners,   \* in memory: the ids whose runner lives
-    cache,     \* in memory: an end read and not yet written (LostEnd only)
+    work,      \* in memory: the job the host work reads, or None
+    sent,      \* the work's results on their way to `Jobs`: <<job, end, life>>
     host,      \* the host: "idle", "running", "exit", "gone" (no exit file)
     hostEnd,   \* the exit file's end, once the host wrote one
     answered,  \* ghost: the ids a start answered
@@ -54,17 +71,21 @@ VARIABLES
     seen,      \* ghost: the ends a client read of each job
     mailbox,   \* Mailbox's keys `job:<id>:ended`, durable
     delivered, \* ghost: how many wakes reached each starter
+    asking,    \* the job a client asked to read and `Jobs` has not answered, or None
     restarts
 
-vars == <<row, runners, cache, host, hostEnd, answered, ends, seen, mailbox, delivered,
-          restarts>>
+vars == <<row, runners, work, sent, host, hostEnd, answered, ends, seen, mailbox, delivered,
+          asking, restarts>>
+
+Messages == Ids \X Reasons \X (0..MaxRestarts)
 
 Live(j) == row[j].state \in {"asked", "running"}
 
 Init ==
     /\ row = [j \in Ids |-> [state |-> None, key |-> None, reason |-> None, woke |-> FALSE]]
     /\ runners = {}
-    /\ cache = [j \in Ids |-> None]
+    /\ work = None
+    /\ sent = {}
     /\ host = [j \in Ids |-> "idle"]
     /\ hostEnd = [j \in Ids |-> None]
     /\ answered = {}
@@ -72,6 +93,7 @@ Init ==
     /\ seen = [j \in Ids |-> {}]
     /\ mailbox = {}
     /\ delivered = [j \in Ids |-> 0]
+    /\ asking = None
     /\ restarts = 0
 
 \* The one write of a row's end.
@@ -89,66 +111,97 @@ Start(k, j) ==
     /\ row' = [row EXCEPT ![j] = [state |-> "asked", key |-> k, reason |-> None, woke |-> FALSE]]
     /\ runners' = runners \cup {j}
     /\ answered' = answered \cup {j}
-    /\ UNCHANGED <<cache, host, hostEnd, ends, seen, mailbox, delivered, restarts>>
+    /\ UNCHANGED <<work, sent, host, hostEnd, ends, seen, mailbox, delivered, asking, restarts>>
 
 \* The runner sends the job, only while its row is still `asked`.
 Send(j) ==
     /\ j \in runners /\ row[j].state = "asked"
     /\ row' = [row EXCEPT ![j].state = "running"]
     /\ host' = [host EXCEPT ![j] = "running"]
-    /\ UNCHANGED <<runners, cache, hostEnd, answered, ends, seen, mailbox, delivered, restarts>>
+    /\ UNCHANGED <<runners, work, sent, hostEnd, answered, ends, seen, mailbox, delivered,
+                   asking, restarts>>
 
 \* The command exits, or the wrapper's timer ends it: the exit file holds its end.
 Finish(j, r) ==
     /\ host[j] = "running" /\ hostEnd[j] = None
     /\ host' = [host EXCEPT ![j] = "exit"]
     /\ hostEnd' = [hostEnd EXCEPT ![j] = r]
-    /\ UNCHANGED <<row, runners, cache, answered, ends, seen, mailbox, delivered, restarts>>
+    /\ UNCHANGED <<row, runners, work, sent, answered, ends, seen, mailbox, delivered, asking,
+                   restarts>>
 
 \* The host restarts under a running job: it ends with no exit file.
 HostDown(j) ==
     /\ host[j] = "running"
     /\ host' = [host EXCEPT ![j] = "gone"]
-    /\ UNCHANGED <<row, runners, cache, hostEnd, answered, ends, seen, mailbox, delivered,
-                   restarts>>
+    /\ UNCHANGED <<row, runners, work, sent, hostEnd, answered, ends, seen, mailbox, delivered,
+                   asking, restarts>>
 
 \* A cancel by id: an `asked` row sent nothing and ends at once; a running job is ended on its
 \* host, which writes `canceled` unless its own end came first.
 Cancel(j) ==
     \/ /\ row[j].state = "asked"
        /\ EndRow(j, "canceled")
-       /\ UNCHANGED <<runners, cache, host, hostEnd, answered, seen, mailbox, delivered,
-                      restarts>>
+       /\ UNCHANGED <<runners, work, sent, host, hostEnd, answered, seen, mailbox, delivered,
+                      asking, restarts>>
     \/ /\ row[j].state = "running" /\ host[j] = "running"
        /\ Finish(j, "canceled")
 
-\* `Jobs` reads the job dead on its host and writes its end to the row, once. The host may then
-\* remove the job's files. Under LostEnd the end is kept in memory only.
-ReadEnd(j) ==
-    /\ row[j].state = "running" /\ host[j] \in {"exit", "gone"} /\ cache[j] = None
+\* The settle starts the host work for a row owed its end: one work at a time. The work hands
+\* its result to `Jobs` by a call and waits for its answer, so no result of this life is still
+\* on its way when the next work starts. A work that reads its job live changes nothing, so
+\* only one that will read it dead is modeled; it may wait on the host for any time first.
+WorkStart(j) ==
+    /\ work = None /\ row[j].state = "running" /\ host[j] \in {"exit", "gone"}
+    /\ ~\E m \in sent : m[3] = restarts
+    /\ work' = j
+    /\ UNCHANGED <<row, runners, sent, host, hostEnd, answered, ends, seen, mailbox, delivered,
+                   asking, restarts>>
+
+\* The work reads the job dead on its host and sends the end to `Jobs`, named by the life that
+\* started the work. Under LostEnd the host may remove the job's files at once.
+WorkRead(j) ==
+    /\ work = j /\ host[j] \in {"exit", "gone"}
     /\ LET r == IF host[j] = "gone" THEN "host_lost" ELSE hostEnd[j] IN
-         IF Break = "LostEnd"
-            THEN /\ cache' = [cache EXCEPT ![j] = r]
-                 /\ UNCHANGED <<row, ends>>
-            ELSE /\ EndRow(j, r)
-                 /\ UNCHANGED cache
-    /\ host' \in {host, [host EXCEPT ![j] = "gone"]}
-    /\ UNCHANGED <<runners, hostEnd, answered, seen, mailbox, delivered, restarts>>
+         sent' = sent \cup {<<j, r, restarts>>}
+    /\ work' = None
+    /\ IF Break = "LostEnd"
+          THEN host' \in {host, [host EXCEPT ![j] = "gone"]}
+          ELSE UNCHANGED host
+    /\ UNCHANGED <<row, runners, hostEnd, answered, ends, seen, mailbox, delivered, asking,
+                   restarts>>
 
-\* LostEnd only: the end kept in memory reaches the row.
-Flush(j) ==
-    /\ cache[j] # None /\ row[j].state = "running"
-    /\ EndRow(j, cache[j])
-    /\ cache' = [cache EXCEPT ![j] = None]
-    /\ UNCHANGED <<runners, host, hostEnd, answered, seen, mailbox, delivered, restarts>>
+\* `Jobs` takes a result: the row's end, once, only from a work of its current life and only on
+\* a row that holds none. Any other result is stale and dropped. The host may then remove the
+\* job's files. Under Unchecked every result is recorded.
+Record(m) ==
+    /\ m \in sent
+    /\ sent' = sent \ {m}
+    /\ LET j == m[1] IN
+         IF Break = "Unchecked" \/ (m[3] = restarts /\ row[j].state = "running")
+            THEN /\ EndRow(j, m[2])
+                 /\ host' \in {host, [host EXCEPT ![j] = "gone"]}
+            ELSE UNCHANGED <<row, ends, host>>
+    /\ UNCHANGED <<runners, work, hostEnd, answered, seen, mailbox, delivered, asking,
+                   restarts>>
 
-\* The client reads the job by id: the row's end, or under LostEnd the one in memory.
-Read(j) ==
-    /\ j \in answered
-    /\ LET r == IF row[j].state = "ended" THEN row[j].reason ELSE cache[j] IN
-         /\ r # None
-         /\ seen' = [seen EXCEPT ![j] = @ \cup {r}]
-    /\ UNCHANGED <<row, runners, cache, host, hostEnd, answered, ends, mailbox, delivered,
+\* A client asks to read a job by id.
+Ask(j) ==
+    /\ j \in answered \cap Readers /\ asking = None
+    /\ asking' = j
+    /\ UNCHANGED <<row, runners, work, sent, host, hostEnd, answered, ends, seen, mailbox,
+                   delivered, restarts>>
+
+\* `Jobs` answers the read from the row, or under LostEnd also from a result on its way. Under
+\* InProcess its own process runs the work, so it answers only once the work is done.
+Answer(j) ==
+    /\ asking = j
+    /\ Break = "InProcess" => work = None
+    /\ asking' = None
+    /\ LET onItsWay == {m[2] : m \in {m \in sent : m[1] = j}}
+           r == IF row[j].state = "ended" THEN {row[j].reason}
+                ELSE IF Break = "LostEnd" THEN onItsWay ELSE {}
+       IN seen' = [seen EXCEPT ![j] = @ \cup r]
+    /\ UNCHANGED <<row, runners, work, sent, host, hostEnd, answered, ends, mailbox, delivered,
                    restarts>>
 
 \* The wake: a Mailbox message keyed by the job, stored once whatever the repeats.
@@ -156,51 +209,58 @@ Tell(j) ==
     /\ row[j].state = "ended" /\ ~row[j].woke
     /\ mailbox' = mailbox \cup {j}
     /\ delivered' = [delivered EXCEPT ![j] = IF j \in mailbox THEN @ ELSE @ + 1]
-    /\ UNCHANGED <<row, runners, cache, host, hostEnd, answered, ends, seen, restarts>>
+    /\ UNCHANGED <<row, runners, work, sent, host, hostEnd, answered, ends, seen, asking,
+                   restarts>>
 
 \* The row is marked woken once Mailbox took the message: no tell after it.
 Woken(j) ==
     /\ j \in mailbox /\ ~row[j].woke
     /\ row' = [row EXCEPT ![j].woke = TRUE]
-    /\ UNCHANGED <<runners, cache, host, hostEnd, answered, ends, seen, mailbox, delivered,
-                   restarts>>
+    /\ UNCHANGED <<runners, work, sent, host, hostEnd, answered, ends, seen, mailbox, delivered,
+                   asking, restarts>>
 
-\* A restart loses every runner and what is in memory. An `asked` row sent nothing: it ends
-\* `not_run` (interrupted). A running row stays, owed its end, read from the host later.
+\* A restart loses every runner, the work and the reads under way. An `asked` row sent nothing:
+\* it ends `not_run` (interrupted). A running row stays, owed its end, read from the host later.
+\* A result already sent is not taken back: it arrives stale.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
     /\ runners' = {}
-    /\ cache' = [j \in Ids |-> None]
+    /\ work' = None
+    /\ asking' = None
     /\ row' = [j \in Ids |->
                  IF row[j].state = "asked"
                     THEN [row[j] EXCEPT !.state = "ended", !.reason = "not_run"]
                     ELSE row[j]]
     /\ ends' = [j \in Ids |-> IF row[j].state = "asked" THEN ends[j] + 1 ELSE ends[j]]
-    /\ UNCHANGED <<host, hostEnd, answered, seen, mailbox, delivered>>
+    /\ UNCHANGED <<sent, host, hostEnd, answered, seen, mailbox, delivered>>
 
 \* A runner ends with its row's end read (or its call gave up): it is gone from memory.
 RunnerEnds(j) ==
     /\ j \in runners /\ row[j].state # "asked"
     /\ runners' = runners \ {j}
-    /\ UNCHANGED <<row, cache, host, hostEnd, answered, ends, seen, mailbox, delivered,
-                   restarts>>
+    /\ UNCHANGED <<row, work, sent, host, hostEnd, answered, ends, seen, mailbox, delivered,
+                   asking, restarts>>
 
 Next ==
     \/ \E k \in Keys, j \in Ids : Start(k, j)
     \/ \E j \in Ids :
-         \/ Send(j) \/ HostDown(j) \/ Cancel(j) \/ ReadEnd(j) \/ Flush(j) \/ Read(j)
-         \/ Tell(j) \/ Woken(j) \/ RunnerEnds(j)
+         \/ Send(j) \/ HostDown(j) \/ Cancel(j) \/ WorkStart(j) \/ WorkRead(j)
+         \/ Ask(j) \/ Answer(j) \/ Tell(j) \/ Woken(j) \/ RunnerEnds(j)
          \/ \E r \in {"done", "failed", "timeout"} : Finish(j, r)
+    \/ \E m \in sent : Record(m)
     \/ Restart
 
-\* The host's timer ends every job; `Jobs` reads every end, writes it, and tells it.
+\* The host's timer ends every job; `Jobs` reads every end, records it, tells it, and answers
+\* every read.
 Fairness ==
-    \A j \in Ids :
+    /\ \A m \in Messages : WF_vars(Record(m))
+    /\ \A j \in Ids :
         /\ WF_vars(Send(j))
         /\ WF_vars(Finish(j, "timeout"))
-        /\ WF_vars(ReadEnd(j))
-        /\ WF_vars(Flush(j))
+        /\ WF_vars(WorkStart(j))
+        /\ WF_vars(WorkRead(j))
+        /\ WF_vars(Answer(j))
         /\ WF_vars(Tell(j))
         /\ WF_vars(Woken(j))
 
@@ -215,6 +275,9 @@ TypeOK ==
          /\ row[j].reason \in Reasons \cup {None}
          /\ row[j].woke \in BOOLEAN
     /\ runners \subseteq Ids
+    /\ work \in Ids \cup {None}
+    /\ sent \subseteq Messages
+    /\ asking \in Ids \cup {None}
     /\ host \in [Ids -> {"idle", "running", "exit", "gone"}]
     /\ answered \subseteq Ids
     /\ mailbox \subseteq Ids
@@ -237,6 +300,12 @@ EndKept == \A j \in Ids : Cardinality(seen[j]) <= 1
 
 \* The starter is woken exactly once, and only by an end.
 WakeOnce == \A j \in Ids : delivered[j] <= 1 /\ (j \in mailbox => row[j].state = "ended")
+
+\* The bound: a read is answered in any state of the host work, so it never waits on a host.
+ReadsAnswered == asking # None => ENABLED Answer(asking)
+
+\* Every read asked is answered.
+EveryReadAnswered == \A j \in Ids : asking = j ~> asking # j
 
 \* Every job started ends, and wakes its starter.
 EveryRunEnds == \A j \in Ids : row[j].state = "asked" ~> (row[j].state = "ended" /\ row[j].woke)

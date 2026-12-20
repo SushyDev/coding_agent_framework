@@ -766,7 +766,8 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       _, at -> {:forward, at}
     end
 
-    c = Map.put(%{c | follow: c.follow ++ [floor: 300, quiet: 300]}, :stand_in, answer)
+    # F-728: the kill's cancel is settled by `Jobs`' host work, a host round trip.
+    c = Map.put(%{c | follow: c.follow ++ [floor: 300, quiet: scaled(3_000)]}, :stand_in, answer)
     port = first_tree(c)
     :ok = through_proxy(c, port, "followed\n")
     gate = gate(c)
