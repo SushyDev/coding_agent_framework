@@ -41,7 +41,9 @@ defmodule CodingAgentFramework.Records.Extension do
   move (key; status and reason, priority, or type) | search (text; kind, after) | \
   mark (key: a feature filed to, or none with a reason) | \
   repo (repo, op: an act the repo declares or next_number, args; then: {op, args} runs after \
-  the first succeeds; next_number takes args folder and prefix).\
+  the first succeeds; next_number takes args folder and prefix). A repo call with a then \
+  answers at once ok{call, outcome: message}; its lines or its refusal arrive as one message, \
+  'Outcome of your records call <call>: ...'.\
   """
 
   @impl true
@@ -50,6 +52,7 @@ defmodule CodingAgentFramework.Records.Extension do
       name: "records",
       description: @description,
       schema: schema(),
+      later: &then?/1,
       call: fn
         caller, %{"act" => @repo} = args -> repo(part.({:repo_acts, args["repo"]}), caller, args)
         caller, args -> call(part.(:records), caller, args)
@@ -133,6 +136,30 @@ defmodule CodingAgentFramework.Records.Extension do
   end
 
   def repo(_server, _caller, _a), do: {:refused, {:bad, :op}}
+
+  @doc """
+  Whether a call is a repo act with a `then` step whose args read well (F-709): it answers at
+  once, and its outcome comes as a message (`MCP.Later`). A plain read, a single act, and
+  args the call would refuse answer as they always did.
+
+      iex> alias CodingAgentFramework.Records.Extension
+      iex> Extension.then?(%{"act" => "repo", "op" => "land", "then" => %{"op" => "say"}})
+      true
+      iex> Extension.then?(%{"act" => "repo", "op" => "land", "then" => %{"op" => 1}})
+      false
+      iex> Extension.then?(%{"act" => "get", "key" => "KB-2"})
+      false
+  """
+  @spec then?(map) :: boolean
+  def then?(%{"act" => @repo, "op" => op, "then" => %{}} = a)
+      when is_binary(op) and op != "next_number" do
+    match?(
+      {:ok, [_, _]},
+      with({:ok, args} <- object(a["args"], :args), do: steps({op, args}, a["then"]))
+    )
+  end
+
+  def then?(_args), do: false
 
   # Args are an object of names; anything else is refused, not read.
   defp object(nil, _what), do: {:ok, %{}}

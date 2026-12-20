@@ -439,15 +439,16 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     # run_delegate's report reached its caller; the other one is due for its parent's waiter.
     assert row.report == "taken"
-    assert tool(ctx, "main", "end", two) == %{"refused" => ["report", "queued"]}
+    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "queued"]}
 
     # Its report handed but not delivered is what the stop meets when it acts, after its claim:
     # the claim settles not verified, and since the stop acted on nothing its state is free
     # (F-231's new-6): a second stop of the same state is taken, and meets the same refusal.
-    assert tool(ctx, "main", "end", two) == %{"refused" => ["report", "queued"]}
+    # Each answers once its claim is taken, and its outcome comes as a message (F-709).
+    assert told(ctx, tool(ctx, "main", "end", two)) == %{"refused" => ["report", "queued"]}
 
     assert %{"ok" => %{"done" => "stopped", "settled" => %{"ok" => "verified"}}} =
-             tool(ctx, "main", "end", %{"agent" => "app-unit-one"})
+             told(ctx, tool(ctx, "main", "end", %{"agent" => "app-unit-one"}))
 
     assert {:ok,
             [
@@ -579,6 +580,17 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   end
 
   # Reads Stream and cues Delegates until a delegate's row satisfies `ready?`, and answers it.
+  # An end that answered at once (F-709): the outcome its message to the caller carries, the one
+  # row `Mailbox` stores under the call's key.
+  defp told(ctx, %{"ok" => %{"call" => call, "claim" => _, "outcome" => "message"}}) do
+    key = "key:mcp-call:#{call}"
+    stored = fn -> Enum.filter(Mailbox.Table.rows(ctx.mtable), &(&1.reply_to == key)) end
+    {:ok, [%{to_agent: "main", text: text}]} = await(fn -> {:ok, stored.()} end, &(&1 != []))
+    assert String.starts_with?(text, "Outcome of your end call #{call}: ")
+    [_, json] = String.split(text, ": ", parts: 2)
+    JSON.decode!(json)
+  end
+
   defp cue_until(ctx, ready?) do
     await(
       fn ->

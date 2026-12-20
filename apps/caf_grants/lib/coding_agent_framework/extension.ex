@@ -35,7 +35,9 @@ defmodule CodingAgentFramework.Extension do
   arguments, an object's (`type: "object"`), handed to the client as it is and not checked by
   the framework, so `call` checks what it is given; `call`, a function of the caller's name
   and the arguments (a JSON object) that answers `{:ok, result}`, `{:refused, reason}` or
-  `{:unknown, reason}`; and `timeout` (ms, optional), at most the endpoint's deadline.
+  `{:unknown, reason}`; `timeout` (ms, optional), at most the endpoint's deadline; and `later`
+  (optional, F-709), a function of the arguments: a call it answers true for answers an agent at
+  once with its id, and `call`'s answer comes to that agent as a message (`MCP.Later`).
 
       iex> {:ok, [tool]} = CodingAgentFramework.Extension.check([%{name: "kb", tools: [
       ...>   %{name: "kb_find", description: "Finds.", schema: %{type: "object"},
@@ -56,7 +58,7 @@ defmodule CodingAgentFramework.Extension do
   @callback bundle(opts :: term, part :: (atom -> pid | nil)) :: map
 
   @keys [:name, :scope, :tools]
-  @tool_keys [:name, :description, :schema, :call, :scope, :timeout]
+  @tool_keys [:name, :description, :schema, :call, :scope, :timeout, :later]
   @roles [:main, :delegate]
   @all %{roles: @roles, projects: :all}
   # How long a killed call's `DOWN` may take: a kill cannot be refused, so it comes at once.
@@ -68,7 +70,8 @@ defmodule CodingAgentFramework.Extension do
           schema: map,
           call: (String.t(), map -> {:ok, term} | {:refused, term} | {:unknown, term}),
           scope: %{roles: [atom], projects: :all | [String.t()]},
-          timeout: pos_integer | nil
+          timeout: pos_integer | nil,
+          later: (map -> boolean) | nil
         }
 
   @doc """
@@ -114,13 +117,14 @@ defmodule CodingAgentFramework.Extension do
          true <- (is_binary(t[:description]) and t.description != "") or {:refused, :description},
          true <- object?(t[:schema]) or {:refused, {:schema, name}},
          true <- is_function(t[:call], 2) or {:refused, {:call, name}},
+         true <- t[:later] == nil or is_function(t[:later], 1) or {:refused, {:later, name}},
          true <-
            timeout == nil or (is_integer(timeout) and timeout in 1..max) or
              {:refused, {:timeout, name}},
          {:ok, scope} <- scope(Map.get(t, :scope, %{}), scope) do
       {:ok,
        %{name: name, description: t.description, schema: t.schema, call: t.call}
-       |> Map.merge(%{scope: scope, timeout: timeout})}
+       |> Map.merge(%{scope: scope, timeout: timeout, later: t[:later]})}
     end
   end
 

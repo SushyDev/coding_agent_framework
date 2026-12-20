@@ -49,6 +49,12 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, :ended}
     end
 
+    # A `Mailbox` that stores every outcome's message (F-709).
+    def notify(test, to, text, opts) do
+      send(test, {:notify, to, text, opts[:key]})
+      {:ok, {:queued, 1}}
+    end
+
     def ended_while_sending(test, agent, _opts) do
       send(test, {:ended_while_sending, agent})
       {:ok, [5, 6]}
@@ -1045,14 +1051,13 @@ defmodule CodingAgentFramework.MCPTest do
 
     refute_received {:fix, _, _, _}
 
-    ended =
-      Task.async(fn ->
-        tool(operating, main, "end", %{"agent" => "app-idle", "unreported" => true})
-      end)
+    # F-709: the end answers once its claim is taken; its outcome comes as the message.
+    assert %{"ok" => %{"call" => call, "claim" => claim, "outcome" => "message"}} =
+             tool(operating, main, "end", %{"agent" => "app-idle", "unreported" => true})
 
     assert_receive {:fix, pid, "app-main", {:end, :unreported}}, 5_000
     send(pid, {:answer, {:ok, {:stopped, :unreported}}})
-    assert %{"ok" => %{"done" => ["stopped", "unreported"]}} = Task.await(ended)
+    assert %{"ok" => %{"done" => ["stopped", "unreported"], "claim" => ^claim}} = told(call)
     # The stand-in's state never moves, so its claim settles not_verified, as any end of it.
     assert {:ok, [row]} = Acts.rows(acts, act: "end", target: "app-idle")
     assert %{actor: "app-main", detail: ~s({"unreported":true})} = row
@@ -1074,9 +1079,9 @@ defmodule CodingAgentFramework.MCPTest do
       fix
     end
 
-    first = Task.async(end_by_parent)
+    assert %{"ok" => %{"call" => first}} = end_by_parent.()
     assert acted.({:unknown, {:exit, :shutdown}}) == :end
-    assert Task.await(first) == %{"unknown" => ["exit", "shutdown"]}
+    assert told(first) == %{"unknown" => ["exit", "shutdown"]}
 
     assert {:ok, [%{actor: "app-main", outcome: "not_verified"} = lost]} =
              Acts.rows(acts, act: "end")
@@ -1084,7 +1089,7 @@ defmodule CodingAgentFramework.MCPTest do
     assert lost.acted_at != nil
 
     # The parent's second end acts; while it does, neither end is taken a second time.
-    second = Task.async(end_by_parent)
+    assert %{"ok" => %{"call" => second}} = end_by_parent.()
     assert_receive {:fix, pid, "app-main", :end}, 5_000
     assert end_by_parent.() == %{"refused" => ["claimed", "app-main"]}
 
@@ -1093,7 +1098,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     refute_received {:fix, _, _, _}
     send(pid, {:answer, {:unknown, {:exit, :shutdown}}})
-    assert Task.await(second) == %{"unknown" => ["exit", "shutdown"]}
+    assert told(second) == %{"unknown" => ["exit", "shutdown"]}
 
     # The operator's forced end takes over the parent's settled claim and acts.
     forced = Task.async(fn -> Operator.end(operating, "app-idle", force: true) end)
@@ -1111,6 +1116,15 @@ defmodule CodingAgentFramework.MCPTest do
   end
 
   # An `MCP` with an operator, real `Acts` and the stand-in `Mains`, beside the setup's.
+  # The outcome an agent's end delivers as its message (F-709), under its call's key, once.
+  defp told(call) do
+    key = "mcp-call:#{call}"
+    assert_receive {:notify, "app-main", "Outcome of your end call " <> rest, ^key}, 5_000
+    refute_receive {:notify, _, _, ^key}, 100
+    [_id, json] = String.split(rest, ": ", parts: 2)
+    JSON.decode!(json)
+  end
+
   defp operating(ctx) do
     tree = fn ->
       [

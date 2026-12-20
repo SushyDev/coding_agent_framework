@@ -144,7 +144,9 @@ defmodule CodingAgentFramework.Acts do
 
   `by` holds three functions: `state` (no argument; `{:ok, state}`), `check` (the state; `:ok`
   or the answer to give instead) and `fix` (the state; the act's answer). `opts` go to
-  `claim/6` (`detail:`, and an end's `over:`). Answers `{:ok, %{done: done, claim: id, settled: settled}}` for the
+  `claim/6` (`detail:`, and an end's `over:`), but for `claimed:`, a function given the claim's
+  id once it is taken and before the act (F-709, `Later.tla`'s Claim): an agent's `end` answers
+  then, and its outcome comes as a message. Answers `{:ok, %{done: done, claim: id, settled: settled}}` for the
   act's `{:ok, done}`, else the answer of the step that stopped: a refused claim is
   `{:refused, {:claimed, by}}` or `{:refused, {:already_claimed, by}}`.
 
@@ -158,9 +160,12 @@ defmodule CodingAgentFramework.Acts do
   @spec fix(GenServer.server(), String.t(), String.t(), atom | String.t(), map, keyword) ::
           answer(map) | term
   def fix(acts, actor, target, act, by, opts \\ []) do
+    {claimed, opts} = Keyword.pop(opts, :claimed, fn _id -> :ok end)
+
     with {:ok, state} <- read(acts, actor, target, act, by.state.()),
          :ok <- by.check.(state),
          {:ok, claim} <- claim(acts, actor, target, state, act, opts) do
+      claimed.(claim)
       outcome = by.fix.(state)
 
       verdict =
