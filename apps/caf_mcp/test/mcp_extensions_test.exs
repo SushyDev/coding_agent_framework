@@ -19,6 +19,12 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       send(test, {:start_main, name, opts[:meta], opts[:effort]})
       {:ok, %{name: name}}
     end
+
+    # A `Mailbox` that stores every outcome's message (F-709).
+    def notify(test, to, text, opts) do
+      send(test, {:notify, to, text, opts[:key]})
+      {:ok, {:queued, 1}}
+    end
   end
 
   # A tool that answers what it was given, one that refuses, one that raises, one that answers
@@ -40,11 +46,30 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
             end),
             :timeout,
             200
+          ),
+          # F-709: a call for column `done` answers at once; the test gives its answer.
+          Map.put(
+            tool("board_land", [:main], fn _, %{"column" => column} ->
+              if column == "done", do: landed(test), else: {:ok, column}
+            end),
+            :later,
+            &(&1["column"] == "done")
           )
         ]
       },
       %{name: "kb", scope: %{projects: ["other"]}, tools: [tool("kb_find", [:main], &ok/2)]}
     ]
+  end
+
+  defp landed(test) do
+    send(test, {:land, self()})
+
+    receive do
+      {:go, :raise} -> raise "no column"
+      {:go, answer} -> answer
+    after
+      10_000 -> {:unknown, :no_go}
+    end
   end
 
   defp ok(_caller, _args), do: {:ok, []}
@@ -69,9 +94,10 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
       ]
     end
 
-    mcp = start_supervised!({MCP, opts(tree) ++ [extensions: extensions(self())]})
+    opts = opts(tree) ++ [extensions: extensions(self())]
+    mcp = start_supervised!({MCP, opts})
     tokens = for a <- ~w(app-main app-fix), into: %{}, do: {a, token(mcp, a)}
-    %{mcp: mcp, tokens: tokens, tree: tree}
+    %{mcp: mcp, tokens: tokens, tree: tree, opts: opts}
   end
 
   defp opts(tree) do
@@ -123,7 +149,9 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
 
   test "a tool scoped to one role is listed and callable there, and absent elsewhere",
        %{mcp: mcp, tokens: t} do
-    assert listed(mcp, t["app-main"]) == ~w(board_cards board_move board_boom board_odd)
+    assert listed(mcp, t["app-main"]) ==
+             ~w(board_cards board_move board_boom board_odd board_land)
+
     assert listed(mcp, t["app-fix"]) == ~w(board_move board_boom board_odd board_slow)
 
     # Its schema is the app's, as the client is given it.
@@ -267,5 +295,75 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
              Operator.start_main(mcp, "app", "app-two", "Go.", nil, wait: false)
 
     refute_received {:start_main, _, _, _}
+  end
+
+  # F-709 (`Later.tla`): a call the tool's `later` picks answers at once with its id, once its
+  # row is `later`, and its outcome comes as one message under the call's key. A call `later`
+  # does not pick, and the operator's, answer their outcome as before.
+  test "a later call answers at once, and its outcome, a crash too, comes as one message",
+       %{mcp: mcp, tokens: t} do
+    assert tool(mcp, t["app-main"], "board_land", %{"column" => "todo"}) == %{"ok" => "todo"}
+    refute_received {:notify, _, _, _}
+
+    assert %{"ok" => %{"call" => id, "outcome" => "message"}} =
+             tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
+
+    # The work runs on after the answer: the row is `later`, with the early answer.
+    assert_receive {:land, worker}, 5_000
+    assert %{state: "later", outcome: early} = Enum.find(MCP.calls(mcp), &(&1.id == id))
+    assert JSON.decode!(early) == %{"ok" => %{}}
+    refute_received {:notify, _, _, _}
+
+    send(worker, {:go, {:refused, :column_full}})
+    key = "mcp-call:#{id}"
+    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert text == ~s(Outcome of your board_land call #{id}: {"refused":"column_full"})
+    assert_answered(mcp, id, %{"refused" => "column_full"})
+
+    # A crash after the answer is its outcome, told once.
+    assert %{"ok" => %{"call" => crashed}} =
+             tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
+
+    assert_receive {:land, worker}, 5_000
+    send(worker, {:go, :raise})
+    key = "mcp-call:#{crashed}"
+    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert text =~ ~s({"unknown":["crashed")
+    refute_receive {:notify, _, _, _}, 200
+
+    # The operator's call is never later: no message reaches it.
+    call = Task.async(fn -> MCP.operate(mcp, "board_land", %{"column" => "done"}) end)
+    assert_receive {:land, worker}, 5_000
+    send(worker, {:go, {:ok, :landed}})
+    assert Task.await(call) == {:ok, :landed}
+  end
+
+  # `Later.tla`'s Start: a call still `later` when `MCP` starts, its worker cut or not by the restart,
+  # and gets the outcome unknown under its key, which `Mailbox` stores once.
+  test "a call still later at a restart gets the outcome unknown, under its key", ctx do
+    %{mcp: mcp, tokens: t} = ctx
+
+    assert %{"ok" => %{"call" => id}} =
+             tool(mcp, t["app-main"], "board_land", %{"column" => "done"})
+
+    assert_receive {:land, worker}, 5_000
+    stop_supervised!(MCP)
+
+    mcp = start_supervised!({MCP, ctx.opts})
+    key = "mcp-call:#{id}"
+    assert_receive {:notify, "app-main", text, ^key}, 5_000
+    assert text == ~s(Outcome of your board_land call #{id}: {"unknown":"cut"})
+    assert_answered(mcp, id, %{"unknown" => "cut"})
+    refute_receive {:notify, _, _, _}, 200
+
+    # Only the MCP server restarted: the worker runs on, and its outcome comes under the same
+    # key, which `Mailbox` stores once (its unique `reply_to`), so the agent gets one message.
+    send(worker, {:go, {:ok, :landed}})
+    assert_receive {:notify, "app-main", _late, ^key}, 5_000
+  end
+
+  defp assert_answered(mcp, id, outcome) do
+    assert %{state: "answered", outcome: o} = Enum.find(MCP.calls(mcp), &(&1.id == id))
+    assert JSON.decode!(o) == outcome
   end
 end

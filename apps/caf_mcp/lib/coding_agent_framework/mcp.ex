@@ -289,7 +289,7 @@ defmodule CodingAgentFramework.MCP do
 
   alias CodingAgentFramework.Store.Skip
   alias CodingAgentFramework.{Acts, Extension, Grants, Screen, Tmux}
-  alias CodingAgentFramework.MCP.{AgentView, Renamed, Table}
+  alias CodingAgentFramework.MCP.{AgentView, Later, Renamed, Table}
 
   @step 5_000
   # The most bytes of a log or a transcript one answer carries.
@@ -728,7 +728,10 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "end",
       description:
-        "Ends your delegate for good once its report is delivered, under a claim. One already " <>
+        "Ends your delegate for good once its report is delivered, under a claim. It answers " <>
+          "ok{call, claim, outcome: message} once its claim is taken, and the outcome below then " <>
+          "arrives as one message, 'Outcome of your end call <call>: ...'; a refusal before " <>
+          "the claim is the answer itself. One already " <>
           "stopped answers ok{already_stopped}; one refused moving waits for its move. Ask an " <>
           "unknown{not_settled} again after the next cue; an end that stays unsettled is the " <>
           "operator's. One idle whose report is not read yet ends at once, the end taking " <>
@@ -1240,17 +1243,47 @@ defmodule CodingAgentFramework.MCP do
 
     case ask(mcp, {:called, agent, tool, JSON.encode!(logged(tool, args))}) do
       {:ok, id, ctx, agent} ->
-        {outcome, taken} = taken(acted(ctx, agent, id, tool, args))
-        # The outcome stands whether or not its row is written; a row left `called` reads `cut`.
-        ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
-        written = write.(outcome)
-        if taken, do: settle(ctx, taken, written)
-        written
+        case later(mcp, ctx, agent, id, tool, acted(ctx, agent, id, tool, args)) do
+          # The worker wrote the row `later` before it handed this answer on (`Later.tla`).
+          {:early, fields} ->
+            write.({:ok, Map.merge(fields, %{call: id, outcome: :message})})
+
+          outcome ->
+            {outcome, taken} = taken(outcome)
+            # The outcome stands whether or not its row is written; one left `called` reads `cut`.
+            ask(mcp, {:answered, id, JSON.encode!(json(kept(tool, outcome)))})
+            written = write.(outcome)
+            if taken, do: settle(ctx, taken, written)
+            written
+        end
 
       not_called ->
         write.(not_called)
     end
   end
+
+  # A call whose act is `{:later, work, bound}` answers at once and delivers its outcome as a
+  # message (F-709, `MCP.Later`): the row is written `later` before the early answer, and the
+  # message is stored under the call's key before the row is written `answered`.
+  defp later(mcp, ctx, agent, id, tool, {:later, work, bound}) do
+    {mod, server} = ctx.mailbox
+
+    Later.run(work, bound, %{
+      later: &ask(mcp, {:later, id, JSON.encode!(json({:ok, &1}))}),
+      tell: fn outcome ->
+        encoded = JSON.encode!(json(outcome))
+        text = Later.text(id, tool, encoded)
+
+        case mod.notify(server, agent, text, key: Later.key(id), timeout: ctx.step) do
+          {:ok, _} -> ask(mcp, {:answered, id, encoded})
+          # The row stays `later`: the next start's sweep tells it unknown.
+          _not_stored -> :ok
+        end
+      end
+    })
+  end
+
+  defp later(_mcp, _ctx, _agent, _id, _tool, outcome), do: outcome
 
   # An argument a rename removed is refused by its name before the tool reads any other.
   defp acted(ctx, agent, id, tool, args) do
@@ -1381,10 +1414,19 @@ defmodule CodingAgentFramework.MCP do
 
   # One `end` for every agent kind (F-519), split by the target's kind: a main session's is the
   # operator's alone (Team.tla's MainEnds), so no agent ends one; a delegate's is a fix.
+  # An agent's end of a delegate answers once its claim is taken, and its outcome comes as a
+  # message (F-709); the operator's, which no message reaches, answers its outcome.
   defp act(ctx, caller, _id, "end", %{"agent" => agent} = a) when is_binary(agent) do
     case Grants.parent(ctx.grants, agent) do
-      {:refused, :main_has_no_parent} -> end_main(ctx, caller, agent, a)
-      _ -> fix_act(ctx, caller, agent, "end", a)
+      {:refused, :main_has_no_parent} ->
+        end_main(ctx, caller, agent, a)
+
+      _ when caller == ctx.grants.operator ->
+        fix_act(ctx, caller, agent, "end", a)
+
+      _ ->
+        work = fn early -> fix_act(ctx, caller, agent, "end", a, &early.(%{claim: &1})) end
+        {:later, work, ctx.tool_timeout - ctx.margin}
     end
   end
 
@@ -1817,8 +1859,21 @@ defmodule CodingAgentFramework.MCP do
   defp act(%{app: app} = ctx, caller, _id, tool, args) when is_map_key(app, tool) do
     %{^tool => t} = app
 
-    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope),
-         do: Extension.run(t, caller, args, t.timeout || ctx.tool_timeout - ctx.margin)
+    deadline = t.timeout || ctx.tool_timeout - ctx.margin
+
+    with :ok <- Grants.may_call?(ctx.grants, caller, t.scope) do
+      # A call the tool's `later` picks answers at once (F-709); not the operator's, which no
+      # message reaches. The worker's bound is past the run's, so the run's answer comes first.
+      if t[:later] != nil and caller != ctx.grants.operator and t.later.(args) == true do
+        work = fn early ->
+          with(:ok <- early.(%{}), do: Extension.run(t, caller, args, deadline))
+        end
+
+        {:later, work, deadline + ctx.step}
+      else
+        Extension.run(t, caller, args, deadline)
+      end
+    end
   end
 
   defp act(_ctx, _caller, _id, tool, _args) do
@@ -1828,7 +1883,7 @@ defmodule CodingAgentFramework.MCP do
   end
 
   # The claimed act is `Acts.fix/6`, the one every path to a delegate takes (F-569).
-  defp fix_act(ctx, caller, agent, tool, a) do
+  defp fix_act(ctx, caller, agent, tool, a, claimed \\ fn _id -> :ok end) do
     with {:ok, fix} <- fix(tool, a),
          :ok <- forced_by(ctx, caller, fix),
          :ok <- may_fix(ctx, caller, agent, fix),
@@ -1839,7 +1894,7 @@ defmodule CodingAgentFramework.MCP do
         fix: &by.fix.(fix, &1)
       }
 
-      case Acts.fix(ctx.acts, caller, agent, tool, by, claim_opts(fix)) do
+      case Acts.fix(ctx.acts, caller, agent, tool, by, [claimed: claimed] ++ claim_opts(fix)) do
         {:ok, %{done: _} = done} when fix == {:end, :force} ->
           with {:ok, ids} <- unknown_rows(ctx, caller, agent),
                do: {:ok, Map.put(done, :unknown, ids)}
@@ -2933,11 +2988,30 @@ defmodule CodingAgentFramework.MCP do
       ctx = Map.put(ctx, :widget_rules, Keyword.get(opts, :widget_rules))
       ctx = Map.put(ctx, :release, Keyword.get(opts, :release, fn _ -> nil end))
       ctx = Map.merge(ctx, %{app_tools: app, app: Map.new(app, &{&1.name, &1})})
-      {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}}
+      {:ok, %{db: db, dir: dir, port: Keyword.fetch!(opts, :port), ctx: ctx}, {:continue, :later}}
     else
       {:error, reason} -> {:stop, {:mkdir, reason}}
       {:refused, reason} -> {:stop, reason}
     end
+  end
+
+  # `Later.tla`'s Start: a call still `later` lost its worker to a restart, or its message was
+  # not stored. It gets the outcome unknown under its key, which a stored outcome already holds,
+  # so none is told twice. A refusal (an agent no longer in the tree) settles the row too; an
+  # unknown leaves it for the next start.
+  @impl true
+  def handle_continue(:later, %{ctx: %{mailbox: {mod, server}}} = s) do
+    cut = {:unknown, :cut}
+    encoded = JSON.encode!(json(cut))
+
+    for %{id: id, agent: agent, tool: tool} <- Table.laters(s.db) do
+      case mod.notify(server, agent, Later.text(id, tool, encoded), key: Later.key(id)) do
+        {:unknown, _} -> :ok
+        _told_or_refused -> Table.answered(s.db, id, encoded)
+      end
+    end
+
+    {:noreply, s}
   end
 
   @impl true
@@ -2994,6 +3068,9 @@ defmodule CodingAgentFramework.MCP do
 
   defp handle_request({:answered, id, outcome}, _from, s),
     do: {:reply, Table.answered(s.db, id, outcome), s}
+
+  defp handle_request({:later, id, answer}, _from, s),
+    do: {:reply, Table.later(s.db, id, answer), s}
 
   defp handle_request(:calls, _from, s), do: {:reply, Table.calls(s.db), s}
   defp handle_request(:ctx, _from, s), do: {:reply, {:ok, s.ctx}, s}

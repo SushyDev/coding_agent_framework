@@ -412,6 +412,21 @@ serves the decision, and the rest on request (`look`'s `events` and `raw`, F-435
 message, so an idle agent wakes to it and no agent ever polls. An event that already happened
 since the moment the call names fires at once.
 
+**A call that answers at once** (F-709, `Later.tla`, `MCP.Later`). An agent's `end` of a
+delegate, and `records` with a `then` step, held the agent's turn for their whole act: an end
+took 13 s at the median and up to 50 s, and a records call with a `then` up to 57 s. Each now
+answers `ok{call, outcome: message}` (an end adds its `claim`) once it can no longer be refused
+early: an end once its claim is taken, a records call once its args read well. A refusal before
+that point is still the call's answer. The outcome, the same value the call would have
+answered, then comes as one message from the framework, `Outcome of your <tool> call <id>:
+<json>`. The call's row in `mcp_calls` is written `later` before the answer, and `answered` after
+the message is stored. The message is stored under the key `mcp-call:<id>`, and `Mailbox`
+stores one row per key. At start, `MCP` sends each row still `later` the outcome `unknown{cut}`
+under that key, so a worker the restart killed loses no outcome, and one that ran on adds no
+second message. The operator's calls answer their outcome as before, since no message reaches
+the operator. An extension's tool opts in with `later`, a function of the args. A plain
+`records` read stays synchronous.
+
 **The verbs are the model's monitor** (decided). Each verb's act is legal only in the states the
 spec's transitions allow it from: a `resume` of a delegate that is running, a `message`
 along no edge, an `end` before the report is handed, a `delegate` under a parent that ended.
@@ -4990,7 +5005,7 @@ mechanism below unchanged; the operator's tools move to the app's surface:
 | `interrupt(agent)` | parent | a delegate's stream interrupt, under a claim |
 | `answer(agent, request, label)` | parent | answers a child's open request through its held hook, by label, under a claim |
 | `resume(agent)` | parent; the agent itself and any main session (F-685) | starts a dead or wedged agent again with `--resume`, once per state, under a claim |
-| `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a main session once its delegates have ended, the operator's alone (F-519) |
+| `end(agent)` | parent; the operator for a main session | ends an agent for good, by its kind: a delegate after its report is delivered, or at once when it is idle and the end takes its report (F-641), under a claim; a parent's end answers once the claim is taken and its outcome comes as a message (F-709); a main session once its delegates have ended, the operator's alone (F-519) |
 | `release(agent)` | parent; the operator for any agent | lets the sweep remove an ended agent's worktree, kept until then; an act of its own (F-640) |
 | `kill_own(pid \| run_id, signal)` | any agent, on its own processes alone | stops one process of the caller's own (F-697, `Own`, `KillOwn.tla`). A pid is the caller's only while it is in the caller's own scope unit's cgroup (the unit's `ControlGroup`, its `cgroup.procs`), read with its start time from `/proc`; a run or job id is the caller's when each of its job rows names the caller as starter or copy, and `Jobs.cancel/2` ends them. Anything else is refused `not_own`: another agent's process, one outside the scope, a reused pid. The caller's own Claude, its wrappers and dtach above it, and a framework shell (`$0` `caf-…`: a hook, the stream's wrapper) or anything under one are refused `self`. A pattern is never a target. `signal` is `term`, the default, or `kill`, never raised on its own; the start time and the scope are read again in the shell that sends it. The answer says whether the process is gone, read from `/proc` within a bound (2 s). An act in `Acts` written after the proof names the pid, its command line and directory, the signal and the caller, and the answer settles it. A host without a scope per agent (macOS, `scope: :none`) refuses it `unsupported`: a process group proves nothing, since any process can start one. A service is stopped with `service_stop` |
 | `move(agent, to)` | parent; the agent itself and any main session (F-685) | moves an agent to account `to`, or the one with the most allowance left, as an act in `Acts` ("Moving it"); a self move answers at once and the caller's next turn runs on the new account |
@@ -6146,7 +6161,8 @@ The repo and its acts are the app's config, never the framework's code:
   true`; anyone else is refused `{:not_allowed, caller}`.
 - **The verb.** `records(act: "repo", repo, op, args, then: {op, args})`, where `op` is an act
   the repo declares or `next_number` (args `folder`, `prefix`). It answers the act's lines, or
-  the key reserved, as `K-12`.
+  the key reserved, as `K-12`. A call with a `then` answers at once and delivers its lines or
+  its refusal as a message ("The agent's surface", F-709).
 
 **Units.** F-429 is the model and this section. F-430 builds the part, its tables, the lookup,
 links, status moves by hand and the verb. F-430b builds the request's mark (`record_marks`,

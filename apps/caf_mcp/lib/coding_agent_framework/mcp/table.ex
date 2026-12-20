@@ -6,7 +6,9 @@ defmodule CodingAgentFramework.MCP.Table do
     file never holds a token a reader could use; a new token for an agent replaces the old.
   - `mcp_calls`: one row per tool call, written `called` with its caller, tool and arguments
     before it acts, then `answered` with its outcome. A row still `called` when `MCP` starts is
-    marked `cut`: a restart ended its call, and what it did is unknown.
+    marked `cut`: a restart ended its call, and what it did is unknown. A call that answered at
+    once is `later` (F-709) until its outcome's message is stored; `MCP` sends each row still
+    `later` at its start the outcome unknown (`laters/1`).
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.MCP.Table.open(path)
@@ -74,6 +76,33 @@ defmodule CodingAgentFramework.MCP.Table do
     )
 
     :ok
+  end
+
+  @doc """
+  Writes call `id` `later` with its early answer (F-709): it answered at once, and its outcome
+  is owed as a message. Only a row still `called` moves, so an outcome written first stays.
+  """
+  @spec later(db, integer, String.t()) :: :ok
+  def later(db, id, answer) do
+    Store.query(
+      db,
+      "UPDATE mcp_calls SET state = 'later', outcome = ?2, answered_at = ?3 WHERE id = ?1 AND state = 'called'",
+      [id, answer, now()]
+    )
+
+    :ok
+  end
+
+  @doc "The calls still `later`, oldest first: each one's id, agent and tool."
+  @spec laters(db) :: [%{id: integer, agent: String.t(), tool: String.t()}]
+  def laters(db) do
+    for [id, agent, tool] <-
+          Store.query(
+            db,
+            "SELECT id, agent, tool FROM mcp_calls WHERE state = 'later' ORDER BY id",
+            []
+          ),
+        do: %{id: id, agent: agent, tool: tool}
   end
 
   @doc "Every call's row, oldest first, for a view or a test."
