@@ -2658,6 +2658,17 @@ any reply does (new-4).
     marked, the job is ended the same way. A job marked before its start is not started: its
     lease is read once more just before, and its placement is refused `held`, so the run asks
     the pool again. The lease is released once that end is read, as any (`RunningKeepsLease`).
+    **A held host drains** (F-716, `Pool.tla`'s `Drained`, `DrainedIsIdle`): to power a remote
+    pool host off, the operator holds it and waits until it is drained. `held_hosts/2` gives
+    each held pool host its `state`, `:draining` with `open`, the count of its unreleased
+    leases, or `:drained` with none; `notify` is told `drained: host` once, at the release of
+    its last lease, or at the hold when it had none. No grant goes to a held pool host, so a
+    drained host stays drained until its release. Any other held host takes the requests that
+    name it, so its `state` is nil. The MCP `hold_host` answers the host's drain with the hold,
+    so the operator asks it again to read it. A held host that no longer answers, as one
+    powered off, holds nothing for ever: every read of it is bounded, its waiters are told
+    `{:unknown, {:lost, fence}}` once its beat expires, and its leases are released
+    `host_lost` past the pool's `lost` bound, as any host gone; then it is drained.
     **A member may have a quiet window** (F-621, `HostQuiet.tla`'s `NoGrantClosed`,
     `WindowKeepsWork`, `WakeAfterWindow`): a pool host's entry, or the workstation's as a member,
     names windows of local time, `quiet: [%{from: "00:00", to: "08:30", tz: "Area/City"}]`, a
@@ -6737,8 +6748,11 @@ it, release it (`Release`), and the `Scheduler` restart at any step (`Restart`, 
 hold rows again). Action properties `NoGrantWhileHeld` (no grant goes to a held host, through a
 restart too), `KeptUnlessEnded` (a lease is marked to end only by a hold that asks it) and
 `LostOnlyByHold` (a waiter is told `lost held` only for a job a hold ended); liveness `StopEnds`
-(a job whose lease is marked to end does end) beside `QueuedIsAnswered`. Breaks:
-`GrantWhileHeld` (the grant does not read the hold) and `HoldInMemory` (a restart loses it).
+(a job whose lease is marked to end does end) beside `QueuedIsAnswered`. The step `Drained`
+(F-716) says a held host drained; invariant `DrainedIsIdle` (it is said only while no lease on
+it is unreleased, and stays true until its release). Breaks: `GrantWhileHeld` (the grant does
+not read the hold), `HoldInMemory` (a restart loses it) and `DrainEarly` (drained is said with
+a lease still open).
 Each host declares labels (`HasOf`: `"postgres"` on a, `"browser"` on b) and each run needs
 some (`NeedHas`), part of `Fits` as `Covers` (F-613). The shape `"labels"` (`Pool_Labels`,
 one lease id; `slow/Pool_Labels`, two) is `"shared"` with run 1 needing the label only a

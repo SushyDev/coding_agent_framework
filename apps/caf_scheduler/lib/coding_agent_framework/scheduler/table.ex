@@ -403,6 +403,25 @@ defmodule CodingAgentFramework.Scheduler.Table do
     db |> Store.query(sql, [host]) |> Enum.map(fn [id] -> id end) |> Enum.sort()
   end
 
+  @doc """
+  How many granted leases on pool host `host` are not yet released (F-716): a held host with
+  none is drained.
+
+      iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "open.db")
+      iex> {:ok, db} = CodingAgentFramework.Scheduler.Table.open(path)
+      iex> CodingAgentFramework.Scheduler.Table.open_on(db, "a")
+      0
+  """
+  @spec open_on(db, String.t()) :: non_neg_integer
+  def open_on(db, host) do
+    sql =
+      "SELECT count(*) FROM leases WHERE host = ?1 AND outcome = 'granted' " <>
+        "AND released_at IS NULL"
+
+    [[n]] = Store.query(db, sql, [host])
+    n
+  end
+
   @doc "Takes `host`'s hold row away: `:released`, or `:not_held` when there was none."
   @spec release_hold(db, String.t()) :: :released | :not_held
   def release_hold(db, host) do

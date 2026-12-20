@@ -268,7 +268,8 @@ defmodule CodingAgentFramework.Scheduler do
   **Telemetry**: `[:coding_agent_framework, :scheduler, :grant]` with `%{wait: ms}`, and
   `[:coding_agent_framework, :scheduler, :refusal]` with `%{count: 1}`, each with the class,
   module and account (and the reason) as metadata. After each write `notify` gets
-  `%{topic: "scheduler:<host>", ids: [id]}`.
+  `%{topic: "scheduler:<host>", ids: [id]}`, and once a held pool host drains,
+  `%{topic: "scheduler:<host>", drained: host}` (`held_hosts/2`).
 
       {:ok, s} = Scheduler.start_link(db: path, host: "ws", resources: %{"seat" => 4},
         holders: %{"delegate" => &Delegates.Work.state(work, &1)},
@@ -511,15 +512,21 @@ defmodule CodingAgentFramework.Scheduler do
   def release_host(scheduler, host, opts \\ []), do: call(scheduler, {:release_host, host}, opts)
 
   @doc """
-  The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work}]}`,
-  `since` in wall-clock ms on the `clock:`. A member in a quiet window now and held by no row
-  follows the rows, with `why: :quiet`, `since: nil` and `end_work: false` (F-621). Option
-  `timeout:` (ms, default 5 000).
+  The hosts held now (F-465), for the hosts' view: `{:ok, [%{host, why, since, end_work, state,
+  open}]}`, `since` in wall-clock ms on the `clock:`. For a remote pool host, `open` counts its
+  leases not yet released and `state` is `:draining` while there are some, `:drained` once
+  there are none (F-716, `Pool.tla`'s `Drained`): nothing runs there for this `Scheduler`, and
+  nothing is granted there until its release, so it may be powered off. `notify` is told
+  `%{topic: "scheduler:<host>", drained: host}` once, at the release of the host's last lease,
+  or at the hold when it had none. Any other host takes the requests that name it while held,
+  so its `state` and `open` are nil. A member in a quiet window now and held by no row follows
+  the rows, with `why: :quiet`, `since: nil`, `end_work: false`, `state: nil` and `open: nil`
+  (F-621). Option `timeout:` (ms, default 5 000).
 
       Scheduler.held_hosts(s)
-      #=> {:ok, [%{host: "laptop", why: "the operator works on it", since: 1_796_000_000_000,
-      #=>          end_work: true},
-      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false}]}
+      #=> {:ok, [%{host: "pi", why: "power off", since: 1_796_000_000_000, end_work: false,
+      #=>          state: :draining, open: 2},
+      #=>        %{host: "ws", why: :quiet, since: nil, end_work: false, state: nil, open: nil}]}
   """
   @spec held_hosts(GenServer.server(), keyword) ::
           {:ok, [map]} | {:refused, term} | {:unknown, term}
@@ -805,6 +812,7 @@ defmodule CodingAgentFramework.Scheduler do
         case Table.hold(s.db, host, why, now(s), end_work) do
           {:held, ids} ->
             Enum.each(ids, &announce(s, &1))
+            drained(s, host)
             {:reply, {:ok, :held}, s}
 
           :already_held ->
@@ -822,13 +830,13 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp handle_request(:held_hosts, _from, s) do
-    rows = Table.held_hosts(s.db)
+    rows = Enum.map(Table.held_hosts(s.db), &Map.merge(&1, drain_of(s, &1.host)))
     held = Enum.map(rows, & &1.host)
 
     quiet =
       for {host, _until} <- quiet_now(s, now(s)),
           host not in held,
-          do: %{host: host, why: :quiet, since: nil, end_work: false}
+          do: %{host: host, why: :quiet, since: nil, end_work: false, state: nil, open: nil}
 
     {:reply, {:ok, rows ++ quiet}, s}
   end
@@ -1591,7 +1599,7 @@ defmodule CodingAgentFramework.Scheduler do
 
         with {:ok, s} <- steps(s, lose, lost) do
           steps(s, release, fn l, s ->
-            if Table.release(s.db, l.id, "host_lost", t) == :released, do: announce(s, l.id)
+            released(s, Table.release(s.db, l.id, "host_lost", t), l.id)
             forget(s, l.id)
           end)
         end
@@ -1785,7 +1793,7 @@ defmodule CodingAgentFramework.Scheduler do
     with {:ok, owner} <- Map.fetch(s.holders, kind) |> known(kind) do
       case owner.(key) do
         :ended ->
-          if Table.release(s.db, id, by, now(s)) == :released, do: announce(s, id)
+          released(s, Table.release(s.db, id, by, now(s)), id)
           forget(s, id)
 
         :live ->
@@ -1817,7 +1825,7 @@ defmodule CodingAgentFramework.Scheduler do
     t = now(s)
 
     if s.unknown_bound != nil and t - since >= s.unknown_bound do
-      if Table.release(s.db, id, "holder_gone", t) == :released, do: announce(s, id)
+      released(s, Table.release(s.db, id, "holder_gone", t), id)
       forget(s, id)
     else
       s
@@ -2291,6 +2299,40 @@ defmodule CodingAgentFramework.Scheduler do
   defp by_class(n, _class), do: n
 
   defp announce(s, id), do: s.notify.(%{topic: "scheduler:#{s.host}", ids: [id]})
+
+  # A release that this call made is announced; one that leaves a held pool host no lease says
+  # it drained (F-716).
+  defp released(s, :released, id) do
+    announce(s, id)
+    with %{host: host} when is_binary(host) <- Table.get(s.db, id), do: drained(s, host)
+    :ok
+  end
+
+  defp released(_s, :already, _id), do: :ok
+
+  # `Pool.tla`'s Drained, said once: at the hold of a host with no lease, or at the release of
+  # its last one. A held pool host is granted nothing, so no lease comes between.
+  defp drained(s, host) do
+    held = Enum.any?(Table.held_hosts(s.db), &(&1.host == host))
+
+    if held and drain_of(s, host).state == :drained,
+      do: s.notify.(%{topic: "scheduler:#{s.host}", drained: host})
+  end
+
+  # Only a remote pool host is said drained: any other host takes the requests that name it
+  # while held, so it may get work again.
+  defp drain_of(%{pool: %{hosts: hosts}} = s, host) do
+    if host in hosts do
+      case Table.open_on(s.db, host) do
+        0 -> %{state: :drained, open: 0}
+        n -> %{state: :draining, open: n}
+      end
+    else
+      %{state: nil, open: nil}
+    end
+  end
+
+  defp drain_of(_s, _host), do: %{state: nil, open: nil}
 
   defp now(s), do: s.clock.()
 

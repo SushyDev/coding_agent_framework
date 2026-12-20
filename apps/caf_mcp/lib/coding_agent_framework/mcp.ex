@@ -224,7 +224,9 @@ defmodule CodingAgentFramework.MCP do
     any other caller is refused `:operator_only`. `Scheduler.hold_host/4` and
     `release_host/3`, as they answer: no new run is placed on the host until it is
     released, and with `end: true` each job there is ended and its run ends `lost held`.
-    Refused `:no_scheduler` without `scheduler:`.
+    A hold answers `%{hold, state, open}`, the host's drain read after it
+    (`Scheduler.held_hosts/2`, F-716; `Operator.hold_host/4`). Refused `:no_scheduler` without
+    `scheduler:`.
   - `login_start(account)`, `login_screen(login | account)` and `login_send(login, text)`: the
     operator's alone (F-482); any other caller is refused `:operator_only`.
   - `tidy_worktrees(scope, dry, cap)`: the operator's alone (F-689); `Sessions.tidy/2` as it
@@ -914,7 +916,8 @@ defmodule CodingAgentFramework.MCP do
       description:
         "The operator's: no new run is placed on this host until it is released. Work " <>
           "already there goes on, unless `end` is true: then each job there is ended, and its " <>
-          "run ends lost, held.",
+          "run ends lost, held. Answers the host's state: draining with its open leases, or " <>
+          "drained once none is left, when it may be powered off. Hold again to read it.",
       inputSchema: %{
         type: "object",
         properties: %{
@@ -1962,8 +1965,12 @@ defmodule CodingAgentFramework.MCP do
   defp hold(mod, server, "hold_host", %{"host" => host, "why" => why} = args)
        when is_binary(host) and is_binary(why) do
     case Map.get(args, "end", false) do
-      end_work when is_boolean(end_work) -> mod.hold_host(server, host, why, end: end_work)
-      _ -> {:refused, {:bad, :args}}
+      end_work when is_boolean(end_work) ->
+        with {:ok, hold} <- mod.hold_host(server, host, why, end: end_work),
+             do: {:ok, Map.put(drain(mod, server, host), :hold, hold)}
+
+      _ ->
+        {:refused, {:bad, :args}}
     end
   end
 
@@ -1971,6 +1978,19 @@ defmodule CodingAgentFramework.MCP do
     do: mod.release_host(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+
+  # F-716: the host's drain, read after the hold, so the operator asks the hold again to see
+  # whether it may power the host off. The hold stands when the read fails: it says `:unread`.
+  defp drain(mod, server, host) do
+    case mod.held_hosts(server, []) do
+      {:ok, rows} ->
+        row = Enum.find(rows, %{state: nil, open: nil}, &(&1.host == host))
+        %{state: row.state, open: row.open}
+
+      _refused_or_unknown ->
+        %{state: :unread, open: nil}
+    end
+  end
 
   # Exactly one target: a pid, or a run's or job's id. A pattern is never one.
   defp kill_target(%{"pid" => pid} = args) when is_integer(pid) and pid > 0,

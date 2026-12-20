@@ -317,6 +317,37 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
     refute ran?(c, "wait-g1")
   end
 
+  # F-716: the operator holds a host with `end` that answers nothing, as one powered off: its
+  # sshd is stopped, so ssh connects and never gets an answer. No read of it blocks: each is
+  # bounded, the waiter is told lost once the beat expires, and the lease is released
+  # `host_lost` past the pool's bound. Then the host reads drained.
+  test "a held host that answers nothing: its marked lease ends lost, then released, drained",
+       c do
+    me = self()
+    Agent.update(c.world, &%{&1 | beats: Map.delete(&1.beats, "b")})
+    spawn_link(fn -> send(me, {:answer, run(c, "wait-p1", pool(lease_read: 300))}) end)
+    {:ok, _} = running(c, "wait-p1")
+    %{lease: fence} = row(c, "wait-p1")
+    signal(c, "a", "STOP")
+    # A failed assertion still lets the stopped sshd go on, so its end at exit is not held.
+    pid = c.dir |> Path.join("sshd-a/sshd.pid") |> File.read!() |> String.trim()
+    on_exit(fn -> System.cmd(program!(:kill), ["-CONT", pid]) end)
+
+    assert {:ok, :held} = Scheduler.hold_host(c.scheduler, "a", "power off", end: true)
+    assert {:ok, [%{host: "a", state: :draining, open: 1}]} = Scheduler.held_hosts(c.scheduler)
+
+    # The host cannot end the job, so the mark waits; the beat expires and the lease is lost.
+    refute_receive {:answer, _}, 1_000
+    Agent.update(c.world, &%{&1 | now: &1.now + 200_000})
+    assert_receive {:answer, {:unknown, {:lost, ^fence}}}, 10_000
+
+    # Past the pool's bound the lease is released `host_lost`: the host is drained.
+    Agent.update(c.world, &%{&1 | now: &1.now + 600_000})
+    assert {:ok, %{released_by: "host_lost", end_asked: "held"}} = released(c, "wait-p1")
+    assert {:ok, [%{host: "a", state: :drained, open: 0}]} = Scheduler.held_hosts(c.scheduler)
+    File.write!(Path.join(c.dir, "go"), "")
+  end
+
   # `Pool.tla`'s `KeptUnlessEnded`: a hold that does not ask end marks nothing, and the job
   # running on the host goes on to its own end.
   test "KeptUnlessEnded: a hold that keeps the work lets a running job finish", c do
