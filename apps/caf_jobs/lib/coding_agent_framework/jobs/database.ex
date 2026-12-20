@@ -129,9 +129,16 @@ defmodule CodingAgentFramework.Jobs.Database do
   name a template nothing builds, and a command with no paths a digest of the command alone, so
   a change to the migrations would not make a new template.
 
+  Either shape may add `when: :host_has_server` (F-713, `conditional?/1`): the database is made
+  only when the job's host has a server. Any other `when` is `{:refused, {:bad, :db}}`.
+
       iex> alias CodingAgentFramework.Jobs.Database
       iex> Database.check(%{template: [], migrate: []})
       :ok
+      iex> Database.check(%{template: [], migrate: [], when: :host_has_server})
+      :ok
+      iex> Database.check(%{template: [], migrate: [], when: :always})
+      {:refused, {:bad, :db}}
       iex> Database.check(%{template: [], migrate: ["/bin/mix", "ecto.migrate"]})
       {:refused, {:bad, :db}}
       iex> Database.check(%{template: ["priv/migrations"], migrate: []})
@@ -139,6 +146,7 @@ defmodule CodingAgentFramework.Jobs.Database do
   """
   @spec check(term) :: :ok | {:refused, {:bad, :db}}
   def check(nil), do: :ok
+  def check(%{when: :host_has_server} = db), do: check(Map.delete(db, :when))
   def check(%{template: [], migrate: []} = db) when map_size(db) == 2, do: :ok
 
   def check(%{template: [_ | _] = paths, migrate: [program | _] = argv} = db)
@@ -150,6 +158,21 @@ defmodule CodingAgentFramework.Jobs.Database do
   end
 
   def check(_), do: {:refused, {:bad, :db}}
+
+  @doc """
+  Whether a `db` that `check/1` took applies only on a host with a server (F-713,
+  `model/tla/Clone.tla`'s `Cond`). On a host whose server's file is not there, such a job makes
+  no clone and gets none of the variables of `env/3`; any other answer of `server/3` refuses
+  it, as it refuses any job's database.
+
+      iex> CodingAgentFramework.Jobs.Database.conditional?(%{template: [], migrate: [],
+      ...>   when: :host_has_server})
+      true
+      iex> CodingAgentFramework.Jobs.Database.conditional?(%{template: [], migrate: []})
+      false
+  """
+  @spec conditional?(map | nil) :: boolean
+  def conditional?(db), do: match?(%{when: :host_has_server}, db)
 
   @doc """
   The migrations digest: the first 16 hex digits of a SHA-256 over every regular file under

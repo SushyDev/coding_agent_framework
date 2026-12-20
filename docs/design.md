@@ -2969,7 +2969,15 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   their own and no migrations: the same `caf_<instance>_job_<id>`, made fresh from the
   server's `template0`, with no digest, no build and no template kept; its variables, prefix,
   drop and sweep are any clone's. Half of it, paths with no command or a command with no paths,
-  is refused `{:bad, :db}`. `<instance>` is the `Jobs`
+  is refused `{:bad, :db}`. Either shape may add `when: :host_has_server` (F-713, `Clone.tla`'s
+  shape Hosts), so a pool entry's runs need no `has:` label of a server and take any host the
+  grant names: on a host whose server's file is there the run clones as above, and on one
+  without it makes no clone and gets none of those variables, so the job's own config finds
+  its database elsewhere. Only a read that answers "no file" means no server: a read not
+  answered refuses the run as it refuses any `db:`. Without `when`, a host with no server
+  refuses the run `no_server`, as before; any other `when` is `{:bad, :db}`. A run with no
+  clone was given no prefix, so the sweep keeps a prefix only for an open run that names a
+  clone. `<instance>` is the `Jobs`
   instance's own name, eight hex digits made once and kept in the file `instance` beside its
   table (F-386), so two instances on one server, of one app or of two, never make or sweep
   each other's databases. At its start `Jobs` drops, of its own names only, each clone and
@@ -6778,7 +6786,13 @@ drop takes a running job's extras), `CloneFromTemplate`, `DropAfterEnd` and
 `SweepDropsOrphans`. Breaks: `Shared` (the clone named for the digest), `DropEarly` (the clone
 dropped while its job may run), `RetireAnytime` (a template retired away from a start),
 `CloneOnly` (the drop and the sweep take the clone alone) and `PrefixTaken` (a clone made while
-another run of its prefix holds one).
+another run of its prefix holds one). The shape Hosts (F-713) grants each run a host with a
+server or one without, and run j1's `db:` is conditional (`when: :host_has_server`):
+`CloneOnlyWithServer` (no clone on a host without a server) and `UnconditionalNeedsServer` (a
+run whose `db:` is not conditional starts only on a host with one), with `CloneBeforeStart` now
+for a run on a host with a server. Breaks: `CloneWithoutServer` (a conditional run takes the
+database steps whatever its host) and `SkipWithServer` (a read of the server not answered is
+taken as no server, so a run on a host with one starts without its clone).
 
 `HomeMove.tla` (F-470) models `mix caf.move`'s run over its journal (`HomeMove`,
 `HomeMove.Journal`, `HomeMove.Files`): two trees, each on the same filesystem as its new place

@@ -280,7 +280,9 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
       {db_with.(%{"migrate" => ["mix"]}), {:bad, :heavy, {:db, 0}}},
       # F-411: half of an empty database is refused.
       {db_with.(%{"template" => []}), {:bad, :heavy, {:db, 0}}},
-      {db_with.(%{"migrate" => []}), {:bad, :heavy, {:db, 0}}}
+      {db_with.(%{"migrate" => []}), {:bad, :heavy, {:db, 0}}},
+      # F-713: `when` takes one word.
+      {db_with.(%{"when" => "always"}), {:bad, :heavy, {:db, 0}}}
     ]
 
     for {data, refusal} <- cases,
@@ -290,6 +292,11 @@ defmodule CodingAgentFramework.Example.ConsoleTest do
     empty = with.(%{"db" => %{"template" => [], "migrate" => []}})
     assert {:ok, %Config{heavy: [first]}} = ConfigFile.read(write!(ctx, empty), ctx.env)
     assert first.db == %{template: [], migrate: []}
+
+    # F-713: a database only on a granted host with a server.
+    only = db_with.(%{"when" => "host_has_server"})
+    assert {:ok, %Config{heavy: [first]}} = ConfigFile.read(write!(ctx, only), ctx.env)
+    assert first.db == Map.put(template, :when, :host_has_server)
   end
 
   # F-396: a pool host, its PostgreSQL file and the pool's beat, read into `Config.new/1`'s
