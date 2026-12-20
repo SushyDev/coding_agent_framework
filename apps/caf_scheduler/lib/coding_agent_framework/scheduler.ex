@@ -590,6 +590,51 @@ defmodule CodingAgentFramework.Scheduler do
   def waiting(scheduler, opts \\ []), do: call(scheduler, :waiting, opts)
 
   @doc """
+  Why the queue stands as it does now (F-729), in one bounded answer: a read that writes no row,
+  takes no lease and serves nothing. `{:ok, %{at, hosts, leases, waiting, left}}`:
+
+    * `hosts`, each host it leases for: `host`, `state` (`:ready`, `:held`, `:quiet`, and for a
+      pool host `:away`, a late beat or an away mark, or `:lost`, no beat or an expired one),
+      `held` (the hold's why) and `quiet` (when its window ends). This host and a host a
+      resource names have `units`, each resource key to `%{declared, taken}`; this host has
+      its `pressure` (`level`, `reading`, `free`) and `vetoes`, each class to what
+      `Pressure.veto/3` holds it by now. A pool host has its beat's `veto`, its labels `has`, and
+      `room` (`cores`, `mem`, `free_cores`, `free_mem`, `granted`), as the grant reads it;
+    * `leases`, the unreleased rows, oldest first: `fence` (its id), `request`, `run`, `class`,
+      `owner` (the request's `module`, the agent a run's wrapper asks for), `holder`, `pid` (a
+      run's, from its holder `"<pid> <start>"`), `host`, `units`, `age` (ms since its grant),
+      `lost_at` and `end_asked`;
+    * `waiting`, the queued requests by class, then first ask: `id`, `class`, `owner`, `place`
+      (its key), `age`, `to` (the hosts it may go to: its own, or each pool member) and `why`,
+      `Queue.why_not/6` with the grant's own gates: `{:turn, id}`, `{:full, keys}`, this host's
+      `{:pressure, level, reading}` or `{:memory, reading}`, or `{:members, [{host, why}]}`,
+      each member's `Pool.Place.why_not/2` (`{:held, why}`, `{:quiet, until}`, `:no_beat`,
+      `:busy`, `{:lacks, what}`, `{:vetoed, veto}`, `{:pressure, veto}`, `:full`). A lander row
+      whose holder is gone says `:no_holder`, and one in a stop's drain `:stopping`;
+    * `left`, how many leases and waiting requests the `limit:` left out.
+
+  Options: `host:` (that host's entry, the leases on it, and the requests that may go to it),
+  `class:`, `owner:` (only what that module asked), `limit:` (each list's, 1 to 200, 25 by
+  default; else `{:refused, {:bad, :limit}}`) and `timeout:` (ms, 5 000 by default), past which
+  it answers `{:unknown, {:timeout, ms}}`.
+
+      Scheduler.view(s, class: :heavy, limit: 5)
+      #=> {:ok, %{at: 1_796_000_000_000, hosts: [%{host: "ws", state: :ready, ...}],
+      #=>   leases: [%{fence: 41, class: :heavy, owner: "app-main", pid: 4242, ...}],
+      #=>   waiting: [%{id: "run:t1", why: {:memory, %{share: 0.12, ...}}, ...}],
+      #=>   left: %{leases: 0, waiting: 0}}}
+  """
+  @spec view(GenServer.server(), keyword) :: {:ok, map} | {:refused, term} | {:unknown, term}
+  def view(scheduler, opts \\ []) do
+    filter = Map.new(Keyword.take(opts, [:host, :class, :owner]))
+
+    case Keyword.get(opts, :limit, 25) do
+      n when is_integer(n) and n in 1..200 -> call(scheduler, {:view, {filter, n}}, opts)
+      _ -> {:refused, {:bad, :limit}}
+    end
+  end
+
+  @doc """
   Hands it a cue: each lease it monitors is asked about again, and the queue served. Answers
   `:ok` at once.
   """
@@ -704,6 +749,7 @@ defmodule CodingAgentFramework.Scheduler do
 
   defp read?(request) when request in [:leases, :held_hosts, :pressure, :waiting], do: true
   defp read?({:lease, _id}), do: true
+  defp read?({:view, _filter}), do: true
   defp read?(_request), do: false
 
   defp handle_request({:request, req, pid, by}, _from, s) do
@@ -879,6 +925,40 @@ defmodule CodingAgentFramework.Scheduler do
       end
 
     {:reply, waiting, s}
+  end
+
+  # F-729: the view reads what one pass of the queue reads (`pass/1`) and asks `Queue.why_not/6`
+  # with the grant's own gates, so its reasons are the ones the grant decides by.
+  defp handle_request({:view, {f, limit}}, _from, s) do
+    %{held: held, t: t} = p = pass(s)
+    rows = Table.unreleased(s.db)
+    holds = holds(s)
+    quiet = quiet_now(s, t)
+
+    leases = for row <- rows, line = lease_line(s, row, t), shown?(line, f), do: line
+
+    queue =
+      for e <- Enum.sort_by(s.entries, &{Queue.rank(&1.req.class), &1.asked_at, &1.seq}),
+          line = wait_line(s, e, t, held_by(s, e, p)),
+          shown?(line, f),
+          do: line
+
+    hosts =
+      for line <-
+            local_lines(s, held, holds, quiet, p.landing) ++
+              pool_lines(s, rows, holds, quiet, t),
+          f[:host] in [nil, line.host],
+          do: line
+
+    {:reply,
+     {:ok,
+      %{
+        at: t,
+        hosts: hosts,
+        leases: Enum.take(leases, limit),
+        waiting: Enum.take(queue, limit),
+        left: %{leases: max(length(leases) - limit, 0), waiting: max(length(queue) - limit, 0)}
+      }}, s}
   end
 
   @impl true
@@ -1368,19 +1448,9 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   defp serve_next(s) do
-    held = Table.held(s.db, s.capacity)
-    t = now(s)
-    pool? = Enum.any?(s.entries, &(&1.req.host == :pool))
-    beats = if pool?, do: beats(s), else: []
-    leases = if pool?, do: Table.unreleased(s.db), else: []
-    # Read once for every request this pass weighs; the grant's transaction reads it again.
-    holds = if pool?, do: holds(s), else: %{}
-    landing = landing?(s)
-    turn = turn(s)
-    admitted? = &admitted?(s, &1, {beats, leases, holds, held}, t, {landing, turn})
-    waiting = Enum.filter(s.entries, &waits?(s, &1))
+    %{held: held, t: t, beats: beats, turn: turn, waiting: waiting, why: why} = pass(s)
 
-    case Queue.next(waiting, s.rot, held, s.capacity, admitted?, t, s.age, turn) do
+    case Queue.next(waiting, s.rot, held, s.capacity, why, t, s.age, turn) do
       :none ->
         s
 
@@ -1401,16 +1471,36 @@ defmodule CodingAgentFramework.Scheduler do
     end
   end
 
-  # A pool request is vetoed by its host's own beat, inside `place/6`, and by this host's
-  # pressure only for this host as a member (F-370, F-619): it is admitted while some member
-  # takes it. This host's room counts the units the higher classes hold, as `Queue.next/7`
-  # reads them for the request's class.
-  defp admitted?(s, %{req: %{host: :pool} = req}, {beats, leases, holds, held}, t, {_, turn}) do
-    reserved = Queue.reserved(s.entries, req.class, held, s.capacity, turn)
-    place(s, req, beats, {leases, holds}, t, {held, reserved}) != nil
+  # What one pass of the queue reads, once for every request it weighs: the grant's and the
+  # view's (F-729), so the two never read the queue apart. The grant's transaction reads the
+  # leases again.
+  defp pass(s) do
+    held = Table.held(s.db, s.capacity)
+    t = now(s)
+    pool? = Enum.any?(s.entries, &(&1.req.host == :pool))
+    beats = if pool?, do: beats(s), else: []
+    leases = if pool?, do: Table.unreleased(s.db), else: []
+    holds = if pool?, do: holds(s), else: %{}
+    landing = landing?(s)
+    turn = turn(s)
+    why = &why(s, &1, {beats, leases, holds, held}, t, {landing, turn})
+    waiting = Enum.filter(s.entries, &waits?(s, &1))
+    %{held: held, t: t, beats: beats, turn: turn, waiting: waiting, why: why, landing: landing}
   end
 
-  defp admitted?(s, e, _read, _t, {landing, _turn}), do: veto(s, e, landing) == nil
+  # The gates' reason that holds queued entry `e`, nil when none does (F-729). A pool request is
+  # vetoed by its host's own beat, inside `members/6`, and by this host's pressure only for this
+  # host as a member (F-370, F-619): it is held while no member takes it, `{:members, whys}`
+  # with each member's `Pool.Place.why_not/2`, which `Pool.Place.rank/3` filters by, so
+  # `place/6` finds a member exactly when one reason is nil. This host's room counts the units
+  # the higher classes hold, as `Queue.next/8` reads them for the request's class.
+  defp why(s, %{req: %{host: :pool} = req}, {beats, leases, holds, held}, t, {_, turn}) do
+    reserved = Queue.reserved(s.entries, req.class, held, s.capacity, turn)
+    whys = member_whys(s, req, beats, {leases, holds}, t, {held, reserved})
+    if Enum.all?(whys, fn {_, why} -> why != nil end), do: {:members, whys}
+  end
+
+  defp why(s, e, _read, _t, {landing, _turn}), do: veto(s, e, landing)
 
   # Pool.tla's Grant and GrantWs: the beats read just before, then one transaction that reads
   # the leases and the units they hold, ranks the members and writes the lease on the first,
@@ -1537,12 +1627,12 @@ defmodule CodingAgentFramework.Scheduler do
 
   # Each member's name and `Pool.Place.why_not/2`'s reason, nil for one that takes it.
   defp whys(s, req, {beats, leases, holds, held}) do
-    t = now(s)
     reserved = Queue.reserved(s.entries, req.class, held, s.capacity)
-
-    for m <- members(s, req, beats, {leases, holds}, t, {held, reserved}),
-        do: {m.name, Place.why_not(req.needs, m)}
+    member_whys(s, req, beats, {leases, holds}, now(s), {held, reserved})
   end
+
+  defp member_whys(s, req, beats, read, t, room),
+    do: for(m <- members(s, req, beats, read, t, room), do: {m.name, Place.why_not(req.needs, m)})
 
   # What the members are read from; nothing for a request off the pool.
   defp pool_read(s, %{host: :pool}),
@@ -2117,6 +2207,147 @@ defmodule CodingAgentFramework.Scheduler do
   # A caller on this node that has died; the monitor tells of any other.
   defp gone?(pid) when node(pid) == node(), do: not Process.alive?(pid)
   defp gone?(_pid), do: false
+
+  # F-729: what holds entry `e`, as the pass the grant makes reads it. A lander row the grant
+  # skips (`waits?/2`) is held by its gone holder, or by a stop's drain.
+  defp held_by(s, e, p) do
+    cond do
+      waits?(s, e) -> Queue.why_not(e, p.waiting, p.held, s.capacity, p.why, p.turn)
+      s.draining -> :stopping
+      true -> :no_holder
+    end
+  end
+
+  defp wait_line(s, %{req: req} = e, t, why) do
+    to =
+      cond do
+        req.host != :pool -> [req.host]
+        s.pool.workstation -> s.pool.hosts ++ [s.host]
+        true -> s.pool.hosts
+      end
+
+    %{
+      id: req.id,
+      class: req.class,
+      owner: req.module,
+      place: req[:place],
+      age: t - e.asked_at,
+      to: to,
+      why: why
+    }
+  end
+
+  defp lease_line(s, row, t) do
+    %{
+      fence: row.id,
+      request: row.request_id,
+      run: row.run,
+      class: String.to_existing_atom(row.class),
+      owner: row.module,
+      holder: row.holder,
+      pid: pid(row.holder),
+      host: lease_host(s, row),
+      units: row.units,
+      age: t - row.decided_at,
+      lost_at: row.lost_at,
+      end_asked: row.end_asked
+    }
+  end
+
+  # A run's holder key is its wrapper's `"<pid> <start>"` (`Runs.Plug`).
+  defp pid({"run", key}) do
+    case Integer.parse(key) do
+      {pid, " " <> _start} -> pid
+      _ -> nil
+    end
+  end
+
+  defp pid(_holder), do: nil
+
+  # A local grant names no host: its units name another host's (`key/1`), or it is this host's.
+  defp lease_host(s, %{host: nil, units: units}),
+    do: Enum.find_value(Map.keys(units || %{}), s.host, &unit_host/1)
+
+  defp lease_host(_s, row), do: row.host
+
+  defp unit_host(key) do
+    case String.split(key, "@", parts: 2) do
+      [_name, host] -> host
+      [_name] -> nil
+    end
+  end
+
+  defp shown?(line, f) do
+    f[:class] in [nil, line.class] and f[:owner] in [nil, line.owner] and
+      (f[:host] == nil or f[:host] in Map.get(line, :to, [line[:host]]))
+  end
+
+  # This host and each host a resource names: their declared units and what the leases take.
+  defp local_lines(s, held, holds, quiet, landing) do
+    vetoes =
+      for class <- Queue.classes(),
+          veto = Pressure.veto(s.pressure, class, aged: false, landing: landing),
+          into: %{},
+          do: {class, veto}
+
+    for host <- [s.host | s.hosts] do
+      units =
+        for {key, n} <- s.capacity,
+            is_binary(key),
+            (unit_host(key) || s.host) == host,
+            into: %{},
+            do: {key, %{declared: n, taken: Map.get(held, key, 0)}}
+
+      line = %{host: host, state: state(host, holds, quiet), held: holds[host], units: units}
+      line = Map.put(line, :quiet, quiet[host])
+
+      if host == s.host,
+        do: Map.merge(line, %{pressure: pressure_line(s), vetoes: vetoes}),
+        else: line
+    end
+  end
+
+  defp pressure_line(s),
+    do: %{level: s.pressure.level, reading: s.pressure.reading, free: s.pressure.free}
+
+  # Each pool host as the grant reads its beat (`Scheduler.Pool.members/6`).
+  defp pool_lines(%{pool: nil}, _rows, _holds, _quiet, _t), do: []
+
+  defp pool_lines(s, rows, holds, quiet, t) do
+    beats = beats(s)
+    by_host = Map.new(beats, &{&1.host, &1})
+
+    for m <- Pool.members(beats, rows, s.pool.hosts, t, s.away) do
+      beat = by_host[m.name]
+
+      state =
+        cond do
+          m[:out] == nil -> state(m.name, holds, quiet)
+          beat == nil or t >= beat.expires_at -> held_or(m.name, holds, quiet, :lost)
+          true -> held_or(m.name, holds, quiet, :away)
+        end
+
+      %{
+        host: m.name,
+        state: state,
+        held: holds[m.name],
+        quiet: quiet[m.name],
+        has: Map.get(s.pool.has, m.name, []),
+        veto: m[:veto],
+        room: Map.take(m, [:cores, :mem, :free_cores, :free_mem, :granted])
+      }
+    end
+  end
+
+  defp state(host, holds, quiet), do: held_or(host, holds, quiet, :ready)
+
+  defp held_or(host, holds, quiet, state) do
+    cond do
+      Map.has_key?(holds, host) -> :held
+      Map.has_key?(quiet, host) -> :quiet
+      true -> state
+    end
+  end
 
   # Pressure is read on this host alone: another host's is taken as `ok` (F-292), and its
   # runs are bounded by its slots.

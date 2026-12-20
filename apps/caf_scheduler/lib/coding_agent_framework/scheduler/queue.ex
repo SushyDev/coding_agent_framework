@@ -34,9 +34,9 @@ defmodule CodingAgentFramework.Scheduler.Queue do
       iex> heavy = %{seq: 2, asked_at: 0, req: %{class: :heavy, module: "n", units: %{"slot" => 1}}}
       iex> cap = %{"slot" => 2, "lock" => 1}
       iex> # The lock is held: the landing waits, and holds the free slot from the heavy run.
-      iex> Queue.next([landing, heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> true end, 0, nil)
+      iex> Queue.next([landing, heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> nil end, 0, nil)
       :none
-      iex> {:grant, ^heavy, _} = Queue.next([heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> true end, 0, nil)
+      iex> {:grant, ^heavy, _} = Queue.next([heavy], %{}, %{"slot" => 1, "lock" => 1}, cap, fn _ -> nil end, 0, nil)
   """
 
   alias CodingAgentFramework.Scheduler.Reserve
@@ -52,28 +52,27 @@ defmodule CodingAgentFramework.Scheduler.Queue do
   @doc """
   The next request to grant, `{:grant, entry, reserved}` with the units its higher classes
   hold, or `:none`. `held` is what the unreleased leases hold, `capacity` each resource's,
-  `admitted?` the gates' word on an entry, `rot` the module each class served last, `age`
-  the wait (ms) after which a request goes first in its class, or nil for none, and `turn` the
-  seq of the heavy run whose turn is owed, or nil (F-648).
+  `why` the gates' reason that holds an entry, nil when none does (F-729), `rot` the module each
+  class served last, `age` the wait (ms) after which a request goes first in its class, or nil
+  for none, and `turn` the seq of the heavy run whose turn is owed, or nil (F-648).
 
       iex> alias CodingAgentFramework.Scheduler.Queue
       iex> landing = %{seq: 1, asked_at: 5, req: %{class: :landing, module: "m", units: %{"slot" => 1}}}
       iex> heavy = %{seq: 2, asked_at: 0, req: %{class: :heavy, module: "n", units: %{"slot" => 1}}}
-      iex> yes = fn _ -> true end
+      iex> yes = fn _ -> nil end
       iex> {:grant, ^landing, _} = Queue.next([landing, heavy], %{}, %{}, %{"slot" => 1}, yes, 9, nil)
       iex> {:grant, ^heavy, %{}} = Queue.next([landing, heavy], %{}, %{}, %{"slot" => 1}, yes, 9, nil, 2)
   """
-  @spec next([entry], map, map, map, (entry -> boolean), integer, integer | nil, integer | nil) ::
+  @spec next([entry], map, map, map, (entry -> term), integer, integer | nil, integer | nil) ::
           {:grant, entry, map} | :none
-  def next(entries, rot, held, capacity, admitted?, now, age, turn \\ nil) do
+  def next(entries, rot, held, capacity, why, now, age, turn \\ nil) do
     Enum.reduce_while(tiers(turn), :none, fn tier, :none ->
       reserved = reserved(entries, tier, held, capacity, turn)
 
       fit =
         for e <- entries,
             in_tier?(e, tier, turn, {held, capacity}),
-            fits?(checked(e.req), held, reserved, capacity),
-            admitted?.(e),
+            blocked(e, held, reserved, capacity, why) == nil,
             do: e
 
       case pick(fit, rot[tier], now, age) do
@@ -81,6 +80,46 @@ defmodule CodingAgentFramework.Scheduler.Queue do
         e -> {:halt, {:grant, e, reserved}}
       end
     end)
+  end
+
+  @doc """
+  Why `next/8` does not grant entry `e` now, or nil when nothing holds it (F-729): the filter
+  `next/8` grants by, so a view's reason is the grant's. Given the same `entries`, `held`,
+  `capacity`, `why` and `turn` as `next/8`, in this order:
+
+    * `{:turn, id}`: a landing held back while heavy run `id` has its turn (F-648);
+    * `{:full, keys}`: its units do not fit beside `held` and what the waiting requests of
+      higher classes hold; `keys` are the resources short, a share as `{:long, r}` or
+      `{:not_landing, r}` (F-438, F-672);
+    * what `why` answers for it: a gate's reason.
+
+  nil means the next pass may grant it: only a request of its tier picked first holds it.
+
+      iex> alias CodingAgentFramework.Scheduler.Queue
+      iex> e = %{seq: 1, asked_at: 0, req: %{class: :heavy, module: "m", units: %{"slot" => 1}}}
+      iex> Queue.why_not(e, [e], %{"slot" => 2}, %{"slot" => 2}, fn _ -> nil end)
+      {:full, ["slot"]}
+      iex> Queue.why_not(e, [e], %{}, %{"slot" => 2}, fn _ -> {:memory, %{share: 0.1}} end)
+      {:memory, %{share: 0.1}}
+      iex> Queue.why_not(e, [e], %{}, %{"slot" => 2}, fn _ -> nil end)
+      nil
+  """
+  @spec why_not(entry, [entry], map, map, (entry -> term), integer | nil) :: term
+  def why_not(e, entries, held, capacity, why, turn \\ nil) do
+    case Enum.find(tiers(turn), &in_tier?(e, &1, turn, {held, capacity})) do
+      nil -> {:turn, Enum.find_value(entries, &(&1.seq == turn and &1.req.id))}
+      tier -> blocked(e, held, reserved(entries, tier, held, capacity, turn), capacity, why)
+    end
+  end
+
+  # The units first, then the gates, so a gate is read only for a request that fits.
+  defp blocked(e, held, reserved, capacity, why) do
+    short =
+      for {r, n} <- Enum.sort(checked(e.req)),
+          Map.get(held, r, 0) + Map.get(reserved, r, 0) + n > Map.get(capacity, r, 0),
+          do: r
+
+    if short == [], do: why.(e), else: {:full, short}
   end
 
   @doc """

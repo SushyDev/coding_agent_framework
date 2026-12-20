@@ -306,7 +306,7 @@ defmodule CodingAgentFramework.SchedulerTest do
     end
 
     [old, young] = [entry.(1, 0, "x"), entry.(2, 900, "y")]
-    yes = fn _ -> true end
+    yes = fn _ -> nil end
     # The rotation would serve "y" after "x"; "x"'s request has waited past the age.
     assert {:grant, ^old, _} =
              Queue.next([old, young], %{delegate: "x"}, %{}, %{"seat" => 1}, yes, 1_000, 500)
