@@ -269,12 +269,16 @@ defmodule CodingAgentFramework.Operator do
   Holds `host` (F-465, F-624, `Scheduler.hold_host/4`): a pool host, the workstation, or a host
   a resource names. No new run is placed there until `release_host/2`, a restart too. `why` is
   shown with the host. With `end: true`, on a pool host only, each job running there is ended
-  on its host, and its run ends `lost held`; otherwise it goes on. Answers `{:ok, :held}`,
-  `{:ok, :already_held}`, or refused `{:unknown_host, host}`, `{:no_end, host}`,
-  `:no_scheduler`, or `{:bad, {:option, key}}` for any other option, with no call made.
+  on its host, and its run ends `lost held`; otherwise it goes on. Answers `{:ok, %{hold:
+  :held | :already_held, state: state, open: n}}` with the host's drain (F-716,
+  `Scheduler.held_hosts/2`): `:draining` with `open` leases, `:drained` when it may be powered
+  off, nil for a host outside the pool, or `:unread` when the read after the hold failed. A
+  hold asked again reads the drain and changes nothing. Refused `{:unknown_host, host}`,
+  `{:no_end, host}`, `:no_scheduler`, or `{:bad, {:option, key}}` for any other option, with
+  no call made.
 
-      Operator.hold_host(mcp, "laptop", "the operator works on it", end: true)
-      #=> {:ok, :held}
+      Operator.hold_host(mcp, "pi", "power off", end: true)
+      #=> {:ok, %{hold: :held, state: :draining, open: 2}}
   """
   @spec hold_host(GenServer.server(), String.t(), String.t(), keyword) :: answer
   def hold_host(mcp, host, why, opts \\ []) do

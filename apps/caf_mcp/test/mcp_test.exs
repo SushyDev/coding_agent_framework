@@ -244,6 +244,9 @@ defmodule CodingAgentFramework.MCPTest do
       if host == "zz", do: {:refused, {:unknown_host, host}}, else: {:ok, :held}
     end
 
+    # Host "a" drains with one lease open (F-716).
+    def held_hosts(_test, _opts), do: {:ok, [%{host: "a", why: "x", state: :draining, open: 1}]}
+
     def release_host(test, host, _opts) do
       send(test, {:release_host, host})
       {:ok, :released}
@@ -978,10 +981,14 @@ defmodule CodingAgentFramework.MCPTest do
     refute "hold_host" in Enum.map(MCP.tools(operator, "app-main"), & &1.name)
     assert "hold_host" in Enum.map(MCP.tools(operator, "op"), & &1.name)
 
-    assert {:ok, :held} = Operator.hold_host(operator, "a", "the operator works on it", end: true)
+    # F-716: the answer carries the host's drain, read after the hold.
+    assert {:ok, %{hold: :held, state: :draining, open: 1}} =
+             Operator.hold_host(operator, "a", "the operator works on it", end: true)
+
     assert_received {:hold_host, "a", "the operator works on it", [end: true]}
-    assert {:ok, :held} = Operator.hold_host(operator, "a", "again")
+    assert {:ok, %{hold: :held}} = Operator.hold_host(operator, "a", "again")
     assert_received {:hold_host, "a", "again", [end: false]}
+    assert {:ok, %{hold: :held, state: nil, open: nil}} = Operator.hold_host(operator, "b", "x")
     assert {:refused, {:unknown_host, "zz"}} = Operator.hold_host(operator, "zz", "no")
     assert {:refused, {:bad, {:option, :now}}} = Operator.hold_host(operator, "a", "x", now: 1)
 

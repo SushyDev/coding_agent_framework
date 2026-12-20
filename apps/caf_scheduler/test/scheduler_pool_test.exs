@@ -398,6 +398,52 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       assert %{end_asked: nil} = row(s, on_b)
     end
 
+    # F-716, `Pool.tla`'s Drained and DrainedIsIdle: a held pool host reads draining with its
+    # open leases, and drained once none is left; notify is told so once.
+    test "a held host drains: draining with its open count, then drained once", ctx do
+      beat(ctx, "a", free_cores: 4)
+      {:ok, ended} = Agent.start_link(fn -> MapSet.new() end)
+      state = fn key -> if key in Agent.get(ended, & &1), do: :ended, else: :live end
+      s = start(ctx, holders: %{"work" => state})
+      assert {:ok, %{id: one, host: "a"}} = Scheduler.request(s, pool("d-1", %{host: "a"}))
+      assert {:ok, %{id: two, host: "a"}} = Scheduler.request(s, pool("d-2", %{host: "a"}))
+
+      assert {:ok, :held} = Scheduler.hold_host(s, "a", "power off")
+      assert {:ok, [%{host: "a", state: :draining, open: 2}]} = Scheduler.held_hosts(s)
+
+      Agent.update(ended, &MapSet.put(&1, "d-1"))
+      Scheduler.cue(s, %{topic: "jobs:ws"})
+      assert_receive {:cue, %{ids: [^one]}}
+      assert {:ok, [%{host: "a", state: :draining, open: 1}]} = Scheduler.held_hosts(s)
+      refute_received {:cue, %{drained: _}}
+
+      Agent.update(ended, &MapSet.put(&1, "d-2"))
+      Scheduler.cue(s, %{topic: "jobs:ws"})
+      assert_receive {:cue, %{ids: [^two]}}
+      assert_receive {:cue, %{topic: "scheduler:ws", drained: "a"}}
+      assert {:ok, [%{host: "a", state: :drained, open: 0}]} = Scheduler.held_hosts(s)
+
+      # Said once: later checks say nothing more. The held host is granted nothing: a request
+      # only it could take is refused `no_member` at once (`Pool.tla`'s InTime, F-635).
+      Scheduler.cue(s, %{topic: "jobs:ws"})
+
+      assert {:refused, {:no_member, [{"a", {:held, "power off"}} | _]}} =
+               Scheduler.request(s, pool("d-3", %{host: "a"}))
+
+      assert {:ok, [%{host: "a", state: :drained, open: 0}]} = Scheduler.held_hosts(s)
+      refute_received {:cue, %{drained: _}}
+
+      # A pool host held with no lease is drained at its hold; a host outside the pool takes
+      # the requests that name it, so it has no drain state.
+      assert {:ok, :held} = Scheduler.hold_host(s, "b", "power off")
+      assert_receive {:cue, %{drained: "b"}}
+      assert {:ok, :held} = Scheduler.hold_host(s, "mac", "the operator's")
+      refute_received {:cue, %{drained: "mac"}}
+
+      assert {:ok, [_a, %{host: "b", state: :drained}, %{host: "mac", state: nil, open: nil}]} =
+               Scheduler.held_hosts(s)
+    end
+
     test "a host it leases for is held, any other refused, and so is a why out of shape", ctx do
       s = start(ctx)
       # F-624: this host and a host a resource names are held too; only a pool host's leases
