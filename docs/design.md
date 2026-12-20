@@ -2069,7 +2069,9 @@ any reply does (new-4).
   (`Acts.answered/4`): ok `verified`, refused `failed`, unknown `unknown`. A raised error is a
   part's process that crashes, as the app sees it, recorded settled `failed`; a part's
   `{:unknown, reason}` is not, since its caller holds it and an act's row settles `unknown`.
-- **A lease** (F-134, `Schedule.tla`; built in F-135). Nothing starts an agent, a heavy run or a landing
+- **A lease** (F-134, `Schedule.tla`; built in F-135). "The job queue" below replaces the
+  leases for work, one kind per unit of its migration (F-725); until a kind moves, this is
+  what runs for it. Nothing starts an agent, a heavy run or a landing
   without a lease from the `Scheduler`; it reads the host's own signals, so work it did not
   start still counts. A request names its request id, class, module, account and the capacity units
   of each resource it needs (an agent's seat, a heavy slot, a lock); every lockable thing is a
@@ -2396,7 +2398,8 @@ any reply does (new-4).
     The pressure and budget checks stop new starts only: an admitted session is never shed.
     Thresholds, reserves and the windows' figures are measured on the workstation, not modeled: each
     is an option with a default, a placeholder until it is measured (memory `full`'s is, F-273).
-  - **The queue** is bounded per class and in memory (decided): a restart loses it, and a
+  - **The queue** is bounded per class and in memory (decided before F-725, whose durable job
+    queue replaces it, "The job queue" below): a restart loses it, and a
     requester told `queued` asks again under its request id, which answers its lease if the
     grant was written before the restart. A queued request is refused at its deadline.
   - **A queued start that does not wait** (F-170; `Delegate.tla`'s `Queued`, `StartTold`,
@@ -2776,6 +2779,283 @@ any reply does (new-4).
   - **Accounts.** Holding several Claude accounts and moving work between them is allowed
     (decided), so the account is a resource with several entries; a start's account is
     chosen when it is admitted, and `Mover` moves a session later.
+
+## The job queue
+
+Decided (F-725, `JobQueue.tla`). One durable job queue replaces three queues: the `Scheduler`'s
+leases for work, the delegate start queue (F-646) and an embedding app's own landing queue.
+Each waiting request becomes a row, so a restart loses nothing. The units in "The migration"
+below build it, and each deletes, in the same unit, the patches it makes useless. Until a unit
+lands, "A lease" above describes what runs for the work that unit moves.
+
+Two root causes go with it:
+
+- **A waiting request lives in a process.** The lease queue is the `Scheduler`'s memory, a
+  heavy command's wait is a stream the hooks' listener holds open, and a queued start waits in
+  `Delegates`' memory. So a restart gives up the request's place. The patches for it are
+  F-340's drain, F-350's ask again, F-412's `retry` with `first`, F-452's taken place, F-646's
+  take-up of a kept start, F-668's lander rows, and F-675's streak read from lease rows. Even
+  then a landing granted after a restart can pass a heavy run that has not yet asked again
+  ("The race after a restart is accepted" above).
+- **Leases expire.** A queued request is refused at its class's `max_wait` or at its caller's
+  own wait, and then it holds nothing. So a caller that asks again goes to the back. The
+  patches for it are F-451's place key, F-607's kept place and its `place_grace` and
+  `place_keeps`, and F-653's pool place. A job in the queue has no deadline. It waits while
+  its owner lives, however long that is. Its run is bounded instead: every job states its own
+  run timeout ("The run timeout" below).
+
+### A job row
+
+A job is one row of the table `job_queue` in the queue's own SQLite file. The name avoids
+`Jobs`' table `jobs` (F-725's new-6). The row's columns:
+
+| Column | What it holds |
+|---|---|
+| `id` | the job's id, written once |
+| `module`, `kind`, `key` | who asks, what it is, and the asker's name for it. One live job per `{module, kind, key}` |
+| `owner` | the process that waits for the job, read as `Holder.Process` reads one: pid, VM OS pid and start |
+| `where` | `%{host: name}`, or `:pool` with the run's `needs:` and history `key:` |
+| `class`, `units` | the slot class and the units of it (and of any lock) the job takes, one gang |
+| `priority` | from the kind (below) |
+| `repeats` | the asker says the job is safe to run again from the start |
+| `state`, `reason` | the state below, and why a job failed or was canceled |
+| `first` | the time of the first ask, in ms. The queue orders by it, and nothing changes it |
+| `fence` | raised by one at each grant. Every write by a worker compares it |
+| `host`, `granted_at`, `worker`, `beat_at`, `lost_at`, `end_asked`, `ended_at` | the grant and its claim |
+| `timeout` | the run timeout in ms, from the ask. Every job of every kind has one |
+| `payload` | what the worker needs: the command, or a start's request |
+
+**States.** Each transition is one write by one part.
+
+| From | To | Written by | When |
+|---|---|---|---|
+| (none) | `queued` | the ask | a new key. An ask under a live key answers that job and makes the asker its owner |
+| `queued` | `granted` | the grant | the job is the head for a free unit on an open host (below) |
+| `granted` | `running` | the worker's claim | the fence still matches |
+| `granted` | `queued` | the withdraw | no claim within `claim_bound`, or the host's beat expired |
+| `running` | `done` | the worker's finish | the work ended, whatever its exit code. A red gate is `done` with its code |
+| `running` | `failed` | the worker, at the run timeout | it ended the work: `timeout` |
+| `running` | `queued` or `failed` | the sweep or the lost release | the work was read gone (`worker_gone`) or its host lost (`host_lost`). `queued` only when `repeats` |
+| `queued`, `granted` | `canceled` | the queue, a cancel | its owner ended (`owner_gone`), or a cancel (`canceled`) |
+| `running` | `canceled` | the worker, at its beat | `end_asked` was set, by a cancel or a hold's `end: true` (`held`) |
+| `queued` | `failed` | the ask or a pass | no member can ever take it: `{:no_member, reasons}` (F-635's rule with no deadline) |
+
+`done`, `failed` and `canceled` are final. A job that goes back to `queued` keeps its `first`,
+so it keeps its place. A failed job always has a reason (`SaysWhy`).
+
+**The run timeout** (F-725's new-3 and new-7, decided). A job has no queue deadline, but every
+job of every kind states its own run timeout, so nothing runs unbounded. The ask refuses a job
+with none, `{:bad, :timeout}`, before any row. The timeout counts from the claim. At it the
+worker ends the work, as `Jobs.cancel/2` ends a job, and finishes the job `failed` with the
+reason `timeout`. A landing's timeout replaces F-668's `hold_ms`. A heavy or light run's is
+the wrapper's own, and a run on another host's is the one `Jobs.run/6` already takes. A
+delegate start's bounds one hold of its seat: at it the delegate's turn is stopped as a stop
+does, and its seat is free. Unit 3 sets that value. A pool job's timeout must stay under the
+pool's `lost` bound, or the ask refuses it `too_long_for_pool`, as today. So the lost bound's
+promise, that every job sent to a lost host has ended by then, is checked at the ask.
+
+**Kinds.** Four, each with its slot class, priority, worker and owner:
+
+| Kind | Slot class | Priority | Worker | Owner | `repeats` |
+|---|---|---|---|---|---|
+| landing | `slot` on its host, and its project's landing lock | 1 | the app's lander | the lander's process | no |
+| delegate start | `seat` | 2 | `Delegates` | `Delegates` (the delegate's row is the key) | no |
+| heavy run | `slot` | 3 | `Runs.Plug` on this host, `Jobs` elsewhere | the wrapper's process | when the asker says so |
+| light run | `light` | 3 | as a heavy run | as a heavy run | when the asker says so |
+
+A smaller priority goes first. A main session is never queued: a person's session is always
+admitted (decided). Its seat is counted beside the delegate starts' (decided, F-725's
+new-2). A delegate start's job stays `running` while the delegate holds its seat, and ends
+`done` when the seat is free (F-301). A seat asked again for a row to a finished delegate is a
+new job of the same kind. A light run is a command the app lists as light: it waits only for
+other light runs.
+
+**The key.** The asker forms it: a heavy run's from its worktree and command, never its head
+(as F-607's place key); a delegate start's from its row (`start:<host>:<id>`); a landing's
+from the lander's id. An ask again under the key finds the same row: the same place, the same
+fence, and a grant already made. So an ask is idempotent by its key, and a place needs no
+separate record.
+
+**The order.** On each host and slot class, the grant gives a free unit to the head of the jobs
+that may take it now. Such a job is `queued`, its owner lives, its host is among its `where`,
+and it passes the filters: the host is open (below), and the pressure, budget, reserve,
+`short:`, needs, labels and copy checks pass as "A lease" states them today. The head is:
+
+1. the oldest heavy run with its turn on that host (below);
+2. else the smallest priority;
+3. inside a priority, the modules take turns, as today;
+4. inside a module, the earliest `first`.
+
+A job that may take a unit now holds it from every job after it. A job that may not, because a
+filter bars it, holds nothing and keeps its place (today's `HigherNeed`). A landing's units
+are one gang, taken in one write.
+
+**The turn** (F-648, F-668, F-675, kept). A waiting landing comes before every heavy run on its
+host. A heavy run's streak on a host counts the landing jobs granted there after its `first`
+and after the last heavy grant there. A landing in a slot kept for landings (F-672) does not
+count. At `landing_run` (2 by default) the heavy run has the turn, and the next unit there goes
+to the oldest heavy run with the turn (`HeavyServed`, `LandingFirst`). The streak is read from
+the rows at each pass, so a restart keeps it, and the waiting heavy run is a row the first pass
+after a start reads. The race after a restart is gone. A pool heavy run has a streak on each
+host it may go to, and only a heavy grant on that host ends it there.
+
+### The claim and the beat
+
+The grant is one write transaction. It checks the units and writes the row `granted`, with its
+host and its fence raised by one. Then it tells the owner the job id and the fence, on the
+cue `job_queue` and in the owner's waiting call. SQLite has one writer, so two grants never
+read the same free unit.
+
+- **The claim.** The worker writes `UPDATE job_queue SET state = 'running', worker = ?,
+  beat_at = ? WHERE id = ? AND state = 'granted' AND fence = ?`. One row changed is the claim.
+  None means the job was withdrawn or granted again: the worker is refused `stale` and runs
+  nothing. The claim comes before anything is sent to a host. A run's on-host fence directory
+  (F-139) carries the same fence, so a start that arrives late runs nothing.
+- **The beat.** The worker's keeper writes `beat_at` each `beat:` (10 s) while it reads the
+  work live: `Runs` from the wrapper's pid and start in `/proc`, `Jobs` from the job's state
+  on its host, `Delegates` from the session's held process, and the lander from its own
+  process. The write compares `id`, `fence` and `state = 'running'`. When it changes no row,
+  the claim is gone, and the worker stops the work. When `end_asked` is set, the worker ends
+  the work and finishes the job `canceled`.
+- **The finish.** `UPDATE … SET state = 'done', … WHERE id = ? AND fence = ? AND state =
+  'running'`. A finish under an old fence changes nothing, and its result is `stale` (F-371).
+- **A worker that dies before its claim.** No claim comes. The withdraw writes the job back to
+  `queued` at `claim_bound` (30 s) after the grant. **Bound:** its unit is free again within
+  `claim_bound` plus one `interval:`.
+- **A worker that dies after its claim.** No beat comes. The sweep, at each `interval:`, takes a
+  running job whose keeper read its work ended, and one whose newest beat is older than
+  `beat_bound` (today's `unknown_bound`, one hour), since its keeper could not read it. A job
+  that repeats goes back to `queued` at its place; any other fails `worker_gone`. **Bound:**
+  the job leaves `running`, and its units are free, within one `interval:` after its keeper
+  reads the work ended. When no read succeeds, it leaves within `beat_bound` plus one
+  `interval:` after its last beat, or after the queue's start when that is later. A local
+  run's keeper reads `/proc`, which load does not stop, so it is the first case. `beat_bound`
+  must be longer than the longest a live worker goes unread (the model's `Outage`; Break
+  `ShortBound` shows the double run when it is not).
+- **No double grant.** A grant is a row, and each claim, beat and finish compares the row's
+  fence. So at most one worker runs a job, and it holds the row's fence and host
+  (`NoDoubleGrant`). A late claim of a withdrawn grant is refused (Break `NoFence`). The units
+  on a host count the rows `granted` and `running` there (`SlotCapacity`; Break
+  `CountGrantedOnly`).
+
+### A restart of the node
+
+The queue's process keeps nothing a row does not hold. At its start it reads the rows and
+serves at once. It drains nothing at a stop, since nothing waits in it.
+
+- A `queued` row stays, with its `first`, so its place is kept (`KeepsOrder`; Break
+  `RestartNewPlace` is today's ask again at the back). Its owner attaches again: a waiting
+  wrapper asks again under its key when its stream is cut, and `Delegates` and the lander
+  attach at their start. The owner's grace (`owner_grace:`, 30 min) covers the restart.
+- A `granted` row keeps its grant. Its `claim_bound` counts from the queue's start, so its
+  worker can still claim it.
+- A `running` row keeps its units. Its `beat_bound` counts from the queue's start, so a keeper
+  that takes up its work after the start beats in time.
+- Every grant was written before it was told, so the rows hold every grant there is, and the
+  first pass after the start reads them. No job is granted twice, and none is lost
+  (`NoLostJob`; Break `QueueInMemory` is the lease queue in memory).
+
+**The owner** (decided). A job whose owner is gone is skipped by the grant, and keeps its
+place (`NoGrantToGone`). An owner that attaches again within `owner_grace` keeps the job. A
+job whose owner has ended is canceled by the queue, never left waiting: at the first pass
+after its owner has been read ended for `owner_grace`, the queue writes it `canceled`
+`owner_gone`. The grace exists only so that an owner inside the node, `Delegates` or the
+lander, can attach again after a restart. The model's `OwnerGone` is this step, fair, so
+`Ends` checks that no such job waits for ever. A caller's own wait ends the caller, never
+the job: a wrapper that waited its `wait` exits 75 with `caf-run: still queued as job <id>;
+ask again with the same key`, and its next ask finds the same row.
+
+**Liveness.** Every queued job is granted, or ends with a reason (`Served`), and every job ends
+(`Ends`). Both assume what the queue does not decide: a hold is released by a person, a lost
+host comes back or is released past `lost`, and work ends by its own run timeout.
+
+### Hosts: a hold, a quiet window and a lost host
+
+- **A held host** (F-465, F-624; `NoGrantHeld`). The `host_holds` row stays as it is. The grant
+  passes a held host for every job, including a job that names that host (decided, F-725's
+  new-1). This replaces F-624's behavior, which still grants a request that names a held
+  host. Migration unit 6 changes the code. Its jobs wait and keep their place. With
+  `end: true`, each job on the host is marked `end_asked`. A `granted` one is withdrawn at
+  once, since nothing was sent. A `running` one is ended by its worker at its next beat,
+  within one `beat:`, and is canceled `held`. It is not asked again. **A held host drains**
+  (F-716): `held_hosts/2` counts the rows `granted` and `running` there as `open`, and
+  `notify` is told `drained: host` once, at the write that leaves none.
+- **A quiet window** (F-621). It acts as a hold that the clock sets and clears, with no row:
+  the grant passes the member inside its window, and work already there goes on. The next pass
+  after the window, which the `interval:` tick brings, grants there. `HostQuiet.tla` keeps the
+  window's timing.
+- **A lost host** (F-394, F-716; Pool's `lost`). When a host's beat expires, its `granted` jobs
+  go back to `queued` at once, since nothing was sent. Its `running` jobs are marked `lost_at`
+  and keep their units. Their owners are told `{:unknown, {:lost, fence}}`, and the sweep does
+  not take them. A host that beats again within `lost` goes on as before. Past `lost` (1 h, a
+  bound that must pass every job's own timeout), its running jobs go back to `queued` when they
+  repeat and fail `host_lost` otherwise, and their units are free. **Bound:** a lost host's jobs
+  leave `running` within `lost` plus one `interval:` after its beat expired. Break
+  `LostReleasedEarly` shows the double run when a job there may still run. A host found away by
+  a placement is marked as F-394 says, and the mark is a row now, so a restart keeps it.
+
+### What stays
+
+The pressure and budget checks, the reserves (`short:`, `landing_reserve`), CPU priority, the
+pool's ranking, labels, needs and copy checks, and the accounts stay as "A lease" states them.
+They become the grant's filters, read in the grant's own transaction as today.
+
+### The migration
+
+Each unit is under 500 changed lines, apart from fixtures. Each runs `bin/check-model JobQueue`
+and the specs it changes.
+
+1. **The rows and the claim.** A new app `caf_job_queue`: `JobQueue.Table` (the table, the ask
+   by key, the withdraw, the sweep, the lost release) and `JobQueue.Claim` (`claim/3`, `beat/3`,
+   `finish/4`). The ask refuses a job with no run timeout. Contract tests on a real store.
+   Nothing uses it yet, so it deletes nothing.
+2. **The grant.** `JobQueue.Grant`, pure: the head, the turn, the capacity, the filters, which
+   call the present `Scheduler.Pressure`, `Pool.Place`, `Scheduler.Reserve` and
+   `Scheduler.Short`. `JobQueue`, the process: a pass at each ask, end and `interval:` tick,
+   and the start that reads the rows. The tree starts it beside the `Scheduler`. Deletes
+   nothing yet.
+3. **Delegate starts.** `Delegates` asks a delegate start job and claims it before it calls
+   `Sessions`. Deletes F-646's `start` request kept on the delegate's row and its take-up at
+   `Delegates`' start, the `Scheduler`'s re-point of a queued entry and its `first:` for
+   starts, the `delegate` class's lease path, and the seat's `asking` request id. Deletes
+   `StartQueue.tla`: `NotLost` and `KeepsPlace` are `NoLostJob` and `KeepsOrder`, `OneLive` is
+   the key. `Delegate.tla`'s `Queued` shape reads the job instead of a lease.
+4. **Heavy and light runs on this host.** `Runs.Plug` asks a job under the run's key and claims
+   it. Deletes `--place` and `CAF_RUN_PLACE`, `place_keeps`, `place_grace`, the rows'
+   `place`, `kept` and `taken_by`, the `retry <why> <first> <left> <deadline> place …` line and
+   the wrapper's ask again, `Runs.Plug`'s rejoin, `Scheduler.Drain` and `reopen/1`,
+   `caller_gone` and `deadline` for runs, and `max_wait` for the `heavy` class. Deletes
+   `Schedule.tla`'s shapes `Place`, `Chain`, `PlaceStop`, `PlaceCrash`, `Requeue`, `Pool`'s
+   place, `Rejoin` and `Restart`, with their Breaks. A light run's slot class is new config.
+5. **Runs on a named host.** `Jobs.run/6` asks a job `where: %{host: h}`, and `Jobs`' own row
+   becomes the worker's record of one claim, keyed by the job and its fence. Deletes the job's
+   lease request, `run-<id>-<n>` ids asked again (a run asked again is the same job under a
+   new fence), and `Runs.Remote`'s `retry`. Deletes `RemoteRun.tla`'s `Reask` and
+   `SchedulerEnds`; `ResultIsNewest` is the finish's fence.
+6. **Pool runs, holds and lost hosts.** A pool run asks `where: :pool`. `hold_host/4`,
+   `release_host/3` and `held_hosts/2` move to `JobQueue`, over the same `host_holds` rows.
+   A hold now stops the jobs that name the held host too, which replaces F-624's grant of them.
+   Deletes the pool lease path in the `Scheduler`, the in-memory away mark, the lease's
+   `lost_at` and `host_lost` release, and `Pool.tla`'s grant and hold steps, which
+   `JobQueue.tla` covers; its placement, labels, needs and copy rules stay in `Pool.tla`.
+7. **Landings.** The app's lander asks a landing job under its id, with its members in the
+   payload. Deletes `Scheduler.Landers`, the `landers` table, `Scheduler.attach/2`,
+   `cancel/2` and `hold_ms` (a landing is bound by its job's own timeout), `Table.landings/3`
+   and the leases' `in_reserve`, and `Lander.tla`: `NeverLost`, `FirstAskedFirst` and
+   `WaiterServed` are `NoLostJob`, `KeepsOrder` and `NoGrantToGone`. The embedding app
+   deletes its own landing queue in its own repository.
+8. **The filters in the model.** `JobQueue.tla` gains shapes for the pressure and budget
+   checks and the reserves, which carry `Schedule.tla`'s `NoHeavyUnderHigh`,
+   `NoStartUnderSevere`, `NoStartWithoutBudget`, `CpuNeverCutsAged`, `NoHeavyUnderLowMemory`,
+   `KeepsReserve`, `ReserveKept`, `ReservesApart`, `LandingFindsSlot`, `ShortFindsSlot` and
+   `OthersFindSlot`. Model only, before unit 9.
+9. **The `Scheduler` ends.** Its lease queue, classes, rotation and `request/2` go. The
+   pressure, budget and reserve modules move under `JobQueue`. A main session's start reads
+   the seats the jobs hold. Deletes `Schedule.tla`, `Schedule`'s configs, and the leases
+   table, after the `Tracker` and `holds/2` read `job_queue`.
+
+Units 3 to 7 each move one kind and leave the others on leases, so any order of them works
+after unit 2. Unit 9 comes last.
 
 ## Hosts
 
@@ -6991,6 +7271,18 @@ start is refused `interrupted` only once its lease was granted and its call hand
 says a name has at most one live row; `KeepsPlace` says no grant passes a request first asked
 earlier; `Told` says every start leaves `starting` and its parent is told. Breaks:
 `RestartForgets` (the behavior before F-646), `SecondStart`, `NewPlace`.
+
+`JobQueue.tla` (F-725) models the durable job queue ("The job queue"): rows that are asked,
+granted under a fence, claimed, beaten, finished, withdrawn, swept and released past a lost
+host's bound, through restarts of the node, holds and expired beats, and the turn of a heavy
+run among landings. Shapes `Turn` and `Streak` (one slot, a heavy run and landings, at
+`LandingRun` 1 and 2), `Pool` (the workstation and a pool host, with a landing and a delegate
+start) and `Restart` (two heavy runs on one slot, a light run on its own class). Invariants
+`NoDoubleGrant`, `SlotCapacity`, `NoLostJob`, `KeepsOrder`, `HeavyServed`, `LandingFirst` and
+`SaysWhy`; action properties `NoGrantHeld` and `NoGrantToGone`; liveness `Served` and `Ends`.
+Breaks: `NoFence`, `ShortBound`, `LostReleasedEarly`, `CountGrantedOnly`, `QueueInMemory`,
+`RestartNewPlace`, `LandingStarves`, `GrantHeld`, `GrantNoOwner`, `NoWithdraw`. The pressure,
+budget and reserve checks are left to `Schedule.tla` until the migration's unit 8.
 
 **The remodel's model** (F-115). Each mechanism is written once, and the specs above are
 reshaped around three new ones, in R4 and R6, before the code they describe:
