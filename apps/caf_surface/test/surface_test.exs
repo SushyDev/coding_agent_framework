@@ -854,18 +854,21 @@ defmodule CodingAgentFramework.SurfaceTest do
     {:ok, mailbox} = Mailbox.Table.open_read(Path.join(ctx.home, "caf.db"))
     told = "Service site now serves #{second}."
 
-    {:ok, _} =
-      await(
-        fn ->
-          site = Enum.find(Services.list(parts.services), &(&1.name == "site"))
-          rows = Mailbox.Table.rows(mailbox)
+    site = fn -> Enum.find(Services.list(parts.services), &(&1.name == "site")) end
 
-          if site.served == second and site.slot == "b" and
-               Enum.any?(rows, &(&1.to_agent == "app-unit-one" and &1.text == told)),
-             do: {:ok, site}
-        end,
-        20_000
-      )
+    assert {:ok, %{served: ^second, slot: "b"}} =
+             await(fn -> {:ok, site.()} end, &match?(%{served: ^second}, &1), scaled(20_000))
+
+    # The notice goes to the row's owner: the delegate, or its parent once the delegate's end
+    # handed the service on.
+    assert {:ok, [%{to_agent: to}]} =
+             await(
+               fn -> {:ok, Enum.filter(Mailbox.Table.rows(mailbox), &(&1.text == told))} end,
+               &(&1 != []),
+               scaled(20_000)
+             )
+
+    assert to == site.().owner and to in ["app-unit-one", "app-main"]
   end
 
   test "the operator starts a delegate, messages it and interrupts it, each in its name", ctx do
