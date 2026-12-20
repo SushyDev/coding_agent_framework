@@ -20,7 +20,7 @@ defmodule CodingAgentFramework.Runs.Follow do
     * an end, `exited` or `timedout`, is adopted: the run's paths are fetched
       (`Jobs.fetch/3`), and the row ends with the line the stream would have given;
     * a job still running is followed on;
-    * a host that does not answer decides nothing, until the deadline (below);
+    * a read with no answer decides nothing (**No answer**, below);
     * no record of the job (no live pid and no status file: `lost`, `refused` or
       `interrupted`, or no row) decides only once it lasted `:grace` ms (`RunFollow.tla`'s
       `miss`).
@@ -41,10 +41,18 @@ defmodule CodingAgentFramework.Runs.Follow do
   **The deadline.** `deadline_at` is the first ask's time plus the larger of the run's kind's
   declared bound (`:bounds`, by heavy entry key), twice the 95th percentile of that kind's past
   times (`Jobs.history/2`), and the `:floor`. Once it passes, the host is read: a job still
-  alive moves the deadline on by the same bound, and only no record decides `lost`. A host
-  that does not answer then ends the row `unknown`, `ended unknown no_answer <reason>`. A run a
+  alive moves the deadline on by the same bound, and only no record decides `lost`. A run a
   stream still follows is only read at its deadline (its job's row), never settled nor
   fetched: the stream owns those.
+
+  **No answer** (F-715, `RunFollow.tla`'s `phase`). A read past the deadline that `Jobs` or
+  the host does not answer decides nothing. The quiet starts (`quiet_at`): the row is read
+  again at each interval for `:quiet` ms. An end read then is the run's end, and a job read
+  alive moves the deadline on. Still no answer when the quiet ends: the kill starts
+  (`kill_at`), and for `:quiet` ms more each read first asks `Jobs.cancel/2`. The run ends
+  `ended killed no_answer` once its job reads canceled or gone; an end read first is still
+  its end. A job not read stopped by then ends the row `ended unknown not_stopped <reason>
+  job <job> host <host> lease <fence>`, so a person can stop it.
 
   **The waiter.** `caf-run` reads its run's row by run id (`wait/3`, through `Runs.Plug`) until
   the row ends, within its own wait. `:tell`, a function of one map, is handed `%{run: id,
@@ -64,6 +72,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   @interval 5_000
   @grace 60_000
   @floor 600_000
+  @quiet 60_000
   @call 5_000
   @final ~w(ended lost refused unknown)
   @what %{"ended" => :ended, "lost" => :lost, "refused" => :refused, "unknown" => :unknown}
@@ -79,7 +88,8 @@ defmodule CodingAgentFramework.Runs.Follow do
   Starts the part. Options: `:dir`, a directory of this machine of its own (the table); `:jobs`,
   the instance's `Jobs`; optionally `:interval` (ms between reads of the open rows, 5 000),
   `:grace` (ms the host must have no record of a job before it decides, 60 000), `:floor` (ms,
-  the least deadline, 600 000), `:bounds` (a heavy entry's key to its declared bound in ms),
+  the least deadline, 600 000), `:quiet` (ms of the quiet, and then of the kill, 60 000),
+  `:bounds` (a heavy entry's key to its declared bound in ms),
   `:tell` (above), `:safe`, a function of a run's class and command that says whether its kind
   is safe to repeat (`safe?/2` by default), and `:notify`, a function of one cue: after each write of a row it gets
   `%{topic: "runs", ids: [id]}`. One out of shape stops the start with `{:bad, option}`.
@@ -198,6 +208,7 @@ defmodule CodingAgentFramework.Runs.Follow do
          {:ok, interval} <- option(opts, :interval, @interval, &pos_int?/1),
          {:ok, grace} <- option(opts, :grace, @grace, &pos_int?/1),
          {:ok, floor} <- option(opts, :floor, @floor, &pos_int?/1),
+         {:ok, quiet} <- option(opts, :quiet, @quiet, &pos_int?/1),
          {:ok, bounds} <- option(opts, :bounds, %{}, &is_map/1),
          {:ok, tell} <- option(opts, :tell, nil, &(is_nil(&1) or is_function(&1, 1))),
          {:ok, notify} <- option(opts, :notify, nil, &(is_nil(&1) or is_function(&1, 1))),
@@ -209,6 +220,7 @@ defmodule CodingAgentFramework.Runs.Follow do
       s =
         Map.merge(s, %{
           tell: tell,
+          quiet: quiet,
           notify: notify,
           safe: safe,
           attached: %{},
@@ -416,7 +428,16 @@ defmodule CodingAgentFramework.Runs.Follow do
     )
     |> Enum.reduce(s, fn row, s ->
       {me, jobs, attached} = {self(), s.jobs, attached?(s, row.id)}
-      read = if attached, do: fn -> peek(jobs, row) end, else: fn -> look(jobs, row) end
+
+      read =
+        cond do
+          attached -> fn -> peek(jobs, row) end
+          # F-715: each read of the kill asks the cancel again first, until the job reads
+          # stopped: a cancel `Jobs` did not answer is asked at the next interval.
+          row.kill_at && row.job -> fn -> kill_look(jobs, row) end
+          true -> fn -> look(jobs, row) end
+        end
+
       {_pid, ref} = spawn_monitor(fn -> send(me, {:checked, row.id, read.()}) end)
       %{s | busy: Map.put(s.busy, row.id, ref)}
     end)
@@ -454,6 +475,13 @@ defmodule CodingAgentFramework.Runs.Follow do
           current(jobs, row, rows)
       end
     end
+  end
+
+  # Whatever the cancel answers, the read after it decides: an end, the job stopped or gone, or
+  # nothing known.
+  defp kill_look(jobs, row) do
+    _asked_ended_or_unknown = Jobs.cancel(jobs, row.job)
+    look(jobs, row)
   end
 
   defp current(jobs, row, rows) do
@@ -519,23 +547,48 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp extend(s, row, {:live, _job} = live), do: seen(s, row, live)
   defp extend(s, _row, _seen), do: s
 
-  # A host that does not answer decides nothing before the deadline. At it, the run ends
-  # unknown with the reason, so its waiter is never left with no end (`RunBoundHolds`).
+  # F-715, `RunFollow.tla`'s `Sweep`: a read with no answer decides nothing before the
+  # deadline. At it the quiet starts, at the quiet's end the kill, and at the kill's end the run
+  # ends unknown with the names a person needs to stop its job (`RunBoundHolds`).
   defp seen(s, row, {:unknown, why}) do
-    if now() >= row.deadline_at,
-      do: finish(s, row, "unknown", "ended unknown no_answer #{reason(why)}"),
-      else: s
+    now = now()
+
+    cond do
+      now < row.deadline_at -> s
+      row.kill_at -> finish(s, row, "unknown", not_stopped(row, why))
+      row.quiet_at -> put(s, %{row | kill_at: now, deadline_at: now + s.quiet})
+      true -> put(s, %{row | quiet_at: now, deadline_at: now + s.quiet})
+    end
   end
 
+  # A job canceled during the kill was stopped by it; a recorded end is the run's end.
+  defp seen(s, %{kill_at: at} = row, {:end, %{state: "canceled"}, _}) when is_integer(at),
+    do: killed(s, row)
+
   defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(job, fetch))
+  defp seen(s, %{kill_at: at} = row, :canceled) when is_integer(at), do: killed(s, row)
   defp seen(s, row, :canceled), do: finish(s, row, "ended", "ended unknown canceled")
 
   defp seen(s, row, {:live, job}) do
-    row = %{row | state: "sent", job: job.id, fence: job.lease, missing_at: nil}
-    # A passed deadline with the job alive moves on (`RunFollow.tla`'s `Sweep`).
+    host = Map.get(job, :host) || row.host
+    row = %{row | state: "sent", job: job.id, fence: job.lease, missing_at: nil, host: host}
     now = now()
-    row = if now >= row.deadline_at, do: %{row | deadline_at: now + bound(s, row.key)}, else: row
-    put(s, row)
+
+    cond do
+      # The kill: a job still running when it ends is not stopped.
+      row.kill_at && now >= row.deadline_at ->
+        finish(s, row, "unknown", not_stopped(row, :running))
+
+      row.kill_at ->
+        put(s, row)
+
+      # A job alive in the quiet, or past the deadline, moves the deadline on.
+      row.quiet_at || now >= row.deadline_at ->
+        put(s, %{row | quiet_at: nil, deadline_at: now + bound(s, row.key)})
+
+      true ->
+        put(s, row)
+    end
   end
 
   defp seen(s, row, :queued) do
@@ -545,6 +598,16 @@ defmodule CodingAgentFramework.Runs.Follow do
   end
 
   defp seen(s, %{state: "queued"} = row, {:none, _proof, _next}), do: seen(s, row, :queued)
+
+  # The kill: a sent job the host proves gone was stopped; one it cannot prove is not, at the
+  # kill's end.
+  defp seen(s, %{kill_at: at} = row, {:none, proof, _next}) when is_integer(at) do
+    cond do
+      proof -> killed(s, row)
+      now() >= row.deadline_at -> finish(s, row, "unknown", not_stopped(row, :no_proof))
+      true -> s
+    end
+  end
 
   defp seen(s, %{missing_at: nil} = row, {:none, _proof, _next}),
     do: put(s, %{row | missing_at: now()})
@@ -574,6 +637,7 @@ defmodule CodingAgentFramework.Runs.Follow do
       end)
 
     row = %{row | job: job, fence: nil, missing_at: nil, reruns: row.reruns + 1, state: "sent"}
+    row = %{row | quiet_at: nil, host: nil}
     row = %{row | deadline_at: now() + wait}
     s = put(s, row)
     tell(s, row, :rerun, "rerun #{job}")
@@ -593,6 +657,16 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp rerun_answer(s, _row, _unknown), do: s
 
   defp spec(text), do: :erlang.binary_to_term(Base.decode64!(text), [:safe])
+
+  defp killed(s, row), do: finish(s, row, "ended", "ended killed no_answer")
+
+  # The names a person needs to stop the job by hand: the job, the host it was last read on (or
+  # the run's named host), and its lease's fence.
+  defp not_stopped(row, why) do
+    host = row.host || (is_binary(row.spec) && Map.get(spec(row.spec).where, :host)) || "-"
+
+    "ended unknown not_stopped #{reason(why)} job #{row.job || "-"} host #{host} lease #{row.fence || "-"}"
+  end
 
   defp end_line(%{state: "exited", code: code}, fetch),
     do: "ended exit #{code}#{fetch_word(fetch)}"

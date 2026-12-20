@@ -5,7 +5,7 @@ defmodule CodingAgentFramework.Runs.Table do
   `reruns`, `told` and `dl`, durable).
 
   `state` is `queued` (asked, nothing sent), `sent` (a job of it may run on its host), then
-  `ended`, `lost`, `refused` or `unknown` (its host did not answer by its deadline). `line` is
+  `ended`, `lost`, `refused` or `unknown` (its job not read stopped by the end of its kill). `line` is
   the end the wrapper reads once the row ends, as `Runs.Remote` streams it (`ended exit 0 fetch done`, `ended unknown lost`, `refused deadline
   -`). `agent` is the waiter, `first_at` the first ask (wall-clock ms) and `deadline_at` when
   the framework checks the host. `job` is the id of the run's current job, and `fence` its
@@ -15,7 +15,9 @@ defmodule CodingAgentFramework.Runs.Table do
   `missing_at` is when the host first had no record of its job, and `told` is 1 once its waiter
   was told its end. `cut` says why its stream last ended before the run did: the failed
   write's reason (`timeout` for the listener's write bound, `closed` for a wrapper gone), or
-  `host_away`.
+  `host_away`. F-715: `quiet_at` is when a read past the deadline first went unanswered,
+  `kill_at` when the follow then asked its job's cancel, and `host` the host its job was last
+  read live on, which an end `unknown not_stopped` names.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "runs.db")
       iex> {:ok, db} = CodingAgentFramework.Runs.Table.open(path)
@@ -26,15 +28,16 @@ defmodule CodingAgentFramework.Runs.Table do
   alias CodingAgentFramework.Store
 
   @columns ~w(id agent first_at deadline_at state line job fence key safe spec reruns missing_at
-              told cut)a
+              told cut quiet_at kill_at host)a
   @schema """
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, agent TEXT, first_at INTEGER NOT NULL, deadline_at INTEGER NOT NULL,
     state TEXT NOT NULL, line TEXT, job TEXT, fence INTEGER, key TEXT, safe INTEGER NOT NULL,
-    spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL, cut TEXT);
+    spec TEXT, reruns INTEGER NOT NULL, missing_at INTEGER, told INTEGER NOT NULL, cut TEXT,
+    quiet_at INTEGER, kill_at INTEGER, host TEXT);
   """
-  # F-562: a file made before it gains the column.
-  @added [runs: ["cut TEXT"]]
+  # F-562, F-715: a file made before it gains the columns.
+  @added [runs: ["cut TEXT", "quiet_at INTEGER", "kill_at INTEGER", "host TEXT"]]
 
   @type db :: Store.db()
 
