@@ -106,6 +106,7 @@ defmodule CodingAgentFramework.Scheduler.Table do
   @then """
   CREATE INDEX IF NOT EXISTS leases_taken ON leases (taken_by) WHERE taken_by IS NOT NULL;
   CREATE INDEX IF NOT EXISTS leases_place ON leases (module, class, place) WHERE place IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS leases_module ON leases (module, decided_at);
   """
   @needs [:os, :host, :whole, :cores, :mem_per_core, :has]
 
@@ -345,6 +346,24 @@ defmodule CodingAgentFramework.Scheduler.Table do
   """
   @spec taken(db, String.t()) :: map | nil
   def taken(db, request_id), do: List.last(select(db, "taken_by = ?1", [request_id]))
+
+  @doc """
+  When the latest request of `module` whose holder is a run (`"run"` or `"job"`) was granted or
+  refused (F-722): the greatest `decided_at` of such a row, or nil. A wait that ended is such a
+  row, and so is a run granted at once, whose start is no stall either.
+  A delegate's stall and open bounds count only the time after it, so a wait is never a stall.
+  """
+  @spec waited(db, String.t()) :: integer | nil
+  def waited(db, module) do
+    sql =
+      "SELECT MAX(decided_at) FROM leases WHERE module = ?1 " <>
+        "AND (holder LIKE '[\"run\",%' OR holder LIKE '[\"job\",%')"
+
+    case Store.query(db, sql, [module]) do
+      [[at]] -> at
+      [] -> nil
+    end
+  end
 
   @doc """
   The latest refused row whose ended wait kept its place under `key` for `module`'s requests of

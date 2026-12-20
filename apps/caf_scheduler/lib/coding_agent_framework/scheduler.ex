@@ -635,6 +635,22 @@ defmodule CodingAgentFramework.Scheduler do
   end
 
   @doc """
+  An agent's lease waits (F-722): `module` is the agent's name, which a run's request names
+  (`Runs.Plug`, `Runs.Remote`). Answers `%{queued: queued, answered: at}`: `queued` each
+  request of a run (holder kind `"run"` or `"job"`) of that module the queue holds now, in
+  order, `%{id, class, place}`; `answered` the wall-clock ms on the `clock:` at which the
+  latest such request was granted or refused (`Scheduler.Table.waited/2`), or nil.
+  A delegate that waits here is not stalled, and its bounds count from `answered`.
+
+      Scheduler.waits(s, "fix-1")
+      #=> %{queued: [%{id: "run:toolu_1", class: :heavy, place: 3}], answered: nil}
+  """
+  @spec waits(GenServer.server(), String.t(), keyword) ::
+          %{queued: [map], answered: integer | nil} | {:refused, term} | {:unknown, term}
+  def waits(scheduler, module, opts \\ []) when is_binary(module),
+    do: call(scheduler, {:waits, module}, opts)
+
+  @doc """
   Hands it a cue: each lease it monitors is asked about again, and the queue served. Answers
   `:ok` at once.
   """
@@ -750,6 +766,7 @@ defmodule CodingAgentFramework.Scheduler do
   defp read?(request) when request in [:leases, :held_hosts, :pressure, :waiting], do: true
   defp read?({:lease, _id}), do: true
   defp read?({:view, _filter}), do: true
+  defp read?({:waits, _module}), do: true
   defp read?(_request), do: false
 
   defp handle_request({:request, req, pid, by}, _from, s) do
@@ -959,6 +976,15 @@ defmodule CodingAgentFramework.Scheduler do
         waiting: Enum.take(queue, limit),
         left: %{leases: max(length(leases) - limit, 0), waiting: max(length(queue) - limit, 0)}
       }}, s}
+  end
+
+  defp handle_request({:waits, module}, _from, s) do
+    queued =
+      for %{req: %{module: ^module, holder: {kind, _}} = req} = e <- s.entries,
+          kind in ["run", "job"],
+          do: %{id: req.id, class: req.class, place: position(s, e)}
+
+    {:reply, %{queued: queued, answered: Table.waited(s.db, module)}, s}
   end
 
   @impl true

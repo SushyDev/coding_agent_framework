@@ -4310,6 +4310,18 @@ new notice. Breaks: `Relay` (a waiting turn tells, as before), `Repeats` (the ke
 pass's memory), `OnProgress` (the time is kept across a new offset), `ReportLost` (the report's
 turn sends nothing either) and `Cached` (the pull answers the watchdog's entry).
 
+**A lease wait is not a stall** (F-722, `Watchdog.tla`'s `WaitNotStall`). A heavy command a
+delegate runs asks the `Scheduler` for its lease, and that ask may wait in the queue for hours.
+The stall notice and the open bound counted that wait, so delegates that only waited for a heavy
+slot were told stalled again and again, and then ended with no report. A run's request names
+the agent as its module, and `Scheduler.waits/3` answers that agent's queued asks of runs (holder
+kind `run` or `job`) and the time its latest such ask was answered (its row's `decided_at`; a
+run granted at once starts work, so it is no stall either). While
+an ask is queued, the delegate has no stall state, so nothing is told, and the open bound starts
+again at each read. After the wait, both bounds count from the wait's answer, if that came after
+their first read. The `Scheduler`'s own `max_wait` bounds the wait, so nothing waits for ever. A
+wait that cannot be read decides nothing. Break: `WaitCounts` (the pass ignores the wait).
+
 **A parent's stop of a delegate with no report** (F-454, `Delegate.tla`'s `StopUnreported`
 and `NoReportLost`): an interactive delegate's report is the reply of the turn its brief began.
 A delegate that ends that turn with no reply text, waiting on a background command, and does
@@ -4851,7 +4863,7 @@ carries goes as a pointer to its file (F-155, "The launch").
   ended with work open is progress, which sends the parent nothing: the parent pulls it with
   `look` ("A delegate's status is pulled, not pushed", F-673). The wait has a bound: past
   `open_bound:` (default 4 h) from `Delegates`'s first
-  read of the latest such turn, or at once when its process is gone with the work open, the row
+  read of the latest such turn (a lease wait not counted, F-722), or at once when its process is gone with the work open, the row
   is `finished` with the framework's notice in place of a report (`taken_by` `open_work`), which
   names the open work and holds the last reply (`Delegate.tla`'s `ReportReady`, `OpenBound`,
   `NoReportFromOpenTurn`, `FirstClosedReported`, `Break_Delegate_OpenTaken`). A command an own
@@ -7023,11 +7035,13 @@ chain's progress is dropped) and `DropRiding` (a ride is dropped though its text
 Since F-673 no progress is told, so only a notice an earlier build left queued is dropped.
 `Watchdog.tla` (F-673) models a delegate's status pulled, not pushed, and the stall watchdog:
 a delegate's tool calls, turns that end with work open, the work's end and its report; time
-as two capped counts (since its last event, and since the pass first read its offset); the
+as capped counts (since its last event, since the pass first read its offset, and since its
+last event or lease wait's answer); lease asks the `Scheduler` queues and answers (F-722); the
 pass; a restart that loses the pass's memory; and a pull. `Watchdog_Design` checks
-`NothingOnOpenTurn`, `StallToldOnce`, `StallOnlyPastBound`, `ReportSent`, the action property
-`PullIsCurrent` and the liveness `StallTold` (a delegate quiet past the bound is told, unless
-an event comes first). Breaks: `Relay`, `Repeats`, `OnProgress`, `ReportLost` and `Cached`.
+`NothingOnOpenTurn`, `StallToldOnce`, `StallOnlyPastBound`, `WaitNotStall`, `ReportSent`, the
+action property `PullIsCurrent` and the liveness `StallTold` (a delegate with no event and no
+lease wait past the bound is told, unless an event or an ask comes first). Breaks: `Relay`,
+`Repeats`, `OnProgress`, `ReportLost`, `Cached` and `WaitCounts`.
 
 `TurnCost.tla` (F-487) models a turn's cost row:
  a transcript grows by lines, an API message's
