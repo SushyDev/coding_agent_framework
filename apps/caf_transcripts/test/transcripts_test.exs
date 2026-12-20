@@ -660,6 +660,7 @@ defmodule CodingAgentFramework.TranscriptsTest do
     me = self()
     db_path = Path.join(dir, "t.db")
     opts = [programs: TestHost.programs(), accounts: ["a"], db: db_path, notify: &send(me, &1)]
+    opts = opts ++ [read_mark: &send(me, {:mark, &1})]
     {:ok, t} = Transcripts.start_link(opts)
     File.write!(path, prompt("p1", "go") <> "\n")
     assert {:ok, %{ids: [id], failed: []}} = Transcripts.read(t, [{"a", "s1", path}])
@@ -670,6 +671,9 @@ defmodule CodingAgentFramework.TranscriptsTest do
     for _ <- 1..20, do: assert({:ok, %{ids: [], failed: []}} = Transcripts.read(t))
     assert version(db) == version
     assert {:ok, %{read_at: ^at, rows: [^row]}} = Transcripts.rows(t, "a")
+    # Each read, the idle ones too, tells its time (F-712).
+    for _ <- 1..21,
+        do: assert_received({:mark, %{topic: "transcripts:test:a", read_at: m}} when m >= at)
 
     File.write!(path, assistant("m1", [text("done")], "end_turn", 2) <> "\n", [:append])
     assert {:ok, %{ids: [^id]}} = Transcripts.read(t)

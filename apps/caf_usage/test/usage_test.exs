@@ -672,7 +672,11 @@ defmodule CodingAgentFramework.UsageTest do
 
   # F-325: an idle read wrote its reads row, so it took the file's write lock every interval.
   test "a read that changes nothing writes nothing after the first; a newer status line writes" do
-    %{accounts: accounts, usage: usage, db: path} = start(["a"])
+    me = self()
+
+    %{accounts: accounts, usage: usage, db: path} =
+      start(["a"], read_mark: &send(me, {:mark, &1}))
+
     now = System.os_time(:second)
     {:ok, file} = Accounts.usage_file(accounts, "a")
     File.mkdir_p!(Path.dirname(file))
@@ -685,6 +689,8 @@ defmodule CodingAgentFramework.UsageTest do
     for _ <- 1..20, do: assert({:ok, _} = Usage.read(usage))
     assert Store.query(db, "PRAGMA data_version", []) == version
     assert {:ok, %{read_at: ^at, rows: [^row]}} = Table.rows(db)
+    # Each read of the files, the idle ones too, tells its time (F-712).
+    for _ <- 1..21, do: assert_received({:mark, %{topic: "usage:h:a", read_at: m}} when m >= at)
 
     File.write!(file, JSON.encode!(week(7, now + 86_400)))
     File.touch!(file, now + 60)

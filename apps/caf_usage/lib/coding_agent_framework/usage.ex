@@ -137,7 +137,7 @@ defmodule CodingAgentFramework.Usage do
   topics), `db:` (this instance's SQLite path), and optionally `stream:` (`{module, server}`: the
   host's `CodingAgentFramework.Stream` and its process, whose `rows/2` it reads at each of its
   cues), `transcripts_db:` (the SQLite path of the host's `Transcripts`, whose rows of an
-  account it reads at each of that account's cues), `notify:` (a function of one cue) and `interval:` (ms between reads
+  account it reads at each of that account's cues), `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`) and `interval:` (ms between reads
   of the files; without it, reads happen only on `read/2`).
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -321,12 +321,15 @@ defmodule CodingAgentFramework.Usage do
   defp write(state, rows, whole) do
     next = if whole, do: rows, else: Map.merge(state.cache, rows)
 
-    {:ok, %{ids: ids, first: first}} =
-      Table.write(state.db, Reader.diff(state.cache, next), System.os_time(:millisecond))
+    at = System.os_time(:millisecond)
+    {:ok, %{ids: ids, first: first}} = Table.write(state.db, Reader.diff(state.cache, next), at)
 
-    for name <- state.accounts.names,
-        mine <- [for({^name, id} <- ids, do: id)],
-        do: Reader.cue(state.notify, "usage:#{state.host}:#{name}", %{ids: mine, first: first})
+    for name <- state.accounts.names, mine <- [for({^name, id} <- ids, do: id)] do
+      topic = "usage:#{state.host}:#{name}"
+      Reader.cue(state.notify, topic, %{ids: mine, first: first})
+      # Only a read of every file is a read of every account (F-712).
+      if whole, do: Reader.mark(state, topic, at)
+    end
 
     {ids, %{state | cache: next}}
   end

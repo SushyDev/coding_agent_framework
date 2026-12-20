@@ -110,7 +110,7 @@ defmodule CodingAgentFramework.Registry do
   @doc """
   Starts a `Registry`. Options: `programs:` (the host's `Programs`, naming its sh, env, ps and
   cat), `accounts:` (each account's name to its config directory on the host), `db:` (this
-  instance's SQLite path), and optionally `notify:` (a function of one cue), `timeout:` (ms per
+  instance's SQLite path), and optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per
   shell run, default 10 s), `interval:` (ms between reads; without it, reads happen only on
   `read/2`), `follow:` (ms to the next read while a turn is in flight, default 1 s; only with an
   interval) and `proc:` (the directory read for a start in clock ticks, default `"/proc"`; a
@@ -388,8 +388,11 @@ defmodule CodingAgentFramework.Registry do
 
     results = Reader.write(Table.meta(), state.db, writes)
 
-    for %{scope: [host: host, account: account]} = result <- results,
-        do: Reader.cue(state.notify, "registry:#{host}:#{account}", result)
+    for %{scope: [host: host, account: account]} = result <- results do
+      topic = "registry:#{host}:#{account}"
+      Reader.cue(state.notify, topic, result)
+      Reader.mark(state, topic, at)
+    end
 
     all = rows |> Map.values() |> Enum.flat_map(&Map.values/1)
     summary = %{files: length(all), problems: Enum.count(all, & &1.problem)}

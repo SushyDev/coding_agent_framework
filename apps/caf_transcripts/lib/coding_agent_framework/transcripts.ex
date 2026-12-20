@@ -116,7 +116,7 @@ defmodule CodingAgentFramework.Transcripts do
   @doc """
   Starts a `Transcripts`. Options: `programs:` (the host's, naming sh, tail, head and wc),
   `accounts:` (the names of the accounts it reads), `db:` (this instance's SQLite path), and
-  optionally `notify:` (a function of one cue), `timeout:` (ms per shell run, default 10 s),
+  optionally `notify:` (a function of one cue), `read_mark:` (`Reader.mark/3`), `timeout:` (ms per shell run, default 10 s),
   `first_read:` (the bytes the first read of a main transcript or a subagent's file takes at
   most, from its end; default 1 MB) and `interval:` (ms between reads of every known session; without it, reads happen
   only on `read/3`). It fails to start with `{:no_program, names}`.
@@ -1156,8 +1156,11 @@ defmodule CodingAgentFramework.Transcripts do
     at = System.os_time(:millisecond)
     {results, turn_ids} = Table.write(state.db, host, writes, at, turns)
 
-    for %{scope: [host: host, account: account]} = result <- results,
-        do: Reader.cue(state.notify, "transcripts:#{host}:#{account}", result)
+    for %{scope: [host: host, account: account]} = result <- results do
+      topic = "transcripts:#{host}:#{account}"
+      Reader.cue(state.notify, topic, result)
+      Reader.mark(state, topic, at)
+    end
 
     Reader.cue(state.notify, "turn_costs:#{host}", %{ids: turn_ids, first: false})
 

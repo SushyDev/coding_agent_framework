@@ -43,7 +43,14 @@ defmodule CodingAgentFramework.Tracker.Fold do
   @doc "Adds a source, `:unread` until it answers a read."
   @spec source(t, topic, scope, atom) :: t
   def source(fold, topic, scope, kind) do
-    entry = %{scope: scope, kind: kind, status: :unread, read_at: nil, problem: nil}
+    entry = %{
+      scope: scope,
+      kind: kind,
+      status: :unread,
+      read_at: nil,
+      marked_at: nil,
+      problem: nil
+    }
 
     %{
       fold
@@ -51,6 +58,33 @@ defmodule CodingAgentFramework.Tracker.Fold do
         rows: Map.put_new(fold.rows, topic, %{})
     }
   end
+
+  @doc """
+  Takes a reader's read mark (`Reader.mark/3`): its source was read at `at`, also when the read
+  wrote nothing. The fold keeps the newest mark, so one that comes late changes nothing, and a
+  source's age is from the newer of its table's `read_at` and its newest mark (F-712). A
+  topic the fold does not know, or a time that is not an integer, changes nothing.
+
+      iex> alias CodingAgentFramework.Tracker.Fold
+      iex> fold = Fold.new() |> Fold.source("t:h", {"h", "a"}, :sessions)
+      iex> {fold, _} = Fold.read(fold, "t:h", :all, {:ok, %{read_at: 10, rows: []}})
+      iex> fold = fold |> Fold.mark("t:h", 90) |> Fold.mark("t:h", 50)
+      iex> Fold.view(fold, 100)[{"h", "a"}].age
+      10
+  """
+  @spec mark(t, topic, integer) :: t
+  def mark(fold, topic, at) when is_integer(at) do
+    case fold.sources do
+      %{^topic => source} ->
+        source = %{source | marked_at: max(source.marked_at || at, at)}
+        %{fold | sources: Map.put(fold.sources, topic, source)}
+
+      _ ->
+        fold
+    end
+  end
+
+  def mark(fold, _topic, _at), do: fold
 
   @doc "Whether a source has not been read yet; an unknown topic is `:unknown`."
   @spec status(t, topic) :: :unread | :read | :unknown
@@ -187,8 +221,12 @@ defmodule CodingAgentFramework.Tracker.Fold do
     Map.merge(base, Map.new(rows) |> Map.merge(%{sources: %{topic => shown}, age: shown.age}))
   end
 
+  # A quiet table's `read_at` is its last change, so a newer mark is its last read (F-712).
   defp age(%{status: :unread}, _now), do: :unread
-  defp age(%{read_at: at}, now) when is_integer(at), do: max(now - at, 0)
+
+  defp age(%{read_at: at} = source, now) when is_integer(at),
+    do: max(now - max(at, source.marked_at || at), 0)
+
   defp age(_, _), do: :unread
 
   defp newest(:unread, b), do: b

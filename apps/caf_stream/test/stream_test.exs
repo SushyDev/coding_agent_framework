@@ -267,9 +267,12 @@ defmodule CodingAgentFramework.StreamTest do
 
     # A restarted Stream on a file read before writes nothing on its idle reads either.
     :ok = GenServer.stop(s)
-    s = start!(ctx)
+    me = self()
+    s = start!(ctx, read_mark: &send(me, {:mark, &1}))
     for _ <- 1..5, do: assert({:ok, []} = Stream.read(s) |> ids())
     assert version(db) == version
+    # Each idle read still tells its time, though the table's stays (F-712).
+    for _ <- 1..5, do: assert_received({:mark, %{topic: "stream:test", read_at: m}} when m >= at)
 
     {:ok, %{uuid: u2}} = Stream.write(s, "q1", {:message, "a new line"})
     assert version(db) != version

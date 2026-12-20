@@ -53,7 +53,7 @@ defmodule CodingAgentFramework.Stream do
   @doc """
   Starts a `Stream`. Options: `programs:` (naming sh, rm, cat, tail, mkdir and mkfifo),
   `holder:` (the `Holder` whose sockets hold the delegates), `home:` (the framework home on the
-  host), `db:`, and optionally `notify:`, `interval:` (ms between reads, as `read/2` reads;
+  host), `db:`, and optionally `notify:`, `read_mark:` (`Reader.mark/3`), `interval:` (ms between reads, as `read/2` reads;
   without it, reads happen only on `read/2`, and a `Delegates` given this `Stream` refuses to
   start, since it never asks for a read of every log: `interval/2`), `timeout:` (ms per shell
   run, default 5 s) and
@@ -350,13 +350,13 @@ defmodule CodingAgentFramework.Stream do
     # A read that changed no row writes nothing, not even its time (F-322): an idle host's
     # read every interval held the file's write lock for nothing. Only the first records the
     # read, so the rows stop being `:unread`.
-    written =
-      if ids == [] and s.read?,
-        do: [],
-        else: Table.write(s.db, s.host.name, ids, System.os_time(:millisecond))
+    at = System.os_time(:millisecond)
+    written = if ids == [] and s.read?, do: [], else: Table.write(s.db, s.host.name, ids, at)
 
     s = %{s | delegates: Map.merge(s.delegates, Map.new(ids)), read?: true}
     if written != [], do: s.notify.(%{topic: topic(s), ids: written})
+    # Every read, idle or not, tells the `Tracker` its time (F-712).
+    Reader.mark(s, topic(s), at)
     # Claim again what a restart left marked or spooled, for a live delegate only. Each line's
     # claim is a step (F-469): a busy store stops there and keeps the claims saved before it.
     {_ok_or_busy, s} = Skip.steps(__MODULE__, s, reclaims(s), &reclaim(&2, &1))
