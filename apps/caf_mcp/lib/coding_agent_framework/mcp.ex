@@ -24,7 +24,12 @@ defmodule CodingAgentFramework.MCP do
     report comes later as a message. Both take optional `options` and `effort` (how hard the
     model thinks, launched as `--effort`, kept on the delegate's row for its resumes, and
     refused `{:effort, value}` for a level `Delegates` does not know, F-200). The tool's schema
-    offers the levels as an `enum`, the list the app gave as `efforts:` (F-219). With
+    offers the levels as an `enum`, the list the app gave as `efforts:` (F-219). An agent's
+    start that does not say `wait: true` answers at once (F-708, `MCP.Later`) once its row
+    claims the name, `%{delegate: name, act: id, call: call, outcome: :message}` (`id` the
+    row's), and the answer above comes later as the call's one message, unknown
+    `{:timeout, 300000}` at the start's bound; a refusal before the row is the answer itself.
+    `wait: true`, and the operator's start, answer the outcome as before. With
     `wait: false`, the default for an agent (it keeps working), a start whose lease is queued
     answers `%{delegate: name, queued: position}` at once, and its outcome comes later as a
     notice from `framework`, once (F-170); the operator's start waits for the lease unless it
@@ -368,8 +373,8 @@ defmodule CodingAgentFramework.MCP do
   @wait %{
     type: "boolean",
     description:
-      "wait for a seat when none is free; by default the start answers its place in the " <>
-        "queue at once and its outcome comes as a message"
+      "true holds the call for the start's outcome, up to 300 s, as before; by default the " <>
+        "start answers at once and its outcome comes as one message"
   }
   @start Map.new(~w(project branch model brief)a, &{&1, %{type: "string"}})
          |> Map.put(:options, @options)
@@ -457,9 +462,13 @@ defmodule CodingAgentFramework.MCP do
     %{
       name: "start_delegate",
       description:
-        "Starts a delegate on a branch; answers its name, and its place in the queue while " <>
-          "no seat is free. A queued or waiting start has no session yet; its outcome comes " <>
-          "as a notice. Its report comes as a message.",
+        "Starts a delegate on a branch. It answers ok{delegate, act, call, outcome: message} " <>
+          "once the delegate's name is claimed, and the start's outcome then arrives as one " <>
+          "message, 'Outcome of your start_delegate call <call>: ...': ok{delegate} once " <>
+          "started (with queued or waiting when it has no session yet; that outcome comes " <>
+          "later as a notice), the refusal, or unknown with its reason. A refusal before the " <>
+          "claim is the answer itself. wait: true holds the call for the outcome instead, as " <>
+          "before. Its report comes as a message.",
       inputSchema: %{
         type: "object",
         properties: Map.put(@start, :wait, @wait),
@@ -1400,13 +1409,20 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-708: an agent's start that does not wait answers at once once its row claims the name
+  # (`Later.tla`), and its outcome comes as the call's message; the operator's, which no message
+  # reaches, and one that says `wait: true` answer the outcome, as before.
   defp act(ctx, caller, _id, "start_delegate", args) do
     with {:ok, wait} <- lease_wait(ctx, caller, args),
-         {:ok, start} <- start_args(ctx, args, caller),
-         {:ok, %{name: name} = started} <- start_delegate(ctx, caller, start, @start_wait, wait),
-         do:
-           {:ok,
-            Map.merge(%{delegate: name}, Map.take(started, [:already, :again, :queued, :waiting]))}
+         {:ok, start} <- start_args(ctx, args, caller) do
+      if wait or caller == Grants.operator(ctx.grants) do
+        started(start_delegate(ctx, caller, start, @start_wait, wait))
+      else
+        claimed = fn early -> &early.(%{delegate: &2, act: &1}) end
+        work = &started(start_delegate(ctx, caller, start, @start_wait, false, claimed.(&1)))
+        {:later, work, @start_wait + ctx.step}
+      end
+    end
   end
 
   defp act(ctx, caller, _id, "run_delegate", %{"timeout" => t} = args)
@@ -2851,8 +2867,9 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
-  # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata.
-  defp start_delegate(ctx, caller, start, timeout, wait) do
+  # The start's own wait is at most `timeout`. `Delegates` checks the options and the metadata,
+  # and calls `claimed` with the row's id and the delegate's name once its row is written.
+  defp start_delegate(ctx, caller, start, timeout, wait, claimed \\ fn _id, _name -> :ok end) do
     [parent, project, branch, model, brief, options, i, m, effort, keep] = start
     {mod, server} = ctx.delegates
 
@@ -2863,12 +2880,21 @@ defmodule CodingAgentFramework.MCP do
       meta: m,
       wait: wait,
       effort: effort,
-      keep: keep
+      keep: keep,
+      claimed: claimed
     ]
 
     with :ok <- Grants.may_start_delegate?(ctx.grants, caller, parent),
          do: mod.start_delegate(server, parent, project, branch, model, brief, opts)
   end
+
+  # A start's answer, as the tool gives it: the delegate's name and how it was answered.
+  defp started({:ok, %{name: name} = started}),
+    do:
+      {:ok,
+       Map.merge(%{delegate: name}, Map.take(started, [:already, :again, :queued, :waiting]))}
+
+  defp started(not_started), do: not_started
 
   # Who reads the target's state and acts: `Delegates` for a delegate, as its parent; `Mains`
   # for the operator's resume, answer and interrupt of a main session. Its end is not a fix:

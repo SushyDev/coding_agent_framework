@@ -359,6 +359,13 @@ defmodule CodingAgentFramework.Delegates do
   (`Mailbox.notify/4`, `kind: :notice`) stored under the row's key, which `Mailbox` takes once,
   across restarts. By default (`wait: true`) the caller waits for the lease, as before.
 
+  `claimed:` (F-708; `Later.tla`'s Claim), a function of the row's id and the delegate's
+  name, is called once the start has written its `starting` row, the claim of the name, and
+  before its lease and its launch. A start answered before it, refused or `already`, never
+  calls it. It runs in this process, so it must only send. MCP's `start_delegate` passes
+  `MCP.Later`'s early answer, so an agent's call answers at once while the caller here
+  waits for the outcome.
+
   **At a usage limit** (F-196; `Limit.tla`'s StartRefusedAtLimit): when every usable account is
   limited, the pick refuses `{:allowance, until}`, and the start writes its row `waiting` for
   that soonest reset, its request kept on the row and its parent owed the outcome, and answers
@@ -384,7 +391,8 @@ defmodule CodingAgentFramework.Delegates do
     meta = Keyword.get(opts, :meta)
     wait = Keyword.get(opts, :wait, true)
     keep = Keyword.get(opts, :keep, false)
-    own = {Keyword.get(opts, :options), meta, wait, Keyword.get(opts, :effort), keep}
+    claimed = Keyword.get(opts, :claimed, fn _id, _name -> :ok end)
+    own = {Keyword.get(opts, :options), meta, wait, Keyword.get(opts, :effort), keep, claimed}
     call(delegates, {:start, parent, project, branch, model, brief, own, how}, opts, 300_000)
   end
 
@@ -933,8 +941,8 @@ defmodule CodingAgentFramework.Delegates do
     do: Skip.call(state, fn -> handle_request(request, from, state) end)
 
   defp handle_request(
-         {:start, parent, project, branch, model, brief, {options, meta, wait, effort, keep},
-          how},
+         {:start, parent, project, branch, model, brief,
+          {options, meta, wait, effort, keep, claimed}, how},
          from,
          s
        ) do
@@ -976,6 +984,8 @@ defmodule CodingAgentFramework.Delegates do
 
           announce(s, id)
           superseded(s, old)
+          # F-708 (`Later.tla`'s Claim): the row claims the name, so no refusal comes early now.
+          claimed.(id, name)
           leased(s, Table.get(s.db, id), Map.put(start, :account, account), from, wait)
 
         # Limit.tla's StartRefusedAtLimit (F-196): every usable account is limited, so the row

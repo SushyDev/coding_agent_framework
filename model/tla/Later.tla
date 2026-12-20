@@ -4,7 +4,10 @@
 (* (F-709): an agent's `end` of a delegate, and `records` with a `then`    *)
 (* step. Both used to hold the agent's turn for the whole act: an end for  *)
 (* its claim, its stop and its settle, a records call for the repo's wait, *)
-(* its clean, its fetch and both acts.                                     *)
+(* its clean, its fetch and both acts. An agent's `start_delegate` that    *)
+(* does not wait (F-708) held its turn for its lease, its worktree, its    *)
+(* setup and its first event; its point is its row's write, the claim of   *)
+(* the delegate's name.                                                    *)
 (*                                                                         *)
 (* One call. Its row in `mcp_calls` is written `called` before it acts. A  *)
 (* worker does the work. Once the work passed its point of no early        *)
@@ -30,6 +33,8 @@
 (*               the sweep of `later` rows at start;                       *)
 (*   Mailbox     `notify/3`'s `key:`, one row per key;                     *)
 (*   Acts        `fix/6`'s `claimed:`, called once the claim is taken;     *)
+(*   Delegates   `start_delegate/7`'s `claimed:`, called once its row is   *)
+(*               written `starting` (F-708);                               *)
 (*   Records.Extension  the tool's `later`, which reads the args first.   *)
 (*                                                                         *)
 (* Left abstract: what the work does (StopClaim.tla for an end's act,     *)
@@ -87,7 +92,8 @@ Call ==
     /\ row' = "called" /\ work' = "before"
     /\ UNCHANGED <<up, early, answer, stored, restarts>>
 
-\* The work passes its point of no early refusal: an end's claim is taken.
+\* The work passes its point of no early refusal: an end's claim is taken, or a
+\* start's row is written.
 Claim ==
     /\ up /\ work = "before"
     /\ work' = "after"

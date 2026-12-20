@@ -49,6 +49,15 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     project = Map.merge(project, %{env: %{"HOME" => ctx.dir}, branches: ~r/\Aunit\//, cap: 2})
 
+    # F-708: `slow`'s setup reads one byte from the fifo, so it holds the launch until the test
+    # writes it. The test keeps the fifo open read-write, so no open blocks, and a byte written
+    # before the setup opens it waits in the pipe. `broken`'s setup fails.
+    fifo = Path.join(ctx.dir, "setup.fifo")
+    {_, 0} = System.cmd(program!(:mkfifo), [fifo])
+    {:ok, hold} = :file.open(String.to_charlist(fifo), [:read, :write, :raw])
+    slow = %{project | name: "slow", setup: [[program!(:head), "-c", "1", fifo]]}
+    broken = %{project | name: "broken", setup: [[program!(:cat), Path.join(ctx.dir, "none")]]}
+
     {:ok, dtable} = Table.open(db)
     {:ok, mtable} = Mailbox.Table.open(db)
 
@@ -83,7 +92,12 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
          launch:
            SessionsSetup.headless(ctx, :on_message)
            |> Keyword.take([:claude, :env, :tool_timeout]),
-         projects: %{"app" => project, "lib" => %{project | name: "lib"}}}
+         projects: %{
+           "app" => project,
+           "lib" => %{project | name: "lib"},
+           "slow" => slow,
+           "broken" => broken
+         }}
       )
 
     sources = [
@@ -129,7 +143,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
     %{mcp: mcp, tokens: tokens, delegates: delegates, dtable: dtable, mailbox: mailbox}
     |> Map.put(:table, ctx.table)
     |> Map.merge(%{tracker: tracker, transcripts: transcripts})
-    |> Map.merge(%{acts: acts, mtable: mtable})
+    |> Map.merge(%{acts: acts, mtable: mtable, hold: hold})
   end
 
   defmodule BrokenSocket do
@@ -179,9 +193,9 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   test "start_delegate takes the delegate's own launch options, which Delegates checks", ctx do
     args = &Map.put(start_args("unit/one"), "options", &1)
     bad = %{"refused" => ["bad_option", "env", ["reserved", "HOME"]]}
-    assert tool(ctx, "main", "start_delegate", args.(%{"env" => %{"HOME" => "/x"}})) == bad
+    assert started(ctx, "main", args.(%{"env" => %{"HOME" => "/x"}})) == bad
     options = %{"add_dirs" => ["/srv/docs"], "allowed_tools" => ["Read"]}
-    assert %{"ok" => _} = tool(ctx, "main", "start_delegate", args.(options))
+    assert %{"ok" => _} = started(ctx, "main", args.(options))
     assert [%{name: name}] = Table.with_status(ctx.dtable, "test", ~w(running finished))
     assert JSON.decode!(agent(ctx, name).options) == options
   end
@@ -200,15 +214,15 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     args = &Map.put(start_args("unit/one"), "effort", &1)
 
-    assert tool(ctx, "main", "start_delegate", args.("ultra")) == %{
+    assert started(ctx, "main", args.("ultra")) == %{
              "refused" => ["effort", "ultra"]
            }
 
-    assert tool(ctx, "main", "start_delegate", args.(3)) == %{"refused" => ["effort", 3]}
+    assert started(ctx, "main", args.(3)) == %{"refused" => ["effort", 3]}
     assert Table.rows(ctx.dtable, "test") == []
 
     assert %{"ok" => %{"delegate" => "app-unit-one"}} =
-             tool(ctx, "main", "start_delegate", args.("high"))
+             started(ctx, "main", args.("high"))
 
     assert [%{name: name, effort: "high"}] = Table.rows(ctx.dtable, "test")
     assert {:ok, launch} = Delegates.launch(ctx.delegates, name)
@@ -216,7 +230,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     # A null effort is none named: the delegate takes the default, medium (F-508).
     none = Map.put(start_args("unit/two"), "effort", nil)
-    assert %{"ok" => %{"delegate" => "app-unit-two"}} = tool(ctx, "main", "start_delegate", none)
+    assert %{"ok" => %{"delegate" => "app-unit-two"}} = started(ctx, "main", none)
 
     assert %{effort: "medium"} =
              Enum.find(Table.rows(ctx.dtable, "test"), &(&1.name == "app-unit-two"))
@@ -231,21 +245,21 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
   test "start_delegate is the main session's, by its token, and answers the name at once", ctx do
     args = Map.put(start_args("unit/one"), "parent", "app-old")
-    assert tool(ctx, "main", "start_delegate", args) == %{"ok" => %{"delegate" => "app-unit-one"}}
+    assert started(ctx, "main", args) == %{"ok" => %{"delegate" => "app-unit-one"}}
 
     assert [%{name: "app-unit-one"}] = Table.with_status(ctx.dtable, "test", ~w(running finished))
     assert %{parent: "main"} = agent(ctx, "app-unit-one")
 
-    assert tool(ctx, "app-old", "start_delegate", start_args("unit/two")) ==
+    assert started(ctx, "app-old", start_args("unit/two")) ==
              %{"refused" => "main_session_only"}
 
     assert tool(ctx, "stray", "run_delegate", Map.put(start_args("unit/two"), "timeout", 1000)) ==
              %{"refused" => ["unknown_agent", "stray"]}
 
-    assert tool(ctx, "main", "start_delegate", %{start_args("x") | "brief" => 1}) ==
+    assert started(ctx, "main", %{start_args("x") | "brief" => 1}) ==
              %{"refused" => ["bad", "args"]}
 
-    assert tool(ctx, "main", "start_delegate", start_args("main")) ==
+    assert started(ctx, "main", start_args("main")) ==
              %{"refused" => ["bad", "branch"]}
 
     assert tool(
@@ -258,6 +272,35 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
     assert length(Table.with_status(ctx.dtable, "test", ~w(starting running finished))) == 1
     assert [%{agent: "main", state: "answered"} | _] = MCP.calls(ctx.mcp)
+  end
+
+  # F-708 (`Later.tla`): the answer comes once the row claims the name, while the project's
+  # setup still holds the launch; the outcome then comes as the call's one message.
+  test "start_delegate answers at its claim, before its launch ends; started is its message",
+       ctx do
+    args = %{start_args("unit/slow") | "project" => "slow"}
+
+    assert %{"ok" => %{"delegate" => "slow-unit-slow", "act" => act, "call" => call}} =
+             early = tool(ctx, "main", "start_delegate", args)
+
+    assert %{status: "starting", name: "slow-unit-slow"} = Table.get(ctx.dtable, act)
+    assert %{state: "later"} = Enum.find(MCP.calls(ctx.mcp), &(&1.id == call))
+    assert outcomes(ctx, call) == []
+
+    :ok = :file.write(ctx.hold, "g")
+    assert told(ctx, early) == %{"ok" => %{"delegate" => "slow-unit-slow"}}
+    assert Table.get(ctx.dtable, act).status in ~w(running finished)
+    assert [_one] = outcomes(ctx, call)
+  end
+
+  test "start_delegate refused after its claim tells the refusal as its message", ctx do
+    args = %{start_args("unit/broken") | "project" => "broken"}
+
+    assert %{"ok" => %{"delegate" => "broken-unit-broken", "act" => act}} =
+             early = tool(ctx, "main", "start_delegate", args)
+
+    assert %{"refused" => _reason} = told(ctx, early)
+    assert %{status: "refused"} = Table.get(ctx.dtable, act)
   end
 
   test "run_delegate answers the report, which is then never held for a message", ctx do
@@ -560,7 +603,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   # Starts a delegate whose brief waits on a permission request, and answers the request's id
   # once Stream has read it.
   defp stuck(ctx, branch) do
-    {:ok, _} = MCP.call(ctx.mcp, "main", "start_delegate", start_args(branch))
+    %{"ok" => _} = started(ctx, "main", start_args(branch))
     name = "app-" <> String.replace(branch, "/", "-")
     rows = Table.with_status(ctx.dtable, "test", ~w(running))
     %{brief_uuid: u} = Enum.find(rows, &(&1.name == name))
@@ -582,14 +625,26 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
   # Reads Stream and cues Delegates until a delegate's row satisfies `ready?`, and answers it.
   # An end that answered at once (F-709): the outcome its message to the caller carries, the one
   # row `Mailbox` stores under the call's key.
-  defp told(ctx, %{"ok" => %{"call" => call, "claim" => _, "outcome" => "message"}}) do
+  # A start that answered at once (F-708) reads the same way; an answer that is not early, a
+  # refusal before the claim, is the outcome itself.
+  defp told(ctx, answer, to \\ "main")
+
+  defp told(ctx, %{"ok" => %{"call" => call, "outcome" => "message"}}, to) do
     key = "key:mcp-call:#{call}"
     stored = fn -> Enum.filter(Mailbox.Table.rows(ctx.mtable), &(&1.reply_to == key)) end
-    {:ok, [%{to_agent: "main", text: text}]} = await(fn -> {:ok, stored.()} end, &(&1 != []))
-    assert String.starts_with?(text, "Outcome of your end call #{call}: ")
+    {:ok, [%{to_agent: ^to, text: text}]} = await(fn -> {:ok, stored.()} end, &(&1 != []))
+    assert text =~ ~r/\AOutcome of your (end|start_delegate) call #{call}: /
     [_, json] = String.split(text, ": ", parts: 2)
     JSON.decode!(json)
   end
+
+  defp told(_ctx, answer, _to), do: answer
+
+  # The messages `Mailbox` stores under call `call`'s key.
+  defp outcomes(ctx, call),
+    do: Enum.filter(Mailbox.Table.rows(ctx.mtable), &(&1.reply_to == "key:mcp-call:#{call}"))
+
+  defp started(ctx, agent, args), do: told(ctx, tool(ctx, agent, "start_delegate", args), agent)
 
   defp cue_until(ctx, ready?) do
     await(
@@ -608,7 +663,7 @@ defmodule CodingAgentFramework.MCPDelegatesTest do
 
   defp start(ctx, main, project, branch) do
     args = %{"project" => project, "branch" => branch, "model" => "opus", "brief" => "Go."}
-    %{"ok" => %{"delegate" => name}} = tool(ctx, main, "start_delegate", args)
+    %{"ok" => %{"delegate" => name}} = started(ctx, main, args)
     name
   end
 
