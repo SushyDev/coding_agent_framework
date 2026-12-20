@@ -963,6 +963,21 @@ defmodule CodingAgentFramework.ConfigTest do
     assert new(parts: []) == {:refused, {:bad, :parts}}
   end
 
+  # F-731: the Registry's follow, set by the config, its own 1 s default when the config is silent.
+  test "parts: the registry's follow is taken up to 60 s, absent by default, else refused" do
+    assert {:ok, c} = new(parts: %{registry: %{follow: 50}})
+    assert Config.options(c, :registry, db: "caf.db") == [db: "caf.db", follow: 50]
+    assert {:ok, c} = new(parts: %{registry: %{follow: 60_000}})
+    assert Config.options(c, :registry, [])[:follow] == 60_000
+    assert {:ok, c} = new([])
+    assert Config.options(c, :registry, db: "caf.db") == [db: "caf.db"]
+
+    for bad <- [0, -1, 60_001, 1.5, "50", nil] do
+      assert new(parts: %{registry: %{follow: bad}}) ==
+               {:refused, {:bad, :parts, {:registry, :follow}}}
+    end
+  end
+
   # F-446: the tracker's open work, every shape the tracker reads and none other.
   test "parts: the tracker's open_work names programs and flags as strings, or is refused" do
     flags = [{"check", "--timeout"}, {"ci-wait", "--wait"}]

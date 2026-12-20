@@ -459,7 +459,8 @@ defmodule CodingAgentFramework.Config do
     default, F-686) and `share_cap` (share moves open at once, 3 by default);
     `stuck_backgrounds` `quiet`; `hooks_silent` `bound` and `slack`; `interventions` `person` (the actor of a
     person's interventions, `"person"` by default), `settle` and `slack`; `registry`,
-    `transcripts` and `stream` `timeout`; `stream` `wake`; `mcp` `cap`; `services`
+    `transcripts` and `stream` `timeout`; `registry` `follow` (F-731: ms to its next read while a
+    turn is in flight, 1 s by default, at most 60 s; a test tree sets it short); `stream` `wake`; `mcp` `cap`; `services`
     `follow_poll` (F-710: how often each service that follows a branch fetches its head, 120 000
     ms by default; a `merge` call wakes the services that follow its trunk at once); `intake_http` and `mcp_http`
     `shutdown_timeout`, how long a listener waits on its open connections at a stop before it
@@ -1205,7 +1206,8 @@ defmodule CodingAgentFramework.Config do
     stuck_backgrounds: [quiet: :ms],
     hooks_silent: [bound: :ms, slack: :ms],
     interventions: [person: :name, settle: :ms, slack: :ms],
-    registry: [timeout: :ms],
+    # F-731: the Registry's next read while a turn is in flight, 1 s by default, at most 60 s.
+    registry: [timeout: :ms, follow: {:ms, 60_001}],
     transcripts: [timeout: :ms],
     stream: [timeout: :ms, wake: :ms],
     mcp: [cap: :ms],
