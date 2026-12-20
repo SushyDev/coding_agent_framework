@@ -861,7 +861,7 @@ defmodule CodingAgentFramework.SurfaceTest do
           rows = Mailbox.Table.rows(mailbox)
 
           if site.served == second and site.slot == "b" and
-               Enum.any?(rows, &(&1.to == "app-unit-one" and &1.text == told)),
+               Enum.any?(rows, &(&1.to_agent == "app-unit-one" and &1.text == told)),
              do: {:ok, site}
         end,
         20_000
