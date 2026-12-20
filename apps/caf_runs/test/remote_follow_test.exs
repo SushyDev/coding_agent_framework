@@ -47,9 +47,49 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
       tab: tab,
       hosts: hosts,
       follow: follow,
-      secret: secret
+      secret: secret,
+      me: me
     }
   end
+
+  # F-715: a stand-in for `Jobs` in front of the follow, which `answer.(request, state)` drives:
+  # `{:reply, reply, state}`, `{:forward, state}` to the real `Jobs`, or `{:silent, state}`, no
+  # reply, so the call times out as one to a busy `Jobs` does. Each request goes to the test as
+  # `{:asked, request, ms}`.
+  defmodule StandIn do
+    use GenServer
+
+    def start(real, answer, test), do: GenServer.start(__MODULE__, {real, answer, test})
+
+    @impl true
+    def init({real, answer, test}),
+      do: {:ok, %{real: real, answer: answer, test: test, at: :start}}
+
+    @impl true
+    def handle_call(request, from, s) do
+      send(s.test, {:asked, request, System.monotonic_time(:millisecond)})
+
+      case s.answer.(request, s.at) do
+        {:reply, reply, at} ->
+          {:reply, reply, %{s | at: at}}
+
+        {:forward, at} ->
+          real = s.real
+          spawn(fn -> GenServer.reply(from, GenServer.call(real, request, 10_000)) end)
+          {:noreply, %{s | at: at}}
+
+        {:silent, at} ->
+          {:noreply, %{s | at: at}}
+      end
+    end
+  end
+
+  defp follow_jobs(%{stand_in: answer, me: test}, jobs) do
+    {:ok, stand_in} = StandIn.start(jobs, answer, test)
+    stand_in
+  end
+
+  defp follow_jobs(_c, jobs), do: jobs
 
   defp part(tab, key) do
     case :ets.lookup(tab, key) do
@@ -116,7 +156,8 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
     end
 
     follow = fn ->
-      {Runs.Follow, [dir: Path.join(c.dir, "follow"), jobs: find.(:jobs)] ++ c.follow}
+      {Runs.Follow,
+       [dir: Path.join(c.dir, "follow"), jobs: follow_jobs(c, find.(:jobs))] ++ c.follow}
     end
 
     children = [
@@ -687,11 +728,14 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
              )
   end
 
-  test "a host that never answers again ends the run unknown at its deadline", c do
+  # F-715: the follow reads again through the quiet, asks the cancel through the kill, and then
+  # names what a person must stop.
+  test "a host that never answers again ends the run unknown, naming its job, host and lease",
+       c do
     sshd = TestSshd.start(Path.join(c.dir, "sshd-away"))
     {:ok, remote} = Programs.new(sshd.host, programs().paths)
     hosts = %{"box" => %{programs: remote, dir: Path.join(c.dir, "box-away")}}
-    c = %{c | hosts: hosts, follow: c.follow ++ [floor: 300]}
+    c = %{c | hosts: hosts, follow: c.follow ++ [floor: 300, quiet: 300]}
     c = Map.put(c, :plug, away: 500)
     first_tree(c)
     gate = gate(c)
@@ -704,9 +748,103 @@ defmodule CodingAgentFramework.Runs.RemoteFollowTest do
 
     assert {:ok, %{status: 69, output: ""}} = Task.await(run, 60_000)
     assert_receive {:told, %{run: "run-toolu_f8", what: :unknown, line: line}}
-    assert "ended unknown no_answer " <> _ = line
+    assert {:ok, %{lease: lease}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f8")
+    assert line =~ ~r/^ended unknown not_stopped \w+ job run-toolu_f8 host box lease #{lease}$/
+    assert File.read!(err) =~ "(not_stopped "
+    assert {:ok, %{cancel: "asked"}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f8")
 
     assert {:ok, %{state: "unknown"}} = Runs.Follow.row(part(c.tab, :follow), "run-toolu_f8")
     File.write!(gate, "go\n")
+  end
+
+  test "a followed run its Jobs leaves unanswered past the deadline is stopped and ends killed",
+       c do
+    # No read of the run is answered until the follow asks its cancel of the real `Jobs`.
+    answer = fn
+      {:cancel, _}, _ -> {:forward, :asked}
+      {kind, _}, :start when kind in [:of_run, :result] -> {:reply, {:unknown, :stand_in}, :start}
+      _, at -> {:forward, at}
+    end
+
+    c = Map.put(%{c | follow: c.follow ++ [floor: 300, quiet: 300]}, :stand_in, answer)
+    port = first_tree(c)
+    :ok = through_proxy(c, port, "followed\n")
+    gate = gate(c)
+    err = Path.join(c.dir, "f11.err")
+    command = ~s(: mix test; read -r x < '#{gate}'; echo after > '#{gate}.after')
+    run = Task.async(fn -> wrapped(c, "toolu_f11", command, err) end)
+    assert_receive {:marked, relay}, 30_000
+    cut(c, relay)
+
+    assert {:ok, %{status: 137, output: ""}} = Task.await(run, 60_000)
+
+    assert File.read!(err) ==
+             started("toolu_f11") <>
+               following("toolu_f11") <>
+               "caf-run: the run on box gave no answer past its deadline; its job was stopped there\n" <>
+               "caf-run: fetch not_fetched\n"
+
+    assert {:ok, %{state: "canceled"}} = Jobs.row(part(c.tab, :jobs), "run-toolu_f11")
+
+    assert {:ok, %{line: "ended killed no_answer"}} =
+             Runs.Follow.row(part(c.tab, :follow), "run-toolu_f11")
+
+    refute File.exists?(gate <> ".after")
+  end
+
+  # F-715: the follow alone, before a stand-in `Jobs`, for a run already past its deadline.
+  defp quiet_follow(c, id, answer) do
+    {:ok, jobs} = StandIn.start(nil, answer, self())
+    opts = [dir: Path.join(c.dir, "follow"), jobs: jobs, floor: 300, quiet: 300] ++ c.follow
+    follow = start_supervised!({Runs.Follow, opts})
+    run = %{id: id, agent: "fix-1", key: nil, class: :heavy, command: "mix test", first: 0}
+    {:ok, _} = Runs.Follow.ask(follow, run)
+    spec = %{where: %{host: "box"}, worktree: c.wt, argv: ["mix", "test"], opts: []}
+    :ok = Runs.Follow.job(follow, id, id, spec)
+    :ok = Runs.Follow.sent(follow, id, id, 7)
+    follow
+  end
+
+  test "a Jobs read that does not answer once, then answers the end, gives that end", c do
+    ended = %{id: "run-t1", state: "exited", code: 0, lease: 7, host: "box", stale: nil}
+
+    answer = fn
+      {:of_run, _}, :start -> {:silent, :answered}
+      {:of_run, _}, at -> {:reply, [ended], at}
+      {:result, _}, at -> {:reply, {:ok, ended}, at}
+      _get, at -> {:reply, nil, at}
+    end
+
+    quiet_follow(c, "run-t1", answer)
+    assert_receive {:told, %{run: "run-t1", what: what, line: line}}, 15_000
+    assert {what, line} == {:ended, "ended exit 0 fetch not_fetched unknown"}
+  end
+
+  test "a run whose Jobs never answers is canceled once the quiet passed, and ends killed", c do
+    canceled = %{id: "run-t2", state: "canceled", code: nil, lease: 7, host: "box", stale: nil}
+
+    answer = fn
+      {:cancel, _}, _ -> {:reply, {:ok, :asked}, :canceled}
+      {:of_run, _}, :canceled -> {:reply, [canceled], :canceled}
+      {:result, _}, :canceled -> {:reply, {:ok, canceled}, :canceled}
+      _, at -> {:reply, {:unknown, {:jobs, :timeout}}, at}
+    end
+
+    quiet_follow(c, "run-t2", answer)
+    assert_receive {:told, %{run: "run-t2", what: :ended, line: "ended killed no_answer"}}, 10_000
+    assert_received {:asked, {:of_run, _}, first}
+    assert_received {:asked, {:cancel, "run-t2"}, asked}
+    # The quiet, then the kill: never a cancel at the first unanswered read.
+    assert asked - first >= 300
+  end
+
+  test "a job whose cancel is never answered ends unknown, naming its job, host and lease", c do
+    answer = fn _, at -> {:reply, {:unknown, {:jobs, :timeout}}, at} end
+    follow = quiet_follow(c, "run-t3", answer)
+    line = "ended unknown not_stopped jobs job run-t3 host box lease 7"
+    assert_receive {:told, %{run: "run-t3", what: :unknown, line: ^line}}, 10_000
+    assert_received {:asked, {:cancel, "run-t3"}, _}
+    assert {:ok, %{state: "unknown", kill_at: at}} = Runs.Follow.row(follow, "run-t3")
+    assert is_integer(at)
   end
 end

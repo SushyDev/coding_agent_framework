@@ -732,9 +732,15 @@ framework's hooks deciding:
     next read of the rows. **The deadline:**
     `deadline_at` is the first ask plus the largest of the kind's declared bound (`:bounds`, by
     the heavy entry's key), twice the 95th percentile of its past times (`run_history`), and
-    the floor. Past it the host is read: a job alive moves the deadline on, only no record
-    decides `lost`, and a host that does not answer ends the row `unknown`, `ended unknown
-    no_answer <reason>`. A run a stream follows is only read there (its job's row), never
+    the floor. Past it the host is read: a job alive moves the deadline on, and only no record
+    decides `lost`. **No answer** (F-715): a read that `Jobs` or the host does not answer
+    decides nothing. Past the deadline the quiet starts, and the row is read again at each
+    interval for `:quiet` (60 s); an end read then is the run's end, and a job read alive moves
+    the deadline on. No answer by the quiet's end: the kill starts, and for `:quiet` more each
+    read first asks `Jobs.cancel/2`. The run ends `ended killed no_answer` (the wrapper exits
+    137) once its job reads canceled or gone, and an end read first is still its end. A job not
+    read stopped by then ends the row `ended unknown not_stopped <reason> job <job> host <host>
+    lease <fence>` (exit 69), so a person can stop it. A run a stream follows is only read there (its job's row), never
     settled nor fetched. A `queued` row nobody asks for any more is refused at its deadline. Steps 2
     to 5 of durable waits (a wakes table and its sweep, a Stop gate, a durable `Scheduler`
     queue, boot reconciliation) build on this row;
@@ -6647,7 +6653,15 @@ with no cancel, by the operator's decision reversing F-296 for followed runs, an
 job, as `RemoteRun.tla`'s gone step does for a run nobody follows) and `AwayCancels` (the
 give-up cancels it, as F-296 did) fail `CancelOnlyAsked`. The cut belongs here, not in `RemoteRun.tla`: what reads
 the end after it is the follow, which only this spec models, and `RemoteRun.tla`'s Break
-`NoCancel` keeps showing why a run nobody follows must cancel.
+`NoCancel` keeps showing why a run nobody follows must cancel. F-715 adds the row's `phase`
+(`read`, `quiet`, `kill`, each with its own deadline, `Retry` ticks for the quiet and the
+kill) and step `Stop`, the follow's cancel reaching the host, strongly fair. Only the runs in
+`Silent` may lose their host (only run 1 in `RunFollow_Design`). `CancelOnlyAsked` allows the
+kill's cancel too. Every design configuration checks `NoEndWhileRunning` (a run ends while its
+job may run only as `unknown` at the end of its kill), `UnknownAfterKill` and `KilledIsStopped`
+(`killed` only once the job reads canceled or gone, never over an end). Breaks `OneRead` (one
+unanswered read ends the run), `KillUnstopped` (the cancel's ask ends it killed) and
+`KillOverEnd` (an end read during the kill is reported killed) each fail one of them.
 
 `Job.tla` (F-576) models a job started by key: the start's check and write, the runner, the
 host's end or loss, a cancel by id, the end's read, the client's reads, a restart, and the

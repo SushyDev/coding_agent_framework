@@ -104,7 +104,8 @@ defmodule CodingAgentFramework.Runs do
   `caf-run: started on mac (job run-<id>)` on its errors and the job's log on its output, line
   by line, and exits with the job's code once the last line came: 124 when the host ended the
   job at its timeout (`remote_timeout/0`, an hour), 69 when its end is unknown (the host away
-  for the plug's bound, the stream cut), 75 when it was refused and nothing ran. At a stop of
+  for the plug's bound, the stream cut), 75 when it was refused and nothing ran, and 137 when
+  the follow stopped a job it could not read past its deadline (F-715). At a stop of
   the framework (F-354, `Runs.Drain`) it prints `caf-run: run on mac not followed to its end
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
   next start reads its end. A run whose job was still waiting for its lease, so nothing was
@@ -390,6 +391,12 @@ defmodule CodingAgentFramework.Runs do
             printf 'caf-run: the job on %s passed its timeout, and the host ended it\n' "$on" >&2
             fetched "${last#* fetch }"
             exit 124 ;;
+          # F-715: the follow stopped a job it could not read past its deadline.
+          killed)
+            printf 'caf-run: the run on %s gave no answer past its deadline; its job was stopped there\n' \
+              "$on" >&2
+            fetched not_fetched
+            exit 137 ;;
           # F-354: the framework stopped while the job ran; the next start reads its end.
           unknown) [ "$3" != stopping ] || {
             printf 'caf-run: run on %s not followed to its end (stopping); job run-%s may still be running\n' \

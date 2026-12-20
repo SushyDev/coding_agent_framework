@@ -130,7 +130,7 @@ defmodule CodingAgentFramework.Runs.Plug do
   the app's `Runs.Follow`, or nil) a run on another host is a durable row from its first ask
   (`Runs.Remote`). An ask whose `follow` field is `run-<id>` reads that row, waiting at most
   `follow_wait:` ms (20 s by default) for it to end: its end line once it ended (`ended exit 0
-  fetch done`, `ended unknown lost`, `refused deadline -`, `ended unknown no_answer read`),
+  fetch done`, `ended unknown lost`, `refused deadline -`, `ended killed no_answer`),
   else `follow` (ask again), `ended unknown no_run` for no such row, `unknown <why>` when the follow did not answer, and
   `refused bad_follow -` for a malformed id.
 
