@@ -1265,6 +1265,9 @@ defmodule CodingAgentFramework.MCP do
   # A call whose act is `{:later, work, bound}` answers at once and delivers its outcome as a
   # message (F-709, `MCP.Later`): the row is written `later` before the early answer, and the
   # message is stored under the call's key before the row is written `answered`.
+  defp later(_mcp, %{mailbox: nil}, _agent, _id, _tool, {:later, _work, _bound}),
+    do: {:refused, :no_mailbox}
+
   defp later(mcp, ctx, agent, id, tool, {:later, work, bound}) do
     {mod, server} = ctx.mailbox
 
@@ -3013,6 +3016,9 @@ defmodule CodingAgentFramework.MCP do
 
     {:noreply, s}
   end
+
+  # No row is ever `later` without a mailbox: `later/6` refuses such a call before it writes one.
+  def handle_continue(:later, s), do: {:noreply, s}
 
   @impl true
   def handle_call(request, from, state),
