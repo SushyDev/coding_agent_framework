@@ -423,9 +423,13 @@ defmodule CodingAgentFramework.SchedulerPoolTest do
       assert_receive {:cue, %{topic: "scheduler:ws", drained: "a"}}
       assert {:ok, [%{host: "a", state: :drained, open: 0}]} = Scheduler.held_hosts(s)
 
-      # Said once: later checks say nothing more, and the held host is granted nothing.
+      # Said once: later checks say nothing more. The held host is granted nothing: a request
+      # only it could take is refused `no_member` at once (`Pool.tla`'s InTime, F-635).
       Scheduler.cue(s, %{topic: "jobs:ws"})
-      assert {:queued, _} = Scheduler.request(s, pool("d-3", %{host: "a"}))
+
+      assert {:refused, {:no_member, [{"a", {:held, "power off"}} | _]}} =
+               Scheduler.request(s, pool("d-3", %{host: "a"}))
+
       assert {:ok, [%{host: "a", state: :drained, open: 0}]} = Scheduler.held_hosts(s)
       refute_received {:cue, %{drained: _}}
 
