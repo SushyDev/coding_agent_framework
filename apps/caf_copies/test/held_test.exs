@@ -364,6 +364,34 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       assert until > now()
     end
 
+    # F-711: the sync's bound is its `until` less the lock wait, which the row keeps.
+    test "a first sync to the host has the first bound, a later one the usual", c do
+      test = self()
+      opts = [sync_timeout: 10_000, first_sync_timeout: 600_000, lock_wait: 5_000]
+      ctx = context(c, "box", "b11")
+      assert {:ok, true} = Copies.first?(c.copies, ctx.copy)
+      before = now()
+      assert {:ok, %{record: _}} = Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
+      assert %{until: until} = turn(c)
+      assert until >= before + 600_000 + 5_000
+      assert {:ok, :given} = Copies.give_back(c.copies, ctx.copy, ctx.run)
+      assert {:ok, false} = Copies.first?(c.copies, ctx.copy)
+
+      ctx = context(c, "box", "b12")
+      assert {:ok, %{record: _}} = Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
+      after_ready = now()
+      assert %{until: until} = turn(c)
+      assert until <= after_ready + 10_000 + 5_000
+      refute_received {:refused, _}
+    end
+
+    test "a cut first sync leaves the next sync first", c do
+      ctx = context(c, "box", "b13")
+      File.write!(Path.join(c.dir, "down"), "")
+      assert {:refused, _} = ready(c, ctx)
+      assert {:ok, true} = Copies.first?(c.copies, ctx.copy)
+    end
+
     test "a project with no checkout has no group", c do
       where = %{host: "box", project: "q", copy: "w", kind: "held", name: "b10", run: "run:b10"}
       assert {:refused, {:no_checkout, "q"}} = Held.context(c.config, where, 2_000)

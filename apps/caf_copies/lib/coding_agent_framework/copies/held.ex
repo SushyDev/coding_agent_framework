@@ -209,6 +209,11 @@ defmodule CodingAgentFramework.Copies.Held do
   gives the turn back. Options: `:sync_timeout` (60 s), `:lock_wait` (30 s), `:reaper` and
   `:fetch` for the sync; `:clear`, paths on the host.
 
+  `:first_sync_timeout` (F-711): the bound of each tree's sync in a group with no completed
+  sync on its host yet (`Copies.first?/2`, read once the turn is taken), where the push sends
+  every object and the rsync every file. Without it, every sync has `:sync_timeout`. A first
+  sync that was cut leaves the group first, so the next one has the longer bound too.
+
   `:beside` (F-611, F-615, `model/tla/Beside.tla`), as `Copies.beside/2` answers it: sibling
   checkouts, each synced first, in order, into its own tree of the run's group on the host,
   `%{ctx.copy | tree: name}`, beside the run's own tree, under the group's one turn and lock,
@@ -235,17 +240,40 @@ defmodule CodingAgentFramework.Copies.Held do
   @spec ready(ctx, String.t(), keyword, (term -> term)) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
   def ready(ctx, worktree, opts, refused) do
-    sync_opts = copy_opts(opts) ++ [fetch: Keyword.get(opts, :fetch, [])]
     beside = Keyword.get(opts, :beside, [])
 
     with {:ok, :taken} <- refuse(refused, Copies.take(ctx.copies, ctx.copy, ctx.run)),
+         {:ok, bound} <- bound(ctx, opts),
          {:ok, evicted} <- evict(ctx, Keyword.get(opts, :sync_timeout, 60_000), refused),
-         :ok <- siblings(ctx, beside, copy_opts(opts), refused),
+         tree_opts = copy_opts(Keyword.put(opts, :sync_timeout, bound)),
+         :ok <- siblings(ctx, beside, tree_opts, refused),
+         sync_opts = tree_opts ++ [fetch: Keyword.get(opts, :fetch, [])],
          {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
          :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
          :ok <- Copies.starting(ctx.copies, ctx.copy, ctx.run),
          do: {:ok, Map.put(synced, :evict, evicted)}
+  end
+
+  # The bound of each tree's sync in this run. The turn is taken, so no other sync of the group
+  # completes before this run's own; an unknown read gives the turn back, as nothing began.
+  defp bound(ctx, opts) do
+    usual = Keyword.get(opts, :sync_timeout, 60_000)
+
+    with {:ok, first} <- Keyword.fetch(opts, :first_sync_timeout),
+         {:ok, true} <- Copies.first?(ctx.copies, ctx.copy) do
+      {:ok, first}
+    else
+      :error ->
+        {:ok, usual}
+
+      {:ok, false} ->
+        {:ok, usual}
+
+      unknown ->
+        Copies.give_back(ctx.copies, ctx.copy, ctx.run)
+        unknown
+    end
   end
 
   defp evict(%{evict: nil}, _timeout, _refused), do: {:ok, :none}

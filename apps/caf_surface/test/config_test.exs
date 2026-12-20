@@ -810,6 +810,29 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(restart_wait: bad) == {:refused, {:bad, :restart_wait}})
   end
 
+  test "sync_bound: a run's sync bounds, a first sync's longer, each bounded (F-711)" do
+    assert {:ok, %Config{sync_bound: %{usual: 60_000, first: 240_000}}} = new([])
+    bound = %{usual: 30_000, first: 120_000}
+    assert {:ok, %Config{sync_bound: ^bound}} = new(sync_bound: bound)
+
+    for bad <- [
+          %{usual: 60_000, first: :infinity},
+          %{usual: :infinity, first: 240_000},
+          %{usual: 0, first: 240_000},
+          %{usual: 60_000, first: 30_000},
+          %{usual: 60_000, first: 240_001},
+          %{usual: 60_000, first: 1.5e5},
+          %{usual: 60_000},
+          %{usual: 60_000, first: 240_000, cut: 1},
+          60_000,
+          nil
+        ],
+        do: assert(new(sync_bound: bad) == {:refused, {:bad, :sync_bound}})
+
+    # Only an agent's tree runs the wrapper's plug that reads it.
+    assert new(agents: false, sync_bound: bound) == {:refused, {:bad, :sync_bound}}
+  end
+
   test "viewer: one size for every viewer, {200, 50} by default" do
     assert {:ok, %Config{viewer: {120, 40}}} = new(viewer: {120, 40})
     assert {:ok, %Config{viewer: {200, 50}}} = new([])

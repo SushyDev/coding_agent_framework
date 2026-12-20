@@ -11,7 +11,7 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
 
   @git [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
 
-  setup do
+  setup tags do
     dir = test_dir()
     secret = runs_secret()
     on_exit(fn -> end_recorded(dir) end)
@@ -66,6 +66,9 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
       poll: 50,
       beat: 200
     ]
+
+    # A test's own plug options, as `@tag plug: [...]`.
+    plug = plug ++ Map.get(tags, :plug, [])
 
     server =
       start_supervised!(
@@ -123,6 +126,19 @@ defmodule CodingAgentFramework.Runs.RemoteBesideTest do
     assert {:ok, %{state: "exited", code: 0}} = Jobs.row(c.jobs, "run-toolu_b1")
     # One turn, the group's, given back; no row per sibling.
     assert [%{name: "fix-1", state: "free", holder: nil}] = Copies.turns(c.copies)
+  end
+
+  # F-711: the plug's bounds reach the run's sync. A usual bound of 1 ms cuts any sync, so the
+  # first run passes only by the first bound, and the second is refused at its sync.
+  @tag plug: [sync_timeout: 1, first_sync_timeout: 30_000]
+  test "a run's first sync to its host has the first bound, a later one the usual", c do
+    command = ": mix test; #{program!(:cat)} a.txt"
+    assert {:ok, %{status: 0, output: out}} = wrapped(c, "toolu_b20", command, [])
+    assert out =~ "one\n"
+    assert {:ok, %{status: status, output: out}} = wrapped(c, "toolu_b21", command, [])
+    assert status != 0
+    assert {:ok, %{state: "refused", reason: reason}} = Jobs.row(c.jobs, "run-toolu_b21")
+    assert inspect(reason) =~ "sync", out
   end
 
   test "ResolvesInGroup: a sibling's build finds the own tree at ../<checkout name>", c do

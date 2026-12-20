@@ -390,6 +390,15 @@ defmodule CodingAgentFramework.Copies do
           {:ok, :given} | {:refused, term} | {:unknown, term}
   def give_back(copies, copy, run), do: call(copies, {:give_back, key(copy), run})
 
+  @doc """
+  Whether `copy`'s group has no completed sync on its host (F-711): it has no row, or its row
+  has no last use (`used`), which a sync that completes sets. A cut sync sets none, and a
+  removal deletes the row, so either leaves the next sync first. A row kept from before `used`
+  was kept reads as first once.
+  """
+  @spec first?(GenServer.server(), copy) :: {:ok, boolean} | {:unknown, term}
+  def first?(copies, copy), do: call(copies, {:first?, key(copy)})
+
   @doc "Every copy's row, for a view or a test."
   @spec turns(GenServer.server()) :: [map] | {:unknown, term}
   def turns(copies), do: call(copies, :turns)
@@ -1192,6 +1201,11 @@ defmodule CodingAgentFramework.Copies do
     do: {:reply, {:ok, Map.take(s, [:local, :dir, :shim, :git_config, :homes, :in_use])}, s}
 
   defp handle_request(:turns, _from, s), do: {:reply, Table.all(s.db), s}
+
+  defp handle_request({:first?, key}, _from, s) do
+    first = match?(%{used: used} when used != nil, Table.get(s.db, key)) == false
+    {:reply, {:ok, first}, s}
+  end
 
   # F-667 (Evict.tla's TakeGuard): a run's push may seed from any copy of its project on the
   # host (F-662), so no copy of the project is taken while a removal holds one; it waits.

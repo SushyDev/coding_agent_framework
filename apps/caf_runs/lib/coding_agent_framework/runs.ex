@@ -229,6 +229,10 @@ defmodule CodingAgentFramework.Runs do
   @ask_slack 5_000
   @max_wait 3_600_000
   @remote_timeout 3_600_000
+  # A run's sync bounds (F-711, `Copies.Held.ready/4`). A first sync must end within the ask's
+  # slack beside the lock wait (30 s) and 30 s for the start and the log's last lines.
+  @sync_timeout 60_000
+  @first_sync_timeout 240_000
 
   # The longest copy name `folder/2` answers: a host folder name is at most 255 bytes, and the
   # copy's lock adds `.lock` to it.
@@ -958,6 +962,22 @@ defmodule CodingAgentFramework.Runs do
   """
   @spec remote_timeout() :: pos_integer
   def remote_timeout, do: @remote_timeout
+
+  @doc """
+  The bound, in ms, of a run's sync to its copy on another host, by default: 60 000. The
+  `Runs.Plug`'s `sync_timeout:` sets it per instance.
+  """
+  @spec sync_timeout() :: pos_integer
+  def sync_timeout, do: @sync_timeout
+
+  @doc """
+  The bound, in ms, of a run's sync to a copy with no sync completed on its host (F-711), by
+  default and at most: 240 000. Such a sync sends every object and file. The wrapper's ask
+  runs at most 300 s past its job's timeout, and that slack holds the sync, its 30 s lock wait
+  and the start, so a longer bound could outlast the ask.
+  """
+  @spec first_sync_timeout() :: pos_integer
+  def first_sync_timeout, do: @first_sync_timeout
 
   @doc """
   Writes the wrapper, `<home>/bin/caf-run` (mode 0700), with the workstation's `sh`, `curl`,
