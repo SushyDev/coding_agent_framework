@@ -443,8 +443,13 @@ defmodule CodingAgentFramework.Delegates do
   def fix_state(delegates, parent, name) do
     bound = 3 * @step
     ends = now() + bound - @room
-    call(delegates, {:fix_state, parent, name, ends}, [], bound)
+    busy(call(delegates, {:fix_state, parent, name, ends}, [], bound))
   end
+
+  # F-738: a state read's reads end within its bound, so a read that runs out waited behind
+  # other work of this process and was never served: busy, as `late/1` answers one served late.
+  defp busy({:unknown, {:timeout, ms}}) when is_integer(ms), do: {:unknown, {:busy, ms}}
+  defp busy(answer), do: answer
 
   @doc """
   Fixes `parent`'s delegate `name`, only while `state` (`fix_state/3`'s, which the caller
@@ -485,7 +490,16 @@ defmodule CodingAgentFramework.Delegates do
     delegate idle with nothing due to it and report `none` is stopped `{:ok, {:stopped,
     :unreported}}` though a turn of it still holds a reply, as one whose work stays open. A
     report it can take is taken as by `:end`; one taken but not delivered, or a row open to
-    it, refuses it as `:end` does.
+    it, refuses it as `:end` does. A running interactive delegate with report `none` that its
+    stop's act refuses answers `{:refused, {:report, "none", why}}` (F-738): `why.why` is
+    `"open"` (with `rows:`, each row due to it), `"turn"` (with `turn:`, and `held:` for a
+    permission request), `"reply"`, `"session"`, `"moving"` or `"headless"`, and `why.next` is
+    what its parent can do. A quiet row still `queued` is never a cause: it ends with the
+    delegate. A state the act could not read is `{:unknown, :state_unread}`.
+
+        Delegates.fix(delegates, "app-main", "app-unit", {:end, :unreported}, state)
+        #=> {:refused, {:report, "none", %{why: "open", rows: [%{id: 41, from: "app-main",
+        #=>   kind: "message", status: "queued", wake: true}], next: "these rows to it go in …"}}}
     While the delegate's own end is under way (F-437) it answers `{:ok, :ending}` and stops
     nothing a second time. A stop is idempotent (F-461): a delegate already stopped, its row
     `finished` or `failed` and its agent row free (`stopped` or `ended`), or a headless one
@@ -514,7 +528,10 @@ defmodule CodingAgentFramework.Delegates do
   The state read again here has the bound `fix_state/4`'s has, 15 s from the call, so a stop
   served between two rows of a settle holds the settle no longer than a state read does; one
   that runs out answers as `fix_state/4`'s does, with nothing acted (F-355). The act then has
-  its own bounds, within the call's 60 s.
+  its own bounds, within the call's 60 s. A fix this process reaches only after those 15 s,
+  having served other work first, reads and acts on nothing: `{:unknown, {:busy, ms}}`, `ms`
+  the time since its call (F-738). So does a state read, and one whose call is not answered
+  within its 15 s.
   """
   def fix(delegates, parent, name, fix, state) do
     ends = now() + 3 * @step - @room
@@ -940,8 +957,28 @@ defmodule CodingAgentFramework.Delegates do
     do: if(effort in ClaudeCLI.efforts(), do: :ok, else: {:refused, {:effort, effort}})
 
   @impl true
-  def handle_call(request, from, state),
-    do: Skip.call(state, fn -> handle_request(request, from, state) end)
+  def handle_call(request, from, state) do
+    case late(request) do
+      nil -> Skip.call(state, fn -> handle_request(request, from, state) end)
+      busy -> {:reply, busy, state}
+    end
+  end
+
+  # F-738: a fix's call that reaches this process after its bound has passed waited behind other
+  # work here: a settle's row step, or other fixes' acts, each with its own reads. Its caller has
+  # given up or is about to, so it reads nothing and acts on nothing, and answers how long it
+  # waited. Before, each such call still made every read, so ten ends at once fed the queue that
+  # held them, and a read that found no time left answered `{:unknown, {:timeout, :acts}}`,
+  # naming a read that never waited.
+  defp late({:fix_state, _parent, _name, ends}), do: late(ends)
+  defp late({:fix, _parent, _name, _fix, _state, ends}), do: late(ends)
+
+  defp late(ends) when is_integer(ends) do
+    left = ends - now()
+    if left <= 0, do: {:unknown, {:busy, 3 * @step - @room - left}}
+  end
+
+  defp late(_request), do: nil
 
   defp handle_request(
          {:start, parent, project, branch, model, brief,
@@ -3764,7 +3801,8 @@ defmodule CodingAgentFramework.Delegates do
   defp stopped(reply, _said), do: reply
 
   defp report(s, row) do
-    case Mailbox.answer_to(s.mailbox, row.brief_uuid) do
+    # F-738: within the fix's bound; a busy Mailbox held this process 5 s per stop before.
+    case bounded(s, :mailbox, &Mailbox.answer_to(s.mailbox, row.brief_uuid, timeout: &1)) do
       {:refused, :no_answer} -> {:ok, %{status: row.report}}
       found -> found
     end
@@ -3790,15 +3828,19 @@ defmodule CodingAgentFramework.Delegates do
   # Escape, so its parent's stop is the way out. Its turn need not be closed, only hold no
   # reply; the rows queued to it end with it (`Mailbox`'s ended), and a row being typed into it
   # still refuses the stop.
-  defp unreported({:ok, %{status: "none"}} = none, s, %{status: "running"} = row, agent, word) do
-    with false <- Agents.headless?(agent),
-         false <- Agents.free?(agent),
-         {:ok, rows} <- idle_or_unreadable(s, row, agent, word) do
-      {:ok, %{status: "delivered", rows: rows}}
-    else
-      {:unknown, _reason} = unknown -> unknown
-      _not_now -> none
-    end
+  #
+  # F-738: a refusal here names its cause, `{:report, "none", why}`, `why` a map with `why:`
+  # and `next:`, what the parent can do. Before, every cause answered `{:report, "none"}`, and
+  # a parent whose `unreported: true` end was refused could not tell what held it.
+  defp unreported({:ok, %{status: "none"}}, s, %{status: "running"} = row, agent, word) do
+    checked =
+      cond do
+        Agents.headless?(agent) -> {:refused, {:report, "none", why_not(:headless)}}
+        Agents.free?(agent) -> {:refused, {:report, "none", why_not({:session, agent.status})}}
+        true -> idle_or_unreadable(s, row, agent, word)
+      end
+
+    with {:ok, rows} <- checked, do: {:ok, %{status: "delivered", rows: rows}}
   end
 
   defp unreported(report, _s, _row, _agent, _word), do: report
@@ -3806,19 +3848,112 @@ defmodule CodingAgentFramework.Delegates do
   # Idle with its turns closed, any open row refusing; or, idle or not, a screen the reader
   # cannot place with no reply in its turns, only a row `sending` refusing. A turn the
   # transcript cannot give is unknown with its reason, never a refusal that lasts (F-622).
-  # The parent's word (F-688) needs idle only.
+  # The parent's word (F-688) needs idle only. Otherwise refused with what held it (F-738).
   defp idle_or_unreadable(s, row, agent, word) do
-    idle? = match?({:idle, _offset, nil}, idle_state(s, row, agent))
+    idle = idle_state(s, row, agent)
 
-    case idle? and (word or no_replies(s, row, agent, true)) do
-      false -> way_out(unreadable?(s, row, agent) and no_replies(s, row, agent, false), :sending)
-      found -> way_out(found, :open)
+    case match?({:idle, _offset, nil}, idle) and (word or no_replies(s, row, agent, true)) do
+      false ->
+        case unreadable?(s, row, agent) and no_replies(s, row, agent, false) do
+          false -> held_by(s, row, idle)
+          found -> way_out(found, :sending)
+        end
+
+      found ->
+        way_out(found, :open)
     end
   end
 
   defp way_out(true, rows), do: {:ok, rows}
-  defp way_out(false, _rows), do: :busy
   defp way_out({:unread, reason}, _rows), do: {:unknown, {:turn_unread, reason}}
+
+  # What keeps an interactive delegate with no report from an end that writes it unreported:
+  # its turn, the rows due to it (each named, read from `Mailbox`), a move, or, idle with
+  # nothing due, a turn of its chain that holds a reply the framework may still take as its
+  # report. A state not read is unknown, never a refusal.
+  defp held_by(s, row, {:stall, _offset, %{turn: :ended, open: n}}) when n > 0 do
+    case bounded(s, :mailbox, &Mailbox.pending(s.mailbox, row.name, timeout: &1)) do
+      {:ok, rows} ->
+        {:refused, {:report, "none", why_not({:open, Enum.filter(rows, &due?/1)})}}
+
+      _unread ->
+        {:refused, {:report, "none", why_not({:open, n})}}
+    end
+  end
+
+  defp held_by(_s, _row, {:stall, _offset, %{turn: :unread}}), do: {:unknown, :state_unread}
+
+  defp held_by(_s, _row, {:stall, _offset, %{turn: turn, held: held}}),
+    do: {:refused, {:report, "none", why_not({:turn, turn, held})}}
+
+  defp held_by(_s, _row, {:idle, _offset, nil}),
+    do: {:refused, {:report, "none", why_not(:reply)}}
+
+  defp held_by(_s, _row, :busy), do: {:refused, {:report, "none", why_not(:moving)}}
+  defp held_by(_s, _row, :unread), do: {:unknown, :state_unread}
+
+  # A row `Mailbox.open_to/3` counts: a quiet row still queued waits for a waking one, holds no
+  # stop, and ends with its addressee (F-488).
+  defp due?(%{status: "queued", wake: false}), do: false
+  defp due?(_row), do: true
+
+  # The cause of a refused unreported end, and the parent's next step (F-738).
+  defp why_not(:headless),
+    do: %{
+      why: "headless",
+      next: "a headless delegate's report is its turn's result: wait for the turn to end"
+    }
+
+  defp why_not({:session, status}),
+    do: %{
+      why: "session",
+      session: status,
+      next: "its process is not running: the next cue resumes or settles it; end it after that"
+    }
+
+  defp why_not({:open, rows}),
+    do: %{
+      why: "open",
+      rows: rows,
+      next:
+        "these rows to it go in and start a turn: wait for that turn to end, then end it again"
+    }
+
+  defp why_not({:turn, :background, _held}),
+    do: %{
+      why: "turn",
+      turn: "background",
+      next:
+        "a background command of its turn still runs: message it to stop the command, " <>
+          "then end it again"
+    }
+
+  defp why_not({:turn, turn, held}) when held > 0,
+    do: %{
+      why: "turn",
+      turn: to_string(turn),
+      held: held,
+      next: "it waits on a permission request: answer it, then end it again"
+    }
+
+  defp why_not({:turn, turn, _held}),
+    do: %{
+      why: "turn",
+      turn: to_string(turn),
+      next: "its turn has not ended: wait for it to end, then end it again"
+    }
+
+  defp why_not(:reply),
+    do: %{
+      why: "reply",
+      next:
+        "the turn its brief began is not closed, or holds a reply the framework may still " <>
+          "take as its report: wait for it, or end it with unreported: true if its answer " <>
+          "reached you another way"
+    }
+
+  defp why_not(:moving),
+    do: %{why: "moving", next: "a move of it is under way: end it once the move ends"}
 
   defp no_replies(s, row, agent, closed) do
     with true <- no_reply(s, agent, row.brief_uuid, closed) do
@@ -3852,7 +3987,7 @@ defmodule CodingAgentFramework.Delegates do
   defp open_before_stop(_s, _row, true, _which), do: {:ok, []}
 
   defp open_before_stop(s, row, false, which),
-    do: Mailbox.open_to(s.mailbox, row.name, status: which)
+    do: bounded(s, :mailbox, &Mailbox.open_to(s.mailbox, row.name, status: which, timeout: &1))
 
   defp open({:ok, []}), do: {:ok, []}
   defp open({:ok, ids}), do: {:refused, {:open, ids}}

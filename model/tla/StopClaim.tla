@@ -50,6 +50,13 @@
 (* that report unreported. It keeps every other check: a held or stuck   *)
 (* report, or a row open to the delegate, still refuses it.               *)
 (*                                                                         *)
+(* A quiet row (`wake: false`, F-488) is not open: it starts no turn, and *)
+(* waits for a waking row to carry it, so while the delegate idles it may *)
+(* wait for good. It holds no stop, and once the delegate ends `Mailbox`  *)
+(* ends it and tells its sender (F-556). QuietBlocks counts it as open, as*)
+(* F-738's field case was first read: a parent's own quiet row then keeps *)
+(* its unreported stop refused for ever (UnreportedStops).                 *)
+(*                                                                         *)
 (* Models these parts of CodingAgentFramework:                             *)
 (*   Delegates  `claimed/5` and `fix/5`'s compare, `unmoved/5`, the        *)
 (*              report checks of `fix_check/2` and of the stop's act      *)
@@ -106,7 +113,8 @@ Breaks == {
     "StartingRefused",    \* a stop of a starting row is refused report none
     "KeepsUnverified",    \* a settled not_verified stop keeps its state from the next (F-631)
     "ForceKeepsSettled",  \* the forced stop is refused by any settled claim of its state
-    "UnreportedInFlight"  \* an unreported stop ends one whose report is held, on its way
+    "UnreportedInFlight", \* an unreported stop ends one whose report is held, on its way
+    "QuietBlocks"         \* a quiet row queued to the delegate refuses its stop (F-738)
 }
 
 AllReports == {"none", "readable", "held", "delivered", "stuck", "unreported"}
@@ -130,10 +138,11 @@ VARIABLES
     early,     \* the stop claimed the row while it was starting
     atStop,    \* ghost: <<report, open>> when the stop acted, or <<>>
     spent,     \* the settled claim that holds the state's key: "none", "end" or "other"
-    lost       \* a stop's act answered unknown with the process still up
+    lost,      \* a stop's act answered unknown with the process still up
+    quiet      \* the parent's quiet row (`wake: false`) is queued to the delegate (F-738)
 
 vars == <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting, early,
-          atStop, spent, lost>>
+          atStop, spent, lost, quiet>>
 
 \* Whether the stop's compare holds the offset.
 OffsetCompared ==
@@ -167,7 +176,7 @@ TypeOK ==
     /\ moved \in BOOLEAN /\ ended \in BOOLEAN /\ cut \in BOOLEAN
     /\ report \in AllReports /\ starting \in BOOLEAN /\ early \in BOOLEAN
     /\ atStop \in {<<>>} \cup (AllReports \X BOOLEAN)
-    /\ spent \in {"none", "end", "other"} /\ lost \in BOOLEAN
+    /\ spent \in {"none", "end", "other"} /\ lost \in BOOLEAN /\ quiet \in BOOLEAN
 
 Init ==
     /\ turn = "idle" /\ open = FALSE /\ msgs = 0
@@ -176,7 +185,7 @@ Init ==
     /\ starting \in IF Starting THEN BOOLEAN ELSE {FALSE}
     \* A starting row has no report yet.
     /\ report \in IF starting THEN {"none"} ELSE Reports
-    /\ early = FALSE /\ atStop = <<>> /\ lost = FALSE
+    /\ early = FALSE /\ atStop = <<>> /\ lost = FALSE /\ quiet = FALSE
     \* Another fix's settled claim may hold the state the forced stop reads.
     /\ spent \in IF Force THEN {"none", "other"} ELSE {"none"}
 
@@ -184,7 +193,7 @@ Init ==
 \* state's key is a new one, which no claim holds.
 Line == behind' = TRUE /\ moved' = TRUE /\ spent' = "none"
 
-Kept == UNCHANGED <<report, starting, early, atStop, lost>>
+Kept == UNCHANGED <<report, starting, early, atStop, lost, quiet>>
 
 \* Bytes with no new turn: hook output, a relayed notice.
 Write ==
@@ -196,11 +205,26 @@ Send ==
     /\ open' = TRUE /\ msgs' = msgs + 1
     /\ UNCHANGED <<turn, behind, foldTurn, pc, moved, ended, cut, spent>> /\ Kept
 
-\* The row goes into the idle delegate and starts a turn.
+\* F-738: the parent's own message with `wake: false`. It starts no turn, and waits queued for
+\* the next waking row to carry it (F-488). Not fair: a parent may send one or none.
+SendQuiet ==
+    /\ ~ended /\ ~quiet
+    /\ quiet' = TRUE
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting,
+                   early, atStop, spent, lost>>
+
+\* The row goes into the idle delegate and starts a turn; a quiet row rides it.
 Deliver ==
     /\ ~ended /\ ~starting /\ open /\ turn = "idle"
-    /\ open' = FALSE /\ turn' = "running" /\ Line
-    /\ UNCHANGED <<msgs, foldTurn, pc, ended, cut>> /\ Kept
+    /\ open' = FALSE /\ turn' = "running" /\ Line /\ quiet' = FALSE
+    /\ UNCHANGED <<msgs, foldTurn, pc, ended, cut, report, starting, early, atStop, lost>>
+
+\* `Mailbox` ends a quiet row its addressee's end strands, and tells its sender (F-556).
+QuietEnded ==
+    /\ ended /\ quiet
+    /\ quiet' = FALSE
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut, report, starting,
+                   early, atStop, spent, lost>>
 
 TurnEnds ==
     /\ ~ended /\ turn = "running"
@@ -217,21 +241,21 @@ Confirm ==
     /\ starting /\ ~ended
     /\ starting' = FALSE
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   report, early, atStop, spent, lost>>
+                   report, early, atStop, spent, lost, quiet>>
 
 \* `Delegates` takes a readable report from the delegate; it needs no process.
 Take ==
     /\ report = "readable" /\ TakeComes
     /\ report' = "held"
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   starting, early, atStop, spent, lost>>
+                   starting, early, atStop, spent, lost, quiet>>
 
 \* `Mailbox` delivers a held report to the parent; it needs no process.
 Hand ==
     /\ report = "held"
     /\ report' = "delivered"
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, pc, moved, ended, cut,
-                   starting, early, atStop, spent, lost>>
+                   starting, early, atStop, spent, lost, quiet>>
 
 \* The stop reads the state and claims it. A headless state is Stream's fold,
 \* which is behind when a line came since; an interactive one is read from
@@ -248,7 +272,7 @@ Claim ==
     /\ moved' = (~starting /\ Kind = "headless" /\ behind)
     /\ early' = starting
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, ended, cut, report, starting, atStop,
-                   spent, lost>>
+                   spent, lost, quiet>>
 
 \* The act of a starting row (`stop_starting/3`): its held program ends, and the
 \* start settles refused. Refused report none under StartingRefused.
@@ -258,7 +282,7 @@ StopStarting ==
          THEN pc' = "none" /\ UNCHANGED <<ended, atStop>>
          ELSE pc' = "stopped" /\ ended' = TRUE /\ atStop' = <<report, open>>
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, cut, report, starting, early,
-                   spent, lost>>
+                   spent, lost, quiet>>
 
 \* The act: refused moved when the compare sees a change (a start confirmed
 \* since a claim of the starting row too), refused by the
@@ -269,6 +293,8 @@ Refused ==
     \/ early
     \/ OffsetCompared /\ moved
     \/ ~Skips /\ (~ReportLets \/ open)
+    \* F-738: the field's wrong guess, a quiet row counted as open to the delegate.
+    \/ ~Skips /\ quiet /\ Break = "QuietBlocks"
     \/ ~ReadIdle
 
 Act ==
@@ -280,7 +306,7 @@ Act ==
               /\ cut' = (turn = "running")
               /\ report' = Written
               /\ atStop' = <<report, open>>
-    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost>>
+    /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, starting, early, spent, lost, quiet>>
 
 \* F-631's field case: the act ran, the row written as it is before the stop is handed
 \* on, and the stop answered unknown with the process still up. The claim settles
@@ -290,15 +316,15 @@ LostAct ==
     /\ pc' = "none" /\ lost' = TRUE /\ spent' = "end"
     /\ report' = Written
     /\ UNCHANGED <<turn, open, msgs, behind, foldTurn, moved, ended, cut, starting, early,
-                   atStop>>
+                   atStop, quiet>>
 
 Next ==
     \/ Write \/ Send \/ Deliver \/ TurnEnds \/ Fold \/ Confirm \/ Take \/ Hand
-    \/ Claim \/ StopStarting \/ Act \/ LostAct
+    \/ Claim \/ StopStarting \/ Act \/ LostAct \/ SendQuiet \/ QuietEnded
 
 Fairness ==
     /\ WF_vars(Deliver) /\ WF_vars(TurnEnds) /\ WF_vars(Fold)
-    /\ WF_vars(Take) /\ WF_vars(Hand)
+    /\ WF_vars(Take) /\ WF_vars(Hand) /\ WF_vars(QuietEnded)
     /\ WF_vars(Claim) /\ WF_vars(Act) /\ WF_vars(StopStarting)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -348,6 +374,9 @@ ForcedStops == (Force /\ Kind = "interactive") => <>(pc = "stopped")
 \* unless its report is stuck: that one is not the parent's to drop.
 UnreportedStops ==
     (Unreported /\ Kind = "interactive") => ([](report # "stuck") => <>(pc = "stopped"))
+
+\* F-738: a quiet row the delegate's end strands is ended, never left queued for good.
+QuietEndsWithIt == (ended /\ quiet) ~> ~quiet
 
 \* A stop that claimed a row still starting ends it, unless the start was
 \* confirmed first: its act is then refused moved, and the stop asked again.

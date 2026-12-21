@@ -1101,6 +1101,23 @@ defmodule CodingAgentFramework.MCPTest do
     assert %{actor: "app-main", detail: ~s({"unreported":true})} = row
   end
 
+  # F-738, the operator's ruling: a parent's plain end of an idle delegate that answered by
+  # message ends it with one call, so an end is the parent's word unless it says
+  # `unreported: false`, which keeps the stricter check of a plain stop.
+  test "a parent's end is its word that no report is owed unless it says otherwise", ctx do
+    operating = operating(ctx)
+    main = token(elem(MCP.issue(operating, "app-main"), 1))
+
+    for {args, fix} <- [{%{}, {:end, :unreported}}, {%{"unreported" => false}, :end}] do
+      assert %{"ok" => %{"call" => call, "outcome" => "message"}} =
+               tool(operating, main, "end", Map.put(args, "agent", "app-idle"))
+
+      assert_receive {:fix, pid, "app-main", ^fix}, 5_000
+      send(pid, {:answer, {:ok, {:stopped, :unreported}}})
+      assert %{"ok" => %{"done" => ["stopped", "unreported"]}} = told(call)
+    end
+  end
+
   # F-631's field case (`StopClaim.tla`'s LostAct, Over and WayOut): a parent's end acted, its
   # stop answered unknown and the session stayed up and idle, so its claim settled
   # not_verified on a state that does not move. The parent's next end and the operator's forced
@@ -1118,7 +1135,7 @@ defmodule CodingAgentFramework.MCPTest do
     end
 
     assert %{"ok" => %{"call" => first}} = end_by_parent.()
-    assert acted.({:unknown, {:exit, :shutdown}}) == :end
+    assert acted.({:unknown, {:exit, :shutdown}}) == {:end, :unreported}
     assert told(first) == %{"unknown" => ["exit", "shutdown"]}
 
     assert {:ok, [%{actor: "app-main", outcome: "not_verified"} = lost]} =
@@ -1128,7 +1145,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     # The parent's second end acts; while it does, neither end is taken a second time.
     assert %{"ok" => %{"call" => second}} = end_by_parent.()
-    assert_receive {:fix, pid, "app-main", :end}, 5_000
+    assert_receive {:fix, pid, "app-main", {:end, :unreported}}, 5_000
     assert end_by_parent.() == %{"refused" => ["claimed", "app-main"]}
 
     assert Operator.end(operating, "app-idle", force: true) ==

@@ -468,7 +468,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # F-454: a running row passes the check; the act reads the reply not yet taken and refuses.
     assert :ok = Delegates.fix_check(:end, state)
 
-    assert {:refused, {:report, "none"}} =
+    assert {:refused, {:report, "none", %{why: "turn", turn: "background"}}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     lines(path, [%{"type" => "system", "subtype" => "turn_duration", "durationMs" => 4_000}])
@@ -622,7 +622,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     # Its work runs on, and its end will wake a turn of the chain: the stop is refused.
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:refused, {:report, "none"}} =
+    assert {:refused, {:report, "none", %{why: "reply"}}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     queued = %{"type" => "attachment", "attachment" => %{"type" => "queued_command"}}
@@ -663,7 +663,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
     assert :ok = Delegates.fix_check({:end, :unreported}, state)
 
-    assert {:refused, {:report, "none"}} =
+    assert {:refused, {:report, "none", %{why: "reply"}}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     assert {:ok, {:stopped, :unreported}} =
@@ -675,16 +675,128 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
   end
 
   # F-688: a message to the delegate still open refuses the parent's word too, as it refuses a
-  # plain stop: the message would start a turn the stop cuts.
-  test "a parent's unreported stop is refused while a message to the delegate is open", ctx do
+  # plain stop: the message would start a turn the stop cuts. F-738: the refusal names the row,
+  # so the parent knows what holds the end; before, it read `{:report, "none"}` alone.
+  test "a parent's unreported stop is refused naming the message open to the delegate", ctx do
     {id, name, _u, _path} = answered_by_message(ctx)
     {:ok, {:queued, open}} = Mailbox.message(ctx.mailbox, "main", name, "One more thing.")
     assert {:ok, %{status: status}} = Mailbox.status(ctx.mailbox, open)
     assert status in ~w(queued sending)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:refused, _open} =
+    assert {:refused, {:report, "none", %{why: "open", rows: [%{id: ^open, from: "main"}]}}} =
              Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-738, the field case: ten idle delegates that answered by message, each with its parent's
+  # own `wake: false` message queued to it. A quiet row still queued waits for a waking row,
+  # holds no stop and ends with its addressee (F-488): the parent's word ends the delegate, and
+  # the row is ended and its sender told it was not delivered (F-556).
+  test "a parent's unreported stop ends a delegate with the parent's quiet message queued", ctx do
+    {id, name, _u, _path} = answered_by_message(ctx)
+    {:ok, {:queued, quiet}} = Mailbox.message(ctx.mailbox, "main", name, "FYI.", wake: false)
+    assert {:ok, []} = Mailbox.open_to(ctx.mailbox, name)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+    assert_already_stopped(ctx, id, name)
+
+    {:ok, _} =
+      await(fn ->
+        Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+        Mailbox.cue(ctx.mailbox, %{topic: "sessions", ids: []})
+
+        case Mailbox.status(ctx.mailbox, quiet) do
+          {:ok, %{status: "ended"}} -> {:ok, :ended}
+          _ -> nil
+        end
+      end)
+  end
+
+  # F-738: a background command of its last turn still runs, so the session file never reads
+  # idle and the turn never ends. The refusal says so and what the parent can do.
+  test "a parent's unreported stop is refused naming the background command", ctx do
+    {id, name, _u, _path} = answered_by_message(ctx)
+    shell!(ctx, Agents.get(ctx.agents, name).session_id)
+
+    {:ok, _} =
+      await(fn ->
+        with {:ok, %{interactive: true} = state} <-
+               Delegates.fix_state(ctx.delegates, "main", name),
+             {:refused, {:report, "none", %{why: "turn", turn: "background"} = why}} <-
+               Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state),
+             do: {:ok, why},
+             else: (_ -> nil)
+      end)
+
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-738: a plain stop of an idle delegate whose brief's turn may still give its report names
+  # that turn, and the parent's way on: `unreported: true` once the answer reached it.
+  test "a parent's plain stop names the turn that may still give the report", ctx do
+    {_id, name, _u, _path} = answered_by_message(ctx)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:refused, {:report, "none", %{why: "reply", next: next}}} =
+             Delegates.fix(ctx.delegates, "main", name, :end, state)
+
+    assert next =~ "unreported: true"
+  end
+
+  # F-738, the field's timeouts: `Mailbox` was slow, and each stop's act called it inline for up
+  # to 5 s a call, in `Delegates`' one process, so every end queued behind the others and ran
+  # out. With `Mailbox` stalled, which holds `Delegates`' own walk too, the end of an idle
+  # delegate that answered by message still answers within its bound, saying what it could not
+  # read, and nothing is ended. Once `Mailbox` answers again, the same end stops it.
+  test "an end while Mailbox stalls answers within its bound, and ends it after", ctx do
+    {id, name, _u, _path} = answered_by_message(ctx)
+    :ok = :sys.suspend(ctx.mailbox)
+    Delegates.cue(ctx.delegates, %{topic: "transcripts:test:work"})
+
+    try do
+      t0 = System.monotonic_time(:millisecond)
+
+      answer =
+        with {:ok, state} <- Delegates.fix_state(ctx.delegates, "main", name),
+             do: Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+      # The state read's 15 s, then the fix's 15 s, each with its call's slack.
+      assert System.monotonic_time(:millisecond) - t0 < 31_000
+      assert {:unknown, reason} = answer
+      assert match?({:timeout, :mailbox}, reason) or match?({:busy, ms} when ms > 0, reason)
+      assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    after
+      :sys.resume(ctx.mailbox)
+    end
+
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+
+    assert {:ok, {:stopped, :unreported}} =
+             Delegates.fix(ctx.delegates, "main", name, {:end, :unreported}, state)
+
+    assert %{status: "finished", report: "unreported"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-738: a fix's call that reaches `Delegates` after its bound waited behind other work there.
+  # It reads and acts on nothing, and answers how long it waited, not a read that never waited.
+  test "a fix served after its bound answers busy and acts on nothing", ctx do
+    {id, name, _u, _path} = answered_by_message(ctx)
+    {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
+    late = System.monotonic_time(:millisecond) - 1
+
+    assert {:unknown, {:busy, waited}} =
+             GenServer.call(ctx.delegates, {:fix_state, "main", name, late})
+
+    assert waited >= 14_500
+
+    assert {:unknown, {:busy, _}} =
+             GenServer.call(ctx.delegates, {:fix, "main", name, {:end, :unreported}, state, late})
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
   end
@@ -1184,7 +1296,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
     # The session file reads idle, but no later turn has closed the brief's: its reply may
     # still come, so the stop is refused as before. A refusal means it still runs (F-461).
-    assert {:refused, {:report, "none"}} =
+    assert {:refused, {:report, "none", %{why: "reply"}}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     # Its work went on in a later turn (a message, a run's notice), which closed the brief's
@@ -1406,7 +1518,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
     {:ok, state} = Delegates.fix_state(ctx.delegates, "main", name)
 
-    assert {:refused, {:report, "none"}} =
+    assert {:refused, {:report, "none", %{why: "reply"}}} =
              Delegates.fix(ctx.delegates, "main", name, :end, state)
 
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
