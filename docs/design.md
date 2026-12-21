@@ -3014,7 +3014,11 @@ and the specs it changes.
 1. **The rows and the claim.** A new app `caf_job_queue`: `JobQueue.Table` (the table, the ask
    by key, the withdraw, the sweep, the lost release) and `JobQueue.Claim` (`claim/3`, `beat/3`,
    `finish/4`). The ask refuses a job with no run timeout. Contract tests on a real store.
-   Nothing uses it yet, so it deletes nothing.
+   Nothing uses it yet, so it deletes nothing. **Built** (F-735). `JobQueue.tla` gained the
+   run timeout's step, `Timeout`: hung work ends at its own timeout, and the row is written
+   `failed` `timeout` under its fence (`TimeoutFrees`; Break `NoTimeout` fails `Ends`). The
+   table also holds the grant's one write, `Table.grant/4`, which unit 2's grant calls. The
+   ask takes `timeout:` in ms, so `caf-run --timeout S` is `timeout: S * 1000`.
 2. **The grant.** `JobQueue.Grant`, pure: the head, the turn, the capacity, the filters, which
    call the present `Scheduler.Pressure`, `Pool.Place`, `Scheduler.Reserve` and
    `Scheduler.Short`. `JobQueue`, the process: a pass at each ask, end and `interval:` tick,
