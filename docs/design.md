@@ -4411,7 +4411,55 @@ nothing due to it and report `none` is then ended `finished`, report `unreported
 taken first, as above. A report taken but not delivered still refuses it: one on its way, and
 one `Mailbox` gave up on (`undelivered`). That report exists, and delivering it again is
 `Mailbox`'s work, not the stop's. A row open to the delegate refuses it too. `force` with it is
-refused as bad arguments. A plain `end` is unchanged.
+refused as bad arguments. A plain stop (`:end`) is unchanged; since F-738 an MCP `end` carries
+the word unless it says otherwise (below).
+
+**An end is the parent's word by default** (F-738). The operator ruled that a parent ends an
+idle delegate that answered by message with one call, word or no word. So the MCP `end` of a
+delegate, the parent's or the operator's, carries `unreported: true` unless it says
+`unreported: false`, which keeps a plain stop's checks. A report the stop can take is still
+taken first, and a report on its way or a row open to the delegate still refuses it. The model
+does not change: `StopClaim.tla` checks the word (`Unreported`), and only which call carries it
+moves.
+
+**A refused end names its cause** (F-738, `StopClaim.tla`'s `quiet`;
+`Break_StopClaim_QuietBlocks`). Ten idle delegates that had answered by message were each
+refused `{:report, "none"}`, with `unreported: true` too, and held their parent's start places.
+Every cause gave that one answer, so the parent could not tell what held the end. Now a stop of
+an interactive running delegate with no report, refused in its act, answers `{:refused,
+{:report, "none", why}}`. `why` is a map whose `why:` names the cause and whose `next:` says
+what the parent can do:
+
+- `open`: rows to it are queued or sending; `rows:` names each (`id`, `from`, `kind`,
+  `status`, `wake`). They go in and start a turn: end it once that turn ends.
+- `turn`: its turn has not ended; `turn:` is the session file's state. `background` is a
+  command of its turn still running: message it to stop the command. With `held:`, it waits on
+  a permission request: answer it.
+- `reply`: idle with nothing due, but the turn its brief began is not closed, or holds a reply
+  the framework may still take as its report. A plain end only: end it with `unreported: true`
+  once its answer reached the parent another way.
+- `session`: its process is not running (`session:` its agent row's status); the next cue
+  resumes or settles it.
+- `moving`: a move of it is under way.
+- `headless`: a headless delegate's report is its turn's result; wait for that turn to end.
+
+A state the act could not read is `{:unknown, :state_unread}`, never a refusal. A quiet row
+(`wake: false`) still `queued` is no cause: it holds no stop and ends with the delegate, its
+sender told (F-488, F-556). So a parent's own quiet message never holds its unreported end.
+The model shows why: counted as open, a quiet row queued to an idle delegate waits for a waking
+row for ever, and the stop is refused for ever (`UnreportedStops`).
+
+**A fix served late answers busy** (F-738). Each stop's act makes its reads in `Delegates`' own
+process, so ten ends at once wait behind each other and behind the settle's row steps. A state
+read whose call is not answered within its 15 s answers `{:unknown, {:busy, ms}}`: its reads
+end within that bound, so it waited and was never served. A state read or a fix that reaches
+`Delegates` after its bound has passed reads nothing, acts on nothing, and answers `{:unknown,
+{:busy, ms}}`, `ms` the time since its call. Before, such a call still made every read, which
+lengthened the queue, and a read that found no time left answered `{:unknown, {:timeout,
+:acts}}`, naming a read that never waited. The caller asks again. The stop's own reads of
+`Mailbox` (the report's row, the rows open to the delegate) take what is left of the fix's
+bound too, so a slow `Mailbox` no longer holds the process 5 s for each read of each stop. A
+read with no time left answers `{:unknown, {:timeout, :mailbox}}`, and nothing is ended.
 
 **A stop is idempotent** (F-461): stopping a delegate that has already stopped answers
 `{:ok, :already_stopped}`, and the MCP `end` tool `ok{already_stopped}`, with nothing written

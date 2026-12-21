@@ -3294,7 +3294,7 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert next != held
 
     case Task.yield(task, 4_000) do
-      {:ok, {:unknown, {:timeout, _}}} when tries > 1 ->
+      {:ok, {:unknown, {ran_out, _}}} when ran_out in [:timeout, :busy] and tries > 1 ->
         idle_between(delegates, standin, name, next, tries - 1)
 
       {:ok, answer} ->
@@ -3319,8 +3319,11 @@ defmodule CodingAgentFramework.DelegatesTest do
     assert_receive {:holding, ^standin}, @hold
 
     case Task.await(task, 70_000) do
-      {:unknown, {:timeout, _}} when tries > 1 -> between(delegates, standin, call, tries - 1)
-      answer -> answer
+      {:unknown, {ran_out, _}} when ran_out in [:timeout, :busy] and tries > 1 ->
+        between(delegates, standin, call, tries - 1)
+
+      answer ->
+        answer
     end
   end
 

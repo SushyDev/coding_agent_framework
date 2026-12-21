@@ -408,7 +408,7 @@ defmodule CodingAgentFramework.MCP do
   }
   @unreported %{
     type: "boolean",
-    description: "the parent's: no report is owed, its answer came by a message or a reply"
+    description: "true by default: no report is owed, its answer came by a message or a reply"
   }
 
   # The operator's alone: each is refused `:operator_only` to an agent, and listed to none.
@@ -802,10 +802,15 @@ defmodule CodingAgentFramework.MCP do
           "operator's. One idle whose report is not read yet ends at once, the end taking " <>
           "its report: ok{stopped, report_taken}. One idle with no report it can still give " <>
           "ends unreported: ok{stopped, unreported}. One idle that gave its answer by a " <>
-          "message or a reply, refused report none, ends with unreported: true, your word " <>
-          "that no report is owed; a report on its way or a message open to it still " <>
-          "refuses it. unknown{turn_unread} says its transcript's turn could not be read, which is the " <>
-          "operator's too. Only the operator ends a main session.",
+          "message or a reply ends too: an end is your word that no report is owed, unless " <>
+          "you send unreported: false. A report on its way or a message open to it still " <>
+          "refuses it. A refused report none names its cause and your next step: " <>
+          "refused{report, none, {why, next}}, why open (rows names each message), turn, " <>
+          "reply, session, moving or headless. Your own wake: false message queued to it " <>
+          "never refuses it, and ends with it. unknown{busy, ms}: the framework served " <>
+          "other calls first; ask again. unknown{turn_unread} says its transcript's turn " <>
+          "could not be read, which is the operator's too. Only the operator ends a main " <>
+          "session.",
       inputSchema: %{
         type: "object",
         properties: %{agent: @str, force: @force, unreported: @unreported},
@@ -2372,9 +2377,12 @@ defmodule CodingAgentFramework.MCP do
 
   # F-688: `unreported: true` is the parent's word that no report is owed. With `force`, which
   # skips the report check anyway, the two say different things, so the pair is refused.
+  # F-738: an end is that word unless it says `unreported: false`. The operator's ruling: a
+  # parent that ends an idle delegate which answered by message ends it with one call. A report
+  # the stop can take is still taken first, and one on its way still refuses the end.
   defp fix("end", args) do
     with {:ok, force} <- flag(args, "force"),
-         {:ok, unreported} <- flag(args, "unreported") do
+         {:ok, unreported} <- flag(args, "unreported", not Map.get(args, "force", false)) do
       case {force, unreported} do
         {true, true} -> {:refused, {:bad, :args}}
         {true, false} -> {:ok, {:end, :force}}
@@ -2388,8 +2396,8 @@ defmodule CodingAgentFramework.MCP do
 
   defp force(args), do: flag(args, "force")
 
-  defp flag(args, key) do
-    case Map.get(args, key, false) do
+  defp flag(args, key, default \\ false) do
+    case Map.get(args, key, default) do
       flag when is_boolean(flag) -> {:ok, flag}
       _ -> {:refused, {:bad, :args}}
     end
