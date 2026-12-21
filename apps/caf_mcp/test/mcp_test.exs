@@ -397,7 +397,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert Enum.map(listed, & &1["name"]) ==
              ~w(message start_delegate run_delegate start_main) ++
-               ~w(service_start services service_logs service_send service_wait) ++
+               ~w(service_start services leases service_logs service_send service_wait) ++
                ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
                ~w(interrupt answer resume end release kill_own move ask unit_git deps_bump reload_tools)
 
@@ -1380,7 +1380,7 @@ defmodule CodingAgentFramework.MCPTest do
              "ok" => %{
                "tools" =>
                  ~w(message start_delegate run_delegate start_main) ++
-                   ~w(service_start services service_logs service_send service_wait) ++
+                   ~w(service_start services leases service_logs service_send service_wait) ++
                    ~w(service_restart service_stop service_hand agents cost look screen transcript) ++
                    ~w(interrupt answer resume end release kill_own move ask unit_git merge deps_bump reload_tools)
              }

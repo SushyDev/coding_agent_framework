@@ -234,6 +234,11 @@ defmodule CodingAgentFramework.MCP do
     A hold answers `%{hold, state, open}`, the host's drain read after it
     (`Scheduler.held_hosts/2`, F-716; `Operator.hold_host/4`). Refused `:no_scheduler` without
     `scheduler:`.
+  - `leases(host, class, limit)` (F-729): `Grants.may_use?/2`, then `Scheduler.view/2` as it
+    answers, read only, bounded by the endpoint's `step:` (past it `{:unknown, {:timeout,
+    ms}}`) and by `limit` (1 to 100, 25 by default). The operator and a main session read every
+    lease and request; any other agent only those asked under its own name (`owner:`).
+    Refused `:no_scheduler` without `scheduler:`.
   - `login_start(account)`, `login_screen(login | account)` and `login_send(login, text)`: the
     operator's alone (F-482); any other caller is refused `:operator_only`.
   - `tidy_worktrees(scope, dry, cap)`: the operator's alone (F-689); `Sessions.tidy/2` as it
@@ -316,6 +321,8 @@ defmodule CodingAgentFramework.MCP do
   # The lines a page holds when no `limit` is given (F-587): an answer stays in the caller's
   # context, so the default is what fits on one screen, and `left` says how many more there are.
   @agents_default 25
+  # `leases` (F-729): at most this many leases and this many waiting requests in one answer.
+  @leases_max 100
   # A look's conversation entries (F-435): at most this many, newest last, in at most this many
   # bytes of JSON (about 1k tokens), each text cut at this many characters. A page of
   # `transcript` holds `@page_entries` unless asked for up to `@page_max`, its texts cut at
@@ -558,6 +565,26 @@ defmodule CodingAgentFramework.MCP do
         "Each service: name, host, owner, state, restarts, forwarded port; for one that " <>
           "follows a branch, the branch, the commit it serves and the last commit that failed.",
       inputSchema: %{type: "object", properties: %{}}
+    },
+    %{
+      name: "leases",
+      description:
+        "Why the lease queue stands, read only. Each host: its state (ready, held, quiet, " <>
+          "away, lost), its hold or quiet window, its pressure and what it vetoes, and its " <>
+          "units declared and taken. Each unreleased lease: fence, request, run, class, " <>
+          "owner, pid, host, units and age. Each waiting request: class, owner, place, age, " <>
+          "the hosts it may go to, and why, the grant's own reason (full, turn, pressure, " <>
+          "memory, or per pool host held, quiet, no_beat, busy, lacks a label, vetoed, " <>
+          "full). A delegate sees only its own runs. Answers unknown with the timeout past " <>
+          "the step (5 s by default); `left` counts what `limit` (25 by default) left out.",
+      inputSchema: %{
+        type: "object",
+        properties: %{
+          host: %{type: "string", description: "one host, and the requests that may go to it"},
+          class: %{type: "string", enum: ["main", "landing", "delegate", "heavy"]},
+          limit: %{type: "integer", minimum: 1, maximum: 100}
+        }
+      }
     },
     %{
       name: "service_logs",
@@ -1728,6 +1755,19 @@ defmodule CodingAgentFramework.MCP do
     end
   end
 
+  # F-729: why the queue stands, read only. The operator and every main session read it whole; a
+  # delegate reads the leases and requests asked under its own name alone (a run's wrapper asks
+  # under its agent's), and every host. The bound is this endpoint's step.
+  defp act(ctx, caller, _id, "leases", args) do
+    with :ok <- Grants.may_use?(ctx.grants, caller),
+         true <- ctx.scheduler != nil or {:refused, :no_scheduler},
+         {:ok, opts} <- view_args(args) do
+      whole = caller == Grants.operator(ctx.grants) or main?(ctx, caller)
+      {mod, server} = ctx.scheduler
+      mod.view(server, [owner: if(!whole, do: caller), timeout: ctx.step] ++ opts)
+    end
+  end
+
   defp act(ctx, caller, _id, "services", _args) do
     {mod, server} = ctx.services
 
@@ -2022,6 +2062,28 @@ defmodule CodingAgentFramework.MCP do
     do: mod.release_host(server, host, [])
 
   defp hold(_mod, _server, _tool, _args), do: {:refused, {:bad, :args}}
+
+  defp main?(ctx, caller), do: match?({:ok, _}, Grants.main_project(ctx.grants, caller))
+
+  # The view's filters: a host's name, a class, and how many leases and requests it lists.
+  defp view_args(args) do
+    host = args["host"]
+
+    class =
+      Map.get(
+        %{"main" => :main, "landing" => :landing, "delegate" => :delegate, "heavy" => :heavy},
+        args["class"],
+        :bad
+      )
+
+    limit = Map.get(args, "limit", 25)
+
+    if (host == nil or (is_binary(host) and host != "")) and
+         (args["class"] == nil or class != :bad) and
+         is_integer(limit) and limit in 1..@leases_max,
+       do: {:ok, [host: host, class: if(args["class"], do: class), limit: limit]},
+       else: {:refused, {:bad, :args}}
+  end
 
   # F-716: the host's drain, read after the hold, so the operator asks the hold again to see
   # whether it may power the host off. The hold stands when the read fails: it says `:unread`.
