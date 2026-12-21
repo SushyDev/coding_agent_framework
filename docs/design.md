@@ -6009,13 +6009,13 @@ runs.
 Every row carries a **class**: a short word that says what it is (`class`, a letter, then up to
 31 lowercase letters, digits or `_`). The framework names its own rows' classes, and an
 embedding app names its own as data: `notify/4` takes `class:`, as the app's `on_end` does for
-a job's end. At the store, `Mailbox.Digest.urgent?/3` reads the class against the addressee's
+a job's end. At the store, `Mailbox.Digest.wake/3` reads the class against the addressee's
 role and the config, and the row's `wake` becomes one of three values:
 
 - `urgent`: delivered as every row is today ("Delivery"), by its mode.
 - `news`: held for the digest. It never goes in with its own text.
-- `quiet`: sent with `wake: false`. Held as news is, but a digest of quiet rows alone never
-  starts a turn ("The digest" below).
+- `quiet`: sent with `wake: false`, or of a class the config makes quiet for the role. Held as
+  news is, but a digest of quiet rows alone never starts a turn ("The digest" below).
 
 The decision is made once, at the store, so a restart or a config change never moves a stored
 row. A role is the addressee's agent row's kind: `main` or `delegate`. A name with no agent row
@@ -6058,6 +6058,19 @@ The framework's other rows and their classes:
 
 A red landing is the app's class: its `on_end` names one, such as `landing_failed`, and its config
 lists it for `main`. The framework never reads an app's class but to match it.
+
+**Quiet classes.** The config's `parts.mailbox.digest.quiet` maps a role to the classes that
+are quiet for it, as if each row were sent with `wake: false`. The default is none. A fixed
+class, or a class the same role lists as urgent, is refused at the config's check: no config
+holds a decision back for ever.
+
+**A report told without a wake.** An app that lands a delegate's unit itself, once every proof
+is met, needs no main turn for a green report. Its config lists `report` as quiet for `main`.
+The report is then stored, written to its file and shown by `look`, as any row is, but it never
+wakes the main: it rides as a line on the next carrier into it. The app decides when the main
+wakes. It sends its own urgent row, such as `landing_failed`, and every quiet report rides
+that row as a line. A notice that stands in a report's place is `stall`, so a failed delegate
+still wakes the main.
 
 **A reply-needed row and news.** `message/5` takes `reply: true` for a question: its class is
 `question`, so it is urgent for every role, and the turn it goes in with answers it, as a waking
@@ -6178,13 +6191,14 @@ mark: the rows settle by their carrier, and only the carrier's mark ends the tex
   row's class. A digest that went in at a tool call starts no turn, so it has no cause: its
   bytes are in that turn's input.
 - **The config.** `parts.mailbox.digest`: `period` (900 s, at least 60), `max_hold` (1 800 s,
-  at least `period`), `bytes` (2 000, from 500 to the typed paste's 8 000) and `urgent` (role to
-  classes or `all`). Any other value is refused at the config's check. `period: nil` turns
+  at least `period`), `bytes` (2 000, from 500 to the typed paste's 8 000), `urgent` (role to
+  classes or `all`) and `quiet` (role to classes). Any other value is refused at the config's
+  check. `period: nil` turns
   digests off: every row is `urgent` or `quiet`, as before F-737.
 
 ### Where it lives
 
-In `Mailbox`, with one new pure module, `Mailbox.Digest`: `urgent?/3`, `due/3` (the period and
+In `Mailbox`, with one new pure module, `Mailbox.Digest`: `wake/3`, `due/3` (the period and
 the max hold from store times) and `render/3`. A row's hold is its `wake` and its store time,
 and the digest is one more carrier of the one mark and settle. A new part would keep a second
 delivery state beside the row, which "Delivery" rules out, and would need its own guard against
@@ -6197,8 +6211,11 @@ and `bin/check-model Delivery`.
 
 1. **A class on every row.** `messages` gains `class`, `about` and `state`. `message/5` takes
    `reply:`; `notify/4` takes `class:`, `about:` and `state:`, each checked. `Mailbox.Digest`
-   with `urgent?/3`, and the config's `parts.mailbox.digest`, checked, with `period: nil` the
-   default. Nothing is held yet: every row is stored with its class and delivered as before.
+   with `wake/3`, and the config's `parts.mailbox.digest` with `urgent` and `quiet`, checked,
+   with `period: nil` the default. A class the config makes quiet is stored `wake` 0 at once,
+   as a `wake: false` row is today, so once unit 2 names the report's class, an app can let a
+   report in without a wake. Nothing else is held yet: every other row is stored with its
+   class and delivered as before.
 2. **Every sender names its class.** Each `notify/4` caller (`Delegates`, `Mains`, `Mover`,
    `Refusals`, `Prompts`, `MCP`'s later answers, the job end) passes its class from the tables
    above, with `about:` and `state:` where it knows them. The MCP `message` tool takes `reply`.

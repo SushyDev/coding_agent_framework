@@ -34,7 +34,7 @@
 (*                   the pick (urgent first, the digest due, the chain's   *)
 (*                   hold and the max hold), `tool_context/6`, the mark    *)
 (*                   and the settle of a carrier and its rides;            *)
-(*   Mailbox.Digest  `urgent?/3` (class and role against the config) and   *)
+(*   Mailbox.Digest  `wake/3` (class and role against the config) and      *)
 (*                   `due/3` (the period and the max hold from store       *)
 (*                   times), both pure;                                    *)
 (*   Sessions        `Turn.file_state/1` (`:busy`, `:idle`, and            *)
@@ -122,7 +122,7 @@ vars == <<status, cls, age, turn, alive, moving, moves, flights, mem, restarts,
 -----------------------------------------------------------------------------
 (* The rules. *)
 
-\* Decided at the store, from the class and the role (Mailbox.Digest.urgent?/3).
+\* Decided at the store, from the class and the role (Mailbox.Digest.wake/3).
 Urgent(c) == IF Break = "ConfigOnly" THEN c \in RoleUrgent ELSE c \in Fixed \cup RoleUrgent
 
 Open(i) == status[i] = "queued"
