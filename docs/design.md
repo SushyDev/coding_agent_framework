@@ -5995,6 +5995,234 @@ the one mark and settle, and `Delivery.tla` models each transport's policy as it
 The common part (the row first, refused undoes, unknown keeps, a settle by evidence at a cue
 and after a restart) is written once.
 
+## Digests and wakes
+
+Decided (F-737, `Digest.tla`). Every wake costs the agent a turn that reads its whole context
+again. A main session was woken for each notice: a job's end, a delegate's report, a word that
+a row went undelivered. So an agent is now woken at once only for a decision. Everything else
+is news: it is held, and goes in as one line of a digest that names where its full text is read.
+The units in "The digest's units" below build it. Until they land, "Delivery" describes what
+runs.
+
+### Urgent and news
+
+Every row carries a **class**: a short word that says what it is (`class`, a letter, then up to
+31 lowercase letters, digits or `_`). The framework names its own rows' classes, and an
+embedding app names its own as data: `notify/4` takes `class:`, as the app's `on_end` does for
+a job's end. At the store, `Mailbox.Digest.urgent?/3` reads the class against the addressee's
+role and the config, and the row's `wake` becomes one of three values:
+
+- `urgent`: delivered as every row is today ("Delivery"), by its mode.
+- `news`: held for the digest. It never goes in with its own text.
+- `quiet`: sent with `wake: false`. Held as news is, but a digest of quiet rows alone never
+  starts a turn ("The digest" below).
+
+The decision is made once, at the store, so a restart or a config change never moves a stored
+row. A role is the addressee's agent row's kind: `main` or `delegate`. A name with no agent row
+yet takes the `default` list.
+
+**Fixed classes** are urgent for every role, and no config can hold them:
+
+| Class | Rows |
+|---|---|
+| `operator` | a message from the operator (`Grants.operator/1`) |
+| `answer` | a person's answer to the agent's own ask; `Refusals`' word on the agent's own blocked call (`once:`, `deny:`); an agent's reply to a message the addressee sent with `reply: true` |
+| `question` | a message sent with `reply: true`; a delegate's `prompt` notice (it waits on a person) |
+| `work` | a delegate's brief, a word to go on (a resume's, a limit's), the app's word that starts work |
+
+**Configured classes** are the rest. The config's `parts.mailbox.digest.urgent` maps a role to
+the classes it adds to the fixed ones, or to `all`. The default is:
+
+| Role | Urgent by default | Why |
+|---|---|---|
+| `main` | the fixed classes, `stall`, `wait`, `push` | the list the operator decided, plus its own waits |
+| `delegate` and `default` | `all` | a delegate gets few rows, nearly all its parent's or its own waits |
+
+The framework's other rows and their classes:
+
+| Class | Rows |
+|---|---|
+| `stall` | the watchdog's stall (F-673); a delegate idle with no report (F-150); a notice that stands in a report's place: the open bound's, a gone process's, a second kill's |
+| `wait` | the event of the agent's own `wait_for` |
+| `push` | the word to push an ask to the operator's phone (kind `notify`, F-483) |
+| `report` | a delegate's report |
+| `reply` | an agent's reply to a message sent without `reply: true` |
+| `message` | an agent's message sent without `reply: true` |
+| `job` | a job's end (`job:<id>:ended`), unless the app's `on_end` names a class |
+| `turn` | a delegate's turn of its own (`turn:<host>:<uuid>`) |
+| `undelivered` | a row not delivered: the deliver bound, the wait bound, an addressee's end |
+| `held` | a message held past `held_bound:` (F-503b) |
+| `move` | `Mover`'s notices |
+| `allow` | a rule added or removed (`allow:<rule_id>`) |
+| `app` | the app's word with no class of its own |
+
+A red landing is the app's class: its `on_end` names one, such as `landing_failed`, and its config
+lists it for `main`. The framework never reads an app's class but to match it.
+
+**A reply-needed row and news.** `message/5` takes `reply: true` for a question: its class is
+`question`, so it is urgent for every role, and the turn it goes in with answers it, as a waking
+message is answered today (F-638). A row without it is news to a role that does not list its
+class. A news row, and a quiet one, asks for no answer: no turn's reply is stored for it, as for
+a quiet row today (`answered/4` refuses it, `:not_a_message`). `reply: true` with `wake: false`
+is refused `{:bad, :reply}`: a question that never wakes would wait for its answer for ever.
+
+### The digest
+
+**When it is due.** A digest is due `period:` (900 s) after the oldest news row open to its
+addressee was stored. The period runs from the row's store time, kept on the row, so a restart
+keeps it (`Break_Digest_TimerInMemory`). `Mailbox` keeps one timer for the next news row to
+reach its period, beside the take bound's and the deliver bound's.
+
+**How it goes in.** A due digest is a row of its own: kind `digest`, from `framework`, class
+`digest`, mode `now`, stored once under the key `digest:<agent>:<oldest row id>`. It is the
+carrier, and each news and quiet row open to the addressee rides it (`via` `ride`, `at` its id),
+settled by its carrier alone, as F-488's rides are.
+
+- **A running turn** takes it at its next tool call, by the `tool_context` transport (F-458),
+  or by the waiter's take into the running turn. Neither starts a turn. No transport that would
+  start a new turn takes it while a turn runs: a `stream` write to a busy headless process is
+  queued by Claude Code and starts a turn after the chain's end (`NoWakeWhileRunning`,
+  `Break_Digest_WakeWhileRunning`).
+- **An ended turn** takes it as any row, and that is a wake of its own.
+- **An open chain** is a turn that ended with background work of the agent's own still running:
+  `Sessions.Turn.file_state/1`'s `:background` for an interactive session, the `Stream` fold's
+  open work for a headless one. That work will start the chain's next turn, which takes the
+  digest at a tool call. So the digest waits for that turn, but no longer than `max_hold:`
+  (1 800 s) from the oldest row's store. Past it, it wakes the ended turn (`ChainHeld`,
+  `Break_Digest_WakeInChain`; `InBound`, `Break_Digest_NoMaxHold`). An urgent row still goes in
+  at once (`Break_Digest_HoldInChain`).
+
+**Every hand-on carries the digest.** Any row handed on to the addressee, an urgent one or a
+tool call's, carries every news and quiet row open to it as digest lines, ahead of its own text
+(F-638's "every row due rides one mark", with lines in place of texts). So a wake for a decision
+also brings the news, and no news row is ever shown with its raw text (`NewsNeverRaw`,
+`Break_Digest_RawRide`). A `call` carries none, as today. A digest row whose rows all rode an
+earlier carrier is written `ended`, `attempt` `["empty"]`, and is never handed on: a digest
+never wakes for nothing.
+
+**A quiet row** rides any digest or urgent row as a line. A digest whose rows are all quiet is
+still due at the period, but goes in only at a tool call or with another carrier: it never
+starts a turn. So `wake: false` keeps its meaning, and F-591's quiet rows still reach a
+delegate that takes turns of its own.
+
+**The bound.** Every news row goes in within `max_hold:` of its store, counted in its
+addressee's available time: a move under way, a usage limit, a seat not held, or no process
+stops the count, as each already holds every row ("A held mailbox is never silent"). A running
+turn that makes no tool call holds it until its end, as it holds a `now` row (`WorkingGets`).
+The deliver bound still gives up on a row whose addressee has no process, and tells its sender.
+`Digest.tla`'s `InBound` checks it, and `NoUrgentHeld` checks that no urgent row waits a tick.
+
+**Mode and `wake: false`.** The mode says how an urgent row enters a running turn: `now` at its
+next tool call, `next_turn` at its end. A news row's mode is stored and not read: it goes in its
+digest. `wake: false` makes any row quiet, whatever its class, except `reply: true`.
+
+| Row | Into a running turn | Into an ended turn | Into an open chain |
+|---|---|---|---|
+| urgent, `now` | its next tool call | at once, a wake | at once, a wake |
+| urgent, `next_turn` | at the turn's end | at once, a wake | at once, a wake |
+| news | its digest, at a tool call | its digest, at the period, a wake | its digest, at the chain's next turn or the max hold |
+| quiet | its digest, at a tool call | with the next carrier | with the next carrier |
+
+### A digest's text
+
+The text is written by code from the rows' columns (`Mailbox.Digest.render/3`, pure), never by
+an agent, and never quotes a row's text. One header line, then one line per subject:
+
+```
+From framework (digest): 6 rows since 10:02 UTC. Full texts: `/srv/caf/home/due/app-main/`.
+- app-fix (delegate): finished · report, message · 41.md 43.md
+- F-12 (unit): job ended failed · job · 44.md
+- framework: undelivered · 3 undelivered · 45.md 46.md 47.md
+```
+
+- **The subject** is the row's `ref` (a unit or record key), else its `about` (the agent a
+  notice is about, a new `notify/4` option), else its sender.
+- **The state** is the newest row's `state` (a short word its sender's code wrote, at most 32
+  bytes: `finished`, `job ended failed`), else its class.
+- **What changed** is the rows' classes, each once, with a count when more than one.
+- **The pointer** names each row's file, `<row id>.md`, in the agent's due directory
+  (`Sessions.due_dir/2`). `Mailbox` writes each news row's whole text, framed as a delivery is,
+  there before the digest's mark. Every start, interactive or headless, passes that directory
+  by `--add-dir`, so reading a file never asks permission.
+
+The text is at most `bytes:` (2 000 bytes, about 500 tokens, set low and not measured). Subjects
+go oldest first. Past the bound, the last line is `- … <n> more subjects in <path>`, a file of
+the whole digest's lines in the due directory. So every row's pointer is in the digest or in
+that file, and the bound holds whatever comes. A digest line carries no `[delivery <uuid>]`
+mark: the rows settle by their carrier, and only the carrier's mark ends the text.
+
+### Ends, moves and compactions
+
+- **An end** treats a news row as any queued row to that addressee. A stranded row is answered
+  to its sender as not delivered, with why, and written `ended` (F-556). A report to a main
+  session waits for its next process ("Main sessions"). The deliver bound still applies
+  (`NoneLost`, `Break_Digest_EndSilent`).
+- **A move.** `Mailbox` marks no row while a move is under way, a digest included. The period
+  and the max hold do not count the move's time, and the digest goes to the new process.
+- **A compaction** changes no row. A digest that went in before it may be summarized away, but
+  its rows' files stay in the due directory, so each pointer still reads.
+- **A digest in flight** settles as any carrier: delivered, due again, or `unknown` with its
+  rides. One hand-on is in flight per addressee, so no row goes in two digests
+  (`DeliveredOnce`, `Break_Digest_PickSending`). The settle delivers the rows its hand-on
+  marked, never every row open to the addressee: a row stored during the hand-on waits for the
+  next digest (`NoneLost`, `Break_Digest_SettleByAddressee`).
+
+### Views, the cost table and the config
+
+- **Views.** `Mailbox.held/2` names a news row's hold as `{:digest, due_at}`. It is not stuck,
+  so `held_bound:` tells its sender nothing. `look` shows news rows as `pending` with `wake`
+  `news` and the digest's due time. A digest's widget is `delivery.digest`.
+- **The cost table.** A digest's turn begins with the digest row's `[delivery <uuid>]` mark, so
+  `TurnCosts` reads its cause as a message of kind `digest`. F-736's wake-cause kinds give it
+  its own kind, `digest`. A wake by an urgent row that carried the digest counts under that
+  row's class. A digest that went in at a tool call starts no turn, so it has no cause: its
+  bytes are in that turn's input.
+- **The config.** `parts.mailbox.digest`: `period` (900 s, at least 60), `max_hold` (1 800 s,
+  at least `period`), `bytes` (2 000, from 500 to the typed paste's 8 000) and `urgent` (role to
+  classes or `all`). Any other value is refused at the config's check. `period: nil` turns
+  digests off: every row is `urgent` or `quiet`, as before F-737.
+
+### Where it lives
+
+In `Mailbox`, with one new pure module, `Mailbox.Digest`: `urgent?/3`, `due/3` (the period and
+the max hold from store times) and `render/3`. A row's hold is its `wake` and its store time,
+and the digest is one more carrier of the one mark and settle. A new part would keep a second
+delivery state beside the row, which "Delivery" rules out, and would need its own guard against
+`Mailbox`'s one hand-on in flight. No new process starts.
+
+### The digest's units
+
+Each unit is under 500 changed lines, apart from fixtures, and runs `bin/check-model Digest`
+and `bin/check-model Delivery`.
+
+1. **A class on every row.** `messages` gains `class`, `about` and `state`. `message/5` takes
+   `reply:`; `notify/4` takes `class:`, `about:` and `state:`, each checked. `Mailbox.Digest`
+   with `urgent?/3`, and the config's `parts.mailbox.digest`, checked, with `period: nil` the
+   default. Nothing is held yet: every row is stored with its class and delivered as before.
+2. **Every sender names its class.** Each `notify/4` caller (`Delegates`, `Mains`, `Mover`,
+   `Refusals`, `Prompts`, `MCP`'s later answers, the job end) passes its class from the tables
+   above, with `about:` and `state:` where it knows them. The MCP `message` tool takes `reply`.
+   A test per class.
+3. **The digest's text and the due files.** `Mailbox.Digest.render/3`, with property tests on
+   the byte bound and on every row's pointer being in the text or the overflow file. `Mailbox`
+   writes a news row's file at its mark. `Sessions` passes the due directory to a headless
+   start too.
+4. **News rides as lines.** `wake` becomes `urgent`, `news` or `quiet` at the store. A carrier
+   carries news and quiet rows as digest lines, not texts, and a news row asks no answer.
+   `held/2` names `{:digest, due_at}`, and `held_bound:` skips news. Still no digest row: news
+   waits for an urgent carrier, as a quiet row does today.
+5. **The digest row.** `Mailbox.Digest.due/3` and the timer; the digest row, its key, its `now`
+   mode and its rides; no waking transport while a turn runs; the open chain's hold and the max
+   hold; the empty digest ended. Contract tests with the stand-in: a running turn, an ended
+   turn, an open chain past the max hold, a restart between the store and the mark. The
+   default `period` becomes 900.
+6. **Views and the cost.** `look` and `pending` show `wake` and the digest's due time; the
+   `delivery.digest` widget; `TurnCosts` gives the cause kind `digest`, with F-736's kinds.
+   The example app names its landing class and lists it for `main`.
+
+Units 2 and 3 need unit 1 and change no delivery. Unit 4 needs unit 2, unit 5 needs units 3
+and 4, and unit 6 comes last.
+
 ## Intake
 
 Claude Code posts each hook event once and never retries it, and a post that fails loses that
@@ -7409,6 +7637,16 @@ start) and `Restart` (two heavy runs on one slot, a light run on its own class).
 Breaks: `NoFence`, `ShortBound`, `LostReleasedEarly`, `CountGrantedOnly`, `QueueInMemory`,
 `RestartNewPlace`, `LandingStarves`, `GrantHeld`, `GrantNoOwner`, `NoWithdraw`. The pressure,
 budget and reserve checks are left to `Schedule.tla` until the migration's unit 8.
+
+`Digest.tla` (F-737) models digests and wakes ("Digests and wakes"): rows of a fixed, a
+configured and a news class to one addressee, its turns (ended, running, and ended with its own
+chain open), a move, its end and a restart of `Mailbox`. Time is counted in ticks of the
+addressee's available time, and moves only once `Mailbox` has done what is due. Shape `Design`
+(three rows, a period of two ticks and a max hold of three). Invariants `NoneLost`,
+`DeliveredOnce`, `NoUrgentHeld`, `InBound`, `NoWakeWhileRunning`, `ChainHeld` and
+`NewsNeverRaw`. Breaks: `HoldInChain`, `ConfigOnly`, `NoMaxHold`, `TimerInMemory`,
+`WakeWhileRunning`, `WakeInChain`, `RawRide`, `SettleByAddressee`, `EndSilent`,
+`PickSending`. The transports and their evidence stay `Delivery.tla`'s.
 
 **The remodel's model** (F-115). Each mechanism is written once, and the specs above are
 reshaped around three new ones, in R4 and R6, before the code they describe:
