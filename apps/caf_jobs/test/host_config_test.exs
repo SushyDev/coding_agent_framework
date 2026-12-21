@@ -4,7 +4,9 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
   # test's: the host entry's `HOME` holds a `.gitconfig` of `diff.external` and `user.name`.
   # This machine's config is the test's file too, handed to `Copies` as `:git_config`. Host
   # `caf` is the same sshd reached as `caf` (F-380): its ssh is a wrapper that logs in as this
-  # user, as the pool host module's user would be, and its own config is `HOME`'s.
+  # user, as the pool host module's user would be, and its own config is `HOME`'s. Host `box` is
+  # reached as `box` through the same kind of wrapper, so it is never taken as `caf` even when
+  # this VM's own user is `caf`, as on a pool host (F-730).
   use ExUnit.Case, async: true
 
   import CodingAgentFramework.TestHost
@@ -55,8 +57,8 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
     """)
 
     sshd = TestSshd.start(Path.join(dir, "sshd"))
-    {:ok, remote} = Programs.new(sshd.host, programs().paths)
-    {:ok, caf} = Programs.new(as_caf(sshd.host, dir), programs().paths)
+    {:ok, remote} = Programs.new(as_user(sshd.host, dir, "box"), programs().paths)
+    {:ok, caf} = Programs.new(as_user(sshd.host, dir, "caf"), programs().paths)
 
     copies =
       start_supervised!(
@@ -84,23 +86,23 @@ defmodule CodingAgentFramework.Jobs.GitConfigTest do
     %{dir: dir, wt: wt, work_home: work_home, jobs: start_supervised!({Jobs, opts})}
   end
 
-  # The sshd's host reached as `caf`, through an ssh that logs in as this VM's user instead.
-  defp as_caf(%Host{reach: {:ssh, ssh, destination}} = host, dir) do
+  # The sshd's host reached as `name`, through an ssh that logs in as this VM's user instead.
+  defp as_user(%Host{reach: {:ssh, ssh, destination}} = host, dir, name) do
     [user, at] = String.split(destination, "@")
-    wrapper = Path.join(dir, "caf-ssh")
+    wrapper = Path.join(dir, name <> "-ssh")
 
     File.write!(wrapper, """
     #!#{program!(:bash)}
-    # `caf@host`, and rsync's `-l caf`, log in as this user.
+    # `#{name}@host`, and rsync's `-l #{name}`, log in as this user.
     words=()
     for w in "$@"; do
-      case $w in caf) words+=("#{user}") ;; caf@*) words+=("#{user}@${w#caf@}") ;; *) words+=("$w") ;; esac
+      case $w in #{name}) words+=("#{user}") ;; #{name}@*) words+=("#{user}@${w#*@}") ;; *) words+=("$w") ;; esac
     done
     exec #{ssh} "${words[@]}"
     """)
 
     File.chmod!(wrapper, 0o755)
-    %{host | reach: {:ssh, wrapper, "caf@" <> at}}
+    %{host | reach: {:ssh, wrapper, name <> "@" <> at}}
   end
 
   # The job asks git for each key, and says which file `user.name` came from and what
