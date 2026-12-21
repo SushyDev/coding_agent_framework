@@ -351,6 +351,20 @@ defmodule CodingAgentFramework.TranscriptsTest do
 
       assert %{hook_count: nil, hooks: [], hook_errors: 0, prevented: false} = b
     end
+
+    test "a Stop hook's name never holds a part of a variable's value" do
+      name = fn command ->
+        line = %{type: "system", subtype: "stop_hook_summary", hookInfos: [%{command: command}]}
+        %{entries: [%{hooks: [%{name: name}]}]} = Fold.entries(line(line) <> "\n", limit: 1)
+        name
+      end
+
+      assert name.(~s(TOKEN="my secret" /opt/hooks/stop.sh)) == "stop.sh"
+      assert name.(~s('/opt/my hooks/stop.sh' --quiet)) == "stop.sh"
+      assert name.("TOKEN=$(echo secret | base64) stop.sh") == nil
+      assert name.(~s(TOKEN="my secret stop.sh)) == nil
+      assert name.("") == nil
+    end
   end
 
   describe "the process, through a real Shell" do

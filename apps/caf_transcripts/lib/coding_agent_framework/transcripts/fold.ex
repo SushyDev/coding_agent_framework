@@ -887,15 +887,21 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   defp int(n) when is_integer(n), do: n
   defp int(_n), do: nil
 
-  # The program a command runs: its first word that sets no variable, without quotes or path.
+  # The program a command runs: its first word that sets no variable, without its path. The
+  # split keeps a quoted value whole, so no part of a value is ever taken for the name. A
+  # command it can't split, or whose value a substitution gives, has no name.
   defp hook_name(command) when is_binary(command) do
-    command
-    |> String.split()
-    |> Enum.drop_while(&Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*=/, &1))
-    |> case do
-      [] -> nil
-      [word | _] -> word |> String.replace(~r/["']/, "") |> Path.basename()
-    end
+    word =
+      command
+      |> OptionParser.split()
+      |> Enum.drop_while(&Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*=/, &1))
+      |> List.first("")
+      |> Path.basename()
+
+    if word =~ ~r/\A[A-Za-z0-9_.+-]+\z/ and not String.contains?(command, ["$(", "`"]),
+      do: word
+  rescue
+    RuntimeError -> nil
   end
 
   defp hook_name(_command), do: nil
