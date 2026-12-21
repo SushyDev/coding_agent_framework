@@ -1865,7 +1865,13 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   @spec take_file_from(t, String.t(), non_neg_integer, binary) :: {:ok, t}
   def take_file_from(fold, agent, at, bytes) do
     old = file(fold, agent)
-    keep = %{new_file() | tool_use_id: old.tool_use_id, finished: old.finished}
+    # The meta's size stays: a meta read just before this file is not read again (F-743).
+    keep = %{
+      new_file()
+      | tool_use_id: old.tool_use_id,
+        finished: old.finished,
+        meta_size: old.meta_size
+    }
 
     fold = %{
       fold
