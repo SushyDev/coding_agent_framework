@@ -1,7 +1,9 @@
 defmodule CodingAgentFramework.SystemdUser do
   @moduledoc """
-  Test aids for the host's own user systemd (F-274): its `systemd-run` and `systemctl`, found on
-  the host's `PATH` since devenv brings neither, and whether it starts a scope here.
+  Test aids for the host's own user systemd (F-274): its `systemd-run` and `systemctl`, and
+  whether it starts a scope here. Each program is found as the example's config file finds it:
+  from `CAF_SYSTEMD_RUN` or `CAF_SYSTEMCTL` when that names an absolute path, else on the host's
+  `PATH`, each on its own, since devenv brings neither and a host may keep them apart.
 
   A test VM's environment may lack `XDG_RUNTIME_DIR`, which `systemd-run --user` finds the user
   bus by, so each run names it: the VM's own when it has one, else `/run/user/<uid>`.
@@ -18,16 +20,15 @@ defmodule CodingAgentFramework.SystemdUser do
   defstruct [:run, :ctl, :runtime]
 
   @doc """
-  This host's `systemd-run`, the `systemctl` beside it, and the runtime directory. Answers
-  `{:ok, systemd}` or the refusal of the search.
+  This host's `systemd-run` and `systemctl`, and the runtime directory. Answers `{:ok, systemd}`
+  or the refusal of the search.
   """
   def find do
     with :linux <- Programs.local_os(),
-         {:ok, programs} <- Programs.find(host(), [:systemd_run]),
-         {:ok, run} <- Programs.fetch(programs, :systemd_run),
+         {:ok, run} <- program(:systemd_run, "CAF_SYSTEMD_RUN"),
+         {:ok, ctl} <- program(:systemctl, "CAF_SYSTEMCTL"),
          {:ok, runtime} <- runtime() do
-      {:ok,
-       %__MODULE__{run: run, ctl: Path.join(Path.dirname(run), "systemctl"), runtime: runtime}}
+      {:ok, %__MODULE__{run: run, ctl: ctl, runtime: runtime}}
     else
       os when is_atom(os) -> {:refused, {:os, os}}
       other -> other
@@ -42,16 +43,29 @@ defmodule CodingAgentFramework.SystemdUser do
       )
 
   @doc """
-  Whether this host's user systemd starts a scope: `systemd-run --user --scope` runs `true` and
-  exits 0. `test_helper.exs` excludes the `:systemd_user` tag when it does not.
+  The tags a `test_helper.exs` excludes: none when this host's user systemd starts a scope
+  (`systemd-run --user --scope` runs `true` and exits 0), else `[:systemd_user]`. A skip prints
+  its reason, so a host that should run these tests and does not is seen in the log.
   """
-  def available? do
+  def excludes do
     with {:ok, systemd} <- find(),
          {:ok, %{status: 0}} <-
            run(systemd, systemd.run, ["--user", "--scope", "--collect", "--quiet", program!(true)]) do
-      true
+      []
     else
-      _ -> false
+      reason ->
+        IO.puts("excluded :systemd_user, no user systemd starts a scope here: #{inspect(reason)}")
+        [:systemd_user]
+    end
+  end
+
+  defp program(name, var) do
+    case System.get_env(var) do
+      "/" <> _ = path ->
+        {:ok, path}
+
+      _ ->
+        with {:ok, programs} <- Programs.find(host(), [name]), do: Programs.fetch(programs, name)
     end
   end
 
