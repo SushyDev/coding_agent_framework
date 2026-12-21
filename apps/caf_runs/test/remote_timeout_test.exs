@@ -82,7 +82,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
   test "a job past its --timeout is ended by the host, and the line names the timeout", c do
     # The job would outlive the test; the host ends it at 1 s, well under the plug's 2 s.
     assert {:ok, %{status: 124, output: out}} =
-             wrapped(c, "toolu_t1", ": mix test; sleep 30", "--timeout 1")
+             wrapped(c, "toolu_t1", ": mix test; #{program!(:sleep)} 30", "--timeout 1")
 
     assert out =~ "caf-run: started on box"
     assert out =~ "caf-run: the job on box passed its timeout of 1 s, and the host ended it"
@@ -91,7 +91,12 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
   test "a job under a --timeout longer than the default is not cut at the default", c do
     # The job runs 4 s, twice the plug's default of 2 s, under its own timeout of 30 s.
     assert {:ok, %{status: 0, output: out}} =
-             wrapped(c, "toolu_t2", ": mix test; sleep 4; echo finished", "--timeout 30")
+             wrapped(
+               c,
+               "toolu_t2",
+               ": mix test; #{program!(:sleep)} 4 && echo finished",
+               "--timeout 30"
+             )
 
     assert out =~ "finished"
     refute out =~ "passed its timeout"
@@ -103,7 +108,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
              wrapped(
                c,
                "toolu_t3",
-               ": mix test; sleep 4; echo finished",
+               ": mix test; #{program!(:sleep)} 4 && echo finished",
                "",
                "CAF_RUN_TIMEOUT=30 "
              )
@@ -111,7 +116,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
     assert out =~ "finished"
 
     assert {:ok, %{status: 124, output: out}} =
-             wrapped(c, "toolu_t4", ": mix test; sleep 30", "")
+             wrapped(c, "toolu_t4", ": mix test; #{program!(:sleep)} 30", "")
 
     assert out =~ "caf-run: the job on box passed its timeout of 2 s, and the host ended it"
   end

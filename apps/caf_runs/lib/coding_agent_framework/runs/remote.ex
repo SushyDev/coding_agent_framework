@@ -745,7 +745,10 @@ defmodule CodingAgentFramework.Runs.Remote do
   # F-734: the job's run timeout, the wrapper's `--timeout` when it named one, else the plug's
   # default for where the run goes. `Jobs.run/6` ends the job at it on its host.
   defp run_timeout(%{timeout: ms}, _opts) when is_integer(ms), do: ms
-  defp run_timeout(%{pool: true}, opts), do: Map.get(opts, :pool_timeout, opts.remote_timeout)
+  # A pool run's ask holds its entry's pool map (`Runs.Plug`), a host run's `false`.
+  defp run_timeout(%{pool: pool}, opts) when is_map(pool),
+    do: Map.get(opts, :pool_timeout, opts.remote_timeout)
+
   defp run_timeout(_ask, opts), do: opts.remote_timeout
 
   # Whole seconds, rounded up, as the end line names a run timeout.
