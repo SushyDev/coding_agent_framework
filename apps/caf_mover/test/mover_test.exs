@@ -1262,6 +1262,7 @@ defmodule CodingAgentFramework.MoverTest do
     assert why =~ "no_room"
     assert %{status: "queued"} = mrow(ctx, wid)
     assert length(HeadlessStandIn.taken(ctx.dir)) == 2
+    step_taken("d1")
 
     # A second move, a claim of its own: its resume's first line is the word.
     MoverSetup.set_launch(ctx, &MoverSetup.launch(ctx.dir, &1))
@@ -1279,6 +1280,14 @@ defmodule CodingAgentFramework.MoverTest do
     # F-573 (`Limit.tla`'s Foreign): the limit read on the account it left is cleared as the
     # move ends, its counts kept.
     assert Sessions.Limit.of(row(ctx, "d1")) == %{"goes" => 1}
+  end
+
+  # A step's task writes the row's end and settles the act, then answers the Mover, which
+  # takes that answer later. Until it does, a move of the agent is refused `{:moving, :begin}`.
+  # The step has ended once the Mover holds no call of the agent.
+  defp step_taken(name) do
+    {:ok, _} =
+      await(fn -> if not Map.has_key?(:sys.get_state(mover()).calls, name), do: {:ok, name} end)
   end
 
   defp move(ctx, name),

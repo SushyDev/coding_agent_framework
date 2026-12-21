@@ -2100,6 +2100,12 @@ defmodule CodingAgentFramework.DelegatesTest do
     test "a cue is skipped, a start answers store_busy, and the next cue settles", ctx do
       alias CodingAgentFramework.Store
       delegates = ctx.delegates
+      # Its start's settle and the seat pass the start casts run after init answers. A hold
+      # then would count a skip of the start's settle, and the pass, which meets no write,
+      # would end that streak before the cues. The pass is cast while this read may be queued
+      # already, so a second read follows it.
+      :sys.get_state(delegates, 10_000)
+      :sys.get_state(delegates, 10_000)
 
       lost =
         Table.starting(ctx.dtable, %{
