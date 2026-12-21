@@ -479,7 +479,8 @@ framework's hooks deciding:
   F-276) and retry time and exits 75, and a queued line says when pressure bars it. Its wait
   is its own, `caf-run --wait <seconds>` or `CAF_RUN_WAIT` (the flag first), whole seconds, or
   else the plug's `:wait` (600 s); the plug takes none over its `:max_wait` (an hour by
-  default) and refuses it `long_wait` at once (F-292). The wait is the request's `wait`, the
+  default) and refuses it `long_wait` at once (F-292). Its run timeout on another host is its
+  own too, `caf-run --timeout <seconds>` (F-734, "the run timeout" below). The wait is the request's `wait`, the
   caller's deadline (F-276): the lease is waited for until the class's `max_wait` or this
   wait, whichever ends first, so a class that allows more keeps a wrapper's place as long as
   the wrapper says. At its own wait the request is refused `caller_gone` and the wrapper
@@ -664,8 +665,23 @@ framework's hooks deciding:
     connection each) and sends it line by line, and the wrapper prints it on its output (the
     job's output and errors as one).
     The end goes only after the log's last line (`WholeStream`): the job's own code; 124 when
-    the host ended the job at its timeout (an hour, `Runs.remote_timeout/0`); 69 when its end
-    is unknown; 75 when it was refused and nothing ran;
+    the host ended the job at its timeout, the line `ended timeout <seconds>` naming it and the
+    wrapper printing `caf-run: the job on mac passed its timeout of 14400 s, and the host ended
+    it`; 69 when its end is unknown; 75 when it was refused and nothing ran;
+  - **the run timeout** (F-734): `caf-run --timeout <seconds>` or `CAF_RUN_TIMEOUT` (the flag
+    first), whole seconds from 1 to 99 999 999 (else exit 64), is the job's own timeout, sent
+    as the request's `timeout` field and held in ms as the ask's `timeout`, the field F-725's
+    queue takes. Without one the job's timeout is the plug's `remote_timeout:` (an hour,
+    `Runs.remote_timeout/0`), or for a pool run its `pool_timeout:`, which the surface sets to
+    the hour or the pool's `lost` less 5 s, the shorter. The plug refuses a timeout over its
+    `max_timeout:` `bad_timeout` before anything runs; the surface's config states that
+    bound, `run_timeout_bound`, a day by default. The wrapper's one ask runs 300 s past the
+    job's timeout, so a long job's stream is not cut by its own ask. A pool job must still end
+    before its lease could be released `host_lost`: with `Jobs`' 5 s start bound its timeout
+    must fit the pool's `lost`, else it is refused `too_long_for_pool` before any row and
+    nothing runs. So a job longer than `lost` needs an app whose pool `lost` is longer, and
+    then a host that went silent holds its slots that long too. A run on the workstation has
+    no run timeout: one that names one runs without it, and the wrapper says so first;
   - **the host away mid-run**: the log's reads fail, and once they have failed 30 s in a row
     the run ends `unknown` and the wrapper exits 69 at once. The job may still run on the
     host, so its slot is held until `Jobs` reads its end there (its row owed), never freed
@@ -1894,6 +1910,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `undeclared_cues` | `:route` or `:raise` a cue on a topic no part declares | `:route` |
 | `agents` | `false` starts only the parts a lease needs (`Config.agentless/0`), none that runs or reads an agent (F-195), and no tool home, so its config needs only `home`, `instance`, `programs` and `env`'s `path` (F-201), and refuses `usable`, `tool_hooks`, `extensions` and `dialogs`, which no part of it reads, `{:bad, key}` (F-209); a home keeps its kind for its life, the first start records it and `start_link/1` of the other kind is refused `{:home_kind, recorded}` (F-214) | `true` |
 | `restart_wait` | ms a start waits for an instance of its name still exiting, before it is refused `{:instance_running, name}` (F-195) | 5 s |
+| `run_timeout_bound` | ms, the longest run timeout `caf-run --timeout` may name for a run on another host or the pool, past which it is refused `bad_timeout` (F-734) | 1 day |
 
 An app like a development loop's (views, builders, gates, landings) needs nothing more: a
 builder is a `delegate`, a gate is a heavy command or a job, a landing a job of

@@ -582,6 +582,16 @@ defmodule CodingAgentFramework.Config do
         ...>   env: %{path: "/bin"}, user: "me", sync_bound: %{usual: 60_000, first: :infinity})
         {:refused, {:bad, :sync_bound}}
 
+  - `run_timeout_bound`: ms, the longest run timeout a heavy run on another host or the pool
+    may name with `caf-run --timeout` (F-734, `Runs.Plug`'s `max_timeout:`); a longer one is
+    refused `bad_timeout` and nothing runs. `Runs.max_timeout/0`, a day, by default; a
+    positive integer, never `:infinity`. A pool run's timeout must also fit the pool's `lost`.
+
+        iex> CodingAgentFramework.Config.new(home: "/srv/caf", instance: "a", programs: %{},
+        ...>   accounts: [], ports: %{intake: 1, mcp: 2}, claude: "/bin/claude",
+        ...>   env: %{path: "/bin"}, user: "me", run_timeout_bound: :infinity)
+        {:refused, {:bad, :run_timeout_bound}}
+
   - `undeclared_cues`: what becomes of a cue whose topic no part declares it writes
     (`CodingAgentFramework.Cues.notify/3`): `:route` by default, handed on as any other, or
     `:raise`, which the framework's own tests set, so a part that writes such a topic fails
@@ -635,7 +645,8 @@ defmodule CodingAgentFramework.Config do
     :permission_modes,
     :claude_settings,
     :claude_settings_by_kind,
-    :sync_bound
+    :sync_bound,
+    :run_timeout_bound
   ]
   # F-433, the operator's decision of 2026-12-04, each name read from Claude Code 2.1.322's
   # settings schema: compact at 300k tokens of context, not the model's own point; the word
@@ -701,6 +712,7 @@ defmodule CodingAgentFramework.Config do
     agents: true,
     restart_wait: 5_000,
     sync_bound: %{usual: Runs.sync_timeout(), first: Runs.first_sync_timeout()},
+    run_timeout_bound: Runs.max_timeout(),
     undeclared_cues: :route
   ]
 
@@ -814,6 +826,9 @@ defmodule CodingAgentFramework.Config do
 
       not match?(n when is_integer(n) and n > 0, Map.get(fields, :restart_wait, 5_000)) ->
         {:refused, {:bad, :restart_wait}}
+
+      not match?(n when is_integer(n) and n > 0, Map.get(fields, :run_timeout_bound, 1)) ->
+        {:refused, {:bad, :run_timeout_bound}}
 
       not sync_bound?(Map.get(fields, :sync_bound, %{usual: 1, first: 1})) ->
         {:refused, {:bad, :sync_bound}}

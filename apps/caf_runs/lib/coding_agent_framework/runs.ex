@@ -53,6 +53,17 @@ defmodule CodingAgentFramework.Runs do
   default), over which it is refused `long_wait` at once. Without one, the plug's `:wait`
   is the wait. One ask's bound is its wait and 5 s.
 
+  **Its run timeout** (F-734): `caf-run --timeout <seconds> <class> …`, or `CAF_RUN_TIMEOUT`
+  in its environment (the flag wins), whole seconds from 1 to 99 999 999, else it exits 64. It
+  is the job's own deadline for a run on another host or
+  the pool: the host ends the job at it, as at the default (`remote_timeout/0`, an hour, or the
+  plug's `pool_timeout:` for a pool run), and the wrapper exits 124 with
+  `caf-run: the job on mac passed its timeout of 14400 s, and the host ended it`. The plug
+  refuses one over its `max_timeout:` (`max_timeout/0`, a day, by default) `bad_timeout`, and
+  nothing runs. A pool run's timeout must fit the pool's `lost` with the job's start bound, else
+  its job is refused `too_long_for_pool` before any row (`Jobs.run/6`). A run on this host has
+  no timeout of its own: one that names one runs without it, and the wrapper says so first.
+
   **Its place** (F-451): `caf-run --place <key> <class> …`, or `CAF_RUN_PLACE=<key>` (the flag
   wins), names the run's place key, one per run such as `fix-1.run-42`; out of shape it is
   refused `bad_place`. A run of any class sends it, on this host's slot or the pool (F-653: its
@@ -230,6 +241,8 @@ defmodule CodingAgentFramework.Runs do
   @ask_slack 5_000
   @max_wait 3_600_000
   @remote_timeout 3_600_000
+  # The longest run timeout `Runs.Plug` takes from a wrapper by default (F-734): a day.
+  @max_timeout 86_400_000
   # A run's sync bounds (F-711, `Copies.Held.ready/4`). A first sync must end within the ask's
   # slack beside the lock wait (30 s) and 30 s for the start and the log's last lines.
   @sync_timeout 60_000
@@ -260,9 +273,11 @@ defmodule CodingAgentFramework.Runs do
   @wrapper ~S"""
   exec 3>&1
   w=${CAF_RUN_WAIT-} place=${CAF_RUN_PLACE-} host= pool= fetch= beside= unleased=${CAF_RUN_UNLEASED-}
+  t=${CAF_RUN_TIMEOUT-}
   while [ "$#" -ge 2 ]; do
     case $1 in
       --wait) w=$2; shift 2 ;;
+      --timeout) t=$2; shift 2 ;;
       --place) place=$2; shift 2 ;;
       --host) host=$2; shift 2 ;;
       --pool) pool=1; shift ;;
@@ -274,7 +289,7 @@ defmodule CodingAgentFramework.Runs do
     esac
   done
   [ "$#" -eq 5 ] && [ "$4" = -- ] || {
-    echo 'caf-run: usage: caf-run [--wait <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
+    echo 'caf-run: usage: caf-run [--wait <seconds>] [--timeout <seconds>] [--place <key>] [--host <host> | --pool] [--fetch <path>]... [--beside <checkout>]... <class> <id> <agent> -- <command>' >&2
     exit 64; }
   case $w in
     '') ;;
@@ -282,6 +297,15 @@ defmodule CodingAgentFramework.Runs do
       echo 'caf-run: a wait (--wait or CAF_RUN_WAIT) is whole seconds, 1 to 99999999' >&2
       exit 64 ;;
     *) asked=$((w + 5)); [ "$w" -le "${unanswered%.*}" ] || unanswered=$w ;;
+  esac
+  # F-734: the job's own run timeout bounds one ask for a run on another host, in place of the
+  # plug's default.
+  case $t in
+    '') ;;
+    0*|*[!0-9]*|?????????*)
+      echo 'caf-run: a timeout (--timeout or CAF_RUN_TIMEOUT) is whole seconds, 1 to 99999999' >&2
+      exit 64 ;;
+    *) remote=$((t + slack)) ;;
   esac
   class=$1 id=$2 agent=$3 cmd=$5
   # F-388: a pool run is named by where its grant sends it, which only the stream says.
@@ -328,6 +352,9 @@ defmodule CodingAgentFramework.Runs do
   # agent's), so it is given the difference; a wrapper already at or past it keeps its own.
   run() {
     ! timer || kill "$d" 2>/dev/null
+    # F-734: only a job on another host has a run timeout; here the command runs without one.
+    [ -z "$t" ] ||
+      echo 'caf-run: --timeout bounds a run on another host; this one runs here without it' >&2
     case $class in
       heavy) n=$nice_heavy ;; delegate) n=$nice_delegate ;; landing) n=$nice_landing ;; *) n= ;;
     esac
@@ -365,6 +392,7 @@ defmodule CodingAgentFramework.Runs do
     last=$("$curl" -sN --max-time "$asked" -K "$cfg" --data-urlencode "class=$class" \
         --data-urlencode "id=$id" --data-urlencode "agent=$agent" --data-urlencode "pid=$$" \
         --data-urlencode "start=$start" --data-urlencode "again=$again" --data-urlencode "wait=$w" \
+        --data-urlencode "timeout=$t" \
         --data-urlencode "first=$first" --data-urlencode "place=$place" \
         --data-urlencode "at=$ordered" --data-urlencode "kept=$count" "$@" "$url" 2>/dev/null |
       { s= f=
@@ -387,8 +415,11 @@ defmodule CodingAgentFramework.Runs do
         set -- $last
         case $2 in
           exit) fetched "${last#* fetch }"; exit "$3" ;;
+          # F-734: `ended timeout <seconds> fetch …` names the job's run timeout.
           timeout)
-            printf 'caf-run: the job on %s passed its timeout, and the host ended it\n' "$on" >&2
+            case ${3-} in ''|*[!0-9]*) of= ;; *) of=" of $3 s" ;; esac
+            printf 'caf-run: the job on %s passed its timeout%s, and the host ended it\n' \
+              "$on" "$of" >&2
             fetched "${last#* fetch }"
             exit 124 ;;
           # F-715: the follow stopped a job it could not read past its deadline.
@@ -971,6 +1002,13 @@ defmodule CodingAgentFramework.Runs do
   def remote_timeout, do: @remote_timeout
 
   @doc """
+  The largest run timeout, in ms, `Runs.Plug` takes from a wrapper by default (`:max_timeout`,
+  F-734): 86 400 000, a day. A longer one is refused `bad_timeout`, and nothing runs.
+  """
+  @spec max_timeout() :: pos_integer
+  def max_timeout, do: @max_timeout
+
+  @doc """
   The bound, in ms, of a run's sync to its copy on another host, by default: 60 000. The
   `Runs.Plug`'s `sync_timeout:` sets it per instance.
   """
@@ -1037,6 +1075,7 @@ defmodule CodingAgentFramework.Runs do
           # Whole seconds, for the shell's arithmetic: a run on another host (F-296).
           waits: "#{div(wait + 999, 1000)}",
           remote: "#{div(remote + @remote_slack + 999, 1000)}",
+          slack: "#{div(@remote_slack, 1000)}",
           nice: Map.get(p, :nice, "")
         ]
         |> Kernel.++(Enum.map(@classes, &{:"nice_#{&1}", "#{Map.get(nice, &1, "")}"}))
@@ -1178,9 +1217,11 @@ defmodule CodingAgentFramework.Runs do
 
   @doc """
   A wrapper's request, from its form fields: `{:ok, %{class, id, agent, holder, again, wait,
-  first, place_key, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
+  timeout, first, place_key, host, pool, command, cwd, fetch, beside}}`, or `{:refused, {:bad, field}}`. The holder is `"<pid> <start
   time>"`, the start time with its runs of spaces made one. `wait` is the wrapper's own wait in
-  ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `first` is the
+  ms (its field in whole seconds, 1 to 99 999 999), or nil when it names none. `timeout` is its
+  run timeout in ms (`--timeout`, F-734), of the same shape, or nil; the plug bounds it and
+  fills in its default. `first` is the
   wall-clock ms of its first ask, which a `retry` line gave it (F-412), or nil. `place_key` is the
   key its `--place` names (F-451), or nil: at most 64 bytes of letters, digits, `_`, `.`, `:` and
   `-`, first a letter or digit, and only for a run on the plug's own host or the pool (F-653),
@@ -1201,7 +1242,8 @@ defmodule CodingAgentFramework.Runs do
       ...>   "agent" => "fix-1", "pid" => "42", "start" => "Thu Nov 19  01:00:00 2026",
       ...>   "again" => "0"})
       {:ok, %{class: :heavy, id: "toolu_1", agent: "fix-1",
-        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, first: nil, place_key: nil,
+        holder: "42 Thu Nov 19 01:00:00 2026", again: false, wait: nil, timeout: nil, first: nil,
+        place_key: nil,
         taken: nil, host: nil, pool: false, command: nil, cwd: nil, fetch: nil, beside: nil}}
   """
   @spec ask(map) :: {:ok, map} | {:refused, {:bad, atom}}
@@ -1226,6 +1268,9 @@ defmodule CodingAgentFramework.Runs do
 
       not ((fields["wait"] || "") =~ ~r/\A([1-9][0-9]{0,7})?\z/) ->
         {:refused, {:bad, :wait}}
+
+      not ((fields["timeout"] || "") =~ ~r/\A([1-9][0-9]{0,7})?\z/) ->
+        {:refused, {:bad, :timeout}}
 
       not ((fields["first"] || "") =~ ~r/\A([1-9][0-9]{0,15})?\z/) ->
         {:refused, {:bad, :first}}
@@ -1309,11 +1354,15 @@ defmodule CodingAgentFramework.Runs do
       again: fields["again"] == "1",
       wait:
         if(fields["wait"] in [nil, ""], do: nil, else: String.to_integer(fields["wait"]) * 1000),
+      timeout: seconds_ms(fields["timeout"]),
       first: if(fields["first"] in [nil, ""], do: nil, else: String.to_integer(fields["first"])),
       place_key: if(fields["place"] in [nil, ""], do: nil, else: fields["place"]),
       taken: taken(fields)
     }
   end
+
+  defp seconds_ms(field) when field in [nil, ""], do: nil
+  defp seconds_ms(field), do: String.to_integer(field) * 1000
 
   # F-452: a kept place's time and count, both or neither, and only with a place key.
   defp taken_fields?(fields) do

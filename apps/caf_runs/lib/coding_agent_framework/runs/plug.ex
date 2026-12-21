@@ -23,6 +23,10 @@ defmodule CodingAgentFramework.Runs.Plug do
   (F-276), and the plug holds the ask 2 s past it, so the `Scheduler`'s `caller_gone` at the
   wait is what the wrapper reads, never a race with the plug's own end. A wait over the plug's
   `max_wait:` (ms, `Runs.max_wait/0`, 3 600 000 by default) is refused `long_wait` at once.
+  A run timeout (`caf-run --timeout`, F-734) over the plug's `max_timeout:` (ms,
+  `Runs.max_timeout/0`, 86 400 000 by default) is refused `bad_timeout` at once. Given, it is
+  the job's timeout of a run on another host or the pool, in place of `remote_timeout:` or
+  `pool_timeout:`; a run on this host has none.
   The answer is one line of text, the last of a chunked response:
 
     * `granted <lease id>`: the lease is this wrapper's (its holder, not released);
@@ -191,6 +195,8 @@ defmodule CodingAgentFramework.Runs.Plug do
       rejoin: Keyword.get(opts, :rejoin, @rejoin),
       wait: Keyword.get(opts, :wait, Runs.wait()),
       max_wait: Keyword.get(opts, :max_wait, Runs.max_wait()),
+      # The longest run timeout a wrapper may name (F-734).
+      max_timeout: Keyword.get(opts, :max_timeout, Runs.max_timeout()),
       host: Keyword.get(opts, :host),
       # A run on another host (F-296, `Runs.Remote`).
       policy: Keyword.get(opts, :policy),
@@ -338,6 +344,10 @@ defmodule CodingAgentFramework.Runs.Plug do
     cond do
       total > opts.max_wait ->
         answer(conn, "refused long_wait -")
+
+      # F-734: a run timeout past the stated bound is out of shape, and nothing runs.
+      ask.timeout != nil and ask.timeout > opts.max_timeout ->
+        answer(conn, "refused bad_timeout -")
 
       not listed?(opts.policy, ask) ->
         answer(conn, "refused landing_unlisted -")

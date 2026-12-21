@@ -565,7 +565,7 @@ defmodule CodingAgentFramework.Runs.Follow do
   defp seen(s, %{kill_at: at} = row, {:end, %{state: "canceled"}, _}) when is_integer(at),
     do: killed(s, row)
 
-  defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(job, fetch))
+  defp seen(s, row, {:end, job, fetch}), do: finish(s, row, "ended", end_line(row, job, fetch))
   defp seen(s, %{kill_at: at} = row, :canceled) when is_integer(at), do: killed(s, row)
   defp seen(s, row, :canceled), do: finish(s, row, "ended", "ended unknown canceled")
 
@@ -648,7 +648,7 @@ defmodule CodingAgentFramework.Runs.Follow do
     do: finish(s, row, "ended", "ended exit #{code}#{fetched(e)}")
 
   defp rerun_answer(s, row, {:unknown, {:timeout, e}}),
-    do: finish(s, row, "ended", "ended timeout#{fetched(e)}")
+    do: finish(s, row, "ended", "ended timeout#{timed(row)}#{fetched(e)}")
 
   # Nothing ran: the one rerun is spent, so the run is lost.
   defp rerun_answer(s, row, {:refused, _why}), do: finish(s, row, "lost", "ended unknown lost")
@@ -668,11 +668,24 @@ defmodule CodingAgentFramework.Runs.Follow do
     "ended unknown not_stopped #{reason(why)} job #{row.job || "-"} host #{host} lease #{row.fence || "-"}"
   end
 
-  defp end_line(%{state: "exited", code: code}, fetch),
+  defp end_line(_row, %{state: "exited", code: code}, fetch),
     do: "ended exit #{code}#{fetch_word(fetch)}"
 
-  defp end_line(%{state: "timedout"}, fetch), do: "ended timeout#{fetch_word(fetch)}"
-  defp end_line(%{state: state}, _fetch), do: "ended unknown #{state}"
+  defp end_line(row, %{state: "timedout"}, fetch),
+    do: "ended timeout#{timed(row)}#{fetch_word(fetch)}"
+
+  defp end_line(_row, %{state: state}, _fetch), do: "ended unknown #{state}"
+
+  # F-734: the job's run timeout in whole seconds, as its spec gave it to `Jobs.run/6`, so the
+  # end line names the deadline the host ended it at; nothing for a row with no spec.
+  defp timed(%{spec: spec}) when is_binary(spec) do
+    case Keyword.get(spec(spec).opts, :timeout) do
+      ms when is_integer(ms) -> " #{div(ms + 999, 1000)}"
+      _ -> ""
+    end
+  end
+
+  defp timed(_row), do: ""
 
   defp fetch_word({:ok, fetch}), do: fetched(%{fetch: fetch})
   defp fetch_word(_), do: " fetch not_fetched unknown"
