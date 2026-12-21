@@ -44,8 +44,8 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     ]
 
     jobs = start_supervised!({Jobs, opts})
-    # Its start's sweep is done once it answers a call, so a test's databases come after it.
-    {:refused, {:no_job, _}} = Jobs.row(jobs, "none")
+    # A test's databases come after its start's sweep.
+    swept(jobs)
     inst = File.read!(Path.join([dir, "jobs", "instance"])) |> String.trim()
     %{dir: dir, wt: wt, pg: pg, opts: opts, jobs: jobs, inst: inst, copies: copies}
   end
@@ -100,22 +100,17 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
 
   defp templates(c), do: TestPostgres.databases(c.pg, "caf_#{c.inst}_tpl_")
 
-  # A restart of the instance; its sweep runs in its continue, before it answers any call. A
-  # sweep that drops several databases on a loaded host takes longer than one call's bound, and
-  # that call answers unknown, so the first call answered is the sweep's end (F-701).
+  # A restart of the instance; its sweep runs in its host work (F-728), and `host_work/1` says
+  # when it ended. A sweep that drops several databases on a loaded host takes a while (F-701).
   defp restart(c, opts) do
     stop_supervised!(Jobs)
     jobs = start_supervised!({Jobs, opts})
-
-    {:ok, {:refused, {:no_job, _}}} =
-      await(fn ->
-        case Jobs.row(jobs, "none") do
-          {:unknown, _} = unknown -> unknown
-          answer -> {:ok, answer}
-        end
-      end)
-
+    swept(jobs)
     %{c | jobs: jobs}
+  end
+
+  defp swept(jobs) do
+    {:ok, _} = await(fn -> Jobs.host_work(jobs) end, &match?(%{swept: true}, &1))
   end
 
   defp create(c, name), do: {:ok, _} = TestPostgres.query(c.pg, ~s(CREATE DATABASE "#{name}"))
@@ -260,7 +255,7 @@ defmodule CodingAgentFramework.Jobs.DatabaseTest do
     stop_supervised!(:other)
 
     start_supervised!(Supervisor.child_spec({Jobs, opts}, id: :other))
-    |> Jobs.row("none")
+    |> swept()
 
     assert TestPostgres.databases(c.pg, "caf_#{inst}_job_") == []
     assert TestPostgres.databases(c.pg, "caf_#{inst}_tpl_") |> length() == 1

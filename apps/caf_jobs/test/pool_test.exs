@@ -395,10 +395,15 @@ defmodule CodingAgentFramework.Jobs.PoolTest do
 
   # The caller's side of `PoolSpec`'s Refuse (F-388's plug): a refused placement asks again as
   # the next job of the run, at most `left` more times.
+  # F-728: a placement refusal's settle is `Jobs`' host work, so the ask again waits for it.
   defp ask(c, run, n, left, opts) do
     case {run(c, "#{run}-#{n}", opts), left} do
-      {{:refused, {:placement, _}}, left} when left > 0 -> ask(c, run, n + 1, left - 1, opts)
-      {answer, _} -> {answer, n}
+      {{:refused, {:placement, _}}, left} when left > 0 ->
+        {:ok, _} = await(fn -> Jobs.host_work(c.jobs) end, &match?(%{work: nil, queued: []}, &1))
+        ask(c, run, n + 1, left - 1, opts)
+
+      {answer, _} ->
+        {answer, n}
     end
   end
 

@@ -1247,6 +1247,12 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   connection, its sampler, its copies' and jobs' and services' readers), and each account its
   readers (`Registry`, `Transcripts`, `Usage`), so a host that drops or an account whose files
   cannot be read restarts alone. Each has an intensity, and past it a prompt.
+- **A read never waits on a host** (F-728, `Job.tla`'s `ReadsAnswered`). `Jobs` does its host
+  work (the start's sweep, the settle of owed rows, a clone's drop) in a process of its own,
+  linked to it, one work at a time in the order asked. The work writes rows through `Jobs`,
+  which takes a write only from the work it runs now, and an end only on a row that holds
+  none. Until the start's sweep ended, a run is refused `:sweeping` (class `wait`), so the
+  sweep never drops what a run makes. `Jobs.host_work/1` shows the work and its queue.
 - **The top.** The instance's supervisor is `:rest_for_one` in the order each box needs, the
   base first. Escalation goes up the tree as OTP's does; a restart of the whole instance is the
   restart every spec already models, and past the top's intensity the app's own supervisor
