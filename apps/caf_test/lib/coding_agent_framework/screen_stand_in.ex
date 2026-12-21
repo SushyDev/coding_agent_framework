@@ -75,6 +75,15 @@ defmodule CodingAgentFramework.ScreenStandIn do
     `marks: true` too, it draws no trust dialog in a folder whose real path
     `$CLAUDE_CONFIG_DIR/.claude.json` marks under `projects`, as 2.1.322 does (F-255): the
     entry `{"hasTrustDialogAccepted":true}` as `Accounts.trust/3` writes a new one, compact;
+  - written for 2.1.354 with `:add_dir` among `dialogs`, it draws that release's "Adding a new
+    directory:" dialog (`add-dir-dialog`) after the trust dialog when it was given an
+    `--add-dir`, as 2.1.354 does (F-749). Both answers go on and write the choice to
+    `<dir>/add_dir` (`no` or `yes`); its keys go to `<dir>/dialog_keys` as the trust dialog's.
+    With `marks: true` too, it draws none once `.claude.json` marks every path given to
+    `--add-dir`, as that path is given;
+  - written for a release, it draws only the screens that release's fixtures hold: 2.1.354's
+    have no `garbled-pane` and no `menu`, so its stand-in takes neither `garbled:` nor `menu:`,
+    and its "Login expired" line is marked `∷`, as its capture draws it;
   - written with `redraw: ms` too, it draws the trust dialog again once, `ms` after its first
     draw, as 2.1.322 does about 150 ms after it (F-246): until then a key moves the marker on
     the screen only and an Enter is dropped, and the second draw puts the marker and the
@@ -322,14 +331,27 @@ defmodule CodingAgentFramework.ScreenStandIn do
     File.write!(Path.join(screens, "running"), String.trim_trailing(running, "\n"))
     wait = File.read!(Path.join(fixtures(release), "usage-limit-wait.txt"))
     File.write!(Path.join(screens, "limit_wait"), String.trim_trailing(wait, "\n"))
-    garbled = File.read!(Path.join(fixtures(release), "garbled-pane.txt"))
-    File.write!(Path.join(screens, "garbled"), String.trim_trailing(garbled, "\n"))
+    # A screen no capture of the release holds is not written: 2.1.354's fixtures have no
+    # garbled pane and no menu no rule names, so its stand-in draws neither.
+    captured? = &File.exists?(Path.join(fixtures(release), &1))
+
+    if captured?.("garbled-pane.txt") do
+      garbled = File.read!(Path.join(fixtures(release), "garbled-pane.txt"))
+      File.write!(Path.join(screens, "garbled"), String.trim_trailing(garbled, "\n"))
+    end
+
     File.write!(Path.join(screens, "unknown_dialog"), @unknown_dialog)
 
-    menu!(screens, release, "menu", @title)
-    menu!(screens, release, "menu2", @title2)
+    if captured?.("menu.ansi") do
+      menu!(screens, release, "menu", @title)
+      menu!(screens, release, "menu2", @title2)
+    end
+
     ask!(screens, release)
     dialog!(screens, release, "trust", " ", "No, exit", "Yes, I trust this folder")
+
+    if captured?.("add-dir-dialog.txt"),
+      do: dialog!(screens, release, "add_dir", " ", "No, start without it", "Yes, add it")
 
     dialog!(
       screens,
@@ -404,7 +426,13 @@ defmodule CodingAgentFramework.ScreenStandIn do
     suffix = suffix <> if(yield != "", do: "-yield" <> String.replace(yield, " ", "_"), else: "")
     # The login lost (F-563): each turn's last block, as F-545's captures draw it.
     lost = if(reason = opts[:logged_out], do: Atom.to_string(reason), else: "")
-    File.write!(Path.join(screens, "lost-expired"), "● Login expired · Please run /login\n")
+    # 2.1.354 marks the line `∷` (its `login-expired` capture); 2.1.322 marks it `●`.
+    reply = if release == "2.1.322", do: "●", else: "∷"
+
+    File.write!(
+      Path.join(screens, "lost-expired"),
+      reply <> " Login expired · Please run /login\n"
+    )
 
     File.write!(
       Path.join(screens, "lost-logged_out"),
@@ -519,7 +547,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
 
   # A two-option dialog's screens, each option selected: `<kind>-no` and `<kind>-yes`.
   defp dialog!(screens, release, kind, pad, no, yes) do
-    file = Path.join(fixtures(release), "#{kind}-dialog.txt")
+    file = Path.join(fixtures(release), "#{String.replace(kind, "_", "-")}-dialog.txt")
     shown = String.trim_trailing(File.read!(file), "\n")
     File.write!(Path.join(screens, "#{kind}-no"), shown)
 
@@ -611,7 +639,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
     # With `countdown`, the menu's count, the ticks drawn so far and the next tick's time.
     countdown='#{countdown}' ticks=0 tick_at=0 detail='#{@detail}'
     # With `menu_garbles`, the menu's first Down garbles the pane; `back` is the menu under it.
-    garbles='#{garbles}' back=''
+    garbles='#{garbles}' back='' adds=()
     given=$(printf '%s\\n' "$@")
     while [ $# -gt 0 ]; do
       case $1 in
@@ -622,6 +650,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
         --model) model=$2; shift 2 ;;
         --effort) effort=$2; shift 2 ;;
         --settings) settings=$2; shift 2 ;;
+        --add-dir) adds+=("$2"); shift 2 ;;
         --ignore-escapes) ignore=$2; shift 2 ;;
         --) prompt=$2; break ;;
         *) shift ;;
@@ -640,7 +669,16 @@ defmodule CodingAgentFramework.ScreenStandIn do
       json=$(#{program!(:cat)} "$CLAUDE_CONFIG_DIR/.claude.json" 2>/dev/null)
       mark="\\"$(pwd -P)\\":{\\"hasTrustDialogAccepted\\":true"
       [[ $json == *"$mark"* ]] && dialogs=${dialogs#trust}
+      # 2.1.354 asks about no `--add-dir` directory such a mark names, by the path given
+      # (F-749); the dialog goes once every one of them is marked.
+      unmarked=''
+      for a in "${adds[@]}"; do
+        [[ $json == *"\\"$a\\":{\\"hasTrustDialogAccepted\\":true"* ]] || unmarked=1
+      done
+      [ -z "$unmarked" ] && dialogs=${dialogs/add_dir/}
     fi
+    # With no `--add-dir`, there is nothing to ask about.
+    [ ${#adds[@]} -eq 0 ] && dialogs=${dialogs/add_dir/}
     # The status line's `refreshInterval` from the `--settings` file (F-357), in seconds, at
     # least 1 as 2.1.322 takes it (`Math.max(1,n)*1000`): with `draw`, it draws again every
     # interval past its startup dialogs, a key or none.
@@ -736,7 +774,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
       if [ $screen = running ] || [ $screen = limit_wait ] || [ $screen = garbled ] ||
          [ $screen = unknown_dialog ]; then
         #{program!(:cat)} "#{screens}/$screen"
-      elif [ $screen = trust ] || [ $screen = imports ]; then
+      elif [ $screen = trust ] || [ $screen = imports ] || [ $screen = add_dir ]; then
         #{program!(:cat)} "#{screens}/$screen-$drawn"
       elif [ $screen = menu ] && [ -n "$countdown" ]; then
         # The countdown's line under the menu's detail, one second less at each tick (F-664).
@@ -930,7 +968,7 @@ defmodule CodingAgentFramework.ScreenStandIn do
             shift
             if [ $# -gt 0 ]; then screen=$1; else screen=idle; first; fi ;;
         esac
-      elif [ $screen = trust ] || [ $screen = imports ]; then
+      elif [ $screen = trust ] || [ $screen = imports ] || [ $screen = add_dir ]; then
         case $key in
           $'\\e') IFS= read -r -N2 -t 1 seq
                  case $seq in
@@ -945,6 +983,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
             if [ $screen = trust ]; then
               [ $choice = yes ] || exit 1
               : > "#{dir}/trusted"
+            elif [ $screen = add_dir ]; then
+              # Either answer goes on: "No, start without it" starts with no added directory.
+              printf '%s' $choice > "#{dir}/add_dir"
             else
               printf '%s' $choice > "#{dir}/imports"
             fi

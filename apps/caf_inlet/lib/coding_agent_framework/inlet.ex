@@ -25,7 +25,8 @@ defmodule CodingAgentFramework.Inlet do
      first, so the Enter submits it whole.
 
   **What the box shows.** Claude Code 2.1.322 draws a long or many-line paste folded, as
-  `[Pasted text #1 +N lines]`, and a short one as its text (F-544's captures). `Screen` reads
+  `[Pasted text #1 +N lines]`, and a short one as its text (F-544's captures); 2.1.354 draws
+  both the same, with "paste again to expand" under the box (F-749's captures). `Screen` reads
   the fold as the box's text and a box of more than one line by its lines. So the check after
   the paste is that the idle box holds text, `{:text, …}` or `{:lines, …}`: the box was empty
   before the paste, so what it holds is the paste. A screen `Screen` cannot read is not the
@@ -41,7 +42,8 @@ defmodule CodingAgentFramework.Inlet do
   **The redraw** (F-548, `model/tla/Inlet.tla`). A screen `Screen` cannot read while the turn
   check passes is a pane whose drawing went wrong, or a dialog with no hook event that `Screen`
   does not know; the read cannot tell them apart (F-544). Step 2 then sends the release's
-  redraw key (`Screen.redraw_key/1`, Ctrl-L for 2.1.322) once, and reads the screen again
+  redraw key (`Screen.redraw_key/1`, Ctrl-L for 2.1.322 and 2.1.354, which keeps the box's
+  text on both, F-749's captures) once, and reads the screen again
   until it is recognized (`see:` ms). A recognized read goes on as step 2 does. A read still
   unrecognized answers `{:unknown, {:screen, :unrecognized}}`, and so does a release whose
   reading names no key, with nothing sent. That opens the session's spell, which this process

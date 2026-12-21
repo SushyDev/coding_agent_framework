@@ -1218,6 +1218,7 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, way} <- way(state, role, account, name, place.cwd, resume, launch),
          :ok <- memory(state, account, place.cwd),
          :ok <- side_panel(way, account, name),
+         :ok <- due_trusted(state, way, account, name),
          deadline = state.clock.() + timeout + budget(place.tree),
          row = new_row(state, name, account, role, place, resume, way, deadline, launch),
          row = Map.merge(row, agent),
@@ -3786,6 +3787,24 @@ defmodule CodingAgentFramework.Sessions do
 
       other ->
         Logger.debug("sessions: the side panel of #{name} was not closed: #{inspect(other)}")
+    end
+  end
+
+  # F-749: Claude Code 2.1.354 asks about each `--add-dir` directory no trust mark covers
+  # ("Adding a new directory:") before the first turn, and a Yes holds for that session only.
+  # So each interactive start and resume marks the session's due directory, as a worktree is
+  # marked. The start goes on when the mark is not written, as `side_panel/3`'s does, and says
+  # so in the log; the dialog is then on the screen.
+  defp due_trusted(%{home: nil}, _way, _account, _name), do: :ok
+  defp due_trusted(_state, %{stream: _}, _account, _name), do: :ok
+
+  defp due_trusted(state, _way, account, name) do
+    case Accounts.trust(account, Path.join(state.home, "due"), due_dir(state.home, name)) do
+      {:ok, _} ->
+        :ok
+
+      other ->
+        Logger.debug("sessions: the due directory of #{name} was not trusted: #{inspect(other)}")
     end
   end
 

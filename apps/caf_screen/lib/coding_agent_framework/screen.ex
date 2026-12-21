@@ -59,7 +59,8 @@ defmodule CodingAgentFramework.Screen do
       Its kinds: `:trust` (the folder trust dialog), `:imports` (external `CLAUDE.md` imports,
       with `paths:`, the external paths it lists, and `shortened:`, those of them drawn
       shortened: a path wider than the pane is cut in its middle with `…` on one line, never
-      wrapped, so it reads as one path that is not whole), `:permission` and `:usage_limit_menu`
+      wrapped, so it reads as one path that is not whole), `:add_dir` (2.1.354's dialog for a
+      directory given by `--add-dir` that no trust mark covers), `:permission` and `:usage_limit_menu`
       (the menu at a usage limit, in place of the input box; its options are read by label,
       since the third is what the account allows, F-181's new-4). The two a start meets first,
       `:trust` and `:imports`, send no hook event. A new account's onboarding draws two more
@@ -283,6 +284,7 @@ defmodule CodingAgentFramework.Screen do
   end
 
   @escape ~r{\e\[[0-?]*[ -/]*[@-~]|\e\][^\a\e]*(?:\a|\e\\)}
+  @cursor_on_dim ~r/\e\[7m\X\e\[(?:0;)?2m/u
 
   defp reading(release) when is_binary(release) do
     # Only a version string reaches Module.concat, so the atoms it makes stay few.
@@ -393,10 +395,11 @@ defmodule CodingAgentFramework.Screen do
   defp plain(line), do: line |> String.replace(@escape, "") |> String.trim_trailing(" ")
 
   # The line with every run drawn dim (SGR 2, up to a reset, SGR 0 or 22) dropped; its other
-  # escapes stay, for `plain/1`.
+  # escapes stay, for `plain/1`. The cursor drawn in reverse (SGR 7) on a dim run's first letter
+  # is part of that run: 2.1.354 draws its placeholder so (`api-error-500.ansi`).
   defp undim(line) do
     ~r/\e\[([0-9;]*)m/
-    |> Regex.split(line, include_captures: true)
+    |> Regex.split(Regex.replace(@cursor_on_dim, line, "\e[2m"), include_captures: true)
     |> Enum.reduce({[], false}, fn part, {kept, dim} ->
       case Regex.run(~r/\A\e\[([0-9;]*)m\z/, part) do
         [_, params] -> {kept, dim(String.split(params, ";"), dim)}
@@ -782,10 +785,10 @@ defmodule CodingAgentFramework.Screen do
   # dialog and the options after it. With the header and anything else, it is unrecognized,
   # never read as another menu. The free-text option is left out: Enter on it opens a field in
   # the same dialog, so no press answers it. `numbers` keeps each option's number as drawn, the
-  # one left out too, so the keys count the rows the marker crosses.
+  # one left out too, so the keys count the rows the marker crosses. A release whose question
+  # draws no rule inside it (`inner_rule: false`, 2.1.354) has all its options under the header.
   defp ask(lines, %{menu: %{ask: ask}}) do
-    with {:ok, above, tail} <- split_at_last_rule(lines),
-         {:ok, _, region} <- split_at_last_rule(above),
+    with {:ok, region, tail} <- ask_region(lines, Map.get(ask, :inner_rule, true)),
          [header | body] <- Enum.drop_while(region, &(&1 == "")),
          true <- Regex.match?(ask.header, header) do
       ask_menu(Enum.reject(body, &(&1 == "")), Enum.reject(tail, &(&1 == "")), ask)
@@ -796,12 +799,25 @@ defmodule CodingAgentFramework.Screen do
 
   defp ask(_lines, _reading), do: :none
 
+  # The dialog's lines above its inner rule, and those under it; with no inner rule, every line
+  # under the dialog's own rule, and none under.
+  defp ask_region(lines, true) do
+    with {:ok, above, tail} <- split_at_last_rule(lines),
+         {:ok, _, region} <- split_at_last_rule(above),
+         do: {:ok, region, tail}
+  end
+
+  defp ask_region(lines, false) do
+    with {:ok, _, region} <- split_at_last_rule(lines), do: {:ok, region, []}
+  end
+
   defp ask_menu(body, tail, ask) do
     {question, listed} = Enum.split_while(body, &(not Regex.match?(@option, &1)))
+    inner = Map.get(ask, :inner_rule, true)
 
-    with true <- question != [] and tail != [],
+    with true <- question != [] and (tail != [] or not inner),
          {:ok, above} <- described(listed),
-         {:ok, below} <- described(tail),
+         {:ok, below} <- if(inner, do: described(tail), else: {:ok, []}),
          all = above ++ below,
          true <- all |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> length() == 1,
          true <- Enum.map(all, &elem(&1, 2)) == Enum.map(1..length(all), &to_string/1),

@@ -1,0 +1,115 @@
+defmodule CodingAgentFramework.Screen.Reading.V2_1_354 do
+  @moduledoc """
+  The reading of Claude Code 2.1.354, from its fixtures (`apps/caf_screen/test/fixtures/2.1.354`,
+  captured in F-749 against the scripted server). It starts from 2.1.322's reading
+  (`Reading.V2_1_322`) and replaces each field the 2.1.354 captures draw differently.
+
+  Unchanged, as the captures show: the input box (`❯`, a no-break space, the text), a wrapped or
+  many-line text two columns in, a paste fold with "paste again to expand" under the lower rule,
+  Ctrl-L that redraws and keeps the box's text, the rule that carries the session's name, the
+  footer's "esc to interrupt", the spinner and the `… · done` line, the echo of a prompt, the
+  `⎿` result line, the logged-out lines, the exit screen and the theme picker.
+
+  Changed:
+
+    * every dialog's footer is in lower case, and some say other words: the trust dialog's
+      "enter to confirm · esc to cancel", the imports dialog's "enter to confirm · esc to
+      disable", a permission dialog's "tab to amend · esc to cancel";
+    * the trust dialog's title is "Trust this folder?";
+    * a directory given by `--add-dir` that no trust mark covers draws a dialog of its own
+      before the first turn, "Adding a new directory:" (kind `:add_dir`), footer "enter to
+      confirm · esc to exit". A Yes holds for that session only; a mark on the directory
+      itself in `.claude.json` (`Accounts.trust/3`) keeps it from being drawn;
+    * Claude Code's own question draws its header as "Ask · <header>", its options two columns
+      in, "Type something else" as its free-text option, no rule inside the dialog and no "Chat
+      about this", and the footer "↑/↓ to navigate · enter to select · esc to cancel";
+    * a turn that ends on an error, a timeout or a lost login draws its last reply with the
+      mark `∷`; a timeout is such a reply ("Request timed out. If the API is slow to answer,
+      …"), no longer a result line;
+    * the retry line says "retrying" in lower case ("API error · retrying in 1s · attempt
+      1/10"), and the wait's notice "esc to cancel";
+    * after an error or a lost login the empty box shows a placeholder ("Send a message to try
+      again", "Once fixed, send a message"), drawn dim with the cursor on its first letter; an
+      empty box otherwise shows no placeholder;
+    * the security notes end with "Press Enter to continue", with no ellipsis.
+
+  Not captured on 2.1.354, so kept as 2.1.322 draws them: the usage limit's menu (with the wait
+  off, 2.1.354 drew the limit's result line and an empty box; its footer is set in lower case
+  as every captured dialog's is), a menu no rule names, the side panel, the countdown clock and
+  the `/reload-plugins` result.
+  """
+
+  @behaviour CodingAgentFramework.Screen.Reading
+
+  alias CodingAgentFramework.Screen.Reading.V2_1_322
+
+  @impl true
+  def reading do
+    old = V2_1_322.reading()
+
+    Map.merge(old, %{
+      placeholder: ~r/\A(?:Try ".*"|Send a message to try again|Once fixed, send a message)\z/u,
+      wait: ~r/\AContinuing (?:automatically at (.+?)|shortly) · esc to cancel(?: · .+)?\z/u,
+      retrying: ~r/\A\S \S.* · retrying in \d+s · attempt \d+\/\d+\z/u,
+      message: ~r/\A[●⏺∷] /u,
+      error: ~r/\A((?:API Error: \d{3}\b|Request timed out\. ).*)\z/u,
+      menu: %{
+        footers: [
+          "enter to confirm · esc to cancel",
+          "tab to amend · esc to cancel",
+          "↑/↓ to navigate · enter to select · esc to cancel"
+        ],
+        # One question has one header; a form of several is not read, as on 2.1.322.
+        ask: %{
+          header: ~r/\A *Ask · [^·☐☒✔←→]+\z/u,
+          free_text: "Type something else",
+          inner_rule: false
+        }
+      },
+      first_run: [
+        Enum.find(old.first_run, &(&1.kind == :theme)),
+        %{kind: :security_notes, title: "Security notes:", footer: "Press Enter to continue"}
+      ],
+      dialogs: [
+        %{
+          kind: :trust,
+          title: "Trust this folder?",
+          footer: "enter to confirm · esc to cancel",
+          numbered: false,
+          indent: 1
+        },
+        %{
+          kind: :add_dir,
+          title: "Adding a new directory:",
+          footer: "enter to confirm · esc to exit",
+          numbered: false,
+          indent: 1
+        },
+        %{
+          kind: :imports,
+          title: "Allow external CLAUDE.md file imports?",
+          footer: "enter to confirm · esc to disable",
+          numbered: false,
+          indent: 2,
+          paths: "External imports:",
+          shortened: "…"
+        },
+        %{
+          kind: :permission,
+          title: "Do you want to proceed?",
+          footer: "tab to amend · esc to cancel",
+          numbered: true,
+          indent: 1
+        },
+        %{
+          kind: :usage_limit_menu,
+          title: "What do you want to do?",
+          footer: "enter to confirm · esc to cancel",
+          numbered: true,
+          indent: 3,
+          rule: "▔"
+        }
+      ]
+    })
+  end
+end

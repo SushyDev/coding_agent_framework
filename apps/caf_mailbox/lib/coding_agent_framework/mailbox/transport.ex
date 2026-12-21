@@ -287,7 +287,10 @@ defmodule CodingAgentFramework.Mailbox.Transport.Typed do
   The most bytes of `text/2` a row is pasted as itself: 8 000, a few thousand characters
   whatever their script (F-279). A longer row is written to a file, and its pointer line is
   pasted (F-142). The bound is set low: the largest paste Claude Code 2.1.322 takes whole was
-  not measured (F-279's build note says how). The `Inlet` pastes up to `Tmux.paste_max/0`.
+  not measured (F-279's build note says how). On 2.1.354 a paste of 8,008 bytes in 147 lines
+  went in whole (F-749, against the scripted server); its transcript's user line holds the
+  text whole, its mark included, inside `<pasted_content id="…">` tags, so the mark is in the
+  line but not last. The `Inlet` pastes up to `Tmux.paste_max/0`.
 
       iex> CodingAgentFramework.Mailbox.Transport.Typed.bound()
       8000
@@ -411,7 +414,10 @@ defmodule CodingAgentFramework.Mailbox.Transport.Launch do
   The text carries the row's uuid on a last line of its own, as a waiter's does
   (`Transport.Waiter.text/2`). The delivery is the launch's own line (`seen/2`): a user line
   whose text is the prompt, its mark last, as Claude Code 2.1.322 writes the first turn of a
-  start (`promptSource` `typed`); never a waiter's `Stop hook blocking error` line, which would
+  start (`promptSource` `typed`), and 2.1.354 too: a prompt of 3,000 bytes in many lines after
+  `--` was its first user line as plain text, the mark last (F-749). 2.1.354 reads an argument
+  after `--add-dir` as another directory, so the prompt must come after `--`, as
+  `ClaudeCLI` puts it. Never a waiter's `Stop hook blocking error` line, which would
   be a second delivery.
 
   With no such line, the row is due again only once no process of the start runs. No bound
