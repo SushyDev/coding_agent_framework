@@ -1625,12 +1625,11 @@ defmodule CodingAgentFramework do
   # A run no agent asks for (the app's own) has no waiter to tell.
   defp tell_run(_mailbox, _event), do: :ok
 
-  # A following service's swap or failure, told to its owner (F-710). An owner the tree does not
-  # hold any more is never told, so its refusal ends the telling too.
+  # A following service's swap or failure, told to its owner (F-710). Any answer but a stored
+  # row goes back to `Services`, which keeps it as an `untold` act on the service (F-732).
   defp tell_service(mailbox, owner, text) do
     case Mailbox.notify(mailbox.(), owner, text, kind: :notice) do
       {:ok, _} -> :ok
-      {:refused, _} -> :ok
       other -> other
     end
   catch

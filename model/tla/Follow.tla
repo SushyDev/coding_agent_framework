@@ -31,11 +31,18 @@
 (* is ended. A restart of the framework ends every follow's process; its   *)
 (* claim stays in the row until the part's settle clears it.               *)
 (*                                                                         *)
+(* The swap tells the row's owner its answer, whatever it is: the new      *)
+(* commit serves, the start was refused, or the old program's end or the   *)
+(* new start has no answer yet (F-732). Such a row stays `restarting`, and *)
+(* the part's settle makes it running or refused once the start's bound    *)
+(* has passed, or ended when no start was sent.                            *)
+(*                                                                         *)
 (* Models these modules of CodingAgentFramework:                           *)
 (*   Services     follow/3 (the claim, the read of the head, the sync and  *)
 (*                prepare of the other slot, the swap as a restart into    *)
 (*                that slot, the tell); start/5's `follow` and `prepare`;  *)
-(*                the settle that clears a claim whose process is gone;    *)
+(*                the settle that clears a claim whose process is gone,    *)
+(*                and the one that settles a start left with no answer;    *)
 (*                stop/4, restart/4, owner_ended/3 and hand/4 beside it.   *)
 (*   Copies       sync/5 and setup/5 of the other slot's copy.             *)
 (*                                                                         *)
@@ -55,7 +62,7 @@ CONSTANTS
     MaxCrash   \* how many restarts of the framework, at most
 
 Breaks == {"none", "TrustCue", "PrepareInPlace", "NoTell", "NoClaim", "NoExpect",
-           "StartAfterEnd", "NoSettle", "StopFirst"}
+           "StartAfterEnd", "NoSettle", "StopFirst", "NoSwapTell"}
 ASSUME Break \in Breaks
 ASSUME MaxHead \in 2..4 /\ MaxCuts \in 0..2 /\ MaxCrash \in 0..1
 
@@ -93,7 +100,7 @@ VARIABLES
     pc,        \* f -> one of Pcs
     to,        \* f -> the commit follower f moves to, or None
     failed,    \* the commits whose prepare failed
-    told,      \* the owner's messages, as <<commit, owner>>
+    told,      \* the owner's messages, as <<commit, owner>>: each sent, its answer kept
     cuts,      \* calls cut and restarts by the owner so far
     crashes,   \* restarts of the framework so far
     stopped    \* ghost: a stop or an owner's end took the running service
@@ -293,32 +300,53 @@ Swap(f) ==
     /\ UNCHANGED <<head, cues, owner, ownerEnd, files, prepared, failed, told, cuts, crashes, stopped>>
 
 \* The swap's start in the new slot. It reads the owner's end as every start does: a program
-\* whose owner ended is ended. A start that fails leaves the row `refused` and tells the owner.
+\* whose owner ended is ended. A start that fails leaves the row `refused`. An old program's
+\* end or a start whose call has no answer leaves the row `restarting`, for SettleStart. Each
+\* answer is told to the owner of its moment, the one the row named before the start.
 Start(f) ==
     /\ pc[f] = "start"
     /\ Done(f)
-    /\ restartBy' = "none"
-    /\ \/ /\ IF ownerEnd /\ Break # "StartAfterEnd"
+    /\ told' = IF Break = "NoSwapTell" \/ owner = Nobody THEN told
+               ELSE told \cup {<<served, owner>>}
+    /\ \/ /\ restartBy' = "none"
+          /\ IF ownerEnd /\ Break # "StartAfterEnd"
                THEN state' = "ended" /\ owner' = Nobody /\ proc' = NoProc
                ELSE state' = "running" /\ proc' = [slot |-> slot, commit |-> served]
                     /\ UNCHANGED owner
-          /\ UNCHANGED told
-       \/ /\ state' = "refused" /\ proc' = NoProc /\ owner' = Nobody
-          /\ told' = IF owner = Nobody THEN told ELSE told \cup {<<served, owner>>}
+       \/ /\ restartBy' = "none"
+          /\ state' = "refused" /\ proc' = NoProc /\ owner' = Nobody
+       \/ /\ UNCHANGED <<state, restartBy, owner, proc>>
     /\ UNCHANGED <<head, cues, served, slot, ownerEnd, files, prepared, failed, cuts, crashes, stopped>>
+
+\* The part's settle of a swap whose end or start had no answer, once no follow holds the row.
+\* A start that was sent is read on the host once its bound has passed: the row is made running
+\* (or ended, when its owner ended), or refused. A start never sent, as when the old program's
+\* end was not seen within its grace, is ended, as a restart that a restart cut. It tells no
+\* one: the swap's answer was told already.
+SettleStart ==
+    /\ state = "restarting" /\ restartBy = "follow" /\ claim = None
+    /\ restartBy' = "none"
+    /\ \/ /\ IF ownerEnd
+               THEN state' = "ended" /\ owner' = Nobody /\ proc' = NoProc
+               ELSE state' = "running" /\ proc' = [slot |-> slot, commit |-> served]
+                    /\ UNCHANGED owner
+       \/ /\ state' = "refused" /\ proc' = NoProc /\ owner' = Nobody
+       \/ /\ state' = "ended" /\ proc' = NoProc /\ owner' = Nobody
+    /\ UNCHANGED <<head, cues, served, slot, ownerEnd, claim, files, prepared, pc, to, failed,
+                   told, cuts, crashes, stopped>>
 
 Follow(f) == Begin(f) \/ Read(f) \/ Sync(f) \/ Prepare(f) \/ Swap(f) \/ Start(f)
 
 Next ==
     \/ Merge \/ Stop \/ Ended \/ OwnerEnds \/ Hand \/ Fix \/ FixStarts \/ Crash \/ Settle
-    \/ \E f \in Followers : Follow(f)
+    \/ SettleStart \/ \E f \in Followers : Follow(f)
 
 \* The poll wakes the service again and again, so each follow step and the settle are fair; a
 \* stop, an owner's end and a restart, once begun, finish.
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ \A f \in Followers : WF_vars(Follow(f))
-    /\ WF_vars(Settle) /\ WF_vars(Ended) /\ WF_vars(FixStarts)
+    /\ WF_vars(Settle) /\ WF_vars(SettleStart) /\ WF_vars(Ended) /\ WF_vars(FixStarts)
 
 -----------------------------------------------------------------------------
 \* Properties.
@@ -341,6 +369,14 @@ FailKeepsServed ==
 
 \* A failed commit was told to the owner of its moment (while the service had one).
 FailTold == \A c \in failed : (\E o \in Owners : <<c, o>> \in told) \/ owner = Nobody
+
+\* Every swap's start tells the owner of its moment its answer: the new commit serves, it was
+\* refused, or it has no answer yet (F-732). Only a restart of the framework cuts a start
+\* before it answers, and that swap is ended (Settle).
+SwapTold ==
+    [][\A f \in Followers :
+         (pc[f] = "start" /\ pc'[f] = "idle" /\ crashes' = crashes /\ owner # Nobody)
+             => <<served, owner>> \in told']_vars
 
 \* At most one follow per service runs.
 OneFollow == Cardinality({f \in Followers : pc[f] # "idle"}) <= 1
