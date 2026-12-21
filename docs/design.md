@@ -1130,6 +1130,31 @@ unknown, a word or a move refused or unknown, a claim a restart cut), never a `r
 beside it, so a person is asked about one wait once (F-186's new-4); only a kind off the list
 or past its cap is asked in the `Watch`.
 
+**What each turn cost, and what woke it** (F-487, F-736). `TurnCosts` keeps one row per API
+message of each transcript, with its tokens, its tools and its cause. A chain of turns begins
+at each line that begins a turn: a prompt, or the user line Claude Code writes when it takes a
+`<task-notification>` into an ended turn, a Stop hook's block among them. A text queued into a
+running turn continues the chain. The chain's `cause_kind` is read from that line's shape,
+first match wins:
+
+| `cause_kind` | The line | `cause_id` |
+|---|---|---|
+| `start` | the session's first such line | the uuid of its mark, if any |
+| `compact` | Claude Code's compact summary (`isCompactSummary`), which quotes old marks | none |
+| `message` | a `[delivery <uuid>]` mark, typed or in a Stop hook's block | the first mark's uuid |
+| `wake` | the framework's wake line, `[wake <uuid>]` | the uuid |
+| `operator` | text a person typed remains once `Intake.Injected` removes Claude Code's blocks | none |
+| `operator_pasted` | that text is only `<pasted_content>` blocks | none |
+| `hook` | a hook's feedback with no mark | the hook's command |
+| `task` | a background task's `<task-notification>`, or a subagent's hand-back | the task id |
+| `peer` | a message from another Claude session | none |
+| `subagent` | any turn of a subagent's own file | the parent's `Agent` call |
+| `unknown` | any other shape, and turns before the first line a cut read finds | none |
+
+No shape is `operator` by default. Which row a `start` or `message` delivered is read from
+`messages.kind` (brief, resume, msg, reply, notice, answer), never copied: `message_kind` is a
+group key of `TurnCosts.read/2` and the `cost` tool.
+
 ### Extensions
 
 An app brings its own powers (a knowledge base, connectors to issue trackers, pull requests and

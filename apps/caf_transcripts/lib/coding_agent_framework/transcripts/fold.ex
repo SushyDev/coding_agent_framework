@@ -1174,14 +1174,20 @@ defmodule CodingAgentFramework.Transcripts.Fold do
       :prompt ->
         texts = prompt_texts(content)
 
+        compact = [compact: e["isCompactSummary"] == true]
+        text = Enum.join(texts, "\n")
+
         if Enum.any?(texts, &(&1 in @interrupts)),
           do: fold,
-          else: %{
-            fold
-            | costs: TurnFold.prompt(fold.costs, agent, e["uuid"], Enum.join(texts, "\n"))
-          }
+          else: %{fold | costs: TurnFold.prompt(fold.costs, agent, e["uuid"], text, compact)}
 
-      _ ->
+      # A notification as a user line is one Claude Code took into an ended turn: it begins a
+      # turn, as a Stop hook's block does (F-736). One taken into a running turn is an attachment.
+      :notice ->
+        text = Enum.join(prompt_texts(content), "\n")
+        %{fold | costs: TurnFold.prompt(fold.costs, agent, e["uuid"], text)}
+
+      :meta ->
         fold
     end
   end

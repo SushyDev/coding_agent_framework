@@ -10,13 +10,13 @@ defmodule CodingAgentFramework.TurnCosts.Fold do
   its cause, and the last message it read, so a message whose lines a read cut in two is one
   row with the usage of its last line read.
 
-  The causes of the session's own file, read from the chain's prompt: the session's first
-  prompt is `start`, a prompt with a `[delivery <uuid>]` marker is `message` with that uuid, a
-  `[wake <uuid>]` is `wake`, and any other is `operator`. A first prompt's `cause_id` is its
-  marker's uuid, when it has one. Turns read before any prompt of a fold that began at a cut
+  A chain begins at each line that begins a turn: a prompt, and the user line Claude Code
+  writes when it takes a `<task-notification>` into an ended turn (a Stop hook's block among
+  them). `cause/2` reads its cause from that line (F-736). The session's first is `start`, with
+  the `cause_id` its line gives. Turns read before any such line of a fold that began at a cut
   are `unknown`, with no chain. Every turn of a subagent's file is `subagent`, its `cause_id`
-  the parent's `Agent` call. A tool's result, a task's notification and a text queued into a
-  running turn continue the chain.
+  the parent's `Agent` call. A tool's result and a text queued into a running turn (an
+  attachment) continue the chain.
 
       iex> alias CodingAgentFramework.TurnCosts.Fold
       iex> costs = Fold.new() |> Fold.prompt(nil, "u1", "Review it. [delivery d-1]")
@@ -28,10 +28,15 @@ defmodule CodingAgentFramework.TurnCosts.Fold do
       {"start", "d-1", "u1", ["Read"]}
   """
 
+  alias CodingAgentFramework.Intake.Injected
+
   # A subagent's stream is dropped, its oldest first, past this many; the session's own never is.
   @kept_streams 50
   @delivery ~r/\[delivery ([^\]\s]+)\]/
   @wake ~r/\[wake ([^\]\s]+)\]/
+  # A paste, as Claude Code writes it into the prompt's text (measured by a main session, F-736).
+  @pasted ~r/<pasted_content id="([^"]*)">[\s\S]*?<\/pasted_content id="\1">/
+  @peers ~w(injected.cross_session_message injected.agent_message injected.teammate_message)
   @zero %{input: 0, output: 0, cache_read: 0, cache_write: 0}
 
   @type key :: String.t() | nil
@@ -58,29 +63,78 @@ defmodule CodingAgentFramework.TurnCosts.Fold do
   def forget(costs, key), do: %{costs | streams: Map.delete(costs.streams, key)}
 
   @doc """
-  A prompt line of stream `key`, with its `uuid` and its text: it begins a new chain. In a
-  subagent's file the cause stays `subagent`.
+  A line of stream `key` that begins a turn, with its `uuid` and its text: it begins a new
+  chain. `compact: true` marks Claude Code's compact summary. In a subagent's file the cause
+  stays `subagent`.
   """
-  @spec prompt(t, key, String.t() | nil, String.t()) :: t
-  def prompt(costs, nil, uuid, text) do
+  @spec prompt(t, key, String.t() | nil, String.t(), keyword) :: t
+  def prompt(costs, key, uuid, text, opts \\ [])
+
+  def prompt(costs, nil, uuid, text, opts) do
     update(costs, nil, fn s ->
-      {kind, id} = cause(text, s.prompted)
+      {kind, id} = cause(text, opts)
+      kind = if s.prompted, do: kind, else: "start"
       %{s | chain: uuid, kind: kind, cause: id, prompted: true}
     end)
   end
 
-  def prompt(costs, agent, uuid, _text),
+  def prompt(costs, agent, uuid, _text, _opts),
     do: update(costs, agent, &%{&1 | chain: uuid, prompted: true})
 
-  defp cause(text, prompted) do
-    marker =
-      case {Regex.run(@delivery, text), Regex.run(@wake, text)} do
-        {[_, uuid], _} -> {"message", uuid}
-        {nil, [_, uuid]} -> {"wake", uuid}
-        {nil, nil} -> {"operator", nil}
-      end
+  @doc """
+  What woke a turn, `{kind, id}`, from the text of the line that began it; the first that
+  matches wins:
 
-    if prompted, do: marker, else: {"start", elem(marker, 1)}
+    * `compact` (with `compact: true`): Claude Code's summary after a compaction. It quotes old
+      marks, so it is read before them;
+    * `message`, its first `[delivery <uuid>]`: a row `Mailbox` delivered, by a typed line or
+      a Stop hook's block. `messages.kind` says which row (`TurnCosts.read/2`);
+    * `wake`, its `[wake <uuid>]`: the framework's wake line;
+    * `operator`: text a person typed is left once every block Claude Code writes is removed
+      (`CodingAgentFramework.Intake.Injected.typed/1`, as `Records.Requests` reads a request);
+      `operator_pasted` when that text is only `<pasted_content>` blocks;
+    * `hook`, the hook's command: a hook's feedback with no mark, such as a Stop hook's block;
+    * `task`, the task id: a background task's `<task-notification>`, or a subagent's
+      hand-back (no id);
+    * `peer`: a message from another Claude session;
+    * `unknown`: any other shape. No shape is `operator` by default.
+
+        iex> alias CodingAgentFramework.TurnCosts.Fold
+        iex> Fold.cause("Add dark mode.")
+        {"operator", nil}
+        iex> Fold.cause("From d1 (report): Done. [delivery d-1]")
+        {"message", "d-1"}
+        iex> Fold.cause("<task-notification>\\n<task-id>b1</task-id>\\n</task-notification>")
+        {"task", "b1"}
+        iex> Fold.cause("<system-reminder>\\nA note.\\n</system-reminder>")
+        {"unknown", nil}
+  """
+  @spec cause(String.t(), keyword) :: {String.t(), String.t() | nil}
+  def cause(text, opts \\ []) do
+    case {opts[:compact], Regex.run(@delivery, text), Regex.run(@wake, text)} do
+      {true, _, _} -> {"compact", nil}
+      {_, [_, uuid], _} -> {"message", uuid}
+      {_, nil, [_, uuid]} -> {"wake", uuid}
+      _ -> written(Injected.split(text))
+    end
+  end
+
+  defp written(%{typed: "", injected: blocks}) do
+    by = fn kind -> Enum.find(blocks, &(&1.kind == kind)) end
+
+    cond do
+      hook = by.("injected.hook_feedback") -> {"hook", hook.data.command || hook.data.hook}
+      task = by.("injected.task_notification") -> {"task", task.data.task_id}
+      by.("injected.subagent_handback") -> {"task", nil}
+      Enum.any?(blocks, &(&1.kind in @peers)) -> {"peer", nil}
+      true -> {"unknown", nil}
+    end
+  end
+
+  defp written(%{typed: typed}) do
+    if String.trim(Regex.replace(@pasted, typed, "")) == "",
+      do: {"operator_pasted", nil},
+      else: {"operator", nil}
   end
 
   @doc """

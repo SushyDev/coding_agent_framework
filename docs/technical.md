@@ -965,7 +965,7 @@ flowchart BT
   tool_home --> shell
   tracker --> sessions & store
   transcripts --> intake & shell & store & turn_costs & widgets
-  turn_costs --> store
+  turn_costs --> intake & store
   unit_git --> acts & shell
   usage --> accounts & store & transcripts
   watch --> store

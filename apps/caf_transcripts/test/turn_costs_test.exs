@@ -2,8 +2,9 @@ defmodule CodingAgentFramework.Transcripts.TurnCostsTest do
   # A turn's cost rows as a real `Transcripts` writes them with its fold (F-487).
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Store, TestHost, Transcripts, TurnCosts}
-  alias CodingAgentFramework.Transcripts.Table
+  alias CodingAgentFramework.{InjectedTurns, Store, TestHost, Transcripts, TurnCosts}
+  alias CodingAgentFramework.Transcripts.{Fold, Table}
+  alias CodingAgentFramework.TurnCosts.Fold, as: TurnFold
 
   defp line(map), do: JSON.encode!(map) <> "\n"
 
@@ -147,6 +148,100 @@ defmodule CodingAgentFramework.Transcripts.TurnCostsTest do
              {"m6", "operator", nil, "u4"},
              {"m7", "operator", nil, "u4"}
            ]
+  end
+
+  # What `woken/0`'s turns are: `{message, cause_kind, cause_id, chain}`.
+  @woken [
+    {"m1", "start", "d-0", "u1"},
+    {"m2", "message", "d-1", "u2"},
+    {"m3", "message", "d-1", "u2"},
+    {"m4", "task", "b7q2x9", "u3"},
+    {"m5", "hook", "Stop", "u4"},
+    {"m6", "compact", nil, "u5"},
+    {"m7", "operator_pasted", nil, "u6"},
+    {"m8", "operator", nil, "u7"},
+    {"m9", "unknown", nil, "u8"},
+    {"m10", "peer", nil, "u9"}
+  ]
+
+  # Every line that begins a turn, in Claude Code 2.1.322's shapes (`priv/injected/SOURCES.md`;
+  # the paste as a main session measured it, F-736), each followed by one API message.
+  defp woken do
+    block = &InjectedTurns.read/1
+    notice = &line(%{type: "user", uuid: &1, message: %{role: "user", content: &2}})
+    report = "From app-unit (report): Done. [delivery d-1]"
+    waiter = String.replace(block.("stop_hook_feedback"), "Add the test before you stop.", report)
+
+    queued =
+      line(%{
+        type: "attachment",
+        attachment: %{type: "queued_command", prompt: block.("task_notification")}
+      })
+
+    compact =
+      line(%{
+        type: "user",
+        uuid: "u5",
+        isCompactSummary: true,
+        message: %{role: "user", content: "Summary: I was told [delivery d-1] earlier."}
+      })
+
+    [
+      prompt("u1", "Start here. [delivery d-0]"),
+      notice.("u2", waiter),
+      queued,
+      notice.("u3", block.("task_notification")),
+      notice.("u4", block.("stop_hook_feedback")),
+      compact,
+      prompt("u6", ~s(<pasted_content id="p1">a log</pasted_content id="p1">)),
+      prompt("u7", ~s(Look: <pasted_content id="p2">a log</pasted_content id="p2">)),
+      prompt("u8", "<system-reminder>\nA note.\n</system-reminder>"),
+      prompt("u9", block.("cross_session_message"))
+    ]
+    |> Enum.with_index(1)
+    |> Enum.map_join(fn {l, i} -> l <> assistant("m#{i}", text("ok"), 1) end)
+  end
+
+  test "each line that begins a turn begins a chain with the cause its shape gives", ctx do
+    File.write!(ctx.path, woken())
+    {:ok, db} = Table.open(ctx.db)
+    Store.query(db, "CREATE TABLE messages (id INTEGER PRIMARY KEY, uuid TEXT, kind TEXT)", [])
+    Store.insert(db, "messages", uuid: "d-0", kind: "brief")
+    Store.insert(db, "messages", uuid: "d-1", kind: "reply")
+    read(ctx)
+
+    assert Enum.map(rows(ctx), &{&1.message_id, &1.cause_kind, &1.cause_id, &1.chain})
+           |> Enum.sort() == Enum.sort(@woken)
+
+    {:ok, %{groups: groups}} = TurnCosts.read(ctx.db, group_by: [:cause_kind, :message_kind])
+    by = Map.new(groups, &{{&1.key.cause_kind, &1.key.message_kind}, &1.turns})
+    assert by[{"start", "brief"}] == 1 and by[{"message", "reply"}] == 2
+    assert by[{"task", nil}] == 1 and map_size(by) == 9
+
+    assert {:ok, %{rows: [%{message_id: "m5"}]}} = TurnCosts.read(ctx.db, cause_kind: "hook")
+  end
+
+  test "a fold read again from the file's start relabels the rows an older fold wrote", ctx do
+    {:ok, db} = Table.open(ctx.db)
+
+    old =
+      for i <- 1..10 do
+        %{message_id: "m#{i}", at: i, model: "x", subagent: nil, chain: "u1"}
+        |> Map.merge(%{cause_kind: "operator", cause_id: nil, tools: [], calls: []})
+        |> Map.merge(%{input: 1, output: 1, cache_read: 0, cache_write: 0, partial: false})
+      end
+
+    Store.transaction(db, fn ->
+      TurnCosts.write(db, "test", "a", "s1", %{rows: old, results: []})
+    end)
+
+    # The refold command of F-736's build note, as a test runs it.
+    {:ok, fold} = Fold.take_from(0, woken())
+    {taken, _} = TurnFold.take(fold.costs)
+    Store.transaction(db, fn -> TurnCosts.write(db, "test", "a", "s1", taken) end)
+
+    assert Enum.map(rows(ctx), &{&1.message_id, &1.cause_kind, &1.cause_id, &1.chain})
+           |> Enum.sort() == Enum.sort(@woken)
   end
 
   test "a result's bytes are filled once it lands, in a later read", ctx do

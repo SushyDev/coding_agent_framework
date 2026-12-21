@@ -1,7 +1,7 @@
 defmodule CodingAgentFramework.TurnCostsTest do
   use ExUnit.Case, async: true
 
-  alias CodingAgentFramework.{Store, TestHost, TurnCosts}
+  alias CodingAgentFramework.{InjectedTurns, Store, TestHost, TurnCosts}
   alias CodingAgentFramework.TurnCosts.Fold
 
   doctest CodingAgentFramework.TurnCosts
@@ -304,6 +304,44 @@ defmodule CodingAgentFramework.TurnCostsTest do
                {"wake", "w-1"},
                {"operator", nil}
              ]
+    end
+
+    test "each block Claude Code writes into a turn is its own cause, never operator" do
+      causes = Map.new(InjectedTurns.all(), fn {name, text} -> {name, Fold.cause(text)} end)
+
+      assert causes == %{
+               "cross_session_message" => {"peer", nil},
+               "cross_session_while_working" => {"peer", nil},
+               "stop_hook_feedback" => {"hook", "Stop"},
+               "subagent_handback" => {"task", nil},
+               "subagent_handback_bare" => {"task", nil},
+               "task_notification" => {"task", "b7q2x9"},
+               "task_notification_checkin" => {"task", "b7q2x9"},
+               "task_notification_stall" => {"task", "c4r8w1"}
+             }
+
+      # The waiter's block carries the rows it delivers: the first names the cause.
+      waiter =
+        String.replace(
+          InjectedTurns.read("stop_hook_feedback"),
+          "Add the test before you stop.",
+          "From a (reply): Yes. [delivery d-1]\n\nFrom b (notice): Done. [delivery d-2]"
+        )
+
+      assert Fold.cause(waiter) == {"message", "d-1"}
+    end
+
+    test "a person's text, a paste, a compaction and an unknown shape" do
+      paste = ~s(<pasted_content id="p1">\nline one\n</pasted_content id="p1">)
+      assert Fold.cause(paste) == {"operator_pasted", nil}
+      assert Fold.cause("Read this:\n" <> paste) == {"operator", nil}
+
+      assert Fold.cause("<task-notification>\n</task-notification>\nNow deploy.") ==
+               {"operator", nil}
+
+      assert Fold.cause("Old turns. [delivery d-1]", compact: true) == {"compact", nil}
+      assert Fold.cause("") == {"unknown", nil}
+      assert Fold.cause("<tick>\n1\n</tick>") == {"unknown", nil}
     end
 
     test "a subagent's turns are its own, caused by the parent's call" do
