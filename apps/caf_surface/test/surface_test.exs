@@ -829,6 +829,60 @@ defmodule CodingAgentFramework.SurfaceTest do
       )
   end
 
+  # F-731: the config's `parts` set the Registry's follow. With a one-minute interval, only the
+  # follow reads a turn's end, so the cue that shows it comes from the follow the tree was given.
+  test "a tree started with a short registry follow reads a turn's end by it", ctx do
+    fields = Keyword.merge(ctx.fields, interval: 60_000, parts: %{registry: %{follow: 50}})
+    {:ok, config} = Config.new(fields)
+    sessions = Path.join([ctx.home, "accounts", "work", "claude", "sessions"])
+    File.mkdir_p!(sessions)
+    me = System.pid()
+
+    {out, 0} =
+      System.cmd(program!(:ps), ["-o", "lstart=", "-p", me],
+        env: [{"LC_ALL", "C"}, {"TZ", "UTC"}]
+      )
+
+    put = fn status ->
+      row = %{pid: String.to_integer(me), sessionId: "s", procStart: String.trim(out)}
+      tmp = Path.join(sessions, "1.json.tmp")
+      File.write!(tmp, JSON.encode!(Map.put(row, :status, status)))
+      File.rename!(tmp, Path.join(sessions, "1.json"))
+    end
+
+    put.("busy")
+    parts = start(config)
+    assert %{follow: 50, interval: 60_000} = :sys.get_state(parts.registry)
+    {:ok, _} = CodingAgentFramework.subscribe(ctx.i, ["registry"])
+
+    status = fn ->
+      Enum.map(
+        elem(CodingAgentFramework.Registry.rows(parts.registry, "work"), 1).rows,
+        & &1.status
+      )
+    end
+
+    # A read asked for here holds the busy file, whether the start's first read cued before the
+    # subscribe or not.
+    {:ok, _} = CodingAgentFramework.Registry.read(parts.registry)
+    assert status.() == ["busy"]
+
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    put.("idle")
+    # Well within the interval; on a quiet host the follow's 50 ms and one read. A busy read's
+    # cue may still come first, so cues are taken until the rows read idle.
+    assert :idle = idle_cue(status, deadline)
+  end
+
+  defp idle_cue(status, deadline) do
+    receive do
+      {:caf_cue, %{topic: "registry:" <> _}} ->
+        if status.() == ["idle"], do: :idle, else: idle_cue(status, deadline)
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> :no_idle_cue
+    end
+  end
+
   # F-710: the tree's wiring of a service that follows the trunk. Its fetch runs with the home's
   # tool environment, the poll the config's `parts` set wakes it after a commit lands, and its
   # swap reaches its owner as a notice.

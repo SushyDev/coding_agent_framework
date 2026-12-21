@@ -1862,7 +1862,7 @@ takes nothing else from the app (F-188): a part's process is never handed in, on
 | `dialogs` | a startup dialog's kind to the label pressed; any other waits on a person | none |
 | `secret_file` | the file of the hooks' secret, never the secret itself | `<home>/intake.secret` |
 | `restarts` | the tree's `%{max_restarts, max_seconds}` | 3 in 5 s |
-| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314) and `fd` (F-413); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354) | each part's |
+| `parts` | each part's own bounds and deadlines, by its key (`Config.parts/0`); the two listeners' `shutdown_timeout` (F-314) and `fd` (F-413); the stop's drain's `timeout` (`intake_drain`, F-335), which bounds the queue's drain's call too (F-340) and the remote runs' drain's wait (F-354); the `Registry`'s `follow`, its next read while a turn is in flight, at most 60 s (F-731) | each part's; `follow` 1 s |
 | `remedies`, `remedy_bound` | the healer's allow-list and its caps' window | the healer's acts, 1 h |
 | `viewer` | every viewer's `{columns, rows}`, handed to `Sessions` and `Recoveries` alike (F-190) | `{200, 50}` |
 | `press_see` | ms each read of a dialog press or a typed write waits for the screen to show its keys: the tree's `Inlet`'s `see:`, set there alone: every bound that waits on a press is derived from the `Inlet`'s (F-242, F-245) | 10 s |
