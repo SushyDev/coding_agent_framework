@@ -356,7 +356,8 @@ defmodule CodingAgentFramework.Services do
   @doc """
   Restarts service `name`, for its owner or the owner's parent: its restart count goes up, it
   ends as `stop/4` ends it, then starts again with its own sync, with `start/5`'s options.
-  Answers the row, `running`.
+  Answers the row, `running`; or `{:refused, {:cut, taken}}` when a settle or a stop took the
+  row while the old program ended, so nothing started.
   """
   @spec restart(GenServer.server(), String.t(), String.t(), keyword) ::
           {:ok, map} | {:refused, term} | {:unknown, term}
@@ -1250,13 +1251,24 @@ defmodule CodingAgentFramework.Services do
          grace = max(until - now(), 0),
          :ok <-
            end_of(Holder.Process.end_held(ctx.procs, ctx.name, record(row), grace, group: true)) do
-      put(services, row.name, after_end(row))
+      after_end(services, row)
     end
   end
 
-  # A restart's end leaves the row asked, for its start.
-  defp after_end(%{state: "restarting"}), do: %{state: "asked", pid: nil, started: nil}
-  defp after_end(_), do: @ended
+  # A restart's end leaves the row asked, for its start, only while the row is still the
+  # restart's. A settle or a stop that took it while the old program ended is the answer,
+  # `{:refused, {:cut, taken}}`, never written over: that once started a program no one owned
+  # (F-732).
+  defp after_end(services, %{state: "restarting"} = row) do
+    asked = %{state: "asked", pid: nil, started: nil}
+
+    case put(services, row.name, asked, %{state: "restarting"}) do
+      {:refused, {:changed, taken}} -> {:refused, {:cut, taken}}
+      other -> other
+    end
+  end
+
+  defp after_end(services, row), do: put(services, row.name, @ended)
 
   # One signal to the group the row's record leads; a row with no record has nothing to signal.
   defp send_end(_ctx, %{pid: nil}, _signal), do: :ok
@@ -1619,8 +1631,19 @@ defmodule CodingAgentFramework.Services do
 
   defp settle_row(_s, _ctx, %{state: "running"}), do: :ok
 
+  # A swap under way holds its row: its follow's own call ends the old program and starts the
+  # new one. Only a row no live follow holds was cut (`Follow.tla`'s `Settle`). Ending it here
+  # cleared its owner under the swap (F-732).
+  defp settle_row(s, ctx, %{state: "restarting", claim: claim} = row) when is_binary(claim) do
+    if Enum.any?(Map.keys(s.claims), &(claim_of(&1) == claim)),
+      do: :ok,
+      else: settle_end(s, ctx, row)
+  end
+
+  defp settle_row(s, ctx, row), do: settle_end(s, ctx, row)
+
   # A restart a restart cut is ended, not started again; KILL once the end's grace has passed.
-  defp settle_row(s, ctx, row) do
+  defp settle_end(s, ctx, row) do
     signal = if now() < (row.end_until || 0), do: "TERM", else: "KILL"
 
     with :ok <- end_forward_of(ctx, row),
