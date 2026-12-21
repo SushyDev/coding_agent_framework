@@ -73,7 +73,10 @@ defmodule CodingAgentFramework.RepoActs do
   an act's group when its task dies), `env` (`{name, value}` pairs, the whole environment of
   the fetch, which reaches the remote: the tree gives the tool home's and `PATH`), and optionally `role` (a caller's name to `"operator"`,
   `"main"` or `"delegate"`), `project` (a caller's name to its project, or nil) and `clock`
-  (ms). A `remote_branch` git's `check-ref-format` refuses stops the start.
+  (ms). A `remote_branch` git's `check-ref-format` refuses stops the start with
+  `{:bad_remote_branch, branch}`. The check runs within the repo's `timeout`: past it, the start
+  stops with `{:unknown, {:timeout, ms}}`, and on any other exit with `{:unknown, {:git_failed,
+  "check-ref-format", status, last_line}}`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -124,7 +127,7 @@ defmodule CodingAgentFramework.RepoActs do
 
     with :ok <- Spec.check(%{name => repo}),
          {:ok, paths} <- Programs.take(programs, [:git, :env]),
-         :ok <- ref_format(programs.host, paths, repo.remote_branch),
+         :ok <- ref_format(programs.host, paths, repo),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)),
          {:ok, tasks} <- Task.Supervisor.start_link() do
       {:ok,
@@ -146,17 +149,29 @@ defmodule CodingAgentFramework.RepoActs do
        }}
     else
       {:refused, why} -> {:stop, why}
+      {:unknown, _} = why -> {:stop, why}
       {:error, why} -> {:stop, why}
     end
   end
 
-  # git's own rule for a branch's name, so `origin/<remote_branch>` names one ref.
-  defp ref_format(host, paths, branch) do
+  # git's own rule for a branch's name, so `origin/<remote_branch>` names one ref. git refuses a
+  # name with its `die` status, 128. A check past its bound, or any other exit, has not judged
+  # the name, so it is not a bad branch.
+  defp ref_format(host, paths, %{remote_branch: branch, timeout: timeout}) do
     words = Shell.git_env() ++ [paths.git, "check-ref-format", "--branch", branch]
 
-    case Shell.run(host, paths.env, words, timeout: 10_000) do
-      {:ok, %{status: 0}} -> :ok
-      _ -> {:refused, {:bad_remote_branch, branch}}
+    case Shell.run(host, paths.env, words, timeout: timeout, max_output: @output_max) do
+      {:ok, %{status: 0}} ->
+        :ok
+
+      {:ok, %{status: 128}} ->
+        {:refused, {:bad_remote_branch, branch}}
+
+      {:ok, %{status: status, output: out}} ->
+        {:unknown, {:git_failed, "check-ref-format", status, last_line(out)}}
+
+      other ->
+        other
     end
   end
 
@@ -431,9 +446,10 @@ defmodule CodingAgentFramework.RepoActs do
     end
   end
 
-  # An abort with nothing to abort exits non-zero; only a command that did not end counts.
+  # An abort with nothing to abort exits with git's `die` status, 128. Any other exit, such as a
+  # signal's, did not say there was nothing to abort, so it ends the turn.
   defp tried({:ok, _}), do: :ok
-  defp tried({:refused, {:git_failed, _, _, _}}), do: :ok
+  defp tried({:refused, {:git_failed, _, 128, _}}), do: :ok
   defp tried(other), do: other
 
   defp origin(s), do: "origin/" <> s.repo.remote_branch
