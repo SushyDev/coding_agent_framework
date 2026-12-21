@@ -6035,7 +6035,7 @@ the classes it adds to the fixed ones, or to `all`. The default is:
 
 | Role | Urgent by default | Why |
 |---|---|---|
-| `main` | the fixed classes, `stall`, `wait`, `push` | the list the operator decided, plus its own waits |
+| `main` | the fixed classes, `stall`, `wait`, `push`, `report` | the list the operator decided: a report is when the main lands the unit, so it wakes at once unless the app lists it as quiet |
 | `delegate` and `default` | `all` | a delegate gets few rows, nearly all its parent's or its own waits |
 
 The framework's other rows and their classes:
