@@ -8,11 +8,16 @@ defmodule CodingAgentFramework.Intake.Drain do
   request open, and stops at once whatever its own bound. It traps exits, so `terminate/2` runs
   when its supervisor stops it.
 
-  When it starts it calls `Intake.reopen/1`: a drain that ran because the listener restarted
-  ends with that restart.
+  Right after it starts it calls `Intake.reopen/1`: a drain that ran because the listener
+  restarted ends with that restart. The call runs in `handle_continue/2`, not in `init/1`
+  (F-721), so an `Intake` that is slow to answer under load never fails the tree's start. A
+  reopen that timed out stays in the `Intake`'s mailbox and runs when read; any answer other
+  than `{:ok, :open}` is logged.
 
-  Options: `intake:` (the `Intake`) and `timeout:` (ms the drain waits for the plug's writes,
-  2,000 by default). The supervisor's `shutdown` for it must be above `timeout:`.
+  Options: `intake:` (the `Intake`), `timeout:` (ms the drain waits for the plug's writes, and
+  ms the reopen's call waits, 2,000 by default) and `notify:` (called with `{:reopen, outcome}`,
+  the reopen's answer, once it is known; by default nothing). The supervisor's `shutdown` for
+  it must be above `timeout:`.
 
       children = [
         {CodingAgentFramework.Intake, db: "/srv/caf/intake.db", host: "laptop", name: MyApp.Intake},
@@ -40,12 +45,25 @@ defmodule CodingAgentFramework.Intake.Drain do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
-    intake = Keyword.fetch!(opts, :intake)
 
-    case Intake.reopen(intake) do
-      {:ok, :open} -> {:ok, %{intake: intake, timeout: Keyword.get(opts, :timeout, @timeout)}}
-      other -> {:stop, {:reopen, other}}
-    end
+    s = %{
+      intake: Keyword.fetch!(opts, :intake),
+      timeout: Keyword.get(opts, :timeout, @timeout),
+      notify: Keyword.get(opts, :notify, fn _ -> :ok end)
+    }
+
+    {:ok, s, {:continue, :reopen}}
+  end
+
+  @impl true
+  def handle_continue(:reopen, s) do
+    outcome = Intake.reopen(s.intake, timeout: s.timeout)
+
+    if outcome != {:ok, :open},
+      do: Logger.warning("caf: the intake's reopen at a start: #{inspect(outcome)}")
+
+    s.notify.({:reopen, outcome})
+    {:noreply, s}
   end
 
   @impl true

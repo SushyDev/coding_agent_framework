@@ -424,8 +424,8 @@ defmodule CodingAgentFramework.Scheduler do
   def drain(scheduler, opts \\ []), do: call(scheduler, :drain, opts)
 
   @doc """
-  Ends a drain: requests queue again. `CodingAgentFramework.Scheduler.Drain` calls it when it
-  starts, so a drain whose stop was a restart of the parts after the `Scheduler` ends with it.
+  Ends a drain: requests queue again. `CodingAgentFramework.Scheduler.Drain` calls it right
+  after it starts, outside its `init/1` (F-721), so a drain whose stop was a restart of the parts after the `Scheduler` ends with it.
   Answers `{:ok, :open}`.
   """
   @spec reopen(GenServer.server(), keyword) :: {:ok, :open} | {:refused, term} | {:unknown, term}

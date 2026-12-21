@@ -915,8 +915,58 @@ defmodule CodingAgentFramework.SchedulerTest do
     assert {:refused, {:stopping, nil}} =
              Scheduler.request(s, req("r3", :delegate, %{"seat" => 1}))
 
-    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000})
+    test = self()
+    start_supervised!({Scheduler.Drain, scheduler: s, timeout: 1_000, notify: &send(test, &1)})
+    assert_receive {:reopen, {:ok, :open}}, 5_000
     assert {:queued, _} = Scheduler.request(s, req("r4", :delegate, %{"seat" => 1}))
+  end
+
+  # F-721: at a start under load the `Scheduler`'s first check asks each lease's owner, and the
+  # drain's reopen waits behind it. The drain's child starts anyway, and the tree with it: its
+  # reopen runs after its start, a caller meanwhile reads an explicit timeout, and once the
+  # check ends the `Scheduler` answers and the reopen has run.
+  test "the drain's child starts while its Scheduler's first check outlasts the reopen's bound",
+       ctx do
+    test = self()
+    first = start(ctx.opts)
+    {:ok, _} = Scheduler.request(first, req("held", :delegate, %{"seat" => 1}))
+    :ok = stop_supervised(Scheduler)
+
+    # Only the first ask stalls: the check asks a reclaimed live lease again as monitored.
+    {:ok, gate} = Agent.start_link(fn -> :stall end)
+
+    stalled = fn key ->
+      case Agent.get_and_update(gate, &{&1, :pass}) do
+        :pass ->
+          :live
+
+        :stall ->
+          send(test, {:asked, key, self()})
+
+          receive do
+            :go -> :live
+          after
+            10_000 -> :live
+          end
+      end
+    end
+
+    s = start(ctx.opts, holders: %{"work" => stalled})
+    assert_receive {:asked, "held", ^s}, 5_000
+
+    drain =
+      start_supervised!({Scheduler.Drain, scheduler: s, timeout: 100, notify: &send(test, &1)})
+
+    assert_receive {:reopen, {:unknown, {:timeout, 100}}}, 5_000
+    assert Process.alive?(drain)
+
+    assert {:unknown, {:timeout, 100}} =
+             Scheduler.request(s, req("r1", :delegate, %{"seat" => 1}), timeout: 100)
+
+    send(s, :go)
+    # The late ask is answered `caller_gone` and writes no row; a new one queues behind "held".
+    assert {:queued, %{id: "r2"}} = Scheduler.request(s, req("r2", :delegate, %{"seat" => 1}))
+    assert [] = Enum.filter(Scheduler.leases(s), &(&1.request_id == "r1"))
   end
 
   # F-412, `Schedule.tla`'s Place and KeepsOrder: a request asked again after a stop carries
