@@ -1916,7 +1916,9 @@ defmodule CodingAgentFramework do
              follow: fn -> pid.(:runs_follow) end,
              # The instance's sync bounds, a first sync's apart (F-711).
              sync_timeout: c.sync_bound.usual,
-             first_sync_timeout: c.sync_bound.first
+             first_sync_timeout: c.sync_bound.first,
+             # The longest `caf-run --timeout` a run may name (F-734).
+             max_timeout: c.run_timeout_bound
            ] ++ runs_pool(w)
 
          opts = [intake: pid.(:intake), secret: w.secret, runs: runs]

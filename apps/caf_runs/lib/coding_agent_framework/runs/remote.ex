@@ -25,7 +25,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     * a newline every `beat:` ms with nothing else to send, whose failed write is how a wrapper
       gone is found;
     * the end, only once the log was read to its end (`WholeStream`): `ended exit <code>`,
-      `ended timeout` (the host ended the job at its timeout), `ended unknown <reason>`
+      `ended timeout <seconds>` (the host ended the job at its run timeout, F-734), `ended unknown <reason>`
       (`stopping` at a stop, below), or a
       refusal, `refused <reason> <time | ->`, when nothing ran.
 
@@ -212,7 +212,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       st = %{conn: conn, jobs: jobs, id: run, run: run, host: ask.host, job: job, pool: nil}
       st = Map.merge(st, %{beat: now() + opts.beat, fallback: fallback, drain: drain, ref: ref})
       st = Map.merge(st, %{deadline: now() + ask.wait, wait: ask.wait, ask: ask})
-      st = Map.put(st, :follow, follower(opts))
+      st = Map.merge(st, %{follow: follower(opts), timeout: run_timeout(ask, opts)})
 
       conn =
         case next(st) do
@@ -266,7 +266,7 @@ defmodule CodingAgentFramework.Runs.Remote do
       [_ | _] = rows ->
         if Enum.all?(rows, &(&1.state in ~w(interrupted refused))),
           do: {:ok, Enum.max(Enum.map(rows, &nth(st.run, &1.id))) + 1},
-          else: {:end, end_line(st.jobs, st.run, exists(st))}
+          else: {:end, end_line(st, st.run, exists(st))}
 
       {:unknown, why} ->
         {:end, "unknown #{Runs.Plug.word(why)}"}
@@ -291,7 +291,7 @@ defmodule CodingAgentFramework.Runs.Remote do
     {id, where, run_opts} =
       case st.pool do
         nil ->
-          {st.id, where, [timeout: opts.remote_timeout, lease: lease, lease_wait: st.wait]}
+          {st.id, where, [timeout: st.timeout, lease: lease, lease_wait: st.wait]}
 
         pool ->
           lease = Map.merge(lease, %{where: :pool, needs: pool.needs, key: pool.key})
@@ -299,8 +299,7 @@ defmodule CodingAgentFramework.Runs.Remote do
           # does, and the next job's request under the key takes it.
           lease = Map.put(lease, :place, st.ask[:place_key])
           left = max(st.deadline - now(), 1)
-          timeout = Map.get(opts, :pool_timeout, opts.remote_timeout)
-          more = [timeout: timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
+          more = [timeout: st.timeout, lease: lease, lease_wait: left, run: pool.run, db: pool.db]
           # F-619: a grant on the workstation is held as the wrapper's local run is.
           more = [local: {"run", st.ask.holder}] ++ more
           read = Map.get(opts, :lease_read)
@@ -509,7 +508,7 @@ defmodule CodingAgentFramework.Runs.Remote do
         drained(st, opts, "ended exit #{code}#{fetched(e)}")
 
       {:unknown, {:timeout, e}} ->
-        drained(st, opts, "ended timeout#{fetched(e)}")
+        drained(st, opts, "ended timeout #{seconds(st.timeout)}#{fetched(e)}")
 
       {:unknown, :dropped} ->
         done(st, "ended unknown dropped")
@@ -732,16 +731,28 @@ defmodule CodingAgentFramework.Runs.Remote do
 
   # The run's end, its job's row as `Jobs.result/2` reads it: the newest grant's end, read late,
   # so nothing is fetched.
-  defp result(st), do: done(st, end_line(st.jobs, st.pool.run, "ended unknown no_result"))
+  defp result(st), do: done(st, end_line(st, st.pool.run, "ended unknown no_result"))
 
-  defp end_line(jobs, run, none) do
-    case Jobs.result(jobs, run) do
+  defp end_line(st, run, none) do
+    case Jobs.result(st.jobs, run) do
       {:ok, %{state: "exited", code: code}} -> "ended exit #{code} fetch not_fetched"
-      {:ok, %{state: "timedout"}} -> "ended timeout fetch not_fetched"
+      {:ok, %{state: "timedout"}} -> "ended timeout #{seconds(st.timeout)} fetch not_fetched"
       {:ok, %{state: state}} -> "ended unknown #{state}"
       _ -> none
     end
   end
+
+  # F-734: the job's run timeout, the wrapper's `--timeout` when it named one, else the plug's
+  # default for where the run goes. `Jobs.run/6` ends the job at it on its host.
+  defp run_timeout(%{timeout: ms}, _opts) when is_integer(ms), do: ms
+  # A pool run's ask holds its entry's pool map (`Runs.Plug`), a host run's `false`.
+  defp run_timeout(%{pool: pool}, opts) when is_map(pool),
+    do: Map.get(opts, :pool_timeout, opts.remote_timeout)
+
+  defp run_timeout(_ask, opts), do: opts.remote_timeout
+
+  # Whole seconds, rounded up, as the end line names a run timeout.
+  defp seconds(ms), do: div(ms + 999, 1000)
 
   # What `Jobs` brought back of the paths named (F-304): `done`, `none` (none named), or
   # `not_fetched` with why (a conflict, or a fetch cut).

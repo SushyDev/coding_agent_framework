@@ -810,6 +810,14 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(restart_wait: bad) == {:refused, {:bad, :restart_wait}})
   end
 
+  test "run_timeout_bound: the longest caf-run --timeout, a day by default (F-734)" do
+    assert {:ok, %Config{run_timeout_bound: 86_400_000}} = new([])
+    assert {:ok, %Config{run_timeout_bound: 14_400_000}} = new(run_timeout_bound: 14_400_000)
+
+    for bad <- [0, -1, :infinity, 1.5e7, "1"],
+        do: assert(new(run_timeout_bound: bad) == {:refused, {:bad, :run_timeout_bound}})
+  end
+
   test "sync_bound: a run's sync bounds, a first sync's longer, each bounded (F-711)" do
     assert {:ok, %Config{sync_bound: %{usual: 60_000, first: 240_000}}} = new([])
     bound = %{usual: 30_000, first: 120_000}
