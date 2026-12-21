@@ -66,7 +66,7 @@ defmodule CodingAgentFramework.TurnCosts do
               cache_write subagent chain cause_kind cause_id tools agent parent project branch
               worktree partial written_at)a
   @sums ~w(input output cache_read cache_write)a
-  @keys ~w(agent parent project account model branch cause_kind chain tool day hour)a
+  @keys ~w(agent parent project account model branch cause_kind message_kind chain tool day hour)a
   @filters ~w(agent agents project account model branch cause_kind tool subagent from until
               include group_by limit next)a
   @limit 100
@@ -242,8 +242,8 @@ defmodule CodingAgentFramework.TurnCosts do
   next}}`: each group `%{key: %{…}, turns, input, output, cache_read, cache_write,
   result_bytes, shared_turns}`, the most tokens first; `totals` the same sums over every turn
   the filters take. With no `group_by`, `rows:` in place of `groups:`: the rows themselves,
-  newest first, each with its `result_bytes` and, for a `message` cause, `message_kind`, the
-  delivered row's `kind` in `messages`. `partial` is true when a row the filters take was
+  newest first, each with its `result_bytes` and `message_kind`: for a `start` or `message`
+  cause, the delivered row's `kind` in `messages`, else nil, and a group key too. `partial` is true when a row the filters take was
   read by a bounded first read: turns before its cut are not counted. `next` is an opaque
   cursor for the next page, nil on the last.
 
@@ -335,12 +335,12 @@ defmodule CodingAgentFramework.TurnCosts do
   defp answer(db, tables, q) do
     if "turn_costs" in tables do
       {where, args} = where(q)
-      base = base(where)
+      base = base(where, tables)
       totals = totals(db, base, args)
 
       body =
         if q.group_by == [],
-          do: rows(db, tables, base, args, q),
+          do: rows(db, base, args, q),
           else: groups(db, base, args, q)
 
       Map.merge(body, %{totals: totals, partial: totals.partial})
@@ -352,9 +352,17 @@ defmodule CodingAgentFramework.TurnCosts do
     end
   end
 
-  # Each turn the filters take, with its tool count and the bytes of its results.
-  defp base(where) do
-    "WITH base AS (SELECT t.*, " <>
+  # Each turn the filters take, with its tool count, the bytes of its results, and the kind in
+  # `messages` of the row its `start` or `message` cause names (F-736): read there, never copied.
+  defp base(where, tables) do
+    kind =
+      if "messages" in tables,
+        do:
+          "(SELECT m.kind FROM messages m WHERE t.cause_kind IN ('start', 'message') " <>
+            "AND m.uuid = t.cause_id ORDER BY m.id DESC LIMIT 1)",
+        else: "NULL"
+
+    "WITH base AS (SELECT t.*, #{kind} AS message_kind, " <>
       "(SELECT count(DISTINCT x.name) FROM turn_tools x WHERE #{same("x")}) AS ntools, " <>
       "(SELECT sum(x.result_bytes) FROM turn_tools x WHERE #{same("x")}) AS rbytes " <>
       "FROM turn_costs t WHERE #{where}) "
@@ -513,7 +521,7 @@ defmodule CodingAgentFramework.TurnCosts do
   defp key_sql(:hour), do: "strftime('%Y-%m-%dT%H', b.at / 1000, 'unixepoch')"
   defp key_sql(key), do: "b.#{key}"
 
-  defp rows(db, tables, base, args, q) do
+  defp rows(db, base, args, q) do
     {after_sql, after_args} =
       case q.next do
         %{"at" => at, "id" => id} ->
@@ -526,18 +534,11 @@ defmodule CodingAgentFramework.TurnCosts do
           {"", []}
       end
 
-    kind =
-      if "messages" in tables,
-        do:
-          "(SELECT m.kind FROM messages m WHERE b.cause_kind = 'message' AND m.uuid = b.cause_id " <>
-            "ORDER BY m.id DESC LIMIT 1)",
-        else: "NULL"
-
     columns = Enum.map_join(@columns, ", ", &"b.#{&1}")
 
     sql =
       base <>
-        "SELECT #{columns}, b.rbytes, #{kind} FROM base b#{after_sql} " <>
+        "SELECT #{columns}, b.rbytes, b.message_kind FROM base b#{after_sql} " <>
         "ORDER BY coalesce(b.at, 0) DESC, b.id DESC LIMIT #{q.limit + 1}"
 
     found =

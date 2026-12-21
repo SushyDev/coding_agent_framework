@@ -690,11 +690,13 @@ defmodule CodingAgentFramework.MCP do
       description:
         "Read-only: the tokens each turn cost (input, output, cache_read, cache_write), no prices. " <>
           "A main reads only its own project's turns; a delegate may not read. " <>
-          "Filters: agent, agents, project, account, model, branch, cause_kind (start, message, wake, " <>
-          "operator, subagent, unknown), tool, subagent, from and until (ms). include: \"delegates\" " <>
+          "Filters: agent, agents, project, account, model, branch, cause_kind (what woke the turn: " <>
+          "start, message, wake, operator, operator_pasted, hook, task, peer, compact, subagent, " <>
+          "unknown), tool, subagent, from and until (ms). include: \"delegates\" " <>
           "adds every agent under agent or agents. group_by: any of agent, parent, project, account, " <>
-          "model, branch, cause_kind, chain, tool, day, hour; by tool a turn counts once per tool, " <>
-          "its tokens never split, and shared_turns counts those with more than one. Without " <>
+          "model, branch, cause_kind, message_kind (the messages row a start or message names: " <>
+          "brief, resume, msg, reply, notice, answer, ...), chain, tool, day, hour; by tool a turn " <>
+          "counts once per tool, its tokens never split, and shared_turns counts those with more than one. Without " <>
           "group_by, the rows, newest first. limit (default 100, at most 1000) and next (a cursor).",
       inputSchema: %{
         type: "object",
@@ -2572,7 +2574,8 @@ defmodule CodingAgentFramework.MCP do
   # delegate or a name the tree does not hold, reads only its own subtree.
   @cost_keys ~w(agent agents project account model branch cause_kind tool subagent from until
                 include group_by limit next)
-  @cost_groups ~w(agent parent project account model branch cause_kind chain tool day hour)
+  @cost_groups ~w(agent parent project account model branch cause_kind message_kind chain tool
+                  day hour)
   @cost_atoms Map.new(@cost_keys ++ @cost_groups, &{&1, String.to_atom(&1)})
 
   # The tool's JSON arguments as `TurnCosts.read/2`'s query: only known keys become atoms.
