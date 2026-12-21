@@ -990,7 +990,8 @@ defmodule CodingAgentFramework.Services do
          {:ok, _} <- Held.ready(ctx, row.worktree, ready ++ opts, refused),
          until = now() + within(opts, :start_timeout, 5_000),
          fields = %{state: "starting", start_until: until, fwd: nil, opens: 0},
-         {:ok, _} <- put(services, row.name, fields) do
+         {:ok, _} <- put(services, row.name, fields),
+         :ok <- Held.starting(ctx, &started(services, row.name, &1, opts)) do
       args = ["caf-service", ctx.log, ctx.path, ctx.programs.paths.wc, ctx.from]
       held = Held.hold(ctx, @wrapper, args, row.argv, program_env(row), lowered(ctx, row))
 

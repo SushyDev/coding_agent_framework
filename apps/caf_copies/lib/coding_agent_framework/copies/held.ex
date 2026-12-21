@@ -203,8 +203,9 @@ defmodule CodingAgentFramework.Copies.Held do
 
   @doc """
   Takes the copy's turn, syncs it from `worktree`, makes the program's directory on the host
-  and removes the files named in `:clear`, then marks the start as being sent. Answers the
-  sync's `{:ok, %{record: record, files: n}}`. Each refusal of the take, the sync or the
+  and removes the files named in `:clear`. Answers the sync's `{:ok, %{record: record, files:
+  n}}`, the turn `synced`: the caller marks the start with `starting/2` once its own row says
+  so (F-746). Each refusal of the take, the sync or the
   directory is handed to `refused` first, which marks the caller's row; a refused directory
   gives the turn back. Options: `:sync_timeout` (60 s), `:lock_wait` (30 s), `:reaper` and
   `:fetch` for the sync; `:clear`, paths on the host.
@@ -251,8 +252,24 @@ defmodule CodingAgentFramework.Copies.Held do
          {:ok, synced} <- refuse(refused, sync(ctx, ctx.copy, worktree, sync_opts)),
          :ok <- setups(ctx, Enum.map(beside, & &1.name), opts, refused),
          :ok <- prepare(ctx, Keyword.get(opts, :clear, []), refused),
-         :ok <- Copies.starting(ctx.copies, ctx.copy, ctx.run),
          do: {:ok, Map.put(synced, :evict, evicted)}
+  end
+
+  @doc """
+  Marks the copy's turn as a start being sent (F-746, `Copy.tla`'s `StartingBeforeRow`), once
+  the caller's row says `starting`, just before `hold/6`. `Copies` keeps such a turn at its
+  holder's end, for the row's settle from the host, so a row that ends before it says
+  `starting` must never leave its turn marked: it owes no settle, and nothing would give the
+  turn back. Answers `:ok`. A mark refused or unknown sends nothing: the start is settled as
+  refused `{:start, {:turn, why}}` through `write`, the turn goes back, and it answers what
+  `write` answers.
+  """
+  @spec starting(ctx, (term -> term)) :: :ok | term
+  def starting(ctx, write) do
+    case Copies.starting(ctx.copies, ctx.copy, ctx.run) do
+      :ok -> :ok
+      {_kind, why} -> write_and_give_back(ctx, {:refused, {:start, {:turn, why}}}, write)
+    end
   end
 
   # The bound of each tree's sync in this run. The turn is taken, so no other sync of the group

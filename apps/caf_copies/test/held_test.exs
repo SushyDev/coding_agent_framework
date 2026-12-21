@@ -62,10 +62,14 @@ defmodule CodingAgentFramework.Copies.HeldTest do
     ctx
   end
 
+  # Ready, then the start marked, as a caller does once its row says `starting`.
   defp ready(c, ctx) do
     test = self()
     opts = [sync_timeout: 10_000, lock_wait: 5_000]
-    Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1}))
+
+    with {:ok, _} = ready <- Held.ready(ctx, c.wt, opts, &send(test, {:refused, &1})),
+         :ok <- Held.starting(ctx, write()),
+         do: ready
   end
 
   # The program prints the synced file into the copy, then waits. Its `$0` names the test's own
@@ -121,6 +125,37 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       assert %{state: "free", holder: nil} = turn(c)
       refute_received {:refused, _}
     end
+  end
+
+  # F-746: the field's turn stayed `starting` for days, its job interrupted before its row left
+  # `asked`. Ready leaves the turn `synced`, so a caller that ends before marking it frees it.
+  test "StartingBeforeRow: a caller that ends after ready, before its start, frees the turn", c do
+    ctx = context(c, "box", "s6")
+    me = self()
+    opts = [sync_timeout: 10_000, lock_wait: 5_000]
+
+    caller =
+      spawn(fn ->
+        send(me, {:ready, Held.ready(ctx, c.wt, opts, fn _ -> :ok end)})
+        receive do: (:never -> :ok)
+      end)
+
+    assert_receive {:ready, {:ok, _}}, scaled(15_000)
+    assert %{state: "synced", holder: "run:s6"} = turn(c)
+    Process.exit(caller, :kill)
+    where = %{host: "box", project: "p", name: "w"}
+    assert {:ok, :free} = Copies.await_free(c.copies, where, scaled(5_000))
+    assert {:ok, :taken} = Copies.take(c.copies, ctx.copy, "next")
+  end
+
+  test "a mark refused settles the start as refused, and the turn goes back", c do
+    ctx = context(c, "box", "s7")
+    assert {:ok, _} = Held.ready(ctx, c.wt, [sync_timeout: 10_000, lock_wait: 5_000], & &1)
+    assert :ok = Held.starting(ctx, write())
+    # Marked twice: the turn no longer reads `synced`, so nothing is sent.
+    assert {:ok, :settled} = Held.starting(ctx, write())
+    assert_received {:wrote, {:refused, {:start, {:turn, {:turn, "run:s7", "starting"}}}}}
+    assert %{state: "free"} = turn(c)
   end
 
   test "NoUntrackedProcess: a start whose reply was cut is read on the host after its deadline",
@@ -291,7 +326,7 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       assert File.read!(Path.join([sibling, "..", "app_alpha", "a.txt"])) == "one\n"
       assert File.ls!(group) |> Enum.sort() == ["app_alpha", "lib_beta", "lib_gamma"]
       # One turn for the group, the run's until its start is settled; no row per sibling.
-      assert %{state: "starting", holder: "run:b1"} = turn(c)
+      assert %{state: "synced", holder: "run:b1"} = turn(c)
       assert Enum.map(Copies.turns(c.copies), & &1.name) == ["w"]
       refute_received {:refused, _}
     end
@@ -304,8 +339,8 @@ defmodule CodingAgentFramework.Copies.HeldTest do
       # The first still holds its group's turn when the second syncs the same sibling.
       assert {:ok, _} = ready_beside(c, one, [a])
       assert {:ok, _} = ready_beside(c, two, [a])
-      assert %{state: "starting", holder: "run:b2"} = row(c, "w1")
-      assert %{state: "starting", holder: "run:b3"} = row(c, "w2")
+      assert %{state: "synced", holder: "run:b2"} = row(c, "w1")
+      assert %{state: "synced", holder: "run:b3"} = row(c, "w2")
       refute Path.dirname(one.path) == Path.dirname(two.path)
 
       for ctx <- [one, two] do
