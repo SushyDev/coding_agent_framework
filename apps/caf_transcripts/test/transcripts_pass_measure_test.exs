@@ -57,11 +57,73 @@ defmodule CodingAgentFramework.TranscriptsPassMeasureTest do
 
     for n <- 1..@grown, do: File.write!(Path.join(dir, "s#{n}.jsonl"), line(n, 9), [:append])
     {grown, {:ok, %{failed: []}}} = ms(fn -> Transcripts.read(t, :known, long) end)
+
+    # Is a named read slow by its own file, or by the reader's queue? One unchanged session of
+    # 20 MB beside a small one, each read alone, and the small one sent behind a pass.
+    big = Path.join(dir, "big.jsonl")
+    chunk = IO.iodata_to_binary(Enum.map(1..1000, &line(0, &1)))
+    File.write!(big, List.duplicate(chunk, div(20_000_000, byte_size(chunk))))
+    bigs = [{"work", "big", big}]
+    {:ok, %{failed: []}} = Transcripts.read(t, bigs, long)
+    small = [hd(sessions)]
+    alone = median(fn -> Transcripts.read(t, small, long) end)
+    big_read = median(fn -> Transcripts.read(t, bigs, long) end)
+    text = median(fn -> Transcripts.text(t, "work", "big", 0, long) end)
+    behind = behind_pass(t, small, long)
     %{load: load} = read_load!()
 
     IO.puts(
       "F-743 measure at load #{load}: first read #{first} ms; pass, none changed: " <>
-        "#{Enum.join(idle, ", ")} ms; pass, #{@grown} grown: #{grown} ms"
+        "#{Enum.join(idle, ", ")} ms; pass, #{@grown} grown: #{grown} ms; " <>
+        "named read alone #{alone} ms, of 20 MB unchanged #{big_read} ms, " <>
+        "text of 20 MB #{text} ms, behind a pass #{behind} ms"
     )
+  end
+
+  # The median of five runs of a read that answers `{:ok, _}`.
+  defp median(read) do
+    runs =
+      for _ <- 1..5 do
+        {took, {:ok, _}} = ms(read)
+        took
+      end
+
+    Enum.at(Enum.sort(runs), 2)
+  end
+
+  # A named read queued right behind a pass: the reader is held, the pass's call and then the
+  # read's are in its mailbox in that order, and the time is from its release to the answer.
+  defp behind_pass(t, small, long) do
+    :ok = :sys.suspend(t)
+    pass = Task.async(fn -> Transcripts.read(t, :known, long) end)
+    queued(t, 1)
+    read = Task.async(fn -> {Transcripts.read(t, small, long), now()} end)
+    queued(t, 2)
+    released = now()
+    :ok = :sys.resume(t)
+    {:ok, _} = Task.await(pass, 3_000_000)
+    {{:ok, _}, answered} = Task.await(read, 3_000_000)
+    answered - released
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
+  # Waits, at most about 5 s, until the reader's mailbox holds `n` calls.
+  defp queued(t, n, tries \\ 5000) do
+    {:message_queue_len, len} = Process.info(t, :message_queue_len)
+
+    cond do
+      len >= n ->
+        :ok
+
+      tries == 0 ->
+        flunk("the reader's mailbox never held #{n} calls")
+
+      true ->
+        receive do
+        after
+          1 -> queued(t, n, tries - 1)
+        end
+    end
   end
 end
