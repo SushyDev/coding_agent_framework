@@ -6,7 +6,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Copies, Grants, Services}
+  alias CodingAgentFramework.{Acts, Copies, Grants, Services}
 
   @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
 
@@ -54,6 +54,8 @@ defmodule CodingAgentFramework.Services.FollowTest do
     ]
 
     test = self()
+    acts_db = Path.join(dir, "acts.db")
+    acts = start_supervised!({Acts, db: acts_db, start_id: "s1", host: "test", instance: "a"})
 
     opts = [
       dir: Path.join(dir, "services"),
@@ -62,8 +64,13 @@ defmodule CodingAgentFramework.Services.FollowTest do
       workstation: "test",
       grants: Grants.new(fn -> tree end),
       ended: fn _ -> false end,
-      tell: fn owner, text -> send(test, {:told, owner, text}) end,
-      follow_env: @git_env
+      # The app's answer to a tell is the test's `tell` file, when there is one (F-732).
+      tell: fn owner, text ->
+        send(test, {:told, owner, text})
+        told_answer(dir)
+      end,
+      follow_env: @git_env,
+      acts: acts
     ]
 
     %{
@@ -72,9 +79,19 @@ defmodule CodingAgentFramework.Services.FollowTest do
       wt: wt,
       bash: bash,
       first: first,
+      acts: acts,
       services: start_supervised!({Services, opts})
     }
   end
+
+  defp told_answer(dir) do
+    case File.read(Path.join(dir, "tell")) do
+      {:ok, "refused"} -> {:refused, {:unknown_agent, "web-a"}}
+      _ -> :ok
+    end
+  end
+
+  defp untold(c), do: Acts.rows(c.acts, actor: "services", act: "untold")
 
   defp git!(dir, args) do
     {out, 0} =
@@ -131,6 +148,46 @@ defmodule CodingAgentFramework.Services.FollowTest do
 
     assert %{served: ^second, claim: nil} =
              Enum.find(Services.list(c.services), &(&1.name == "demo"))
+
+    assert {:ok, []} = untold(c)
+  end
+
+  # F-732: the app's refusal of a notice never reads as told.
+  test "SwapTold: a notice the app does not deliver is an untold act on the service", c do
+    assert {:ok, _} = start(c)
+    File.write!(Path.join(c.dir, "tell"), "refused")
+    second = merge(c.dev, "two")
+
+    assert {:ok, %{state: "running", served: ^second}} = Services.follow(c.services, "demo")
+    assert_received {:told, "web-a", "Service demo now serves " <> _}
+
+    assert {:ok, [act]} = untold(c)
+    assert %{target: "service:demo", outcome: "not_verified"} = act
+    assert act.reason =~ "unknown_agent" and act.detail =~ "now serves #{second}"
+  end
+
+  # F-732: a swap whose end has no answer is told as such; the row stands as it was, and the
+  # next follow takes the commit. Services' process is held still through the swap's first call.
+  test "SwapTold: a swap with no answer tells the owner so, and the next follow swaps", c do
+    assert {:ok, %{served: first, pid: pid}} = start(c)
+    second = merge(c.dev, "two")
+    File.write!(Path.join(c.dir, "hold"), "")
+    services = c.services
+    task = Task.async(fn -> Services.follow(services, "demo") end)
+    assert {:ok, _} = read_when(Path.join(c.dir, "prepared-#{second}"), "")
+
+    :ok = :sys.suspend(services)
+    File.rm!(Path.join(c.dir, "hold"))
+    assert_receive {:told, "web-a", text}, 30_000
+    :ok = :sys.resume(services)
+
+    assert text =~ "swap to #{second} answered {:unknown, {:services,"
+    assert {:unknown, {:services, _}} = Task.await(task, 30_000)
+
+    assert %{state: "running", served: ^first, pid: ^pid, claim: nil} =
+             Enum.find(Services.list(c.services), &(&1.name == "demo"))
+
+    assert {:ok, %{served: ^second}} = Services.follow(c.services, "demo")
   end
 
   test "FailKeepsServed: a failed prepare keeps the old commit served and tells the owner", c do

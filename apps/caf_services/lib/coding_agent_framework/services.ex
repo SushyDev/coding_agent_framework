@@ -179,7 +179,8 @@ defmodule CodingAgentFramework.Services do
   of one cue: after each write of a row it gets `%{topic: "services", ids: [name]}`.
 
   For services that follow a branch: `:tell`, a function of an owner and a text, which the app
-  delivers as a message (without it such a start is refused `{:follow, :no_tell}`);
+  delivers as a message and answers `:ok`, or its refusal or unknown, which `:acts` keeps as an
+  `untold` act (without it such a start is refused `{:follow, :no_tell}`);
   `:follow_env`, the variables the workstation's git fetch runs with (`{name, value}` pairs,
   none by default); and `:follow_poll` (ms), how often each settle wakes a following service
   whose follow is not under way (none by default: only `follow/3` wakes it). A follow needs
@@ -676,7 +677,10 @@ defmodule CodingAgentFramework.Services do
   is `{:refused, {:prepare, commit, reason}}` or `{:refused, {:not_descendant, commit}}`: the
   old commit stays served, the row's `failed` names the commit, and the owner is told with the
   tail of prepare's output. A start that fails after a good prepare is told too, and so is a
-  swap that succeeds, with the commit now served.
+  swap that succeeds, with the commit now served, and a swap with no answer (`{:unknown, _}`),
+  whose row the settle then runs, refuses or ends. Only a row a stop or an owner's end took
+  before the swap, `{:refused, {:changed, _}}`, tells no one. A tell that `:tell` does not
+  answer `:ok` is an act on the service, `untold`, with that answer and the text.
 
       Services.follow(services, "demo")
       #=> {:ok, %{name: "demo", state: "running", commit: "9f2c…", slot: "b", ...}}
@@ -752,36 +756,51 @@ defmodule CodingAgentFramework.Services do
   end
 
   # The old program ends, written as a restart into the new slot only while the row runs and
-  # holds this follow's claim; then the new one starts there.
+  # holds this follow's claim; then the new one starts there. The owner hears the swap's answer,
+  # whatever it is (`Follow.tla`'s `SwapTold`), save a row a stop or an owner's end took first:
+  # nothing started, and the stop's caller has its own answer (`EndHolds`).
   defp swap(services, config, row, next, opts) do
     fields = Map.put(Map.take(next, ~w(slot copy worktree served)a), :state, "restarting")
 
-    with {:ok, row} <- end_service(services, row, fields, opts, %{claim: row.claim}) do
-      case launch(services, row, opts) do
-        {:refused, why} = refused ->
-          tell(
-            config,
-            row.owner,
-            "Service #{row.name} did not start at #{row.served}: " <>
-              "#{inspect(why)}. It is stopped."
-          )
+    case end_service(services, row, fields, opts, %{claim: row.claim}) do
+      {:refused, {:changed, _}} = changed ->
+        changed
 
-          refused
+      {:ok, ended} ->
+        answer = launch(services, ended, opts)
+        {owner, text} = swapped(ended, answer)
+        tell(config, row.name, owner, text)
+        answer
 
-        {:ok, started} = ok ->
-          tell(config, started.owner, "Service #{row.name} now serves #{started.served}.")
-          ok
-
-        other ->
-          other
-      end
+      other ->
+        tell(config, row.name, row.owner, unanswered(row.name, next.served, other))
+        other
     end
+  end
+
+  # A started row's owner is the one it has now: an owner's end during the start may have handed
+  # it on. A refused start has stopped the row. An end or a start with no answer leaves the row
+  # for the settle, which runs, refuses or ends it (`Follow.tla`'s `SettleStart`).
+  defp swapped(_row, {:ok, started}),
+    do: {started.owner, "Service #{started.name} now serves #{started.served}."}
+
+  defp swapped(row, {:refused, why}) do
+    {row.owner,
+     "Service #{row.name} did not start at #{row.served}: #{inspect(why)}. It is stopped."}
+  end
+
+  defp swapped(row, other), do: {row.owner, unanswered(row.name, row.served, other)}
+
+  defp unanswered(name, commit, answer) do
+    "Service #{name}'s swap to #{commit} answered #{inspect(answer)}. " <>
+      "`services` shows its row as it stands."
   end
 
   # The commit is kept as failed, so no follow tries it again, and the owner hears why.
   defp failed(services, config, row, head, why) do
     with {:ok, row} <- put(services, row.name, %{failed: head}, %{claim: row.claim}) do
-      tell(config, row.owner, "Service #{row.name} still serves #{row.served}: " <> said(why))
+      text = "Service #{row.name} still serves #{row.served}: " <> said(why)
+      tell(config, row.name, row.owner, text)
       {:refused, why}
     end
   end
@@ -795,8 +814,18 @@ defmodule CodingAgentFramework.Services do
   defp said({:not_descendant, head}),
     do: "the branch's head #{head} does not descend from it, so it is not followed."
 
-  defp tell(_config, nil, _text), do: :ok
-  defp tell(config, owner, text), do: config.tell.(owner, text)
+  # A tell the app did not deliver, or one to a row with no owner, is an act on the service,
+  # `untold`, with the answer and the text, so a notice that never reached its owner is seen.
+  defp tell(config, name, owner, text) do
+    answer = if owner, do: config.tell.(owner, text), else: {:refused, :no_owner}
+
+    if answer != :ok and config.acts do
+      fields = [reason: answer, detail: %{owner: owner, text: text}]
+      Acts.record(config.acts, "services", "service:" <> name, :untold, :not_verified, fields)
+    end
+
+    answer
+  end
 
   # The slot's copy: its turn, its sync from the slot's checkout, then prepare in it; the turn
   # goes back after. A refusal of the sync or of the step has settled the turn already.
@@ -1547,6 +1576,7 @@ defmodule CodingAgentFramework.Services do
           do: name
 
     for name <- due, do: spawn(fn -> follow(services, name) end)
+
     %{s | polled: Map.merge(s.polled, Map.new(due, &{&1, at}))}
   end
 
