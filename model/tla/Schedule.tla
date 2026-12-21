@@ -361,6 +361,18 @@
 (* fails ReservesApart; NoRoomCheck (two slots, both kept) fails           *)
 (* OthersFindSlot.                                                         *)
 (*                                                                         *)
+(* A pool grant on this workstation is estimated as a local heavy run is   *)
+(* (F-747, shape "ReservesPool": a long local heavy run, two pool grants   *)
+(* this workstation takes, one short and one with no estimate, and a long  *)
+(* landing, on the same three slots). The grant reads a request as the     *)
+(* lease's row will say (TakenShort): short only by a short estimate of    *)
+(* its key, and long with no estimate. So a short pool grant here takes    *)
+(* the short slot, and the invariants of "Reserves" hold with the pool     *)
+(* grants among the runs. Breaks: PoolAlwaysLong (a pool grant here is     *)
+(* long whatever its estimate, as F-741 built it) fails ShortFindsSlot;    *)
+(* NoEstimateShort (a request with no estimate is taken as short) fails    *)
+(* ReservesApart.                                                          *)
+(*                                                                         *)
 (* Neither Claim nor Hold is instanced. A lease is not a claim: a claim is *)
 (* one per state of a target, acted on once while current, while a lease  *)
 (* is units of a resource counted against a capacity, held as long as a    *)
@@ -412,7 +424,7 @@ CONSTANTS
                       \* "Native", "Barred", "Drain", "Restart", "Gone"
                       \* "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                       \* "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                      \* "ReserveMain", "Reserves" or "ReservesLand"
+                      \* "ReserveMain", "Reserves", "ReservesLand" or "ReservesPool"
     QueueBound,       \* the most requests one class's queue holds
     MaxWait,          \* a queued request's deadline, in ticks
     MaxCrashes,       \* the most restarts of the scheduler in one behavior
@@ -468,14 +480,16 @@ Breaks == {
     "HoldsFullShare",     \* a waiting request holds a slot the reserve keeps it from taking (F-676)
     "TwoChecks",          \* a long run that is not a landing is not checked against both reserves (F-680)
     "LandingTakesShort",  \* a long landing does not read the short runs' reserve (F-680)
-    "NoRoomCheck"         \* the reserves may keep every slot: two slots, both kept (F-680)
+    "NoRoomCheck",        \* the reserves may keep every slot: two slots, both kept (F-680)
+    "PoolAlwaysLong",     \* a pool grant on this workstation is long whatever its estimate (F-747)
+    "NoEstimateShort"     \* a request with no estimate is taken as short (F-747)
 }
 
 ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                   "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                  "ReserveMain", "Reserves", "ReservesLand"}
+                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -485,8 +499,8 @@ Heavy == 4
 Classes == {Main, Landing, Delegate, Heavy}
 
 \* The shapes with a slot kept for landings (F-672), and those with a slot
-\* kept for short runs on the same pool too (F-680).
-Both == {"Reserves", "ReservesLand"}
+\* kept for short runs on the same pool too (F-680, F-747).
+Both == {"Reserves", "ReservesLand", "ReservesPool"}
 Reserving == {"Reserve", "ReserveTurn", "ReserveMain"} \cup Both
 
 Resources == {"seat", "slot", "lock"}
@@ -606,12 +620,21 @@ Table ==
               [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
+      \* "ReservesPool" (F-747): a long local heavy run, two pool grants this
+      \* workstation takes (WsPool), the first estimated short (ShortReqs) and the
+      \* second with no estimate (NoEstimate), and a long landing, on the same
+      \* three slots. The short pool grant finds the short slot beside the long run.
+      [] Shape = "ReservesPool" ->
+           << [class |-> Heavy,   module |-> 2, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Heavy,   module |-> 3, account |-> "a1", units |-> Need(0, 1, 0)],
+              [class |-> Landing, module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
 
 \* "Hold" has two slots: a landing holds the lock and a slot, a second landing
 \* waits for the lock, and a delegate must not take the slot it needs.
 \* "Turn" and "TurnFree" have two, so two landings could hold at once.
 \* "Reserve" and "ReserveTurn" have two, one of them kept for landings.
-\* "Reserves" and "ReservesLand" have three, one kept for short runs and one
+\* "Reserves", "ReservesLand" and "ReservesPool" have three, one kept for short runs and one
 \* for landings; under NoRoomCheck two, both kept.
 Capacity == [seat |-> 1,
              slot |-> CASE Shape \in Both -> IF Break = "NoRoomCheck" THEN 2 ELSE 3
@@ -622,12 +645,16 @@ Capacity == [seat |-> 1,
 \* by default; the reserving shapes check 1.
 LandingReserve == IF Shape \in Reserving THEN 1 ELSE 0
 \* The slots kept for short runs (F-438, F-680): the config's `short:`, none
-\* by default; "Reserves" and "ReservesLand" check 1, on the same slots.
+\* by default; the shapes in Both check 1, on the same slots.
 ShortReserve == IF Shape \in Both THEN 1 ELSE 0
 \* The requests whose estimate is short (F-680); every other is long.
 ShortReqs == CASE Shape = "Reserves" -> {3}
                [] Shape = "ReservesLand" -> {2}
+               [] Shape = "ReservesPool" -> {2}
                [] OTHER -> {}
+\* The requests whose key has no times and that declare no bound (F-747): no
+\* estimate, so long.
+NoEstimate == IF Shape = "ReservesPool" THEN {3} ELSE {}
 \* The configuration's check (F-680): the two reserves together leave a long
 \* run that is not a landing at least one slot. The Scheduler refuses any
 \* other at its start; under NoRoomCheck it does not.
@@ -646,7 +673,7 @@ Turning == Shape \in {"Turn", "TurnFree", "TurnPool", "Streak", "TurnRestart"} \
 Away(r) == Shape = "TurnPool" /\ r = 1
 \* A request the pool placed on this workstation (F-619, F-672): its lease
 \* takes a slot from the same ledger as a local heavy run's.
-WsPool(r) == Shape = "Reserve" /\ r = 1
+WsPool(r) == (Shape = "Reserve" /\ r = 1) \/ (Shape = "ReservesPool" /\ r \in {2, 3})
 
 Reqs == 1..Len(Table)
 
@@ -816,6 +843,15 @@ IsLong(r) == r \notin ShortReqs
 NotLanding(r) == Table[r].class # Landing
 LongOther(r) == IsLong(r) /\ NotLanding(r)
 IsShort(r) == r \in ShortReqs
+\* Whether the grant takes r as short (F-747): the lease's row keeps it, and
+\* the shares count each lease by it. By its estimate alone, a pool grant on
+\* this workstation's as a local run's. Under PoolAlwaysLong a pool grant
+\* here is long; under NoEstimateShort a request with no estimate is short.
+TakenShort(r) ==
+    \/ IsShort(r) /\ ~(Break = "PoolAlwaysLong" /\ WsPool(r))
+    \/ Break = "NoEstimateShort" /\ r \in NoEstimate
+TakenLong(r) == ~TakenShort(r)
+TakenLongOther(r) == TakenLong(r) /\ NotLanding(r)
 \* r, a landing, fits in the kept slots (F-672): the landings' leases, with
 \* it, hold no more than LandingReserve, so it takes no slot another class
 \* could take.
@@ -832,11 +868,11 @@ InReserve(r) ==
 \* under LandingTakesShort a landing does not read the first.
 KeepsReserve(r) ==
     LET u == Table[r].units["slot"]
-    IN  /\ (ShortReserve > 0 /\ IsLong(r) /\ ~(Break = "LandingTakesShort" /\ ~NotLanding(r)))
-             => HeldBy("slot", IsLong) + u <= Capacity["slot"] - ShortReserve
+    IN  /\ (ShortReserve > 0 /\ TakenLong(r) /\ ~(Break = "LandingTakesShort" /\ ~NotLanding(r)))
+             => HeldBy("slot", TakenLong) + u <= Capacity["slot"] - ShortReserve
         /\ NotLanding(r) => HeldBy("slot", NotLanding) + u <= Capacity["slot"] - LandingReserve
-        /\ (ShortReserve > 0 /\ LongOther(r) /\ Break # "TwoChecks")
-             => HeldBy("slot", LongOther) + u <= Capacity["slot"] - ShortReserve - LandingReserve
+        /\ (ShortReserve > 0 /\ TakenLongOther(r) /\ Break # "TwoChecks")
+             => HeldBy("slot", TakenLongOther) + u <= Capacity["slot"] - ShortReserve - LandingReserve
 \* r, a short run, fits in the short slots (F-680): the short runs' leases,
 \* with it, hold no more than ShortReserve.
 InShort(r) ==

@@ -2708,14 +2708,19 @@ any reply does (new-4).
         beside a long heavy run and a landing in the kept unit, a second long landing takes
         the short unit (`ReservesApart`). `NoRoomCheck` (two slots, both kept): a long heavy
         run never finds a unit (`OthersFindSlot`).
-      - **The price.** Long heavy runs and pool grants get the capacity less both reserves:
-        one at a time on three slots.
+      - **The price.** Long heavy runs and long pool grants here get the capacity less
+        both reserves: one at a time on three slots.
       - **Built** (F-741, `Scheduler.Reserve`). `Reserve.capacity/3` adds `{:long_not_landing,
         r}` when `short:` keeps units of the same resource, and `Reserve.check/3` names it for a
         request whose check names `{:long, r}` and whose class is not landing. `Table.held/2`
         counts it by each lease's `short` and class. The config checks the sum against the
-        declared `resources` (the default's two slots leave none). A pool grant on the
-        workstation is still taken as long, so it reads all three checks.
+        declared `resources` (the default's two slots leave none).
+      - **A pool grant on the workstation** (F-747, shape `ReservesPool`) is estimated by its
+        history `key:` as a local heavy run is (`Short.estimate/3`, the key's times on this
+        host), when the workstation is checked as its member. A short one may take the short
+        units; one with no estimate is long. Its lease keeps the estimate, so the shares count
+        it as a local lease. A remote member keeps no short share. Breaks: `PoolAlwaysLong`
+        fails `ShortFindsSlot`, `NoEstimateShort` fails `ReservesApart`.
   - **The pool** (F-370, `Pool.tla`'s `Grant`). A run granted a pool host runs there as `caf`, as
     its entry reaches it ("Hosts", F-380), and its placement there reads the host's programs and
     locale from what the module publishes under `/etc/caf-host`, one ssh, nothing probed
