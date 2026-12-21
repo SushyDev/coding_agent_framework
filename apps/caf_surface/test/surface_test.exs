@@ -886,9 +886,6 @@ defmodule CodingAgentFramework.SurfaceTest do
   # F-710: the tree's wiring of a service that follows the trunk. Its fetch runs with the home's
   # tool environment, the poll the config's `parts` set wakes it after a commit lands, and its
   # swap reaches its owner as a notice.
-  # Skipped until F-732 finds why, in a full suite under load, no notice of the swap reaches
-  # the mailbox at all. It passes alone; it failed most full suites of 20 and 21 December.
-  @tag skip: "F-732: the swap's notice is lost in a full suite under load"
   test "a service that follows the trunk moves to a new commit and tells its owner", ctx do
     {:ok, config} = Config.new(Keyword.put(ctx.fields, :parts, %{services: %{follow_poll: 300}}))
     parts = start(config)
@@ -923,11 +920,19 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
 
     swap = &(&1.text == "Service site now serves #{second}." or &1.text =~ "swap to #{second}")
-    told = await(notices, &Enum.any?(&1, swap), scaled(20_000))
 
-    assert {:ok, rows} = told,
-           "no notice of the swap: #{inspect(told)}, " <>
-             "untold: #{inspect(Acts.rows(parts.acts, act: "untold"))}, row: #{inspect(site.())}"
+    rows =
+      case await(notices, &Enum.any?(&1, swap), scaled(20_000)) do
+        {:ok, rows} ->
+          rows
+
+        other ->
+          flunk(
+            "no notice of the swap to #{second}: #{inspect(other)}\n" <>
+              "row: #{inspect(site.())}\n" <>
+              "acts on the site: #{inspect(Acts.rows(parts.acts, target: "service:site"))}"
+          )
+      end
 
     assert [%{to_agent: to, text: text}] = Enum.filter(rows, swap)
     assert to in ["app-unit-one", "app-main"]

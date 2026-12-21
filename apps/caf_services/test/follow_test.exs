@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
 
   @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
 
-  setup do
+  setup context do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
     File.mkdir_p!(Path.join(dir, "pids"))
@@ -27,8 +27,10 @@ defmodule CodingAgentFramework.Services.FollowTest do
     git!(dir, ["clone", "-q", origin, wt])
 
     # The program says the commit it serves, the page its copy holds and what prepare built.
+    # Started while the test's `stubborn` file is there, it ignores TERM.
     File.write!(Path.join(dir, "svc"), """
     : 2>/dev/null > "#{dir}/pids/$$" || exit 0
+    [ -e "#{dir}/stubborn" ] && trap '' TERM
     echo "serving $CAF_SERVICE_COMMIT $(#{cat} page.txt) built=$(#{cat} built.txt)"
     exec #{bash} -c 'read -r -t #{stand_in_idle()} l; exit 0' "$0"
     """)
@@ -70,6 +72,9 @@ defmodule CodingAgentFramework.Services.FollowTest do
         told_answer(dir)
       end,
       follow_env: @git_env,
+      # The poll runs in the settle, so a polled test settles at that interval too.
+      follow_poll: context[:poll],
+      interval: context[:poll],
       acts: acts
     ]
 
@@ -190,6 +195,32 @@ defmodule CodingAgentFramework.Services.FollowTest do
     assert {:ok, %{served: ^second}} = Services.follow(c.services, "demo")
   end
 
+  # F-732: the settle leaves a swap's `restarting` row to the follow that holds it (`Follow.tla`'s
+  # `Settle`). It once ended the row under the swap, whose start then ran a program no one
+  # owned, so the notice had no one to go to. The old program ignores TERM, so the swap's end
+  # waits; the test ends it, holds the follow still, and settles.
+  test "SwapTold: a settle during a swap's end leaves the row to its follow", c do
+    File.write!(Path.join(c.dir, "stubborn"), "")
+    assert {:ok, %{pid: pid}} = start(c)
+    File.rm!(Path.join(c.dir, "stubborn"))
+    second = merge(c.dev, "two")
+    services = c.services
+    task = Task.async(fn -> Services.follow(services, "demo", timeout: 60_000) end)
+    demo = fn -> {:ok, Enum.find(Services.list(services), &(&1.name == "demo"))} end
+    assert {:ok, _} = await(demo, &match?(%{state: "restarting"}, &1), 30_000)
+
+    true = :erlang.suspend_process(task.pid)
+    {_, 0} = System.cmd(program!(:kill), ["-KILL", "#{pid}"])
+    :ok = Services.cue(services, %{topic: "test"})
+    assert {:ok, %{state: "restarting", owner: "web-a", served: ^second}} = demo.()
+    true = :erlang.resume_process(task.pid)
+
+    assert {:ok, %{state: "running", served: ^second, owner: "web-a"}} =
+             Task.await(task, 30_000)
+
+    assert_received {:told, "web-a", "Service demo now serves " <> _}
+  end
+
   test "FailKeepsServed: a failed prepare keeps the old commit served and tells the owner", c do
     assert {:ok, %{served: first, pid: pid}} = start(c)
     broken = merge(c.dev, "three", true)
@@ -208,6 +239,21 @@ defmodule CodingAgentFramework.Services.FollowTest do
     fixed = merge(c.dev, "four")
     assert {:ok, %{served: ^fixed}} = Services.follow(c.services, "demo")
     assert {:ok, _} = log(c, "serving #{fixed} four built=four")
+  end
+
+  # F-732: a follow the poll woke has no caller, so its refusal is an act on the service.
+  @tag poll: 200
+  test "a polled follow's refusal is a follow act on the service", c do
+    assert {:ok, %{served: first}} = start(c)
+    broken = merge(c.dev, "three", true)
+    assert_receive {:told, "web-a", text}, 30_000
+    assert text =~ "still serves #{first}" and text =~ broken
+
+    {:ok, [act]} =
+      await(fn -> Acts.rows(c.acts, act: "follow") end, &match?([_], &1), 30_000)
+
+    assert %{actor: "services", target: "service:demo", outcome: "failed"} = act
+    assert act.reason =~ "prepare" and act.reason =~ broken
   end
 
   test "OneFollow: a second follow is refused while one runs", c do

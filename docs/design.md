@@ -3683,8 +3683,11 @@ follow runs only git, on the workstation, and the declared prepare in the slot's
 runs with the home's tool environment, which holds the git credentials. The owner gets a
 notice from the framework at each swap and each failure (F-732, `SwapTold`): the new commit
 serves, the start was refused, or the swap had no answer. A swap with no answer leaves its row
-for the settle, which runs, refuses or ends it. A notice the mailbox does not store is an
-act on the service, `untold`, with the mailbox's answer and the text, never a silent success. `merge` lands only on the project's
+for the settle, which runs, refuses or ends it once no live follow holds it; the settle never
+takes a row its follow still holds. A notice the mailbox does not store is an
+act on the service, `untold`, with the mailbox's answer and the text, never a silent success.
+A follow the poll woke has no caller, so its answer, unless a row, `:current` or another follow
+under way, is a `follow` act on the service. `merge` lands only on the project's
 trunk, so after each merge that lands, the tree wakes every running service of that project
 that follows its trunk. Each such follow runs in the tree's `follows` task supervisor, so the
 merge's answer never waits on a prepare. A wake-up that finds a follow under way is refused and
