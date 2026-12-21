@@ -231,6 +231,23 @@
 (* The re-ask's deadline is the class's (MaxWait) here: the time the       *)
 (* wrapper has left is at most that, so every bound still holds.           *)
 (*                                                                         *)
+(* The drain's reopen (F-739, shape "Reopen": one heavy run, one stop).    *)
+(* Each start of Scheduler.Drain sends the Scheduler its reopen and goes   *)
+(* on; the reopen lands at a later step of the Scheduler or never          *)
+(* (ReopenLands, not fair), as a Scheduler busy with its start's sweep     *)
+(* reads it late. It ends a drain the Scheduler still holds: after the     *)
+(* child's own restart (DrainBack), not after the tree's (Stops), whose    *)
+(* Scheduler starts open. The tree's start never waits for it              *)
+(* (TreeStarts), and while it is pending the closed Scheduler queues       *)
+(* nothing (ClosedQueuesNone) and answers each ask at once                 *)
+(* (AskIsAnswered). The reopen is a message in the Scheduler's mailbox,    *)
+(* so a drain the same child sends later is read after it: DrainStarts and *)
+(* Stops wait for it. Under ReopenAtStart the child's start waits for the *)
+(* answer within its bound, as before F-739, and a late one fails the      *)
+(* tree's start. A reopen read while the store is busy still ends the      *)
+(* drain (F-756, ReopenOpens); under ReopenReverts it puts the drain back, *)
+(* and the queue stays closed with no reopen left to send.                 *)
+(*                                                                         *)
 (* The sweep's bound (F-442, shape "Gone": one heavy run, one restart).    *)
 (* The owner may answer `unknown` (Runs.state when `ps` fails or takes     *)
 (* over its bound, as under load), and for work that ended it may answer   *)
@@ -454,6 +471,8 @@ Breaks == {
     "NoCallerDeadline",   \* a call carries no deadline: one read after its caller went is taken as waiting
     "BarredSkipsQueue",   \* pressure that bars a request refuses it at once, and its requester asks again
     "NoDrain",            \* a stop's drain refuses nothing: the listener stops with wrappers queued
+    "ReopenAtStart",      \* the drain's child waits for its reopen's answer at its start (F-739)
+    "ReopenReverts",      \* a busy store at the reopen puts the drain back, as before F-756
     "NoWatch",            \* the plug does not watch the Scheduler: after a restart it neither asks again nor answers
     "StopRefuses",        \* a stop and a lost Scheduler end a waiting wrapper (75), as before F-412
     "NewKey",             \* a wrapper asks again under a new id: its lease and its place are not looked for
@@ -489,7 +508,7 @@ ASSUME Break \in Breaks
 ASSUME Shape \in {"Safety", "Mains", "Liveness", "Hold", "Fence", "Native", "Barred", "Drain", "Restart",
                   "Gone", "Place", "Chain", "PlaceStop", "PlaceCrash", "Requeue", "Pool", "Turn",
                   "TurnFree", "TurnPool", "Streak", "TurnRestart", "Reserve", "ReserveTurn",
-                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool"}
+                  "ReserveMain", "Reserves", "ReservesLand", "ReservesPool", "Reopen"}
 ASSUME QueueBound \in Nat \ {0} /\ MaxWait \in Nat \ {0} /\ MaxCrashes \in Nat
 
 Main == 1
@@ -548,7 +567,8 @@ Table ==
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)],
               [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* One heavy run whose owner may not answer (F-442).
-      [] Shape = "Gone" ->
+      \* "Reopen" (F-739): one native heavy run through a drain and its reopen.
+      [] Shape \in {"Gone", "Reopen"} ->
            << [class |-> Heavy,   module |-> 1, account |-> "a1", units |-> Need(0, 1, 0)] >>
       \* Three heavy runs of one module on one slot (F-451): in "Place" the first
       \* and third ask under one place key (Keyed), in "Chain" all three, so a
@@ -680,9 +700,11 @@ Reqs == 1..Len(Table)
 \* Whether the host's wrapper and fence are in the shape.
 Hosted == Shape = "Fence"
 \* Whether the requester is the native wrapper, its process the holder.
-Native == Shape \in {"Native", "Drain", "Restart"}
+Native == Shape \in {"Native", "Drain", "Restart", "Reopen"}
 \* Whether the tree stops once, draining first (F-340, shape "Drain").
-Stopping == Shape \in {"Drain", "Restart", "PlaceStop"}
+Stopping == Shape \in {"Drain", "Restart", "PlaceStop", "Reopen"}
+\* Whether each start of the drain's child sends a reopen (F-739, shape "Reopen").
+Reopening == Shape = "Reopen"
 \* Whether a caller may go while it waits (shape "Barred").
 CallersGo == Shape \in {"Barred", "Restart", "Place", "Chain", "PlaceStop", "Requeue", "Pool"}
 \* Whether a call waits in the scheduler's mailbox before it is read (F-306):
@@ -751,6 +773,9 @@ VARIABLES
     inbox,      \* in memory: r -> its call in the scheduler's mailbox: "none" or "sent"
     late,       \* ghost: r -> its call was read after its caller had gone
     draining,   \* in memory: a stop's drain has begun (F-340)
+    reopen,     \* the drain's child's reopen: "none", "sent" (in the Scheduler's mailbox), "landed"
+                \* (read, until the next drain, F-756), or
+                \* "failed" (under ReopenAtStart its start failed waiting for it, F-739)
     stops,      \* the stops so far
     cut,        \* ghost: r -> the Scheduler held it queued when the listener stopped
     firstAsk,   \* the requester's: r -> the stamp it is ordered by, which its asks carry (F-412):
@@ -768,7 +793,7 @@ VARIABLES
     free        \* environment: free memory, "plenty", "under40" or "under20" (F-648)
 
 vars == <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure, budgetOk,
-          crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor,
+          crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk, reading, unknownFor,
           place, kept, keptFrom, own, boot, cpu, free>>
 
 \* What only the stop's steps change: every other step keeps it. Only an ask
@@ -779,17 +804,17 @@ goneVars == <<reading, unknownFor>>
 \* Only the environment changes `cpu` and `free` (F-648), and only a restart
 \* or a stop changes `boot` (F-675, F-706).
 turnVars == <<boot, cpu, free>>
-Kept(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
+Kept(A) == A /\ UNCHANGED <<draining, reopen, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom, own>>
              /\ UNCHANGED turnVars
-Stamps(A) == A /\ UNCHANGED <<draining, stops, cut, reading, unknownFor>> /\ UNCHANGED turnVars
+Stamps(A) == A /\ UNCHANGED <<draining, reopen, stops, cut, reading, unknownFor>> /\ UNCHANGED turnVars
 \* Only a queued request's end at its wait keeps a place (F-451, Expire).
-Ends(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own>>
+Ends(A) == A /\ UNCHANGED <<draining, reopen, stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own>>
            /\ UNCHANGED turnVars
 \* A grant (Insert) writes the heavy runs a landing passed in its row (F-675).
-Grants(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
+Grants(A) == A /\ UNCHANGED <<draining, reopen, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
                               own, boot, cpu, free>>
 \* The environment's pressure and free memory (F-648).
-Felt(A) == A /\ UNCHANGED <<draining, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
+Felt(A) == A /\ UNCHANGED <<draining, reopen, stops, cut, firstAsk, reading, unknownFor, place, kept, keptFrom,
                             own, boot>>
 
 -----------------------------------------------------------------------------
@@ -1012,6 +1037,7 @@ Init ==
     /\ inbox = [r \in Reqs |-> "none"]
     /\ late = [r \in Reqs |-> FALSE]
     /\ draining = FALSE
+    /\ reopen = "none"
     /\ stops = 0
     /\ cut = [r \in Reqs |-> FALSE]
     /\ firstAsk = [r \in Reqs |-> 0]
@@ -1353,7 +1379,7 @@ AskUnknown(i) ==
     /\ Owner(r) = "unknown" /\ unknownFor[r] < UnknownBound
     /\ unknownFor' = [unknownFor EXCEPT ![r] = @ + 1]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
-                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   budgetOk, crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk,
                    reading, place, kept, keptFrom, own>>
     /\ UNCHANGED turnVars
 
@@ -1365,7 +1391,7 @@ ReadLive(i) ==
     /\ Owner(r) = "live" /\ unknownFor[r] > 0
     /\ unknownFor' = [unknownFor EXCEPT ![r] = 0]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
-                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   budgetOk, crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk,
                    reading, place, kept, keptFrom, own>>
     /\ UNCHANGED turnVars
 
@@ -1379,7 +1405,7 @@ GoneByBound(i) ==
     /\ ReleaseRow(i)
     /\ monitored' = monitored \ {i}
     /\ UNCHANGED <<queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk, crashes,
-                   caller, before, inbox, late, draining, stops, cut, firstAsk, reading, unknownFor, place, kept,
+                   caller, before, inbox, late, draining, reopen, stops, cut, firstAsk, reading, unknownFor, place, kept,
                    keptFrom, own>>
     /\ UNCHANGED turnVars
 
@@ -1391,7 +1417,7 @@ Forget(i) ==
     /\ Unread /\ i \in monitored
     /\ monitored' = monitored \ {i}
     /\ UNCHANGED <<leases, queue, rot, wait, pending, ans, work, run, fence, pressure, budgetOk,
-                   crashes, caller, before, inbox, late, draining, stops, cut, firstAsk, reading,
+                   crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk, reading,
                    unknownFor, place, kept, keptFrom, own, boot, cpu, free>>
 
 \* A restart: the queue, the timers, the answers owed, the monitors and the
@@ -1410,7 +1436,7 @@ Crash ==
     /\ pending' = [r \in Reqs |-> IF Placing /\ pending[r] = "refused" THEN "refused" ELSE "none"]
     /\ monitored' = {}
     /\ inbox' = [r \in Reqs |-> "none"]
-    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining,
+    /\ UNCHANGED <<leases, ans, work, run, fence, pressure, budgetOk, caller, before, late, draining, reopen,
                    stops, cut, firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
     /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
@@ -1518,7 +1544,7 @@ Reader(r) ==
     /\ Unread
     /\ reading' = [reading EXCEPT ![r] = IF @ = "known" THEN "unknown" ELSE "known"]
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
-                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   budgetOk, crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk,
                    unknownFor, place, kept, keptFrom, own>>
     /\ UNCHANGED turnVars
 
@@ -1528,7 +1554,7 @@ GraceEnds ==
     /\ place.has
     /\ place' = NoPlace
     /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
-                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   budgetOk, crashes, caller, before, inbox, late, draining, reopen, stops, cut, firstAsk,
                    reading, unknownFor, kept, keptFrom, own>>
     /\ UNCHANGED turnVars
 
@@ -1542,16 +1568,17 @@ GraceEnds ==
 \* that would queue from now is answered so too (Decide). Under NoDrain it
 \* refuses nothing.
 DrainStarts ==
-    /\ Stopping /\ ~draining /\ stops = 0
+    /\ Stopping /\ ~draining /\ stops = 0 /\ reopen \in {"none", "landed"}
     /\ draining' = TRUE
+    /\ reopen' = "none"
     /\ IF Break = "NoDrain"
        THEN UNCHANGED <<queue, wait, pending>>
        ELSE /\ queue' = [c \in Classes |-> <<>>]
             /\ wait' = [r \in Reqs |-> 0]
             /\ pending' = [r \in Reqs |-> IF InQueue(r) THEN StopAnswer ELSE pending[r]]
     /\ UNCHANGED <<leases, rot, monitored, ans, work, run, fence, pressure, budgetOk, crashes,
-                   caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor, place, kept,
-                   keptFrom, own, boot, cpu, free>>
+                   caller, before, inbox, late, stops, cut, firstAsk, reading, unknownFor, place,
+                   kept, keptFrom, own, boot, cpu, free>>
 
 \* The Scheduler stops, then the listener, and the tree starts again. A
 \* handler with its answer in hand writes it within the listener's bound,
@@ -1563,7 +1590,9 @@ DrainStarts ==
 \* with it; the rows (the sweep's count and a kept place among them, F-607), the owners' rows and the wrappers stay. A wrapper
 \* between its asks has no ask open to cut.
 Stops ==
-    /\ draining
+    /\ draining /\ reopen \in {"none", "landed"}
+    \* The new drain's child sends its reopen (F-739); this Scheduler is open.
+    /\ reopen' = IF Reopening THEN "sent" ELSE "none"
     /\ cut' = [r \in Reqs |-> cut[r] \/ InQueue(r) \/ (~Watches /\ Unheld(r))]
     /\ ans' = [r \in Reqs |-> IF pending[r] # "none" THEN pending[r]
                               ELSE IF Watches /\ Unheld(r) THEN StopAnswer
@@ -1580,6 +1609,40 @@ Stops ==
                    firstAsk, reading, unknownFor, kept, keptFrom, own, cpu, free>>
     /\ boot' = IF Break \in {"RestartResetsStreak", "SweepInMemory"} THEN Len(leases) ELSE boot
     /\ place' = IF Break = "PlaceInMemory" THEN NoPlace ELSE place
+
+\* The drain's child starts again alone after its drain, while the
+\* Scheduler stays closed (F-739): the child sends its reopen and its start
+\* goes on at once. The tree's other parts start with it.
+DrainBack ==
+    /\ Reopening /\ draining /\ reopen = "none" /\ stops = 0
+    /\ reopen' = "sent"
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   reading, unknownFor, place, kept, keptFrom, own, boot, cpu, free>>
+
+\* The Scheduler reads the reopen, at any later step or never: requests
+\* queue again. It holds nothing queued to serve, since a closed Scheduler
+\* queues nothing. The store may be busy then (F-756): the drain is memory
+\* alone and ends all the same, and only the serve waits for the next event.
+\* Under ReopenReverts a busy store puts the drain back, as before F-756, and
+\* nothing sends the reopen again.
+ReopenLands ==
+    /\ reopen = "sent"
+    /\ reopen' = "landed"
+    /\ \E busy \in BOOLEAN : draining' = (Break = "ReopenReverts" /\ busy)
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, stops, cut, firstAsk,
+                   reading, unknownFor, place, kept, keptFrom, own, boot, cpu, free>>
+
+\* Under ReopenAtStart the child's start waits for the reopen's answer
+\* within its bound. The Scheduler has not read it when the bound passes:
+\* the child fails to start, and the tree's start with it.
+ReopenTimesOut ==
+    /\ Break = "ReopenAtStart" /\ reopen = "sent"
+    /\ reopen' = "failed"
+    /\ UNCHANGED <<leases, queue, rot, wait, pending, monitored, ans, work, run, fence, pressure,
+                   budgetOk, crashes, caller, before, inbox, late, draining, stops, cut, firstAsk,
+                   reading, unknownFor, place, kept, keptFrom, own, boot, cpu, free>>
 
 Next ==
     \/ Stamps(\E r \in Reqs : Ask(r) \/ Reask(r))
@@ -1599,6 +1662,9 @@ Next ==
     \/ \E r \in Reqs : Reader(r)
     \/ DrainStarts
     \/ Stops
+    \/ DrainBack
+    \/ ReopenLands
+    \/ ReopenTimesOut
     \/ GraceEnds
 
 \* A stop's start is never fair: it comes at any step or not at all. A stop
@@ -1651,6 +1717,7 @@ TypeOK ==
     /\ inbox \in [Reqs -> {"none", "sent"}]
     /\ late \in [Reqs -> BOOLEAN]
     /\ draining \in BOOLEAN
+    /\ reopen \in {"none", "sent", "landed", "failed"}
     /\ stops \in 0..1
     /\ cut \in [Reqs -> BOOLEAN]
     /\ firstAsk \in [Reqs -> 0..Len(Table)]
@@ -1872,6 +1939,25 @@ NoRunUnleased ==
 \* and each its plug watched through a restart was held again or read
 \* `scheduler_gone` (F-350).
 DrainedStop == \A r \in Reqs : ~cut[r]
+
+\* The tree starts whether the drain's reopen is answered late or never
+\* (F-739): no start waits for it.
+TreeStarts == reopen # "failed"
+
+\* A Scheduler closed by a drain queues nothing (F-739): while its reopen is
+\* pending, or if it never lands, no request waits in its queue for it.
+ClosedQueuesNone == draining => Queued = {}
+
+\* A reopen the Scheduler read leaves it open until the next drain (F-756):
+\* a busy store never keeps the queue closed.
+ReopenOpens == reopen = "landed" => ~draining
+
+\* Each ask is answered while the reopen is pending or never lands (F-739):
+\* granted, queued and then answered, or told to ask again, never left
+\* waiting on the drain.
+AskIsAnswered ==
+    \A r \in Reqs : ans[r] \in {"asking", "queued"}
+                      ~> (ans[r] \in {"granted", "refused", "retry", "gone"} \/ work[r] = "ended")
 
 \* An ended wait's place is kept by one request at most (F-451): two requests
 \* never take the place of the same ended request.

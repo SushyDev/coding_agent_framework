@@ -307,4 +307,35 @@ defmodule CodingAgentFramework.LanderTest do
     assert {:ok, :open} = Scheduler.reopen(s)
     assert_receive {:lander, "b1", {:granted, _}}
   end
+
+  # F-756, `Schedule.tla`'s ReopenOpens: another connection holds the store's write lock while
+  # the drain's child reopens. The grant the reopen's serve owes meets the lock, but the drain
+  # is memory alone and ends all the same: the reopen answers open, the next event grants, and
+  # requests queue again, with no restart of any part.
+  test "a reopen while the store is busy opens the queue, and the next event serves", ctx do
+    test = self()
+    s = start_supervised!({Scheduler, ctx.opts})
+    p1 = held(s, "p1")
+    assert {:ok, {:queued, _}} = Scheduler.request(s, lander("b1"))
+    assert {:ok, %{refused: 0}} = Scheduler.drain(s)
+    ended(ctx, s, "p1", p1)
+    assert {:ok, {:queued, _}} = Scheduler.attach(s, "b1")
+
+    {:ok, lock} = CodingAgentFramework.Store.hold(ctx.opts[:db])
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        drain = [scheduler: s, timeout: 30_000, notify: &send(test, &1)]
+        start_supervised!({Scheduler.Drain, drain})
+        assert_receive {:reopen, {:ok, :open}}, 30_000
+      end)
+
+    assert log =~ "Scheduler skipped a tick"
+    refute_received {:lander, "b1", _}
+
+    :ok = CodingAgentFramework.Store.let_go(lock)
+    Scheduler.cue(s, %{topic: "jobs:ws"})
+    assert_receive {:lander, "b1", {:granted, _}}, 10_000
+    assert {:queued, _} = Scheduler.request(s, plain("p3"))
+  end
 end

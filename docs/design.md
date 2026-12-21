@@ -2195,6 +2195,19 @@ any reply does (new-4).
     bound by the config's `intake_drain` `timeout`, one bound for both drains. A crash has no
     drain. A run on another host keeps a stream open instead, and `Runs.Drain`, which stops
     earlier still, ends it `ended unknown stopping` (F-354, "a stop of the framework" above).
+  - **The reopen never keeps the queue closed** (F-721, F-756; `Schedule.tla`'s shape
+    `Reopen`: `DrainBack`, `ReopenLands`, `TreeStarts`, `ClosedQueuesNone`, `ReopenOpens` and
+    `AskIsAnswered`). `Scheduler.Drain` sends `Scheduler.reopen/2` after its start, so a
+    `Scheduler` slow to answer never fails the tree's start. The reopen matters only after the
+    drain's child restarted alone: a `Scheduler` that started with the tree is open already.
+    While the reopen is pending, a drained `Scheduler` refuses each request with no lease at
+    once, so none waits in its queue for it. The child logs an answer other than `{:ok, :open}`
+    and does not ask again: a timeout leaves the reopen in the `Scheduler`'s mailbox, read in
+    turn. So the reopen must land whatever the store does. The drain is memory alone, so the
+    reopen ends it and answers `{:ok, :open}` also while the store is busy. Only its serve is
+    skipped (`Skip.tick/3`), and the next event serves the queue. Before F-756 a busy store
+    put the drain back (`Break_Schedule_ReopenReverts`), and every request was refused until
+    the next stop and start.
   - **A queued wrapper asks again through a restart** (F-350, `Schedule.tla`'s `Reask` and
     `GiveUp`, `Schedule_Rejoin`). The queue is the `Scheduler`'s memory, so while a wrapper
     waits `Runs.Plug` monitors the `Scheduler` that holds its request. At its end the plug

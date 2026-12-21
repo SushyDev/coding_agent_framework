@@ -441,8 +441,10 @@ defmodule CodingAgentFramework.Scheduler do
 
   @doc """
   Ends a drain: requests queue again. `CodingAgentFramework.Scheduler.Drain` calls it right
-  after it starts, outside its `init/1` (F-721), so a drain whose stop was a restart of the parts after the `Scheduler` ends with it.
-  Answers `{:ok, :open}`.
+  after it starts, outside its `init/1` (F-721), so a drain whose stop was a restart of the
+  parts after the `Scheduler` ends with it. Answers `{:ok, :open}`, also when the store is busy:
+  the drain is memory alone, so it ends, and only the serve waits for the next event (F-756,
+  `Schedule.tla`'s ReopenOpens).
   """
   @spec reopen(GenServer.server(), keyword) :: {:ok, :open} | {:refused, term} | {:unknown, term}
   def reopen(scheduler, opts \\ []), do: call(scheduler, :reopen, opts)
@@ -771,7 +773,13 @@ defmodule CodingAgentFramework.Scheduler do
   @impl true
   def handle_continue(:check, s), do: {:noreply, check(s)}
 
+  # F-756: a busy store skips only the serve. Under `Skip.call/2` it put the drain back and
+  # answered `store_busy`, and the drain's child, which does not ask again, left the queue
+  # closed until the next stop and start.
   @impl true
+  def handle_call(:reopen, _from, s),
+    do: {:reply, {:ok, :open}, Skip.tick(__MODULE__, %{s | draining: false}, &serve/1)}
+
   def handle_call(request, from, state) do
     # A read takes no write lock, so its answer never says the store is busy.
     if read?(request),
@@ -813,9 +821,6 @@ defmodule CodingAgentFramework.Scheduler do
       {:busy, s} -> {:reply, {:unknown, :store_busy}, s}
     end
   end
-
-  defp handle_request(:reopen, _from, s),
-    do: {:reply, {:ok, :open}, serve(%{s | draining: false})}
 
   # `Lander.tla`'s Attach: the caller holds the row from now, and the queue is served (F-668's
   # new-9), so a lander that exits and attaches again is granted at an attach.
