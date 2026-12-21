@@ -367,10 +367,13 @@ defmodule CodingAgentFramework.CopiesTest do
       synced(c, copy, "r1")
       {:ok, {path, _}} = Copies.tree(copy)
       # The same size and, from the worktree's file, the same time to the nanosecond: rsync
-      # takes the file as sent, and only its content tells it apart.
-      File.write!(Path.join(path, "a.txt"), "two\n")
-      args = ["-t", "--size-only", Path.join(c.wt, "a.txt"), Path.join(path, "a.txt")]
-      {_, 0} = System.cmd(program!(:rsync), args)
+      # takes the file as sent, and only its content tells it apart. It is a new file renamed
+      # over the old: the check, as `git status`, takes a file whose stat data is unchanged as
+      # unchanged, and git compares the change time only to the second (F-740, new-6).
+      new = Path.join(path, "a.txt.new")
+      File.write!(new, "two\n")
+      {_, 0} = System.cmd(program!(:rsync), ["-t", "--size-only", Path.join(c.wt, "a.txt"), new])
+      File.rename!(new, Path.join(path, "a.txt"))
 
       assert refused_differs(c, copy, "r2") == ["a.txt"]
       # It stays refused while the worktree's file is unchanged, and its next edit repairs it.

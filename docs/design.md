@@ -3479,7 +3479,9 @@ the tree's database does not hold, it is `{:bad, :quiet, {name, why}}`.
   host may change the copy. The workstation writes the worktree's tracked files, as they are
   now, as a tree from a copy of its index. A fourth host side, under the copy's lock, writes the
   copy's tracked files as a tree from an index of the check's own in the copy's `.git`, whose
-  stat data spares a hash of each file unchanged since the last check. Equal trees answer the
+  stat data spares a hash of each file unchanged since the last check. So, as `git status`, it
+  takes a file whose stat data is unchanged as unchanged: a file rewritten in place, its size
+  and time put back, in the second of the last check, passes. Equal trees answer the
   sync ok; trees that differ refuse it, `{:copy_differs, paths}` with at most 50 paths, and its
   host side has exited, so the turn goes back at once. A file edited in the worktree after the
   rsync read it differs too. The check shares the sync's timeout; a cut check is a cut sync.
