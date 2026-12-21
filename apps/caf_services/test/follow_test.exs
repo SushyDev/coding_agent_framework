@@ -10,7 +10,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
 
   @git_env [{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}]
 
-  setup do
+  setup context do
     dir = test_dir()
     on_exit(fn -> end_recorded(dir) end)
     File.mkdir_p!(Path.join(dir, "pids"))
@@ -70,6 +70,7 @@ defmodule CodingAgentFramework.Services.FollowTest do
         told_answer(dir)
       end,
       follow_env: @git_env,
+      follow_poll: context[:poll],
       acts: acts
     ]
 
@@ -208,6 +209,21 @@ defmodule CodingAgentFramework.Services.FollowTest do
     fixed = merge(c.dev, "four")
     assert {:ok, %{served: ^fixed}} = Services.follow(c.services, "demo")
     assert {:ok, _} = log(c, "serving #{fixed} four built=four")
+  end
+
+  # F-732: a follow the poll woke has no caller, so its refusal is an act on the service.
+  @tag poll: 200
+  test "a polled follow's refusal is a follow act on the service", c do
+    assert {:ok, %{served: first}} = start(c)
+    broken = merge(c.dev, "three", true)
+    assert_receive {:told, "web-a", text}, 30_000
+    assert text =~ "still serves #{first}" and text =~ broken
+
+    {:ok, [act]} =
+      await(fn -> Acts.rows(c.acts, act: "follow") end, &match?([_], &1), 30_000)
+
+    assert %{actor: "services", target: "service:demo", outcome: "failed"} = act
+    assert act.reason =~ "prepare" and act.reason =~ broken
   end
 
   test "OneFollow: a second follow is refused while one runs", c do

@@ -183,7 +183,9 @@ defmodule CodingAgentFramework.Services do
   `untold` act (without it such a start is refused `{:follow, :no_tell}`);
   `:follow_env`, the variables the workstation's git fetch runs with (`{name, value}` pairs,
   none by default); and `:follow_poll` (ms), how often each settle wakes a following service
-  whose follow is not under way (none by default: only `follow/3` wakes it). A follow needs
+  whose follow is not under way (none by default: only `follow/3` wakes it). A polled follow
+  that answers anything but a row, `:current` or `{:following, _}` is a `follow` act on the
+  service in `:acts`, `failed` for a refusal and `unknown` otherwise. A follow needs
   `:workstation`.
   """
   @spec start_link(keyword) :: GenServer.on_start()
@@ -1575,9 +1577,22 @@ defmodule CodingAgentFramework.Services do
           at - Map.get(s.polled, name, at - s.config.follow_poll) >= s.config.follow_poll,
           do: name
 
-    for name <- due, do: spawn(fn -> follow(services, name) end)
+    acts = s.config.acts
+    for name <- due, do: spawn(fn -> polled(acts, name, follow(services, name)) end)
 
     %{s | polled: Map.merge(s.polled, Map.new(due, &{&1, at}))}
+  end
+
+  # A poll's follow has no caller to answer, so any answer but a swap, nothing to follow, or
+  # another follow under way is an act on the service, `follow`: a fetch, a prepare or a swap
+  # that failed or had no answer is seen, never dropped (F-732).
+  defp polled(_acts, _name, {:ok, _}), do: :ok
+  defp polled(_acts, _name, {:refused, {:following, _}}), do: :ok
+  defp polled(nil, _name, _answer), do: :ok
+
+  defp polled(acts, name, answer) do
+    outcome = if match?({:refused, _}, answer), do: :failed, else: :unknown
+    Acts.record(acts, "services", "service:" <> name, :follow, outcome, reason: answer)
   end
 
   defp settle_row(s, ctx, %{state: "starting"} = row) do

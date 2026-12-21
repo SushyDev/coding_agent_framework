@@ -923,11 +923,19 @@ defmodule CodingAgentFramework.SurfaceTest do
     end
 
     swap = &(&1.text == "Service site now serves #{second}." or &1.text =~ "swap to #{second}")
-    told = await(notices, &Enum.any?(&1, swap), scaled(20_000))
 
-    assert {:ok, rows} = told,
-           "no notice of the swap: #{inspect(told)}, " <>
-             "untold: #{inspect(Acts.rows(parts.acts, act: "untold"))}, row: #{inspect(site.())}"
+    rows =
+      case await(notices, &Enum.any?(&1, swap), scaled(20_000)) do
+        {:ok, rows} ->
+          rows
+
+        other ->
+          flunk(
+            "no notice of the swap to #{second}: #{inspect(other)}\n" <>
+              "row: #{inspect(site.())}\n" <>
+              "acts on the site: #{inspect(Acts.rows(parts.acts, target: "service:site"))}"
+          )
+      end
 
     assert [%{to_agent: to, text: text}] = Enum.filter(rows, swap)
     assert to in ["app-unit-one", "app-main"]
