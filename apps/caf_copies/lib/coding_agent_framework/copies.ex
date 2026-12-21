@@ -73,6 +73,16 @@ defmodule CodingAgentFramework.Copies do
   path named in `:fetch` (size, time and hash) and answers the record, which `fetch/5` checks
   each path against when it brings it back.
 
+  **The check** (F-740, `model/tla/CopyVerify.tla`): rsync takes a file of the same size and time
+  as sent, and a process on the host may change the copy, so after the rsync the sync compares
+  the copy's tracked files with the worktree's. The workstation writes the worktree's tracked
+  files as they are now as a tree, from a copy of its index; one host side under the copy's lock
+  writes the copy's as a tree, from an index of the check's own (`.git/caf-check-index`), whose
+  stat data spares a hash of each file unchanged since the last check. Equal trees answer the
+  sync ok. Trees that differ refuse it `{:copy_differs, paths}`, at most 50 paths in order, and
+  the turn goes back at once. A file edited after the rsync read it differs too. Untracked
+  files are sent, not checked.
+
   **The host's lock**: rsync's server runs under `flock` of `<copy>.lock` on the host, as its
   `--rsync-path`, so it holds the lock for its whole life, and the next sync takes it within
   `:lock_wait`. The workstation's rsync reaches it through a local stand-in for ssh, so both go
@@ -138,6 +148,21 @@ defmodule CodingAgentFramework.Copies do
            "if [ -n \"$i\" ]; then \"$g\" -C \"$d\" read-tree \"$i\" >&2 || exit 1; " <>
            "else \"$g\" -C \"$d\" update-ref -d refs/heads/caf-sync-index >&2 || exit 1; fi; " <>
            "echo \"$h\"; exec \"$g\" -C \"$d\" write-tree"
+  # The check (F-740, CopyVerify.tla): the copy's tracked files as a tree, written from an index
+  # of the check's own, so the copy's index stays the worktree's. `read-tree -m -i` keeps the stat
+  # data of each entry whose blob is the index tree's, without asking that the files match it, so
+  # `add -u` hashes only the files whose stat changed since the last check. A lock file a killed check left goes first: the copy's
+  # lock is held, so no other git uses that index. $3..$5: the index tree, the tree expected,
+  # rm. It prints the tree; when it is not the one expected, each entry that differs from the
+  # index tree follows.
+  @check "g=$1 d=$2 i=$3 w=$4 r=$5; x=\"$d/.git/caf-check-index\"; " <>
+           "\"$r\" -f -- \"$x.lock\" || exit 1; export GIT_INDEX_FILE=\"$x\"; " <>
+           "\"$g\" -C \"$d\" read-tree -m -i \"$i\" >&2 && \"$g\" -C \"$d\" add -u >&2 && " <>
+           "t=$(\"$g\" -C \"$d\" write-tree) || exit 1; echo \"caf-check: $t\"; " <>
+           "[ \"$t\" = \"$w\" ] || exec \"$g\" -C \"$d\" diff-index --cached --raw -z " <>
+           "--no-abbrev \"$i\""
+  # The most differing paths a refusal names.
+  @differs_max 50
   # The branch of the copy's own .git the push writes. HEAD is detached, so no push to it is
   # refused as a push to the branch checked out.
   @ref "refs/heads/caf-sync"
@@ -158,7 +183,7 @@ defmodule CodingAgentFramework.Copies do
   # comes on stdin, goes whole under a temporary name, and is renamed into place.
   @put_config "m=$1 h=$2 v=$3 d=$4 n=$5; \"$m\" -p \"$d\" || exit 1; t=\"$d/config.$$\"; " <>
                 "\"$h\" -c \"$n\" > \"$t\" && \"$v\" -f \"$t\" \"$d/config\""
-  @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env]
+  @host_needs [:sh, :mkdir, :flock, :rsync, :git, :env, :rm]
   # A removal's host step (F-667, Evict.tla). $1..$3: sh, flock, the step under the lock; then
   # mv, rm, the copy, its lock, the name it goes to. With nothing there it is done. The lock is
   # taken at once or not at all, so the step begins by its call's deadline or never.
@@ -412,7 +437,10 @@ defmodule CodingAgentFramework.Copies do
   `{:ok, %{record: %{path => %{size, mtime, hash} | :absent}, files: n}}`, or `{:refused,
   {:sync, reason}}` when the sync was cut: `{:lock, ms}` when a host side did not get the lock
   in time; `{:git, :push | :reset, status, output}` when the host's git failed a step, as a
-  git missing a command or too old does; `{:status, status, output}` for the rsync. A host
+  git missing a command or too old does; `{:status, status, output}` for the rsync;
+  `{:copy_differs, paths}` when the check after the rsync finds tracked files of the copy that
+  are not the worktree's (at most 50 paths), and `{:check, reason}` when the workstation's git
+  could not write the tree the check expects. A host
   whose programs lack `git` is refused `{:no_program, [:git]}` before anything is sent. A
   worktree whose index git cannot write as a tree, as during a merge with conflicts, is refused
   `{:index, status, output}` before anything is sent.
@@ -449,7 +477,9 @@ defmodule CodingAgentFramework.Copies do
           File.write!(files, Enum.join(current ++ gone, <<0>>))
           answer = rsync(local, copy.programs, worktree, files, at, step.())
           File.rm(files)
-          answer
+
+          with :synced <- answer,
+               do: check(local, copy.programs, worktree, {dir, index.tree}, at, step.())
         end
 
       finish(copies, copy, run, current, record, outcome)
@@ -611,6 +641,83 @@ defmodule CodingAgentFramework.Copies do
       {:ok, _} -> :synced
       other -> other
     end
+  end
+
+  # The check after the rsync (F-740): the worktree's tracked files as they are now, written as a
+  # tree from a copy of its index, against the same in the copy, under the copy's lock. The
+  # worktree's index stat data stays valid in its copy, so only edited files are hashed here. A
+  # file edited after the rsync read it differs, and refuses the run as any other difference.
+  defp check(local, programs, worktree, {dir, base}, at, opts) do
+    temp = Path.join(dir, "check-#{System.unique_integer([:positive])}")
+
+    try do
+      with {:ok, want} <- expected(local, worktree, base, temp) |> free() do
+        rm = programs.paths.rm
+        [env | args] = git_side_words(programs, at, @check, [base, want, rm])
+
+        case programs.host |> Shell.run(env, args, opts) |> step(:check, at.wait) do
+          {:ok, out} -> compare(local, worktree, base, temp, want, out)
+          other -> other
+        end
+      end
+    after
+      File.rm(temp)
+    end
+  end
+
+  # The worktree's tracked files as a tree: its index's entries for the index tree, each updated
+  # from its file. An entry only in the index, as `git add -N` makes, is no tracked file of the
+  # copy's either, which reads the same tree into its own.
+  defp expected(local, worktree, base, temp) do
+    set = [{"GIT_INDEX_FILE", temp}]
+
+    with {:ok, file} <- git_line(local, worktree, ["rev-parse", "--git-path", "index"]),
+         :ok <- copy_index(Path.expand(file, worktree), temp),
+         {:ok, _} <- git_line(local, worktree, ["read-tree", "-m", "-i", base], set),
+         {:ok, _} <- git_line(local, worktree, ["add", "-u"], set),
+         do: git_line(local, worktree, ["write-tree"], set)
+  end
+
+  defp free({:refused, reason}), do: {:free, {:check, reason}}
+  defp free(ok), do: ok
+
+  defp compare(local, worktree, base, temp, want, out) do
+    case Regex.run(~r/caf-check: ([0-9a-f]+)\n(.*)\z/s, out) do
+      [_, ^want, _] ->
+        :synced
+
+      [_, _tree, theirs] ->
+        args = ["diff-index", "--cached", "--raw", "-z", "--no-abbrev", base]
+        words = Shell.git_env([{"GIT_INDEX_FILE", temp}]) ++ [local.paths.git, "-C", worktree]
+
+        case Shell.run(local.host, local.paths.env, words ++ args, timeout: 30_000) do
+          {:ok, %{status: 0, output: ours}} -> {:free, {:copy_differs, differs(ours, theirs)}}
+          other -> {:free, {:check, other}}
+        end
+
+      nil ->
+        {:cut, {:git, :check, :tree, String.slice(out, -400, 400)}}
+    end
+  end
+
+  # The paths whose entries, each against the index tree, are not the same on both sides.
+  defp differs(ours, theirs) do
+    {ours, theirs} = {entries(ours), entries(theirs)}
+
+    Map.keys(ours)
+    |> Enum.concat(Map.keys(theirs))
+    |> Enum.uniq()
+    |> Enum.filter(&(Map.get(ours, &1) != Map.get(theirs, &1)))
+    |> Enum.sort()
+    |> Enum.take(@differs_max)
+  end
+
+  # `diff-index --raw -z`: each entry is its modes, blobs and status, then its path.
+  defp entries(raw) do
+    raw
+    |> String.split(<<0>>)
+    |> Enum.chunk_every(2, 2, :discard)
+    |> Map.new(fn [meta, path] -> {path, meta} end)
   end
 
   # One command's outcome: done; a host side that never took the lock and has exited (`:free`);
