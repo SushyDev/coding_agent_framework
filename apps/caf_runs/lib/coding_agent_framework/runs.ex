@@ -116,7 +116,9 @@ defmodule CodingAgentFramework.Runs do
   by line, and exits with the job's code once the last line came: 124 when the host ended the
   job at its timeout (`remote_timeout/0`, an hour), 69 when its end is unknown (the host away
   for the plug's bound, the stream cut), 75 when it was refused and nothing ran, and 137 when
-  the follow stopped a job it could not read past its deadline (F-715). At a stop of
+  the follow stopped a job it could not read past its deadline (F-715). Its id must be its
+  own (F-745): a first ask under an id whose run already has a job is refused `run_exists`
+  (75), and nothing ran, never answered that run's end. At a stop of
   the framework (F-354, `Runs.Drain`) it prints `caf-run: run on mac not followed to its end
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
   next start reads its end. A run whose job was still waiting for its lease, so nothing was

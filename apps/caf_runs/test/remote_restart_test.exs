@@ -465,9 +465,10 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     {:ok, _} = read_when(gate <> ".ran", "x\n", 30_000)
     :ok = stop_supervised(:tree)
 
-    # Sent: the stop ends it unknown (69), never `retry`.
+    # Sent, its end line lost at the stop: unknown (69), never 0 and never `retry`.
     assert {:ok, %{status: 69}} = Task.await(run, 30_000)
     refute File.read!(err) =~ "asking again"
+    assert File.read!(err) =~ "not followed to its end (stopping)"
 
     tree(c, port)
     File.write!(gate, "go\n")
@@ -475,11 +476,52 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     ended = &match?(%{id: "run-toolu_r3-1", state: "exited"}, &1)
     assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, 20_000)
 
-    # The same run asked again starts nothing: it answers the run's end.
-    {again, _err} = wrapper(c, "toolu_r3", "--pool", command)
-    assert {:ok, %{status: 0, output: ""}} = Task.await(again, 30_000)
+    # The same run asked again (`again=1`) starts nothing: it answers the run's end, read late.
+    assert ask_again(c, port, "toolu_r3", command) == "ended exit 0 fetch not_fetched late"
+
     assert File.read!(gate <> ".ran") == "x\n"
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r3-2")
+  end
+
+  # F-745, `RemoteRun.tla`'s `Reuse`: another caller's first ask under that id never started a
+  # job, so it is refused (75), never handed the older run's exit 0.
+  test "NoCodeUnstarted: a first ask under an id whose run ended exit 0 is refused, nothing run",
+       c do
+    beat(c)
+    first_tree(c)
+    marker = Path.join(c.dir, "ran")
+    command = ": suite; echo x >> #{marker}"
+    {run, _err} = wrapper(c, "toolu_r8", "--pool", command)
+    assert {:ok, %{status: 0}} = Task.await(run, 60_000)
+    assert File.read!(marker) == "x\n"
+
+    {reused, err} = wrapper(c, "toolu_r8", "--pool --fetch out.txt", command)
+    assert {:ok, %{status: 75, output: ""}} = Task.await(reused, 30_000)
+    assert File.read!(err) == "caf-run: not run (run_exists)\n"
+    assert File.read!(marker) == "x\n"
+    assert {:refused, {:no_job, _}} = row(c, "run-toolu_r8-2")
+  end
+
+  # The wrapper's ask again, as it sends one after an ask with no answer: `again=1`.
+  defp ask_again(c, port, id, command) do
+    fields = [
+      class: "heavy",
+      id: id,
+      agent: "fix-1",
+      pid: "1",
+      start: "x",
+      again: "1",
+      pool: "1",
+      cmd: command,
+      cwd: c.wt
+    ]
+
+    form = Enum.flat_map(fields, fn {k, v} -> ["--data-urlencode", "#{k}=#{v}"] end)
+    header = ["-H", "x-caf-secret: #{c.secret}", "http://127.0.0.1:#{port}/runs"]
+    args = ["-sN", "--max-time", "30"] ++ form ++ header
+    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: 40_000)
+    # The stream's last line is its answer; a beat before it is a bare newline.
+    out |> String.split("\n", trim: true) |> List.last()
   end
 
   test "a run on another host asked with no live drain is told to ask again, and ends at its wait",
