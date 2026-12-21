@@ -123,7 +123,7 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
 
   import CodingAgentFramework.TestHost
 
-  alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox}
+  alias CodingAgentFramework.{Accounts, Delegates, Grants, Inlet, Intake, Mailbox, Scheduler}
   alias CodingAgentFramework.ScreenStandIn
   alias CodingAgentFramework.{Sessions, SessionsSetup, Tmux, Transcripts, Usage}
   alias CodingAgentFramework.Transcripts.Fold
@@ -1077,6 +1077,83 @@ defmodule CodingAgentFramework.DelegatesInteractiveTest do
     settle(ctx)
     assert [_, _] = stalls(ctx)
     assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+  end
+
+  # F-722, `Watchdog.tla`'s WaitNotStall: the delegate's turn ended with a heavy run open whose
+  # lease ask the `Scheduler` holds queued, the one slot held by other work. It waits; it is not
+  # stalled. Past both bounds while queued, its parent is told nothing and its row stays
+  # running. Once the ask is granted, the stall and open bounds count from the grant.
+  test "a delegate whose run waits for a lease is not stalled, and its bounds count after",
+       ctx do
+    {id, name, _u, _path} = open_turn(ctx)
+    %{session_id: sid} = Agents.get(ctx.agents, name)
+    {:ok, work} = Agent.start_link(fn -> %{} end)
+    # A day: longer than the four hours the test waits in the queue.
+    max_wait = 86_400_000
+
+    sched =
+      start_supervised!({
+        Scheduler,
+        db: Path.join(ctx.dir, "leases.db"),
+        host: "test",
+        resources: %{"slot" => 1},
+        holders: %{"run" => &Agent.get(work, fn m -> Map.get(m, &1, :live) end)},
+        max_wait: max_wait,
+        clock: ctx.dopts[:clock]
+      })
+
+    run = fn id, module ->
+      %{id: id, class: :heavy, module: module, account: nil, units: %{"slot" => 1}}
+      |> Map.put(:holder, {"run", id})
+    end
+
+    assert {:ok, _} = Scheduler.request(sched, run.("run:other", "other"))
+    assert {:queued, %{position: 1}} = Scheduler.request(sched, run.("run:tu-1", name))
+    assert %{queued: [%{id: "run:tu-1", class: :heavy, place: 1}]} = Scheduler.waits(sched, name)
+
+    opts = ctx.dopts ++ [stall_bound: 60_000, open_bound: 100_000, scheduler: sched]
+    ctx = restart_with(ctx, opts)
+    shell!(ctx, sid)
+    hook!(ctx, sid)
+
+    {:ok, _} =
+      await(fn ->
+        s = settle(ctx)
+        if Map.has_key?(s.open_work, id) and not Map.has_key?(s.idle, id), do: {:ok, true}
+      end)
+
+    # Four hours in the queue: no stall told, and the open bound does not settle the row.
+    Agent.update(ctx.clock, &(&1 + 14_400_000))
+    settle(ctx)
+    assert stalls(ctx) == []
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+    refute Map.has_key?(settle(ctx).idle, id)
+
+    # The slot's holder ends; the queued ask is granted now.
+    Agent.update(work, &Map.put(&1, "run:other", :ended))
+    Scheduler.cue(sched, %{topic: "jobs"})
+    assert_receive {:lease, "run:tu-1", {:ok, _}}, 5_000
+    assert %{queued: [], answered: granted} = Scheduler.waits(sched, name)
+    assert granted == ctx.dopts[:clock].()
+    stall_seen(ctx, id, :none)
+
+    Agent.update(ctx.clock, &(&1 + 59_000))
+    settle(ctx)
+    assert stalls(ctx) == []
+
+    Agent.update(ctx.clock, &(&1 + 1_000))
+    settle(ctx)
+    assert [%{text: text}] = stalls(ctx)
+    assert text =~ "Delegate #{name} has stalled: no tool call and no turn end for at least 60 s"
+    assert %{status: "running", report: "none"} = Table.get(ctx.dtable, id)
+
+    # 100 s from the grant, not from the turn's first read four hours ago, the open bound ends it.
+    Agent.update(ctx.clock, &(&1 + 40_000))
+
+    assert {:ok, %{taken_by: "open_work", text: notice}} =
+             cue_until(ctx, id, &(&1.status == "finished" and &1.report == "taken"))
+
+    assert notice =~ "no turn closed it within 100 s"
   end
 
   # F-454, `Delegate.tla`'s StopUnreported: the brief's turn ended with no reply text, so the

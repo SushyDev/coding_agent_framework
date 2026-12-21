@@ -102,6 +102,9 @@ defmodule CodingAgentFramework.Delegates do
   `stall_bound:`, is told to its parent once per stall, under `stall:<host>:<row id>:<offset>`.
   The notice names what the read saw: a turn running, background work still open, a
   permission request held, or rows to it waiting. A delegate that makes progress is never told.
+  A delegate whose run waits in the `Scheduler`'s queue waits, it is not stalled (F-722,
+  `Watchdog.tla`'s WaitNotStall): while `Scheduler.waits/3` holds a queued ask of its name it
+  has no stall state, and the stall and open bounds count from that wait's answer.
 
   **A turn of its own after its report** (F-155, `Delegate.tla`'s TurnToldOnce, TurnNotReport
   and TurnNoticed): a background command of the delegate's own wakes it, and the turn answers
@@ -1935,7 +1938,7 @@ defmodule CodingAgentFramework.Delegates do
   end
 
   defp idle_entry(s, row, agent, {kind, offset, why}, now) do
-    case Map.fetch!(%{idle: s.idle_bound, stall: s.stall_bound}, kind) do
+    case Map.fetch!(%{idle: s.idle_bound, stall: s.stall_bound, wait: nil}, kind) do
       nil -> nil
       bound -> watched(s, row, agent, {kind, offset, why}, bound, now)
     end
@@ -1949,18 +1952,22 @@ defmodule CodingAgentFramework.Delegates do
 
     {since, told} =
       case s.idle[row.id] do
-        %{key: ^key} = entry ->
-          {entry.since, entry.told}
-
-        _ ->
-          # One wake at the bound, when the notice may go; not a poll.
-          Process.send_after(self(), :deadline, bound)
-          {now, false}
+        %{key: ^key} = entry -> {entry.since, entry.told}
+        _ -> {nil, false}
       end
 
-    told = told or (now - since >= bound and tell(s, row, agent, kind, offset, why, now - since))
-    %{key: key, since: since, told: told}
+    # F-722: a wait answered after the first read moves the start to its answer.
+    start = Enum.max([since || now, min(after_wait(why), now)])
+
+    # One wake at the bound from each start, when the notice may go; not a poll.
+    if start != since, do: Process.send_after(self(), :deadline, max(bound - (now - start), 0))
+
+    told = told or (now - start >= bound and tell(s, row, agent, kind, offset, why, now - start))
+    %{key: key, since: start, told: told}
   end
+
+  defp after_wait(%{after: at}) when is_integer(at), do: at
+  defp after_wait(_why), do: 0
 
   # `{:idle, offset, nil}`; `{:stall, offset, why}` for a row that is not idle, `why` what the
   # stall notice names; `:busy` while a move is under way; or `:unread` when a read failed or ran
@@ -1972,12 +1979,34 @@ defmodule CodingAgentFramework.Delegates do
          held = Enum.count(Map.get(fold, :requests) || %{}, &match?({_, %{state: :held}}, &1)),
          {:ok, open} <- if(turn == :ended, do: open_to(s, row), else: {:ok, []}) do
       cond do
-        turn != :ended -> {:stall, fold.offset, %{turn: turn, held: held, open: 0}}
+        turn != :ended -> waited(s, row, fold.offset, %{turn: turn, held: held, open: 0})
         open == [] -> {:idle, fold.offset, nil}
-        true -> {:stall, fold.offset, %{turn: turn, held: held, open: length(open)}}
+        true -> waited(s, row, fold.offset, %{turn: turn, held: held, open: length(open)})
       end
     else
       :busy -> :busy
+      _unread -> :unread
+    end
+  end
+
+  # F-722 (`Watchdog.tla`'s WaitNotStall): a delegate whose run waits in the `Scheduler`'s queue
+  # waits, it is not stalled, so it has no stall state (`{:wait, offset, queued}`, never told).
+  # Otherwise its stall counts from its last wait's answer (`after`), if that came later.
+  defp waited(s, row, offset, why) do
+    case lease_wait(s, row) do
+      {:ok, %{queued: [_ | _] = queued}} -> {:wait, offset, queued}
+      {:ok, %{answered: at}} -> {:stall, offset, Map.put(why, :after, at)}
+      :unread -> :unread
+    end
+  end
+
+  # What the `Scheduler` holds of the delegate's lease waits: a run's request names the agent as
+  # its module (`Scheduler.waits/3`). With no `scheduler:` no run waits on it.
+  defp lease_wait(%{scheduler: nil}, _row), do: {:ok, %{queued: [], answered: nil}}
+
+  defp lease_wait(s, row) do
+    case bounded(s, :scheduler_waits, &Scheduler.waits(s.scheduler, row.name, timeout: &1)) do
+      %{queued: _, answered: _} = waits -> {:ok, waits}
       _unread -> :unread
     end
   end
@@ -2552,28 +2581,57 @@ defmodule CodingAgentFramework.Delegates do
   # again). A command that never ends would hold the report for ever, so the row is settled
   # with the framework's notice, which names the work and holds the last reply, never as the
   # report. A later turn of the chain starts the bound again. One wake at the bound; not a poll.
+  #
+  # F-722 (`Watchdog.tla`'s WaitNotStall): the time its run waited in the `Scheduler`'s queue
+  # does not count. While a run of its waits there the bound starts again at each read, and
+  # after the wait it runs from the wait's answer. A wait not read decides nothing.
   defp open_bound(s, row, reply, open, {:ok, turn}) do
-    key = List.last(turn.progress)[:uuid] || {:open, reply}
     now = s.clock.()
 
-    since =
-      case s.open_work[row.id] do
-        %{key: ^key, since: since} ->
-          since
+    case lease_wait(s, row) do
+      # No wake while it waits: the wait's answer starts the bound again, with its wake.
+      {:ok, %{queued: [_ | _]}} -> elem(open_since(s, row, reply, turn, {:waits, now}), 0)
+      {:ok, %{answered: at}} -> open_settle(s, row, reply, open, turn, min(at || 0, now))
+      :unread -> s
+    end
+  end
 
-        _ ->
-          Process.send_after(self(), :deadline, s.open_bound)
-          now
-      end
+  defp open_settle(s, row, reply, open, turn, answered) do
+    {s, since} = open_since(s, row, reply, turn, answered)
 
-    if now - since >= s.open_bound do
+    if s.clock.() - since >= s.open_bound do
       notice = open_notice(row, reply, open, {:bound, s.open_bound})
       drops = progress_keys(s, {:ok, turn})
       s = finish(s, row, "finished", {:notice, notice}, "open_work", drops)
       %{s | open_work: Map.delete(s.open_work, row.id)}
     else
-      put_in(s.open_work[row.id], %{key: key, since: since})
+      s
     end
+  end
+
+  # The bound's start for the chain's latest open turn: this process's first read of it, or
+  # `from` when that is later (a wait's answer, or now while a run waits). One wake at the
+  # bound from each start, but none while a run waits; not a poll.
+  defp open_since(s, row, reply, turn, from) do
+    key = List.last(turn.progress)[:uuid] || {:open, reply}
+    now = s.clock.()
+
+    since =
+      case s.open_work[row.id] do
+        %{key: ^key, since: since} -> since
+        _ -> nil
+      end
+
+    {start, wake} =
+      case from do
+        {:waits, at} -> {at, false}
+        at -> {max(since || now, at), true}
+      end
+
+    if wake and start != since,
+      do: Process.send_after(self(), :deadline, max(s.open_bound - (now - start), 0))
+
+    {put_in(s.open_work[row.id], %{key: key, since: start}), start}
   end
 
   defp open_notice(row, reply, open, why) do
