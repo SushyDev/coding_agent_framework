@@ -201,6 +201,35 @@ defmodule CodingAgentFramework.AbsentMainsTest do
     refute_received {:resumed, _}
   end
 
+  # F-739 (the design's "A start waits on nothing"): the cut is asked after the start. While
+  # `Acts` does not answer, the healer runs on, each check asks again, and none acts.
+  test "a healer starts while Acts does not answer, and acts only once its cut is taken", ctx do
+    # Its own claim on another main, so the bound on app-epic's resumes stays clear.
+    {:ok, own} = Acts.claim(ctx.acts, "absent_mains:test", "app-gone", "absent", :resume)
+    exit!(ctx, 1)
+    me = self()
+
+    resume = fn name ->
+      send(me, {:resumed, name})
+      Sessions.Table.update(ctx.table, ctx.id, status: "running")
+      {:ok, %{name: name}}
+    end
+
+    opts = [agents: ctx.agents, acts: ctx.acts, watch: ctx.watch, host: "test", clock: ctx.clock]
+
+    :ok = :sys.suspend(ctx.acts)
+    {:ok, healer} = AbsentMains.start_link([mains_db: ctx.db, resume: resume] ++ opts)
+
+    # Its first check and this one each wait out the cut's 5 s bound, then answer its outcome.
+    assert {:unknown, {:timeout, 5_000}} = AbsentMains.check(healer, timeout: 20_000)
+    refute_received {:resumed, _}
+
+    :ok = :sys.resume(ctx.acts)
+    assert {:ok, %{resumed: [_]}} = AbsentMains.check(healer)
+    assert {:ok, %{status: "interrupted"}} = Acts.get(ctx.acts, own)
+    assert_received {:resumed, "app-epic"}
+  end
+
   test "a resume refused or unknown is asked and never tried again in its state", ctx do
     healer = healer!(ctx, {:unknown, {:timeout, 300_000}})
     exit!(ctx, 1)

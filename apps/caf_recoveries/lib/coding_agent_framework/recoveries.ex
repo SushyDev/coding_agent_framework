@@ -86,6 +86,7 @@ defmodule CodingAgentFramework.Recoveries do
   use GenServer
 
   alias CodingAgentFramework.{Acts, Holder, Sessions, Tmux, TmuxSampler, Watch}
+  alias CodingAgentFramework.Recoveries.Cut
 
   @timeout 60_000
   @lost [:unviewed, :no_server]
@@ -193,13 +194,8 @@ defmodule CodingAgentFramework.Recoveries do
 
     watch = Keyword.fetch!(opts, :watch)
 
-    # A claim this actor wrote, or a person's it took (F-192), and did not act on: the restart cut it, and it is never acted on;
-    # its symptom waits on a person (Heal.tla's SettleCut, then Ask).
     with :ok <- same_host(host, holder.host.name),
-         {:ok, procs} <- Holder.Process.new(Keyword.fetch!(opts, :programs), holder),
-         {:ok, cut} <- Acts.interrupt(acts, actor) do
-      for id <- cut, {:ok, row} <- [Acts.get(acts, id)], do: ask(watch, row, :interrupted)
-
+         {:ok, procs} <- Holder.Process.new(Keyword.fetch!(opts, :programs), holder) do
       {:ok,
        %{
          host: host,
@@ -218,12 +214,21 @@ defmodule CodingAgentFramework.Recoveries do
          clock: Keyword.get(opts, :clock, fn -> System.os_time(:millisecond) end),
          # The keys of the lost viewers in the last two samples checked, by `read_at`.
          last: nil,
-         before: nil
-       }}
+         before: nil,
+         cut: :owed
+       }, {:continue, :interrupt}}
     else
       {_, reason} -> {:stop, reason}
     end
   end
+
+  # A claim this actor wrote, or a person's it took (F-192), and did not act on: the restart cut
+  # it, and it is never acted on; its symptom waits on a person (Heal.tla's SettleCut, then Ask).
+  # Taken after the start (F-739, `Recoveries.Cut`); no check acts before it.
+  @impl true
+  def handle_continue(:interrupt, s), do: {:noreply, take_cut(s)}
+
+  defp take_cut(s), do: Cut.take(s, &ask(s.watch, &1, :interrupted))
 
   defp same_host(host, host), do: :ok
   defp same_host(a, b), do: {:refused, {:host_mismatch, a, b}}
@@ -274,6 +279,13 @@ defmodule CodingAgentFramework.Recoveries do
   # sockets lost now since the earliest time that changes a state's key or count; and per end
   # owed, that socket's ends.
   defp check_now(state) do
+    case take_cut(state) do
+      %{cut: :done} = state -> checked(state)
+      state -> {state.cut, state}
+    end
+  end
+
+  defp checked(state) do
     with :ok <- release(state),
          {:ok, list} <- Watch.remedies(state.watch, :list),
          state = Map.put(state, :list, list),

@@ -1301,6 +1301,31 @@ and a crash is healed by its supervisor, deterministically, from the rows.
   base first. Escalation goes up the tree as OTP's does; a restart of the whole instance is the
   restart every spec already models, and past the top's intensity the app's own supervisor
   decides, which for the example is a person.
+- **A start waits on nothing** (F-739, after F-721). A part's `init` checks its options and
+  opens its own store; it makes no call to another part. A failed `init` while the tree starts
+  ends the whole start, and nothing restarts it, so one slow part, such as a `Scheduler` busy in
+  its sweep, once stopped the app from starting at all. Each call a start needs goes in the
+  part's `handle_continue`, which runs before any message is read, under the same bound as
+  before. What its answer decides:
+  - A part the tree depends on (`Sessions`, `Delegates`, `Mains`, `Interventions`, a host's
+    beat) stops on an answer other than `{:ok, _}`, with that answer's reason. That is a crash
+    after the start, so its supervisor restarts it, and the later parts with it. A drain's
+    reopen logs its outcome and runs on, as F-721 decided ("A stop drains the queue first").
+  - A healer (`Recoveries`, `AbsentMains`, `Limits`, `StuckBackgrounds`) logs the answer and
+    runs on (`Recoveries.Cut`). It acts on nothing until its restart cut is taken, and each of
+    its checks asks for the cut again; its checks come at its interval or its cues, so the next
+    one is the explicit next try. A healer never takes later parts down with it.
+  - **The budget and the bounds.** A call that times out costs its whole bound, 5 s or more, so
+    a part that stops only on its own timeouts stops at most once in each 5 s after a restart.
+    OTP counts restarts in whole seconds, so at most two fall in any 5 s: the default budget,
+    three in 5 s, is never spent by one such part. Two cases can spend it: an answer that comes
+    at once, such as a `Stream` with no interval, and several parts that time out on their own
+    bounds at about one time, as when the store is busy. Past the budget the tree ends, and the
+    app's supervisor decides, as above. In `s` seconds one such part restarts at most
+    `div(s, 5) + 1` times, so a config whose `restarts` allows fewer, such as one in 10 s, can
+    be spent by one part alone.
+  - No spec changes: the start order is the same, and every spec already models a part's
+    restart, its memory lost and its rows kept.
 
 **How the specs meet OTP.** Every spec already has a restart of the framework: all memory lost,
 the rows kept, every row re-read. A crash of one agent process is the same step for one agent:

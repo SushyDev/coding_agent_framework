@@ -1038,7 +1038,6 @@ defmodule CodingAgentFramework.Sessions do
          {:ok, procs} <- Holder.Process.new(programs, holder),
          {:ok, ps} <- Programs.take(programs, [:env, :ps, :tail]),
          {:ok, waiter} <- waiter(programs, Keyword.get(opts, :waiter)),
-         {:ok, press} <- press_bound(Keyword.get(opts, :inlet)),
          {:ok, db} <- Table.open(Keyword.fetch!(opts, :db)) do
       state = %{
         host: host,
@@ -1067,8 +1066,8 @@ defmodule CodingAgentFramework.Sessions do
         inlet: Keyword.get(opts, :inlet),
         dialog: Keyword.get(opts, :dialog, &Dialog.ask/2),
         # The `Inlet`'s own press bound, which each press passes it: its `see:` is set there
-        # alone (F-245). Nil with no `Inlet`.
-        press: press,
+        # alone (F-245). Nil with no `Inlet`, and until it is asked, after the start.
+        press: nil,
         look: Keyword.get(opts, :look, 5_000),
         looking: false,
         peeking: %{},
@@ -1113,8 +1112,17 @@ defmodule CodingAgentFramework.Sessions do
     end
   end
 
+  # The `Inlet`'s bound is asked after the start (F-739, "A start waits on nothing"), before any
+  # message is read. A failed ask stops this process, which its supervisor restarts.
   @impl true
   def handle_continue(:adopt, state) do
+    case press_bound(state.inlet) do
+      {:ok, press} -> adopt(%{state | press: press})
+      {:refused, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp adopt(state) do
     # A start this process's last life claimed and never answered: its call ended with it.
     if state.acts, do: Acts.interrupt(state.acts, actor(state))
 
