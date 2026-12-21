@@ -889,10 +889,14 @@ defmodule CodingAgentFramework.ConfigTest do
         do: assert(new(extensions: bad) == {:refused, {:bad, :extensions, why}})
   end
 
-  # F-676: `short` and `landing_reserve` on one resource need a third check that is not modeled
-  # yet (F-672's new-2), so the config refuses them; on two resources both pass.
-  test "parts: a landing reserve beside a short reserve on the same resource is refused" do
+  # F-680: `short` and `landing_reserve` on one resource must leave a unit of its declared
+  # capacity for a long heavy run. The default's two slots leave none; three leave one. On two
+  # resources both pass.
+  test "parts: a landing reserve beside a short reserve on the same resource leaves a unit" do
     short = %{resource: "slot", reserve: 1, under: 1_800_000}
+    both = %{short: short, landing_reserve: %{resource: "slot", reserve: 1}}
+
+    assert {:ok, _} = new(resources: %{"slot" => 3}, parts: %{scheduler: both})
 
     assert new(
              parts: %{

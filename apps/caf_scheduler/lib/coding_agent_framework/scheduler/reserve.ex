@@ -11,6 +11,12 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   `{:not_landing, resource}` with that capacity, which every non-landing request's units name
   beside the resource itself (`check/3`), so the grant's one transaction checks both.
 
+  Beside `short:` on the same resource (F-680, `Schedule.tla`'s shapes `Reserves` and
+  `ReservesLand`), the two reserves are separate units. A long run that is no landing is
+  checked a third time, by `{:long_not_landing, resource}`: the capacity less both reserves.
+  So the short units hold only short runs and the landing units only landings
+  (`ReservesApart`).
+
   A landing that fits in the kept units (`kept?/3`) takes no unit another class could take. So a
   heavy run's turn holds it back from none, and its grant leaves the streak as it is.
 
@@ -29,15 +35,17 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
   @doc """
   The option checked against the capacities and the `short:` option: `{:ok, nil}` without one,
-  `{:ok, reserve}`, or `:bad` when it is out of shape, names a resource not declared, keeps
-  every unit of it, or names the resource `short:` keeps units of. The two reserves on one
-  resource need a third check that is not modeled yet (F-672's new-2), so they are refused.
+  `{:ok, reserve}`, or `:bad` when it is out of shape, names a resource not declared, or keeps
+  every unit of it. Beside a `short:` option on the same resource, the two reserves together
+  must leave a unit for a long run of another class (F-680, `Schedule.tla`'s `RoomLeft`).
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> Reserve.new(%{resource: "slot", reserve: 2}, %{"slot" => 2}, nil)
       :bad
-      iex> Reserve.new(%{resource: "slot", reserve: 1}, %{"slot" => 3},
-      ...>   %{resource: "slot", reserve: 1, under: 60_000})
+      iex> short = %{resource: "slot", reserve: 1, under: 60_000}
+      iex> Reserve.new(%{resource: "slot", reserve: 1}, %{"slot" => 3}, short)
+      {:ok, %{resource: "slot", reserve: 1}}
+      iex> Reserve.new(%{resource: "slot", reserve: 1}, %{"slot" => 2}, short)
       :bad
   """
   @spec new(term, map, map | nil) :: {:ok, t | nil} | :bad
@@ -45,7 +53,7 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
 
   def new(%{resource: r, reserve: n} = keep, capacity, short)
       when map_size(keep) == 2 and is_binary(r) and is_integer(n) and n > 0 do
-    if is_integer(capacity[r]) and n < capacity[r] and not same?(keep, short),
+    if is_integer(capacity[r]) and n + shorts(keep, short) < capacity[r],
       do: {:ok, keep},
       else: :bad
   end
@@ -53,45 +61,79 @@ defmodule CodingAgentFramework.Scheduler.Reserve do
   def new(_keep, _capacity, _short), do: :bad
 
   @doc """
-  Whether `keep` is the option's shape beside the `short:` option `short` (any value), before
-  the capacities are known (the config's check).
+  Whether `keep` is the option's shape beside the `short:` option `short` (any value), checked
+  against `capacity`, the declared resources (the config's check). A resource not in
+  `capacity` is taken as large enough: the `Scheduler` checks it at its start.
 
       iex> alias CodingAgentFramework.Scheduler.Reserve
-      iex> Reserve.shape?(%{resource: "slot", reserve: 1}, nil)
+      iex> short = %{resource: "slot", reserve: 1, under: 9}
+      iex> Reserve.shape?(%{resource: "slot", reserve: 1}, short, %{"slot" => 3})
       true
-      iex> Reserve.shape?(%{resource: "slot", reserve: 1}, %{resource: "slot", reserve: 1, under: 9})
+      iex> Reserve.shape?(%{resource: "slot", reserve: 1}, short, %{"slot" => 2})
       false
   """
-  @spec shape?(term, term) :: boolean
-  def shape?(nil, _short), do: true
+  @spec shape?(term, term, map) :: boolean
+  def shape?(keep, short, capacity \\ %{})
+  def shape?(nil, _short, _capacity), do: true
 
-  def shape?(%{resource: r, reserve: n} = keep, short) when is_integer(n),
-    do: new(keep, %{r => n + 1}, if(is_map(short), do: short)) != :bad
+  def shape?(%{resource: r, reserve: n} = keep, short, capacity) when is_integer(n) do
+    short = if is_map(short), do: short
+    least = n + shorts(keep, short) + 1
+    new(keep, %{r => Map.get(capacity, r, least)}, short) != :bad
+  end
 
-  def shape?(_keep, _short), do: false
+  def shape?(_keep, _short, _capacity), do: false
 
-  defp same?(%{resource: r}, %{resource: r}), do: true
-  defp same?(_keep, _short), do: false
+  # The units `short:` keeps of the landing reserve's resource: none on another resource.
+  defp shorts(%{resource: r}, %{resource: r, reserve: n}) when is_integer(n), do: n
+  defp shorts(_keep, _short), do: 0
 
-  @doc "The capacities with the other classes' share of the kept resource, `{:not_landing, resource}`."
-  @spec capacity(map, t | nil) :: map
-  def capacity(capacity, nil), do: capacity
+  @doc """
+  The capacities with the other classes' share of the kept resource, `{:not_landing,
+  resource}`. With `short` on the same resource (F-680), also the share of the long runs of
+  the other classes, `{:long_not_landing, resource}`: the capacity less both reserves.
 
-  def capacity(capacity, %{resource: r, reserve: n}),
-    do: Map.put(capacity, {:not_landing, r}, capacity[r] - n)
+      iex> alias CodingAgentFramework.Scheduler.Reserve
+      iex> short = %{resource: "slot", reserve: 1, under: 60_000}
+      iex> Reserve.capacity(%{"slot" => 3}, %{resource: "slot", reserve: 1}, short)
+      %{"slot" => 3, {:not_landing, "slot"} => 2, {:long_not_landing, "slot"} => 1}
+  """
+  @spec capacity(map, t | nil, map | nil) :: map
+  def capacity(capacity, keep, short \\ nil)
+  def capacity(capacity, nil, _short), do: capacity
+
+  def capacity(capacity, %{resource: r, reserve: n} = keep, short) do
+    capacity = Map.put(capacity, {:not_landing, r}, capacity[r] - n)
+
+    case shorts(keep, short) do
+      0 -> capacity
+      m -> Map.put(capacity, {:long_not_landing, r}, capacity[r] - n - m)
+    end
+  end
 
   @doc """
   The units a request of `class` is checked by, from `check` (its units, or `Short.check/2`'s):
   for any class but `:landing` that takes the kept resource, the same units of `{:not_landing,
-  resource}` beside them.
+  resource}` beside them. When `check` also names the long runs' share `{:long, resource}` (a
+  long run, F-680), the same units of `{:long_not_landing, resource}` too. A landing, short or
+  long, names neither.
 
+      iex> alias CodingAgentFramework.Scheduler.Reserve
       iex> keep = %{resource: "slot", reserve: 1}
-      iex> CodingAgentFramework.Scheduler.Reserve.check(%{"slot" => 1, "lock" => 1}, :landing, keep)
+      iex> Reserve.check(%{"slot" => 1, "lock" => 1}, :landing, keep)
       %{"slot" => 1, "lock" => 1}
+      iex> Reserve.check(%{"slot" => 1, {:long, "slot"} => 1}, :heavy, keep)
+      %{"slot" => 1, {:long, "slot"} => 1, {:not_landing, "slot"} => 1,
+        {:long_not_landing, "slot"} => 1}
   """
   @spec check(map, atom, t | nil) :: map
-  def check(check, class, %{resource: r}) when class != :landing and is_map_key(check, r),
-    do: Map.put(check, {:not_landing, r}, check[r])
+  def check(check, class, %{resource: r}) when class != :landing and is_map_key(check, r) do
+    check = Map.put(check, {:not_landing, r}, check[r])
+
+    if is_map_key(check, {:long, r}),
+      do: Map.put(check, {:long_not_landing, r}, check[r]),
+      else: check
+  end
 
   def check(check, _class, _keep), do: check
 

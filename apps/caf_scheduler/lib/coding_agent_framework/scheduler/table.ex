@@ -158,30 +158,32 @@ defmodule CodingAgentFramework.Scheduler.Table do
   of `capacity` (F-438, `Scheduler.Short`), also the units of `r` the leases not taken as short
   hold under that key: a lease with no estimate's `short` is long. For each `{:not_landing, r}`
   key (F-672, `Scheduler.Reserve`), the units of `r` the leases of every class but landing
-  hold, pool grants on this host among them.
+  hold, pool grants on this host among them. For each `{:long_not_landing, r}` key (F-680),
+  the units of `r` the leases that are both hold.
   """
   @spec held(db, map) :: %{
-          (String.t() | {:long, String.t()} | {:not_landing, String.t()}) => non_neg_integer
+          (String.t() | {:long | :not_landing | :long_not_landing, String.t()}) => non_neg_integer
         }
   def held(db, capacity \\ %{}) do
-    long = for {{:long, r}, _} <- capacity, do: r
-    kept = for {{:not_landing, r}, _} <- capacity, do: r
+    shares = for {{share, r}, _} <- capacity, do: {share, r}
 
     for lease <- unreleased(db),
         {resource, n} <- lease.units,
-        key <- [resource | shares(lease, resource, long, kept)],
+        key <- [resource | shares(lease, resource, shares)],
         reduce: %{} do
       held -> Map.update(held, key, n, &(&1 + n))
     end
   end
 
   # The shares a lease's units of `resource` count in besides the resource itself.
-  defp shares(lease, resource, long, kept) do
-    long = if resource in long and lease.short != true, do: [{:long, resource}], else: []
+  defp shares(lease, resource, shares) do
+    long = lease.short != true
+    other = to_string(lease.class) != "landing"
 
-    if resource in kept and to_string(lease.class) != "landing",
-      do: [{:not_landing, resource} | long],
-      else: long
+    for {share, ^resource} = key <- shares,
+        (share == :long and long) or (share == :not_landing and other) or
+          (share == :long_not_landing and long and other),
+        do: key
   end
 
   @doc """
@@ -231,7 +233,8 @@ defmodule CodingAgentFramework.Scheduler.Table do
   never leaves a lease its row does not name.
   """
   @spec grant(db, map, map, map, integer, (map -> term)) ::
-          {:ok, map} | {:full, String.t() | {:long | :not_landing, String.t()}}
+          {:ok, map}
+          | {:full, String.t() | {:long | :not_landing | :long_not_landing, String.t()}}
   def grant(db, request, capacity, reserved, now, also \\ fn _lease -> :ok end) do
     Store.transaction(db, fn ->
       held = held(db, capacity)
