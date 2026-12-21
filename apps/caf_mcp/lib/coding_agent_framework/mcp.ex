@@ -356,7 +356,16 @@ defmodule CodingAgentFramework.MCP do
     ],
     "notice" => [:text, :status, :injected],
     "interrupt" => [:tool_use],
-    "system" => [:subtype, :text, :error]
+    "system" => [
+      :subtype,
+      :text,
+      :error,
+      :duration_ms,
+      :hook_count,
+      :hooks,
+      :hook_errors,
+      :prevented
+    ]
   }
   # The default cap on a call's timeout: a wait the caller forgot still ends within a day.
   @day 86_400_000

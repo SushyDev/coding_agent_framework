@@ -1863,7 +1863,11 @@ from its end and says so (`reset`). F-267 made a read with no cursor read the fi
 `max_bytes` and answer the newest entries, with a `next` cursor that reads forward and an
 `older` one that reads back one block a call (`before:`), its edge at a whole line's start;
 and `queued` adds Claude Code's own queue (its `queue-operation` lines enqueued and not yet
-taken, read by the one parser `Fold.queue_operation/1`), each entry with its `source`. The
+taken, read by the one parser `Fold.queue_operation/1`), each entry with its `source`. F-744
+made a `system` entry keep what a panel draws as one line: a `turn_duration` line's
+`duration_ms`, and a `stop_hook_summary` line's `hook_count`, `hooks` (each hook's program
+name and `duration_ms`), `hook_errors` (a count) and `prevented`. A hook's command and its
+errors' text stay in the file, since a command can carry a secret. The
 agent's row and the rows queued for it are one `Store.snapshot/2`: a read-only reader of the
 WAL file reads the last commit while a writer holds the lock, and only a lock that shuts
 readers out makes it wait, at most `busy_bound`, before `{:refused, {:sqlite, :busy}}`. F-453

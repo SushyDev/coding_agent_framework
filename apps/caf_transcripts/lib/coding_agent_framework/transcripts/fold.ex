@@ -642,7 +642,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
     `typed` and `injected` as a prompt's;
   - `"interrupt"`: `tool_use`, true when the key ended a tool call;
   - `"system"`: `subtype` and `text`: a `system` line, or an API error's reply line
-    (`subtype` `"api_error"`).
+    (`subtype` `"api_error"`). A `turn_duration` line also has `duration_ms`, the turn's time.
+    A `stop_hook_summary` line also has `hook_count`, the Stop hooks that ran; `hooks`, each
+    as `%{name, duration_ms}`, `name` the program its command runs (`"stop.sh"` for
+    `"$CLAUDE_PROJECT_DIR"/hooks/stop.sh --quiet`), never the command; `hook_errors`, how
+    many blocking errors they gave; and `prevented`, true when one stopped the turn going on.
+    A number the line lacks is nil.
 
   `queue` is Claude Code's own queue after these lines (F-267): each text a `queue-operation`
   `enqueue` added that no `dequeue` or `remove` has taken yet, oldest first, as
@@ -847,6 +852,12 @@ defmodule CodingAgentFramework.Transcripts.Fold do
         %{"subtype" => "compact_boundary"} ->
           Map.put(entry, :compact, nil)
 
+        %{"subtype" => "turn_duration"} ->
+          Map.put(entry, :duration_ms, int(e["durationMs"]))
+
+        %{"subtype" => "stop_hook_summary"} ->
+          Map.merge(entry, hook_summary(e))
+
         _ ->
           entry
       end
@@ -855,6 +866,39 @@ defmodule CodingAgentFramework.Transcripts.Fold do
   end
 
   defp of_line(_type, _e, _base, none, _acc), do: none
+
+  # A Stop hooks' summary as a panel shows it. A hook's command can carry arguments or a
+  # secret, so only its program's name is kept; the errors are counted, not quoted.
+  defp hook_summary(e) do
+    infos = if is_list(e["hookInfos"]), do: e["hookInfos"], else: []
+
+    %{
+      hook_count: int(e["hookCount"]),
+      hooks:
+        for(
+          %{} = i <- infos,
+          do: %{name: hook_name(i["command"]), duration_ms: int(i["durationMs"])}
+        ),
+      hook_errors: if(is_list(e["hookErrors"]), do: length(e["hookErrors"]), else: 0),
+      prevented: e["preventedContinuation"] == true
+    }
+  end
+
+  defp int(n) when is_integer(n), do: n
+  defp int(_n), do: nil
+
+  # The program a command runs: its first word that sets no variable, without quotes or path.
+  defp hook_name(command) when is_binary(command) do
+    command
+    |> String.split()
+    |> Enum.drop_while(&Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*=/, &1))
+    |> case do
+      [] -> nil
+      [word | _] -> word |> String.replace(~r/["']/, "") |> Path.basename()
+    end
+  end
+
+  defp hook_name(_command), do: nil
 
   defp queued(queue, {"enqueue", text}, e, base) when is_binary(text) do
     entry = %{
