@@ -327,8 +327,12 @@ What each interface does:
   `PaneWatch.watch(watch, agent, subscriber)` and `unwatch(watch, agent, subscriber)` send a
   subscriber what the agent's pane shows it doing, as `pane.activity` events, for the chat that
   is open. The watch is lossy, has one reader per agent, reads at most four times a second, and
-  reads nothing with no subscriber (F-750, `PaneWatch.tla`). The embedding app starts a
-  `PaneWatch` per tmux server and supplies `locate`, which gives an agent's release and session.
+  reads nothing with no subscriber (F-750, `PaneWatch.tla`). The tree starts one `PaneWatch`
+  per instance, last of its parts, except with `agents: false`. Its `locate` reads the agent's
+  row on a connection of its own, for the release its running session started with and its
+  session (F-768). The app only calls `watch_pane/3` and `unwatch_pane/3`. `watch_pane/3`
+  answers the `PaneWatch`'s pid: its subscriptions live in memory, so the app monitors it and
+  watches again at its `:DOWN`.
 - **`Mailbox`.** `send(mailbox, %{from, to, kind, text, key})` stores a row (a message, a
   reply, a notice, a brief, a report, a word to go on, a prompt's answer to an agent that
   asked); `subscribe(mailbox, agent, event)` stores a subscription; `read` is a row's status, a

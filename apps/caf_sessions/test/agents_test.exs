@@ -116,6 +116,27 @@ defmodule CodingAgentFramework.AgentsTest do
     assert {:refused, :no_session} = Sessions.ended(ctx.sessions, "nobody")
   end
 
+  # F-768: what a pane read needs, from the row alone. The rows are on a host the test's
+  # `Sessions` does not settle, as below.
+  test "pane gives a running row's release and session, and refuses the others", ctx do
+    {:ok, agents} = Agents.open(ctx.opts[:db], "other")
+    row = %{host: "other", kind: "main", account: "w", role: "parent", cwd: ctx.dir}
+
+    for {name, fields} <- [
+          {"app-main", [status: "running", release: "2.1.322", session_id: "s-1"]},
+          {"app-new", [status: "running"]},
+          {"app-done", [status: "ended", release: "2.1.322"]}
+        ] do
+      id = Table.starting(ctx.table, Map.merge(row, %{name: name, socket: name}))
+      Table.update(ctx.table, id, fields)
+    end
+
+    assert Agents.pane(agents, "app-main") == {:ok, %{release: "2.1.322", session: "s-1"}}
+    assert Agents.pane(agents, "app-new") == {:refused, :no_release}
+    assert Agents.pane(agents, "app-done") == {:refused, {:not_running, "ended"}}
+    assert Agents.pane(agents, "nobody") == {:refused, :unknown_agent}
+  end
+
   # F-165: the end's own time, which a later write keeps and a new start clears. The rows go
   # under a host the test's `Sessions` does not own: it settles only its own host's rows, and
   # its adopt (`handle_continue`) may still run when the test starts, so a `starting` row with

@@ -106,7 +106,7 @@ defmodule CodingAgentFramework do
     Limits
   }
 
-  alias CodingAgentFramework.Logins
+  alias CodingAgentFramework.{Logins, PaneWatch}
   alias CodingAgentFramework.{Records, RepoActs}
 
   alias CodingAgentFramework.{
@@ -276,6 +276,8 @@ defmodule CodingAgentFramework do
          {:ok, holder} <-
            Holder.new(programs, Config.path(c, "d"), Config.options(c, :holder, [])),
          {:ok, agents} <- Sessions.Agents.open(db, c.workstation),
+         # `PaneWatch`'s own, read by each pane read, four a second for each agent watched.
+         {:ok, pane_agents} <- Sessions.Agents.open(db, c.workstation),
          {:ok, work} <- Delegates.Work.open(db, db, c.workstation),
          # Mailbox's own, read in its process: a finished delegate's seat (F-301).
          {:ok, seats} <- Delegates.Work.open(db, db, c.workstation),
@@ -292,7 +294,7 @@ defmodule CodingAgentFramework do
          {:ok, test_dbs} <- test_dbs(c, programs, agents) do
       w = %{tmux: tmux, accounts: accounts, holder: holder, agents: agents, secret: secret}
       w = Map.merge(w, %{work: work, seats: seats, allowance: allowance, test_dbs: test_dbs})
-      w = Map.put(w, :mains_allowance, mains_allowance)
+      w = Map.merge(w, %{mains_allowance: mains_allowance, pane_agents: pane_agents})
       {:ok, Map.merge(w, %{mains_work: mains_work, runs: runs})}
     end
   end
@@ -1259,6 +1261,51 @@ defmodule CodingAgentFramework do
         request -> Watch.remedies(watch, request)
       end
     end
+  end
+
+  @doc """
+  Subscribes `subscriber` to what agent `agent`'s pane shows it doing, in the instance the
+  config named `instance` (F-750, F-768): a `pane.activity` event at the first read after the
+  watch, then at each change, as `PaneWatch` says. For an app's open chat; it is lossy. The
+  tree's `PaneWatch` reads the agent's row for the release its running session started with,
+  so an agent unknown, ended or not running reads `state: :unreadable, why: "not_located"`.
+
+  Answers as `PaneWatch.watch/3` does (`{:ok, pid}`, the `PaneWatch` that holds the
+  subscription, also when it already did), `{:refused, :no_instance}`, or `{:unknown, {:no_part,
+  :pane_watch}}`, also for a tree with `agents: false`, which starts no `PaneWatch`.
+
+  The `PaneWatch` keeps its subscriptions in memory, so its restart drops them. A subscriber
+  monitors `pid`, as it monitors the tree `subscribe/2` answers, and at its `:DOWN` calls
+  `watch_pane/3` again. The new `PaneWatch` may not be up yet, so that call may answer
+  `{:unknown, _}`: the subscriber tries again after a short wait of its own. caf does not retry.
+
+      {:ok, watch} = CodingAgentFramework.watch_pane("a", "app-main")
+      ref = Process.monitor(watch)
+      receive do
+        %{event: "pane.activity", agent: "app-main", state: state} -> state
+        {:DOWN, ^ref, :process, ^watch, _} -> :watch_again
+      end
+      #=> :working
+  """
+  @spec watch_pane(String.t(), String.t(), pid) ::
+          {:ok, pid} | {:refused, term} | {:unknown, term}
+  def watch_pane(instance, agent, subscriber \\ self())
+      when is_binary(agent) and is_pid(subscriber) do
+    with {:ok, watch} <- part(instance, :pane_watch),
+         do: PaneWatch.watch(watch, agent, subscriber)
+  end
+
+  @doc """
+  Ends `subscriber`'s watch of agent `agent`'s pane (`watch_pane/3`). Answers as
+  `PaneWatch.unwatch/3` does (`{:ok, :unwatched}`, also when none was), `{:refused,
+  :no_instance}`, or `{:unknown, {:no_part, :pane_watch}}`.
+  """
+  @spec unwatch_pane(String.t(), String.t(), pid) ::
+          {:ok, :unwatched} | {:refused, term} | {:unknown, term}
+  def unwatch_pane(instance, agent, subscriber \\ self())
+      when is_binary(agent) and is_pid(subscriber) do
+    with {:ok, watch} <- part(instance, :pane_watch),
+         do: PaneWatch.unwatch(watch, agent, subscriber)
   end
 
   defp cues(instance), do: part(instance, :cues)
@@ -2431,6 +2478,16 @@ defmodule CodingAgentFramework do
            ended = &Sessions.Agents.ended_names(w.agents, &1)
            sweep = &Sessions.sweep(pid.(:sessions), &1)
            {Ends, ended: ended, act: &owner_ended(pid.(:services), &1), sweep: sweep}
+         end},
+        # An agent's pane as an app's open chat watches it (F-750). Last, so its restart
+        # restarts no other part; the agent rows give the release its running session started
+        # with, on its own connection (F-768).
+        {:pane_watch,
+         fn _ ->
+           {PaneWatch,
+            tmux: w.tmux,
+            locate: &Sessions.Agents.pane(w.pane_agents, &1),
+            name: {:via, Elixir.Registry, {names(c.instance), :pane_watch}}}
          end}
       ]
   end
