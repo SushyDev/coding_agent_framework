@@ -28,7 +28,8 @@ defmodule CodingAgentFramework.Jobs.Table do
   among the rows `asked`, `starting` or `running` (the index `jobs_live_key`); `starter`, the
   agent that started it; `log`, its log's path on its host; `fetched`, its fetch's outcome as
   JSON once its end was read (`{"fetched": paths}` or `{"not_fetched": why}`); and `woke`,
-  `told` once its starter was woken by its end.
+  `told` once its starter was woken by its end. `caller` is the wrapper that asked for a run's job
+  (F-759, `Runs.Remote`), its pid and start time, or nil for a job no wrapper asked for.
 
       iex> path = Path.join(CodingAgentFramework.TestHost.test_dir(), "doc.db")
       iex> {:ok, db} = CodingAgentFramework.Jobs.Table.open(path)
@@ -41,7 +42,7 @@ defmodule CodingAgentFramework.Jobs.Table do
 
   @columns ~w(id host project name state code start_until deadline late worktree lease reason
               retry_at argv cancel history began clone run stale record key starter log fetched
-              woke)a
+              woke caller)a
   # A file made before a column gains it; a newer file already has it.
   @added [
     "worktree TEXT",
@@ -60,7 +61,8 @@ defmodule CodingAgentFramework.Jobs.Table do
     "starter TEXT",
     "log TEXT",
     "fetched TEXT",
-    "woke TEXT"
+    "woke TEXT",
+    "caller TEXT"
   ]
   # One live row per key (F-576, `model/tla/Job.tla`'s `OneLivePerKey`): the store refuses a
   # second, whatever the code above it checks.

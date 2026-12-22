@@ -476,8 +476,17 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     ended = &match?(%{id: "run-toolu_r3-1", state: "exited"}, &1)
     assert {:ok, _} = await(fn -> Jobs.result(jobs, "run-toolu_r3") end, ended, 20_000)
 
-    # The same run asked again (`again=1`) starts nothing: it answers the run's end, read late.
-    assert ask_again(c, port, "toolu_r3", command) == "ended exit 0 fetch not_fetched late"
+    # F-759: the job's row keeps the wrapper that asked, its pid and start time.
+    assert {:ok, %{caller: caller}} = row(c, "run-toolu_r3-1")
+    assert [_pid, _start] = String.split(caller, " ", parts: 2)
+
+    # Another wrapper's ask again under the id is refused, never handed the run's end.
+    assert ask_again(c, port, "toolu_r3", command, "1 x") == "refused run_exists -"
+
+    # The same wrapper asked again (`again=1`) starts nothing: it reads the run's end late,
+    # with none of its log, so the line says `unread` (69), never the code as the exit.
+    assert ask_again(c, port, "toolu_r3", command, caller) ==
+             "ended unread 0 fetch not_fetched late"
 
     assert File.read!(gate <> ".ran") == "x\n"
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r3-2")
@@ -502,14 +511,17 @@ defmodule CodingAgentFramework.Runs.RemoteRestartTest do
     assert {:refused, {:no_job, _}} = row(c, "run-toolu_r8-2")
   end
 
-  # The wrapper's ask again, as it sends one after an ask with no answer: `again=1`.
-  defp ask_again(c, port, id, command) do
+  # The wrapper's ask again, as it sends one after an ask with no answer: `again=1`, from the
+  # wrapper `holder` names, its pid and start time.
+  defp ask_again(c, port, id, command, holder) do
+    [pid, start] = String.split(holder, " ", parts: 2)
+
     fields = [
       class: "heavy",
       id: id,
       agent: "fix-1",
-      pid: "1",
-      start: "x",
+      pid: pid,
+      start: start,
       again: "1",
       pool: "1",
       cmd: command,

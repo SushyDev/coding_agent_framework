@@ -118,7 +118,10 @@ defmodule CodingAgentFramework.Runs do
   for the plug's bound, the stream cut), 75 when it was refused and nothing ran, and 137 when
   the follow stopped a job it could not read past its deadline (F-715). Its id must be its
   own (F-745): a first ask under an id whose run already has a job is refused `run_exists`
-  (75), and nothing ran, never answered that run's end. At a stop of
+  (75), and nothing ran, never answered that run's end. So is an ask again whose run's jobs
+  another wrapper asked for (F-759): each job keeps its wrapper's pid and start time. An end
+  read late, after an ask with no answer, came with none of the job's log: it exits 69 and
+  says `caf-run: the run ended <code>; its log was not read` (F-759, `WholeStream`). At a stop of
   the framework (F-354, `Runs.Drain`) it prints `caf-run: run on mac not followed to its end
   (stopping); job run-<id> may still be running` and exits 69: the job runs on there, and the
   next start reads its end. A run whose job was still waiting for its lease, so nothing was
@@ -424,6 +427,11 @@ defmodule CodingAgentFramework.Runs do
               "$on" "$of" >&2
             fetched "${last#* fetch }"
             exit 124 ;;
+          # F-759: an end read late, none of its log here: its code is said, never the exit.
+          unread)
+            printf 'caf-run: the run ended %s; its log was not read\n' "$3" >&2
+            fetched "${last#* fetch }"
+            exit 69 ;;
           # F-715: the follow stopped a job it could not read past its deadline.
           killed)
             printf 'caf-run: the run on %s gave no answer past its deadline; its job was stopped there\n' \

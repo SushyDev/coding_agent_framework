@@ -61,7 +61,7 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     :ok = Runs.prepare(runs, programs(), port, secret, remote_timeout: 2_000)
-    %{dir: dir, wt: wt, runs: runs}
+    %{dir: dir, wt: wt, runs: runs, jobs: jobs, port: port, secret: secret}
   end
 
   # The call as Claude Code runs it once the policy rewrote it, in the agent's worktree, with
@@ -86,6 +86,44 @@ defmodule CodingAgentFramework.Runs.RemoteTimeoutTest do
 
     assert out =~ "caf-run: started on box"
     assert out =~ "caf-run: the job on box passed its timeout of 1 s, and the host ended it"
+  end
+
+  # F-759, `RemoteRun.tla`'s `LateCode`: its wrapper's answer lost, the same wrapper asks again
+  # (`again=1`) and reads the end late, with none of the log: `unread`, so 69, never 124.
+  test "a timed-out run's end read late by its own wrapper's ask again is unread", c do
+    command = ": mix test; #{program!(:sleep)} 30"
+    assert {:ok, %{status: 124}} = wrapped(c, "toolu_t7", command, "--timeout 1")
+    assert {:ok, %{state: "timedout", caller: caller}} = Jobs.row(c.jobs, "run-toolu_t7")
+
+    assert ask(c, "toolu_t7", command, caller, "1") ==
+             "ended unread timeout fetch not_fetched late"
+  end
+
+  # F-759: a row written before F-759 names no caller (here a job asked of `Jobs` with no
+  # `:caller`). Nothing says whose its end is, so it is never handed on: unknown (69).
+  test "an ask again over a run whose row names no caller ends unknown no_caller", c do
+    where = %{host: "box", project: "p", name: "fix-1"}
+    argv = ["/bin/sh", "-c", "exit 0"]
+
+    assert {:ok, _} =
+             Jobs.run(c.jobs, "run-toolu_t8", where, c.wt, argv, timeout: 10_000)
+
+    assert {:ok, %{state: "exited", code: 0, caller: nil}} = Jobs.row(c.jobs, "run-toolu_t8")
+    assert ask(c, "toolu_t8", ": mix test", "1 x", "1") == "ended unknown no_caller"
+    assert ask(c, "toolu_t8", ": mix test", "1 x", "0") == "refused run_exists -"
+  end
+
+  # One ask as the wrapper sends it, from the wrapper `holder` names (its pid and start time),
+  # `again` its first ask ("0") or an ask again ("1"). Its answer is the stream's last line.
+  defp ask(c, id, command, holder, again) do
+    [pid, start] = String.split(holder, " ", parts: 2)
+    fields = [class: "heavy", id: id, agent: "fix-1", pid: pid, start: start, again: again]
+    fields = fields ++ [host: "box", cmd: command, cwd: c.wt]
+    form = Enum.flat_map(fields, fn {k, v} -> ["--data-urlencode", "#{k}=#{v}"] end)
+    header = ["-H", "x-caf-secret: #{c.secret}", "http://127.0.0.1:#{c.port}/runs"]
+    args = ["-sN", "--max-time", "30"] ++ form ++ header
+    {:ok, %{output: out}} = Shell.run(host(), program!(:curl), args, timeout: 40_000)
+    out |> String.split("\n", trim: true) |> List.last()
   end
 
   test "a job under a --timeout longer than the default is not cut at the default", c do

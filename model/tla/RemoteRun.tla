@@ -120,6 +120,22 @@
 (* whose job never started exited 0 (Break `ReusedId`). Only            *)
 (* RemoteRun_Reuse.cfg and its Break take it (`Reuses <- WithReuse`).    *)
 (*                                                                         *)
+(* F-759: an ask again is checked too. A run's rows keep the wrapper that  *)
+(* asked first, its pid and start time. The second caller may ask again    *)
+(* (`again=1`, its first ask's answer lost): with rows of another caller   *)
+(* it is refused (Break `CallerUnchecked`). Rows from before F-759 keep no *)
+(* caller (`Legacy`): an ask again is refused while no job of the run was  *)
+(* sent, and its end is unknown (69) once one was, since nothing says     *)
+(* whose it is (Break `LegacyTrusted`). Reuse.cfg has no stop, so a run's  *)
+(* own ask again over legacy rows after a stop is left out.                *)
+(*                                                                         *)
+(* F-759: a lost answer. A wrapper whose stream is cut before any line     *)
+(* reached it (`Lost`) asks again under its id (`AskAgain`), as its no-   *)
+(* answer path does. The run's process was abandoned as at a cut. The ask *)
+(* again answers 69 whether or not the row holds the job's end: an end    *)
+(* read late reached the wrapper with none of its log (`WholeStream`;     *)
+(* Break `LateCode`, which hands it the code).                            *)
+(*                                                                         *)
 (* Fairness: the job ends (its exit or the host's timeout), a killed group *)
 (* dies, the host comes back, a deadline comes, a write on its way         *)
 (* arrives; the stream, the end, the give-up, the read, the cancel and the *)
@@ -153,7 +169,10 @@ Breaks == {
     "RetryRunning",   \* a wrapper whose job was sent is told to ask again, and its ask again
                       \* reads no rows of the run
     "SchedulerRefuses", \* a run whose Scheduler alone ended is refused (75), as before F-418
-    "ReusedId"        \* a first ask under a used id is answered that run's end, as before F-745
+    "ReusedId",       \* a first ask under a used id is answered that run's end, as before F-745
+    "CallerUnchecked", \* an ask again is answered the run's end whoever asked first
+    "LegacyTrusted",  \* an ask again over rows with no caller is answered the run's end
+    "LateCode"        \* an ask again after a lost answer exits with the end read late
 }
 
 ASSUME Break \in Breaks
@@ -171,6 +190,11 @@ WithRegrant == {1}
 \* RemoteRun_Reuse.cfg.
 Reuses == {}
 WithReuse == {1}
+
+\* The runs whose rows were written before F-759, with no caller: none here, WithLegacy in
+\* RemoteRun_Legacy.cfg.
+Legacy == {}
+WithLegacy == {1}
 
 Runs == 1..2
 \* One run (F-414): the stop's fast check, RemoteRun_StopOne.cfg (`Runs <- OneRun`).
@@ -633,18 +657,44 @@ Reask(r) ==
     /\ UNCHANGED <<code, wrote, sent, cancel, ends, up, stop, cut, kept, job2, result, copy,
                    gone>>
 
-\* F-745: a second caller's first ask under r's id, once r's run has a row. Its own job never
-\* starts: it is refused `run_exists` (75). Under ReusedId it is answered the run's end as an ask
-\* again is: the code of a job that ended with one, else unknown (`job_exists`).
+\* The run's end as Jobs.result/2 reads it: the code of a job that ended with one, else unknown.
+RunEnd(r) == IF row[r] = "ended" /\ code[r] \in Codes THEN code[r] ELSE "unknown"
+
+\* F-745: a second caller asks under r's id, once r's run has a row. Its own job never starts. A
+\* first ask is refused `run_exists` (75). F-759: so is an ask again over rows that name their
+\* caller; over legacy rows it is refused while no job was sent, else unknown (69). Each Break
+\* answers it the run's end instead, as before.
 Reuse(r) ==
     /\ r \in Reuses
     /\ twin[r] = "none"
     /\ row[r] # "none"
-    /\ twin' = [twin EXCEPT ![r] =
-                  IF Break # "ReusedId" THEN "refused"
-                  ELSE IF row[r] = "ended" /\ code[r] \in Codes THEN code[r] ELSE "unknown"]
+    /\ \E asked \in BOOLEAN :
+         twin' = [twin EXCEPT ![r] =
+                    CASE ~asked -> IF Break = "ReusedId" THEN RunEnd(r) ELSE "refused"
+                      [] r \notin Legacy -> IF Break = "CallerUnchecked" THEN RunEnd(r) ELSE "refused"
+                      [] Break = "LegacyTrusted" -> RunEnd(r)
+                      [] job[r] = "none" -> "refused"
+                      [] OTHER -> "unknown"]
     /\ UNCHANGED <<w, out, job, code, wrote, sent, row, call, cancel, ends, lease, up, stop, cut,
                    kept, job2, result, copy, old, starts, gone>>
+
+\* F-759: the wrapper's stream is cut before any line of it reached the wrapper, so it read no
+\* answer: it asks again under its id. The plug abandons the run's process, as at a cut.
+Lost(r) ==
+    /\ w[r] = "running"
+    /\ sent[r] = 0
+    /\ w' = [w EXCEPT ![r] = "again"]
+    /\ Abandon(r)
+    /\ UNCHANGED <<out, job, code, wrote, sent, ends, lease, up>>
+
+\* The ask again finds the run's rows, its own: the run's end read late, or none yet. Either way
+\* none of the log reached the wrapper, so it exits 69 (`caf-run: the run ended <code>; its log
+\* was not read`, or `job_exists`). Under LateCode it exits with the code.
+AskAgain(r) ==
+    /\ w[r] = "again"
+    /\ w' = [w EXCEPT ![r] = "done"]
+    /\ out' = [out EXCEPT ![r] = IF Break = "LateCode" THEN RunEnd(r) ELSE "unknown"]
+    /\ UNCHANGED <<job, code, wrote, sent, row, call, cancel, ends, lease, up>>
 
 \* The steps before F-354 keep the stop's variables, and those before F-371 the run's record;
 \* those before F-414 its own, and those before F-745 the second caller's.
@@ -658,7 +708,7 @@ Next ==
                \/ Old(
                    \/ Expire(r) \/ Write(r) \/ Exit(r) \/ Stream(r) \/ Read(r)
                    \/ Finish(r) \/ GiveUp(r) \/ Cut(r) \/ Interrupt(r) \/ Cancel(r) \/ Die(r)
-                   \/ Release(r))
+                   \/ Release(r) \/ Lost(r) \/ AskAgain(r))
                \/ Ask(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record
                \/ Grant(r) /\ UNCHANGED <<stop, cut, kept>> /\ UNCHANGED record /\ UNCHANGED again
                \/ Same(
@@ -683,6 +733,7 @@ Spec ==
     /\ WF_vars(Old(Back) /\ NoRegrant)
     /\ \A r \in Runs :
         /\ WF_vars(Old(Expire(r))) /\ WF_vars(OnHost(r)) /\ WF_vars(Old(Release(r)))
+        /\ WF_vars(Old(AskAgain(r)))
         /\ WF_vars(Same(Put(r)) /\ UNCHANGED starts) /\ WF_vars(Second(r))
         /\ SF_vars(Plug(r)) /\ SF_vars(Reader(r))
         /\ WF_vars(Kept(RetryEnds(r))) /\ WF_vars(Kept(ReleaseOld(r)))
@@ -690,7 +741,7 @@ Spec ==
 -----------------------------------------------------------------------------
 
 TypeOK ==
-    /\ w \in [Runs -> {"idle", "queued", "running", "retry", "done"}]
+    /\ w \in [Runs -> {"idle", "queued", "running", "retry", "again", "done"}]
     /\ out \in [Runs -> Outs]
     /\ job \in [Runs -> {"none", "live", "ended"}]
     /\ code \in [Runs -> Codes \cup {"none", "canceled"}]
@@ -775,7 +826,7 @@ RunEndKept ==
                        /\ copy[r] # 0 => copy'[r] = copy[r]]_vars
 
 \* Every wrapper exits.
-WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running", "retry"} ~> w[r] = "done"
+WrapperEnds == \A r \in Runs : w[r] \in {"queued", "running", "retry", "again"} ~> w[r] = "done"
 
 \* Every slot is freed, a host away, a cut or an interrupt included: once the job's end is read,
 \* or, for a lease lost to a second grant whose host never answers, at the lost bound (F-371).
