@@ -144,6 +144,41 @@ defmodule CodingAgentFramework.Operator do
   def reload_plugins(mcp, agent), do: fix(mcp, "reload_plugins", agent)
 
   @doc """
+  Reconnects an MCP server of interactive `agent`'s running session (F-781): `/mcp reconnect
+  <server>` typed as `reload_plugins/2` types its command, with its checks, and its result line
+  read within a bound. `server` is a name or `:all`. Never typed again here. The act is a row in
+  `Acts`, actor the operator, with no state claimed, settled by the answer.
+
+  By name it answers `{:ok, %{done: :reconnected | :failed, server: name, act: id}}`. It
+  reconnects that server even when it is connected, so a server's changed tools reach the
+  session. A call of the session open on that server is cut: the model is told the server's
+  connection closed before the call was answered, and that the tool may have run. The server's
+  own work goes on; only its answer is lost. `:all` reconnects only the servers not connected,
+  so it cuts nothing, and answers `{:ok, %{done: :reconnected | :none_needed, act: id}}`, or
+  `{:ok, %{done: :failed, connected: n, of: m, act: id}}`.
+
+  Refused before anything is typed: `{:bad_server, name}` for a name with a space or a control
+  character, or too long for the box; `{:bad_server, "all", :use_all}` for the name `all`, which
+  is `:all`'s word; `{:unknown_command, "/mcp reconnect"}` for a Claude Code too old for it,
+  whose wording is not known. Refused `{:no_server, name}` when the session has no such server,
+  and as `reload_plugins/2` is otherwise. Unknown `{:line, line}` for a result line this
+  release's wording does not know.
+
+  `caf`, the framework's own server, is refused `{:own_server, "caf"}`, with nothing typed and
+  no act: its reconnect would cut every call the agent has open on it, and most of those
+  answers would be lost, while the check of open calls is not built yet.
+
+      Operator.reconnect_mcp(mcp, "app-main", "docs")
+      #=> {:ok, %{done: :reconnected, server: "docs", act: 12}}
+  """
+  @spec reconnect_mcp(GenServer.server(), String.t(), String.t() | :all) :: answer
+  def reconnect_mcp(mcp, agent, :all),
+    do: MCP.operate(mcp, "reconnect_mcp", %{"agent" => agent, "all" => true})
+
+  def reconnect_mcp(mcp, agent, server),
+    do: MCP.operate(mcp, "reconnect_mcp", %{"agent" => agent, "server" => server})
+
+  @doc """
   Switches interactive `agent`'s running session to `model` (F-357): `/model <model>` typed
   into its idle turn, once a turn under way ends, and read back from its status line, through
   `Mailbox.set_model/4` (F-356). The act is a row in `Acts`, actor the operator, with no state

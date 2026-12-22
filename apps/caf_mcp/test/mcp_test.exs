@@ -164,6 +164,18 @@ defmodule CodingAgentFramework.MCPTest do
       {:ok, []}
     end
 
+    # Its reconnect of an MCP server (F-781) answers as the `Inlet` would, by the server.
+    def reconnect_mcp(test, agent, server, _opts) do
+      send(test, {:reconnect_mcp, agent, server})
+
+      case server do
+        :all -> {:ok, %{done: :failed, connected: 1, of: 2}}
+        "nosuch" -> {:refused, {:no_server, "nosuch"}}
+        "late" -> {:unknown, {:line, "  ⎿  Reconnected to early"}}
+        name -> {:ok, %{done: :reconnected, server: name}}
+      end
+    end
+
     # A `Mailbox` whose reload of an interactive session's plugins (F-233) answers as the
     # `Inlet` would: `app-fix` is a headless delegate, `app-busy` runs a turn.
     def reload_plugins(test, agent, _opts) do
@@ -835,7 +847,7 @@ defmodule CodingAgentFramework.MCPTest do
 
     # The operator's own tools are in its list alone (F-172's new-5).
     own =
-      ~w(answer_startup withdraw reload_plugins set_model set_effort allow_action) ++
+      ~w(answer_startup withdraw reload_plugins reconnect_mcp set_model set_effort allow_action) ++
         ~w(remove_allowed allowed_actions)
 
     assert own -- Enum.map(MCP.tools(operator, "op"), & &1.name) == []
@@ -890,6 +902,52 @@ defmodule CodingAgentFramework.MCPTest do
 
     assert [{"app-fix", "failed", "headless"}] =
              for(r <- rows, r.target == "app-fix", do: {r.target, r.outcome, r.reason})
+  end
+
+  # F-781: the operator's reconnect is a row in `Acts` with no state, as a reload is, naming
+  # its server; the mailbox's answer reaches the caller with the act. No agent may reconnect.
+  test "the operator reconnects a session's MCP server, by name or all", ctx do
+    operator = operating(ctx)
+    acts = Process.get(:acts)
+    args = %{"agent" => "app-main", "server" => "docs"}
+
+    assert tool(ctx.mcp, ctx.tokens["app-main"], "reconnect_mcp", args) ==
+             %{"refused" => "operator_only"}
+
+    refute_received {:reconnect_mcp, _, _}
+
+    assert {:ok, %{done: :reconnected, server: "docs", act: one}} =
+             Operator.reconnect_mcp(operator, "app-main", "docs")
+
+    assert_received {:reconnect_mcp, "app-main", "docs"}
+
+    assert {:ok, %{act: "reconnect_mcp", outcome: "verified", detail: detail}} =
+             Acts.get(acts, one)
+
+    assert detail =~ "docs"
+
+    assert {:ok, %{done: :failed, connected: 1, of: 2, act: _}} =
+             Operator.reconnect_mcp(operator, "app-main", :all)
+
+    assert_received {:reconnect_mcp, "app-main", :all}
+
+    assert {:refused, {:no_server, "nosuch"}} =
+             Operator.reconnect_mcp(operator, "app-main", "nosuch")
+
+    assert {:unknown, {:line, _}} = Operator.reconnect_mcp(operator, "app-main", "late")
+    assert_received {:reconnect_mcp, "app-main", "nosuch"}
+    assert_received {:reconnect_mcp, "app-main", "late"}
+
+    # caf's own reconnect would cut its open calls: refused until their check is built.
+    assert {:refused, {:own_server, "caf"}} = Operator.reconnect_mcp(operator, "app-main", "caf")
+
+    # A server named and all asked at once, or neither: nothing reaches the mailbox.
+    for args <- [%{"server" => "docs", "all" => true}, %{}, %{"all" => false}] do
+      assert {:refused, {:bad, :args}} =
+               MCP.operate(operator, "reconnect_mcp", Map.put(args, "agent", "app-main"))
+    end
+
+    refute_received {:reconnect_mcp, _, _}
   end
 
   # F-357: the operator's switch is a row in `Acts` with no state, as a reload is, and the

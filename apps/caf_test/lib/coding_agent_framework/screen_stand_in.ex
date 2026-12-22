@@ -98,6 +98,9 @@ defmodule CodingAgentFramework.ScreenStandIn do
     a result line above the box, as `Screen.result/3` reads 2.1.322's (modeled, not captured:
     F-233's new-1), one pair per reload; written with `reloaded: false`, the echo alone, a
     reload that never draws its result;
+  - at an Enter with `/mcp reconnect <x>` in the box, it draws the command's echo and, under
+    it, `⎿`, a space, a no-break space and the text of the file `reconnect/<x>` in its dir,
+    when the test wrote one, as 2.1.354 draws the line (F-781). It runs no turn, as measured;
   - written with `status_line: :draw`, it draws its status line (F-356): it pipes an input to
     `$CLAUDE_CONFIG_DIR/framework/statusline.sh`, the command `Accounts.prepare/3` writes with
     `programs:`, once its idle or running screen is first shown, and again at each Enter of
@@ -1063,6 +1066,17 @@ defmodule CodingAgentFramework.ScreenStandIn do
           if [[ $box == '/model '* ]]; then model=${box#/model }; else effort=${box#/effort }; fi
           box='' view='' pastes=0
           [ "$status" = draw ] && statusline
+          read -t 0 || draw
+          continue
+        fi
+        # `/mcp reconnect <x>`: a local command that runs no turn, as measured on 2.1.354
+        # (F-781). Its result line is the text of `reconnect/<x>` when the test wrote one, read by
+        # the shell itself: the stand-in's PATH has no `cat`.
+        if [[ $box == '/mcp reconnect '* ]]; then
+          shown="$shown❯ $box"$'\\n'
+          said="#{dir}/reconnect/${box#/mcp reconnect }"
+          [ -f "$said" ] && shown="$shown  ⎿ \u00a0$(<"$said")"$'\\n'
+          box='' view='' pastes=0
           read -t 0 || draw
           continue
         fi
