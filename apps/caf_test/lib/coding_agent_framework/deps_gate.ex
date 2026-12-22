@@ -71,7 +71,7 @@ defmodule CodingAgentFramework.DepsGate do
       iex> defined = [{Reading.V9, "inlet/test/t.exs"}, {Reading, "inlet/test/t.exs"}]
       iex> inlet = %{app: :inlet, deps: [], modules: [], code: [], tests: [], defined: defined}
       iex> CodingAgentFramework.DepsGate.check([screen, inlet])
-      [{:resolved_by_name, "inlet/test/t.exs", Reading.V9, Reading}, {:twice, Reading, [:screen, "inlet/test/t.exs"]}]
+      [{:twice, Reading, [:screen, "inlet/test/t.exs"]}, {:resolved_by_name, "inlet/test/t.exs", Reading.V9, Reading}]
   """
   @spec check([app()]) :: [problem()]
   def check(apps) do
