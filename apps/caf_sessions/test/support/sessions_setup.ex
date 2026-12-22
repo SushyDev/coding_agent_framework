@@ -110,7 +110,11 @@ defmodule CodingAgentFramework.SessionsSetup do
   """
   def start_on_dialog(ctx, sessions, name, launch, bound \\ nil) do
     bound = bound || min(scaled(15_000), 40_000)
-    task = Task.async(fn -> Sessions.start(sessions, name, ctx.account, launch) end)
+    late = scaled(20_000)
+    # The call outlasts both waits here: a scaled `bound` can pass its own default of 60 s, and
+    # the call would then answer its timeout before the clock moves.
+    opts = [timeout: bound + late]
+    task = Task.async(fn -> Sessions.start(sessions, name, ctx.account, launch, opts) end)
 
     case Task.yield(task, bound) do
       {:ok, answer} ->
@@ -121,7 +125,7 @@ defmodule CodingAgentFramework.SessionsSetup do
         Agent.update(ctx.clock, &(&1 + 3_600_000))
 
         answer =
-          case Task.yield(task, scaled(20_000)) || Task.shutdown(task, :brutal_kill) do
+          case Task.yield(task, late) || Task.shutdown(task, :brutal_kill) do
             {:ok, answer} -> answer
             _ -> {:unknown, :no_answer_past_the_deadline}
           end
