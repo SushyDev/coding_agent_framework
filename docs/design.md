@@ -1505,7 +1505,10 @@ ours, `passed` when its owner's row moved on, `logged_in`, `unknown`). `Prompts`
 lists every place a prompt closes and its `by`. A close no read saw is named by the first
 `answered/3` page that holds it, from the owner's row as it is then, with no time. That page
 takes `agent:` too (the prompt's `agent`, the agent whose wait it was), a term of the
-ledger's query on the `opened` fact's target, and a bad key is refused `{:bad, key}`. F-295
+ledger's query on the `opened` fact's target, and a bad key is refused `{:bad, key}`. A page
+reads its prompts' `closed` facts by their key, and their `answer` and `grant_end` rows by the
+prompt's id, each through an index of that act's rows alone, so it costs what the page holds and
+not what its agents ever did (F-785). F-295
 (`Inbox.tla`): an owner may take an answer and cue before `answer/5` settles the answer's row
 (the `Mailbox` since F-289), so a prompt the last read listed that has left its owner while its
 answer's row is open is listed `answering`, and a close whose answer row is open writes no
