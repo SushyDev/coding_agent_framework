@@ -17,14 +17,27 @@ defmodule CodingAgentFramework.MCPTest do
   # `ClaudeCLI.efforts/0` (its test checks that).
   @efforts ~w(low medium high xhigh max)
 
+  # A struct that keeps its value out of inspect, as `Logins.Secret` does.
+  defmodule Hidden do
+    @moduledoc false
+    @derive {Inspect, except: [:value]}
+    defstruct [:value]
+  end
+
   defmodule StandIn do
     @moduledoc false
     # A message `hold` waits for the test's go, so the test reads the call's row while it acts.
+    # One `struct` is stored, and its answer holds structs (F-771).
     def message(test, from, to, text, opts) do
       send(test, {:message, self(), from, to, text})
       send(test, {:message_opts, from, opts})
       if text == "hold", do: receive(do: (:go -> :ok))
-      if text == "slow", do: {:unknown, {:timeout, 5_000}}, else: {:ok, {:queued, 7}}
+
+      case text do
+        "slow" -> {:unknown, {:timeout, 5_000}}
+        "struct" -> {:ok, %{at: ~U[2026-12-22 06:00:00Z], held: %Hidden{value: "s3cret"}}}
+        _ -> {:ok, {:queued, 7}}
+      end
     end
 
     # A `Delegates` whose every start answers at once, and a `Mailbox` whose every report is
@@ -527,6 +540,29 @@ defmodule CodingAgentFramework.MCPTest do
     send(mailbox, :go)
     assert Task.await(call) == %{"ok" => ["queued", 7]}
     assert [%{state: "answered", outcome: ~s({"ok":["queued",7]})}] = MCP.calls(mcp)
+  end
+
+  # F-771: an act done answers its outcome, whatever terms it holds; never an error the agent
+  # might take as "not done" and act on again.
+  test "an outcome holding structs is answered and logged as JSON", %{mcp: mcp, tokens: t} do
+    args = %{"to" => "app-fix", "text" => "struct"}
+
+    answer =
+      try do
+        tool(mcp, t["app-main"], "message", args)
+      rescue
+        e -> {:raised, e.__struct__}
+      end
+
+    assert_receive {:message, _, "app-main", "app-fix", "struct"}
+    rows = Enum.map(MCP.calls(mcp), &Map.take(&1, [:state, :outcome]))
+    held = inspect(%Hidden{value: "s3cret"})
+    ok = %{"at" => "2026-12-22T06:00:00Z", "held" => held}
+
+    assert {answer, rows} ==
+             {%{"ok" => ok}, [%{state: "answered", outcome: JSON.encode!(%{"ok" => ok})}]}
+
+    refute held =~ "s3cret"
   end
 
   test "message is refused off an edge, and the refusal is logged", %{mcp: mcp, tokens: t} do
