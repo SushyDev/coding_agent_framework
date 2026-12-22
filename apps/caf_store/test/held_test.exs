@@ -48,15 +48,20 @@ defmodule CodingAgentFramework.Store.HeldTest do
     result
   end
 
+  # A bound no test reaches, and only this process's lines: capture_log hears other tests too.
   test "a quick transaction and a quick bare write log nothing", %{db: db} do
     log =
       capture_log(fn ->
-        Store.transaction(db, fn -> Store.insert(db, "t", a: "x") end)
-        Store.query(db, "DELETE FROM t", [])
+        Store.transaction(db, fn -> Store.insert(db, "t", a: "x") end, long: 600_000)
+        Store.query(db, "DELETE FROM t", [], long: 600_000)
       end)
 
-    refute log =~ "store:"
+    refute own(log) =~ "store:"
   end
+
+  # The lines that name this test's process: with no registered name, its part is its pid.
+  defp own(log),
+    do: log |> String.split("\n") |> Enum.filter(&(&1 =~ inspect(self()))) |> Enum.join("\n")
 
   test "a bare write is timed on its own, its commit inside", %{db: db} do
     Store.insert(db, "t", a: "x")
@@ -70,7 +75,7 @@ defmodule CodingAgentFramework.Store.HeldTest do
 
   test "a read is not a write and is never timed", %{db: db} do
     log = capture_log(fn -> Store.query(db, "SELECT a FROM t", [], long: 0) end)
-    refute log =~ "store:"
+    refute own(log) =~ "store:"
   end
 
   test "a process whose writes held a large share of a window logs their sum", %{db: db} do
