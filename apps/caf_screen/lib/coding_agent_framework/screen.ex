@@ -334,10 +334,21 @@ defmodule CodingAgentFramework.Screen do
 
   def switch_name(_screen), do: nil
 
+  # An alias (`opus`) names every version of its family: the shown name's first word. An id
+  # names one version: past `claude-` and before a date of 8 digits, it is the shown name
+  # whole, so `claude-opus-5-6` never matches "Opus 5" and `claude-opus-5` never "Opus 5.6".
   defp names_model?(name, model) do
-    shown = "-" <> (name |> String.downcase() |> String.replace(~r/[\s.]+/u, "-")) <> "-"
-    asked = "-" <> String.downcase(model) <> "-"
-    String.contains?(asked, shown) or String.contains?(shown, asked)
+    shown = name |> String.downcase() |> String.replace(~r/[\s.]+/u, "-")
+    asked = String.downcase(model)
+
+    if asked =~ ~r/\A[a-z]+\z/ do
+      shown == asked or String.starts_with?(shown, asked <> "-")
+    else
+      case Regex.run(~r/\A(?:claude-)?(.+?)(?:-\d{8})?\z/, asked) do
+        [_, version] -> version == shown
+        nil -> false
+      end
+    end
   end
 
   @doc """

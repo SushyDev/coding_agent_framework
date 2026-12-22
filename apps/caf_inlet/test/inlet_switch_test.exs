@@ -77,8 +77,24 @@ defmodule CodingAgentFramework.InletSwitchTest do
     assert {:ok, "Haiku 5.5"} = Screen.switch_to(screen, "claude-haiku-5-5")
     assert {:refused, {:model_switch, "Haiku 5.5"}} = Screen.switch_to(screen, "claude-haiku-4-5")
     assert {:refused, {:model_switch, "Haiku 5.5"}} = Screen.switch_to(screen, "default")
+    assert {:ok, "Haiku 5.5"} = Screen.switch_to(screen, "claude-haiku-5-5-20261001")
     no = %{screen | selected: "No, go back"}
     assert {:refused, {:model_switch, "Haiku 5.5"}} = Screen.switch_to(no, "haiku")
+
+    # An id names one version, in either direction; an alias names any version.
+    opus5 = shows(screen, "Opus 5")
+    assert {:refused, {:model_switch, "Opus 5"}} = Screen.switch_to(opus5, "claude-opus-5-6")
+    assert {:ok, "Opus 5"} = Screen.switch_to(opus5, "claude-opus-5")
+    opus56 = shows(screen, "Opus 5.6")
+    assert {:refused, {:model_switch, "Opus 5.6"}} = Screen.switch_to(opus56, "claude-opus-5")
+    assert {:ok, "Opus 5.6"} = Screen.switch_to(opus56, "claude-opus-5-6")
+    assert {:ok, "Opus 5.6"} = Screen.switch_to(opus56, "opus")
+    assert {:refused, {:model_switch, "Opus 5.6"}} = Screen.switch_to(opus56, "op")
+  end
+
+  defp shows(screen, name) do
+    yes = "Yes, switch to #{name}"
+    %{screen | options: [yes, "No, go back"], selected: yes}
   end
 
   defp command(ctx, name, text) do
