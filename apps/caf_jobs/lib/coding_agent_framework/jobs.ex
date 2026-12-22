@@ -1634,15 +1634,17 @@ defmodule CodingAgentFramework.Jobs do
       }
 
       # A row whose start or run was under way lost its call with the restart: it is owed.
+      # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
+      # The rows are read here and written after the start (`mark/1`, F-810), so a busy store
+      # fails no start.
       rows = Table.all(db)
 
-      for %{state: state, late: nil} = row <- rows,
-          state in ~w(starting running),
-          do: Table.put(db, %{row | late: "owed"})
-
-      # Nothing of an `asked` row reached the host: it is interrupted, handed on once, never run.
-      for %{state: "asked", late: nil} = row <- rows,
-          do: Table.put(db, %{row | state: "interrupted", late: "owed"})
+      marks =
+        for %{state: state, late: nil} = row <- rows, state in ~w(asked starting running) do
+          if state == "asked",
+            do: %{row | state: "interrupted", late: "owed"},
+            else: %{row | late: "owed"}
+        end
 
       # A fetch starts once a job's end is written, so only such a row's worktree can hold the
       # temporary folder of a fetch the restart cut.
@@ -1651,6 +1653,7 @@ defmodule CodingAgentFramework.Jobs do
           do: Copies.sweep_fetch(wt)
 
       s = %{db: db, config: config, on_late_end: Keyword.fetch!(opts, :on_late_end), callers: %{}}
+      s = Map.put(s, :marks, marks)
       s = Map.merge(s, %{on_end: Keyword.get(opts, :on_end), runners: %{}})
       # Only a host with a server is swept: with none, runs go on at once.
       swept = not Enum.any?(config.hosts, fn {_, host} -> is_map_key(host, :postgres) end)
@@ -1760,7 +1763,19 @@ defmodule CodingAgentFramework.Jobs do
     # A read takes no write lock, so its answer never says the store is busy.
     if read?(request),
       do: handle_request(request, from, state),
-      else: Skip.call(state, fn -> handle_request(request, from, state) end)
+      else: Skip.call(state, fn -> handle_request(request, from, mark(state)) end)
+  end
+
+  # The marks `init` read, written before any other write of this start (F-810): no call of this
+  # start writes a row until they are, so each mark is still the row as the earlier start left
+  # it. Until then, a call that writes answers `{:unknown, :store_busy}`, as a busy store does,
+  # and a read shows the rows as the earlier start left them. A mark written twice is the same
+  # row.
+  defp mark(%{marks: []} = s), do: s
+
+  defp mark(s) do
+    for row <- s.marks, do: Table.put(s.db, row)
+    %{s | marks: []}
   end
 
   defp read?(request) when request in [:config, :rows, :host_work], do: true
@@ -2047,6 +2062,7 @@ defmodule CodingAgentFramework.Jobs do
   # handed on, and a started job's end whose wake a restart or a refused tell left wakes its
   # starter (F-576). Then the host work reads each owed row's job on its host.
   defp settle_owed(s) do
+    s = mark(s)
     for %{late: "owed", state: state} = row <- Table.all(s.db), state in @ended, do: write(s, row)
 
     for %{key: key, woke: nil, state: state, id: id} <- Table.all(s.db),

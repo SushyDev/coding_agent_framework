@@ -1092,7 +1092,8 @@ defmodule CodingAgentFramework.Mailbox do
       # it (true when it reads waiter rows); `first`: the first pass reads Stream's logs first.
       s = Map.merge(s, %{pass: nil, again: nil, first: true})
       # `repay_timer`: the `:repay` timer armed while a message is owed (F-810).
-      s = Map.put(s, :repay_timer, nil)
+      # `operators`: the rows to the operator an earlier build stored are not yet kept (F-810).
+      s = Map.merge(s, %{repay_timer: nil, operators: true})
       s = Map.put(s, :frame, Keyword.get(opts, :frame, &frame/1))
       s = Map.put(s, :acts, opts[:acts])
       s = Map.put(s, :sessions, opts[:sessions])
@@ -1132,8 +1133,6 @@ defmodule CodingAgentFramework.Mailbox do
   # came is read again at that start's deadline (F-284).
   @impl true
   def handle_continue(:read, s) do
-    s = keep_operators(s)
-
     for %{via: via, status: "sending", sent_at: at} <- Table.open_rows(s.db),
         via in ["waiter", "typed", "stream"],
         is_integer(at),
@@ -1964,7 +1963,7 @@ defmodule CodingAgentFramework.Mailbox do
 
   defp holder(_s, m, _hops), do: m
 
-  # Rows to the operator an earlier build stored `queued` are kept, once, at the start.
+  # Rows to the operator an earlier build stored `queued` are kept, once, by the first pass.
   defp keep_operators(s) do
     operator = Grants.operator(s.grants)
 
@@ -2061,6 +2060,22 @@ defmodule CodingAgentFramework.Mailbox do
   # the table as it is then. A row's transcript decides only while the row is as it was read.
   # One pass reads at a time: the cues that come meanwhile make one more, after it.
   defp settle(s, transcript? \\ false)
+
+  # The first pass keeps the rows to the operator an earlier build stored `queued` (F-810): it is
+  # one write, after the start, so a busy store fails no start, and no pass reads such a row as
+  # due before it is kept. This build stores no row to the operator `queued`, so the write is
+  # right after this start's calls too. A busy store leaves it, and the pass, to the next cue or
+  # to `:bound`, sent again for it.
+  defp settle(%{operators: true} = s, transcript?) do
+    case Skip.write(__MODULE__, s, fn -> keep_operators(s) end) do
+      {:ok, s} ->
+        settle(%{s | operators: false}, transcript?)
+
+      {:busy, s} ->
+        Process.send_after(self(), :bound, @repay)
+        s
+    end
+  end
 
   defp settle(%{pass: nil} = s, transcript?) do
     rows = Table.open_rows(s.db)

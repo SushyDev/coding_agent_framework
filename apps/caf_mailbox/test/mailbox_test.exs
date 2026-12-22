@@ -738,6 +738,32 @@ defmodule CodingAgentFramework.MailboxTest do
     assert [] = CodingAgentFramework.Store.Skip.owed(:sys.get_state(m))
   end
 
+  # F-810: the lock is held through a restart. `Mailbox` starts, as its start no longer writes.
+  # A row to the operator an earlier build stored `queued` stays so while the lock is held; once
+  # it is gone, the first pass keeps it.
+  test "a start under a held lock starts, and keeps an earlier build's row to the operator after",
+       ctx do
+    :ok = GenServer.stop(ctx.mailbox)
+    row = %{from: "d1", to: "operator", text: "report", uuid: Stream.uuid(), kind: "msg"}
+    id = Table.store(ctx.mtable, row)
+    grants = Grants.new(ctx.mopts[:grants].tree, operator: "operator")
+    {:ok, lock} = await(fn -> CodingAgentFramework.Store.hold(ctx.mopts[:db]) end, scaled(10_000))
+
+    {m, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        m = restart(Keyword.put(ctx.mopts, :grants, grants))
+        assert %{operators: true} = :sys.get_state(m, 30_000)
+        m
+      end)
+
+    assert log =~ "Mailbox skipped a tick"
+    assert %{to_agent: "operator", status: "queued"} = Table.get(ctx.mtable, id)
+    :ok = CodingAgentFramework.Store.let_go(lock)
+    Process.put(:mailbox, m)
+    assert {:ok, %{attempt: nil}} = until(ctx, id, &(&1.status == "kept"))
+    assert %{operators: false} = :sys.get_state(m)
+  end
+
   defp owed(mailbox) do
     case CodingAgentFramework.Store.Skip.owed(:sys.get_state(mailbox, scaled(10_000))) do
       [] -> nil

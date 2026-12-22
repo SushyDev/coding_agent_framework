@@ -4,7 +4,7 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
   # that tell the test what they were given.
   use ExUnit.Case, async: true
 
-  import CodingAgentFramework.TestHost, only: [test_dir: 0]
+  import CodingAgentFramework.TestHost, only: [await: 2, scaled: 1, test_dir: 0]
 
   alias CodingAgentFramework.{Grants, MCP, Operator}
 
@@ -392,6 +392,34 @@ defmodule CodingAgentFramework.MCPExtensionsTest do
     assert text == ~s(Outcome of your board_land call #{id}: {"unknown":"cut"})
     assert %{cut: []} = :sys.get_state(mcp, 10_000)
     assert_answered(mcp, id, %{"unknown" => "cut"})
+  end
+
+  # F-810: another connection holds the lock through a restart. `MCP` starts, as its open no
+  # longer writes; the cut of the row an earlier start left `called` waits for the lock, and
+  # `calls/1` shows it `called` until the `:cut` timer writes it.
+  test "a start under a held lock starts, and cuts the earlier start's called row after", ctx do
+    stop_supervised!(MCP)
+    path = Path.join(ctx.opts[:dir], "mcp.db")
+    {:ok, db} = MCP.Table.open(path)
+    id = MCP.Table.called(db, "app-main", "board_land", "{}")
+
+    {:ok, lock} =
+      await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
+
+    mcp =
+      ExUnit.CaptureLog.with_log(fn -> start_supervised!({MCP, ctx.opts}) end) |> elem(0)
+
+    assert %{called: ^id} = :sys.get_state(mcp, 10_000)
+    assert %{state: "called"} = Enum.find(MCP.calls(mcp), &(&1.id == id))
+
+    :ok = CodingAgentFramework.Store.let_go(lock)
+
+    cut = fn ->
+      if match?(%{state: "cut"}, Enum.find(MCP.calls(mcp), &(&1.id == id))), do: {:ok, :cut}
+    end
+
+    assert {:ok, :cut} = await(cut, scaled(15_000))
+    assert %{called: nil} = :sys.get_state(mcp, 10_000)
   end
 
   # F-810: `MCP` has a `handle_info/2` of its own for `:cut`, so it logs any other message and

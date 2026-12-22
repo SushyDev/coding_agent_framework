@@ -956,6 +956,40 @@ defmodule CodingAgentFramework.JobsTest do
       assert %{busy: %{streak: 0}} = :sys.get_state(jobs, 30_000)
       assert %{late: "told"} = row(%{c | jobs: jobs}, "js")
     end
+
+    # F-810: the lock is held through a restart. `Jobs` starts, as its start no longer writes
+    # the rows the restart ended. An earlier start's `asked` row reads `asked`, and a call that
+    # writes answers `store_busy`, until the lock is gone; then a cue marks it interrupted.
+    test "an earlier start's asked row is marked interrupted once the lock is gone", c do
+      stop_supervised!(Jobs)
+      path = Path.join(c.opts[:dir], "jobs.db")
+      {:ok, db} = Jobs.Table.open(path)
+      row = %{id: "ja", host: "test", project: "p", name: "w", worktree: c.wt, start_until: 0}
+      :ok = Jobs.Table.put(db, Map.put(row, :state, "asked"))
+      Exqlite.Sqlite3.close(db)
+      {:ok, held} = await(fn -> CodingAgentFramework.Store.hold(path) end, scaled(10_000))
+
+      {jobs, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          jobs = start_supervised!({Jobs, c.opts ++ [interval: 60_000]})
+          assert %{marks: [%{id: "ja", state: "interrupted"}]} = :sys.get_state(jobs, 30_000)
+          jobs
+        end)
+
+      assert log =~ "Jobs skipped a tick"
+      c = %{c | jobs: jobs}
+      assert %{state: "asked", late: nil} = row(c, "ja")
+      assert {:unknown, :store_busy} = run(c, "jx", "test", ~w(exit 0))
+      :ok = CodingAgentFramework.Store.let_go(held)
+
+      marked = fn ->
+        with %{state: "interrupted", late: late} = r when late in ~w(owed told) <- row(c, "ja"),
+             do: {:ok, r}
+      end
+
+      assert {:ok, _} =
+               await_cued(jobs, fn -> Jobs.cue(jobs, %{topic: :host}) end, marked, scaled(15_000))
+    end
   end
 
   describe "a run's fence (F-371, RemoteRun.tla's ResultIsNewest)" do

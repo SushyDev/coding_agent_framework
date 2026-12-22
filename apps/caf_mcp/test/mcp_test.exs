@@ -1581,12 +1581,16 @@ defmodule CodingAgentFramework.MCPTest do
     end
   end
 
-  test "a row a restart left called reads cut" do
+  test "a row an earlier start left called reads cut, and a row written after its last does not" do
     path = Path.join([test_dir(), "cut", "mcp.db"])
     File.mkdir_p!(Path.dirname(path))
     {:ok, db} = MCP.Table.open(path)
-    MCP.Table.called(db, "app-fix", "message", "{}")
-    {:ok, db} = MCP.Table.open(path)
-    assert [%{state: "cut"}] = MCP.Table.calls(db)
+    early = MCP.Table.called(db, "app-fix", "message", "{}")
+    last = MCP.Table.last(db)
+    late = MCP.Table.called(db, "app-fix", "message", "{}")
+    :ok = MCP.Table.cut(db, last)
+
+    assert [%{id: ^early, state: "cut"}, %{id: ^late, state: "called"}] =
+             Enum.sort_by(MCP.Table.calls(db), & &1.id)
   end
 end
