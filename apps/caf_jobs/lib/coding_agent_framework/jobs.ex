@@ -341,7 +341,8 @@ defmodule CodingAgentFramework.Jobs do
   non-empty string is `{:refused, {:bad, :history}}` before any row. `:run` (F-371): the run the
   job is a grant of, a non-empty string, when its caller grants a run again as a new job ("A
   run's fence" above); without it the job is its own run. One that is not is `{:refused, {:bad,
-  :run}}` before any row. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
+  :run}}` before any row. `:caller` (F-759): who asked for the job, a string kept on its row as
+  `caller`, such as a wrapper's pid and start time. `:local` (F-619): for a pool lease, the holder `{kind, key}` its
   caller holds a run on the workstation by. The pool may then grant the workstation, under
   that holder: nothing is placed or sent, the row ends `refused` with reason `local` (it took
   the run's fence), and the call answers `{:ok, %{local: lease}}`, for its caller to run.
@@ -449,7 +450,9 @@ defmodule CodingAgentFramework.Jobs do
          :ok <- pool_bound(config, ask, start + timeout),
          {:ok, ctx} <- before_row(config, id, where, start, ask),
          alone = Keyword.get(opts, :alone, false),
-         row = Map.merge(row(id, where, worktree, argv, ctx), %{history: history, run: run}),
+         caller = Keyword.get(opts, :caller),
+         row = row(id, where, worktree, argv, ctx),
+         row = Map.merge(row, %{history: history, run: run, caller: caller}),
          # A pool job's copy is known only once the grant names its host: checked there.
          :ok <- call(jobs, {:ask, row, self(), alone and ctx != nil}),
          {:ok, lease} <- lease(jobs, id, config.scheduler, ask, opts, alone),

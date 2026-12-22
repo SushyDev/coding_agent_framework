@@ -679,7 +679,8 @@ framework's hooks deciding:
     The end goes only after the log's last line (`WholeStream`): the job's own code; 124 when
     the host ended the job at its timeout, the line `ended timeout <seconds>` naming it and the
     wrapper printing `caf-run: the job on mac passed its timeout of 14400 s, and the host ended
-    it`; 69 when its end is unknown; 75 when it was refused and nothing ran;
+    it`; 69 when its end is unknown, or read late with none of its log (`ended unread
+    <code>`, F-759); 75 when it was refused and nothing ran;
   - **the run timeout** (F-734): `caf-run --timeout <seconds>` or `CAF_RUN_TIMEOUT` (the flag
     first), whole seconds from 1 to 99 999 999 (else exit 64), is the job's own timeout, sent
     as the request's `timeout` field and held in ms as the ask's `timeout`, the field F-725's
@@ -2254,12 +2255,20 @@ any reply does (new-4).
     the job would start unleased (Break `SameId`). The old grant's holder never sends; the
     new row's lease is the run's newest fence, and no row of the run holds an end, so F-371's
     run end is kept. A run with a job sent is never asked again: its stop still ends it
-    `ended unknown stopping` (69), and an ask again of it (the wrapper's `again=1`) answers
-    the run's end as `Jobs.result/2` reads it, `fetch not_fetched late`. A first ask whose run
-    already has rows is a caller that chose an id another run used: it is refused
-    `run_exists` (75), and nothing runs (F-745, `RemoteRun.tla`'s `Reuse`, invariant
-    `NoCodeUnstarted`, Break `ReusedId`). Answered the older run's end, a wrapper whose job never
-    started exited 0. The `Scheduler` alone ending (a crash) is the same case for such a run (F-418,
+    `ended unknown stopping` (69), and an ask again of it (the wrapper's `again=1`) reads
+    the run's end as `Jobs.result/2` gives it. None of the job's log came with that end, so it
+    is not the wrapper's exit (`WholeStream`): the stream ends `ended unread <code> fetch
+    not_fetched late`, and the wrapper says `caf-run: the run ended <code>; its log was not
+    read` and exits 69 (F-759, Break `LateCode`). Each job's row keeps its caller, the asking
+    wrapper's pid and start time, and an ask again reads the run's end only when its rows name
+    that same wrapper. A first ask whose run already has rows, or an ask again whose rows name
+    another wrapper, is a caller that chose an id another run used: it is refused
+    `run_exists` (75), and nothing runs (F-745, F-759, `RemoteRun.tla`'s `Reuse`, invariant
+    `NoCodeUnstarted`, Breaks `ReusedId` and `CallerUnchecked`). Answered the older run's end, a
+    wrapper whose job never started exited 0. Rows written before F-759 name no caller: an ask
+    again over them is refused while none of the run's jobs was sent, and ends `ended unknown
+    no_caller` (69) once one was, so another run's end is never handed on (Break
+    `LegacyTrusted`). The `Scheduler` alone ending (a crash) is the same case for such a run (F-418,
     `RemoteRun.tla`'s `SchedulerEnds`, Break `SchedulerRefuses`): its job's wait for the lease
     ends `scheduler_ended` at once, its row `refused` with nothing sent, often before
     `rest_for_one` stops the drain after the `Scheduler`; `Runs.Remote` answers it `retry
@@ -7491,7 +7500,12 @@ the run's) and `GrantAfterEnd` (a run is granted again after it holds its end).
 `RemoteRun_Reuse` (F-745, one run) lets a second caller ask under the run's id once the run has a
 row, its first ask: it is refused, 75. Invariant `NoCodeUnstarted` (a wrapper whose own ask
 started no job never exits with a code); Break `ReusedId` (it is answered the older run's end,
-as an ask again is).
+as an ask again is). F-759: its ask may be an ask again too, refused while the rows name another
+caller (Break `CallerUnchecked`); `RemoteRun_Legacy` gives the run rows with no caller, from
+before F-759, where it is refused while nothing was sent and unknown (69) after (Break
+`LegacyTrusted`). In every configuration a wrapper whose stream is cut before any line reached
+it (`Lost`) asks again (`AskAgain`) and exits 69, the end read late or not: `WholeStream`
+holds (Break `LateCode`, which exits with the late code).
 
 `RunFollow.tla` (F-456, step 1 of durable waits) models the run followed after a stop, kept
 apart from `RemoteRun.tla` so both stay small. Durable: the runs row, its fence, its rerun count,
